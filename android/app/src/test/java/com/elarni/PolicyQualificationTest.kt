@@ -201,7 +201,7 @@ class PolicyQualificationTest {
         assertEquals(1, PolicyRouting.negotiatedGroupImportCapability(PolicyRouting.PolicyReleaseCheckpoint.GROUPS) { _, _ -> fullLib })
     }
 
-    @Test fun fixedCheckpointRejectsGroupsYamlRawJsonAndGroupBackupsWithoutMutatingCatalogOrSession() {
+    @Test fun fixedCheckpointRejectsGroupsAndGroupBackupsWithoutMutatingCatalogOrSession() {
         val cat = baseV1Catalog()
         // LEGACY rejects fixed rule without upgrading v1 catalog.
         expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
@@ -214,7 +214,7 @@ class PolicyQualificationTest {
         assertEquals(2, cat.version)
         val beforeSnapshot = Catalog.canonical(cat.data)
 
-        // FIXED rejects group creation, group deletion, group-targeting policy, automatic Clash YAML, raw group JSON, and group-bearing backup with zero mutations.
+        // FIXED rejects group creation, group deletion, group-targeting policy, and group-bearing backup with zero mutations.
         expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
             cat.upsertPolicyGroup(selectGroup(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED)
         }
@@ -224,13 +224,6 @@ class PolicyQualificationTest {
         expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
             cat.updateRoutingPolicy("r1", groupPolicy(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED)
         }
-        val clashAuto = "proxies:\n  - {name: A, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: Auto, type: url-test, proxies: [A], interval: 300}\nrules:\n  - MATCH,Auto\n"
-        val rawAuto = """{"outbounds":[{"tag":"a","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}},{"tag":"Auto","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"Auto","type":"fallback","options":["a"],"intervalSeconds":300}]}"""
-        assertTrue(PolicyRouting.rawInputHasDisabledClashOrForgedCap(clashAuto, PolicyRouting.PolicyReleaseCheckpoint.FIXED.groupImportCapability))
-        assertTrue(PolicyRouting.rawInputHasDisabledClashOrForgedCap(rawAuto, PolicyRouting.PolicyReleaseCheckpoint.FIXED.groupImportCapability))
-        assertFalse(PolicyRouting.rawInputHasDisabledClashOrForgedCap(clashAuto, PolicyRouting.PolicyReleaseCheckpoint.GROUPS.groupImportCapability))
-        assertFalse(PolicyRouting.rawInputHasDisabledClashOrForgedCap(rawAuto, PolicyRouting.PolicyReleaseCheckpoint.GROUPS.groupImportCapability))
-
         val groupBackup = obj(
             "version" to 2,
             "subscriptions" to JSONArray(),

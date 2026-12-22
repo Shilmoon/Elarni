@@ -659,7 +659,7 @@ class RepositoryTest {
         assertFalse(Repository.annotateRefresh(obj("saved" to true), after, after).optBoolean("policyLosses"))
 
         // F7 refusals must NOT trigger recordingFailure writes; ordinary network failures still record retries.
-        val f7Error = AppFailure("unsupported_profile", PolicyRouting.PolicyGroupImportRefusedException("automatic_group_disabled:url-test"))
+        val f7Error = AppFailure(PolicyRouting.ERR_GROUP_IMPORT_DISABLED)
         assertFalse(Repository.shouldRecordRefreshFailure(f7Error, f7Error.code))
         assertFalse(Repository.shouldRecordRefreshFailure(AppFailure(PolicyRouting.ERR_STRATEGY_UNSUPPORTED), PolicyRouting.ERR_STRATEGY_UNSUPPORTED))
         assertFalse(Repository.shouldRecordRefreshFailure(AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED), PolicyRouting.ERR_RUNTIME_UNSUPPORTED))

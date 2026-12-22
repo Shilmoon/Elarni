@@ -436,10 +436,7 @@ class Catalog(
         // routing link the shared reader tells apart adds nothing.
         if (subscriptionOnly && input.string("kind") != "subscription") throw AppFailure("not_subscription_url")
         val content = input.getString("text")
-        if (PolicyRouting.isRoutingLink(content)) {
-            PolicyRouting.rejectUntrustedRoutingInput(content, policyGroupImportVersion)
-        }
-        if (!PolicyRouting.looksLikeClientProfileJson(content) && decodeRouting(content) != null) {
+        if (decodeRouting(content) != null) {
             importRouting(content, domain = domain); return null
         }
         // The core tells a subscription from a proxy link, as on every platform: an http(s) URL is an HTTP proxy at
@@ -492,10 +489,10 @@ class Catalog(
         source.put("nodes", JSONArray(source.objects("nodes").filter { it.string("id") !in gone }))
         return kept
     }
-    /** Imports a provider's routing link. A link the decoder or F7 gate refuses is left out and reported as false:
+    /** Imports a provider's routing link. A link the decoder refuses is left out and reported as false:
      *  it must not cost the user the servers it came with. */
     private fun importsRouting(link: String, provider: String, domain: (String, JSONObject) -> JSONObject = Native::domain): Boolean {
-        if (runCatching { PolicyRouting.rejectUntrustedRoutingInput(link); domain("decodeRouting", obj("content" to link)) }.isFailure) return false
+        if (runCatching { domain("decodeRouting", obj("content" to link)) }.isFailure) return false
         importRouting(link, provider = provider, domain = domain)
         return true
     }
@@ -627,7 +624,7 @@ class Catalog(
             // every platform (N-4); a failure to apply it fails the refresh.
             val routing = provider.strings("routing")
             val decoded = routing.filter { link ->
-                runCatching { PolicyRouting.rejectUntrustedRoutingInput(link, policyGroupImportVersion); domain("decodeRouting", obj("content" to link)) }.isSuccess
+                runCatching { domain("decodeRouting", obj("content" to link)) }.isSuccess
             }
             if (decoded.size < routing.size) metadata.put("directiveNotice", DIRECTIVE_NOTICE)
             decoded.lastOrNull()?.let { importRouting(it, provider = id, domain = domain) }
@@ -858,7 +855,6 @@ class Catalog(
      *  provider's profile cannot turn System DNS on: the decoder drops them. An [update] can bring its new [policy]. */
     fun importRouting(content: String, provider: String? = null, update: String? = null, forceNew: Boolean = false, own: Boolean = false,
         policy: JSONObject? = null, domain: (String, JSONObject) -> JSONObject = Native::domain): String? {
-        PolicyRouting.rejectUntrustedRoutingInput(content)
         val parsed = domain("decodeRouting", obj("content" to content, "keepSystemDns" to (own && provider == null))).getJSONObject("import")
         val target = provider ?: nodes.firstOrNull { it.string("id") == selected }?.let { sourceFor(selected).string("id") }
         if (parsed.string("action") == "off") {
@@ -1336,7 +1332,6 @@ class Catalog(
         if (text.toByteArray().size !in 1..4*1024*1024) throw AppFailure("input_too_large")
         val profile = importProfiles(text, null, null).objects("profiles").singleOrNull()
         val config = profile?.takeIf { it.string("format") == "xrayProfile" }?.optJSONObject("config") ?: throw AppFailure("unsupported_profile")
-        PolicyRouting.validateElarniGroupsGate(config, policyGroupImportVersion)
         if (canonical(config) != canonical(node.getJSONObject("config"))) node.put("config", config).put("configurationRevision", newId())
     }
     /** IDs among [nodes] that have a share link, evaluated in one batched domain call. */
@@ -1787,7 +1782,6 @@ class Catalog(
         PolicyRouting.enforceCheckpointForBackupActivation(
             backupCatalog = remappedCatalog,
             checkpoint = cp,
-            policyGroupImportVersion = effectiveGroupImport,
         )
         val previous = sources.flatMap { it.objects("nodes") + it.objects("hiddenNodes") }
         val nextRev = maxOf(revision + 1L, 1L)

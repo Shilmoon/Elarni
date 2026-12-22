@@ -664,7 +664,6 @@ class Repository(private val app: ElarniApplication) {
             if (id.isNotEmpty()) {
                 val existing = candidate.route(id)
                 val existingProfile = existing.getJSONObject("profile")
-                PolicyRouting.rejectUntrustedRoutingInput(text)
                 val decoded = domain("decodeRouting", obj("content" to text, "keepSystemDns" to (existing.string("providerSubscriptionId").isEmpty())))
                     .getJSONObject("import").optJSONObject("profile")
                 if (decoded != null && RoutingChanges.same(profileWithoutPolicySyncedFields(existingProfile), profileWithoutPolicySyncedFields(decoded))) {
@@ -1162,7 +1161,6 @@ class Repository(private val app: ElarniApplication) {
     suspend fun awaitReady() = ready.await()
     private fun check(generation: Long) { if (generation != epoch.get()) throw AppFailure("cancelled") }
     private fun code(error: Exception): String = when {
-        error is AppFailure && error.cause is PolicyRouting.PolicyGroupImportRefusedException -> PolicyRouting.ERR_STRATEGY_UNSUPPORTED
         error is AppFailure -> error.code
         else -> "operation_failed"
     }
@@ -2059,7 +2057,6 @@ class Repository(private val app: ElarniApplication) {
             "exportRoutingProfile" -> return exportRoutingResult(catalog, id, args, legacyTextOnly = false)
             "decodeRouting" -> {
                 val text = args.getString("text")
-                PolicyRouting.rejectUntrustedRoutingInput(text)
                 return Native.domain("decodeRouting", obj("content" to text)).getJSONObject("import")
             }
             "exportPerApp" -> return obj("text" to Settings.perAppExport(catalog.settings.getString("perAppMode"), catalog.settings.strings("perAppProcesses"), catalog.settings.mapObject("perAppTargets")))

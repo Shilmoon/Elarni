@@ -536,16 +536,11 @@ class PolicyRoutingTest {
         assertEquals(0, PolicyRouting.trustedPolicyGroupImportVersion(obj("clashGroupImport" to 1), releaseGroupImportVersion = 0, checkpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED))
         assertEquals(0, PolicyRouting.intersectCapabilities(obj("manifest" to 1, "clashGroupImport" to 1), checkpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED).clashGroupImport)
 
-        val autoGroupConfig = obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless"))),
-            "elarniGroups" to JSONArray(listOf(obj("name" to "Auto", "type" to "url-test", "options" to JSONArray(listOf("n1"))))))
-        val forgedCapConfig = obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless"))), "policyGroupImportVersion" to 1)
         val seenCapVersions = mutableListOf<Int>()
         val rejectingInvoke: (String, JSONObject) -> JSONObject = { method, payload ->
             assertEquals("importClientProfiles", method)
             seenCapVersions += payload.getInt("policyGroupImportVersion")
-            // Even if a faulty/mocked importer returned an automatic group or forged capability key, F7 defense-in-depth rejects it!
-            if (payload.getString("text").contains("forged")) obj("profiles" to JSONArray(listOf(obj("format" to "xrayProfile", "name" to "F", "config" to forgedCapConfig))))
-            else obj("profiles" to JSONArray(listOf(obj("format" to "xrayProfile", "name" to "A", "config" to autoGroupConfig))))
+            PolicyRouting.decodeLibXray(method, """{"success":false,"error":"policy_group_import_disabled"}""")
         }
 
         // 1) PASTE path (Catalog.importText)
@@ -589,6 +584,13 @@ class PolicyRoutingTest {
         assertEquals("Zero mutations on edit", editBefore, Catalog.canonical(editCat.data))
 
         assertEquals("ALL 3 input paths sent host-computed policyGroupImportVersion == 0", listOf(0, 0, 0), seenCapVersions)
+
+        // Any other refused feed is a failure of the refresh.
+        val broken = assertThrows(AppFailure::class.java) {
+            PolicyRouting.decodeLibXray("importClientProfiles", """{"success":false,"error":"unsupported Clash group field extra"}""")
+        }
+        assertEquals("unsupported_profile", broken.code)
+        assertTrue(Repository.shouldRecordRefreshFailure(broken, broken.code))
     }
 
     @Test fun aFeedWithoutHeadersIsStillReadAsAProvidersReply() {
@@ -761,102 +763,6 @@ class PolicyRoutingTest {
         assertFalse(cat.route(dupOk).optBoolean("hideURL"))
         assertFalse(cat.route(dupOk).has("derivedFromSubscriptionIds"))
         assertFalse(PolicyRouting.isRouteRestricted(cat, cat.route(dupOk)))
-    }
-
-    @Test fun mixedJsonAndForgedCapabilityInputsCannotBypassF7ViaDecodeRoutingOnPasteOrEdit() {
-        val cat = sampleCatalog(version = 1)
-        val before = Catalog.canonical(cat.data)
-        var decodeCalls = 0
-        val mixedHappAndClient = """{"Name":"R","RouteOrder":"block-proxy-direct","outbounds":[{"protocol":"vless"}],"elarniGroups":[{"name":"Auto","type":"url-test","options":["n1"]}]}"""
-        val forgedCapRouting = """{"Name":"R","RouteOrder":"block-proxy-direct","policyGroupImportVersion":1}"""
-        val encodedMixedLink = "happ://routing/add/" + java.util.Base64.getEncoder().encodeToString(mixedHappAndClient.toByteArray(Charsets.UTF_8))
-
-        // 1) Pasted mixed Happ+Xray JSON with automatic elarniGroups MUST skip decodeRouting and be refused by F7 with zero writes!
-        val err1 = assertThrows(AppFailure::class.java) {
-            cat.importText(
-                mixedHappAndClient,
-                normalize = { obj("kind" to "text", "text" to it) },
-                decodeRouting = { decodeCalls++; obj("import" to obj("profile" to JSONObject(it))) },
-                importProfiles = { t, u, h ->
-                    PolicyRouting.importClientProfiles(t, u, h, invoke = { _, _ ->
-                        PolicyRouting.decodeLibXray("importClientProfiles",
-                            """{"success":false,"error":"invalid or unsupported elarniGroups: unsupported Clash group type"}""")
-                    })
-                },
-            )
-        }
-        assertEquals(0, decodeCalls)
-        assertTrue(PolicyRouting.isCapabilityRefusal(err1))
-        assertEquals(before, Catalog.canonical(cat.data))
-
-        // 2) Pasted routing link with base64-encoded mixed/elarniGroups JSON rejected BEFORE decodeRouting with zero writes!
-        val err2 = assertThrows(AppFailure::class.java) {
-            cat.importText(
-                encodedMixedLink,
-                normalize = { obj("kind" to "text", "text" to it) },
-                decodeRouting = { decodeCalls++; obj("import" to obj("profile" to JSONObject())) },
-            )
-        }
-        assertEquals(0, decodeCalls)
-        assertTrue(PolicyRouting.isCapabilityRefusal(err2))
-        assertEquals(before, Catalog.canonical(cat.data))
-
-        // 3) Raw routing edit (`importRouting`) rejects forged policyGroupImportVersion and mixed outbounds/elarniGroups with zero writes!
-        for (bad in listOf(mixedHappAndClient, forgedCapRouting, encodedMixedLink)) {
-            val editErr = assertThrows(AppFailure::class.java) {
-                cat.importRouting(bad, own = true, domain = { _, _ -> error("must reject before decodeRouting") })
-            }
-            assertTrue(PolicyRouting.isCapabilityRefusal(editErr))
-        }
-        assertEquals(before, Catalog.canonical(cat.data))
-    }
-
-    @Test fun realGoClashAndForgedCapabilityErrorsProduceZeroWritesAndNeverRecordRefreshFailure() {
-        val realGoErrors = listOf(
-            "unsupported Clash top-level field policyGroupImportVersion",
-            "unsupported Clash top-level field proxy-providers",
-            "unsupported Clash top-level field rule-providers",
-            "unsupported Clash top-level field allowBuiltinProbeSubstitution",
-            "unsupported Clash top-level field elarniPolicy",
-            "unsupported Clash group type",
-            "unsupported Clash group field",
-            "invalid Clash group",
-            "invalid Clash groups",
-            "Clash automatic group can only include terminal client proxies",
-            "clash_probe_url_consent_required: Clash group custom probe url requires explicit substitution consent",
-            "invalid or unsupported elarniGroups: unsupported Clash group type",
-            "unsupported policyGroupImportVersion: 2",
-        )
-        for (goErr in realGoErrors) {
-            val cat = sampleCatalog(version = 1)
-            val before = Catalog.canonical(cat.data)
-            val failure = assertThrows(AppFailure::class.java) {
-                cat.refresh(
-                    "sub-a",
-                    fetchFeed = { obj("url" to "https://a.example/sub", "body" to "proxies: []\npolicyGroupImportVersion: 1", "headers" to JSONObject()) },
-                    importProfiles = { t, u, h ->
-                        PolicyRouting.importClientProfiles(t, u, h, policyGroupImportVersion = 0, invoke = { _, _ ->
-                            PolicyRouting.decodeLibXray("importClientProfiles", obj("success" to false, "error" to goErr).toString())
-                        })
-                    },
-                )
-            }
-            assertTrue("Expected capability refusal for Go error: $goErr", PolicyRouting.isCapabilityRefusal(failure))
-            assertFalse("Must NOT record refresh failure or failed new sub for Go error: $goErr",
-                Repository.shouldRecordRefreshFailure(failure, failure.code))
-            assertEquals("Zero mutations for Go error: $goErr", before, Catalog.canonical(cat.data))
-        }
-        // Even if Go rejects an earlier unrelated unknown field on a feed that also declares url-test proxy-groups, raw-input check catches it.
-        val comboFeed = "custom-unknown: 1\nproxies:\n  - name: a\nproxy-groups:\n  - name: Auto\n    type: url-test\n    proxies: [a]"
-        val comboErr = assertThrows(AppFailure::class.java) {
-            PolicyRouting.importClientProfiles(comboFeed, policyGroupImportVersion = 0, invoke = { _, _ ->
-                PolicyRouting.decodeLibXray("importClientProfiles", obj("success" to false, "error" to "unsupported Clash top-level field custom-unknown").toString())
-            })
-        }
-        assertTrue(PolicyRouting.isCapabilityRefusal(comboErr))
-        assertFalse(Repository.shouldRecordRefreshFailure(comboErr, comboErr.code))
-        // Ordinary network error still records refresh failure normally.
-        assertTrue(Repository.shouldRecordRefreshFailure(AppFailure("fetch_failed"), "fetch_failed"))
     }
 
     @Test fun v1BackupUsesSameUnifiedEligibilityAsV2IncludingUnconfirmedAndHiddenNodeHideUrl() {
@@ -1092,7 +998,7 @@ class PolicyRoutingTest {
         PolicyRouting.validateCatalogV2(cat)
     }
 
-    @Test fun mixedQueryLinksBareBase64AndUnicodeEscapedKeysCannotBypassF7() {
+    @Test fun aClientProfileOrInternalFieldInRoutingInputIsNoRoutingProfile() {
         val cat = sampleCatalog(version = 1)
         val before = Catalog.canonical(cat.data)
         val mixedJson = """{"Name":"R","RouteOrder":"block-proxy-direct","outbounds":[{"protocol":"vless"}],"elarniGroups":[{"name":"Auto","type":"url-test","options":["n1"]}]}"""
@@ -1111,38 +1017,20 @@ class PolicyRoutingTest {
             "://routing/add/$b64UrlNoPad",
             "://routing/onadd?data=$b64Pct",
         )
-        for (link in routingLinks) {
-            assertTrue("Must recognize routing link: $link", PolicyRouting.isRoutingLink(link))
-            var decodeCalls = 0
-            val err = assertThrows(AppFailure::class.java) {
-                cat.importText(link, normalize = { obj("kind" to "text", "text" to it) },
-                    decodeRouting = { decodeCalls++; error("must not reach decodeRouting") })
+        val refused: (String, String?, JSONObject?) -> JSONObject = { _, _, _ -> throw AppFailure(PolicyRouting.ERR_GROUP_IMPORT_DISABLED) }
+        for (input in routingLinks + listOf(mixedJson, b64Std, b64UrlNoPad, escapedGroupsJson, longSEscapedJson, escapedForgedJson)) {
+            val pasted = assertThrows(input, AppFailure::class.java) {
+                cat.importText(input, normalize = { obj("kind" to "text", "text" to it) }, importProfiles = refused)
             }
-            assertEquals(0, decodeCalls)
-            assertTrue("Must classify as capability refusal: $link", PolicyRouting.isCapabilityRefusal(err))
-            val editErr = assertThrows(AppFailure::class.java) {
-                cat.importRouting(link, own = true, domain = { _, _ -> error("must reject before decodeRouting") })
-            }
-            assertTrue(PolicyRouting.isCapabilityRefusal(editErr))
+            assertTrue(input, PolicyRouting.isCapabilityRefusal(pasted))
+            assertThrows(input, AppFailure::class.java) { cat.importRouting(input, own = true) }
         }
-
-        // Bare Base64 & Unicode-escaped mixed JSON must trigger looksLikeClientProfileJson & rejectUntrustedRoutingInput!
-        val bareAndEscaped = listOf(b64Std, b64UrlNoPad, escapedGroupsJson, longSEscapedJson, escapedForgedJson)
-        for (payload in bareAndEscaped) {
-            assertTrue("Must flag as client/untrusted JSON: $payload", PolicyRouting.looksLikeClientProfileJson(payload))
-            assertTrue("rawInputHasDisabledClashOrForgedCap must detect: $payload",
-                PolicyRouting.rawInputHasDisabledClashOrForgedCap(payload, policyGroupImportVersion = 0))
-            val editErr = assertThrows(AppFailure::class.java) {
-                cat.importRouting(payload, own = true, domain = { _, _ -> error("must reject before decodeRouting") })
-            }
-            assertTrue(PolicyRouting.isCapabilityRefusal(editErr))
-        }
-
-        // Clean bare Base64 Happ routing JSON (no outbounds/elarniGroups/forged keys) is STILL accepted normally.
-        val cleanB64 = java.util.Base64.getEncoder().encodeToString("""{"Name":"Clean","RouteOrder":"block-proxy-direct"}""".toByteArray(Charsets.UTF_8))
-        assertFalse(PolicyRouting.looksLikeClientProfileJson(cleanB64))
-        PolicyRouting.rejectUntrustedRoutingInput(cleanB64)
         assertEquals(before, Catalog.canonical(cat.data))
+
+        // Without such a field the bare Base64 of a routing profile is still read as one.
+        val clean = java.util.Base64.getEncoder().encodeToString("""{"Name":"Clean","RouteOrder":"block-proxy-direct"}""".toByteArray(Charsets.UTF_8))
+        assertNull(cat.importText(clean, normalize = { obj("kind" to "text", "text" to it) }, importProfiles = refused))
+        assertTrue(cat.routes.any { it.getJSONObject("profile").string("Name") == "Clean" })
     }
 
     @Test fun duplicateRoutingPreservesVerifiedManagedListsAndRebuildsRouteModel() {

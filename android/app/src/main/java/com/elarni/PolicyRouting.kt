@@ -81,6 +81,8 @@ object PolicyRouting {
     const val ERR_GROUP_IN_USE = "policy_group_in_use"
     const val ERR_MEMBER_UNAVAILABLE = "policy_member_unavailable"
     const val ERR_STRATEGY_UNSUPPORTED = "policy_strategy_unsupported"
+    /** The core refuses an import over automatic server groups, or an internal field that would admit them, while the release leaves them out (F7). */
+    const val ERR_GROUP_IMPORT_DISABLED = "policy_group_import_disabled"
     const val ERR_BUDGET_EXCEEDED = "policy_budget_exceeded"
     const val ERR_ASSETS_MISSING = "policy_assets_missing"
     const val ERR_DNS_CONFLICT = "policy_dns_conflict"
@@ -140,12 +142,9 @@ object PolicyRouting {
         clashGroupImport = RELEASE_GROUP_IMPORT_CAPABILITY,
     )
 
-    /** Marks an F7 disabled-capability group refusal so callers commit zero catalog writes. */
-    class PolicyGroupImportRefusedException(detail: String) : Exception(detail)
-
+    /** Whether [error] refuses what this release leaves out: callers commit zero catalog writes. */
     fun isCapabilityRefusal(error: Throwable): Boolean =
-        error.cause is PolicyGroupImportRefusedException ||
-            (error as? AppFailure)?.code in setOf(ERR_STRATEGY_UNSUPPORTED, ERR_RUNTIME_UNSUPPORTED)
+        (error as? AppFailure)?.code in setOf(ERR_GROUP_IMPORT_DISABLED, ERR_STRATEGY_UNSUPPORTED, ERR_RUNTIME_UNSUPPORTED)
 
     fun intersectCapabilities(
         libXrayCaps: JSONObject?,
@@ -257,24 +256,12 @@ object PolicyRouting {
     fun enforceCheckpointForBackupActivation(
         backupCatalog: JSONObject,
         checkpoint: PolicyReleaseCheckpoint = RELEASE_CHECKPOINT,
-        policyGroupImportVersion: Int = checkpoint.groupImportCapability,
     ) {
         if (backupCatalogContainsPolicyGroups(backupCatalog) && !checkpoint.policyGroupsEnabled) {
             throw AppFailure(ERR_RUNTIME_UNSUPPORTED)
         }
         if (backupCatalogContainsFixedPolicy(backupCatalog) && !checkpoint.fixedTargetsEnabled) {
             throw AppFailure(ERR_RUNTIME_UNSUPPORTED)
-        }
-        val subs = backupCatalog.optJSONArray("subscriptions") ?: return
-        for (i in 0 until subs.length()) {
-            val sub = subs.optJSONObject(i) ?: continue
-            for (key in listOf("nodes", "hiddenNodes")) {
-                val nodes = sub.optJSONArray(key) ?: continue
-                for (j in 0 until nodes.length()) {
-                    val cfg = nodes.optJSONObject(j)?.optJSONObject("config") ?: continue
-                    validateElarniGroupsGate(cfg, policyGroupImportVersion)
-                }
-            }
         }
     }
 
@@ -309,235 +296,15 @@ object PolicyRouting {
 
     private val policyInvokePassThrough = setOf(
         "invalid_backup", "invalid_backup_password", "backup_failed",
-        ERR_POLICY_INVALID, ERR_STRATEGY_UNSUPPORTED, ERR_RUNTIME_UNSUPPORTED,
+        ERR_POLICY_INVALID, ERR_GROUP_IMPORT_DISABLED, ERR_STRATEGY_UNSUPPORTED, ERR_RUNTIME_UNSUPPORTED,
         ERR_REVISION_CONFLICT, ERR_SESSION_CHANGED, ERR_MEMBER_UNAVAILABLE,
         "unsupported_profile", "input_too_large", "fetch_cancelled",
     )
-
-    private val forgedCapabilityKeys = setOf("policyGroupImportVersion", "allowBuiltinProbeSubstitution", "elarniPolicy", "policyManifest")
-    private val blockedClashTopLevelFields = setOf(
-        "policyGroupImportVersion", "allowBuiltinProbeSubstitution", "elarniPolicy", "policyManifest",
-        "proxy-providers", "rule-providers",
-    )
-
-    internal fun isAutomaticClashGroupError(errorText: String): Boolean {
-        if (errorText.contains("unsupported Clash group", ignoreCase = true) ||
-            errorText.contains("Clash automatic group", ignoreCase = true) ||
-            errorText.contains("Clash group", ignoreCase = true) ||
-            errorText.contains("invalid Clash group", ignoreCase = true) ||
-            errorText.contains("clash_probe_url_consent_required", ignoreCase = true) ||
-            errorText.contains("invalid or unsupported elarniGroups", ignoreCase = true) ||
-            errorText.contains("unsupported policyGroupImportVersion", ignoreCase = true) ||
-            errorText.contains("automatic group", ignoreCase = true)
-        ) return true
-        val topFieldPrefix = "unsupported Clash top-level field "
-        val idx = errorText.indexOf(topFieldPrefix, ignoreCase = true)
-        if (idx >= 0) {
-            val field = errorText.substring(idx + topFieldPrefix.length).trim().substringBefore(' ').substringBefore(':')
-            if (blockedClashTopLevelFields.any { it.equals(field, ignoreCase = true) }) return true
-        }
-        return false
-    }
-
-    private fun foldKey(s: String): String = buildString(s.length) {
-        for (ch in s) {
-            when (ch) {
-                '\u017f' -> append('s')
-                '\u212a' -> append('k')
-                '\u0130', '\u0131' -> append('i')
-                else -> append(ch.lowercaseChar())
-            }
-        }
-    }
-
-    private fun keyMatches(actual: String, expected: String): Boolean = foldKey(actual) == foldKey(expected)
-
-    private fun percentDecodeUtf8(value: String): String? {
-        val out = java.io.ByteArrayOutputStream(value.length)
-        var i = 0; val n = value.length
-        while (i < n) {
-            val ch = value[i]
-            if (ch == '%' && i + 2 < n) {
-                val hi = Character.digit(value[i + 1], 16)
-                val lo = Character.digit(value[i + 2], 16)
-                if (hi >= 0 && lo >= 0) {
-                    out.write((hi shl 4) or lo)
-                    i += 3
-                    continue
-                }
-            }
-            if (ch.code < 0x80) out.write(ch.code)
-            else out.write(ch.toString().toByteArray(Charsets.UTF_8))
-            i++
-        }
-        val decoder = Charsets.UTF_8.newDecoder()
-            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
-        return runCatching { decoder.decode(java.nio.ByteBuffer.wrap(out.toByteArray())).toString() }.getOrNull()
-    }
-
-    private fun decodeBase64Utf8(raw: String): String? {
-        if (raw.isEmpty() || raw.length % 4 == 1) return null
-        val pad = if (raw.endsWith("=")) raw else raw + "=".repeat((4 - raw.length % 4) % 4)
-        val bytes = runCatching { java.util.Base64.getDecoder().decode(pad) }.getOrNull()
-            ?: runCatching { java.util.Base64.getUrlDecoder().decode(pad) }.getOrNull()
-            ?: return null
-        val decoder = Charsets.UTF_8.newDecoder()
-            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
-        return runCatching { decoder.decode(java.nio.ByteBuffer.wrap(bytes)).toString() }.getOrNull()
-    }
-
-    private val routingLinkPrefixes = listOf("elarni://routing/", "happ://routing/", "incy://routing/", "://routing/")
-
-    private fun routingLinkCommand(trimmed: String): String? {
-        val prefix = routingLinkPrefixes.firstOrNull { trimmed.startsWith(it, ignoreCase = true) } ?: return null
-        return trimmed.substring(prefix.length)
-    }
-
-    /** Detects raw text carrying forged capability keys, proxy/rule-providers, or disabled automatic Clash/elarni group types. */
-    internal fun rawInputHasDisabledClashOrForgedCap(text: String, policyGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY): Boolean {
-        val payload = decodeRoutingPayloadJson(text)
-        val keys = scanJsonKeys(payload)
-        if (keys.any { k -> forgedCapabilityKeys.any { keyMatches(k, it) } }) return true
-        val trimmed = payload.trimStart()
-        if (policyGroupImportVersion == 0 && keys.any { keyMatches(it, "elarniGroups") }) {
-            fun hasNonSelect(node: JSONObject): Boolean {
-                val iter = node.keys()
-                while (iter.hasNext()) {
-                    val k = iter.next()
-                    if (!keyMatches(k, "elarniGroups")) continue
-                    val groups = node.optJSONArray(k) ?: return true
-                    for (i in 0 until groups.length()) {
-                        val g = groups.optJSONObject(i) ?: return true
-                        val typeKey = g.keys().asSequence().firstOrNull { keyMatches(it, "type") }
-                        val typeVal = typeKey?.let { g.opt(it) as? String }
-                        if (typeVal != "select") return true
-                    }
-                }
-                return false
-            }
-            val bad = when {
-                trimmed.startsWith("{") -> runCatching { hasNonSelect(JSONObject(trimmed)) }.getOrDefault(true)
-                trimmed.startsWith("[") -> runCatching {
-                    val arr = JSONArray(trimmed)
-                    (0 until arr.length()).any { idx -> arr.optJSONObject(idx)?.let(::hasNonSelect) == true }
-                }.getOrDefault(true)
-                else -> true
-            }
-            if (bad) return true
-        }
-        val rawTrimmed = text.trimStart()
-        if (!rawTrimmed.startsWith("{") && !rawTrimmed.startsWith("[")) {
-            if (Regex("(?mi)^(policyGroupImportVersion|allowBuiltinProbeSubstitution|elarniPolicy|policyManifest|proxy-providers|rule-providers)\\s*:").containsMatchIn(text)) {
-                return true
-            }
-            if (policyGroupImportVersion == 0 &&
-                Regex("(?mi)^proxy-groups\\s*:").containsMatchIn(text) &&
-                Regex("(?mi)(^|\\{|,)\\s*type\\s*:\\s*['\"]?(url-test|fallback|load-balance|relay)['\"]?\\s*(,|$|\\})").containsMatchIn(text)
-            ) {
-                return true
-            }
-        }
-        return false
-    }
-
-    /** Scans JSON object keys in raw JSON text, decoding standard and `\uXXXX` escapes without collapsing duplicates. */
-    internal fun scanJsonKeys(text: String): Set<String> {
-        val trimmed = text.trim()
-        if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return emptySet()
-        val keys = LinkedHashSet<String>()
-        var i = 0; val n = trimmed.length
-        while (i < n) {
-            if (trimmed[i] == '"') {
-                val sb = StringBuilder(); i++
-                while (i < n) {
-                    val c = trimmed[i++]
-                    if (c == '\\' && i < n) {
-                        when (val esc = trimmed[i++]) {
-                            '"', '\\', '/' -> sb.append(esc)
-                            'b' -> sb.append('\b')
-                            'f' -> sb.append('\u000C')
-                            'n' -> sb.append('\n')
-                            'r' -> sb.append('\r')
-                            't' -> sb.append('\t')
-                            'u' -> {
-                                if (i + 4 <= n) {
-                                    val code = trimmed.substring(i, i + 4).toIntOrNull(16)
-                                    if (code != null) { sb.append(code.toChar()); i += 4 } else sb.append('u')
-                                } else sb.append('u')
-                            }
-                            else -> sb.append(esc)
-                        }
-                        continue
-                    }
-                    if (c == '"') break
-                    sb.append(c)
-                }
-                var j = i
-                while (j < n && trimmed[j].isWhitespace()) j++
-                if (j < n && trimmed[j] == ':') keys.add(sb.toString())
-            } else i++
-        }
-        return keys
-    }
-
-    internal fun isRoutingLink(text: String): Boolean {
-        val cmd = routingLinkCommand(text.trim()) ?: return false
-        return listOf("add/", "onadd/", "add?data=", "onadd?data=").any { cmd.startsWith(it, ignoreCase = true) }
-    }
-
-    /** Extracts JSON from routing links (`add/`, `onadd/`, `add?data=`, `onadd?data=` across all schemes), raw JSON, or bare Base64 (matching Rust `routing.rs:517–555`). */
-    internal fun decodeRoutingPayloadJson(text: String): String {
-        val trimmed = text.trim()
-        val cmd = routingLinkCommand(trimmed)
-        if (cmd != null) {
-            val decoded = when {
-                cmd.startsWith("add/", ignoreCase = true) -> decodeBase64Utf8(cmd.substring(4))
-                cmd.startsWith("onadd/", ignoreCase = true) -> decodeBase64Utf8(cmd.substring(6))
-                cmd.startsWith("add?data=", ignoreCase = true) -> percentDecodeUtf8(cmd.substring(9))?.let(::decodeBase64Utf8)
-                cmd.startsWith("onadd?data=", ignoreCase = true) -> percentDecodeUtf8(cmd.substring(11))?.let(::decodeBase64Utf8)
-                else -> null
-            }
-            return decoded ?: trimmed
-        }
-        if (trimmed.startsWith("{") || trimmed.startsWith("[")) return trimmed
-        val bare = decodeBase64Utf8(trimmed)?.trim()
-        if (bare != null && (bare.startsWith("{") || bare.startsWith("["))) return bare
-        return trimmed
-    }
-
-    /**
-     * Rejects mixed Xray/Happ JSON, bare Base64, or routing links carrying `elarniGroups` or forged capability keys
-     * before `decodeRouting` (which ignores unknown fields) can silently accept them.
-     */
-    fun rejectUntrustedRoutingInput(text: String, policyGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY) {
-        val payload = decodeRoutingPayloadJson(text)
-        val keys = scanJsonKeys(payload)
-        if (keys.isEmpty()) return
-        val hasForged = keys.any { k -> forgedCapabilityKeys.any { keyMatches(k, it) } }
-        val hasElarniGroups = keys.any { keyMatches(it, "elarniGroups") }
-        val hasClientOutbounds = keys.any { keyMatches(it, "outbounds") }
-        if (hasForged || hasElarniGroups) {
-            throw AppFailure("unsupported_profile", PolicyGroupImportRefusedException("untrusted_routing_forged_or_groups"))
-        }
-        if (hasClientOutbounds && policyGroupImportVersion >= 0) {
-            throw AppFailure("unsupported_profile", PolicyGroupImportRefusedException("mixed_client_and_routing_json"))
-        }
-    }
-
-    /** Returns true when raw JSON, bare Base64, or routing link payload looks like a client Xray config or carries forbidden keys rather than a clean Happ routing profile. */
-    fun looksLikeClientProfileJson(text: String): Boolean {
-        val keys = scanJsonKeys(decodeRoutingPayloadJson(text))
-        return keys.any { keyMatches(it, "outbounds") || keyMatches(it, "elarniGroups") ||
-            forgedCapabilityKeys.any { f -> keyMatches(it, f) } }
-    }
 
     internal fun decodeLibXray(method: String, raw: String): JSONObject {
         val response = JSONObject(raw)
         if (!response.optBoolean("success")) {
             val err = response.string("error")
-            if (isAutomaticClashGroupError(err)) throw AppFailure("unsupported_profile", PolicyGroupImportRefusedException(err))
             if (err == "unknown method") throw AppFailure("unknown_method")
             if (err in policyInvokePassThrough) throw AppFailure(err)
             return Native.decode(method, raw)
@@ -569,45 +336,7 @@ object PolicyRouting {
         // Go reads the body's directives and notices as the provider's only when it gets headers, empty ones too.
         if (headers != null) payload.put("headers", headers)
         if (allowBuiltinProbeSubstitution) payload.put("allowBuiltinProbeSubstitution", true)
-        val result = try {
-            invoke("importClientProfiles", payload)
-        } catch (error: AppFailure) {
-            if (!isCapabilityRefusal(error) &&
-                (isAutomaticClashGroupError(error.message.orEmpty()) || isAutomaticClashGroupError(error.cause?.message.orEmpty()) ||
-                    rawInputHasDisabledClashOrForgedCap(text, policyGroupImportVersion))
-            ) {
-                throw AppFailure("unsupported_profile", PolicyGroupImportRefusedException(error.cause?.message ?: error.code))
-            }
-            throw error
-        }
-        if (rawInputHasDisabledClashOrForgedCap(text, policyGroupImportVersion)) {
-            throw AppFailure("unsupported_profile", PolicyGroupImportRefusedException("forged_or_disabled_clash_input"))
-        }
-        result.objects("profiles").forEach { item ->
-            item.optJSONObject("config")?.let { validateElarniGroupsGate(it, policyGroupImportVersion) }
-        }
-        return result
-    }
-
-    /** Defense-in-depth check ensuring disabled capability (0) never admits automatic `elarniGroups` or forged capability keys. */
-    fun validateElarniGroupsGate(config: JSONObject, policyGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY) {
-        if (policyGroupImportVersion !in 0..1) throw AppFailure(ERR_RUNTIME_UNSUPPORTED)
-        for (key in config.keys().asSequence()) {
-            if (forgedCapabilityKeys.any { it.equals(key, ignoreCase = true) }) {
-                throw AppFailure("unsupported_profile", PolicyGroupImportRefusedException("forged_capability_key"))
-            }
-        }
-        val groups = config.optJSONArray("elarniGroups") ?: return
-        for (i in 0 until groups.length()) {
-            val g = groups.optJSONObject(i) ?: throw AppFailure("unsupported_profile", PolicyGroupImportRefusedException("malformed_group"))
-            when (val type = g.string("type")) {
-                "select" -> Unit
-                "fallback", "url-test" -> if (policyGroupImportVersion == 0) {
-                    throw AppFailure("unsupported_profile", PolicyGroupImportRefusedException("automatic_group_disabled:$type"))
-                }
-                else -> throw AppFailure("unsupported_profile", PolicyGroupImportRefusedException("unsupported_group_type:$type"))
-            }
-        }
+        return invoke("importClientProfiles", payload)
     }
 
     // -----------------------------------------------------------------------
@@ -1371,7 +1100,7 @@ object PolicyRouting {
         }
         val enforcedCheckpoint = releaseCheckpoint ?: RELEASE_CHECKPOINT
         val effectiveGroupImport = minOf(policyGroupImportVersion.coerceIn(0, 1), enforcedCheckpoint.groupImportCapability)
-        enforceCheckpointForBackupActivation(opened, checkpoint = enforcedCheckpoint, policyGroupImportVersion = effectiveGroupImport)
+        enforceCheckpointForBackupActivation(opened, checkpoint = enforcedCheckpoint)
         val validated = validateCatalogBackupV2(opened, effectiveGroupImport, remapIds = true, domain = domain)
         return OpenedBackup(BACKUP_VERSION_V2, validated.getJSONObject("catalog"), validated.optJSONObject("remap"), validated.optJSONObject("repair"))
     }

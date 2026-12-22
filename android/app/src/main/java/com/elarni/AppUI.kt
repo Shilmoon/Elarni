@@ -2408,7 +2408,7 @@ internal fun errorMessageRes(code: String, unreadable: Boolean = false): Int? = 
     PolicyRouting.ERR_GROUP_EMPTY -> R.string.policy_error_group_empty
     PolicyRouting.ERR_GROUP_IN_USE -> R.string.policy_error_group_in_use
     PolicyRouting.ERR_MEMBER_UNAVAILABLE -> R.string.policy_error_member_unavailable
-    PolicyRouting.ERR_STRATEGY_UNSUPPORTED -> R.string.policy_error_strategy_unsupported
+    PolicyRouting.ERR_GROUP_IMPORT_DISABLED, PolicyRouting.ERR_STRATEGY_UNSUPPORTED -> R.string.policy_error_strategy_unsupported
     PolicyRouting.ERR_BUDGET_EXCEEDED -> R.string.policy_error_budget_exceeded
     PolicyRouting.ERR_ASSETS_MISSING -> R.string.policy_error_assets_missing
     PolicyRouting.ERR_DNS_CONFLICT -> R.string.policy_error_dns_conflict
