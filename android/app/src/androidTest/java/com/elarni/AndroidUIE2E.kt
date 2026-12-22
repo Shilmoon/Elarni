@@ -3183,7 +3183,8 @@ class AndroidUIE2E {
         fun node(tag: String) = ui.onNodeWithTag(tag)
         fun has(tag: String) = ui.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
         fun list() = ui.onNode(hasScrollToIndexAction() and hasAnyAncestor(hasTestTag("routing-editor")))
-        fun back() = InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        // Once idle: a Back sent before the frame that follows typing finds an editor that does not know of the edit yet.
+        fun back() = ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
 
         call("import", obj("text" to "vless://00000000-0000-4000-8000-000000000011@198.51.100.1:443?encryption=none&security=tls&sni=a.example#Tokyo"))
         val localId = snapshot().sources.single().string("id")
