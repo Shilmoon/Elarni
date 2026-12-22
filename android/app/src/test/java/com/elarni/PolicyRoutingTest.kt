@@ -132,10 +132,10 @@ class PolicyRoutingTest {
         cat.data.put("policyGroups", JSONArray(listOf("g-one", "g-two").map { selectGroup(it, listOf(Triple("m1", "sub-b", "c1"))) }))
         PolicyRouting.validateCatalogV2(cat)
         assertEquals(PolicyRouting.ERR_TARGET_CHAINED, assertThrows(AppFailure::class.java) {
-            cat.updateRoutingPolicy("r1", groupPolicy("g-one"), domain = ::strictPolicyDomain)
+            cat.updateRoutingPolicy("r1", groupPolicy("g-one"))
         }.code)
-        cat.upsertPolicyGroup(selectGroup("g-one", listOf(Triple("m1", "sub-a", "n1"))), domain = ::strictPolicyDomain)
-        cat.updateRoutingPolicy("r1", groupPolicy("g-one"), domain = ::strictPolicyDomain)
+        cat.upsertPolicyGroup(selectGroup("g-one", listOf(Triple("m1", "sub-a", "n1"))))
+        cat.updateRoutingPolicy("r1", groupPolicy("g-one"))
         PolicyRouting.validateCatalogV2(cat)
     }
 
@@ -1094,7 +1094,10 @@ class PolicyRoutingTest {
         catReplace.upsertPolicyGroup(
             selectGroup("g1", listOf(Triple("m1", "sub-a", "n1"), Triple("m2", "sub-a", "n2"), Triple("m3", "sub-a", "n3"), Triple("m4", "sub-a", "n4")), "m2"),
         )
-        catReplace.updateRoutingPolicy("r1", groupPolicy("g1"))
+        // The rule that names n1 is what the user is asked about.
+        catReplace.updateRoutingPolicy("r1", groupPolicy("g1").apply {
+            getJSONArray("rules").put(serverPolicy("sub-a", "n1").getJSONArray("rules").getJSONObject(1))
+        })
         val fourBindings = catReplace.policyBindings.map { it.copy() }
         // Simulate m4 temporarily missing (absent from members, repair binding kept).
         catReplace.source("sub-a").put("nodes", JSONArray(nodes4.take(3)))
@@ -1111,7 +1114,7 @@ class PolicyRoutingTest {
         val afterGroup = catReplace.policyGroup("g1")
         assertEquals(listOf("m1", "m3"), afterGroup.objects("members").map { it.getString("id") })
         assertEquals("m1", afterGroup.getString("selectedMemberId"))
-        assertEquals(setOf("m1", "m3", "m4"), catReplace.policyBindings.map { it.getJSONObject("locator").getString("memberId") }.toSet())
+        assertEquals(setOf("m1", "m3", "m4"), catReplace.policyBindings.map { it.getJSONObject("locator").string("memberId") }.filter(String::isNotEmpty).toSet())
         PolicyRouting.validateCatalogV2(catReplace)
     }
 

@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use crate::policy::{
     CatalogNode, PolicyCatalogContext, PolicyError, PolicyErrorCode, PolicyGroup,
     PolicyGroupStrategy, PolicyRule, PolicyTarget, RoutingPolicy, ServerRef, UnavailableReason,
-    ValidationMode, portable_managed_destination, prepare_candidate_policy, validate_id,
-    validate_server_in_catalog,
+    ValidationMode, portable_managed_destination, prepare_candidate_policy,
+    validate_catalog_node_eligibility, validate_id, validate_server_in_catalog,
 };
 use crate::policy_references::{BindingLocator, ReconcileProfileEntry, ReconcileRequest};
 use crate::routing::{HappRoutingProfile, RouteOrder};
@@ -397,12 +397,19 @@ fn check_new_target(
     catalog: &PolicyCatalogContext,
 ) -> Result<(), PolicyError> {
     target.validate_in_catalog(ValidationMode::UserEdit, catalog)?;
-    match target {
-        PolicyTarget::Group { group_id } if catalog.groups[group_id].is_repair_blocked() => {
-            Err(PolicyError::Code(PolicyErrorCode::PolicyGroupEmpty))
-        }
-        _ => Ok(()),
+    let PolicyTarget::Group { group_id } = target else {
+        return Ok(());
+    };
+    let group = &catalog.groups[group_id];
+    if group.is_repair_blocked() {
+        return Err(PolicyError::Code(PolicyErrorCode::PolicyGroupEmpty));
     }
+    // A connect refuses the whole group for such a member; one that is gone only leaves it.
+    let nodes = catalog.nodes.iter();
+    let members = nodes.flat_map(|nodes| group.members.iter().filter_map(|m| nodes.get(&m.server)));
+    members
+        .filter(|node| !node.hidden)
+        .try_for_each(validate_catalog_node_eligibility)
 }
 
 fn is_blocked(group: &PolicyGroup) -> bool {

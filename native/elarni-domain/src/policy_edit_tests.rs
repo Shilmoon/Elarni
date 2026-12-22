@@ -342,6 +342,7 @@ fn a_policy_is_refused_for_a_target_no_connect_could_use() {
         &[
             group("office", "select", &["a/3"]),
             group("spare", "fallback", &["b/1"]),
+            group("mixed", "fallback", &["a/1", "a/2"]),
         ],
         &[],
     );
@@ -359,6 +360,8 @@ fn a_policy_is_refused_for_a_target_no_connect_could_use() {
         (to_server("b/1"), "policy_target_ambiguous"),
         (to_group("unknown"), "policy_reference_missing"),
         (to_group("office"), "policy_group_empty"),
+        (to_group("spare"), "policy_target_ambiguous"),
+        (to_group("mixed"), "policy_target_chained"),
     ] {
         let rules = [corp.clone(), rule("r", target.clone())];
         assert_eq!(catalog.refused(save(&policy(&rules))), code, "{target}");
