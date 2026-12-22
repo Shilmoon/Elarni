@@ -12,7 +12,10 @@ struct ContentView: View {
   @State private var readingClipboard = false
   @Environment(\.verticalSizeClass) private var verticalSizeClass
   var body: some View {
-    presentedContent.appErrors()
+    // In place of the app rather than over it: a question a link asks meanwhile could not be presented under a cover.
+    Group {
+      if model.privacyNoticeAccepted { presentedContent } else { PrivacyNoticeView() }
+    }.appErrors()
   }
   // An iPhone on its side is short: the tabs move to a rail at the leading edge, as on Android,
   // and leave the height to the content.

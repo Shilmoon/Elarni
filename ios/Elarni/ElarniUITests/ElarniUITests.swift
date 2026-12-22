@@ -168,6 +168,39 @@ final class ElarniUITests: XCTestCase {
     XCTAssertEqual(app.buttons["selectedServer"].label, "Recovered")
   }
 
+  // App Review 5.4: the data notice covers the app before any use, and Continue dismisses it for good.
+  @MainActor
+  func testPrivacyNoticeShowsOnceBeforeUse() throws {
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString, "--privacy-notice"]
+    app.launch()
+    XCTAssertTrue(app.staticTexts["privacy.title"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.descendants(matching: .any)["privacy.policy"].exists)
+    XCTAssertFalse(app.buttons["import"].isHittable)
+    app.buttons["privacy.continue"].tap()
+    XCTAssertTrue(app.buttons["import"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["import"].isHittable)
+    app.terminate()
+    app.launch()
+    XCTAssertTrue(app.buttons["import"].waitForExistence(timeout: 10))
+    XCTAssertFalse(app.staticTexts["privacy.title"].exists)
+  }
+
+  // A subscription link can be what opens Elarni for the first time: its import question waits for Continue.
+  @MainActor
+  func testLinkOpenedUnderThePrivacyNoticeAsksAfterContinue() throws {
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString, "--privacy-notice"]
+    app.launch()
+    XCTAssertTrue(app.staticTexts["privacy.title"].waitForExistence(timeout: 10))
+    app.open(URL(string: "elarni://import/https://127.0.0.1:9/sub")!)
+    XCTAssertTrue(app.buttons["privacy.continue"].waitForExistence(timeout: 10))
+    sleep(2)
+    XCTAssertFalse(app.staticTexts["Import this link?"].exists)
+    app.buttons["privacy.continue"].tap()
+    XCTAssertTrue(app.staticTexts["Import this link?"].waitForExistence(timeout: 10))
+  }
+
   // Home's toolbar refreshes every subscription with a link, beside Import; the user's own servers have none to refresh.
   @MainActor
   func testHomeToolbarRefreshesEverySubscription() throws {
