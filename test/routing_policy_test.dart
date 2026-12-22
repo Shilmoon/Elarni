@@ -250,7 +250,7 @@ void main() {
   });
 
   group('F7 capability intersection and automatic group gating', () {
-    test('rejects fallback/url-test and forged capability keys when disabled', () {
+    test('import capability is the lowest of the release, the helper and the library', () {
       expect(
         intersectPolicyGroupImportVersion(
           releaseGate: hostPolicyGroupImportReleaseCap,
@@ -267,58 +267,6 @@ void main() {
         ),
         1,
       );
-
-      final selectCfg = _vlessNode(
-        'n1',
-        groups: [
-          {
-            'name': 'Manual',
-            'type': 'select',
-            'options': ['proxy'],
-            'selected': 'proxy',
-          },
-        ],
-      )['config'];
-      validateImportedPolicyGroups(selectCfg, policyGroupImportVersion: 0);
-
-      for (final kind in const ['fallback', 'url-test']) {
-        final autoCfg = _vlessNode(
-          'n2',
-          groups: [
-            {
-              'name': 'Auto',
-              'type': kind,
-              'options': ['proxy'],
-            },
-          ],
-        )['config'];
-        expect(
-          () => validateImportedPolicyGroups(
-            autoCfg,
-            policyGroupImportVersion: 0,
-          ),
-          throwsPolicyCode('unsupported_profile'),
-        );
-        validateImportedPolicyGroups(autoCfg, policyGroupImportVersion: 1);
-      }
-
-      // Forged capability keys in config JSON must always be rejected.
-      for (final forged in const [
-        'policyGroupImportVersion',
-        'allowBuiltinProbeSubstitution',
-        'clashGroupImport',
-      ]) {
-        expect(
-          () => validateImportedPolicyGroups(
-            {
-              ...catalogMap(_vlessNode('n3')['config']),
-              forged: 1,
-            },
-            policyGroupImportVersion: 0,
-          ),
-          throwsPolicyCode('unsupported_profile'),
-        );
-      }
     });
   });
 

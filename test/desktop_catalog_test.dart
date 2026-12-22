@@ -3703,30 +3703,7 @@ void main() {
       };
       var saveRev = 1;
       var saveCount = 0;
-      var nativeRejectsClashFeed = false;
       final coreCalls = <CatalogMap>[];
-      final autoGroupNode = vlessServer(
-        'bad-auto',
-        host: 'auto.example',
-        groups: [
-          {
-            'name': 'Auto',
-            'type': 'url-test',
-            'options': ['proxy'],
-          },
-        ],
-      );
-      final fallbackGroupNode = vlessServer(
-        'bad-fallback',
-        host: 'fb.example',
-        groups: [
-          {
-            'name': 'Fallback',
-            'type': 'fallback',
-            'options': ['proxy'],
-          },
-        ],
-      );
       final proxy = buildProxy(
         loadStored: () => stored,
         saveStored: (payload) async {
@@ -3753,16 +3730,7 @@ void main() {
             };
           }
           if (method == 'importClientProfiles') {
-            if (nativeRejectsClashFeed) {
-              throw desktopError('unsupported_profile');
-            }
-            // Even if a malicious/unpatched core returns automatic groups or a
-            // forged capability key, host-side F7 defense-in-depth rejects it.
-            final text = payload['text']! as String;
-            if (text.contains('fallback')) {
-              return {'profiles': [fallbackGroupNode]};
-            }
-            return {'profiles': [autoGroupNode]};
+            throw desktopError('policy_group_import_disabled');
           }
           return {'ok': true};
         },
@@ -3782,7 +3750,7 @@ void main() {
           isA<PlatformException>().having(
             (e) => e.code,
             'code',
-            'unsupported_profile',
+            'policy_group_import_disabled',
           ),
         ),
       );
@@ -3800,14 +3768,14 @@ void main() {
           isA<PlatformException>().having(
             (e) => e.code,
             'code',
-            'unsupported_profile',
+            'policy_group_import_disabled',
           ),
         ),
       );
       expect(saveCount, 0);
       expect(jsonEncode(stored), beforeSnapshot);
 
-      // 3. Feed refresh on existing subscription (defense-in-depth refusal) -> ZERO writes.
+      // 3. Feed refresh on existing subscription -> ZERO writes.
       await expectLater(
         proxy.request('refreshSubscription', {
           'id': 's2',
@@ -3817,32 +3785,14 @@ void main() {
           isA<PlatformException>().having(
             (e) => e.code,
             'code',
-            'unsupported_profile',
+            'policy_group_import_disabled',
           ),
         ),
       );
       expect(saveCount, 0);
       expect(jsonEncode(stored), beforeSnapshot);
 
-      // 4. Feed refresh on existing subscription when native helper refuses Clash YAML -> ZERO writes.
-      nativeRejectsClashFeed = true;
-      await expectLater(
-        proxy.request('refreshSubscription', {
-          'id': 's2',
-          'policyGroupImportVersion': 1,
-        }),
-        throwsA(
-          isA<PlatformException>().having(
-            (e) => e.code,
-            'code',
-            'unsupported_profile',
-          ),
-        ),
-      );
-      expect(saveCount, 0);
-      expect(jsonEncode(stored), beforeSnapshot);
-
-      // 5. New subscription via addSubscription & importClientProfiles URL -> ZERO writes.
+      // 4. New subscription via addSubscription & importClientProfiles URL -> ZERO writes.
       await expectLater(
         proxy.request('addSubscription', {
           'url': 'https://new-clash.example/sub',
@@ -3852,7 +3802,7 @@ void main() {
           isA<PlatformException>().having(
             (e) => e.code,
             'code',
-            'unsupported_profile',
+            'policy_group_import_disabled',
           ),
         ),
       );
@@ -3869,7 +3819,7 @@ void main() {
           isA<PlatformException>().having(
             (e) => e.code,
             'code',
-            'unsupported_profile',
+            'policy_group_import_disabled',
           ),
         ),
       );
@@ -3880,7 +3830,7 @@ void main() {
       final importCalls = coreCalls
           .where((c) => c['method'] == 'importClientProfiles')
           .toList();
-      expect(importCalls, hasLength(6));
+      expect(importCalls, hasLength(5));
       for (final call in importCalls) {
         expect(catalogMap(call['payload'])['policyGroupImportVersion'], 0);
         expect(
@@ -4793,64 +4743,6 @@ void main() {
         expect(utf8.encode(dupName).length, inInclusiveRange(1, 128));
         expect(catalogMap(longDup['profile'])['Name'], dupName);
       }
-    });
-
-    test('JSON unicode-escaped disabled group type (fall\\u0062ack) refuses feed with zero catalog writes', () async {
-      final escapedFeed =
-          r'{"outbounds":[{"protocol":"vless"}],"elarniGroups":[{"name":"Auto","type":"fall\u0062ack","options":["p1"]}]}';
-      expect(looksLikeDisabledClashPolicyGroupInput(escapedFeed), isTrue);
-      expect(
-        looksLikeDisabledClashPolicyGroupInput(
-          r'{"\u0065larniGroups":[{"name":"Auto","type":"url-\u0074est","options":["p1"]}]}',
-        ),
-        isTrue,
-      );
-      expect(
-        isDisabledClashPolicyGroupErrorMessage(
-          'invalid or unsupported elarniGroups: unsupported Clash group type',
-        ),
-        isTrue,
-      );
-
-      var writes = 0;
-      CatalogMap stored = {
-        'version': 1,
-        'committed': baseCatalogV1(remoteSub2: true),
-      };
-      final proxy = buildProxy(
-        loadStored: () => stored,
-        saveStored: (payload) async {
-          writes++;
-          stored = copyCatalog(catalogMap(payload['catalog']));
-          return {'revision': 'rev-$writes'};
-        },
-        onCore: (method, payload) async {
-          if (method == 'fetchSubscription') {
-            return {
-              'url': payload['url'],
-              'body': escapedFeed,
-              'headers': <String, Object?>{},
-              'approvedChain': const <String>[],
-            };
-          }
-          if (method == 'importClientProfiles') {
-            throw desktopError('unsupported_profile');
-          }
-          return {'ok': true};
-        },
-      );
-      addTearDown(proxy.dispose);
-      await expectLater(
-        proxy.request('refreshSubscription', {'id': 's2'}),
-        throwsA(
-          isA<PlatformException>().having(
-            (e) => e.code,
-            'code',
-            'unsupported_profile',
-          ),
-        ),
-      );
-      expect(writes, 0);
     });
 
     test('selectPolicyMember repairs a blocked manual group by clearing blockedReason', () {

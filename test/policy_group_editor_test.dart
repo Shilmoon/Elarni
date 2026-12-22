@@ -114,10 +114,7 @@ void main() {
     );
     expect(
       policyErrorMessage(
-        PlatformException(
-          code: 'unsupported_profile',
-          message: 'unsupported clash group type: url-test',
-        ),
+        PlatformException(code: 'policy_group_import_disabled'),
       ),
       l10n.policyErrorAutoGroupImportDisabled,
     );

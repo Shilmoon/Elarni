@@ -312,13 +312,7 @@ String policyTargetLabel(
 /// Localized user-facing message for structured policy/catalog domain errors
 /// (Plan §3.8, F7 disabled automatic Clash group refusal).
 String policyErrorMessage(Object error) {
-  if (error is PlatformException) {
-    if (isPolicyGroupImportRefusal(error) ||
-        isDisabledClashPolicyGroupErrorMessage(error.message)) {
-      return l10n.policyErrorAutoGroupImportDisabled;
-    }
-    return policyErrorCodeMessage(error.code);
-  }
+  if (error is PlatformException) return policyErrorCodeMessage(error.code);
   if (error is String && error.isNotEmpty) {
     return policyErrorCodeMessage(error);
   }

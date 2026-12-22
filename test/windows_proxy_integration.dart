@@ -13270,11 +13270,11 @@ rules:
     );
     await expectLater(
       fixedProxy.control.importClientProfiles(content: clashAutoYaml),
-      unsupported('unsupported_profile'),
+      unsupported('policy_group_import_disabled'),
     );
     await expectLater(
       fixedProxy.control.importClientProfiles(content: rawAutoJson),
-      unsupported('unsupported_profile'),
+      unsupported('policy_group_import_disabled'),
     );
     await expectLater(
       fixedProxy.request('restoreCatalogBackup', {
@@ -13363,7 +13363,7 @@ else:
     expect(oldHelperCaps['clashGroupImport'], 0, reason: 'Old helper ClashGroupImport == 0 must stay closed even in groups release');
     await expectLater(
       groupsWithOldHelper.control.importClientProfiles(content: clashAutoYaml),
-      unsupported('unsupported_profile'),
+      unsupported('policy_group_import_disabled'),
     );
     stub = null;
 
@@ -13399,7 +13399,7 @@ else:
     expect(futureManifestCaps['clashGroupImport'], 0, reason: 'Unknown helper manifest version 2 must close clashGroupImport');
     await expectLater(
       groupsWithFutureManifest.control.importClientProfiles(content: clashAutoYaml),
-      unsupported('unsupported_profile'),
+      unsupported('policy_group_import_disabled'),
     );
     stub = null;
 

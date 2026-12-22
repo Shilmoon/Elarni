@@ -2114,6 +2114,7 @@ String desktopFailureCode(
     'invalid_catalog',
     'invalid_configuration',
     'unsupported_profile',
+    'policy_group_import_disabled',
     'unencrypted_server',
     'elevation_denied',
     'elevation_failed',

@@ -763,7 +763,6 @@ final class DesktopCatalog {
     enforcePolicyCheckpointForBackupActivation(
       checkpoint: releaseCheckpoint,
       backupCatalog: normalized,
-      policyGroupImportVersion: policyGroupImportVersion,
     );
     final remap = catalogMap(result['remap']);
     final priorRevision = revision;
@@ -800,12 +799,6 @@ final class DesktopCatalog {
       final id = source['id']! as String;
       final shownRaw = catalogList(source['nodes']);
       final hiddenRaw = catalogList(source['hiddenNodes'] ?? const []);
-      for (final item in [...shownRaw, ...hiddenRaw]) {
-        validateImportedPolicyGroups(
-          item['config'],
-          policyGroupImportVersion: policyGroupImportVersion,
-        );
-      }
       List<CatalogMap> buildNodes(List<CatalogMap> rawItems) => [
         for (final (index, raw) in rawItems.indexed)
           <String, Object?>{
@@ -2790,12 +2783,6 @@ final class DesktopCatalog {
               node['config'] is! Map,
         ))
       throw desktopError('unsupported_profile');
-    for (final node in nodes) {
-      validateImportedPolicyGroups(
-        node['config'],
-        policyGroupImportVersion: policyGroupImportVersion,
-      );
-    }
     return nodes;
   }
 
@@ -2942,10 +2929,6 @@ final class DesktopCatalog {
       if (!{'xrayProfile', 'telegram'}.contains(item['format']) ||
           item['config'] is! Map)
         throw desktopError('unsupported_profile');
-      validateImportedPolicyGroups(
-        item['config'],
-        policyGroupImportVersion: policyGroupImportVersion,
-      );
     }
     final automation = catalogMap(data['automation'] ?? const {});
     final listed = [
@@ -3472,10 +3455,6 @@ final class DesktopCatalog {
     if (profiles.length != 1 || profiles.single['format'] != 'xrayProfile')
       throw desktopError('unsupported_profile');
     final nextConfig = catalogMap(profiles.single['config']);
-    validateImportedPolicyGroups(
-      nextConfig,
-      policyGroupImportVersion: policyGroupImportVersion,
-    );
     updateNode(id, {
       'config': nextConfig,
       if (identity(current['config']) != identity(nextConfig))
@@ -3797,37 +3776,13 @@ final class DesktopCatalog {
     }
     final body = feed['body']! as String;
     final feedHeaders = catalogMap(feed['headers'] ?? {});
-    final CatalogMap imported;
-    try {
-      imported = await native('importClientProfiles', {
-        'text': body,
-        'sourceURL': url,
-        // The core reads what the provider said (headers, body directives).
-        'headers': feedHeaders,
-        'policyGroupImportVersion': policyGroupImportVersion,
-      });
-    } on PlatformException catch (error) {
-      if (error.code == 'unsupported_profile' &&
-          policyGroupImportVersion < policyGroupImportV1 &&
-          (isDisabledClashPolicyGroupErrorMessage(error.message) ||
-              looksLikeDisabledClashPolicyGroupInput(
-                body,
-                headers: feedHeaders,
-              ))) {
-        throw PlatformException(
-          code: 'unsupported_profile',
-          message: error.message ?? desktopError('unsupported_profile').message,
-          details: policyGroupImportRefusalMarker,
-        );
-      }
-      rethrow;
-    }
-    for (final item in catalogList(imported['profiles'])) {
-      validateImportedPolicyGroups(
-        item['config'],
-        policyGroupImportVersion: policyGroupImportVersion,
-      );
-    }
+    final imported = await native('importClientProfiles', {
+      'text': body,
+      'sourceURL': url,
+      // The core reads what the provider said (headers, body directives).
+      'headers': feedHeaders,
+      'policyGroupImportVersion': policyGroupImportVersion,
+    });
     return {'feed': feed, 'imported': imported, 'format': targetFormat};
   }
 

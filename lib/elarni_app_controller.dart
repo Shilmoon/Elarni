@@ -2143,10 +2143,15 @@ extension _HomeController on _ElarniHomeState {
       // The provider sent what Elarni cannot read: no network problem.
       PlatformException(code: 'unencrypted_server') when added =>
         l10n.subscriptionAddedUnencrypted,
-      PlatformException(code: 'unsupported_profile') when added =>
+      PlatformException(
+        code: 'unsupported_profile' || 'policy_group_import_disabled',
+      )
+          when added =>
         l10n.subscriptionAddedUnreadable,
       _ when added => l10n.subscriptionAddedFirstDownloadFailed,
-      PlatformException(code: 'unsupported_profile') =>
+      PlatformException(
+        code: 'unsupported_profile' || 'policy_group_import_disabled',
+      ) =>
         l10n.unsupportedProfileTryJson,
       PlatformException(code: 'unencrypted_server') =>
         l10n.unencryptedServer,
