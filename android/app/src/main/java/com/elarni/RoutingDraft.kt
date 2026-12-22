@@ -1291,8 +1291,8 @@ enum class ChangeKind { Added, Removed, Moved, Order, Fallback, Setting, Edited 
 /**
  * A change Save makes, as the desktop's ChangeLine: [sign] '+' added, '−' removed, '→' moved, '~' changed. [subject] is
  * the rule ([rule] true), a downloaded list's host, or for [ChangeKind.Setting] the Rust setting ID (or literal key when
- * [rawKey] is true). [from] and [to] are groups ("block", "direct", "proxy"), "dns" for a list that gives direct DNS
- * its sites, or the label of a server or server group. [revert] delegates to Rust `routingDraft` `op: "undo"` for [id].
+ * [rawKey] is true). [from] and [to] are groups ("block", "direct", "proxy") or "dns" for a list that gives direct DNS
+ * its sites; [fromLabel] and [toLabel] are the policy's own names for them. [revert] delegates to Rust `routingDraft` `op: "undo"` for [id].
  */
 class RoutingChange(
     val sign: Char,
@@ -1301,6 +1301,8 @@ class RoutingChange(
     val rule: Boolean = false,
     val from: String? = null,
     val to: String? = null,
+    val fromLabel: String? = null,
+    val toLabel: String? = null,
     val order: List<PathAction> = emptyList(),
     val proxy: Boolean = false,
     val id: String = "",
@@ -1311,7 +1313,7 @@ class RoutingChange(
     /** Undoes this change against [current], restoring both profile and optional local policy. */
     fun revertDraft(current: RoutingDraft): RoutingDraft =
         revert().let { RoutingDraft.load(it.profile, current, policy = it.policy) }
-    override fun toString() = "$sign $kind $subject ${from.orEmpty()}→${to.orEmpty()} $order"
+    override fun toString() = "$sign $kind $subject ${(fromLabel ?: from).orEmpty()}→${(toLabel ?: to).orEmpty()} $order"
 }
 
 object RoutingChanges {
@@ -1349,22 +1351,22 @@ object RoutingChanges {
         labelTarget: (PolicyDestination) -> String,
         revert: () -> RoutingDraftState,
     ): RoutingChange {
-        val from = change.fromTarget?.let(labelTarget) ?: change.from
-        val to = change.toTarget?.let(labelTarget) ?: change.to
+        val fromLabel = change.fromTarget?.let(labelTarget)
+        val toLabel = change.toTarget?.let(labelTarget)
         val custom = change.matchers.firstOrNull().orEmpty() +
             if (change.matchers.size > 1) " (+${change.matchers.size - 1})" else ""
         return when (change.kind) {
             "ruleAdded" -> RoutingChange(change.sign, ChangeKind.Added, change.rule!!, rule = true, to = change.to, id = change.id, network = change.network, revert = revert)
             "ruleMoved" -> RoutingChange(change.sign, ChangeKind.Moved, change.rule!!, rule = true, from = change.from, to = change.to, id = change.id, network = change.network, revert = revert)
             "ruleRemoved" -> RoutingChange(change.sign, ChangeKind.Removed, change.rule!!, rule = true, from = change.from, id = change.id, network = change.network, revert = revert)
-            "sourceAdded" -> RoutingChange(change.sign, ChangeKind.Added, change.host!!, to = to, id = change.id, revert = revert)
-            "sourceMoved" -> RoutingChange(change.sign, ChangeKind.Moved, change.host!!, from = from, to = to, id = change.id, revert = revert)
+            "sourceAdded" -> RoutingChange(change.sign, ChangeKind.Added, change.host!!, to = change.to, toLabel = toLabel, id = change.id, revert = revert)
+            "sourceMoved" -> RoutingChange(change.sign, ChangeKind.Moved, change.host!!, from = change.from, to = change.to, fromLabel = fromLabel, toLabel = toLabel, id = change.id, revert = revert)
             "sourceEdited" -> RoutingChange(change.sign, ChangeKind.Edited, change.host!!, id = change.id, revert = revert)
-            "sourceRemoved" -> RoutingChange(change.sign, ChangeKind.Removed, change.host!!, from = from, id = change.id, revert = revert)
-            "customAdded" -> RoutingChange(change.sign, ChangeKind.Added, custom, to = to, id = change.id, revert = revert)
-            "customMoved" -> RoutingChange(change.sign, ChangeKind.Moved, custom, from = from, to = to, id = change.id, revert = revert)
+            "sourceRemoved" -> RoutingChange(change.sign, ChangeKind.Removed, change.host!!, from = change.from, fromLabel = fromLabel, id = change.id, revert = revert)
+            "customAdded" -> RoutingChange(change.sign, ChangeKind.Added, custom, to = change.to, toLabel = toLabel, id = change.id, revert = revert)
+            "customMoved" -> RoutingChange(change.sign, ChangeKind.Moved, custom, from = change.from, to = change.to, fromLabel = fromLabel, toLabel = toLabel, id = change.id, revert = revert)
             "customEdited" -> RoutingChange(change.sign, ChangeKind.Edited, custom, id = change.id, revert = revert)
-            "customRemoved" -> RoutingChange(change.sign, ChangeKind.Removed, custom, from = from, id = change.id, revert = revert)
+            "customRemoved" -> RoutingChange(change.sign, ChangeKind.Removed, custom, from = change.from, fromLabel = fromLabel, id = change.id, revert = revert)
             "ruleOrder" -> RoutingChange(change.sign, ChangeKind.Setting, "policyRuleOrder", id = change.id, revert = revert)
             "managedSourcesOrder" -> RoutingChange(change.sign, ChangeKind.Setting, "managedSourcesOrder", id = change.id, revert = revert)
             "order" -> RoutingChange(change.sign, ChangeKind.Order, "RouteOrder", order = change.order, id = change.id, revert = revert)

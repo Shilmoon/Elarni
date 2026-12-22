@@ -79,7 +79,9 @@ String _formatExpectedChange(
   Map<String, Object?> change, {
   required String Function(String rule, {bool network}) nameOf,
 }) {
-  final sign = change['sign']! as String;
+  final policyMove =
+      change['fromTarget'] != null && change['toTarget'] != null;
+  final sign = policyMove ? '~' : change['sign']! as String;
   final text = switch (change['kind']! as String) {
     'ruleAdded' => l10n.changeAdded(
       nameOf(change['rule']! as String, network: change['network']! as bool),
@@ -96,6 +98,11 @@ String _formatExpectedChange(
     ),
     'sourceAdded' => l10n.changeAdded(
       change['host']! as String,
+      _end(change, 'to'),
+    ),
+    'sourceMoved' when policyMove => l10n.policyChangeTargetChanged(
+      l10n.routingManagedList(change['host']! as String),
+      _end(change, 'from'),
       _end(change, 'to'),
     ),
     'sourceMoved' => l10n.changeMoved(

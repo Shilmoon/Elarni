@@ -833,7 +833,7 @@ fn policy_drafts() -> (WireDraft, WireDraft) {
     after["DirectSites"] = json!(["domain:ru"]);
     after["ManagedSources"] = json!([
         {"id": "a", "url": "https://first.example/ads.txt", "destination": "dns", "matchMode": "subdomains"},
-        {"id": "b", "url": "https://second.example/ru.txt", "destination": "block", "matchMode": "subdomains"},
+        {"id": "b", "url": "https://second.example/ru.txt", "destination": "block", "matchMode": "exact"},
         {"id": "d", "url": "https://fourth.example/new.txt", "destination": "block", "matchMode": "exact"}
     ]);
     let after_policy = policy(&[
@@ -864,7 +864,7 @@ fn independent_undo_drops_only_the_undone_change_and_converges_to_the_saved_draf
         let (_, (after, policy)) = policy_drafts();
         ((base_profile(), Value::Null), (after, policy))
     };
-    for ((before, after), count) in [(plain, 13), (policy_drafts(), 11), (first_policy, 9)] {
+    for ((before, after), count) in [(plain, 13), (policy_drafts(), 12), (first_policy, 10)] {
         let changes = described(&before, &after);
         assert_eq!(changes.len(), count, "changes: {changes:#?}");
 
@@ -889,7 +889,7 @@ fn independent_undo_drops_only_the_undone_change_and_converges_to_the_saved_draf
                 current = undone(&before, &current, change["id"].as_str().unwrap());
             }
             assert_eq!(described(&before, &current), [] as [Value; 0]);
-            assert_eq!(current.1, before.1);
+            assert_eq!(current, before);
         }
     }
 }

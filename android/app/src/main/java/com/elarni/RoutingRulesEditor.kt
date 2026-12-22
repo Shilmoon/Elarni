@@ -55,12 +55,7 @@ import org.json.JSONObject
 
 private const val SHOWN_SINGLES = 8
 private fun isLink(text: String) = Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(text)
-private fun destinationName(value: String?) = when {
-    value == null -> tr(R.string.direct_dns)
-    PathAction.of(value) != null -> actionName(PathAction.of(value)!!)
-    value == "dns" -> tr(R.string.direct_dns)
-    else -> value
-}
+private fun destinationName(value: String?) = PathAction.of(value)?.let(::actionName) ?: tr(R.string.direct_dns)
 
 /** What a typed rule matches, in words (desktop describeRule). */
 internal fun meaningText(meaning: PathMeaning): String = when (meaning.form) {
@@ -105,10 +100,12 @@ private fun settingName(label: String) = when (label) {
 /** A change in words, as the desktop's change list says it; [name] names a rule. */
 internal fun changeText(change: RoutingChange, name: (String, Boolean) -> String): String {
     val subject = if (change.rule) name(change.subject, change.network) else change.subject
+    val from = change.fromLabel ?: destinationName(change.from)
+    val to = change.toLabel ?: destinationName(change.to)
     return when (change.kind) {
-        ChangeKind.Added -> tr(R.string.change_added, subject, destinationName(change.to))
-        ChangeKind.Removed -> tr(R.string.change_removed, subject, destinationName(change.from))
-        ChangeKind.Moved -> tr(R.string.change_moved, subject, destinationName(change.from), destinationName(change.to))
+        ChangeKind.Added -> tr(R.string.change_added, subject, to)
+        ChangeKind.Removed -> tr(R.string.change_removed, subject, from)
+        ChangeKind.Moved -> tr(R.string.change_moved, subject, from, to)
         ChangeKind.Order -> tr(R.string.change_order, change.order.joinToString(" → ", transform = ::actionName))
         ChangeKind.Fallback -> tr(R.string.change_fallback, tr(if (change.proxy) R.string.use_proxy else R.string.connect_directly))
         ChangeKind.Setting -> tr(R.string.change_setting, if (change.rawKey) change.subject else settingName(change.subject))

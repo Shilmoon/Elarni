@@ -839,7 +839,8 @@ class RoutingDraftTest {
         }
         assertEquals(1, changes.size)
         assertEquals(ChangeKind.Moved, changes.single().kind)
-        assertEquals("Server n1", changes.single().to)
+        assertEquals("Server n1", changes.single().toLabel)
+        assertEquals("the label is apart from what the profile says", "block", changes.single().to)
         val reverted = changes.single().revertDraft(afterTarget)
         assertFalse("Reverting the only policy edit restores legacy v1 (null policy)", reverted.hasPolicy)
         assertTrue(RoutingChanges.same(start.compose(), reverted.compose()))

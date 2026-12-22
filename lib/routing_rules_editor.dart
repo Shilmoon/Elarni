@@ -2375,6 +2375,12 @@ ChangeLine formatRoutingDraftChange(
   String to() => change.toTarget == null
       ? _destinationLabel(change.to!)
       : targetName(change.toTarget!);
+  // A list whose target is a rule of the policy on both sides reads as the policy's other moves.
+  final policyMove =
+      change.kind == RoutingDraftChangeKind.customMoved ||
+      change.kind == RoutingDraftChangeKind.sourceMoved &&
+          change.fromTarget != null &&
+          change.toTarget != null;
   String custom() => change.matchers.isEmpty
       ? l10n.policyCustomRuleTitle
       : change.matchers.take(2).join(', ');
@@ -2393,6 +2399,12 @@ ChangeLine formatRoutingDraftChange(
       actionName(RuleAction.values.byName(change.from!)),
     ),
     RoutingDraftChangeKind.sourceAdded => l10n.changeAdded(change.host!, to()),
+    RoutingDraftChangeKind.sourceMoved when policyMove =>
+      l10n.policyChangeTargetChanged(
+        l10n.routingManagedList(change.host!),
+        from(),
+        to(),
+      ),
     RoutingDraftChangeKind.sourceMoved => l10n.changeMoved(
       change.host!,
       from(),
@@ -2427,7 +2439,7 @@ ChangeLine formatRoutingDraftChange(
           : _settingLabelForId(change.settingId!),
     ),
   };
-  return ChangeLine(change.sign, text, id: change.id);
+  return ChangeLine(policyMove ? '~' : change.sign, text, id: change.id);
 }
 
 /// Formats Rust `routingDraft` changes into localized [ChangeLine]s.

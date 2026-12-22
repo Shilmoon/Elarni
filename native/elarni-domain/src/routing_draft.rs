@@ -294,7 +294,12 @@ enum UndoAction {
         to_key: &'static str,
         to_rule: String,
     },
+    /// The source with its rule.
     PutBackSource {
+        id: String,
+    },
+    /// The source without where it goes, which its rule in the policy says.
+    PutBackSourceFields {
         id: String,
     },
     RestoreSourceOrder {
@@ -304,7 +309,8 @@ enum UndoAction {
         keys: Vec<String>,
     },
     ReplaceRule(PolicyRule),
-    PutBackCustom {
+    PutBackRule {
+        kind: &'static str,
         id: String,
     },
     RestoreRuleOrder,
@@ -435,6 +441,10 @@ pub fn undo_change(
             put_back_source(&mut profile, before.profile, &id);
             put_back_rule(&mut rules, &old_rules, ("managed", &id));
         }
+        // The rules give the source its destination below.
+        UndoAction::PutBackSourceFields { id } => {
+            put_back_source(&mut profile, before.profile, &id)
+        }
         UndoAction::RestoreSourceOrder { common_before } => {
             restore_source_order(&mut profile, &common_before)
         }
@@ -446,9 +456,7 @@ pub fn undo_change(
         UndoAction::ReplaceRule(old) => {
             put_back_rule(&mut rules, std::slice::from_ref(&old), rule_key(&old))
         }
-        UndoAction::PutBackCustom { id } => {
-            put_back_rule(&mut rules, &old_rules, ("custom", &id));
-        }
+        UndoAction::PutBackRule { kind, id } => put_back_rule(&mut rules, &old_rules, (kind, &id)),
         UndoAction::RestoreRuleOrder => restore_rule_order(&mut rules, &old_rules),
     }
 
@@ -834,27 +842,42 @@ fn describe_with_plans(
     for (id, source) in &new_sources {
         let host = extract_host(source.get("url").and_then(Value::as_str).unwrap_or(""));
         if let Some(old) = old_by_id.get(id.as_str()) {
-            let moved = match (old_target(id), new_target(id)) {
-                (Some(from), Some(to)) => from != to,
-                _ => !canonical_json_eq(old.get("destination"), source.get("destination")),
+            // In a policy the list's rule says where it goes, so each is undone without the other.
+            let rule = old_target(id).zip(new_target(id));
+            let (moved, edited) = if let Some((from, to)) = rule {
+                (from != to, !same_besides_destination(old, source))
+            } else {
+                let moved = !canonical_json_eq(old.get("destination"), source.get("destination"));
+                (moved, !moved && !canonical_map_eq(old, source))
             };
             if moved {
+                let (from_target, to_target) = match rule {
+                    Some((from, to)) => (Some(from.clone()), Some(to.clone())),
+                    None => (local_target(old_target(id)), local_target(new_target(id))),
+                };
                 lines.push((
                     RoutingChange {
                         id: format!("source:move:{id}"),
                         sign: "→",
                         detail: ChangeDetail::SourceMoved {
                             source_id: id.clone(),
-                            host,
+                            host: host.clone(),
                             from: source_destination(old.get("destination")),
-                            from_target: local_target(old_target(id)),
+                            from_target,
                             to: source_destination(source.get("destination")),
-                            to_target: local_target(new_target(id)),
+                            to_target,
                         },
                     },
-                    UndoAction::PutBackSource { id: id.clone() },
+                    match rule {
+                        Some(_) => UndoAction::PutBackRule {
+                            kind: "managed",
+                            id: id.clone(),
+                        },
+                        None => UndoAction::PutBackSource { id: id.clone() },
+                    },
                 ));
-            } else if !canonical_map_eq(old, source) {
+            }
+            if edited {
                 lines.push((
                     RoutingChange {
                         id: format!("source:edit:{id}"),
@@ -864,7 +887,7 @@ fn describe_with_plans(
                             host,
                         },
                     },
-                    UndoAction::PutBackSource { id: id.clone() },
+                    UndoAction::PutBackSourceFields { id: id.clone() },
                 ));
             }
         } else {
@@ -1090,9 +1113,12 @@ fn describe_custom_rules(
             let detail = ChangeDetail::CustomAdded {
                 matchers,
                 to: portable_name(&to),
-                to_target: local_target(Some(&to)),
+                to_target: Some(to.clone()),
             };
-            let undo = UndoAction::PutBackCustom { id: id.clone() };
+            let undo = UndoAction::PutBackRule {
+                kind: "custom",
+                id: id.clone(),
+            };
             push("add", &id, "+", detail, undo);
             continue;
         };
@@ -1105,9 +1131,9 @@ fn describe_custom_rules(
             let detail = ChangeDetail::CustomMoved {
                 matchers: matchers.clone(),
                 from: portable_name(from),
-                from_target: local_target(Some(from)),
+                from_target: Some(from.clone()),
                 to: portable_name(&to),
-                to_target: local_target(Some(&to)),
+                to_target: Some(to.clone()),
             };
             push(
                 "move",
@@ -1138,9 +1164,12 @@ fn describe_custom_rules(
             let detail = ChangeDetail::CustomRemoved {
                 matchers,
                 from: portable_name(&from),
-                from_target: local_target(Some(&from)),
+                from_target: Some(from.clone()),
             };
-            let undo = UndoAction::PutBackCustom { id: id.clone() };
+            let undo = UndoAction::PutBackRule {
+                kind: "custom",
+                id: id.clone(),
+            };
             push("remove", &id, "−", detail, undo);
         }
     }
@@ -1233,6 +1262,13 @@ fn canonical_value_eq(a: &Value, b: &Value) -> bool {
         (Value::Object(xm), Value::Object(ym)) => canonical_map_eq(xm, ym),
         _ => false,
     }
+}
+
+fn same_besides_destination(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+    let [mut a, mut b] = [a, b].map(Map::clone);
+    a.remove("destination");
+    b.remove("destination");
+    canonical_map_eq(&a, &b)
 }
 
 fn canonical_map_eq(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {

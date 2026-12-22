@@ -7,6 +7,7 @@ import 'package:elarni/routing_editor.dart';
 import 'package:elarni/routing_explain.dart';
 import 'package:elarni/routing_overview.dart';
 import 'package:elarni/routing_policy.dart';
+import 'package:elarni/routing_rule_text.dart' show policyTargetLabel;
 import 'package:elarni/routing_rules_editor.dart';
 import 'package:elarni/strings.dart';
 import 'package:flutter/material.dart';
@@ -229,6 +230,17 @@ void main() {
         'from': 'block',
         'fromTarget': {'kind': 'group', 'groupId': 'work'},
         'to': 'direct',
+        'toTarget': {'kind': 'direct'},
+      }),
+      RoutingDraftChange.fromMap({
+        'id': 'source:move:d',
+        'sign': '→',
+        'kind': 'sourceMoved',
+        'sourceId': 'd',
+        'host': 'third.example',
+        'from': 'dns',
+        'to': 'block',
+        'toTarget': {'kind': 'group', 'groupId': 'work'},
       }),
       RoutingDraftChange.fromMap({
         'id': 'custom:move:office',
@@ -236,6 +248,7 @@ void main() {
         'kind': 'customMoved',
         'matchers': ['full:a.example', '192.0.2.0/24', 'full:b.example'],
         'from': 'proxy',
+        'fromTarget': {'kind': 'proxy'},
         'to': 'block',
         'toTarget': {'kind': 'group', 'groupId': 'work'},
       }),
@@ -279,7 +292,9 @@ void main() {
     final formatted = formatRoutingDraftChanges(
       changes,
       nameOf,
-      (target) => 'group ${target.groupId}',
+      (target) => target.kind == 'group'
+          ? 'group ${target.groupId}'
+          : policyTargetLabel(target),
     );
     expect(formatted.map((c) => '$c'), [
       '+ site:geosite:whitelist, in Block',
@@ -291,8 +306,9 @@ void main() {
       '~ first.example changed',
       '− fifth.example, from Block',
       '~ Downloaded lists order changed',
-      '→ third.example: group work to Direct',
-      '→ full:a.example, 192.0.2.0/24: Proxy → group work',
+      '~ List from third.example: group work → Direct',
+      '→ third.example: Direct DNS to group work',
+      '~ full:a.example, 192.0.2.0/24: Default proxy → group work',
       '~ Custom rule changed',
       '~ Rule order changed',
       '~ Order: Direct → Block → Proxy',
