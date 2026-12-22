@@ -1951,7 +1951,20 @@ extension _ProxyRuntime on DesktopProxy {
     } on Object {
       return;
     }
-    unawaited(process.stdin.close().catchError((Object _) {}));
+    var ended = false;
+    unawaited(() async {
+      // Input that a live command still flushes cannot be closed yet.
+      while (!ended) {
+        try {
+          await process.stdin.close();
+          return;
+        } on StateError {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        } on Object {
+          return;
+        }
+      }
+    }());
     try {
       // The VPN broker waits for its elevated child and owned network cleanup.
       await process.exitCode.timeout(grace ?? _helperExitGrace);
@@ -1964,6 +1977,8 @@ extension _ProxyRuntime on DesktopProxy {
       } on TimeoutException {
         // Shutdown and later stops must still complete.
       }
+    } finally {
+      ended = true;
     }
   }
 

@@ -13397,6 +13397,7 @@ rules:
           _ => {},
         },
         platformIO: (_, _) async => {},
+        startProcess: startCore,
       );
       addTearDown(prodProxy.dispose);
       final fixedRulePolicy = {

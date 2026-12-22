@@ -48,6 +48,7 @@ final class _FakeCore implements Process {
     bool Function(Map request)? closeAfter,
     // As the tunnel's helper, which ends when a request meets another.
     bool oneAtATime = false,
+    Future<void>? Function()? flushing,
   }) {
     var answering = false;
     stdin = _Requests((line) async {
@@ -62,7 +63,7 @@ final class _FakeCore implements Process {
       if (reply != null && !_exit.isCompleted)
         _output.add(utf8.encode('$reply\n'));
       if (oneShot || (closeAfter?.call(decoded) ?? false)) kill();
-    }, kill);
+    }, kill, flushing);
   }
   final _output = StreamController<List<int>>();
   void emit(Map<String, Object?> event) {
@@ -92,15 +93,29 @@ final class _FakeCore implements Process {
 }
 
 final class _Requests implements IOSink {
-  _Requests(this._line, this._closed);
+  _Requests(this._line, this._closed, this._flushing);
   final void Function(String) _line;
   final void Function() _closed;
+  final Future<void>? Function()? _flushing;
+  bool _bound = false;
   @override
   void writeln([Object? object = '']) => _line('$object');
   @override
-  Future<void> flush() async {}
+  Future<void> flush() async {
+    final flushing = _flushing?.call();
+    if (flushing == null) return;
+    _bound = true;
+    await flushing;
+    _bound = false;
+  }
+
+  // Throws at once, as dart:io's sink does while it is flushed.
   @override
-  Future<void> close() async => _closed();
+  Future<void> close() {
+    if (_bound) throw StateError('StreamSink is bound to a stream');
+    _closed();
+    return Future.value();
+  }
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
@@ -145,8 +160,8 @@ final class _ReserveGroup {
   // core's probe scheduler is asked.
   String? session;
   final reserved = <CatalogMap>[], released = <CatalogMap>[];
-  // What the answer to a permit waits for.
-  Future<void>? permitReply;
+  // What the answer to a permit waits for, and each request's flush.
+  Future<void>? permitReply, flushing;
   Duration exitGrace = const Duration(milliseconds: 50);
   // The server each switch was prepared for, and what each validation waits
   // for.
@@ -479,9 +494,13 @@ final class _ReserveGroup {
                 if (payload['trace'] == true) tracePayload = payload;
                 return await ping?.call() ?? ok({'delay': 5});
             }
-            return ok({if (method == 'runVPN') 'session': ?session});
+            return ok({
+              if (const {'runVPN', 'runXrayFromJson'}.contains(method))
+                'session': ?session,
+            });
           },
           oneAtATime: tun,
+          flushing: () => flushing,
           closeAfter: (request) => !{
             'runVPN',
             'reloadVPN',
@@ -3097,6 +3116,32 @@ void main() {
       expect(await proxy.control.connect(), 'connected');
     },
   );
+
+  test('a Disconnect while a check still writes its request ends the core', () async {
+    final group = _ReserveGroup(tun: false)
+      ..session = 'core-1'
+      ..exitGrace = const Duration(seconds: 20);
+    await group.open();
+    await group.proxy.request('connect');
+    final written = Completer<void>();
+    group.flushing = written.future;
+    int asked() => group.methods.where((m) => m == 'reserveProbeStart').length;
+    final before = asked();
+    final check = group.proxy.control
+        .pingNode(
+          'node-b', protocol: 'proxy', method: 'GET', mode: 'default',
+          timeout: 5, url: 'https://127.0.0.1:9/204',
+        )
+        .then<void>((_) {}, onError: (Object _) {});
+    await group.until(() => asked() > before);
+    final disconnect = group.proxy.request('disconnect');
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    written.complete();
+    group.flushing = null;
+    await disconnect;
+    await check;
+    expect((await group.proxy.request('state'))['state'], 'disconnected');
+  }, timeout: const Timeout(Duration(seconds: 15)));
 
   // Kill switch off, the tunnel's helper starts the other server's core over
   // the device it holds (switchVPN), so no app traffic leaves past the tunnel
