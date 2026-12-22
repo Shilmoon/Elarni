@@ -1639,6 +1639,7 @@ func TestImportNamesDisabledPolicyGroups(t *testing.T) {
 		"providers beside a control character":         `{"proxy-providers":{},"note":"\u007f"}`,
 		"providers beside half an emoji":               `{"proxy-providers":{},"note":"\ud83c"}`,
 		"providers beside a repeated key":              `{"n":null,"n":[true,{}],"proxy-providers":{}}`,
+		"group with a repeated key":                    `{"proxy-groups":[{"name":"A","name":"B","type":"url-test","proxies":["X"]}]}`,
 	}
 	ordinary := map[string]string{
 		"broken manual group":  proxies + "proxy-groups:\n  - {name: M, type: select, proxies: [Missing]}\n",
@@ -1649,6 +1650,7 @@ func TestImportNamesDisabledPolicyGroups(t *testing.T) {
 		"broken Clash in JSON": `{"proxies":[],"name":"\ud83c\udf0d"}`,
 		"group without a type": `{"proxies":[],"proxy-groups":[{"name":"M","type":null},{"name":"N","type":"select"}]}`,
 		"list in JSON":         `["proxy-providers",{"proxy-providers":{}}]`,
+		"group typed twice":    `{"proxy-groups":[{"name":"M","type":"url-test","type":"select"}]}`,
 	}
 	for want, inputs := range map[bool]map[string]string{true: disabled, false: ordinary} {
 		for name, input := range inputs {
