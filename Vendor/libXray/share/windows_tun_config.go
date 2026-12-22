@@ -20,8 +20,8 @@ const (
 	TunGateway6 = "fd76:6f75:7465::2/126"
 	TunDNS6     = "fd76:6f75:7465::1"
 
-	// MaxTunnelConfigBytes and MaxTunnelOutbounds enforce the Plan §2.2 common
-	// absolute ceilings both before and after platform TUN DNS helper insertion.
+	// MaxTunnelConfigBytes and MaxTunnelOutbounds are the most a tunnel request may
+	// bring. A config with a policy also keeps to them once the TUN's DNS is in it.
 	MaxTunnelConfigBytes = 8 * 1024 * 1024
 	MaxTunnelOutbounds   = 1024
 )
@@ -355,11 +355,8 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 		map[string]any{"tag": "elarni-windows-dns", "protocol": "dns",
 			"streamSettings": map[string]any{"sockopt": map[string]any{"dialerProxy": "elarni-windows-dns-forward"}},
 			"settings":       tunDNS(dnsServersVal, checkIPv6)})
-	if len(finalOutbounds) > MaxTunnelOutbounds {
-		if hasPolicy {
-			return nil, ErrTunnelBudgetExceeded
-		}
-		return nil, invalid
+	if hasPolicy && len(finalOutbounds) > MaxTunnelOutbounds {
+		return nil, ErrTunnelBudgetExceeded
 	}
 	config["outbounds"] = finalOutbounds
 	routing, ok := config["routing"].(map[string]any)
@@ -463,11 +460,8 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 	if err != nil {
 		return nil, invalid
 	}
-	if len(marshaled) > MaxTunnelConfigBytes {
-		if hasPolicy {
-			return nil, ErrTunnelBudgetExceeded
-		}
-		return nil, invalid
+	if hasPolicy && len(marshaled) > MaxTunnelConfigBytes {
+		return nil, ErrTunnelBudgetExceeded
 	}
 	return marshaled, nil
 }

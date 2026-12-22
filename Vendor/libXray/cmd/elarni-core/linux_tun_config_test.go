@@ -40,6 +40,10 @@ func TestBuildLinuxTunnelConfigPostTunDNSBudgetAndReservedTags(t *testing.T) {
 	if _, err := buildLinuxTunnelConfig(makeCfg(share.MaxTunnelOutbounds-1, true), "rv0123456789ab", 35123, false, nil); !errors.Is(err, share.ErrTunnelBudgetExceeded) {
 		t.Fatalf("policy 1023 outbounds err = %v, want ErrTunnelBudgetExceeded", err)
 	}
+	// An ordinary config is held to the cap as it comes, not with the TUN's DNS in it.
+	if _, err := buildLinuxTunnelConfig(makeCfg(share.MaxTunnelOutbounds, false), "rv0123456789ab", 35123, false, nil); err != nil {
+		t.Fatalf("ordinary 1024 outbounds rejected: %v", err)
+	}
 	stdInbounds := []any{
 		map[string]any{"tag": "elarni-tun", "protocol": "tun"},
 		map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890},

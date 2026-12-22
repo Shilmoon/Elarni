@@ -336,22 +336,16 @@ func buildLinuxTunnelConfig(raw []byte, adapter string, dnsPort int, noIPv6 bool
 			captureLinuxDNS(setRules, dnsTags)
 		}
 	}
-	// Recheck outbound count and serialized byte budgets after Linux TUN DNS insertion.
-	if len(outbounds) > share.MaxTunnelOutbounds {
-		if hasPolicy {
-			return nil, share.ErrTunnelBudgetExceeded
-		}
-		return nil, errors.New("invalid_vpn_config")
+	// A policy's budgets hold with the TUN's DNS inserted (share.MaxTunnelOutbounds).
+	if hasPolicy && len(outbounds) > share.MaxTunnelOutbounds {
+		return nil, share.ErrTunnelBudgetExceeded
 	}
 	encoded, err := json.Marshal(config)
 	if err != nil {
 		return nil, errors.New("invalid_vpn_config")
 	}
-	if len(encoded) > share.MaxTunnelConfigBytes {
-		if hasPolicy {
-			return nil, share.ErrTunnelBudgetExceeded
-		}
-		return nil, errors.New("invalid_vpn_config")
+	if hasPolicy && len(encoded) > share.MaxTunnelConfigBytes {
+		return nil, share.ErrTunnelBudgetExceeded
 	}
 	return encoded, nil
 }

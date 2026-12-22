@@ -1447,12 +1447,15 @@ func TestWindowsTunnelConfigPostTunDNSBudgetRecheck(t *testing.T) {
 	if _, err := WindowsTunnelConfig(makeCfg(MaxTunnelOutbounds-1, true, 0), "elarni-fixture"); !errors.Is(err, ErrTunnelBudgetExceeded) {
 		t.Fatalf("policy 1023 outbounds err = %v, want ErrTunnelBudgetExceeded", err)
 	}
-	// Legacy config hitting the same post-TUN-DNS outbound cap stays invalid_vpn_config.
-	if _, err := WindowsTunnelConfig(makeCfg(MaxTunnelOutbounds-1, false, 0), "elarni-fixture"); err == nil || err.Error() != "invalid_vpn_config" {
-		t.Fatalf("legacy 1023 outbounds err = %v, want invalid_vpn_config", err)
+	// An ordinary config is held to the cap as it comes, not with the TUN's DNS in it.
+	if _, err := WindowsTunnelConfig(makeCfg(MaxTunnelOutbounds, false, 0), "elarni-fixture"); err != nil {
+		t.Fatalf("ordinary 1024 outbounds rejected: %v", err)
+	}
+	if _, err := WindowsTunnelConfig(makeCfg(MaxTunnelOutbounds+1, false, 0), "elarni-fixture"); err == nil || err.Error() != "invalid_vpn_config" {
+		t.Fatalf("ordinary 1025 outbounds err = %v, want invalid_vpn_config", err)
 	}
 	// Serialized size under 8 MiB before TUN DNS insertion that crosses MaxTunnelConfigBytes
-	// after TUN DNS helper insertion fails closed with ErrTunnelBudgetExceeded / invalid_vpn_config.
+	// after TUN DNS helper insertion fails closed with ErrTunnelBudgetExceeded; an ordinary config may cross it.
 	policyNearCap := makeCfg(2, true, MaxTunnelConfigBytes-512)
 	if len(policyNearCap) > MaxTunnelConfigBytes {
 		t.Fatalf("test fixture already exceeds MaxTunnelConfigBytes before TUN insertion: %d", len(policyNearCap))
@@ -1464,8 +1467,8 @@ func TestWindowsTunnelConfigPostTunDNSBudgetRecheck(t *testing.T) {
 	if len(legacyNearCap) > MaxTunnelConfigBytes {
 		t.Fatalf("legacy fixture already exceeds MaxTunnelConfigBytes before TUN insertion: %d", len(legacyNearCap))
 	}
-	if _, err := WindowsTunnelConfig(legacyNearCap, "elarni-fixture"); err == nil || err.Error() != "invalid_vpn_config" {
-		t.Fatalf("legacy oversized post-TUN-DNS err = %v, want invalid_vpn_config", err)
+	if _, err := WindowsTunnelConfig(legacyNearCap, "elarni-fixture"); err != nil {
+		t.Fatalf("ordinary config near the cap rejected: %v", err)
 	}
 }
 

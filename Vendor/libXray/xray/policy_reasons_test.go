@@ -5,6 +5,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -25,7 +26,7 @@ func TestPolicyReasonsAreInTheSharedList(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, match := range given.FindAllStringSubmatch(string(source), -1) {
+		for _, match := range given.FindAllStringSubmatch(strings.ReplaceAll(string(source), "\r\n", "\n"), -1) {
 			t.Logf("%s: %s", file, match[1])
 			found++
 			if !slices.Contains(shared.PolicyReasonCodes, match[1]) {
