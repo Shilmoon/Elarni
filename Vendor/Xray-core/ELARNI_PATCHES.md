@@ -690,8 +690,8 @@ code does the same, so nothing of them is left to carry over:
 - `transport/internet/finalmask/xdns/{counters,client,pending,resp,config,resolver_tcp,resolver_doh}.go`,
   `transport/internet/memory_settings.go`, `app/proxyman/outbound/handler.go`: XDNS counts for each
   outbound handler what became of its questions and replies, each once: refused, delayed, written,
-  handed to a worker, failed, unsent and expired questions, valid and empty answers, and the replies
-  it rejected by kind. `ToMemoryStreamConfig` gives the mask of each stream config an owner of the
+  handed to a worker, failed, unsent and expired questions, valid answers, empty ones too, and the
+  replies it rejected. `ToMemoryStreamConfig` gives the mask of each stream config an owner of the
   counts (`Config.Owned`, which keeps `HandleDial`), and `Handler.UDPMasks` lists the masks. Test:
   `transport/internet/finalmask/xdns/counters_test.go`,
   `transport/internet/kcp/xdns_counters_test.go`.

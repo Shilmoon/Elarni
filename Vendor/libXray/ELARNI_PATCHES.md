@@ -323,8 +323,8 @@ and a path that ends with `/` for the whole folder.
   the packet path is an error of its own. Test: `nodep/measure_test.go`, `invoke_test.go`.
 - `xray/ping.go`, `share/xdns_policy.go`, `invoke.go`: a check through the running core may name the
   outbound it is forced through (`outboundTag`), and `getXrayState` says that the core supports it. A
-  core with an XDNS outbound refuses a check that names none. A check that outlives a reload, stop or
-  restart of the core is stale, and one with a tag reports a transport failure by its kind. Test:
+  core with an XDNS outbound refuses a check that names none. A check with a tag is stale when it
+  outlives a reload, stop or restart of the core, and reports a transport failure by its kind. Test:
   `xray/ping_test.go`.
 - `nodep/measure.go`, `xray/{ping,probe}.go`, `invoke.go`: a probe may take 1 to 5 samples over one
   kept connection after a warm-up request, for probe cores, the packet path and the running core.

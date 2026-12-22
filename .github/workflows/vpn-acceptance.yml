@@ -166,7 +166,7 @@ jobs:
         timeout-minutes: 15
         run: |
           python scripts/check-windows-vpn --time-limit 720 --case graceful --case reconnect --case startup-cancel --case helper-death \
-            --case broker-death --case app-owner-death --case session-limits --case adapter-loss --case per-app-reload
+            --case broker-death --case app-owner-death --case session-limits --case adapter-loss --case per-app-reload --case switch
       - name: Enforced routes
         if: ${{ !cancelled() }}
         timeout-minutes: 10
