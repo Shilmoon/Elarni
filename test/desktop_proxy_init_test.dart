@@ -136,6 +136,10 @@ final class _ReserveGroup {
   // core's probe scheduler is asked.
   String? session;
   final reserved = <CatalogMap>[], released = <CatalogMap>[];
+  // What the answer to a permit waits for. The core answers in turn, so each
+  // later command waits for it too.
+  Future<void>? permitReply;
+  Duration exitGrace = const Duration(milliseconds: 50);
   // The server each switch was prepared for, and what each validation waits
   // for.
   final switchedTo = <Object?>[];
@@ -283,7 +287,7 @@ final class _ReserveGroup {
       domainPath: 'unused-domain',
       coreFailover: true,
       replyTimeout: const Duration(seconds: 2),
-      helperExitGrace: const Duration(milliseconds: 50),
+      helperExitGrace: exitGrace,
       automationProbeSeconds: 1,
       automationRetrySeconds: 1,
       clock: () => now,
@@ -317,7 +321,7 @@ final class _ReserveGroup {
       platformIO: (_, _) async => {},
       domainSync: (operation, payload) =>
           subscriptionDomain(operation, payload) ??
-          (operation == 'recoveryDecision'
+          (const {'recoveryDecision', 'perAppRouting'}.contains(operation)
               ? liveDomain(operation, payload)
               : const {}),
       domainIO: (operation, payload) async {
@@ -412,6 +416,13 @@ final class _ReserveGroup {
             final method = request['method'] as String;
             final payload = catalogMap(request['payload'] as Map? ?? const {});
             methods.add(method);
+            if (const {
+              'reserveProbeStart',
+              'reloadVPN',
+              'switchVPN',
+              'stopVPN',
+            }.contains(method))
+              await permitReply;
             switch (method) {
               case 'profileHostMappings':
                 return ok({'edge-a.example': ?mapping});
@@ -3096,6 +3107,7 @@ void main() {
       bool reserve = false,
       bool perApp = false,
       bool third = false,
+      Duration? exitGrace,
       void Function(_ReserveGroup)? setup,
     }) async {
       final group = _ReserveGroup(reserve: reserve, block: block)
@@ -3103,6 +3115,7 @@ void main() {
         ..pool = pool
         ..perApp = perApp
         ..third = third;
+      if (exitGrace != null) group.exitGrace = exitGrace;
       await group.open();
       setup?.call(group);
       await group.proxy.request('connect');
@@ -3187,6 +3200,61 @@ void main() {
       final asked = group.reserved.where((payload) => payload['priority'] == 'normal').toList();
       expect(sessions(asked), ['core-1', 'core-2']);
       expect(sessions(group.released), sessions(group.reserved));
+    });
+
+    // The helper is elevated: another one is another prompt.
+    test('a check that waits for its start does not cost the tunnel its helper', () async {
+      TunnelSettings settings(_ReserveGroup group) => TunnelSettings.fromMap(
+        catalogMap(group.committed['settings']! as Map),
+      );
+      for (final (name, change, commands) in <
+        (String, Future<void> Function(_ReserveGroup), (int, int, int))
+      >[
+        ('server', (group) => pick(group, 'node-b'), (1, 0, 0)),
+        (
+          'per-app rules',
+          (group) => group.proxy.control.updateTunnelSettings(
+            settings(group).copyWith(
+              perAppMode: 'bypass',
+              perAppProcesses: ['fixture-app'],
+            ),
+          ),
+          (0, 1, 0),
+        ),
+        (
+          'restart',
+          (group) => group.proxy.control.updateTunnelSettings(
+            settings(group).copyWith(
+              resolveServer: !settings(group).resolveServer,
+            ),
+          ),
+          (0, 0, 1),
+        ),
+      ]) {
+        final permit = Completer<void>();
+        final group = await connected(
+          exitGrace: const Duration(seconds: 20),
+          setup: (group) => group
+            ..session = 'core-1'
+            ..permitReply = permit.future,
+        );
+        var exited = false;
+        unawaited(group.core!.exitCode.then((_) => exited = true));
+        // The app's own check of the new connection.
+        await group.until(() => group.methods.contains('reserveProbeStart'));
+        expect(group.methods, contains('reserveProbeStart'), reason: name);
+        final changed = change(group);
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        permit.complete();
+        await changed;
+        expect(
+          (group.switches.length, group.reloads.length, group.stops.length),
+          commands,
+          reason: name,
+        );
+        expect(exited, isFalse, reason: name);
+        expect(await state(group), 'connected', reason: name);
+      }
     });
 
     test('stops and starts when the tunnel cannot take the other server', () async {

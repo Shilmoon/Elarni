@@ -997,8 +997,11 @@ extension _ProxyRuntime on DesktopProxy {
 
   bool get _hasActiveVPNReply => _vpnPendingReplies.any((p) => !p.timedOut);
   bool get _hasActiveProxyReply => _proxyPendingReplies.any((p) => !p.timedOut);
-  Completer<CatalogMap>? get _activeVPNReply =>
-      _vpnPendingReplies.where((p) => !p.timedOut).firstOrNull?.completer;
+  // Whether the tunnel's helper owes an answer that the next command may not
+  // follow: to a start, stop, reload or switch, or one that never came. It
+  // answers a live command (a check's permit) in turn, before the next.
+  bool get _vpnReplyOwed =>
+      _vpnPendingReplies.any((p) => p.id == null || p.timedOut);
 
   void _rememberTimedOutControlId(String? id) {
     if (id == null) return;
@@ -1326,7 +1329,7 @@ extension _ProxyRuntime on DesktopProxy {
         _runningPolicyManifest != null && _coreSessionId != null;
     if (!policyReload) {
       if (launch != _vpnSession ||
-          _vpnPendingReplies.isNotEmpty ||
+          _vpnReplyOwed ||
           !before.settings.xrayTunEnabled ||
           // Legacy reload handles per-app routing edits only.
           jsonEncode(_runtimeSettings(candidate.settings)) ==
@@ -1432,7 +1435,7 @@ extension _ProxyRuntime on DesktopProxy {
         _process == launch &&
         launch == _vpnSession &&
         _coreReady == ready &&
-        _vpnPendingReplies.isEmpty &&
+        !_vpnReplyOwed &&
         _stopping == null &&
         (_state == 'connected' || _state == 'connecting' && _coreSwitched);
     if (!live() ||
@@ -2005,25 +2008,30 @@ extension _ProxyRuntime on DesktopProxy {
   Duration _inFlightReleaseWait() =>
       Duration(milliseconds: max(1, _helperExitGrace.inMilliseconds ~/ 4));
 
-  // Waits briefly for an in-flight runVPN/reloadVPN reply so explicit release
-  // can send stopVPN {release: true} over the live elevated session instead of
-  // reaping via stdin EOF (which keeps Block without VPN armed).
+  // Waits briefly for the in-flight replies so that stopVPN can follow over
+  // the live elevated session instead of reaping via stdin EOF, which keeps
+  // Block without VPN armed and costs the next start another prompt. [live]:
+  // only for the replies to live commands.
   Future<({bool timedOut, Duration elapsed})> _awaitInFlightVPNReply({
     DateTime? deadline,
+    bool live = false,
   }) async {
-    final inFlight = _activeVPNReply;
-    if (inFlight == null) return (timedOut: false, elapsed: Duration.zero);
+    final clock = Stopwatch();
     final limit = _remainingBudget(deadline, _inFlightReleaseWait());
-    if (limit <= Duration.zero) return (timedOut: true, elapsed: Duration.zero);
-    final clock = Stopwatch()..start();
-    try {
-      await inFlight.future.timeout(limit);
-      return (timedOut: false, elapsed: clock.elapsed);
-    } on TimeoutException {
-      return (timedOut: true, elapsed: clock.elapsed);
-    } on Object {
-      // An error reply or broken pipe already completed the in-flight call.
-      return (timedOut: false, elapsed: clock.elapsed);
+    for (;;) {
+      final inFlight = _vpnPendingReplies.where((p) => !p.timedOut).firstOrNull;
+      if (inFlight == null || live && inFlight.id == null)
+        return (timedOut: false, elapsed: clock.elapsed);
+      final left = limit - clock.elapsed;
+      if (left <= Duration.zero) return (timedOut: true, elapsed: clock.elapsed);
+      clock.start();
+      try {
+        await inFlight.completer.future.timeout(left);
+      } on TimeoutException {
+        return (timedOut: true, elapsed: clock.elapsed);
+      } on Object {
+        // An error reply or broken pipe already completed the in-flight call.
+      }
     }
   }
 
@@ -2048,12 +2056,14 @@ extension _ProxyRuntime on DesktopProxy {
         _catalog?.settings.blockWithoutVPN == true;
     var inFlightTimedOut = false;
     var inFlightElapsed = Duration.zero;
-    if (release &&
-        !hold &&
-        blockingSession &&
-        _hasActiveVPNReply &&
+    if (launch != null &&
+        launch == _vpnSession &&
+        (!_disposed || release) &&
         !_storageLost) {
-      final result = await _awaitInFlightVPNReply(deadline: deadline);
+      final result = await _awaitInFlightVPNReply(
+        deadline: deadline,
+        live: !release || hold || !blockingSession,
+      );
       inFlightTimedOut = result.timedOut;
       inFlightElapsed = result.elapsed;
     }
