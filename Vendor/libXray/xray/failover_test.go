@@ -1878,7 +1878,8 @@ func TestFailoverSilenceReapSparesPolicyGroupsDirectAndIdlePerAppSharingServer(t
 
 	// Owner-scoped policy reap of G1 closes ONLY G1 while G2 (sharing the exact same outbound
 	// handler "elarni-policy-client-b"!), Per-App, Direct, and Recovery A survive untouched.
-	if closed := ClosePolicyGroupConnections("elarni-policy-g1", "elarni-policy-client-b", 1); closed != 1 {
+	open := coreServer.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
+	if closed := open.ClosePolicyGroupConnections("elarni-policy-g1", "elarni-policy-client-b", 1); closed != 1 {
 		t.Fatalf("ClosePolicyGroupConnections(g1) = %d, want 1", closed)
 	}
 	g1Flow.ended()

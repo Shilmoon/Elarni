@@ -3,9 +3,7 @@
 package libXray
 
 import (
-	"encoding/json"
 	"errors"
-	"fmt"
 	"sync"
 	"syscall"
 
@@ -161,26 +159,6 @@ func ActiveCoreSessionID() string { return xray.ActiveCoreSessionID() }
 // ReloadRouting reloads routing rules and outbounds for a legacy non-policy session.
 // Policy-managed sessions and configs with policy markers fail closed.
 func ReloadRouting(configJSON string) error { return xray.ReloadRouting(configJSON) }
-
-// ReloadRoutingWithPolicy atomically reloads routing rules, outbounds, and the paired
-// PolicyManifest for the active policy session, returning the updated PolicyGroupsSnapshot JSON.
-func ReloadRoutingWithPolicy(configJSON, manifestJSON, session string, expectedRevision int64) (string, error) {
-	if expectedRevision < 0 {
-		return "", fmt.Errorf("%w: expectedRevision must be non-negative", xray.ErrPolicyInvalid)
-	}
-	if len(manifestJSON) > xray.MaxPolicyManifestBytes {
-		return "", fmt.Errorf("%w: %w: manifest exceeds %d bytes", xray.ErrPolicyInvalid, xray.ErrPolicyManifestOversized, xray.MaxPolicyManifestBytes)
-	}
-	snap, err := xray.ReloadRoutingWithPolicy(configJSON, json.RawMessage(manifestJSON), session, uint64(expectedRevision))
-	if err != nil {
-		return "", err
-	}
-	raw, err := json.Marshal(&snap)
-	if err != nil {
-		return "", err
-	}
-	return string(raw), nil
-}
 
 // SocketPathChanged reports that the default network moved: new sockets now
 // leave through another network, so the core moves its long-lived ones there.

@@ -99,13 +99,6 @@ func StartXrayFromJSON(configJSON string) (*core.Instance, error) {
 	return server, err
 }
 
-// StartXrayFromJSONWithPolicy validates manifestRaw against configJSON and installs the
-// verified policy groups into the core's router strictly before listeners start.
-func StartXrayFromJSONWithPolicy(configJSON string, manifestRaw json.RawMessage) (*core.Instance, *PolicySession, error) {
-	server, _, policy, err := startCore(configJSON, manifestRaw, true)
-	return server, policy, err
-}
-
 // startCore starts a core, with the rule sets its configuration holds for its backup servers
 // and, when hasManifest is true, the validated policy manifest installed before server.Start().
 func startCore(configJSON string, manifestRaw json.RawMessage, hasManifest bool) (_ *core.Instance, _ *ruleSets, _ *PolicySession, startErr error) {
@@ -227,9 +220,6 @@ func runXrayFromJSON(configJSON string, manifestRaw json.RawMessage, hasManifest
 		sessionID = newRandomSessionID()
 	}
 	scheduler := NewProbeScheduler(DefaultProbeSchedulerOptions(sessionID, internet.PathGeneration()))
-	if policy != nil {
-		policy.scheduler = scheduler
-	}
 	pathUnsub := internet.OnSocketPathChange(func() {
 		scheduler.NotifyNetworkChanged()
 		notifyPolicyFallbackNetworkChanged()
@@ -261,19 +251,6 @@ func ActiveCoreSessionID() string {
 		return ""
 	}
 	return coreSessionID
-}
-
-// ActiveProbeScheduler returns the running core's shared ProbeScheduler, or nil when stopped.
-func ActiveProbeScheduler() *ProbeScheduler {
-	coreServerMu.Lock()
-	defer coreServerMu.Unlock()
-	if coreServer == nil || !coreServer.IsHealthy() {
-		return nil
-	}
-	if coreProbeScheduler != nil && runningConfig != "" {
-		coreProbeScheduler.UpdateConfigDescriptorsVersioned(runningConfig, coreConfigSeq)
-	}
-	return coreProbeScheduler
 }
 
 // Get Xray State

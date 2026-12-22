@@ -257,11 +257,6 @@ func (s *ruleSets) setOf(member string) (set string, held bool) {
 	return "", !s.unheld[member]
 }
 
-// hasInstalled reports whether the named rule set was installed in this core.
-func (s *ruleSets) hasInstalled(name string) bool {
-	return s != nil && slices.Contains(s.installed, name)
-}
-
 // placeOf returns the configuration index of the installed rule set named name.
 func (s *ruleSets) placeOf(name string) (int, bool) {
 	if s == nil {

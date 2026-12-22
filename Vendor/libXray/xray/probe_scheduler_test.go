@@ -140,6 +140,53 @@ func (t *fakeProbeTimer) Stop() bool {
 	return wasActive
 }
 
+// ProbeSchedulerStats holds the scheduler counters the tests assert on.
+type ProbeSchedulerStats struct {
+	Queued, InFlight, DynamicWaiting, ActivePermits, CachedSamples int
+	NetworkGeneration                                              uint64
+}
+
+func (s *ProbeScheduler) Stats() ProbeSchedulerStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return ProbeSchedulerStats{s.totalQueued, s.globalInFlight, len(s.dynamicWaiters), len(s.permits), len(s.samples), s.netGen}
+}
+
+// ReserveExternal is ReserveProbeStart on a standalone scheduler, without a running core.
+func (s *ProbeScheduler) ReserveExternal(ctx context.Context, req ProbeReserveRequest) (ProbeReserveResponse, error) {
+	extraKeys, priority, ttl, maxQueueWait, err := validateProbeReserveRequest(req)
+	if err != nil {
+		return ProbeReserveResponse{}, err
+	}
+	desc, _ := s.OutboundDescriptor(req.Target.OutboundTag)
+	return s.reserveExternalResolved(ctx, req, req.Target.OutboundTag, desc.Keys, extraKeys, priority, ttl, maxQueueWait)
+}
+
+// RegisterTargetDescriptor installs one outbound descriptor without a core configuration.
+func (s *ProbeScheduler) RegisterTargetDescriptor(desc OutboundProbeDescriptor) {
+	desc.Keys, _ = normalizeInternalProbeKeys(desc.Keys)
+	s.descMu.Lock()
+	defer s.descMu.Unlock()
+	if s.descriptors == nil {
+		s.descriptors = make(map[string]OutboundProbeDescriptor)
+	}
+	s.descriptors[desc.Tag] = desc
+	if s.primaryTag == "" && !s.hasDefaultDesc {
+		s.primaryTag = desc.Tag
+	}
+}
+
+// MarkDialStart reports a dial to resolvedAddr as Xray-core's system dialer does.
+func (a ProbeAdmission) MarkDialStart(ctx context.Context, resolvedAddr string) error {
+	return a.DialObserver()(ctx, "", resolvedAddr)
+}
+
+func ActiveProbeScheduler() *ProbeScheduler {
+	coreServerMu.Lock()
+	defer coreServerMu.Unlock()
+	return coreProbeScheduler
+}
+
 func waitCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -454,7 +501,7 @@ func TestProbeSchedulerSharedResolvedIPAcrossDistinctHostnamesAndSNIs(t *testing
 			{"tag": "c2", "protocol": "vless", "settings": {"address": "beta.example", "port": 443, "id": "u2"}, "streamSettings": {"security": "tls", "tlsSettings": {"serverName": "sni-beta.example"}}}
 		]
 	}`
-	sched.UpdateConfigDescriptors(cfg)
+	sched.UpdateConfigDescriptorsVersioned(cfg, 0)
 	d1, ok1 := sched.OutboundDescriptor("c1")
 	d2, ok2 := sched.OutboundDescriptor("c2")
 	if !ok1 || !ok2 {
@@ -1244,12 +1291,8 @@ func TestPolicyProbeMemberHookUsesSharedSchedulerAndStallTransfer(t *testing.T) 
 	}
 	_, snapBefore := startPolicyFixture(t, cfg, manifest)
 
-	if ActivePolicySession().ProbeScheduler() == nil || ActivePolicySession().ProbeScheduler() != ActiveProbeScheduler() {
-		t.Fatal("PolicySession must expose the core's shared ProbeScheduler")
-	}
-
 	// 1. Ordinary probe succeeds and caches a fresh sample.
-	res1, err := ProbePolicyMember(context.Background(), PolicyMemberProbeRequest{
+	res1, err := probePolicyMember(context.Background(), nil, PolicyMemberProbeRequest{
 		GroupSlot:      0,
 		MemberSlot:     0,
 		TargetURL:      "http://probe.test/",
@@ -1258,12 +1301,12 @@ func TestPolicyProbeMemberHookUsesSharedSchedulerAndStallTransfer(t *testing.T) 
 		NetworkTimeout: 2 * time.Second,
 	})
 	if err != nil || res1.Outcome != ProbeOutcomeSuccess {
-		t.Fatalf("ordinary ProbePolicyMember = (%+v, %v), want Success", res1, err)
+		t.Fatalf("ordinary probePolicyMember = (%+v, %v), want Success", res1, err)
 	}
 
 	// 2. Second identical probe reuses fresh sample without hitting backend again.
 	beforeHits := backend.accepted.Load()
-	res2, err := ProbePolicyMember(context.Background(), PolicyMemberProbeRequest{
+	res2, err := probePolicyMember(context.Background(), nil, PolicyMemberProbeRequest{
 		GroupSlot:      0,
 		MemberSlot:     0,
 		TargetURL:      "http://probe.test/",
@@ -1277,7 +1320,7 @@ func TestPolicyProbeMemberHookUsesSharedSchedulerAndStallTransfer(t *testing.T) 
 
 	// 3. Transfer check (ProbeTypeTransfer) MUST NOT reuse ordinary probe sample and detects stall!
 	backend.frozen.Store(200)
-	trRes, err := ProbePolicyMember(context.Background(), PolicyMemberProbeRequest{
+	trRes, err := probePolicyMember(context.Background(), nil, PolicyMemberProbeRequest{
 		GroupSlot:      0,
 		MemberSlot:     0,
 		TargetURL:      "http://probe.test/big",
@@ -1290,7 +1333,7 @@ func TestPolicyProbeMemberHookUsesSharedSchedulerAndStallTransfer(t *testing.T) 
 		t.Fatalf("stall transfer check = (%+v, %v), want Stalled without sample reuse", trRes, err)
 	}
 
-	// 4. Verify ProbePolicyMember did NOT mutate group selections (no strategy ranking in PR 17!).
+	// 4. Verify probePolicyMember did NOT mutate group selections (no strategy ranking in PR 17!).
 	snapAfter, err := ReadPolicyGroups()
 	if err != nil {
 		t.Fatal(err)
@@ -1298,7 +1341,7 @@ func TestPolicyProbeMemberHookUsesSharedSchedulerAndStallTransfer(t *testing.T) 
 	bBefore, _ := json.Marshal(snapBefore)
 	bAfter, _ := json.Marshal(snapAfter)
 	if string(bBefore) != string(bAfter) {
-		t.Fatalf("ProbePolicyMember unexpectedly mutated policy group state:\nbefore=%s\nafter=%s", bBefore, bAfter)
+		t.Fatalf("probePolicyMember unexpectedly mutated policy group state:\nbefore=%s\nafter=%s", bBefore, bAfter)
 	}
 
 	// Verify socket path change advances the active core scheduler's generation.
@@ -1365,6 +1408,13 @@ func TestRunningCorePingAndTransferShareSchedulerSpacingAndCaps(t *testing.T) {
 	}
 	if elapsed < 450*time.Millisecond {
 		t.Fatalf("TransferRunningCore bypassed 500ms spacing after PingRunningCore: elapsed=%v", elapsed)
+	}
+
+	// Arbitrary/uninstalled target rejected.
+	if _, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
+		Session: sessID, Target: &ProbeReserveTarget{OutboundTag: "unknown-ob"},
+	}); !errors.Is(err, ErrPolicyInvalid) {
+		t.Fatalf("uninstalled target err = %v, want ErrPolicyInvalid", err)
 	}
 
 	// Immediately after TransferRunningCore, a zero-wait external reservation on 127.0.0.1 MUST hit queue timeout.
@@ -1679,7 +1729,7 @@ func TestProbeSchedulerResolvedAddressOverlapComplete(t *testing.T) {
 			SessionID: "sess-static-hosts", MaxGlobalConcurrency: 4, MaxPerKeyConcurrency: 2, MinKeySpacing: DefaultProbeKeySpacing, Clock: clock,
 		})
 		defer sched.Stop()
-		sched.UpdateConfigDescriptors(string(cfgRaw))
+		sched.UpdateConfigDescriptorsVersioned(string(cfgRaw), 0)
 
 		descFH, ok := sched.OutboundDescriptor("ob-fh")
 		if !ok || !slices.Contains(descFH.Keys, "198.51.100.77") {
@@ -1737,7 +1787,7 @@ func TestProbeSchedulerResolvedAddressOverlapComplete(t *testing.T) {
 		})
 		sched := NewProbeScheduler(ProbeSchedulerOptions{SessionID: "sess-many"})
 		defer sched.Stop()
-		sched.UpdateConfigDescriptors(string(cfgRaw))
+		sched.UpdateConfigDescriptorsVersioned(string(cfgRaw), 0)
 
 		desc, ok := sched.OutboundDescriptor("ob-many")
 		if !ok {
@@ -1897,15 +1947,15 @@ func TestPolicyProbeStaleMembershipDNSViewAndTransferStallTimeout(t *testing.T) 
 	_, snap1 := startPolicyFixture(t, cfg1, manifest1)
 
 	// (b) Authoritative DNSView invalidates cached sample reuse across Recovery rule-set switch.
-	res1, err := ProbePolicyMember(context.Background(), PolicyMemberProbeRequest{
+	res1, err := probePolicyMember(context.Background(), nil, PolicyMemberProbeRequest{
 		GroupSlot: 0, MemberSlot: 0, TargetURL: "http://probe.test/", ProbeType: ProbeTypeOrdinary,
 		DNSView: "caller-static-tag", NetworkTimeout: 2 * time.Second,
 	})
 	if err != nil || res1.Outcome != ProbeOutcomeSuccess || res1.ReusedSample {
-		t.Fatalf("first ProbePolicyMember = (%+v, %v), want fresh Success", res1, err)
+		t.Fatalf("first probePolicyMember = (%+v, %v), want fresh Success", res1, err)
 	}
 	hitsAfterFirst := backend.accepted.Load()
-	resCached, err := ProbePolicyMember(context.Background(), PolicyMemberProbeRequest{
+	resCached, err := probePolicyMember(context.Background(), nil, PolicyMemberProbeRequest{
 		GroupSlot: 0, MemberSlot: 0, TargetURL: "http://probe.test/", ProbeType: ProbeTypeOrdinary,
 		DNSView: "caller-static-tag", NetworkTimeout: 2 * time.Second,
 	})
@@ -1919,7 +1969,7 @@ func TestPolicyProbeStaleMembershipDNSViewAndTransferStallTimeout(t *testing.T) 
 	if _, err := routes.Select("elarni-failover", "backup-freedom", "alt-dns-set"); err != nil {
 		t.Fatalf("routes.Select(alt-dns-set) failed: %v", err)
 	}
-	resAfterSwitch, err := ProbePolicyMember(context.Background(), PolicyMemberProbeRequest{
+	resAfterSwitch, err := probePolicyMember(context.Background(), nil, PolicyMemberProbeRequest{
 		GroupSlot: 0, MemberSlot: 0, TargetURL: "http://probe.test/", ProbeType: ProbeTypeOrdinary,
 		DNSView: "caller-static-tag", NetworkTimeout: 2 * time.Second,
 	})
@@ -1930,7 +1980,7 @@ func TestPolicyProbeStaleMembershipDNSViewAndTransferStallTimeout(t *testing.T) 
 
 	// (c) Explicit short NetworkTimeout on ProbeTypeTransfer MUST NOT cut off a longer TransferLimits.Idle stall watchdog!
 	backend.frozen.Store(200)
-	trRes, err := ProbePolicyMember(context.Background(), PolicyMemberProbeRequest{
+	trRes, err := probePolicyMember(context.Background(), nil, PolicyMemberProbeRequest{
 		GroupSlot:      0,
 		MemberSlot:     0,
 		TargetURL:      "http://probe.test/big",
@@ -1967,7 +2017,7 @@ func TestPolicyProbeStaleMembershipDNSViewAndTransferStallTimeout(t *testing.T) 
 	hitsBeforeStale := backend.accepted.Load()
 	staleDone := make(chan ProbeResult, 1)
 	go func() {
-		r, rerr := ProbePolicyMember(context.Background(), PolicyMemberProbeRequest{
+		r, rerr := probePolicyMember(context.Background(), nil, PolicyMemberProbeRequest{
 			GroupSlot:      0,
 			MemberSlot:     0,
 			TargetURL:      "http://probe.test/stale",
@@ -2019,13 +2069,6 @@ func TestProbeSchedulerExternalPermitTargetBindingAndSecretFreeErrors(t *testing
 		Tag:  "installed-ob",
 		Keys: []string{"real-sni.example", "203.0.113.9"},
 	})
-
-	// Arbitrary/uninstalled target rejected.
-	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-target", Target: &ProbeReserveTarget{OutboundTag: "unknown-ob"},
-	}); !errors.Is(err, ErrPolicyInvalid) {
-		t.Fatalf("uninstalled target err = %v, want ErrPolicyInvalid", err)
-	}
 
 	// Installed target with omitted keys MUST still enforce real-sni.example and 203.0.113.9!
 	ttl := int64(5000)
@@ -2320,7 +2363,7 @@ func TestStopXrayDoesNotDeadlockWithInFlightCoalesciblePolicyProbe(t *testing.T)
 
 	probeDone := make(chan ProbeResult, 1)
 	go func() {
-		res, perr := ProbePolicyMember(context.Background(), PolicyMemberProbeRequest{
+		res, perr := probePolicyMember(context.Background(), nil, PolicyMemberProbeRequest{
 			GroupSlot:      0,
 			MemberSlot:     0,
 			TargetURL:      "http://probe.test/hang",
@@ -3529,7 +3572,7 @@ func TestProbeSchedulerVersionedDescriptorsIgnoreStaleConfigAndReserveAtomically
 	sessID := ActiveCoreSessionID()
 
 	// Simulate delayed callers attempting to republish older v1 config (both unversioned and lower version).
-	sched.UpdateConfigDescriptors(string(v1Raw))
+	sched.UpdateConfigDescriptorsVersioned(string(v1Raw), 0)
 	sched.UpdateConfigDescriptorsVersioned(string(v1Raw), 1)
 
 	// Descriptor for ob-v2 MUST remain intact with v2-sni.example and v2-host.local!

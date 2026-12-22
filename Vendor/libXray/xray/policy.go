@@ -356,12 +356,10 @@ type PolicySession struct {
 	groupsByBalancer map[string]int
 	memberTags       map[string]struct{}
 	ruleSlotByTag    map[string]int
-	ownersByTag      map[string][]PolicyOwner
 	revisions        map[uint64]*policyRevisionMap
 	revisionOrder    []uint64
 	replay           *policyReplayCache
 	manualChoices    map[string]string
-	scheduler        *ProbeScheduler
 }
 
 // corePolicy holds the running core's installed PolicySession under coreServerMu.
@@ -452,75 +450,6 @@ func (s *PolicySession) SessionID() string {
 	return s.sessionID
 }
 
-// ProbeScheduler returns the core-owned ProbeScheduler bound to this policy session, or nil.
-func (s *PolicySession) ProbeScheduler() *ProbeScheduler {
-	if s == nil {
-		return nil
-	}
-	return s.scheduler
-}
-
-func (s *PolicySession) Revision() uint64 {
-	if s == nil {
-		return 0
-	}
-	return s.manifest.Revision
-}
-
-func (s *PolicySession) BlockTag() string {
-	if s == nil {
-		return ""
-	}
-	return s.manifest.BlockTag
-}
-
-func (s *PolicySession) RequiresDefaultProxy() bool {
-	if s == nil {
-		return false
-	}
-	return s.manifest.RequiresDefaultProxy
-}
-
-func (s *PolicySession) Manifest() PolicyManifest {
-	if s == nil {
-		return PolicyManifest{}
-	}
-	return s.manifest.clone()
-}
-
-func (s *PolicySession) GroupBySlot(slot int) (PolicyGroup, bool) {
-	if s == nil || slot < 0 || slot >= len(s.manifest.Groups) {
-		return PolicyGroup{}, false
-	}
-	return s.manifest.Groups[slot].clone(), true
-}
-
-func (s *PolicySession) GroupByBalancer(balancer string) (PolicyGroup, bool) {
-	if s == nil {
-		return PolicyGroup{}, false
-	}
-	slot, ok := s.groupsByBalancer[balancer]
-	if !ok {
-		return PolicyGroup{}, false
-	}
-	return s.manifest.Groups[slot].clone(), true
-}
-
-func (s *PolicySession) RuleSlotByTag(ruleTag string) (int, bool) {
-	if s == nil {
-		return 0, false
-	}
-	slot, ok := s.ruleSlotByTag[ruleTag]
-	return slot, ok
-}
-
-func (s *PolicySession) OwnersByTag(tag string) []PolicyOwner {
-	if s == nil {
-		return nil
-	}
-	return slices.Clone(s.ownersByTag[tag])
-}
-
 // OwnsBalancer reports whether balancer is a managed policy balancer in this session.
 func (s *PolicySession) OwnsBalancer(balancer string) bool {
 	if s == nil {
@@ -543,24 +472,6 @@ func (s *PolicySession) OwnsOutbound(tag string) bool {
 	return ok
 }
 
-// GroupHasMemberTag reports whether memberTag is a declared member of the managed policy group
-// balancer in the currently installed manifest revision.
-func (s *PolicySession) GroupHasMemberTag(balancer, memberTag string) bool {
-	if s == nil || balancer == "" || memberTag == "" {
-		return false
-	}
-	slot, ok := s.groupsByBalancer[balancer]
-	if !ok {
-		return false
-	}
-	for _, m := range s.manifest.Groups[slot].Members {
-		if m.Tag == memberTag {
-			return true
-		}
-	}
-	return false
-}
-
 // revisionMap returns the immutable slot map for an installed revision of this session, or nil.
 func (s *PolicySession) revisionMap(revision uint64) (*policyRevisionMap, bool) {
 	if s == nil || s.revisions == nil {
@@ -575,9 +486,6 @@ func (s *PolicySession) revisionMap(revision uint64) (*policyRevisionMap, bool) 
 func (s *PolicySession) inheritRevisionHistory(prev *PolicySession) {
 	if s == nil {
 		return
-	}
-	if prev != nil && s.scheduler == nil {
-		s.scheduler = prev.scheduler
 	}
 	current := buildPolicyRevisionMap(s.manifest)
 	if prev == nil || len(prev.revisions) == 0 {
@@ -795,15 +703,11 @@ func newPolicySessionWithID(sessionID string, manifest *PolicyManifest, replay *
 			ruleSlotByTag[tag] = r.Slot
 		}
 	}
-	ownersByTag := make(map[string][]PolicyOwner, len(cloned.Owners))
-	for _, o := range cloned.Owners {
-		ownersByTag[o.Tag] = append(ownersByTag[o.Tag], o)
-	}
 	revMap := buildPolicyRevisionMap(cloned)
 	return &PolicySession{
 		sessionID: sessionID, manifest: cloned,
 		groupsByBalancer: groupsByBalancer, memberTags: memberTags,
-		ruleSlotByTag: ruleSlotByTag, ownersByTag: ownersByTag,
+		ruleSlotByTag: ruleSlotByTag,
 		revisions:     map[uint64]*policyRevisionMap{revMap.revision: revMap},
 		revisionOrder: []uint64{revMap.revision},
 		replay:        replay, manualChoices: manualChoices,
@@ -2519,13 +2423,10 @@ func activePolicyDNSViewLocked(server *core.Instance, pol *PolicySession, caller
 	return view
 }
 
-// ProbePolicyMember schedules an ordinary probe or 96,000-byte stall-confirmation transfer check
-// for an installed prepared policy group member through the core's shared ProbeScheduler.
-// It performs no strategy selection or ranking; callers evaluate the returned ProbeResult.
-func ProbePolicyMember(ctx context.Context, req PolicyMemberProbeRequest) (ProbeResult, error) {
-	return probePolicyMember(ctx, nil, req)
-}
-
+// probePolicyMember schedules an ordinary probe or 96,000-byte stall-confirmation transfer check
+// for an installed prepared policy group member through schedOverride, or the core's shared
+// ProbeScheduler when nil. It performs no strategy selection or ranking; callers evaluate the
+// returned ProbeResult.
 func probePolicyMember(ctx context.Context, schedOverride *ProbeScheduler, req PolicyMemberProbeRequest) (ProbeResult, error) {
 	if req.ProbeType == "" {
 		req.ProbeType = ProbeTypeOrdinary

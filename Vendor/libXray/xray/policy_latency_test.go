@@ -1329,8 +1329,11 @@ func TestPolicyLatencyStopNoGoroutineLeaksAndRecoveryIsolation(t *testing.T) {
 	}
 
 	// Stop latency controller directly (idempotent) and verify goroutine count returns to baseline.
-	StopPolicyLatency()
-	StopPolicyLatency()
+	coreServerMu.Lock()
+	controller := corePolicyLatency
+	coreServerMu.Unlock()
+	controller.stop()
+	controller.stop()
 	waitCondition(t, 2*time.Second, "latency goroutines exited", func() bool {
 		return runtime.NumGoroutine() <= baseGoroutines+4
 	})
@@ -2091,137 +2094,5 @@ func TestPolicyLatencyCompatibleReloadRespectsFailedMemberRetryBackoff(t *testin
 	clock.Advance(1 * time.Second)
 	waitCondition(t, 3*time.Second, "A re-probed at 30 s backoff expiry", func() bool {
 		return aProbes.Load() >= 2
-	})
-}
-
-// Round 1 Finding 7 (P2): StopPolicyLatency (and sibling StopPolicyFallback) MUST advance
-// PolicySequence and notify listeners while leaving group Generation unchanged.
-func TestPolicyLatencyStopAdvancesPolicySequenceWithoutChangingGeneration(t *testing.T) {
-	t.Run("StopPolicyLatency", func(t *testing.T) {
-		_, _, _, _, _, _, initial := startLatencyFixture(t)
-		clock := newFakeProbeClock(time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC))
-		sched := newFakeFallbackScheduler(t, clock, initial.Session)
-
-		var armed atomic.Bool
-		notified := make(chan struct{}, 4)
-		SetPolicyListener(func() {
-			if armed.Load() {
-				select {
-				case notified <- struct{}{}:
-				default:
-				}
-			}
-		})
-		t.Cleanup(func() { SetPolicyListener(nil) })
-
-		timings := testLatencyTimings(clock, sched)
-		timings.probeFunc = func(_ context.Context, _ int, memberSlot int, _ string, _ ProbeType, _ ProbePriority) (ProbeResult, error) {
-			lats := []time.Duration{50 * time.Millisecond, 90 * time.Millisecond, 120 * time.Millisecond}
-			return ProbeResult{Outcome: ProbeOutcomeSuccess, Latency: lats[memberSlot], CompletedAt: clock.Now()}, nil
-		}
-		if err := startPolicyLatency(PolicyLatencySpec{Targets: []FailoverTarget{{URL: "http://probe.test/generate_204"}}}, timings); err != nil {
-			t.Fatal(err)
-		}
-		readySnap := waitPolicyGroupState(t, 3*time.Second, 0, "ready on A with latency sample", func(g PolicyGroupStatus) bool {
-			return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0 && g.Members[0].LatencyMs != nil
-		})
-		waitLatencyGroupParked(t, clock, sched, "parked on A", nil)
-
-		seqBefore := readySnap.PolicySequence
-		genBefore := readySnap.Groups[0].Generation
-		armed.Store(true)
-
-		// Stopping the controller removes the overlay while the session remains running:
-		// PolicySequence MUST advance and listener MUST fire, while group Generation stays unchanged!
-		StopPolicyLatency()
-
-		afterSnap, err := ReadPolicyGroups()
-		if err != nil {
-			t.Fatalf("ReadPolicyGroups after StopPolicyLatency: %v", err)
-		}
-		if afterSnap.PolicySequence <= seqBefore {
-			t.Fatalf("StopPolicyLatency did not advance PolicySequence: before=%d after=%d", seqBefore, afterSnap.PolicySequence)
-		}
-		if afterSnap.Groups[0].Generation != genBefore {
-			t.Fatalf("StopPolicyLatency mutated group Generation: before=%d after=%d", genBefore, afterSnap.Groups[0].Generation)
-		}
-		if afterSnap.Groups[0].Members[0].LatencyMs != nil {
-			t.Fatalf("expected LatencyMs overlay cleared after StopPolicyLatency, got %v", *afterSnap.Groups[0].Members[0].LatencyMs)
-		}
-		select {
-		case <-notified:
-		case <-time.After(3 * time.Second):
-			t.Fatal("StopPolicyLatency did not notify policy listener")
-		}
-
-		// Second idempotent StopPolicyLatency MUST NOT spuriously advance PolicySequence.
-		seqAfterFirstStop := afterSnap.PolicySequence
-		StopPolicyLatency()
-		afterSecond, err := ReadPolicyGroups()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if afterSecond.PolicySequence != seqAfterFirstStop {
-			t.Fatalf("idempotent StopPolicyLatency advanced PolicySequence: %d -> %d", seqAfterFirstStop, afterSecond.PolicySequence)
-		}
-	})
-
-	t.Run("StopPolicyFallback", func(t *testing.T) {
-		t.Cleanup(func() { _ = StopXray() })
-		exitA := newFallbackTestExit(t, "fb-exit-A")
-		exitB := newFallbackTestExit(t, "fb-exit-B")
-		exitC := newFallbackTestExit(t, "fb-exit-C")
-		defaultObs := newFallbackTestExit(t, "fb-default-obs")
-		directObs := newFallbackTestExit(t, "fb-direct-obs")
-		cfg, manifest := makeOrderedFallbackFixture(freePort(t), exitA, exitB, exitC, defaultObs, directObs, 1)
-		_, initial := startPolicyFixture(t, cfg, manifest)
-		clock := newFakeProbeClock(time.Date(2026, 12, 16, 15, 5, 0, 0, time.UTC))
-		sched := newFakeFallbackScheduler(t, clock, initial.Session)
-
-		var armed atomic.Bool
-		notified := make(chan struct{}, 4)
-		SetPolicyListener(func() {
-			if armed.Load() {
-				select {
-				case notified <- struct{}{}:
-				default:
-				}
-			}
-		})
-		t.Cleanup(func() { SetPolicyListener(nil) })
-
-		timings := testFallbackTimings(clock, sched)
-		timings.probeFunc = func(_ context.Context, _ int, _ int, _ string, _ ProbeType, _ ProbePriority) (ProbeResult, error) {
-			return ProbeResult{Outcome: ProbeOutcomeSuccess, Latency: 25 * time.Millisecond, CompletedAt: clock.Now()}, nil
-		}
-		if err := startPolicyFallback(PolicyFallbackSpec{Targets: []FailoverTarget{{URL: "http://probe.test/generate_204"}}}, timings); err != nil {
-			t.Fatal(err)
-		}
-		readySnap := waitPolicyGroupState(t, 3*time.Second, 0, "fallback ready on A", func(g PolicyGroupStatus) bool {
-			return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0 && g.Members[0].LatencyMs != nil
-		})
-		waitFallbackGroupParked(t, clock, sched, "fallback parked on A", nil)
-
-		seqBefore := readySnap.PolicySequence
-		genBefore := readySnap.Groups[0].Generation
-		armed.Store(true)
-
-		StopPolicyFallback()
-
-		afterSnap, err := ReadPolicyGroups()
-		if err != nil {
-			t.Fatalf("ReadPolicyGroups after StopPolicyFallback: %v", err)
-		}
-		if afterSnap.PolicySequence <= seqBefore {
-			t.Fatalf("StopPolicyFallback did not advance PolicySequence: before=%d after=%d", seqBefore, afterSnap.PolicySequence)
-		}
-		if afterSnap.Groups[0].Generation != genBefore {
-			t.Fatalf("StopPolicyFallback mutated group Generation: before=%d after=%d", genBefore, afterSnap.Groups[0].Generation)
-		}
-		select {
-		case <-notified:
-		case <-time.After(3 * time.Second):
-			t.Fatal("StopPolicyFallback did not notify policy listener")
-		}
 	})
 }

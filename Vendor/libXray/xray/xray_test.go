@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/router"
-	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/routing"
 	"golang.org/x/net/proxy"
 )
@@ -289,25 +288,16 @@ func TestPolicyManifestInstalledBeforeListenersRoutesFirstPacket(t *testing.T) {
 		t.Fatalf("unexpected exit hits: exitA=%d exitB=%d, want 1/0", exitA.hits.Load(), exitB.hits.Load())
 	}
 
-	// Verify ActivePolicySession immutability and defensive copy guarantees.
+	// Verify the installed ActivePolicySession.
 	sess := ActivePolicySession()
-	if sess == nil || sess.SessionID() == "" || sess.Revision() != 42 || sess.BlockTag() != "elarni-policy-block" || !sess.RequiresDefaultProxy() {
+	if sess == nil || sess.SessionID() == "" || sess.manifest.Revision != 42 || sess.manifest.BlockTag != "elarni-policy-block" || !sess.manifest.RequiresDefaultProxy {
 		t.Fatalf("unexpected ActivePolicySession: %+v", sess)
 	}
-	mCopy := sess.Manifest()
-	mCopy.Groups[0].Balancer = "mutated"
-	if g, ok := sess.GroupBySlot(0); !ok || g.Balancer != "elarni-policy-select-ready" {
-		t.Fatalf("Manifest() copy mutated session: %+v", g)
+	if slot, ok := sess.groupsByBalancer["elarni-policy-urltest"]; !ok || slot != 3 {
+		t.Fatalf("groupsByBalancer lookup failed: %d %v", slot, ok)
 	}
-	if g, ok := sess.GroupByBalancer("elarni-policy-urltest"); !ok || g.Slot != 3 {
-		t.Fatalf("GroupByBalancer lookup failed: %+v %v", g, ok)
-	}
-	if slot, ok := sess.RuleSlotByTag("r-fallback"); !ok || slot != 2 {
-		t.Fatalf("RuleSlotByTag(r-fallback) = (%d, %v), want (2, true)", slot, ok)
-	}
-	owners := sess.OwnersByTag("elarni-policy-client-a")
-	if len(owners) != 3 {
-		t.Fatalf("OwnersByTag(client-a) = %+v, want 3 entries", owners)
+	if slot, ok := sess.ruleSlotByTag["r-fallback"]; !ok || slot != 2 {
+		t.Fatalf("ruleSlotByTag[r-fallback] = (%d, %v), want (2, true)", slot, ok)
 	}
 
 	if err := StopXray(); err != nil {
@@ -858,8 +848,7 @@ func TestPolicyPartialInstallCleanupAndRepeatedStartStopRace(t *testing.T) {
 					_ = GetXrayState()
 					if sess := ActivePolicySession(); sess != nil {
 						_ = sess.SessionID()
-						_ = sess.Revision()
-						_, _ = sess.GroupBySlot(0)
+						_ = sess.OwnsBalancer("elarni-policy-urltest")
 					}
 					_, _ = ReadRuleSets()
 					_, _ = ReadFailover()
@@ -884,7 +873,7 @@ func TestPolicyPartialInstallCleanupAndRepeatedStartStopRace(t *testing.T) {
 		if err := RunXrayFromJSONWithPolicy(string(cfgRaw), mRaw); err != nil {
 			t.Fatalf("cycle %d policy start failed: %v", i, err)
 		}
-		if sess := ActivePolicySession(); sess == nil || sess.Revision() != uint64(100+i) {
+		if sess := ActivePolicySession(); sess == nil || sess.manifest.Revision != uint64(100+i) {
 			t.Fatalf("cycle %d ActivePolicySession = %+v", i, sess)
 		}
 		if got, err := policyDialThroughSOCKS(socksPort, "selected.test", 3*time.Second); err != nil || got != "exit-A" {
@@ -907,20 +896,6 @@ func TestPolicyPartialInstallCleanupAndRepeatedStartStopRace(t *testing.T) {
 		if err := StopXray(); err != nil {
 			t.Fatalf("cycle %d legacy StopXray: %v", i, err)
 		}
-	}
-
-	// StartXrayFromJSONWithPolicy also returns a running *core.Instance and *PolicySession.
-	instCfg, instManifest := makePolicyFixture(freePort(t), exitA.port, exitB.port, freedomTrap.address)
-	instCfgRaw, _ := json.Marshal(instCfg)
-	instManifest["configDigest"] = policySHA256(string(instCfgRaw))
-	instManifestRaw, _ := json.Marshal(instManifest)
-	inst, sess, err := StartXrayFromJSONWithPolicy(string(instCfgRaw), instManifestRaw)
-	if err != nil || inst == nil || sess == nil {
-		t.Fatalf("StartXrayFromJSONWithPolicy = (%v, %v, %v)", inst, sess, err)
-	}
-	defer func(s *core.Instance) { _ = s.Close(); s.ForgetSystemDialer() }(inst)
-	if !inst.IsHealthy() || sess.Revision() != 42 {
-		t.Fatalf("unexpected standalone instance health=%v rev=%d", inst.IsHealthy(), sess.Revision())
 	}
 }
 
@@ -1085,7 +1060,7 @@ func TestPolicyStartFailoverRejectsPolicyCollisionsAndPreservesSession(t *testin
 			if !GetXrayState() {
 				t.Fatalf("core stopped after refusing %s", name)
 			}
-			if sess := ActivePolicySession(); sess == nil || sess.SessionID() != initialSess.SessionID() || sess.Revision() != initialSess.Revision() {
+			if sess := ActivePolicySession(); sess == nil || sess.SessionID() != initialSess.SessionID() || sess.manifest.Revision != initialSess.manifest.Revision {
 				t.Fatalf("policy session changed after refusing %s: got %+v", name, sess)
 			}
 			// Running policy routes must stay completely intact after refused Recovery startup.

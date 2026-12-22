@@ -808,7 +808,7 @@ func TestReloadRoutingWithPolicyAtomicRejectionsLeaveStateUntouched(t *testing.T
 
 	assertUntouched := func(t *testing.T, label string) {
 		t.Helper()
-		if sess := ActivePolicySession(); sess == nil || sess.SessionID() != initial.Session || sess.Revision() != 42 {
+		if sess := ActivePolicySession(); sess == nil || sess.SessionID() != initial.Session || sess.manifest.Revision != 42 {
 			t.Fatalf("%s mutated ActivePolicySession: %+v", label, sess)
 		}
 		snap, err := ReadPolicyGroups()
@@ -1442,7 +1442,7 @@ func TestRestoreFailoverSyncsPolicyConfigDigest(t *testing.T) {
 	afterRunning := runningConfig
 	coreServerMu.Unlock()
 	wantDigest := policySHA256(afterRunning)
-	if got := ActivePolicySession().Manifest().ConfigDigest; got != wantDigest {
+	if got := ActivePolicySession().manifest.ConfigDigest; got != wantDigest {
 		t.Fatalf("corePolicy.manifest.ConfigDigest = %q, want %q", got, wantDigest)
 	}
 
@@ -1556,7 +1556,7 @@ func TestReloadRoutingWithPolicyRestoringEqualAndNewerRevision(t *testing.T) {
 	if snap42.Revision != 42 || snap42.Groups[0].Active == nil || *snap42.Groups[0].Active != 1 {
 		t.Fatalf("equal-revision reopen disturbed policy state: %+v", snap42)
 	}
-	if got := ActivePolicySession().Manifest().ConfigDigest; got != policySHA256(cfg42Reopen) {
+	if got := ActivePolicySession().manifest.ConfigDigest; got != policySHA256(cfg42Reopen) {
 		t.Fatalf("ConfigDigest after equal-revision reopen = %q, want %q", got, policySHA256(cfg42Reopen))
 	}
 	status2 := waitFailover(t, "backup1-fo restored", func(s FailoverStatus) bool {

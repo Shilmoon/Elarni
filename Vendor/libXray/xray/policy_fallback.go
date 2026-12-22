@@ -248,27 +248,6 @@ func StartPolicyFallback(spec PolicyFallbackSpec) error {
 	return startPolicyFallback(spec, defaultPolicyFallbackTimings)
 }
 
-// StopPolicyFallback stops the active ordered fallback controller without disturbing
-// unrelated policy groups, Recovery, or open listeners.
-func StopPolicyFallback() {
-	notify := false
-	coreServerMu.Lock()
-	fb := corePolicyFallback
-	corePolicyFallback = nil
-	if fb != nil && coreServer == fb.server && coreServer != nil && coreServer.IsHealthy() &&
-		corePolicy != nil && corePolicy.sessionID == fb.sessionID && fb.routes != nil {
-		beforeSeq := fb.routes.PolicySequence()
-		if afterSnap, err := fb.routes.AdvancePolicySequence(); err == nil && afterSnap != nil && afterSnap.PolicySequence() != beforeSeq {
-			notify = true
-		}
-	}
-	coreServerMu.Unlock()
-	fb.stop()
-	if notify {
-		policyChanged()
-	}
-}
-
 // ActivePolicyHasStrategy reports whether the active running policy session has at least one
 // installed group with the given strategy.
 func ActivePolicyHasStrategy(strategy PolicyStrategy) bool {

@@ -19,8 +19,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dispatcher"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
 )
 
@@ -922,9 +925,9 @@ func TestPolicySwitchAndOwnerScopedHealthReapKeepOtherOwnersAlive(t *testing.T) 
 	_, initial := startPolicyFixture(t, cfg, manifest)
 
 	// Enable passive health tracking on the shared policy outbound handler before opening flows.
-	if _, ok := PolicyGroupHealthView("elarni-policy-g1", "elarni-policy-client-b", time.Time{}); !ok {
-		t.Fatal("PolicyGroupHealthView(g1, client-b) returned false")
-	}
+	manager := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	health := manager.GetHandler("elarni-policy-client-b").(*proxyman.Handler).Health()
+	g1Owner, g2Owner := proxyman.PolicyGroupHealthOwner("elarni-policy-g1"), proxyman.PolicyGroupHealthOwner("elarni-policy-g2")
 
 	gen := CurrentTunnelGeneration()
 	g1Flow := holdThroughSOCKS(t, socksPort, "g1.test")
@@ -959,21 +962,20 @@ func TestPolicySwitchAndOwnerScopedHealthReapKeepOtherOwnersAlive(t *testing.T) 
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		v1, ok1 := PolicyGroupHealthView("elarni-policy-g1", "elarni-policy-client-b", time.Time{})
-		if ok1 && !v1.Asked.IsZero() {
-			v2, ok2 := PolicyGroupHealthView("elarni-policy-g2", "elarni-policy-client-b", time.Time{})
-			if !ok2 || !v2.Asked.IsZero() {
-				t.Fatalf("G1 unanswered write leaked into G2 health view: ok=%v view=%+v", ok2, v2)
+		v1 := health.ViewOwner(g1Owner, time.Time{})
+		if !v1.Asked.IsZero() {
+			if v2 := health.ViewOwner(g2Owner, time.Time{}); !v2.Asked.IsZero() {
+				t.Fatalf("G1 unanswered write leaked into G2 health view: %+v", v2)
 			}
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for G1 unanswered write in PolicyGroupHealthView: ok=%v view=%+v", ok1, v1)
+			t.Fatalf("timed out waiting for G1 unanswered write in the health view: %+v", v1)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if closed := ClosePolicyGroupStalledConnections("elarni-policy-g1", "elarni-policy-client-b", time.Now().Add(time.Second), 0, false); closed != 1 {
-		t.Fatalf("ClosePolicyGroupStalledConnections(g1) = %d, want 1", closed)
+	if closed := health.CloseStalledOlderThanForOwner(g1Owner, time.Now().Add(time.Second), 0, false); closed != 1 {
+		t.Fatalf("CloseStalledOlderThanForOwner(g1) = %d, want 1", closed)
 	}
 	g1Flow.ended()
 	for name, flow := range map[string]*held{"g2Flow": g2Flow, "g1New": g1New, "directFlow": directFlow} {
@@ -983,13 +985,14 @@ func TestPolicySwitchAndOwnerScopedHealthReapKeepOtherOwnersAlive(t *testing.T) 
 	}
 
 	// Direct (freedom) traffic is classified as FlowOwnerDirect, never FlowOwnerFixed.
-	if closed := ClosePolicyOwnerConnections(routing.FlowOwnerFilter{Role: routing.FlowOwnerFixed}); closed != 0 {
+	open := coreServer.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
+	if closed := open.ClosePolicyOwnerConnections(routing.FlowOwnerFilter{Role: routing.FlowOwnerFixed}); closed != 0 {
 		t.Fatalf("ClosePolicyOwnerConnections(FlowOwnerFixed) closed %d connections, want 0 (must spare Direct)", closed)
 	}
 	if !directFlow.echoes() {
 		t.Fatal("Direct flow was unexpectedly closed by FlowOwnerFixed reap")
 	}
-	if closed := ClosePolicyOwnerConnections(routing.FlowOwnerFilter{Role: routing.FlowOwnerDirect}); closed != 1 {
+	if closed := open.ClosePolicyOwnerConnections(routing.FlowOwnerFilter{Role: routing.FlowOwnerDirect}); closed != 1 {
 		t.Fatalf("ClosePolicyOwnerConnections(FlowOwnerDirect) = %d, want 1", closed)
 	}
 	directFlow.ended()

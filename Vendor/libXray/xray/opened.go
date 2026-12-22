@@ -11,14 +11,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/xtls/xray-core/app/dispatcher"
-	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
 )
 
@@ -504,80 +501,4 @@ func portRange(text string) (ports [2]uint16, ok bool) {
 		return [2]uint16{}, false
 	}
 	return ports, true
-}
-
-// ClosePolicyGroupConnections ends currently open connections in the running core owned strictly
-// by managed policy group balancer (optionally restricted to memberTag and groupGeneration <=
-// maxGroupGen, where 0 means any generation). Connections owned by other policy groups, Direct,
-// Fixed, Per-App, or global Recovery are never closed, even when sharing an outbound tag.
-func ClosePolicyGroupConnections(balancer, memberTag string, maxGroupGen uint64) int {
-	coreServerMu.Lock()
-	server := coreServer
-	coreServerMu.Unlock()
-	if server == nil {
-		return 0
-	}
-	open, ok := server.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
-	if !ok || open == nil {
-		return 0
-	}
-	return open.ClosePolicyGroupConnections(balancer, memberTag, maxGroupGen)
-}
-
-// ClosePolicyOwnerConnections ends currently open connections in the running core whose
-// dispatch-time logical ownership matches filter. An empty filter closes nothing.
-func ClosePolicyOwnerConnections(filter routing.FlowOwnerFilter) int {
-	coreServerMu.Lock()
-	server := coreServer
-	coreServerMu.Unlock()
-	if server == nil {
-		return 0
-	}
-	open, ok := server.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
-	if !ok || open == nil {
-		return 0
-	}
-	return open.ClosePolicyOwnerConnections(filter)
-}
-
-// PolicyGroupHealthView returns passive outbound health observations attributed strictly to
-// managed policy group balancer on declared member memberTag. Calling this enables health tracking
-// on that member's outbound handler if not already active.
-func PolicyGroupHealthView(balancer, memberTag string, after time.Time) (proxyman.HealthView, bool) {
-	coreServerMu.Lock()
-	server, pol := coreServer, corePolicy
-	coreServerMu.Unlock()
-	if server == nil || pol == nil || !pol.GroupHasMemberTag(balancer, memberTag) {
-		return proxyman.HealthView{}, false
-	}
-	manager, ok := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	if !ok || manager == nil {
-		return proxyman.HealthView{}, false
-	}
-	handler, ok := manager.GetHandler(memberTag).(*proxyman.Handler)
-	if !ok || handler == nil {
-		return proxyman.HealthView{}, false
-	}
-	return handler.Health().ViewOwner(proxyman.PolicyGroupHealthOwner(balancer), after), true
-}
-
-// ClosePolicyGroupStalledConnections closes stalled (and optionally idle) physical outbound
-// connections on declared member memberTag owned strictly by managed policy group balancer,
-// leaving connections of any other policy group or owner sharing the handler untouched.
-func ClosePolicyGroupStalledConnections(balancer, memberTag string, now time.Time, olderThan time.Duration, idle bool) int {
-	coreServerMu.Lock()
-	server, pol := coreServer, corePolicy
-	coreServerMu.Unlock()
-	if server == nil || pol == nil || !pol.GroupHasMemberTag(balancer, memberTag) {
-		return 0
-	}
-	manager, ok := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	if !ok || manager == nil {
-		return 0
-	}
-	handler, ok := manager.GetHandler(memberTag).(*proxyman.Handler)
-	if !ok || handler == nil {
-		return 0
-	}
-	return handler.Health().CloseStalledOlderThanForOwner(proxyman.PolicyGroupHealthOwner(balancer), now, olderThan, idle)
 }

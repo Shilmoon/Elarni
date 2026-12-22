@@ -909,7 +909,6 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 	nextSession.inheritRevisionHistory(corePolicy)
 	nextSession.replay = corePolicy.replay
 	nextSession.manualChoices = corePolicy.manualChoices
-	nextSession.scheduler = corePolicy.scheduler
 	corePolicy = nextSession
 	coreConfigSeq++
 	runningConfig = configJSON

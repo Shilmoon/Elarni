@@ -1028,7 +1028,11 @@ func TestPolicyFallbackNonFailureProbeOutcomesSupplyNoFailureEvidence(t *testing
 		t.Fatalf("queue timeout evicted healthy active member A: %+v", afterQT.Groups[0])
 	}
 
-	StopPolicyFallback()
+	coreServerMu.Lock()
+	controller := corePolicyFallback
+	corePolicyFallback = nil
+	coreServerMu.Unlock()
+	controller.stop()
 
 	// Part B: Direct exercise of QueueTimeout, RateLimited, Cancelled, and Inconclusive outcomes
 	// via timings.probeFunc across active verification and higher-priority failback checks.
@@ -1499,7 +1503,7 @@ func TestStartPolicyFallbackValidationAndErrors(t *testing.T) {
 		}
 	}
 
-	// Valid start succeeds; duplicate start returns ErrPolicyFallbackRunning; StopPolicyFallback allows restart.
+	// Valid start succeeds; duplicate start returns ErrPolicyFallbackRunning.
 	validSpec := PolicyFallbackSpec{Targets: []FailoverTarget{{URL: "http://probe.test/generate_204"}}}
 	if err := StartPolicyFallback(validSpec); err != nil {
 		t.Fatalf("StartPolicyFallback valid spec failed: %v", err)
@@ -1509,10 +1513,6 @@ func TestStartPolicyFallbackValidationAndErrors(t *testing.T) {
 	}
 	if err := checkPolicyGroup(99); !errors.Is(err, ErrPolicyInvalid) {
 		t.Fatalf("CheckPolicyGroup oob = %v, want ErrPolicyInvalid", err)
-	}
-	StopPolicyFallback()
-	if err := StartPolicyFallback(validSpec); err != nil {
-		t.Fatalf("StartPolicyFallback after StopPolicyFallback failed: %v", err)
 	}
 }
 

@@ -176,27 +176,6 @@ func StartPolicyLatency(spec PolicyLatencySpec) error {
 	return startPolicyLatency(spec, defaultPolicyLatencyTimings)
 }
 
-// StopPolicyLatency stops the active latency selection controller without disturbing
-// unrelated policy groups, Recovery, or open listeners.
-func StopPolicyLatency() {
-	notify := false
-	coreServerMu.Lock()
-	lt := corePolicyLatency
-	corePolicyLatency = nil
-	if lt != nil && coreServer == lt.server && coreServer != nil && coreServer.IsHealthy() &&
-		corePolicy != nil && corePolicy.sessionID == lt.sessionID && lt.routes != nil {
-		beforeSeq := lt.routes.PolicySequence()
-		if afterSnap, err := lt.routes.AdvancePolicySequence(); err == nil && afterSnap != nil && afterSnap.PolicySequence() != beforeSeq {
-			notify = true
-		}
-	}
-	coreServerMu.Unlock()
-	lt.stop()
-	if notify {
-		policyChanged()
-	}
-}
-
 // ValidatePolicyLatencySpec validates probe target and transfer URLs before starting a controller.
 func ValidatePolicyLatencySpec(spec PolicyLatencySpec) error {
 	if err := validatePolicyFallbackSpec(PolicyFallbackSpec{Targets: spec.Targets, Transfers: spec.Transfers}); err != nil {

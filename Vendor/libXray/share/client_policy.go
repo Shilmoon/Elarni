@@ -36,13 +36,8 @@ func IsClientProxyProtocol(protocol string) bool {
 	return clientProxyProtocols[strings.ToLower(protocol)]
 }
 
-// DecodeStrictJSON decodes raw JSON bytes while rejecting duplicate, case-folded, or
-// Unicode-folded object keys, excessive nesting depth, and trailing tokens.
-func DecodeStrictJSON(raw []byte) (any, error) {
-	return decodeStrictJSON(raw)
-}
-
-// DecodeStrictJSONNumbers decodes raw JSON bytes like DecodeStrictJSON while preserving
+// DecodeStrictJSONNumbers decodes raw JSON bytes while rejecting duplicate, case-folded, or
+// Unicode-folded object keys, excessive nesting depth, and trailing tokens. It preserves
 // json.Number values for exact integer decoding.
 func DecodeStrictJSONNumbers(raw []byte) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))

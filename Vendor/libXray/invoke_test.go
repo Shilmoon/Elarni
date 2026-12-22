@@ -1149,8 +1149,8 @@ func TestInvokeRunXrayFromJSONWithPolicyManifestAndOptionalFailover(t *testing.T
 	if resp := call("runXrayFromJson", map[string]any{"configJSON": policyConfig, "policyManifest": validManifest, "failover": failoverSpec}); !resp.Success {
 		t.Fatalf("valid policyManifest + failover failed: %+v", resp)
 	}
-	if sess := xray.ActivePolicySession(); sess == nil || sess.Revision() != 12 {
-		t.Fatalf("unexpected ActivePolicySession: %+v", sess)
+	if snap, err := xray.ReadPolicyGroups(); err != nil || snap.Revision != 12 {
+		t.Fatalf("unexpected policy session: %+v, %v", snap, err)
 	}
 	if status, running := xray.ReadFailover(); !running || status.Active != "primary" {
 		t.Fatalf("expected optional failover running on primary, got (%+v, %v)", status, running)

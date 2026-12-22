@@ -257,7 +257,7 @@ type ProbeRequest struct {
 	// BypassCoalesce prevents joining an existing in-flight probe (implies BypassCache).
 	BypassCoalesce bool
 	// TrackDialStart, when true, holds intersecting-key spacing admission for subsequent probes
-	// until MarkDialStart / DialObserver fires immediately before the physical connect (or until
+	// until DialObserver fires immediately before the physical connect (or until
 	// the probe finishes), guaranteeing >= MinKeySpacing between actual physical dial starts even
 	// if the admitted goroutine is delayed before dialing.
 	TrackDialStart bool
@@ -275,17 +275,9 @@ type ProbeAdmission struct {
 	slot      *activeProbeSlot
 }
 
-// MarkDialStart records the actual physical dial start timestamp on the scheduler and enforces
-// per-key concurrency and minimum spacing for any dynamically resolved IP in resolvedAddr.
-func (a ProbeAdmission) MarkDialStart(ctx context.Context, resolvedAddr string) error {
-	if a.scheduler == nil || a.slot == nil {
-		return nil
-	}
-	return a.scheduler.markDialStart(ctx, a.slot, resolvedAddr)
-}
-
-// DialObserver returns a session.ProbeDialObserver wired to a.MarkDialStart for Xray-core's
-// system dialer, optionally invoking afterMark right after dial-start spacing is granted.
+// DialObserver returns a session.ProbeDialObserver for Xray-core's system dialer. It records the
+// actual physical dial start on the scheduler and enforces per-key concurrency and minimum spacing
+// for any dynamically resolved IP, then invokes the optional afterMark.
 func (a ProbeAdmission) DialObserver(afterMark ...func(address string)) session.ProbeDialObserver {
 	if a.scheduler == nil || a.slot == nil {
 		if len(afterMark) == 0 {
@@ -376,16 +368,6 @@ func DefaultProbeSchedulerOptions(sessionID string, netGen uint64) ProbeSchedule
 		InitialNetworkGeneration: netGen,
 		Clock:                    realProbeClock{},
 	}
-}
-
-// ProbeSchedulerStats exposes secret-free diagnostic counters for tests and observability.
-type ProbeSchedulerStats struct {
-	Queued            int
-	InFlight          int
-	DynamicWaiting    int
-	ActivePermits     int
-	CachedSamples     int
-	NetworkGeneration uint64
 }
 
 // ProbeReserveTarget identifies an installed core target bound to an external reservation.
@@ -725,12 +707,6 @@ func (s *ProbeScheduler) loop() {
 // Clock returns the scheduler's clock.
 func (s *ProbeScheduler) Clock() ProbeClock { return s.clock }
 
-// Now returns the current time on the scheduler's clock.
-func (s *ProbeScheduler) Now() time.Time { return s.clock.Now() }
-
-// SessionID returns the session ID bound to this scheduler.
-func (s *ProbeScheduler) SessionID() string { return s.opts.SessionID }
-
 // MinKeySpacing returns the configured minimum intersecting-key spacing.
 func (s *ProbeScheduler) MinKeySpacing() time.Duration { return s.opts.MinKeySpacing }
 
@@ -739,20 +715,6 @@ func (s *ProbeScheduler) NetworkGeneration() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.netGen
-}
-
-// Stats returns secret-free counts of queued, in-flight, permit, and cached entries.
-func (s *ProbeScheduler) Stats() ProbeSchedulerStats {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return ProbeSchedulerStats{
-		Queued:            s.totalQueued,
-		InFlight:          s.globalInFlight,
-		DynamicWaiting:    len(s.dynamicWaiters),
-		ActivePermits:     len(s.permits),
-		CachedSamples:     len(s.samples),
-		NetworkGeneration: s.netGen,
-	}
 }
 
 // Stop cancels all queued and in-flight probes, invalidates all external permits, stops the
@@ -786,12 +748,6 @@ func (s *ProbeScheduler) Stop() {
 	sessionCancel(ErrProbeSchedulerClosed)
 	<-s.loopDone
 	s.wg.Wait()
-}
-
-// Close aliases Stop so ProbeScheduler satisfies io.Closer-style teardown patterns.
-func (s *ProbeScheduler) Close() error {
-	s.Stop()
-	return nil
 }
 
 // NotifyNetworkChanged advances the network generation, cancels all queued and in-flight probes
@@ -1508,30 +1464,6 @@ func (s *ProbeScheduler) pruneSamplesLocked(now time.Time) {
 		kept = append(kept, key)
 	}
 	s.sampleOrder = kept
-}
-
-// ReserveExternal acquires an expiring start reservation on this scheduler participating in
-// the exact same 500 ms intersecting-key spacing, concurrency, priority, and cancellation rules.
-// External permits must bind to an installed target descriptor registered on this scheduler.
-func (s *ProbeScheduler) ReserveExternal(parent context.Context, req ProbeReserveRequest) (ProbeReserveResponse, error) {
-	if parent == nil {
-		parent = context.Background()
-	}
-	if err := parent.Err(); err != nil {
-		return ProbeReserveResponse{}, fmt.Errorf("%w: %w", ErrProbeCancelled, err)
-	}
-	extraKeys, priority, ttl, maxQueueWait, err := validateProbeReserveRequest(req)
-	if err != nil {
-		return ProbeReserveResponse{}, err
-	}
-	if req.Target == nil || req.Target.OutboundTag == "" {
-		return ProbeReserveResponse{}, fmt.Errorf("%w: reserveProbeStart target must reference an installed outboundTag", ErrPolicyInvalid)
-	}
-	desc, ok := s.OutboundDescriptor(req.Target.OutboundTag)
-	if !ok {
-		return ProbeReserveResponse{}, fmt.Errorf("%w: reserveProbeStart target is not installed", ErrPolicyInvalid)
-	}
-	return s.reserveExternalResolved(parent, req, req.Target.OutboundTag, desc.Keys, extraKeys, priority, ttl, maxQueueWait)
 }
 
 func (s *ProbeScheduler) reserveExternalResolved(
@@ -2523,13 +2455,6 @@ func NormalizeProbeKey(raw string) (string, bool) {
 	return s, true
 }
 
-func normalizeProbeKeysStrict(raw []string) ([]string, error) {
-	if len(raw) == 0 {
-		return nil, fmt.Errorf("%w: keys must not be empty", ErrPolicyInvalid)
-	}
-	return normalizeProbeKeysStrictOptional(raw)
-}
-
 func normalizeProbeKeysStrictOptional(raw []string) ([]string, error) {
 	if len(raw) == 0 {
 		return nil, nil
@@ -2969,13 +2894,6 @@ func ReleaseProbeStart(req ProbeReleaseRequest) (ProbeReleaseResponse, error) {
 	return sched.ReleaseExternal(req)
 }
 
-// UpdateConfigDescriptors refreshes the scheduler's in-memory outbound probe descriptors
-// for standalone schedulers. Once a versioned core config has been published via
-// UpdateConfigDescriptorsVersioned, unversioned calls cannot downgrade it.
-func (s *ProbeScheduler) UpdateConfigDescriptors(configJSON string) {
-	s.UpdateConfigDescriptorsVersioned(configJSON, 0)
-}
-
 // UpdateConfigDescriptorsVersioned refreshes the scheduler's in-memory outbound probe descriptors
 // with a monotonic version guard so delayed callers carrying older configs can never overwrite
 // newer descriptors.
@@ -3014,27 +2932,6 @@ func (s *ProbeScheduler) UpdateConfigDescriptorsVersioned(configJSON string, ver
 	s.defaultDesc = defaultDesc
 	s.hasDefaultDesc = hasDefaultDesc
 	s.descriptors = descs
-	s.descMu.Unlock()
-}
-
-// RegisterTargetDescriptor installs or updates one in-memory outbound descriptor on this scheduler.
-func (s *ProbeScheduler) RegisterTargetDescriptor(desc OutboundProbeDescriptor) {
-	if s == nil || desc.Tag == "" {
-		return
-	}
-	keys, _ := normalizeInternalProbeKeys(desc.Keys)
-	if len(keys) == 0 {
-		keys = []string{"outbound:" + strings.ToLower(desc.Tag)}
-	}
-	desc.Keys = keys
-	s.descMu.Lock()
-	if s.descriptors == nil {
-		s.descriptors = make(map[string]OutboundProbeDescriptor)
-	}
-	s.descriptors[desc.Tag] = desc
-	if s.primaryTag == "" && !s.hasDefaultDesc {
-		s.primaryTag = desc.Tag
-	}
 	s.descMu.Unlock()
 }
 
