@@ -56,10 +56,18 @@ func StartTestServer(t testing.TB) uint16 {
 	return startTestServerOn(t, "127.0.0.1:0")
 }
 
-// startTestServerOn runs the test server on the address listen ("[::1]:0": IPv6).
-func startTestServerOn(t testing.TB, listen string) uint16 {
+// StartTestServerBehind runs the server with its requests leaving through the SOCKS5 server
+// at the address socks.
+func StartTestServerBehind(t testing.TB, socks string) uint16 {
 	t.Helper()
-	command := exec.Command(Artifact(t, "examples/"+executable("shadowquic-test-server")), listen)
+	return startTestServerOn(t, "127.0.0.1:0", socks)
+}
+
+// startTestServerOn runs the test server on the address listen ("[::1]:0": IPv6), its requests
+// leaving directly or through a SOCKS5 server.
+func startTestServerOn(t testing.TB, listen string, socks ...string) uint16 {
+	t.Helper()
+	command := exec.Command(Artifact(t, "examples/"+executable("shadowquic-test-server")), append([]string{listen}, socks...)...)
 	input, err := command.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
