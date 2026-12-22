@@ -764,6 +764,7 @@ fn reply(operation: &str, payload: Value, raw: &[u8]) -> Result<ExecuteBody, Ref
                 raw,
                 payload,
                 "invalid policy routing overview payload",
+                false,
                 crate::routing_explain::routing_overview,
                 crate::routing_explain::routing_overview_policy,
             );
@@ -773,6 +774,7 @@ fn reply(operation: &str, payload: Value, raw: &[u8]) -> Result<ExecuteBody, Ref
                 raw,
                 payload,
                 "invalid policy routing check payload",
+                true,
                 crate::routing_explain::routing_check,
                 crate::routing_explain::routing_check_policy,
             );
@@ -1437,11 +1439,12 @@ fn policy_payload(
 }
 
 /// `routingOverview` and `routingCheck`: a payload with any policy field is a policy request, read
-/// strictly from [raw]; the rest are v1.
+/// strictly from [raw]; the rest are v1. Only a check has a target and network routes.
 fn explained_rules<V1, V1Reply, Policy, PolicyReply>(
     raw: &[u8],
     payload: Value,
     invalid_policy: &str,
+    check: bool,
     explain: fn(&V1) -> Result<V1Reply, crate::routing::RoutingError>,
     explain_policy: fn(&Policy) -> Result<PolicyReply, crate::routing_explain::PolicyExplainError>,
 ) -> Result<ExecuteBody, Refused>
@@ -1469,6 +1472,9 @@ where
     }
     let probe = policy_payload(raw, "invalid policy explain payload", "explanations")?;
     check_version(probe.get("policy"), "policy", ROUTING_POLICY_VERSION)?;
+    if check != probe.contains_key("target") || !check && probe.contains_key("routes") {
+        return Err(policy_invalid(invalid_policy));
+    }
     let request = strict(raw, policy_invalid(invalid_policy))?;
     explained(explain_policy(&request).map_err(|error| match error {
         PolicyExplainError::Policy(error) => policy_refused(error),
@@ -1604,6 +1610,9 @@ impl CompiledOutbound {
 impl CompileUriRequest {
     fn compile(self) -> Result<CompiledOutbound, Refused> {
         let policy_version = self.policy_version;
+        if self.routes.is_none() && self.routes_v2.is_none() {
+            return Err(routes_required(policy_version, INVALID_URI_PAYLOAD));
+        }
         check_routes(self.routes.as_ref(), self.routes_v2.as_ref(), &self.runtime)?;
         let parsed = parse_hy2_uri(&self.uri, self.authentication_ref, self.obfuscation_ref)
             .map_err(|error| {

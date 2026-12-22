@@ -3102,6 +3102,29 @@ fn ffi_policy_explain_version_negotiation_and_secret_rejection() {
         assert_eq!(resp["code"], "policy_invalid");
     }
 
+    // A target and network routes are a check's, which has a target before anything else is read.
+    for (operation, payload) in [
+        (
+            "routingOverview",
+            json!({"policyVersion": 1, "profile": base, "routes": null}),
+        ),
+        (
+            "routingOverview",
+            json!({"policyVersion": 1, "profile": base, "target": null}),
+        ),
+        (
+            "routingCheck",
+            json!({"policyVersion": 1, "profile": "bad"}),
+        ),
+    ] {
+        let (status, resp) = handle.call(operation, payload);
+        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{resp}");
+        assert_eq!(resp["code"], "policy_invalid");
+    }
+    let no_routes =
+        json!({"policyVersion": 1, "profile": base, "target": "mail.ru", "routes": null});
+    assert_eq!(handle.call("routingCheck", no_routes).0, ELARNI_STATUS_OK);
+
     // Duplicate JSON keys and positional arrays are rejected on policy payloads.
     let (status, _) = ffi_json(
         r#"{"schemaVersion":1,"operation":"routingCheck","payload":{"policyVersion":1,"policyVersion":1,"target":"mail.ru"}}"#.as_bytes(),

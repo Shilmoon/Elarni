@@ -1557,6 +1557,11 @@ fn ffi_compile_hy2_reports_parse_and_compile_errors_and_owned_config() {
     let (status, response) = ffi_json(&serde_json::to_vec(&request).unwrap());
     assert_eq!(status, ELARNI_STATUS_PARSE_ERROR);
     assert!(!response.unwrap().to_string().contains("fixture-auth"));
+    request["payload"].as_object_mut().unwrap().remove("routes");
+    assert_eq!(
+        ffi_json(&serde_json::to_vec(&request).unwrap()).0,
+        ELARNI_STATUS_INVALID_ARGUMENT
+    );
 }
 
 // A chained per-app server has a status of its own, which the apps word; every other compile

@@ -6134,9 +6134,6 @@ pub(crate) fn policy_overview(
 pub fn routing_overview_policy(
     request: &PolicyExplainRequest,
 ) -> Result<PolicyOverviewResponse, PolicyExplainError> {
-    if request.target.is_some() || request.routes.is_some() {
-        return Err(PolicyError::InvalidField("target").into());
-    }
     let prepared = PreparedPolicyExplain::build(request, false)?;
     policy_overview(prepared, &ProfileLists::open(&GEODATA, &request.files.0))
 }
