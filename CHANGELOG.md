@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- Windows, Linux: checking the servers at launch starts no core process per server when the routing maps unrelated host names.
 - For contributors: the Flutter tests run on the real `elarni-domain` library instead of Dart copies of its rules. `scripts/check-tests flutter` builds it.
 - For contributors: the checks workflow picks its jobs and their runners in `scripts/ci_plan.py`, tested by `scripts/ci_routing_test.py`, instead of shell inside `checks.yml`.
 - For contributors: the generated `lib/l10n/app_localizations*.dart` are no longer tracked. `flutter pub get` and `flutter build` write them from the `.arb` files; run `flutter gen-l10n` after an `.arb` change before a bare `flutter test` or `flutter analyze`, and after adding an `.arb` file before anything else.
