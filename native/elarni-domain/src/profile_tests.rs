@@ -13361,6 +13361,7 @@ mod endpoint_ownership_readiness_tests {
         );
         let mut tweaked = valid_auto.clone();
         tweaked["elarniGroups"][0]["toleranceMs"] = json!(100);
+        validate_elarni_groups(&tweaked, 1).unwrap();
         assert_ne!(
             node_identity(valid_auto.clone()),
             node_identity(tweaked.clone())

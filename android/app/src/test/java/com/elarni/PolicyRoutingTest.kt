@@ -383,8 +383,18 @@ class PolicyRoutingTest {
         assertEquals(1, health.pendingIdentityChanges)
         assertEquals(1, health.unavailableRules)
 
+        // A change made on another revision than the saved one is refused before anything is written.
+        assertEquals(PolicyRouting.ERR_REVISION_CONFLICT,
+            assertThrows(AppFailure::class.java) { Repository.advanceRevision(before, after, expected = 99L) }.code)
+        assertEquals(4L, after.revision)
+        // The saved catalog moves on; the tunnel stays on the one it runs until a change restarts it.
+        Repository.advanceRevision(before, after, expected = 4L)
+        val kept = Repository.withRevisions(AppState(JSONObject()), before, after, preserveLive = true, runsCandidate = false)
+        assertEquals(Triple(true, 4L, 5L), Triple(kept.usingPreviousConfig, kept.runningCatalogRevision, kept.pendingCatalogRevision))
+        val restarted = Repository.withRevisions(kept, after, after, preserveLive = false, runsCandidate = true)
+        assertEquals(Triple(false, 5L, 5L), Triple(restarted.usingPreviousConfig, restarted.runningCatalogRevision, restarted.pendingCatalogRevision))
+
         // Both refreshes stage the candidate under their own kind and source, then commit it alone.
-        after.data.put("revision", 5L)
         PolicyRouting.validateCatalogV2(after)
         for (kind in listOf(PolicyRouting.TransactionKind.MANUAL_REFRESH, PolicyRouting.TransactionKind.SCHEDULED_REFRESH)) {
             var committed: JSONObject? = null; var pending: JSONObject? = null

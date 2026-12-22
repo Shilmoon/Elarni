@@ -169,6 +169,19 @@ class Repository(private val app: ElarniApplication) {
         val expectedGroupGeneration: Long,
     )
     companion object {
+        /** Gives [candidate] the revision after [before]'s, or refuses a change made on another revision than the saved one. */
+        fun advanceRevision(before: Catalog, candidate: Catalog, expected: Long?) {
+            if (expected != null && before.revision != expected) throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
+            if (candidate.isV2) candidate.data.put("revision", maxOf(before.revision + 1L, candidate.revision))
+        }
+        /** The saved revision and the one the tunnel runs, once [candidate] is saved: a refresh that kept the tunnel leaves it on
+         *  the catalog it runs, and a change that needed no restart changes neither. */
+        fun withRevisions(state: AppState, before: Catalog, candidate: Catalog, preserveLive: Boolean, runsCandidate: Boolean) = state.copy(
+            usingPreviousConfig = preserveLive || !runsCandidate && state.usingPreviousConfig,
+            runningCatalogRevision = if (preserveLive) state.runningCatalogRevision.takeIf { it > 0L } ?: before.revision
+                else if (runsCandidate) candidate.revision else state.runningCatalogRevision,
+            pendingCatalogRevision = candidate.revision,
+        )
         /** Whether a start that failed waits for the network and tries again ([StartRetry]): boot and always-on, and a
          *  provider group's Connect, whose members' names may all have had no answer yet; not with recovery, which retries. */
         fun startWaits(untilOnline: Boolean, providerGroup: Boolean, recovery: Boolean, retryable: Boolean) =
@@ -1693,9 +1706,8 @@ class Repository(private val app: ElarniApplication) {
         expectedRevision: Long? = null, sourceId: String? = null): JSONObject {
         check(generation)
         val before = catalog
-        if (expectedRevision != null && before.revision != expectedRevision) throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
+        advanceRevision(before, candidate, expectedRevision)
         candidate.reconcileSelection()
-        if (candidate.isV2) candidate.data.put("revision", maxOf(before.revision + 1L, candidate.revision))
         candidate.validate()
         if (candidate.data.mapObject("automation").optBoolean("enabled")) {
             runCatching { Automation.validate(candidate.data.getJSONObject("automation"), candidate) }.onFailure { candidate.data.getJSONObject("automation").put("enabled", false) }
@@ -1822,13 +1834,10 @@ class Repository(private val app: ElarniApplication) {
         }
         val liveSnapAfter = if (engine.running) engine.policyGroupsSnapshot?.copy() else null
         mutable.update { value ->
-            value.copy(
+            withRevisions(value, before, candidate, preserveLive, runsCandidate = runtimeChanged || !wasRunning).copy(
                 pings = value.pings.filter { (id, result) -> current(id, result) },
                 exits = value.exits.filter { (id, result) -> current(id, result) },
-                usingPreviousConfig = if (preserveLive) true else if (runtimeChanged || !wasRunning) false else value.usingPreviousConfig,
                 policyRepairSummary = health.takeIf { it.hasIssues }?.toJson(),
-                runningCatalogRevision = if (preserveLive) value.runningCatalogRevision.takeIf { it > 0L } ?: before.revision else if (runtimeChanged || !wasRunning) candidate.revision else value.runningCatalogRevision,
-                pendingCatalogRevision = candidate.revision,
                 isPolicySession = engine.running && engine.isPolicySession,
                 installedPolicyRevision = if (engine.running) liveSnapAfter?.optLong("revision", value.installedPolicyRevision) ?: 0L else 0L,
                 policyGroupsSnapshot = liveSnapAfter,
