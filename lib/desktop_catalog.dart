@@ -3205,8 +3205,30 @@ final class DesktopCatalog {
       _ => const PolicyTarget(kind: 'unavailable', reason: 'missing'),
     };
 
+    // The decision is about the servers that a rule names and the members a
+    // group cannot go on without. Any other of [servers] keeps its place:
+    // reconcilePolicies leaves it out of its groups, and back in once shown.
+    final decided = <ServerRef>{
+      for (final profile in catalogList(impact['affectedProfiles']))
+        for (final rule in catalogList(profile['affectedRules']))
+          if (rule['server'] case final Map server)
+            ServerRef.fromMap(catalogMap(server)),
+    };
+    for (final affected in catalogList(impact['affectedGroups'])) {
+      if (affected['wouldBlockGroup'] != true) continue;
+      final group = PolicyGroup.fromMap(
+        policyGroups.firstWhere((g) => g['id'] == affected['groupId']),
+      );
+      decided.addAll([
+        for (final m in group.members)
+          if (affected['wouldEmptyGroup'] == true ||
+              m.id == group.selectedMemberId)
+            m.server,
+      ]);
+    }
+
     bool matchesServer(ServerRef candidate) =>
-        servers.contains(candidate) ||
+        decided.contains(candidate) ||
         (removedSubscriptionId != null &&
             candidate.subscriptionId == removedSubscriptionId);
 
