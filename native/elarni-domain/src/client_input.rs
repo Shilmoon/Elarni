@@ -292,8 +292,8 @@ fn decrypt_crypt1_link(link: &[u8]) -> Option<DecryptedCrypt1> {
         return None;
     }
     let cipher = Aes256Gcm::new_from_slice(&CRYPT1_KEY).ok()?;
-    let nonce = Nonce::from_slice(&wire[..CRYPT1_IV_LEN]);
-    let plaintext = cipher.decrypt(nonce, &wire[CRYPT1_IV_LEN..]).ok()?;
+    let nonce = Nonce::try_from(&wire[..CRYPT1_IV_LEN]).ok()?;
+    let plaintext = cipher.decrypt(&nonce, &wire[CRYPT1_IV_LEN..]).ok()?;
 
     // Go's encoding/json matches the two crypt1 field names case-insensitively.
     #[derive(Deserialize)]
