@@ -53,6 +53,67 @@ func receiveBufferMax(goos string) int {
 	return 2 << 20
 }
 
+// receiveBufferGrowth is how far above receiveBufferMax one buffer may grow, and what all of them may take above it
+// together. Elarni: gVisor offers half the buffer as the window, so 2 MiB stop one stream at 84 Mbit/s at 100 ms.
+// A fast download grows into this room and gives it back when its connection closes; the others keep to
+// receiveBufferMax, so many stalled downloads hold no more than the room above what they held before.
+func receiveBufferGrowth(goos string) (each, total int) {
+	if goos == "ios" {
+		return 3 << 20, 3 << 20
+	}
+	return 6 << 20, 12 << 20
+}
+
+// receiveRoom is the part of receiveBufferGrowth that no connection has taken. gVisor asks for the stack-wide limit
+// whenever a connection's buffer grows, so lowering it holds back the connections that have not grown yet.
+type receiveRoom struct {
+	stack      *stack.Stack
+	base, each int
+	mu         sync.Mutex
+	free       int
+}
+
+// take moves size bytes of the room to a connection, or back when size is negative, and sets the limit for the rest.
+func (r *receiveRoom) take(size int) {
+	r.free -= size
+	limit := r.base + max(0, min(r.each, r.free))
+	r.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpip.TCPReceiveBufferSizeRangeOption{
+		Min: tcp.MinBufferSize, Default: min(tcp.DefaultReceiveBufferSize, r.base), Max: limit})
+}
+
+// roomEndpoint counts how far a connection's receive buffer grew above the base.
+type roomEndpoint struct {
+	tcpip.Endpoint
+	room   *receiveRoom
+	taken  int  // under room.mu
+	closed bool // under room.mu
+}
+
+// ModerateRecvBuf is the only place where gVisor grows the buffer, which it never shrinks. No other connection grows
+// until this one's growth is off the room, so together they stay within it.
+func (e *roomEndpoint) ModerateRecvBuf(copied int) {
+	e.room.mu.Lock()
+	defer e.room.mu.Unlock()
+	if e.closed {
+		return
+	}
+	e.Endpoint.ModerateRecvBuf(copied)
+	if grown := int(e.SocketOptions().GetReceiveBufferSize()) - e.room.base - e.taken; grown > 0 {
+		e.taken += grown
+		e.room.take(grown)
+	}
+}
+
+func (e *roomEndpoint) Close() {
+	e.Endpoint.Close()
+	e.room.mu.Lock()
+	defer e.room.mu.Unlock()
+	if e.closed = true; e.taken > 0 {
+		e.room.take(-e.taken)
+		e.taken = 0
+	}
+}
+
 type netTun struct {
 	ep             *channel.Endpoint
 	stack          *stack.Stack
@@ -61,6 +122,8 @@ type netTun struct {
 	incomingPacket chan *buffer.View
 	closed         chan struct{}
 	nextPort       atomic.Uint32
+	room           *receiveRoom
+	openRoom       sync.Once
 	mtu            int
 	dnsServers     []netip.Addr
 	hasV4, hasV6   bool
@@ -93,6 +156,8 @@ func CreateNetTUN(localAddresses, dnsServers []netip.Addr, mtu int, handleLocal 
 	if tcpipErr := dev.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &receiveBuffer); tcpipErr != nil {
 		return nil, nil, nil, fmt.Errorf("could not set the TCP receive buffer: %v", tcpipErr)
 	}
+	each, total := receiveBufferGrowth(runtime.GOOS)
+	dev.room = &receiveRoom{stack: dev.stack, base: maxReceive, each: each, free: total}
 	dev.notifyHandle = dev.ep.AddNotify(dev)
 	tcpipErr = dev.stack.CreateNIC(1, dev.ep)
 	if tcpipErr != nil {
@@ -244,6 +309,12 @@ func (tun *netTun) BatchSize() int {
 // sing-box's WireGuard inbound) still held in TIME_WAIT; with no listener to pass the SYN to, it drops
 // it until TIME_WAIT ends, and the connection hung for up to 60 s.
 func (tun *netTun) DialContextTCPAddrPort(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
+	// The room is for the connections dialed here, which count it; a server's keep to the base.
+	tun.openRoom.Do(func() {
+		tun.room.mu.Lock()
+		defer tun.room.mu.Unlock()
+		tun.room.take(0)
+	})
 	fa, pn := convertToFullAddr(addr)
 	var wq waiter.Queue
 	ep, tcpipErr := tun.stack.NewEndpoint(tcp.ProtocolNumber, pn, &wq)
@@ -279,7 +350,7 @@ func (tun *netTun) DialContextTCPAddrPort(ctx context.Context, addr netip.AddrPo
 		ep.Close()
 		return nil, &net.OpError{Op: "connect", Net: "tcp", Addr: net.TCPAddrFromAddrPort(addr), Err: errors.New(tcpipErr.String())}
 	}
-	return gonet.NewTCPConn(&wq, ep), nil
+	return gonet.NewTCPConn(&wq, &roomEndpoint{Endpoint: ep, room: tun.room}), nil
 }
 
 func (tun *netTun) DialUDPAddrPort(laddr, raddr netip.AddrPort) (net.Conn, error) {

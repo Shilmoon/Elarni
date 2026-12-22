@@ -48,6 +48,8 @@ Version links compare each release with the preceding tag.
   no longer ends its association.
 - A UDP association closed before its first datagram is released; malformed SOCKS datagrams
   are dropped; large UDP payloads are no longer truncated.
+- The SOCKS inbound no longer passes the UDP address its client named on to the server: a server
+  whose own way out is a SOCKS server repeated it there, and that one dropped every datagram.
 - The SOCKS outbound treats a refused UDP association as an error, resolves through the
   configured resolver, and no longer panics on an unexpected reply or a missing password.
 - A second SunnyQUIC authentication on one connection no longer panics, and a user removed

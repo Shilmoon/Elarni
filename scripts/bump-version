@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Set the app's version everywhere it is written down.
+
+  scripts/bump-version 0.7.2        the new version, with the next build number (0.7.2+25 names the build too)
+  scripts/bump-version --check      fail when a file disagrees with pubspec.yaml
+
+pubspec.yaml is the source. The Android build, the core's User-Agent and update check, and the iPhone project
+cannot read it, so each keeps a copy. The changelog's Unreleased entries move under the new version, dated today.
+Nothing is written unless every file can be.
+"""
+import argparse
+import datetime
+from pathlib import Path
+import re
+import shutil
+import tempfile
+
+from release_support import ROOT, VERSION, VERSION_LINE, VERSION_PART
+
+PUBSPEC, CHANGELOG = 'pubspec.yaml', 'CHANGELOG.md'
+PROJECT = 'ios/Elarni/Elarni.xcodeproj/project.pbxproj'
+UNRELEASED = '\n## Unreleased\n'
+# Every copy: its file, its line with the value as the group, version or build number, and how many such lines the
+# file has, so that one written another way is an error rather than a stale copy nobody sees.
+COPIES = [
+    ('android/app/build.gradle.kts', r'versionName = "([^"\s]*)"', 'version', 1),
+    ('android/app/build.gradle.kts', r'versionCode = (\S*)', 'build', 1),
+    ('Vendor/libXray/share/subscription_fetch.go', r'const appVersion = "([^"\s]*)"', 'version', 1),
+    # Debug and Release of the app and its two extensions; the two test targets keep MARKETING_VERSION 1.0.
+    (PROJECT, r'MARKETING_VERSION = "?(?!1\.0"?;)([^";\n]*)"?;', 'version', 6),
+    (PROJECT, r'CURRENT_PROJECT_VERSION = "?([^";\n]*)"?;', 'build', 10),
+]
+
+
+def matches(texts, name, pattern, kind, count):
+    found = list(re.finditer(rf'^[ \t]*{pattern}[ \t]*$', texts[name], re.M))
+    if len(found) != count:
+        raise SystemExit(f'{name}: {len(found)} lines with a {kind}, scripts/bump-version expects {count}')
+    return found
+
+
+def current(texts):
+    match = VERSION_LINE.search(texts[PUBSPEC])
+    if not match:
+        raise SystemExit(f'{PUBSPEC}: no version like 0.7.2+24')
+    return match
+
+
+def disagreements(texts):
+    expected = dict(zip(('version', 'build'), current(texts)[1].split('+')))
+    return [f'{copy[0]}:{texts[copy[0]].count(chr(10), 0, match.start(1)) + 1}: {copy[2]} {match[1]}, '
+            f'{PUBSPEC} has {expected[copy[2]]}'
+            for copy in COPIES for match in matches(texts, *copy) if match[1] != expected[copy[2]]]
+
+
+def replace(text, found, value):
+    for match in reversed(found):
+        text = text[:match.start(1)] + value + text[match.end(1):]
+    return text
+
+
+def parts(text):
+    number, build = text.split('+')
+    return [int(part) for part in number.split('.')], int(build)
+
+
+def bumped(texts, new, today):
+    """The files' texts with the new version."""
+    old = current(texts)[1]
+    if '+' not in new:
+        new += f'+{parts(old)[1] + 1}'
+    if parts(new)[0] <= parts(old)[0] or parts(new)[1] <= parts(old)[1]:
+        raise SystemExit(f'{new} must raise both the version and the build number of {old}')
+    if wrong := disagreements(texts):
+        raise SystemExit('Fix these before a bump:\n' + '\n'.join(wrong))
+    if texts[CHANGELOG].count(UNRELEASED) != 1:
+        raise SystemExit(f'{CHANGELOG} needs exactly one "## Unreleased" heading')
+    values = dict(zip(('version', 'build'), new.split('+')))
+    result = dict(texts)
+    for copy in COPIES:
+        result[copy[0]] = replace(result[copy[0]], matches(result, *copy), values[copy[2]])
+    result[PUBSPEC] = replace(texts[PUBSPEC], [current(texts)], new)
+    result[CHANGELOG] = texts[CHANGELOG].replace(UNRELEASED, f'{UNRELEASED}\n## {values["version"]} - {today}\n')
+    if wrong := disagreements(result):
+        raise SystemExit('\n'.join(wrong))
+    return result
+
+
+def write(root, texts):
+    """All the files or none: every new text and a copy of every old file are on the disk before the first changes."""
+    with tempfile.TemporaryDirectory(prefix='.bump-version-', dir=root) as folder:
+        staged = [(root / name, Path(folder, f'{index}.new'), Path(folder, f'{index}.old'))
+                  for index, name in enumerate(texts)]
+        for (path, new, old), text in zip(staged, texts.values()):
+            new.write_text(text, encoding='utf-8')
+            shutil.copymode(path, new)
+            shutil.copy2(path, old)
+        changed = []
+        try:
+            for path, new, old in staged:
+                new.replace(path)
+                changed.append((path, old))
+        except BaseException:
+            for path, old in changed:
+                old.replace(path)
+            raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('version', nargs='?', help='the new version, as in 0.7.2')
+    parser.add_argument('--check', action='store_true')
+    parser.add_argument('--root', type=Path, default=ROOT, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.check == bool(args.version):
+        parser.error('give a new version or --check')
+    if args.version and not re.fullmatch(rf'{VERSION}(\+{VERSION_PART})?', args.version):
+        parser.error('the version looks like 0.7.2 or 0.7.2+24, with at most nine digits in a part')
+    names = dict.fromkeys([PUBSPEC, *(copy[0] for copy in COPIES), CHANGELOG])
+    texts = {name: (args.root / name).read_text(encoding='utf-8') for name in names}
+    if args.version:
+        texts = bumped(texts, args.version, datetime.date.today().isoformat())
+        write(args.root, texts)
+    elif wrong := disagreements(texts):
+        raise SystemExit('\n'.join(wrong))
+    print(current(texts)[1])
+
+
+if __name__ == '__main__':
+    main()

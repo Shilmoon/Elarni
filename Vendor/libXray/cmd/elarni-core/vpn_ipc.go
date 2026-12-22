@@ -44,6 +44,8 @@ type vpnReplyBase struct {
 	Lost     bool                 `json:"lost,omitempty"` // the tunnel ended without a stop; its elevated owner waits
 	// The tunnel's path generation (SocketPathChanged calls), sent when it changed and first by each tunnel.
 	PathGeneration *uint64 `json:"pathGeneration,omitempty"`
+	// The reply of a switch that took place: the core of another server runs the tunnel (switch.go).
+	Switched bool `json:"switched,omitempty"`
 }
 
 // marshalLinux emits the exact pre-refactor linuxReply JSON field order (including helperPid
@@ -61,6 +63,7 @@ func (b vpnReplyBase) marshalLinux(pid int, service string) ([]byte, error) {
 		Lost           bool                    `json:"lost,omitempty"`
 		PathGeneration *uint64                 `json:"pathGeneration,omitempty"`
 		Service        string                  `json:"service,omitempty"`
+		Switched       bool                    `json:"switched,omitempty"`
 	}{
 		Ready:          b.Ready,
 		Error:          b.Error,
@@ -73,6 +76,7 @@ func (b vpnReplyBase) marshalLinux(pid int, service string) ([]byte, error) {
 		Lost:           b.Lost,
 		PathGeneration: b.PathGeneration,
 		Service:        service,
+		Switched:       b.Switched,
 	})
 }
 
@@ -90,6 +94,7 @@ func (b vpnReplyBase) marshalWindows(systemDNS *string) ([]byte, error) {
 		Failover       *xray.FailoverStatus    `json:"failover,omitempty"`
 		PathGeneration *uint64                 `json:"pathGeneration,omitempty"`
 		SystemDNS      *string                 `json:"systemDNS,omitempty"`
+		Switched       bool                    `json:"switched,omitempty"`
 	}{
 		Ready:          b.Ready,
 		Adapter:        b.Adapter,
@@ -101,6 +106,7 @@ func (b vpnReplyBase) marshalWindows(systemDNS *string) ([]byte, error) {
 		Failover:       b.Failover,
 		PathGeneration: b.PathGeneration,
 		SystemDNS:      systemDNS,
+		Switched:       b.Switched,
 	})
 }
 

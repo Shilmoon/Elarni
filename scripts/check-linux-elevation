@@ -58,6 +58,9 @@ def isolated(core, user, protocol='vless', appimage=None):
         '<policy context="default"><allow user="*"/><allow own="*"/>'
         '<allow send_destination="*"/><allow receive_sender="*"/></policy></busconfig>')
     children=[]
+    # Ubuntu 22.04 keeps the daemon in the first place and reads .pkla files itself; from 24.04 on it is in the second,
+    # and the polkitd-pkla package reads them.
+    polkitd=next(path for path in ('/usr/libexec/polkitd','/usr/lib/polkit-1/polkitd') if Path(path).is_file())
     def spawn(command):
         child=subprocess.Popen(command,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         children.append(child);return child
@@ -103,7 +106,7 @@ def isolated(core, user, protocol='vless', appimage=None):
             policy.write_text('[Elarni isolated acceptance]\nIdentity=unix-user:'+user+
                 '\nAction=org.freedesktop.policykit.exec\nResultAny='+result+
                 '\nResultInactive='+result+'\nResultActive='+result+'\n')
-            authority=spawn(['/usr/libexec/polkitd','--no-debug'])
+            authority=spawn([polkitd,'--no-debug'])
             for _ in range(100):
                 ready=subprocess.run(['gdbus','call','--system','--dest','org.freedesktop.DBus',
                     '--object-path','/org/freedesktop/DBus','--method','org.freedesktop.DBus.NameHasOwner',

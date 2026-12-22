@@ -232,7 +232,8 @@ extension _HomePages on _ElarniHomeState {
     if (currentCheck && _health == 'checking') return l10n.checkingConnection;
     if (currentCheck && _health == 'unavailable')
       return l10n.connectionCheckUnavailable;
-    if (currentCheck && _healthAt != null) {
+    final unverified = currentCheck && _health == 'unverified';
+    if (currentCheck && !unverified && _healthAt != null) {
       final time = MaterialLocalizations.of(
         context,
       ).formatTimeOfDay(TimeOfDay.fromDateTime(_healthAt!));
@@ -262,7 +263,9 @@ extension _HomePages on _ElarniHomeState {
           _automation['healthNodeID'] == _runningNode?.id &&
           _automation['healthAgeSeconds'] is num &&
           (_automation['healthAgeSeconds']! as num) < 90) {
-        return l10n.latestAutomaticCheckPassed;
+        return _runningNode?.dnsTunnel == true
+            ? l10n.dnsTunnelNotVerified
+            : l10n.latestAutomaticCheckPassed;
       }
       if (const {
         'healthFailure',
@@ -278,10 +281,24 @@ extension _HomePages on _ElarniHomeState {
       if (status == 'replacing' || _automation['pendingRetry'] == true)
         return l10n.recoveryInProgress;
     }
+    if (unverified) return l10n.dnsTunnelNotVerified;
+    // Windows and Linux liveness names no outbound: it says nothing of a DNS
+    // tunnel. macOS checks one through its own outbound or not at all, and the
+    // window cannot tell which liveness it has, or why it has none.
+    if (_runningNode?.dnsTunnel == true &&
+        (_liveness == 'ok' || _liveness == null && !widget.desktopCore))
+      return l10n.dnsTunnelNotVerified;
     return _liveness == 'ok'
         ? l10n.trafficPassesThroughServer
         : l10n.connectionNotChecked;
   }
+
+  /// [node]'s transport summary: the DNS tunnel it is carried in, if any.
+  static String _transportSummary(SubscriptionNode node) => [
+    node.transport,
+    node.security,
+    if (node.dnsTunnel) l10n.dnsTunnel,
+  ].join(' · ');
 
   List<SubscriptionGroup> _displayGroups() => orderSubscriptionGroups(
     _subscriptions.subscriptions.where(
@@ -1873,6 +1890,7 @@ extension _HomePages on _ElarniHomeState {
     final exit = _exitResults[node.id]?.configurationRevision == node.revision
         ? _exitResults[node.id]
         : null;
+    final exitProblem = _exitProblems[node.id];
     final exitCountry = exit == null
         ? null
         : ServerLocation.fromCode(exit.exitCountry!);
@@ -2092,7 +2110,7 @@ extension _HomePages on _ElarniHomeState {
                                 Text(
                                   subscription
                                       ? group.name
-                                      : '${node.transport} · ${node.security}',
+                                      : _transportSummary(node),
                                   style: TextStyle(
                                     fontSize: 12,
                                     color: scheme.onSurfaceVariant,
@@ -2100,7 +2118,7 @@ extension _HomePages on _ElarniHomeState {
                                 ),
                                 if (exit != null ||
                                     _exitPending.contains(node.id) ||
-                                    _exitFailed.contains(node.id))
+                                    exitProblem?.revision == node.revision)
                                   Text(
                                     exit != null
                                         ? l10n.exitAt(
@@ -2114,6 +2132,8 @@ extension _HomePages on _ElarniHomeState {
                                           )
                                         : _exitPending.contains(node.id)
                                         ? l10n.checkingExit
+                                        : exitProblem?.refused == true
+                                        ? l10n.pingDnsTunnelUnsupported
                                         : l10n.exitCheckFailed,
                                     style: TextStyle(
                                       fontSize: 12,
@@ -2168,7 +2188,7 @@ extension _HomePages on _ElarniHomeState {
                             child: Tooltip(
                               message: node.isVPN
                                   ? [
-                                      '${node.protocol} · ${node.transport} · ${node.security}',
+                                      '${node.protocol} · ${_transportSummary(node)}',
                                       if (node.lastSuccessAt != null)
                                         _successDescription(node),
                                       if (result != null)

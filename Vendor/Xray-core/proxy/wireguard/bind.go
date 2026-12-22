@@ -16,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/retry"
+	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/net/ipv4"
 	"golang.zx2c4.com/wireguard/conn"
 )
@@ -39,20 +40,13 @@ func batchConn(c net.PacketConn) (*ipv4.PacketConn, *PacketCounterConnection) {
 	return nil, nil
 }
 
-// socketBuffer is what wireguard-go's own bind asks for. Elarni: the default UDP buffers (64 KiB on
-// Windows, 208 KiB on Linux, 768 KiB on macOS) overflowed when several streams arrived at once:
-// 8 downloads at 40 ms RTT lost thousands of datagrams and together ran slower than one.
-const socketBuffer = 7 << 20
-
+// enlargeBuffers: with the default UDP buffers 8 downloads at 40 ms RTT lost thousands of datagrams
+// and together ran slower than one (Elarni).
 func enlargeBuffers(c net.PacketConn) {
 	if counter, ok := c.(*PacketCounterConnection); ok {
 		c = counter.PacketConn
 	}
-	if udp, ok := c.(*net.UDPConn); ok {
-		_ = udp.SetReadBuffer(socketBuffer)
-		_ = udp.SetWriteBuffer(socketBuffer)
-		forceBuffers(udp)
-	}
+	internet.EnlargeUDPBuffers(c)
 }
 
 func newBatchMessages() []ipv4.Message {

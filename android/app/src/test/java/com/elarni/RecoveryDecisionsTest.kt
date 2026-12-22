@@ -90,7 +90,7 @@ class RecoveryDecisionsTest {
             }
         }
 
-        for (op in listOf("round", "observe", "recoveryOrder", "recoveryCandidates", "choose", "tcp443", "planEditor")) {
+        for (op in listOf("round", "observe", "recoveryOrder", "recoveryCandidates", "choose", "tcp443", "planEditor", "failoverPlan")) {
             assertTrue("Expected >= 3 cases for $op", (opCounts[op] ?: 0) >= 3)
         }
         assertTrue("Expected at least one Android Automation.choose replay case", chooseReplayed > 0)

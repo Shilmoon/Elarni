@@ -155,15 +155,20 @@ class ElarniApplication : Application() {
             }
             override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
                 val dns = dnsSignature(properties.dnsServers, properties.isPrivateDnsActive, properties.privateDnsServerName)
-                val (path, resolver) = synchronized(watch) { watch.link(network.networkHandle, linkSignature(properties)) to watch.dns(network.networkHandle, dns) }
+                val (path, resolver, firstLink) = synchronized(watch) {
+                    val had = watch.hasLink(network.networkHandle)
+                    val p = watch.link(network.networkHandle, linkSignature(properties))
+                    Triple(p, watch.dns(network.networkHandle, dns), !had && watch.hasLink(network.networkHandle))
+                }
+                val firstXdnsLink = !path && firstLink && repository.engine.endpoints?.resolvers()?.isNotEmpty() == true
                 // DNS changed (or the followed network delivered its first link properties after a move): the core's
                 // resolver takes the network's new servers, or the bootstrap server alone once Private DNS is on, right
                 // away, outside the repository's and runtime locks ([Engine.resolverLinkChanged]). Only DNS changed:
                 // the path stays, and the repository's pass updates Home's Private DNS notice.
                 if (resolver || repository.engine.followsResolver(network)) repository.scope.launch {
                     val updated = repository.engine.resolverLinkChanged(network)
-                    if (!path && (resolver || updated)) repository.networkChanged()
-                }
+                    if (!path && (resolver || updated || firstXdnsLink)) repository.networkChanged()
+                } else if (firstXdnsLink) repository.scope.launch { repository.networkChanged() }
                 if (path) changed(link = network)
             }
             override fun onLost(network: Network) { if (synchronized(watch) { watch.lost(network.networkHandle) }) changed(left = network) }

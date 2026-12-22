@@ -391,3 +391,21 @@ func FuzzXDNSCandidate(f *testing.F) {
 		}
 	})
 }
+
+// The running core asks which of its outbounds carry XDNS, by the grammar's own test: keys and
+// the type in any case, as Xray reads them, and an outbound without a tag under "".
+func TestXDNSCarrierTagsNamesTheCarriers(t *testing.T) {
+	const mask = `{"udp":[{"type":"XDNS","settings":{}}]}`
+	tags, err := XDNSCarrierTags([]byte(`{"OutBounds":[{"tag":"plain","protocol":"vless","streamSettings":{"finalmask":{"udp":[{"type":"salamander"}]}}},
+		{"TAG":"tunnel","protocol":"vless","StreamSettings":{"FinalMask":` + mask + `}},{"protocol":"vless","streamSettings":{"finalmask":` + mask + `}},
+		{"protocol":"freedom"}]}`))
+	if err != nil || len(tags) != 3 || tags["plain"] || !tags["tunnel"] || !tags[""] {
+		t.Fatalf("carriers %v, %v", tags, err)
+	}
+	if tags, err := XDNSCarrierTags([]byte(`{"outbounds":[{"tag":"direct","protocol":"freedom"}]}`)); err != nil || len(tags) != 1 || tags["direct"] {
+		t.Fatalf("a configuration without XDNS: %v, %v", tags, err)
+	}
+	if _, err := XDNSCarrierTags([]byte(`{"outbounds":[{"tag":"a","tag":"b"}]}`)); err == nil {
+		t.Fatal("a configuration that is not strict JSON was read")
+	}
+}

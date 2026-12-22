@@ -1,5 +1,6 @@
 """Verify check-server-cores cache SHA-256 rehashing and credential stripping from child subprocesses."""
 import hashlib
+import http.server
 import importlib.machinery
 import importlib.util
 import json
@@ -8,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -143,6 +145,74 @@ class ServerCoreCacheIntegrity(unittest.TestCase):
             self.assertTrue(record.is_file())
             loaded = mod.load_cached_record(record, temp_cache / 'Xray')
             self.assertEqual(loaded['tag'], 'v9.9.9')
+
+    def test_fetch_strips_authorization_on_cross_origin_redirect_and_keeps_same_origin(self):
+        mod = load_script()
+        seen = []
+
+        class TargetHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                auth = self.headers.get('Authorization')
+                seen.append(('target', self.path, auth))
+                if auth is not None:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'blob-bytes')
+
+            def log_message(self, *_args):
+                pass
+
+        target = http.server.HTTPServer(('127.0.0.1', 0), TargetHandler)
+        target_port = target.server_address[1]
+
+        class OriginHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                auth = self.headers.get('Authorization')
+                seen.append(('origin', self.path, auth))
+                if self.path == '/cross':
+                    self.send_response(307)
+                    self.send_header('Location', f'http://127.0.0.1:{target_port}/blob')
+                    self.end_headers()
+                elif self.path == '/same':
+                    self.send_response(307)
+                    self.send_header('Location', '/final')
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'same-origin')
+
+            def log_message(self, *_args):
+                pass
+
+        origin = http.server.HTTPServer(('127.0.0.1', 0), OriginHandler)
+        origin_port = origin.server_address[1]
+        threads = [
+            threading.Thread(target=target.serve_forever, daemon=True),
+            threading.Thread(target=origin.serve_forever, daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        try:
+            cross = mod.fetch(f'http://127.0.0.1:{origin_port}/cross', {'Authorization': 'Bearer secret'})
+            self.assertEqual(cross, b'blob-bytes')
+            same = mod.fetch(f'http://127.0.0.1:{origin_port}/same', {'Authorization': 'Bearer secret'})
+            self.assertEqual(same, b'same-origin')
+        finally:
+            origin.shutdown()
+            target.shutdown()
+            origin.server_close()
+            target.server_close()
+
+        self.assertEqual(seen, [
+            ('origin', '/cross', 'Bearer secret'),
+            ('target', '/blob', None),
+            ('origin', '/same', 'Bearer secret'),
+            ('origin', '/final', 'Bearer secret'),
+        ])
 
 
 if __name__ == '__main__':

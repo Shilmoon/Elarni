@@ -20,9 +20,9 @@ A pull request that changes only one platform's own folder (`android/`, `ios/`, 
 `windows/`, `linux/`) runs only the CI jobs it can affect; the list is `PLATFORM_JOBS` in
 `scripts/check-changed`. Any other code runs every job, and so does every commit on `main`.
 
-CI runs on these self-hosted runners, picked by the `changes` job of `checks.yml` from one list of the
-runners, idle, busy or offline (read with the `RUNNER_HEALTH_TOKEN` secret; without it, or when the list cannot
-be read, each job takes its fallback runner):
+CI runs on these self-hosted runners, picked by the `changes` job of `checks.yml` (the rules are in
+`scripts/ci_plan.py`) from one list of the runners, idle, busy or offline (read with the `RUNNER_HEALTH_TOKEN`
+secret; without it, or when the list cannot be read, each job takes its fallback runner):
 
 | Runner | Labels | Takes |
 |---|---|---|
@@ -36,7 +36,7 @@ A pull request does not join a long queue. The `changes` job counts the jobs tha
 the other unfinished runs, and sends a part to a GitHub-hosted runner when at least this many wait: 4 for the Linux
 checks, the Linux release and the macOS release, 7 for the Swift and iPhone part, 2 for the Windows pool, 1 for the VM
 alone. The Apple parts stay on the Mac while 2 or more jobs wait for hosted macOS runners. `main` and manual runs keep
-their runners. The step's log lists the runners and the queue it saw.
+their runners. The step's log lists the runners and, on a pull request, the queue it saw.
 
 Pull requests from forks, and runs with the repository variable `ELARNI_HOSTED=true`, use only GitHub-hosted
 runners. A fork's run needs approval, and its own workflow file runs: check that it leaves `.github/` alone first.
@@ -126,6 +126,34 @@ with a `stub-zone` for `t.example.com.` at `127.0.0.1@25353` on port 25354, and 
 second implementation, such as `dnsmasq --server=/t.example.com/127.0.0.1#25353`,
 on port 25355. Use only resolvers you run or are allowed to load.
 
+### XDNS panel replay (pending)
+
+`Vendor/libXray/share/xdns_panels_test.go` replays provider responses from
+`testdata/xdns_panels.json` through `ImportFeedProfiles` and
+`ReadProviderReply`. It checks conventional nodes including plain mKCP,
+notices, routing and the name of every skipped XDNS member. URI feeds also
+run in Base64. Each template has its own refusal and link round-trip checks.
+Only the synthetic JSON member marked `"paired": true` requires a matching
+link in the synthetic URI feed. Independent captures do not need a companion
+feed. All examples so far are synthetic.
+
+To add a real capture, on a panel you run at a pinned release with a test user:
+
+1. Fetch the subscription with the Elarni User-Agent, then with another one to
+   check that the conventional response leaves XDNS out:
+   `curl -sS -D headers.txt -o body.txt -A 'Elarni/<version> (Xray; Linux)' "$SUB_URL"`.
+2. Sanitize a copy. Replace UUIDs with `00000000-0000-4000-8000-00000000000N`,
+   addresses with 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 or
+   2001:db8::/32, names with `example.com` or `example.net` names, and routing
+   payloads with placeholders. Keep field names, order, number spellings, unknown
+   fields and the `fm` escaping. Keep the subscription URL and its tokens out.
+3. Add it as a template with `"source": "captured"`, the panel and release in its
+   name, the header names in lowercase, and expectations taken from
+   `docs/PROVIDERS.md`, not from what the code returns.
+4. Run `go test -count=1 -run '^TestXDNSPanelTemplate' ./Vendor/libXray/share`.
+
+A capture shows what one renderer release sends; it qualifies nothing alone.
+
 ## TUIC fixture
 
 TUIC checks need a pinned sing-box server at `.build/tuic/tools/sing-box` (or
@@ -154,6 +182,11 @@ next to it; a core built by hand has no ShadowQUIC in its elevated helper.
 
 These change routes, DNS or adapters. Run them only on a test machine without
 another VPN, against a release build.
+
+`.github/workflows/vpn-acceptance.yml` runs the Linux checks, but for `check-linux-desktop`, and the
+Windows one on GitHub-hosted runners: on the packages of every release build, on pull requests that change
+the tunnel's helper or these checks, and by hand for a branch
+(`gh workflow run vpn-acceptance.yml --ref <branch>`).
 
 Beside another VPN nothing here runs: [OTHER_VPNS.md](OTHER_VPNS.md) says what was measured by
 hand, with a second VPN (Tailscale, WireGuard, OpenVPN) started before and after Elarni on a

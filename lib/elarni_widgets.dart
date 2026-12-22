@@ -1336,6 +1336,200 @@ class ElarniSettings extends StatelessWidget {
   }
 }
 
+/// A scrolling page: its title row, then its rows. As the shell and the
+/// settings, a narrow window keeps its width for content.
+class ElarniPageList extends StatelessWidget {
+  const ElarniPageList(
+    this.listKey,
+    this.title,
+    this.children, {
+    required this.narrowPage,
+    this.action,
+    this.caption,
+    this.controller,
+    this.bottom,
+    super.key,
+  });
+
+  /// Names the list itself: another page's list starts at its own top.
+  final String listKey;
+  final String? title;
+  final List<Widget> children;
+  final bool narrowPage;
+  final Widget? action;
+  final String? caption;
+  final ScrollController? controller;
+
+  /// Pinned under the list across the pane, on screen at any scroll offset.
+  final Widget? bottom;
+
+  @override
+  Widget build(BuildContext context) => Material(
+    color: Theme.of(context).colorScheme.surfaceContainerLow,
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Expanded(
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: elarniPageMaxWidth),
+              child: ListView(
+                key: ValueKey(listKey),
+                controller: controller,
+                padding: EdgeInsets.all(narrowPage ? 16 : 24),
+                children: [
+                  if (title case final title?)
+                    Row(
+                      // The action sits by the title, not by the caption under it.
+                      crossAxisAlignment: caption == null
+                          ? CrossAxisAlignment.center
+                          : CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(title, style: elarniTitleStyle(context)),
+                              if (caption case final caption?)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 2),
+                                  child: Text(
+                                    caption,
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      color: Theme.of(
+                                        context,
+                                      ).colorScheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                        ?action,
+                      ],
+                    ),
+                  if (title != null)
+                    SizedBox(height: caption == null ? 20 : 16),
+                  for (final child in children)
+                    if (child is Card)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: child,
+                      )
+                    else
+                      child,
+                ],
+              ),
+            ),
+          ),
+        ),
+        ?bottom,
+      ],
+    ),
+  );
+}
+
+/// A message over the page, with a button for it when it has one.
+class ElarniMessageBanner extends StatelessWidget {
+  const ElarniMessageBanner({
+    required this.message,
+    required this.onDismiss,
+    this.actionLabel,
+    this.onAction,
+    super.key,
+  });
+
+  final String message;
+  final String? actionLabel;
+  final VoidCallback? onAction;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) => Align(
+    alignment: Alignment.topCenter,
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 420),
+      child: Material(
+        color: Theme.of(context).colorScheme.surfaceContainerLow,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: BorderSide(color: Theme.of(context).colorScheme.outlineVariant),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 4, 8),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final action = actionLabel;
+              var stackAction = false;
+              if (action != null) {
+                final painter = TextPainter(
+                  text: TextSpan(
+                    text: action,
+                    style: Theme.of(context).textTheme.labelLarge,
+                  ),
+                  maxLines: 1,
+                  textDirection: Directionality.of(context),
+                  textScaler: MediaQuery.textScalerOf(context),
+                )..layout();
+                stackAction = painter.width + 24 > constraints.maxWidth * 0.25;
+                painter.dispose();
+              }
+              final message = Semantics(
+                liveRegion: true,
+                child: Text(this.message),
+              );
+              final actionButton = action == null
+                  ? null
+                  : TextButton(onPressed: onAction, child: Text(action));
+              final dismiss = IconButton(
+                tooltip: l10n.dismissMessage,
+                icon: const Icon(CupertinoIcons.xmark, size: 18),
+                onPressed: onDismiss,
+              );
+              if (stackAction && actionButton != null) {
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                          child: Padding(
+                            padding: const EdgeInsets.only(top: 6),
+                            child: message,
+                          ),
+                        ),
+                        dismiss,
+                      ],
+                    ),
+                    Align(
+                      alignment: AlignmentDirectional.centerEnd,
+                      child: Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: actionButton,
+                      ),
+                    ),
+                  ],
+                );
+              }
+              return Row(
+                children: [
+                  Expanded(child: message),
+                  if (actionButton != null) actionButton,
+                  dismiss,
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 class ElarniShell extends StatelessWidget {
   const ElarniShell({
     required this.page,

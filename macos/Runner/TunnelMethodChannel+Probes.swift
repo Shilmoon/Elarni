@@ -260,19 +260,11 @@ extension TunnelMethodChannel {
     return result
   }
   nonisolated private static func outboundEndpoint(_ outbound: [String: Any], requireTCP: Bool = false) throws -> (host: String, port: UInt16) {
-    let config = outbound["outbounds"] == nil ? ["outbounds": [outbound]] : outbound
-    let manifest = try RoutingDomainDecoder.request("profileEndpoints", payload: ["config": config])
-    guard let endpoints = manifest["endpoints"] as? [[String: Any]],
-          let endpoint = endpoints.first(where: { $0["physical"] as? Bool == true }),
-          let host = endpoint["host"] as? String,
-          let port = (endpoint["port"] as? NSNumber)?.intValue,
-          !host.isEmpty, (1...65_535).contains(port) else {
-      throw RunnerTunnelError.pingFailure
+    switch directProbeTarget(outbound: outbound, tcp: requireTCP) {
+    case let .endpoint(host, port): return (host, port)
+    case .unsupported: throw RunnerTunnelError.unsupportedPingMethod
+    case .invalid: throw RunnerTunnelError.pingFailure
     }
-    if requireTCP && endpoint["supportsTcpProbe"] as? Bool != true {
-      throw RunnerTunnelError.unsupportedPingMethod
-    }
-    return (host, UInt16(port))
   }
   @MainActor
   private func measureICMP(host: String, timeout: Int, preferredIP: String) async throws -> Int {
@@ -357,16 +349,14 @@ extension TunnelMethodChannel {
     return (profile ? "compileProfile" : "compileOutbound", payload)
   }
 
-  /// The request the window's previews compile a server with under the saved settings; directSourcesRequest adds
+  /// The request the window's previews compile a server with under the saved `settings`; directSourcesRequest adds
   /// what only the extension passes.
-  func tunnelCompilePayload(outbound: [String: Any], routes: [String: Any]?, preference: String?,
-                            store: SubscriptionStore) throws -> (operation: String, payload: [String: Any], settings: AppTunnelSettings) {
-    let settings = settingsStore.current.applyingIPPreference(preference)
+  static func tunnelCompilePayload(outbound: [String: Any], routes: [String: Any]?, preference: String?, settings saved: AppTunnelSettings,
+                                   credentials: (String) throws -> [String: String]) throws -> (operation: String, payload: [String: Any], settings: AppTunnelSettings) {
+    let settings = saved.applyingIPPreference(preference)
     var runtime = settings.compilerRuntime
-    if settings.inboundAuthEnabled, let ref = settings.inboundCredentialRef {
-      runtime["inboundAuth"] = try store.inboundCredentials(ref: ref)
-    }
-    let request = Self.compilePayload(outbound: outbound, socksPort: settings.socksPort, routes: routes,
+    if settings.inboundAuthEnabled, let ref = settings.inboundCredentialRef { runtime["inboundAuth"] = try credentials(ref) }
+    let request = compilePayload(outbound: outbound, socksPort: settings.socksPort, routes: routes,
       runtime: runtime, profilePreferredIP: settings.profilePreferredIP,
       packetBackend: settings.xrayTunEnabled ? "xrayTun" : "nativeTun2Proxy")
     return (request.operation, request.payload, settings)
@@ -378,8 +368,9 @@ extension TunnelMethodChannel {
   func directSourcesRequest(store: SubscriptionStore) throws -> [String: Any]? {
     guard let nodeID = store.selectedNodeID() else { return nil }
     let subscription = try store.subscriptionID(nodeID: nodeID)
-    var (_, payload, settings) = try tunnelCompilePayload(outbound: store.outbound(nodeID: nodeID),
-      routes: store.routing.previewRoutes(subscriptionID: subscription), preference: store.ipPreference(nodeID: nodeID), store: store)
+    var (_, payload, settings) = try Self.tunnelCompilePayload(outbound: store.outbound(nodeID: nodeID),
+      routes: store.routing.previewRoutes(subscriptionID: subscription), preference: store.ipPreference(nodeID: nodeID),
+      settings: settingsStore.current, credentials: store.inboundCredentials)
     var runtime = payload["runtime"] as? [String: Any] ?? [:]
     let targets = try connectionPlanSettings(settings, store: store)["perAppTargets"] as? [String: String] ?? [:]
     let perApp = try targets.sorted { $0.key < $1.key }.map { process, target -> [String: Any] in

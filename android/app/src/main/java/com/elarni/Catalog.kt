@@ -804,7 +804,8 @@ class Catalog(
         if (provider != null && previous?.optBoolean("edited") == true) { previous.put("original", profile); return id }
         val retained = JSONObject()
         profile.objects("ManagedSources").forEach { source ->
-            val old = previous?.mapObject("profile")?.objects("ManagedSources")?.firstOrNull { old -> listOf("id", "url", "destination", "matchMode").all { old.opt(it) == source.opt(it) } }
+            // A list with a new URL keeps its last download until the new one arrives.
+            val old = previous?.mapObject("profile")?.objects("ManagedSources")?.firstOrNull { old -> listOf("id", "destination", "matchMode").all { old.opt(it) == source.opt(it) } }
             val values = previous?.mapObject("lists")?.opt(source.string("id"))
             if (old != null && values != null) retained.put(source.string("id"), values)
         }
@@ -1291,6 +1292,10 @@ class Catalog(
         }
         private fun sha256(text: String) = java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
             .joinToString("") { "%02x".format(it.toInt() and 255) }
+        /** The index of the outbound a server's transport summary describes ([protocolParts]): the first of its [profile]'s
+         *  outbounds that is no freedom, blackhole or dns one; null for none. */
+        fun summaryOutbound(profile: JSONObject): Int? =
+            profile.objects("outbounds").indexOfFirst { it.string("protocol") !in listOf("freedom", "blackhole", "dns") }.takeIf { it >= 0 }
         internal fun sharingSourceSummary(source: JSONObject): JSONObject {
             val metadata = source.mapObject("metadata")
             val hideUrl = if (metadata.has("hideURL") && !metadata.isNull("hideURL")) metadata.optBoolean("hideURL") else null

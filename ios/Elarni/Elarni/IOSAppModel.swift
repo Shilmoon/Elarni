@@ -244,6 +244,9 @@ final class IOSAppModel {
   }
 
   var selected: ServerNode? { nodes.first { $0.id == selectedID } }
+  /// The tunnel runs an XDNS server (the selected one, or a provider group's active member) and the extension has no
+  /// verdict on it: Home keeps the VPN's own status and says traffic is not confirmed.
+  var dnsTunnelUnverified: Bool { vpn.unverified && !vpn.failed && runningNode?.xdns == true }
   var selectedSubscription: ServerSubscription? { subscriptions.first { $0.id == selected?.subscriptionID } }
 
   /// `watchesNetworkPath: false` leaves the system path monitors off, so a test feeds `applyPhysicalPath` alone.
@@ -393,9 +396,15 @@ final class IOSAppModel {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         return (try? encoder.encode(self.settings).base64EncodedString()) ?? "unavailable"
       }
-      catalog.compilePreview = { [weak self] config, routes, preference in
-        guard let self else { throw IOSAppError.busy }
-        return try self.compile(config, routes: routes, preference: preference, port: self.settings.socksPort)
+      catalog.compilePreview = { [weak self, weak catalog] in
+        guard let self, let catalog else { throw IOSAppError.busy }
+        let settings = self.settings, credentials = catalog.rememberedInboundCredentials()
+        return { config, routes, preference in
+          let prepared = try self.compilePayload(config, routes: routes, preference: preference, port: settings.socksPort,
+            settings: settings, credentials: credentials)
+          let request = CompileRequest(operation: prepared.operation, payload: prepared.payload)
+          return { try Self.compiled(request) }
+        }
       }
       catalog.publishRefresh = { [weak self] candidate in
         guard let self else { throw IOSAppError.busy }
@@ -599,12 +608,13 @@ final class IOSAppModel {
 
   @discardableResult
   func perform(intent: TunnelCommandCoordinator.Intent? = nil, automatic: Bool = false,
-               reportError: Bool = true, _ action: @escaping @MainActor () async throws -> Void) async -> Bool {
+               reportError: Bool = true, admit: (@MainActor () throws -> Void)? = nil,
+               _ action: @escaping @MainActor () async throws -> Void) async -> Bool {
     busyCount += 1
     var done = false
     let change = recoveryPlanChange
     do {
-      try await commands.perform(intent: intent, automatic: automatic) {
+      try await commands.perform(intent: intent, automatic: automatic, admit: admit) {
         try await action()
         self.reclaimRoutingFiles()
       }
@@ -1009,6 +1019,7 @@ final class IOSAppModel {
     // On Demand starts the saved plan while it waits, so the new choice must be saved too.
     let waiting = onDemandWaiting
     if vpn.connected || waiting {
+      if manual { try requireProtectionAllows(nodeID: node.id, store: store) }
       try await changingTunnel { [self] in
         // For recovery as this choice leaves it, so that the tunnel is not switched a second time for it.
         let plan = try await makePlan(nodeID: node.id,
@@ -1054,7 +1065,10 @@ final class IOSAppModel {
 
   func connect() async {
     probeTask?.cancel()
-    let connected = await perform(intent: .connected) {
+    // Refused under Strict before the intent, recovery's episode or the tunnel changes.
+    let connected = await perform(intent: .connected, admit: { [self] in
+      if let store, let id = store.selectedNodeID() { try requireProtectionAllows(nodeID: id, store: store) }
+    }) {
       if self.vpn.active { try? await self.vpn.refreshProvider() }
       let recoveringFailed = self.vpn.status == .reasserting && self.vpn.failed
       guard !self.vpn.active || recoveringFailed else { throw IOSAppError.busy }
@@ -1076,6 +1090,7 @@ final class IOSAppModel {
         // whose failure fails no connection; Stop cancels it.
         await store.routing.downloadMissingManaged(subscriptionID: try? store.subscriptionID(nodeID: id))
         try Task.checkCancellation()
+        try requireProtectionAllows(nodeID: id, store: store)
         let plan = try await makePlan(nodeID: id)
         if recoveringFailed {
           // A core that stopped by itself leaves the provider reasserting behind its routes;
@@ -1303,11 +1318,8 @@ final class IOSAppModel {
 
   func editRouting(_ mutation: (RoutingStore) throws -> Void) async throws {
     let store = try catalog()
-    let previous = try store.routing.beginStaging()
-    let checkpoint: Data
     // Compiling every server validates the edit before it reaches the tunnel.
-    do { try mutation(store.routing); try store.validateNodes(); checkpoint = try store.routing.checkpoint(); try store.routing.endStaging(previous) }
-    catch { try store.routing.endStaging(previous); throw error }
+    let checkpoint = try await store.validatedRouting { try mutation(store.routing) }
     try await commitRouting { try $0.restore(checkpoint) }
   }
 
@@ -1479,6 +1491,17 @@ final class IOSAppModel {
     return failover
   }
 
+  /// A user's Connect or switch to a server the extension would refuse under the Strict kill switch (its stored `xdns`;
+  /// NativeAdapterError.unsupportedProtection) is refused here, so the user reads why. Automatic starts are left to the
+  /// extension's own refusal, which their recovery already treats as an invalid configuration.
+  func protectionAllows(nodeID: String, store: SubscriptionStore) -> Bool {
+    !settings.includeAllNetworks || !store.xdns(nodeID: nodeID)
+  }
+
+  func requireProtectionAllows(nodeID: String, store: SubscriptionStore) throws {
+    if !protectionAllows(nodeID: nodeID, store: store) { throw IOSAppError.unsupportedProtection }
+  }
+
   /// `automation`: recovery's configuration the plan is for, when it is not the saved one yet. `edited`: the plan
   /// follows the user's own change of recovery or of the server.
   func makePlan(nodeID: String, automation: AutomationConfiguration? = nil, edited: Bool = false,
@@ -1516,6 +1539,10 @@ final class IOSAppModel {
   func compile(_ config: [String: Any], routes: [String: Any]?, preference: String?, port: Int,
                        probe: Bool = false, settings: IOSTunnelSettings? = nil) throws -> [String: Any] {
     let request = try compilePayload(config, routes: routes, preference: preference, port: port, probe: probe, settings: settings)
+    return try Self.compiled(CompileRequest(operation: request.operation, payload: request.payload))
+  }
+
+  nonisolated private static func compiled(_ request: CompileRequest) throws -> [String: Any] {
     let result = try RoutingDomainDecoder.request(request.operation, payload: request.payload)
     guard let json = result["configUtf8"] as? String,
           let compiled = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { throw IOSAppError.nativeFailure }
@@ -1526,13 +1553,14 @@ final class IOSAppModel {
 
   /// The compile operation and payload `compile` sends; `directSources` takes the same payload.
   func compilePayload(_ config: [String: Any], routes: [String: Any]?, preference: String?, port: Int,
-                      probe: Bool = false, settings: IOSTunnelSettings? = nil) throws -> (operation: String, payload: [String: Any]) {
+                      probe: Bool = false, settings: IOSTunnelSettings? = nil,
+                      credentials: ((String) throws -> [String: String])? = nil) throws -> (operation: String, payload: [String: Any]) {
     let effectiveSettings = settings ?? self.settings
     let profile = config["outbounds"] != nil
     var runtime = effectiveSettings.compilerRuntime
     let effective = preference ?? (!profile || effectiveSettings.profilePreferredIP == "inherit" ? nil : effectiveSettings.profilePreferredIP)
     if let effective { runtime["preferredIp"] = effective }
-    if let ref = effectiveSettings.inboundCredentialRef, effectiveSettings.inboundAuthEnabled { runtime["inboundAuth"] = try catalog().inboundCredentials(ref: ref) }
+    if let ref = effectiveSettings.inboundCredentialRef, effectiveSettings.inboundAuthEnabled { runtime["inboundAuth"] = try (credentials ?? catalog().inboundCredentials)(ref) }
     if probe { runtime["httpInboundEnabled"] = false; runtime["allowLan"] = false; runtime.removeValue(forKey: "inboundAuth") }
     var payload: [String: Any] = [profile ? "profile" : "outbound": config, "socksPort": port, "runtime": runtime, "packetBackend": "nativeTun2Proxy"]
     if let routes { payload["routes"] = routes }
@@ -2201,12 +2229,10 @@ final class IOSAppModel {
     var delays: [Double] = []
     if mode == "tcp" || mode == "icmp" {
       guard !vpn.active else { throw IOSAppError.busy }
-      let endpoints = try RoutingDomainDecoder.request("profileEndpoints", payload: ["config": config])["endpoints"] as? [[String: Any]] ?? []
-      // As on macOS: the server the device dials, which for a chain is its entry.
-      guard let endpoint = endpoints.first(where: { $0["physical"] as? Bool == true }),
-            mode == "icmp" || endpoint["supportsTcpProbe"] as? Bool == true,
-            let host = endpoint["host"] as? String, let port = endpoint["port"] as? Int,
-            let number = UInt16(exactly: port) else { throw IOSAppError.invalidSettings }
+      // As on macOS: the server the device dials, which for a chain is its entry; never an XDNS server's resolver.
+      guard case let .endpoint(host, number) = directProbeTarget(outbound: config, tcp: mode == "tcp") else {
+        throw IOSAppError.invalidSettings
+      }
       let runtime = try settings.runtime(nodePreference: store.ipPreference(nodeID: node.id))
       let preference = config["outbounds"] == nil ? runtime.preferredIP : runtime.profilePreferredIP ?? "automatic"
       do {
@@ -2253,6 +2279,9 @@ final class IOSAppModel {
       }
     }
     if vpn.connected {
+      // The packet path goes through the tunnel's routing, where Direct can answer an XDNS server's check before the
+      // server does: only a check the extension binds to that server's outbound could say it passes traffic.
+      guard !carriesXDNS(outbound: config) else { throw IOSAppError.invalidSettings }
       guard expectedPlan != nil || runningNode?.id == node.id, let plan = expectedPlan ?? vpn.savedPlan else { throw IOSAppError.busy }
       let savedPlan = vpn.savedPlan
       try await vpn.refreshProvider()
@@ -2451,9 +2480,11 @@ final class IOSAppModel {
     guard nodes.contains(where: { $0.id == current }),
           config.nodeIDs.contains(current), let target = config.targets.first else { throw IOSAppError.invalidRecovery }
     let store = try catalog()
+    try requireProtectionAllows(nodeID: current, store: store)
+    let candidates = config.nodeIDs.filter { protectionAllows(nodeID: $0, store: store) }
     let epoch = recovery.epoch
     let deadline = probeNow() + 60
-    let round = recovery.round(nodes: config.nodeIDs, current: current, now: probeNow())
+    let round = recovery.round(nodes: candidates, current: current, now: probeNow())
     // The probe's warm-up and samples keep their timeout each; one that cannot end by the deadline does not start.
     let budget = AutomationPolicy.probeSeconds(timeout: 5, samples: AutomationPolicy.roundSamples)
     defer { testingIDs = [] }
@@ -2496,7 +2527,7 @@ final class IOSAppModel {
     // Keep warm-up-only replies out of persistent-connection scores; fall back to warm-up-only
     // comparison only when no server produced post-warm-up samples.
     if scores.isEmpty { scores = warmupScores }
-    guard var chosen = recovery.choose(policy: .lowestLatency, order: config.nodeIDs, current: current, scores: scores, healthy: false, now: ProcessInfo.processInfo.systemUptime) else {
+    guard var chosen = recovery.choose(policy: .lowestLatency, order: candidates, current: current, scores: scores, healthy: false, now: ProcessInfo.processInfo.systemUptime) else {
       throw AutomationFailure.exhaustedCandidates
     }
     // The winner must pass transfers too before Connect takes it; one that stalls is skipped like a failed
@@ -2519,7 +2550,7 @@ final class IOSAppModel {
       recovery.reject(node: chosen, transient: true, now: ProcessInfo.processInfo.systemUptime)
       scores.removeValue(forKey: chosen)
       skipped = true
-      guard let next = recovery.choose(policy: .lowestLatency, order: config.nodeIDs, current: current, scores: scores, healthy: false,
+      guard let next = recovery.choose(policy: .lowestLatency, order: candidates, current: current, scores: scores, healthy: false,
                                        now: ProcessInfo.processInfo.systemUptime) else { return current }
       chosen = next
     }
@@ -3025,7 +3056,8 @@ final class IOSAppModel {
     case IOSAppError.providerUnavailable: "provider_unavailable"
     case IOSAppError.cleanupFailed: "disconnect_unconfirmed"
     case IOSAppError.invalidRecovery: "invalid_recovery"
-    case IOSAppError.nativeFailure, IOSAppError.invalidSettings, IOSAppError.unsupportedProcessRouting: "invalid_configuration"
+    case IOSAppError.nativeFailure, IOSAppError.invalidSettings, IOSAppError.unsupportedProcessRouting,
+         IOSAppError.unsupportedProtection: "invalid_configuration"
     case IOSAppError.bridgeLost, IOSAppError.switchFailed, IOSAppError.switchRestoreFailed, IOSAppError.serverUnresolvable: "connection_failed"
     case AutomationFailure.unsupportedPolicy: "unsupported_policy"
     default: "operation_failed"

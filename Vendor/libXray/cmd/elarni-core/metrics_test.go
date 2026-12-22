@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/xtls/libxray/xray"
+	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
 )
 
 func TestMetricsGateHoldsBackOnlyUnchangedTraffic(t *testing.T) {
@@ -26,6 +27,8 @@ func TestMetricsGateHoldsBackOnlyUnchangedTraffic(t *testing.T) {
 		{"a session opened", xray.RuntimeMetrics{UplinkBytes: 11, DownlinkBytes: 20, ActiveTCPSessions: 1, MemoryLimitBytes: 1 << 30}, false, 5 * time.Second, true},
 		{"unchanged again", xray.RuntimeMetrics{UplinkBytes: 11, DownlinkBytes: 20, ActiveTCPSessions: 1, MemoryLimitBytes: 1 << 30}, false, 14 * time.Second, false},
 		{"heartbeat", xray.RuntimeMetrics{UplinkBytes: 11, DownlinkBytes: 20, ActiveTCPSessions: 1, MemoryLimitBytes: 1 << 30}, false, 15 * time.Second, true},
+		// XDNS polls move its counts on an idle tunnel: they ride along as the heap sizes do
+		{"xdns moved only", xray.RuntimeMetrics{UplinkBytes: 11, DownlinkBytes: 20, ActiveTCPSessions: 1, MemoryLimitBytes: 1 << 30, XDNS: xdns.Counters{Handlers: 1, Sent: 3}}, false, 16 * time.Second, false},
 	}
 	for _, step := range steps {
 		if got := gate.due(step.metrics, step.logs, start.Add(step.after)); got != step.want {

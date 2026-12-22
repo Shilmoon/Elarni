@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"hash/maphash"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -25,6 +26,8 @@ type pendingQuestion struct {
 	seq      uint64
 	key      uint64
 	deadline time.Time
+	// left tells that the question left: from then on it expires at deadline (Elarni)
+	left bool
 }
 
 type pendingSlot struct {
@@ -43,6 +46,14 @@ type pendingTable struct {
 	ring []pendingSlot
 	head int
 	seq  uint64
+	// expired, when there is one, counts the questions that left and are dropped at or past their deadline:
+	// each once, as a question leaves the table once (Elarni)
+	expired *atomic.Uint64
+	// underway is the seq of the question whose Send has not returned, as the pacer sends one at a time, and
+	// lapsed tells that the table dropped it at its deadline meanwhile: it expires once Send tells that it
+	// left (Elarni)
+	underway uint64
+	lapsed   bool
 }
 
 // questionKey hashes what an answer has to repeat of its question: the name in lower case, as a recursive
@@ -58,6 +69,25 @@ func questionKey(seed maphash.Seed, q *dnsmessage.Question) uint64 {
 	return maphash.Bytes(seed, b[:n+4])
 }
 
+// forget drops the question under id, which is q, and counts it if it left and has expired. One that has
+// expired while its Send is under way is counted when Send returns (Elarni).
+func (t *pendingTable) forget(id uint16, q pendingQuestion, now time.Time) {
+	delete(t.m, id)
+	switch {
+	case now.Before(q.deadline):
+	case q.left:
+		t.expire()
+	case q.seq == t.underway:
+		t.lapsed = true
+	}
+}
+
+func (t *pendingTable) expire() {
+	if t.expired != nil {
+		t.expired.Add(1)
+	}
+}
+
 // prune drops, from the oldest on, the slots of questions that are gone, the questions that have expired, and
 // live ones while room or more wait. It returns the number of questions it dropped.
 func (t *pendingTable) prune(now time.Time, room int) (dropped int) {
@@ -67,7 +97,7 @@ func (t *pendingTable) prune(now time.Time, room int) (dropped int) {
 			if now.Before(q.deadline) && len(t.m) < room {
 				break
 			}
-			delete(t.m, slot.id)
+			t.forget(slot.id, q, now)
 			dropped++
 		}
 	}
@@ -81,11 +111,15 @@ func (t *pendingTable) sweep(now time.Time) int {
 	return t.prune(now, maxPending+1)
 }
 
-// drain drops every question and returns their number (Elarni).
-func (t *pendingTable) drain() int {
+// drain drops every question and returns their number. Those that left and are past their deadline, which no
+// sweep found yet, expire here (Elarni).
+func (t *pendingTable) drain(now time.Time) int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	n := len(t.m)
+	for id, q := range t.m {
+		t.forget(id, q, now)
+	}
 	t.m, t.ring, t.head = nil, nil, 0
 	return n
 }
@@ -123,12 +157,14 @@ func (t *pendingTable) add(key uint64, now time.Time) (id uint16, dropped int) {
 		// after 64 IDs in use, the question under the last one gives way
 		if q, ok := t.m[id]; !ok || !now.Before(q.deadline) || tries == 64 {
 			if ok {
+				t.forget(id, q, now)
 				dropped++
 			}
 			break
 		}
 	}
 	t.seq++
+	t.underway, t.lapsed = t.seq, false
 	t.m[id] = pendingQuestion{seq: t.seq, key: key, deadline: now.Add(pendingTTL)}
 	t.ring = append(t.ring, pendingSlot{id: id, seq: t.seq})
 	return id, dropped
@@ -145,7 +181,7 @@ func (t *pendingTable) take(id uint16, key uint64, now time.Time) (ok, gone bool
 		return false, false
 	}
 	if !now.Before(q.deadline) {
-		delete(t.m, id)
+		t.forget(id, q, now)
 		return false, true
 	}
 	if q.key != key {
@@ -155,11 +191,27 @@ func (t *pendingTable) take(id uint16, key uint64, now time.Time) (ok, gone bool
 	return true, true
 }
 
+// left ends the Send of the question under id with this key, which sent tells was written: from here on it
+// expires at its deadline, and one dropped at its deadline while Send was under way expires now. A question
+// handed to a worker, which may still drop it, does not expire (Elarni).
+func (t *pendingTable) left(id uint16, key uint64, sent bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if q, waits := t.m[id]; waits && q.key == key {
+		q.left = sent
+		t.m[id] = q
+	} else if t.lapsed && sent {
+		t.expire()
+	}
+	t.underway, t.lapsed = 0, false
+}
+
 // remove forgets the question under id with this key, which its resolver did not send, and tells whether it
 // still waited (Elarni).
 func (t *pendingTable) remove(id uint16, key uint64) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.underway, t.lapsed = 0, false
 	if q, waits := t.m[id]; !waits || q.key != key {
 		return false
 	}

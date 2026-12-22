@@ -2981,7 +2981,7 @@ fn validate_finalmask(mask: &serde_json::Map<String, Value>) -> Result<(), Compi
 }
 
 pub(crate) fn validate_provider_policy(value: &Value) -> Result<(), CompileError> {
-    validate_provider_policy_in(value, "")
+    validate_provider_policy_in(value, "", false)
 }
 
 pub(crate) fn validate_provider_policy_profile(profile: &Value) -> Result<(), CompileError> {
@@ -2996,12 +2996,32 @@ pub(crate) fn validate_provider_policy_profile(profile: &Value) -> Result<(), Co
         if external_geodata(key) {
             return Err(CompileError::InvalidOutbound);
         }
-        validate_provider_policy_in(value, &fold_key(key))?;
+        validate_provider_policy_in(value, &fold_key(key), false)?;
     }
     Ok(())
 }
 
-fn validate_provider_policy_in(value: &Value, field: &str) -> Result<(), CompileError> {
+/// The provider policy as Go's `validateClientPolicy` holds the rest of a closed XDNS candidate
+/// (`xdns_policy.rs`): the top-level keys get the same checks as nested ones, with only provider
+/// inbounds and remarks skipped, and a Lua script, a routing webhook and an observatory section
+/// below the top level are refused where Go refuses them. Import and compile keep
+/// `validate_provider_policy_profile`, which this checks no less than.
+pub(crate) fn validate_closed_provider_profile(profile: &Value) -> Result<(), CompileError> {
+    let mut root = profile
+        .as_object()
+        .ok_or(CompileError::InvalidOutbound)?
+        .clone();
+    root.remove("inbounds");
+    root.remove("remarks");
+    validate_provider_policy_in(&Value::Object(root), "", true)
+}
+
+/// `closed` adds Go's rules for a closed XDNS candidate (`validate_closed_provider_profile`).
+fn validate_provider_policy_in(
+    value: &Value,
+    field: &str,
+    closed: bool,
+) -> Result<(), CompileError> {
     match value {
         Value::Object(object) => {
             for (key, child) in object {
@@ -3089,6 +3109,22 @@ fn validate_provider_policy_in(value: &Value, field: &str) -> Result<(), Compile
                         let mask = child.as_object().ok_or(CompileError::InvalidOutbound)?;
                         validate_finalmask(mask)?;
                     }
+                    "script" if closed && !child.is_null() && child.as_str() != Some("") => {
+                        return Err(CompileError::InvalidOutbound);
+                    }
+                    "webhook" if closed && !child.is_null() => {
+                        return Err(CompileError::InvalidOutbound);
+                    }
+                    // Go checks a section in each object its policy reads with no field.
+                    "observatory" | "burstobservatory"
+                        if closed && field.is_empty() && !child.is_null() =>
+                    {
+                        let outbounds = object
+                            .iter()
+                            .find(|(key, _)| fold_key(key) == "outbounds")
+                            .and_then(|(_, value)| value.as_array());
+                        validate_observatory_as_go(child, folded == "burstobservatory", outbounds)?;
+                    }
                     _ => {}
                 }
                 let next_field = match folded.as_str() {
@@ -3098,12 +3134,16 @@ fn validate_provider_policy_in(value: &Value, field: &str) -> Result<(), Compile
                     _ if is_env_field(&folded) => folded.as_str(),
                     _ => "",
                 };
-                validate_provider_policy_in(child, next_field)?;
+                // Go's policy skips exact `remarks` and folded `inbounds` in any object it reads
+                // with no field; the closed checks skip them too, the generic ones still apply.
+                let closed =
+                    closed && !(field.is_empty() && (key == "remarks" || folded == "inbounds"));
+                validate_provider_policy_in(child, next_field, closed)?;
             }
         }
         Value::Array(items) => {
             for item in items {
-                validate_provider_policy_in(item, field)?;
+                validate_provider_policy_in(item, field, closed)?;
             }
         }
         Value::String(text) => {
@@ -3372,6 +3412,126 @@ pub(crate) fn validate_and_rewrite_observatory(
                 ),
             );
         }
+    }
+    Ok(())
+}
+
+/// Go's `validateObservatorySection` without the strict wildcard, for a section below the top
+/// level of a closed XDNS candidate: keys in any case, a null as absent, and `outbounds` those of
+/// the object holding the section. With the interval at most 24 h and at most 256 samples, Go's
+/// overflow check cannot fail.
+fn validate_observatory_as_go(
+    section: &Value,
+    burst: bool,
+    outbounds: Option<&Vec<Value>>,
+) -> Result<(), CompileError> {
+    const SECOND: i64 = 1_000_000_000;
+    const INVALID: CompileError = CompileError::InvalidOutbound;
+    fn get<'a>(object: &'a serde_json::Map<String, Value>, want: &str) -> Option<&'a Value> {
+        let found = object.iter().find(|(key, _)| fold_key(key) == want);
+        found
+            .map(|(_, value)| value)
+            .filter(|value| !value.is_null())
+    }
+    fn text<'a>(object: &'a serde_json::Map<String, Value>, want: &str) -> &'a str {
+        get(object, want).and_then(Value::as_str).unwrap_or("")
+    }
+    // Go's parseObservatoryDuration: absent, empty and zero are allowed.
+    fn duration(value: Option<&Value>, low: i64, high: i64) -> Result<(), CompileError> {
+        let text = value.map_or(Some(""), Value::as_str).ok_or(INVALID)?;
+        match text {
+            "" => Ok(()),
+            text => match parse_go_duration_ns(text).ok_or(INVALID)? {
+                0 => Ok(()),
+                ns if (low..=high).contains(&ns) => Ok(()),
+                _ => Err(INVALID),
+            },
+        }
+    }
+    fn probe_url(raw: &str) -> Result<(), CompileError> {
+        if raw.is_empty() {
+            return Ok(());
+        }
+        if !crate::client_input::has_http_host_without_user(raw) {
+            return Err(INVALID);
+        }
+        validate_public_observatory_url(raw)?;
+        // Go strips every trailing dot before it reads a numeric host; url::Url drops only one,
+        // so `127.1..` stays a name there. Read the stripped name as Go's parseWHATWGIPv4Host.
+        let parsed = url::Url::parse(raw).map_err(|_| INVALID)?;
+        let Some(url::Host::Domain(name)) = parsed.host() else {
+            return Ok(());
+        };
+        match url::Host::parse(name.trim_end_matches('.')) {
+            Ok(url::Host::Ipv4(ip)) if is_non_public_ip(IpAddr::V4(ip)) => Err(INVALID),
+            Err(url::ParseError::InvalidIpv4Address) => Err(INVALID),
+            _ => Ok(()),
+        }
+    }
+    let section = section.as_object().ok_or(INVALID)?;
+    if !burst {
+        if let Some(url) = get(section, "probeurl") {
+            probe_url(url.as_str().ok_or(INVALID)?)?;
+        }
+        duration(
+            get(section, "probeinterval"),
+            10 * SECOND,
+            24 * 3600 * SECOND,
+        )?;
+    } else if let Some(ping) = get(section, "pingconfig") {
+        let ping = ping.as_object().ok_or(INVALID)?;
+        if get(ping, "connectivity").is_some_and(|value| value.as_str() != Some("")) {
+            return Err(INVALID);
+        }
+        if let Some(method) = get(ping, "httpmethod")
+            && !matches!(method.as_str().ok_or(INVALID)?.trim(), "" | "HEAD" | "GET")
+        {
+            return Err(INVALID);
+        }
+        if let Some(destination) = get(ping, "destination") {
+            probe_url(destination.as_str().ok_or(INVALID)?.trim())?;
+        }
+        duration(get(ping, "interval"), 10 * SECOND, 24 * 3600 * SECOND)?;
+        duration(get(ping, "timeout"), SECOND / 1000, 60 * SECOND)?;
+        // Go reads the number as a float64.
+        if let Some(sampling) = get(ping, "sampling") {
+            let samples = sampling.as_f64().ok_or(INVALID)?;
+            if samples.fract() != 0.0 || !(0.0..=256.0).contains(&samples) {
+                return Err(INVALID);
+            }
+        }
+    }
+    let Some(selectors) = get(section, "subjectselector") else {
+        return Ok(());
+    };
+    let selectors = selectors.as_array().ok_or(INVALID)?;
+    let refs: Vec<(&str, String)> = (outbounds.into_iter().flatten())
+        .filter_map(Value::as_object)
+        .map(|outbound| {
+            (
+                text(outbound, "tag"),
+                text(outbound, "protocol").to_lowercase(),
+            )
+        })
+        .collect();
+    let mut matched = false;
+    for selector in selectors {
+        let selector = selector.as_str().ok_or(INVALID)?;
+        for (tag, protocol) in &refs {
+            if !selector_matches(tag, selector) {
+                continue;
+            }
+            if !is_client_protocol(protocol) {
+                if !selector.is_empty() {
+                    return Err(INVALID);
+                }
+                continue;
+            }
+            matched = true;
+        }
+    }
+    if !selectors.is_empty() && !refs.is_empty() && !matched {
+        return Err(INVALID);
     }
     Ok(())
 }

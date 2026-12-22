@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -143,6 +144,26 @@ func TestLinuxWorkerFixture(t *testing.T) {
 			}
 			if linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true}}) != nil {
 				os.Exit(1)
+			}
+			continue
+		}
+		if err == nil && next.Action == "switch" {
+			// Refused, ended, not answered, or switched with the new core's first status right behind
+			// the reply, by the request's memory limit.
+			switch next.Request.MemoryLimitMB {
+			case 1:
+				_ = linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: command.Network.Name, Error: "vpn_reload_restart"}})
+			case 3:
+				os.Exit(1)
+			case 4:
+				for {
+					if _, err := linuxReadCommand(input); err != nil {
+						os.Exit(1)
+					}
+				}
+			default:
+				_ = linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: command.Network.Name, Switched: true}})
+				_ = linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Failover: &xray.FailoverStatus{Seq: 1, Since: 2, Active: "b"}}})
 			}
 			continue
 		}
@@ -785,6 +806,109 @@ func TestLinuxSupervisorKeepsHealthyNewKillSwitchWhenPreviousCleanupFails(t *tes
 	}
 }
 
+// XDNS stays unavailable on Linux: a root supervisor that gets an XDNS tunnel anyway (from a
+// broker of another build) refuses it before it reserves a network or starts a worker, and leaves a
+// kill switch a lost tunnel kept as it is, for the next supervisor to take over. A running tunnel
+// refuses an XDNS reload itself, which its worker never sees, and runs on.
+func TestLinuxSupervisorRefusesXDNSBeforeItTouchesTheHost(t *testing.T) {
+	block := &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}, BlockWithoutVPN: true}
+	plain := vpnRequest{Config: linuxConfigFixture, RoutePolicy: block}
+	xdns := vpnRequest{Config: linuxTunnelWith(t, linuxXDNSCandidates(t)["accept: example A"]), RoutePolicy: block}
+	for _, lost := range []bool{false, true} {
+		t.Run(fmt.Sprint("lostTunnel=", lost), func(t *testing.T) {
+			lock := filepath.Join(t.TempDir(), "vpn.lock")
+			var mu sync.Mutex
+			var calls []string
+			call := func(text string) { mu.Lock(); calls = append(calls, text); mu.Unlock() }
+			took := func() []string { mu.Lock(); defer mu.Unlock(); taken := calls; calls = nil; return taken }
+			workers := make(chan *linuxChild, 1)
+			host := linuxTunnelHost{
+				lock: func() (*os.File, error) { return acquireLinuxVPNLock(lock) },
+				reserve: func() (linuxNetwork, error) {
+					call("reserve")
+					return linuxNetwork{Name: "rv000000000001", Table: 12001, Priority: 12001, Mark: 0x52560000 | 12001, DNSPort: 5353}, nil
+				},
+				cleanup: func(network linuxNetwork) error { call("cleanup " + network.Name); return nil },
+				forget:  func(network linuxNetwork) { call("forget " + network.Name) },
+				worker: func(events func(linuxReply)) (*linuxChild, error) {
+					call("worker")
+					child, err := startLinuxChild(linuxWorkerFixture("run"), events)
+					workers <- child
+					return child, err
+				},
+			}
+			commands, closed, replies := make(chan linuxCommand), make(chan struct{}), make(chan linuxReply, 4)
+			defer close(closed)
+			done := make(chan int, 1)
+			go func() {
+				done <- superviseLinuxTunnels(context.Background(), commands, closed, func(reply linuxReply) error { replies <- reply; return nil }, os.Getuid(), host)
+			}()
+			reply := func(stage string) linuxReply {
+				t.Helper()
+				select {
+				case reply := <-replies:
+					return reply
+				case <-time.After(10 * time.Second):
+					t.Fatalf("%s: the supervisor did not answer", stage)
+				}
+				return linuxReply{}
+			}
+			ask := func(stage string, command linuxCommand) linuxReply {
+				t.Helper()
+				select {
+				case commands <- command:
+				case code := <-done:
+					t.Fatalf("%s: the supervisor exited with %d", stage, code)
+				}
+				return reply(stage)
+			}
+			if got := ask("start", linuxCommand{Action: "start", Request: plain}); !got.Ready || got.Adapter != "rv000000000001" {
+				t.Fatalf("start answered %+v", got)
+			}
+			worker := <-workers
+			took()
+			if got := ask("XDNS reload", linuxCommand{Action: "reload", Request: xdns}); !got.Ready || got.Adapter != "rv000000000001" || got.Error != "vpn_reload_failed" {
+				t.Fatalf("an XDNS reload answered %+v", got)
+			}
+			if got := ask("reload", linuxCommand{Action: "reload", Request: plain}); !got.Ready || got.Error != "" {
+				t.Fatalf("the reload after it answered %+v", got)
+			}
+			if got := took(); len(got) != 0 {
+				t.Fatalf("the reloads touched the host: %v", got)
+			}
+			if lost {
+				// Under Block traffic without VPN the lost tunnel's network stays as the kill switch.
+				_ = worker.command.Process.Kill()
+				if got := reply("lost tunnel"); !got.Lost {
+					t.Fatalf("a lost tunnel was reported as %+v", got)
+				}
+			} else if got := ask("stop", linuxCommand{Action: "stop"}); !got.Ready {
+				t.Fatalf("stop answered %+v", got)
+			}
+			took()
+			select {
+			case commands <- linuxCommand{Action: "start", Request: xdns}:
+			case code := <-done:
+				t.Fatalf("the supervisor exited with %d before the XDNS start", code)
+			}
+			if got := reply("XDNS start"); got.Ready || got.Error != "invalid_vpn_request" {
+				t.Fatalf("an XDNS start answered %+v", got)
+			}
+			select {
+			case code := <-done:
+				if code != 1 {
+					t.Fatalf("the supervisor exited with %d after a request it refuses", code)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the supervisor went on after a request it refuses")
+			}
+			if got := took(); len(got) != 0 {
+				t.Fatalf("the XDNS start touched the host: %v", got)
+			}
+		})
+	}
+}
+
 // A reload that restores missing servers carries the failover status's restoreToken from the
 // broker's request to the worker's tunnel, which takes it as the same session.
 func TestLinuxReloadCarriesTheRestoreToken(t *testing.T) {
@@ -807,5 +931,311 @@ func TestLinuxPolicyStartWaitHoldsTheVerdict(t *testing.T) {
 	if linuxWorkerPolicyStartWait < 30*time.Second+xray.FailoverVerdictBudget()+5*time.Second ||
 		linuxWorkerPolicyStartWait >= linuxStartWait {
 		t.Fatalf("worker wait %s, verdict budget %s", linuxWorkerPolicyStartWait, xray.FailoverVerdictBudget())
+	}
+}
+
+// A switch goes to the running tunnel's worker as a start does: while it runs the supervisor sends
+// no pause, and a worker that ends in it ends the tunnel. The reply of a switch that took place
+// reaches the broker before the new core's first event, which the worker wrote right behind it.
+func TestLinuxSupervisorSwitchesInItsWorker(t *testing.T) {
+	lock := filepath.Join(t.TempDir(), "vpn.lock")
+	var calls []string
+	var mu sync.Mutex
+	took := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		taken := calls
+		calls = nil
+		return taken
+	}
+	reserved := 0
+	host := linuxTunnelHost{
+		lock: func() (*os.File, error) { return acquireLinuxVPNLock(lock) },
+		reserve: func() (linuxNetwork, error) {
+			reserved++
+			return linuxNetwork{Name: fmt.Sprintf("rv%012d", reserved), Table: 12000 + reserved, Priority: 12000 + reserved, Mark: 0x52560000 | uint32(12000+reserved), DNSPort: 5353}, nil
+		},
+		cleanup: func(network linuxNetwork) error {
+			mu.Lock()
+			defer mu.Unlock()
+			calls = append(calls, "cleanup "+network.Name)
+			return nil
+		},
+		forget: func(linuxNetwork) {},
+		worker: func(events func(linuxReply)) (*linuxChild, error) {
+			return startLinuxChild(linuxWorkerFixture("run"), events)
+		},
+	}
+	commands, closed, replies := make(chan linuxCommand), make(chan struct{}), make(chan linuxReply, 8)
+	done := make(chan int, 1)
+	go func() {
+		done <- superviseLinuxTunnels(context.Background(), commands, closed, func(reply linuxReply) error { replies <- reply; return nil }, os.Getuid(), host)
+	}()
+	next := func(stage string) linuxReply {
+		t.Helper()
+		select {
+		case reply := <-replies:
+			return reply
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: the supervisor did not answer", stage)
+		}
+		return linuxReply{}
+	}
+	ask := func(stage string, command linuxCommand) linuxReply {
+		t.Helper()
+		select {
+		case commands <- command:
+		case code := <-done:
+			t.Fatalf("%s: the supervisor exited with %d", stage, code)
+		}
+		return next(stage)
+	}
+	request := vpnRequest{Config: linuxConfigFixture, RoutePolicy: &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}}}
+	switchTo := func(memory int) linuxCommand {
+		asked := request
+		asked.MemoryLimitMB = memory
+		return linuxCommand{Action: "switch", Request: asked}
+	}
+	if reply := ask("switch without a tunnel", switchTo(0)); reply.Ready || reply.Error != "vpn_reload_restart" {
+		t.Fatalf("a switch without a tunnel answered %+v", reply)
+	}
+	if reply := ask("start", linuxCommand{Action: "start", Request: request}); !reply.Ready {
+		t.Fatalf("start answered %+v", reply)
+	}
+	for round := range 20 {
+		if reply := ask("switch", switchTo(0)); !reply.Ready || !reply.Switched || reply.Adapter != "rv000000000001" || reply.Error != "" {
+			t.Fatalf("round %d: the switch answered %+v", round, reply)
+		}
+		if event := next("the new core's status"); event.Failover == nil || event.Failover.Active != "b" {
+			t.Fatalf("round %d: after the reply came %+v", round, event)
+		}
+	}
+	if reply := ask("refused switch", switchTo(1)); !reply.Ready || reply.Switched || reply.Adapter != "rv000000000001" || reply.Error != "vpn_reload_restart" {
+		t.Fatalf("a refused switch answered %+v", reply)
+	}
+	if got := took(); len(got) != 0 {
+		t.Fatalf("the switches touched the network: %v", got)
+	}
+	// A worker that ends in the switch ends the tunnel, as a failed start does; the next start works.
+	if reply := ask("ended switch", switchTo(3)); reply.Ready || reply.Error != "vpn_start_failed" {
+		t.Fatalf("a switch whose worker ended answered %+v", reply)
+	}
+	// As after a failed start: the cleanup after the pause, then the network's own.
+	if got := took(); fmt.Sprint(got) != "[cleanup rv000000000001 cleanup rv000000000001]" {
+		t.Fatalf("after the ended switch: %v", got)
+	}
+	if reply := ask("start after the end", linuxCommand{Action: "start", Request: request}); !reply.Ready || reply.Adapter != "rv000000000002" {
+		t.Fatalf("the next start answered %+v", reply)
+	}
+	// The app goes while a switch hangs: the supervisor does not wait for the worker's answer.
+	select {
+	case commands <- switchTo(4):
+	case code := <-done:
+		t.Fatalf("the supervisor exited with %d", code)
+	}
+	time.Sleep(100 * time.Millisecond)
+	began := time.Now()
+	close(closed)
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit %d", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the supervisor waited for the hung switch")
+	}
+	if took := time.Since(began); took > 6*time.Second {
+		t.Fatalf("the supervisor took %v to end", took)
+	}
+	if got := took(); fmt.Sprint(got) != "[cleanup rv000000000002]" {
+		t.Fatalf("after the hung switch: %v", got)
+	}
+}
+
+// The broker forgets the old core's metrics, selector status and connections when the reply of a
+// switch arrives, before the new core's first event, which the worker wrote right behind it.
+func TestLinuxBrokerSwitchKeepsTheNewCoresFirstStatus(t *testing.T) {
+	child, err := startLinuxChild(linuxWorkerFixture("run"), linuxBrokerEvent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := child.request(linuxCommand{Action: "start", Network: linuxNetwork{Name: "rv000000000002"}}, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	linuxBroker.Lock()
+	before, closed := linuxBroker.child, linuxBroker.closed
+	linuxBroker.child, linuxBroker.closed = child, false
+	linuxBroker.Unlock()
+	t.Cleanup(func() {
+		_ = child.stop()
+		linuxBroker.Lock()
+		linuxBroker.child, linuxBroker.closed, linuxBroker.metrics = before, closed, nil
+		linuxBroker.Unlock()
+		relayFailover(nil)
+	})
+	relayed := func() *xray.FailoverStatus {
+		relayedFailover.Lock()
+		defer relayedFailover.Unlock()
+		return relayedFailover.status
+	}
+	payload, err := json.Marshal(vpnRequest{Config: linuxConfigFixture, RoutePolicy: &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for round := range 20 {
+		relayFailover(&xray.FailoverStatus{Seq: 7, Since: 1, Active: "a"})
+		linuxBroker.Lock()
+		linuxBroker.metrics = &xray.RuntimeMetrics{UplinkBytes: 7}
+		linuxBroker.Unlock()
+		if _, err := switchVPN(payload); err != nil {
+			t.Fatalf("round %d: the switch answered %v", round, err)
+		}
+		for limit := time.Now().Add(5 * time.Second); relayed() == nil || relayed().Active != "b"; time.Sleep(time.Millisecond) {
+			if time.Now().After(limit) {
+				t.Fatalf("round %d: the new core's status was dropped: %+v", round, relayed())
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+		if status := relayed(); status == nil || status.Active != "b" {
+			t.Fatalf("round %d: the new core's status was forgotten: %+v", round, status)
+		}
+		if _, err := platformMetrics(); err == nil {
+			t.Fatalf("round %d: the old core's metrics outlived the switch", round)
+		}
+	}
+	refused, _ := json.Marshal(vpnRequest{Config: linuxConfigFixture, MemoryLimitMB: 1, RoutePolicy: &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}}})
+	relayFailover(&xray.FailoverStatus{Seq: 7, Since: 1, Active: "a"})
+	if _, err := switchVPN(refused); err == nil || err.Error() != "vpn_reload_restart" {
+		t.Fatalf("a refused switch answered %v", err)
+	}
+	if status := relayed(); status == nil || status.Active != "a" || !child.up.Load() {
+		t.Fatalf("a refused switch forgot the running tunnel: %+v up %v", status, child.up.Load())
+	}
+}
+
+// A worker's switch runs the other server's core over the tunnel's network, and the running request
+// becomes the new one, so that later reloads compare with it. Another network or a configuration the
+// tunnel cannot take is refused before the core is touched; a refused or failed switch leaves the
+// running request as it was.
+func TestLinuxWorkerSwitchTakesTheNewServer(t *testing.T) {
+	core := switchCore
+	t.Cleanup(func() { switchCore = core })
+	var configs []string
+	var answer error
+	switchCore = func(config string, started func()) error {
+		configs = append(configs, config)
+		if answer == nil {
+			started()
+		}
+		return answer
+	}
+	network := linuxNetwork{Name: "rv000000000001", Table: 12001, Priority: 12001, Mark: 0x52560000 | 12001, DNSPort: 5353}
+	policy := &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}}
+	running := linuxCommand{Network: network, Request: vpnRequest{Config: linuxConfigFixture, RoutePolicy: policy, Failover: testSwitchSpec()}}
+	const other = `{"inbounds":[{"tag":"elarni-tun","protocol":"tun","settings":{"name":"foreign"}},{"tag":"elarni-socks","protocol":"socks","listen":"127.0.0.1","port":10890}],"outbounds":[{"tag":"proxy","protocol":"freedom"},{"tag":"direct","protocol":"freedom"}],"dns":{"servers":["localhost"]}}`
+	next := linuxCommand{Network: network, Request: vpnRequest{Config: other, RoutePolicy: policy}}
+	for name, asked := range map[string]linuxCommand{
+		"another network":       {Network: linuxNetwork{Name: "rv000000000002"}, Request: next.Request},
+		"invalid configuration": {Network: network, Request: vpnRequest{Config: `{}`, RoutePolicy: policy}},
+	} {
+		if got := switchLinuxTunnel(context.Background(), nil, &running, asked); got != switchRefused || len(configs) != 0 {
+			t.Fatalf("%s: %v with %d core switches", name, got, len(configs))
+		}
+	}
+	for _, test := range []struct {
+		answer error
+		want   switchOutcome
+	}{
+		{fmt.Errorf("%w: xray_config_invalid", xray.ErrRestartNeeded), switchRefused},
+		{errors.New("xray_start_failed"), switchFailed},
+	} {
+		answer = test.answer
+		if got := switchLinuxTunnel(context.Background(), nil, &running, next); got != test.want || running.Request.Config != linuxConfigFixture || running.Request.Failover == nil {
+			t.Fatalf("%v: %v, running %+v", test.answer, got, running.Request)
+		}
+	}
+	answer = nil
+	if got := switchLinuxTunnel(context.Background(), nil, &running, next); got != switched || running.Request.Config != other || running.Request.Failover != nil {
+		t.Fatalf("the switch: %v, running %+v", got, running.Request)
+	}
+	if len(configs) != 3 || !bytes.Contains([]byte(configs[2]), []byte(`"name":"rv000000000001"`)) {
+		t.Fatalf("the core got %q", configs)
+	}
+	// A reload compares with the new server's request: its restore token is the same session, the old
+	// server's failover servers another.
+	reload := next
+	reload.Request.RestoreToken = "token"
+	if err := reloadLinuxTunnel(&running, reload); errors.Is(err, xray.ErrRestartNeeded) {
+		t.Fatalf("a reload after the switch: %v", err)
+	}
+	reload.Request.Failover = testSwitchSpec()
+	if err := reloadLinuxTunnel(&running, reload); !errors.Is(err, xray.ErrRestartNeeded) {
+		t.Fatalf("a reload with the old server's failover: %v", err)
+	}
+}
+
+// A switch's reply that the reader is still forwarding when the request's time runs out is the
+// request's answer: the app has it, so the supervisor must not end the tunnel after it. A reply read
+// after the request gave up is not forwarded.
+func TestLinuxSwitchReplyAndTheRequestsDeadline(t *testing.T) {
+	const deadline = 200 * time.Millisecond
+	for name, late := range map[string]bool{"forwarded at the deadline": false, "read after it": true} {
+		t.Run(name, func(t *testing.T) {
+			output, frames := io.Pipe()
+			drain, sink := io.Pipe()
+			defer sink.Close()
+			// The worker answers a switch it was asked for: the reply follows the request's command.
+			asked := make(chan struct{})
+			go func() {
+				if _, err := drain.Read(make([]byte, 1)); err == nil {
+					close(asked)
+				}
+				_, _ = io.Copy(io.Discard, drain)
+			}()
+			release := make(chan struct{})
+			forwarded := make(chan linuxReply, 1)
+			child := &linuxChild{input: sink, replies: make(chan linuxReply, 1), done: make(chan struct{})}
+			go child.read(output, func() { output.Close() }, func() error { return nil }, func(reply linuxReply) {
+				forwarded <- reply
+				<-release
+			})
+			answered := make(chan error, 1)
+			var answer linuxReply
+			go func() {
+				reply, err := child.request(linuxCommand{Action: "switch"}, deadline)
+				answer = reply
+				answered <- err
+			}()
+			<-asked
+			if late {
+				if err := <-answered; err == nil || err.Error() != "vpn_timeout" {
+					t.Fatalf("a switch without a reply ended with %v", err)
+				}
+				close(release)
+			}
+			if err := linuxWriteFrame(frames, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: "rv000000000001", Switched: true}}); err != nil {
+				t.Fatal(err)
+			}
+			if late {
+				// The reader decided on it before it queued it.
+				<-child.replies
+				if len(forwarded) != 0 {
+					t.Fatal("a reply read after the request gave up was forwarded")
+				}
+			} else {
+				select {
+				case <-forwarded:
+				case err := <-answered:
+					t.Fatalf("the request ended before its reply was forwarded: %v", err)
+				}
+				time.Sleep(2 * deadline)
+				close(release)
+				if err := <-answered; err != nil || !answer.Switched {
+					t.Fatalf("a forwarded switch answered %+v (%v)", answer, err)
+				}
+			}
+			frames.Close()
+			<-child.done
+		})
 	}
 }

@@ -5,6 +5,7 @@ pub mod compiler;
 mod direct_sources;
 pub mod dns_editor;
 pub mod dns_names;
+mod failover;
 pub mod ffi;
 pub mod geodata;
 pub mod link_action;

@@ -141,6 +141,44 @@ private final class LostCore: XrayCore, @unchecked Sendable {
   #endif
 }
 
+/// A core whose first check waits for `release`; it notes each target asked of it and can hold `runningState`/`metrics`.
+private final class HeldCore: XrayCore, @unchecked Sendable {
+  typealias Hold = (entered: Signal, cancelled: Signal, release: Signal)
+  let asked = Locked<[String]>([])
+  let arrived = Signal(), release = Signal()
+  var secondVerdict = ProviderTransferCheck.inconclusive
+  var holdRunningState: Hold?, holdMetrics: Hold?
+  func restoreFailover(_ outbounds: [Data], token: String) async throws {}
+  private func ask(_ url: String) async -> Int {
+    let count = asked.withValue { $0.append(url); return $0.count }
+    if count == 1 { await arrived.fire(); await release.wait() }
+    return count
+  }
+  private func wait(_ hold: Hold?) async {
+    guard let hold else { return }
+    await hold.entered.fire()
+    await withTaskCancellationHandler { await hold.release.wait() } onCancel: { Task { await hold.cancelled.fire() } }
+  }
+  func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
+               inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
+    PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
+  }
+  func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws {}
+  func stop() async throws {}
+  func runningState() async -> CoreRunningState { await wait(holdRunningState); return .running }
+  func metrics() async -> [String: UInt64] { await wait(holdMetrics); return [:] }
+  func passesTraffic(url: String, timeout: Int) async -> Bool { _ = await ask(url); return false }
+  func transfer(url: String, timeout: Int, idleMs: Int?) async -> String {
+    await ask(url) == 2 ? secondVerdict : ProviderTransferCheck.inconclusive
+  }
+  func failover() async -> ProviderFailoverStatus? { nil }
+  func socketPathChanged() async -> Bool { false }
+  func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {}
+  #if DEBUG
+  func injectExit() {}
+  #endif
+}
+
 @main
 struct CoreChecks {
   struct Failure: Error { let message: String }
@@ -1349,6 +1387,289 @@ struct CoreChecks {
       try expect(network.ipv4Settings?.includedRoutes?.isEmpty == false && network.dnsSettings != nil, "DIRECT profile lost tunnel routing or DNS")
     }
 
+    try check("an XDNS server starts with no route exclusion, and only it may") {
+      // A server's own outbound with no address to exclude is refused as before.
+      let outbound = try plan(settings: ["preferredIP": "automatic"])
+      try rejects { _ = try TunnelSettingsFactory.make(plan: outbound, excludedEndpointAddresses: []) }
+      // An XDNS server's endpoints are its resolvers, which never become exclusions: it needs none.
+      let xdns = try TunnelSettingsFactory.make(plan: outbound, excludedEndpointAddresses: [], resolversOnly: true)
+      try expect(xdns.ipv4Settings?.excludedRoutes?.map(\.destinationAddress) == ["224.0.0.0", "255.255.255.255"],
+                 "an XDNS server's routes gained an exclusion: \(xdns.ipv4Settings?.excludedRoutes?.map(\.destinationAddress) ?? [])")
+      try expect(xdns.ipv4Settings?.includedRoutes?.first?.destinationSubnetMask == "0.0.0.0", "an XDNS server lost the default route")
+    }
+
+    try check("checks of an XDNS core go through its own outbound or are not made") {
+      func outbound(_ tag: String, _ kind: String) -> [String: Any] { ["tag": tag, "protocol": kind] }
+      let server: [String: Any] = ["outbounds": [outbound("direct", "freedom"), outbound("elarni-app-1", "vless"),
+                                                 outbound("elarni-proxy", "vless")]]
+      let none = CoreCheckRoute.of(config: server, profile: false, carriesXDNS: false, selects: true)
+      try expect(none == .routing, "a core without XDNS stopped following its routing: \(none)")
+      // A compiled server's own outbound is "elarni-proxy", whichever outbound carries XDNS (a per-app target's too).
+      try expect(CoreCheckRoute.of(config: server, profile: false, carriesXDNS: true, selects: false) == .outbound("elarni-proxy"),
+                 "a server's own outbound was not the one checked")
+      // A profile's own is its first, which its routing falls back to.
+      let profile: [String: Any] = ["outbounds": [outbound("proxy", "VLESS"), outbound("x", "vless"), outbound("direct", "freedom")]]
+      try expect(CoreCheckRoute.of(config: profile, profile: true, carriesXDNS: true, selects: false) == .outbound("proxy"),
+                 "a profile's first server was not the one checked")
+      // Which server a check reaches cannot be told, or the outbound leads to none (libXray refuses it by tag).
+      let cases: [(String, [String: Any], Bool, Bool)] = [
+        ("a core that moves between servers", profile, true, true),
+        ("a profile whose first outbound is direct", ["outbounds": [outbound("direct", "freedom"), outbound("proxy", "vless")]], true, false),
+        ("a server compiled behind a loopback", ["outbounds": [outbound("elarni-proxy", "loopback")]], false, false),
+        ("a profile whose first outbound has no tag", ["outbounds": [["protocol": "vless"]]], true, false),
+        ("a configuration with no outbounds", [:], true, false),
+      ]
+      for (name, config, isProfile, selects) in cases {
+        let route = CoreCheckRoute.of(config: config, profile: isProfile, carriesXDNS: true, selects: selects)
+        try expect(route == .unattributable, "\(name) was checked: \(route)")
+      }
+      let payload: [String: Any] = ["runningCore": true, "url": "https://example.com/", "timeout": 5]
+      let plain = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+      try expect(try CoreCheckRoute.routing.request(payload).map { try JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys]) } == plain,
+                 "a check of a core without XDNS changed")
+      try expect(CoreCheckRoute.outbound("proxy").request(payload)?["outboundTag"] as? String == "proxy", "a check of an XDNS core named no outbound")
+      try expect(CoreCheckRoute.unattributable.request(payload) == nil, "a check no outbound carries was made")
+      // An unattributable check records neither success nor failure, and waits an interval.
+      var liveness = ProviderLiveness(interval: 60)
+      liveness.record(passed: false, uplink: 1, at: 0)
+      liveness.unverified(uplink: 2, at: 10)
+      try expect(liveness.state == nil && liveness.failures == 1 && liveness.nextDue(at: 11) == 70,
+                 "an unverified check changed the evidence: \(String(describing: liveness.state)), \(liveness.failures)")
+    }
+
+    try check("an XDNS core is checked only when its library says it binds a check to the outbound") {
+      func state(_ json: String) throws -> [String: Any] {
+        try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] ?? [:]
+      }
+      let supported = try state(#"{"running":true,"supportsOutboundTag":true}"#)
+      // A library that does not say so answers by the core's routing, where Direct stands in for a member that is down.
+      for json in [#"{"running":true}"#, #"{"running":true,"supportsOutboundTag":false}"#,
+                   #"{"running":true,"supportsOutboundTag":1}"#, #"{"running":true,"supportsOutboundTag":"true"}"#] {
+        let route = CoreCheckRoute.outbound("proxy").running(state: try state(json))
+        try expect(route == .unattributable, "\(json) let an XDNS core be checked: \(route)")
+      }
+      try expect(CoreCheckRoute.outbound("proxy").running(state: supported) == .outbound("proxy"), "a binding library's checks were not made")
+      try expect(CoreCheckRoute.routing.running(state: [:]) == .routing && CoreCheckRoute.unattributable.running(state: supported) == .unattributable,
+                 "the library's answer changed a route it does not bind")
+      // Both checks name the outbound.
+      let ping: [String: Any] = ["runningCore": true, "url": "https://example.com/", "timeout": 5, "expectedStatus": 204]
+      let transfer: [String: Any] = ["runningCore": true, "url": "https://example.com/", "timeout": 8, "transfer": true]
+      try expect([ping, transfer].allSatisfy { CoreCheckRoute.outbound("proxy").request($0)?["outboundTag"] as? String == "proxy" },
+                 "a check of a binding library named no outbound")
+    }
+
+    try check("what a check found speaks for an XDNS core only on the core, path and route it began on") {
+      var path = ProviderPathTracker()
+      path.pathChanged(signature: "wifi", satisfied: true, running: true)
+      let wifi = path.token()
+      let xdns = ProviderCheckIdentity(core: 1, path: wifi, route: .outbound("proxy"))
+      try expect(xdns.holds(for: ProviderCheckIdentity(core: 1, path: path.token(), route: .outbound("proxy"))), "a check on one path was dropped")
+      // The path is lost with no other: nothing found before speaks for the resolvers now.
+      path.pathChanged(signature: "", satisfied: false, running: true)
+      let lost = ProviderCheckIdentity(core: 1, path: path.token(), route: .outbound("proxy"))
+      try expect(!xdns.holds(for: lost), "an XDNS check across a lost path was kept")
+      // A switch keeps the lifecycle generation; only the core count tells the XDNS core from the server before.
+      let ordinary = ProviderCheckIdentity(core: 1, path: wifi, route: .routing)
+      try expect(!ordinary.holds(for: ProviderCheckIdentity(core: 2, path: wifi, route: .outbound("proxy"))), "an ordinary core's check spoke for an XDNS core")
+      try expect(!xdns.holds(for: ProviderCheckIdentity(core: 2, path: wifi, route: .outbound("proxy"))), "an XDNS check spoke for the next core")
+      try expect(ordinary.holds(for: ProviderCheckIdentity(core: 2, path: path.token(), route: .routing)), "a core without XDNS dropped its checks")
+      // A transfer check pending across the change: its verdict is dropped and the checks start over.
+      var transfer = ProviderTransferCheck(delay: 1, recheck: 2, interval: 30)
+      transfer.started(at: 0)
+      let pending = transfer.begin(on: xdns)
+      pending.finish(ProviderTransferCheck.ok)
+      try expect(transfer.takeVerdict() == ProviderTransferCheck.ok, "the pending verdict was lost")
+      try expect(!transfer.record(verdict: ProviderTransferCheck.ok, uplink: 5, at: 10, on: lost) && !transfer.passed && !transfer.confirmed,
+                 "a transfer that began on another path passed")
+      try expect(!transfer.due(at: 10.5) && transfer.due(at: 11), "the checks did not start over")
+      // Nor does a stall counted on the path before confirm one with a stall on this one.
+      _ = transfer.begin(on: xdns)
+      _ = transfer.record(verdict: ProviderTransferCheck.stalled, uplink: 5, at: 12, on: xdns)
+      _ = transfer.begin(on: lost)
+      try expect(!transfer.record(verdict: ProviderTransferCheck.stalled, uplink: 5, at: 14, on: lost) && !transfer.confirmed,
+                 "stalls on two paths confirmed")
+      // A core without XDNS keeps its verdicts and its count as before.
+      var plain = ProviderTransferCheck(delay: 1, recheck: 2, interval: 30)
+      plain.started(at: 0)
+      _ = plain.begin(on: ordinary)
+      _ = plain.record(verdict: ProviderTransferCheck.stalled, uplink: 5, at: 2, on: ordinary)
+      _ = plain.begin(on: ordinary)
+      let moved = ProviderCheckIdentity(core: 1, path: path.token(), route: .routing)
+      try expect(plain.record(verdict: ProviderTransferCheck.stalled, uplink: 5, at: 4, on: moved) && plain.confirmed,
+                 "a core without XDNS dropped a stall across a path change")
+      // Nor does a liveness failure on the path before count with one on this path toward a restart.
+      for (route, counted) in [(CoreCheckRoute.outbound("proxy"), 1), (.routing, 2)] {
+        var liveness = ProviderLiveness(interval: 60)
+        liveness.record(passed: false, uplink: 1, at: 0, on: ProviderCheckIdentity(core: 1, path: wifi, route: route))
+        liveness.record(passed: false, uplink: 2, at: 60, on: ProviderCheckIdentity(core: 1, path: path.token(), route: route))
+        try expect(liveness.failures == counted, "\(route): \(liveness.failures) failures across a path change")
+      }
+      // Satisfaction flipping on an empty signature still advances the path token.
+      var empty = ProviderPathTracker()
+      empty.pathChanged(signature: "", satisfied: true, running: true)
+      let beforeDrop = empty.token()
+      empty.pathChanged(signature: "", satisfied: false, running: true)
+      try expect(empty.token() != beforeDrop, "losing satisfaction on an empty signature kept the path token")
+    }
+
+    try await checkAsync("what the checks found shows for an XDNS core only on its core, path and route") {
+      var path = ProviderPathTracker()
+      path.pathChanged(signature: "wifi", satisfied: true, running: true)
+      func on(_ core: UInt64, _ route: CoreCheckRoute) -> ProviderCheckIdentity {
+        ProviderCheckIdentity(core: core, path: path.token(), route: route)
+      }
+      let xdns = CoreCheckRoute.outbound("proxy")
+      var evidence = ProviderCheckEvidence()
+      func publish(_ core: UInt64, _ route: CoreCheckRoute, confirmed: Bool = false) {
+        evidence.liveness("ok", generation: 7, on: on(core, route))
+        evidence.transfer(confirmed: confirmed, passed: !confirmed, generation: 7, on: on(core, route))
+      }
+      let found = ProviderCheckEvidence.Shown(liveness: "ok", transferStalled: false, transferPassed: true)
+      let none = ProviderCheckEvidence.Shown()
+      publish(1, xdns)
+      try expect(evidence.shown(generation: 7, current: on(1, xdns)) == found, "an XDNS core's own evidence was hidden")
+      try expect(evidence.shown(generation: 8, current: on(1, xdns)) == none, "another generation's evidence showed")
+      // A wake marks the path moved before it settles (ProviderPathCheck.movedOnWake).
+      path.markMoved()
+      try expect(evidence.shown(generation: 7, current: on(1, xdns)) == none, "an XDNS core's evidence outlived a wake")
+      // A switch keeps the generation, either way between an XDNS core and an ordinary one.
+      publish(1, xdns)
+      try expect(evidence.shown(generation: 7, current: on(2, .routing)) == none, "an XDNS core's evidence showed for the ordinary core after it")
+      publish(2, .routing)
+      try expect(evidence.shown(generation: 7, current: on(3, xdns)) == none, "an ordinary core's evidence showed for the XDNS core after it")
+      // A core without XDNS keeps its evidence across a wake and a switch to another, as before.
+      path.markMoved()
+      try expect(evidence.shown(generation: 7, current: on(3, .routing)) == found, "an ordinary core lost its evidence")
+      // A state read that waits on the core's selector reports what holds after the wait, with the plan read then.
+      func readReport<P>(_ core: @escaping () -> UInt64, _ route: @escaping () -> CoreCheckRoute,
+                         _ failover: () async -> ProviderFailoverStatus?, _ plan: @escaping () -> P) async
+        -> (shown: ProviderCheckEvidence.Shown, failover: ProviderFailoverStatus?, plan: P) {
+        await ProviderCheckEvidence.report(before: { on(core(), route()) }, failover: failover, snapshot: {
+          let current = on(core(), route())
+          return (evidence.shown(generation: 7, current: current), current, plan())
+        })
+      }
+      publish(4, xdns)
+      var plan = "before", readCore: UInt64 = 4, readRoute = xdns
+      let read = await readReport({ readCore }, { readRoute }, { path.markMoved(); plan = "after"; return nil }, { plan })
+      try expect(read.shown == none && read.plan == "after", "a read across a wake reported \(read.shown) for \(read.plan)")
+      // Suspended read across a switch out of XDNS to an ordinary core hides XDNS evidence and pairs the new plan.
+      publish(4, xdns)
+      plan = "xdns"
+      let outRead = await readReport({ readCore }, { readRoute }, { readCore = 5; readRoute = .routing; plan = "ordinary"; return nil }, { plan })
+      try expect(outRead.shown == none && outRead.plan == "ordinary", "a read across a switch out of XDNS reported \(outRead.shown) for \(outRead.plan)")
+      // Read for a core without XDNS as before: a confirmed stall shows, unless the core's selector can still move.
+      publish(5, .routing, confirmed: true)
+      let stalled = await readReport({ 5 }, { .routing }, { nil }, { 0 })
+      let moving = ProviderFailoverStatus(active: "a", switches: 0, exhausted: false, members: [])
+      let selects = await readReport({ 5 }, { .routing }, { moving }, { 0 })
+      try expect(stalled.shown == .init(liveness: "stalled", transferStalled: true) && selects.shown == .init(liveness: "ok") && selects.failover == moving,
+                 "an ordinary read: \(stalled.shown), with a selector \(selects.shown)")
+      // A read suspended in failover() across a switch into XDNS drops the old core's exhausted stall too.
+      let exhausted = ProviderFailoverStatus(active: "a", switches: 1, exhausted: true,
+                                             members: [.init(server: "a", state: "failed", reason: "stalled")])
+      let acrossSwitch = await readReport({ readCore }, { readRoute },
+                                          { readCore = 6; readRoute = xdns; plan = "xdns"; return exhausted }, { plan })
+      try expect(acrossSwitch.shown == none && acrossSwitch.failover == nil && acrossSwitch.plan == "xdns",
+                 "a read across a switch into XDNS kept stale failover: \(acrossSwitch.shown), failover \(String(describing: acrossSwitch.failover))")
+      // Rapid switches A -> XDNS B (unpublished) -> C and rollbacks across XDNS clear both verdicts; ordinary A -> B keeps them.
+      for xdnsRoute in [xdns, CoreCheckRoute.unattributable] {
+        publish(10, .routing)
+        evidence.commitSwitch(from: .routing, to: xdnsRoute)
+        try expect(evidence.shown(generation: 7, current: on(11, xdnsRoute)) == none, "A survived commit to \(xdnsRoute)")
+        evidence.commitSwitch(from: xdnsRoute, to: .routing)
+        try expect(evidence.shown(generation: 7, current: on(12, .routing)) == none, "A reappeared on C after \(xdnsRoute)")
+      }
+      publish(13, .routing); evidence.commitSwitch(from: .routing, to: xdns)
+      try expect(evidence.shown(generation: 7, current: on(14, .routing)) == none, "XDNS rollback resurrected ordinary A")
+      publish(14, xdns); evidence.commitSwitch(from: xdns, to: .routing)
+      try expect(evidence.shown(generation: 7, current: on(15, xdns)) == none, "ordinary rollback kept XDNS A")
+      publish(16, .routing); evidence.commitSwitch(from: .routing, to: .routing)
+      try expect(evidence.shown(generation: 7, current: on(17, .routing)) == found, "ordinary commit cleared ordinary evidence")
+      publish(18, .routing, confirmed: true); readCore = 18; readRoute = .routing; plan = "ordinaryA"
+      let rapidRead = await readReport({ readCore }, { readRoute }, {
+        evidence.commitSwitch(from: .routing, to: xdns); evidence.commitSwitch(from: xdns, to: .routing)
+        readCore = 20; readRoute = .routing; plan = "ordinaryC"; return exhausted
+      }, { plan })
+      try expect(rapidRead.shown == none && rapidRead.failover == nil && rapidRead.plan == "ordinaryC",
+                 "suspended read across A->XDNS B->C leaked: \(rapidRead.shown), \(String(describing: rapidRead.failover))")
+    }
+
+    try await checkAsync("pauseMonitor propagates cancellation to transfer child while suspended and blocks post-metrics launch") {
+      var tracker = ProviderPathTracker(); tracker.pathChanged(signature: "wifi", satisfied: true, running: true)
+      let identity = ProviderCheckIdentity(core: 1, path: tracker.token(), route: .routing)
+      func makeRunning() throws -> (ProviderLifecycleCoordinator, ProviderLifecycleRuntime, ProviderLifecycleGeneration) {
+        let lifecycle = ProviderLifecycleCoordinator(), runtime = ProviderLifecycleRuntime()
+        let gen = lifecycle.beginStart(reserving: { runtime.reserve($0) })!
+        try expect(lifecycle.markRunning(gen), "startup transition"); return (lifecycle, runtime, gen)
+      }
+      // 1. Suspended in runningState() or metrics() with a transfer child in flight: no second target after pauseMonitor.
+      for suspendIn in ["runningState", "metrics"] {
+        let (lifecycle, runtime, gen) = try makeRunning(), core = HeldCore(), runner = ProviderTransferCheck.Runner()
+        let hold: HeldCore.Hold = (Signal(), Signal(), Signal()); core.secondVerdict = ProviderTransferCheck.ok
+        if suspendIn == "runningState" { core.holdRunningState = hold }
+        try expect(runtime.launchMonitor(generation: gen) {
+          await runner.withCancellation {
+            var transfer = ProviderTransferCheck(delay: 0, recheck: 10, interval: 60); transfer.started(at: 0)
+            guard await runner.startIfNeeded(transfer: &transfer, core: core, at: 1, targets: ["a", "b"],
+                                             isActive: { lifecycle.isActive(gen) }, identity: { identity }) else { return }
+            if suspendIn == "runningState" { _ = await ProviderCoreLoss.checkPass(core: core, lifecycle: lifecycle, generation: gen) {} }
+            else { core.holdMetrics = hold; _ = await core.metrics() }
+          }
+        }, "monitor launch (\(suspendIn))")
+        await core.arrived.wait(); await hold.entered.wait()
+        let pause = Task { await runtime.pauseMonitor(gen) {} }
+        await hold.cancelled.wait(); await core.release.fire()
+        try await until("transfer child did not finish while suspended in \(suspendIn)") { !runner.hasRunningTask }
+        try expect(core.asked.snapshot == ["a"], "pauseMonitor in \(suspendIn) started second target: \(core.asked.snapshot)")
+        await hold.release.fire(); await pause.value
+      }
+      // 2. Suspended in metrics() inside startIfNeeded: no new transfer check starts after cancellation.
+      let (lifecycle, runtime, gen) = try makeRunning(), held = HeldCore(), runner = ProviderTransferCheck.Runner()
+      let hold: HeldCore.Hold = (Signal(), Signal(), Signal()); held.holdMetrics = hold; let launchedCheck = Locked(false)
+      try expect(runtime.launchMonitor(generation: gen) {
+        await runner.withCancellation {
+          var transfer = ProviderTransferCheck(delay: 0, recheck: 10, interval: 60); transfer.started(at: 0)
+          let keep = await runner.startIfNeeded(transfer: &transfer, core: held, at: 1, targets: ["a", "b"],
+                                                isActive: { lifecycle.isActive(gen) }, identity: { identity })
+          launchedCheck.withValue { $0 = keep || transfer.running }
+        }
+      }, "monitor launch (pre-start metrics)")
+      await hold.entered.wait(); let pause = Task { await runtime.pauseMonitor(gen) {} }
+      await hold.cancelled.wait(); await hold.release.fire(); await pause.value
+      try expect(!launchedCheck.snapshot && held.asked.snapshot.isEmpty,
+                 "cancelled monitor started transfer after metrics: \(launchedCheck.snapshot), \(held.asked.snapshot)")
+      // 3. Ordinary control: without cancellation, inconclusive first target proceeds to second and passes.
+      let ordinary = HeldCore(); ordinary.secondVerdict = ProviderTransferCheck.ok; let ordinaryRunner = ProviderTransferCheck.Runner()
+      var transfer = ProviderTransferCheck(delay: 0, recheck: 10, interval: 60); transfer.started(at: 0)
+      let ordinaryStarted = await ordinaryRunner.startIfNeeded(transfer: &transfer, core: ordinary, at: 1, targets: ["a", "b"],
+                                                               isActive: { true }, identity: { identity })
+      try expect(ordinaryStarted, "ordinary transfer start")
+      await ordinary.arrived.wait(); await ordinary.release.fire()
+      try await until("ordinary transfer did not complete") { !ordinaryRunner.hasRunningTask }
+      try expect(ordinary.asked.snapshot == ["a", "b"] && transfer.takeVerdict() == ProviderTransferCheck.ok,
+                 "ordinary transfer control failed: \(ordinary.asked.snapshot)")
+    }
+
+    try await checkAsync("a check over several targets asks none once its task is cancelled") {
+      // A switch pauses the monitor before it stops the core; the transfer check beside it is cancelled with it.
+      for transfer in [true, false] {
+        for cancelled in [true, false] {
+          let core = HeldCore()
+          let task = Task { () -> Bool in
+            transfer ? await ProviderTransferCheck.check(core: core, targets: ["a", "b"]) == ProviderTransferCheck.ok
+              : await ProviderLiveness.passes(core: core, targets: ["a", "b"])
+          }
+          await core.arrived.wait()
+          if cancelled { task.cancel() }
+          await core.release.fire()
+          let passed = await task.value
+          try expect(!passed && core.asked.snapshot == (cancelled ? ["a"] : ["a", "b"]),
+                     "transfer \(transfer), cancelled \(cancelled): asked \(core.asked.snapshot)")
+        }
+      }
+    }
+
     try check("network settings retain IPv4 IPv6 endpoint exclusions and DNS") {
       let value = try plan(settings: ["preferredIP": "automatic", "includedRoutes": ["0.0.0.0/0", "2001:db8::/32"], "excludedRoutes": ["192.0.2.0/24", "2001:db8:1::/48"]])
       let settings = try TunnelSettingsFactory.make(plan: value, excludedEndpointAddresses: ["203.0.113.1", "2001:db8::1"])
@@ -1845,7 +2166,7 @@ struct CoreChecks {
         let actual = try RecoveryDecisionBridge.call(payload)
         try expect(NSDictionary(dictionary: actual).isEqual(to: expected), "mismatch on \(name): got \(actual), want \(expected)")
       }
-      for op in ["round", "observe", "recoveryOrder", "recoveryCandidates", "choose", "tcp443", "planEditor"] {
+      for op in ["round", "observe", "recoveryOrder", "recoveryCandidates", "choose", "tcp443", "planEditor", "failoverPlan"] {
         try expect((opCounts[op] ?? 0) >= 3, "missing coverage for \(op)")
       }
       for badJSON in [#"{"schemaVersion":2,"tcp443":true}"#, #"{"schemaVersion":0,"tcp443":true}"#, #"{"tcp443":true}"#] {

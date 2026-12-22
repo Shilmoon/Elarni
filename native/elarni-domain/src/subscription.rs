@@ -239,6 +239,10 @@ pub struct PreviousNode {
     pub last_success_at: Option<f64>,
     #[serde(default)]
     pub group_overrides: BTreeMap<String, String>,
+    /// The app's stored fact that the server sent through XDNS, for a server whose config it can
+    /// no longer read (an empty one). A config that is there decides alone.
+    #[serde(default)]
+    pub xdns: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -331,8 +335,8 @@ pub enum Candidate {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Selection {
     /// keep: leave the selection; replace: this refresh removed it, take the first usable
-    /// candidate or, with none, clear it and end the connection intent; select: an import into
-    /// an empty selection.
+    /// candidate or, with none, clear it and end the connection intent (a removed XDNS server
+    /// names only those of recovery's list); select: an import into an empty selection.
     pub action: &'static str,
     pub candidates: Vec<Candidate>,
 }
@@ -367,10 +371,7 @@ fn server_class(format: &str, config: &Value) -> (String, Option<String>, Option
     if format == "telegram" {
         return ("MTProto".into(), None, None);
     }
-    let outbounds = match config.get("outbounds").and_then(Value::as_array) {
-        Some(outbounds) => outbounds.as_slice(),
-        None => std::slice::from_ref(config),
-    };
+    let outbounds = effective_outbounds(config);
     let Some(first) = outbounds.first() else {
         return ("Xray profile".into(), None, None);
     };
@@ -393,11 +394,58 @@ fn server_class(format: &str, config: &Value) -> (String, Option<String>, Option
     (class, field("network"), field("security"))
 }
 
-type LogicalKey = (String, String, String, Option<String>, Option<String>);
+/// The outbounds the compiler reads of a server: a profile's list, or a bare outbound itself.
+fn effective_outbounds(config: &Value) -> &[Value] {
+    match config.get("outbounds").and_then(Value::as_array) {
+        Some(outbounds) => outbounds,
+        None => std::slice::from_ref(config),
+    }
+}
 
-fn logical_key(format: &str, name: &str, config: &Value) -> LogicalKey {
+/// A server's format, optional `(xdns, server_identity)` when the merge involves an XDNS server,
+/// name, class, network and security: in a merge with an XDNS server, two servers of a name pair
+/// only where their XDNS flag and [`server_identity`] match too.
+type LogicalKey = (
+    String,
+    Option<(bool, String)>,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+);
+
+fn logical_key(
+    format: &str,
+    server: Option<(bool, String)>,
+    name: &str,
+    config: &Value,
+) -> LogicalKey {
     let (class, network, security) = server_class(format, config);
-    (format.to_owned(), name.to_owned(), class, network, security)
+    (
+        format.to_owned(),
+        server,
+        name.to_owned(),
+        class,
+        network,
+        security,
+    )
+}
+
+/// Whether a server sends through XDNS: an outbound the compiler reads of it carries an XDNS
+/// mask. Such a server is the user's choice alone: a refresh neither hands its ID or selection
+/// to another server nor makes it a server the user did not choose.
+fn sends_through_xdns(config: &Value) -> bool {
+    effective_outbounds(config)
+        .iter()
+        .any(crate::xdns_policy::carries)
+}
+
+/// What a server is besides its name: its outbounds without display metadata and without the
+/// secrets a provider rotates. Server, transport, mask and resolvers count, so a rotated
+/// credential keeps the server and a sibling or another server under its name does not.
+fn server_identity(config: &Value) -> String {
+    let outbounds = stable_node_identity(json!({"outbounds": effective_outbounds(config)}));
+    canonical(&crate::compiler::per_app_name_settings(&outbounds))
 }
 
 /// Applies a stored group choice while the group still offers it.
@@ -480,7 +528,9 @@ fn refused_kind(node: &ImportedNode) -> String {
 /// left: refused servers leave; equal configs (the selected server first, then stored order);
 /// equal configs but for the REALITY values a panel rotates; one fetched and one stored server of
 /// the same name, protocol, transport and security; one fetched and one stored server of the same
-/// name. Every stage keeps formats apart.
+/// name. Every stage keeps formats apart, and servers that send through XDNS apart from the rest;
+/// in a merge involving XDNS, the last two pair servers only where their XDNS flag and
+/// [`server_identity`] match.
 pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError> {
     if !request.now.is_finite() {
         return Err(SubscriptionError::Invalid("now"));
@@ -541,6 +591,26 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
     let old_formats: Vec<&str> = previous
         .iter()
         .map(|node| normalized_format(&node.format))
+        .collect();
+    let xdns: Vec<bool> = accepted
+        .iter()
+        .map(|node| sends_through_xdns(&node.config))
+        .collect();
+    let old_xdns: Vec<bool> = previous
+        .iter()
+        .map(|node| match node.config.as_object() {
+            Some(config) if config.is_empty() => node.xdns,
+            _ => sends_through_xdns(&node.config),
+        })
+        .collect();
+    let has_xdns = xdns.iter().any(|&flag| flag) || old_xdns.iter().any(|&flag| flag);
+    let server =
+        |is_xdns: bool, config: &Value| has_xdns.then(|| (is_xdns, server_identity(config)));
+    let servers: Vec<Option<(bool, String)>> = (0..accepted.len())
+        .map(|position| server(xdns[position], &accepted[position].config))
+        .collect();
+    let old_servers: Vec<Option<(bool, String)>> = (0..previous.len())
+        .map(|index| server(old_xdns[index], &previous[index].config))
         .collect();
     let mut matches: Vec<Option<usize>> = vec![None; accepted.len()];
     let mut claimed = vec![false; previous.len()];
@@ -615,6 +685,15 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
         }
         let mut stale: HashMap<LogicalKey, Vec<usize>> = HashMap::new();
         for index in (0..previous.len()).filter(|&index| !claimed[index]) {
+            // A lost Keychain item leaves only the transport, with no server identity to match.
+            if old_xdns[index]
+                && previous[index]
+                    .config
+                    .as_object()
+                    .is_some_and(|c| c.is_empty())
+            {
+                continue;
+            }
             stale.entry(key_of_old(index)).or_default().push(index);
         }
         for (position, matched) in matches.iter_mut().enumerate() {
@@ -634,6 +713,7 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
         &|position| {
             logical_key(
                 formats[position],
+                servers[position].clone(),
                 &accepted[position].name,
                 &accepted[position].config,
             )
@@ -641,6 +721,7 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
         &|index| {
             logical_key(
                 old_formats[index],
+                old_servers[index].clone(),
                 &previous[index].name,
                 &previous[index].config,
             )
@@ -650,6 +731,7 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
         &|position| {
             (
                 formats[position].to_owned(),
+                servers[position].clone(),
                 accepted[position].name.clone(),
                 String::new(),
                 None,
@@ -659,6 +741,7 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
         &|index| {
             (
                 old_formats[index].to_owned(),
+                old_servers[index].clone(),
                 previous[index].name.clone(),
                 String::new(),
                 None,
@@ -707,12 +790,12 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
         }
         reserve_group(group, &kept, &formats, &nodes, &accepted)
     });
-    let mut selection = select_after_merge(&request, &formats, &nodes);
+    let mut selection = select_after_merge(&request, &formats, &xdns, &old_xdns, &nodes);
     if let Some(anchor) = reserve
         .as_ref()
         .and_then(|group| group.primary.first().copied())
     {
-        follow_anchor(&request, &nodes, anchor, &mut selection);
+        follow_anchor(&request, &nodes, (&xdns, &old_xdns), anchor, &mut selection);
     }
     Ok(MergeReply {
         nodes,
@@ -763,14 +846,17 @@ fn reserve_group(
 /// the first listed server is metered. A selection on the last policy's automatic entry
 /// follows the entry this feed names, unless the user's own recovery list decides. A removed
 /// entry hands over to the new one first; one that stays a server is no longer selected, so that
-/// it does not become a manual, maybe metered, connection.
+/// it does not become a manual, maybe metered, connection. The entry carries no selection across
+/// XDNS (`xdns` of the kept servers, `old_xdns` of the previous ones): a selected XDNS server, or
+/// an XDNS anchor, leaves the selection as [`select_after_merge`] decided it.
 fn follow_anchor(
     request: &MergeRequest,
     nodes: &[MergedNode],
+    (xdns, old_xdns): (&[bool], &[bool]),
     anchor: usize,
     selection: &mut Selection,
 ) {
-    if request.automation.enabled {
+    if request.automation.enabled || xdns[anchor] {
         return;
     }
     let first = Candidate::Here { position: anchor };
@@ -784,7 +870,14 @@ fn follow_anchor(
     ) else {
         return;
     };
-    if selected != previous || nodes[anchor].previous_id.as_deref() == Some(selected) {
+    if selected != previous
+        || nodes[anchor].previous_id.as_deref() == Some(selected)
+        || request
+            .previous
+            .iter()
+            .position(|node| node.id == selected)
+            .is_some_and(|index| old_xdns[index])
+    {
         return;
     }
     if selection.action == "replace" {
@@ -879,7 +972,13 @@ fn pair_by_stable_identity(fresh: &[Fresh], stale: &[Stale]) -> Vec<(usize, usiz
     matches
 }
 
-fn select_after_merge(request: &MergeRequest, formats: &[&str], nodes: &[MergedNode]) -> Selection {
+fn select_after_merge(
+    request: &MergeRequest,
+    formats: &[&str],
+    xdns: &[bool],
+    old_xdns: &[bool],
+    nodes: &[MergedNode],
+) -> Selection {
     let usable = |node: &&MergedNode| !node.hidden && formats[node.position] == "xrayProfile";
     let keep = Selection {
         action: "keep",
@@ -899,11 +998,13 @@ fn select_after_merge(request: &MergeRequest, formats: &[&str], nodes: &[MergedN
             None => keep,
         };
     };
-    let ours = request.previous.iter().any(|node| node.id == selected);
+    let Some(removed) = request.previous.iter().position(|node| node.id == selected) else {
+        return keep;
+    };
     let survived = nodes
         .iter()
         .any(|node| node.previous_id.as_deref() == Some(selected));
-    if !ours || survived {
+    if survived {
         return keep;
     }
     // Indexed once: a large feed with a long recovery list stays linear.
@@ -934,10 +1035,18 @@ fn select_after_merge(request: &MergeRequest, formats: &[&str], nodes: &[MergedN
             }
         }
     }
-    for node in nodes.iter().filter(usable) {
-        add(Candidate::Here {
-            position: node.position,
-        });
+    // Unlisted, an XDNS server takes over no selection, and a removed XDNS selection goes to no
+    // server: the user chose neither that server nor, for this one, the feed's others.
+    if !old_xdns[removed] {
+        for node in nodes
+            .iter()
+            .filter(usable)
+            .filter(|node| !xdns[node.position])
+        {
+            add(Candidate::Here {
+                position: node.position,
+            });
+        }
     }
     Selection {
         action: "replace",

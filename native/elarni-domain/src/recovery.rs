@@ -2,7 +2,7 @@
 //! retry budgeting / stall classification / invalidation transitions.
 //!
 //! Exposed through two v1 FFI operations:
-//! 1. `"recoveryDecision"` with seven sub-operations (`op`):
+//! 1. `"recoveryDecision"` with eight sub-operations (`op`):
 //!    - `"round"`: bounded candidate round rotation with cooldown/invalid filtering
 //!      and deadline resume.
 //!    - `"observe"`: whitelist-mode state transitions from foreign/Russian outcomes.
@@ -15,6 +15,7 @@
 //!    - `"tcp443"`: detects TCP/443 TLS-like Xray profiles or bare outbounds.
 //!    - `"planEditor"`: unifies editor backup/target/policy derivation across
 //!      Desktop, Android, and Apple while preserving each host's readable target IDs.
+//!    - `"failoverPlan"`: the servers a running core changes to by itself (`failover.rs`).
 //! 2. `"recoveryLifecycle"` with four sub-operations (`op`):
 //!    - `"scheduleRetry"`: backoff/jitter retry scheduling (`continueSelected` vs
 //!      `stopAtExhaustion`).
@@ -342,6 +343,10 @@ pub fn handle_request(payload: Value) -> Result<Value, String> {
             let req: PlanEditorRequest = read_request("planEditor", payload)?;
             serde_json::to_value(plan_editor(req)).map_err(|e| e.to_string())
         }
+        "failoverPlan" => Ok(crate::failover::reply(&read_request(
+            "failoverPlan",
+            payload,
+        )?)),
         other => Err(format!("unknown recoveryDecision op: {other}")),
     }
 }

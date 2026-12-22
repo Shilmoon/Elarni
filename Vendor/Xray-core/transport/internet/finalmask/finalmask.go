@@ -66,6 +66,26 @@ func (fm *FinalMask) UDPMasks() []UDPMask {
 	return fm.udpMasks
 }
 
+// LogicalDestination tells whether one of masks says that the server address of its stream is logical, a name
+// only the mask's own sockets carry anything to: logs leave it out, and the destinations of those sockets
+// (Elarni: XDNS and its resolvers).
+func LogicalDestination(masks []UDPMask) bool {
+	for _, m := range masks {
+		if _, ok := m.(interface{ LogicalDestination() }); ok {
+			return true
+		}
+	}
+	return false
+}
+
+type unnamedKey struct{}
+
+// Unnamed tells whether ctx is that of a dial whose destination logs leave out: a socket of a mask whose
+// server is logical (Elarni).
+func Unnamed(ctx context.Context) bool {
+	return ctx.Value(unnamedKey{}) != nil
+}
+
 func (fm *FinalMask) DialTCP(ctx context.Context, dest net.Destination) (net.Conn, error) {
 	if len(fm.tcpMasks) == 0 {
 		return fm.dialTCP(ctx, dest)
@@ -173,6 +193,10 @@ func (fm *FinalMask) DialUDP(ctx context.Context, dest net.Destination) (net.Con
 		if err != nil {
 			return nil, err
 		}
+	}
+	// Elarni: the sockets of a mask whose server is logical go to its resolvers, which logs leave out
+	if LogicalDestination(fm.udpMasks) {
+		ctx = context.WithValue(ctx, unnamedKey{}, true)
 	}
 	dialer := &Dialer{
 		DialTCP: func(dest net.Destination) (net.Conn, error) {

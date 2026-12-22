@@ -2,14 +2,15 @@
 //! (`Vendor/libXray/share/xdns_policy.go`) that makes the same checks in the same order, so the
 //! first failure gives Go's category and detail. `Vendor/libXray/share/testdata/xdns_cases.json`
 //! holds both to the same answers. Nothing in production calls it: `validate_finalmask` refuses
-//! every XDNS mask. `carries` and `resolvers` read an outbound for `profile_endpoints`.
+//! every XDNS mask. `carries` and `resolvers` read an outbound for `profile_endpoints`, and
+//! `carries` the outbounds of a server for the subscription merge.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde_json::Value;
 
 use crate::compiler::CompileError;
-use crate::profile::{selector_matches, validate_provider_policy_profile};
+use crate::profile::{selector_matches, validate_closed_provider_profile};
 use crate::strict_json::{self, Json, Members, StrictJsonError, go_float64, json_key, member};
 
 /// Why a profile is outside the grammar. The detail names a field class and never holds a name,
@@ -106,7 +107,7 @@ pub(crate) fn validate_candidate(
     let Some(rest) = to_value(&rest) else {
         return refuse(JSON, "not strict JSON");
     };
-    if validate_provider_policy_profile(&rest).is_err() {
+    if validate_closed_provider_profile(&rest).is_err() {
         return refuse(POLICY, "the rest of the profile fails the client policy");
     }
     Ok(())

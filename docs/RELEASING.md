@@ -18,15 +18,17 @@ nothing they build is published.
    refuses any commit without a completed `Development checks` run whose platform, server-core and
    aggregate jobs all passed without skips. It then builds the Linux packages, the Windows ZIP and
    MSI, the source archives and the unsigned APK (checking APK `versionName`/`versionCode` against
-   `pubspec.yaml`), and records build provenance for each file.
-2. On the release machine, which holds the Android signing key and the release key, sign the APK,
-   write `SHA256SUMS`, sign it (below) and upload a draft release at the run's commit with every file
-   of the run plus `SHA256SUMS` and `SHA256SUMS.sig`. Keep the updater-expected filenames
+   `pubspec.yaml`), connects the real VPN with the Linux and Windows packages (the "vpn acceptance"
+   jobs, [TESTING.md](TESTING.md#disposable-test-hosts)), and records build provenance for each file.
+   A failed acceptance leaves the build without provenance, and `publish` refuses it; after a flaky
+   failure, re-run the failed jobs.
+2. [On the release machine](#on-the-release-machine), which holds the Android signing key, sign the APK,
+   write `SHA256SUMS`, sign it with the release key and upload a draft release at the run's commit with
+   every file of the run plus `SHA256SUMS` and `SHA256SUMS.sig`. Keep the updater-expected filenames
    (`elarni_<version>-<build>_amd64.deb`, `Elarni-<version>-<build>-x86_64.AppImage`,
    `Elarni-<version>-<build>-windows-x64[-UNSIGNED].msi`, `Elarni-<version>-<build>-android-arm64.apk`)
    and the single detached provenance bundle `Elarni-<version>-<build>.intoto.jsonl`. Write the
-   draft's notes as [Release notes](#release-notes) says. The maintainer's scripts for this step
-   (`assemble.sh`, `gh_release.py`) live on that machine, not in this repository.
+   draft's notes as [Release notes](#release-notes) says.
 3. Run the workflow with stage `publish` and the tag on `refs/heads/main`. Configure the repository
    variable `ELARNI_APK_CERT_SHA256` with the 64-hex SHA-256 fingerprint of the trusted Android
    release signing certificate; `publish` refuses to run if it is missing or blank. It publishes
@@ -49,10 +51,31 @@ Users can check a download:
 ```sh
 gh attestation verify Elarni-0.4.1-12-x86_64.AppImage --repo Shilmoon/elarni
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity-regexp '^https://github.com/Shilmoon/elarni/\.github/workflows/release\.yml@' \
+  --certificate-identity-regexp '^https://github\.com/Shilmoon/Elarni/\.github/workflows/release\.yml@refs/heads/main$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 sha256sum -c SHA256SUMS
 ```
+
+## On the release machine
+
+A Linux machine where `sudo docker` asks for no password, with the Android keystore
+`elarni-release.p12` in `~/elarni-release-keys` (or `ELARNI_RELEASE_KEYS`). In a checkout of `main`,
+`python3 scripts/check-linux-container -- python scripts/prepare-android-linux` builds the image
+the APK is signed in and fills its `elarni-android-sdk` volume. Both run with the key in reach, so
+whoever can change them, or use that machine's Docker, can take it: keep CI jobs off the machine.
+Copy `scripts/release-machine/` there and run its scripts in a folder of their own with some 2 GB free.
+The GitHub token and the keystore password only pass through stdin.
+
+```sh
+# Download the build run, check its checksums, sign the APK, write out/SHA256SUMS.
+printf '%s\n%s\n' "$TOKEN" "$KEYSTORE_PASSWORD" | sh assemble.sh <build run id> out
+# Sign out/SHA256SUMS with the release key where that key is kept (see Updates), and put
+# SHA256SUMS.sig next to it. Then upload the draft:
+printf '%s\n' "$TOKEN" | python3 gh_release.py draft v<version> notes.md <build run id> out/*
+```
+
+A run that stopped on a checksum or the signature starts again with a new output folder; the
+download in `run-<build run id>` is kept and used again, and one cut short is not.
 
 ## Release notes
 
@@ -160,11 +183,16 @@ after the change landed rather than missed it, so inspect the diff directly. On 
 conflict), inspect `git diff origin/main...<branch>`. A change meant for this release must be in
 the release commit; flag any that is not before starting the build.
 
-1. Bump `version` in `pubspec.yaml`; never reuse a published version.
-2. Build with the pinned toolchains (`mise.toml`, `rust-toolchain.toml`) from a
-   clean checkout, using `lib/main.dart`.
-3. Wait for a passing Development checks run on the commit (CI runs the suites,
+1. Set the version with `python3 scripts/bump-version <version>`, higher than the last published one;
+   the build number goes up by one (`<version>+<build>` names it). It writes `pubspec.yaml` and the
+   copies in the Android build, the core and the iPhone project, and dates the changelog's Unreleased
+   entries. CI fails when a copy differs (`scripts/bump-version --check`).
+2. Merge that commit and wait for its Development checks run to pass (CI runs the suites,
    including `python scripts/check-server-cores`, on Linux, Windows and macOS).
+
+The sections below are for packages built by hand; the release's own come from the release workflow.
+Build them with the pinned toolchains (`mise.toml`, `rust-toolchain.toml`) from a clean checkout,
+using `lib/main.dart`.
 
 Each packager refuses a non-empty output directory and writes
 `release-manifest.json`, `project-source-manifest.json` and `SHA256SUMS`.
@@ -246,4 +274,14 @@ See [linux/README.md](../linux/README.md) for installation.
   Check that settings, servers and routing survive and no routes or DNS changes
   are left behind.
 - Check that uninstall keeps user data.
+- Connect the real VPN on the platforms the release workflow does not cover, when the release changes
+  their tunnel, DNS or kill switch code (`git diff --stat v<last release> -- ios macos android native Vendor`):
+  - macOS: `scripts/check-extension` on a disposable account
+    ([TESTING.md](TESTING.md#disposable-test-hosts)).
+  - iPhone: install the TestFlight build, connect, switch between Wi-Fi and mobile data, disconnect.
+    The simulator has no packet tunnel.
+  - Android: install the signed APK over the last release and do the same. The emulators cover the
+    tunnel itself on every `main` commit.
+  - Linux desktop: `scripts/check-linux-desktop`, for the camera and the window under X11 and Wayland.
+  Name each run, its commit and its result in the pull request that sets the version.
 - Read the notes against [Release notes](#release-notes): short, for users, the full list linked.

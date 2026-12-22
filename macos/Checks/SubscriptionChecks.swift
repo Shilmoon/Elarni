@@ -4,6 +4,13 @@ import CryptoKit
 import Darwin
 import Security
 
+extension RoutingStore {
+  /// A provider's profile behind an onadd link: its subscription uses it. Plain JSON only adds the profile.
+  func importProviderOn(_ json: String, subscriptionID: String) throws {
+    try importProvider("happ://routing/onadd/" + Data(json.utf8).base64EncodedString(), subscriptionID: subscriptionID)
+  }
+}
+
 @main
 @MainActor
 struct SubscriptionChecks {
@@ -304,6 +311,87 @@ struct SubscriptionChecks {
       )
     }
 
+    try check("a direct test dials a server's first endpoint, never an XDNS server's resolvers") {
+      let xdns: [String: Any] = ["tag": "proxy", "protocol": "vless",
+        "settings": ["vnext": [["address": "192.0.2.10", "port": 53,
+                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]],
+        "streamSettings": ["network": "kcp", "security": "tls", "tlsSettings": ["serverName": "vpn.example.com"],
+          "finalmask": ["udp": [["type": "xdns", "settings": [
+            "domains": [["names": ["t.example.com"], "types": [16]]],
+            "resolvers": [["addrs": ["udp://192.0.2.53:53"]]]]]]]]]
+      let plain: [String: Any] = ["protocol": "vless", "settings": ["address": "192.0.2.3", "port": 443]]
+      let quic: [String: Any] = ["protocol": "hysteria", "settings": ["version": 2, "address": "192.0.2.4", "port": 443],
+        "streamSettings": ["network": "hysteria", "security": "tls"]]
+      // The resolver's answer says nothing of the server behind it, and its address is no server's.
+      for root in [xdns, ["outbounds": [xdns]]] as [[String: Any]] {
+        for tcp in [true, false] {
+          try expect(directProbeTarget(outbound: root, tcp: tcp) == .unsupported, "an XDNS server was tested directly (tcp \(tcp))")
+        }
+        try expect(carriesXDNS(outbound: root), "an XDNS server was not told apart")
+      }
+      try expect(directProbeTarget(outbound: plain, tcp: true) == .endpoint(host: "192.0.2.3", port: 443) && !carriesXDNS(outbound: plain),
+        "an ordinary server's direct test changed")
+      try expect(directProbeTarget(outbound: quic, tcp: true) == .unsupported &&
+        directProbeTarget(outbound: quic, tcp: false) == .endpoint(host: "192.0.2.4", port: 443),
+        "a UDP-only server's direct tests changed")
+      try expect(directProbeTarget(outbound: ["url": "tg://proxy?server=1"], tcp: false) == .invalid, "a rejected profile had a target")
+    }
+
+    try check("only a server whose own outbound reaches it through XDNS resolvers is stored as a DNS tunnel") {
+      let mask: [String: Any] = ["udp": [["type": "xdns", "settings": [
+        "domains": [["names": ["t.example.com"], "types": [16]]], "resolvers": [["addrs": ["udp://192.0.2.53:53"]]]]]]]
+      func server(_ tag: String, _ address: String, mask: [String: Any]?) -> [String: Any] {
+        var stream: [String: Any] = ["network": "kcp", "security": "tls", "tlsSettings": ["serverName": "vpn.example.com"]]
+        stream["finalmask"] = mask
+        return ["tag": tag, "protocol": "vless", "streamSettings": stream,
+          "settings": ["vnext": [["address": address, "port": 443,
+                                  "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
+      }
+      let xdns = server("proxy", "192.0.2.10", mask: mask)
+      let kcp = server("proxy", "192.0.2.11", mask: nil)
+      let cases: [(String, [String: Any], Bool)] = [
+        ("a bare XDNS outbound", xdns, true),
+        ("a profile whose first outbound is XDNS", ["outbounds": [xdns, ["tag": "direct", "protocol": "freedom"]]], true),
+        ("ordinary mKCP", kcp, false),
+        ("a profile whose XDNS outbound is a backup", ["outbounds": [kcp, server("backup", "192.0.2.12", mask: mask)]], false),
+        ("a profile the domain rejects", ["url": "tg://proxy?server=1"], false),
+      ]
+      for (name, root, expected) in cases {
+        let data = try JSONSerialization.data(withJSONObject: root)
+        let facts = storedEndpointFacts(outbound: data)
+        try expect(facts.xdns == expected, "\(name) was \(expected ? "not " : "")stored as a DNS tunnel")
+        // The same reply gives the probe lanes a stored server always had.
+        try expect(facts.probeKeys == probeKeys(outbound: root), "\(name) changed its probe lanes")
+      }
+      try expect(storedEndpointFacts(outbound: Data("not json".utf8)) == ([], false), "unreadable bytes were a DNS tunnel")
+    }
+
+    try check("a snapshot names a stored DNS tunnel server and leaves every other server's map as it was") {
+      let root = directory.appendingPathComponent("xdns-snapshot")
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      func stored(_ id: String, xdns: Bool?) -> [String: Any] {
+        var node: [String: Any] = ["id": id, "name": "Server \(id) with a long name that the rows have to wrap or cut",
+          "protocolName": "VLESS", "transport": "kcp", "security": "tls", "outboundRef": "synthetic-\(id)",
+          "format": "xrayOutbound", "probeKeys": [] as [String]]
+        node["xdns"] = xdns
+        return node
+      }
+      let record: [String: Any] = ["id": "s", "providerName": "Provider", "sourceRef": "synthetic", "status": "ready",
+        "nodes": [stored("dns", xdns: true), stored("plain", xdns: nil)]]
+      try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "subscriptions": [record]])
+        .write(to: root.appendingPathComponent("subscriptions-v1.json"))
+      let secrets = MemorySecrets()
+      let opened = try SubscriptionStore(directory: root,
+        routing: RoutingStore(directory: root.appendingPathComponent("routing")), secretAccess: secrets.access())
+      let nodes = ((opened.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]]) ?? []
+      try expect(nodes.count == 2 && nodes[0]["dnsTunnel"] as? Bool == true, "the snapshot did not name the DNS tunnel server")
+      try expect(nodes[1]["dnsTunnel"] == nil, "an ordinary server's map gained a dnsTunnel key")
+      try expect(Set(nodes[0].keys).subtracting(nodes[1].keys) == ["dnsTunnel"], "a DNS tunnel server's map differs by more than dnsTunnel")
+      try expect(opened.xdns(nodeID: "dns") && !opened.xdns(nodeID: "plain") && !opened.xdns(nodeID: "missing"),
+        "the store's xdns differs from the stored records")
+      try expect(secrets.reads == 0, "the DNS tunnel fact read \(secrets.reads) Keychain items")
+    }
+
     // Which server takes over from a selected one a refresh removed is the shared merge's rule (D-5), pinned by
     // subscription_merge.json ("the selected server is gone, recovery on: recovery list first, then this feed (D-5)",
     // "... recovery off: this feed only", "... nothing usable is left: clear"); refreshChecks checks the store's use of it.
@@ -446,7 +534,7 @@ struct SubscriptionChecks {
     try check("failed routing duplicate preserves memory, disk and retry") {
       let root = directory.appendingPathComponent("duplicate-failure")
       let routes = try RoutingStore(directory: root)
-      try routes.importProvider(#"{"Name":"Original","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#,
+      try routes.importProviderOn(#"{"Name":"Original","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#,
         subscriptionID: "fixture")
       let id = (routes.snapshot()["assignments"] as! [String: String])["fixture"]!
       let original = routes.snapshot() as NSDictionary
@@ -464,7 +552,7 @@ struct SubscriptionChecks {
     try check("routing duplicate updates Name inside workingProfile and survives edit+save") {
       let root = directory.appendingPathComponent("duplicate-name")
       let routes = try RoutingStore(directory: root)
-      try routes.importProvider(#"{"Name":"Original","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["domain:ru"]}"#,
+      try routes.importProviderOn(#"{"Name":"Original","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["domain:ru"]}"#,
         subscriptionID: "fixture")
       let id = (routes.snapshot()["assignments"] as! [String: String])["fixture"]!
       let duplicated = try routes.duplicate(id: id)
@@ -518,14 +606,14 @@ struct SubscriptionChecks {
       let routes = try RoutingStore(directory: routeDirectory)
       let provider = #"{"Name":"Provider fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#
       let user = #"{"Name":"User fixture","RemoteDNSType":"DoU","RemoteDNSIP":"9.9.9.9","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#
-      try routes.importProvider(provider, subscriptionID: "chosen")
-      try routes.importProvider(provider, subscriptionID: "followed")
+      try routes.importProviderOn(provider, subscriptionID: "chosen")
+      try routes.importProviderOn(provider, subscriptionID: "followed")
       let mine = (try routes.importContent(user, selectedSubscriptionID: nil)["profiles"] as! [[String: Any]])
         .first { $0["name"] as? String == "User fixture" }!["id"] as! String
       _ = try routes.assign(subscriptionID: "chosen", profileID: mine)
       _ = try routes.assign(subscriptionID: "cleared", profileID: nil)
       for subscription in ["chosen", "followed", "cleared"] { try routes.importProvider("happ://routing/off", subscriptionID: subscription) }
-      try routes.importProvider(provider, subscriptionID: "cleared")
+      try routes.importProviderOn(provider, subscriptionID: "cleared")
       let reloaded = try RoutingStore(directory: routeDirectory)
       try expect(reloaded.snapshot()["assignments"] as? [String: String] == ["chosen": mine],
         "the provider's routing directives replaced the user's choice, or a followed subscription kept its routing")
@@ -579,7 +667,7 @@ struct SubscriptionChecks {
       let routeDirectory = directory.appendingPathComponent("routing-delete")
       let routes = try RoutingStore(directory: routeDirectory)
       let content = #"{"Name":"Delete fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#
-      try routes.importProvider(content, subscriptionID: "first")
+      try routes.importProviderOn(content, subscriptionID: "first")
       let id = (routes.snapshot()["assignments"] as! [String: String])["first"]!
       _ = try routes.assign(subscriptionID: "second", profileID: id)
       let duplicated = try routes.duplicate(id: id)
@@ -861,7 +949,7 @@ struct SubscriptionChecks {
     }
     try check("a managed list deadline written while the clock ran ahead is due now, one within its jitter is not") {
       let routes = try RoutingStore(directory: directory.appendingPathComponent("managed-clock"))
-      try routes.importProvider(#"{"Name":"Managed fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#,
+      try routes.importProviderOn(#"{"Name":"Managed fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#,
         subscriptionID: "managed")
       routes.now = { clockNow }
       @MainActor func restore(_ schedules: [String: [String: Any]]) throws {
@@ -976,9 +1064,76 @@ struct SubscriptionChecks {
       try expect(RefreshSchedule.interval(.nan, default: 3600) == 3600 && RefreshSchedule.interval(.infinity, default: 3600) == 3600,
         "non-finite interval did not fall back")
     }
+    // Flutter (routing_import_contract_test.dart) and Android (RoutingImportContractTest.kt) replay the same cases.
+    try check("a repeated routing import keeps the switch and the downloaded lists") {
+      let fixtureURL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("native/elarni-domain/tests/fixtures/routing_import.json")
+      let fixture = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as! [String: Any]
+      let cases = fixture["cases"] as! [[String: Any]]
+      let downloads = fixture["downloads"] as! [String: [String]]
+      try expect(cases.count == 6, "routing_import fixture: \(cases.count) cases")
+      for (index, entry) in cases.enumerated() {
+        let name = entry["name"] as! String
+        let routes = try RoutingStore(directory: directory.appendingPathComponent("routing-import-\(index)"))
+        @MainActor func importLists(_ key: String) throws {
+          var profile = fixture["profile"] as! [String: Any]
+          profile["ManagedSources"] = entry[key]
+          let content = String(decoding: try JSONSerialization.data(withJSONObject: profile), as: UTF8.self)
+          if entry["provider"] as! Bool { try routes.importProvider(content, subscriptionID: "sub-1") }
+          else { _ = try routes.importContent(content, selectedSubscriptionID: nil) }
+        }
+        @MainActor func stored() throws -> (checkpoint: [String: Any], profile: [String: Any]) {
+          let checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
+          let profiles = checkpoint["profiles"] as! [[String: Any]]
+          try expect(profiles.count == 1, "\(name): \(profiles.count) profiles")
+          return (checkpoint, profiles[0])
+        }
+        try importLists("before")
+        var (checkpoint, profile) = try stored()
+        profile["enabled"] = entry["enabled"]
+        profile["managedSources"] = (profile["managedSources"] as? [[String: Any]] ?? []).map { state -> [String: Any] in
+          var state = state
+          state["domains"] = downloads[(state["source"] as! [String: Any])["id"] as! String]!
+          return state
+        }
+        checkpoint["profiles"] = [profile]
+        try routes.restore(JSONSerialization.data(withJSONObject: checkpoint))
+        try importLists("after")
+        let after = try stored().profile
+        try expect(after["enabled"] as? Bool == entry["enabled"] as? Bool, "\(name): the import switched the profile")
+        var kept = [String: [String]]()
+        for state in after["managedSources"] as? [[String: Any]] ?? [] {
+          let domains = state["domains"] as! [String]
+          if !domains.isEmpty { kept[(state["source"] as! [String: Any])["id"] as! String] = domains }
+        }
+        let want = Dictionary(uniqueKeysWithValues: (entry["kept"] as! [String]).map { ($0, downloads[$0]!) })
+        try expect(kept == want, "\(name): kept \(kept)")
+      }
+      let assignments = fixture["assignments"] as! [[String: Any]]
+      try expect(assignments.count == 9, "routing_import fixture: \(assignments.count) assignments")
+      let json = String(decoding: try JSONSerialization.data(withJSONObject: fixture["profile"]!), as: UTF8.self)
+      for (index, entry) in assignments.enumerated() {
+        let name = entry["name"] as! String
+        let routes = try RoutingStore(directory: directory.appendingPathComponent("routing-assignment-\(index)"))
+        for step in entry["steps"] as! [String] {
+          switch step {
+          case "clear": _ = try routes.assign(subscriptionID: "sub-1", profileID: nil)
+          case "json": try routes.importProvider(json, subscriptionID: "sub-1")
+          case "off": try routes.importProvider("happ://routing/off", subscriptionID: "sub-1")
+          default:
+            try routes.importProvider("happ://routing/\(step)/" + Data(json.utf8).base64EncodedString(), subscriptionID: "sub-1")
+          }
+        }
+        let own = (routes.snapshot()["profiles"] as! [[String: Any]]).map { $0["id"] as! String }
+        try expect(own.count == 1, "\(name): \(own.count) profiles")
+        let used = (routes.snapshot()["assignments"] as! [String: String])["sub-1"]
+        try expect(used == (entry["assigned"] as! Bool ? own[0] : nil), "\(name): the subscription uses \(used ?? "no profile")")
+      }
+    }
     try check("Connect downloads the lists the selected profile never downloaded, unless they wait for approval") {
       let routes = try RoutingStore(directory: directory.appendingPathComponent("managed-missing"))
-      try routes.importProvider(#"{"Name":"Managed fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#,
+      try routes.importProviderOn(#"{"Name":"Managed fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#,
         subscriptionID: "managed")
       routes.now = { clockNow }
       var checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
@@ -1561,7 +1716,7 @@ struct SubscriptionChecks {
   static func routingRefreshChecks(directory: URL) throws -> Int {
     let routes = try RoutingStore(directory: directory)
     let content = #"{"Name":"Stable routing","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"],"Geoipurl":"https://fixture.invalid/geoip.dat","Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#
-    try routes.importProvider(content, subscriptionID: "source")
+    try routes.importProviderOn(content, subscriptionID: "source")
     var checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
     var profiles = checkpoint["profiles"] as! [[String: Any]]
     profiles[0]["assetRevision"] = UUID().uuidString.lowercased()
@@ -1608,11 +1763,11 @@ struct SubscriptionChecks {
     func content(_ name: String, site: String = "full:example.com", geosite: String = "https://fixture.invalid/geosite.dat") -> String {
       #"{"Name":"\#(name)","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["\#(site)"],"Geositeurl":"\#(geosite)"}"#
     }
-    try routes.importProvider(content("First"), subscriptionID: "one")
-    try routes.importProvider(content("Second"), subscriptionID: "two")
-    try routes.importProvider(content("Other rules", site: "full:example.org"), subscriptionID: "three")
-    try routes.importProvider(content("Other files", geosite: "https://fixture.invalid/other.dat"), subscriptionID: "four")
-    try routes.importProvider(content("Not downloaded"), subscriptionID: "five")
+    try routes.importProviderOn(content("First"), subscriptionID: "one")
+    try routes.importProviderOn(content("Second"), subscriptionID: "two")
+    try routes.importProviderOn(content("Other rules", site: "full:example.org"), subscriptionID: "three")
+    try routes.importProviderOn(content("Other files", geosite: "https://fixture.invalid/other.dat"), subscriptionID: "four")
+    try routes.importProviderOn(content("Not downloaded"), subscriptionID: "five")
     // Each profile's geofiles are its own download.
     var checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
     var profiles = checkpoint["profiles"] as! [[String: Any]]
@@ -1626,8 +1781,8 @@ struct SubscriptionChecks {
     try routes.restore(JSONSerialization.data(withJSONObject: checkpoint))
     // A backup under other rules is held as its own tunnel, and the core reads the selected server's geofiles for it:
     // its rules must find there what they find in its own profile's.
-    try routes.importProvider(content("Names a list", site: "geosite:missing"), subscriptionID: "six")
-    try routes.importProvider(content("Names it too", site: "geosite:missing\",\"full:example.net"), subscriptionID: "seven")
+    try routes.importProviderOn(content("Names a list", site: "geosite:missing"), subscriptionID: "six")
+    try routes.importProviderOn(content("Names it too", site: "geosite:missing\",\"full:example.net"), subscriptionID: "seven")
     checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
     profiles = checkpoint["profiles"] as! [[String: Any]]
     for index in profiles.indices where ["six", "seven"].contains(profiles[index]["providerSubscriptionID"] as? String) {
@@ -1693,7 +1848,7 @@ struct SubscriptionChecks {
     }
     func record() -> [String: Any] { (routes.snapshot()["profiles"] as! [[String: Any]])[0] }
     for chunked in [true, false] {
-      try routes.importProvider(profile(#""DirectSites":["geosite:missing"],"BlockSites":["geosite:missing@ads"],"DomesticDNSDomains":["geosite:missing"],"ProxySites":["geosite:test"]"#,
+      try routes.importProviderOn(profile(#""DirectSites":["geosite:missing"],"BlockSites":["geosite:missing@ads"],"DomesticDNSDomains":["geosite:missing"],"ProxySites":["geosite:test"]"#,
         chunked: chunked), subscriptionID: "source")
       try await routes.prepareAssets(subscriptionID: "source")
       try expect(record()["geofileStatus"] as? String == "ready" && record()["skippedGeodata"] as? [String] == ["geosite:missing"],
@@ -1732,8 +1887,8 @@ struct SubscriptionChecks {
     shared.prepareRoutingAssets = { try await sharedServer.prepare($0) }
     shared.publishManaged = { try shared.publish($0) }
     func named(_ name: String, _ rules: String) -> String { profile(rules, chunked: true).replacingOccurrences(of: "Missing codes", with: name) }
-    try shared.importProvider(named("One", #""ProxySites":["geosite:test"]"#), subscriptionID: "one")
-    try shared.importProvider(named("Two", #""ProxySites":["geosite:other"],"DirectSites":["geosite:gone"]"#), subscriptionID: "two")
+    try shared.importProviderOn(named("One", #""ProxySites":["geosite:test"]"#), subscriptionID: "one")
+    try shared.importProviderOn(named("Two", #""ProxySites":["geosite:other"],"DirectSites":["geosite:gone"]"#), subscriptionID: "two")
     func files(_ subscription: String) throws -> Data {
       try Data(contentsOf: directory.appendingPathComponent("shared/Assets/\(try shared.runtimeRevision(subscriptionID: subscription)!.assetRevision!)/geosite.dat"))
     }
@@ -1821,7 +1976,7 @@ struct SubscriptionChecks {
       let routes = try RoutingStore(directory: directory.appendingPathComponent(name))
       routes.prepareRoutingAssets = { try await largeServer.prepare($0) }
       routes.publishManaged = { try routes.publish($0) }
-      try routes.importProvider(#"{"Name":"Large geofile","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":[\#(sites)],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"\#(chunked)"}"#,
+      try routes.importProviderOn(#"{"Name":"Large geofile","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":[\#(sites)],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"\#(chunked)"}"#,
         subscriptionID: "source")
       if name == "reduced" || name == "unused" {
         try await routes.prepareAssets(subscriptionID: "source")
@@ -1865,7 +2020,7 @@ struct SubscriptionChecks {
         routes.serverConfigs = { ids in ids == ["source"] ? servers : [] }
         routes.serverRefs = { ids in ids == ["source"] ? ["server"] : [] }
         let sites = inServer ? #""geosite:test""# : #""geosite:test","\#(selector)""#
-        try routes.importProvider(#"{"Name":"External codes","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":[\#(sites)],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
+        try routes.importProviderOn(#"{"Name":"External codes","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":[\#(sites)],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
           subscriptionID: "source")
         try await routes.prepareAssets(subscriptionID: "source")
         let status = (routes.snapshot()["profiles"] as! [[String: Any]])[0]["reductionStatus"] as? String ?? ""
@@ -1885,7 +2040,7 @@ struct SubscriptionChecks {
       let servers: [Any] = [["routing": ["rules": [["ip": [selector], "outboundTag": "direct"]]]]]
       routes.serverConfigs = { ids in ids == ["source"] ? servers : [] }
       routes.serverRefs = { ids in ids == ["source"] ? ["server"] : [] }
-      try routes.importProvider(#"{"Name":"Negated codes","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxyIp":["geoip:us"],"Geoipurl":"https://fixture.invalid/geoip.dat","UseChunkFiles":"true"}"#,
+      try routes.importProviderOn(#"{"Name":"Negated codes","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxyIp":["geoip:us"],"Geoipurl":"https://fixture.invalid/geoip.dat","UseChunkFiles":"true"}"#,
         subscriptionID: "source")
       do {
         try await routes.prepareAssets(subscriptionID: "source")
@@ -1926,7 +2081,7 @@ struct SubscriptionChecks {
       publications += 1
       try routes.publish(candidate)
     }
-    try routes.importProvider(content, subscriptionID: "source")
+    try routes.importProviderOn(content, subscriptionID: "source")
     try await routes.prepareAssets(subscriptionID: "source")
     let original = try routes.runtimeRevision(subscriptionID: "source")!
     let originalRuntime = try Data(contentsOf: directory.appendingPathComponent("Assets/\(original.assetRevision!)/geosite.dat"))
@@ -1963,7 +2118,7 @@ struct SubscriptionChecks {
     defer { condServer.stop() }
     conditional.prepareRoutingAssets = { try await condServer.prepare($0) }
     conditional.publishManaged = { try conditional.publish($0) }
-    try conditional.importProvider(content, subscriptionID: "source")
+    try conditional.importProviderOn(content, subscriptionID: "source")
     try await conditional.prepareAssets(subscriptionID: "source")
     let conditionalID = (conditional.snapshot()["profiles"] as! [[String: Any]])[0]["id"] as! String
     let stored = try conditional.runtimeRevision(subscriptionID: "source")!
@@ -2007,7 +2162,7 @@ struct SubscriptionChecks {
     let split = try RoutingStore(directory: directory.appendingPathComponent("single-file-url"))
     split.prepareRoutingAssets = { try await splitServer.prepare($0) }; split.publishManaged = { try split.publish($0) }
     let splitCfg: (String) -> String = { #"{"Name":"Split","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:TEST"],"ProxyIp":["geoip:US"],"Geoipurl":"\#($0)","Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"# }
-    try split.importProvider(splitCfg("https://fixture.invalid/ip-a.dat"), subscriptionID: "source")
+    try split.importProviderOn(splitCfg("https://fixture.invalid/ip-a.dat"), subscriptionID: "source")
     try await split.prepareAssets(subscriptionID: "source")
     let splitID = (split.snapshot()["profiles"] as! [[String: Any]])[0]["id"] as! String
     _ = try split.update(id: splitID, content: splitCfg("https://fixture.invalid/ip-b.dat"))
@@ -2026,7 +2181,7 @@ struct SubscriptionChecks {
       return try await assetServer.prepare(request)
     }
     retried.publishManaged = { try retried.publish($0) }
-    try retried.importProvider(content, subscriptionID: "source")
+    try retried.importProviderOn(content, subscriptionID: "source")
     let retriedID = (retried.snapshot()["profiles"] as! [[String: Any]])[0]["id"] as! String
     func retriedStatus() -> String? { (retried.snapshot()["profiles"] as! [[String: Any]])[0]["geofileStatus"] as? String }
     func failedRefresh(force: Bool) async throws {
@@ -2187,7 +2342,7 @@ struct SubscriptionChecks {
     defer { restoreServer.stop() }
     let initialRoutes = try RoutingStore(directory: restoredDir)
     initialRoutes.prepareRoutingAssets = { try await restoreServer.prepare($0) }
-    try initialRoutes.importProvider(
+    try initialRoutes.importProviderOn(
       #"{"Name":"Restored routing","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:ALPHA"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
       subscriptionID: "source"
     )
@@ -2235,7 +2390,7 @@ struct SubscriptionChecks {
       if shouldFail { throw SubscriptionError.fetchFailed }
       return try await restoreServer.prepare(req)
     }
-    try retryRoutes.importProvider(
+    try retryRoutes.importProviderOn(
       #"{"Name":"Failed initial","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:ALPHA"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
       subscriptionID: "source"
     )
@@ -2269,7 +2424,7 @@ struct SubscriptionChecks {
       try await withCheckedThrowingContinuation { joinGate = $0 }
       return try await restoreServer.prepare(req)
     }
-    try joinRoutes.importProvider(
+    try joinRoutes.importProviderOn(
       #"{"Name":"Joined refresh","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:ALPHA"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
       subscriptionID: "source"
     )
@@ -2308,7 +2463,7 @@ struct SubscriptionChecks {
     routes.publishManaged = { try routes.publish($0) }
     routes.prepareRoutingAssets = { try await server.prepare($0) }
     let baseProfile = #"{"Name":"Legacy migration","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:test"],"Geositeurl":"\#(geoURL)","UseChunkFiles":"true"}"#
-    try routes.importProvider(baseProfile, subscriptionID: "source")
+    try routes.importProviderOn(baseProfile, subscriptionID: "source")
 
     // 1. Legacy UUID two-directory fixture: profileMap resolves legacy original and reclaimUnusedFiles keeps both.
     let uuidDerived = UUID().uuidString.lowercased(), uuidFull = UUID().uuidString.lowercased(), uuidStale = UUID().uuidString.lowercased()
@@ -2368,7 +2523,7 @@ struct SubscriptionChecks {
 
     // 4. Legacy reductionStatus strings normalize to canonical enum values on decode.
     let statusRoutes = try RoutingStore(directory: directory.appendingPathComponent("legacy-status"))
-    for idx in 0..<4 { try statusRoutes.importProvider(baseProfile.replacingOccurrences(of: "Legacy migration", with: "Status \(idx)"), subscriptionID: "sub-\(idx)") }
+    for idx in 0..<4 { try statusRoutes.importProviderOn(baseProfile.replacingOccurrences(of: "Legacy migration", with: "Status \(idx)"), subscriptionID: "sub-\(idx)") }
     var statusCP = try JSONSerialization.jsonObject(with: statusRoutes.checkpoint()) as! [String: Any], statusProfiles = statusCP["profiles"] as! [[String: Any]]
     statusProfiles[0]["reductionStatus"] = "reduced"; statusProfiles[1]["reductionStatus"] = "Using complete files: reduction could not preserve every reference."
     statusProfiles[2]["reductionStatus"] = "Awaiting routing data update."; statusProfiles[3].removeValue(forKey: "reductionStatus")
@@ -2395,7 +2550,7 @@ struct SubscriptionChecks {
     let requestStarted = DispatchSemaphore(value: 0), releaseResponse = DispatchSemaphore(value: 0)
     let raceServer = try AssetFixtureServer { _, _ in .gate(onRequest: { requestStarted.signal() }, wait: releaseResponse, reply: .ok(fullData)) }
     defer { raceServer.stop() }
-    try raceRoutes.importProvider(baseProfile.replacingOccurrences(of: geoURL, with: "http://127.0.0.1:\(raceServer.port)/geosite.dat"), subscriptionID: "source")
+    try raceRoutes.importProviderOn(baseProfile.replacingOccurrences(of: geoURL, with: "http://127.0.0.1:\(raceServer.port)/geosite.dat"), subscriptionID: "source")
     var reservedRev = ""
     raceRoutes.prepareRoutingAssets = { req in reservedRev = req["revision"] as? String ?? ""; return try await raceServer.prepare(req) }
     let staleHex = String(repeating: "f", count: 64)
@@ -2437,9 +2592,15 @@ struct SubscriptionChecks {
         return SubscriptionFeedFetcher.CoreRequest(method: request.method, payload: payload)
       })
     }
+    // Every server each publication would hand over to, in order, and what the user does before it.
+    var handovers: [[String]] = []
+    var beforePublication: (() throws -> Void)?
     store.publishRefresh = { [weak store] candidate in
       guard let store else { throw Failure(message: "reserve fixture store released") }
+      try beforePublication?()
+      beforePublication = nil
       _ = try store.beginPublication(candidate)
+      handovers.append(store.refreshCandidates(candidate))
       try store.finishPublication(candidate)
     }
     func mode(_ value: String) async throws {
@@ -2494,9 +2655,44 @@ struct SubscriptionChecks {
     try await refresh(id)
     try expect(store.providerGroup(nodeID: auto) == nil && store.providerGroup(nodeID: server("First")) == nil,
       "a feed without a policy kept a group")
+    // Without recovery, a removed automatic entry hands over to the provider's new one first, even when the feed lists
+    // the metered reserve before it. An XDNS server never takes over unlisted, so it does not lead either: example A of
+    // the XDNS corpus (Vendor/libXray/share/testdata/xdns_cases.json) as NL's stored item once the merge has run.
+    let xdnsProfile = Data(#"""
+      {"remarks":"Example DNS","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"192.0.2.10",
+      "port":53,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{
+      "network":"kcp","security":"tls","tlsSettings":{"serverName":"vpn.example.com"},"kcpSettings":{"mtu":1350,"tti":200},
+      "finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.com"],"types":[16],"edns0":1232}],
+      "resolvers":[{"addrs":["udp://192.0.2.53:53","udp://[2001:db8::53]:53"]}],"extraPoll":0}}]}}}]}
+      """#.utf8)
+    // Recovery on at the merge puts its list first; turned off before publication, the new automatic entry leads again.
+    for (xdns, recoveryAtMerge) in [(false, false), (true, false), (false, true)] {
+      try await mode("reserve_first")
+      try await refresh(id)
+      let entry = server("Auto"), newEntry = server("NL"), metered = server("Mobile")
+      try store.commitSelection(nodeID: entry)
+      try expect(store.providerGroup(nodeID: entry)?.reserve == [metered], "the reserve group did not come back")
+      let nlKey = "true:\(try store.outboundRef(nodeID: newEntry))"
+      let plain = secrets.values[nlKey]
+      if xdns { beforePublication = { secrets.values[nlKey] = xdnsProfile } }
+      if recoveryAtMerge {
+        store.recovery = { (true, [entry, metered]) }
+        beforePublication = { [weak store] in store?.recovery = { (false, []) } }
+      }
+      try await mode("reserve_removed")
+      try await refresh(id)
+      try expect(server("NL") == newEntry && server("Mobile") == metered && "true:\(try store.outboundRef(nodeID: newEntry))" == nlKey,
+        "the reserve_removed refresh did not keep NL, Mobile and NL's stored item")
+      let expected = xdns ? [metered] : [newEntry, metered]
+      try expect(store.selectedNodeID() == nil && handovers.last == expected,
+        "a removed automatic entry (NL XDNS: \(xdns), recovery at merge: \(recoveryAtMerge)) handed over to "
+          + "\(handovers.last ?? []), not \(expected)")
+      secrets.values[nlKey] = plain
+    }
     try await mode("baseline")
     print("PASS a provider's reserve policy is kept by server, its selected entry follows a new one, and hiding ends it")
-    return 1
+    print("PASS without recovery at publication a removed automatic entry hands over to the provider's new one first, never to XDNS unlisted")
+    return 2
   }
 
   static func subscriptionNameChecks(fixture: URL) async throws -> Int {
@@ -2842,6 +3038,8 @@ struct SubscriptionChecks {
     let handover = try SubscriptionStore(directory: directory.appendingPathComponent("handover"),
       routing: RoutingStore(directory: directory.appendingPathComponent("handover-routing")), secretAccess: secrets.access())
     var fallbacks: [String?] = []
+    // Every server each publication would hand over to, in order.
+    var handovers: [[String]] = []
     // What the user does while a prepared refresh waits for the command owner.
     var beforePublication: (() throws -> Void)?
     handover.publishRefresh = { [weak handover] candidate in
@@ -2849,7 +3047,8 @@ struct SubscriptionChecks {
       try beforePublication?()
       beforePublication = nil
       _ = try handover.beginPublication(candidate)
-      fallbacks.append(handover.refreshCandidates(candidate).first)
+      handovers.append(handover.refreshCandidates(candidate))
+      fallbacks.append(handovers.last?.first)
       try handover.finishPublication(candidate)
     }
     func servers(_ id: String) -> [String] {
@@ -2911,7 +3110,192 @@ struct SubscriptionChecks {
       fallbacks.last == duplicates[0] && handover.selectedNodeID() == nil,
       "selecting an identical duplicate before publication lost the published replacement server")
     print("PASS selecting an identical duplicate before publication hands over to the published node ID")
-    return 11
+    // The merge's consent rule for XDNS holds for a selection made between the merge and publication. While the app
+    // refuses XDNS at import, a stored server sends through XDNS by its Keychain item: example A of the XDNS corpus
+    // (Vendor/libXray/share/testdata/xdns_cases.json), VLESS with TLS over mKCP whose FinalMask asks two resolvers.
+    let xdnsProfile = Data(#"""
+      {"remarks":"Example DNS","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"192.0.2.10",
+      "port":53,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{
+      "network":"kcp","security":"tls","tlsSettings":{"serverName":"vpn.example.com"},"kcpSettings":{"mtu":1350,"tti":200},
+      "finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.com"],"types":[16],"edns0":1232}],
+      "resolvers":[{"addrs":["udp://192.0.2.53:53","udp://[2001:db8::53]:53"]}],"extraPoll":0}}]}}}]}
+      """#.utf8)
+    let elsewhere = servers(otherID)[0]
+    /// This feed's First, Second and Third, with another subscription's server selected while the next refresh merges.
+    func threeServers() async throws -> [String] {
+      try await mode("three_servers")
+      _ = try await handover.refresh(id: feedID)
+      try handover.commitSelection(nodeID: elsewhere)
+      return servers(feedID)
+    }
+    func secretKey(_ nodeID: String) throws -> String { "true:\(try handover.outboundRef(nodeID: nodeID))" }
+    // The user selects a stored XDNS server the refresh removes: no server of this feed takes over unlisted, only one
+    // recovery's list names, and with none listed the selection ends.
+    for listed in [[], [elsewhere]] {
+      handover.recovery = { (!listed.isEmpty, listed) }
+      let stored = try await threeServers()
+      let secondKey = try secretKey(stored[1])
+      secrets.values[secondKey] = xdnsProfile
+      try await mode("baseline")
+      beforePublication = { try handover.commitSelection(nodeID: stored[1]) }
+      let result = try await handover.refresh(id: feedID)
+      try expect(result.removedSelection && servers(feedID) == [stored[0]] && handovers.last == listed &&
+        handover.selectedNodeID() == nil,
+        "an XDNS server selected after the merge went to \(handovers.last ?? []) instead of the listed \(listed)")
+    }
+    print("PASS an XDNS server selected after the merge and then removed goes only to a server recovery lists")
+    // The other way: a plain server selected after the merge and then removed goes to this feed's plain servers, but
+    // to an XDNS one only where recovery lists it. First stays as it was, so its stored item stays the published one.
+    for (xdns, listed) in [(false, false), (true, false), (true, true)] {
+      let stored = try await threeServers()
+      handover.recovery = { (listed, listed ? [stored[0]] : []) }
+      let firstKey = try secretKey(stored[0])
+      let plain = secrets.values[firstKey]
+      try await mode("duplicate_servers")
+      beforePublication = {
+        try handover.commitSelection(nodeID: stored[1])
+        if xdns { secrets.values[firstKey] = xdnsProfile }
+      }
+      let result = try await handover.refresh(id: feedID)
+      let published = servers(feedID)
+      try expect(published.count == 2 && published[0] == stored[0] && secretKey(stored[0]) == firstKey,
+        "the duplicate_servers refresh did not keep First and its stored item")
+      let expected = xdns && !listed ? [published[1]] : published
+      try expect(result.removedSelection && handovers.last == expected && handover.selectedNodeID() == nil,
+        "a plain server selected after the merge (First XDNS: \(xdns), listed: \(listed)) went to \(handovers.last ?? []), not \(expected)")
+      secrets.values[firstKey] = plain
+    }
+    print("PASS a plain server selected after the merge and then removed reaches an XDNS server only through recovery's list")
+    // Recovery turned off or its list edited while the refresh waits, the selection the merge saw unchanged: the handover
+    // follows recovery as it is at publication. A removed XDNS server goes only to what it lists then, and a removed plain
+    // one, without recovery, to this feed's servers.
+    for (xdns, edited) in [(true, false), (true, true), (false, false)] {
+      handover.recovery = { (true, [elsewhere]) }
+      let stored = try await threeServers()
+      if xdns { secrets.values[try secretKey(stored[1])] = xdnsProfile }
+      try handover.commitSelection(nodeID: stored[1])
+      try await mode("baseline")
+      beforePublication = { handover.recovery = { (edited, [stored[0]]) } }
+      let result = try await handover.refresh(id: feedID)
+      let expected = xdns && !edited ? [] : [stored[0]]
+      try expect(result.removedSelection && servers(feedID) == [stored[0]] && handovers.last == expected &&
+        handover.selectedNodeID() == nil,
+        "recovery changed before publication (XDNS: \(xdns), edited: \(edited)) handed over to \(handovers.last ?? []), not \(expected)")
+    }
+    // A hidden server listed at publication never takes over; an eligible cross-subscription one behind it still does.
+    let withHidden = try await threeServers()
+    secrets.values[try secretKey(withHidden[1])] = xdnsProfile
+    try handover.commitSelection(nodeID: withHidden[1])
+    _ = try handover.deleteNode(id: withHidden[0])
+    handover.recovery = { (true, [withHidden[0]]) }
+    try await mode("baseline")
+    beforePublication = { handover.recovery = { (true, [withHidden[0], elsewhere]) } }
+    let hiddenResult = try await handover.refresh(id: feedID)
+    try expect(hiddenResult.removedSelection && servers(feedID).isEmpty && handovers.last == [elsewhere] &&
+      handover.selectedNodeID() == nil, "a hidden server took over or blocked a listed backup: \(handovers.last ?? [])")
+    _ = try handover.showNode(id: withHidden[0])
+    print("PASS a removed selection hands over by recovery as it is at publication")
+    // A server whose Keychain item is missing (a catalog restored on another device) does not stop the refresh, but
+    // nothing tells whether it sent through XDNS, so it goes only to a server recovery lists.
+    handover.recovery = { (false, []) }
+    let restoredServers = try await threeServers()
+    let lostKey = try secretKey(restoredServers[1])
+    secrets.values.removeValue(forKey: lostKey)
+    try await mode("baseline")
+    beforePublication = { try handover.commitSelection(nodeID: restoredServers[1]) }
+    let missing = try await handover.refresh(id: feedID)
+    try expect(missing.removedSelection && servers(feedID) == [restoredServers[0]] && handovers.last == [] &&
+      handover.selectedNodeID() == nil, "a removed server without its Keychain item went to \(handovers.last ?? [])")
+    print("PASS a server selected after the merge without its Keychain item goes only to a server recovery lists")
+    // A selected XDNS server and its listed conventional Trojan backup share a name: neither an unrelated VLESS WS
+    // nor a different Trojan server inherits the backup or its handover permission, with or without another listed
+    // backup behind it and across recovery edits at publication; rotating the backup's credential still does, and an
+    // ordinary-only feed still matches both weak stages.
+    func mixedBackupFeed() async throws -> (x: String, b: String, c: String) {
+      handover.recovery = { (false, []) }
+      try await mode("shared_xdns_backup")
+      _ = try await handover.refresh(id: feedID)
+      let ids = servers(feedID)
+      try expect(ids.count == 3, "shared_xdns_backup did not produce three servers")
+      secrets.values[try secretKey(ids[0])] = xdnsProfile
+      return (ids[0], ids[1], ids[2])
+    }
+    for replacement in ["backup_vless_ws", "backup_other_trojan"] {
+      for (edited, behind) in [(false, false), (false, true), (true, false), (true, true)] {
+        let ids = try await mixedBackupFeed()
+        let listed = behind ? [ids.b, ids.c, elsewhere] : [ids.b]
+        let arm = { try handover.commitSelection(nodeID: ids.x); handover.recovery = { (true, listed) } }
+        if edited { try handover.commitSelection(nodeID: elsewhere); beforePublication = arm } else { try arm() }
+        try await mode(replacement)
+        let result = try await handover.refresh(id: feedID)
+        let published = servers(feedID)
+        let expected = behind ? [ids.c, elsewhere] : []
+        try expect(result.removedSelection && published.count == 2 && published[0] != ids.b && published[1] == ids.c &&
+          handovers.last == expected && handover.selectedNodeID() == nil,
+          "\(replacement) (edited: \(edited), behind: \(behind)) took over as \(handovers.last ?? []), not \(expected)")
+      }
+    }
+    let rotated = try await mixedBackupFeed()
+    try handover.commitSelection(nodeID: elsewhere)
+    beforePublication = { try handover.commitSelection(nodeID: rotated.x); handover.recovery = { (true, [rotated.b, elsewhere]) } }
+    try await mode("backup_rotated_trojan")
+    let rotatedResult = try await handover.refresh(id: feedID)
+    try expect(rotatedResult.removedSelection && servers(feedID) == [rotated.b, rotated.c] &&
+      handovers.last == [rotated.b, elsewhere] && handover.selectedNodeID() == nil,
+      "rotated conventional backup did not keep its ID or take over: \(handovers.last ?? [])")
+    try handover.commitSelection(nodeID: rotated.c)
+    for replacement in ["backup_other_trojan", "backup_vless_ws"] {
+      try await mode(replacement)
+      _ = try await handover.refresh(id: feedID)
+      try expect(servers(feedID) == [rotated.b, rotated.c],
+        "ordinary-only \(replacement) did not keep backup ID \(rotated.b): \(servers(feedID))")
+    }
+    try await mode("baseline")
+    print("PASS a conventional backup for XDNS keeps its identity across weak stages and publication recovery edits")
+
+    // A restore brought the catalog back but not the Keychain item of the selected Second, which its stored fact says
+    // sent through XDNS. With the selection unchanged, the plain Second of the feed does not continue it: it hands
+    // over only to a server recovery lists.
+    func ids(_ store: SubscriptionStore) -> [String] {
+      ((store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == feedID }!["nodes"] as! [[String: Any]])
+        .map { $0["id"] as! String }
+    }
+    var current = handover
+    for listed in [false, true] {
+      try await mode("three_servers")
+      _ = try await current.refresh(id: feedID)
+      let stored = ids(current)
+      try current.commitSelection(nodeID: stored[1])
+      secrets.values.removeValue(forKey: "true:\(try current.outboundRef(nodeID: stored[1]))")
+      let file = directory.appendingPathComponent("handover").appendingPathComponent("subscriptions-v1.json")
+      var catalog = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+      var records = catalog["subscriptions"] as! [[String: Any]]
+      let at = records.firstIndex { $0["id"] as? String == feedID }!
+      var nodes = records[at]["nodes"] as! [[String: Any]]
+      nodes[1]["xdns"] = true
+      records[at]["nodes"] = nodes
+      catalog["subscriptions"] = records
+      try JSONSerialization.data(withJSONObject: catalog).write(to: file)
+      let restored = try SubscriptionStore(directory: directory.appendingPathComponent("handover"),
+        routing: RoutingStore(directory: directory.appendingPathComponent("handover-routing")), secretAccess: secrets.access())
+      restored.recovery = { (listed, listed ? [stored[0]] : []) }
+      var offered: [String]?
+      restored.publishRefresh = { [weak restored] candidate in
+        guard let restored else { throw Failure(message: "restored store released") }
+        _ = try restored.beginPublication(candidate)
+        offered = restored.refreshCandidates(candidate)
+        try restored.finishPublication(candidate)
+      }
+      let result = try await restored.refresh(id: feedID)
+      let published = ids(restored)
+      try expect(published.count == 3 && published[0] == stored[0] && published[2] == stored[2] && published[1] != stored[1] &&
+        result.removedSelection && offered == (listed ? [stored[0]] : []) && restored.selectedNodeID() == nil,
+        "a restored XDNS selection without its Keychain item (listed: \(listed)) went to \(published) / \(offered ?? [])")
+      current = restored
+    }
+    try await mode("baseline")
+    print("PASS a restored XDNS selection without its Keychain item goes to no namesake of another transport, only to a listed server")
+    return 17
   }
 
   /// Holds the first core batch of at least `minimum` requests until released, so a check can act while an
@@ -3152,7 +3536,7 @@ struct SubscriptionChecks {
     _ = try await store.refresh(id: first)
     _ = try await store.refresh(id: second)
     let route = #"{"Name":"Provider route","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#
-    try store.routing.importProvider(route, subscriptionID: first)
+    try store.routing.importProviderOn(route, subscriptionID: first)
     let routeID = (store.routing.snapshot()["assignments"] as! [String: String])[first]!
     let copies = try store.routing.duplicate(id: routeID)["profiles"] as! [[String: Any]]
     let independent = copies.first { $0["id"] as? String != routeID }!["id"] as! String
@@ -3184,9 +3568,18 @@ struct SubscriptionChecks {
       _ = try store.beginPublication(candidate)
       try store.finishPublication(candidate)
     }
-    var compiled = 0
+    let compiles = CompileLog()
+    var beforeCompile: (() throws -> Void)?, port = 1080
     store.previewContext = { "settings/1" }
-    store.compilePreview = { config, _, _ in compiled += 1; return config }
+    store.compileContext = { "port \(port)" }
+    store.compilePreview = {
+      let settings = port
+      return { config, _, _ in
+        try beforeCompile?()
+        let request = CompileRequest(operation: "", payload: config)
+        return { compiles.add(settings); return request.payload }
+      }
+    }
     let first = try await store.registerProfiles(profile), second = try await store.registerProfiles("#hide-url: yes\n" + profile)
     _ = try await store.refresh(id: first)
     _ = try await store.refresh(id: second)
@@ -3210,36 +3603,97 @@ struct SubscriptionChecks {
     try expect(nodes().count >= 2 && current(), "a server without routes has another revision than earlier builds gave it")
     let route = #"{"Name":"Provider route","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#
     let firstBefore = revision(first), secondBefore = revision(second)
-    try store.routing.importProvider(route, subscriptionID: first)
+    try store.routing.importProviderOn(route, subscriptionID: first)
     try expect(try store.routing.previewRoutes(subscriptionID: first) != nil && current(),
       "a server with routes has another revision than earlier builds gave it")
     try expect(revision(first) != firstBefore && revision(second) == secondBefore,
       "a route did not change the revisions of its subscription's servers alone")
+    let routeID = (store.routing.snapshot()["assignments"] as! [String: String])[first]!
     let routed = nodes().map(\.revision)
     store.previewContext = { "settings/2" }
     try expect(current() && Set(nodes().map(\.revision)).isDisjoint(with: routed), "a settings change kept a server's revision")
     print("PASS a server's revision is the digest earlier builds computed and follows its routes and the settings")
 
     let servers = nodes().count, routedServers = nodes().filter { $0.source == first }.count
-    compiled = 0
-    try store.validateNodes()
-    try expect(compiled == servers, "validation did not compile every server after a settings change")
-    try store.validateNodes()
-    try expect(compiled == servers, "an unchanged catalog compiled its servers again")
+    func expectCompiles(_ expected: Int, _ message: String) async throws {
+      let before = compiles.count
+      try await store.validate(store.uncheckedServers())
+      try expect(compiles.count - before == expected, "\(message): \(compiles.count - before) compiles, not \(expected)")
+    }
+    try await expectCompiles(servers, "validation did not compile every server after a settings change")
+    try await expectCompiles(0, "an unchanged catalog compiled its servers again")
     try store.routing.importProvider(route.replacingOccurrences(of: "example.com", with: "example.org"), subscriptionID: first)
-    try store.validateNodes()
-    try expect(compiled == servers + routedServers, "a changed route did not compile its subscription's servers, or compiled the others")
-    store.compileContext = { "port 1081" }
-    try store.validateNodes()
-    try expect(compiled == 2 * servers + routedServers, "a setting that only the compile reads did not compile every server again")
-    print("PASS validation compiles a server again only after its secret, its routes or the settings change")
-    return 2
+    try await expectCompiles(routedServers, "a changed route did not compile its subscription's servers, or compiled the others")
+    port = 1081
+    try await expectCompiles(servers, "a setting that only the compile reads did not compile every server again")
+    port = 1082
+    beforeCompile = { beforeCompile = { beforeCompile = nil; port = 1082 }; port = 1083 }
+    try await expectCompiles(servers, "a changed setting did not compile every server again")
+    try expect(compiles.settings.suffix(servers).allSatisfy { $0 == 1082 },
+      "a setting saved during the compiles reached some of them: \(compiles.settings.suffix(servers))")
+    try await expectCompiles(0, "a server compiled under the settings it was checked for does not count")
+    port = 1083
+    try await expectCompiles(servers, "a setting saved during the compiles was never checked")
+    try expect(!compiles.usedMainThread, "a server compiled on the main thread")
+    print("PASS validation compiles a server off the main thread, again only after its secret, its routes or the settings change")
+
+    // An edit saved while the servers compile stays, and the servers compile with it.
+    let saved = try store.routing.checkpoint()
+    var runs = 0
+    beforeCompile = { beforeCompile = nil; _ = try store.routing.duplicate(id: routeID) }
+    let proposed = try await store.validatedRouting {
+      runs += 1
+      _ = try store.routing.setEnabled(id: routeID, enabled: false)
+    }
+    func profiles() -> [[String: Any]] { store.routing.snapshot()["profiles"] as! [[String: Any]] }
+    func enabled() -> Bool { profiles().first { $0["id"] as? String == routeID }?["enabled"] as? Bool == true }
+    try expect(runs == 2 && profiles().count == 2 && enabled(), "a validated edit reached the routing before it was restored")
+    try store.routing.restore(proposed)
+    try expect(profiles().count == 2 && !enabled(), "an edit saved during the validation was lost")
+    try store.routing.restore(saved)
+    let kept = try store.routing.checkpoint()
+    do {
+      _ = try await store.validatedRouting {
+        _ = try store.routing.setEnabled(id: routeID, enabled: false)
+        port = 1084
+        beforeCompile = { throw SubscriptionError.invalidFeed }
+      }
+      throw Failure(message: "a server that does not compile passed the validation")
+    } catch SubscriptionError.invalidFeed { beforeCompile = nil }
+    try expect(try store.routing.checkpoint() == kept, "a refused edit changed the routing")
+    print("PASS a routing edit is validated beside the saved routing and keeps edits saved meanwhile")
+
+    // The first refresh after a launch pairs the old servers by their secrets and compiles every server, each with the
+    // inbound credentials: one Keychain query for each secret.
+    let reopened = try memoryStore(directory, secrets)
+    reopened.publishRefresh = { candidate in
+      _ = try reopened.beginPublication(candidate)
+      try reopened.finishPublication(candidate)
+    }
+    let inbound = try reopened.storeInboundCredentials(username: "user", password: "password")
+    let before = compiles.count
+    reopened.compilePreview = { [unowned reopened] in
+      let credentials = reopened.rememberedInboundCredentials()
+      return { config, _, _ in
+        _ = try credentials(inbound)
+        let request = CompileRequest(operation: "", payload: config)
+        return { compiles.add(0); return request.payload }
+      }
+    }
+    let old = try nodes().map { try store.outboundRef(nodeID: $0.id) }
+    secrets.queries = [:]
+    _ = try await reopened.refresh(id: first)
+    try expect(compiles.count - before == servers, "the first refresh compiled \(compiles.count - before) servers, not \(servers)")
+    try expect((old + [inbound]).allSatisfy { secrets.queries[$0] == 1 },
+      "a refresh queried a secret more than once: \((old + [inbound]).map { secrets.queries[$0] ?? 0 })")
+    print("PASS a refresh reads each server's secret and the inbound credentials with one Keychain query")
+    return 4
   }
 
   static func reclamationChecks(directory: URL) throws -> Int {
     let routes = try RoutingStore(directory: directory)
     let content = #"{"Name":"Retained route","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#
-    try routes.importProvider(content, subscriptionID: "source")
+    try routes.importProviderOn(content, subscriptionID: "source")
     let current = try routes.runtimeRevision(subscriptionID: "source")!
     let assets = directory.appendingPathComponent("Assets"), revisions = directory.appendingPathComponent("Revisions")
     let assetNames = (0..<4).map { _ in UUID().uuidString.lowercased() }
@@ -3370,8 +3824,19 @@ struct SubscriptionChecks {
     return 1
   }
 
+  /// Counts compiles, which run on any thread.
+  final class CompileLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ports: [Int] = [], main = false
+    var count: Int { settings.count }
+    var settings: [Int] { lock.withLock { ports } }
+    var usedMainThread: Bool { lock.withLock { main } }
+    func add(_ port: Int) { lock.withLock { ports.append(port); main = main || Thread.isMainThread } }
+  }
+
   final class MemorySecrets {
     var values: [String: Data] = [:]
+    var queries: [String: Int] = [:]
     var failApprovalWrites = false
     var reads = 0
     func key(_ query: CFDictionary) -> String {
@@ -3388,6 +3853,7 @@ struct SubscriptionChecks {
         return errSecSuccess
       }, copy: { query, output in
         self.reads += 1
+        self.queries[(query as NSDictionary)[kSecAttrAccount] as! String, default: 0] += 1
         guard let value = self.values[self.key(query)] else { return errSecItemNotFound }
         output?.pointee = value as CFData
         return errSecSuccess

@@ -77,6 +77,24 @@ class ProbeLanesTest {
         assertEquals("No second target should start after a deadline cut", listOf("t1"), tried)
     }
 
+    // A server no probe can attribute (an XDNS one, Engine.probeable) was counted as a failed candidate: a cooldown, and a
+    // foreign failure toward Automation's whitelist mode. The refusal ends the attempt as refused, before the next target.
+    @Test fun aRefusedProbeIsNoFailureAndTriesNoOtherTarget() = runBlocking {
+        val tried = mutableListOf<String>()
+        val targets = listOf(JSONObject().put("id", "t1"), JSONObject().put("id", "t2"))
+        val attempt = spacedProbeAttempt(targets, setOf("xdns.example"), ProbeStarts(), nowMs = { 1000L }) { target ->
+            tried += target.getString("id")
+            throw AppFailure("unsupported_ping_method")
+        }
+        assertNull(attempt.value)
+        assertTrue(attempt.refused)
+        assertFalse(attempt.cut)
+        assertEquals(listOf("t1"), tried)
+        val failed = spacedProbeAttempt(targets, setOf("plain.example"), ProbeStarts(), nowMs = { 1000L }) { throw AppFailure("ping_failed") }
+        assertNull(failed.value)
+        assertFalse(failed.refused)
+    }
+
     private fun loadFixture() = fixture("probe_schedule.json").also { assertEquals(1, it.getInt("schemaVersion")) }
 
     private fun JSONArray.strings(): List<String> = (0 until length()).map { getString(it) }

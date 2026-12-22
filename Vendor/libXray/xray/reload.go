@@ -306,7 +306,7 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 		return err
 	}
 	if err := share.ValidateClientFileAccess([]byte(configJSON)); err != nil {
-		return fmt.Errorf("xray_config_invalid: %w", err)
+		return coreFailure("xray_config_invalid", err)
 	}
 	var (
 		config *core.Config
@@ -316,13 +316,13 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 		var loadErr error
 		config, loadErr = core.LoadConfig("json", bytes.NewReader([]byte(configJSON)))
 		if loadErr != nil {
-			return fmt.Errorf("xray_config_invalid: %w", loadErr)
+			return coreFailure("xray_config_invalid", loadErr)
 		}
 		sets, loadErr = ruleSetRules(configJSON, held)
 		if errors.Is(loadErr, ErrRestartNeeded) {
 			return loadErr
 		} else if loadErr != nil {
-			return fmt.Errorf("xray_config_invalid: %w", loadErr)
+			return coreFailure("xray_config_invalid", loadErr)
 		}
 		return nil
 	}); err != nil {
@@ -345,6 +345,11 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 	}
 	// Another core, or another reload, came in between: the comparison was with what no longer runs.
 	if runningConfig != running || coreRuleSets != held {
+		return ErrRestartNeeded
+	}
+	// A running selector keeps its XDNS members: a check of one under way would pass for an
+	// outbound that is gone, and its tag could come back as another outbound, Direct too.
+	if coreFailover.holdsXDNS(change.removed) {
 		return ErrRestartNeeded
 	}
 	// An outbound the next configuration opens where the running one is closed is a reserve
@@ -403,12 +408,16 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 					_ = common.Close(built)
 				}
 				swap.discard()
-				return fmt.Errorf("xray_reload_failed: %w", err)
+				return coreFailure("xray_reload_failed", err)
 			}
 			swap.staged = append(swap.staged, added)
 		}
 	}
+	// What the selector makes of a check, a move too, comes wholly before the new rules or after
+	// their generation (routingCommitMu), which a restore's hold of the selector's path comes after.
+	routingCommitMu.Lock()
 	if restoreTo != nil && !restoreTo.restoring(restoreToken) {
+		routingCommitMu.Unlock()
 		swap.discard()
 		return ErrRestoreStale
 	}
@@ -426,14 +435,17 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 		if restoreTo != nil {
 			restoreTo.path.Unlock()
 		}
-		return fmt.Errorf("xray_reload_failed: %w", err)
+		routingCommitMu.Unlock()
+		return coreFailure("xray_reload_failed", err)
 	}
 	swap.closeReplaced()
 	runningConfig = configJSON
+	noteCoreFacts(configJSON)
 	if restoreTo != nil {
 		restoreTo.restoredAll(swap.done)
 		restoreTo.path.Unlock()
 	}
+	routingCommitMu.Unlock()
 	replacedGate = &PerAppGate{rules: tunnelRules, rest: tunnelRest}
 	tunnelRules, tunnelRest = perAppGate(configJSON)
 	// The rules and outbounds are in place: an app whose per-app route changed reconnects by the

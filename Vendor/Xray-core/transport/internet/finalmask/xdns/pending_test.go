@@ -131,7 +131,7 @@ func newTestClient(a *account, domain *Domain, extraPoll int32, resolvers ...Res
 	for i := range endpoints {
 		endpoints[i] = fmt.Sprint("test:", i)
 	}
-	return newClient(a, []*Domain{domain}, resolvers, endpoints, extraPoll, nil)
+	return newClient(a, []*Domain{domain}, resolvers, endpoints, extraPoll, nil, new(counts))
 }
 
 // eventually waits for what another goroutine is to do.
@@ -294,6 +294,14 @@ func (h *clientHarness) waiting(i int) int {
 
 func (h *clientHarness) sends(i int) uint32 { return h.c.resolverSends[i].Load() }
 
+// rejectedOnly fails unless the client counts n rejected replies and no answer (Elarni).
+func (h *clientHarness) rejectedOnly(n uint64) {
+	h.t.Helper()
+	if a, r := h.c.counts.answered.Load(), h.c.counts.rejected.Load(); a != 0 || r != n {
+		h.t.Errorf("the client counts %d answered and %d rejected, want 0 and %d", a, r, n)
+	}
+}
+
 // otherName is a name under the tunnel suffix that no query of the test carries.
 func (h *clientHarness) otherName() dnsmessage.Name {
 	return h.domain.Encode([]byte("a name nobody asked for"))
@@ -386,16 +394,106 @@ func TestClientUsesUpTheQuestionOfAnAnswerItRefuses(t *testing.T) {
 		{"A records under another name", TypeA, rename},
 		{"CNAME records under another name", TypeCNAME, rename},
 		{"AAAA records under another name", TypeAAAA, rename},
+		// Elarni: incomplete frames and malformed replies that carry nothing to deliver
+		{"an incomplete frame", TypeTXT, func(_ *clientHarness, m *dnsmessage.Message) {
+			m.Answers[0].Body = &dnsmessage.TXTResource{TXT: []string{"\xC0"}}
+		}},
+		{"A fragments missing", TypeA, func(_ *clientHarness, m *dnsmessage.Message) { m.Answers = m.Answers[:len(m.Answers)-1] }},
+		{"EDNS BADVERS without records", TypeTXT, func(_ *clientHarness, m *dnsmessage.Message) {
+			m.Header.RCode, m.Answers = dnsmessage.RCodeSuccess, nil
+			m.Additionals = []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("."), Type: dnsmessage.TypeOPT, Class: 1232, TTL: 1 << 24}, Body: &dnsmessage.OPTResource{}}}
+		}},
+		{"EDNS BADVERS with incomplete frame", TypeTXT, func(_ *clientHarness, m *dnsmessage.Message) {
+			m.Answers[0].Body = &dnsmessage.TXTResource{TXT: []string{"\xC0"}}
+			m.Additionals = []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("."), Type: dnsmessage.TypeOPT, Class: 1232, TTL: 1 << 24}, Body: &dnsmessage.OPTResource{}}}
+		}},
+		{"empty TXT of non-IN class", TypeTXT, func(_ *clientHarness, m *dnsmessage.Message) {
+			m.Answers[0].Header.Class, m.Answers[0].Body = dnsmessage.ClassCHAOS, &dnsmessage.TXTResource{}
+		}},
+		{"zero-count CNAME", TypeCNAME, func(h *clientHarness, m *dnsmessage.Message) {
+			m.Answers = []dnsmessage.Resource{{Header: m.Answers[0].Header, Body: &dnsmessage.CNAMEResource{CNAME: h.domain.Encode([]byte{0, 0})}}}
+		}},
+		{"empty CNAME fragment", TypeCNAME, func(h *clientHarness, m *dnsmessage.Message) {
+			m.Answers = []dnsmessage.Resource{{Header: m.Answers[0].Header, Body: &dnsmessage.CNAMEResource{CNAME: h.domain.Encode([]byte{0, 1})}}}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newClientHarness(t, 1, tc.qtype)
 			i, query := h.write("ping")
 			h.resolvers[i].answer(t, h.answer(query, "refused", func(m *dnsmessage.Message) { tc.change(h, m) }))
-			if h.sends(i) != 1 || h.waiting(i) != 0 {
-				t.Errorf("after the refused answer: %d sends counted, %d questions waiting, want 1 and 0", h.sends(i), h.waiting(i))
+			if h.sends(i) != 1 || h.waiting(i) != 0 || len(h.c.poolCh) != 0 {
+				t.Errorf("after the refused answer: %d sends counted, %d questions waiting, %d poll wakeups, want 1, 0 and 0", h.sends(i), h.waiting(i), len(h.c.poolCh))
 			}
+			h.rejectedOnly(1)
 			h.resolvers[i].answer(t, h.answer(query, "late", nil))
 			h.roundTrip("next")
+		})
+	}
+}
+
+// Additional accounting checks do not discard packets that the decoder and frame parser already delivered:
+// the client still delivers the payload, uses up the question, resets resolver sends and wakes the poll
+// loop, while counting the reply as rejected (Elarni).
+func TestClientCountsMalformedDeliveredAnswersAsRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		qtype  uint16
+		want   string
+		change func(h *clientHarness, m *dnsmessage.Message)
+	}{
+		{"EDNS BADVERS with data", TypeTXT, "refused", func(_ *clientHarness, m *dnsmessage.Message) {
+			m.Additionals = []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("."), Type: dnsmessage.TypeOPT, Class: 1232, TTL: 1 << 24}, Body: &dnsmessage.OPTResource{}}}
+		}},
+		{"TXT of non-IN class", TypeTXT, "refused", func(_ *clientHarness, m *dnsmessage.Message) { m.Answers[0].Header.Class = dnsmessage.ClassCHAOS }},
+		{"A of non-IN class", TypeA, "refused", func(_ *clientHarness, m *dnsmessage.Message) {
+			for i := range m.Answers {
+				m.Answers[i].Header.Class = dnsmessage.ClassCHAOS
+			}
+		}},
+		{"zero-count A", TypeA, "", func(_ *clientHarness, m *dnsmessage.Message) {
+			m.Answers = []dnsmessage.Resource{{Header: m.Answers[0].Header, Body: &dnsmessage.AResource{A: [4]byte{0, 0, 0xC0, 0x00}}}}
+		}},
+		{"non-zero first fragment", TypeA, "", func(_ *clientHarness, m *dnsmessage.Message) {
+			m.Answers = []dnsmessage.Resource{{Header: m.Answers[0].Header, Body: &dnsmessage.AResource{A: [4]byte{1, 1, 0xC0, 0x00}}}}
+		}},
+		{"gapped fragment numbering", TypeA, "ok", func(_ *clientHarness, m *dnsmessage.Message) {
+			h0 := m.Answers[0].Header
+			m.Answers = []dnsmessage.Resource{{Header: h0, Body: &dnsmessage.AResource{A: [4]byte{0, 2, 0xC0, 0x02}}}, {Header: h0, Body: &dnsmessage.AResource{A: [4]byte{2, 'o', 'k', 0}}}}
+		}},
+		{"extra fragment past count", TypeA, "ok", func(_ *clientHarness, m *dnsmessage.Message) {
+			h0 := m.Answers[0].Header
+			m.Answers = []dnsmessage.Resource{{Header: h0, Body: &dnsmessage.AResource{A: [4]byte{0, 1, 0xC0, 0x02}}}, {Header: h0, Body: &dnsmessage.AResource{A: [4]byte{1, 'o', 'k', 0}}}}
+		}},
+		{"empty first CNAME fragment", TypeCNAME, "ok", func(h *clientHarness, m *dnsmessage.Message) {
+			h0 := m.Answers[0].Header
+			m.Answers = []dnsmessage.Resource{
+				{Header: h0, Body: &dnsmessage.CNAMEResource{CNAME: h.domain.Encode([]byte{0, 2})}},
+				{Header: h0, Body: &dnsmessage.CNAMEResource{CNAME: h.domain.Encode([]byte{1, 0xC0, 0x02, 'o', 'k'})}},
+			}
+		}},
+		{"empty trailing CNAME fragment", TypeCNAME, "ok", func(h *clientHarness, m *dnsmessage.Message) {
+			h0 := m.Answers[0].Header
+			m.Answers = []dnsmessage.Resource{
+				{Header: h0, Body: &dnsmessage.CNAMEResource{CNAME: h.domain.Encode([]byte{0, 2, 0xC0, 0x02, 'o', 'k'})}},
+				{Header: h0, Body: &dnsmessage.CNAMEResource{CNAME: h.domain.Encode([]byte{1})}},
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newClientHarness(t, 1, tc.qtype)
+			i, query := h.write("ping")
+			h.resolvers[i].answer(t, h.answer(query, "refused", func(m *dnsmessage.Message) { tc.change(h, m) }))
+			if h.sends(i) != 0 || h.waiting(i) != 0 {
+				t.Errorf("after the delivered malformed answer: %d sends counted, %d questions waiting, want 0 and 0", h.sends(i), h.waiting(i))
+			}
+			h.expect(tc.want)
+			h.rejectedOnly(1)
+			h.resolvers[i].answer(t, h.answer(query, "late", nil))
+			h.rejectedOnly(2)
+			h.roundTrip("next")
+			if a, r := h.c.counts.answered.Load(), h.c.counts.rejected.Load(); a != 1 || r != 2 {
+				t.Errorf("after follow-up round trip: %d answered and %d rejected, want 1 and 2", a, r)
+			}
 		})
 	}
 }
@@ -490,7 +588,7 @@ func TestClientRejectsACNAMEAnswerThatExpandsPastItsBuffer(t *testing.T) {
 		m.Answers = nil
 		for n := range 40 {
 			frag := make([]byte, h.domain.cap)
-			frag[0], frag[1] = byte(n), 1
+			frag[0], frag[1] = byte(n), 40
 			m.Answers = append(m.Answers, dnsmessage.Resource{Header: header, Body: &dnsmessage.CNAMEResource{CNAME: h.domain.Encode(frag)}})
 		}
 	})
@@ -498,7 +596,27 @@ func TestClientRejectsACNAMEAnswerThatExpandsPastItsBuffer(t *testing.T) {
 		t.Fatalf("the answer is %d bytes and decodes to over %d: it must fit 4096 and decode to more", len(answer), decoded)
 	}
 	h.resolvers[i].answer(t, answer)
+	h.rejectedOnly(1)
 	h.roundTrip("next")
+}
+
+// An answer that carries no packet, as the server writes one with nothing to send, is a valid answer: it uses
+// the question up and delivers nothing (Elarni).
+func TestClientCountsAnEmptyAnswerAsAnswered(t *testing.T) {
+	for _, qtype := range []uint16{TypeA, TypeCNAME, TypeTXT, TypeAAAA} {
+		t.Run(dnsmessage.Type(qtype).String(), func(t *testing.T) {
+			h := newClientHarness(t, 1, qtype)
+			i, query := h.write("ping")
+			h.resolvers[i].answer(t, NewResp(query, h.domain, 1232).Encode(make([]byte, 0, 4096), nil))
+			if h.waiting(i) != 0 || len(h.c.poolCh) != 0 {
+				t.Errorf("after the empty answer: %d questions waiting, %d poll wakeups, want 0 and 0", h.waiting(i), len(h.c.poolCh))
+			}
+			h.roundTrip("next")
+			if a, r := h.c.counts.answered.Load(), h.c.counts.rejected.Load(); a != 2 || r != 0 {
+				t.Fatalf("an empty answer and a packet count %d answered and %d rejected, want 2 and 0", a, r)
+			}
+		})
+	}
 }
 
 // A question that waits while many others come and go is kept, and the record of their order does not grow.

@@ -223,7 +223,7 @@ void main() {
       }
 
       expect(await backend.control.connect(), 'connected');
-      final owner = children.last;
+      final owner = await _tunnelBroker(children);
       var ownerExited = false;
       unawaited(owner.exitCode.then((_) => ownerExited = true));
       await traffic(true);
@@ -329,7 +329,7 @@ void main() {
       expect(await owner.exitCode.timeout(const Duration(seconds: 10)), 0);
       expect((await backend.control.subscriptions()).selectedNodeId, id);
       expect(await backend.control.connect(), 'connected');
-      expect(children.last.pid, isNot(owner.pid));
+      expect((await _tunnelBroker(children)).pid, isNot(owner.pid));
       await traffic(true);
       // Through the VPN service the helper runs as SYSTEM in session 0, with no
       // prompt, and still names its adapter after this session.
@@ -375,7 +375,7 @@ void main() {
         'Up',
       );
       await traffic(true);
-      final replacement = children.last;
+      final replacement = await _tunnelBroker(children);
       await backend.dispose();
       expect(
         await replacement.exitCode.timeout(const Duration(seconds: 10)),
@@ -490,7 +490,7 @@ void main() {
       }
 
       expect(await backend.control.connect(), 'connected');
-      final helper = children.last;
+      final helper = await _tunnelBroker(children);
       var helperExited = false;
       unawaited(helper.exitCode.then((_) => helperExited = true));
       expect(await _reaches(page), isTrue);
@@ -713,7 +713,7 @@ void main() {
       }
 
       expect(await backend.control.connect(), 'connected');
-      final helper = children.last;
+      final helper = await _tunnelBroker(children);
       var helperExited = false;
       unawaited(helper.exitCode.then((_) => helperExited = true));
       expect(await _reaches(page(2)), isTrue);
@@ -875,6 +875,15 @@ Future<bool> _reaches(String page) async {
   } finally {
     client.close(force: true);
   }
+}
+
+// The process that holds the tunnel, of all the app [started]. The last one may be a check of the
+// connection, which the app starts beside the tunnel and kills when it quits.
+Future<Process> _tunnelBroker(List<Process> started) async {
+  for (final process in started.reversed) {
+    if ((await _tunnelOwners(process.pid)).isNotEmpty) return process;
+  }
+  throw StateError('No process the app started holds a tunnel');
 }
 
 // The elevated processes that run a tunnel's core, by their IDs.

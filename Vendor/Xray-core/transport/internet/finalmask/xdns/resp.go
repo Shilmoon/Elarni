@@ -241,27 +241,37 @@ func sameName(a, b dnsmessage.Name) bool {
 }
 
 // Decode writes the data of the answers into decoded and returns its length. It takes only the records
-// under the name of the question, and returns 0 for data longer than decoded can hold, which CNAME targets
-// written with compression pointers can be (Elarni).
-func (r *Resp) Decode(decoded []byte) int {
+// under the name of the question, returning 0 when none match, fragments are missing or duplicated, or the
+// data is longer than decoded can hold, which CNAME targets written with compression pointers can be. ok
+// also requires IN class and fragment numbering, count and payload lengths as the server writes them, for
+// accounting only. An answer without records, as one the server has nothing to send in, is ok (Elarni).
+func (r *Resp) Decode(decoded []byte) (n int, ok bool) {
 	limit := cap(decoded)
 	decoded = decoded[:0]
 	msg := r.msg
+	if len(msg.Answers) == 0 {
+		return 0, true
+	}
 	if msg.Questions[0].Type == dnsmessage.TypeTXT {
-		if len(msg.Answers) == 1 && sameName(msg.Answers[0].Header.Name, msg.Questions[0].Name) && r.domain.IsDomain(msg.Answers[0].Header.Name) && msg.Answers[0].Header.Type == dnsmessage.TypeTXT {
-			for i := range msg.Answers[0].Body.(*dnsmessage.TXTResource).TXT {
-				if len(decoded)+len(msg.Answers[0].Body.(*dnsmessage.TXTResource).TXT[i]) > limit {
-					return 0
-				}
-				decoded = append(decoded, msg.Answers[0].Body.(*dnsmessage.TXTResource).TXT[i]...)
-			}
+		if len(msg.Answers) != 1 || !sameName(msg.Answers[0].Header.Name, msg.Questions[0].Name) || !r.domain.IsDomain(msg.Answers[0].Header.Name) || msg.Answers[0].Header.Type != dnsmessage.TypeTXT {
+			return 0, false
 		}
-		return len(decoded)
+		for i := range msg.Answers[0].Body.(*dnsmessage.TXTResource).TXT {
+			if len(decoded)+len(msg.Answers[0].Body.(*dnsmessage.TXTResource).TXT[i]) > limit {
+				return 0, false
+			}
+			decoded = append(decoded, msg.Answers[0].Body.(*dnsmessage.TXTResource).TXT[i]...)
+		}
+		return len(decoded), msg.Answers[0].Header.Class == dnsmessage.ClassINET
 	} else {
 		var frags [][]byte
+		valid := true
 		for i := range msg.Answers {
 			if !sameName(msg.Answers[i].Header.Name, msg.Questions[0].Name) || !r.domain.IsDomain(msg.Answers[i].Header.Name) || msg.Answers[i].Header.Type != msg.Questions[0].Type {
 				continue
+			}
+			if msg.Answers[i].Header.Class != dnsmessage.ClassINET {
+				valid = false
 			}
 			switch msg.Questions[0].Type {
 			case dnsmessage.TypeA:
@@ -281,18 +291,24 @@ func (r *Resp) Decode(decoded []byte) int {
 			return frags[i][0] < frags[j][0]
 		})
 		if len(frags) < 1 || len(frags[0]) < 2 || int(frags[0][1]) > len(frags) || len(frags[0])-2 > limit {
-			return 0
+			return 0, false
+		}
+		if len(frags[0]) < 3 || frags[0][0] != 0 || int(frags[0][1]) != len(frags) {
+			valid = false
 		}
 		decoded = append(decoded, frags[0][2:]...)
 		for i := range frags {
 			if i > 0 {
 				if frags[i][0] == frags[i-1][0] || len(decoded)+len(frags[i])-1 > limit {
-					return 0
+					return 0, false
+				}
+				if len(frags[i]) < 2 || int(frags[i][0]) != i {
+					valid = false
 				}
 				decoded = append(decoded, frags[i][1:]...)
 			}
 		}
-		return len(decoded)
+		return len(decoded), valid
 	}
 }
 

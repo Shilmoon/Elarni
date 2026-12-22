@@ -295,7 +295,6 @@ final class RoutingStore {
       catalog.profiles[index].workingProfile = profileData
       catalog.profiles[index].routeModel = routeData
       catalog.profiles[index].edited = true
-      catalog.profiles[index].enabled = true
       catalog.profiles[index].updatedAt = Date()
     } else {
       previous = nil
@@ -346,11 +345,13 @@ final class RoutingStore {
       ?? "Routing Profile"
     let profileData = try JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys])
     let routeData = try JSONSerialization.data(withJSONObject: routeModel, options: [.sortedKeys])
+    let id: String
     var previous: RoutingRecord?
     if let index = catalog.profiles.firstIndex(where: {
       $0.providerSubscriptionID == subscriptionID
     }) {
       previous = catalog.profiles[index]
+      id = catalog.profiles[index].id
       catalog.profiles[index].name = name
       catalog.profiles[index].providerProfile = profileData
       catalog.profiles[index].providerRouteModel = routeData
@@ -360,7 +361,7 @@ final class RoutingStore {
         catalog.profiles[index].routeModel = routeData
       }
     } else {
-      let id = UUID().uuidString.lowercased()
+      id = UUID().uuidString.lowercased()
       catalog.profiles.append(RoutingRecord(
         id: id,
         name: name,
@@ -379,10 +380,9 @@ final class RoutingStore {
         assetRevision: nil,
         reductionStatus: "disabled"
       ))
-      if catalog.assignments[subscriptionID] == nil, !isManual(subscriptionID: subscriptionID) {
-        catalog.assignments[subscriptionID] = id
-      }
     }
+    // Only an onadd link turns the profile on, and never over the user's own choice.
+    if decoded.activate, !isManual(subscriptionID: subscriptionID) { catalog.assignments[subscriptionID] = id }
     for index in catalog.profiles.indices where catalog.profiles[index].providerSubscriptionID == subscriptionID {
       try rebuildManaged(index: index)
       if let previous, !previous.edited {

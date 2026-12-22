@@ -569,14 +569,9 @@ final class DesktopAutomation {
   /// [prepared] that config once its addresses are resolved, where a server
   /// that has none is a closed outbound. Null when there is nothing to move
   /// to, or nothing to tell a server that answers by. [reserve] are a
-  /// provider group's reserve servers and [group] its other members: the core
-  /// is told the reserve's outbounds, and checks the pages strictly, only
-  /// while the group is [whole] (no member's name is blocked or unusable on
-  /// every network) and the compiler took every member; else the reserve is
-  /// left out, never an ordinary backup. A
-  /// whole group keeps the members whose names had no address, the selected
-  /// one too, as "missing": the core starts on another and asks for them
-  /// again (docs/PROVIDERS.md).
+  /// provider group's reserve servers, [group] its other members and [whole]
+  /// whether no member's name is blocked or unusable on every network. Rust
+  /// decides (`native/elarni-domain/src/failover.rs`).
   static ({CatalogMap spec, Map<String, String> nodes})? corePlan({
     required CatalogMap prepared,
     required Object? compiled,
@@ -587,83 +582,42 @@ final class DesktopAutomation {
     Set<String> reserve = const {},
     List<String> group = const [],
     bool whole = true,
+    DomainRequest? domain,
   }) {
-    if (compiled is! Map) return null;
-    final balancer = compiled['balancer'], members = compiled['members'];
     final routing = prepared['routing'], outbounds = prepared['outbounds'];
     final balancers = routing is Map ? routing['balancers'] : null;
-    if (balancer is! String ||
-        members is! List ||
-        outbounds is! List ||
-        balancers is! List ||
-        !balancers.any((item) => item is Map && item['tag'] == balancer))
-      return null;
-    final open = {
-      for (final outbound in outbounds)
-        if (outbound is Map && outbound['protocol'] != 'blackhole')
-          outbound['tag'],
-    };
-    // Every server the compiler took, resolved or not, by its outbound; the
-    // first is the selected server's own.
-    final taken = <String, String>{};
-    for (final (index, member) in members.indexed) {
-      if (member is! Map) return null;
-      final tag = member['tag'], server = member['candidate'];
-      if (tag is! String) return null;
-      if (index == 0) {
-        taken[tag] = selected;
-      } else if (server is int && server >= 0 && server < backups.length) {
-        taken.putIfAbsent(tag, () => backups[server]);
-      }
-    }
-    final servers = taken.values.toSet();
-    final strict =
-        whole &&
-        reserve.isNotEmpty &&
-        [selected, ...group, ...reserve].every(servers.contains) &&
-        taken.keys.any(open.contains);
-    final Map<String, String> nodes;
-    if (strict) {
-      nodes = taken;
-    } else {
-      // Without a whole group the tunnel does not start without the selected
-      // server's own outbound, and no metered server takes the traffic.
-      if (!open.contains(taken.keys.first)) return null;
-      nodes = {
-        for (final MapEntry(:key, :value) in taken.entries)
-          if (open.contains(key) && !reserve.contains(value)) key: value,
-      };
-    }
-    final reserveTags = [
-      for (final MapEntry(:key, :value) in nodes.entries)
-        if (strict && reserve.contains(value)) key,
-    ];
-    final missing = [
-      for (final tag in nodes.keys)
-        if (!open.contains(tag)) tag,
-    ];
-    List<CatalogMap> pages(List<CatalogMap> from, {bool expected = false}) => [
-      for (final page in from.take(8))
-        if (page['url'] case final String url)
-          {
-            'url': url,
-            if (expected && page['expectedStatus'] is int)
-              'expectedStatus': page['expectedStatus'],
-          },
-    ];
-    final asked = pages(targets, expected: strict), fetched = pages(transfers);
-    if (nodes.length < 2 || asked.isEmpty) return null;
-    return (
-      spec: {
-        'balancer': balancer,
-        'members': nodes.keys.toList(),
-        'targets': asked,
-        if (fetched.isNotEmpty) 'transfers': fetched,
-        if (strict) 'reserve': reserveTags,
-        if (missing.isNotEmpty) 'missing': missing,
-      },
-      nodes: nodes,
-    );
+    final reply = recoveryDecision({
+      'op': 'failoverPlan',
+      'compiled': compiled,
+      'balancers': [
+        if (balancers is List)
+          for (final item in balancers)
+            if (item case {'tag': final String tag}) tag,
+      ],
+      // The names and protocols alone: a config can be megabytes long.
+      'outbounds': [
+        if (outbounds is List)
+          for (final item in outbounds)
+            if (item case {'tag': final String tag})
+              {'tag': tag, 'protocol': item['protocol']},
+      ],
+      'selected': selected,
+      'candidates': backups,
+      'targets': targets,
+      'transfers': transfers,
+      'reserve': reserve.toList(),
+      'group': group,
+      'whole': whole,
+    }, domain: domain);
+    if (reply['failover'] case final Map spec)
+      return (
+        spec: catalogMap(spec),
+        nodes: Map.fromIterables(
+          (spec['members'] as List).cast<String>(),
+          (reply['servers']! as List).cast<String>(),
+        ),
+      );
+    return null;
   }
 
   /// What prepareConfig is told of a provider group's tunnel: the balancer

@@ -14,6 +14,8 @@ protocol XrayCore: AnyObject, Sendable {
   func clearPreparedCache()
   func runningState() async -> CoreRunningState
   func metrics() async -> [String: UInt64]
+  /// How the provider's checks of the running core reach a server (CoreCheckRoute); .routing when none runs.
+  var checkRoute: CoreCheckRoute { get }
   // A request through the running core's routing, the way app traffic goes.
   func passesTraffic(url: String, timeout: Int) async -> Bool
   /// A transfer check through the running core: "ok", "stalled" or "inconclusive" (see `ProviderTransferCheck`).
@@ -43,6 +45,7 @@ enum CoreRunningState: Equatable, Sendable {
 
 extension XrayCore {
   func isRunning() async -> Bool { await runningState() == .running }
+  var checkRoute: CoreCheckRoute { .routing }
   func clearPreparedCache() {}
   func moveOpenedConnections() async { await moveOpenedConnections(shouldRun: { true }) }
 }
@@ -303,9 +306,17 @@ struct PreparedXray: Sendable {
   var failover: PreparedFailover? = nil
   /// Whether a per-app target server's hostname failed resolution and was closed to a blackhole outbound.
   var perAppTargetUnresolved: Bool = false
+  /// How the provider's own checks of the core that runs `config` reach a server.
+  var checkRoute: CoreCheckRoute = .routing
+  /// Whether every endpoint the core dials is an XDNS resolver: such a core needs no route exclusion.
+  var resolversOnly = false
   var addressesByTag: [String: Set<String>] = [:]
   /// Standby outbounds in a provider group. Ordinary recovery can adopt a new entry without recompiling.
   var standbyTags: Set<String> = []
+
+  /// Whether this core runs `plan`'s provider group: the plan asks for a reserve and the selector runs. A group the core
+  /// cannot hold whole is one too, though its reserve is left out (`failover.reserve` empty: no metered server).
+  func runsProviderGroup(of plan: TunnelPlan) -> Bool { plan.failover?.reserve?.isEmpty == false && failover != nil }
 
   /// A DNS refresh can move an address between the entry and a standby without changing their union.
   func sameEndpointAddresses(as other: PreparedXray) -> Bool {
@@ -341,7 +352,8 @@ struct PreparedXray: Sendable {
     for owned in byTag.values { updated.formUnion(owned) }
     return PreparedXray(config: config, addresses: updated.sorted(),
                         memoryLimitBytes: memoryLimitBytes, failover: failover?.restored(tags),
-                        perAppTargetUnresolved: perAppTargetUnresolved, addressesByTag: byTag, standbyTags: standbyTags)
+                        perAppTargetUnresolved: perAppTargetUnresolved, checkRoute: checkRoute,
+                        resolversOnly: resolversOnly, addressesByTag: byTag, standbyTags: standbyTags)
   }
 
   private static let perAppOutboundTag = try! NSRegularExpression(pattern: "\\Aelarni[0-9]*-app-[0-9a-f]+(-[0-9]+)?\\z")
@@ -387,6 +399,129 @@ struct PreparedXray: Sendable {
   }
 }
 
+/// How the provider's checks of a running core reach a server. A core with an XDNS outbound refuses a check by its
+/// routing (libXray's `outbound_tag_required`): the rules may send it direct, so its answer says nothing of the server.
+enum CoreCheckRoute: Sendable, Equatable {
+  /// By the core's routing rules, the way app traffic goes: a core without XDNS.
+  case routing
+  /// Through this outbound alone (libXray's `outboundTag`): the plan's own server.
+  case outbound(String)
+  /// Not made: which outbound carries the plan cannot be told, or the core moves between servers by itself.
+  case unattributable
+
+  /// The route for the core that runs `config`. `carriesXDNS`: an outbound of it reaches its server through XDNS
+  /// resolvers. `selects`: the core moves between servers by itself, so which one a check reaches is unknown. The
+  /// plan's own server is the outbound a compiled server is ("elarni-proxy"), or a profile's first, which its
+  /// routing falls back to; one that leads to no server (direct, block, DNS, loopback) cannot be checked by tag.
+  static func of(config: [String: Any], profile: Bool, carriesXDNS: Bool, selects: Bool) -> CoreCheckRoute {
+    guard carriesXDNS else { return .routing }
+    let outbounds = config["outbounds"] as? [[String: Any]] ?? []
+    guard !selects,
+          let own = profile ? outbounds.first : outbounds.first(where: { $0["tag"] as? String == "elarni-proxy" }),
+          let tag = own["tag"] as? String, !tag.isEmpty,
+          let kind = (own["protocol"] as? String)?.lowercased(),
+          !["freedom", "direct", "blackhole", "block", "dns", "loopback"].contains(kind)
+    else { return .unattributable }
+    return .outbound(tag)
+  }
+
+  /// A running-core check `payload` on this route; nil when no check is made.
+  func request(_ payload: [String: Any]) -> [String: Any]? {
+    switch self {
+    case .routing: return payload
+    case .outbound(let tag):
+      var payload = payload
+      payload["outboundTag"] = tag
+      return payload
+    case .unattributable: return nil
+    }
+  }
+
+  /// The route of a core that runs, by the library's getXrayState answer at its start. A library that does not say
+  /// it binds a check to the outbound named (a JSON true `supportsOutboundTag`) answers by the core's routing, where
+  /// Direct can stand in for a member that is down: an XDNS core's checks are then not made.
+  func running(state: [String: Any]) -> CoreCheckRoute {
+    guard case .outbound = self else { return self }
+    let binds = state["supportsOutboundTag"] as? NSNumber
+    return binds.map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } == true ? self : .unattributable
+  }
+}
+
+/// What a provider check speaks for: the core (a switch or a path restart keeps the lifecycle generation; the count
+/// of core stops tells the cores apart), the path it ran on and how it reached a server.
+struct ProviderCheckIdentity: Equatable {
+  let core: UInt64
+  let path: ProviderPathTracker.Token
+  let route: CoreCheckRoute
+
+  /// Whether what a check found under `self` speaks for `current`: a core without XDNS's as before, whatever changed
+  /// since; an XDNS core's only on the same core, path and route, as its resolvers on one path say nothing of another.
+  func holds(for current: ProviderCheckIdentity) -> Bool {
+    (route == .routing && current.route == .routing) || self == current
+  }
+}
+
+/// What the provider's checks last found, for the generation its monitor watched and what each spoke for
+/// (ProviderCheckIdentity). A switch or a path restart keeps the generation, so it is read against what a check would
+/// speak for at the read: a wake, a path change or a switch either way between an ordinary and an XDNS core hides an
+/// XDNS core's evidence at once; a core without XDNS shows its own as before.
+struct ProviderCheckEvidence {
+  struct Shown: Equatable {
+    var liveness: String?
+    var transferStalled = false
+    var transferPassed = false
+  }
+  private var liveness: (generation: UInt64, state: String?, on: ProviderCheckIdentity)?
+  private var transfer: (generation: UInt64, confirmed: Bool, passed: Bool, on: ProviderCheckIdentity)?
+
+  mutating func liveness(_ state: String?, generation: UInt64, on identity: ProviderCheckIdentity) {
+    liveness = (generation, state, identity)
+  }
+
+  mutating func transfer(confirmed: Bool, passed: Bool, generation: UInt64, on identity: ProviderCheckIdentity) {
+    transfer = (generation, confirmed, passed, identity)
+  }
+
+  /// Clears both verdicts at a switch commit or rollback when either side uses XDNS, so an ordinary
+  /// core's evidence cannot hide on an XDNS core and reappear on a later ordinary core.
+  mutating func commitSwitch(from previous: CoreCheckRoute, to next: CoreCheckRoute) {
+    guard previous != .routing || next != .routing else { return }
+    liveness = nil
+    transfer = nil
+  }
+
+  /// What shows for `generation` while a check would speak for `current`.
+  func shown(generation: UInt64?, current: ProviderCheckIdentity) -> Shown {
+    var shown = Shown()
+    if let liveness, liveness.generation == generation, liveness.on.holds(for: current) { shown.liveness = liveness.state }
+    if let transfer, transfer.generation == generation, transfer.on.holds(for: current) {
+      shown.transferStalled = transfer.confirmed
+      shown.transferPassed = transfer.passed
+    }
+    return shown
+  }
+
+  /// What the state read reports. The identity is captured before awaiting the core's selector; what the checks found
+  /// is then taken with the current identity and plan in one step (`snapshot`, under the provider's lock), so neither
+  /// prior evidence nor a selector reading from before a switch or XDNS invalidation leaks onto the snapshot's plan.
+  static func report<Plan>(
+    before: () -> ProviderCheckIdentity,
+    failover: () async -> ProviderFailoverStatus?,
+    snapshot: () -> (shown: Shown, current: ProviderCheckIdentity, plan: Plan)
+  ) async -> (shown: Shown, failover: ProviderFailoverStatus?, plan: Plan) {
+    let started = before()
+    let read = await failover()
+    var (shown, current, plan) = snapshot()
+    let failover = started.core == current.core && started.holds(for: current) ? read : nil
+    // The core's own selector, when it has other servers to move to: its transfer checks stand in for the
+    // provider's, and report a stall only once no server is left to move to.
+    shown.transferStalled = failover.map { $0.exhausted && (shown.transferStalled || $0.stalled) } ?? shown.transferStalled
+    // What the apps show: no traffic first, then transfers cut off, as on desktop and Android.
+    if shown.liveness != "noTraffic", shown.transferStalled { shown.liveness = "stalled" }
+    return (shown, failover, plan)
+  }
+}
+
 /// What a core is asked to change servers by itself with (libXray's FailoverSpec), and the server
 /// each outbound it names is: an outbound's name is the tunnel's own, a server is a keychain entry.
 struct PreparedFailover: Sendable, Equatable {
@@ -405,69 +540,36 @@ struct PreparedFailover: Sendable, Equatable {
 
   /// `compiled` is compileProfile's "failover" for the servers it was given (`candidates`, each under its own rules,
   /// and `backups` under the tunnel's own: a member names its place in its list), `order` the order the plan tries
-  /// them in, and `config` that
-  /// configuration once its addresses are resolved, where a server that has none is a closed
-  /// outbound. Nil when there is nothing to move to, or no page to tell a server that answers by.
+  /// them in, and `config` that configuration once its addresses are resolved, where a server that has none is a closed
+  /// outbound. Rust decides (`native/elarni-domain/src/failover.rs`): nil when there is nothing to move to, or no page
+  /// to tell a server that answers by.
   init?(compiled: Any?, config: [String: Any], selected: String, backups: [String], candidates: [String] = [], order: [String] = [],
         targets: [String], transfers: [String], reserve metered: [String] = [], excluded: Set<String> = []) {
-    guard let compiled = compiled as? [String: Any], let balancer = compiled["balancer"] as? String,
-          let named = compiled["members"] as? [[String: Any]],
-          let outbounds = config["outbounds"] as? [[String: Any]],
-          let balancers = (config["routing"] as? [String: Any])?["balancers"] as? [[String: Any]],
-          balancers.contains(where: { $0["tag"] as? String == balancer }) else { return nil }
-    let open = Set(outbounds.filter { $0["protocol"] as? String != "blackhole" }.compactMap { $0["tag"] as? String })
-    var members: [String] = [], servers: [String: String] = [:]
-    // Every server the compiler took, resolved or not; the plan's own is the first.
-    var taken: Set<String> = [selected]
-    for (index, member) in named.enumerated() {
-      guard let tag = member["tag"] as? String else { return nil }
-      if index == 0 {
-        servers[tag] = selected
-      } else if let server = Self.server(member, backups: backups, candidates: candidates), servers[tag] == nil {
-        taken.insert(server)
-        servers[tag] = server
-      } else { continue }
-      members.append(tag)
+    let compiled = compiled as? [String: Any], named = compiled?["members"] as? [[String: Any]] ?? []
+    let balancers = (config["routing"] as? [String: Any])?["balancers"] as? [[String: Any]] ?? []
+    // The names and protocols alone: a config can be megabytes long, and the tunnel has little memory.
+    let outbounds = (config["outbounds"] as? [[String: Any]] ?? []).compactMap { outbound in
+      (outbound["tag"] as? String).map { ["tag": $0, "protocol": outbound["protocol"] as? String ?? ""] }
     }
-    // A provider's reserve group holds only whole: with a member the compiler left out, no metered server takes traffic.
-    // A whole group keeps a member whose name has no address for now, the plan's own too: the core starts on another.
-    let reserveTags = members.filter { servers[$0].map(metered.contains) == true }
-    let strict = !reserveTags.isEmpty && excluded.isDisjoint(with: members) && (order + metered).allSatisfy(taken.contains) && members.contains(where: open.contains)
-    if !strict {
-      // The plan's own server; the tunnel does not start without it.
-      guard let first = members.first, open.contains(first) else { return nil }
-      members.removeAll { !open.contains($0) || (!metered.isEmpty && servers[$0].map(metered.contains) == true) }
-      servers = servers.filter { members.contains($0.key) }
-    }
-    // The compiler names the backups under the tunnel's rules before the others; the core tries them in the plan's order.
-    if !order.isEmpty {
-      let place = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
-      let rest = members.dropFirst().enumerated().sorted { one, other in
-        let a = servers[one.element].flatMap { place[$0] } ?? Int.max, b = servers[other.element].flatMap { place[$0] } ?? Int.max
-        return a == b ? one.offset < other.offset : a < b
-      }
-      members = Array(members.prefix(1)) + rest.map(\.element)
-    }
-    guard members.count >= 2, !targets.isEmpty else { return nil }
+    func pages(_ urls: [String]) -> [[String: String]] { urls.map { ["url": $0] } }
+    guard let reply = try? DomainBridge.request("recoveryDecision", payload: [
+            "op": "failoverPlan", "compiled": compiled ?? NSNull(), "balancers": balancers.compactMap { $0["tag"] as? String },
+            "outbounds": outbounds, "selected": selected, "backups": backups, "candidates": candidates, "order": order,
+            // A group is checked by the app's own pages, never edited ones.
+            "targets": pages(targets), "groupTargets": pages(ProviderLiveness.targets), "transfers": pages(transfers),
+            "reserve": metered, "group": order, "whole": excluded.isDisjoint(with: named.compactMap { $0["tag"] as? String }),
+          ] as [String: Any]), reply.status == DomainBridge.okStatus,
+          let object = reply.jsonObject(), object["schemaVersion"] as? Int == 1,
+          let spec = object["failover"] as? [String: Any], let balancer = spec["balancer"] as? String,
+          let members = spec["members"] as? [String], let servers = object["servers"] as? [String],
+          members.count == servers.count, let asked = spec["targets"] as? [[String: Any]] else { return nil }
     self.balancer = balancer
     self.members = members
-    if strict {
-      self.reserve = reserveTags
-      self.missing = members.filter { !open.contains($0) }
-    }
-    // A group is checked by the app's own pages, never edited ones.
-    let targets = strict ? ProviderLiveness.targets : targets
-    self.targets = Array(targets.prefix(8))
-    self.transfers = Array(transfers.prefix(8))
-    self.servers = servers
-  }
-
-  /// The server a member of the compile's "failover" is: its place among the `candidates` (tunnels of their own), or
-  /// among the `backups` under the tunnel's own rules.
-  private static func server(_ member: [String: Any], backups: [String], candidates: [String]) -> String? {
-    if let place = member["candidate"] as? Int { return candidates.indices.contains(place) ? candidates[place] : nil }
-    if let place = member["server"] as? Int { return backups.indices.contains(place) ? backups[place] : nil }
-    return nil
+    self.targets = asked.compactMap { $0["url"] as? String }
+    self.transfers = (spec["transfers"] as? [[String: Any]] ?? []).compactMap { $0["url"] as? String }
+    self.servers = Dictionary(zip(members, servers), uniquingKeysWith: { first, _ in first })
+    self.reserve = spec["reserve"] as? [String] ?? []
+    self.missing = spec["missing"] as? [String] ?? []
   }
 
   /// This request for a core that `server` has become the plan's own of, by an adoption: it starts on
@@ -794,7 +896,7 @@ struct ProviderPathTracker {
   var satisfied: Bool { latest?.satisfied == true }
 
   mutating func pathChanged(signature: String, satisfied: Bool, running: Bool) {
-    let changed = latest?.signature != signature
+    let changed = latest?.signature != signature || latest?.satisfied != satisfied
     latest = (signature, satisfied)
     if corePath == nil, running { corePath = signature }
     if changed { version &+= 1 }
@@ -898,6 +1000,8 @@ struct ProviderLiveness {
   /// Failed checks since the last one that passed.
   private(set) var failures = 0
   private var checked: (at: TimeInterval, uplink: UInt64)?
+  /// What the failures were counted on (ProviderCheckIdentity).
+  private var countedOn: ProviderCheckIdentity?
 
   init(interval: TimeInterval = 60) { self.interval = interval }
 
@@ -914,10 +1018,32 @@ struct ProviderLiveness {
     return true
   }
 
-  mutating func record(passed: Bool, uplink: UInt64, at now: TimeInterval) {
+  /// `identity`: what the check spoke for. Failures counted on what does not hold for it start over, as transfer stalls
+  /// do: an XDNS core's resolvers failing on one path say nothing of them on another.
+  mutating func record(passed: Bool, uplink: UInt64, at now: TimeInterval, on identity: ProviderCheckIdentity? = nil) {
+    if let identity {
+      if let countedOn, !countedOn.holds(for: identity) { failures = 0 }
+      countedOn = identity
+    }
     state = passed ? "ok" : "noTraffic"
     failures = passed ? 0 : failures + 1
     checked = (now, uplink)
+  }
+
+  /// A check whose answer could not speak for the server (CoreCheckRoute): it shows nothing and counts for nothing,
+  /// and the next waits an interval.
+  mutating func unverified(uplink: UInt64, at now: TimeInterval) {
+    state = nil
+    checked = (now, uplink)
+  }
+
+  /// A check through `core` over the targets until one passes. None is asked once the task is cancelled: its monitor
+  /// ended, as a switch ends it before it replaces the core.
+  static func passes(core: XrayCore, targets: [String] = ProviderLiveness.targets) async -> Bool {
+    for target in targets where !Task.isCancelled {
+      if await core.passesTraffic(url: target, timeout: 5) { return true }
+    }
+    return false
   }
 }
 
@@ -948,6 +1074,8 @@ struct ProviderTransferCheck {
   private var uplink: UInt64?
   private var now = false
   private var inFlight: Pending?
+  /// What the running check began on, and what the stall count was counted on (ProviderCheckIdentity).
+  private var begunOn: ProviderCheckIdentity?, countedOn: ProviderCheckIdentity?
 
   /// The verdict of the check running beside the loop; the check sets it from its own task.
   final class Pending: @unchecked Sendable {
@@ -978,6 +1106,8 @@ struct ProviderTransferCheck {
     passed = false
     now = false
     inFlight = nil
+    begunOn = nil
+    countedOn = nil
   }
 
   /// The liveness check found no traffic: the next round checks.
@@ -990,10 +1120,11 @@ struct ProviderTransferCheck {
 
   func nextDue(at time: TimeInterval) -> TimeInterval? { dueAt.map { now ? time : $0 } }
 
-  /// A check starts; its task finishes the returned verdict.
-  mutating func begin() -> Pending {
+  /// A check starts on `identity`; its task finishes the returned verdict.
+  mutating func begin(on identity: ProviderCheckIdentity? = nil) -> Pending {
     let pending = Pending()
     inFlight = pending
+    begunOn = identity
     return pending
   }
 
@@ -1016,7 +1147,17 @@ struct ProviderTransferCheck {
   }
 
   /// Records a check that ended at `time`, with the uplink counter after it; true when it confirmed a stall.
-  mutating func record(verdict: String, uplink: UInt64, at time: TimeInterval) -> Bool {
+  /// `current`: what a check speaks for now. A verdict of a check that began on what does not hold for it is dropped
+  /// and the checks start over; a stall count from before is forgotten.
+  mutating func record(verdict: String, uplink: UInt64, at time: TimeInterval, on current: ProviderCheckIdentity? = nil) -> Bool {
+    if let current {
+      if let begunOn, !begunOn.holds(for: current) {
+        started(at: time)
+        return false
+      }
+      if let countedOn, !countedOn.holds(for: current) { stalls = 0; passed = false }
+      countedOn = current
+    }
     now = false
     if verdict == Self.ok { stalls = 0; passed = true }
     if verdict == Self.stalled { stalls += 1; passed = false }
@@ -1028,6 +1169,74 @@ struct ProviderTransferCheck {
   /// One check over its targets' verdicts: one ok wins, and it stalled only when each target that answered stalled.
   static func combine(_ verdicts: [String]) -> String {
     verdicts.contains(ok) ? ok : verdicts.contains(stalled) ? stalled : inconclusive
+  }
+
+  /// Runs a monitor's transfer checks so cancelling the monitor (for example `pauseMonitor` while suspended in
+  /// `runningState()` or `metrics()`) cancels any running transfer task immediately without waiting for it.
+  final class Runner: @unchecked Sendable {
+    private let lock = NSLock()
+    private var closed = false, sequence: UInt64 = 0, current: Task<Void, Never>?, active = 0
+    var hasRunningTask: Bool { lock.withLock { active > 0 } }
+
+    func withCancellation(_ body: () async -> Void) async {
+      await withTaskCancellationHandler { defer { cancel() }; await body() } onCancel: { cancel() }
+    }
+
+    func cancel() { reset(closing: true) }
+    func cancelCurrent() { reset(closing: false) }
+
+    private func reset(closing: Bool) {
+      let task: Task<Void, Never>? = lock.withLock {
+        if closing { closed = true }
+        sequence &+= 1; defer { current = nil }; return current
+      }
+      task?.cancel()
+    }
+
+    private func isCurrent(_ token: UInt64) -> Bool { lock.withLock { !closed && sequence == token } }
+
+    /// Reads uplink metrics, rechecks cancellation and `isActive()` after the suspension, and launches one transfer
+    /// check if needed and attributable. Returns `false` when the monitor was cancelled or became inactive.
+    func startIfNeeded(
+      transfer: inout ProviderTransferCheck, core: XrayCore, at now: TimeInterval,
+      targets: [String] = ProviderTransferCheck.targets, timeout: Int = 8, idleMs: Int? = ProviderTransferCheck.idleMs,
+      isActive: () -> Bool, identity: () -> ProviderCheckIdentity
+    ) async -> Bool {
+      let uplink = await core.metrics()["uplinkBytes"] ?? 0
+      guard !Task.isCancelled, isActive() else { return false }
+      guard transfer.needsCheck(uplink: uplink, at: now) else { return true }
+      let begun = identity()
+      guard begun.route != .unattributable else { return true }
+      guard let token: UInt64 = lock.withLock({
+        guard !closed else { return nil }; sequence &+= 1; active += 1; return sequence
+      }) else { return false }
+      let pending = transfer.begin(on: begun)
+      let child = Task { [weak self] in
+        defer { if let self { self.lock.withLock { self.active -= 1; if self.sequence == token { self.current = nil } } } }
+        guard let self, self.isCurrent(token), !Task.isCancelled else { return }
+        pending.finish(await ProviderTransferCheck.check(
+          core: core, targets: targets, timeout: timeout, idleMs: idleMs, shouldContinue: { self.isCurrent(token) }))
+      }
+      let obsolete: Task<Void, Never>? = lock.withLock {
+        if closed || sequence != token { return child }
+        defer { current = child }; return current
+      }
+      obsolete?.cancel()
+      return lock.withLock { !closed }
+    }
+  }
+
+  /// One check through `core` over the targets until one passes, as the task beside the monitor runs it. None is asked
+  /// once the task is cancelled: its monitor ended, as a switch ends it before it replaces the core.
+  static func check(core: XrayCore, targets: [String] = ProviderTransferCheck.targets, timeout: Int = 8,
+                    idleMs: Int? = ProviderTransferCheck.idleMs,
+                    shouldContinue: @Sendable () -> Bool = { true }) async -> String {
+    var verdicts: [String] = []
+    for target in targets {
+      guard !verdicts.contains(ok), !Task.isCancelled, shouldContinue() else { break }
+      verdicts.append(await core.transfer(url: target, timeout: timeout, idleMs: idleMs))
+    }
+    return combine(verdicts)
   }
 }
 
