@@ -191,8 +191,9 @@ func reflector(t *testing.T, address string) (at net.Destination, got *atomic.In
 // appSocket is an app's UDP socket behind the bridge: a SOCKS5 UDP association of its own, written by hand
 // from RFC 1928 rather than with this package's codec.
 type appSocket struct {
-	udp   stdnet.PacketConn
-	relay stdnet.Addr // where the inbound takes the association's datagrams
+	udp      stdnet.PacketConn
+	relay    stdnet.Addr // where the inbound takes the association's datagrams
+	answered int64       // bytes of the datagrams that came to an exchange
 }
 
 // associate opens an association with the inbound at server; it ends when the test does.
@@ -284,6 +285,7 @@ func (s *appSocket) exchange(t *testing.T, dst net.Destination) (from net.Destin
 	t.Helper()
 	s.send(t, dst, "binding request")
 	from, reported := s.receive(t)
+	s.answered += int64(len("binding request"))
 	_, port, err := stdnet.SplitHostPort(reported)
 	if err != nil {
 		t.Fatalf("the server at %v reported %q", dst, reported)
@@ -1307,12 +1309,22 @@ func (f *policySocksCore) fake(name string, port net.Port) net.Destination {
 	return net.UDPDestination(f.engine.GetFakeIPForDomain(name)[0], port)
 }
 
-func (f *policySocksCore) uplinkBytes(tag string) int64 {
-	c := f.stats.GetCounter("outbound>>>" + tag + ">>>traffic>>>uplink")
-	if c == nil {
-		return 0
+// uplinkBytes is what the exit tag has sent. An answer can come before its datagram is counted, so it
+// waits until the exits have sent all that app got answers to.
+func (f *policySocksCore) uplinkBytes(app *appSocket, tag string) int64 {
+	read := func(tag string) int64 {
+		c := f.stats.GetCounter("outbound>>>" + tag + ">>>traffic>>>uplink")
+		if c == nil {
+			return 0
+		}
+		return c.Value()
 	}
-	return c.Value()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if read("exit-a")+read("exit-b")+read("forbidden-default") >= app.answered {
+			break
+		}
+	}
+	return read(tag)
 }
 
 func (s *appSocket) expectNoReply(t *testing.T, wait time.Duration) {
@@ -1418,16 +1430,16 @@ func TestSocksUDPPolicyRoutingThreePeersAndGroupSwitch(t *testing.T) {
 				}
 
 				// Established Peer A1 stays on exit-a with the same port (no migration).
-				exitABefore := f.uplinkBytes("exit-a")
+				exitABefore := f.uplinkBytes(app, "exit-a")
 				if port := app.ask(t, a1); port != portA1 {
 					t.Fatalf("established Peer A1 migrated port %s -> %s after G1 switch", portA1, port)
 				}
-				if f.uplinkBytes("exit-a") <= exitABefore {
+				if f.uplinkBytes(app, "exit-a") <= exitABefore {
 					t.Fatalf("established Peer A1 did not keep using exit-a")
 				}
 
 				// New G1 Peers D1 & D2 route via exit-b on a NEW port separate from G2's exit-b port.
-				exitBBefore := f.uplinkBytes("exit-b")
+				exitBBefore := f.uplinkBytes(app, "exit-b")
 				portD1 := app.ask(t, d1)
 				portD2 := app.ask(t, d2)
 				if portD1 == portA1 || portD1 == portB1 {
@@ -1441,7 +1453,7 @@ func TestSocksUDPPolicyRoutingThreePeersAndGroupSwitch(t *testing.T) {
 				if port := app.ask(t, b1); port != portB1 {
 					t.Fatalf("unrelated G2 peer B1 changed port %s -> %s", portB1, port)
 				}
-				if f.uplinkBytes("exit-b") <= exitBBefore {
+				if f.uplinkBytes(app, "exit-b") <= exitBBefore {
 					t.Fatalf("new G1 / G2 traffic did not reach exit-b")
 				}
 				if gotA1.Load() != 2 || gotA2.Load() != 1 || gotB1.Load() != 2 || gotB2.Load() != 1 ||
@@ -1449,8 +1461,8 @@ func TestSocksUDPPolicyRoutingThreePeersAndGroupSwitch(t *testing.T) {
 					t.Fatalf("responder counts A1=%d A2=%d B1=%d B2=%d D1=%d D2=%d C=%d",
 						gotA1.Load(), gotA2.Load(), gotB1.Load(), gotB2.Load(), gotD1.Load(), gotD2.Load(), gotC1.Load())
 				}
-				if f.uplinkBytes("forbidden-default") != 0 {
-					t.Fatalf("forbidden-default leaked %d bytes", f.uplinkBytes("forbidden-default"))
+				if f.uplinkBytes(app, "forbidden-default") != 0 {
+					t.Fatalf("forbidden-default leaked %d bytes", f.uplinkBytes(app, "forbidden-default"))
 				}
 			})
 
@@ -1506,29 +1518,29 @@ func TestSocksUDPPolicyRoutingThreePeersAndGroupSwitch(t *testing.T) {
 					t.Fatal(err)
 				}
 				// Established FakeDNS Peer A1 stays on exit-a with exact reverse source address.
-				exitABefore := f.uplinkBytes("exit-a")
+				exitABefore := f.uplinkBytes(app, "exit-a")
 				if port := app.ask(t, fakeA1); port != portA1 {
 					t.Fatalf("established FakeDNS Peer A1 migrated port %s -> %s", portA1, port)
 				}
-				if f.uplinkBytes("exit-a") <= exitABefore {
+				if f.uplinkBytes(app, "exit-a") <= exitABefore {
 					t.Fatalf("established FakeDNS Peer A1 did not stay on exit-a")
 				}
 
 				// New FakeDNS Peer D1 routes via exit-b with exact reverse source address.
-				exitBBefore := f.uplinkBytes("exit-b")
+				exitBBefore := f.uplinkBytes(app, "exit-b")
 				portD1 := app.ask(t, fakeD1)
 				if portD1 == portA1 || portD1 == portB1 {
 					t.Fatalf("new FakeDNS Peer D1 reused port %s (portA=%s portB=%s)", portD1, portA1, portB1)
 				}
-				if f.uplinkBytes("exit-b") <= exitBBefore {
+				if f.uplinkBytes(app, "exit-b") <= exitBBefore {
 					t.Fatalf("new FakeDNS Peer D1 did not route via exit-b")
 				}
 				if gotA1.Load() != 2 || gotA2.Load() != 1 || gotB1.Load() != 1 || gotD1.Load() != 1 || gotC1.Load() != 0 {
 					t.Fatalf("FakeDNS responder counts A1=%d A2=%d B1=%d D1=%d C=%d",
 						gotA1.Load(), gotA2.Load(), gotB1.Load(), gotD1.Load(), gotC1.Load())
 				}
-				if f.uplinkBytes("forbidden-default") != 0 {
-					t.Fatalf("FakeDNS forbidden-default leaked %d bytes", f.uplinkBytes("forbidden-default"))
+				if f.uplinkBytes(app, "forbidden-default") != 0 {
+					t.Fatalf("FakeDNS forbidden-default leaked %d bytes", f.uplinkBytes(app, "forbidden-default"))
 				}
 			})
 		})
@@ -1600,8 +1612,8 @@ func TestSocksUDPBridgeBoundedMemoryAndCleanClose(t *testing.T) {
 	if len(portsA) != 1 || len(portsB) != 1 {
 		t.Fatalf("expected 1 shared port per exit across 12 peers, got A=%v B=%v", portsA, portsB)
 	}
-	if f.uplinkBytes("forbidden-default") != 0 {
-		t.Fatalf("forbidden-default leaked %d bytes", f.uplinkBytes("forbidden-default"))
+	if f.uplinkBytes(app, "forbidden-default") != 0 {
+		t.Fatalf("forbidden-default leaked %d bytes", f.uplinkBytes(app, "forbidden-default"))
 	}
 
 	// Closing the TCP control connection tears down the association and all its SocketFlows cleanly.

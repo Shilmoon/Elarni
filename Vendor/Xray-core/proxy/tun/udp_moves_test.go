@@ -637,6 +637,7 @@ type policyTUNCore struct {
 	replies    chan fakeNameReply
 	started    chan net.Destination
 	startedMap chan *udpConn
+	answered   int64 // bytes of the datagrams that came to an ask
 }
 
 func newPolicyTUNCore(t *testing.T, hosts map[string]string, rules []*router.RoutingRule, groups []router.PolicyGroupConfig) *policyTUNCore {
@@ -734,12 +735,22 @@ func (p *policyTUNCore) fake(name string, port net.Port) net.Destination {
 	return net.UDPDestination(p.engine.GetFakeIPForDomain(name)[0], port)
 }
 
+// uplinkBytes is what the exit tag has sent. An answer can come before its datagram is counted, so it
+// waits until the exits have sent all that was answered.
 func (p *policyTUNCore) uplinkBytes(tag string) int64 {
-	c := p.stats.GetCounter("outbound>>>" + tag + ">>>traffic>>>uplink")
-	if c == nil {
-		return 0
+	read := func(tag string) int64 {
+		c := p.stats.GetCounter("outbound>>>" + tag + ">>>traffic>>>uplink")
+		if c == nil {
+			return 0
+		}
+		return c.Value()
 	}
-	return c.Value()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if read("exit-a")+read("exit-b")+read("forbidden-default") >= p.answered {
+			break
+		}
+	}
+	return read(tag)
 }
 
 func (p *policyTUNCore) ask(t *testing.T, src, dst net.Destination, payload string) string {
@@ -754,6 +765,7 @@ func (p *policyTUNCore) ask(t *testing.T, src, dst net.Destination, payload stri
 		if err != nil {
 			t.Fatalf("reflector for %v reported %q", dst, r.reported)
 		}
+		p.answered += int64(len(payload))
 		return port
 	case <-time.After(5 * time.Second):
 		t.Fatalf("timed out waiting for reply from %v", dst)
