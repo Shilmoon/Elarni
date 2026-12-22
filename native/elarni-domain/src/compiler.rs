@@ -336,34 +336,8 @@ pub fn compile_xray_config(request: &CompileRequest) -> Result<Vec<u8>, CompileE
     .map(|(config, _, _, _)| config)
 }
 
-/// Compiles a Hysteria2 endpoint with a v2 effective route model and optional
-/// [`PolicyRoutingRuntime`] (fixed targets and policy groups; Plan §§2.2, 3.2, 3.5, 4.3 PRs 08–09).
-#[allow(clippy::too_many_arguments)]
-pub fn compile_xray_config_v2(
-    endpoint: &CanonicalHy2Endpoint,
-    authentication: &SecretMaterial,
-    obfuscation_password: Option<&SecretMaterial>,
-    routes_v2: &RouteModelV2,
-    socks_port: u16,
-    packet_backend: PacketBackend,
-    tun_mtu: u16,
-    runtime: &RuntimeOptions,
-) -> Result<Vec<u8>, CompileError> {
-    compile_xray_config_v2_with_manifest(
-        endpoint,
-        authentication,
-        obfuscation_password,
-        routes_v2,
-        socks_port,
-        packet_backend,
-        tun_mtu,
-        runtime,
-    )
-    .map(|compiled| compiled.config)
-}
-
-/// Like [`compile_xray_config_v2`], returning the finalized [`PolicyManifest`] and
-/// [`PolicyBudgetReport`] alongside the exact compiled Xray JSON bytes.
+/// Compiles a standalone Hysteria2 endpoint under a compiled v2 route model, returning the
+/// finalized [`PolicyManifest`] and [`PolicyBudgetReport`] alongside the exact compiled Xray JSON bytes.
 #[allow(clippy::too_many_arguments)]
 pub fn compile_xray_config_v2_with_manifest(
     endpoint: &CanonicalHy2Endpoint,
@@ -466,29 +440,8 @@ pub fn compile_xray_outbound_config_with_options(
     Ok((config, endpoint_host))
 }
 
-/// Compiles a standalone client outbound with a v2 effective route model and optional
-/// [`PolicyRoutingRuntime`] (fixed targets and policy groups; Plan §§2.2, 3.2, 3.5, 4.3 PRs 08–09).
-pub fn compile_xray_outbound_config_v2(
-    outbound: Value,
-    routes_v2: &RouteModelV2,
-    socks_port: u16,
-    packet_backend: PacketBackend,
-    tun_mtu: u16,
-    runtime: &RuntimeOptions,
-) -> Result<(Vec<u8>, String), CompileError> {
-    compile_xray_outbound_config_v2_with_manifest(
-        outbound,
-        routes_v2,
-        socks_port,
-        packet_backend,
-        tun_mtu,
-        runtime,
-    )
-    .map(|(compiled, host)| (compiled.config, host))
-}
-
-/// Like [`compile_xray_outbound_config_v2`], returning the finalized [`PolicyManifest`] and
-/// [`PolicyBudgetReport`] alongside the compiled config bytes and endpoint host.
+/// Compiles a standalone Xray outbound under a compiled v2 route model, returning the
+/// finalized [`PolicyManifest`] and [`PolicyBudgetReport`] alongside the compiled config bytes and endpoint host.
 pub fn compile_xray_outbound_config_v2_with_manifest(
     mut outbound: Value,
     routes_v2: &RouteModelV2,
@@ -2071,6 +2024,7 @@ pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
 /// What stands for a secret in the settings a per-app target's outbound is named after.
 pub(crate) const PER_APP_NAME_PLACEHOLDER: &str = "elarni-secret";
 
+#[cfg(test)]
 pub use crate::outbound_registry::sanitized_outbound_name_settings as per_app_name_settings;
 
 /// `prefix` names this config's own direct and block outbounds.
@@ -3035,33 +2989,6 @@ pub fn expand_effective_rule_v2(
         });
     }
     Ok(arms)
-}
-
-/// Compiles a validated [`RouteModelV2`] into ordered Xray routing arms for built-in and
-/// unavailable (fail-closed block) targets. Rejects uncompiled server/group targets until PR 08/09.
-pub fn compile_routes_v2(routes: &RouteModelV2) -> Result<CompiledRoutesV2, CompileError> {
-    routes.validate().map_err(|_| CompileError::InvalidRoute)?;
-    let mut arms = Vec::with_capacity(routes.rules.len());
-    for rule in &routes.rules {
-        let outbound = match rule.target {
-            EffectiveTarget::Proxy => "elarni-proxy",
-            EffectiveTarget::Direct => "elarni-direct",
-            EffectiveTarget::Block | EffectiveTarget::Unavailable { .. } => "elarni-block",
-            EffectiveTarget::Server { .. } | EffectiveTarget::Group { .. } => {
-                return Err(CompileError::UnsupportedPolicyTarget);
-            }
-        };
-        arms.extend(expand_effective_rule_v2(rule, outbound)?);
-    }
-    let fallback = match routes.fallback_action.unwrap_or(RouteAction::Block) {
-        RouteAction::Proxy => "elarni-proxy",
-        RouteAction::Direct => "elarni-direct",
-        RouteAction::Block => "elarni-block",
-    };
-    Ok(CompiledRoutesV2 {
-        arms,
-        fallback: fallback_rule(fallback),
-    })
 }
 
 /// Built-in target tags and default-proxy reachability context supplied to
@@ -4408,8 +4335,8 @@ fn valid_quic_dns_server(address: &str) -> Option<(String, u16)> {
     Some((host.to_owned(), url.port().unwrap_or(853)))
 }
 
-/// Shared strict DNS resolver validator used identically across save (`validate_policy_routing`),
-/// standalone compilation, and inherited provider DNS validation (Plan §2.5 F6, PR 21).
+/// Shared strict DNS resolver validator used identically across standalone
+/// compilation and inherited provider DNS validation (Plan §2.5 F6, PR 21).
 pub(crate) fn validate_dns_resolver_address(
     address: &str,
     allow_provider_schemes: bool,
@@ -5741,24 +5668,4 @@ pub(crate) fn policy_model_dns_json(routes_v2: &RouteModelV2) -> Value {
             "disableFallbackIfMatch": false,
         })
     }
-}
-
-/// Validates F6 DNS resolver syntax, transport compatibility, and `SystemDomains` safety directly
-/// on a [`RouteModelV2`] and optional [`PolicyRoutingRuntime`] (used by save/validate entrypoints).
-pub(crate) fn validate_policy_model_dns(
-    routes_v2: &RouteModelV2,
-    policy_routing: Option<&PolicyRoutingRuntime>,
-) -> Result<(), crate::policy::PolicyError> {
-    use crate::policy::{PolicyError, PolicyErrorCode};
-    let map_err = |err: CompileError| match err {
-        CompileError::PolicyDnsConflict(_) => PolicyError::Code(PolicyErrorCode::PolicyDnsConflict),
-        _ => PolicyError::InvalidField("dnsPolicy"),
-    };
-    validate_policy_model_dns_syntax(routes_v2)?;
-    if let Some(policy) = &routes_v2.dns_policy {
-        resolve_system_domains_v2(routes_v2, &policy.system_domains, false).map_err(map_err)?;
-    }
-    let dns_json = policy_model_dns_json(routes_v2);
-    validate_policy_dns_compatibility(&dns_json, routes_v2, policy_routing, &[], false)
-        .map_err(map_err)
 }

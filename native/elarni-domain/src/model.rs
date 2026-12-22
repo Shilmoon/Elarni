@@ -581,10 +581,6 @@ impl DeviceClass {
             Self::Cli => "cli",
         }
     }
-
-    pub const fn is_ios(self) -> bool {
-        matches!(self, Self::Ios)
-    }
 }
 
 impl fmt::Display for DeviceClass {

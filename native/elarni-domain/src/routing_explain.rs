@@ -19,9 +19,9 @@ use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::geodata::{
-    Addr, GEODATA, GeoEntries, GeoFileState, GeoFileStatus, GeoIndex, GeoListInfo, GeodataFiles,
-    ListKind, Network, format_network, in_network, last_address, merge_ranges, network_range,
-    next_address, width,
+    Addr, GEODATA, GeoEntries, GeoFileStatus, GeoIndex, GeoListInfo, GeodataFiles, ListKind,
+    Network, format_network, in_network, last_address, merge_ranges, network_range, next_address,
+    width,
 };
 use crate::model::{
     EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget, RouteAction, RouteDomainStrategy,
@@ -751,6 +751,7 @@ fn found(
 /// in order, each group's site rules before its network rules; a name matches only site rules
 /// and an address only network rules, while the domain strategy says when a name's address is
 /// looked at, which the check cannot know. None when [input] is no site or address.
+#[cfg(test)]
 pub fn check_route(input: &str, rules: &RoutingRules, entries: Lookup) -> Option<RuleCheck> {
     let target = check_target(input)?;
     Some(check_target_route(&target, rules, entries))
@@ -1634,11 +1635,13 @@ impl<'a> ProfileLists<'a> {
 
     /// Lists held in memory: [entries] by kind and lowercase code; a code the index has but
     /// [entries] lacks is unread.
+    #[cfg(test)]
     pub fn memory(
         sites: Option<GeoIndex>,
         networks: Option<GeoIndex>,
         entries: Vec<(ListKind, &str, GeoEntries)>,
     ) -> ProfileLists<'static> {
+        use crate::geodata::GeoFileState;
         let status = |index: &Option<Arc<GeoIndex>>, kind: ListKind| match index {
             Some(index) => GeoFileStatus {
                 kind,

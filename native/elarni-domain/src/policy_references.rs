@@ -16,10 +16,9 @@ use crate::policy::{
     CatalogNode, MAX_POLICY_GROUPS, ManagedSourcesContext, NodeEligibility, PolicyCatalogContext,
     PolicyError, PolicyErrorCode, PolicyGroup, PolicyGroupMember, PolicyGroupStrategy, PolicyRule,
     PolicyTarget, ROUTING_POLICY_VERSION, RoutingPolicy, ServerRef, UnavailableReason,
-    UniqueJsonValue, ValidationMode, deserialize_object, deserialize_unique_map, ensure_limit,
-    non_null_json_object, some_label, some_non_null, some_non_null_json_object,
-    validate_catalog_node_eligibility, validate_id, validate_managed_source_id,
-    validate_policy_groups,
+    ValidationMode, deserialize_object, deserialize_unique_map, ensure_limit, non_null_json_object,
+    some_label, some_non_null, some_non_null_json_object, validate_catalog_node_eligibility,
+    validate_id, validate_managed_source_id, validate_policy_groups,
 };
 use crate::policy_edit::{self, PolicyEdit};
 use crate::policy_manifest::has_duplicate_folded_keys;
@@ -3069,16 +3068,6 @@ fn check_backup_header(
     ensure_limit("policyGroups", groups, MAX_POLICY_GROUPS)
 }
 
-fn parse_strict_backup_json<T: for<'de> Deserialize<'de>>(raw: &[u8]) -> Result<T, PolicyError> {
-    ensure_limit("backupBytes", raw.len(), MAX_BACKUP_BYTES)?;
-    let unique: UniqueJsonValue =
-        serde_json::from_slice(raw).map_err(|_| PolicyError::InvalidField("backup"))?;
-    if has_duplicate_folded_keys(&unique.0) {
-        return Err(PolicyError::InvalidField("backup"));
-    }
-    serde_json::from_slice(raw).map_err(|_| PolicyError::InvalidField("backup"))
-}
-
 fn valid_fetch_host(host: &str) -> bool {
     if host.is_empty()
         || host.len() > 253
@@ -3438,21 +3427,6 @@ fn validate_route_entry(
         .collect())
 }
 
-/// Strictly decodes, validates, and normalizes a raw JSON `BackupCatalogV2`.
-pub fn parse_backup_catalog_v2(
-    raw: &[u8],
-    policy_group_import_version: u32,
-) -> Result<BackupCatalogV2, PolicyError> {
-    if policy_group_import_version > POLICY_GROUP_IMPORT_V1 {
-        return Err(PolicyError::UnsupportedVersion {
-            field: "policyGroupImportVersion",
-            version: policy_group_import_version,
-        });
-    }
-    let parsed: BackupCatalogV2 = parse_strict_backup_json(raw)?;
-    validate_backup_catalog_v2(&parsed, policy_group_import_version)
-}
-
 /// Validates and normalizes a closed `BackupCatalogV2` graph matching Go's exact contract.
 pub fn validate_backup_catalog_v2(
     input: &BackupCatalogV2,
@@ -3584,22 +3558,6 @@ fn export_source_exclusion(sub: &BackupExportSubscriptionV2) -> Option<BackupSha
         return Some(BackupSharingStatus::Unconfirmed);
     }
     None
-}
-
-/// Strictly decodes and sanitizes raw pre-export backup v2 JSON into a normalized eligible
-/// [`BackupCatalogV2`] plus local [`BackupExclusionCounts`] (never placed inside the catalog).
-pub fn parse_and_sanitize_backup_v2(
-    raw: &[u8],
-    policy_group_import_version: u32,
-) -> Result<BackupSanitizeReply, PolicyError> {
-    if policy_group_import_version > POLICY_GROUP_IMPORT_V1 {
-        return Err(PolicyError::UnsupportedVersion {
-            field: "policyGroupImportVersion",
-            version: policy_group_import_version,
-        });
-    }
-    let parsed: BackupExportCatalogV2 = parse_strict_backup_json(raw)?;
-    sanitize_backup_catalog_v2(&parsed, policy_group_import_version)
 }
 
 /// Sanitizes a typed pre-export backup v2 catalog graph matching Go `SanitizeCatalogBackupV2`.

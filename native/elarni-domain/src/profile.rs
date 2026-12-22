@@ -44,18 +44,6 @@ impl EndpointOwnerKind {
             Self::Recovery | Self::PerApp | Self::PolicyFixed | Self::PolicyGroup
         )
     }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DefaultPrimary => "defaultPrimary",
-            Self::Provider => "provider",
-            Self::Recovery => "recovery",
-            Self::PerApp => "perApp",
-            Self::PolicyFixed => "policyFixed",
-            Self::PolicyGroup => "policyGroup",
-            Self::Helper => "helper",
-        }
-    }
 }
 
 /// Identifies one `(group, member)` slot pair in a [`crate::policy_manifest::PolicyManifest`]
@@ -117,8 +105,7 @@ pub struct EndpointContext<'a> {
     pub raw_config_bytes: Option<&'a [u8]>,
 }
 
-/// Per-endpoint preparation status emitted by [`prepare_config_with_manifest`] and
-/// [`evaluate_prepare_config`] (Plan §2.4 F3, §3.5, §4.3 PR 11).
+/// Per-endpoint preparation status emitted by [`evaluate_prepare_config_with_reserve`] (Plan §2.4 F3, §3.5, §4.3 PR 11).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EndpointPreparationStatus {
@@ -171,8 +158,7 @@ pub struct PreparationReadiness {
     pub total_policy_groups: usize,
 }
 
-/// Optional policy/recovery controls passed to [`prepare_config_with_manifest`] and
-/// [`evaluate_prepare_config`].
+/// Optional policy/recovery controls passed to [`evaluate_prepare_config_with_reserve`].
 #[derive(Default)]
 pub struct PrepareOptions<'a> {
     pub policy_manifest: Option<&'a crate::policy_manifest::PolicyManifest>,
@@ -185,8 +171,7 @@ pub struct PrepareOptions<'a> {
     pub raw_config_bytes: Option<&'a [u8]>,
 }
 
-/// Full F2/F3 preparation result returned by [`prepare_config_with_manifest`] and
-/// [`evaluate_prepare_config`].
+/// Full F2/F3 preparation result returned by [`evaluate_prepare_config_with_reserve`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreparedConfigReport {
     pub config: Value,
@@ -219,18 +204,6 @@ pub struct CompiledProfile {
     pub dns_warnings: Vec<crate::compiler::PolicyDnsWarning>,
     /// The prefix of the tags that are Elarni's in `config` (`Tunnel::prefix`).
     pub(crate) prefix: String,
-    /// Exact compiled ownership snapshot for F4 retained-name reconciliation.
-    pub(crate) retained: Vec<crate::outbound_registry::RetainedOutbound>,
-}
-
-impl CompiledProfile {
-    /// Returns the in-memory retained-outbound snapshot captured from this compiled profile for F4
-    /// retained-name reconciliation on a subsequent compile.
-    pub fn retained_outbounds(
-        &self,
-    ) -> Result<Vec<crate::outbound_registry::RetainedOutbound>, CompileError> {
-        Ok(self.retained.clone())
-    }
 }
 
 /// Result of [`compile_profile_with_retained`]: the compiled profile alongside the in-memory
@@ -1330,7 +1303,6 @@ fn compile_profile_internal(
             budget,
             dns_warnings,
             prefix,
-            retained: next_retained.clone(),
         },
         retained: next_retained,
         reconciliation,
@@ -3091,17 +3063,6 @@ fn selector_matches_any_tag(raw_selector: &Value, targets: &BTreeSet<&str>) -> b
     }
 }
 
-/// Parses and validates raw profile JSON bytes (rejecting duplicate object keys) and gates its
-/// provider-local `elarniGroups` DTOs under the trusted `policy_group_import_version` capability.
-pub fn parse_and_validate_elarni_groups_json(
-    raw: &str,
-    policy_group_import_version: u32,
-) -> Result<Vec<ImportedPolicyGroup>, CompileError> {
-    let parsed: crate::policy::UniqueJsonValue =
-        serde_json::from_str(raw).map_err(|_| CompileError::InvalidOutbound)?;
-    validate_elarni_groups(&parsed.0, policy_group_import_version)
-}
-
 /// Validates and gates provider-local `elarniGroups` DTOs in a decoded profile under the trusted
 /// F7 capability (`0` = select-only default; `1` = allow supported `fallback`/`url-test` DTOs).
 /// Validates all branches (including unselected ones) and rejects forged capabilities, cycles,
@@ -4535,6 +4496,7 @@ pub fn profile_endpoints(config: &Value) -> Result<Vec<ProfileEndpoint>, Compile
         .map(|found| found.endpoints)
 }
 
+#[cfg(test)]
 pub fn profile_endpoints_with_lanes(
     config: &Value,
 ) -> Result<(Vec<ProfileEndpoint>, Vec<String>), CompileError> {
@@ -5558,6 +5520,7 @@ fn bootstrap_addresses<V: std::borrow::Borrow<Value>>(
         .collect()
 }
 
+#[cfg(test)]
 pub fn pin_config(
     config: Value,
     resolved: &BTreeMap<String, String>,
@@ -5565,6 +5528,7 @@ pub fn pin_config(
     pin_selected_config(config, resolved, None)
 }
 
+#[cfg(test)]
 fn pin_selected_config(
     config: Value,
     resolved: &BTreeMap<String, String>,
@@ -6451,6 +6415,7 @@ fn compute_preparation_digest(
 
 // Unresolvable physical hops cannot safely be left to resolve after the tunnel
 // captures DNS. Keep their tags as closed routes and remove them from pools.
+#[cfg(test)]
 pub fn prepare_config(
     config: Value,
     resolved: &BTreeMap<String, String>,
@@ -6458,21 +6423,14 @@ pub fn prepare_config(
     pin: bool,
     pin_hosts: &BTreeSet<String>,
 ) -> Result<Value, CompileError> {
-    prepare_config_with_manifest(
-        config,
-        resolved,
-        unavailable,
-        pin,
-        pin_hosts,
-        &PrepareOptions::default(),
-    )
-    .map(|report| report.config)
+    prepare_config_with_failover(config, resolved, unavailable, pin, pin_hosts, None)
 }
 
 /// `prepare_config` for a tunnel whose core runs a selector on `failover`'s balancer among its
 /// members (libXray's failover.go): that balancer stays with its closed selector when its pool
 /// empties, as when a provider's reserve group starts while its first server's name has no
 /// address, and its members that have an address count as reached.
+#[cfg(test)]
 pub fn prepare_config_with_failover(
     config: Value,
     resolved: &BTreeMap<String, String>,
@@ -6494,46 +6452,6 @@ pub fn prepare_config_with_failover(
         return Err(CompileError::InvalidOutbound);
     }
     Ok(report.config)
-}
-
-/// Prepares a compiled Xray configuration with strict F2 responsibility-based readiness and F3
-/// per-path outcome, closed-group, re-prepared `PolicyManifest`, and secret-free
-/// `preparationDigest` reporting. Fails closed (`Err(CompileError::InvalidOutbound)`) when
-/// `readiness.default_ready` is `false`.
-pub fn prepare_config_with_manifest(
-    config: Value,
-    resolved: &BTreeMap<String, String>,
-    unavailable: &BTreeSet<String>,
-    pin: bool,
-    pin_hosts: &BTreeSet<String>,
-    options: &PrepareOptions<'_>,
-) -> Result<PreparedConfigReport, CompileError> {
-    let report = evaluate_prepare_config(config, resolved, unavailable, pin, pin_hosts, options)?;
-    if !report.readiness.default_ready {
-        return Err(CompileError::InvalidOutbound);
-    }
-    Ok(report)
-}
-
-/// Evaluates endpoint preparation, F2 responsibility readiness, and F3 outcomes/manifest without
-/// discarding the diagnostic report when `readiness.default_ready` is `false`.
-pub fn evaluate_prepare_config(
-    config: Value,
-    resolved: &BTreeMap<String, String>,
-    unavailable: &BTreeSet<String>,
-    pin: bool,
-    pin_hosts: &BTreeSet<String>,
-    options: &PrepareOptions<'_>,
-) -> Result<PreparedConfigReport, CompileError> {
-    evaluate_prepare_config_with_reserve(
-        config,
-        resolved,
-        unavailable,
-        pin,
-        pin_hosts,
-        options,
-        None,
-    )
 }
 
 pub(crate) fn evaluate_prepare_config_with_reserve(

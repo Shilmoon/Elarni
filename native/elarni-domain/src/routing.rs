@@ -6,9 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 use url::Url;
 
-use crate::model::{
-    DnsPolicy, RouteAction, RouteDomainStrategy, RouteModel, RouteModelV2, RouteRule,
-};
+use crate::model::{DnsPolicy, RouteAction, RouteDomainStrategy, RouteModel, RouteRule};
 
 pub const MAX_ROUTING_INPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ROUTING_TARGETS: usize = 100_000;
@@ -285,29 +283,6 @@ pub fn validate_effective_targets(routes: &RouteModel) -> Result<(), RoutingErro
         || routes.rules.len() > 128
         || encoded_json_len(routes)? > MAX_ROUTE_MODEL_BYTES
     {
-        return Err(RoutingError::TooLarge);
-    }
-    Ok(())
-}
-
-/// Checks v2 effective route model rule count (<= 128), aggregate matcher target count
-/// across all rules and DNS lists (<= 100,000, checked arithmetic), and serialized size (<= 8 MiB).
-pub fn validate_effective_targets_v2(routes: &RouteModelV2) -> Result<(), RoutingError> {
-    if routes.rules.len() > crate::policy::MAX_POLICY_RULES {
-        return Err(RoutingError::TooLarge);
-    }
-    let mut count = 0usize;
-    for rule in &routes.rules {
-        count = count
-            .checked_add(rule.domains.len())
-            .and_then(|n| n.checked_add(rule.ips.len()))
-            .ok_or(RoutingError::TooLarge)?;
-    }
-    if let Some(policy) = &routes.dns_policy {
-        let dns_count = checked_dns_policy_target_count(policy).ok_or(RoutingError::TooLarge)?;
-        count = count.checked_add(dns_count).ok_or(RoutingError::TooLarge)?;
-    }
-    if count > MAX_ROUTING_TARGETS || encoded_json_len(routes)? > MAX_ROUTE_MODEL_BYTES {
         return Err(RoutingError::TooLarge);
     }
     Ok(())

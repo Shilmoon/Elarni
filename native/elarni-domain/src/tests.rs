@@ -2478,13 +2478,14 @@ fn version_folder_ffi_rejects_malformed_payloads() {
 
 #[test]
 fn v2_legacy_derivation_and_compiler_match_all_six_orders_and_new_profile_default() {
-    use crate::compiler::{CompiledRouteArmKind, compile_routes, compile_routes_v2};
+    use crate::compiler::{CompiledRouteArmKind, compile_routes};
     use crate::model::{EffectiveRouteOrigin, EffectiveTarget, RouteDomainStrategy};
     use crate::policy::{
         ManagedListState, RouteModelV2Options, materialize_routing_policy,
         resolve_effective_route_model_v2,
     };
-    use crate::routing::{RouteOrder, validate_effective_targets_v2};
+    use crate::routing::RouteOrder;
+    use crate::test_support::compile_policy_routes;
 
     let all_orders = [
         (None, RouteOrder::BlockProxyDirect),
@@ -2556,7 +2557,7 @@ fn v2_legacy_derivation_and_compiler_match_all_six_orders_and_new_profile_defaul
         )
         .unwrap();
         assert_eq!(resolved_legacy, resolved_materialized);
-        validate_effective_targets_v2(&resolved_legacy.route_model).unwrap();
+        resolved_legacy.route_model.validate().unwrap();
 
         let m = &resolved_legacy.route_model;
         assert_eq!(m.fallback_action, Some(RouteAction::Direct));
@@ -2583,7 +2584,7 @@ fn v2_legacy_derivation_and_compiler_match_all_six_orders_and_new_profile_defaul
             }
         );
 
-        let compiled_v2 = compile_routes_v2(m).unwrap();
+        let compiled_v2 = compile_policy_routes(m).unwrap();
         assert_eq!(compiled_v2.xray_rules(), v1_xray, "order={raw_order:?}");
         // Each mixed built-in rule expands into adjacent Domain then IP arms sharing one logical ID.
         assert_eq!(compiled_v2.arms[0].arm, CompiledRouteArmKind::Domain);
@@ -2596,12 +2597,12 @@ fn v2_legacy_derivation_and_compiler_match_all_six_orders_and_new_profile_defaul
 }
 
 #[test]
-fn validate_effective_targets_v2_enforces_exact_target_and_size_bounds() {
+fn route_model_v2_enforces_exact_target_and_size_bounds() {
     use crate::model::{
         EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget, ROUTE_MODEL_V2_VERSION,
         RouteModelV2,
     };
-    use crate::routing::{RoutingError, validate_effective_targets_v2};
+    use crate::policy::PolicyError;
 
     let make_model = |domains: Vec<String>| RouteModelV2 {
         version: ROUTE_MODEL_V2_VERSION,
@@ -2621,28 +2622,36 @@ fn validate_effective_targets_v2_enforces_exact_target_and_size_bounds() {
     };
 
     let at_100k = make_model((0..100_000).map(|i| format!("full:{i}.a")).collect());
-    validate_effective_targets_v2(&at_100k).unwrap();
+    at_100k.validate().unwrap();
     let over_100k = make_model((0..100_001).map(|i| format!("full:{i}.a")).collect());
     assert_eq!(
-        validate_effective_targets_v2(&over_100k),
-        Err(RoutingError::TooLarge)
+        over_100k.validate(),
+        Err(PolicyError::LimitExceeded {
+            field: "matchers",
+            actual: 100_001,
+            max: 100_000,
+        })
     );
 
     // 8 MiB serialized ceiling triggered independently of the 100,000 target count cap.
     let pad = "a".repeat(440);
     let under_8mib = make_model((0..17_000).map(|i| format!("full:{i}.{pad}")).collect());
-    validate_effective_targets_v2(&under_8mib).unwrap();
+    under_8mib.validate().unwrap();
     let over_8mib = make_model((0..20_000).map(|i| format!("full:{i}.{pad}")).collect());
-    assert_eq!(
-        validate_effective_targets_v2(&over_8mib),
-        Err(RoutingError::TooLarge)
-    );
+    assert!(matches!(
+        over_8mib.validate(),
+        Err(PolicyError::LimitExceeded {
+            field: "routeModelBytes",
+            ..
+        })
+    ));
 }
 
 #[test]
 fn v2_legacy_derivation_matches_v1_for_escaped_dotless_regexp_matchers() {
-    use crate::compiler::{compile_routes, compile_routes_v2};
+    use crate::compiler::compile_routes;
     use crate::policy::{RouteModelV2Options, resolve_effective_route_model_v2};
+    use crate::test_support::compile_policy_routes;
 
     let mut value = routing_profile();
     value["RouteOrder"] = json!("block-direct-proxy");
@@ -2665,7 +2674,7 @@ fn v2_legacy_derivation_matches_v1_for_escaped_dotless_regexp_matchers() {
     .unwrap();
     assert_eq!(v2.route_model.rules[0].domains, v1.rules[0].domains);
     assert_eq!(
-        compile_routes_v2(&v2.route_model).unwrap().xray_rules(),
+        compile_policy_routes(&v2.route_model).unwrap().xray_rules(),
         v1_xray
     );
 }

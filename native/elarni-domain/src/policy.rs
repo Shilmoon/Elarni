@@ -357,10 +357,6 @@ impl fmt::Debug for PolicyGroup {
 }
 
 impl PolicyGroup {
-    pub fn trimmed_name(&self) -> &str {
-        self.name.trim()
-    }
-
     pub fn normalize(&mut self) {
         let trimmed = self.name.trim();
         if trimmed.len() != self.name.len() {
@@ -420,17 +416,6 @@ impl PolicyGroup {
             }
         }
         Ok(())
-    }
-
-    pub fn validate_in_catalog(
-        &self,
-        mode: ValidationMode,
-        catalog: &PolicyCatalogContext,
-    ) -> Result<(), PolicyError> {
-        self.validate(mode)?;
-        self.members
-            .iter()
-            .try_for_each(|m| validate_server_in_catalog(&m.server, catalog.nodes.as_ref()))
     }
 }
 
@@ -811,14 +796,6 @@ impl RoutingPolicy {
         RouteOrder::from_actions(actions)
     }
 
-    /// Materializes an initial local [`RoutingPolicy`] from a legacy [`HappRoutingProfile`],
-    /// preserving its `route_order` (whether decoder default `block-proxy-direct` or an explicit
-    /// order) and placing non-DNS managed sources after the three built-in sections in declaration
-    /// order. DNS managed sources never enter `policy.rules`.
-    pub fn materialize_from_profile(profile: &HappRoutingProfile) -> Result<Self, PolicyError> {
-        materialize_routing_policy(profile)
-    }
-
     /// Normalizes all custom rule matchers (IDN punycode, CIDR canonicalization, negated GeoIP)
     /// and deduplicates within each custom rule while preserving cross-rule duplicates.
     pub fn normalize(&mut self) -> Result<(), PolicyError> {
@@ -837,16 +814,6 @@ impl RoutingPolicy {
             .iter()
             .filter_map(|r| match r.target()? {
                 PolicyTarget::Group { group_id } => Some(group_id.as_str()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    pub fn referenced_servers(&self) -> BTreeSet<&ServerRef> {
-        self.rules
-            .iter()
-            .filter_map(|r| match r.target()? {
-                PolicyTarget::Server { server } => Some(server),
                 _ => None,
             })
             .collect()
@@ -1017,15 +984,6 @@ impl PolicyCatalogContext {
         validate_policy_groups(&groups, mode, nodes.as_ref())?;
         let groups = groups.into_iter().map(|g| (g.id.clone(), g)).collect();
         Ok(Self { nodes, groups })
-    }
-
-    pub fn validate_policy(
-        &self,
-        policy: &RoutingPolicy,
-        mode: ValidationMode,
-        managed_sources: &ManagedSourcesContext,
-    ) -> Result<(), PolicyError> {
-        policy.validate_in_catalog(mode, self, managed_sources)
     }
 }
 
@@ -2252,18 +2210,6 @@ pub(crate) fn validate_policy_server_dns_hosts(
     Ok(())
 }
 
-/// Validates a v2 effective route model and optional [`crate::model::PolicyRoutingRuntime`]
-/// closure (fixed server targets, reachable policy server groups, F6 DNS transport compatibility,
-/// and `SystemDomains` overlap safety) before save/validation or compilation (Plan §§2.2, 2.5,
-/// 3.2, PRs 08–09, 21).
-pub fn validate_policy_routing(
-    routes: &RouteModelV2,
-    runtime: Option<&crate::model::PolicyRoutingRuntime>,
-) -> Result<(), PolicyError> {
-    validate_policy_routing_structure(routes, runtime)?;
-    crate::compiler::validate_policy_model_dns(routes, runtime)
-}
-
 /// Validates structural invariants of a v2 effective route model and optional
 /// [`crate::model::PolicyRoutingRuntime`] closure prior to effective DNS resolution
 /// (where `customDns` or inherited provider DNS may override `routes`'s own resolvers).
@@ -2383,12 +2329,4 @@ pub(crate) fn validate_policy_routing_structure(
         }
     }
     Ok(())
-}
-
-/// Backward-compatible alias for [`validate_policy_routing`].
-pub fn validate_fixed_policy_routing(
-    routes: &RouteModelV2,
-    runtime: Option<&crate::model::PolicyRoutingRuntime>,
-) -> Result<(), PolicyError> {
-    validate_policy_routing(routes, runtime)
 }

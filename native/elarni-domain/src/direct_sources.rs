@@ -2249,7 +2249,7 @@ impl<'a> View<'a> {
             if rule.fallback() {
                 return Some(Source::DefaultRoute);
             }
-            // compile_routes / compile_routes_v2: site or network list, with optional overlay inbounds.
+            // compile_routes / compile_policy_layer: site or network list, with optional overlay inbounds.
             return rule
                 .0
                 .keys()

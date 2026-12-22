@@ -7332,33 +7332,28 @@ fn compile_profile_with_retained_reconciles_secret_colliding_per_app_targets() {
         {"process": "steam", "target": "server", "server": acct_2},
         {"process": "telegram", "target": "server", "server": acct_1}
     ]));
-    for retained_source in [
-        compiled_1.retained.clone(),
-        compiled_1.profile.retained_outbounds().unwrap(),
-    ] {
-        let reordered = compile_profile_with_retained(
-            profile.clone(),
-            None,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
-            &rt_reordered,
-            None,
-            &retained_source,
-        )
-        .unwrap();
-        let cfg_reordered: Value = serde_json::from_slice(&reordered.profile.config).unwrap();
-        assert_eq!(
-            per_app_outbound_of(&cfg_reordered, "telegram")["tag"],
-            tag_1
-        );
-        assert_eq!(per_app_outbound_of(&cfg_reordered, "steam")["tag"], tag_2);
-        assert!(!reordered.reconciliation.requires_restart);
-        assert!(reordered.reconciliation.preserved_tags.contains(&tag_1));
-        assert!(reordered.reconciliation.preserved_tags.contains(&tag_2));
-        assert!(reordered.reconciliation.added_tags.is_empty());
-        assert!(reordered.reconciliation.retired_tags.is_empty());
-    }
+    let reordered = compile_profile_with_retained(
+        profile.clone(),
+        None,
+        1080,
+        PacketBackend::XrayTun,
+        1500,
+        &rt_reordered,
+        None,
+        &compiled_1.retained,
+    )
+    .unwrap();
+    let cfg_reordered: Value = serde_json::from_slice(&reordered.profile.config).unwrap();
+    assert_eq!(
+        per_app_outbound_of(&cfg_reordered, "telegram")["tag"],
+        tag_1
+    );
+    assert_eq!(per_app_outbound_of(&cfg_reordered, "steam")["tag"], tag_2);
+    assert!(!reordered.reconciliation.requires_restart);
+    assert!(reordered.reconciliation.preserved_tags.contains(&tag_1));
+    assert!(reordered.reconciliation.preserved_tags.contains(&tag_2));
+    assert!(reordered.reconciliation.added_tags.is_empty());
+    assert!(reordered.reconciliation.retired_tags.is_empty());
 
     // (b) Remove acct_1, keep only [steam -> acct_2]:
     // acct_2 keeps `tag_2` (`-1`), NEVER reassigns removed `tag_1`, and needs no restart!
@@ -7564,7 +7559,7 @@ fn compile_tunnel_registry_records_physical_endpoints_and_dns_view_for_freedom_c
     assert!(
         primary_entry
             .effective
-            .dns_view()
+            .dns_view
             .exact
             .contains_key("primary.example.com")
     );
@@ -7588,7 +7583,7 @@ fn compile_tunnel_registry_records_physical_endpoints_and_dns_view_for_freedom_c
     assert!(
         chained_entry
             .effective
-            .dns_view()
+            .dns_view
             .exact
             .contains_key("chained.example.com")
     );
@@ -7803,10 +7798,6 @@ fn retained_snapshots_preserve_asymmetric_candidate_ip_and_rule_set_dns_across_r
 
     let snapshot_sources = [
         ("reconciled.retained", first.retained.clone()),
-        (
-            "profile.retained_outbounds()",
-            first.profile.retained_outbounds().unwrap(),
-        ),
         ("from_compiled_config_with_options", reconstructed_from_json),
     ];
     for (label, retained_snapshot) in snapshot_sources {
@@ -7956,10 +7947,6 @@ fn retained_snapshots_preserve_ipv6_named_doh_candidate_without_direct_routes() 
 
         for (label, retained_snapshot) in [
             ("reconciled.retained", first.retained.clone()),
-            (
-                "profile.retained_outbounds()",
-                first.profile.retained_outbounds().unwrap(),
-            ),
             ("from_compiled_config_with_options", reconstructed_from_json),
         ] {
             let second = compile_profile_with_retained(
@@ -11627,10 +11614,10 @@ mod endpoint_ownership_readiness_tests {
     use crate::policy::PolicyGroupStrategy;
     use crate::profile::{
         EndpointContext, EndpointOwnerKind, EndpointPreparationStatus, PolicyGroupMemberRef,
-        PrepareOptions, compile_profile, compile_profile_v2, evaluate_prepare_config,
-        prepare_config, prepare_config_with_manifest, profile_endpoints,
+        PrepareOptions, compile_profile, compile_profile_v2, prepare_config, profile_endpoints,
         profile_endpoints_with_context,
     };
+    use crate::test_support::{evaluate_prepare_config, prepare_config_with_manifest};
 
     fn vless(tag: &str, host: &str, uuid: &str) -> Value {
         json!({
@@ -13273,14 +13260,8 @@ mod endpoint_ownership_readiness_tests {
     #[test]
     fn clash_capability_gated_elarni_groups_parity_and_gating() {
         use super::node;
-        use crate::catalog::{
-            node_identity, node_identity_digest, validate_node_policy_groups,
-            validated_node_identity,
-        };
-        use crate::profile::{
-            ImportedGroupType, ImportedPolicyGroup, parse_and_validate_elarni_groups_json,
-            validate_elarni_groups,
-        };
+        use crate::catalog::{node_identity, node_identity_digest};
+        use crate::profile::{ImportedGroupType, ImportedPolicyGroup, validate_elarni_groups};
         use crate::subscription::{MergeRequest, SubscriptionError, merge};
 
         let valid_auto = json!({
@@ -13314,8 +13295,6 @@ mod endpoint_ownership_readiness_tests {
         //    compile_profile (PR 24 does not execute imported auto groups), catalog, and subscription merge,
         //    while existing select profiles keep working identically.
         assert!(validate_elarni_groups(&valid_auto, 0).is_err());
-        assert!(validate_node_policy_groups(&valid_auto, 0).is_err());
-        assert!(validated_node_identity(valid_auto.clone(), 0).is_err());
         assert!(
             compile_profile(
                 valid_auto.clone(),
@@ -13329,7 +13308,6 @@ mod endpoint_ownership_readiness_tests {
             .is_err()
         );
         assert!(validate_elarni_groups(&valid_select, 0).is_ok());
-        assert!(validated_node_identity(valid_select.clone(), 0).is_ok());
         assert!(
             compile_profile(
                 valid_select.clone(),
@@ -13384,8 +13362,8 @@ mod endpoint_ownership_readiness_tests {
         let mut tweaked = valid_auto.clone();
         tweaked["elarniGroups"][0]["toleranceMs"] = json!(100);
         assert_ne!(
-            validated_node_identity(valid_auto.clone(), 1).unwrap(),
-            validated_node_identity(tweaked.clone(), 1).unwrap()
+            node_identity(valid_auto.clone()),
+            node_identity(tweaked.clone())
         );
         assert_ne!(
             node_identity_digest(&valid_auto),
@@ -13587,9 +13565,20 @@ mod endpoint_ownership_readiness_tests {
                 "invalid raw JSON case {name} unexpectedly passed validate_elarni_groups"
             );
         }
-        // Duplicate JSON keys inside raw JSON elarniGroups are rejected by strict raw parser.
-        let dup_raw = r#"{"outbounds":[{"tag":"one","protocol":"vless","settings":{"address":"a.test","port":443}},{"tag":"A","protocol":"blackhole"}],"elarniGroups":[{"name":"A","type":"select","type":"url-test","options":["one"]}]}"#;
-        assert!(parse_and_validate_elarni_groups_json(dup_raw, 1).is_err());
+        // Duplicate JSON keys inside raw JSON elarniGroups are rejected by the strict merge request.
+        let once = r#"{"outbounds":[{"tag":"one","protocol":"vless","settings":{"address":"a.test","port":443}},{"tag":"A","protocol":"blackhole"}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}"#;
+        let twice = once.replace(r#""type":"#, r#""type":"select","type":"#);
+        let raw_merge = |config: &str| {
+            let request = format!(
+                r#"{{"schemaVersion":1,"operation":"subscriptionMerge","payload":{{"policyVersion":1,"policyGroupImportVersion":1,"previous":[],"imported":[{{"format":"xrayProfile","config":{config},"name":"Auto"}}],"now":100.0}}}}"#
+            );
+            crate::test_support::ffi_raw(request.as_bytes()).0
+        };
+        assert_eq!(raw_merge(once), crate::ffi::ELARNI_STATUS_OK);
+        assert_eq!(
+            raw_merge(&twice),
+            crate::ffi::ELARNI_STATUS_INVALID_ARGUMENT
+        );
 
         // StrictMergeRequest (`policyVersion: 1`) rejects explicit null and unknown values for
         // policyGroupImportVersion and gates raw automatic elarniGroups identically.
@@ -13945,9 +13934,9 @@ mod endpoint_ownership_readiness_tests {
         use crate::policy::{PolicyGroupStrategy, ROUTING_POLICY_VERSION};
         use crate::policy_manifest::{EXACT_SELECTOR_PREFIX, POLICY_MARKER_KEY, PolicyManifest};
         use crate::profile::{
-            PrepareOptions, compile_profile, compile_profile_v2, evaluate_prepare_config,
-            prepare_config_with_manifest, validate_elarni_groups,
+            PrepareOptions, compile_profile, compile_profile_v2, validate_elarni_groups,
         };
+        use crate::test_support::{evaluate_prepare_config, prepare_config_with_manifest};
         use std::collections::{BTreeMap, BTreeSet};
 
         let ffi_raw = |raw: &str| -> (u32, Value) {

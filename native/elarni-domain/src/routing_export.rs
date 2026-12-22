@@ -603,12 +603,6 @@ impl ExportRoutingError {
     pub const fn code_str(self) -> &'static str {
         self.code().as_str()
     }
-    pub const fn refusal_reason(self) -> Option<ExportRefusalReason> {
-        match self {
-            Self::Policy(_) => None,
-            Self::NotRepresentable { reason } => Some(reason),
-        }
-    }
 }
 
 /// Evaluates or executes an allowlisted portable Happ export without mutating any caller state.

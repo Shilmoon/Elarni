@@ -7,8 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::compiler::{
-    CompileError, CompiledRouteArmKind, compile_routes_v2,
-    compile_xray_outbound_config_with_options,
+    CompileError, CompiledRouteArmKind, compile_xray_outbound_config_with_options,
 };
 use crate::model::*;
 use crate::policy::*;
@@ -16,7 +15,7 @@ use crate::routing::{
     HappRoutingProfile, ManagedDestination, ManagedMatchMode, ManagedSource, RouteOrder,
     RoutingImport, decode_routing, merge_managed_routing,
 };
-use crate::test_support::WorkClock;
+use crate::test_support::{WorkClock, compile_policy_routes};
 
 const CONTRACT_FIXTURE: &str = include_str!("../tests/fixtures/policy_contract.json");
 
@@ -167,7 +166,7 @@ fn fixture_healthy_and_repair_states_round_trip_and_validate() {
         let g: PolicyGroup = serde_json::from_value(raw.clone()).unwrap();
         assert_eq!(serde_json::to_value(&g).unwrap(), *raw);
         assert!(g.validate(Edit).is_err());
-        g.validate_in_catalog(Repair, &catalog).unwrap();
+        validate_policy_groups(std::slice::from_ref(&g), Repair, catalog.nodes.as_ref()).unwrap();
         assert!(g.is_repair_blocked());
     }
 
@@ -192,18 +191,18 @@ fn fixture_healthy_and_repair_states_round_trip_and_validate() {
         let p: RoutingPolicy = serde_json::from_value(raw.clone()).unwrap();
         assert_eq!(serde_json::to_value(&p).unwrap(), *raw);
         let src = if idx == 0 { &managed } else { &empty_managed };
-        catalog.validate_policy(&p, Edit, src).unwrap();
-        catalog.validate_policy(&p, Repair, src).unwrap();
+        p.validate_in_catalog(Edit, &catalog, src).unwrap();
+        p.validate_in_catalog(Repair, &catalog, src).unwrap();
     }
 
     for raw in &f.repair_policies {
         let p: RoutingPolicy = serde_json::from_value(raw.clone()).unwrap();
         assert_eq!(serde_json::to_value(&p).unwrap(), *raw);
         err_code(
-            catalog.validate_policy(&p, Edit, &managed),
+            p.validate_in_catalog(Edit, &catalog, &managed),
             PolicyErrorCode::PolicyInvalid,
         );
-        catalog.validate_policy(&p, Repair, &managed).unwrap();
+        p.validate_in_catalog(Repair, &catalog, &managed).unwrap();
     }
 
     for raw in &f.route_models_v2 {
@@ -243,7 +242,6 @@ fn policy_group_strategy_selection_and_repair_rules() {
     );
     sel.selected_member_id = Some("m-a".into());
     sel.validate(Edit).unwrap();
-    assert_eq!(sel.trimmed_name(), "Office");
     assert_eq!(sel.member("m-a").unwrap().server, srv("s1", "n2"));
     sel.normalize();
     assert_eq!(sel.name, "Office");
@@ -420,7 +418,10 @@ fn catalog_validation_rejects_hidden_ineligible_dangling_and_dns_sources() {
                 server: server.clone(),
             }],
         );
-        err_code(g.validate_in_catalog(edit, &catalog), want);
+        err_code(
+            validate_policy_groups(&[g], edit, catalog.nodes.as_ref()),
+            want,
+        );
         let p = policy_with([custom(
             "r1",
             &["domain:t.example"],
@@ -428,7 +429,7 @@ fn catalog_validation_rejects_hidden_ineligible_dangling_and_dns_sources() {
             PolicyTarget::Server { server },
         )]);
         err_code(
-            catalog.validate_policy(&p, edit, &ManagedSourcesContext::empty()),
+            p.validate_in_catalog(edit, &catalog, &ManagedSourcesContext::empty()),
             want,
         );
     }
@@ -452,23 +453,23 @@ fn catalog_validation_rejects_hidden_ineligible_dangling_and_dns_sources() {
     ]);
     let unknown_src = policy_with([managed_rule("unknown", PolicyTarget::Block)]);
     err_code(
-        catalog.validate_policy(&dangling, edit, &empty),
+        dangling.validate_in_catalog(edit, &catalog, &empty),
         PolicyReferenceMissing,
     );
     err_code(
-        catalog.validate_policy(&dns_rule, edit, &managed),
+        dns_rule.validate_in_catalog(edit, &catalog, &managed),
         PolicyInvalid,
     );
     err_code(
-        catalog.validate_policy(&unknown_src, edit, &managed),
+        unknown_src.validate_in_catalog(edit, &catalog, &managed),
         PolicyReferenceMissing,
     );
     err_code(
-        catalog.validate_policy(&unknown_src, edit, &empty),
+        unknown_src.validate_in_catalog(edit, &catalog, &empty),
         PolicyReferenceMissing,
     );
     err_code(
-        catalog.validate_policy(&policy_with([]), edit, &managed),
+        policy_with([]).validate_in_catalog(edit, &catalog, &managed),
         PolicyInvalid,
     );
 
@@ -948,9 +949,9 @@ fn managed_sources_reject_duplicates_and_match_routing_id_syntax() {
         dns_ids: BTreeSet::from(["list1".into()]),
     };
     err_field(
-        catalog.validate_policy(
-            &policy_with([managed_rule("list1", PolicyTarget::Block)]),
+        policy_with([managed_rule("list1", PolicyTarget::Block)]).validate_in_catalog(
             ValidationMode::UserEdit,
+            &catalog,
             &overlapping,
         ),
         "managedSources",
@@ -959,12 +960,8 @@ fn managed_sources_reject_duplicates_and_match_routing_id_syntax() {
     // Managed sourceId syntax matches routing.rs:743-749 (allows "..", rejects paths/controls/empty).
     let dotted =
         ManagedSourcesContext::from_sources(&[src("list..1", ManagedDestination::Block)]).unwrap();
-    catalog
-        .validate_policy(
-            &policy_with([managed_rule("list..1", PolicyTarget::Block)]),
-            ValidationMode::UserEdit,
-            &dotted,
-        )
+    policy_with([managed_rule("list..1", PolicyTarget::Block)])
+        .validate_in_catalog(ValidationMode::UserEdit, &catalog, &dotted)
         .unwrap();
     for bad_id in ["", "a/b", "a\\b", "a\nb", "a b", &"x".repeat(129)] {
         err_field(
@@ -1195,7 +1192,7 @@ fn materialize_policy_preserves_decoder_default_vs_explicit_order_and_excludes_d
         (RouteOrder::BlockProxyDirect, RouteOrder::BlockDirectProxy)
     );
     let p_omitted = materialize_routing_policy(&omitted).unwrap();
-    let p_new = RoutingPolicy::materialize_from_profile(&new_profile).unwrap();
+    let p_new = materialize_routing_policy(&new_profile).unwrap();
     assert_eq!(p_omitted.route_order(), Some(RouteOrder::BlockProxyDirect));
     assert_eq!(p_new.route_order(), Some(RouteOrder::BlockDirectProxy));
     assert_eq!(
@@ -1594,7 +1591,7 @@ fn v2_compiler_expands_mixed_arms_handles_unavailable_rejects_server_group_and_r
     };
     let resolved =
         resolve_effective_route_model_v2(&profile, Some(&policy), &empty, &repair_opts).unwrap();
-    let compiled = compile_routes_v2(&resolved.route_model).unwrap();
+    let compiled = compile_policy_routes(&resolved.route_model).unwrap();
     assert_eq!(compiled.arms.len(), 5);
     assert_eq!(
         (
@@ -1623,9 +1620,9 @@ fn v2_compiler_expands_mixed_arms_handles_unavailable_rejects_server_group_and_r
     assert_eq!(compiled.arms[2].logical_rule_id, "builtin:block");
     assert_eq!(compiled.arms[2].rule["outboundTag"], "elarni-block");
     assert_eq!(compiled.arms[3].logical_rule_id, "SECRET_RULE_UNAVAIL");
-    assert_eq!(compiled.arms[3].rule["outboundTag"], "elarni-block");
+    assert_eq!(compiled.arms[3].rule["outboundTag"], "elarni-policy-block");
     assert_eq!(compiled.arms[4].logical_rule_id, "SECRET_RULE_UNAVAIL");
-    assert_eq!(compiled.arms[4].rule["outboundTag"], "elarni-block");
+    assert_eq!(compiled.arms[4].rule["outboundTag"], "elarni-policy-block");
 
     for target in [
         PolicyTarget::Server {
@@ -1638,8 +1635,8 @@ fn v2_compiler_expands_mixed_arms_handles_unavailable_rejects_server_group_and_r
         let p = policy_with([custom("r-t", &["domain:a.example"], &[], target)]);
         let res = res_v2(&profile, Some(&p), &empty).unwrap();
         assert_eq!(
-            compile_routes_v2(&res.route_model),
-            Err(CompileError::UnsupportedPolicyTarget)
+            compile_policy_routes(&res.route_model),
+            Err(CompileError::PolicyReferenceMissing)
         );
     }
 
@@ -1832,7 +1829,7 @@ fn candidate_rules_normalize_consistently_reject_bad_idn_and_accept_escaped_dotl
         ["domain:dup.example", "dotless:\\d+"]
     );
     assert_eq!(resolved.route_model.rules[1].ips, ["10.20.0.0/16"]);
-    let compiled = compile_routes_v2(&resolved.route_model).unwrap();
+    let compiled = compile_policy_routes(&resolved.route_model).unwrap();
     let expected_v1_rules = vec![
         crate::model::RouteRule {
             action: RouteAction::Direct,
@@ -5247,7 +5244,8 @@ mod portable_export_tests {
         export_req.mode = ExportMode::Export;
         let err = export_routing_profile(&export_req).unwrap_err();
         assert_eq!(err.code(), PolicyErrorCode::RoutingExportNotRepresentable);
-        assert_eq!(err.refusal_reason(), Some(expected_reason));
+        let reason = expected_reason;
+        assert_eq!(err, ExportRoutingError::NotRepresentable { reason });
     }
 
     #[test]
@@ -7184,29 +7182,24 @@ mod portable_export_tests {
         r_nested_rep.restricted_urls = vec![RESTRICTED.into()];
         assert_refused(&r_nested_rep, ExportRefusalReason::SensitiveUrl);
 
+        let refused = |reason| ExportRoutingError::NotRepresentable { reason };
         let start = WorkClock::start();
         for _ in 0..25 {
             assert_eq!(
-                export_routing_profile(&r_site)
-                    .unwrap_err()
-                    .refusal_reason(),
-                Some(ExportRefusalReason::UnsupportedSelector)
+                export_routing_profile(&r_site).unwrap_err(),
+                refused(ExportRefusalReason::UnsupportedSelector)
             );
             assert_eq!(
                 export_routing_profile(&r_max_matcher).unwrap().status,
                 ExportStatus::Exported
             );
             assert_eq!(
-                export_routing_profile(&r_rep_site)
-                    .unwrap_err()
-                    .refusal_reason(),
-                Some(ExportRefusalReason::SensitiveUrl)
+                export_routing_profile(&r_rep_site).unwrap_err(),
+                refused(ExportRefusalReason::SensitiveUrl)
             );
             assert_eq!(
-                export_routing_profile(&r_nested_rep)
-                    .unwrap_err()
-                    .refusal_reason(),
-                Some(ExportRefusalReason::SensitiveUrl)
+                export_routing_profile(&r_nested_rep).unwrap_err(),
+                refused(ExportRefusalReason::SensitiveUrl)
             );
         }
         assert!(
@@ -7228,6 +7221,7 @@ mod policy_budget_tests {
 
     use serde_json::{Value, json};
 
+    use crate::compiler::{CompileError, budget_error_to_compile};
     use crate::ffi::{
         ELARNI_STATUS_COMPILE_ERROR, ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK,
         ELARNI_STATUS_REQUEST_TOO_LARGE, ELARNI_STATUS_RESPONSE_TOO_LARGE,
@@ -7577,9 +7571,18 @@ mod policy_budget_tests {
                 Err(overflow(BudgetDimension::RuleSetBytes, usize::MAX as u64))
             );
         }
-        let error = overflow(BudgetDimension::InputBytes, INPUT);
-        assert_eq!(error.code(), PolicyErrorCode::PolicyBudgetExceeded);
-        assert_eq!(error.dimension(), Some(BudgetDimension::InputBytes));
+        let error = budget_error_to_compile(overflow(BudgetDimension::InputBytes, INPUT));
+        assert_eq!(
+            error.policy_error_code(),
+            Some(PolicyErrorCode::PolicyBudgetExceeded)
+        );
+        assert!(matches!(
+            error,
+            CompileError::PolicyBudgetExceeded {
+                dimension: BudgetDimension::InputBytes,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -7889,7 +7892,7 @@ mod policy_budget_tests {
         assert_eq!(answer(&format!(r#"{}\""#, &pad[1..])), refused);
         assert!(
             serialized_json_len_within(&pad, 12, BudgetDimension::FfiResponseBytes)
-                .is_err_and(|error| error.code_str() == "policy_budget_exceeded")
+                .is_err_and(|error| matches!(error, BudgetError::Exceeded { .. }))
         );
     }
 }
@@ -8371,10 +8374,7 @@ mod pr09_policy_manifest_tests {
             PolicyRoutingRuntime, PolicyServerTarget, PreferredIp, ROUTE_MODEL_V2_VERSION,
             RouteAction, RouteDomainStrategy, RouteModelV2, RuntimeOptions,
         };
-        use crate::policy::{
-            PolicyError, PolicyErrorCode, PolicyGroupStrategy, ROUTING_POLICY_VERSION,
-            validate_policy_routing,
-        };
+        use crate::policy::{PolicyGroupStrategy, ROUTING_POLICY_VERSION};
         use crate::profile::compile_profile_v2;
         use serde_json::{Value, json};
         use std::collections::BTreeMap;
@@ -8506,11 +8506,6 @@ mod pr09_policy_manifest_tests {
                     fake_dns: false,
                     dns_policy: None,
                 };
-                assert_eq!(
-                    validate_policy_routing(&routes, Some(&pr)),
-                    Err(PolicyError::Code(PolicyErrorCode::PolicyDnsConflict)),
-                    "{label} with {bad_servers:?} must fail validate_policy_routing"
-                );
                 assert!(matches!(
                     compile_profile_v2(
                         json!({"outbounds": [primary.clone()]}),
@@ -8560,7 +8555,6 @@ mod pr09_policy_manifest_tests {
                     fake_dns: false,
                     dns_policy: None,
                 };
-                assert!(validate_policy_routing(&routes, Some(&pr)).is_ok());
                 let (st, resp) = ffi_call(
                     "compileProfile",
                     json!({
@@ -8582,7 +8576,6 @@ mod pr09_policy_manifest_tests {
 
         // 2. Scoped DoH covering the HTTP rule's exact domains succeeds even with UDP general DNS,
         //    but an uncovered HTTP domain is refused.
-        let pr_fixed = make_rt(None);
         let scoped_doh = DnsPolicy {
             remote: DnsResolver {
                 address: "1.1.1.1".into(),
@@ -8625,15 +8618,30 @@ mod pr09_policy_manifest_tests {
             fake_dns: false,
             dns_policy: Some(scoped_doh),
         };
-        assert!(validate_policy_routing(&covered_routes, Some(&pr_fixed)).is_ok());
+        let rt_fixed = RuntimeOptions {
+            policy_routing: Some(make_rt(None)),
+            ..Default::default()
+        };
+        let compile = |routes: &RouteModelV2| {
+            compile_profile_v2(
+                json!({"outbounds": [primary.clone()]}),
+                routes,
+                10890,
+                PacketBackend::XrayTun,
+                1500,
+                &rt_fixed,
+                None,
+            )
+        };
+        assert!(compile(&covered_routes).is_ok());
         let mut uncovered = covered_routes.clone();
         uncovered.rules[0]
             .domains
             .push("domain:other.example".into());
-        assert_eq!(
-            validate_policy_routing(&uncovered, Some(&pr_fixed)),
-            Err(PolicyError::Code(PolicyErrorCode::PolicyDnsConflict))
-        );
+        assert!(matches!(
+            compile(&uncovered),
+            Err(CompileError::PolicyDnsConflict(_))
+        ));
 
         // 3. HTTP primary + DoH emits fail-closed UDP port-53 block rule; HTTP Recovery candidate
         //    under UDP-only DNS is excluded with reason "policy".
@@ -9258,13 +9266,12 @@ mod pr09_policy_manifest_tests {
     }
 
     #[test]
-    fn pr21_round1_invalid_resolvers_rejected_identically_in_save_standalone_and_inherited_dns() {
+    fn pr21_round1_invalid_resolvers_rejected_identically_in_standalone_and_inherited_dns() {
         use crate::compiler::{CompileError, compile_xray_outbound_config_v2_with_manifest};
         use crate::model::{
             DnsLookup, DnsPolicy, DnsResolver, PacketBackend, ProfileDnsMode,
             ROUTE_MODEL_V2_VERSION, RouteAction, RouteDomainStrategy, RouteModelV2, RuntimeOptions,
         };
-        use crate::policy::validate_policy_routing;
         use crate::profile::compile_profile_v2;
         use serde_json::json;
         use std::collections::BTreeMap;
@@ -9300,22 +9307,18 @@ mod pr09_policy_manifest_tests {
                 fake_dns: false,
                 dns_policy: None,
             };
+            let compile = |routes: &RouteModelV2| {
+                compile_xray_outbound_config_v2_with_manifest(
+                    vless.clone(),
+                    routes,
+                    10890,
+                    PacketBackend::XrayTun,
+                    1500,
+                    &RuntimeOptions::default(),
+                )
+            };
             assert!(
-                validate_policy_routing(&routes_servers, None).is_err(),
-                "save validation (dns_servers) must reject {bad}"
-            );
-            assert!(
-                matches!(
-                    compile_xray_outbound_config_v2_with_manifest(
-                        vless.clone(),
-                        &routes_servers,
-                        10890,
-                        PacketBackend::XrayTun,
-                        1500,
-                        &RuntimeOptions::default(),
-                    ),
-                    Err(CompileError::InvalidDns)
-                ),
+                matches!(compile(&routes_servers), Err(CompileError::InvalidDns)),
                 "standalone compile (dns_servers) must reject {bad} with InvalidDns"
             );
 
@@ -9342,8 +9345,8 @@ mod pr09_policy_manifest_tests {
                 ..routes_servers.clone()
             };
             assert!(
-                validate_policy_routing(&routes_policy, None).is_err(),
-                "save validation (dns_policy) must reject {bad}"
+                matches!(compile(&routes_policy), Err(CompileError::InvalidDns)),
+                "standalone compile (dns_policy) must reject {bad} with InvalidDns"
             );
 
             let valid_routes = RouteModelV2 {
@@ -9867,8 +9870,8 @@ mod backup_v2_tests {
         PolicyError, PolicyGroupStrategy, PolicyRule, PolicyTarget, UnavailableReason,
     };
     use crate::policy_references::{
-        BackupCatalogV2, BackupExclusionCounts, BackupRepairSummary, MAX_BACKUP_BYTES,
-        parse_and_sanitize_backup_v2, parse_backup_catalog_v2, remap_backup_catalog_v2_fresh,
+        BackupCatalogV2, BackupExclusionCounts, BackupRepairSummary, BackupSanitizeReply,
+        MAX_BACKUP_BYTES, remap_backup_catalog_v2_fresh, validate_backup_catalog_v2,
     };
 
     #[derive(Deserialize)]
@@ -9908,6 +9911,34 @@ mod backup_v2_tests {
         (status, body)
     }
 
+    /// [catalog] through a backup operation of the core: its answer, or the code it refuses with.
+    fn backup(operation: &str, catalog: &[u8], import_version: u32) -> Result<Value, String> {
+        let mut request = format!(
+            r#"{{"schemaVersion":1,"operation":"{operation}","payload":{{"policyGroupImportVersion":{import_version},"catalog":"#
+        )
+        .into_bytes();
+        request.extend_from_slice(catalog);
+        request.extend_from_slice(b"}}");
+        let (status, body) = ffi_call_raw(&request);
+        if status == ELARNI_STATUS_OK {
+            return Ok(body);
+        }
+        Err(body["code"].as_str().expect("a refusal code").to_owned())
+    }
+
+    fn validate(catalog: &[u8], import_version: u32) -> Result<BackupCatalogV2, String> {
+        backup("validateCatalogBackupV2", catalog, import_version)
+            .map(|body| serde_json::from_value(body["catalog"].clone()).unwrap())
+    }
+
+    fn sanitize(catalog: &[u8]) -> Result<BackupSanitizeReply, String> {
+        backup("sanitizeCatalogBackupV2", catalog, 0).map(|body| BackupSanitizeReply {
+            version: serde_json::from_value(body["version"].clone()).unwrap(),
+            catalog: serde_json::from_value(body["catalog"].clone()).unwrap(),
+            excluded: serde_json::from_value(body["excluded"].clone()).unwrap(),
+        })
+    }
+
     fn collect_ids(c: &BackupCatalogV2) -> BTreeSet<String> {
         let mut ids = BTreeSet::new();
         for s in &c.subscriptions {
@@ -9937,7 +9968,7 @@ mod backup_v2_tests {
     fn golden_fixture_sanitize_sentinels_reject_cases_and_remap() {
         let f = load_fixture();
         let raw_export = serde_json::to_vec(&f.export_input).unwrap();
-        let sanitized = parse_and_sanitize_backup_v2(&raw_export, 0).expect("sanitize fixture");
+        let sanitized = sanitize(&raw_export).expect("sanitize fixture");
         assert_eq!(sanitized.excluded, f.expected_excluded);
 
         // Serialized normalized catalog contains ZERO forbidden sentinels and normalized group name.
@@ -10125,8 +10156,8 @@ mod backup_v2_tests {
         // All reject cases in golden fixture must fail closed.
         for tc in &f.reject_cases {
             assert!(
-                parse_backup_catalog_v2(tc.json.as_bytes(), 0).is_err(),
-                "parse_backup_catalog_v2 unexpectedly accepted {}",
+                validate(tc.json.as_bytes(), 0).is_err(),
+                "validateCatalogBackupV2 unexpectedly accepted {}",
                 tc.name
             );
             if !matches!(
@@ -10137,8 +10168,8 @@ mod backup_v2_tests {
                     | "unused empty policy group"
             ) {
                 assert!(
-                    parse_and_sanitize_backup_v2(tc.json.as_bytes(), 0).is_err(),
-                    "parse_and_sanitize_backup_v2 unexpectedly accepted {}",
+                    sanitize(tc.json.as_bytes()).is_err(),
+                    "sanitizeCatalogBackupV2 unexpectedly accepted {}",
                     tc.name
                 );
             }
@@ -10169,19 +10200,16 @@ mod backup_v2_tests {
         let hid_auto = serde_json::to_vec(&wrap(&auto_cfg, true)).unwrap();
         let forged = serde_json::to_vec(&wrap(&forged_cfg, false)).unwrap();
 
-        assert!(parse_backup_catalog_v2(&vis_auto, 0).is_err());
-        assert!(parse_backup_catalog_v2(&hid_auto, 0).is_err());
-        assert!(parse_backup_catalog_v2(&vis_auto, 1).is_ok());
-        assert!(parse_backup_catalog_v2(&hid_auto, 1).is_ok());
-        assert!(parse_backup_catalog_v2(&forged, 0).is_err());
-        assert!(parse_backup_catalog_v2(&forged, 1).is_err());
-        assert!(matches!(
-            parse_backup_catalog_v2(&vis_auto, 2),
-            Err(PolicyError::UnsupportedVersion {
-                field: "policyGroupImportVersion",
-                version: 2
-            })
-        ));
+        assert!(validate(&vis_auto, 0).is_err());
+        assert!(validate(&hid_auto, 0).is_err());
+        assert!(validate(&vis_auto, 1).is_ok());
+        assert!(validate(&hid_auto, 1).is_ok());
+        assert!(validate(&forged, 0).is_err());
+        assert!(validate(&forged, 1).is_err());
+        assert_eq!(
+            validate(&vis_auto, 2).unwrap_err(),
+            "policy_runtime_unsupported"
+        );
 
         // Oversized (>8 MiB) rejected directly and via FFI.
         let mut huge = Vec::with_capacity(8 * 1024 * 1024 + 256);
@@ -10190,20 +10218,17 @@ mod backup_v2_tests {
         huge.extend_from_slice(
             br#"","nodes":[]}],"routes":[],"assignments":{},"policyGroups":[]}"#,
         );
-        assert!(matches!(
-            parse_backup_catalog_v2(&huge, 0),
-            Err(PolicyError::LimitExceeded { .. })
-        ));
+        assert_eq!(validate(&huge, 0).unwrap_err(), "policy_budget_exceeded");
 
         // Unknown derivedFromSubscriptionIds rejected during sanitization.
         let bad_deriv = br#"{"version":2,"subscriptions":[],"routes":[{"id":"r1","profile":{"RouteOrder":"block-proxy-direct"},"enabled":true,"edited":false,"derivedFromSubscriptionIds":["missing"]}],"assignments":{},"policyGroups":[]}"#;
-        assert!(parse_and_sanitize_backup_v2(bad_deriv, 0).is_err());
+        assert!(sanitize(bad_deriv).is_err());
 
         // Finding #4 parity: valid shareLink matching url + valid fetchOptions accepted; mismatched/bad rejected.
         let good_sub = br#"{"version":2,"subscriptions":[{"id":"s1","name":"S","url":"https://eligible.invalid/feed","shareLink":"https://eligible.invalid/feed","fallbackHosts":["mirror.invalid"],"fetchOptions":{"httpHost":"front.invalid","connectAddress":"198.51.100.1","fragmentLength":"10-20","fragmentInterval":"5-10","userAgent":"Elarni/1.0","refreshHours":"24"},"nodes":[]}],"routes":[],"assignments":{},"policyGroups":[]}"#;
-        assert!(parse_backup_catalog_v2(good_sub, 0).is_ok());
+        assert!(validate(good_sub, 0).is_ok());
         let bad_http_frag = br#"{"version":2,"subscriptions":[{"id":"s1","name":"S","url":"http://plain.invalid/feed","fetchOptions":{"httpHost":"front.invalid"},"nodes":[]}],"routes":[],"assignments":{},"policyGroups":[]}"#;
-        assert!(parse_backup_catalog_v2(bad_http_frag, 0).is_err());
+        assert!(validate(bad_http_frag, 0).is_err());
 
         // Finding #5: exact 8 MiB raw whitespace-padded catalog boundary in Rust FFI (8,388,608 OK; 8,388,609 rejected).
         let make_padded_ffi = |catalog_len: usize| -> Vec<u8> {
@@ -10329,13 +10354,13 @@ mod backup_v2_tests {
             "policyGroups": []
         }))
         .unwrap();
-        let validated_nl = parse_backup_catalog_v2(&with_decoded_and_log, 0)
+        let validated_nl = validate(&with_decoded_and_log, 0)
             .expect("decode_routing null Name/LastUpdated + log.logLevel should pass");
         assert!(validated_nl.routes[0].profile.get("Name").is_none());
         assert!(validated_nl.routes[0].profile.get("LastUpdated").is_none());
-        assert!(parse_and_sanitize_backup_v2(&with_decoded_and_log, 0).is_ok());
+        assert!(sanitize(&with_decoded_and_log).is_ok());
         let bad_log = br#"{"version":2,"subscriptions":[{"id":"s1","name":"S","nodes":[{"id":"n1","name":"N","format":"xrayProfile","config":{"log":{"logLevel":{"leak":"tok-hide-999"}},"outbounds":[{"protocol":"freedom","tag":"proxy"}]}}]}],"routes":[],"assignments":{},"policyGroups":[]}"#;
-        assert!(parse_backup_catalog_v2(bad_log, 0).is_err());
+        assert!(validate(bad_log, 0).is_err());
 
         // Rust FFI sanitizeCatalogBackupV2 + validateCatalogBackupV2 (remapIds, folded outer/inner keys, bad cap, >8 MiB).
         let f = load_fixture();
@@ -10396,8 +10421,7 @@ mod backup_v2_tests {
             "assignments": {},
             "policyGroups": [],
         });
-        let sanitized =
-            parse_and_sanitize_backup_v2(&serde_json::to_vec(&catalog).unwrap(), 0).unwrap();
+        let sanitized = sanitize(&serde_json::to_vec(&catalog).unwrap()).unwrap();
         let sealed = serde_json::to_value(&sanitized.catalog).unwrap();
         assert_eq!(
             sealed["subscriptions"][0]["nodes"][0]["config"],
@@ -10426,7 +10450,7 @@ mod backup_v2_tests {
             }}]}],
             "routes": [], "assignments": {}, "policyGroups": [],
         });
-        assert!(parse_backup_catalog_v2(&serde_json::to_vec(&catalog).unwrap(), 0).is_ok());
+        assert!(validate(&serde_json::to_vec(&catalog).unwrap(), 0).is_ok());
     }
 
     /// The new IDs are longer than the short ones a file may hold.
@@ -10448,7 +10472,8 @@ mod backup_v2_tests {
         let provider = 512 + (max - catalog(512).len()) / 4096;
         let raw = catalog(provider);
         assert!(raw.len() <= max && raw.len() > max - 4096);
-        let parsed = parse_backup_catalog_v2(&raw, 0).unwrap();
+        let parsed: BackupCatalogV2 = serde_json::from_slice(&raw).unwrap();
+        validate_backup_catalog_v2(&parsed, 0).unwrap();
         assert!(matches!(
             remap_backup_catalog_v2_fresh(&parsed, 0),
             Err(PolicyError::LimitExceeded {

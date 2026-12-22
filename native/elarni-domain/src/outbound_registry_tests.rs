@@ -8,15 +8,96 @@ use crate::compiler::{PER_APP_NAME_PLACEHOLDER, fnv1a_64, per_app_name_settings}
 use crate::model::{DeviceClass, PreferredIp};
 use crate::outbound_registry::{
     EffectiveOutboundConfig, HelperOwnerKind, LogicalOwner, OutboundRegistry,
-    OutboundRegistryError, OwnershipDomain, PlacementRequest, ProviderNamespace, RestartReason,
-    RuleReferenceOwnership, classify_rule_ownership, extract_placed_endpoints,
-    is_default_owned_rule, sanitized_outbound_hash, sanitized_outbound_name_settings,
+    OutboundRegistryError, OwnershipDomain, PlacedEndpointPath, PlacementRequest,
+    ProviderNamespace, ReconciliationReport, RestartReason, RetainedOutbound,
+    RuleReferenceOwnership, classify_rule_ownership, placed_endpoints_for_outbound,
+    sanitized_outbound_hash, sanitized_outbound_name_settings,
 };
 use crate::policy_budget::{BudgetDimension, BudgetError, PolicyBudgetLimits};
 use crate::profile::{
     OutboundDnsView, lead_to_balancer, lead_to_balancer_scoped, outbound_dns_view,
     profile_endpoints,
 };
+
+/// The compiler places every outbound through `reconcile_retained_step`; these are its requests.
+impl OutboundRegistry {
+    fn place(
+        &mut self,
+        effective: EffectiveOutboundConfig,
+        owner: LogicalOwner,
+        endpoints: Vec<PlacedEndpointPath>,
+    ) -> Result<String, OutboundRegistryError> {
+        let request = PlacementRequest::new(owner.domain(), effective, owner, endpoints);
+        self.reconcile_retained_step(&[request], &[], &mut Vec::new())
+            .map(|mut tags| tags.remove(0))
+    }
+
+    fn place_per_app(
+        &mut self,
+        effective: EffectiveOutboundConfig,
+        process: impl Into<String>,
+        endpoints: Vec<PlacedEndpointPath>,
+    ) -> Result<String, OutboundRegistryError> {
+        let process = process.into();
+        self.place(effective, LogicalOwner::PerApp { process }, endpoints)
+    }
+
+    fn place_policy_fixed(
+        &mut self,
+        effective: EffectiveOutboundConfig,
+        rule_id: impl Into<String>,
+        server_slot: u32,
+        endpoints: Vec<PlacedEndpointPath>,
+    ) -> Result<String, OutboundRegistryError> {
+        let owner = LogicalOwner::PolicyFixed {
+            rule_id: rule_id.into(),
+            server_slot,
+        };
+        self.place(effective, owner, endpoints)
+    }
+
+    fn place_policy_group_member(
+        &mut self,
+        effective: EffectiveOutboundConfig,
+        group_slot: u32,
+        member_slot: u32,
+        server_slot: u32,
+        endpoints: Vec<PlacedEndpointPath>,
+    ) -> Result<String, OutboundRegistryError> {
+        let owner = LogicalOwner::PolicyGroupMember {
+            group_slot,
+            member_slot,
+            server_slot,
+        };
+        self.place(effective, owner, endpoints)
+    }
+
+    fn reconcile_retained(
+        &mut self,
+        requests: &[PlacementRequest],
+        retained: &[RetainedOutbound],
+    ) -> Result<ReconciliationReport, OutboundRegistryError> {
+        let mut reasons = Vec::new();
+        let assigned_tags = self.reconcile_retained_step(requests, retained, &mut reasons)?;
+        let mut report = self.finalize_reconciliation(retained, &reasons);
+        report.assigned_tags = assigned_tags;
+        Ok(report)
+    }
+}
+
+/// The namespace of a provider profile whose one balancer has `selector`.
+fn namespace_selecting(selector: &str) -> ProviderNamespace {
+    ProviderNamespace::from_config(&json!({"routing": {"balancers": [{"selector": [selector]}]}}))
+}
+
+fn placed_endpoints(
+    outbound: &Value,
+    index: Option<usize>,
+    hosts: Value,
+) -> Vec<PlacedEndpointPath> {
+    let endpoints = profile_endpoints(&json!({"outbounds": [outbound], "dns": {"hosts": hosts}}));
+    placed_endpoints_for_outbound(&endpoints.unwrap(), 0, index)
+}
 
 fn vless_outbound(host: &str, port: u16, uuid: &str) -> Value {
     json!({
@@ -62,7 +143,7 @@ fn same_server_across_all_roles_gets_disjoint_tags_and_accurate_reverse_owners()
         "11111111-1111-4111-8111-111111111111",
     );
     let eff = EffectiveOutboundConfig::from_outbound(server.clone()).unwrap();
-    let eps = extract_placed_endpoints(&server, None, &json!({}));
+    let eps = placed_endpoints(&server, None, json!({}));
     assert_eq!(eps.len(), 1);
     assert!(eps[0].physical);
 
@@ -72,7 +153,7 @@ fn same_server_across_all_roles_gets_disjoint_tags_and_accurate_reverse_owners()
         .reserve_primary("proxy", eff.clone(), eps.clone())
         .unwrap();
     let recovery_tag = reg
-        .place_recovery(
+        .place(
             eff.clone(),
             LogicalOwner::RecoveryMember {
                 server_index: Some(0),
@@ -124,7 +205,7 @@ fn same_server_across_all_roles_gets_disjoint_tags_and_accurate_reverse_owners()
     assert!(!reg.is_reserved(&per_app_tag));
     assert!(!reg.is_reserved(&fixed_tag));
     assert!(!reg.is_reserved(&group_tag));
-    assert_eq!(reg.reserved_tags().len(), 2);
+    assert_eq!(reg.entries().filter(|entry| entry.reserved).count(), 2);
 
     // find_reusable_by_tag MUST NEVER allow reusing reserved tags or cross-domain tags.
     for domain in [
@@ -179,14 +260,10 @@ fn same_server_across_all_roles_gets_disjoint_tags_and_accurate_reverse_owners()
     assert_eq!(group_tag_2, group_tag);
 
     // Verify reverse owner map accuracy.
-    let reverse = reg.reverse_owner_map();
-    assert_eq!(reverse.len(), 5);
+    assert_eq!(reg.entries().count(), 5);
+    assert_eq!(reg.owners_of(&primary_tag), &[LogicalOwner::DefaultPrimary]);
     assert_eq!(
-        reverse[primary_tag.as_str()],
-        &[LogicalOwner::DefaultPrimary]
-    );
-    assert_eq!(
-        reverse[recovery_tag.as_str()],
+        reg.owners_of(&recovery_tag),
         &[LogicalOwner::RecoveryMember {
             server_index: Some(0),
             candidate_index: None,
@@ -194,7 +271,7 @@ fn same_server_across_all_roles_gets_disjoint_tags_and_accurate_reverse_owners()
         }]
     );
     assert_eq!(
-        reverse[per_app_tag.as_str()],
+        reg.owners_of(&per_app_tag),
         &[
             LogicalOwner::PerApp {
                 process: "telegram".to_owned()
@@ -205,7 +282,7 @@ fn same_server_across_all_roles_gets_disjoint_tags_and_accurate_reverse_owners()
         ]
     );
     assert_eq!(
-        reverse[fixed_tag.as_str()],
+        reg.owners_of(&fixed_tag),
         &[
             LogicalOwner::PolicyFixed {
                 rule_id: "rule-office".to_owned(),
@@ -218,7 +295,7 @@ fn same_server_across_all_roles_gets_disjoint_tags_and_accurate_reverse_owners()
         ]
     );
     assert_eq!(
-        reverse[group_tag.as_str()],
+        reg.owners_of(&group_tag),
         &[
             LogicalOwner::PolicyGroupMember {
                 group_slot: 0,
@@ -250,7 +327,11 @@ fn same_server_across_all_roles_gets_disjoint_tags_and_accurate_reverse_owners()
     // Final config cross-check with PR 06 budget helper.
     let outbounds: Vec<Value> = reg
         .entries()
-        .map(|entry| entry.effective.materialize_with_tag(&entry.tag))
+        .map(|entry| {
+            let mut outbound = entry.effective.outbound.clone();
+            outbound["tag"] = json!(entry.tag);
+            outbound
+        })
         .collect();
     let compiled = json!({"outbounds": outbounds});
     let measured = reg
@@ -268,7 +349,7 @@ fn separate_instances_enforce_device_and_registry_outbound_limits() {
         443,
         "11111111-1111-4111-8111-111111111111",
     );
-    let eps = extract_placed_endpoints(eff.outbound(), None, &json!({}));
+    let eps = placed_endpoints(&eff.outbound, None, json!({}));
 
     reg.reserve_primary("proxy", eff.clone(), eps.clone())
         .unwrap();
@@ -298,12 +379,12 @@ fn separate_instances_enforce_device_and_registry_outbound_limits() {
         .reserve_primary(
             "proxy",
             primary.clone(),
-            extract_placed_endpoints(primary.outbound(), None, &json!({})),
+            placed_endpoints(&primary.outbound, None, json!({})),
         )
         .unwrap();
     for i in 0..25u16 {
         let s = effective_vless(&format!("node-{i}.example.com"), 443, "u-1");
-        let eps = extract_placed_endpoints(s.outbound(), None, &json!({}));
+        let eps = placed_endpoints(&s.outbound, None, json!({}));
         reg_ios
             .place_policy_fixed(s, format!("r-{i}"), u32::from(i), eps)
             .unwrap();
@@ -372,7 +453,7 @@ fn secret_only_differences_share_hash_never_deduplicate_and_get_deterministic_su
     assert_eq!(h2, h3);
 
     // Matches legacy fnv1a_64(per_app_name_settings(...)) convention verbatim.
-    let expected_hash = fnv1a_64(per_app_name_settings(s1.outbound()).to_string().as_bytes());
+    let expected_hash = fnv1a_64(per_app_name_settings(&s1.outbound).to_string().as_bytes());
     assert_eq!(h1, expected_hash);
 
     let mut reg = OutboundRegistry::new("elarni-", ProviderNamespace::new()).unwrap();
@@ -398,15 +479,15 @@ fn secret_only_differences_share_hash_never_deduplicate_and_get_deterministic_su
 
     // Materialized outbounds retain their distinct real credentials.
     assert_eq!(
-        reg.entry(&t1).unwrap().effective.outbound()["settings"]["id"],
+        reg.entry(&t1).unwrap().effective.outbound["settings"]["id"],
         "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
     );
     assert_eq!(
-        reg.entry(&t2).unwrap().effective.outbound()["settings"]["id"],
+        reg.entry(&t2).unwrap().effective.outbound["settings"]["id"],
         "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
     );
     assert_eq!(
-        reg.entry(&t3).unwrap().effective.outbound()["settings"]["id"],
+        reg.entry(&t3).unwrap().effective.outbound["settings"]["id"],
         "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
     );
 }
@@ -610,8 +691,8 @@ fn bootstrap_dns_view_ip_preference_and_dependencies_prevent_deduplication() {
     dep2_json["streamSettings"]["sockopt"] = json!({"dialerProxy": "elarni-fragment-1"});
     let eff_dep1 = EffectiveOutboundConfig::from_outbound(dep1_json).unwrap();
     let eff_dep2 = EffectiveOutboundConfig::from_outbound(dep2_json).unwrap();
-    assert_eq!(eff_dep1.dependencies(), &["elarni-fragment-0"]);
-    assert_eq!(eff_dep2.dependencies(), &["elarni-fragment-1"]);
+    assert_eq!(eff_dep1.dependencies, &["elarni-fragment-0"]);
+    assert_eq!(eff_dep2.dependencies, &["elarni-fragment-1"]);
 
     let variants = [
         eff_auto,
@@ -679,7 +760,8 @@ fn provider_balancer_and_observatory_wildcards_never_capture_placed_tags() {
             ]
         }
     });
-    let mut reg = OutboundRegistry::from_provider_profile(&profile).unwrap();
+    let mut reg =
+        OutboundRegistry::new("elarni-", ProviderNamespace::from_config(&profile)).unwrap();
     let t_app = reg
         .place_per_app(eff.clone(), "telegram", Vec::new())
         .unwrap();
@@ -690,7 +772,7 @@ fn provider_balancer_and_observatory_wildcards_never_capture_placed_tags() {
         .place_policy_group_member(eff.clone(), 0, 0, 0, Vec::new())
         .unwrap();
     let t_rec = reg
-        .place_recovery(
+        .place(
             eff.clone(),
             LogicalOwner::RecoveryMember {
                 server_index: Some(0),
@@ -712,8 +794,7 @@ fn provider_balancer_and_observatory_wildcards_never_capture_placed_tags() {
     }
 
     // Case 2: targeted wildcard "elarni-policy-" affects policy tags only; PerApp keeps "elarni-app-".
-    let mut ns_policy_wild = ProviderNamespace::new();
-    ns_policy_wild.add_wildcard("elarni-policy-");
+    let ns_policy_wild = namespace_selecting("elarni-policy-");
     let mut reg2 = OutboundRegistry::new("elarni-", ns_policy_wild).unwrap();
     let t2_app = reg2
         .place_per_app(eff.clone(), "telegram", Vec::new())
@@ -736,7 +817,8 @@ fn provider_balancer_and_observatory_wildcards_never_capture_placed_tags() {
             "subjectSelector": ["elarni"]
         }
     });
-    let mut reg3 = OutboundRegistry::from_provider_profile(&profile_broad).unwrap();
+    let mut reg3 =
+        OutboundRegistry::new("elarni-", ProviderNamespace::from_config(&profile_broad)).unwrap();
     let t3_fixed = reg3
         .place_policy_fixed(eff.clone(), "r1", 0, Vec::new())
         .unwrap();
@@ -749,8 +831,7 @@ fn provider_balancer_and_observatory_wildcards_never_capture_placed_tags() {
     // Case 4: hash-specific prefix wildcard ("elarni-policy-fixed-<hash>") cannot be escaped by
     // appending "-1" (since "<base>-1".starts_with("<base>") is still true) and escalates prefix.
     let hash = eff.sanitized_hash(OwnershipDomain::PolicyFixed);
-    let mut ns_targeted = ProviderNamespace::new();
-    ns_targeted.add_wildcard(format!("elarni-policy-fixed-{hash:016x}"));
+    let ns_targeted = namespace_selecting(&format!("elarni-policy-fixed-{hash:016x}"));
     let mut reg4 = OutboundRegistry::new("elarni-", ns_targeted).unwrap();
     let t4_fixed = reg4
         .place_policy_fixed(eff.clone(), "r1", 0, Vec::new())
@@ -770,7 +851,9 @@ fn provider_balancer_and_observatory_wildcards_never_capture_placed_tags() {
             "balancers": [{"tag": "all", "selector": [""]}]
         }
     });
-    let mut reg5 = OutboundRegistry::from_provider_profile(&profile_catchall).unwrap();
+    let mut reg5 =
+        OutboundRegistry::new("elarni-", ProviderNamespace::from_config(&profile_catchall))
+            .unwrap();
     assert_eq!(
         reg5.place_policy_fixed(eff.clone(), "r1", 0, Vec::new()),
         Err(OutboundRegistryError::WildcardCapturesNamespace)
@@ -781,8 +864,7 @@ fn provider_balancer_and_observatory_wildcards_never_capture_placed_tags() {
     );
 
     // Case 6: exact selector "elarni-exact:foo" does NOT act as a wildcard for "foo-bar".
-    let mut ns_exact = ProviderNamespace::new();
-    ns_exact.add_selector("elarni-exact:elarni-");
+    let ns_exact = namespace_selecting("elarni-exact:elarni-");
     assert!(
         ns_exact
             .matching_wildcard("elarni-policy-fixed-0000000000000000")
@@ -1238,8 +1320,7 @@ fn retained_reconciliation_never_reuses_tag_for_changed_settings_and_flags_ambig
     assert_ne!(rep4.assigned_tags[0], p_t2);
 
     // Case 6: New provider wildcard captures a retained tag -> RetainedTagConflict + safe escape!
-    let mut ns_conflict = ProviderNamespace::new();
-    ns_conflict.add_wildcard("elarni-policy-");
+    let ns_conflict = namespace_selecting("elarni-policy-");
     let mut next5 = OutboundRegistry::new("elarni-", ns_conflict).unwrap();
     let rep5 = next5
         .reconcile_retained(
@@ -1274,18 +1355,14 @@ fn retained_reconciliation_never_reuses_tag_for_changed_settings_and_flags_ambig
     let ret_p = prev_p.retained_snapshot();
 
     let mut next_p = OutboundRegistry::new("elarni-", ProviderNamespace::new()).unwrap();
-    let rep_p = next_p
-        .reconcile_retained(
-            &[PlacementRequest::new(
-                OwnershipDomain::DefaultPrimary,
-                effective_vless("a.example.com", 443, "uuid-rotated"),
-                LogicalOwner::DefaultPrimary,
-                Vec::new(),
-            )
-            .with_preferred_tag("proxy")],
-            &ret_p,
+    next_p
+        .reserve_primary(
+            "proxy",
+            effective_vless("a.example.com", 443, "uuid-rotated"),
+            Vec::new(),
         )
         .unwrap();
+    let rep_p = next_p.reconcile_retained(&[], &ret_p).unwrap();
     assert!(rep_p.requires_restart);
     assert!(
         rep_p
@@ -1316,11 +1393,10 @@ fn debug_output_redacts_secrets_hosts_ips_processes_and_rule_ids() {
         BTreeMap::from([(secret_host.to_owned(), vec![secret_ip.to_owned()])]),
     )
     .unwrap();
-    let eps = extract_placed_endpoints(&raw, Some(0), &json!({secret_host: secret_ip}));
+    let eps = placed_endpoints(&raw, Some(0), json!({secret_host: secret_ip}));
 
-    let mut ns = ProviderNamespace::new();
+    let mut ns = namespace_selecting("secret-wildcard-prefix");
     ns.add_occupied(secret_provider_tag);
-    ns.add_wildcard("secret-wildcard-prefix");
     let mut reg = OutboundRegistry::new("elarni-", ns.clone()).unwrap();
     reg.reserve_primary(secret_provider_tag, eff.clone(), eps.clone())
         .unwrap();
@@ -1433,8 +1509,8 @@ fn lead_to_balancer_rewrites_only_default_owned_rules() {
     ];
 
     // Verify ownership classification on every rule.
-    assert!(is_default_owned_rule(&rules[0]));
-    assert!(is_default_owned_rule(&rules[1]));
+    assert!(classify_rule_ownership(&rules[0], None).allows_recovery_rewrite());
+    assert!(classify_rule_ownership(&rules[1], None).allows_recovery_rewrite());
     assert_eq!(
         classify_rule_ownership(&rules[2], Some(&reg)),
         RuleReferenceOwnership::PerApp
@@ -1523,8 +1599,17 @@ fn from_compiled_config_reserves_primary_and_recovery_and_maps_endpoint_owners()
         "dns": {"hosts": {"primary.example.com": "192.0.2.10"}}
     });
 
-    let mut reg = OutboundRegistry::from_compiled_config(&compiled, "elarni-").unwrap();
-    assert_eq!(reg.primary_tag(), Some("proxy"));
+    let mut reg = OutboundRegistry::from_compiled_config_with_options(
+        &compiled,
+        "elarni-",
+        PreferredIp::Automatic,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        reg.entry("proxy").unwrap().domain,
+        OwnershipDomain::DefaultPrimary
+    );
     assert!(reg.is_reserved("proxy"));
     assert!(reg.is_reserved(&backup_tag));
     assert!(!reg.is_reserved("elarni-direct"));
@@ -1532,7 +1617,13 @@ fn from_compiled_config_reserves_primary_and_recovery_and_maps_endpoint_owners()
 
     // Endpoint reverse lookup attributes `/outbounds/0/settings/address` to DefaultPrimary.
     assert_eq!(
-        reg.owners_of_endpoint_path("/outbounds/0/settings/address"),
+        reg.entries()
+            .filter(|entry| {
+                let path = "/outbounds/0/settings/address";
+                entry.endpoints.iter().any(|ep| ep.address_path == path)
+            })
+            .flat_map(|entry| &entry.owners)
+            .collect::<Vec<_>>(),
         vec![&LogicalOwner::DefaultPrimary]
     );
 
@@ -1663,7 +1754,7 @@ fn sanitized_hash_scrubs_credential_headers_and_ech_server_keys_without_touching
 }
 
 #[test]
-fn from_provider_profile_and_compiled_config_preserve_freedom_chained_physical_endpoints() {
+fn from_compiled_config_preserves_freedom_chained_physical_endpoints() {
     let profile = json!({
         "outbounds": [
             {
@@ -1716,37 +1807,39 @@ fn from_provider_profile_and_compiled_config_preserve_freedom_chained_physical_e
         }
     });
 
-    for reg in [
-        OutboundRegistry::from_provider_profile(&profile).unwrap(),
-        OutboundRegistry::from_compiled_config(&profile, "elarni-").unwrap(),
-    ] {
-        let freedom_chained = reg.entry("via-freedom").expect("via-freedom entry");
-        assert_eq!(freedom_chained.endpoints.len(), 1);
-        assert!(
-            freedom_chained.endpoints[0].physical,
-            "client dialing through freedom helper must be physical"
-        );
-        assert_eq!(freedom_chained.endpoints[0].domain_strategy, "UseIPv6");
-        assert_eq!(
-            freedom_chained.endpoints[0].bootstrap_addresses,
-            vec!["203.0.113.99"]
-        );
-        assert!(
-            freedom_chained
-                .effective
-                .dns_view()
-                .exact
-                .contains_key("chained.example.com")
-        );
+    let reg = OutboundRegistry::from_compiled_config_with_options(
+        &profile,
+        "elarni-",
+        PreferredIp::Automatic,
+        &[],
+    )
+    .unwrap();
+    let freedom_chained = reg.entry("via-freedom").expect("via-freedom entry");
+    assert_eq!(freedom_chained.endpoints.len(), 1);
+    assert!(
+        freedom_chained.endpoints[0].physical,
+        "client dialing through freedom helper must be physical"
+    );
+    assert_eq!(freedom_chained.endpoints[0].domain_strategy, "UseIPv6");
+    assert_eq!(
+        freedom_chained.endpoints[0].bootstrap_addresses,
+        vec!["203.0.113.99"]
+    );
+    assert!(
+        freedom_chained
+            .effective
+            .dns_view
+            .exact
+            .contains_key("chained.example.com")
+    );
 
-        let proxy_chained = reg.entry("via-proxy").expect("via-proxy entry");
-        assert_eq!(proxy_chained.endpoints.len(), 1);
-        assert!(
-            !proxy_chained.endpoints[0].physical,
-            "client dialing through another proxy outbound must remain non-physical"
-        );
-        assert!(proxy_chained.effective.dns_view().is_empty());
-    }
+    let proxy_chained = reg.entry("via-proxy").expect("via-proxy entry");
+    assert_eq!(proxy_chained.endpoints.len(), 1);
+    assert!(
+        !proxy_chained.endpoints[0].physical,
+        "client dialing through another proxy outbound must remain non-physical"
+    );
+    assert!(proxy_chained.effective.dns_view.is_empty());
 }
 
 #[test]
@@ -1781,17 +1874,23 @@ fn dns_views_share_arc_pattern_storage_across_128_outbounds_and_512_patterns() {
         "dns": {"hosts": Value::Object(hosts.clone())}
     });
 
-    // 1. OutboundRegistry::from_provider_profile shares one Arc<BTreeMap> across all 128 outbounds.
-    let reg = OutboundRegistry::from_provider_profile(&profile).unwrap();
-    let v0 = reg.entry("node-000").unwrap().effective.dns_view();
+    // 1. A registry built from a config shares one Arc<BTreeMap> across all 128 outbounds.
+    let reg = OutboundRegistry::from_compiled_config_with_options(
+        &profile,
+        "elarni-",
+        PreferredIp::Automatic,
+        &[],
+    )
+    .unwrap();
+    let v0 = &reg.entry("node-000").unwrap().effective.dns_view;
     assert_eq!(v0.patterns.len(), 512);
     assert!(v0.exact.contains_key("node-000.edge.example"));
     for idx in 1..128usize {
-        let vi = reg
+        let vi = &reg
             .entry(&format!("node-{idx:03}"))
             .unwrap()
             .effective
-            .dns_view();
+            .dns_view;
         assert_eq!(vi.patterns.len(), 512);
         assert!(
             Arc::ptr_eq(&v0.patterns, &vi.patterns),
@@ -1801,7 +1900,7 @@ fn dns_views_share_arc_pattern_storage_across_128_outbounds_and_512_patterns() {
 
     // Cloning the registry preserves shared Arc storage (no deep pattern-map copy).
     let cloned = reg.clone();
-    let v0_cloned = cloned.entry("node-000").unwrap().effective.dns_view();
+    let v0_cloned = &cloned.entry("node-000").unwrap().effective.dns_view;
     assert!(Arc::ptr_eq(&v0.patterns, &v0_cloned.patterns));
 
     // Value equality matches an independently built `outbound_dns_view`.
@@ -1821,20 +1920,20 @@ fn dns_views_share_arc_pattern_storage_across_128_outbounds_and_512_patterns() {
         None,
     )
     .unwrap();
-    let tv0 = tunnel
+    let tv0 = &tunnel
         .registry
         .entry("node-000")
         .unwrap()
         .effective
-        .dns_view();
+        .dns_view;
     assert_eq!(tv0.patterns.len(), 512);
     for idx in 1..128usize {
-        let tvi = tunnel
+        let tvi = &tunnel
             .registry
             .entry(&format!("node-{idx:03}"))
             .unwrap()
             .effective
-            .dns_view();
+            .dns_view;
         assert!(
             Arc::ptr_eq(&tv0.patterns, &tvi.patterns),
             "compile_tunnel node-{idx:03} failed to share DNS pattern Arc"

@@ -15,8 +15,8 @@ use thiserror::Error;
 pub use crate::model::DeviceClass;
 use crate::model::FailoverBudget;
 use crate::policy::{
-    ManagedListState, PolicyCatalogContext, PolicyError, PolicyErrorCode, PolicyGroup, PolicyRule,
-    PolicySlotMap, PolicyTarget, RoutingPolicy, ServerRef, ValidationMode,
+    ManagedListState, PolicyCatalogContext, PolicyError, PolicyGroup, PolicyRule, PolicySlotMap,
+    PolicyTarget, RoutingPolicy, ServerRef, ValidationMode,
 };
 use crate::policy_plan::PlanRoute;
 
@@ -104,26 +104,6 @@ pub enum BudgetError {
     },
     #[error(transparent)]
     Policy(#[from] PolicyError),
-}
-
-impl BudgetError {
-    pub const fn code(&self) -> PolicyErrorCode {
-        match self {
-            Self::Exceeded { .. } | Self::Overflow { .. } => PolicyErrorCode::PolicyBudgetExceeded,
-            Self::Policy(err) => err.code(),
-        }
-    }
-
-    pub const fn code_str(&self) -> &'static str {
-        self.code().as_str()
-    }
-
-    pub const fn dimension(&self) -> Option<BudgetDimension> {
-        match self {
-            Self::Exceeded { dimension, .. } | Self::Overflow { dimension, .. } => Some(*dimension),
-            Self::Policy(_) => None,
-        }
-    }
 }
 
 /// The limits of a [`DeviceClass`].

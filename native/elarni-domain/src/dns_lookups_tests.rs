@@ -783,9 +783,7 @@ fn pr21_system_domains_overlap_suppresses_warns_refuses_opaque_and_honors_strict
         PolicyRoutingRuntime, PolicyServerTarget, ROUTE_MODEL_V2_VERSION, RouteAction,
         RouteDomainStrategy, RouteModelV2,
     };
-    use crate::policy::{
-        PolicyError, PolicyErrorCode, ROUTING_POLICY_VERSION, validate_policy_routing,
-    };
+    use crate::policy::ROUTING_POLICY_VERSION;
     use crate::profile::compile_profile_v2;
 
     let vless = |tag: &str, host: &str, uuid: &str| {
@@ -940,11 +938,6 @@ fn pr21_system_domains_overlap_suppresses_warns_refuses_opaque_and_honors_strict
             origin: EffectiveRouteOrigin::Custom { index: 0 },
         }];
         ambiguous.dns_policy = dns_policy(&["*.corp.lan"]);
-        assert_eq!(
-            validate_policy_routing(&ambiguous, rt.policy_routing.as_ref()),
-            Err(PolicyError::Code(PolicyErrorCode::PolicyDnsConflict)),
-            "save/validate must refuse opaque overlap {opaque}"
-        );
         assert!(matches!(
             compile_profile_v2(
                 json!({"outbounds": [primary.clone()]}),

@@ -249,6 +249,7 @@ pub struct SiteEntry {
     pub attributes: Vec<String>,
 }
 
+#[cfg(test)]
 impl SiteEntry {
     pub fn new(kind: SiteMatch, value: &str) -> Self {
         Self {
@@ -326,11 +327,6 @@ pub fn last_address(v6: bool) -> u128 {
 /// The address after [address]; None after the last one.
 pub fn next_address(address: u128, v6: bool) -> Option<u128> {
     (address < last_address(v6)).then(|| address + 1)
-}
-
-/// The address before [address]; None before the first one.
-pub fn previous_address(address: u128) -> Option<u128> {
-    address.checked_sub(1)
 }
 
 /// A network: its address and prefix.
@@ -563,6 +559,7 @@ impl GeoEntries {
 
     /// Whether [address] is in one of the networks. As the core's matcher reads it, an
     /// IPv4-mapped IPv6 address is the IPv4 address it holds.
+    #[cfg(test)]
     pub fn matches_address(&self, address: IpAddr) -> bool {
         self.holds(Addr::unmapped(address))
     }
@@ -667,6 +664,7 @@ impl<'a> Reader<'a> {
 
 /// The lists in a GeoSiteList or GeoIPList [bytes], by lowercase code in file order: code, size,
 /// and a few entries to show (the shortest site names; the first networks).
+#[cfg(test)]
 pub fn index_geodata(
     bytes: &[u8],
     kind: ListKind,
@@ -1065,13 +1063,9 @@ impl GeodataFiles {
     }
 
     /// The paths of the files that stay read, the one used last at the end.
+    #[cfg(test)]
     pub fn cached_files(&self) -> Vec<String> {
         self.lock().iter().map(|file| file.path.clone()).collect()
-    }
-
-    /// Forgets every file read.
-    pub fn clear(&self) {
-        self.lock().clear();
     }
 
     /// Inspects the geofile at [path] and returns its path-free [`GeoFileStatus`] alongside the
@@ -1292,6 +1286,7 @@ pub struct GeodataRequirements {
 
 /// Canonical list name (`geoip:<code>` or `geosite:<code>`, lowercase, without `!` or `@attr`),
 /// or `None` for external, non-list, or empty-code selectors.
+#[cfg(test)]
 pub fn geodata_list(selector: &str) -> Option<String> {
     parse_selector(selector, false).and_then(|(v, ext, _)| (!ext).then_some(v))
 }
