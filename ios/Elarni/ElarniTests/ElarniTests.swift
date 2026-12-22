@@ -16,6 +16,14 @@ func domainFixture(_ name: String) throws -> [String: Any] {
   return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
 }
 
+@MainActor
+extension RoutingStore {
+  /// A provider's profile behind an onadd link: its subscription uses it. Plain JSON only adds the profile.
+  func importProviderOn(_ json: String, subscriptionID: String) throws {
+    try importProvider("happ://routing/onadd/" + Data(json.utf8).base64EncodedString(), subscriptionID: subscriptionID)
+  }
+}
+
 /// Real Swift catalog → Go importer → Rust compiler. No VPN activation.
 @MainActor
 final class ElarniTests: XCTestCase {
@@ -2595,7 +2603,7 @@ final class ElarniTests: XCTestCase {
     }
 
     // 1. On Demand transitions from waiting (.disconnected) to .connected while makePlan suspends.
-    try model.store?.routing.importProvider(profile, subscriptionID: group.id)
+    try model.store?.routing.importProviderOn(profile, subscriptionID: group.id)
     var suspendedCount = 0
     model.store?.routing.prepareRoutingAssets = { req in
       let prepared = try await server.prepare(req)
@@ -3921,8 +3929,8 @@ final class ElarniTests: XCTestCase {
       for source in model.subscriptions where [group.id, apart.id].contains(source.id) { try await model.delete(source) }
     }
     try await model.editRouting {
-      try $0.importProvider(rules("Backup own rules", site: "full:own.example"), subscriptionID: group.id)
-      try $0.importProvider(rules("Backup other rules", site: "full:other.example"), subscriptionID: apart.id)
+      try $0.importProviderOn(rules("Backup own rules", site: "full:own.example"), subscriptionID: group.id)
+      try $0.importProviderOn(rules("Backup other rules", site: "full:other.example"), subscriptionID: apart.id)
     }
     try await model.setIP(second, value: "ipv6")
     let tunnel = try await fixtureTunnel(model, on: first)
@@ -6009,7 +6017,7 @@ final class ElarniTests: XCTestCase {
     try await model.select(node)
     let rules = #"{"Name":"Provider routing","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:direct.example"]}"#
     try await model.editRouting { routing in
-      try routing.importProvider(rules, subscriptionID: provider.id)
+      try routing.importProviderOn(rules, subscriptionID: provider.id)
       let id = try XCTUnwrap((routing.snapshot()["assignments"] as? [String: String])?[provider.id])
       _ = try routing.assign(subscriptionID: user.id, profileID: id)
     }
@@ -6170,7 +6178,7 @@ final class ElarniTests: XCTestCase {
     defer { try? FileManager.default.removeItem(at: dir) }
     let routingRoot = dir.appendingPathComponent("Routing", isDirectory: true), assets = routingRoot.appendingPathComponent("Assets", isDirectory: true)
     let routes = try RoutingStore(directory: routingRoot)
-    try routes.importProvider(#"{"Name":"Legacy iOS","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:test"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#, subscriptionID: "source")
+    try routes.importProviderOn(#"{"Name":"Legacy iOS","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:test"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#, subscriptionID: "source")
     let uuidDerived = UUID().uuidString.lowercased(), uuidFull = UUID().uuidString.lowercased()
     for rev in [uuidDerived, uuidFull] {
       try FileManager.default.createDirectory(at: assets.appendingPathComponent(rev), withIntermediateDirectories: true)
@@ -6230,14 +6238,14 @@ final class ElarniTests: XCTestCase {
     try fixtureGeosite(category: "WARM", count: 1).write(to: warmDir.appendingPathComponent("Assets/\(warmSeed)/geosite.original.dat"))
     let warmRoutes = try RoutingStore(directory: warmDir); warmRoutes.publishManaged = { try warmRoutes.publish($0) }
     warmRoutes.prepareRoutingAssets = { var r = $0; r["previous"] = warmSeed; r["refresh"] = false; return try await RoutingResourceFetcher.prepareRoutingAssets(r) }
-    try warmRoutes.importProvider(#"{"Name":"Warm","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":["geosite:warm"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#, subscriptionID: "warm")
+    try warmRoutes.importProviderOn(#"{"Name":"Warm","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":["geosite:warm"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#, subscriptionID: "warm")
     try await warmRoutes.prepareAssets(subscriptionID: "warm")
 
     let server = try IOSAssetFixtureServer { _ in .file(sourceFile) }; defer { server.stop() }
     let routingDir = dir.appendingPathComponent("routing", isDirectory: true)
     let routes = try RoutingStore(directory: routingDir); routes.publishManaged = { try routes.publish($0) }
     routes.prepareRoutingAssets = { try await server.prepare($0) }
-    try routes.importProvider(#"{"Name":"Large","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":["geosite:kept"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#, subscriptionID: "source")
+    try routes.importProviderOn(#"{"Name":"Large","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":["geosite:kept"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#, subscriptionID: "source")
     try await server.approve(url: "https://fixture.invalid/geosite.dat", name: "geosite")
 
     let base = processFootprint(), sampler = FootprintPeak()
@@ -6262,7 +6270,7 @@ final class ElarniTests: XCTestCase {
     defer { server.stop() }
     routes.prepareRoutingAssets = { try await server.prepare($0) }
     let baseProfile = #"{"Name":"Cancel test","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":["geosite:test"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#
-    try routes.importProvider(baseProfile, subscriptionID: "source")
+    try routes.importProviderOn(baseProfile, subscriptionID: "source")
     try await routes.prepareAssets(subscriptionID: "source")
     let profileID = try XCTUnwrap(((routes.snapshot()["profiles"] as? [[String: Any]])?.first)?["id"] as? String)
 
@@ -6295,7 +6303,7 @@ final class ElarniTests: XCTestCase {
       }
       if !chunk.isEmpty { try h.write(contentsOf: chunk) }
     }
-    try reduceRoutes.importProvider(baseProfile.replacingOccurrences(of: "geosite:test", with: "geosite:c249999"), subscriptionID: "source")
+    try reduceRoutes.importProviderOn(baseProfile.replacingOccurrences(of: "geosite:test", with: "geosite:c249999"), subscriptionID: "source")
     var cp = try JSONSerialization.jsonObject(with: reduceRoutes.checkpoint()) as! [String: Any]
     var profiles = cp["profiles"] as! [[String: Any]]
     profiles[0]["assetRevision"] = prevHex; profiles[0]["originalAssetRevision"] = prevHex

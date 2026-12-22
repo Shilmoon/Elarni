@@ -8,6 +8,13 @@ import Security
 import ServiceManagement
 import UserNotifications
 
+extension RoutingStore {
+  /// A provider's profile behind an onadd link: its subscription uses it. Plain JSON only adds the profile.
+  func importProviderOn(_ json: String, subscriptionID: String) throws {
+    try importProvider("happ://routing/onadd/" + Data(json.utf8).base64EncodedString(), subscriptionID: subscriptionID)
+  }
+}
+
 // Exercises the registered production handler, with no OS VPN preferences,
 // subscriptions, network observers or automation timers available to the fixture.
 @main
@@ -4404,7 +4411,7 @@ struct NativeControlChecks {
     _ = try await pubStore.refresh(id: providerSubID)
     // Re-bind publishRefresh to raceController cleanly (raceController already owns pubStore).
     _ = try await raceMessenger.call("state")
-    try pubStore.routing.importProvider(pubRoutingContent, subscriptionID: providerSubID)
+    try pubStore.routing.importProviderOn(pubRoutingContent, subscriptionID: providerSubID)
     let providerProfileID = (pubStore.routing.snapshot()["assignments"] as? [String: String])?[providerSubID] ?? ""
     guard !providerProfileID.isEmpty else { throw Failure(message: "provider routing fixture") }
     _ = try await raceMessenger.call("assignRoutingProfile", arguments: ["subscriptionId": pubSubID, "profileId": providerProfileID])
@@ -5349,11 +5356,11 @@ struct NativeControlChecks {
     func rules(_ name: String, site: String = "full:example.com") -> String {
       #"{"Name":"\#(name)","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["\#(site)"]}"#
     }
-    try store.routing.importProvider(rules("Core rules"), subscriptionID: selected.subscription)
+    try store.routing.importProviderOn(rules("Core rules"), subscriptionID: selected.subscription)
     // The other subscription has a routing profile of its own that says something else, and its server another IP
     // preference than the settings give the selected one: a tunnel of its own, which the core holds behind the
     // selected server's and moves to with its rules.
-    try store.routing.importProvider(rules("Other rules", site: "full:example.org"), subscriptionID: other.subscription)
+    try store.routing.importProviderOn(rules("Other rules", site: "full:example.org"), subscriptionID: other.subscription)
     _ = try await store.setNodeIPPreference(nodeID: other.node, preference: "ipv6")
     guard Set((store.routing.snapshot()["assignments"] as! [String: String]).values).count == 2 else {
       throw Failure(message: "rules fixture: the two subscriptions share one routing profile")
@@ -7632,7 +7639,7 @@ struct NativeControlChecks {
       seeded["refresh"] = false
       return try await RoutingResourceFetcher.prepareRoutingAssets(seeded)
     }
-    try store.routing.importProvider(#"{"Name":"Asset fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:TEST"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
+    try store.routing.importProviderOn(#"{"Name":"Asset fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:TEST"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
       subscriptionID: other.subscription)
     try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
     let manager = SwitchManager(plan: Data("{}".utf8))
@@ -7679,7 +7686,7 @@ struct NativeControlChecks {
       seeded["refresh"] = false
       return try await RoutingResourceFetcher.prepareRoutingAssets(seeded)
     }
-    try store.routing.importProvider(
+    try store.routing.importProviderOn(
       #"{"Name":"Backup asset fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:TEST"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
       subscriptionID: selected.subscription
     )

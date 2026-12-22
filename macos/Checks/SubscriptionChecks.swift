@@ -4,6 +4,13 @@ import CryptoKit
 import Darwin
 import Security
 
+extension RoutingStore {
+  /// A provider's profile behind an onadd link: its subscription uses it. Plain JSON only adds the profile.
+  func importProviderOn(_ json: String, subscriptionID: String) throws {
+    try importProvider("happ://routing/onadd/" + Data(json.utf8).base64EncodedString(), subscriptionID: subscriptionID)
+  }
+}
+
 @main
 @MainActor
 struct SubscriptionChecks {
@@ -527,7 +534,7 @@ struct SubscriptionChecks {
     try check("failed routing duplicate preserves memory, disk and retry") {
       let root = directory.appendingPathComponent("duplicate-failure")
       let routes = try RoutingStore(directory: root)
-      try routes.importProvider(#"{"Name":"Original","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#,
+      try routes.importProviderOn(#"{"Name":"Original","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#,
         subscriptionID: "fixture")
       let id = (routes.snapshot()["assignments"] as! [String: String])["fixture"]!
       let original = routes.snapshot() as NSDictionary
@@ -545,7 +552,7 @@ struct SubscriptionChecks {
     try check("routing duplicate updates Name inside workingProfile and survives edit+save") {
       let root = directory.appendingPathComponent("duplicate-name")
       let routes = try RoutingStore(directory: root)
-      try routes.importProvider(#"{"Name":"Original","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["domain:ru"]}"#,
+      try routes.importProviderOn(#"{"Name":"Original","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["domain:ru"]}"#,
         subscriptionID: "fixture")
       let id = (routes.snapshot()["assignments"] as! [String: String])["fixture"]!
       let duplicated = try routes.duplicate(id: id)
@@ -599,14 +606,14 @@ struct SubscriptionChecks {
       let routes = try RoutingStore(directory: routeDirectory)
       let provider = #"{"Name":"Provider fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#
       let user = #"{"Name":"User fixture","RemoteDNSType":"DoU","RemoteDNSIP":"9.9.9.9","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#
-      try routes.importProvider(provider, subscriptionID: "chosen")
-      try routes.importProvider(provider, subscriptionID: "followed")
+      try routes.importProviderOn(provider, subscriptionID: "chosen")
+      try routes.importProviderOn(provider, subscriptionID: "followed")
       let mine = (try routes.importContent(user, selectedSubscriptionID: nil)["profiles"] as! [[String: Any]])
         .first { $0["name"] as? String == "User fixture" }!["id"] as! String
       _ = try routes.assign(subscriptionID: "chosen", profileID: mine)
       _ = try routes.assign(subscriptionID: "cleared", profileID: nil)
       for subscription in ["chosen", "followed", "cleared"] { try routes.importProvider("happ://routing/off", subscriptionID: subscription) }
-      try routes.importProvider(provider, subscriptionID: "cleared")
+      try routes.importProviderOn(provider, subscriptionID: "cleared")
       let reloaded = try RoutingStore(directory: routeDirectory)
       try expect(reloaded.snapshot()["assignments"] as? [String: String] == ["chosen": mine],
         "the provider's routing directives replaced the user's choice, or a followed subscription kept its routing")
@@ -660,7 +667,7 @@ struct SubscriptionChecks {
       let routeDirectory = directory.appendingPathComponent("routing-delete")
       let routes = try RoutingStore(directory: routeDirectory)
       let content = #"{"Name":"Delete fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#
-      try routes.importProvider(content, subscriptionID: "first")
+      try routes.importProviderOn(content, subscriptionID: "first")
       let id = (routes.snapshot()["assignments"] as! [String: String])["first"]!
       _ = try routes.assign(subscriptionID: "second", profileID: id)
       let duplicated = try routes.duplicate(id: id)
@@ -942,7 +949,7 @@ struct SubscriptionChecks {
     }
     try check("a managed list deadline written while the clock ran ahead is due now, one within its jitter is not") {
       let routes = try RoutingStore(directory: directory.appendingPathComponent("managed-clock"))
-      try routes.importProvider(#"{"Name":"Managed fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#,
+      try routes.importProviderOn(#"{"Name":"Managed fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#,
         subscriptionID: "managed")
       routes.now = { clockNow }
       @MainActor func restore(_ schedules: [String: [String: Any]]) throws {
@@ -1103,10 +1110,30 @@ struct SubscriptionChecks {
         let want = Dictionary(uniqueKeysWithValues: (entry["kept"] as! [String]).map { ($0, downloads[$0]!) })
         try expect(kept == want, "\(name): kept \(kept)")
       }
+      let assignments = fixture["assignments"] as! [[String: Any]]
+      try expect(assignments.count == 9, "routing_import fixture: \(assignments.count) assignments")
+      let json = String(decoding: try JSONSerialization.data(withJSONObject: fixture["profile"]!), as: UTF8.self)
+      for (index, entry) in assignments.enumerated() {
+        let name = entry["name"] as! String
+        let routes = try RoutingStore(directory: directory.appendingPathComponent("routing-assignment-\(index)"))
+        for step in entry["steps"] as! [String] {
+          switch step {
+          case "clear": _ = try routes.assign(subscriptionID: "sub-1", profileID: nil)
+          case "json": try routes.importProvider(json, subscriptionID: "sub-1")
+          case "off": try routes.importProvider("happ://routing/off", subscriptionID: "sub-1")
+          default:
+            try routes.importProvider("happ://routing/\(step)/" + Data(json.utf8).base64EncodedString(), subscriptionID: "sub-1")
+          }
+        }
+        let own = (routes.snapshot()["profiles"] as! [[String: Any]]).map { $0["id"] as! String }
+        try expect(own.count == 1, "\(name): \(own.count) profiles")
+        let used = (routes.snapshot()["assignments"] as! [String: String])["sub-1"]
+        try expect(used == (entry["assigned"] as! Bool ? own[0] : nil), "\(name): the subscription uses \(used ?? "no profile")")
+      }
     }
     try check("Connect downloads the lists the selected profile never downloaded, unless they wait for approval") {
       let routes = try RoutingStore(directory: directory.appendingPathComponent("managed-missing"))
-      try routes.importProvider(#"{"Name":"Managed fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#,
+      try routes.importProviderOn(#"{"Name":"Managed fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#,
         subscriptionID: "managed")
       routes.now = { clockNow }
       var checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
@@ -1689,7 +1716,7 @@ struct SubscriptionChecks {
   static func routingRefreshChecks(directory: URL) throws -> Int {
     let routes = try RoutingStore(directory: directory)
     let content = #"{"Name":"Stable routing","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"],"Geoipurl":"https://fixture.invalid/geoip.dat","Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#
-    try routes.importProvider(content, subscriptionID: "source")
+    try routes.importProviderOn(content, subscriptionID: "source")
     var checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
     var profiles = checkpoint["profiles"] as! [[String: Any]]
     profiles[0]["assetRevision"] = UUID().uuidString.lowercased()
@@ -1736,11 +1763,11 @@ struct SubscriptionChecks {
     func content(_ name: String, site: String = "full:example.com", geosite: String = "https://fixture.invalid/geosite.dat") -> String {
       #"{"Name":"\#(name)","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["\#(site)"],"Geositeurl":"\#(geosite)"}"#
     }
-    try routes.importProvider(content("First"), subscriptionID: "one")
-    try routes.importProvider(content("Second"), subscriptionID: "two")
-    try routes.importProvider(content("Other rules", site: "full:example.org"), subscriptionID: "three")
-    try routes.importProvider(content("Other files", geosite: "https://fixture.invalid/other.dat"), subscriptionID: "four")
-    try routes.importProvider(content("Not downloaded"), subscriptionID: "five")
+    try routes.importProviderOn(content("First"), subscriptionID: "one")
+    try routes.importProviderOn(content("Second"), subscriptionID: "two")
+    try routes.importProviderOn(content("Other rules", site: "full:example.org"), subscriptionID: "three")
+    try routes.importProviderOn(content("Other files", geosite: "https://fixture.invalid/other.dat"), subscriptionID: "four")
+    try routes.importProviderOn(content("Not downloaded"), subscriptionID: "five")
     // Each profile's geofiles are its own download.
     var checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
     var profiles = checkpoint["profiles"] as! [[String: Any]]
@@ -1754,8 +1781,8 @@ struct SubscriptionChecks {
     try routes.restore(JSONSerialization.data(withJSONObject: checkpoint))
     // A backup under other rules is held as its own tunnel, and the core reads the selected server's geofiles for it:
     // its rules must find there what they find in its own profile's.
-    try routes.importProvider(content("Names a list", site: "geosite:missing"), subscriptionID: "six")
-    try routes.importProvider(content("Names it too", site: "geosite:missing\",\"full:example.net"), subscriptionID: "seven")
+    try routes.importProviderOn(content("Names a list", site: "geosite:missing"), subscriptionID: "six")
+    try routes.importProviderOn(content("Names it too", site: "geosite:missing\",\"full:example.net"), subscriptionID: "seven")
     checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
     profiles = checkpoint["profiles"] as! [[String: Any]]
     for index in profiles.indices where ["six", "seven"].contains(profiles[index]["providerSubscriptionID"] as? String) {
@@ -1821,7 +1848,7 @@ struct SubscriptionChecks {
     }
     func record() -> [String: Any] { (routes.snapshot()["profiles"] as! [[String: Any]])[0] }
     for chunked in [true, false] {
-      try routes.importProvider(profile(#""DirectSites":["geosite:missing"],"BlockSites":["geosite:missing@ads"],"DomesticDNSDomains":["geosite:missing"],"ProxySites":["geosite:test"]"#,
+      try routes.importProviderOn(profile(#""DirectSites":["geosite:missing"],"BlockSites":["geosite:missing@ads"],"DomesticDNSDomains":["geosite:missing"],"ProxySites":["geosite:test"]"#,
         chunked: chunked), subscriptionID: "source")
       try await routes.prepareAssets(subscriptionID: "source")
       try expect(record()["geofileStatus"] as? String == "ready" && record()["skippedGeodata"] as? [String] == ["geosite:missing"],
@@ -1860,8 +1887,8 @@ struct SubscriptionChecks {
     shared.prepareRoutingAssets = { try await sharedServer.prepare($0) }
     shared.publishManaged = { try shared.publish($0) }
     func named(_ name: String, _ rules: String) -> String { profile(rules, chunked: true).replacingOccurrences(of: "Missing codes", with: name) }
-    try shared.importProvider(named("One", #""ProxySites":["geosite:test"]"#), subscriptionID: "one")
-    try shared.importProvider(named("Two", #""ProxySites":["geosite:other"],"DirectSites":["geosite:gone"]"#), subscriptionID: "two")
+    try shared.importProviderOn(named("One", #""ProxySites":["geosite:test"]"#), subscriptionID: "one")
+    try shared.importProviderOn(named("Two", #""ProxySites":["geosite:other"],"DirectSites":["geosite:gone"]"#), subscriptionID: "two")
     func files(_ subscription: String) throws -> Data {
       try Data(contentsOf: directory.appendingPathComponent("shared/Assets/\(try shared.runtimeRevision(subscriptionID: subscription)!.assetRevision!)/geosite.dat"))
     }
@@ -1949,7 +1976,7 @@ struct SubscriptionChecks {
       let routes = try RoutingStore(directory: directory.appendingPathComponent(name))
       routes.prepareRoutingAssets = { try await largeServer.prepare($0) }
       routes.publishManaged = { try routes.publish($0) }
-      try routes.importProvider(#"{"Name":"Large geofile","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":[\#(sites)],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"\#(chunked)"}"#,
+      try routes.importProviderOn(#"{"Name":"Large geofile","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":[\#(sites)],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"\#(chunked)"}"#,
         subscriptionID: "source")
       if name == "reduced" || name == "unused" {
         try await routes.prepareAssets(subscriptionID: "source")
@@ -1993,7 +2020,7 @@ struct SubscriptionChecks {
         routes.serverConfigs = { ids in ids == ["source"] ? servers : [] }
         routes.serverRefs = { ids in ids == ["source"] ? ["server"] : [] }
         let sites = inServer ? #""geosite:test""# : #""geosite:test","\#(selector)""#
-        try routes.importProvider(#"{"Name":"External codes","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":[\#(sites)],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
+        try routes.importProviderOn(#"{"Name":"External codes","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":[\#(sites)],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
           subscriptionID: "source")
         try await routes.prepareAssets(subscriptionID: "source")
         let status = (routes.snapshot()["profiles"] as! [[String: Any]])[0]["reductionStatus"] as? String ?? ""
@@ -2013,7 +2040,7 @@ struct SubscriptionChecks {
       let servers: [Any] = [["routing": ["rules": [["ip": [selector], "outboundTag": "direct"]]]]]
       routes.serverConfigs = { ids in ids == ["source"] ? servers : [] }
       routes.serverRefs = { ids in ids == ["source"] ? ["server"] : [] }
-      try routes.importProvider(#"{"Name":"Negated codes","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxyIp":["geoip:us"],"Geoipurl":"https://fixture.invalid/geoip.dat","UseChunkFiles":"true"}"#,
+      try routes.importProviderOn(#"{"Name":"Negated codes","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxyIp":["geoip:us"],"Geoipurl":"https://fixture.invalid/geoip.dat","UseChunkFiles":"true"}"#,
         subscriptionID: "source")
       do {
         try await routes.prepareAssets(subscriptionID: "source")
@@ -2054,7 +2081,7 @@ struct SubscriptionChecks {
       publications += 1
       try routes.publish(candidate)
     }
-    try routes.importProvider(content, subscriptionID: "source")
+    try routes.importProviderOn(content, subscriptionID: "source")
     try await routes.prepareAssets(subscriptionID: "source")
     let original = try routes.runtimeRevision(subscriptionID: "source")!
     let originalRuntime = try Data(contentsOf: directory.appendingPathComponent("Assets/\(original.assetRevision!)/geosite.dat"))
@@ -2091,7 +2118,7 @@ struct SubscriptionChecks {
     defer { condServer.stop() }
     conditional.prepareRoutingAssets = { try await condServer.prepare($0) }
     conditional.publishManaged = { try conditional.publish($0) }
-    try conditional.importProvider(content, subscriptionID: "source")
+    try conditional.importProviderOn(content, subscriptionID: "source")
     try await conditional.prepareAssets(subscriptionID: "source")
     let conditionalID = (conditional.snapshot()["profiles"] as! [[String: Any]])[0]["id"] as! String
     let stored = try conditional.runtimeRevision(subscriptionID: "source")!
@@ -2135,7 +2162,7 @@ struct SubscriptionChecks {
     let split = try RoutingStore(directory: directory.appendingPathComponent("single-file-url"))
     split.prepareRoutingAssets = { try await splitServer.prepare($0) }; split.publishManaged = { try split.publish($0) }
     let splitCfg: (String) -> String = { #"{"Name":"Split","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:TEST"],"ProxyIp":["geoip:US"],"Geoipurl":"\#($0)","Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"# }
-    try split.importProvider(splitCfg("https://fixture.invalid/ip-a.dat"), subscriptionID: "source")
+    try split.importProviderOn(splitCfg("https://fixture.invalid/ip-a.dat"), subscriptionID: "source")
     try await split.prepareAssets(subscriptionID: "source")
     let splitID = (split.snapshot()["profiles"] as! [[String: Any]])[0]["id"] as! String
     _ = try split.update(id: splitID, content: splitCfg("https://fixture.invalid/ip-b.dat"))
@@ -2154,7 +2181,7 @@ struct SubscriptionChecks {
       return try await assetServer.prepare(request)
     }
     retried.publishManaged = { try retried.publish($0) }
-    try retried.importProvider(content, subscriptionID: "source")
+    try retried.importProviderOn(content, subscriptionID: "source")
     let retriedID = (retried.snapshot()["profiles"] as! [[String: Any]])[0]["id"] as! String
     func retriedStatus() -> String? { (retried.snapshot()["profiles"] as! [[String: Any]])[0]["geofileStatus"] as? String }
     func failedRefresh(force: Bool) async throws {
@@ -2315,7 +2342,7 @@ struct SubscriptionChecks {
     defer { restoreServer.stop() }
     let initialRoutes = try RoutingStore(directory: restoredDir)
     initialRoutes.prepareRoutingAssets = { try await restoreServer.prepare($0) }
-    try initialRoutes.importProvider(
+    try initialRoutes.importProviderOn(
       #"{"Name":"Restored routing","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:ALPHA"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
       subscriptionID: "source"
     )
@@ -2363,7 +2390,7 @@ struct SubscriptionChecks {
       if shouldFail { throw SubscriptionError.fetchFailed }
       return try await restoreServer.prepare(req)
     }
-    try retryRoutes.importProvider(
+    try retryRoutes.importProviderOn(
       #"{"Name":"Failed initial","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:ALPHA"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
       subscriptionID: "source"
     )
@@ -2397,7 +2424,7 @@ struct SubscriptionChecks {
       try await withCheckedThrowingContinuation { joinGate = $0 }
       return try await restoreServer.prepare(req)
     }
-    try joinRoutes.importProvider(
+    try joinRoutes.importProviderOn(
       #"{"Name":"Joined refresh","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:ALPHA"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
       subscriptionID: "source"
     )
@@ -2436,7 +2463,7 @@ struct SubscriptionChecks {
     routes.publishManaged = { try routes.publish($0) }
     routes.prepareRoutingAssets = { try await server.prepare($0) }
     let baseProfile = #"{"Name":"Legacy migration","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:test"],"Geositeurl":"\#(geoURL)","UseChunkFiles":"true"}"#
-    try routes.importProvider(baseProfile, subscriptionID: "source")
+    try routes.importProviderOn(baseProfile, subscriptionID: "source")
 
     // 1. Legacy UUID two-directory fixture: profileMap resolves legacy original and reclaimUnusedFiles keeps both.
     let uuidDerived = UUID().uuidString.lowercased(), uuidFull = UUID().uuidString.lowercased(), uuidStale = UUID().uuidString.lowercased()
@@ -2496,7 +2523,7 @@ struct SubscriptionChecks {
 
     // 4. Legacy reductionStatus strings normalize to canonical enum values on decode.
     let statusRoutes = try RoutingStore(directory: directory.appendingPathComponent("legacy-status"))
-    for idx in 0..<4 { try statusRoutes.importProvider(baseProfile.replacingOccurrences(of: "Legacy migration", with: "Status \(idx)"), subscriptionID: "sub-\(idx)") }
+    for idx in 0..<4 { try statusRoutes.importProviderOn(baseProfile.replacingOccurrences(of: "Legacy migration", with: "Status \(idx)"), subscriptionID: "sub-\(idx)") }
     var statusCP = try JSONSerialization.jsonObject(with: statusRoutes.checkpoint()) as! [String: Any], statusProfiles = statusCP["profiles"] as! [[String: Any]]
     statusProfiles[0]["reductionStatus"] = "reduced"; statusProfiles[1]["reductionStatus"] = "Using complete files: reduction could not preserve every reference."
     statusProfiles[2]["reductionStatus"] = "Awaiting routing data update."; statusProfiles[3].removeValue(forKey: "reductionStatus")
@@ -2523,7 +2550,7 @@ struct SubscriptionChecks {
     let requestStarted = DispatchSemaphore(value: 0), releaseResponse = DispatchSemaphore(value: 0)
     let raceServer = try AssetFixtureServer { _, _ in .gate(onRequest: { requestStarted.signal() }, wait: releaseResponse, reply: .ok(fullData)) }
     defer { raceServer.stop() }
-    try raceRoutes.importProvider(baseProfile.replacingOccurrences(of: geoURL, with: "http://127.0.0.1:\(raceServer.port)/geosite.dat"), subscriptionID: "source")
+    try raceRoutes.importProviderOn(baseProfile.replacingOccurrences(of: geoURL, with: "http://127.0.0.1:\(raceServer.port)/geosite.dat"), subscriptionID: "source")
     var reservedRev = ""
     raceRoutes.prepareRoutingAssets = { req in reservedRev = req["revision"] as? String ?? ""; return try await raceServer.prepare(req) }
     let staleHex = String(repeating: "f", count: 64)
@@ -3509,7 +3536,7 @@ struct SubscriptionChecks {
     _ = try await store.refresh(id: first)
     _ = try await store.refresh(id: second)
     let route = #"{"Name":"Provider route","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#
-    try store.routing.importProvider(route, subscriptionID: first)
+    try store.routing.importProviderOn(route, subscriptionID: first)
     let routeID = (store.routing.snapshot()["assignments"] as! [String: String])[first]!
     let copies = try store.routing.duplicate(id: routeID)["profiles"] as! [[String: Any]]
     let independent = copies.first { $0["id"] as? String != routeID }!["id"] as! String
@@ -3576,7 +3603,7 @@ struct SubscriptionChecks {
     try expect(nodes().count >= 2 && current(), "a server without routes has another revision than earlier builds gave it")
     let route = #"{"Name":"Provider route","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#
     let firstBefore = revision(first), secondBefore = revision(second)
-    try store.routing.importProvider(route, subscriptionID: first)
+    try store.routing.importProviderOn(route, subscriptionID: first)
     try expect(try store.routing.previewRoutes(subscriptionID: first) != nil && current(),
       "a server with routes has another revision than earlier builds gave it")
     try expect(revision(first) != firstBefore && revision(second) == secondBefore,
@@ -3666,7 +3693,7 @@ struct SubscriptionChecks {
   static func reclamationChecks(directory: URL) throws -> Int {
     let routes = try RoutingStore(directory: directory)
     let content = #"{"Name":"Retained route","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#
-    try routes.importProvider(content, subscriptionID: "source")
+    try routes.importProviderOn(content, subscriptionID: "source")
     let current = try routes.runtimeRevision(subscriptionID: "source")!
     let assets = directory.appendingPathComponent("Assets"), revisions = directory.appendingPathComponent("Revisions")
     let assetNames = (0..<4).map { _ in UUID().uuidString.lowercased() }
