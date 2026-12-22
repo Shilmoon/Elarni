@@ -1217,58 +1217,40 @@ fn policy_explain_parity_fixture() -> Value {
     let work_shared_tag = main_manifest.groups[g_work_slot].members[0].tag.clone();
     assert_eq!(media_shared_tag, work_shared_tag);
 
-    let snapshot_initial = json!({
-        "version": 1,
-        "revision": 1,
-        "policySequence": 1,
-        "routeGeneration": 1,
-        "groups": [
-            {
-                "groupId": "g-media", "generation": 1, "state": "ready", "activeMemberId": "m-shared",
-                "members": [
-                    {"memberId": "m-a", "state": "available"},
-                    {"memberId": "m-shared", "state": "active"},
-                ],
-            },
-            {
-                "groupId": "g-work", "generation": 1, "state": "ready", "activeMemberId": "w-shared",
-                "members": [
-                    {"memberId": "w-shared", "state": "active"},
-                    {"memberId": "w-c", "state": "available"},
-                ],
-            },
-            {
-                "groupId": "g-blocked", "generation": 1, "state": "blocked",
-                "members": [{"memberId": "b-c", "state": "unavailable", "reason": "unresolved"}],
-            },
-        ],
-    });
-    let snapshot_switched = json!({
-        "version": 1,
-        "revision": 1,
-        "policySequence": 2,
-        "routeGeneration": 2,
-        "groups": [
-            {
-                "groupId": "g-media", "generation": 2, "state": "ready", "activeMemberId": "m-a",
-                "members": [
-                    {"memberId": "m-a", "state": "active"},
-                    {"memberId": "m-shared", "state": "available"},
-                ],
-            },
-            {
-                "groupId": "g-work", "generation": 1, "state": "ready", "activeMemberId": "w-shared",
-                "members": [
-                    {"memberId": "w-shared", "state": "active"},
-                    {"memberId": "w-c", "state": "available"},
-                ],
-            },
-            {
-                "groupId": "g-blocked", "generation": 1, "state": "blocked",
-                "members": [{"memberId": "b-c", "state": "unavailable", "reason": "unresolved"}],
-            },
-        ],
-    });
+    // The live status as `policyLiveStatus` names it.
+    let snapshot = |sequence: u64, media_generation: u64, media_a: &str, media_shared: &str| {
+        let active = if media_a == "active" {
+            "m-a"
+        } else {
+            "m-shared"
+        };
+        json!({
+            "revision": 1,
+            "policySequence": sequence,
+            "groups": [
+                {
+                    "groupId": "g-media", "generation": media_generation, "state": "ready", "activeMemberId": active,
+                    "members": [
+                        {"memberId": "m-a", "server": s_member_a, "state": media_a},
+                        {"memberId": "m-shared", "server": s_shared, "state": media_shared},
+                    ],
+                },
+                {
+                    "groupId": "g-work", "generation": 1, "state": "ready", "activeMemberId": "w-shared",
+                    "members": [
+                        {"memberId": "w-shared", "server": s_shared, "state": "active"},
+                        {"memberId": "w-c", "server": s_member_c, "state": "available"},
+                    ],
+                },
+                {
+                    "groupId": "g-blocked", "generation": 1, "state": "blocked",
+                    "members": [{"memberId": "b-c", "server": s_member_c, "state": "unavailable", "reason": "unresolved"}],
+                },
+            ],
+        })
+    };
+    let snapshot_initial = snapshot(1, 1, "available", "active");
+    let snapshot_switched = snapshot(2, 2, "active", "available");
 
     let map_choice_to_tag = |check: &Value| -> String {
         let decision = &check["decision"];
