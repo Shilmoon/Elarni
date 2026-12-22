@@ -544,12 +544,11 @@ final class RoutingExplainCache {
     if state == .invalid { counts[key.profile] = .some(nil) }
   }
 
-  func loadPolicy(_ key: PolicyKey, profileJSON: String, payload: () -> [String: Any]) async {
+  func loadPolicy(_ key: PolicyKey, profileJSON: String, payload: () throws -> [String: Any]) async {
     if let known = policyOverviews[key], known != .failed { return }
     policyOverviews[key] = .loading
-    let builtPayload = payload()
     let state: PolicyOverviewState
-    do { state = .ready(try await RoutingExplain.policyOverview(builtPayload)) }
+    do { state = .ready(try await RoutingExplain.policyOverview(try payload())) }
     catch RoutingExplain.Failure.invalidRouting { state = .invalid }
     catch RoutingExplain.Failure.unsupportedVersion { state = .unsupportedVersion }
     catch is CancellationError { policyOverviews[key] = nil; return }

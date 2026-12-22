@@ -158,7 +158,7 @@ struct RoutingView: View {
     .task(id: overviewKey) {
       if let overviewKey, let active {
         await cache.loadPolicy(overviewKey, profileJSON: active.json) {
-          model.policyOverviewPayload(profile: active, isViewedOnly: viewing)
+          try model.policyOverviewPayload(profile: active, isViewedOnly: viewing)
         }
       }
     }

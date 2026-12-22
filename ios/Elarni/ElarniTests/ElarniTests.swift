@@ -13713,6 +13713,36 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(sessionBSelectCalls, 1, "replayed session B request must hit cache without re-dispatching")
   }
 
+  /// Without its servers a catalog's rules would all read as usable: a Keychain that cannot be read fails the
+  /// explanation, and the next one asks again.
+  @MainActor
+  func testAnUnreadableKeychainFailsTheRoutingExplanation() async throws {
+    let fixture = try CatalogFixture()
+    defer { fixture.remove() }
+    let suite = "ios-explain-keychain-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let model = IOSAppModel(storageDirectory: fixture.directory, userDefaults: defaults, watchesNetworkPath: false,
+                            policyGroupsEnabled: true, secretAccess: fixture.access())
+    await model.start()
+    let store = try XCTUnwrap(model.store)
+    let chained = #"{"remarks":"Chained","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.21","port":443,"users":[{"id":"11111111-1111-4000-8000-000000000021","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"chained.example.invalid"},"sockopt":{"dialerProxy":"hop"}}},{"tag":"hop","protocol":"trojan","settings":{"servers":[{"address":"198.51.100.22","port":443,"password":"hop"}]},"streamSettings":{"network":"tcp","security":"tls"}}]}"#
+    let id = try await store.registerProfiles(chained)
+    _ = try await store.refresh(id: id)
+    let profileID = try store.routing.create(#"{"Name":"Locked","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#)
+    model.reload()
+    let profile = try XCTUnwrap(model.routingProfiles.first { $0.id == profileID })
+
+    fixture.locked = true
+    do {
+      _ = try await model.loadPolicyOverview(profile: profile, isViewedOnly: true)
+      XCTFail("a catalog that cannot be read was explained")
+    } catch SubscriptionError.keychainFailure {}
+    fixture.locked = false
+    let catalog = try model.policyOverviewPayload(profile: profile, isViewedOnly: true)["catalog"] as? [String: Any]
+    XCTAssertEqual((catalog?["servers"] as? [[String: Any]])?.map { $0["eligibility"] as? String }, ["chained"])
+  }
+
   /// Round 1 Findings 7 & 8:
   /// - `policyOverviewCacheKey` computes cheaply from scalars without rebuilding explain catalog or reading Keychain,
   ///   and `policyOverviewPayload` memoizes server metadata per `(catalogRevision, coordinatedRevision)`.
@@ -13770,13 +13800,13 @@ final class ElarniTests: XCTestCase {
     XCTAssertNotEqual(key1, model.policyOverviewCacheKey(profile: profile, isViewedOnly: true))
 
     // Calling `policyOverviewPayload` twice at the same revision hits the memoized catalog (exactly 1 build).
-    _ = model.policyOverviewPayload(profile: profile, isViewedOnly: false)
+    _ = try model.policyOverviewPayload(profile: profile, isViewedOnly: false)
     XCTAssertEqual(model.explainCatalogBuildCount, buildsBeforeKey + 1)
-    _ = model.policyOverviewPayload(profile: profile, isViewedOnly: false)
+    _ = try model.policyOverviewPayload(profile: profile, isViewedOnly: false)
     XCTAssertEqual(model.explainCatalogBuildCount, buildsBeforeKey + 1)
     // Reloading invalidates cache so next payload rebuilds once.
     model.reload()
-    _ = model.policyOverviewPayload(profile: profile, isViewedOnly: false)
+    _ = try model.policyOverviewPayload(profile: profile, isViewedOnly: false)
     XCTAssertEqual(model.explainCatalogBuildCount, buildsBeforeKey + 2)
 
     // Finding 8: `policyReplayCatalogRevisions` is bounded FIFO to `PolicySelectionReplayCache.maxEntries` (256).
@@ -15305,9 +15335,9 @@ private final class CatalogFixture {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
   }
   func remove() { try? FileManager.default.removeItem(at: directory) }
-  func store(policyGroupsEnabled: Bool = false, releaseCheckpoint: ApplePolicyReleaseCheckpoint? = nil) throws -> SubscriptionStore {
+  func access() -> SubscriptionSecretAccess {
     func account(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as? String ?? "" }
-    let access = SubscriptionSecretAccess(
+    return SubscriptionSecretAccess(
       add: { [self] query, _ in
         if locked { return errSecInteractionNotAllowed }
         let key = account(query)
@@ -15329,8 +15359,10 @@ private final class CatalogFixture {
         if locked { return errSecInteractionNotAllowed }
         return secrets.removeValue(forKey: account(query)) == nil ? errSecItemNotFound : errSecSuccess
       }, accessGroup: { "fixture.ios.shared" })
+  }
+  func store(policyGroupsEnabled: Bool = false, releaseCheckpoint: ApplePolicyReleaseCheckpoint? = nil) throws -> SubscriptionStore {
     let routing = try RoutingStore(directory: directory.appendingPathComponent("Routing"))
-    let store = try SubscriptionStore(directory: directory, routing: routing, secretAccess: access, policyGroupsEnabled: policyGroupsEnabled, releaseCheckpoint: releaseCheckpoint)
+    let store = try SubscriptionStore(directory: directory, routing: routing, secretAccess: access(), policyGroupsEnabled: policyGroupsEnabled, releaseCheckpoint: releaseCheckpoint)
     store.publishRefresh = { [weak store] candidate in
       guard let store else { throw SubscriptionError.invalidState }
       _ = try store.beginPublication(candidate)

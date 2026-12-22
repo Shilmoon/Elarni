@@ -480,6 +480,11 @@ final class SubscriptionStore {
     routing.onRevisionCommitted = { [weak self] rev in
       try self?.syncCoordinatedRevisionFromRouting(rev)
     }
+    // The servers that rules and groups name: the first snapshot already says when the secret of one is gone.
+    let named = routing.policyServers
+    _ = try? policyFacts(of: policyNodes(in: catalog).filter {
+      named.contains(PolicyServerRef(subscriptionId: $0.record.id, nodeId: $0.node.id))
+    }.map(\.node))
   }
 
   private func syncCoordinatedRevisionFromRouting(_ rev: UInt64) throws {
@@ -2118,6 +2123,8 @@ final class SubscriptionStore {
   private var revisions: [String: (key: String, value: String)] = [:]
   /// Facts of servers whose record holds none, by secret: a changed config always gets a new one.
   private var olderNodeFacts: [String: PolicyNodeFacts] = [:]
+  /// Secrets the Keychain was found to have lost, so that a snapshot names their servers without asking it.
+  private var lostSecrets: Set<String> = []
 
   func recordSuccess(nodeID: String, revision: String, session: String? = nil) throws {
     guard try configurationRevision(nodeID: nodeID) == revision else { return }
@@ -4148,6 +4155,7 @@ final class SubscriptionStore {
       "notices": record.notices ?? [],
       "nodes": record.nodes.map { node in
         let revision = scope.flatMap { try? nodeRevision(node, scope: $0) }
+        let eligibility = lostSecrets.contains(node.outboundRef) ? "ineligible" : knownFacts(node)?.eligibility
         return [
           "id": node.id,
           "name": node.displayName,
@@ -4157,7 +4165,7 @@ final class SubscriptionStore {
           "format": node.format ?? "xrayOutbound",
           "serverRouting": node.serverRouting ?? (node.protocolName == "Xray profile"),
           "ipPreference": node.ipPreference as Any? ?? NSNull(),
-          "eligibility": knownFacts(node)?.eligibility ?? NSNull(),
+          "eligibility": eligibility as Any? ?? NSNull(),
           "groups": (node.groups ?? []).map { group in
             var item: [String: Any] = ["name": group.name, "options": group.options]
             if let selected = group.selected { item["selected"] = selected }
@@ -4307,7 +4315,10 @@ final class SubscriptionStore {
     for (node, facts) in zip(asked, try requestNodeFacts(asked.map { ($0.format, $0.config) })) {
       olderNodeFacts[node.ref] = facts
     }
-    return try nodes.map { try hasSecret(ref: $0.outboundRef) ? knownFacts($0) : nil }
+    return try nodes.map { node in
+      guard try hasSecret(ref: node.outboundRef) else { lostSecrets.insert(node.outboundRef); return nil }
+      return knownFacts(node)
+    }
   }
 
   private func policyNodes(in catalog: SubscriptionCatalog) -> [(record: SubscriptionRecord, node: SubscriptionNode, hidden: Bool)] {

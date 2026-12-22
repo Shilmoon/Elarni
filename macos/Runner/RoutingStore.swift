@@ -567,6 +567,11 @@ final class RoutingStore {
 
   func policyBindingsSnapshot() -> [TrackedPolicyBinding] { catalog.policyBindings ?? [] }
 
+  /// The servers that saved rules and groups name.
+  var policyServers: Set<PolicyServerRef> {
+    Set(catalog.profiles.flatMap { $0.policy?.referencedServers ?? [] } + policyGroupsSnapshot().flatMap { $0.members.map(\.server) })
+  }
+
   struct PolicyRepairSummary {
     let pendingIdentityChanges: Int
     let pendingIdentityChangeDetails: [[String: Any]]
