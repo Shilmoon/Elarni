@@ -83,31 +83,6 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         private fun pointer(root: JSONObject, path: String): Any? = path.split('/').drop(1).fold<String, Any?>(root) { node, key ->
             when (node) { is JSONObject -> node.opt(key); is JSONArray -> key.toIntOrNull()?.let(node::opt); else -> null }
         }
-        private val perAppOutboundTag = Regex("^elarni[0-9]*-app-[0-9a-f]+(-[0-9]+)?$")
-        /** Outbound tags of servers or proxies that only per-app routing uses (`lib/desktop_catalog.dart`). */
-        fun perAppOnlyOutboundTags(config: JSONObject): Set<String> {
-            val rules = config.optJSONObject("routing")?.optJSONArray("rules") ?: return emptySet()
-            val tags = HashSet<String>()
-            for (index in 0 until rules.length()) {
-                val rule = rules.optJSONObject(index) ?: continue
-                val ruleTag = rule.opt("ruleTag") as? String ?: continue
-                val tag = rule.opt("outboundTag") as? String ?: continue
-                if (ruleTag.startsWith("elarni-per-app-listed-") && perAppOutboundTag.matches(tag)) tags.add(tag)
-            }
-            return tags
-        }
-        /** Whether one of [unavailable] ("/outbounds/<index>/…") of a compiled [config] belongs to a server or
-         *  proxy that only per-app routing uses (`lib/desktop_catalog.dart`). */
-        fun perAppOnlyEndpoint(config: JSONObject, unavailable: Iterable<String>): Boolean {
-            val outbounds = config.optJSONArray("outbounds") ?: return false
-            val tags = perAppOnlyOutboundTags(config)
-            if (tags.isEmpty()) return false
-            return unavailable.any { path ->
-                val parts = path.split('/')
-                val index = if (parts.size > 2 && parts[0].isEmpty() && parts[1] == "outbounds") parts[2].toIntOrNull() else null
-                index != null && index in 0 until outbounds.length() && (outbounds.optJSONObject(index)?.opt("tag") as? String) in tags
-            }
-        }
         private fun sessionCredentials(): JSONObject {
             val random = java.security.SecureRandom()
             fun token() = ByteArray(16).also(random::nextBytes).joinToString("") { "%02x".format(it) }
@@ -155,131 +130,18 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             "forceipv4v6", "forceipv6v4", "useipv4v6", "useipv6v4",
         )
 
-        internal fun policyGroupOwnerNodeId(endpoint: JSONObject, compiled: Catalog.CompiledTunnel): String? {
-            val slots = compiled.slotMap ?: return null
-            val memberSlots = endpoint.objects("memberSlots")
-            if (memberSlots.isNotEmpty()) {
-                val first = memberSlots.first()
-                slots.serverFor(first.optInt("group", -1), first.optInt("member", -1))?.let { return it.second }
+        /** The settings an [endpoint] of server [id]'s tunnel is reached by: those of the backup whose outbound it is of
+         *  ([standby]). The address family of a policy's server stands in its config; an app's server takes the app's setting
+         *  unless its own config names one. */
+        internal fun endpointSettings(catalog: Catalog, id: String, endpoint: JSONObject, standby: Map<String, String>,
+            settings: JSONObject = catalog.settings): JSONObject {
+            fun preferring(preference: String) = settings.copy().put("profilePreferredIP", preference)
+            return when (endpoint.string("ownerKind")) {
+                "policyFixed", "policyGroup" -> preferring("automatic")
+                "perApp" -> if (endpoint.string("domainStrategy").lowercase() in explicitIpStrategies) preferring("automatic") else settings
+                // A copy: a snapshot's settings are read once for all its readers.
+                else -> catalog.node(standby[endpoint.string("outboundTag")] ?: id).string("ipPreference").let { if (it.isEmpty()) settings else preferring(it) }
             }
-            val tag = endpoint.string("outboundTag")
-            val owners = compiled.policyManifest?.objects("owners").orEmpty()
-            owners.firstOrNull { it.string("tag") == tag }?.let { own ->
-                slots.serverFor(own.optInt("group", -1), own.optInt("member", -1))?.let { return it.second }
-            }
-            return null
-        }
-
-        internal fun policyFixedOwnerNodeId(endpoint: JSONObject, compiled: Catalog.CompiledTunnel): String? {
-            val slots = compiled.slotMap ?: return null
-            if (slots.fixedRuleServersByIndex.isEmpty() && slots.backupFixedRuleServers.isEmpty()) return null
-            val tag = endpoint.string("outboundTag").ifEmpty { Automation.endpointOutbound(compiled.config, endpoint).orEmpty() }
-            if (tag.isEmpty()) return null
-            val prefix = "elarni-policy-fixed-rule-"
-            fun findOwnerInRules(rules: JSONArray?, byIndex: Map<Int, Pair<String, String>>): String? {
-                if (rules == null || byIndex.isEmpty()) return null
-                for (i in 0 until rules.length()) {
-                    val rule = rules.optJSONObject(i) ?: continue
-                    if (rule.string("outboundTag") != tag) continue
-                    val ruleTag = rule.string("ruleTag")
-                    if (!ruleTag.startsWith(prefix)) continue
-                    val idx = ruleTag.removePrefix(prefix).substringBefore('-').toIntOrNull() ?: continue
-                    byIndex[idx]?.second?.let { return it }
-                }
-                return null
-            }
-            findOwnerInRules(
-                compiled.config.optJSONObject("routing")?.optJSONArray("rules"),
-                slots.fixedRuleServersByIndex,
-            )?.let { return it }
-            if (slots.backupFixedRuleServers.isNotEmpty()) {
-                val setNameToCandidate = LinkedHashMap<String, Int>()
-                val memberTagToCandidate = LinkedHashMap<String, Int>()
-                compiled.failover?.objects("members").orEmpty().forEach { member ->
-                    if (!member.has("candidate") || member.isNull("candidate")) return@forEach
-                    val candIdx = member.optInt("candidate", -1)
-                    if (candIdx < 0) return@forEach
-                    val setName = member.string("set")
-                    if (setName.isNotEmpty()) setNameToCandidate.putIfAbsent(setName, candIdx)
-                    val mTag = member.string("tag")
-                    if (mTag.isNotEmpty()) memberTagToCandidate.putIfAbsent(mTag, candIdx)
-                }
-                val ruleSets = compiled.config.optJSONObject("elarniRuleSets")?.optJSONArray("sets")
-                if (ruleSets != null) {
-                    for (i in 0 until ruleSets.length()) {
-                        val setObj = ruleSets.optJSONObject(i) ?: continue
-                        val setName = setObj.string("name")
-                        var candIdx = if (setName.isNotEmpty()) setNameToCandidate[setName] else null
-                        if (candIdx == null) {
-                            val members = setObj.optJSONArray("members")
-                            if (members != null) {
-                                for (j in 0 until members.length()) {
-                                    val mTag = members.optString(j, "")
-                                    memberTagToCandidate[mTag]?.let { candIdx = it; return@let }
-                                    if (candIdx != null) break
-                                }
-                            }
-                        }
-                        val backupMap = candIdx?.let { slots.backupFixedRuleServers[it] } ?: continue
-                        findOwnerInRules(setObj.optJSONObject("routing")?.optJSONArray("rules"), backupMap)?.let { return it }
-                    }
-                }
-            }
-            return null
-        }
-
-        private fun policyFallbackSettings(endpoint: JSONObject, baseSettings: JSONObject): JSONObject {
-            val strategy = endpoint.string("domainStrategy").lowercase()
-            return if (strategy in explicitIpStrategies) {
-                baseSettings.copy().put("profilePreferredIP", "automatic")
-            } else {
-                baseSettings
-            }
-        }
-
-        /**
-         * Resolves effective IP-family settings for [endpoint] during tunnel preparation.
-         * Admitted backups, policy group members, and fixed policy servers (`ownerKind == "policyFixed"`)
-         * use their own server preference / `domainStrategy` instead of inheriting the primary server's
-         * `ipPreference`.
-         */
-        internal fun reachedSettingsForEndpoint(
-            endpoint: JSONObject,
-            catalog: Catalog,
-            compiled: Catalog.CompiledTunnel,
-            backupOwners: Map<String, String>,
-            primaryId: String,
-            baseSettings: JSONObject = catalog.settings,
-        ): JSONObject {
-            fun settingsForNode(nodeId: String, obeyExplicitStrategyWhenUnset: Boolean): JSONObject {
-                val node = catalog.nodeOrNull(nodeId) ?: return if (obeyExplicitStrategyWhenUnset) {
-                    policyFallbackSettings(endpoint, baseSettings)
-                } else baseSettings
-                val pref = node.string("ipPreference")
-                if (pref.isNotEmpty()) return baseSettings.copy().put("profilePreferredIP", pref)
-                return if (obeyExplicitStrategyWhenUnset) policyFallbackSettings(endpoint, baseSettings) else baseSettings
-            }
-            val outboundTag = endpoint.string("outboundTag").ifEmpty { Automation.endpointOutbound(compiled.config, endpoint).orEmpty() }
-            backupOwners[outboundTag]?.let { return settingsForNode(it, obeyExplicitStrategyWhenUnset = false) }
-            when (endpoint.string("ownerKind", "defaultPrimary")) {
-                "policyGroup" -> {
-                    policyGroupOwnerNodeId(endpoint, compiled)?.let {
-                        return settingsForNode(it, obeyExplicitStrategyWhenUnset = true)
-                    }
-                    return policyFallbackSettings(endpoint, baseSettings)
-                }
-                "policyFixed" -> {
-                    policyFixedOwnerNodeId(endpoint, compiled)?.let {
-                        return settingsForNode(it, obeyExplicitStrategyWhenUnset = true)
-                    }
-                    return policyFallbackSettings(endpoint, baseSettings)
-                }
-                "perApp" -> return policyFallbackSettings(endpoint, baseSettings)
-            }
-            policyGroupOwnerNodeId(endpoint, compiled)?.let {
-                return settingsForNode(it, obeyExplicitStrategyWhenUnset = true)
-            }
-            return settingsForNode(primaryId, obeyExplicitStrategyWhenUnset = false)
         }
 
         internal fun replacementValidityCheck(
@@ -372,15 +234,13 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         /** Updates running endpoint entries and `CoreStart` config after `restoreFailover` accepts [outbounds]. */
         internal fun applyRestoredOutbounds(
             start: CoreStart,
-            next: JSONObject,
             nextEndpoints: EndpointTable,
             runningEndpoints: EndpointTable?,
             outbounds: List<JSONObject>,
         ): CoreStart {
             val byTag = outbounds.associateBy { it.string("tag") }
             // What the core took now for those endpoints, which a network move judges as a start's.
-            fun tag(config: JSONObject, path: String) = Automation.endpointOutbound(config, obj("addressPath" to path))
-            runningEndpoints?.restored(nextEndpoints.entries.filter { entry -> tag(next, entry.path).let { it in byTag && it == tag(start.config, entry.path) } })
+            runningEndpoints?.restored(nextEndpoints.entries.filter { it.tag in byTag })
             val config = JSONObject(start.config.toString())
             config.put("outbounds", JSONArray(config.objects("outbounds").map { byTag[it.string("tag")] ?: it }))
             return CoreStart(config, start.selected, start.backups, start.revisions)
@@ -1128,14 +988,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         // A start of the selected server takes the servers its core may move to as well.
         val backups = if (id == catalog.selected) catalog.coreBackups() else emptyList()
         val compiled = catalog.compileTunnelWithPolicy(id, backups, app)
-        val config = compiled.config
-        val endpoints = physicalEndpoints(compiled)
-        val owners = Automation.ruleSetOwners(config, Automation.coreServers(compiled.failover, backups))
-        val assetDirectory = assets.directory(catalog.routeFor(id)?.string("assetRevision") ?: "")
-        val (mappings, failed) = mappings(config, endpoints, assetDirectory) { endpoint ->
-            if (compiled.policyManifest != null) endpoint.string("ownerKind", "defaultPrimary") != "defaultPrimary"
-            else Automation.endpointOutbound(config, endpoint) in owners
-        }
+        val reply = profileEndpoints(compiled); val endpoints = Automation.physicalEndpoints(reply)
+        val (mappings, failed) = mappings(catalog, id, reply, endpoints)
         return lookupNames(endpoints.filter { it.getString("addressPath") !in failed }, mappings)
     }
     private fun lookupNames(endpoints: List<JSONObject>, mappings: Map<String, JSONObject>): List<String> {
@@ -1146,33 +1000,15 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             host.takeIf { !mapping.optBoolean("blocked") && hints.isEmpty() && runCatching { Settings.numericAddress(host) }.isFailure }
         }.distinct()
     }
-    private fun physicalEndpoints(compiled: Catalog.CompiledTunnel): List<JSONObject> {
-        val request = if (compiled.policyManifest != null) {
-            obj("configUtf8" to compiled.configUtf8, "policyManifest" to compiled.policyManifest).apply {
-                compiled.failover?.let { put("failover", it) }
-            }
-        } else {
-            obj("config" to compiled.config)
-        }
-        return Native.domain("profileEndpoints", request).objects("endpoints").filter { it.optBoolean("physical") }
-    }
-    /** What the hosts of the DNS each of a tunnel's [endpoints] is found under say of its name, by the endpoint's address
-     *  path: a backup under a rule set has that rule set's ([Automation.endpointSections]). Sections belonging solely to
-     *  backups/policy members isolate matcher errors into the returned failed-paths set instead of aborting primary startup. */
-    private fun mappings(
-        config: JSONObject,
-        endpoints: List<JSONObject>,
-        assetDirectory: String,
-        optional: (JSONObject) -> Boolean,
-    ): Pair<Map<String, JSONObject>, Set<String>> =
-        Automation.resolveEndpointMappings(config, endpoints, optional) { section, hosts ->
+    private fun profileEndpoints(compiled: Catalog.CompiledTunnel): JSONObject = Native.domain("profileEndpoints",
+        (if (compiled.policyManifest != null) obj("configUtf8" to compiled.configUtf8, "policyManifest" to compiled.policyManifest)
+        else obj("config" to compiled.config)).apply { compiled.failover?.let { put("failover", it) } })
+    /** What the hosts server [id]'s [endpoints] are found by say of their names ([Automation.resolveEndpointMappings]). */
+    private fun mappings(catalog: Catalog, id: String, reply: JSONObject, endpoints: List<JSONObject>): Pair<Map<String, JSONObject>, Set<String>> {
+        val assetDirectory = assets.directory(catalog.routeFor(id)?.string("assetRevision") ?: "")
+        return Automation.resolveEndpointMappings(reply, endpoints) { section, hosts ->
             Native.call("profileHostMappings", obj("configJSON" to section, "hosts" to JSONArray(hosts), "androidAssetDirectory" to assetDirectory))
         }
-    /** The settings server [id] is reached under: its own IP preference before the one the settings give every server. */
-    private fun nodeSettings(catalog: Catalog, id: String): JSONObject {
-        val preference = catalog.node(id).string("ipPreference")
-        // A copy: a snapshot's settings are read once for all its readers.
-        return if (preference.isEmpty()) catalog.settings else catalog.settings.copy().put("profilePreferredIP", preference)
     }
     /** [answers]: as for [addresses]. */
     fun prepare(
@@ -1220,42 +1056,31 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         allowPolicy: Boolean = true,
     ): Prepared {
         val compiled = catalog.compileTunnelWithPolicy(id, backups, app, inboundAuth, revisionOverride = revisionOverride, allowPolicy = allowPolicy)
-        val config = compiled.config
         val failover = compiled.failover
         val manifest = compiled.policyManifest
-        val endpoints = physicalEndpoints(compiled)
+        val reply = profileEndpoints(compiled); val endpoints = Automation.physicalEndpoints(reply)
         val resolved = JSONObject(); val unavailable = ArrayList<String>()
-        val settings = catalog.settings
-        // A backup's, policy group member's, or fixed policy server's endpoint is reached as its own settings/strategy say.
-        val owners = Automation.ruleSetOwners(config, Automation.coreServers(failover, backups))
-        val assetDirectory = assets.directory(catalog.routeFor(id)?.string("assetRevision") ?: "")
-        val (mappings, failedMappings) = mappings(config, endpoints, assetDirectory) { endpoint ->
-            if (manifest != null) endpoint.string("ownerKind", "defaultPrimary") != "defaultPrimary"
-            else Automation.endpointOutbound(config, endpoint) in owners
-        }
-        fun reachedAs(endpoint: JSONObject): JSONObject =
-            reachedSettingsForEndpoint(endpoint, catalog, compiled, owners, id, settings)
+        val (mappings, failedMappings) = mappings(catalog, id, reply, endpoints)
+        val standby = Automation.coreServers(failover, backups)
         // The names nobody looked up are asked together: one after another, each would wait 5 s for a DNS that does not answer.
         val resolvable = endpoints.filter { it.getString("addressPath") !in failedMappings }
         val known = lookupNames(resolvable, mappings).filter { it !in answers }.let { if (it.isEmpty()) answers else answers + lookUp(it, bulk = bulk).await() }
-        // Where optional outbounds are in the config ("/outbounds/<index>/…"): their lookup failure does not mark primary startup as unanswered.
-        val optionalPaths = (owners.keys + perAppOnlyOutboundTags(config)).let { tags ->
-            if (tags.isEmpty()) emptyList() else config.objects("outbounds").withIndex().filter { it.value.string("tag") in tags }.map { "/outbounds/${it.index}/" } }
-        val pin = settings.getBoolean("resolveServer")
+        val pin = catalog.settings.getBoolean("resolveServer")
         var unanswered: java.net.UnknownHostException? = null
         val failedTargets = mutableListOf<EndpointRecoveryBackoff.Target>()
         val optionalEndpointMembers = mutableListOf<Pair<String, String>>()
         val entries = endpoints.map { endpoint ->
             val path = endpoint.getString("addressPath")
-            val reachedSetting = reachedAs(endpoint)
+            val settings = endpointSettings(catalog, id, endpoint, standby)
             val mapping = mappings[path] ?: JSONObject()
             val host = mapping.string("alias", endpoint.getString("host"))
             val hints = if (mapping.has("addresses")) mapping.strings("addresses") else endpoint.strings("addresses")
             val blocked = mapping.optBoolean("blocked")
             val fixed = blocked || hints.isNotEmpty() || runCatching { Settings.numericAddress(host) }.isSuccess
-            val ownerTag = endpoint.string("outboundTag").ifEmpty { Automation.endpointOutbound(config, endpoint).orEmpty() }
+            val ownerTag = endpoint.string("outboundTag")
             val memberKey = endpointMemberKey(endpoint, compiled, ownerTag)
-            val isOptional = if (manifest != null) endpoint.string("ownerKind", "defaultPrimary") != "defaultPrimary" else optionalPaths.any(path::startsWith)
+            // The tunnel starts without it: that its name has no answer does not mark the start as unanswered.
+            val isOptional = endpoint.optBoolean("optional")
             if (isOptional) optionalEndpointMembers.add(ownerTag to memberKey)
             var selected: InetAddress? = null; var closed: String? = null
             if (path in failedMappings) {
@@ -1264,7 +1089,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                 if (isOptional && !fixed) failedTargets.add(EndpointRecoveryBackoff.Target(path, host, ownerTag, memberKey, retryable = true))
             } else {
                 try {
-                    selected = addresses(endpoint, reachedSetting, mapping, known, bulk = bulk).first()
+                    selected = addresses(endpoint, settings, mapping, known, bulk = bulk).first()
                     resolved.put(path, selected.hostAddress)
                 } catch (error: Exception) {
                     unavailable.add(path)
@@ -1275,12 +1100,10 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                     if (unanswered == null && lookupFailed(error) && !isOptional) unanswered = java.net.UnknownHostException(endpoint.getString("host"))
                 }
             }
-            endpoint to EndpointTable.Entry(path, host, selected, preference(reachedSetting), endpoint.string("domainStrategy"), pin, fixed, false, closed)
+            endpoint to EndpointTable.Entry(path, ownerTag, host, selected, preference(settings), endpoint.string("domainStrategy"), pin, fixed, false, closed)
         }
         // A blocked or fixed endpoint cannot recover through another DNS lookup.
-        val excluded = entries.mapNotNull { (endpoint, entry) ->
-            if (entry.selected == null && (entry.fixed || entry.path in failedMappings)) Automation.endpointOutbound(config, endpoint) else null
-        }.toSet()
+        val excluded = entries.map { it.second }.filter { it.selected == null && (it.fixed || it.path in failedMappings) }.map { it.tag }.toSet()
         val pinHosts = JSONArray(endpoints.filter { it.getString("addressPath") in mappings }.map { it.getString("host") }.distinct())
         val reserveFailover = Automation.preparedFailover(failover, catalog.coreConfig()?.strings("reserveNodeIDs").orEmpty().toSet())
         val prepareReply = try {
@@ -1328,7 +1151,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         // The members the selector holds as missing it asks for again itself: a network move does not restart the core for them.
         val missing = selector?.spec?.strings("missing").orEmpty().toSet()
         val endpointTable = if (missing.isEmpty()) table else EndpointTable(table.entries.map { entry ->
-            if (entry.selected == null && Automation.endpointOutbound(config, obj("addressPath" to entry.path)) in missing) entry.copy(managed = true) else entry })
+            if (entry.selected == null && entry.tag in missing) entry.copy(managed = true) else entry })
         val (retryableFailedTargets, activeMemberKeys) = filterProviderManagedRecovery(failedTargets, optionalEndpointMembers, missing)
         return Prepared(
             config = prepared,
@@ -1339,7 +1162,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             endpoints = endpointTable,
             failedTargets = retryableFailedTargets,
             activeMemberKeys = activeMemberKeys,
-            perAppTargetUnresolved = perAppOnlyEndpoint(config, unavailable),
+            perAppTargetUnresolved = endpoints.any { it.string("ownerKind") == "perApp" && it.getString("addressPath") in unavailable },
         )
     }
     // keepTunnel leaves a failed start's interface up, so traffic is dropped
@@ -1423,7 +1246,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         synchronized(Native.runtimeLock) {
             if (!running || coreStart !== start) return
             Native.call("restoreFailover", obj("outbounds" to JSONArray(outbounds), "restoreToken" to token))
-            coreStart = applyRestoredOutbounds(start, next, prepared.endpoints, endpoints, outbounds)
+            coreStart = applyRestoredOutbounds(start, prepared.endpoints, endpoints, outbounds)
         }
     }
     /** Atomically reloads routing rules/policy manifest under [Native.runtimeLock] without recreating VPN TUN interface. */
@@ -1625,10 +1448,9 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             if (probeEpoch != epoch) { probeTargets.clear(); probeEpoch = epoch }
             probeTargets[id]
         }?.let { return it }
-        val config = catalog.compile(id, app)
-        val endpoint = Native.domain("profileEndpoints", obj("config" to config)).objects("endpoints").firstOrNull { it.optBoolean("physical") } ?: throw AppFailure("unsupported_ping_method")
-        val assetDirectory = assets.directory(catalog.routeFor(id)?.string("assetRevision") ?: "")
-        val target = endpoint to (mappings(config, listOf(endpoint), assetDirectory) { false }.first[endpoint.getString("addressPath")] ?: JSONObject())
+        val reply = Native.domain("profileEndpoints", obj("config" to catalog.compile(id, app)))
+        val endpoint = Automation.physicalEndpoints(reply).firstOrNull() ?: throw AppFailure("unsupported_ping_method")
+        val target = endpoint to (mappings(catalog, id, reply, listOf(endpoint)).first[endpoint.getString("addressPath")] ?: JSONObject())
         if (keep) synchronized(probeTargets) { if (probeEpoch == epoch) probeTargets[id] = target }
         return target
     }
@@ -1651,7 +1473,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         if (method == "tcp" || method == "icmp") {
             val (endpoint, mapping) = probeTarget(catalog, id, epoch)
             if (method == "tcp" && !endpoint.optBoolean("supportsTcpProbe")) throw AppFailure("unsupported_ping_method")
-            val address = addresses(endpoint, nodeSettings(catalog, id), mapping, bulk = true).first()
+            val address = addresses(endpoint, endpointSettings(catalog, id, endpoint, emptyMap()), mapping, bulk = true).first()
             if (method == "tcp") {
                 delay = connectProtectedTcp(
                     address = address,

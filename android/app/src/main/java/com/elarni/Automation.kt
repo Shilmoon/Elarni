@@ -785,52 +785,25 @@ class Automation(
          *  the compiler was given as candidates. */
         fun coreServers(compiled: JSONObject?, backups: List<String>): Map<String, String> = compiled?.objects("members").orEmpty().drop(1).mapNotNull { member ->
             (member.opt("candidate") as? Int)?.takeIf { it in backups.indices && member.string("tag").isNotEmpty() }?.let { member.string("tag") to backups[it] } }.toMap()
-        /** The tag of the outbound an [endpoint] of [config] is of ("addressPath": "/outbounds/<index>/…"); null for another's. */
-        fun endpointOutbound(config: JSONObject, endpoint: JSONObject): String? {
-            val parts = endpoint.string("addressPath").split('/')
-            if (parts.getOrNull(1) != "outbounds") return null
-            return parts.getOrNull(2)?.toIntOrNull()?.let { config.optJSONArray("outbounds")?.optJSONObject(it) }?.string("tag")?.takeIf(String::isNotEmpty)
-        }
-        /** A tunnel's [endpoints] under the DNS each is found by, as the config a host mapping is asked of ({"dns": …}). A
-         *  server that stands in under a rule set (the "elarniRuleSets" of [config]) is found as its own tunnel finds it: by
-         *  that rule set's DNS, whose hosts may give its name another address than the tunnel's own give the same name. */
-        fun endpointSections(config: JSONObject, endpoints: List<JSONObject>): Map<String, List<JSONObject>> {
-            val sets = config.mapObject("elarniRuleSets").objects("sets")
-            val sections = LinkedHashMap<String, MutableList<JSONObject>>()
-            endpoints.forEach { endpoint ->
-                val tag = endpointOutbound(config, endpoint)
-                val dns = sets.lastOrNull { tag != null && tag in it.strings("members") }?.opt("dns") ?: config.opt("dns")
-                sections.getOrPut(JSONObject().put("dns", dns ?: JSONObject.NULL).toString()) { mutableListOf() }.add(endpoint)
-            }
-            return sections
-        }
-        /** Extends [owners] with every outbound tag listed as a member of a backup's rule set. */
-        fun ruleSetOwners(config: JSONObject, owners: Map<String, String>): Map<String, String> {
-            val result = HashMap(owners)
-            config.mapObject("elarniRuleSets").objects("sets").forEach { set ->
-                val members = set.strings("members")
-                val owner = members.firstNotNullOfOrNull { owners[it] } ?: return@forEach
-                members.forEach { result.putIfAbsent(it, owner) }
-            }
-            return result
-        }
-        /** Resolves DNS host mappings per section via [lookup]. If every endpoint in a section is [optional] (belongs only
-         *  to backups), a matcher error marks those endpoints failed instead of aborting primary startup. */
+        /** The servers the device dials itself, of those a profileEndpoints [reply] names. */
+        fun physicalEndpoints(reply: JSONObject): List<JSONObject> = reply.objects("endpoints").filter { it.optBoolean("physical") }
+        /** What the hosts of the DNS each of [endpoints] is found under ("dnsSection" of a profileEndpoints [reply]) say of its
+         *  name, by the endpoint's address path; [lookup] asks the core. Hosts that cannot be read stop the start, but not those
+         *  that only servers it starts without ("optional") are found by: these are returned as failed. */
         fun resolveEndpointMappings(
-            config: JSONObject,
+            reply: JSONObject,
             endpoints: List<JSONObject>,
-            optional: (JSONObject) -> Boolean,
             lookup: (section: String, hosts: List<String>) -> JSONObject,
         ): Pair<Map<String, JSONObject>, Set<String>> {
             val found = HashMap<String, JSONObject>()
             val failed = HashSet<String>()
-            endpointSections(config, endpoints).forEach { (section, its) ->
-                val allOptional = its.all(optional)
+            val sections = reply.strings("dnsSections")
+            endpoints.filter { it.has("dnsSection") }.groupBy { sections[it.getInt("dnsSection")] }.forEach { (section, its) ->
                 try {
                     val mappings = lookup(section, its.map { it.getString("host") }.distinct())
                     its.forEach { endpoint -> mappings.optJSONObject(endpoint.getString("host"))?.let { found[endpoint.getString("addressPath")] = it } }
                 } catch (error: Exception) {
-                    if (!allOptional) throw error
+                    if (!its.all { it.optBoolean("optional") }) throw error
                     its.forEach { failed.add(it.getString("addressPath")) }
                 }
             }

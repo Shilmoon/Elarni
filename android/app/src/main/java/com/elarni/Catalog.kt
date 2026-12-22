@@ -1094,8 +1094,7 @@ class Catalog(
                 runtime.put("failoverCandidates", JSONArray(Automation.coreCandidates(sources, routes, assignments, setting, node.getString("id"), backups,
                     routesV2 = routesV2, policyGroups = policyGroups)))
             }
-            val backupRoutes = backups.indices.associateWith { index -> planned.indexOfFirst { it?.string("id") == runs[backups[index]]?.second?.string("id") } }
-            val (policyRouting, slots) = PolicyRouting.policyRouting(this, rules, revisionOverride ?: revision, backupRoutes.filterValues { it > 0 })
+            val (policyRouting, slots) = PolicyRouting.policyRouting(this, rules, revisionOverride ?: revision)
             slotMap = slots
             runtime.put("policyRouting", policyRouting)
             request.put("policyVersion", PolicyRouting.ROUTING_POLICY_VERSION)

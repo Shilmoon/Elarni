@@ -139,52 +139,6 @@ class EngineTest {
         }
     }
 
-    @Test fun perAppOnlyEndpointMatchesDesktopSemantics() {
-        fun path(index: Int) = "/outbounds/$index/settings/vnext/0/address"
-        fun outbound(tag: String, protocol: String) = JSONObject().put("tag", tag).put("protocol", protocol)
-        fun rule(ruleTag: String?, outboundTag: String) = JSONObject().put("outboundTag", outboundTag).apply {
-            if (ruleTag != null) put("ruleTag", ruleTag)
-        }
-        for (prefix in listOf("elarni-", "elarni1-")) {
-            val own = if (prefix == "elarni-") "provider-app" else "elarni-app-0"
-            val compiled = JSONObject()
-                .put("outbounds", JSONArray()
-                    .put(outbound("proxy", "vless"))
-                    .put(outbound(own, "vless"))
-                    .put(outbound("${prefix}direct", "freedom"))
-                    .put(outbound("${prefix}app-0", "vless"))
-                    .put(outbound("${prefix}app-1", "socks"))
-                    .put(outbound("elarni-failover-1", "vless")))
-                .put("routing", JSONObject().put("rules", JSONArray()
-                    .put(rule("elarni-per-app-listed-0", "${prefix}app-0"))
-                    .put(rule("elarni-per-app-listed-1", "${prefix}direct"))
-                    .put(rule("provider-rule", own))
-                    .put(rule(null, "proxy"))))
-            assertTrue(prefix, Engine.perAppOnlyEndpoint(compiled, listOf(path(3))))
-            assertTrue(prefix, Engine.perAppOnlyEndpoint(compiled, listOf(path(0), path(3))))
-            assertFalse(prefix, Engine.perAppOnlyEndpoint(compiled, listOf(path(0), path(1), path(2), path(4), path(5))))
-            assertFalse(prefix, Engine.perAppOnlyEndpoint(compiled, emptyList()))
-            assertFalse(prefix, Engine.perAppOnlyEndpoint(compiled, listOf("/outbounds/99/address", "/inbounds/3/address", "host")))
-        }
-        val hashed = JSONObject()
-            .put("outbounds", JSONArray()
-                .put(outbound("proxy", "vless"))
-                .put(outbound("elarni-app-9f86d081884c7d65", "vless"))
-                .put(outbound("elarni2-app-9f86d081884c7d65-1", "vless"))
-                .put(outbound("elarni-app-gateway", "vless"))
-                .put(outbound("elarni-app-4e07408562bedb8b", "vless")))
-            .put("routing", JSONObject().put("rules", JSONArray()
-                .put(rule("elarni-per-app-listed-0", "elarni-app-9f86d081884c7d65"))
-                .put(rule("elarni-per-app-listed-1", "elarni2-app-9f86d081884c7d65-1"))
-                .put(rule("elarni-per-app-listed-2", "elarni-app-gateway"))
-                .put(rule("provider-rule", "elarni-app-4e07408562bedb8b"))))
-        assertTrue(Engine.perAppOnlyEndpoint(hashed, listOf(path(1))))
-        assertTrue(Engine.perAppOnlyEndpoint(hashed, listOf(path(2))))
-        assertFalse(Engine.perAppOnlyEndpoint(hashed, listOf(path(3))))
-        assertFalse(Engine.perAppOnlyEndpoint(hashed, listOf(path(4))))
-        assertFalse(Engine.perAppOnlyEndpoint(hashed, listOf(path(0))))
-    }
-
     /** Stateful fake [Engine.PolicyRuntimeBridge] modeling Go's manifest install, atomic reload,
      *  `requestId` replay/dedup, probe permits, and independent failover/connection state. */
     private class FakePolicyBridge : Engine.PolicyRuntimeBridge {
@@ -1533,74 +1487,38 @@ class EngineTest {
             "ipPreference" to "ipv6",
             "config" to obj("outbounds" to JSONArray(listOf(obj("tag" to "fixed-pref", "protocol" to "vless")))),
         )
-        val appSettingsAuto = obj("preferredIP" to "automatic", "profilePreferredIP" to "inherit")
-        val appSettingsV4 = obj("preferredIP" to "ipv4", "profilePreferredIP" to "inherit")
-        val catalog = Catalog(obj(
+        fun app(preferredIP: String) = obj("preferredIP" to preferredIP, "profilePreferredIP" to "inherit")
+        fun catalog(preferredIP: String) = Catalog(obj(
             "schemaVersion" to 2,
             "revision" to 1L,
             "selectedNodeId" to "n-primary",
-            "settings" to appSettingsAuto,
+            "settings" to app(preferredIP),
             "subscriptions" to JSONArray(listOf(obj("id" to "sub-1", "nodes" to JSONArray(listOf(primaryNode, fixedForceV6Node, fixedPrefV6Node))))),
         ))
-        val compiledConfig = obj(
-            "outbounds" to JSONArray(listOf(
-                obj("tag" to "proxy", "protocol" to "vless"),
-                obj("tag" to "elarni-pf-v6", "protocol" to "vless"),
-                obj("tag" to "elarni-pf-pref", "protocol" to "vless"),
-            )),
-            "routing" to obj(
-                "rules" to JSONArray(listOf(
-                    obj("ruleTag" to "elarni-policy-fixed-rule-3-domain", "outboundTag" to "elarni-pf-v6"),
-                    obj("ruleTag" to "elarni-policy-fixed-rule-4-domain", "outboundTag" to "elarni-pf-pref"),
-                )),
-            ),
-        )
-        val slotMap = PolicyRouting.PolicySlotMap(
-            revision = 1L,
-            groupIds = emptyList(),
-            groupMemberIds = emptyList(),
-            groupMemberServers = emptyList(),
-            fixedRuleServersByIndex = mapOf(
-                3 to ("sub-1" to "n-fixed-forcev6"),
-                4 to ("sub-1" to "n-fixed-prefv6"),
-            ),
-        )
-        val compiled = Catalog.CompiledTunnel(compiledConfig, compiledConfig.toString(), null, obj("version" to 1), slotMap)
         val v4 = InetAddress.getByName("198.51.100.10")
         val v6 = InetAddress.getByName("2001:db8::10")
 
-        // 1. Primary endpoint still obeys primary's ipv4 preference.
-        val primaryEp = obj("addressPath" to "/outbounds/0/settings/vnext/0/address", "outboundTag" to "proxy", "ownerKind" to "defaultPrimary", "domainStrategy" to "")
-        val primaryReached = Engine.reachedSettingsForEndpoint(primaryEp, catalog, compiled, emptyMap(), "n-primary", appSettingsAuto)
-        assertEquals(listOf(v4), Engine.select(listOf(v4, v6), Engine.preference(primaryReached), primaryEp.string("domainStrategy")))
+        /** What a start takes of [values] for an endpoint of n-primary's tunnel, under the app's setting [app]. */
+        fun reached(app: String, kind: String, strategy: String, values: List<InetAddress> = listOf(v4, v6), tag: String = "proxy", standby: Map<String, String> = emptyMap()) =
+            Engine.select(values, Engine.preference(Engine.endpointSettings(catalog(app), "n-primary",
+                obj("ownerKind" to kind, "outboundTag" to tag, "domainStrategy" to strategy), standby, app(app))), strategy)
+        assertEquals("The primary's own preference", listOf(v4), reached("automatic", "defaultPrimary", ""))
+        assertEquals("A backup's own preference", listOf(v6), reached("ipv4", "recovery", "", tag = "b0", standby = mapOf("b0" to "n-fixed-prefv6")))
+        assertEquals("A backup without one takes the app's", listOf(v4), reached("ipv4", "recovery", "", tag = "b0", standby = mapOf("b0" to "n-fixed-forcev6")))
+        for (kind in listOf("policyFixed", "policyGroup")) {
+            assertEquals("$kind: its config names the family, not the primary or the app", listOf(v6), reached("ipv4", kind, "ForceIPv6"))
+            assertEquals("$kind: its config leaves the family open", listOf(v6), reached("ipv4", kind, "AsIs", listOf(v6)))
+        }
+        assertEquals("An app's server takes the app's setting", listOf(v4), reached("ipv4", "perApp", "AsIs"))
+        assertEquals("An app's server whose config names a family", listOf(v6), reached("ipv4", "perApp", "ForceIPv6"))
 
-        // 2. IPv6-only fixed policy server with ForceIPv6 resolves IPv6 even though primary uses ipPreference = "ipv4".
-        val fixedV6Ep = obj("addressPath" to "/outbounds/1/settings/vnext/0/address", "outboundTag" to "elarni-pf-v6", "ownerKind" to "policyFixed", "domainStrategy" to "ForceIPv6")
-        val fixedV6Reached = Engine.reachedSettingsForEndpoint(fixedV6Ep, catalog, compiled, emptyMap(), "n-primary", appSettingsAuto)
-        assertEquals(
-            "IPv6-only policyFixed server with ForceIPv6 must resolve IPv6 under IPv4 primary preference",
-            listOf(v6),
-            Engine.select(listOf(v6), Engine.preference(fixedV6Reached), fixedV6Ep.string("domainStrategy")),
-        )
-        assertEquals(listOf(v6), Engine.select(listOf(v4, v6), Engine.preference(fixedV6Reached), fixedV6Ep.string("domainStrategy")))
-
-        // 3. Fixed policy server with ipPreference = "ipv6" resolves IPv6 even when BOTH primary AND app settings prefer IPv4.
-        val fixedPrefEp = obj("addressPath" to "/outbounds/2/settings/vnext/0/address", "outboundTag" to "elarni-pf-pref", "ownerKind" to "policyFixed", "domainStrategy" to "ForceIPv6")
-        val fixedPrefReached = Engine.reachedSettingsForEndpoint(fixedPrefEp, catalog, compiled, emptyMap(), "n-primary", appSettingsV4)
-        assertEquals(listOf(v6), Engine.select(listOf(v4, v6), Engine.preference(fixedPrefReached), fixedPrefEp.string("domainStrategy")))
-
-        // 4. Unmapped policyFixed endpoint (e.g. backup rule set fixed outbound) still obeys ForceIPv6 instead of primary's ipv4.
-        val unmappedFixedEp = obj("addressPath" to "/outbounds/2/settings/vnext/0/address", "outboundTag" to "elarni-pf-backup", "ownerKind" to "policyFixed", "domainStrategy" to "ForceIPv6")
-        val unmappedReached = Engine.reachedSettingsForEndpoint(unmappedFixedEp, catalog, compiled, emptyMap(), "n-primary", appSettingsV4)
-        assertEquals(listOf(v6), Engine.select(listOf(v6), Engine.preference(unmappedReached), unmappedFixedEp.string("domainStrategy")))
-
-        // 5. Each policy server has its own effective preferredIp, so Rust never stamps primary's ipv4 onto fixed servers.
+        // Each policy server has its own effective preferredIp, so Rust never stamps primary's ipv4 onto fixed servers.
         val plan = obj(
             "routes" to JSONArray(listOf(obj("routesV2" to obj("rules" to JSONArray())))),
             "servers" to JSONArray(listOf("n-fixed-forcev6", "n-fixed-prefv6").map { obj("subscriptionId" to "sub-1", "nodeId" to it) }),
             "groupIds" to JSONArray(), "groups" to JSONArray(),
         )
-        val (policyRouting, _) = PolicyRouting.policyRouting(catalog, plan, revision = 1L, backupRoutes = emptyMap())
+        val (policyRouting, _) = PolicyRouting.policyRouting(catalog("automatic"), plan, revision = 1L)
         val runtimeServers = policyRouting.objects("servers")
         assertEquals("automatic", runtimeServers[0].getString("preferredIp"))
         assertEquals("ipv6", runtimeServers[1].getString("preferredIp"))
@@ -1800,7 +1718,7 @@ class EngineTest {
             "profiles" to JSONArray(listOf(backupRoute)),
             "assignments" to obj("sub-1" to "route-backup"),
         ))
-        val (_, policyActive, builtSlots) = catalogSplit.buildCompileRequest(
+        val (request, policyActive) = catalogSplit.buildCompileRequest(
             node = primaryNode,
             route = null,
             setting = appSettingsV4,
@@ -1812,53 +1730,9 @@ class EngineTest {
             allowPolicy = true,
         )
         assertTrue(policyActive)
-        val slotMap = requireNotNull(builtSlots)
-        assertEquals("sub-1" to "n-fixed-auto", slotMap.backupFixedRuleServers[0]?.get(1))
-
-        val compiledConfig = obj(
-            "outbounds" to JSONArray(listOf(
-                obj("tag" to "proxy", "protocol" to "vless"),
-                obj("tag" to "elarni-failover-b0", "protocol" to "vless"),
-                obj("tag" to "elarni-policy-fixed-abcdef0123456789", "protocol" to "vless"),
-            )),
-            "routing" to obj("rules" to JSONArray()),
-            "elarniRuleSets" to obj(
-                "sets" to JSONArray(listOf(
-                    obj(
-                        "name" to "elarni-failover-rules-1",
-                        "members" to JSONArray(listOf("elarni-failover-b0")),
-                        "routing" to obj(
-                            "rules" to JSONArray(listOf(
-                                obj(
-                                    "ruleTag" to "elarni-policy-fixed-rule-1-domain",
-                                    "outboundTag" to "elarni-policy-fixed-abcdef0123456789",
-                                ),
-                            )),
-                        ),
-                    ),
-                )),
-            ),
-        )
-        val failover = obj(
-            "members" to JSONArray(listOf(
-                obj("tag" to "proxy"),
-                obj("tag" to "elarni-failover-b0", "candidate" to 0, "set" to "elarni-failover-rules-1"),
-            )),
-        )
-        val compiled = Catalog.CompiledTunnel(compiledConfig, compiledConfig.toString(), failover, obj("version" to 1), slotMap)
-        val backupFixedEp = obj(
-            "addressPath" to "/outbounds/2/settings/vnext/0/address",
-            "outboundTag" to "elarni-policy-fixed-abcdef0123456789",
-            "ownerKind" to "policyFixed",
-            "domainStrategy" to "AsIs",
-        )
-        val reached = Engine.reachedSettingsForEndpoint(backupFixedEp, catalogSplit, compiled, mapOf("elarni-failover-b0" to "n-backup"), "n-primary", appSettingsV4)
-        val v6 = InetAddress.getByName("2001:db8::99")
-        assertEquals(
-            "backup-only policyFixed server with explicit ipPreference=automatic and AsIs strategy must select IPv6 under IPv4 app preference",
-            listOf(v6),
-            Engine.select(listOf(v6), Engine.preference(reached), backupFixedEp.string("domainStrategy")),
-        )
+        val server = request.getJSONObject("runtime").getJSONObject("policyRouting").objects("servers").single()
+        assertEquals(fixedAutoNode.getJSONObject("config").toString(), server.getJSONObject("server").toString())
+        assertEquals("The server's own preference, not the app's", "automatic", server.getString("preferredIp"))
     }
 
     @Test
@@ -1972,9 +1846,9 @@ class EngineTest {
             )),
         )
         val reloadedEndpoints = EndpointTable(listOf(
-            EndpointTable.Entry("/outbounds/0/settings/vnext/0/address", "primary.example", v4Primary, "automatic", "", false, false, true, null),
-            EndpointTable.Entry("/outbounds/1/settings/vnext/0/address", "policy.example", v4Policy, "automatic", "", false, false, true, null),
-            EndpointTable.Entry("/outbounds/2/settings/vnext/0/address", "backup.example", null, "automatic", "", false, false, false, "lookup", managed = true),
+            EndpointTable.Entry("/outbounds/0/settings/vnext/0/address", "proxy", "primary.example", v4Primary, "automatic", "", false, false, true, null),
+            EndpointTable.Entry("/outbounds/1/settings/vnext/0/address", "elarni-pg-0-0", "policy.example", v4Policy, "automatic", "", false, false, true, null),
+            EndpointTable.Entry("/outbounds/2/settings/vnext/0/address", "elarni-failover-b0", "backup.example", null, "automatic", "", false, false, false, "lookup", managed = true),
         ))
         val freshlyAllocatedEqualNodes = linkedMapOf("proxy" to "p1", "elarni-failover-b0" to "b1")
         assertNotSame(initialNodes, freshlyAllocatedEqualNodes)
@@ -2008,16 +1882,15 @@ class EngineTest {
             )),
         )
         val restoredNextEndpoints = EndpointTable(listOf(
-            EndpointTable.Entry("/outbounds/0/settings/vnext/0/address", "primary.example", v4Primary, "automatic", "", false, false, true, null),
-            EndpointTable.Entry("/outbounds/1/settings/vnext/0/address", "policy.example", v4Policy, "automatic", "", false, false, true, null),
-            EndpointTable.Entry("/outbounds/2/settings/vnext/0/address", "backup.example", v4Restored, "automatic", "", false, false, true, null, managed = false),
+            EndpointTable.Entry("/outbounds/0/settings/vnext/0/address", "proxy", "primary.example", v4Primary, "automatic", "", false, false, true, null),
+            EndpointTable.Entry("/outbounds/1/settings/vnext/0/address", "elarni-pg-0-0", "policy.example", v4Policy, "automatic", "", false, false, true, null),
+            EndpointTable.Entry("/outbounds/2/settings/vnext/0/address", "elarni-failover-b0", "backup.example", v4Restored, "automatic", "", false, false, true, null, managed = false),
         ))
         val outbounds = Automation.restoredOutbounds(afterReload.coreStart!!.config, restoredConfig, setOf("elarni-failover-b0"))
         assertEquals(listOf("elarni-failover-b0"), outbounds.map { it.string("tag") })
 
         val afterRestore = Engine.applyRestoredOutbounds(
             start = afterReload.coreStart!!,
-            next = restoredConfig,
             nextEndpoints = restoredNextEndpoints,
             runningEndpoints = afterReload.endpoints,
             outbounds = outbounds,

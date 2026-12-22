@@ -140,7 +140,7 @@ class PolicyRoutingTest {
         PolicyRouting.validateCatalogV2(v1)
         val plan = PolicyRouting.policyPlan(v1, listOf(v1.route("r1")))
         assertEquals(2, plan.objects("routes").single().getJSONObject("routesV2").getInt("version"))
-        val (policyRouting, slots) = PolicyRouting.policyRouting(v1, plan, v1.revision, emptyMap())
+        val (policyRouting, slots) = PolicyRouting.policyRouting(v1, plan, v1.revision)
         assertEquals("android", policyRouting.getString("budgetClass"))
         assertEquals(2, policyRouting.objects("servers").size)
         assertEquals(listOf(0, 1), policyRouting.objects("groups").single().getJSONArray("members").let { m -> List(m.length(), m::getInt) })

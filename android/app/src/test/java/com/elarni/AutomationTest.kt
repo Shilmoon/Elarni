@@ -1064,23 +1064,10 @@ class AutomationTest {
         assertEquals(held, rules { sources, _, _, _ -> sources.getValue("three").add(obj("id" to "e", "format" to "xrayProfile", "config" to JSONObject())) })
     }
 
-    // Each of a tunnel's servers is found as its own tunnel finds it: an endpoint of a server that stands in under a rule set
-    // ("elarniRuleSets") by that rule set's DNS, whose hosts may give its name another address than the tunnel's own give it.
-    @Test fun anEndpointIsLookedUpUnderTheDnsOfItsServersRuleSet() {
-        val own = obj("hosts" to obj("node.example" to "192.0.2.1")); val other = obj("hosts" to obj("node.example" to "192.0.2.2"))
-        val config = obj("dns" to own, "outbounds" to JSONArray(listOf("proxy", "f-1", "f-2", "direct").map { obj("tag" to it) }),
-            "elarniRuleSets" to obj("sets" to JSONArray(listOf(obj("name" to "s1", "members" to JSONArray(listOf("f-1")), "dns" to other)))))
-        fun endpoint(path: String) = obj("host" to "node.example", "addressPath" to path)
-        val endpoints = listOf(endpoint("/outbounds/0/settings/vnext/0/address"), endpoint("/outbounds/1/settings/vnext/0/address"),
-            endpoint("/outbounds/2/settings/vnext/0/address"), endpoint("/outbounds/9/settings/address"), endpoint("/inbounds/0/listen"))
-        val sections = Automation.endpointSections(config, endpoints)
-        assertEquals(mapOf(Catalog.canonical(obj("dns" to own)) to listOf(0, 2, 3, 4), Catalog.canonical(obj("dns" to other)) to listOf(1)),
-            sections.entries.associate { (section, its) -> Catalog.canonical(JSONObject(section)) to its.map(endpoints::indexOf) })
-        assertEquals("A tunnel without rule sets has one DNS", 1, Automation.endpointSections(obj("dns" to own, "outbounds" to config.getJSONArray("outbounds")), endpoints).size)
-        // The backup an endpoint is of, by its outbound: its own IP preference chooses among its addresses.
+    // The backup an endpoint is of, by its outbound: its own IP preference chooses among its addresses.
+    @Test fun anOutboundBehindTheSelectedOneIsOfTheCandidateTheCompilerNames() {
         val compiled = obj("balancer" to "elarni-failover", "members" to JSONArray(listOf(obj("tag" to "proxy"), obj("tag" to "f-1", "candidate" to 1), obj("tag" to "f-2", "candidate" to 7))))
         assertEquals(mapOf("f-1" to "y"), Automation.coreServers(compiled, listOf("x", "y")))
-        assertEquals(listOf("proxy", "f-1", "f-2", null, null), endpoints.map { Automation.endpointOutbound(config, it) })
     }
 
     @Test fun theCoreIsToldTheServersTheCompilerKeptAndThatHaveAnAddress() {
@@ -1194,57 +1181,37 @@ class AutomationTest {
     }
 
     @Test fun backupDnsMatcherFailureDoesNotAbortPrimaryStartup() {
-        val ownDns = obj("hosts" to obj("primary.example" to "192.0.2.1"))
-        val badBackupDns = obj("hosts" to obj("geosite:missing" to "192.0.2.9"))
-        val goodBackupDns = obj("hosts" to obj("good.example" to "192.0.2.2"))
-        val config = obj(
-            "dns" to ownDns,
-            "outbounds" to JSONArray(listOf("proxy", "f-bad", "f-bad-helper", "f-good").map { obj("tag" to it) }),
-            "elarniRuleSets" to obj("sets" to JSONArray(listOf(
-                obj("name" to "s-bad", "members" to JSONArray(listOf("f-bad", "f-bad-helper")), "dns" to badBackupDns),
-                obj("name" to "s-good", "members" to JSONArray(listOf("f-good")), "dns" to goodBackupDns),
-            ))),
+        fun endpoint(index: Int, host: String, section: Int?, optional: Boolean = true) = obj("host" to host, "addressPath" to "/outbounds/$index/address", "physical" to true)
+            .apply { section?.let { put("dnsSection", it) }; if (optional) put("optional", true) }
+        val reply = obj(
+            "dnsSections" to JSONArray(listOf("own", "bad", "good")),
+            "endpoints" to JSONArray(listOf(
+                endpoint(0, "primary.example", 0, optional = false),
+                endpoint(1, "bad.example", 1),
+                endpoint(2, "good.example", 2),
+                endpoint(3, "unnamed.example", null),
+                endpoint(4, "shared.example", 0),
+                endpoint(5, "tunnelled.example", 0).put("physical", false),
+            )),
         )
-        val compiled = obj("balancer" to "elarni-failover", "members" to JSONArray(listOf(
-            obj("tag" to "proxy"),
-            obj("tag" to "f-bad", "candidate" to 0),
-            obj("tag" to "f-good", "candidate" to 1),
-        )))
-        val owners = Automation.ruleSetOwners(config, Automation.coreServers(compiled, listOf("b-bad", "b-good")))
-        assertEquals("b-bad", owners["f-bad-helper"])
-        // Two backups sharing one rule set must each retain their own server owner (and IP preference).
-        val sharedConfig = obj(
-            "elarniRuleSets" to obj("sets" to JSONArray(listOf(
-                obj("name" to "s-shared", "members" to JSONArray(listOf("f-v4", "f-v6", "f-helper"))),
-            ))),
-        )
-        val sharedOwners = Automation.ruleSetOwners(sharedConfig, mapOf("f-v4" to "b-v4", "f-v6" to "b-v6"))
-        assertEquals("b-v4", sharedOwners["f-v4"])
-        assertEquals("b-v6", sharedOwners["f-v6"])
-        assertEquals("b-v4", sharedOwners["f-helper"])
-        val endpoints = listOf(
-            obj("host" to "primary.example", "addressPath" to "/outbounds/0/settings/vnext/0/address"),
-            obj("host" to "bad.example", "addressPath" to "/outbounds/1/settings/vnext/0/address"),
-            obj("host" to "helper.example", "addressPath" to "/outbounds/2/settings/address"),
-            obj("host" to "good.example", "addressPath" to "/outbounds/3/settings/vnext/0/address"),
-        )
-        val (mappings, failed) = Automation.resolveEndpointMappings(
-            config,
-            endpoints,
-            optional = { Automation.endpointOutbound(config, it) in owners },
-        ) { section, _ ->
-            if (section.contains("geosite:missing")) throw AppFailure("invalid_profile")
-            if (section.contains("primary.example")) obj("primary.example" to obj("addresses" to JSONArray(listOf("192.0.2.1"))))
-            else obj("good.example" to obj("addresses" to JSONArray(listOf("192.0.2.2"))))
+        val endpoints = Automation.physicalEndpoints(reply)
+        val asked = mutableMapOf<String, List<String>>()
+        val (mappings, failed) = Automation.resolveEndpointMappings(reply, endpoints) { section, hosts ->
+            asked[section] = hosts
+            if (section == "bad") throw AppFailure("invalid_profile")
+            // Every section names every host, each with an address of its own.
+            obj(*endpoints.map { it.getString("host") to obj("addresses" to JSONArray(listOf(section))) }.toTypedArray())
         }
-        assertEquals(setOf("/outbounds/1/settings/vnext/0/address", "/outbounds/2/settings/address"), failed)
-        assertEquals(listOf("192.0.2.1"), mappings.getValue("/outbounds/0/settings/vnext/0/address").strings("addresses"))
-        assertEquals(listOf("192.0.2.2"), mappings.getValue("/outbounds/3/settings/vnext/0/address").strings("addresses"))
+        assertEquals("Each server is asked for under the hosts it is found by",
+            mapOf("own" to listOf("primary.example", "shared.example"), "bad" to listOf("bad.example"), "good" to listOf("good.example")), asked)
+        assertEquals(setOf("/outbounds/1/address"), failed)
+        assertEquals(mapOf("/outbounds/0/address" to "own", "/outbounds/4/address" to "own", "/outbounds/2/address" to "good"),
+            mappings.mapValues { it.value.strings("addresses").single() })
         // A matcher failure on the primary's own section must still fail startup.
         var threw = false
         try {
-            Automation.resolveEndpointMappings(config, endpoints, optional = { Automation.endpointOutbound(config, it) in owners }) { section, _ ->
-                if (section.contains("primary.example")) throw AppFailure("invalid_profile")
+            Automation.resolveEndpointMappings(reply, endpoints) { section, _ ->
+                if (section == "own") throw AppFailure("invalid_profile")
                 JSONObject()
             }
         } catch (_: AppFailure) {

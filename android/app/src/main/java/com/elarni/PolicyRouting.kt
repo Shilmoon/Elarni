@@ -1269,8 +1269,6 @@ object PolicyRouting {
         val groupIds: List<String>,
         val groupMemberIds: List<List<String>>,
         val groupMemberServers: List<List<Pair<String, String>>>,
-        val fixedRuleServersByIndex: Map<Int, Pair<String, String>> = emptyMap(),
-        val backupFixedRuleServers: Map<Int, Map<Int, Pair<String, String>>> = emptyMap(),
     ) {
         fun groupSlot(groupId: String): Int = groupIds.indexOf(groupId)
         fun memberSlot(groupSlot: Int, memberId: String): Int =
@@ -1300,9 +1298,8 @@ object PolicyRouting {
         "groups" to JSONArray(catalog.policyGroups),
     )
 
-    /** The compiler's `policyRouting` for [plan], and what its slots stand for in the catalog. [backupRoutes]: the route in
-     *  [plan] of each backup that has its own. */
-    fun policyRouting(catalog: Catalog, plan: JSONObject, revision: Long, backupRoutes: Map<Int, Int>): Pair<JSONObject, PolicySlotMap> {
+    /** The compiler's `policyRouting` for [plan], and what its slots stand for in the catalog. */
+    fun policyRouting(catalog: Catalog, plan: JSONObject, revision: Long): Pair<JSONObject, PolicySlotMap> {
         val nodes = catalogNodeIndex(catalog); val settings = catalog.data.mapObject("settings")
         val servers = plan.objects("servers").map { it.getString("subscriptionId") to it.getString("nodeId") }
         // Each server brings its own IP preference: without one the compiler gives it the tunnel's.
@@ -1314,13 +1311,8 @@ object PolicyRouting {
         }
         val groupIds = plan.strings("groupIds"); val groups = catalog.policyGroups.associateBy { it.string("id") }
         val members = groupIds.map { groups.getValue(it).objects("members") }
-        fun fixedServers(route: Int) = plan.objects("routes")[route].getJSONObject("routesV2").objects("rules").mapNotNull { rule ->
-            rule.getJSONObject("target").takeIf { it.string("kind") == "server" }
-                ?.let { rule.getJSONObject("origin").getInt("index") to servers[it.getInt("slot")] }
-        }.toMap()
         val slots = PolicySlotMap(revision, groupIds, members.map { list -> list.map { it.string("id") } },
-            members.map { list -> list.map { m -> m.getJSONObject("server").let { it.getString("subscriptionId") to it.getString("nodeId") } } },
-            fixedServers(0), backupRoutes.mapValues { fixedServers(it.value) })
+            members.map { list -> list.map { m -> m.getJSONObject("server").let { it.getString("subscriptionId") to it.getString("nodeId") } } })
         return obj("version" to ROUTING_POLICY_VERSION, "revision" to revision, "budgetClass" to DEVICE_CLASS,
             "servers" to JSONArray(runtimeServers), "groups" to plan.getJSONArray("groups")) to slots
     }
