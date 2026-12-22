@@ -12031,9 +12031,13 @@ mod endpoint_ownership_readiness_tests {
         assert_eq!(endpoints[2], ("c.test".to_owned(), vec![], Some(1)));
         assert_eq!(sections[1], json!({"dns": {"hosts": {"c.test": []}}}));
         // The core prefers an exact name to a wildcard, be it an address or a denial.
-        for wildcard in ["192.0.2.77", "#3"] {
+        for hosts in [
+            json!({"*.test": "192.0.2.77"}),
+            json!({"*.test": "#3"}),
+            json!({"*.test.": "192.0.2.77"}),
+        ] {
             let mut covered = config.clone();
-            covered["dns"]["hosts"] = json!({"*.test": wildcard});
+            covered["dns"]["hosts"] = hosts;
             let (endpoints, sections) = read(&covered);
             assert_eq!(endpoints[0], ("a.test".to_owned(), vec![], Some(0)));
             assert_eq!(endpoints[1], named("b.test", "192.0.2.2", 1));
@@ -12042,6 +12046,10 @@ mod endpoint_ownership_readiness_tests {
                 json!({"dns": {"hosts": {"b.test": ["192.0.2.2"]}}})
             );
         }
+        // An exact name of the tunnel stays with its section, however it is written.
+        let mut named_twice = config.clone();
+        named_twice["dns"]["hosts"] = json!({"*.test": "192.0.2.77", "b.test.": "192.0.2.7"});
+        assert_eq!(read(&named_twice).0[1].2, Some(0));
         // Without hosts there is nothing to ask the core for.
         for key in [
             "dns",

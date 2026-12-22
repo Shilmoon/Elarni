@@ -11,6 +11,7 @@ use crate::compiler::{
     CompileError, apply_outbound_runtime, compile_owned_config, compile_routes, fallback_rule,
     is_client_protocol, normalize_legacy_reality_names,
 };
+use crate::dns_names::{DnsName, canonical_query_name, parse_dns_name};
 use crate::model::{
     PacketBackend, PreferredIp, ProfileDnsMode, RouteModel, RouteModelV2, RuntimeOptions,
 };
@@ -5043,7 +5044,7 @@ impl<'a> EndpointHosts<'a> {
         let name = host_key(host);
         match own(FAILOVER_HOSTS_KEY).filter(|_| !hosts.contains_key(&name)) {
             // The core lets an exact name answer before a wildcard, so this one stands alone.
-            Some(own) if under_wildcard(hosts, &name) => {
+            Some(own) if under_wildcard(hosts, host) => {
                 let section = place_section(sections, json!({"dns": {"hosts": own}}));
                 (addresses(&own), Some(section))
             }
@@ -5056,10 +5057,17 @@ impl<'a> EndpointHosts<'a> {
     }
 }
 
-/// Whether a "*." name of `hosts` covers `name`.
-fn under_wildcard(hosts: &BTreeMap<String, Value>, name: &str) -> bool {
-    name.match_indices('.')
-        .any(|(dot, _)| dot > 0 && hosts.contains_key(&format!("*{}", &name[dot..])))
+/// Whether a "*." name of `hosts` covers `host` and no exact one is it, as the core reads names.
+fn under_wildcard(hosts: &BTreeMap<String, Value>, host: &str) -> bool {
+    let Some(host) = canonical_query_name(host) else {
+        return false;
+    };
+    let mut covers = hosts
+        .keys()
+        .filter_map(|key| parse_dns_name(key))
+        .filter(|name| name.matches(&host))
+        .peekable();
+    covers.peek().is_some() && covers.all(|name| matches!(name, DnsName::Wildcard(_)))
 }
 
 fn place_section(sections: &mut Vec<String>, section: Value) -> usize {
