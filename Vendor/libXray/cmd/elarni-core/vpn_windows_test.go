@@ -1101,6 +1101,37 @@ func TestVPNBrokerSwitchKeepsTheNewCoresFirstStatus(t *testing.T) {
 	}
 }
 
+// The broker's answer to a switch names the session of the new core, which the app's checks go by.
+func TestVPNSwitchAnswersTheNewCoresSession(t *testing.T) {
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	replies := make(chan vpnReply, 1)
+	vpnBroker.Lock()
+	vpnBroker.pipe, vpnBroker.replies, vpnBroker.closed, vpnBroker.up, vpnBroker.assets = write, replies, false, true, ""
+	vpnBroker.Unlock()
+	t.Cleanup(func() {
+		write.Close()
+		read.Close()
+		vpnBroker.Lock()
+		vpnBroker.pipe, vpnBroker.replies, vpnBroker.closed, vpnBroker.up = nil, nil, false, false
+		vpnBroker.Unlock()
+	})
+	go func() {
+		if command, err := readVPNCommand(read); err == nil && command.Action == "switch" {
+			replies <- vpnReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: "elarni-test", Session: "switched-session", Switched: true}}
+		} else {
+			close(replies)
+		}
+	}()
+	payload, _ := json.Marshal(map[string]any{"configJSON": testVPNConfig})
+	data, err := switchVPN(payload)
+	if err != nil || data.(map[string]any)["session"] != "switched-session" {
+		t.Fatalf("the switch answered %v, %v", data, err)
+	}
+}
+
 // The child's switch ends the mover's pass, then runs the other server's core over the adapter; the
 // running request becomes the new one, so that later reloads compare with it. A request the tunnel
 // cannot take is refused before either. A switch that hangs returns at once when the broker's pipe

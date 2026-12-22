@@ -132,6 +132,10 @@ final class _ReserveGroup {
   Future<String?> Function()? switchReply;
   CatalogMap? switchEvent;
   final switches = <CatalogMap>[];
+  // The session a start or a switch answers with (null: none), and what the
+  // core's probe scheduler is asked.
+  String? session;
+  final reserved = <CatalogMap>[], released = <CatalogMap>[];
   // The server each switch was prepared for, and what each validation waits
   // for.
   final switchedTo = <Object?>[];
@@ -441,10 +445,15 @@ final class _ReserveGroup {
                   socks = null;
                 }
                 return [
-                  reply ?? ok({'adapter': 'elarni-tun'}),
+                  reply ?? ok({'adapter': 'elarni-tun', 'session': ?session}),
                   if (reply == null && switchEvent != null)
                     jsonEncode(switchEvent),
                 ].join('\n');
+              case 'reserveProbeStart':
+                reserved.add(payload);
+                return ok({'permitId': 'permit-${reserved.length}'});
+              case 'releaseProbeStart':
+                released.add(payload);
               // A running local proxy core answers no restore.
               case 'restoreFailover':
                 restores.add(payload);
@@ -457,7 +466,7 @@ final class _ReserveGroup {
                 if (payload['trace'] == true) tracePayload = payload;
                 return await ping?.call() ?? ok({'delay': 5});
             }
-            return ok(<String, Object?>{});
+            return ok({if (method == 'runVPN') 'session': ?session});
           },
           closeAfter: (request) => !{
             'runVPN',
@@ -466,6 +475,8 @@ final class _ReserveGroup {
             'stopVPN',
             'runXrayFromJson',
             'restoreFailover',
+            'reserveProbeStart',
+            'releaseProbeStart',
           }.contains(request['method']),
         );
         return process;
@@ -3158,6 +3169,24 @@ void main() {
         (await group.proxy.request('runtimeMetrics'))['counters'],
         {'uplinkBytes': 42},
       );
+    });
+
+    test('a check of another server asks the core the switch started, not the old one', () async {
+      final group = await connected(setup: (group) => group.session = 'core-1');
+      Future<void> check(String id) => group.proxy.control.pingNode(
+        id, protocol: 'proxy', method: 'GET', mode: 'default',
+        timeout: 5, url: 'https://127.0.0.1:9/204',
+      );
+      List<Object?> sessions(List<CatalogMap> asked) =>
+          [for (final payload in asked) payload['session']];
+      await check('node-b');
+      group.session = 'core-2';
+      await pick(group, 'node-b');
+      expect((group.switches.length, group.started.length), (1, 1));
+      await check('node-a');
+      final asked = group.reserved.where((payload) => payload['priority'] == 'normal').toList();
+      expect(sessions(asked), ['core-1', 'core-2']);
+      expect(sessions(group.released), sessions(group.reserved));
     });
 
     test('stops and starts when the tunnel cannot take the other server', () async {

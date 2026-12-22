@@ -563,7 +563,7 @@ func switchVPN(payload json.RawMessage) (any, error) {
 		// A supervisor that answered ended only this tunnel and waits for the next connect.
 		return nil, err
 	}
-	return map[string]any{"adapter": reply.Adapter}, nil
+	return map[string]any{"adapter": reply.Adapter, "session": reply.Session}, nil
 }
 
 // reloadVPN hands the running tunnel another configuration. vpn_reload_restart says the tunnel
@@ -1605,7 +1605,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 					}
 					go moveOpenedConnections(moveCtx, routed, cut, keep, nil)
 					gate, connections, failover = metricsGate{}, connectionsCursor{}, failoverCursor{}
-					reply.Error, reply.Switched = "", true
+					reply.Error, reply.Switched, reply.Session = "", true, xray.ActiveCoreSessionID()
 				}
 				if linuxWriteFrame(output, reply) != nil {
 					return 1

@@ -4570,13 +4570,6 @@ final class SubscriptionStore {
     }
   }
 
-  /// Saves a profile's JSON in a staging of `routing`; its policy follows the lists it has now.
-  func updateRoutingProfile(id: String, content: String, discardRemovedPolicyRules: Bool = false) throws {
-    _ = try routing.update(id: id, content: content, discardRemovedPolicyRules: discardRemovedPolicyRules)
-    guard let policy = routing.profilePolicy(id: id) else { return }
-    try savePolicy(policy, profileID: id, revision: coordinatedRevision + 1)
-  }
-
   /// Stages a single atomic routing + policy save (create, legacy update, policy-only update, combined update,
   /// or raw JSON update) without mutating live storage until committed. It is staged again when another edit was saved
   /// while its servers compiled.

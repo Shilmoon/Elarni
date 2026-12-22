@@ -211,6 +211,7 @@ extension _ProxyProbes on DesktopProxy {
         manualProbe: manualProbe,
         deadline: deadline,
         timeout: limit,
+        interrupt: interrupt,
       );
       // Queue waiting time is excluded from the probe's network timeout.
       if (probeClock == null) {
@@ -221,6 +222,8 @@ extension _ProxyProbes on DesktopProxy {
     }
     int? reserved;
     try {
+      // Ended while its start was granted: the permit goes back below.
+      if (interrupt?.isCompleted ?? false) throw desktopError('cancelled');
       // A check that names no outbound cannot tell an XDNS server from Direct
       // or another server: its latency is shown only for a server known to
       // name no endpoint with a role (_roleFree), and automation keeps nothing
@@ -527,6 +530,7 @@ extension _ProxyProbes on DesktopProxy {
     int? manualProbe,
     double? deadline,
     required Duration timeout,
+    Completer<void>? interrupt,
   }) async {
     final session = _coreSessionId;
     if (_state != 'connected' || session == null) return null;
@@ -537,6 +541,7 @@ extension _ProxyProbes on DesktopProxy {
     final queueMs = (timeout.inMilliseconds * 2).clamp(500, 30000);
     for (;;) {
       _checkGeneration(generation, manualProbe);
+      if (interrupt?.isCompleted ?? false) throw desktopError('cancelled');
       if (deadline != null && _now >= deadline) throw desktopError('deadline');
       if (_state != 'connected' || _coreSessionId != session) {
         throw desktopError('probe_scheduler_closed');

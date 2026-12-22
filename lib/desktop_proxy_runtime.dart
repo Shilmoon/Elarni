@@ -886,10 +886,7 @@ extension _ProxyRuntime on DesktopProxy {
           ? null
           : const Duration(seconds: 150),
     );
-    final session = data['session'];
-    _coreSessionId = session is String && session.isNotEmpty ? session : null;
-    _corePrimaryOutboundTag = ready.primaryTag;
-    _coreNeutralOutboundTag = ready.neutralTag;
+    _coreNamed(data, ready);
     _runningPolicyManifest = ready.policyManifest;
     _runningPolicySlotMap = ready.policySlotMap;
     _policyGroupsSnapshot = data['policy'] is Map
@@ -901,6 +898,14 @@ extension _ProxyRuntime on DesktopProxy {
         : null;
     _capturePolicyRevisionLabels(catalog, ready, _runningPolicyRevision);
     _armPolicyRepair(ready);
+  }
+
+  // The session and the outbounds the core that now runs answers to.
+  void _coreNamed(CatalogMap data, _Prepared ready) {
+    final session = data['session'];
+    _coreSessionId = session is String && session.isNotEmpty ? session : null;
+    _corePrimaryOutboundTag = ready.primaryTag;
+    _coreNeutralOutboundTag = ready.neutralTag;
   }
 
   // What a core is started with. [failover] names the servers it changes
@@ -1041,7 +1046,8 @@ extension _ProxyRuntime on DesktopProxy {
         }
         if (entry.timedOut) return;
         if (entry.completer.isCompleted) throw const FormatException();
-        if (value['success'] == true) entry.succeeded?.call();
+        if (value['success'] == true)
+          entry.succeeded?.call(catalogMap(value['data'] ?? const {}));
         entry.completer.complete(value);
         return;
       }
@@ -1052,7 +1058,8 @@ extension _ProxyRuntime on DesktopProxy {
     final head = queue.removeAt(0);
     if (head.timedOut) return;
     if (head.completer.isCompleted) throw const FormatException();
-    if (value['success'] == true) head.succeeded?.call();
+    if (value['success'] == true)
+      head.succeeded?.call(catalogMap(value['data'] ?? const {}));
     head.completer.complete(value);
   }
 
@@ -1473,11 +1480,12 @@ extension _ProxyRuntime on DesktopProxy {
     final payload = _corePayload(to, next.config, failover: next.failover?.spec);
     final previous = _state;
     _state = 'connecting';
-    _vpnSwitched = () {
+    _vpnSwitched = (data) {
       // As at a start, before the new core's first status: nothing of the
       // old core's selector is left.
       _coreRuns(to, null);
       _coreRuns(to, next);
+      _coreNamed(data, next);
       _coreSession = payload;
       _coreSwitched = true;
       _coreStatus = null;

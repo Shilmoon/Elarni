@@ -585,6 +585,9 @@ void main() {
     void Function(String method)? onRuntimeCommand,
     bool coreFailover = false,
     List<String> nodes = const ['node-a', 'node-b'],
+    // What the running core names itself; its probe scheduler then grants each
+    // check outside it (reserveProbeStart, in [onCore]).
+    String? session,
   }) async {
     final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final socksPort = probe.port;
@@ -687,14 +690,14 @@ void main() {
               await socks?.close();
               await http?.close();
             };
-            return {'success': true, 'data': {}};
+            return {'success': true, 'data': {'session': ?session}};
           }
           if (const {'stopVPN', 'staleVPNGuard', 'otherVPNNames', 'otherVPNs'}.contains(method)) {
             return {'success': true, 'data': {'stale': false, 'names': const [], 'vpns': const []}};
           }
           if (method == 'validateConfig') return {'success': true, 'data': {'valid': true}};
           return onCore(request, proc);
-        }, keepOpen: (r) => const {'runXrayFromJson', 'runVPN', 'stopVPN'}.contains(r['method']));
+        }, keepOpen: (r) => const {'runXrayFromJson', 'runVPN', 'stopVPN', 'reserveProbeStart', 'releaseProbeStart'}.contains(r['method']));
       },
     );
     addTearDown(() async { await proxy.dispose(); await socksServer?.close(); await httpServer?.close(); });
@@ -1615,6 +1618,42 @@ void main() {
     // The second page, to the same server, waits until 500 ms after the first.
     expect(watch.elapsed, lessThan(const Duration(milliseconds: 350)));
     expect(fixture.runningNode(), 'node-b');
+  });
+
+  test('a server pick ends a transfer check that waits for its start', () async {
+    // The running core's scheduler is full, or grants the start after the pick.
+    for (final late in [false, true]) {
+      final asked = Completer<void>(), released = <Object?>[];
+      var pages = 0;
+      final fixture = await connectedProxy(
+        session: 'core-1',
+        livenessTargets: const [],
+        transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}],
+        transferDelay: const Duration(milliseconds: 50),
+        onCore: (request, proc) async {
+          final payload = catalogMap(request['payload'] ?? {});
+          switch (request['method']) {
+            case 'reserveProbeStart':
+              if (!asked.isCompleted) asked.complete();
+              if (!late) return {'success': false, 'error': 'probe_queue_timeout'};
+              await Future<void>.delayed(const Duration(milliseconds: 200));
+              return {'success': true, 'data': {'permitId': 'late'}};
+            case 'releaseProbeStart':
+              released.add(payload['permitId']);
+          }
+          if (payload['transfer'] == true) pages++;
+          return {'success': true, 'data': {'delay': 5}};
+        },
+      );
+      await fixture.proxy.request('connect');
+      await asked.future.timeout(const Duration(seconds: 5));
+      final watch = Stopwatch()..start();
+      await fixture.proxy.request('selectNode', {'id': 'node-b'});
+      expect(watch.elapsed, lessThan(const Duration(milliseconds: 700)), reason: 'late: $late');
+      expect(fixture.runningNode(), 'node-b');
+      expect(pages, 0, reason: 'late: $late');
+      expect(released, [if (late) 'late'], reason: 'late: $late');
+    }
   });
 
   test('a server pick still waits for a recovery health check', () async {

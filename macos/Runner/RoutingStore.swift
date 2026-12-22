@@ -1434,7 +1434,7 @@ final class RoutingStore {
       )
       catalog.profiles[index].edited = true
       catalog.profiles[index].updatedAt = Date()
-      try rebuildManaged(index: index)
+      try rebuildManaged(index: index, targeted: keepsPolicy)
       invalidateReduction(index: index, profile: profile, previous: previous)
       bumpRevisionForMutation()
       try save(notifyRevision: true)
@@ -2394,10 +2394,11 @@ final class RoutingStore {
       from: JSONSerialization.data(withJSONObject: object["ManagedSources"] ?? []))
   }
 
-  private func rebuildManaged(index: Int) throws {
+  /// `targeted` says that a policy names the lists' targets before it is stored.
+  private func rebuildManaged(index: Int, targeted: Bool = false) throws {
     let sources = try managedSources(catalog.profiles[index].workingProfile)
     let previous = catalog.profiles[index].managedSources
-    let targeted = catalog.profiles[index].policy != nil
+    let targeted = targeted || catalog.profiles[index].policy != nil
     catalog.profiles[index].managedSources = sources.map { source in
       if let unchanged = previous?.first(where: { $0.source == source }) { return unchanged }
       // A list with a new URL keeps its last download until the new one arrives, and one whose rule has a new target.

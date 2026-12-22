@@ -174,7 +174,7 @@ func TestLinuxWorkerFixture(t *testing.T) {
 					}
 				}
 			default:
-				_ = linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: command.Network.Name, Switched: true}})
+				_ = linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: command.Network.Name, Session: "switched-session", Switched: true}})
 				_ = linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Failover: &xray.FailoverStatus{Seq: 1, Since: 2, Active: "b"}}})
 			}
 			continue
@@ -1068,7 +1068,7 @@ func TestLinuxSupervisorSwitchesInItsWorker(t *testing.T) {
 		t.Fatalf("start answered %+v", reply)
 	}
 	for round := range 20 {
-		if reply := ask("switch", switchTo(0)); !reply.Ready || !reply.Switched || reply.Adapter != "rv000000000001" || reply.Error != "" {
+		if reply := ask("switch", switchTo(0)); !reply.Ready || !reply.Switched || reply.Adapter != "rv000000000001" || reply.Session != "switched-session" || reply.Error != "" {
 			t.Fatalf("round %d: the switch answered %+v", round, reply)
 		}
 		if event := next("the new core's status"); event.Failover == nil || event.Failover.Active != "b" {
@@ -1152,8 +1152,8 @@ func TestLinuxBrokerSwitchKeepsTheNewCoresFirstStatus(t *testing.T) {
 		linuxBroker.Lock()
 		linuxBroker.metrics = &xray.RuntimeMetrics{UplinkBytes: 7}
 		linuxBroker.Unlock()
-		if _, err := switchVPN(payload); err != nil {
-			t.Fatalf("round %d: the switch answered %v", round, err)
+		if data, err := switchVPN(payload); err != nil || data.(map[string]any)["session"] != "switched-session" {
+			t.Fatalf("round %d: the switch answered %v, %v", round, data, err)
 		}
 		for limit := time.Now().Add(5 * time.Second); relayed() == nil || relayed().Active != "b"; time.Sleep(time.Millisecond) {
 			if time.Now().After(limit) {

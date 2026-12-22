@@ -3693,6 +3693,25 @@ struct SubscriptionChecks {
     try expect(try store.routing.checkpoint() == kept, "a refused edit changed the routing")
     print("PASS a routing edit is validated beside the saved routing and keeps edits saved meanwhile")
 
+    // The JSON editor names the revision it opened: a save during the compiles refuses its own.
+    let opened = store.coordinatedRevision
+    port = 1085
+    beforeCompile = {
+      beforeCompile = nil
+      _ = try store.routing.setEnabled(id: routeID, enabled: false)
+      try store.commitRoutingRevision()
+    }
+    do {
+      _ = try await store.stageProfileSave(profileID: routeID, content: route.replacingOccurrences(of: "example.com", with: "example.net"),
+        policy: nil, applyPolicyUpdate: false, jsonChanged: true, expectedRevision: opened)
+      throw Failure(message: "a stale JSON save passed over the save made during its compiles")
+    } catch RoutingStoreError.policy(let error) {
+      try expect(error.code == "policy_revision_conflict", "a stale JSON save failed with \(error.code)")
+    }
+    try expect(!enabled() && !store.routing.profileWorkingJSON(id: routeID).contains("example.net"),
+      "a stale JSON save changed the routing")
+    print("PASS a JSON save made for an older revision is refused after its compiles")
+
     // The first refresh after a launch pairs the old servers by their secrets and compiles every server, each with the
     // inbound credentials: one Keychain query for each secret.
     let reopened = try memoryStore(directory, secrets)
@@ -4866,16 +4885,23 @@ struct SubscriptionChecks {
       try JSONSerialization.data(withJSONObject: mSaved, options: [.sortedKeys]).write(to: mCatalogURL, options: [.atomic])
       let mStore = try openStore(at: bgDir, secrets: secrets, policyGroupsEnabled: true)
       // Bind list-1 to a server -> destination projects to block while retaining verified domains
-      _ = try mStore.updateRoutingPolicy(
-        profileID: mProfileID,
-        policy: RoutingPolicyDocument(rules: [
-          .builtin(action: "block"),
-          .managed(sourceId: "list-1", target: .server(PolicyServerRef(subscriptionId: bgSub, nodeId: bgNodes[0]))),
-          .builtin(action: "proxy"),
-          .builtin(action: "direct"),
-        ]),
-        expectedRevision: mStore.coordinatedRevision
-      )
+      let binding = RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .managed(sourceId: "list-1", target: .server(PolicyServerRef(subscriptionId: bgSub, nodeId: bgNodes[0]))),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ])
+      // The rules editor saves the first binding with the projected profile.
+      let unbound = try mStore.routing.checkpoint()
+      let bound = try await mStore.stageProfileSave(profileID: mProfileID,
+        content: managedJSON.replacingOccurrences(of: #""destination":"direct""#, with: #""destination":"block""#),
+        policy: binding, applyPolicyUpdate: true, jsonChanged: true, expectedRevision: mStore.coordinatedRevision)
+      try mStore.routing.restore(bound.stagedRouting)
+      try expect(mStore.routing.profilePolicy(id: mProfileID) == binding
+        && (try mStore.routing.managedListStates(profileID: mProfileID))["list-1"]?["state"] as? String == "ready",
+        "the first binding dropped the downloaded managed domains")
+      try mStore.routing.restore(unbound)
+      _ = try mStore.updateRoutingPolicy(profileID: mProfileID, policy: binding, expectedRevision: mStore.coordinatedRevision)
       try expect((try mStore.routing.managedListStates(profileID: mProfileID))["list-1"]?["state"] as? String == "ready",
         "destination-only policy projection dropped cached managed domains")
       @MainActor func saveJSON(_ content: String) async throws {

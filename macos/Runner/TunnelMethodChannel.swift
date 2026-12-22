@@ -1895,26 +1895,16 @@ final class TunnelMethodChannel {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
     }
     let discardRemoved = arguments["discardRemovedPolicyRules"] as? Bool ?? false
-    var savedID = id
-    var snapshot: [String: Any]
-    if let policy = try Self.routingPolicy(arguments) {
-      let staged = try await store.stageProfileSave(
-        profileID: creates ? nil : id, content: content, policy: policy, applyPolicyUpdate: true, jsonChanged: true,
-        expectedRevision: expected, discardRemovedPolicyRules: discardRemoved
-      )
-      savedID = staged.profileID
-      snapshot = try await performRoutingMutation(store, checkpoint: store.routing.checkpoint()) {
-        try store.routing.restore(staged.stagedRouting)
-        return store.routing.snapshot()
-      }
-    } else {
-      snapshot = try await performRoutingMutation(store) {
-        if creates { savedID = try store.routing.create(content) }
-        else { try store.updateRoutingProfile(id: id, content: content, discardRemovedPolicyRules: discardRemoved) }
-        return store.routing.snapshot()
-      }
+    let policy = try Self.routingPolicy(arguments)
+    let staged = try await store.stageProfileSave(
+      profileID: creates ? nil : id, content: content, policy: policy, applyPolicyUpdate: policy != nil, jsonChanged: true,
+      expectedRevision: expected, discardRemovedPolicyRules: discardRemoved
+    )
+    var snapshot = try await performRoutingMutation(store, checkpoint: store.routing.checkpoint(), expectedRevision: expected) {
+      try store.routing.restore(staged.stagedRouting)
+      return store.routing.snapshot()
     }
-    if creates { snapshot["createdId"] = savedID }
+    if creates { snapshot["createdId"] = staged.profileID }
     return snapshot
   }
 
@@ -1934,6 +1924,7 @@ final class TunnelMethodChannel {
   private func performRoutingMutation(
     _ store: SubscriptionStore,
     checkpoint savedCheckpoint: Data? = nil,
+    expectedRevision: UInt64? = nil,
     mutation: () async throws -> [String: Any]
   ) async throws -> [String: Any] {
     guard let checkpoint = savedCheckpoint else {
@@ -1948,6 +1939,9 @@ final class TunnelMethodChannel {
     do { selected = try await loadManager() }
     catch RunnerTunnelError.notPrepared { selected = nil }
     try Task.checkCancellation()
+    if let expectedRevision, expectedRevision != store.coordinatedRevision {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
+    }
     let active = selected.map { [.connected, .reasserting].contains($0.connection.status) } ?? false
     if active && commands.intent != .connected { throw RunnerTunnelError.connectionIntentRequired }
     if let selected, !active && ![.disconnected, .invalid].contains(selected.connection.status) {

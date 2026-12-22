@@ -429,7 +429,7 @@ final class DesktopProxy {
   Future<Process>? _vpnSession;
   // Runs as the reply of a switch that took place is read, before the new
   // core's first status that may follow it in the same read.
-  void Function()? _vpnSwitched;
+  void Function(CatalogMap data)? _vpnSwitched;
   Process? _vpnReplyProcess;
   final Set<Process> _workers = {};
   final Set<void Function()> _manualProbeCancels = {};
@@ -1960,7 +1960,7 @@ final class _PendingControlReply {
   final String? id;
 
   // Runs as a reply that succeeded is read, before what may follow it.
-  final void Function()? succeeded;
+  final void Function(CatalogMap data)? succeeded;
   final Completer<CatalogMap> completer;
   bool timedOut = false;
 }

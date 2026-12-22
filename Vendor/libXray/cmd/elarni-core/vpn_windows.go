@@ -446,7 +446,7 @@ func switchVPN(payload json.RawMessage) (any, error) {
 	switch {
 	case err != nil:
 	case ok && reply.Switched:
-		return map[string]any{"adapter": reply.Adapter}, nil
+		return map[string]any{"adapter": reply.Adapter, "session": reply.Session}, nil
 	case ok && reply.Ready && strings.HasPrefix(reply.Error, "vpn_reload_"):
 		// Refused: the tunnel runs on.
 		return nil, errors.New(reply.Error)
@@ -1519,7 +1519,7 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 					return fail("core", nil)
 				case switched:
 					gate, connections, failover = metricsGate{}, connectionsCursor{}, failoverCursor{}
-					reply.Error, reply.Switched = "", true
+					reply.Error, reply.Switched, reply.Session = "", true, xray.ActiveCoreSessionID()
 				}
 				if stopped {
 					// As at the start; a refused switch had its pass cut short. The deferred stop cancels it.
