@@ -68,7 +68,6 @@ const int hostPolicyGroupImportReleaseCap = hostPolicyGroupsReleaseEnabled
 
 const int maxPolicyGroups = 128;
 const int maxPolicyGroupMembers = 64;
-const int maxPolicyTotalMemberships = 1024;
 const int maxPolicyGroupNameBytes = 128;
 const int maxPolicyRules = 128;
 const int maxPolicyIdBytes = 128;
@@ -113,17 +112,8 @@ const Set<String> validRouteOrders = {
   'direct-proxy-block',
 };
 
-enum PolicyValidationMode {
-  userEdit('userEdit'),
-  trustedRepair('trustedRepair');
-
-  const PolicyValidationMode(this.wire);
-  final String wire;
-}
-
 final _controlChars = RegExp(r'[\x00-\x1f\x7f]');
 final _whitespaceChars = RegExp(r'\s');
-final _hexDigest64 = RegExp(r'^[0-9a-f]{64}$');
 
 void _expectClosedKeys(CatalogMap map, Set<String> allowed) {
   final folded = <String>{};
@@ -152,9 +142,6 @@ void _validateGroupName(Object? value) {
     throw desktopError('policy_invalid');
   }
 }
-
-bool isValidIdentityDigest(Object? value) =>
-    value is String && _hexDigest64.hasMatch(value);
 
 String _sha256Hex(String input) => sha256.convert(utf8.encode(input)).toString();
 
@@ -847,50 +834,6 @@ final class PolicyGroup {
     );
   }
 
-  void validate(
-    PolicyValidationMode mode, {
-    Map<ServerRef, ({bool hidden, String eligibility})>? nodes,
-  }) {
-    _validateId(id);
-    _validateGroupName(name);
-    if (members.length > maxPolicyGroupMembers) {
-      throw desktopError('policy_budget_exceeded');
-    }
-    if (members.isEmpty && mode == PolicyValidationMode.userEdit) {
-      throw desktopError('policy_group_empty');
-    }
-    if (blockedReason != null && mode == PolicyValidationMode.userEdit) {
-      throw desktopError('policy_invalid');
-    }
-    final memberIds = <String>{};
-    final servers = <ServerRef>{};
-    for (final member in members) {
-      if (!memberIds.add(member.id) || !servers.add(member.server)) {
-        throw desktopError('policy_invalid');
-      }
-      if (nodes != null) {
-        _validateServerEligibility(member.server, nodes);
-      }
-    }
-    if (strategy == 'select') {
-      if (selectedMemberId != null && blockedReason != null) {
-        throw desktopError('policy_invalid');
-      }
-      if (selectedMemberId != null) {
-        if (!memberIds.contains(selectedMemberId)) {
-          throw desktopError('policy_member_unavailable');
-        }
-      } else if (blockedReason == null) {
-        throw desktopError('policy_invalid');
-      }
-    } else {
-      if (selectedMemberId != null) throw desktopError('policy_invalid');
-      if (blockedReason != null && members.isNotEmpty) {
-        throw desktopError('policy_invalid');
-      }
-    }
-  }
-
   CatalogMap toMap() => {
     'id': id,
     'name': name.trim(),
@@ -903,30 +846,6 @@ final class PolicyGroup {
   @override
   String toString() =>
       'PolicyGroup([REDACTED], strategy=$strategy, members=${members.length}, blocked=$blockedReason)';
-}
-
-void _validateServerEligibility(
-  ServerRef server,
-  Map<ServerRef, ({bool hidden, String eligibility})> nodes,
-) {
-  final info = nodes[server];
-  if (info == null || info.hidden) {
-    throw desktopError('policy_reference_missing');
-  }
-  switch (info.eligibility) {
-    case 'eligible':
-      return;
-    case 'chained':
-      throw desktopError('policy_target_chained');
-    case 'ambiguous':
-      throw desktopError('policy_target_ambiguous');
-    case 'groupCycle':
-      throw desktopError('policy_group_cycle');
-    case 'identityChanged':
-      throw desktopError('policy_identity_changed');
-    default:
-      throw desktopError('policy_invalid');
-  }
 }
 
 /// Destination of a custom or managed rule in [RoutingPolicy] (Plan §3.1).
@@ -980,22 +899,6 @@ final class PolicyTarget {
         return PolicyTarget(kind: 'unavailable', reason: rawReason);
       default:
         throw desktopError('policy_invalid');
-    }
-  }
-
-  void validate(
-    PolicyValidationMode mode, {
-    Set<String>? groupIds,
-    Map<ServerRef, ({bool hidden, String eligibility})>? nodes,
-  }) {
-    if (kind == 'unavailable' && mode == PolicyValidationMode.userEdit) {
-      throw desktopError('policy_invalid');
-    }
-    if (kind == 'group' && groupIds != null && !groupIds.contains(groupId)) {
-      throw desktopError('policy_reference_missing');
-    }
-    if (kind == 'server' && nodes != null) {
-      _validateServerEligibility(server!, nodes);
     }
   }
 
@@ -1241,205 +1144,10 @@ final class RoutingPolicy {
     );
   }
 
-  static bool _isUnchangedSiblingRule(
-    PolicyRule rule,
-    RoutingPolicy? previousPolicy,
-  ) {
-    if (previousPolicy == null) return false;
-    return switch (rule.kind) {
-      'custom' => previousPolicy.rules.any(
-        (prev) =>
-            prev.kind == 'custom' &&
-            prev.id == rule.id &&
-            prev.target == rule.target &&
-            jsonEncode(prev.domains) == jsonEncode(rule.domains) &&
-            jsonEncode(prev.ips) == jsonEncode(rule.ips),
-      ),
-      'managed' => previousPolicy.rules.any(
-        (prev) =>
-            prev.kind == 'managed' &&
-            prev.sourceId == rule.sourceId &&
-            prev.target == rule.target,
-      ),
-      _ => false,
-    };
-  }
-
-  void validate(
-    PolicyValidationMode mode, {
-    Set<String>? groupIds,
-    Set<String> blockedGroupIds = const {},
-    Map<ServerRef, ({bool hidden, String eligibility})>? nodes,
-    Set<String>? routingManagedIds,
-    Set<String>? dnsManagedIds,
-    RoutingPolicy? previousPolicy,
-  }) {
-    if (version != routingPolicyVersion) {
-      throw desktopError('policy_runtime_unsupported');
-    }
-    if (rules.length > maxPolicyRules) {
-      throw desktopError('policy_budget_exceeded');
-    }
-    final builtins = <String>{};
-    final customIds = <String>{};
-    final managedIds = <String>{};
-    for (final rule in rules) {
-      final unchangedSibling =
-          mode == PolicyValidationMode.userEdit &&
-          _isUnchangedSiblingRule(rule, previousPolicy);
-      void validateRuleTarget(PolicyTarget target) {
-        if (unchangedSibling && target.kind == 'unavailable') {
-          target.validate(
-            PolicyValidationMode.trustedRepair,
-            groupIds: groupIds,
-            nodes: nodes,
-          );
-          return;
-        }
-        if (mode == PolicyValidationMode.userEdit &&
-            target.kind == 'group' &&
-            blockedGroupIds.contains(target.groupId) &&
-            !unchangedSibling) {
-          throw desktopError('policy_group_empty');
-        }
-        target.validate(mode, groupIds: groupIds, nodes: nodes);
-      }
-
-      switch (rule.kind) {
-        case 'builtin':
-          if (!builtins.add(rule.action!)) throw desktopError('policy_invalid');
-        case 'custom':
-          if (!customIds.add(rule.id!)) throw desktopError('policy_invalid');
-          validateRuleTarget(rule.target!);
-        case 'managed':
-          final sid = rule.sourceId!;
-          if (!managedIds.add(sid)) throw desktopError('policy_invalid');
-          if (dnsManagedIds != null && dnsManagedIds.contains(sid)) {
-            throw desktopError('policy_invalid');
-          }
-          if (routingManagedIds != null && !routingManagedIds.contains(sid)) {
-            throw desktopError('policy_reference_missing');
-          }
-          validateRuleTarget(rule.target!);
-      }
-    }
-    if (builtins.length != 3) throw desktopError('policy_invalid');
-    if (routingManagedIds != null &&
-        routingManagedIds.any((id) => !managedIds.contains(id))) {
-      throw desktopError('policy_invalid');
-    }
-  }
-
   CatalogMap toMap() => {
     'version': version,
     'rules': [for (final r in rules) r.toMap()],
   };
-}
-
-/// Validates a full catalog list of shared [PolicyGroup]s against Plan §3.1 caps.
-/// Groups whose IDs appear in [trustedRepairGroupIds] are validated as unchanged
-/// previously trusted sibling repair groups so repairing one group does not fail
-/// on an untouched sibling repair group.
-List<PolicyGroup> validatePolicyGroups(
-  List<CatalogMap> rawGroups,
-  PolicyValidationMode mode, {
-  Map<ServerRef, ({bool hidden, String eligibility})>? nodes,
-  Set<String> trustedRepairGroupIds = const {},
-}) {
-  if (rawGroups.length > maxPolicyGroups) {
-    throw desktopError('policy_budget_exceeded');
-  }
-  final groups = <PolicyGroup>[];
-  final ids = <String>{};
-  var totalMemberships = 0;
-  for (final raw in rawGroups) {
-    final group = PolicyGroup.fromMap(raw);
-    if (!ids.add(group.id)) throw desktopError('policy_invalid');
-    totalMemberships += group.members.length;
-    if (totalMemberships > maxPolicyTotalMemberships) {
-      throw desktopError('policy_budget_exceeded');
-    }
-    final isTrustedSibling = trustedRepairGroupIds.contains(group.id);
-    final groupMode = isTrustedSibling
-        ? PolicyValidationMode.trustedRepair
-        : mode;
-    group.validate(
-      groupMode,
-      nodes: isTrustedSibling ? null : nodes,
-    );
-    groups.add(group);
-  }
-  return groups;
-}
-
-/// Validates a closed [TrackedBinding] list stored privately on catalog v2.
-void validateTrackedBindings(List<CatalogMap> rawBindings) {
-  final seen = <String>{};
-  for (final binding in rawBindings) {
-    _expectClosedKeys(binding, const {
-      'locator',
-      'evidence',
-      'pending',
-      'wasSelected',
-      'memberIndex',
-    });
-    if (binding['locator'] is! Map || binding['evidence'] is! Map) {
-      throw desktopError('policy_invalid');
-    }
-    final loc = catalogMap(binding['locator']);
-    final kind = loc['kind'];
-    if (kind == 'customRule') {
-      _expectClosedKeys(loc, const {'kind', 'profileId', 'ruleId'});
-      _validateId(loc['profileId']);
-      _validateId(loc['ruleId']);
-    } else if (kind == 'managedRule') {
-      _expectClosedKeys(loc, const {'kind', 'profileId', 'sourceId'});
-      _validateId(loc['profileId']);
-      _validateId(loc['sourceId']);
-    } else if (kind == 'groupMember') {
-      _expectClosedKeys(loc, const {'kind', 'groupId', 'memberId'});
-      _validateId(loc['groupId']);
-      _validateId(loc['memberId']);
-    } else {
-      throw desktopError('policy_invalid');
-    }
-    if (!seen.add(jsonEncode(_canonicalJson(loc)))) {
-      throw desktopError('policy_invalid');
-    }
-    final ev = catalogMap(binding['evidence']);
-    _expectClosedKeys(ev, const {
-      'server',
-      'identityDigest',
-      'stableIdentityDigest',
-      'label',
-    });
-    if (ev['server'] is! Map ||
-        !isValidIdentityDigest(ev['identityDigest']) ||
-        !isValidIdentityDigest(ev['stableIdentityDigest'])) {
-      throw desktopError('policy_invalid');
-    }
-    ServerRef.fromMap(catalogMap(ev['server']));
-    if (binding.containsKey('pending') && binding['pending'] != null) {
-      if (binding['pending'] is! Map) throw desktopError('policy_invalid');
-      final pending = catalogMap(binding['pending']);
-      _expectClosedKeys(pending, const {
-        'candidateServer',
-        'candidateIdentityDigest',
-        'candidateStableIdentityDigest',
-        'reason',
-        'detectedRevision',
-        'candidateLabel',
-      });
-      if (pending['candidateServer'] is! Map ||
-          !isValidIdentityDigest(pending['candidateIdentityDigest']) ||
-          !isValidIdentityDigest(pending['candidateStableIdentityDigest']) ||
-          pending['detectedRevision'] is! int ||
-          (pending['detectedRevision']! as int) < 0) {
-        throw desktopError('policy_invalid');
-      }
-      ServerRef.fromMap(catalogMap(pending['candidateServer']));
-    }
-  }
 }
 
 /// Computes a deterministic compiled dependency key covering a route's local
@@ -1536,102 +1244,6 @@ String computeCompiledDependencyKey({
 /// Typed Dart bridge to Rust `elarni-domain` policy FFI operations and Go
 /// `libXray` policy capabilities & encrypted backup v2 calls.
 abstract final class RoutingPolicyBridge {
-  /// Validates a portable profile and local routing policy draft against catalog
-  /// metadata and managed lists via Rust `routingOverview` (`policyVersion: 1`)
-  /// plus strict closed DTO checks. Always asserts `policyVersion == 1`.
-  static CatalogMap validateRoutingPolicy(
-    DomainRequest domain, {
-    required CatalogMap profile,
-    required RoutingPolicy policy,
-    required List<CatalogMap> servers,
-    required List<PolicyGroup> groups,
-    Map<String, CatalogMap> managedLists = const {},
-    PolicyValidationMode mode = PolicyValidationMode.userEdit,
-    RoutingPolicy? previousPolicy,
-    String? draftRevision,
-    String? assetRevision,
-  }) {
-    final routingManagedIds = <String>{};
-    final dnsManagedIds = <String>{};
-    for (final src in catalogList(profile['ManagedSources'])) {
-      final sid = src['id'] as String?;
-      if (sid == null) continue;
-      if (src['destination'] == 'dns') {
-        dnsManagedIds.add(sid);
-      } else {
-        routingManagedIds.add(sid);
-      }
-    }
-    final nodeMap = <ServerRef, ({bool hidden, String eligibility})>{};
-    for (final srv in servers) {
-      if (srv['server'] is Map) {
-        nodeMap[ServerRef.fromMap(catalogMap(srv['server']))] = (
-          hidden: srv['hidden'] == true,
-          eligibility: srv['eligibility'] as String? ?? 'eligible',
-        );
-      }
-    }
-    final groupIds = {for (final g in groups) g.id};
-    final blockedGroupIds = {
-      for (final g in groups)
-        if (g.isRepairBlocked) g.id,
-    };
-    policy.validate(
-      mode,
-      groupIds: groupIds,
-      blockedGroupIds: blockedGroupIds,
-      nodes: nodeMap,
-      routingManagedIds: routingManagedIds,
-      dnsManagedIds: dnsManagedIds,
-      previousPolicy: previousPolicy,
-    );
-    // Dart's `policy.validate` already enforced strict `userEdit` rules for all
-    // new/modified rules while permitting unchanged previously trusted sibling
-    // repair states. When the validated catalog carries over such sibling
-    // repair states (unchanged unavailable rules or untouched repair-blocked
-    // groups), ask Rust `routingOverview` to analyze the graph in
-    // `trustedRepair` mode so it does not reject those untouched siblings.
-    final hasCarriedRepairState =
-        mode == PolicyValidationMode.userEdit &&
-        (blockedGroupIds.isNotEmpty ||
-            (previousPolicy != null &&
-                policy.rules.any(
-                  (r) =>
-                      r.target?.kind == 'unavailable' ||
-                      (r.target?.kind == 'group' &&
-                          blockedGroupIds.contains(r.target?.groupId)),
-                )));
-    final wireMode = hasCarriedRepairState
-        ? PolicyValidationMode.trustedRepair
-        : mode;
-    final reply = domain('routingOverview', {
-      'policyVersion': routingPolicyVersion,
-      'profile': jsonEncode(profile),
-      'policy': policy.toMap(),
-      'catalog': {
-        'servers': servers,
-        'groups': [for (final g in groups) g.toMap()],
-      },
-      if (managedLists.isNotEmpty) 'managedLists': managedLists,
-      'validationMode': wireMode.wire,
-      if (draftRevision != null) 'draftRevision': draftRevision,
-      if (assetRevision != null) 'assetRevision': assetRevision,
-    });
-    assertPolicyVersion(reply);
-    if (reply['schemaVersion'] != 1) {
-      throw desktopError('policy_runtime_unsupported');
-    }
-    return {
-      'policyVersion': routingPolicyVersion,
-      'policy': policy.toMap(),
-      'routeOrder': policy.routeOrder,
-      'warnings': reply['warnings'] ?? const <Object?>[],
-      'overlaps': reply['overlaps'] ?? const <Object?>[],
-      'assets': reply['assets'] ?? const <String, Object?>{},
-      'cacheKey': reply['cacheKey'],
-    };
-  }
-
   /// The rules of [routes], routing profiles of a catalog (null for none), as
   /// one tunnel compiles them, and the servers and groups they name, by slot.
   static CatalogMap policyPlan(
@@ -1666,9 +1278,10 @@ abstract final class RoutingPolicyBridge {
     required int revision,
     required List<CatalogMap> policyGroups,
     required List<CatalogMap> profiles,
-    required List<CatalogMap> perAppTargets,
-    required List<CatalogMap> sourceAssignments,
-    required List<CatalogMap> mutations,
+    List<CatalogMap> perAppTargets = const [],
+    List<CatalogMap> sourceAssignments = const [],
+    List<CatalogMap> policyBindings = const [],
+    List<CatalogMap> mutations = const [],
   }) {
     final reply = domain('routingPolicyImpact', {
       'policyVersion': routingPolicyVersion,
@@ -1678,6 +1291,7 @@ abstract final class RoutingPolicyBridge {
         'profiles': profiles,
         'perAppTargets': perAppTargets,
         'sourceAssignments': sourceAssignments,
+        'policyBindings': policyBindings,
       },
       'mutations': mutations,
     });
@@ -1689,7 +1303,7 @@ abstract final class RoutingPolicyBridge {
   }
 
   /// Reconciles local policy fixed/managed rules and shared group members via
-  /// Rust `reconcileRoutingPolicy`.
+  /// Rust `reconcileRoutingPolicy`, after [edit], one change of them.
   static CatalogMap reconcileRoutingPolicy(
     DomainRequest domain, {
     required int revision,
@@ -1697,7 +1311,7 @@ abstract final class RoutingPolicyBridge {
     required List<CatalogMap> profiles,
     required List<CatalogMap> policyGroups,
     required List<CatalogMap> bindings,
-    List<CatalogMap> restoreRemaps = const [],
+    CatalogMap? edit,
     List<CatalogMap> confirmations = const [],
   }) {
     final reply = domain('reconcileRoutingPolicy', {
@@ -1707,7 +1321,7 @@ abstract final class RoutingPolicyBridge {
       'profiles': profiles,
       'policyGroups': policyGroups,
       'bindings': bindings,
-      if (restoreRemaps.isNotEmpty) 'restoreRemaps': restoreRemaps,
+      if (edit != null) 'edit': edit,
       if (confirmations.isNotEmpty) 'confirmations': confirmations,
     });
     assertPolicyVersion(reply);

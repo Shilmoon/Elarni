@@ -567,41 +567,7 @@ void main() {
           if (op == 'catalogIdentity') {
             return {'identity': DesktopCatalog.identity(payload)};
           }
-          if (op == 'policyNodeFacts') return liveDomain(op, payload);
-          if (op == 'routingPolicyImpact') {
-            final cat = catalogMap(payload['catalog']);
-            return {
-              'policyVersion': 1,
-              'revision': cat['revision'],
-              'hasImpact': true,
-              'requiresResolution': true,
-              'affectedProfiles': [
-                {'profileId': 'p1'},
-              ],
-              'affectedGroups': const <Object?>[],
-              'affectedPerApp': [
-                {
-                  'appId': 'app.exe',
-                  'server': {'subscriptionId': 's1', 'nodeId': 'drop'},
-                  'consequence': 'followRoutingRules',
-                },
-              ],
-              'affectedAssignments': const <Object?>[],
-            };
-          }
-          if (op == 'reconcileRoutingPolicy') {
-            return {
-              'policyVersion': 1,
-              'revision': payload['revision'],
-              'profiles': payload['profiles'],
-              'policyGroups': payload['policyGroups'],
-              'bindings': payload['bindings'],
-              'outcomes': const <Object?>[],
-              'cacheInvalidated': true,
-              'pendingIdentityChanges': 0,
-            };
-          }
-          throw StateError(op);
+          return liveDomain(op, payload);
         },
       );
 

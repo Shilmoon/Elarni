@@ -460,6 +460,21 @@ fn a_group_is_refused_without_a_server_it_can_use() {
     assert_eq!(catalog.group("g").get("blockedReason"), None);
 }
 
+// A provider may list one server twice. The ids are the app's own, so only a refresh can mix them up.
+#[test]
+fn servers_with_one_configuration_are_told_apart_by_their_ids() {
+    let mut catalog = Catalog::new();
+    for digest in ["identityDigest", "stableIdentityDigest"] {
+        catalog.node("a/2")[digest] = catalog.node("a/1")[digest].clone();
+    }
+    catalog.edit(json!({"kind": "saveGroup", "group": group("g", "select", &["a/1", "a/2"])}));
+    catalog.save(&[rule("r", to_server("a/2"))]);
+    catalog.edit(json!({"kind": "selectMember", "groupId": "g", "memberId": "a-2"}));
+    assert_eq!(catalog.members("g"), ["a-1=a/1", "a-2=a/2"]);
+    assert_eq!(catalog.group("g")["selectedMemberId"], "a-2");
+    assert_eq!(catalog.target("r"), to_server("a/2"));
+}
+
 #[test]
 fn a_member_is_selected_only_where_the_user_chooses() {
     let mut catalog = Catalog::with(

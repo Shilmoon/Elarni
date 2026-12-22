@@ -1838,15 +1838,18 @@ fn is_source_ambiguous(
                 .unwrap_or(0)
                 > 1
     };
-    node.merge_evidence.as_ref().is_some_and(|m| m.ambiguous)
-        || dup(&node.identity_digest, &node.stable_identity_digest)
-        || existing.is_some_and(|b| {
-            b.evidence.server.subscription_id == sub
-                && dup(
-                    &b.evidence.identity_digest,
-                    &b.evidence.stable_identity_digest,
-                )
-        })
+    // Without a refresh its id alone names a server.
+    node.merge_evidence.as_ref().is_some_and(|merged| {
+        merged.ambiguous
+            || dup(&node.identity_digest, &node.stable_identity_digest)
+            || existing.is_some_and(|b| {
+                b.evidence.server.subscription_id == sub
+                    && dup(
+                        &b.evidence.identity_digest,
+                        &b.evidence.stable_identity_digest,
+                    )
+            })
+    })
 }
 
 fn bound_action(

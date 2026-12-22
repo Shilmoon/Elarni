@@ -1372,10 +1372,10 @@ void main() {
         case 'recoveryLifecycle':
         case 'policyNodeFacts':
         case 'policyPlan':
-          return liveDomain(op, payload);
-        case 'validateRoutingPolicy':
+        case 'reconcileRoutingPolicy':
+        case 'routingPolicyImpact':
         case 'routingOverview':
-          return {'policyVersion': 1, 'schemaVersion': 1, 'valid': true};
+          return liveDomain(op, payload);
         case 'mergeManagedRouting':
           return {'routeModel': const {'rules': <Object?>[]}};
         case 'profileEndpoints':
@@ -1391,15 +1391,6 @@ void main() {
             }
           }
           return {'schemaVersion': 1, 'endpoints': const <Object?>[], 'probeLanes': lanes};
-        case 'routingPolicyImpact':
-          return {
-            'policyVersion': 1,
-            'revision': payload['revision'],
-            'affectedRules': const <Object?>[],
-            'affectedGroups': const <Object?>[],
-            'affectedPerApp': const <Object?>[],
-            'affectedAssignments': const <Object?>[],
-          };
         default:
           return {'policyVersion': 1};
       }

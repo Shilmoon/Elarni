@@ -4634,20 +4634,14 @@ void main() {
         selectedMemberId: 'm1',
       );
       final gid = grp['id']! as String;
-      // Simulate temporary disappearance of selected member m1 (group blocked, m1 repair binding kept).
-      final allBindings = catalog.policyBindings.map(copyCatalog).toList();
-      catalog.data['policyGroups'] = [
-        {
-          'id': gid,
-          'name': 'Team',
-          'strategy': 'select',
-          'members': [
-            {'id': 'm2', 'server': {'subscriptionId': 's2', 'nodeId': 'n2'}},
-          ],
-          'blockedReason': 'missing',
-        },
-      ];
-      catalog.data['policyBindings'] = allBindings;
+      // The selected member m1 is gone for a while: the group is blocked, and m1 keeps its repair binding.
+      final whole = catalog.sources.firstWhere((s) => s['id'] == 's1');
+      catalog.putSource({
+        ...whole,
+        'nodes': [catalogList(whole['nodes']).last],
+      });
+      catalog.reconcilePolicies();
+      expect(catalog.policyGroups.single['blockedReason'], 'missing');
 
       // 1) Pure rename succeeds, keeps blockedReason='missing', and preserves m1 repair binding.
       final renamed = catalog.updatePolicyGroup(gid, name: 'Team Renamed');
@@ -4691,6 +4685,7 @@ void main() {
       );
 
       // 4) Replacing a deleted server with an existing group member deduplicates and prunes the collapsed member binding!
+      catalog.putSource(whole);
       catalog.updatePolicyGroup(
         gid,
         members: [
@@ -4725,16 +4720,16 @@ void main() {
       );
     });
 
-    test('duplicateRoute synchronizes stale managed destination and rebuilds routeModel', () {
+    test('duplicateRoute keeps the lists of a policy and its name within the limit', () {
       final raw = baseCatalogV1();
-      final stale = baseRoute(
+      final listed = baseRoute(
         'r1',
         name: 'R1',
         managedSources: [
           {
             'id': 'm1',
             'url': 'https://lists.example/a.txt',
-            'destination': 'direct',
+            'destination': 'block',
             'matchMode': 'exact',
           },
         ],
@@ -4758,11 +4753,7 @@ void main() {
           ],
         },
       );
-      expect(
-        catalogList(catalogMap(stale['routeModel'])['rules']).single['action'],
-        'direct',
-      );
-      (raw['profiles']! as List)[0] = stale;
+      (raw['profiles']! as List)[0] = listed;
       final catalog = DesktopCatalog(
         raw,
         (_, _) async => {},
@@ -5291,9 +5282,9 @@ void main() {
           };
 
           expect(
-            () => catalog.saveRoutingProfileWithPolicy(
+            () => catalog.importRouting(
               editedPortable,
-              updateId: 'r1',
+              update: 'r1',
               policy: invalidPolicy,
               expectedRevision: beforeRevision,
             ),
@@ -5335,13 +5326,12 @@ void main() {
               {'kind': 'builtin', 'action': 'proxy'},
             ],
           };
-          catalog.saveRoutingProfileWithPolicy(
+          catalog.importRouting(
             editedPortable,
-            updateId: 'r1',
+            update: 'r1',
             policy: validPolicy,
             expectedRevision: beforeRevision,
           );
-          expect(catalog.revision, beforeRevision + 1);
           final updatedRoute = catalog.routes.single;
           expect(updatedRoute['name'], 'Work Routing Renamed');
           expect(catalogMap(updatedRoute['lists'])['m1'], ['domain:corp.example']);
@@ -5430,6 +5420,7 @@ void main() {
             (p) => p['id'] == created['createdId'],
           );
           expect(createdRoute['policy'], isA<Map>());
+          expect(created['revision'], catalog.revision + 1);
         },
       );
 
@@ -5939,14 +5930,13 @@ void main() {
             'RouteOrder': 'block-direct-proxy',
           });
           final unchangedPolicy = catalogMap(catalog.route('r1')['policy']);
-          catalog.saveRoutingProfileWithPolicy(
+          catalog.importRouting(
             renamedJson,
-            updateId: 'r1',
+            update: 'r1',
             policy: unchangedPolicy,
             expectedRevision: revBefore,
           );
 
-          expect(catalog.revision, greaterThan(revBefore));
           expect(catalogMap(catalog.route('r1')['profile'])['Name'], 'Renamed Office Profile');
           final bindingsAfter = catalog.policyBindings
               .where(

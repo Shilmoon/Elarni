@@ -25,6 +25,31 @@ Map<String, Object?> profile() => {
   'DomesticDNSIP': '8.8.8.8',
 };
 
+/// Saves what the editor returned as the catalog does; its only server is n1.
+void saveInCatalog(String profile, RoutingPolicy policy) => liveDomain(
+  'reconcileRoutingPolicy',
+  {
+    'policyVersion': 1,
+    'revision': 1,
+    'catalogNodes': [
+      {
+        'server': {'subscriptionId': 'sub-1', 'nodeId': 'n1'},
+        'identityDigest': 'a' * 64,
+        'stableIdentityDigest': 'b' * 64,
+      },
+    ],
+    'profiles': <Object?>[],
+    'policyGroups': <Object?>[],
+    'bindings': <Object?>[],
+    'edit': {
+      'kind': 'savePolicy',
+      'profileId': 'p1',
+      'profile': jsonDecode(profile),
+      'policy': policy.toMap(),
+    },
+  },
+);
+
 Future<void> openEditor(
   WidgetTester tester,
   Map<String, Object?> value,
@@ -3390,18 +3415,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(savedJson, isNotNull);
         expect(savedPolicy, isNotNull);
-        final savedProfile = jsonDecode(savedJson!) as Map<String, dynamic>;
-        final managedIds = {
-          for (final s in savedProfile['ManagedSources'] as List)
-            if (s is Map && s['destination'] != 'dns') s['id']! as String,
-        };
-        expect(
-          () => savedPolicy!.validate(
-            PolicyValidationMode.userEdit,
-            routingManagedIds: managedIds,
-          ),
-          returnsNormally,
-        );
+        expect(() => saveInCatalog(savedJson!, savedPolicy!), returnsNormally);
         final restoredRule = savedPolicy!.rules.firstWhere(
           (r) => r.kind == 'managed' && r.sourceId == 'src-1',
         );
@@ -3519,24 +3533,8 @@ void main() {
           await tester.pumpAndSettle();
           expect(savedJson, isNotNull, reason: caseKey);
           expect(savedPolicy, isNotNull, reason: caseKey);
-          final savedProfile = jsonDecode(savedJson!) as Map<String, dynamic>;
-          final routingManaged = <String>{};
-          final dnsManaged = <String>{};
-          for (final s in savedProfile['ManagedSources'] as List) {
-            if (s is Map && s['id'] is String) {
-              if (s['destination'] == 'dns') {
-                dnsManaged.add(s['id']! as String);
-              } else {
-                routingManaged.add(s['id']! as String);
-              }
-            }
-          }
           expect(
-            () => savedPolicy!.validate(
-              PolicyValidationMode.userEdit,
-              routingManagedIds: routingManaged,
-              dnsManagedIds: dnsManaged,
-            ),
+            () => saveInCatalog(savedJson!, savedPolicy!),
             returnsNormally,
             reason: caseKey,
           );

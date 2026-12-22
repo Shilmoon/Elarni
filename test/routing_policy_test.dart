@@ -60,69 +60,6 @@ void main() {
         ).readAsStringSync(),
       ),
     );
-    final nodeIndex = <ServerRef, ({bool hidden, String eligibility})>{
-      for (final item in catalogList(fixture['catalogNodes']))
-        ServerRef.fromMap(catalogMap(item['server'])): (
-          hidden: catalogMap(item['node'])['hidden'] == true,
-          eligibility: catalogMap(item['node'])['eligibility']! as String,
-        ),
-    };
-
-    test('validates healthy and repair groups and policies from Rust fixture', () {
-      final healthyGroups = validatePolicyGroups(
-        catalogList(fixture['healthyGroups']),
-        PolicyValidationMode.userEdit,
-        nodes: nodeIndex,
-      );
-      expect(healthyGroups, hasLength(3));
-      final repairGroups = validatePolicyGroups(
-        catalogList(fixture['repairGroups']),
-        PolicyValidationMode.trustedRepair,
-        nodes: nodeIndex,
-      );
-      expect(repairGroups, hasLength(4));
-      expect(
-        () => validatePolicyGroups(
-          catalogList(fixture['repairGroups']),
-          PolicyValidationMode.userEdit,
-          nodes: nodeIndex,
-        ),
-        throwsA(isA<PlatformException>()),
-      );
-
-      final groupIds = {for (final g in healthyGroups) g.id};
-      final healthyPolicies = catalogList(fixture['healthyPolicies']);
-      for (var i = 0; i < healthyPolicies.length; i++) {
-        final policy = RoutingPolicy.fromMap(healthyPolicies[i]);
-        final hasManaged = policy.rules.any((r) => r.kind == 'managed');
-        policy.validate(
-          PolicyValidationMode.userEdit,
-          groupIds: groupIds,
-          nodes: nodeIndex,
-          routingManagedIds: hasManaged ? const {'list1'} : const {},
-          dnsManagedIds: const {'dns1'},
-        );
-      }
-      for (final raw in catalogList(fixture['repairPolicies'])) {
-        final policy = RoutingPolicy.fromMap(raw);
-        policy.validate(
-          PolicyValidationMode.trustedRepair,
-          groupIds: groupIds,
-          nodes: nodeIndex,
-          routingManagedIds: const {'list1'},
-        );
-        expect(
-          () => policy.validate(
-            PolicyValidationMode.userEdit,
-            groupIds: groupIds,
-            nodes: nodeIndex,
-            routingManagedIds: const {'list1'},
-          ),
-          throwsPolicyCode('policy_invalid'),
-        );
-      }
-    });
-
     test('rejects every closed-DTO rejectDeserialize case for policy types', () {
       for (final item in catalogList(fixture['rejectDeserialize'])) {
         final type = item['type']! as String;
@@ -1075,15 +1012,15 @@ void main() {
       expect(prodCatalog.releaseCheckpoint, compiled);
       if (!compiled.fixedTargetsEnabled) {
         expect(
-          () => prodCatalog.saveRoutingProfileWithPolicy(
+          () => prodCatalog.importRouting(
             '{"Name":"R1","RouteOrder":"block-proxy-direct"}',
-            updateId: 'r1',
+            update: 'r1',
             policy: fixedPolicyDoc,
           ),
           throwsPolicyCode('policy_runtime_unsupported'),
         );
         expect(
-          () => prodCatalog.saveRoutingProfileWithPolicy(
+          () => prodCatalog.importRouting(
             '{"Name":"R2","RouteOrder":"block-proxy-direct"}',
             asNew: true,
             policy: fixedPolicyDoc,
@@ -1099,9 +1036,9 @@ void main() {
         releaseCheckpoint: PolicyReleaseCheckpoint.fixed,
       );
       expect(
-        () => fixedCatalog.saveRoutingProfileWithPolicy(
+        () => fixedCatalog.importRouting(
           '{"Name":"R1","RouteOrder":"block-proxy-direct"}',
-          updateId: 'r1',
+          update: 'r1',
           policy: groupPolicyDoc,
         ),
         throwsPolicyCode('policy_runtime_unsupported'),
