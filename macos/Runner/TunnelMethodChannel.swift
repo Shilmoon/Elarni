@@ -426,17 +426,7 @@ final class TunnelMethodChannel {
             }
             let store = try self.subscriptionStore()
             let input = try store.normalizeClientInput(content)
-            if RoutingDomainDecoder.containsForgedPolicyGroupImportVersion(content) ||
-               RoutingDomainDecoder.containsForgedPolicyGroupImportVersion(input.text) {
-              throw SubscriptionError.incompatibleProfile(
-                "This Clash profile contains invalid or unsupported options. Use the provider’s Xray JSON format for advanced groups, rules, or DNS."
-              )
-            }
-            if RoutingDomainDecoder.isRoutingLink(input.text),
-               RoutingDomainDecoder.containsForbiddenRoutingPolicyKeys(input.text) {
-              throw RoutingStoreError.invalidImport
-            }
-            if RoutingDomainDecoder.isRoutingInput(input.text) {
+            if RoutingDomainDecoder.isRoutingLink(input.text) || RoutingDomainDecoder.isRoutingInput(input.text) {
               try await self.commands.perform { _ = try await self.importRoutingContent(input.text) }
               result(SubscriptionOperationResult(snapshot: store.snapshot(), removedSelection: false, warning: nil).channelMap)
               return
@@ -1376,16 +1366,9 @@ final class TunnelMethodChannel {
         if explicitStopGeneration != stopGeneration { throw CancellationError() }
         let store = try subscriptionStore()
         let input = try store.normalizeClientInput(value)
-        if RoutingDomainDecoder.containsForgedPolicyGroupImportVersion(value) ||
-           RoutingDomainDecoder.containsForgedPolicyGroupImportVersion(input.text) {
-          throw SubscriptionError.incompatibleProfile(
-            "This Clash profile contains invalid or unsupported options. Use the provider’s Xray JSON format for advanced groups, rules, or DNS."
-          )
-        }
         let routing = RoutingDomainDecoder.isRoutingLink(input.text)
-        if routing && RoutingDomainDecoder.containsForbiddenRoutingPolicyKeys(input.text) {
-          throw RoutingStoreError.invalidImport
-        }
+        // An unreadable link is refused before the user is asked about it.
+        if routing { _ = try RoutingDomainDecoder.decode(input.text) }
         guard await confirmLink(routing ? String(localized: "A link wants to import a routing profile.") : String(localized: "A link wants to import a client profile."),
                                 action: String(localized: "Import")) else { continue }
         if routing {

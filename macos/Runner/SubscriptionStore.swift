@@ -2404,7 +2404,7 @@ final class SubscriptionStore {
   private func shareRequests(_ items: [ShareItem]) throws -> [SubscriptionFeedFetcher.CoreRequest] {
     try items.compactMap { item in
       switch item {
-      case .telegram(let value): return try Self.unwrapCapabilityRefusal { try importRequest(Data(value.utf8)) }
+      case .telegram(let value): return try importRequest(Data(value.utf8))
       case .convert(let json, _):
         return SubscriptionFeedFetcher.CoreRequest(method: "convertXrayJsonToShareLinks", payload: ["xrayJson": json])
       case .refuse, .failure: return nil
@@ -2572,7 +2572,7 @@ final class SubscriptionStore {
               let name = node["name"] as? String else { throw SubscriptionError.invalidFeed }
         let content = format == "telegram" ? Data((config["url"] as? String ?? "").utf8) :
           try JSONSerialization.data(withJSONObject: config)
-        requests.append(try Self.unwrapCapabilityRefusal { try importRequest(content) })
+        requests.append(try importRequest(content))
         return (name, node["groupOverrides"] as? [String: String] ?? [:])
       }
     }
@@ -2590,7 +2590,7 @@ final class SubscriptionStore {
         guard choices.allSatisfy({ name, choice in result.groups?.contains(where: { $0.name == name && $0.options.contains(choice) }) == true }) else {
           throw SubscriptionError.invalidFeed
         }
-        if !choices.isEmpty { result = try Self.unwrapCapabilityRefusal { try applyingGroups(result, selections: choices) } }
+        if !choices.isEmpty { result = try applyingGroups(result, selections: choices) }
         return result
       }
     }
@@ -3544,37 +3544,6 @@ final class SubscriptionStore {
     do { return try body() } catch let refusal as CapabilityRefusalError { throw refusal.publicError }
   }
 
-  private static func isF7CapabilityRefusalDetail(_ detail: String) -> Bool {
-    let lower = detail.lowercased()
-    if lower.contains("clash automatic group") ||
-       lower.contains("invalid or unsupported elarnigroups") ||
-       lower.contains("unsupported policygroupimportversion") ||
-       lower.contains("clash_probe_url_consent_required") ||
-       lower.contains("automatic group") ||
-       lower.contains("unsupported clash group field interval") ||
-       lower.contains("unsupported clash group field tolerance") ||
-       lower.contains("unsupported clash group field url") {
-      return true
-    }
-    let topPrefix = "unsupported clash top-level field "
-    if let range = lower.range(of: topPrefix) {
-      let field = lower[range.upperBound...].trimmingCharacters(in: .whitespaces)
-        .split { $0 == " " || $0 == ":" }.first.map(String.init) ?? ""
-      return ["policygroupimportversion", "allowbuiltinprobesubstitution", "elarnipolicy",
-              "policymanifest", "proxy-providers", "rule-providers"].contains(field)
-    }
-    return false
-  }
-
-  private static func hasAutomaticProfileGroups(_ config: [String: Any]) -> Bool {
-    guard let groups = config["elarniGroups"] as? [[String: Any]] else { return false }
-    return groups.contains { group in
-      if let kind = group["type"] as? String, !kind.isEmpty, kind != "select" { return true }
-      if group["intervalSeconds"] != nil || group["toleranceMs"] != nil { return true }
-      return false
-    }
-  }
-
   /// The core request that reads a feed. `headers`, the response's, ask it for what the provider said (`provider`);
   /// a refresh sends them, an import by hand does not. Always attaches host-computed `policyGroupImportVersion` (Plan §3.7 F7).
   private func importRequest(_ data: Data, sourceURL: String? = nil, headers: [String: String]? = nil) throws
@@ -3582,15 +3551,10 @@ final class SubscriptionStore {
     guard let text = String(data: data, encoding: .utf8) else {
       throw SubscriptionError.invalidFeed
     }
-    let groupCap = trustedPolicyGroupImportVersion
-    if RoutingDomainDecoder.containsForgedPolicyGroupImportVersion(text) ||
-       (groupCap == 0 && RoutingDomainDecoder.containsAutomaticElarniGroupsJSON(text)) {
-      throw Self.capabilityRefusal()
-    }
     var payload: [String: Any] = [
       "text": text,
       "sourceURL": sourceURL ?? "",
-      "policyGroupImportVersion": groupCap,
+      "policyGroupImportVersion": trustedPolicyGroupImportVersion,
     ]
     if let headers { payload["headers"] = headers }
     return SubscriptionFeedFetcher.CoreRequest(method: "importClientProfiles", payload: payload)
@@ -3606,14 +3570,14 @@ final class SubscriptionStore {
     do {
       let request = try importRequest(data, sourceURL: sourceURL, headers: headers)
       let replies = try await coreReplies([request])
-      return try importedFeed(replies[0], rawInputText: String(data: data, encoding: .utf8))
+      return try importedFeed(replies[0])
     } catch let refusal as CapabilityRefusalError where !preserveCapabilityRefusal {
       throw refusal.publicError
     }
   }
 
   /// The core's reply to importClientProfiles; nil when it gave none.
-  private func importedFeed(_ envelope: [String: Any]?, rawInputText: String? = nil) throws -> ImportedFeed {
+  private func importedFeed(_ envelope: [String: Any]?) throws -> ImportedFeed {
     guard let envelope else { throw SubscriptionError.invalidFeed }
     guard envelope["success"] as? Bool == true else {
       // Core errors may include provider-controlled keys or credentials. Only
@@ -3622,16 +3586,8 @@ final class SubscriptionStore {
       let detail = envelope["error"] as? String ?? ""
       let category = envelope["category"] as? String
       if detail == "unencrypted_server" { throw SubscriptionError.unencryptedServer }
-      let rawHasF7 = rawInputText.map {
-        RoutingDomainDecoder.containsForgedPolicyGroupImportVersion($0) ||
-        (trustedPolicyGroupImportVersion == 0 && (
-          RoutingDomainDecoder.containsAutomaticElarniGroupsJSON($0) ||
-          RoutingDomainDecoder.containsDisabledClashGroupsYAML($0)
-        ))
-      } ?? false
-      if Self.isF7CapabilityRefusalDetail(detail) || rawHasF7 {
-        throw Self.capabilityRefusal()
-      }
+      // Automatic groups, or an internal field that would admit them, while the release leaves them out (Plan §3.7 F7).
+      if detail == "policy_group_import_disabled" { throw Self.capabilityRefusal() }
       let message: String
       if category == "clash" || detail.contains("Clash") {
         message = Self.unsupportedClashGroupsMessage
@@ -3673,12 +3629,8 @@ final class SubscriptionStore {
             let protocolName = outbound["protocol"] as? String else { throw SubscriptionError.invalidFeed }
       // The core cleaned the name, or gave an unnamed server its generated label (N-5).
       let name = (profile["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-      let groupCap = trustedPolicyGroupImportVersion
-      if groupCap == 0 && Self.hasAutomaticProfileGroups(config) {
-        throw Self.capabilityRefusal()
-      }
       let compiledReply = try RoutingDomainDecoder.requestStatus("compileProfile", payload: [
-        "profile": config, "socksPort": 1080, "policyVersion": 1, "policyGroupImportVersion": groupCap,
+        "profile": config, "socksPort": 1080, "policyVersion": 1, "policyGroupImportVersion": trustedPolicyGroupImportVersion,
       ])
       if compiledReply.status != ELARNI_STATUS_OK || compiledReply.response?["policyVersion"] as? Int != 1 {
         if ["policy_strategy_unsupported", "policy_runtime_unsupported"].contains(compiledReply.response?["code"] as? String) {
@@ -3754,16 +3706,9 @@ final class SubscriptionStore {
          let options = groups[index]["options"] as? [String], options.contains(choice) { groups[index]["selected"] = choice }
     }
     config["elarniGroups"] = groups
-    let groupCap = trustedPolicyGroupImportVersion
-    if groupCap == 0 && Self.hasAutomaticProfileGroups(config) {
-      throw Self.capabilityRefusal()
-    }
-    let reply = try RoutingDomainDecoder.requestPolicy("compileProfile", payload: [
-      "profile": config, "socksPort": 1080, "policyVersion": 1, "policyGroupImportVersion": groupCap,
-    ])
-    guard reply["policyVersion"] as? Int == 1 else {
-      throw Self.capabilityRefusal()
-    }
+    _ = try RoutingDomainDecoder.requestPolicy("compileProfile", payload: [
+      "profile": config, "socksPort": 1080, "policyVersion": 1, "policyGroupImportVersion": trustedPolicyGroupImportVersion,
+    ], unnamed: Self.capabilityRefusal().publicError)
     var updated = node
     updated.outbound = try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
     updated.groups = try profileGroups(config)
@@ -3807,7 +3752,7 @@ final class SubscriptionStore {
       return ParsedNode(name: node.name, protocolName: node.protocolName, transport: node.transport, security: node.security,
         outbound: raw, format: node.format ?? "xrayOutbound", groups: node.groups, serverRouting: routing)
     }
-    parsed[position] = try Self.unwrapCapabilityRefusal { try applyingGroups(parsed[position], selections: [group: choice]) }
+    parsed[position] = try applyingGroups(parsed[position], selections: [group: choice])
     let links = providerLinks(record)
     let approvedChain = try readApprovalChain(subscriptionID: record.id)
     let generation = UUID()

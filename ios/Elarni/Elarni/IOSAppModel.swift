@@ -876,16 +876,8 @@ final class IOSAppModel {
   func importInput(_ content: String) async throws {
     let store = try catalog()
     guard content.utf8.count <= 4 * 1024 * 1024 else { throw IOSAppError.invalidFile }
-    if RoutingDomainDecoder.containsForgedPolicyGroupImportVersion(content) {
-      throw SubscriptionError.incompatibleProfile(
-        "This Clash profile contains invalid or unsupported options. Use the provider’s Xray JSON format for advanced groups, rules, or DNS."
-      )
-    }
-    if RoutingDomainDecoder.isRoutingLink(content.trimmingCharacters(in: .whitespacesAndNewlines)),
-       RoutingDomainDecoder.containsForbiddenRoutingPolicyKeys(content) {
-      throw RoutingStoreError.invalidImport
-    }
-    if RoutingDomainDecoder.isRoutingInput(content) {
+    if RoutingDomainDecoder.isRoutingLink(content.trimmingCharacters(in: .whitespacesAndNewlines)) ||
+       RoutingDomainDecoder.isRoutingInput(content) {
       let known = Set((store.routing.snapshot()["profiles"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String })
       try await editRouting { _ = try $0.importContent(content, selectedSubscriptionID: store.selectedSubscriptionID()) }
       // The Routing tab opens on the profile just imported.
