@@ -9380,6 +9380,21 @@ struct NativeControlChecks {
         "switches=\(session.switches), stops=\(session.stops), planKept=\(savedPlanAfterSecondRefresh == initialPlan), " +
         "secretKept=\(keychain.values[targetRef] != nil), repair2=\(repairState2)")
     }
+    // Diagnostics count what waits for repair now, also when no screen asked since the last edit.
+    func unavailableInDiagnostics() async throws -> Int? {
+      let policy = try await messenger.call("exportEvidence", arguments: ["headless": true])["policy"] as? [String: Any]
+      return (policy?["repairCounts"] as? [String: Any])?["unavailableRules"] as? Int
+    }
+    let waiting = try await unavailableInDiagnostics()
+    _ = try store.updateRoutingPolicy(
+      profileID: profID,
+      policy: RoutingPolicyDocument(rules: [.builtin(action: "block"), .builtin(action: "proxy"), .builtin(action: "direct")]),
+      expectedRevision: store.coordinatedRevision
+    )
+    let repaired = try await unavailableInDiagnostics()
+    guard waiting == 1, repaired == 0 else {
+      throw Failure(message: "diagnostics count \(String(describing: waiting)) rules to repair, then \(String(describing: repaired))")
+    }
     print("PASS protected policy repair publication keeps live tunnel and secrets intact across consecutive refreshes")
   }
 

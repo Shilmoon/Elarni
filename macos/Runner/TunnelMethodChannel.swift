@@ -1456,6 +1456,7 @@ final class TunnelMethodChannel {
     var evidence = ConnectionSupportSnapshot.make(state: state,
       provider: (try? await runtimeMetrics()) ?? [:], automation: automationSnapshot(), issueCodes: issueCodes)
     if tunnelConnected { await readLivePolicy() }
+    _ = try? policyRepairStateSnapshot() // a saved repair has already changed the counts
     evidence["policy"] = ConnectionSupportSnapshot.policy(livePolicy, connected: tunnelConnected, repair: policyRepairStatus)
     if headless { return evidence }
     let panel = NSSavePanel()
