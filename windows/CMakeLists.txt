@@ -56,6 +56,11 @@ add_subdirectory("runner")
 if(NOT CMAKE_GENERATOR_PLATFORM STREQUAL "x64")
   message(FATAL_ERROR "Elarni currently supports Windows x64 builds only.")
 endif()
+# find_program keeps its first answer in the build folder's cache. Look again on every configure, or a
+# build folder made before a toolchain update keeps the old one (an old Go downloads the pinned Go each time).
+unset(CARGO_EXECUTABLE CACHE)
+unset(GO_EXECUTABLE CACHE)
+unset(DART_EXECUTABLE CACHE)
 find_program(CARGO_EXECUTABLE cargo)
 find_program(GO_EXECUTABLE go)
 if(NOT CARGO_EXECUTABLE OR NOT GO_EXECUTABLE)

@@ -419,7 +419,8 @@ void main() {
 
     test('ICMP ping while connected with Kill Switch off continues to work', () async {
       final endpoints = <Object?>[];
-      final h = await harness(const TunnelSettings(xrayTunEnabled: true, blockWithoutVPN: false), endpoints: endpoints);
+      // IPv6 loopback: the NAT behind Windows' own connection sharing can swallow pings to 127.0.0.1.
+      final h = await harness(const TunnelSettings(xrayTunEnabled: true, blockWithoutVPN: false, preferredIP: 'ipv6'), endpoints: endpoints);
       // A server with no physical endpoint has nothing to ping, so the tunnel is not stopped for it.
       final before = List<String>.from(h.methods);
       await expectLater(
@@ -428,7 +429,7 @@ void main() {
       );
       expect(h.methods, before);
       endpoints.add({
-        'host': '127.0.0.1', 'port': 1080, 'physical': true, 'supportsTcpProbe': true, 'addresses': ['127.0.0.1'],
+        'host': '::1', 'port': 1080, 'physical': true, 'supportsTcpProbe': true, 'addresses': ['::1'],
         'addressPath': '/outbounds/0/settings/servers/0/address', 'domainStrategy': 'AsIs',
       });
       // Linux asks the helper, Windows pings; elsewhere ICMP is unsupported, and the tunnel is restored either way.
