@@ -723,6 +723,41 @@ void main() {
     );
 
     test(
+      'a session that ends its output is left to exit, and is killed only when it stays',
+      () async {
+        for (final stays in [false, true]) {
+          late _FakeQuitSessionProcess session;
+          ServerSocket? socksServer;
+          final socksPort = await freeLoopbackPort();
+          final proxy = TunGuardFixture(
+            socksPort: socksPort,
+            helperExitGrace: const Duration(milliseconds: 120),
+            startProcess: (_) async =>
+                session = _FakeQuitSessionProcess(
+                  (request) async {
+                    if (request['method'] == 'runVPN') {
+                      socksServer = await ServerSocket.bind(
+                        InternetAddress.loopbackIPv4,
+                        socksPort,
+                      );
+                    }
+                    return {'success': true, 'data': {}};
+                  },
+                  keepOpen: (_) => true,
+                  // Between the end of its output and its exit the system still takes the process down.
+                  exitDelay: Duration(milliseconds: stays ? 5000 : 40),
+                ),
+          ).proxy;
+          await proxy.request('connect');
+          await proxy.dispose();
+          await session.exitCode;
+          expect(session.kills > 0, stays);
+          await socksServer?.close();
+        }
+      },
+    );
+
+    test(
       'dispose(keepBlock: false) shares one deadline across in-flight settle, reap, and fallback clear',
       () async {
         final runEntered = Completer<void>();
@@ -972,7 +1007,11 @@ void main() {
 }
 
 class _FakeQuitSessionProcess implements Process {
-  _FakeQuitSessionProcess(this._handle, {required this.keepOpen}) {
+  _FakeQuitSessionProcess(
+    this._handle, {
+    required this.keepOpen,
+    this.exitDelay = Duration.zero,
+  }) {
     final buffer = StringBuffer();
     _stdinController.stream.listen(
       (chunk) {
@@ -990,9 +1029,10 @@ class _FakeQuitSessionProcess implements Process {
           unawaited(_dispatch(request));
         }
       },
-      onDone: () {
+      onDone: () async {
         if (!_stdoutController.isClosed) _stdoutController.close();
         if (!_stderrController.isClosed) _stderrController.close();
+        if (exitDelay > Duration.zero) await Future<void>.delayed(exitDelay);
         if (!_exit.isCompleted) _exit.complete(0);
       },
     );
@@ -1011,6 +1051,8 @@ class _FakeQuitSessionProcess implements Process {
 
   final Future<Map<String, Object?>> Function(Map<String, Object?>) _handle;
   final bool Function(Map<String, Object?>) keepOpen;
+  final Duration exitDelay;
+  int kills = 0;
   final _stdinController = StreamController<List<int>>();
   final _stdoutController = StreamController<List<int>>();
   final _stderrController = StreamController<List<int>>();
@@ -1034,6 +1076,7 @@ class _FakeQuitSessionProcess implements Process {
 
   @override
   bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    kills++;
     if (!_stdoutController.isClosed) _stdoutController.close();
     if (!_stderrController.isClosed) _stderrController.close();
     if (!_exit.isCompleted) _exit.complete(0);

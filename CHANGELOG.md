@@ -12,6 +12,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   The runner checks guest readiness, records stage timings and failure diagnostics, rejects duplicate devices and
   reports a failure if it cannot stop an emulator it started.
 
+### Fixed
+
+- Windows and Linux: the app no longer tries to kill a core that is already exiting, which could turn a clean exit into a failed one.
+
 ## 0.7.1 - 2026-12-16
 
 ### Changed

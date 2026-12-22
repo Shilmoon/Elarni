@@ -906,7 +906,6 @@ extension _ProxyRuntime on DesktopProxy {
         _vpnReply = null;
       }
       if (session && _vpnReplyProcess == process) _vpnReplyProcess = null;
-      process.kill();
     }
 
     process.stdout.listen(
@@ -984,11 +983,17 @@ extension _ProxyRuntime on DesktopProxy {
           }
         } on Object {
           failed();
+          process.kill();
         }
       },
-      onError: (Object _) => failed(),
+      onError: (Object _) {
+        failed();
+        process.kill();
+      },
       onDone: () {
         failed();
+        // Its output ends when it exits; a kill at once could only spoil its exit code.
+        unawaited(_reap(Future.value(process)));
       },
       cancelOnError: true,
     );
