@@ -4574,7 +4574,6 @@ final class SubscriptionStore {
     })
     return [
       "revision": coordinatedRevision,
-      "outcomes": reply["outcomes"] ?? [],
       "pendingIdentityChanges": reply["pendingIdentityChanges"] ?? 0,
       "pendingIdentityChangeDetails": routing.pendingIdentityChangeDetails(),
       "routing": routing.snapshot(),

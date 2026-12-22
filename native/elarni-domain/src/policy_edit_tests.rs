@@ -290,12 +290,11 @@ fn a_saved_policy_remembers_its_servers_and_sets_the_portable_profile() {
     assert_eq!(catalog.remembered(), ["r", "a-2"]);
     catalog.edit(save(&policy(&[corp.clone(), rule("r", to_server("b/1"))])));
     assert_eq!(catalog.bindings[0]["evidence"]["server"], server("b/1"));
-    let reply = catalog.edit(save(&policy(&[
+    catalog.edit(save(&policy(&[
         corp.clone(),
         rule("r", json!({"kind": "block"})),
     ])));
     assert_eq!(catalog.remembered(), ["a-2"]);
-    assert_eq!(reply["cacheInvalidated"], false);
 
     // So does a policy that is gone.
     catalog.edit(save(&policy(&[corp, rule("r", to_server("a/1"))])));

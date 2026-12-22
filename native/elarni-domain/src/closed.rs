@@ -101,15 +101,15 @@ macro_rules! closed_struct {
     };
 }
 
+/// Debug output without any value of the type.
 macro_rules! redacted_debug {
-    ($ty:ty, $fmt:literal $(, |$self:ident| $($arg:expr),+ )?) => {
-        impl fmt::Debug for $ty {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                $(let $self = self;)?
-                write!(f, $fmt $(, $($arg),+)?)
+    ($($name:ident),+ $(,)?) => {$(
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(concat!(stringify!($name), "([REDACTED])"))
             }
         }
-    };
+    )+};
 }
 
 pub(crate) use {
