@@ -10221,7 +10221,7 @@ final class ElarniTests: XCTestCase {
       budgetClass: limits.budgetClass, maxInputBytes: limits.maxInputBytes, maxFinalConfigBytes: limits.maxFinalConfigBytes,
       maxFinalOutbounds: limits.maxFinalOutbounds, maxEffectiveRouteModelBytes: limits.maxEffectiveRouteModelBytes,
       maxAdditionalPolicyServers: limits.maxAdditionalPolicyServers, maxReachableGroups: 1,
-      maxMembersPerGroup: limits.maxMembersPerGroup, maxAdditionalPhysicalEndpoints: limits.maxAdditionalPhysicalEndpoints)
+      maxMembersPerGroup: limits.maxMembersPerGroup)
     XCTAssertThrowsError(try PolicyPlan(store: store, nodeID: nodeA, failover: nil, budget: tight)?.inputBytes()) { error in
       guard case RoutingStoreError.policy(let refusal) = error else { return XCTFail("\(error)") }
       XCTAssertEqual(refusal.code, "policy_budget_exceeded")
