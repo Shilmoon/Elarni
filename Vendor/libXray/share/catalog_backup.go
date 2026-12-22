@@ -170,7 +170,7 @@ func importedBackupNode(node *BackupNode, options ClientImportOptions) (config j
 		if encoder.Encode(node.Config) != nil {
 			return nil, false
 		}
-		content = encoded.String()
+		content = strings.TrimSuffix(encoded.String(), "\n") // Encode ends with one.
 	case "telegram":
 		if !strings.HasPrefix(content, "tg://proxy?") {
 			return nil, false

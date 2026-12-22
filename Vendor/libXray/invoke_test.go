@@ -2066,17 +2066,24 @@ func TestCatalogBackupOpensAfterItWasSealed(t *testing.T) {
 		}
 		return response.Data
 	}
-	catalog := `{"version":2,"subscriptions":[{"id":"s","name":"S","nodes":[{"id":"n","name":"N","format":"xrayProfile","config":` +
-		`{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"10.0.0.1","port":443,` +
-		`"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},` +
-		`"streamSettings":{"network":"ws","wsSettings":{"path":"/` + strings.Repeat("&", 3<<20) + `"}}}]}}]}]}`
-	var text string
-	sealed := invoke("sealCatalogBackup", map[string]any{"catalog": json.RawMessage(catalog), "password": "synthetic backup password"})
-	if err := json.Unmarshal(sealed["text"], &text); err != nil {
-		t.Fatal(err)
+	config := func(path string) string {
+		return `{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"10.0.0.1","port":443,` +
+			`"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},` +
+			`"streamSettings":{"network":"ws","wsSettings":{"path":"/` + path + `"}}}]}`
 	}
-	opened := invoke("openCatalogBackup", map[string]any{"text": text, "password": "synthetic backup password"})
-	if string(opened["catalog"]) != catalog {
-		t.Fatal("the catalog changed on the way")
+	for name, server := range map[string]string{
+		"ampersands":                  config(strings.Repeat("&", 3<<20)),
+		"as long as an import may be": config(strings.Repeat("a", 4<<20-len(config("")))),
+	} {
+		catalog := `{"version":2,"subscriptions":[{"id":"s","name":"S","nodes":[{"id":"n","name":"N","format":"xrayProfile","config":` + server + `}]}]}`
+		var text string
+		sealed := invoke("sealCatalogBackup", map[string]any{"catalog": json.RawMessage(catalog), "password": "synthetic backup password"})
+		if err := json.Unmarshal(sealed["text"], &text); err != nil {
+			t.Fatal(name, err)
+		}
+		opened := invoke("openCatalogBackup", map[string]any{"text": text, "password": "synthetic backup password"})
+		if string(opened["catalog"]) != catalog {
+			t.Fatal(name + ": the catalog changed on the way")
+		}
 	}
 }
