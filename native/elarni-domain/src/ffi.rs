@@ -2487,6 +2487,7 @@ fn per_app_routing_request(payload: Value) -> Result<Value, Refused> {
 /// `routingDraft`: profile normalization, change diffing, independent per-change undo, and
 /// pending-text resolver matching (routing_draft.rs).
 fn routing_draft(payload: Value) -> Result<ExecuteBody, Refused> {
+    use crate::routing_draft::Draft;
     let error = json!({"code": "invalidPayload", "error": "invalid routingDraft payload"});
     let Some(obj) = payload.as_object() else {
         return Err(invalid(error));
@@ -2528,23 +2529,32 @@ fn routing_draft(payload: Value) -> Result<ExecuteBody, Refused> {
                 before: serde_json::Map<String, Value>,
                 after: serde_json::Map<String, Value>,
                 #[serde(default)]
+                before_policy: Option<crate::policy::RoutingPolicy>,
+                #[serde(default)]
+                after_policy: Option<crate::policy::RoutingPolicy>,
+                #[serde(default)]
                 offset: Option<usize>,
                 #[serde(default)]
                 limit: Option<usize>,
             }
             let request: Payload = decode(payload, error)?;
+            let before = Draft {
+                profile: &request.before,
+                policy: request.before_policy.as_ref(),
+            };
+            let after = Draft {
+                profile: &request.after,
+                policy: request.after_policy.as_ref(),
+            };
             if let Some(limit) = request.limit {
                 explained(crate::routing_draft::describe_changes_paged(
-                    &request.before,
-                    &request.after,
+                    before,
+                    after,
                     request.offset.unwrap_or(0),
                     limit,
                 ))
             } else {
-                explained(crate::routing_draft::describe_changes(
-                    &request.before,
-                    &request.after,
-                ))
+                explained(crate::routing_draft::describe_changes(before, after))
             }
         }
         Some("undo") => {
@@ -2561,14 +2571,22 @@ fn routing_draft(payload: Value) -> Result<ExecuteBody, Refused> {
                 _op: String,
                 before: serde_json::Map<String, Value>,
                 after: serde_json::Map<String, Value>,
+                #[serde(default)]
+                before_policy: Option<crate::policy::RoutingPolicy>,
+                #[serde(default)]
+                after_policy: Option<crate::policy::RoutingPolicy>,
                 change_id: String,
             }
             let request: Payload = decode(payload, error)?;
-            match crate::routing_draft::undo_change(
-                &request.before,
-                &request.after,
-                &request.change_id,
-            ) {
+            let before = Draft {
+                profile: &request.before,
+                policy: request.before_policy.as_ref(),
+            };
+            let after = Draft {
+                profile: &request.after,
+                policy: request.after_policy.as_ref(),
+            };
+            match crate::routing_draft::undo_change(before, after, &request.change_id) {
                 Ok(response) => explained(response),
                 Err(crate::routing_draft::RoutingDraftError::UnknownChangeId) => Err(invalid(
                     json!({"code": "unknownChangeId", "error": "unknown changeId"}),

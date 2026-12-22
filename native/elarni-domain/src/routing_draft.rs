@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 use url::Url;
 
+use crate::model::RouteAction;
+use crate::policy::{PolicyRule, PolicyTarget, RoutingPolicy, portable_managed_destination};
+use crate::policy_edit::write_into_profile;
+use crate::routing::ManagedDestination;
+
 const RULE_LISTS: [(&str, &str, bool); 6] = [
     ("BlockSites", "block", false),
     ("BlockIp", "block", true),
@@ -67,7 +72,82 @@ pub struct DescribeResponse {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UndoResponse {
-    pub profile: Map<String, Value>,
+    pub profile: Value,
+    /// The policy, unless the profile needs none again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<RoutingPolicy>,
+}
+
+/// What the editor compares: a routing profile and, once it has one, its policy.
+#[derive(Clone, Copy)]
+pub struct Draft<'a> {
+    pub profile: &'a Map<String, Value>,
+    pub policy: Option<&'a RoutingPolicy>,
+}
+
+impl Draft<'_> {
+    /// The policy's rules, or the ones the profile's order and lists stand for.
+    fn rules(self) -> Vec<PolicyRule> {
+        if let Some(policy) = self.policy {
+            return policy.rules.clone();
+        }
+        let action = |name| match name {
+            "direct" => RouteAction::Direct,
+            "proxy" => RouteAction::Proxy,
+            _ => RouteAction::Block,
+        };
+        let sections = resolve_route_order(self.profile).map(|name| PolicyRule::Builtin {
+            action: action(name),
+        });
+        let lists = unique_sources(self.profile)
+            .into_iter()
+            .filter_map(|(source_id, source)| {
+                let name = source_destination(source.get("destination"));
+                (name != "dns").then(|| PolicyRule::Managed {
+                    source_id,
+                    target: action(name).into(),
+                })
+            });
+        sections.into_iter().chain(lists).collect()
+    }
+}
+
+/// What names a rule however it is edited or moved.
+fn rule_key(rule: &PolicyRule) -> (&'static str, &str) {
+    match rule {
+        PolicyRule::Builtin { action } => match action {
+            RouteAction::Block => ("block", ""),
+            RouteAction::Direct => ("direct", ""),
+            RouteAction::Proxy => ("proxy", ""),
+        },
+        PolicyRule::Custom { id, .. } => ("custom", id),
+        PolicyRule::Managed { source_id, .. } => ("managed", source_id),
+    }
+}
+
+fn find_rule<'a>(rules: &'a [PolicyRule], key: (&str, &str)) -> Option<&'a PolicyRule> {
+    rules.iter().find(|rule| rule_key(rule) == key)
+}
+
+/// Where a rule's traffic goes in words the profile has.
+fn portable_name(target: &PolicyTarget) -> &'static str {
+    match portable_managed_destination(target) {
+        ManagedDestination::Direct => "direct",
+        ManagedDestination::Proxy => "proxy",
+        ManagedDestination::Block | ManagedDestination::Dns => "block",
+    }
+}
+
+/// The server or group a rule goes to, which those words cannot name.
+fn local_target(target: Option<&PolicyTarget>) -> Option<PolicyTarget> {
+    target
+        .filter(|target| {
+            !matches!(
+                target,
+                PolicyTarget::Block | PolicyTarget::Direct | PolicyTarget::Proxy
+            )
+        })
+        .cloned()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
@@ -124,13 +204,19 @@ pub enum ChangeDetail {
         source_id: String,
         host: String,
         to: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        to_target: Option<PolicyTarget>,
     },
     #[serde(rename_all = "camelCase")]
     SourceMoved {
         source_id: String,
         host: String,
         from: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        from_target: Option<PolicyTarget>,
         to: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        to_target: Option<PolicyTarget>,
     },
     #[serde(rename_all = "camelCase")]
     SourceEdited {
@@ -142,11 +228,43 @@ pub enum ChangeDetail {
         source_id: String,
         host: String,
         from: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        from_target: Option<PolicyTarget>,
     },
     #[serde(rename_all = "camelCase")]
     ManagedSourcesOrder {
         order_hosts: Vec<String>,
     },
+    /// A rule of the policy, by its domains and addresses.
+    #[serde(rename_all = "camelCase")]
+    CustomAdded {
+        matchers: Vec<String>,
+        to: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        to_target: Option<PolicyTarget>,
+    },
+    #[serde(rename_all = "camelCase")]
+    CustomMoved {
+        matchers: Vec<String>,
+        from: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        from_target: Option<PolicyTarget>,
+        to: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        to_target: Option<PolicyTarget>,
+    },
+    CustomEdited {
+        matchers: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    CustomRemoved {
+        matchers: Vec<String>,
+        from: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        from_target: Option<PolicyTarget>,
+    },
+    /// The order of the policy's rules, when not just the three sections changed places.
+    RuleOrder,
     Order {
         order: [&'static str; 3],
     },
@@ -185,6 +303,11 @@ enum UndoAction {
     ResetKeys {
         keys: Vec<String>,
     },
+    ReplaceRule(PolicyRule),
+    PutBackCustom {
+        id: String,
+    },
+    RestoreRuleOrder,
 }
 
 /// Normalizes a routing profile's rule lists, resolves `routeOrder` and `proxyFallback`,
@@ -243,10 +366,7 @@ pub fn normalize_profile(profile: &Map<String, Value>) -> NormalizeResponse {
 }
 
 /// Computes the ordered list of user-facing changes between `before` and `after`.
-pub fn describe_changes(
-    before: &Map<String, Value>,
-    after: &Map<String, Value>,
-) -> DescribeResponse {
+pub fn describe_changes(before: Draft<'_>, after: Draft<'_>) -> DescribeResponse {
     let changes = describe_with_plans(before, after)
         .into_iter()
         .map(|(change, _)| change)
@@ -262,8 +382,8 @@ pub fn describe_changes(
 /// `total` and `has_more` so large valid edits stay under the FFI response size cap while
 /// preserving every change's independent undo ID.
 pub fn describe_changes_paged(
-    before: &Map<String, Value>,
-    after: &Map<String, Value>,
+    before: Draft<'_>,
+    after: Draft<'_>,
     offset: usize,
     limit: usize,
 ) -> DescribeResponse {
@@ -285,8 +405,8 @@ pub fn describe_changes_paged(
 
 /// Independently reverts the single change named by `change_id` on a clone of `after`.
 pub fn undo_change(
-    before: &Map<String, Value>,
-    after: &Map<String, Value>,
+    before: Draft<'_>,
+    after: Draft<'_>,
     change_id: &str,
 ) -> Result<UndoResponse, RoutingDraftError> {
     let plan = describe_with_plans(before, after)
@@ -295,10 +415,13 @@ pub fn undo_change(
         .map(|(_, action)| action)
         .ok_or(RoutingDraftError::UnknownChangeId)?;
 
-    let mut profile = after.clone();
+    let mut profile = after.profile.clone();
+    let (old_rules, mut rules) = (before.rules(), after.rules());
     match plan {
         UndoAction::DropRule { key, rule } => drop_rule(&mut profile, key, &rule),
-        UndoAction::RestoreRule { key, rule } => restore_rule(&mut profile, before, key, &rule),
+        UndoAction::RestoreRule { key, rule } => {
+            restore_rule(&mut profile, before.profile, key, &rule)
+        }
         UndoAction::MoveRuleBack {
             from_key,
             from_rule,
@@ -306,23 +429,101 @@ pub fn undo_change(
             to_rule,
         } => {
             drop_rule(&mut profile, to_key, &to_rule);
-            restore_rule(&mut profile, before, from_key, &from_rule);
+            restore_rule(&mut profile, before.profile, from_key, &from_rule);
         }
-        UndoAction::PutBackSource { id } => put_back_source(&mut profile, before, &id),
+        UndoAction::PutBackSource { id } => {
+            put_back_source(&mut profile, before.profile, &id);
+            put_back_rule(&mut rules, &old_rules, ("managed", &id));
+        }
         UndoAction::RestoreSourceOrder { common_before } => {
             restore_source_order(&mut profile, &common_before)
         }
         UndoAction::ResetKeys { keys } => {
             for key in keys {
-                if let Some(value) = before.get(&key) {
-                    profile.insert(key, value.clone());
-                } else {
-                    profile.remove(&key);
-                }
+                reset_key(&mut profile, before.profile, &key);
             }
         }
+        UndoAction::ReplaceRule(old) => {
+            put_back_rule(&mut rules, std::slice::from_ref(&old), rule_key(&old))
+        }
+        UndoAction::PutBackCustom { id } => {
+            put_back_rule(&mut rules, &old_rules, ("custom", &id));
+        }
+        UndoAction::RestoreRuleOrder => restore_rule_order(&mut rules, &old_rules),
     }
-    Ok(UndoResponse { profile })
+
+    let Some(version) = before.policy.or(after.policy).map(|policy| policy.version) else {
+        return Ok(UndoResponse {
+            profile: Value::Object(profile),
+            policy: None,
+        });
+    };
+    let policy = RoutingPolicy { version, rules };
+    let mut portable = Value::Object(profile);
+    if let Some(order) = policy.route_order() {
+        write_into_profile(&policy, order, &mut portable);
+    }
+    let Value::Object(mut profile) = portable else {
+        unreachable!("the profile stays an object")
+    };
+    if resolve_route_order(&profile) == resolve_route_order(before.profile) {
+        reset_key(&mut profile, before.profile, "RouteOrder");
+    }
+    // A profile that had no policy needs none again once it says the same itself.
+    let own_rules = Draft {
+        profile: &profile,
+        policy: None,
+    }
+    .rules();
+    let needed = before.policy.is_some() || policy.rules != own_rules;
+    Ok(UndoResponse {
+        profile: Value::Object(profile),
+        policy: needed.then_some(policy),
+    })
+}
+
+fn reset_key(profile: &mut Map<String, Value>, before: &Map<String, Value>, key: &str) {
+    if let Some(value) = before.get(key) {
+        profile.insert(key.to_owned(), value.clone());
+    } else {
+        profile.remove(key);
+    }
+}
+
+/// Makes the rule `key` what it is in `before`: gone if it is not there, and if it was removed, back
+/// after the nearest earlier rule that is left.
+fn put_back_rule(rules: &mut Vec<PolicyRule>, before: &[PolicyRule], key: (&str, &str)) {
+    let place = |rules: &[PolicyRule], key| rules.iter().position(|rule| rule_key(rule) == key);
+    match (place(before, key), place(rules, key)) {
+        (Some(old), Some(now)) => rules[now] = before[old].clone(),
+        (None, Some(now)) => {
+            rules.remove(now);
+        }
+        (Some(old), None) => {
+            let earlier = before[..old]
+                .iter()
+                .rev()
+                .find_map(|rule| place(rules, rule_key(rule)));
+            rules.insert(earlier.map_or(0, |at| at + 1), before[old].clone());
+        }
+        (None, None) => {}
+    }
+}
+
+/// Puts the rules that `before` has too back in its order; new ones keep their places.
+fn restore_rule_order(rules: &mut [PolicyRule], before: &[PolicyRule]) {
+    let mut in_order = before
+        .iter()
+        .filter_map(|rule| find_rule(rules, rule_key(rule)).cloned())
+        .collect::<Vec<_>>()
+        .into_iter();
+    for rule in rules {
+        if find_rule(before, rule_key(rule)).is_some()
+            && let Some(next) = in_order.next()
+        {
+            *rule = next;
+        }
+    }
 }
 
 /// Maps each resolver row in `next` to at most one unique row index in `previous` so reordering,
@@ -512,10 +713,18 @@ fn placed(profile: &Map<String, Value>) -> Vec<Placed<'_>> {
 }
 
 fn describe_with_plans(
-    before: &Map<String, Value>,
-    after: &Map<String, Value>,
+    before_draft: Draft<'_>,
+    after_draft: Draft<'_>,
 ) -> Vec<(RoutingChange, UndoAction)> {
     let mut lines: Vec<(RoutingChange, UndoAction)> = Vec::new();
+    let (before, after) = (before_draft.profile, after_draft.profile);
+    // Without a policy on either side the profile's own fields say everything.
+    let has_policy = before_draft.policy.is_some() || after_draft.policy.is_some();
+    let (old_rules, new_rules) = if has_policy {
+        (before_draft.rules(), after_draft.rules())
+    } else {
+        Default::default()
+    };
 
     // 1. Rules (O(N) indexed by rule text).
     let was = placed(before);
@@ -606,7 +815,11 @@ fn describe_with_plans(
         ));
     }
 
+    describe_custom_rules(&old_rules, &new_rules, &mut lines);
+
     // 2. ManagedSources.
+    let old_target = |id: &str| find_rule(&old_rules, ("managed", id)).and_then(PolicyRule::target);
+    let new_target = |id: &str| find_rule(&new_rules, ("managed", id)).and_then(PolicyRule::target);
     let old_sources = unique_sources(before);
     let new_sources = unique_sources(after);
     let old_by_id: HashMap<&str, &Map<String, Value>> = old_sources
@@ -621,7 +834,11 @@ fn describe_with_plans(
     for (id, source) in &new_sources {
         let host = extract_host(source.get("url").and_then(Value::as_str).unwrap_or(""));
         if let Some(old) = old_by_id.get(id.as_str()) {
-            if !canonical_json_eq(old.get("destination"), source.get("destination")) {
+            let moved = match (old_target(id), new_target(id)) {
+                (Some(from), Some(to)) => from != to,
+                _ => !canonical_json_eq(old.get("destination"), source.get("destination")),
+            };
+            if moved {
                 lines.push((
                     RoutingChange {
                         id: format!("source:move:{id}"),
@@ -630,7 +847,9 @@ fn describe_with_plans(
                             source_id: id.clone(),
                             host,
                             from: source_destination(old.get("destination")),
+                            from_target: local_target(old_target(id)),
                             to: source_destination(source.get("destination")),
+                            to_target: local_target(new_target(id)),
                         },
                     },
                     UndoAction::PutBackSource { id: id.clone() },
@@ -657,6 +876,7 @@ fn describe_with_plans(
                         source_id: id.clone(),
                         host,
                         to: source_destination(source.get("destination")),
+                        to_target: local_target(new_target(id)),
                     },
                 },
                 UndoAction::PutBackSource { id: id.clone() },
@@ -674,6 +894,7 @@ fn describe_with_plans(
                         source_id: id.clone(),
                         host,
                         from: source_destination(source.get("destination")),
+                        from_target: local_target(old_target(id)),
                     },
                 },
                 UndoAction::PutBackSource { id: id.clone() },
@@ -713,9 +934,40 @@ fn describe_with_plans(
         ));
     }
 
-    // 3. RouteOrder.
+    // 3. The order of the policy's rules, or RouteOrder.
     let to_order = resolve_route_order(after);
-    if resolve_route_order(before) != to_order {
+    if has_policy {
+        let common = |rules: &'_ [PolicyRule], others: &[PolicyRule]| -> Vec<PolicyRule> {
+            rules
+                .iter()
+                .filter(|rule| find_rule(others, rule_key(rule)).is_some())
+                .cloned()
+                .collect()
+        };
+        let old_order = common(&old_rules, &new_rules);
+        let new_order = common(&new_rules, &old_rules);
+        if !old_order
+            .iter()
+            .map(rule_key)
+            .eq(new_order.iter().map(rule_key))
+        {
+            let sections_only = new_order
+                .iter()
+                .all(|rule| matches!(rule, PolicyRule::Builtin { .. }));
+            lines.push((
+                RoutingChange {
+                    id: "order".to_owned(),
+                    sign: "~",
+                    detail: if sections_only {
+                        ChangeDetail::Order { order: to_order }
+                    } else {
+                        ChangeDetail::RuleOrder
+                    },
+                },
+                UndoAction::RestoreRuleOrder,
+            ));
+        }
+    } else if resolve_route_order(before) != to_order {
         lines.push((
             RoutingChange {
                 id: "order".to_owned(),
@@ -806,6 +1058,92 @@ fn describe_with_plans(
     }
 
     lines
+}
+
+fn describe_custom_rules(
+    old_rules: &[PolicyRule],
+    new_rules: &[PolicyRule],
+    lines: &mut Vec<(RoutingChange, UndoAction)>,
+) {
+    let mut push = |change: &str, rule_id: &str, sign, detail, undo| {
+        let id = format!("custom:{change}:{rule_id}");
+        lines.push((RoutingChange { id, sign, detail }, undo));
+    };
+    let custom = |rule: &PolicyRule| match rule {
+        PolicyRule::Custom {
+            id,
+            domains,
+            ips,
+            target,
+        } => Some((
+            id.clone(),
+            [&domains[..], &ips[..]].concat(),
+            target.clone(),
+        )),
+        _ => None,
+    };
+    for rule in new_rules {
+        let Some((id, matchers, to)) = custom(rule) else {
+            continue;
+        };
+        let Some(old) = find_rule(old_rules, rule_key(rule)) else {
+            let detail = ChangeDetail::CustomAdded {
+                matchers,
+                to: portable_name(&to),
+                to_target: local_target(Some(&to)),
+            };
+            let undo = UndoAction::PutBackCustom { id: id.clone() };
+            push("add", &id, "+", detail, undo);
+            continue;
+        };
+        // Each is undone without the other.
+        let (mut moved_back, mut matchers_back) = (rule.clone(), old.clone());
+        if let (Some(target), Some(from)) = (moved_back.target_mut(), old.target())
+            && *target != *from
+        {
+            target.clone_from(from);
+            let detail = ChangeDetail::CustomMoved {
+                matchers: matchers.clone(),
+                from: portable_name(from),
+                from_target: local_target(Some(from)),
+                to: portable_name(&to),
+                to_target: local_target(Some(&to)),
+            };
+            push(
+                "move",
+                &id,
+                "→",
+                detail,
+                UndoAction::ReplaceRule(moved_back),
+            );
+        }
+        if let Some(target) = matchers_back.target_mut() {
+            *target = to;
+        }
+        if matchers_back != *rule {
+            let undo = UndoAction::ReplaceRule(matchers_back);
+            push(
+                "edit",
+                &id,
+                "~",
+                ChangeDetail::CustomEdited { matchers },
+                undo,
+            );
+        }
+    }
+    for rule in old_rules {
+        if let Some((id, matchers, from)) = custom(rule)
+            && find_rule(new_rules, rule_key(rule)).is_none()
+        {
+            let detail = ChangeDetail::CustomRemoved {
+                matchers,
+                from: portable_name(&from),
+                from_target: local_target(Some(&from)),
+            };
+            let undo = UndoAction::PutBackCustom { id: id.clone() };
+            push("remove", &id, "−", detail, undo);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

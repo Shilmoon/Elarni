@@ -98,6 +98,22 @@ fn resolver_row(
 fn fixture_cases() -> Vec<(&'static str, Value)> {
     let base = base_profile();
     let multi_after = multi_change_after();
+    let (saved, edited) = policy_drafts();
+    // One rule was added to a profile that had no policy.
+    let first_rule: WireDraft = {
+        let mut rules = ["block", "direct", "proxy"].map(builtin).to_vec();
+        rules.extend(
+            [("a", "block"), ("b", "direct"), ("c", "proxy")]
+                .map(|(id, action)| managed(id, to(action))),
+        );
+        rules.push(custom(
+            "work",
+            &["domain:corp.example"],
+            &[],
+            to_group("work"),
+        ));
+        (base.clone(), policy(&rules))
+    };
 
     let dns_lookups_after = json!({
         "Name": "Away",
@@ -630,6 +646,22 @@ fn fixture_cases() -> Vec<(&'static str, Value)> {
                 ]
             }),
         ),
+        (
+            "describe: policy rules, lists that go to a server or group, and their order",
+            describe_payload(&saved, &edited),
+        ),
+        (
+            "undo: a list that moved to a server goes back to its group",
+            undo_payload(&saved, &edited, "source:move:b"),
+        ),
+        (
+            "undo: a removed policy rule goes back to its place",
+            undo_payload(&saved, &edited, "custom:remove:gone"),
+        ),
+        (
+            "undo: the policy goes with the only rule that needed it",
+            undo_payload(&(base, Value::Null), &first_rule, "custom:add:work"),
+        ),
     ]
 }
 
@@ -716,69 +748,150 @@ fn routing_changes_fixture_matches_the_library() {
     });
 }
 
+/// A draft on the wire: the profile and its policy, null while it has none.
+type WireDraft = (Value, Value);
+
+fn describe_payload(before: &WireDraft, after: &WireDraft) -> Value {
+    let mut payload = json!({"op": "describe", "before": before.0, "after": after.0});
+    for (key, policy) in [("beforePolicy", &before.1), ("afterPolicy", &after.1)] {
+        if !policy.is_null() {
+            payload[key] = policy.clone();
+        }
+    }
+    payload
+}
+
+fn described(before: &WireDraft, after: &WireDraft) -> Vec<Value> {
+    let (status, response) = call(describe_payload(before, after));
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+    response["changes"].as_array().unwrap().clone()
+}
+
+fn undo_payload(before: &WireDraft, after: &WireDraft, id: &str) -> Value {
+    let mut payload = describe_payload(before, after);
+    payload["op"] = json!("undo");
+    payload["changeId"] = json!(id);
+    payload
+}
+
+fn undone(before: &WireDraft, after: &WireDraft, id: &str) -> WireDraft {
+    let (status, response) = call(undo_payload(before, after, id));
+    assert_eq!(status, ELARNI_STATUS_OK, "undo {id}: {response}");
+    (response["profile"].clone(), response["policy"].clone())
+}
+
+fn builtin(action: &str) -> Value {
+    json!({"kind": "builtin", "action": action})
+}
+
+fn custom(id: &str, domains: &[&str], ips: &[&str], target: Value) -> Value {
+    json!({"kind": "custom", "id": id, "domains": domains, "ips": ips, "target": target})
+}
+
+fn managed(id: &str, target: Value) -> Value {
+    json!({"kind": "managed", "sourceId": id, "target": target})
+}
+
+fn to(action: &str) -> Value {
+    json!({"kind": action})
+}
+
+fn to_group(id: &str) -> Value {
+    json!({"kind": "group", "groupId": id})
+}
+
+fn to_server(id: &str) -> Value {
+    json!({"kind": "server", "server": {"subscriptionId": "s", "nodeId": id}})
+}
+
+fn policy(rules: &[Value]) -> Value {
+    json!({"version": 1, "rules": rules})
+}
+
+/// The stored draft of `base_profile` with a policy, and an edit of every part of it.
+fn policy_drafts() -> (WireDraft, WireDraft) {
+    let mut before = base_profile();
+    before["ManagedSources"][1]["destination"] = json!("block");
+    let before_policy = policy(&[
+        builtin("block"),
+        custom(
+            "office",
+            &["domain:corp.example"],
+            &["10.0.0.0/8"],
+            to_group("work"),
+        ),
+        builtin("direct"),
+        custom("gone", &["full:old.example"], &[], to_server("n1")),
+        builtin("proxy"),
+        managed("a", to("block")),
+        managed("b", to_group("work")),
+        managed("c", to("proxy")),
+        custom("tv", &["geosite:netflix"], &[], to("direct")),
+    ]);
+    let mut after = before.clone();
+    after["RouteOrder"] = json!("direct-block-proxy");
+    after["DirectSites"] = json!(["domain:ru"]);
+    after["ManagedSources"] = json!([
+        {"id": "a", "url": "https://first.example/ads.txt", "destination": "dns", "matchMode": "subdomains"},
+        {"id": "b", "url": "https://second.example/ru.txt", "destination": "block", "matchMode": "subdomains"},
+        {"id": "d", "url": "https://fourth.example/new.txt", "destination": "block", "matchMode": "exact"}
+    ]);
+    let after_policy = policy(&[
+        builtin("direct"),
+        custom(
+            "office",
+            &["domain:corp.example", "full:vpn.example"],
+            &["10.0.0.0/8"],
+            to("proxy"),
+        ),
+        builtin("block"),
+        custom("new", &[], &["192.0.2.0/24"], to_group("work")),
+        builtin("proxy"),
+        managed("d", to_server("n2")),
+        custom("tv", &["geosite:netflix"], &[], to_server("n2")),
+        managed("b", to_server("n1")),
+    ]);
+    ((before, before_policy), (after, after_policy))
+}
+
 #[test]
-fn independent_undo_drops_only_the_undone_change_and_converges_to_empty() {
-    let before = base_profile();
-    let after = multi_change_after();
+fn independent_undo_drops_only_the_undone_change_and_converges_to_the_saved_draft() {
+    let plain = (
+        (base_profile(), Value::Null),
+        (multi_change_after(), Value::Null),
+    );
+    let first_policy = {
+        let (_, (after, policy)) = policy_drafts();
+        ((base_profile(), Value::Null), (after, policy))
+    };
+    for ((before, after), count) in [(plain, 13), (policy_drafts(), 11), (first_policy, 9)] {
+        let changes = described(&before, &after);
+        assert_eq!(changes.len(), count, "changes: {changes:#?}");
 
-    let (status, described) = call(json!({
-        "op": "describe",
-        "before": before,
-        "after": after,
-    }));
-    assert_eq!(status, ELARNI_STATUS_OK);
-    let changes = described["changes"].as_array().unwrap().clone();
-    assert_eq!(changes.len(), 13, "changes: {changes:?}");
+        // Undoing each individual change removes ONLY that change from the diff.
+        for (index, change) in changes.iter().enumerate() {
+            let id = change["id"].as_str().unwrap();
+            let mut expected = changes.clone();
+            expected.remove(index);
+            let mut left = described(&before, &undone(&before, &after, id));
+            // A custom rule goes by the matchers it has now, which undoing its edit changes.
+            for change in expected.iter_mut().chain(&mut left) {
+                change.as_object_mut().unwrap().remove("matchers");
+            }
+            assert_eq!(left, expected, "undoing {id} altered other changes");
+        }
 
-    // Undoing each individual change removes ONLY that change from the diff.
-    for (index, change) in changes.iter().enumerate() {
-        let id = change["id"].as_str().unwrap();
-        let (undo_status, undone) = call(json!({
-            "op": "undo",
-            "before": before,
-            "after": after,
-            "changeId": id,
-        }));
-        assert_eq!(undo_status, ELARNI_STATUS_OK, "undo {id}: {undone}");
-        let (redesc_status, remaining) = call(json!({
-            "op": "describe",
-            "before": before,
-            "after": undone["profile"],
-        }));
-        assert_eq!(redesc_status, ELARNI_STATUS_OK);
-        let expected: Vec<Value> = changes
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| i != index)
-            .map(|(_, c)| c.clone())
-            .collect();
-        assert_eq!(
-            remaining["changes"].as_array().unwrap(),
-            &expected,
-            "undoing {id} altered other changes"
-        );
+        // Undone one by one in either order, they give back what is saved.
+        let reversed = changes.iter().rev().collect::<Vec<_>>();
+        for order in [changes.iter().collect::<Vec<_>>(), reversed] {
+            let mut current = after.clone();
+            for change in order {
+                current = undone(&before, &current, change["id"].as_str().unwrap());
+            }
+            assert_eq!(described(&before, &current), [] as [Value; 0]);
+            assert_eq!(current.1, before.1);
+        }
     }
-
-    // Sequentially undoing every change converges to zero changes.
-    let mut current = after;
-    for change in &changes {
-        let id = change["id"].as_str().unwrap();
-        let (undo_status, undone) = call(json!({
-            "op": "undo",
-            "before": before,
-            "after": current,
-            "changeId": id,
-        }));
-        assert_eq!(undo_status, ELARNI_STATUS_OK, "sequential undo {id}");
-        current = undone["profile"].clone();
-    }
-    let (final_status, final_desc) = call(json!({
-        "op": "describe",
-        "before": before,
-        "after": current,
-    }));
-    assert_eq!(final_status, ELARNI_STATUS_OK);
-    assert_eq!(final_desc["changes"], json!([]));
 }
 
 #[test]
