@@ -840,7 +840,7 @@ void main() {
       expect(calls, 2);
     });
 
-    test('decodeDirectSources validates policyVersion and provenance helpers', () {
+    test('decodeDirectSources validates policyVersion and certainty', () {
       final v2 = decodeDirectSources({
         'schemaVersion': 1,
         'policyVersion': 1,
@@ -853,9 +853,7 @@ void main() {
         DirectSource(DirectSourceId.rules, DirectCertainty.certain),
         DirectSource(DirectSourceId.profileOwn, DirectCertainty.possible),
       ]);
-      expect(hasUserDirectSources(v2!), isTrue);
-      expect(hasProfileOwnDirectSource(v2), isTrue);
-      expect(hasPossibleDirectSource(v2), isTrue);
+      expect(hasPossibleDirectSource(v2!), isTrue);
       expect(
         decodeDirectSources({'schemaVersion': 1, 'policyVersion': 2, 'sources': const []}),
         isNull,
@@ -963,13 +961,15 @@ void main() {
 
       // Regression baseline: omitting managedLists causes Rust FFI to fall back
       // to Proxy with missingManagedList + uncertain: true.
-      final withoutListsPayload = policyRoutingCheckPayload(
-        profile: profile.json,
-        policy: profile.policy?.toMap(),
-        servers: servers,
-        groups: groups,
-        target: 'example.org',
-      );
+      final withoutListsPayload = {
+        ...policyRoutingOverviewPayload(
+          profile: profile.json,
+          policy: profile.policy?.toMap(),
+          servers: servers,
+          groups: groups,
+        ),
+        'target': 'example.org',
+      };
       final withoutListsCheck = PolicyCheckData.fromMap(
         liveDomain('routingCheck', withoutListsPayload),
       );
@@ -1013,14 +1013,7 @@ void main() {
         isTrue,
       );
 
-      final checkPayload = policyRoutingCheckPayload(
-        profile: profile.json,
-        policy: profile.policy?.toMap(),
-        servers: servers,
-        groups: groups,
-        managedLists: managedLists,
-        target: 'example.org',
-      );
+      final checkPayload = {...overviewPayload, 'target': 'example.org'};
       final check = PolicyCheckData.fromMap(
         liveDomain('routingCheck', checkPayload),
       );

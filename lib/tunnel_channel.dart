@@ -1539,8 +1539,6 @@ final class NativeTunnelControl
       groups: _parsePolicyGroups(reply['groups']),
       live: reply.containsKey('live')
           ? LivePolicyGroupsSnapshot.decode(reply['live'])
-          : reply.containsKey('liveStatus')
-          ? LivePolicyGroupsSnapshot.decode(reply['liveStatus'])
           : null,
     );
   }

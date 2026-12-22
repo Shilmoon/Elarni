@@ -32,12 +32,6 @@ enum PolicyReleaseCheckpoint {
   int get policyGroupImportReleaseCap => this == PolicyReleaseCheckpoint.groups
       ? policyGroupImportV1
       : policyGroupImportDisabled;
-
-  static PolicyReleaseCheckpoint parseBuildFlag(String raw) => switch (raw) {
-    'fixed' => PolicyReleaseCheckpoint.fixed,
-    'groups' => PolicyReleaseCheckpoint.groups,
-    _ => PolicyReleaseCheckpoint.legacy,
-  };
 }
 
 const String _rawPolicyReleaseFlag = String.fromEnvironment(
@@ -400,17 +394,6 @@ final class PolicyCapabilities {
     releaseGate: releaseGate,
     helperCap: clashGroupImport,
     domainCap: domainCap,
-  );
-
-  PolicyCapabilities intersect(PolicyCapabilities other) => PolicyCapabilities(
-    manifest:
-        manifest == routingPolicyVersion && other.manifest == routingPolicyVersion
-            ? routingPolicyVersion
-            : 0,
-    selection: min(selection, other.selection),
-    reload: min(reload, other.reload),
-    dns: min(dns, other.dns),
-    clashGroupImport: min(clashGroupImport, other.clashGroupImport),
   );
 
   factory PolicyCapabilities.fromMap(CatalogMap map) {

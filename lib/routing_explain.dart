@@ -15,12 +15,8 @@ const maxDnsLookups = 4;
 const maxSystemDnsNames = 1024;
 
 /// Pure-Dart transport interface and wire DTOs for `elarni-domain`'s routing
-/// explanation and DNS editor operations (`routing_explain.rs`, `dns_editor.rs`).
-/// Pure-Dart transport interface and wire DTOs for `elarni-domain`'s routing
-/// explanation and presets operations (`native/elarni-domain/src/routing_explain.rs`,
-/// `routing.rs`).
-/// Pure-Dart transport interface and wire DTOs for `elarni-domain`'s routing
-/// explanation and draft operations (`routing_explain.rs`, `routing_draft.rs`).
+/// explanation, presets, draft and DNS editor operations (`routing_explain.rs`,
+/// `routing.rs`, `routing_draft.rs`, `dns_editor.rs` in `native/elarni-domain/src`).
 abstract interface class RoutingExplain {
   Future<RoutingOverviewData> routingOverview({
     required String profile,
@@ -228,12 +224,6 @@ List<DirectSource>? decodeDirectSources(Object? reply) {
     return null;
   }
 }
-
-bool hasUserDirectSources(List<DirectSource> sources) =>
-    sources.any((s) => s.id != DirectSourceId.profileOwn);
-
-bool hasProfileOwnDirectSource(List<DirectSource> sources) =>
-    sources.any((s) => s.id == DirectSourceId.profileOwn);
 
 bool hasPossibleDirectSource(List<DirectSource> sources) =>
     sources.any((s) => s.certainty == DirectCertainty.possible);
@@ -2063,41 +2053,6 @@ Map<String, Object?> policyRoutingOverviewPayload({
   if (runtimeSnapshot != null) 'runtimeSnapshot': runtimeSnapshot,
   if (draftRevision != null) 'draftRevision': draftRevision,
   if (assetRevision != null) 'assetRevision': assetRevision,
-};
-
-/// Builds a secret-free `policyVersion: 1` payload for `routingCheck`.
-Map<String, Object?> policyRoutingCheckPayload({
-  String? profile,
-  Map<String, Object?>? policy,
-  List<ExplainServerMeta> servers = const [],
-  List<Map<String, Object?>> groups = const [],
-  Map<String, ManagedListInput> managedLists = const {},
-  GeoFilePaths files = GeoFilePaths.none,
-  required String target,
-  NetworkRoutes? routes,
-  DefaultProxyMeta? defaultProxy,
-  bool serverCarriesUdp = true,
-  bool systemDnsUnavailable = false,
-  Map<String, Object?>? runtimeSnapshot,
-  String? draftRevision,
-  String? assetRevision,
-}) => {
-  ...policyRoutingOverviewPayload(
-    profile: profile,
-    policy: policy,
-    servers: servers,
-    groups: groups,
-    managedLists: managedLists,
-    files: files,
-    defaultProxy: defaultProxy,
-    serverCarriesUdp: serverCarriesUdp,
-    systemDnsUnavailable: systemDnsUnavailable,
-    runtimeSnapshot: runtimeSnapshot,
-    draftRevision: draftRevision,
-    assetRevision: assetRevision,
-  ),
-  'target': target,
-  if (routes != null) 'routes': routes.toMap(),
 };
 
 final class ExplainOrigin extends _Value {

@@ -796,13 +796,12 @@ void main() {
       expect(hostPolicyGroupsReleaseEnabled, compiled.policyGroupsEnabled);
       expect(hostPolicyGroupImportReleaseCap, compiled.policyGroupImportReleaseCap);
 
-      // Parse helper is case-sensitive and fails closed to legacy on unknown values.
-      expect(PolicyReleaseCheckpoint.parseBuildFlag('legacy'), PolicyReleaseCheckpoint.legacy);
-      expect(PolicyReleaseCheckpoint.parseBuildFlag('fixed'), PolicyReleaseCheckpoint.fixed);
-      expect(PolicyReleaseCheckpoint.parseBuildFlag('groups'), PolicyReleaseCheckpoint.groups);
-      expect(PolicyReleaseCheckpoint.parseBuildFlag(''), PolicyReleaseCheckpoint.legacy);
-      expect(PolicyReleaseCheckpoint.parseBuildFlag('GROUPS'), PolicyReleaseCheckpoint.legacy);
-      expect(PolicyReleaseCheckpoint.parseBuildFlag('experimental'), PolicyReleaseCheckpoint.legacy);
+      // The flag is case-sensitive and fails closed to legacy on unknown values.
+      const flag = String.fromEnvironment('ELARNI_POLICY_RELEASE');
+      expect(
+        compiled,
+        PolicyReleaseCheckpoint.values.asNameMap()[flag] ?? PolicyReleaseCheckpoint.legacy,
+      );
 
       // Capability intersection across legacy / fixed / groups, old helpers, and unknown future manifest versions.
       const fullHelper = PolicyCapabilities(
@@ -866,7 +865,6 @@ void main() {
           expect(intersected.clashGroupImport, 0);
         }
       }
-      expect(fullHelper.intersect(futureManifestHelper).supportsManifest, isFalse);
 
       // Old helper stays closed even in groups release.
       final groupsOldCaps = intersectReleasePolicyCapabilities(
