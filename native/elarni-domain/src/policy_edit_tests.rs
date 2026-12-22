@@ -684,6 +684,29 @@ fn removed_servers_leave_their_rules_and_groups_as_decided() {
     );
 }
 
+#[test]
+fn a_decision_leaves_alone_the_groups_that_go_on_without_a_removed_server() {
+    let groups = [
+        group("fallback", "fallback", &["a/2", "a/3"]),
+        group("select", "select", &["a/3", "a/2"]),
+    ];
+    for (resolution, target) in [
+        (replace_with(to_server("b/1")), to_server("b/1")),
+        (json!({"action": "block"}), json!({"kind": "block"})),
+    ] {
+        let mut catalog = Catalog::with(&groups, &[rule("r", to_server("a/1"))]);
+        catalog.edit(remove(&["a/1", "a/2"], resolution));
+        assert_eq!(catalog.target("r"), target);
+        assert_eq!(catalog.members("fallback"), ["a-3=a/3"]);
+        assert_eq!(catalog.members("select"), ["a-3=a/3"]);
+
+        catalog.node("a/2")["hidden"] = json!(false);
+        catalog.refresh();
+        assert_eq!(catalog.members("fallback"), ["a-2=a/2", "a-3=a/3"]);
+        assert_eq!(catalog.members("select"), ["a-3=a/3", "a-2=a/2"]);
+    }
+}
+
 // Two servers of a subscription may be the same but for their ids.
 #[test]
 fn a_removed_server_is_not_taken_for_its_twin() {

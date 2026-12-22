@@ -9,7 +9,6 @@ import 'package:elarni/elarni_app.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'support/fake_tunnel_control.dart';
 import 'support/live_domain.dart';
-import 'support/subscription_domain.dart';
 import 'support/subscriptions_page.dart';
 
 SubscriptionNode _node(String id, String name, {bool selected = false}) =>
@@ -560,15 +559,7 @@ void main() {
           'assignments': {'s1': 'p1'},
         },
         (_, _) async => {},
-        (op, payload) {
-          if (op == 'catalogMutation') {
-            return subscriptionDomain(op, payload)!;
-          }
-          if (op == 'catalogIdentity') {
-            return {'identity': DesktopCatalog.identity(payload)};
-          }
-          return liveDomain(op, payload);
-        },
+        liveDomain,
       );
 
       // Without explicit policyResolution, delete refuses and Per-App target stays untouched.

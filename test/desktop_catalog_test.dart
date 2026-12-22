@@ -5532,8 +5532,8 @@ void main() {
           // Source catalog MUST remain completely untouched.
           expect(jsonEncode(catalog.data), catalogBefore);
 
-          // The deletion judges the pair together too: neither server alone
-          // needs a decision, and the one given covers both.
+          // The deletion judges the pair together too: only both empty the
+          // fallback group, and the one decision covers both.
           expect(
             () => catalog.copy().deleteNodes(['nA', 'nB']),
             throwsA(
@@ -5588,6 +5588,68 @@ void main() {
           );
           expect(proxyFb['consequence'], 'becomesEmptyBlocked');
           expect(proxyFb['remainingMemberCount'], 0);
+        },
+      );
+
+      test(
+        'a decision for a batch leaves alone the groups that go on without it',
+        () {
+          final base = makeBaseCatalog();
+          final sources = catalogList(base['subscriptions']);
+          sources.first['url'] = 'https://feed.example/one';
+          base['subscriptions'] = sources;
+          final catalog = DesktopCatalog(
+            base,
+            (_, _) async => {},
+            liveDomain,
+            releaseCheckpoint: PolicyReleaseCheckpoint.groups,
+          );
+          CatalogMap ref(String id) => {'subscriptionId': 's1', 'nodeId': id};
+          catalog.createPolicyGroup(
+            name: 'Fallback Pair',
+            strategy: 'fallback',
+            members: [
+              {'id': 'mB', 'server': ref('nB')},
+              {'id': 'mC', 'server': ref('nC')},
+            ],
+          );
+          catalog.updateRoutingPolicy('r1', {
+            'version': 1,
+            'rules': [
+              {
+                'kind': 'custom',
+                'id': 'to-a',
+                'domains': ['domain:a.example'],
+                'target': {'kind': 'server', 'server': ref('nA')},
+              },
+              {'kind': 'builtin', 'action': 'block'},
+              {'kind': 'builtin', 'action': 'direct'},
+              {'kind': 'builtin', 'action': 'proxy'},
+            ],
+          });
+          List<Object?> servers(DesktopCatalog of) => [
+            for (final m in catalogList(of.policyGroups.single['members']))
+              (m['server'] as Map)['nodeId'],
+          ];
+          final before = servers(catalog);
+          for (final (resolution, target) in [
+            (
+              {
+                'action': 'replaceWith',
+                'target': {'kind': 'server', 'server': ref('n1')},
+              },
+              {'kind': 'server', 'server': ref('n1')},
+            ),
+            ({'action': 'block'}, {'kind': 'block'}),
+          ]) {
+            final edited = catalog.copy()
+              ..deleteNodes(['nA', 'nB'], policyResolution: resolution);
+            final rules = (edited.routes.single['policy']! as Map)['rules'];
+            expect(catalogList(rules).first['target'], target);
+            expect(servers(edited), ['nC'], reason: '$resolution');
+            edited.showNode('nB');
+            expect(servers(edited), before, reason: '$resolution');
+          }
         },
       );
 

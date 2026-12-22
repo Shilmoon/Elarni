@@ -107,12 +107,13 @@ pub(crate) fn apply(
             servers,
             subscription_ids,
             resolution,
-        } => {
-            let removed = |server: &ServerRef| {
-                servers.contains(server) || subscription_ids.contains(&server.subscription_id)
-            };
-            remove_servers(&mut next, nodes, removed, resolution.as_ref())?;
-        }
+        } => remove_servers(
+            &mut next,
+            nodes,
+            servers,
+            subscription_ids,
+            resolution.as_ref(),
+        )?,
     }
     Ok((next, portable))
 }
@@ -260,7 +261,8 @@ fn delete_group(
 fn remove_servers(
     next: &mut ReconcileRequest,
     mut nodes: Nodes,
-    removed: impl Fn(&ServerRef) -> bool,
+    servers: &BTreeSet<ServerRef>,
+    subscription_ids: &BTreeSet<String>,
     resolution: Option<&Resolution>,
 ) -> Result<(), PolicyError> {
     if let Some(Resolution::ReplaceWith { target }) = resolution
@@ -272,6 +274,32 @@ fn remove_servers(
         return Err(PolicyError::InvalidField("target"));
     }
     let undecided = PolicyError::ReferenceMissing("server");
+    let of_subscription = |server: &ServerRef| subscription_ids.contains(&server.subscription_id);
+    let removed = |server: &ServerRef| servers.contains(server) || of_subscription(server);
+    // `resolution` is about the servers that a rule names and the members a group cannot go on
+    // without. Any other of `servers` keeps its place in its groups, for when it is shown again.
+    let targets = next
+        .profiles
+        .iter()
+        .flat_map(|profile| &profile.policy.rules);
+    let mut decided: BTreeSet<ServerRef> = targets
+        .filter_map(|rule| match rule.target() {
+            Some(PolicyTarget::Server { server }) => Some(server.clone()),
+            _ => None,
+        })
+        .collect();
+    for group in &next.policy_groups {
+        let emptied = group.members.iter().all(|member| removed(&member.server));
+        let selected = group.selected_member_id.as_ref();
+        let needed = group
+            .members
+            .iter()
+            .filter(|m| emptied || Some(&m.id) == selected);
+        decided.extend(needed.map(|member| member.server.clone()));
+    }
+    let lost = |server: &ServerRef| {
+        of_subscription(server) || servers.contains(server) && decided.contains(server)
+    };
     nodes.retain(|server, _| !removed(server));
     // Gone from the catalog, a server would be looked for among those that are the same as it.
     for node in &mut next.catalog_nodes {
@@ -282,13 +310,13 @@ fn remove_servers(
         let selected = group.selected_member_id.as_deref();
         let selected = selected.and_then(|id| group.member(id));
         let selected = selected.map(|member| member.server.clone());
-        let selected_lost = selected.as_ref().is_some_and(&removed);
-        let lost = group.members.iter().filter(|m| removed(&m.server)).count();
+        let selected_lost = selected.as_ref().is_some_and(&lost);
+        let gone_members = group.members.iter().filter(|m| lost(&m.server)).count();
         let replacement = match resolution {
-            _ if lost == 0 => continue,
+            _ if gone_members == 0 => continue,
             // The members wait for their servers.
             Some(Resolution::Repair) => continue,
-            None if selected_lost || lost == group.members.len() => return Err(undecided),
+            None if selected_lost || gone_members == group.members.len() => return Err(undecided),
             None => continue,
             Some(Resolution::ReplaceWith {
                 target: PolicyTarget::Server { server },
@@ -297,12 +325,12 @@ fn remove_servers(
         };
         let (group_id, mut seen) = (group.id.clone(), BTreeSet::new());
         group.members.retain_mut(|member| {
-            if removed(&member.server)
+            if lost(&member.server)
                 && let Some(server) = replacement
             {
                 member.server = server.clone();
             }
-            let stays = !removed(&member.server) && seen.insert(member.server.clone());
+            let stays = !lost(&member.server) && seen.insert(member.server.clone());
             if !stays {
                 gone.insert((group_id.clone(), member.id.clone()));
             }
