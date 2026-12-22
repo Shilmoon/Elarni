@@ -103,6 +103,7 @@ jobs:
             mkdir -p "$(dirname "$core")"
             cmake -DGO=go -DROOT="$PWD" -DCLIENT="$PWD/$BUNDLE/elarni-shadowquic" -DOUTPUT="$core" \
               -DELARNI_POLICY_RELEASE="${stage%:*}" -P scripts/build-core.cmake
+            cp "$BUNDLE/elarni-shadowquic" "$(dirname "$core")/"
             sudo python3 scripts/check-linux-vpn --core "$core" --case "${stage#*:}"
           done
       - name: Approval through polkit and the VPN service
@@ -201,6 +202,8 @@ jobs:
             mkdir -p "$(dirname "$core")"
             cmake -DGO="$(cygpath -m "$(go env GOROOT)")/bin/go.exe" -DROOT="$root" -DCLIENT="$root/$BUNDLE/elarni-shadowquic.exe" \
               -DOUTPUT="$core" -DELARNI_POLICY_RELEASE="${stage%:*}" -P scripts/build-core.cmake
+            # The elevated helper copies these from beside the core.
+            cp "$BUNDLE/wintun.dll" "$BUNDLE/elarni-shadowquic.exe" "$(dirname "$core")/"
             ELARNI_TEST_CORE="$core" python scripts/check-windows-vpn --time-limit 300 --case "${stage#*:}"
           done
       - name: The same tunnel over TUIC and ShadowQUIC

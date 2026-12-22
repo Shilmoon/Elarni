@@ -954,15 +954,21 @@ extension _ProxyRuntime on DesktopProxy {
     CatalogMap payload, {
     bool priority = false,
     Duration? timeout,
+  }) => _inControlTurn(
+    () => _sendLiveControlNow(method, payload, timeout: timeout),
+    priority: priority,
+  );
+
+  // Runs [command] when no live command is in flight: the tunnel's helper
+  // takes one request at a time and ends when another meets it.
+  Future<T> _inControlTurn<T>(
+    Future<T> Function() command, {
+    bool priority = false,
   }) {
-    final result = Completer<CatalogMap>();
+    final result = Completer<T>();
     final entry = _ControlEntry(() async {
       try {
-        final data = await _sendLiveControlNow(
-          method,
-          payload,
-          timeout: timeout,
-        );
+        final data = await command();
         if (!result.isCompleted) result.complete(data);
       } on Object catch (error, stack) {
         if (!result.isCompleted) result.completeError(error, stack);
@@ -997,9 +1003,8 @@ extension _ProxyRuntime on DesktopProxy {
 
   bool get _hasActiveVPNReply => _vpnPendingReplies.any((p) => !p.timedOut);
   bool get _hasActiveProxyReply => _proxyPendingReplies.any((p) => !p.timedOut);
-  // Whether the tunnel's helper owes an answer that the next command may not
-  // follow: to a start, stop, reload or switch, or one that never came. It
-  // answers a live command (a check's permit) in turn, before the next.
+  // Whether the tunnel's helper owes an answer to more than a live command (a
+  // check's permit), which the next command waits for (_inControlTurn).
   bool get _vpnReplyOwed =>
       _vpnPendingReplies.any((p) => p.id == null || p.timedOut);
 
@@ -1370,7 +1375,7 @@ extension _ProxyRuntime on DesktopProxy {
         _capturePolicyRevisionLabels(candidate, ready, _runningPolicyRevision);
         _armPolicyRepair(ready);
       } else {
-        await _native(
+        await _sendLiveControl(
           'reloadVPN',
           _corePayload(
             candidate,
@@ -1378,6 +1383,10 @@ extension _ProxyRuntime on DesktopProxy {
             failover: ready.failover?.spec,
             running: true,
           ),
+          priority: true,
+          // Longer than the helper waits for its tunnel to load the
+          // configuration, so the helper's answer is the one that counts.
+          timeout: const Duration(seconds: 50),
         );
       }
       // Keep the stored session payload synced with the reloaded tunnel so a
@@ -1476,44 +1485,48 @@ extension _ProxyRuntime on DesktopProxy {
       _checkGeneration(generation);
       return false;
     }
-    _checkGeneration(generation);
-    if (automationEpoch != null)
-      _checkAutomation(automationEpoch, failover: false);
-    if (!live()) return false;
-    final payload = _corePayload(to, next.config, failover: next.failover?.spec);
-    final previous = _state;
-    _state = 'connecting';
-    _vpnSwitched = (data) {
-      // As at a start, before the new core's first status: nothing of the
-      // old core's selector is left.
-      _coreRuns(to, null);
-      _coreRuns(to, next);
-      _coreNamed(data, next);
-      _coreSession = payload;
-      _coreSwitched = true;
-      _coreStatus = null;
-      _latestMetrics = {};
-      _metricsAt = null;
-      _connections.clear();
-    };
-    try {
-      await _native('switchVPN', payload);
-    } on PlatformException catch (error) {
-      if (error.code == 'vpn_reload_restart' && _process == launch) {
-        _state = previous;
-        return false;
+    final switched = await _inControlTurn(() async {
+      _checkGeneration(generation);
+      if (automationEpoch != null)
+        _checkAutomation(automationEpoch, failover: false);
+      if (!live()) return false;
+      final payload = _corePayload(to, next.config, failover: next.failover?.spec);
+      final previous = _state;
+      _state = 'connecting';
+      _vpnSwitched = (data) {
+        // As at a start, before the new core's first status: nothing of the
+        // old core's selector is left.
+        _coreRuns(to, null);
+        _coreRuns(to, next);
+        _coreNamed(data, next);
+        _coreSession = payload;
+        _coreSwitched = true;
+        _coreStatus = null;
+        _latestMetrics = {};
+        _metricsAt = null;
+        _connections.clear();
+      };
+      try {
+        await _native('switchVPN', payload);
+      } on PlatformException catch (error) {
+        if (error.code == 'vpn_reload_restart' && _process == launch) {
+          _state = previous;
+          return false;
+        }
+        // Ended, as a failed start.
+        changed?.call();
+        if (_process == launch) {
+          _process = null;
+          _metricsProcess = null;
+        }
+        _coreRuns(to, null);
+        rethrow;
+      } finally {
+        _vpnSwitched = null;
       }
-      // Ended, as a failed start.
-      changed?.call();
-      if (_process == launch) {
-        _process = null;
-        _metricsProcess = null;
-      }
-      _coreRuns(to, null);
-      rethrow;
-    } finally {
-      _vpnSwitched = null;
-    }
+      return true;
+    }, priority: true);
+    if (!switched) return false;
     changed?.call();
     _checkGeneration(generation);
     publish?.call();
@@ -1534,7 +1547,6 @@ extension _ProxyRuntime on DesktopProxy {
     final session = {
       'runVPN',
       'stopVPN',
-      'reloadVPN',
       'switchVPN',
     }.contains(method);
     final request = jsonEncode({
@@ -1658,10 +1670,6 @@ extension _ProxyRuntime on DesktopProxy {
                 ? const Duration(seconds: 370)
                 : method == 'runVPN' || method == 'switchVPN'
                 ? const Duration(seconds: 120)
-                // Longer than the helper waits for its tunnel to load the
-                // configuration, so the helper's answer is the one that counts.
-                : method == 'reloadVPN'
-                ? const Duration(seconds: 50)
                 : _replyTimeout),
       );
       // A lease that missed a reply can no longer pair replies with requests,
@@ -2056,10 +2064,13 @@ extension _ProxyRuntime on DesktopProxy {
         _catalog?.settings.blockWithoutVPN == true;
     var inFlightTimedOut = false;
     var inFlightElapsed = Duration.zero;
-    if (launch != null &&
+    // A quit that comes during the wait below lifts what this stop holds.
+    final asksHelper =
+        launch != null &&
         launch == _vpnSession &&
         (!_disposed || release) &&
-        !_storageLost) {
+        !_storageLost;
+    if (asksHelper) {
       final result = await _awaitInFlightVPNReply(
         deadline: deadline,
         live: !release || hold || !blockingSession,
@@ -2067,10 +2078,9 @@ extension _ProxyRuntime on DesktopProxy {
       inFlightTimedOut = result.timedOut;
       inFlightElapsed = result.elapsed;
     }
-    if (launch != null &&
+    if (asksHelper &&
         launch == _vpnSession &&
         _vpnPendingReplies.isEmpty &&
-        (!_disposed || release) &&
         !_storageLost) {
       try {
         final stopped = await _native(
@@ -2106,7 +2116,7 @@ extension _ProxyRuntime on DesktopProxy {
               : null,
         );
         if (_vpnSession == launch) _vpnSession = null;
-        if (release && blockingSession) _guardKept = true;
+        if ((release || hold) && blockingSession) _guardKept = true;
       }
     } else {
       Duration? reapGrace;
@@ -2135,7 +2145,7 @@ extension _ProxyRuntime on DesktopProxy {
             : null,
       );
       if (_vpnSession == launch) _vpnSession = null;
-      if (release && blockingSession) {
+      if ((release || hold) && blockingSession) {
         _guardKept = true;
         if (inFlightTimedOut) _inFlightReaped = true;
       }

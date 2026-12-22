@@ -46,10 +46,19 @@ final class _FakeCore implements Process {
     FutureOr<String?> Function(Map request) answer, {
     bool oneShot = false,
     bool Function(Map request)? closeAfter,
+    // As the tunnel's helper, which ends when a request meets another.
+    bool oneAtATime = false,
   }) {
+    var answering = false;
     stdin = _Requests((line) async {
+      if (oneAtATime && answering) {
+        kill();
+        return;
+      }
       final decoded = jsonDecode(line) as Map;
+      answering = true;
       final reply = await answer(decoded);
+      answering = false;
       if (reply != null && !_exit.isCompleted)
         _output.add(utf8.encode('$reply\n'));
       if (oneShot || (closeAfter?.call(decoded) ?? false)) kill();
@@ -136,8 +145,7 @@ final class _ReserveGroup {
   // core's probe scheduler is asked.
   String? session;
   final reserved = <CatalogMap>[], released = <CatalogMap>[];
-  // What the answer to a permit waits for. The core answers in turn, so each
-  // later command waits for it too.
+  // What the answer to a permit waits for.
   Future<void>? permitReply;
   Duration exitGrace = const Duration(milliseconds: 50);
   // The server each switch was prepared for, and what each validation waits
@@ -416,13 +424,7 @@ final class _ReserveGroup {
             final method = request['method'] as String;
             final payload = catalogMap(request['payload'] as Map? ?? const {});
             methods.add(method);
-            if (const {
-              'reserveProbeStart',
-              'reloadVPN',
-              'switchVPN',
-              'stopVPN',
-            }.contains(method))
-              await permitReply;
+            if (method == 'reserveProbeStart') await permitReply;
             switch (method) {
               case 'profileHostMappings':
                 return ok({'edge-a.example': ?mapping});
@@ -479,6 +481,7 @@ final class _ReserveGroup {
             }
             return ok({if (method == 'runVPN') 'session': ?session});
           },
+          oneAtATime: tun,
           closeAfter: (request) => !{
             'runVPN',
             'reloadVPN',
