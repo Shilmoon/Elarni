@@ -967,6 +967,10 @@ fn routing_ignores_other_clients_fields_but_not_other_json() {
         mixed("AllowBuiltinProbeSubstitution"),
         mixed("elarniPolicy"),
         mixed("policyManifest"),
+        mixed("proxies"),
+        mixed("proxy-groups"),
+        mixed("proxy-providers"),
+        mixed("rule-providers"),
         general_purpose::STANDARD.encode(&groups),
         format!(
             "happ://routing/onadd/{}",

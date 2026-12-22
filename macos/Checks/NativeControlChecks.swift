@@ -698,6 +698,7 @@ struct NativeControlChecks {
     await record("headlessPolicyChannelParityCheck") { try await headlessPolicyChannelParityCheck(defaults: defaults) }
     await record("coreLogCheck") { try await coreLogCheck(defaults: defaults) }
     await record("nodeConfigCheck") { try await nodeConfigCheck(defaults: defaults) }
+    await record("mixedFeedCheck") { try await mixedFeedCheck(defaults: defaults) }
     await record("shareLinksCheck") { try await shareLinksCheck(defaults: defaults) }
     await record("versionsFolderCheck") { try await versionsFolderCheck() }
     await record("unresponsivePrepareStopDisconnectAndRepairCheck") { try await unresponsivePrepareStopDisconnectAndRepairCheck(defaults: defaults) }
@@ -4428,6 +4429,33 @@ struct NativeControlChecks {
     let other = try await importNode("#hide-url: yes\nsocks://127.0.0.1:1081#Other")
     if selecting { try store.commitSelection(nodeID: selected.node) }
     return (store, selected, other)
+  }
+
+  // A feed that carries a routing link is servers, whichever comes first. A link alone is routing, also when it cannot be read.
+  static func mixedFeedCheck(defaults: UserDefaults) async throws {
+    let link = "elarni://routing/add/" + Data(#"{"Name":"In a feed","DirectSites":["full:example.com"]}"#.utf8).base64EncodedString()
+    let server = "socks://127.0.0.1:1091#Beside"
+    try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
+    for (content, refusal) in [(link + "\n" + server, nil), (server + "\n" + link, nil), ("happ://routing/add/broken", "operation_failed")] {
+      let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-mixed-feed-\(UUID())")
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let (store, _, _) = try await twoSubscriptions(directory, selecting: false)
+      // The first imported server becomes the selected one, so its plan is saved.
+      let manager = SwitchManager(plan: Data("{}".utf8))
+      manager.fixtureSession.fixtureStatus = .disconnected
+      let (messenger, controller) = channel(defaults, store, manager)
+      defer { withExtendedLifetime(controller) {} }
+      controller.validateRefresh = { _ in }
+      var failed: String?
+      do { _ = try await messenger.call("importClientProfiles", arguments: ["content": content]) }
+      catch let failure as Failure { failed = failure.message }
+      let nodes = (store.snapshot()["subscriptions"] as! [[String: Any]]).flatMap { $0["nodes"] as! [[String: Any]] }
+      guard failed == refusal.map({ "importClientProfiles: \($0)" }),
+            nodes.contains(where: { $0["name"] as? String == "Beside" }) == (refusal == nil) else {
+        throw Failure(message: "importing \(content) gave \(failed ?? "no error") and \(nodes.count) servers")
+      }
+    }
+    print("PASS a feed with a routing link imports its servers, and an unreadable link alone is a routing error")
   }
 
   // A server's Xray JSON shows and takes a hand edit under the rules sharing follows, with the

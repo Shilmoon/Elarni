@@ -97,9 +97,20 @@ func isReservedClashTag(tag string) bool {
 	return isReservedPolicyTag(tag) || isExactSelectorTag(tag)
 }
 
+// isInternalPolicyKey reports whether a folded key is one only the apps may write: an import capability or the policy of a
+// compiled configuration.
+func isInternalPolicyKey(folded string) bool {
+	switch folded {
+	case "policygroupimportversion", "allowbuiltinprobesubstitution", "clashgroupimport",
+		"elarnipolicy", "elarnipolicymanifest", "policymanifest", "elarnipolicygroups", "elarnipolicyrouting":
+		return true
+	}
+	return false
+}
+
 // rawJSONMentionsElarniGroupsOrCapabilities scans raw JSON tokens (tolerating duplicate keys)
 // to report whether any non-headers, non-top-level-inbounds object key folds to elarniGroups or
-// an internal capability field.
+// an internal policy field.
 func rawJSONMentionsElarniGroupsOrCapabilities(raw []byte) bool {
 	type frame struct {
 		isObject  bool
@@ -153,11 +164,8 @@ func rawJSONMentionsElarniGroupsOrCapabilities(raw []byte) bool {
 						return false
 					}
 					folded := jsonKey(key)
-					if !top.ignored {
-						switch folded {
-						case "elarnigroups", "policygroupimportversion", "allowbuiltinprobesubstitution", "clashgroupimport":
-							return true
-						}
+					if !top.ignored && (folded == "elarnigroups" || isInternalPolicyKey(folded)) {
+						return true
 					}
 					top.nextIgn = folded == "headers" || (len(stack) == 1 && folded == "inbounds")
 					top.expectKey = false
@@ -896,7 +904,7 @@ func validateClientPolicy(value any, field string, opts clientPolicyOptions) err
 			// Run F7 capability and elarniGroups checks before unrelated policy checks so map
 			// iteration order or secondary errors (such as routing.script) cannot mask a
 			// disallowed/malformed automatic group and allow partial array replacement.
-			if err := validateNoForgedCapabilitiesOrNestedGroups(item, "", false, opts.ignoreTopLevelInbounds); err != nil {
+			if err := validateNoForgedCapabilitiesOrNestedGroups(item, "", opts); err != nil {
 				return err
 			}
 			if rawGroups, hasGroups := item["elarniGroups"]; hasGroups {
@@ -929,17 +937,9 @@ func validateClientPolicy(value any, field string, opts clientPolicyOptions) err
 			}
 			text, _ := child.(string)
 			switch folded {
-			case "elarnipolicymanifest", "policymanifest", "elarnipolicygroups", "elarnipolicyrouting":
-				return fmt.Errorf("internal policy field %q is not allowed", key)
-			case "policygroupimportversion", "allowbuiltinprobesubstitution", "clashgroupimport":
-				return fmt.Errorf("%w: internal capability field is not allowed", ErrInvalidElarniGroups)
 			case "elarnigroups":
 				if opts.allowInternalPolicyMarker || opts.nested || key != "elarniGroups" {
 					return fmt.Errorf("%w: invalid elarniGroups placement or casing", ErrInvalidElarniGroups)
-				}
-			case "elarnipolicy":
-				if !opts.allowInternalPolicyMarker || opts.nested {
-					return fmt.Errorf("internal policy field %q is not allowed", key)
 				}
 			case "elarnirulesets":
 				if opts.ignoreTopLevelInbounds || opts.nested {
@@ -1338,39 +1338,38 @@ var elarniGroupsCanonicalKeys = map[string]string{
 	"xhttpsettings":       "xhttpSettings",
 }
 
-func validateNoForgedCapabilitiesOrNestedGroups(value any, field string, nested bool, ignoreTopLevelInbounds bool) error {
+// validateNoForgedCapabilitiesOrNestedGroups refuses what only the apps may write wherever it stands, but for the marker of a
+// compiled configuration, and elarniGroups below the top level.
+func validateNoForgedCapabilitiesOrNestedGroups(value any, field string, opts clientPolicyOptions) error {
+	nested := opts
+	nested.nested = true
 	switch item := value.(type) {
 	case map[string]any:
 		if field == "headers" {
 			return nil
 		}
 		for key, child := range item {
-			if !nested && (key == "remarks" || key == "name") {
-				continue
-			}
 			folded := jsonKey(key)
-			if !nested && ignoreTopLevelInbounds && folded == "inbounds" {
+			if !opts.nested && (key == "remarks" || opts.ignoreTopLevelInbounds && folded == "inbounds") {
 				continue
 			}
-			switch folded {
-			case "policygroupimportversion", "allowbuiltinprobesubstitution", "clashgroupimport":
-				return fmt.Errorf("%w: internal capability field is not allowed", ErrInvalidElarniGroups)
-			case "elarnigroups":
-				if nested || key != "elarniGroups" {
-					return fmt.Errorf("%w: invalid elarniGroups placement or casing", ErrInvalidElarniGroups)
-				}
+			if isInternalPolicyKey(folded) && (opts.nested || !opts.allowInternalPolicyMarker || folded != "elarnipolicy") {
+				return fmt.Errorf("%w: internal policy field is not allowed", ErrInvalidElarniGroups)
+			}
+			if folded == "elarnigroups" && (opts.nested || key != "elarniGroups") {
+				return fmt.Errorf("%w: invalid elarniGroups placement or casing", ErrInvalidElarniGroups)
 			}
 			nextField := ""
 			if folded == "headers" {
 				nextField = "headers"
 			}
-			if err := validateNoForgedCapabilitiesOrNestedGroups(child, nextField, true, false); err != nil {
+			if err := validateNoForgedCapabilitiesOrNestedGroups(child, nextField, nested); err != nil {
 				return err
 			}
 		}
 	case []any:
 		for _, child := range item {
-			if err := validateNoForgedCapabilitiesOrNestedGroups(child, field, true, false); err != nil {
+			if err := validateNoForgedCapabilitiesOrNestedGroups(child, field, nested); err != nil {
 				return err
 			}
 		}

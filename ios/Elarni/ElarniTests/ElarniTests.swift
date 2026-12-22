@@ -4293,6 +4293,19 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.errorMessage, "Select a server first. This routing link turns its profile on for the selected server’s subscription.")
   }
 
+  // A feed that carries a routing link is servers, whichever comes first.
+  func testFeedWithARoutingLinkImportsItsServer() async throws {
+    let model = IOSAppModel()
+    await model.start(); restoreSavedState(of: model)
+    let link = "elarni://routing/add/" + Data(#"{"Name":"In a feed","DirectSites":["full:example.com"]}"#.utf8).base64EncodedString()
+    let server = "socks://127.0.0.1:1080#Beside%20Routing"
+    for feed in [link + "\n" + server, server + "\n" + link] {
+      let group = try await importLocal(model, feed)
+      XCTAssertEqual(group.nodes.map(\.name), ["Beside Routing"])
+      try await model.delete(group)
+    }
+  }
+
   // On Demand waiting offline reads as disconnected. A catalog change then saves a
   // fresh plan and leaves On Demand on instead of clearing both.
   func testCatalogChangeWhileOnDemandWaitsKeepsOnDemand() async throws {

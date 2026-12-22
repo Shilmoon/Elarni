@@ -1629,6 +1629,12 @@ func TestImportNamesDisabledPolicyGroups(t *testing.T) {
 		"group with an escaped type":                   `{` + outbounds + `,"elarniGroups":[{"name":"Auto","type":"fall\u0062ack","options":["a"]}]}`,
 		"forged in Xray JSON":                          `{` + outbounds + `,"\u0070olicyGroupImportVersion":1}`,
 		"group in an Xray array":                       `[{` + outbounds + `},{` + outbounds + `,"elarniGroups":` + group + `}]`,
+		"compiled policy in an Xray array":             `[{` + outbounds + `},{` + outbounds + `,"elarniPolicy":{}}]`,
+		"manifest in an Xray array":                    `[{` + outbounds + `},{` + outbounds + `,"policyManifest":{},"routing":{"script":"return 1"}}]`,
+		"manifest alone in an Xray array":              `[{` + outbounds + `,"policyManifest":{}}]`,
+		"group beside an escaped emoji":                `{"proxies":[{"name":"\ud83c\udf0d","type":"socks5","server":"127.0.0.1","port":1080}],"proxy-groups":[{"name":"Auto","type":"url-test","proxies":["\ud83c\udf0d"]}]}`,
+		"providers beside an escaped emoji":            `{"proxies":[{"name":"\ud83c\udf0d","type":"socks5","server":"127.0.0.1","port":1080}],"proxy-providers":{}}`,
+		"manifest beside an escaped emoji":             `{"remarks":"\ud83c\udf0d",` + outbounds + `,"policyManifest":{}}`,
 	}
 	ordinary := map[string]string{
 		"broken manual group":  proxies + "proxy-groups:\n  - {name: M, type: select, proxies: [Missing]}\n",
@@ -1636,13 +1642,13 @@ func TestImportNamesDisabledPolicyGroups(t *testing.T) {
 		"broken link":          "vless://broken",
 		"broken Xray":          `{"outbounds":[{"protocol":"unknown"}]}`,
 		"name in a comment":    "# policyGroupImportVersion: 1\nvless://broken",
-		"broken Clash in JSON": `{"proxies":[]}`,
+		"broken Clash in JSON": `{"proxies":[],"name":"\ud83c\udf0d"}`,
 	}
 	for want, inputs := range map[bool]map[string]string{true: disabled, false: ordinary} {
 		for name, input := range inputs {
 			for form, text := range map[string]string{"plain": input, "base64": base64.StdEncoding.EncodeToString([]byte(input))} {
 				_, err := ImportFeedProfiles(text, "https://feed.example/sub")
-				if err == nil || errors.Is(err, ErrPolicyGroupImportDisabled) != want {
+				if err == nil || (err == ErrPolicyGroupImportDisabled) != want {
 					t.Errorf("%s (%s): %v, disabled should be %v", name, form, err, want)
 				}
 			}

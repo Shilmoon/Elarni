@@ -851,7 +851,7 @@ func TestPolicyReleaseStageCapabilitiesAndGating(t *testing.T) {
 		}
 		if resp, _ := invokePolicyCall(t, "importClientProfiles", map[string]any{
 			"text": "socks://127.0.0.1:1080", "policyGroupImportVersion": 1,
-		}); resp.Success || resp.Err != "policy_group_import_disabled" {
+		}); resp.Success || !strings.Contains(resp.Err, "unsupported policyGroupImportVersion") {
 			t.Fatalf("stage %q importClientProfiles(ver=1) = %+v, want refusal", stage, resp)
 		}
 	}
@@ -955,7 +955,7 @@ func TestBuildTimePolicyReleaseStageLDFlags(t *testing.T) {
 	if want.ClashGroupImport == 0 {
 		if impResp, _ := invokePolicyCall(t, "importClientProfiles", map[string]any{
 			"text": "socks://127.0.0.1:1080", "policyGroupImportVersion": 1,
-		}); impResp.Success || impResp.Err != "policy_group_import_disabled" {
+		}); impResp.Success || !strings.Contains(impResp.Err, "unsupported policyGroupImportVersion") {
 			t.Fatalf("stage=%q allowed importClientProfiles(ver=1): %+v", policyReleaseStage, impResp)
 		}
 	}

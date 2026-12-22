@@ -177,7 +177,7 @@ func validBackupNode(node *BackupNode, seen map[string]bool, validID *regexp.Reg
 		content = string(encoded)
 	case "telegram":
 		content, _ = node.Config["url"].(string)
-		if !strings.HasPrefix(content, "tg://proxy?") {
+		if len(node.Config) != 1 || !strings.HasPrefix(content, "tg://proxy?") {
 			return false
 		}
 	default:

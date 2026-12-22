@@ -366,7 +366,7 @@ func ImportClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 	text = input.Text
 	result, err := importClientProfilesWithOptions(text, opts)
 	if err != nil && opts.PolicyGroupImportVersion == PolicyGroupImportDisabled && needsPolicyGroupImport(text, err) {
-		err = fmt.Errorf("%w: %w", ErrPolicyGroupImportDisabled, err)
+		return nil, ErrPolicyGroupImportDisabled // the code alone, never the provider's text
 	}
 	if err == nil {
 		for index, profile := range result.Profiles {
@@ -407,15 +407,23 @@ func needsPolicyGroupImport(text string, err error) bool {
 	if errors.Is(err, ErrInvalidElarniGroups) {
 		return true
 	}
-	var doc yaml.Node // a Clash file in JSON reads the same
+	var value any
+	if json.Unmarshal([]byte(text), &value) == nil { // YAML reads JSON, but for the escaped surrogate pairs of an emoji
+		plain, _ := json.Marshal(value)
+		text = string(plain)
+	}
+	var doc yaml.Node
 	if yaml.Unmarshal([]byte(text), &doc) != nil || validateClashYAMLTree(&doc) != nil || validateClashRootMapping(&doc) != nil {
 		return false
 	}
 	fields := derefClashYAMLNode(doc.Content[0]).Content
 	for i := 0; i+1 < len(fields); i += 2 {
-		switch jsonKey(fields[i].Value) {
-		case "proxy-providers", "rule-providers", "policygroupimportversion", "allowbuiltinprobesubstitution",
-			"clashgroupimport", "elarnipolicy", "policymanifest":
+		key := jsonKey(fields[i].Value)
+		if isInternalPolicyKey(key) {
+			return true
+		}
+		switch key {
+		case "proxy-providers", "rule-providers":
 			return true
 		case "proxy-groups":
 			for _, group := range derefClashYAMLNode(fields[i+1]).Content {

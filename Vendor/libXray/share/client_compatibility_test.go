@@ -1776,11 +1776,11 @@ func TestClashAliasAmplificationDepthAndRawJSONElarniGroups(t *testing.T) {
 	validSelectRaw := `{"outbounds":[` + socks("one", "") + `,{"tag":"PROXY","protocol":"blackhole","settings":{}},{"tag":"DIRECT","protocol":"freedom","settings":{}}],"elarniGroups":[{"name":"PROXY","type":"select","options":["one","DIRECT"],"selected":"one"}]}`
 
 	// Disabled (0) and runtime startup boundary reject automatic raw JSON (object AND array -> no partial import!).
-	if _, err := ImportClientProfiles(validAutoRaw); !errors.Is(err, ErrInvalidElarniGroups) {
-		t.Fatalf("raw JSON auto with v=0 = %v, want ErrInvalidElarniGroups", err)
+	if _, err := ImportClientProfiles(validAutoRaw); err != ErrPolicyGroupImportDisabled {
+		t.Fatalf("raw JSON auto with v=0 = %v, want ErrPolicyGroupImportDisabled", err)
 	}
-	if _, err := ImportClientProfiles("[" + validSelectRaw + "," + validAutoRaw + "]"); !errors.Is(err, ErrInvalidElarniGroups) {
-		t.Fatalf("raw JSON array with auto and v=0 = %v, want whole-import ErrInvalidElarniGroups", err)
+	if _, err := ImportClientProfiles("[" + validSelectRaw + "," + validAutoRaw + "]"); err != ErrPolicyGroupImportDisabled {
+		t.Fatalf("raw JSON array with auto and v=0 = %v, want whole-import ErrPolicyGroupImportDisabled", err)
 	}
 	if err := ValidateClientFileAccess([]byte(validAutoRaw)); !errors.Is(err, ErrInvalidElarniGroups) {
 		t.Fatalf("ValidateClientFileAccess accepted automatic raw JSON elarniGroups: %v", err)
@@ -1852,6 +1852,8 @@ func TestRawJSONElarniGroupsRound1PartialBypassAndReservedTagParity(t *testing.T
 		"auto group with routing script":              `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}],"routing":{"script":"return 1"}}`,
 		"dup type plus routing script":                `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"fallback","type":"select","options":["one"],"selected":"one"}],"routing":{"script":"return 1"}}`,
 		"bare outbound with forged cap":               `{"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]},"policyGroupImportVersion":1}`,
+		"compiled policy":                             `{"outbounds":[` + socks("one", "") + `],"elarniPolicy":{}}`,
+		"compiled policy with routing script":         `{"outbounds":[` + socks("one", "") + `],"policyManifest":{},"routing":{"script":"return 1"}}`,
 		"auto group with miscased Tag":                `{"outbounds":[` + socks("one", "") + `,{"Tag":"extra","protocol":"blackhole","settings":{}},{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
 	}
 	for name, badMember := range badArrayMembers {
@@ -1911,13 +1913,13 @@ func TestRawJSONElarniGroupsRound1PartialBypassAndReservedTagParity(t *testing.T
 			sentinel: "secret-raw-field-xyz",
 		},
 	} {
-		for _, opts := range []ClientImportOptions{v0, v1} {
+		for opts, want := range map[ClientImportOptions]error{v0: ErrPolicyGroupImportDisabled, v1: ErrInvalidElarniGroups} {
 			_, err := ImportClientProfilesWithOptions(tc.raw, opts)
 			if err == nil {
 				t.Fatalf("%s (v=%d) unexpectedly succeeded", name, opts.PolicyGroupImportVersion)
 			}
-			if !errors.Is(err, ErrInvalidElarniGroups) {
-				t.Errorf("%s (v=%d) error = %v, want ErrInvalidElarniGroups", name, opts.PolicyGroupImportVersion, err)
+			if !errors.Is(err, want) {
+				t.Errorf("%s (v=%d) error = %v, want %v", name, opts.PolicyGroupImportVersion, err, want)
 			}
 			if strings.Contains(err.Error(), tc.sentinel) {
 				t.Errorf("%s (v=%d) echoed untrusted value %q in error: %v", name, opts.PolicyGroupImportVersion, tc.sentinel, err)

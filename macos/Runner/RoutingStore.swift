@@ -2668,8 +2668,10 @@ enum RoutingDomainDecoder {
     (try? decode(value)) != nil
   }
 
+  /// A routing link alone, readable or not. A feed may start with one too.
   static func isRoutingLink(_ value: String) -> Bool {
-    ["happ://routing/", "incy://routing/", "elarni://routing/"].contains(where: value.hasPrefix)
+    ["happ://routing/", "incy://routing/", "elarni://routing/"].contains(where: value.hasPrefix) &&
+      !value.contains(where: \.isNewline)
   }
 
   /// Strictly decodes a v1 `classifyLinkAction` domain reply.

@@ -91,6 +91,28 @@ func TestCatalogBackupValidatesPortableReferencesAndProfiles(t *testing.T) {
 	}
 }
 
+// A Telegram proxy is its link alone: what else a backup says about it would reach the saved subscriptions unread.
+func TestCatalogBackupTelegramIsItsLinkAlone(t *testing.T) {
+	for _, extra := range []string{"", "elarniGroups", "policyGroupImportVersion"} {
+		for _, hidden := range []bool{false, true} {
+			node := BackupNode{ID: "node", Name: "Telegram", Format: "telegram", Config: map[string]any{"url": "tg://proxy?server=proxy.example&port=443&secret=000102030405060708090a0b0c0d0e0f"}}
+			if extra != "" {
+				node.Config[extra] = map[string]any{}
+			}
+			source := BackupSubscription{ID: "source", Name: "Fixture", URL: "https://provider.invalid/feed"}
+			if hidden {
+				source.HiddenNodes = []BackupNode{node}
+			} else {
+				source.Nodes = []BackupNode{node}
+			}
+			data, _ := json.Marshal(CatalogBackup{Version: 1, Subscriptions: []BackupSubscription{source}})
+			if _, err := ValidateCatalogBackup(data); (err == nil) != (extra == "") {
+				t.Errorf("extra field %q, hidden %v: %v", extra, hidden, err)
+			}
+		}
+	}
+}
+
 // Export must refuse what restore would reject, or the user learns too late.
 func TestCatalogBackupSealRejectsWhatRestoreRejects(t *testing.T) {
 	const password = "synthetic backup password"

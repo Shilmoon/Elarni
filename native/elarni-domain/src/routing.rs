@@ -656,7 +656,14 @@ pub fn decode_routing(input: &str) -> Result<RoutingImport, RoutingError> {
         let key = crate::policy_manifest::fold_key(key);
         matches!(
             key.as_str(),
-            "outbounds" | "elarnigroups" | "elarnipolicy" | "policymanifest"
+            "outbounds"
+                | "elarnigroups"
+                | "elarnipolicy"
+                | "policymanifest"
+                | "proxies"
+                | "proxy-groups"
+                | "proxy-providers"
+                | "rule-providers"
         ) || crate::profile::is_forged_capability_key(&key)
     }) {
         return Err(RoutingError::InvalidJson);
