@@ -269,33 +269,6 @@ func StopPolicyFallback() {
 	}
 }
 
-// CheckPolicyFallbackGroup requests an immediate coalesced check of one installed
-// PolicyStrategyFallback group without accepting any caller-supplied probe URL.
-func CheckPolicyFallbackGroup(groupSlot int) error {
-	if ActivePolicyReleaseCapabilities().Selection < 1 {
-		return fmt.Errorf("%w: policy group check disabled in this release stage", ErrPolicyRuntimeUnsupported)
-	}
-	coreServerMu.Lock()
-	if coreServer == nil || !coreServer.IsHealthy() || corePolicy == nil {
-		coreServerMu.Unlock()
-		return fmt.Errorf("%w: no active policy session", ErrPolicySessionChanged)
-	}
-	if groupSlot < 0 || groupSlot >= len(corePolicy.manifest.Groups) {
-		coreServerMu.Unlock()
-		return fmt.Errorf("%w: group slot %d out of bounds", ErrPolicyInvalid, groupSlot)
-	}
-	if group := corePolicy.manifest.Groups[groupSlot]; group.Strategy != PolicyStrategyFallback {
-		coreServerMu.Unlock()
-		return fmt.Errorf("%w: group %d strategy %s is not managed by ordered fallback", ErrPolicyStrategyUnsupported, groupSlot, group.Strategy)
-	}
-	fb := corePolicyFallback
-	coreServerMu.Unlock()
-	if fb != nil {
-		fb.triggerGroupCheck(groupSlot)
-	}
-	return nil
-}
-
 // ActivePolicyHasStrategy reports whether the active running policy session has at least one
 // installed group with the given strategy.
 func ActivePolicyHasStrategy(strategy PolicyStrategy) bool {

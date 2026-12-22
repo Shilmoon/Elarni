@@ -235,6 +235,14 @@ type PolicySelectRequest struct {
 	Member                  int    `json:"member"`
 }
 
+// PolicyCheckRequest asks for an immediate check of one installed fallback or url-test group.
+type PolicyCheckRequest struct {
+	Session                 string
+	Revision                uint64
+	ExpectedGroupGeneration uint64
+	Group                   int
+}
+
 // PolicyStrategy is a managed policy group's selection strategy.
 type PolicyStrategy string
 
@@ -366,9 +374,10 @@ type policySelectKey struct {
 	member                  int
 }
 
+// policyReplayEntry remembers an acknowledged selection by the group generation it left.
 type policyReplayEntry struct {
-	key      policySelectKey
-	snapshot PolicyGroupsSnapshot
+	key        policySelectKey
+	generation uint64
 }
 
 type policyReplayCache struct {
@@ -388,24 +397,15 @@ func newPolicyReplayCache(limit int) *policyReplayCache {
 	}
 }
 
-func (c *policyReplayCache) lookup(requestID string, key policySelectKey) (PolicyGroupsSnapshot, bool, bool) {
+func (c *policyReplayCache) lookup(requestID string) (policyReplayEntry, bool) {
 	if c == nil {
-		return PolicyGroupsSnapshot{}, false, false
+		return policyReplayEntry{}, false
 	}
 	entry, ok := c.entries[requestID]
-	if !ok {
-		return PolicyGroupsSnapshot{}, false, false
-	}
-	if entry.key != key {
-		return PolicyGroupsSnapshot{}, true, false
-	}
-	return entry.snapshot.clone(), true, true
+	return entry, ok
 }
 
-func (c *policyReplayCache) record(requestID string, key policySelectKey, snapshot PolicyGroupsSnapshot) {
-	if c == nil {
-		return
-	}
+func (c *policyReplayCache) record(requestID string, entry policyReplayEntry) {
 	if _, exists := c.entries[requestID]; exists {
 		return
 	}
@@ -417,41 +417,7 @@ func (c *policyReplayCache) record(requestID string, key policySelectKey, snapsh
 	} else {
 		c.order = append(c.order, requestID)
 	}
-	c.entries[requestID] = policyReplayEntry{
-		key:      key,
-		snapshot: snapshot.clone(),
-	}
-}
-
-func (s PolicyGroupsSnapshot) clone() PolicyGroupsSnapshot {
-	out := s
-	if s.Groups != nil {
-		out.Groups = make([]PolicyGroupStatus, len(s.Groups))
-		for i, g := range s.Groups {
-			gc := g
-			if g.Active != nil {
-				v := *g.Active
-				gc.Active = &v
-			}
-			if g.Members != nil {
-				gc.Members = make([]PolicyMemberStatus, len(g.Members))
-				for j, m := range g.Members {
-					mc := m
-					if m.LatencyMs != nil {
-						v := *m.LatencyMs
-						mc.LatencyMs = &v
-					}
-					if m.SampleAgeMs != nil {
-						v := *m.SampleAgeMs
-						mc.SampleAgeMs = &v
-					}
-					gc.Members[j] = mc
-				}
-			}
-			out.Groups[i] = gc
-		}
-	}
-	return out
+	c.entries[requestID] = entry
 }
 
 // ActivePolicySession returns the running core's immutable PolicySession, or nil when stopped
@@ -1818,42 +1784,56 @@ func isUsablePolicyMemberHandler(h outbound.Handler) bool {
 	return h != nil && !isForbiddenPolicyMemberHandler(h)
 }
 
+// decodePolicyCommand strictly decodes a closed live command with the session and the group it is for.
+func decodePolicyCommand(raw json.RawMessage, method string, fields ...string) (map[string]any, PolicyCheckRequest, error) {
+	var guard PolicyCheckRequest
+	if len(raw) > maxPolicySelectPayloadBytes {
+		return nil, guard, fmt.Errorf("%w: %s payload exceeds %d bytes", ErrPolicyInvalid, method, maxPolicySelectPayloadBytes)
+	}
+	val, err := share.DecodeStrictJSONNumbers(bytes.TrimSpace(raw))
+	if err != nil {
+		return nil, guard, fmt.Errorf("%w: %v", ErrPolicyInvalid, err)
+	}
+	root, ok := val.(map[string]any)
+	if !ok {
+		return nil, guard, fmt.Errorf("%w: %s payload must be a JSON object", ErrPolicyInvalid, method)
+	}
+	if err := checkClosedKeys(root, append(fields, "session", "revision", "expectedGroupGeneration", "group"), nil, method); err != nil {
+		return nil, guard, err
+	}
+	if guard.Session, err = strictValidTag(root["session"], "session"); err != nil {
+		return nil, guard, err
+	}
+	if len(guard.Session) > maxPolicySessionIDBytes {
+		return nil, guard, fmt.Errorf("%w: invalid session", ErrPolicyInvalid)
+	}
+	if guard.Revision, err = strictUint64(root["revision"], "revision"); err != nil {
+		return nil, guard, err
+	}
+	if guard.ExpectedGroupGeneration, err = strictUint64(root["expectedGroupGeneration"], "expectedGroupGeneration"); err != nil {
+		return nil, guard, err
+	}
+	guard.Group, err = strictNonNegInt(root["group"], "group")
+	return root, guard, err
+}
+
+// DecodePolicyCheckRequest strictly decodes a closed checkPolicyGroup JSON payload.
+func DecodePolicyCheckRequest(raw json.RawMessage) (PolicyCheckRequest, error) {
+	_, req, err := decodePolicyCommand(raw, "checkPolicyGroup")
+	return req, err
+}
+
 // DecodePolicySelectRequest strictly decodes a closed selectPolicyMember JSON payload.
 func DecodePolicySelectRequest(raw json.RawMessage) (PolicySelectRequest, error) {
-	if len(raw) > maxPolicySelectPayloadBytes {
-		return PolicySelectRequest{}, fmt.Errorf("%w: selectPolicyMember payload exceeds %d bytes", ErrPolicyInvalid, maxPolicySelectPayloadBytes)
-	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return PolicySelectRequest{}, fmt.Errorf("%w: selectPolicyMember payload must be a JSON object", ErrPolicyInvalid)
-	}
-	rootVal, err := share.DecodeStrictJSONNumbers(trimmed)
+	root, guard, err := decodePolicyCommand(raw, "selectPolicyMember", "requestId", "member")
 	if err != nil {
-		return PolicySelectRequest{}, fmt.Errorf("%w: %v", ErrPolicyInvalid, err)
-	}
-	root, ok := rootVal.(map[string]any)
-	if !ok {
-		return PolicySelectRequest{}, fmt.Errorf("%w: selectPolicyMember payload must be a JSON object", ErrPolicyInvalid)
-	}
-	if err := checkClosedKeys(root,
-		[]string{"session", "revision", "expectedGroupGeneration", "requestId", "group", "member"},
-		nil, "selectPolicyMember"); err != nil {
 		return PolicySelectRequest{}, err
 	}
-	var req PolicySelectRequest
-	if req.Session, err = strictValidTag(root["session"], "session"); err != nil {
-		return PolicySelectRequest{}, err
-	}
-	if req.Revision, err = strictUint64(root["revision"], "revision"); err != nil {
-		return PolicySelectRequest{}, err
-	}
-	if req.ExpectedGroupGeneration, err = strictUint64(root["expectedGroupGeneration"], "expectedGroupGeneration"); err != nil {
-		return PolicySelectRequest{}, err
+	req := PolicySelectRequest{
+		Session: guard.Session, Revision: guard.Revision,
+		ExpectedGroupGeneration: guard.ExpectedGroupGeneration, Group: guard.Group,
 	}
 	if req.RequestID, err = strictValidTag(root["requestId"], "requestId"); err != nil {
-		return PolicySelectRequest{}, err
-	}
-	if req.Group, err = strictNonNegInt(root["group"], "group"); err != nil {
 		return PolicySelectRequest{}, err
 	}
 	if req.Member, err = strictNonNegInt(root["member"], "member"); err != nil {
@@ -1895,9 +1875,73 @@ func ReadPolicyGroups() (PolicyGroupsSnapshot, error) {
 	return buildPolicyGroupsSnapshotFromRouter(corePolicy, routes.Snapshot(), manager)
 }
 
+// livePolicyGroup is the installed group a live command names, with its present generation, while the core runs the
+// session and the revision the command was made for. coreServerMu is held.
+type livePolicyGroup struct {
+	PolicyGroup
+	generation uint64
+	routes     *router.Router
+	manager    outbound.Manager
+}
+
+func findLivePolicyGroup(session string, revision uint64, slot int) (*livePolicyGroup, error) {
+	if coreServer == nil || !coreServer.IsHealthy() || corePolicy == nil || corePolicy.sessionID != session {
+		return nil, fmt.Errorf("%w: active policy session does not match", ErrPolicySessionChanged)
+	}
+	if revision != corePolicy.manifest.Revision {
+		return nil, fmt.Errorf("%w: manifest revision mismatch", ErrPolicyRevisionConflict)
+	}
+	if slot < 0 || slot >= len(corePolicy.manifest.Groups) {
+		return nil, fmt.Errorf("%w: group slot %d out of bounds", ErrPolicyInvalid, slot)
+	}
+	routes, ok := coreServer.GetFeature(routing.RouterType()).(*router.Router)
+	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	if !ok || routes == nil || !managed || manager == nil {
+		return nil, fmt.Errorf("%w: policy router unavailable", ErrPolicySessionChanged)
+	}
+	group := corePolicy.manifest.Groups[slot]
+	generation, found := routes.GroupGeneration(group.Balancer)
+	if !found {
+		return nil, fmt.Errorf("%w: group %d is not installed", ErrPolicySessionChanged, slot)
+	}
+	return &livePolicyGroup{group, generation, routes, manager}, nil
+}
+
+// CheckPolicyGroup starts a coalesced check of one installed fallback or url-test group, whose generation must be the
+// one the caller saw. No caller names a probe URL.
+func CheckPolicyGroup(req PolicyCheckRequest) (PolicyGroupsSnapshot, error) {
+	if ActivePolicyReleaseCapabilities().Selection < 1 {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: policy group check disabled in this release stage", ErrPolicyRuntimeUnsupported)
+	}
+	coreServerMu.Lock()
+	group, err := findLivePolicyGroup(req.Session, req.Revision, req.Group)
+	fallback, latency := corePolicyFallback, corePolicyLatency
+	coreServerMu.Unlock()
+	if err != nil {
+		return PolicyGroupsSnapshot{}, err
+	}
+	if group.Strategy != PolicyStrategyFallback && group.Strategy != PolicyStrategyURLTest {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: group %d strategy %s does not support live checks", ErrPolicyStrategyUnsupported, req.Group, group.Strategy)
+	}
+	if req.ExpectedGroupGeneration != group.generation {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: group %d generation mismatch", ErrPolicyRevisionConflict, req.Group)
+	}
+	if group.Strategy == PolicyStrategyFallback && fallback != nil {
+		fallback.triggerGroupCheck(req.Group)
+	} else if group.Strategy == PolicyStrategyURLTest && latency != nil {
+		latency.triggerGroupCheck(req.Group)
+	}
+	snapshot, err := ReadPolicyGroups()
+	if err == nil && snapshot.Session != req.Session {
+		err = fmt.Errorf("%w: active policy session does not match", ErrPolicySessionChanged)
+	}
+	return snapshot, err
+}
+
 // SelectPolicyMember applies an idempotent live manual selection to a prepared member of a
 // select-strategy policy group without invoking global Select, flushing DNS globally, or
-// recreating listeners.
+// recreating listeners. A repeated requestId is answered while the group still is as that request
+// left it, and refused once anything has changed the group since.
 func SelectPolicyMember(req PolicySelectRequest) (PolicyGroupsSnapshot, error) {
 	if ActivePolicyReleaseCapabilities().Selection < 1 {
 		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: policy group selection disabled in this release stage", ErrPolicyRuntimeUnsupported)
@@ -1913,11 +1957,15 @@ func SelectPolicyMember(req PolicySelectRequest) (PolicyGroupsSnapshot, error) {
 	}()
 	coreServerMu.Lock()
 	defer coreServerMu.Unlock()
-	if coreServer == nil || !coreServer.IsHealthy() || corePolicy == nil || corePolicy.sessionID != req.Session {
-		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: active policy session does not match", ErrPolicySessionChanged)
+	group, err := findLivePolicyGroup(req.Session, req.Revision, req.Group)
+	if err != nil {
+		return PolicyGroupsSnapshot{}, err
 	}
-	if req.Revision != corePolicy.manifest.Revision {
-		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: manifest revision mismatch", ErrPolicyRevisionConflict)
+	if group.Strategy != PolicyStrategySelect {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: group %d strategy %s does not accept manual selection", ErrPolicyStrategyUnsupported, req.Group, group.Strategy)
+	}
+	if req.Member < 0 || req.Member >= len(group.Members) {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: member slot %d out of bounds for group %d", ErrPolicyInvalid, req.Member, req.Group)
 	}
 	key := policySelectKey{
 		revision:                req.Revision,
@@ -1925,40 +1973,24 @@ func SelectPolicyMember(req PolicySelectRequest) (PolicyGroupsSnapshot, error) {
 		group:                   req.Group,
 		member:                  req.Member,
 	}
-	if cached, found, matched := corePolicy.replay.lookup(req.RequestID, key); found {
-		if !matched {
+	if done, found := corePolicy.replay.lookup(req.RequestID); found {
+		if done.key != key {
 			return PolicyGroupsSnapshot{}, fmt.Errorf("%w: requestId reused with different payload", ErrPolicyInvalid)
 		}
-		return cached, nil
-	}
-	if req.Group < 0 || req.Group >= len(corePolicy.manifest.Groups) {
-		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: group slot %d out of bounds", ErrPolicyInvalid, req.Group)
-	}
-	group := corePolicy.manifest.Groups[req.Group]
-	if group.Strategy != PolicyStrategySelect {
-		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: group %d strategy %s does not accept manual selection", ErrPolicyStrategyUnsupported, req.Group, group.Strategy)
-	}
-	if req.Member < 0 || req.Member >= len(group.Members) {
-		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: member slot %d out of bounds for group %d", ErrPolicyInvalid, req.Member, req.Group)
-	}
-	routes, ok := coreServer.GetFeature(routing.RouterType()).(*router.Router)
-	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	if !ok || routes == nil || !managed || manager == nil {
-		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: policy router unavailable", ErrPolicySessionChanged)
+		if done.generation != group.generation {
+			return PolicyGroupsSnapshot{}, fmt.Errorf("%w: group %d changed since this request", ErrPolicyRevisionConflict, req.Group)
+		}
+		return buildPolicyGroupsSnapshotFromRouter(corePolicy, group.routes.Snapshot(), group.manager)
 	}
 	member := group.Members[req.Member]
-	if !member.Prepared || !isUsablePolicyMemberHandler(manager.GetHandler(member.Tag)) {
+	if !member.Prepared || !isUsablePolicyMemberHandler(group.manager.GetHandler(member.Tag)) {
 		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: group %d member %d is unavailable", ErrPolicyMemberUnavailable, req.Group, req.Member)
 	}
-	curGen, found := routes.GroupGeneration(group.Balancer)
-	if !found {
-		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: group %d is not installed", ErrPolicySessionChanged, req.Group)
-	}
-	if req.ExpectedGroupGeneration != curGen {
+	if req.ExpectedGroupGeneration != group.generation {
 		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: group %d generation mismatch", ErrPolicyRevisionConflict, req.Group)
 	}
-	beforeSeq := routes.PolicySequence()
-	routerSnap, err := routes.UpdatePolicySelections([]router.PolicySelectionUpdate{{
+	beforeSeq := group.routes.PolicySequence()
+	routerSnap, err := group.routes.UpdatePolicySelections([]router.PolicySelectionUpdate{{
 		Balancer:           group.Balancer,
 		Member:             member.Tag,
 		ExpectedGeneration: req.ExpectedGroupGeneration,
@@ -1973,14 +2005,14 @@ func SelectPolicyMember(req PolicySelectRequest) (PolicyGroupsSnapshot, error) {
 		corePolicy.manualChoices = make(map[string]string, len(corePolicy.manifest.Groups))
 	}
 	corePolicy.manualChoices[group.Balancer] = member.Tag
-	snapshot, err := buildPolicyGroupsSnapshotFromRouter(corePolicy, routerSnap, manager)
+	snapshot, err := buildPolicyGroupsSnapshotFromRouter(corePolicy, routerSnap, group.manager)
 	if err != nil {
 		return PolicyGroupsSnapshot{}, err
 	}
 	if corePolicy.replay == nil {
 		corePolicy.replay = newPolicyReplayCache(maxPolicyReplayEntries)
 	}
-	corePolicy.replay.record(req.RequestID, key, snapshot)
+	corePolicy.replay.record(req.RequestID, policyReplayEntry{key, snapshot.Groups[req.Group].Generation})
 	notify = routerSnap.PolicySequence() != beforeSeq
 	if flightrecorder.Enabled() {
 		flightrecorder.Record(flightrecorder.Event{

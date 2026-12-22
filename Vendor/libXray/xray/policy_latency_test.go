@@ -535,8 +535,8 @@ func TestPolicyLatencyHoldBypassOnActiveFailureAndStallPreservesIdleConnections(
 		// Only 5 s into the 60 s hold, A fails and an explicit check detects it -> MUST bypass hold immediately and choose C (55 ms < B's 90 ms)!
 		clock.Advance(5 * time.Second)
 		aDown.Store(true)
-		if err := CheckPolicyLatencyGroup(0); err != nil {
-			t.Fatalf("CheckPolicyLatencyGroup: %v", err)
+		if err := checkPolicyGroup(0); err != nil {
+			t.Fatalf("CheckPolicyGroup: %v", err)
 		}
 		snap := waitPolicyGroupState(t, 3*time.Second, 0, "hold bypassed to fastest C", func(g PolicyGroupStatus) bool {
 			return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 2

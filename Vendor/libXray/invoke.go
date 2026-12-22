@@ -359,16 +359,11 @@ func invokeRequest(request LibXrayInvokeRequest) string {
 		return encodeInvokeNoDataResponse(err)
 	case LibXrayMethodPolicyCapabilities:
 		return invokePolicyCapabilities(request.Payload)
-	case LibXrayMethodReadPolicyGroups:
-		return invokeReadPolicyGroups(request.Payload)
-	case LibXrayMethodSelectPolicyMember:
-		return invokeSelectPolicyMember(request.Payload)
+	case LibXrayMethodReadPolicyGroups, LibXrayMethodSelectPolicyMember, LibXrayMethodCheckPolicyGroup,
+		LibXrayMethodReserveProbeStart, LibXrayMethodReleaseProbeStart:
+		return invokePolicyCommand(request.Method, request.Payload)
 	case LibXrayMethodReloadRoutingWithPolicy:
 		return invokeReloadRoutingWithPolicy(request.Payload)
-	case LibXrayMethodReserveProbeStart:
-		return invokeReserveProbeStart(request.Payload)
-	case LibXrayMethodReleaseProbeStart:
-		return invokeReleaseProbeStart(request.Payload)
 	default:
 		return encodeInvokeResponse(nil, errors.New("unknown method"))
 	}
@@ -933,6 +928,7 @@ func isStrictPolicyMethod(method LibXrayMethod) bool {
 	case LibXrayMethodPolicyCapabilities,
 		LibXrayMethodReadPolicyGroups,
 		LibXrayMethodSelectPolicyMember,
+		LibXrayMethodCheckPolicyGroup,
 		LibXrayMethodReloadRoutingWithPolicy,
 		LibXrayMethodReserveProbeStart,
 		LibXrayMethodReleaseProbeStart:
@@ -953,6 +949,8 @@ func decodeInvokeMethodSpan(valSlice []byte) (LibXrayMethod, bool) {
 		return LibXrayMethodReadPolicyGroups, true
 	case bytes.Equal(valSlice, []byte(`"selectPolicyMember"`)):
 		return LibXrayMethodSelectPolicyMember, true
+	case bytes.Equal(valSlice, []byte(`"checkPolicyGroup"`)):
+		return LibXrayMethodCheckPolicyGroup, true
 	case bytes.Equal(valSlice, []byte(`"reloadRoutingWithPolicy"`)):
 		return LibXrayMethodReloadRoutingWithPolicy, true
 	case bytes.Equal(valSlice, []byte(`"reserveProbeStart"`)):
@@ -1740,57 +1738,17 @@ func isASCIIHex(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
-func validateEmptyPolicyPayload(payload json.RawMessage, method string) error {
-	trimmed := bytes.TrimSpace(payload)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil
-	}
-	if len(trimmed) > 1024 {
-		return fmt.Errorf("%w: %s accepts no payload fields", xray.ErrPolicyInvalid, method)
-	}
-	val, err := share.DecodeStrictJSONNumbers(trimmed)
-	if err != nil {
-		return fmt.Errorf("%w: invalid JSON payload", xray.ErrPolicyInvalid)
-	}
-	obj, ok := val.(map[string]any)
-	if !ok || len(obj) != 0 {
-		return fmt.Errorf("%w: %s accepts no payload fields", xray.ErrPolicyInvalid, method)
-	}
-	return nil
-}
-
 func invokePolicyCapabilities(payload json.RawMessage) string {
-	if err := validateEmptyPolicyPayload(payload, string(LibXrayMethodPolicyCapabilities)); err != nil {
+	if err := xray.DecodeEmptyPayload(payload, string(LibXrayMethodPolicyCapabilities)); err != nil {
 		return encodeInvokeResponse(nil, err)
 	}
 	caps := CurrentReleasePolicyCapabilities()
 	return encodeInvokeResponse(&caps, nil)
 }
 
-func invokeReadPolicyGroups(payload json.RawMessage) string {
-	if err := validateEmptyPolicyPayload(payload, string(LibXrayMethodReadPolicyGroups)); err != nil {
-		return encodeInvokeResponse(nil, err)
-	}
-	snap, err := xray.ReadPolicyGroups()
-	if err != nil {
-		return encodeInvokeResponse(nil, err)
-	}
-	return encodeInvokeResponse(&snap, nil)
-}
-
-func invokeSelectPolicyMember(payload json.RawMessage) string {
-	if CurrentReleasePolicyCapabilities().Selection < 1 {
-		return encodeInvokeResponse(nil, fmt.Errorf("%w: policy group selection disabled in this release stage", xray.ErrPolicyRuntimeUnsupported))
-	}
-	req, err := xray.DecodePolicySelectRequest(payload)
-	if err != nil {
-		return encodeInvokeResponse(nil, err)
-	}
-	snap, err := xray.SelectPolicyMember(req)
-	if err != nil {
-		return encodeInvokeResponse(nil, err)
-	}
-	return encodeInvokeResponse(&snap, nil)
+func invokePolicyCommand(method LibXrayMethod, payload json.RawMessage) string {
+	reply, err, _ := xray.RunPolicyCommand(string(method), payload)
+	return encodeInvokeResponse(reply, err)
 }
 
 func invokeReloadRoutingWithPolicy(payload json.RawMessage) string {
@@ -1803,30 +1761,6 @@ func invokeReloadRoutingWithPolicy(payload json.RawMessage) string {
 		return encodeInvokeResponse(nil, err)
 	}
 	return encodeInvokeResponse(&snap, nil)
-}
-
-func invokeReserveProbeStart(payload json.RawMessage) string {
-	req, err := xray.DecodeProbeReserveRequest(payload)
-	if err != nil {
-		return encodeInvokeResponse(nil, err)
-	}
-	res, err := xray.ReserveProbeStart(context.Background(), req)
-	if err != nil {
-		return encodeInvokeResponse(nil, err)
-	}
-	return encodeInvokeResponse(&res, nil)
-}
-
-func invokeReleaseProbeStart(payload json.RawMessage) string {
-	req, err := xray.DecodeProbeReleaseRequest(payload)
-	if err != nil {
-		return encodeInvokeResponse(nil, err)
-	}
-	res, err := xray.ReleaseProbeStart(req)
-	if err != nil {
-		return encodeInvokeResponse(nil, err)
-	}
-	return encodeInvokeResponse(&res, nil)
 }
 
 // decodeReloadRoutingWithPolicyPayload strictly decodes reloadRoutingWithPolicy's closed payload

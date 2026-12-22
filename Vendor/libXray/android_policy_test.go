@@ -213,15 +213,13 @@ func TestAndroidPolicyLifecycleReloadCheckAndListenerIndependence(t *testing.T) 
 		t.Fatalf("stale reload = %v, want ErrPolicyRevisionConflict", err)
 	}
 
-	// Strategy checks for CheckPolicyFallbackGroup / CheckPolicyLatencyGroup.
-	if err := xray.CheckPolicyFallbackGroup(0); !errors.Is(err, xray.ErrPolicyStrategyUnsupported) {
-		t.Fatalf("CheckPolicyFallbackGroup(select) = %v, want ErrPolicyStrategyUnsupported", err)
-	}
-	if err := xray.CheckPolicyFallbackGroup(1); err != nil {
-		t.Fatalf("CheckPolicyFallbackGroup(fallback) = %v", err)
-	}
-	if err := xray.CheckPolicyLatencyGroup(2); err != nil {
-		t.Fatalf("CheckPolicyLatencyGroup(url-test) = %v", err)
+	// A check of each strategy with the guards of the present snapshot.
+	for slot, want := range []error{xray.ErrPolicyStrategyUnsupported, nil, nil} {
+		if _, err := xray.CheckPolicyGroup(xray.PolicyCheckRequest{
+			Session: session, Revision: 2, ExpectedGroupGeneration: snap2.Groups[slot].Generation, Group: slot,
+		}); !errors.Is(err, want) {
+			t.Fatalf("CheckPolicyGroup(%d) = %v, want %v", slot, err, want)
+		}
 	}
 
 	// Probe reservation uses the active session and releases cleanly.

@@ -790,6 +790,7 @@
         "Vendor/libXray/xray/opened_test.go",
         "Vendor/libXray/xray/ping.go",
         "Vendor/libXray/xray/policy.go",
+        "Vendor/libXray/xray/policy_command.go",
         "Vendor/libXray/xray/policy_fallback.go",
         "Vendor/libXray/xray/policy_fallback_test.go",
         "Vendor/libXray/xray/policy_latency.go",

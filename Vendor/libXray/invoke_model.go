@@ -51,6 +51,7 @@ const (
 	LibXrayMethodPolicyCapabilities          LibXrayMethod = "policyCapabilities"
 	LibXrayMethodReadPolicyGroups            LibXrayMethod = "readPolicyGroups"
 	LibXrayMethodSelectPolicyMember          LibXrayMethod = "selectPolicyMember"
+	LibXrayMethodCheckPolicyGroup            LibXrayMethod = "checkPolicyGroup"
 	LibXrayMethodReloadRoutingWithPolicy     LibXrayMethod = "reloadRoutingWithPolicy"
 	LibXrayMethodReserveProbeStart           LibXrayMethod = "reserveProbeStart"
 	LibXrayMethodReleaseProbeStart           LibXrayMethod = "releaseProbeStart"

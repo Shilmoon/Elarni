@@ -228,14 +228,7 @@ func TestInvokePolicyCapabilitiesReadSelectAndReload(t *testing.T) {
 	if ack1.Groups[0].Active == nil || *ack1.Groups[0].Active != 1 || ack1.Groups[0].Generation != 2 {
 		t.Fatalf("unexpected selectPolicyMember result: %+v", ack1.Groups[0])
 	}
-	// Advance to member 0 (generation 3), then replay invoke-req-1.
-	sel2Resp, _ := invokePolicyCall(t, "selectPolicyMember", map[string]any{
-		"session": snap.Session, "revision": 10, "expectedGroupGeneration": 2,
-		"requestId": "invoke-req-2", "group": 0, "member": 0,
-	})
-	if !sel2Resp.Success {
-		t.Fatalf("second selectPolicyMember failed: %+v", sel2Resp)
-	}
+	// The same request again, as after a lost reply, answers with the state it left.
 	replayResp, replayData := invokePolicyCall(t, "selectPolicyMember", sel1Payload)
 	if !replayResp.Success {
 		t.Fatalf("lost-ack replay via Invoke failed: %+v", replayResp)
@@ -246,6 +239,17 @@ func TestInvokePolicyCapabilitiesReadSelectAndReload(t *testing.T) {
 	}
 	if replaySnap.Groups[0].Generation != 2 || replaySnap.Groups[0].Active == nil || *replaySnap.Groups[0].Active != 1 {
 		t.Fatalf("lost-ack replay returned wrong snapshot: %+v", replaySnap.Groups[0])
+	}
+	// Advance to member 0 (generation 3): invoke-req-1 no longer describes the group.
+	sel2Resp, _ := invokePolicyCall(t, "selectPolicyMember", map[string]any{
+		"session": snap.Session, "revision": 10, "expectedGroupGeneration": 2,
+		"requestId": "invoke-req-2", "group": 0, "member": 0,
+	})
+	if !sel2Resp.Success {
+		t.Fatalf("second selectPolicyMember failed: %+v", sel2Resp)
+	}
+	if resp, _ := invokePolicyCall(t, "selectPolicyMember", sel1Payload); resp.Success || !strings.Contains(resp.Err, "policy_revision_conflict") {
+		t.Fatalf("replay after another selection = %+v, want policy_revision_conflict", resp)
 	}
 	// Reusing invoke-req-1 with a different payload must fail with policy_invalid.
 	dupBadResp, _ := invokePolicyCall(t, "selectPolicyMember", map[string]any{
@@ -262,6 +266,22 @@ func TestInvokePolicyCapabilitiesReadSelectAndReload(t *testing.T) {
 	})
 	if autoResp.Success || !strings.Contains(autoResp.Err, "policy_strategy_unsupported") {
 		t.Fatalf("manual selection on url-test = %+v, want policy_strategy_unsupported", autoResp)
+	}
+
+	// checkPolicyGroup starts a check of an automatic group, guarded as a selection is.
+	check := map[string]any{"session": snap.Session, "revision": 10, "expectedGroupGeneration": 1, "group": 1}
+	checkResp, checkData := invokePolicyCall(t, "checkPolicyGroup", check)
+	var checked xray.PolicyGroupsSnapshot
+	if !checkResp.Success || json.Unmarshal(checkData, &checked) != nil || checked.Session != snap.Session {
+		t.Fatalf("checkPolicyGroup = %+v", checkResp)
+	}
+	check["expectedGroupGeneration"] = 7
+	if resp, _ := invokePolicyCall(t, "checkPolicyGroup", check); resp.Success || !strings.Contains(resp.Err, "policy_revision_conflict") {
+		t.Fatalf("checkPolicyGroup of an older generation = %+v, want policy_revision_conflict", resp)
+	}
+	check["url"] = "http://probe.example/"
+	if resp, _ := invokePolicyCall(t, "checkPolicyGroup", check); resp.Success || !strings.Contains(resp.Err, "policy_invalid") {
+		t.Fatalf("checkPolicyGroup with a URL = %+v, want policy_invalid", resp)
 	}
 
 	// Switch back to member 1 (generation 3 -> 4), then reload via reloadRoutingWithPolicy adding
@@ -808,6 +828,7 @@ func TestPolicyReleaseStageCapabilitiesAndGating(t *testing.T) {
 		"session": "sess-1", "revision": 31, "expectedGroupGeneration": 1,
 		"requestId": "req-stage-1", "group": 0, "member": 1,
 	}
+	checkPayload := map[string]any{"session": "sess-1", "revision": 31, "expectedGroupGeneration": 1, "group": 0}
 
 	// Unset (""), legacy, and unknown stages all fail closed on policy manifest startup, SelectPolicyMember, CheckPolicyGroup, and F7 import/backup.
 	for _, stage := range []string{"", "legacy", "unknown-build-flag"} {
@@ -825,11 +846,8 @@ func TestPolicyReleaseStageCapabilitiesAndGating(t *testing.T) {
 		if resp, _ := invokePolicyCall(t, "selectPolicyMember", selPayload); resp.Success || !strings.Contains(resp.Err, "policy_runtime_unsupported") {
 			t.Fatalf("stage %q selectPolicyMember = %+v, want policy_runtime_unsupported", stage, resp)
 		}
-		if err := xray.CheckPolicyFallbackGroup(0); !errors.Is(err, xray.ErrPolicyRuntimeUnsupported) {
-			t.Fatalf("stage %q CheckPolicyFallbackGroup err = %v, want ErrPolicyRuntimeUnsupported", stage, err)
-		}
-		if err := xray.CheckPolicyLatencyGroup(0); !errors.Is(err, xray.ErrPolicyRuntimeUnsupported) {
-			t.Fatalf("stage %q CheckPolicyLatencyGroup err = %v, want ErrPolicyRuntimeUnsupported", stage, err)
+		if resp, _ := invokePolicyCall(t, "checkPolicyGroup", checkPayload); resp.Success || !strings.Contains(resp.Err, "policy_runtime_unsupported") {
+			t.Fatalf("stage %q checkPolicyGroup = %+v, want policy_runtime_unsupported", stage, resp)
 		}
 		if resp, _ := invokePolicyCall(t, "importClientProfiles", map[string]any{
 			"text": "socks://127.0.0.1:1080", "policyGroupImportVersion": 1,
@@ -853,11 +871,8 @@ func TestPolicyReleaseStageCapabilitiesAndGating(t *testing.T) {
 	if resp, _ := invokePolicyCall(t, "selectPolicyMember", selPayload); resp.Success || !strings.Contains(resp.Err, "policy_runtime_unsupported") {
 		t.Fatalf("fixed stage selectPolicyMember = %+v, want policy_runtime_unsupported", resp)
 	}
-	if err := xray.CheckPolicyFallbackGroup(0); !errors.Is(err, xray.ErrPolicyRuntimeUnsupported) {
-		t.Fatalf("fixed stage CheckPolicyFallbackGroup err = %v, want ErrPolicyRuntimeUnsupported", err)
-	}
-	if err := xray.CheckPolicyLatencyGroup(0); !errors.Is(err, xray.ErrPolicyRuntimeUnsupported) {
-		t.Fatalf("fixed stage CheckPolicyLatencyGroup err = %v, want ErrPolicyRuntimeUnsupported", err)
+	if resp, _ := invokePolicyCall(t, "checkPolicyGroup", checkPayload); resp.Success || !strings.Contains(resp.Err, "policy_runtime_unsupported") {
+		t.Fatalf("fixed stage checkPolicyGroup = %+v, want policy_runtime_unsupported", resp)
 	}
 	if resp, _ := invokePolicyCall(t, "importClientProfiles", map[string]any{
 		"text": "socks://127.0.0.1:1080", "policyGroupImportVersion": 1,
@@ -931,11 +946,10 @@ func TestBuildTimePolicyReleaseStageLDFlags(t *testing.T) {
 		}); selResp.Success || !strings.Contains(selResp.Err, "policy_runtime_unsupported") {
 			t.Fatalf("stage=%q allowed selectPolicyMember: %+v", policyReleaseStage, selResp)
 		}
-		if err := xray.CheckPolicyFallbackGroup(0); !errors.Is(err, xray.ErrPolicyRuntimeUnsupported) {
-			t.Fatalf("stage=%q allowed CheckPolicyFallbackGroup: %v", policyReleaseStage, err)
-		}
-		if err := xray.CheckPolicyLatencyGroup(0); !errors.Is(err, xray.ErrPolicyRuntimeUnsupported) {
-			t.Fatalf("stage=%q allowed CheckPolicyLatencyGroup: %v", policyReleaseStage, err)
+		if resp, _ := invokePolicyCall(t, "checkPolicyGroup", map[string]any{
+			"session": "s", "revision": 1, "expectedGroupGeneration": 1, "group": 0,
+		}); resp.Success || !strings.Contains(resp.Err, "policy_runtime_unsupported") {
+			t.Fatalf("stage=%q allowed checkPolicyGroup: %+v", policyReleaseStage, resp)
 		}
 	}
 	if want.ClashGroupImport == 0 {

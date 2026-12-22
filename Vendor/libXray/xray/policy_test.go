@@ -24,6 +24,20 @@ func init() {
 	SetPolicyReleaseStageProvider(func() string { return "groups" })
 }
 
+// checkPolicyGroup checks the running group as a host does: with the guards of the snapshot it has just read.
+func checkPolicyGroup(slot int) error {
+	snap, err := ReadPolicyGroups()
+	if err != nil {
+		return err
+	}
+	req := PolicyCheckRequest{Session: snap.Session, Revision: snap.Revision, Group: slot}
+	if slot < len(snap.Groups) {
+		req.ExpectedGroupGeneration = snap.Groups[slot].Generation
+	}
+	_, err = CheckPolicyGroup(req)
+	return err
+}
+
 func startPolicyFixture(t *testing.T, cfg, manifest map[string]any) (string, PolicyGroupsSnapshot) {
 	t.Helper()
 	cfgBytes, err := json.Marshal(cfg)
@@ -238,7 +252,16 @@ func TestSelectPolicyMemberLiveSwitchReplayEvictionAndRejections(t *testing.T) {
 		t.Fatalf("no-op selection unexpectedly bumped counters: %+v vs %+v", noopSnap, ackToB)
 	}
 
-	// Switch back to member 0 (advancing generation 2 -> 3), then replay the lost-ack reqToB.
+	// Lost-ack retry: the same request while the group is as it left it answers with the present state.
+	replayed, err := SelectPolicyMember(reqToB)
+	if err != nil {
+		t.Fatalf("lost-ack retry failed: %v", err)
+	}
+	if replayed.Groups[0].Generation != 2 || replayed.Groups[0].Active == nil || *replayed.Groups[0].Active != 1 || replayed.PolicySequence != ackToB.PolicySequence {
+		t.Fatalf("lost-ack retry = %+v, want %+v", replayed, ackToB)
+	}
+
+	// Switch back to member 0 (advancing generation 2 -> 3).
 	ackToA, err := SelectPolicyMember(PolicySelectRequest{
 		Session: initial.Session, Revision: 42, ExpectedGroupGeneration: 2,
 		RequestID: "req-to-a", Group: 0, Member: 0,
@@ -250,19 +273,9 @@ func TestSelectPolicyMemberLiveSwitchReplayEvictionAndRejections(t *testing.T) {
 		t.Fatalf("unexpected ackToA: %+v", ackToA.Groups[0])
 	}
 
-	// Lost-ack retry: identical requestId + payload after generation advanced to 3 returns original ackToB!
-	replayed, err := SelectPolicyMember(reqToB)
-	if err != nil {
-		t.Fatalf("lost-ack retry failed: %v", err)
-	}
-	if replayed.Groups[0].Generation != 2 || replayed.Groups[0].Active == nil || *replayed.Groups[0].Active != 1 || replayed.PolicySequence != ackToB.PolicySequence {
-		t.Fatalf("lost-ack retry did not return original acknowledged snapshot: got %+v, want %+v", replayed, ackToB)
-	}
-	// Mutating the returned snapshot must not corrupt the cached replay entry.
-	*replayed.Groups[0].Active = 99
-	replayed2, err := SelectPolicyMember(reqToB)
-	if err != nil || replayed2.Groups[0].Active == nil || *replayed2.Groups[0].Active != 1 {
-		t.Fatalf("replay cache was mutated by caller: %+v %v", replayed2, err)
+	// Its choice is gone now: the retry is refused instead of confirming a member that no longer carries traffic.
+	if _, err := SelectPolicyMember(reqToB); !errors.Is(err, ErrPolicyRevisionConflict) {
+		t.Fatalf("retry after another selection = %v, want ErrPolicyRevisionConflict", err)
 	}
 	// Live routing remains on exit-A (replaying reqToB did not roll back live selection).
 	if got, err := policyDialThroughSOCKS(socksPort, "selected.test", 3*time.Second); err != nil || got != "exit-A" {
@@ -478,12 +491,29 @@ func TestPolicyFallbackLeavesSelectAndURLTestUntouched(t *testing.T) {
 	cfg, manifest := makePolicyFixture(socksPort, exitA.port, exitB.port, freedomTrap.address)
 	_, initial := startPolicyFixture(t, cfg, manifest)
 
-	// Strategy enforcement on CheckPolicyFallbackGroup: select and url-test are rejected.
-	if err := CheckPolicyFallbackGroup(0); !errors.Is(err, ErrPolicyStrategyUnsupported) {
-		t.Fatalf("CheckPolicyFallbackGroup(select) = %v, want ErrPolicyStrategyUnsupported", err)
+	// A select group has no check.
+	if err := checkPolicyGroup(0); !errors.Is(err, ErrPolicyStrategyUnsupported) {
+		t.Fatalf("CheckPolicyGroup(select) = %v, want ErrPolicyStrategyUnsupported", err)
 	}
-	if err := CheckPolicyFallbackGroup(3); !errors.Is(err, ErrPolicyStrategyUnsupported) {
-		t.Fatalf("CheckPolicyFallbackGroup(url-test) = %v, want ErrPolicyStrategyUnsupported", err)
+	// The guards of a check are those of a selection: the session, the revision and the generation the caller saw.
+	current := PolicyCheckRequest{Session: initial.Session, Revision: initial.Revision, ExpectedGroupGeneration: initial.Groups[2].Generation, Group: 2}
+	for name, rejection := range map[string]struct {
+		change func(*PolicyCheckRequest)
+		want   error
+	}{
+		"other session":    {func(r *PolicyCheckRequest) { r.Session = "other" }, ErrPolicySessionChanged},
+		"other revision":   {func(r *PolicyCheckRequest) { r.Revision++ }, ErrPolicyRevisionConflict},
+		"other generation": {func(r *PolicyCheckRequest) { r.ExpectedGroupGeneration++ }, ErrPolicyRevisionConflict},
+		"negative slot":    {func(r *PolicyCheckRequest) { r.Group = -1 }, ErrPolicyInvalid},
+	} {
+		req := current
+		rejection.change(&req)
+		if _, err := CheckPolicyGroup(req); !errors.Is(err, rejection.want) {
+			t.Fatalf("CheckPolicyGroup with %s = %v, want %v", name, err, rejection.want)
+		}
+	}
+	if snap, err := CheckPolicyGroup(current); err != nil || snap.Session != initial.Session || len(snap.Groups) != len(initial.Groups) {
+		t.Fatalf("CheckPolicyGroup with the present guards = %+v, %v", snap, err)
 	}
 
 	clock := newFakeProbeClock(time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC))
@@ -531,12 +561,8 @@ func TestPolicyLatencyLeavesSelectAndFallbackUntouched(t *testing.T) {
 	cfg, manifest := makePolicyFixture(socksPort, exitA.port, exitB.port, freedomTrap.address)
 	_, initial := startPolicyFixture(t, cfg, manifest)
 
-	// Strategy enforcement on CheckPolicyLatencyGroup: select and fallback are rejected.
-	if err := CheckPolicyLatencyGroup(0); !errors.Is(err, ErrPolicyStrategyUnsupported) {
-		t.Fatalf("CheckPolicyLatencyGroup(select) = %v, want ErrPolicyStrategyUnsupported", err)
-	}
-	if err := CheckPolicyLatencyGroup(2); !errors.Is(err, ErrPolicyStrategyUnsupported) {
-		t.Fatalf("CheckPolicyLatencyGroup(fallback) = %v, want ErrPolicyStrategyUnsupported", err)
+	if err := checkPolicyGroup(0); !errors.Is(err, ErrPolicyStrategyUnsupported) {
+		t.Fatalf("CheckPolicyGroup(select) = %v, want ErrPolicyStrategyUnsupported", err)
 	}
 
 	clock := newFakeProbeClock(time.Date(2026, 12, 16, 18, 10, 0, 0, time.UTC))
@@ -875,8 +901,8 @@ func TestImportedMatchAutoLatencyToleranceIntervalAndFailClosed(t *testing.T) {
 	failA = true
 	failB = true
 	probeMu.Unlock()
-	if err := CheckPolicyLatencyGroup(1); err != nil {
-		t.Fatalf("CheckPolicyLatencyGroup failed: %v", err)
+	if err := checkPolicyGroup(1); err != nil {
+		t.Fatalf("CheckPolicyGroup failed: %v", err)
 	}
 	waitPolicyGroupState(t, 3*time.Second, 1, "url-test blocked when all members fail", func(g PolicyGroupStatus) bool {
 		return g.State == PolicyGroupStateBlocked && g.Active == nil
@@ -905,11 +931,8 @@ func TestActivePolicyReleaseCapabilitiesFailsClosedWhenUnsetOrLegacy(t *testing.
 		if got := ActivePolicyReleaseCapabilities(); got != (PolicyCapabilities{}) {
 			t.Fatalf("%s: ActivePolicyReleaseCapabilities() = %+v, want all zeros", name, got)
 		}
-		if err := CheckPolicyFallbackGroup(0); !errors.Is(err, ErrPolicyRuntimeUnsupported) {
-			t.Fatalf("%s: CheckPolicyFallbackGroup err = %v, want ErrPolicyRuntimeUnsupported", name, err)
-		}
-		if err := CheckPolicyLatencyGroup(0); !errors.Is(err, ErrPolicyRuntimeUnsupported) {
-			t.Fatalf("%s: CheckPolicyLatencyGroup err = %v, want ErrPolicyRuntimeUnsupported", name, err)
+		if _, err := CheckPolicyGroup(PolicyCheckRequest{Session: "s"}); !errors.Is(err, ErrPolicyRuntimeUnsupported) {
+			t.Fatalf("%s: CheckPolicyGroup err = %v, want ErrPolicyRuntimeUnsupported", name, err)
 		}
 	}
 }

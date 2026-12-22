@@ -1230,7 +1230,7 @@ func TestLongLivedProxyPolicyIPCAndReload(t *testing.T) {
 	}
 
 	// checkPolicyGroup on a select group -> policy_strategy_unsupported.
-	if res := call("checkPolicyGroup", map[string]any{"session": sessionID, "revision": 1, "group": 0}); res["success"] != false || res["error"] != "policy_strategy_unsupported" {
+	if res := call("checkPolicyGroup", map[string]any{"session": sessionID, "revision": 1, "expectedGroupGeneration": gen0 + 1, "group": 0}); res["success"] != false || res["error"] != "policy_strategy_unsupported" {
 		t.Fatalf("checkPolicyGroup on select = %v, want policy_strategy_unsupported", res)
 	}
 

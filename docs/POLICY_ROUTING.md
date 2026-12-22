@@ -69,7 +69,7 @@ even in a `groups` release build.
 
 | Stack | Command | Verified coverage |
 |---|---|---|
-| Go core | `go test ./Vendor/libXray/...` + `-ldflags` `legacy`/`fixed`/`groups` | `policyCapabilities`, `SelectPolicyMember`/`CheckPolicyGroup` refusal in `legacy`/`fixed`, fixed-only vs group manifest gating, F7 import/backup gating |
+| Go core | `go test ./Vendor/libXray/...` + `-ldflags` `legacy`/`fixed`/`groups` | `policyCapabilities`, `selectPolicyMember`/`checkPolicyGroup` refusal in `legacy`/`fixed`, fixed-only vs group manifest gating, F7 import/backup gating |
 | Rust domain | `cargo test --workspace --locked` | `RouteModelV2`, `PolicyManifest`, F1–F7 compilation, budgets, direct sources, safe portable export, backup v2 |
 | Flutter / Dart | `flutter test` + `test/windows_proxy_integration.dart` | Build-time checkpoints, `fixed`-only rejection without catalog mutation, old-helper F7 closure, live switch without restart, v1/v2 rollback |
 | macOS checks | `sh scripts/check-core`, `sh scripts/check-subscriptions`, `sh scripts/check-live-tunnel`, `python3 scripts/check-extension --compile-only` | Controlled loopback exits (A, B, Direct), blocked unavailable path, live G1 switch preserving Direct & G2, Swift `-D ELARNI_POLICY_RELEASE_FIXED`/`_GROUPS` typecheck, acceptance compilation |

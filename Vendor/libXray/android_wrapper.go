@@ -182,57 +182,6 @@ func ReloadRoutingWithPolicy(configJSON, manifestJSON, session string, expectedR
 	return string(raw), nil
 }
 
-// CheckPolicyGroup requests a coalesced check of one installed fallback or url-test
-// policy group for the expected session and revision. No caller-supplied URL is accepted.
-func CheckPolicyGroup(session string, expectedRevision int64, groupSlot int) (string, error) {
-	if CurrentReleasePolicyCapabilities().Selection < 1 {
-		return "", fmt.Errorf("%w: policy group check disabled in this release stage", xray.ErrPolicyRuntimeUnsupported)
-	}
-	if session == "" {
-		return "", fmt.Errorf("%w: invalid session", xray.ErrPolicyInvalid)
-	}
-	if expectedRevision < 0 {
-		return "", fmt.Errorf("%w: expectedRevision must be non-negative", xray.ErrPolicyInvalid)
-	}
-	snap, err := xray.ReadPolicyGroups()
-	if err != nil {
-		return "", err
-	}
-	if snap.Session != session {
-		return "", fmt.Errorf("%w: active policy session does not match", xray.ErrPolicySessionChanged)
-	}
-	if snap.Revision != uint64(expectedRevision) {
-		return "", fmt.Errorf("%w: manifest revision mismatch", xray.ErrPolicyRevisionConflict)
-	}
-	if groupSlot < 0 || groupSlot >= len(snap.Groups) {
-		return "", fmt.Errorf("%w: group slot %d out of bounds", xray.ErrPolicyInvalid, groupSlot)
-	}
-	switch snap.Groups[groupSlot].Strategy {
-	case xray.PolicyStrategyFallback:
-		if err := xray.CheckPolicyFallbackGroup(groupSlot); err != nil {
-			return "", err
-		}
-	case xray.PolicyStrategyURLTest:
-		if err := xray.CheckPolicyLatencyGroup(groupSlot); err != nil {
-			return "", err
-		}
-	default:
-		return "", fmt.Errorf("%w: group %d strategy %s does not support live checks", xray.ErrPolicyStrategyUnsupported, groupSlot, snap.Groups[groupSlot].Strategy)
-	}
-	updated, err := xray.ReadPolicyGroups()
-	if err != nil {
-		return "", err
-	}
-	if updated.Session != session {
-		return "", fmt.Errorf("%w: active policy session does not match", xray.ErrPolicySessionChanged)
-	}
-	raw, err := json.Marshal(&updated)
-	if err != nil {
-		return "", err
-	}
-	return string(raw), nil
-}
-
 // SocketPathChanged reports that the default network moved: new sockets now
 // leave through another network, so the core moves its long-lived ones there.
 func SocketPathChanged() { xinternet.SocketPathChanged() }

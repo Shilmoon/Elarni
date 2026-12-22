@@ -197,33 +197,6 @@ func StopPolicyLatency() {
 	}
 }
 
-// CheckPolicyLatencyGroup requests an immediate coalesced latency check of one installed
-// PolicyStrategyURLTest group without accepting any caller-supplied probe URL.
-func CheckPolicyLatencyGroup(groupSlot int) error {
-	if ActivePolicyReleaseCapabilities().Selection < 1 {
-		return fmt.Errorf("%w: policy group check disabled in this release stage", ErrPolicyRuntimeUnsupported)
-	}
-	coreServerMu.Lock()
-	if coreServer == nil || !coreServer.IsHealthy() || corePolicy == nil {
-		coreServerMu.Unlock()
-		return fmt.Errorf("%w: no active policy session", ErrPolicySessionChanged)
-	}
-	if groupSlot < 0 || groupSlot >= len(corePolicy.manifest.Groups) {
-		coreServerMu.Unlock()
-		return fmt.Errorf("%w: group slot %d out of bounds", ErrPolicyInvalid, groupSlot)
-	}
-	if group := corePolicy.manifest.Groups[groupSlot]; group.Strategy != PolicyStrategyURLTest {
-		coreServerMu.Unlock()
-		return fmt.Errorf("%w: group %d strategy %s is not managed by latency selection", ErrPolicyStrategyUnsupported, groupSlot, group.Strategy)
-	}
-	lt := corePolicyLatency
-	coreServerMu.Unlock()
-	if lt != nil {
-		lt.triggerGroupCheck(groupSlot)
-	}
-	return nil
-}
-
 // ValidatePolicyLatencySpec validates probe target and transfer URLs before starting a controller.
 func ValidatePolicyLatencySpec(spec PolicyLatencySpec) error {
 	if err := validatePolicyFallbackSpec(PolicyFallbackSpec{Targets: spec.Targets, Transfers: spec.Transfers}); err != nil {

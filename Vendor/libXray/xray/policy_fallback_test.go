@@ -1006,7 +1006,7 @@ func TestPolicyFallbackNonFailureProbeOutcomesSupplyNoFailureEvidence(t *testing
 	_ = g0
 	_ = m0
 
-	if err := CheckPolicyFallbackGroup(0); err != nil {
+	if err := checkPolicyGroup(0); err != nil {
 		t.Fatal(err)
 	}
 	waitCondition(t, 3*time.Second, "fallback probe queued behind permit", func() bool {
@@ -1062,7 +1062,7 @@ func TestPolicyFallbackNonFailureProbeOutcomesSupplyNoFailureEvidence(t *testing
 	} {
 		setOutcome(0, nonFail)
 		beforeCalls := probeCalls.Load()
-		if err := CheckPolicyFallbackGroup(0); err != nil {
+		if err := checkPolicyGroup(0); err != nil {
 			t.Fatal(err)
 		}
 		waitCondition(t, 3*time.Second, "non-failure probe "+string(nonFail), func() bool {
@@ -1427,7 +1427,7 @@ func TestPolicyFallbackNetworkChangeReloadAndStopZeroDeadlocksZeroLeaks(t *testi
 			}
 		}
 	})
-	if err := CheckPolicyFallbackGroup(0); err != nil {
+	if err := checkPolicyGroup(0); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -1474,8 +1474,8 @@ func TestStartPolicyFallbackValidationAndErrors(t *testing.T) {
 	}); !errors.Is(err, ErrPolicySessionChanged) {
 		t.Fatalf("StartPolicyFallback while stopped = %v, want ErrPolicySessionChanged", err)
 	}
-	if err := CheckPolicyFallbackGroup(0); !errors.Is(err, ErrPolicySessionChanged) {
-		t.Fatalf("CheckPolicyFallbackGroup while stopped = %v, want ErrPolicySessionChanged", err)
+	if err := checkPolicyGroup(0); !errors.Is(err, ErrPolicySessionChanged) {
+		t.Fatalf("CheckPolicyGroup while stopped = %v, want ErrPolicySessionChanged", err)
 	}
 
 	exitA := newFallbackTestExit(t, "exit-A")
@@ -1507,8 +1507,8 @@ func TestStartPolicyFallbackValidationAndErrors(t *testing.T) {
 	if err := StartPolicyFallback(validSpec); !errors.Is(err, ErrPolicyFallbackRunning) {
 		t.Fatalf("duplicate StartPolicyFallback = %v, want ErrPolicyFallbackRunning", err)
 	}
-	if err := CheckPolicyFallbackGroup(99); !errors.Is(err, ErrPolicyInvalid) {
-		t.Fatalf("CheckPolicyFallbackGroup oob = %v, want ErrPolicyInvalid", err)
+	if err := checkPolicyGroup(99); !errors.Is(err, ErrPolicyInvalid) {
+		t.Fatalf("CheckPolicyGroup oob = %v, want ErrPolicyInvalid", err)
 	}
 	StopPolicyFallback()
 	if err := StartPolicyFallback(validSpec); err != nil {
@@ -2047,7 +2047,7 @@ func TestPolicyFallbackCompatibleReloadResumesFailedActiveFailover(t *testing.T)
 	// Fail A while blocking B's failover candidate probe in flight (so router still selects A!).
 	aFails.Store(true)
 	blockB.Store(true)
-	if err := CheckPolicyFallbackGroup(0); err != nil {
+	if err := checkPolicyGroup(0); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -2221,7 +2221,7 @@ func TestPolicyFallbackObservableStatusChangesAdvancePolicySequence(t *testing.T
 	mu.Lock()
 	latencies[1] = 27 * time.Millisecond
 	mu.Unlock()
-	if err := CheckPolicyFallbackGroup(0); err != nil {
+	if err := checkPolicyGroup(0); err != nil {
 		t.Fatal(err)
 	}
 	waitCondition(t, 3*time.Second, "active B sample latency updated to 27 ms", func() bool {

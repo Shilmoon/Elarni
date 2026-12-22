@@ -5,7 +5,6 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -1000,31 +999,6 @@ func validatePolicyConfigRequest(method string, payload json.RawMessage) (any, e
 	return map[string]bool{"valid": true}, nil, true
 }
 
-func decodeEmptyClosedPayload(payload json.RawMessage) error {
-	trimmed := bytes.TrimSpace(payload)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil
-	}
-	if len(trimmed) > 1024 {
-		return xray.ErrPolicyInvalid
-	}
-	val, err := share.DecodeStrictJSONNumbers(trimmed)
-	if err != nil {
-		return xray.ErrPolicyInvalid
-	}
-	obj, ok := val.(map[string]any)
-	if !ok || len(obj) != 0 {
-		return xray.ErrPolicyInvalid
-	}
-	return nil
-}
-
-type checkPolicyGroupRequest struct {
-	Session  string
-	Revision uint64
-	Group    int
-}
-
 func parseStrictUint64Number(val any) (uint64, bool) {
 	num, ok := val.(json.Number)
 	if !ok {
@@ -1036,35 +1010,6 @@ func parseStrictUint64Number(val any) (uint64, bool) {
 	}
 	v, err := strconv.ParseUint(s, 10, 64)
 	return v, err == nil
-}
-
-func decodeCheckPolicyGroupRequest(payload json.RawMessage) (checkPolicyGroupRequest, error) {
-	var out checkPolicyGroupRequest
-	trimmed := bytes.TrimSpace(payload)
-	if len(trimmed) == 0 || len(trimmed) > 4096 || bytes.Equal(trimmed, []byte("null")) {
-		return out, xray.ErrPolicyInvalid
-	}
-	val, err := share.DecodeStrictJSONNumbers(trimmed)
-	if err != nil {
-		return out, xray.ErrPolicyInvalid
-	}
-	obj, ok := val.(map[string]any)
-	if !ok || len(obj) != 3 {
-		return out, xray.ErrPolicyInvalid
-	}
-	session, ok := obj["session"].(string)
-	if !ok || session == "" || len(session) > 128 || strings.IndexFunc(session, unicode.IsControl) >= 0 {
-		return out, xray.ErrPolicyInvalid
-	}
-	rev, ok := parseStrictUint64Number(obj["revision"])
-	if !ok {
-		return out, xray.ErrPolicyInvalid
-	}
-	grp, ok := parseStrictUint64Number(obj["group"])
-	if !ok || grp > 1024 {
-		return out, xray.ErrPolicyInvalid
-	}
-	return checkPolicyGroupRequest{Session: session, Revision: rev, Group: int(grp)}, nil
 }
 
 type reloadPolicyRequest struct {
@@ -1173,90 +1118,8 @@ func decodeReadConnectionsPayload(payload json.RawMessage) (libxray.ReadConnecti
 	return out, nil
 }
 
-func handleCheckPolicyGroup(req checkPolicyGroupRequest) (*xray.PolicyGroupsSnapshot, error) {
-	if libxray.CurrentReleasePolicyCapabilities().Selection < 1 {
-		return nil, xray.ErrPolicyRuntimeUnsupported
-	}
-	pol := xray.ActivePolicySession()
-	if pol == nil || pol.SessionID() != req.Session {
-		return nil, xray.ErrPolicySessionChanged
-	}
-	if pol.Revision() != req.Revision {
-		return nil, xray.ErrPolicyRevisionConflict
-	}
-	group, ok := pol.GroupBySlot(req.Group)
-	if !ok {
-		return nil, xray.ErrPolicyInvalid
-	}
-	switch group.Strategy {
-	case xray.PolicyStrategyFallback:
-		if err := xray.CheckPolicyFallbackGroup(req.Group); err != nil {
-			return nil, err
-		}
-	case xray.PolicyStrategyURLTest:
-		if err := xray.CheckPolicyLatencyGroup(req.Group); err != nil {
-			return nil, err
-		}
-	default:
-		return nil, xray.ErrPolicyStrategyUnsupported
-	}
-	snap, err := xray.ReadPolicyGroups()
-	if err != nil {
-		return nil, err
-	}
-	return &snap, nil
-}
-
 func handleLocalSessionControl(method string, payload json.RawMessage) (any, error, bool) {
 	switch method {
-	case "readPolicyGroups":
-		if err := decodeEmptyClosedPayload(payload); err != nil {
-			return nil, err, true
-		}
-		snap, err := xray.ReadPolicyGroups()
-		if err != nil {
-			return nil, err, true
-		}
-		return &snap, nil, true
-	case "selectPolicyMember":
-		req, err := xray.DecodePolicySelectRequest(payload)
-		if err != nil {
-			return nil, err, true
-		}
-		snap, err := xray.SelectPolicyMember(req)
-		if err != nil {
-			return nil, err, true
-		}
-		return &snap, nil, true
-	case "checkPolicyGroup":
-		req, err := decodeCheckPolicyGroupRequest(payload)
-		if err != nil {
-			return nil, err, true
-		}
-		snap, err := handleCheckPolicyGroup(req)
-		return snap, err, true
-	case "reserveProbeStart":
-		req, err := xray.DecodeProbeReserveRequest(payload)
-		if err != nil {
-			return nil, err, true
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), xray.MaxExternalQueueWait+2*time.Second)
-		defer cancel()
-		res, err := xray.ReserveProbeStart(ctx, req)
-		if err != nil {
-			return nil, err, true
-		}
-		return &res, nil, true
-	case "releaseProbeStart":
-		req, err := xray.DecodeProbeReleaseRequest(payload)
-		if err != nil {
-			return nil, err, true
-		}
-		res, err := xray.ReleaseProbeStart(req)
-		if err != nil {
-			return nil, err, true
-		}
-		return &res, nil, true
 	case "readConnections":
 		req, err := decodeReadConnectionsPayload(payload)
 		if err != nil {
@@ -1271,7 +1134,7 @@ func handleLocalSessionControl(method string, payload json.RawMessage) (any, err
 		}
 		return &res, nil, true
 	case "readFailover":
-		if err := decodeEmptyClosedPayload(payload); err != nil {
+		if err := xray.DecodeEmptyPayload(payload, method); err != nil {
 			return nil, err, true
 		}
 		status, running := xray.ReadFailover()
@@ -1322,7 +1185,7 @@ func handleLocalSessionControl(method string, payload json.RawMessage) (any, err
 		}
 		return &snap, nil, true
 	default:
-		return nil, nil, false
+		return xray.RunPolicyCommand(method, payload)
 	}
 }
 
