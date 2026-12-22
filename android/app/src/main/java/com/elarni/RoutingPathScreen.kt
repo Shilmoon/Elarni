@@ -1236,26 +1236,33 @@ internal fun policyMemberStateLabel(state: String): String = when (state) {
     else -> tr(R.string.policy_state_unknown)
 }
 
-internal fun policyReasonLabel(reason: String?): String? = when (reason) {
-    null, "" -> null
-    "missing" -> tr(R.string.policy_unavailable_missing)
-    "identityChanged" -> tr(R.string.policy_unavailable_identity_changed)
-    "unsupportedChain" -> tr(R.string.policy_unavailable_chained)
-    "excluded" -> tr(R.string.policy_unavailable_excluded)
-    "unresolved" -> tr(R.string.policy_reason_unresolved)
-    "unprepared" -> tr(R.string.policy_reason_not_prepared)
-    "empty_group" -> tr(R.string.policy_no_members_yet)
-    "no_available_members" -> tr(R.string.policy_no_available_servers)
-    "all_members_failed" -> tr(R.string.policy_reason_all_failed)
-    "member_unavailable" -> tr(R.string.policy_error_member_unavailable)
-    "unselected" -> tr(R.string.policy_select_active_member)
-    "higher_priority_unavailable" -> tr(R.string.policy_reason_higher_priority)
-    "stalled" -> tr(R.string.policy_reason_stalled)
-    "probe" -> tr(R.string.policy_reason_probe_failed)
-    "dial" -> tr(R.string.connection_failed)
-    "silent" -> tr(R.string.policy_reason_silent)
-    else -> tr(R.string.unavailable)
+private fun policyReason(reason: String?): Int? = when (reason) {
+    "missing" -> R.string.policy_unavailable_missing
+    "identityChanged" -> R.string.policy_unavailable_identity_changed
+    "unsupportedChain" -> R.string.policy_unavailable_chained
+    "excluded" -> R.string.policy_unavailable_excluded
+    "unresolved" -> R.string.policy_reason_unresolved
+    "unprepared" -> R.string.policy_reason_not_prepared
+    "empty_group" -> R.string.policy_reason_empty_group
+    "no_available_members" -> R.string.policy_no_available_servers
+    "all_members_failed" -> R.string.policy_reason_all_failed
+    "member_unavailable" -> R.string.policy_reason_selected_unavailable
+    "unselected" -> R.string.policy_reason_unselected
+    "higher_priority_unavailable" -> R.string.policy_reason_higher_priority
+    "stalled" -> R.string.policy_reason_stalled
+    "probe" -> R.string.policy_reason_probe_failed
+    "dial" -> R.string.connection_failed
+    "silent" -> R.string.policy_reason_silent
+    else -> null
 }
+
+internal fun policyReasonLabel(reason: String?): String? =
+    if (reason.isNullOrEmpty()) null else tr(policyReason(reason) ?: R.string.unavailable)
+
+/** Why a server group blocks its traffic, by the core's reason. Whatever shows it already says that it does. */
+internal fun policyGroupReason(reason: String?): Int = policyReason(reason) ?: R.string.policy_no_available_servers
+
+private fun policyGroupBlocked(reason: String?) = "${tr(R.string.policy_state_blocked)} · ${tr(policyGroupReason(reason))}"
 
 internal fun formatSampleAge(ageMs: Long): String {
     val secs = (ageMs / 1000L).coerceAtLeast(0L)
@@ -1434,16 +1441,17 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
             val activeServerLabel = exitDisplay.serverLabel
             val activeLiveMember = live?.active
             val blocked = stateStr == "blocked"
+            val reason = live?.reason ?: group.string("blockedReason").takeIf(String::isNotEmpty)
             val metaLine = listOfNotNull(
                 policyStrategyName(strategy),
                 activeLiveMember?.latencyMs?.let { tr(R.string.policy_latency_ms, it.toInt()) },
                 activeLiveMember?.sampleAgeMs?.let(::formatSampleAge),
-                policyReasonLabel(live?.reason ?: group.string("blockedReason").takeIf(String::isNotEmpty)),
+                policyReasonLabel(reason).takeUnless { blocked },
             ).joinToString(" · ")
             val talkBack = listOfNotNull(
                 name,
                 policyLiveStateLabel(stateStr),
-                if (blocked) tr(R.string.policy_group_no_available_blocked, name) else activeServerLabel?.let { "${tr(R.string.policy_active_server)}: $it" },
+                if (blocked) tr(policyGroupReason(reason)) else activeServerLabel?.let { "${tr(R.string.policy_active_server)}: $it" },
                 metaLine.takeIf(String::isNotEmpty),
             ).joinToString(". ")
             val canSwitch = PolicyLiveSelectionGuard.canSelect(vpnConnected, viewingPreview, liveSnapshot, gid, usingPreviousConfig)
@@ -1457,7 +1465,7 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
                     PathTag(policyLiveStateLabel(stateStr), liveStateColors(stateStr), modifier = Modifier.testTag("routing-live-group-state:$gid"))
                 }
                 if (blocked) {
-                    Text(tr(R.string.policy_group_no_available_blocked, name), style = MaterialTheme.typography.bodySmall, color = Palette.danger.current)
+                    Text(tr(policyGroupReason(reason)), Modifier.testTag("routing-live-group-blocked:$gid"), style = MaterialTheme.typography.bodySmall, color = Palette.danger.current)
                 } else if (activeServerLabel != null) {
                     Text("${tr(R.string.policy_active_server)}: $activeServerLabel", style = MaterialTheme.typography.bodyMedium)
                 } else if (stateStr == "unknown") {
@@ -1648,7 +1656,7 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
         // Explain group live choice / blocked reason / unavailable reason directly beneath its lane.
         if (groupTarget != null) {
             val detail = when {
-                groupTarget.blocked || groupTarget.state == "blocked" -> tr(R.string.policy_group_no_available_blocked, groupTarget.name ?: tr(R.string.policy_missing_group))
+                groupTarget.blocked || groupTarget.state == "blocked" -> policyGroupBlocked(groupTarget.reason)
                 groupTarget.activeMember?.label != null -> listOfNotNull(
                     "${tr(R.string.policy_active_server)}: ${groupTarget.activeMember.label}",
                     groupTarget.activeMember.latencyMs?.let { tr(R.string.policy_latency_ms, it.toInt()) },
@@ -1792,8 +1800,8 @@ internal fun policyChoiceLabel(choice: PolicyExplainChoice): String = when (choi
         choice.member.label,
         choice.member.latencyMs?.let { tr(R.string.policy_latency_ms, it.toInt()) },
     ).joinToString(" · ")
-    is PolicyExplainChoice.Blocked -> choice.groupName?.let { tr(R.string.policy_group_no_available_blocked, it) }
-        ?: policyReasonLabel(choice.reason) ?: tr(R.string.policy_traffic_is_blocked)
+    is PolicyExplainChoice.Blocked -> if (choice.groupName != null) policyGroupBlocked(choice.reason)
+        else policyReasonLabel(choice.reason) ?: tr(R.string.policy_traffic_is_blocked)
 }
 
 internal fun policyOriginLabel(origin: PolicyRuleOrigin): String = when (origin) {
@@ -1875,15 +1883,15 @@ internal fun policyCheckDnsText(dns: PolicyDnsCheck, view: PolicyPathDns?): Stri
                     } ?: tr(R.string.check_stops_no_rule)
                     Stops(found.siteStep!!, { ExplainTargetTag(dec.target, onClick = groupId?.let { id -> { onOpenGroup(id) } }) }, hitRule, uncertain = site.uncertain)
                     dec.actualChoice?.let { choice ->
-                        val isBlockedChoice = choice is PolicyExplainChoice.Blocked
-                        Line(tr(R.string.policy_check_actual_choice, policyChoiceLabel(choice)), if (isBlockedChoice) Palette.danger.current else subtle, "routing-check-actual")
+                        val blocked = choice as? PolicyExplainChoice.Blocked
+                        Line(if (blocked?.groupName != null) policyChoiceLabel(choice) else tr(R.string.policy_check_actual_choice, policyChoiceLabel(choice)),
+                            if (blocked != null) Palette.danger.current else subtle, "routing-check-actual")
                     } ?: dec.intendedChoice?.let { choice ->
                         Line(tr(R.string.policy_check_intended_choice, policyChoiceLabel(choice)), subtle, "routing-check-intended")
                     }
                     if (dec.blocked && dec.actualChoice !is PolicyExplainChoice.Blocked) {
-                        val grpName = (dec.target as? PolicyExplainTarget.Group)?.name
-                        val msg = grpName?.let { tr(R.string.policy_group_no_available_blocked, it) }
-                            ?: policyReasonLabel(dec.blockedReason) ?: tr(R.string.policy_traffic_is_blocked)
+                        val msg = if (dec.target is PolicyExplainTarget.Group) policyGroupBlocked(dec.blockedReason)
+                            else policyReasonLabel(dec.blockedReason) ?: tr(R.string.policy_traffic_is_blocked)
                         Line(msg, Palette.danger.current, "routing-check-blocked")
                     }
                     val alts = dec.possibleChoices.filter { it != dec.actualChoice }.take(3)

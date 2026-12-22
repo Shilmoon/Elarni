@@ -1481,6 +1481,9 @@
     <string name="policy_reason_all_failed">Все серверы не прошли проверку</string>
     <string name="policy_reason_higher_priority">Приоритетный сервер недоступен; используется резервный сервер</string>
     <string name="policy_reason_silent">Нет ответа от сервера</string>
+    <string name="policy_reason_empty_group">В группе нет серверов</string>
+    <string name="policy_reason_selected_unavailable">Выбранный сервер недоступен</string>
+    <string name="policy_reason_unselected">Сервер не выбран</string>
     <string name="policy_age_seconds">%1$d с назад</string>
     <string name="policy_age_minutes">%1$d мин назад</string>
     <string name="policy_age_hours">%1$d ч назад</string>
@@ -1493,7 +1496,6 @@
     <string name="policy_revision_lag_detail">Активная конфигурация (рев. %1$d) отстаёт от сохранённых изменений (рев. %2$d).</string>
     <string name="policy_live_unknown_title">Состояние групп серверов неизвестно</string>
     <string name="policy_live_unknown_detail">Не удалось прочитать текущее состояние из активного туннеля. Маршруты групп остаются защищёнными до обновления.</string>
-    <string name="policy_group_no_available_blocked">В группе «%1$s» нет доступных серверов. Трафик заблокирован.</string>
     <string name="policy_switch_server">Переключить сервер</string>
     <string name="policy_check_now">Проверить сейчас</string>
     <string name="policy_intended_server">Выбранный сервер</string>

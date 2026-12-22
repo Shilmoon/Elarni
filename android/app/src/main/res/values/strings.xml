@@ -1389,6 +1389,9 @@
     <string name="policy_reason_all_failed">All servers failed health checks</string>
     <string name="policy_reason_higher_priority">Higher-priority server is unavailable; using fallback server</string>
     <string name="policy_reason_silent">No response from server</string>
+    <string name="policy_reason_empty_group">Group has no servers</string>
+    <string name="policy_reason_selected_unavailable">Selected server unavailable</string>
+    <string name="policy_reason_unselected">No server is selected</string>
     <string name="policy_age_seconds">%1$d s ago</string>
     <string name="policy_age_minutes">%1$d min ago</string>
     <string name="policy_age_hours">%1$d h ago</string>
@@ -1401,7 +1404,6 @@
     <string name="policy_revision_lag_detail">Active configuration (rev. %1$d) lags behind saved changes (rev. %2$d).</string>
     <string name="policy_live_unknown_title">Live server group status is unknown</string>
     <string name="policy_live_unknown_detail">Could not read live status from the active tunnel. Group routes stay protected until status is refreshed.</string>
-    <string name="policy_group_no_available_blocked">%1$s has no available servers. Traffic is blocked.</string>
     <string name="policy_switch_server">Switch server</string>
     <string name="policy_check_now">Check now</string>
     <string name="policy_intended_server">Intended server</string>

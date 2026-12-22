@@ -281,6 +281,19 @@ String policyUnavailableReasonText(String? reason) => switch (reason) {
   _ => l10n.policyReasonMissing,
 };
 
+/// Why a server group blocks its traffic, by the core's reason. Whatever shows it already says that it does.
+String policyGroupReasonText(String? reason) => switch (reason) {
+  'all_members_failed' => l10n.policyGroupReasonAllFailed,
+  'member_unavailable' => l10n.policyGroupReasonSelectedUnavailable,
+  'unselected' => l10n.policyGroupReasonUnselected,
+  'empty_group' => l10n.policyGroupReasonEmpty,
+  'missing' ||
+  'identityChanged' ||
+  'unsupportedChain' ||
+  'excluded' => policyUnavailableReasonText(reason),
+  _ => l10n.policyNoAvailableServers,
+};
+
 /// Localized explanation for a disabled server choice in the server picker.
 String policyEligibilityReason(String eligibility, {bool hidden = false}) {
   if (hidden) return l10n.policyServerDisabledHidden;

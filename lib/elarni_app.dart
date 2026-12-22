@@ -26,7 +26,7 @@ import 'routing_overview.dart'
 import 'policy_group_editor.dart';
 import 'routing_policy.dart';
 import 'routing_rule_text.dart'
-    show policyErrorMessage, systemDnsUnavailableText;
+    show policyErrorMessage, policyGroupReasonText, systemDnsUnavailableText;
 import 'update_check.dart' show isHttpsURL;
 import 'logs_view.dart';
 import 'elarni_widgets.dart';

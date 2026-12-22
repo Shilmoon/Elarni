@@ -6164,6 +6164,7 @@ void main() {
             'generation': 1,
             'strategy': 'select',
             'state': 'blocked',
+            'reason': 'unselected',
             'members': const <Object?>[],
           },
         ],
@@ -6177,6 +6178,7 @@ void main() {
     );
     await pumpApp(tester, blockedControl, windows: true);
     expect(find.text('Traffic is blocked'), findsOneWidget);
+    expect(find.text('Blocked Group: no server is selected'), findsOneWidget);
     final blockedRoutingBtn = find.descendant(
       of: find.ancestor(
         of: find.text('Traffic is blocked'),

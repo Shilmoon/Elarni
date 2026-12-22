@@ -2255,9 +2255,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
                   Padding(
                     padding: const EdgeInsets.only(top: 4),
                     child: Text(
-                      l10n.policyGroupBlockedBanner(
-                        rule.target.name ?? l10n.policyTargetServerGroup,
-                      ),
+                      policyGroupReasonText(rule.target.reason),
                       style: TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w600,
@@ -2353,13 +2351,10 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     final out = <Widget>[];
     final decision = check.decision;
     if (decision != null && decision.blocked) {
-      final groupName = decision.target.kind == ExplainTargetKind.group
-          ? decision.target.name
-          : null;
       out.add(
         Text(
-          groupName != null
-              ? l10n.policyGroupBlockedBanner(groupName)
+          decision.target.kind == ExplainTargetKind.group
+              ? policyGroupReasonText(decision.blockedReason)
               : policyUnavailableReasonText(decision.blockedReason),
           key: const Key('routing-check-blocked-reason'),
           style: subtle.copyWith(
@@ -2968,7 +2963,11 @@ class _RoutingOverviewState extends State<RoutingOverview> {
             Padding(
               padding: const EdgeInsets.only(top: 6),
               child: Text(
-                l10n.policyGroupBlockedBanner(group.name),
+                policyGroupReasonText(
+                  (live?.state == 'blocked' ? live?.reason : null) ??
+                      group.blockedReason ??
+                      (group.members.isEmpty ? 'empty_group' : null),
+                ),
                 key: ValueKey('routing-live-blocked:${group.id}'),
                 style: TextStyle(
                   fontSize: 12.5,
@@ -2986,6 +2985,19 @@ class _RoutingOverviewState extends State<RoutingOverview> {
                 style: TextStyle(
                   fontSize: 12.5,
                   color: ElarniPalette.text.of(brightness),
+                ),
+              ),
+            ),
+          if (effectiveState == 'degraded' &&
+              live?.reason == 'higher_priority_unavailable')
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                l10n.policyGroupReasonHigherPriority,
+                key: ValueKey('routing-live-degraded:${group.id}'),
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: ElarniPalette.warning.of(brightness),
                 ),
               ),
             ),

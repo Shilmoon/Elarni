@@ -890,6 +890,17 @@ class RoutingPathTest {
         assertTrue(PolicyRedactionGuard.leakedSentinels("https://hidden-sentinel.invalid/sub", cat).contains("https://hidden-sentinel.invalid/sub"))
     }
 
+    @Test fun aBlockedGroupNamesItsReason() {
+        assertEquals(R.string.policy_reason_all_failed, policyGroupReason("all_members_failed"))
+        assertEquals(R.string.policy_reason_selected_unavailable, policyGroupReason("member_unavailable"))
+        assertEquals(R.string.policy_reason_unselected, policyGroupReason("unselected"))
+        assertEquals(R.string.policy_reason_empty_group, policyGroupReason("empty_group"))
+        assertEquals(R.string.policy_unavailable_identity_changed, policyGroupReason("identityChanged"))
+        for (other in listOf("no_available_members", "of_a_newer_core", "", null)) {
+            assertEquals(R.string.policy_no_available_servers, policyGroupReason(other))
+        }
+    }
+
     @Test fun englishAndRussianDisplayStringsStayInParity() {
         fun loadStrings(path: String): Set<String> {
             val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(repoFile(path))
@@ -901,7 +912,7 @@ class RoutingPathTest {
         val required = setOf(
             "connection_through_group_member", "connection_through_group_unavailable", "connection_exit_unavailable",
             "policy_state_ready", "policy_state_degraded", "policy_state_blocked", "policy_state_checking",
-            "policy_state_inactive", "policy_state_unknown", "policy_group_no_available_blocked",
+            "policy_state_inactive", "policy_state_unknown",
             "policy_switch_server", "policy_check_now", "policy_stale_status_title", "policy_live_unknown_title",
             "policy_direct_provenance_title", "policy_check_dns_pinned", "policy_connections_private_note",
         )

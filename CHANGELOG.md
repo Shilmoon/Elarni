@@ -14,8 +14,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Each routing rule can use its own server or a shared group of servers (your choice, the first one that works, or the
   fastest) beside Direct, Block and the default proxy, on every platform. You can write your own domain and IP rules,
   reorder all rules, change a group's server without reconnecting and see which server a site goes through and why. A rule
-  whose server disappears blocks its traffic until you pick another. Off in builds without `ELARNI_POLICY_RELEASE`: see
-  `docs/POLICY_ROUTING.md`.
+  whose server disappears blocks its traffic until you pick another, and a blocked group says why. Off in builds without
+  `ELARNI_POLICY_RELEASE`: see `docs/POLICY_ROUTING.md`.
 - With server groups enabled, encrypted backups also hold rules and groups (older backups still open), and automatic groups
   of Clash/Mihomo subscriptions are imported.
 - A routing profile can be exported for other apps; Elarni says first what such a copy cannot hold.

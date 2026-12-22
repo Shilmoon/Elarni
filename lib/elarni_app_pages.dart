@@ -1400,22 +1400,26 @@ extension _HomePages on _ElarniHomeState {
   }
 
   List<Widget> _homeNotices(BuildContext context) {
-    final blockedGroupNames = <String>[
-      if (_state == TunnelState.connected && _livePolicyGroups.isFresh)
-        for (final g in _livePolicyGroups.groups)
-          if (g.state == 'blocked')
-            _effectivePolicyGroups
-                    .where((cfg) => cfg.id == g.id)
-                    .firstOrNull
-                    ?.name ??
-                l10n.policyTargetServerGroup,
-    ];
+    final blockedGroup =
+        _state == TunnelState.connected && _livePolicyGroups.isFresh
+        ? _livePolicyGroups.groups.where((g) => g.state == 'blocked').firstOrNull
+        : null;
+    String blockedGroupLine(LivePolicyGroupStatus group) {
+      final name = _effectivePolicyGroups
+          .where((cfg) => cfg.id == group.id)
+          .firstOrNull
+          ?.name;
+      final reason = policyGroupReasonText(group.reason);
+      return '${name ?? l10n.policyTargetServerGroup}: '
+          '${reason[0].toLowerCase()}${reason.substring(1)}';
+    }
+
     return [
-      if (blockedGroupNames.isNotEmpty)
+      if (blockedGroup != null)
         _homeNotice(
           context,
           title: l10n.policyTrafficIsBlocked,
-          body: l10n.policyGroupBlockedBanner(blockedGroupNames.first),
+          body: blockedGroupLine(blockedGroup),
           severe: true,
           actions: [
             TextButton(

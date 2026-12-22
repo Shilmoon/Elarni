@@ -2465,6 +2465,7 @@ void main() {
       int activeSlot = 0,
       int gen = 3,
       String autoState = 'ready',
+      String? autoReason,
     }) => LivePolicyGroupsSnapshot.decode({
       'active': true,
       'session': 'sess-9',
@@ -2502,7 +2503,11 @@ void main() {
           'state': autoState,
           if (autoState == 'ready') 'active': 0,
           if (autoState == 'ready') 'activeMemberId': 'm3',
-          if (autoState == 'blocked') 'reason': 'no_available_members',
+          if (autoState == 'degraded') 'active': 1,
+          if (autoState == 'degraded') 'activeMemberId': 'm4',
+          if (autoReason ?? (autoState == 'blocked' ? 'no_available_members' : null)
+              case final reason?)
+            'reason': reason,
           'members': [
             {
               'memberId': 'm3',
@@ -2513,12 +2518,30 @@ void main() {
             {
               'memberId': 'm4',
               'slot': 1,
-              'state': autoState == 'ready' ? 'available' : 'unavailable',
+              'state': switch (autoState) {
+                'ready' => 'available',
+                'degraded' => 'active',
+                _ => 'unavailable',
+              },
             },
           ],
         },
       ],
     });
+
+    String? blockedBy;
+    Map<String, Object?> mediaTarget() => {
+      'kind': 'group',
+      'groupId': 'g-media',
+      'name': 'Media',
+      'strategy': 'select',
+      'state': blockedBy == null ? 'ready' : 'blocked',
+      'blocked': blockedBy != null,
+      'reason': ?blockedBy,
+      if (blockedBy == null)
+        'activeMember': {'memberId': 'm1', 'slot': 0, 'label': 'DE-1', 'state': 'active'},
+      'members': const [],
+    };
 
     Map<String, Object?> samplePolicyOverview({bool usingPrev = false}) => {
       'schemaVersion': 1,
@@ -2527,16 +2550,7 @@ void main() {
         {
           'id': 'r1',
           'origin': {'kind': 'custom', 'index': 0},
-          'target': {
-            'kind': 'group',
-            'groupId': 'g-media',
-            'name': 'Media',
-            'strategy': 'select',
-            'state': 'ready',
-            'blocked': false,
-            'activeMember': {'memberId': 'm1', 'slot': 0, 'label': 'DE-1', 'state': 'active'},
-            'members': const [],
-          },
+          'target': mediaTarget(),
           'matchers': [
             {
               'text': 'geosite:youtube',
@@ -2604,24 +2618,18 @@ void main() {
       'target': {'name': 'youtube.com'},
       'outsideVpn': false,
       'decision': {
-        'target': {
-          'kind': 'group',
-          'groupId': 'g-media',
-          'name': 'Media',
-          'strategy': 'select',
-          'state': 'ready',
-          'blocked': false,
-          'activeMember': {'memberId': 'm1', 'slot': 0, 'label': 'DE-1', 'state': 'active'},
-          'members': const [],
-        },
-        'blocked': false,
+        'target': mediaTarget(),
+        'blocked': blockedBy != null,
+        'blockedReason': ?blockedBy,
         'origin': {'kind': 'custom', 'index': 0},
-        'actualChoice': {
-          'kind': 'groupMember',
-          'groupId': 'g-media',
-          'groupName': 'Media',
-          'member': {'memberId': 'm1', 'slot': 0, 'label': 'DE-1', 'state': 'active'},
-        },
+        'actualChoice': blockedBy != null
+            ? {'kind': 'blocked', 'reason': blockedBy, 'groupId': 'g-media', 'groupName': 'Media'}
+            : {
+                'kind': 'groupMember',
+                'groupId': 'g-media',
+                'groupName': 'Media',
+                'member': {'memberId': 'm1', 'slot': 0, 'label': 'DE-1', 'state': 'active'},
+              },
         'possibleChoices': const [],
       },
       'hit': {
@@ -2682,6 +2690,9 @@ void main() {
       );
       final client = RoutingExplainClient(explainControl);
       var live = freshLive();
+      // The group the rule and the check name, blocked for this reason.
+      blockedBy = null;
+      addTearDown(() => blockedBy = null);
 
       Future<void> pumpPolicy({
         String? viewedId,
@@ -2842,6 +2853,44 @@ void main() {
         tester.widget<ChoiceChip>(find.byKey(const ValueKey('routing-live-select:g-media:m2'))).onSelected,
         isNull,
       );
+
+      // The group's card, its rule and the check each say why the group is blocked.
+      String text(Finder finder) => tester.widget<Text>(finder).data!;
+      for (final (reason, words) in const [
+        ('all_members_failed', 'All servers failed health checks'),
+        ('member_unavailable', 'Selected server unavailable'),
+        ('unselected', 'No server is selected'),
+        ('empty_group', 'Group has no servers'),
+        ('no_available_members', 'No available servers'),
+        ('identityChanged', 'Server identity changed'),
+        ('of_a_newer_core', 'No available servers'),
+      ]) {
+        blockedBy = reason;
+        client.clearCache();
+        await pumpPolicy(liveSnap: freshLive(autoState: 'blocked', autoReason: reason));
+        expect(text(find.byKey(const ValueKey('routing-live-blocked:g-auto'))), words);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('routing-policy-rule:r1')),
+            matching: find.text(words),
+          ),
+          findsOneWidget,
+          reason: reason,
+        );
+        expect(text(find.byKey(const Key('routing-check-blocked-reason'))), words);
+      }
+      blockedBy = null;
+      client.clearCache();
+
+      // A group on a lower server says why too, and stays in use.
+      await pumpPolicy(
+        liveSnap: freshLive(autoState: 'degraded', autoReason: 'higher_priority_unavailable'),
+      );
+      expect(
+        text(find.byKey(const ValueKey('routing-live-degraded:g-auto'))),
+        'Higher-priority server is unavailable',
+      );
+      expect(find.byKey(const ValueKey('routing-live-active:g-auto')), findsOneWidget);
 
       // Direct-source warnings: Strict vs Standard distinguishing user rules, profile-owned, and possible loopback re-entry.
       var switched = false;
