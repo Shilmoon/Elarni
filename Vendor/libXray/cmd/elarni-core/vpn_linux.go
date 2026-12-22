@@ -1372,7 +1372,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	// The path generation last sent to the supervisor, which passes it on to the app.
 	var pathSent bool
 	var pathLast uint64
-	if err := xray.StartPolicyControllers(command.Request.PolicyFallback, command.Request.PolicyLatency); err != nil {
+	if err := xray.StartPolicyControllers(command.Request.PolicyFallback, command.Request.PolicyLatency, command.Request.Failover); err != nil {
 		_ = linuxWriteFrame(output, linuxReply{vpnReplyBase: vpnReplyBase{Ready: false, Error: policyErrorCode(err)}})
 		return 1
 	}

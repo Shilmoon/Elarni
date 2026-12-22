@@ -1,6 +1,7 @@
 package libXray
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 
@@ -74,11 +76,46 @@ func Invoke(requestJSON string) (response string) {
 	if len(requestJSON) > maxInvokeJSONBytes {
 		return encodeInvokeResponse(nil, errors.New(invokeJSONSizeLimitMessage("request")))
 	}
-	var request LibXrayInvokeRequest
-	if err := share.DecodeClosedJSON([]byte(requestJSON), &request); err != nil {
-		return encodeInvokeResponse(nil, fmt.Errorf("%w: invalid request", xray.ErrPolicyInvalid))
+	request, err := decodeEnvelope([]byte(requestJSON))
+	if err != nil {
+		return encodeInvokeResponse(nil, err)
 	}
 	return InvokeRequest(request)
+}
+
+// everyValue keeps what each repetition of a name says.
+type everyValue []json.RawMessage
+
+func (values *everyValue) UnmarshalJSON(raw []byte) error {
+	*values = append(*values, slices.Clone(raw))
+	return nil
+}
+
+// decodeEnvelope reads a request closed when it names a policy method, an import or a start with a policy, and as
+// encoding/json does when it names none of them.
+func decodeEnvelope(raw []byte) (LibXrayInvokeRequest, error) {
+	var request LibXrayInvokeRequest
+	if share.DecodeClosedJSON(raw, &request) == nil {
+		return request, nil
+	}
+	refused := fmt.Errorf("%w: invalid request", xray.ErrPolicyInvalid)
+	var said struct{ Method, Payload everyValue }
+	if json.Unmarshal(raw, &said) != nil {
+		return LibXrayInvokeRequest{}, refused
+	}
+	bringsPolicy := slices.ContainsFunc(said.Payload, func(payload json.RawMessage) bool {
+		var start struct{ PolicyManifest json.RawMessage }
+		return json.Unmarshal(payload, &start) == nil && len(start.PolicyManifest) > 0
+	})
+	for _, name := range said.Method {
+		var method LibXrayMethod
+		_ = json.Unmarshal(name, &method)
+		if isStrictPolicyMethod(method) || method == LibXrayMethodImportClientProfiles || method == LibXrayMethodRunXrayFromJson && bringsPolicy {
+			return LibXrayInvokeRequest{}, refused
+		}
+	}
+	request = LibXrayInvokeRequest{}
+	return request, json.Unmarshal(raw, &request)
 }
 
 // InvokeRequest runs a request its caller parsed, within Invoke's size limit.
@@ -689,6 +726,7 @@ func invokeRunXrayFromJSON(apiVersion int, payload json.RawMessage) string {
 	// elarni-core has read the settings of its own process.
 	var request struct {
 		RunXrayFromJSONRequest
+		Failover          json.RawMessage `json:"failover"`
 		MemoryLimitMB     json.RawMessage `json:"memoryLimitMB"`
 		LogLevel          json.RawMessage `json:"logLevel"`
 		StreamMetrics     json.RawMessage `json:"streamMetrics"`
@@ -698,6 +736,12 @@ func invokeRunXrayFromJSON(apiVersion int, payload json.RawMessage) string {
 	}
 	if len(payload) > 0 && share.DecodeClosedJSON(payload, &request) != nil {
 		return encodeInvokeNoDataResponse(fmt.Errorf("%w: invalid runXrayFromJson payload", xray.ErrPolicyInvalid))
+	}
+	var failover *xray.FailoverSpec
+	if len(request.Failover) > 0 {
+		if err := json.Unmarshal(request.Failover, &failover); err != nil {
+			return encodeInvokeNoDataResponse(err)
+		}
 	}
 	hasPolicyManifest := len(request.PolicyManifest) > 0
 	if hasPolicyManifest && apiVersion != 1 {
@@ -719,10 +763,10 @@ func invokeRunXrayFromJSON(apiVersion int, payload json.RawMessage) string {
 	} else {
 		err = xray.RunXrayFromJSON(request.ConfigJSON)
 	}
-	if err == nil && request.Failover != nil {
+	if err == nil && failover != nil {
 		// A selector the core cannot take costs the tunnel nothing but the failover: a line says
 		// why, and the app, which then reads no status, changes servers as it did before.
-		refused := xray.StartFailover(*request.Failover)
+		refused := xray.StartFailover(*failover)
 		if refused != nil && !errors.Is(refused, xray.ErrFailoverNoServer) {
 			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
 				Content: "The core does not change servers by itself: " + refused.Error()})
@@ -736,7 +780,7 @@ func invokeRunXrayFromJSON(apiVersion int, payload json.RawMessage) string {
 		}
 	}
 	if err == nil && hasPolicyManifest {
-		if err = xray.StartPolicyControllers(request.PolicyFallback, request.PolicyLatency); err != nil {
+		if err = xray.StartPolicyControllers(request.PolicyFallback, request.PolicyLatency, failover); err != nil {
 			_ = xray.StopXray()
 		}
 	}
@@ -785,7 +829,7 @@ func invokeReloadRoutingWithPolicy(payload json.RawMessage) string {
 
 // Run is the reload the request asks for.
 func (request ReloadRoutingWithPolicyRequest) Run() (xray.PolicyGroupsSnapshot, error) {
-	if request.ConfigJSON == "" || len(request.PolicyManifest) == 0 || request.ExpectedRevision == nil {
+	if request.ConfigJSON == "" || !bytes.HasPrefix(request.PolicyManifest, []byte("{")) || request.ExpectedRevision == nil {
 		return xray.PolicyGroupsSnapshot{}, fmt.Errorf("%w: reloadRoutingWithPolicy payload missing required fields", xray.ErrPolicyInvalid)
 	}
 	return xray.ReloadRoutingWithPolicy(request.ConfigJSON, request.PolicyManifest, request.Session, *request.ExpectedRevision)

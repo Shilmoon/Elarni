@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -631,6 +632,9 @@ func TestPolicyManifestIntervalAndToleranceValidation(t *testing.T) {
 	} {
 		if _, err := DecodePolicyManifest(makeManifest(valid)); err != nil {
 			t.Fatalf("expected valid manifest %v, got %v", valid, err)
+		}
+		if _, err := DecodePolicyManifest(bytes.Replace(makeManifest(valid), []byte("{"), []byte(`{"requiredRuleSets":[],`), 1)); err != nil {
+			t.Fatalf("expected a valid manifest without required lists, got %v", err)
 		}
 	}
 

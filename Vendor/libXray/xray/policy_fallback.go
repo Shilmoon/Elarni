@@ -1,11 +1,13 @@
 package xray
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common/flightrecorder"
+	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
@@ -277,21 +280,37 @@ func ValidatePolicySpecs(manifest json.RawMessage, specs ...*PolicyFallbackSpec)
 		if err := validatePolicyFallbackSpec(*spec); err != nil {
 			return err
 		}
+		if slices.ContainsFunc(slices.Concat(spec.Targets, spec.Transfers), func(page FailoverTarget) bool { return page.ExpectedStatus != 0 }) {
+			return fmt.Errorf("%w: a group's page has only a URL", ErrPolicyInvalid)
+		}
 	}
 	return nil
 }
 
-// StartPolicyControllers starts the checks the installed automatic groups were given.
-func StartPolicyControllers(fallback, latency *PolicyFallbackSpec) error {
-	if fallback != nil && ActivePolicyHasStrategy(PolicyStrategyFallback) {
-		if err := StartPolicyFallback(*fallback); err != nil {
-			return err
+// StartPolicyControllers starts the checks of the installed automatic groups. Groups that were given no pages of their
+// own are checked with the other strategy's (url-test only) or the failover's; the tunnel runs on if that fails.
+func StartPolicyControllers(fallback, latency *PolicyFallbackSpec, failover *FailoverSpec) error {
+	var inherited *PolicyFallbackSpec
+	if failover != nil && len(failover.Targets) > 0 {
+		inherited = &PolicyFallbackSpec{Targets: failover.Targets, Transfers: failover.Transfers}
+	}
+	start := func(strategy PolicyStrategy, run func(PolicyFallbackSpec) error, own, other *PolicyFallbackSpec) error {
+		spec := cmp.Or(own, other)
+		if spec == nil || !ActivePolicyHasStrategy(strategy) {
+			return nil
 		}
+		err := run(*spec)
+		if err != nil && own == nil {
+			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
+				Content: fmt.Sprintf("The %s groups are not checked: %v", strategy, err)})
+			return nil
+		}
+		return err
 	}
-	if latency != nil && ActivePolicyHasStrategy(PolicyStrategyURLTest) {
-		return StartPolicyLatency(*latency)
+	if err := start(PolicyStrategyFallback, StartPolicyFallback, fallback, inherited); err != nil {
+		return err
 	}
-	return nil
+	return start(PolicyStrategyURLTest, StartPolicyLatency, latency, cmp.Or(fallback, inherited))
 }
 
 func validatePolicyFallbackSpec(spec PolicyFallbackSpec) error {
