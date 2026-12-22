@@ -295,7 +295,6 @@ final class RoutingStore {
       catalog.profiles[index].workingProfile = profileData
       catalog.profiles[index].routeModel = routeData
       catalog.profiles[index].edited = true
-      catalog.profiles[index].enabled = true
       catalog.profiles[index].updatedAt = Date()
     } else {
       previous = nil

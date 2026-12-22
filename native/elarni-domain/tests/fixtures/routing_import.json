@@ -1,0 +1,76 @@
+{
+  "description": "What a repeated routing import keeps, replayed by Flutter, Android and the Mac. Each case imports `profile` with the lists `before`, downloads each list as `downloads` has it, sets `enabled`, then imports `profile` with the lists `after`. The profile must stay `enabled` as it was and keep the downloads of the lists in `kept`. `provider` imports it as a subscription's own profile.",
+  "profile": {
+    "Name": "Import fixture",
+    "RemoteDNSType": "DoU",
+    "RemoteDNSIP": "1.1.1.1",
+    "DomesticDNSType": "DoU",
+    "DomesticDNSIP": "8.8.8.8",
+    "DirectSites": ["full:example.com"]
+  },
+  "downloads": {"ads": ["domain:ads.example"], "work": ["full:work.example"], "gone": ["full:gone.example"]},
+  "cases": [
+    {
+      "name": "the same lists keep their downloads",
+      "provider": false,
+      "enabled": true,
+      "before": [
+        {"id": "ads", "url": "https://lists.example/ads.txt", "destination": "block", "matchMode": "subdomains"},
+        {"id": "work", "url": "https://lists.example/work.txt", "destination": "proxy", "matchMode": "exact"}
+      ],
+      "after": [
+        {"id": "ads", "url": "https://lists.example/ads.txt", "destination": "block", "matchMode": "subdomains"},
+        {"id": "work", "url": "https://lists.example/work.txt", "destination": "proxy", "matchMode": "exact"}
+      ],
+      "kept": ["ads", "work"]
+    },
+    {
+      "name": "a list with a new URL keeps its last download until the new one arrives",
+      "provider": false,
+      "enabled": true,
+      "before": [{"id": "ads", "url": "https://lists.example/ads.txt", "destination": "block", "matchMode": "subdomains"}],
+      "after": [{"id": "ads", "url": "https://mirror.example/ads.txt", "destination": "block", "matchMode": "subdomains"}],
+      "kept": ["ads"]
+    },
+    {
+      "name": "a provider's list with a new URL keeps its last download until the new one arrives",
+      "provider": true,
+      "enabled": true,
+      "before": [{"id": "ads", "url": "https://lists.example/ads.txt", "destination": "block", "matchMode": "subdomains"}],
+      "after": [{"id": "ads", "url": "https://mirror.example/ads.txt", "destination": "block", "matchMode": "subdomains"}],
+      "kept": ["ads"]
+    },
+    {
+      "name": "a list with a new destination or match mode, or a removed one, loses its download",
+      "provider": false,
+      "enabled": true,
+      "before": [
+        {"id": "ads", "url": "https://lists.example/ads.txt", "destination": "block", "matchMode": "subdomains"},
+        {"id": "work", "url": "https://lists.example/work.txt", "destination": "proxy", "matchMode": "exact"},
+        {"id": "gone", "url": "https://lists.example/gone.txt", "destination": "direct", "matchMode": "exact"}
+      ],
+      "after": [
+        {"id": "ads", "url": "https://lists.example/ads.txt", "destination": "direct", "matchMode": "subdomains"},
+        {"id": "work", "url": "https://lists.example/work.txt", "destination": "proxy", "matchMode": "subdomains"},
+        {"id": "new", "url": "https://lists.example/new.txt", "destination": "direct", "matchMode": "exact"}
+      ],
+      "kept": []
+    },
+    {
+      "name": "a profile that is off stays off",
+      "provider": false,
+      "enabled": false,
+      "before": [{"id": "ads", "url": "https://lists.example/ads.txt", "destination": "block", "matchMode": "subdomains"}],
+      "after": [{"id": "ads", "url": "https://lists.example/ads.txt", "destination": "block", "matchMode": "subdomains"}],
+      "kept": ["ads"]
+    },
+    {
+      "name": "a provider's profile that is off stays off",
+      "provider": true,
+      "enabled": false,
+      "before": [],
+      "after": [{"id": "ads", "url": "https://lists.example/ads.txt", "destination": "block", "matchMode": "subdomains"}],
+      "kept": []
+    }
+  ]
+}

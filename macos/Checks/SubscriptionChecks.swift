@@ -1057,6 +1057,53 @@ struct SubscriptionChecks {
       try expect(RefreshSchedule.interval(.nan, default: 3600) == 3600 && RefreshSchedule.interval(.infinity, default: 3600) == 3600,
         "non-finite interval did not fall back")
     }
+    // Flutter (routing_import_contract_test.dart) and Android (RoutingImportContractTest.kt) replay the same cases.
+    try check("a repeated routing import keeps the switch and the downloaded lists") {
+      let fixtureURL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("native/elarni-domain/tests/fixtures/routing_import.json")
+      let fixture = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as! [String: Any]
+      let cases = fixture["cases"] as! [[String: Any]]
+      let downloads = fixture["downloads"] as! [String: [String]]
+      try expect(cases.count == 6, "routing_import fixture: \(cases.count) cases")
+      for (index, entry) in cases.enumerated() {
+        let name = entry["name"] as! String
+        let routes = try RoutingStore(directory: directory.appendingPathComponent("routing-import-\(index)"))
+        @MainActor func importLists(_ key: String) throws {
+          var profile = fixture["profile"] as! [String: Any]
+          profile["ManagedSources"] = entry[key]
+          let content = String(decoding: try JSONSerialization.data(withJSONObject: profile), as: UTF8.self)
+          if entry["provider"] as! Bool { try routes.importProvider(content, subscriptionID: "sub-1") }
+          else { _ = try routes.importContent(content, selectedSubscriptionID: nil) }
+        }
+        @MainActor func stored() throws -> (checkpoint: [String: Any], profile: [String: Any]) {
+          let checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
+          let profiles = checkpoint["profiles"] as! [[String: Any]]
+          try expect(profiles.count == 1, "\(name): \(profiles.count) profiles")
+          return (checkpoint, profiles[0])
+        }
+        try importLists("before")
+        var (checkpoint, profile) = try stored()
+        profile["enabled"] = entry["enabled"]
+        profile["managedSources"] = (profile["managedSources"] as? [[String: Any]] ?? []).map { state -> [String: Any] in
+          var state = state
+          state["domains"] = downloads[(state["source"] as! [String: Any])["id"] as! String]!
+          return state
+        }
+        checkpoint["profiles"] = [profile]
+        try routes.restore(JSONSerialization.data(withJSONObject: checkpoint))
+        try importLists("after")
+        let after = try stored().profile
+        try expect(after["enabled"] as? Bool == entry["enabled"] as? Bool, "\(name): the import switched the profile")
+        var kept = [String: [String]]()
+        for state in after["managedSources"] as? [[String: Any]] ?? [] {
+          let domains = state["domains"] as! [String]
+          if !domains.isEmpty { kept[(state["source"] as! [String: Any])["id"] as! String] = domains }
+        }
+        let want = Dictionary(uniqueKeysWithValues: (entry["kept"] as! [String]).map { ($0, downloads[$0]!) })
+        try expect(kept == want, "\(name): kept \(kept)")
+      }
+    }
     try check("Connect downloads the lists the selected profile never downloaded, unless they wait for approval") {
       let routes = try RoutingStore(directory: directory.appendingPathComponent("managed-missing"))
       try routes.importProvider(#"{"Name":"Managed fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#,
