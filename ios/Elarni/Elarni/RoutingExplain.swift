@@ -1293,7 +1293,7 @@ extension RoutingWords {
     case .groupMember(_, let groupName, let member):
       let memberName = member.label ?? String(localized: "Server")
       return groupName.map { "\($0) · \(memberName)" } ?? memberName
-    case .blocked(let reason, _, let groupName): return blockedReason(reason, groupName: groupName)
+    case .blocked(let reason, _, _): return blocked(reason)
     }
   }
 
@@ -1317,45 +1317,28 @@ extension RoutingWords {
     }
   }
 
-  /// Group-level blocked explanation mapping exact Go wire codes (`Vendor/libXray/xray/policy.go`)
-  /// and Rust explain/unavailable codes (`native/elarni-domain/src/routing_explain.rs`).
-  static func blockedReason(_ reason: String?, groupName: String? = nil) -> String {
+  /// Why a server or a group blocks its traffic, by the exact codes of Go (`Vendor/libXray/xray/policy.go`) and Rust
+  /// (`native/elarni-domain/src/routing_explain.rs`). For a place that already says that it does.
+  static func blockedReason(_ reason: String?) -> String {
     switch reason {
-    case "empty_group":
-      if let groupName, !groupName.isEmpty { return String(localized: "\(groupName) has no servers. Traffic is blocked.") }
-      return String(localized: "Group has no servers. Traffic is blocked.")
-    case "no_available_members":
-      if let groupName, !groupName.isEmpty { return String(localized: "\(groupName) has no available servers. Traffic is blocked.") }
-      return String(localized: "No available servers. Traffic is blocked.")
-    case "all_members_failed":
-      if let groupName, !groupName.isEmpty { return String(localized: "All servers in \(groupName) failed health checks. Traffic is blocked.") }
-      return String(localized: "All servers failed health checks. Traffic is blocked.")
-    case "member_unavailable":
-      return String(localized: "Selected server is no longer available. Traffic is blocked.")
-    case "unselected":
-      if let groupName, !groupName.isEmpty { return String(localized: "No server is selected in \(groupName). Traffic is blocked.") }
-      return String(localized: "No server is selected. Traffic is blocked.")
-    case "higher_priority_unavailable":
-      return degradedReason(reason)
-    case "missing": return String(localized: "Server is missing. Traffic is blocked.")
-    case "identityChanged": return String(localized: "Server identity changed and awaits confirmation. Traffic is blocked.")
-    case "unsupportedChain": return String(localized: "Chained server is unsupported as a routing target. Traffic is blocked.")
-    case "excluded": return String(localized: "Server was excluded during restore. Traffic is blocked.")
-    case "unresolved": return String(localized: "Server address could not be resolved. Traffic is blocked.")
-    case "unprepared": return String(localized: "Server is not prepared for this session. Traffic is blocked.")
-    default:
-      if let groupName, !groupName.isEmpty { return String(localized: "\(groupName) is unavailable. Traffic is blocked.") }
-      return String(localized: "Traffic is blocked.")
+    case "empty_group": String(localized: "Group has no servers")
+    case "no_available_members": String(localized: "No available servers")
+    case "all_members_failed": String(localized: "All servers failed health checks")
+    case "member_unavailable": String(localized: "Selected server unavailable")
+    case "unselected": String(localized: "No server is selected")
+    case "higher_priority_unavailable": degradedReason(reason)
+    default: memberReason(reason ?? "")
     }
   }
+
+  /// The same for a place where nothing else says that the traffic is blocked.
+  static func blocked(_ reason: String?) -> String { "\(groupState("blocked")) · \(blockedReason(reason))" }
 
   /// Group-level non-blocked degraded explanation (traffic still flows via a fallback server).
   static func degradedReason(_ reason: String?) -> String {
     switch reason {
-    case "higher_priority_unavailable":
-      return String(localized: "Higher-priority server is unavailable; using fallback server.")
-    default:
-      return String(localized: "Using a fallback server.")
+    case "higher_priority_unavailable": String(localized: "Higher-priority server is unavailable")
+    default: String(localized: "Using a fallback server")
     }
   }
 

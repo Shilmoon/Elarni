@@ -347,8 +347,7 @@ struct PolicyRuleLane: View {
           .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { width = $0 }
       }
       if rule.target.isBlocked, rule.target.ruleAction != .block {
-        let groupName: String? = if case .group(_, _, let name, _, _, _, _, _, _, _, _, _) = rule.target { name } else { nil }
-        Text(RoutingWords.blockedReason(rule.target.blockedReason, groupName: groupName))
+        Text(RoutingWords.blocked(rule.target.blockedReason))
           .font(.caption).foregroundStyle(AppPalette.danger)
           .fixedSize(horizontal: false, vertical: true)
       }
@@ -407,8 +406,7 @@ struct LivePolicyGroupCard: View {
         VStack(alignment: .leading, spacing: 6) { titleBlock; stateAndCheck }
       }
       if group.isBlockedOrLost {
-        Text(RoutingWords.blockedReason(group.reason ?? (group.strategy == "select" ? "member_unavailable" : "no_available_members"),
-                                        groupName: group.name))
+        Text(RoutingWords.blockedReason(group.reason ?? (group.strategy == "select" ? "member_unavailable" : "no_available_members")))
           .font(.caption).foregroundStyle(AppPalette.danger)
           .fixedSize(horizontal: false, vertical: true)
           .accessibilityIdentifier("routing.liveGroup.\(group.groupId).blocked")

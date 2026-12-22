@@ -584,30 +584,29 @@ final class RoutingExplainTests: XCTestCase {
     XCTAssertEqual(RoutingView.resolveCheckProfile(activeProfileID: "p1", overviewState: cache.policyOverview(key)), .unavailable)
 
     // Finding 6: exact Go wire group codes (`Vendor/libXray/xray/policy.go`) & member failure codes.
-    let genericBlocked = RoutingWords.blockedReason("unknown_code_xyz", groupName: "Media")
-    for (code, needle) in [
-      ("empty_group", "no servers"),
-      ("member_unavailable", "Selected server"),
-      ("no_available_members", "no available servers"),
-      ("all_members_failed", "failed health checks"),
+    let genericBlocked = RoutingWords.blockedReason("unknown_code_xyz")
+    for (code, expected) in [
+      ("empty_group", "Group has no servers"),
+      ("member_unavailable", "Selected server unavailable"),
+      ("no_available_members", "No available servers"),
+      ("all_members_failed", "All servers failed health checks"),
       ("unselected", "No server is selected"),
     ] {
-      let text = RoutingWords.blockedReason(code, groupName: "Media")
-      XCTAssertNotEqual(text, genericBlocked, "wire code \(code) fell through to generic blocked text")
-      XCTAssertTrue(text.localizedCaseInsensitiveContains(needle), "\(code) -> \(text)")
+      XCTAssertEqual(RoutingWords.blockedReason(code), expected)
+      XCTAssertEqual(RoutingWords.blocked(code), "Blocked · \(expected)")
+      XCTAssertNotEqual(expected, genericBlocked, "wire code \(code) fell through to generic blocked text")
     }
 
     // Every shared code has its own words, as a group's reason or as a member's.
     let genericMember = RoutingWords.memberReason("unknown_code_xyz")
     for code in DiagnosticsAllowlists.policyReasonCodes where code != "unavailable" {
-      XCTAssertTrue(RoutingWords.blockedReason(code, groupName: "Media") != genericBlocked || RoutingWords.memberReason(code) != genericMember,
+      XCTAssertTrue(RoutingWords.blockedReason(code) != genericBlocked || RoutingWords.memberReason(code) != genericMember,
         "\(code) has no text")
     }
 
     // `higher_priority_unavailable` is a non-blocked degraded fallback state.
     let degraded = RoutingWords.degradedReason("higher_priority_unavailable")
-    XCTAssertTrue(degraded.localizedCaseInsensitiveContains("fallback"), degraded)
-    XCTAssertFalse(degraded.localizedCaseInsensitiveContains("blocked"), degraded)
+    XCTAssertEqual(degraded, "Higher-priority server is unavailable")
     XCTAssertEqual(RoutingWords.blockedReason("higher_priority_unavailable"), degraded)
 
     // Individual member failure reasons NEVER claim whole-group traffic is blocked.

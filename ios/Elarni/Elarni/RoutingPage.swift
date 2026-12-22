@@ -305,8 +305,7 @@ struct RoutingView: View {
       var lines: [String] = []
       if let decision = data.decision {
         if decision.blocked, decision.target.ruleAction != .block {
-          let groupName: String? = if case .group(_, _, let name, _, _, _, _, _, _, _, _, _) = decision.target { name } else { nil }
-          lines.append(RoutingWords.blockedReason(decision.blockedReason, groupName: groupName))
+          lines.append(RoutingWords.blocked(decision.blockedReason))
         } else if let actual = decision.actualChoice, case .groupMember = actual {
           lines.append(String(localized: "Active server: \(RoutingWords.choiceLabel(actual))."))
         } else if let intended = decision.intendedChoice, case .groupMember = intended {

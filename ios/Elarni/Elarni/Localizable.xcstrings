@@ -106,26 +106,6 @@
         }
       }
     },
-    "%@ has no available servers. Traffic is blocked." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "У группы %@ нет доступных серверов. Трафик заблокирован."
-          }
-        }
-      }
-    },
-    "%@ has no servers. Traffic is blocked." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "В группе %@ нет серверов. Трафик заблокирован."
-          }
-        }
-      }
-    },
     "%@ in %@ also has it, but %@ is checked first." : {
       "localizations" : {
         "en" : {
@@ -178,16 +158,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Профиль «%@» выключен, его правила не действуют."
-          }
-        }
-      }
-    },
-    "%@ is unavailable. Traffic is blocked." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ недоступен. Трафик заблокирован."
           }
         }
       }
@@ -1917,22 +1887,12 @@
         }
       }
     },
-    "All servers failed health checks. Traffic is blocked." : {
+    "All servers failed health checks" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Все серверы не прошли проверку. Трафик заблокирован."
-          }
-        }
-      }
-    },
-    "All servers in %@ failed health checks. Traffic is blocked." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Все серверы в группе %@ не прошли проверку. Трафик заблокирован."
+            "value" : "Все серверы не прошли проверку"
           }
         }
       }
@@ -2631,16 +2591,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Цепочка серверов не поддерживается"
-          }
-        }
-      }
-    },
-    "Chained server is unsupported as a routing target. Traffic is blocked." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Сервер с цепочкой не поддерживается как цель маршрутизации. Трафик заблокирован."
           }
         }
       }
@@ -5260,12 +5210,22 @@
         }
       }
     },
-    "Group has no servers. Traffic is blocked." : {
+    "Group has no servers" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "В группе нет серверов. Трафик заблокирован."
+            "value" : "В группе нет серверов"
+          }
+        }
+      }
+    },
+    "Higher-priority server is unavailable" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Приоритетный сервер недоступен"
           }
         }
       }
@@ -5459,16 +5419,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Скрыть этот сервер?"
-          }
-        }
-      }
-    },
-    "Higher-priority server is unavailable; using fallback server." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Приоритетный сервер недоступен; используется резервный сервер."
           }
         }
       }
@@ -6831,6 +6781,16 @@
         }
       }
     },
+    "No available servers" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нет доступных серверов"
+          }
+        }
+      }
+    },
     "No available servers will remain. Traffic is blocked until repaired." : {
       "localizations" : {
         "ru" : {
@@ -7051,22 +7011,12 @@
         }
       }
     },
-    "No server is selected in %@. Traffic is blocked." : {
+    "No server is selected" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "В группе %@ не выбран сервер. Трафик заблокирован."
-          }
-        }
-      }
-    },
-    "No server is selected. Traffic is blocked." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Сервер не выбран. Трафик заблокирован."
+            "value" : "Сервер не выбран"
           }
         }
       }
@@ -9226,6 +9176,16 @@
         }
       }
     },
+    "Selected server unavailable" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выбранный сервер недоступен"
+          }
+        }
+      }
+    },
     "SOCKS port" : {
       "localizations" : {
         "ru" : {
@@ -9486,16 +9446,6 @@
         }
       }
     },
-    "Selected server is no longer available. Traffic is blocked." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Выбранный сервер больше недоступен. Трафик заблокирован."
-          }
-        }
-      }
-    },
     "Selected server unavailable. Traffic is blocked." : {
       "localizations" : {
         "ru" : {
@@ -9542,16 +9492,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сервер"
-          }
-        }
-      }
-    },
-    "Server address could not be resolved. Traffic is blocked." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Не удалось определить адрес сервера. Трафик заблокирован."
           }
         }
       }
@@ -9666,42 +9606,12 @@
         }
       }
     },
-    "Server identity changed and awaits confirmation. Traffic is blocked." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Идентичность сервера изменилась и ожидает подтверждения. Трафик заблокирован."
-          }
-        }
-      }
-    },
     "Server is missing" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сервер отсутствует"
-          }
-        }
-      }
-    },
-    "Server is missing. Traffic is blocked." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Сервер отсутствует. Трафик заблокирован."
-          }
-        }
-      }
-    },
-    "Server is not prepared for this session. Traffic is blocked." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Сервер не подготовлен для этого сеанса. Трафик заблокирован."
           }
         }
       }
@@ -9783,16 +9693,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сервер недоступен"
-          }
-        }
-      }
-    },
-    "Server was excluded during restore. Traffic is blocked." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Сервер был исключён при восстановлении. Трафик заблокирован."
           }
         }
       }
@@ -11767,16 +11667,6 @@
         }
       }
     },
-    "Traffic is blocked." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Трафик заблокирован."
-          }
-        }
-      }
-    },
     "Transfer check stalled" : {
       "localizations" : {
         "ru" : {
@@ -11966,6 +11856,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сеансы UDP, отклонённые из-за лимита"
+          }
+        }
+      }
+    },
+    "Using a fallback server" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Используется резервный сервер"
           }
         }
       }
@@ -12398,16 +12298,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Использует выбранный вами сервер из группы. Трафик заблокирован, если этот сервер недоступен."
-          }
-        }
-      }
-    },
-    "Using a fallback server." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Используется резервный сервер."
           }
         }
       }
