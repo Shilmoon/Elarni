@@ -189,8 +189,7 @@ func validLinuxRequest(request vpnRequest) error {
 	if err := validateVPNRequestLimits(request); err != nil {
 		return err
 	}
-	hasManifest := len(bytes.TrimSpace(request.PolicyManifest)) > 0 && !bytes.Equal(bytes.TrimSpace(request.PolicyManifest), []byte("null"))
-	if err := validatePolicySpecs(hasManifest, request.PolicyFallback, request.PolicyLatency); err != nil {
+	if err := xray.ValidatePolicySpecs(request.PolicyManifest, request.PolicyFallback, request.PolicyLatency); err != nil {
 		return errors.New(tunnelConfigErrorCode(err))
 	}
 	_, _, err := prepareTunnelConfigWithPolicy(request.Config, request.PolicyManifest, func(raw []byte) ([]byte, error) {
@@ -1180,8 +1179,7 @@ func reloadLinuxTunnel(running *linuxCommand, next linuxCommand) (*xray.PolicyGr
 	if next.Network != running.Network || !sameSession(running.Request, next.Request, strip) {
 		return nil, xray.ErrRestartNeeded
 	}
-	hasManifest := len(bytes.TrimSpace(next.Request.PolicyManifest)) > 0 && !bytes.Equal(bytes.TrimSpace(next.Request.PolicyManifest), []byte("null"))
-	if hasManifest {
+	if xray.HasPolicyManifest(next.Request.PolicyManifest) {
 		if xray.ActivePolicySession() == nil {
 			return nil, xray.ErrRestartNeeded
 		}
@@ -1286,8 +1284,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	if links, read := readLinuxLinks(); followOthers && read {
 		dns.others = linuxOtherVPNLinks(links, network.Name)
 	}
-	hasManifest := len(bytes.TrimSpace(command.Request.PolicyManifest)) > 0 && !bytes.Equal(bytes.TrimSpace(command.Request.PolicyManifest), []byte("null"))
-	if err := validatePolicySpecs(hasManifest, command.Request.PolicyFallback, command.Request.PolicyLatency); err != nil {
+	if err := xray.ValidatePolicySpecs(command.Request.PolicyManifest, command.Request.PolicyFallback, command.Request.PolicyLatency); err != nil {
 		_ = linuxWriteFrame(output, linuxReply{vpnReplyBase: vpnReplyBase{Ready: false, Error: tunnelConfigErrorCode(err)}})
 		return 1
 	}
@@ -1375,7 +1372,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	// The path generation last sent to the supervisor, which passes it on to the app.
 	var pathSent bool
 	var pathLast uint64
-	if err := startPolicyControllers(command.Request.PolicyFallback, command.Request.PolicyLatency, command.Request.Failover); err != nil {
+	if err := xray.StartPolicyControllers(command.Request.PolicyFallback, command.Request.PolicyLatency); err != nil {
 		_ = linuxWriteFrame(output, linuxReply{vpnReplyBase: vpnReplyBase{Ready: false, Error: policyErrorCode(err)}})
 		return 1
 	}

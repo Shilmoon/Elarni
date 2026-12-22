@@ -39,10 +39,7 @@ var ErrPolicyLatencyRunning = errors.New("policy_latency_running")
 
 // PolicyLatencySpec configures the session-owned latency selection controller for all
 // PolicyStrategyURLTest groups installed in the active PolicySession.
-type PolicyLatencySpec struct {
-	Targets   []FailoverTarget `json:"targets"`
-	Transfers []FailoverTarget `json:"transfers,omitempty"`
-}
+type PolicyLatencySpec = PolicyFallbackSpec
 
 type policyLatencyTimings struct {
 	tick           time.Duration
@@ -176,14 +173,6 @@ func StartPolicyLatency(spec PolicyLatencySpec) error {
 	return startPolicyLatency(spec, defaultPolicyLatencyTimings)
 }
 
-// ValidatePolicyLatencySpec validates probe target and transfer URLs before starting a controller.
-func ValidatePolicyLatencySpec(spec PolicyLatencySpec) error {
-	if err := validatePolicyFallbackSpec(PolicyFallbackSpec{Targets: spec.Targets, Transfers: spec.Transfers}); err != nil {
-		return fmt.Errorf("%w: invalid policy latency probe targets", ErrPolicyInvalid)
-	}
-	return nil
-}
-
 func normalizePolicyLatencyTimings(t policyLatencyTimings) policyLatencyTimings {
 	d := defaultPolicyLatencyTimings
 	t.tick = fallbackDurOr(t.tick, d.tick)
@@ -234,7 +223,7 @@ func sortLatencyWinners(winners []latencyProbeOutcome) {
 }
 
 func startPolicyLatency(spec PolicyLatencySpec, timings policyLatencyTimings) error {
-	if err := ValidatePolicyLatencySpec(spec); err != nil {
+	if err := validatePolicyFallbackSpec(spec); err != nil {
 		return err
 	}
 	timings = normalizePolicyLatencyTimings(timings)

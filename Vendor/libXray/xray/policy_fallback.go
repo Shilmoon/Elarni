@@ -2,6 +2,7 @@ package xray
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -264,9 +265,33 @@ func ActivePolicyHasStrategy(strategy PolicyStrategy) bool {
 	return false
 }
 
-// ValidatePolicyFallbackSpec validates probe target and transfer URLs before starting a controller.
-func ValidatePolicyFallbackSpec(spec PolicyFallbackSpec) error {
-	return validatePolicyFallbackSpec(spec)
+// ValidatePolicySpecs checks what a start brings to check its automatic groups with: nothing without a policy.
+func ValidatePolicySpecs(manifest json.RawMessage, specs ...*PolicyFallbackSpec) error {
+	for _, spec := range specs {
+		if spec == nil {
+			continue
+		}
+		if !HasPolicyManifest(manifest) {
+			return fmt.Errorf("%w: group checks without a policy", ErrPolicyInvalid)
+		}
+		if err := validatePolicyFallbackSpec(*spec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// StartPolicyControllers starts the checks the installed automatic groups were given.
+func StartPolicyControllers(fallback, latency *PolicyFallbackSpec) error {
+	if fallback != nil && ActivePolicyHasStrategy(PolicyStrategyFallback) {
+		if err := StartPolicyFallback(*fallback); err != nil {
+			return err
+		}
+	}
+	if latency != nil && ActivePolicyHasStrategy(PolicyStrategyURLTest) {
+		return StartPolicyLatency(*latency)
+	}
+	return nil
 }
 
 func validatePolicyFallbackSpec(spec PolicyFallbackSpec) error {

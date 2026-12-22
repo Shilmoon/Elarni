@@ -13,15 +13,8 @@ import (
 // DecodeEmptyPayload accepts an absent, null or empty-object payload of a method without arguments.
 func DecodeEmptyPayload(payload json.RawMessage, method string) error {
 	trimmed := bytes.TrimSpace(payload)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || share.DecodeClosedJSON(trimmed, &struct{}{}) == nil {
 		return nil
-	}
-	if len(trimmed) <= 1024 {
-		if val, err := share.DecodeStrictJSONNumbers(trimmed); err != nil {
-			return fmt.Errorf("%w: invalid JSON payload", ErrPolicyInvalid)
-		} else if obj, ok := val.(map[string]any); ok && len(obj) == 0 {
-			return nil
-		}
 	}
 	return fmt.Errorf("%w: %s accepts no payload fields", ErrPolicyInvalid, method)
 }

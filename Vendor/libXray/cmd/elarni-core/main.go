@@ -15,17 +15,14 @@ import (
 	"os"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	libxray "github.com/xtls/libxray"
 	libdns "github.com/xtls/libxray/dns"
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/xray"
-	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/transport/internet"
 )
@@ -876,15 +873,14 @@ func prepareTunnelConfigWithPolicy(
 	manifestRaw json.RawMessage,
 	transform func([]byte) ([]byte, error),
 ) ([]byte, json.RawMessage, error) {
-	trimmed := bytes.TrimSpace(manifestRaw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	if !xray.HasPolicyManifest(manifestRaw) {
 		if marked, err := xray.HasPolicyMarker(rawConfig); err != nil || marked {
 			return nil, nil, xray.ErrPolicyManifestRequired
 		}
 		rewritten, err := transform([]byte(rawConfig))
 		return rewritten, nil, err
 	}
-	manifest, err := xray.DecodePolicyManifest(trimmed)
+	manifest, err := xray.DecodePolicyManifest(manifestRaw)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -912,56 +908,6 @@ func prepareTunnelConfigWithPolicy(
 	return rewritten, reboundRaw, nil
 }
 
-func validatePolicySpecs(hasManifest bool, fb *xray.PolicyFallbackSpec, lt *xray.PolicyLatencySpec) error {
-	if fb != nil {
-		if !hasManifest {
-			return xray.ErrPolicyInvalid
-		}
-		if err := xray.ValidatePolicyFallbackSpec(*fb); err != nil {
-			return err
-		}
-	}
-	if lt != nil {
-		if !hasManifest {
-			return xray.ErrPolicyInvalid
-		}
-		if err := xray.ValidatePolicyLatencySpec(*lt); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func startPolicyControllers(fb *xray.PolicyFallbackSpec, lt *xray.PolicyLatencySpec, failover *xray.FailoverSpec) error {
-	if xray.ActivePolicyHasStrategy(xray.PolicyStrategyFallback) {
-		if fb != nil {
-			if err := xray.StartPolicyFallback(*fb); err != nil {
-				return err
-			}
-		} else if failover != nil && len(failover.Targets) > 0 {
-			if err := xray.StartPolicyFallback(xray.PolicyFallbackSpec{Targets: failover.Targets, Transfers: failover.Transfers}); err != nil {
-				log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: "Ordered policy fallback could not start: " + err.Error()})
-			}
-		}
-	}
-	if xray.ActivePolicyHasStrategy(xray.PolicyStrategyURLTest) {
-		if lt != nil {
-			if err := xray.StartPolicyLatency(*lt); err != nil {
-				return err
-			}
-		} else if fb != nil && len(fb.Targets) > 0 {
-			if err := xray.StartPolicyLatency(xray.PolicyLatencySpec{Targets: fb.Targets, Transfers: fb.Transfers}); err != nil {
-				log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: "Latency policy selection could not start: " + err.Error()})
-			}
-		} else if failover != nil && len(failover.Targets) > 0 {
-			if err := xray.StartPolicyLatency(xray.PolicyLatencySpec{Targets: failover.Targets, Transfers: failover.Transfers}); err != nil {
-				log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: "Latency policy selection could not start: " + err.Error()})
-			}
-		}
-	}
-	return nil
-}
-
 func validatePolicyConfigRequest(method string, payload json.RawMessage) (any, error, bool) {
 	if method != "validateConfig" {
 		return nil, nil, false
@@ -976,14 +922,13 @@ func validatePolicyConfigRequest(method string, payload json.RawMessage) (any, e
 	if decoder.Decode(&probe) != nil {
 		return nil, nil, false
 	}
-	trimmed := bytes.TrimSpace(probe.PolicyManifest)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	if !xray.HasPolicyManifest(probe.PolicyManifest) {
 		return nil, nil, false
 	}
 	if probe.ConfigJSON == "" {
 		return nil, errors.New("invalid_configuration"), true
 	}
-	manifest, err := xray.DecodePolicyManifest(trimmed)
+	manifest, err := xray.DecodePolicyManifest(probe.PolicyManifest)
 	if err != nil {
 		return nil, errors.New(policyErrorCode(err)), true
 	}
@@ -999,131 +944,23 @@ func validatePolicyConfigRequest(method string, payload json.RawMessage) (any, e
 	return map[string]bool{"valid": true}, nil, true
 }
 
-func parseStrictUint64Number(val any) (uint64, bool) {
-	num, ok := val.(json.Number)
-	if !ok {
-		return 0, false
+// checkAssetRevision refuses a reload whose geofiles are not the ones the running core was started with.
+func checkAssetRevision(revision string) error {
+	if revision != "" && !assetRevision.MatchString(revision) {
+		return xray.ErrPolicyInvalid
 	}
-	s := num.String()
-	if s == "" || strings.ContainsAny(s, ".-+eE") {
-		return 0, false
+	if revision != "" && proxyAssetRevision != "" && revision != proxyAssetRevision {
+		return xray.ErrRestartNeeded
 	}
-	v, err := strconv.ParseUint(s, 10, 64)
-	return v, err == nil
-}
-
-type reloadPolicyRequest struct {
-	ConfigJSON       string
-	PolicyManifest   json.RawMessage
-	Session          string
-	ExpectedRevision uint64
-}
-
-func decodeReloadPolicyPayload(payload json.RawMessage) (reloadPolicyRequest, error) {
-	var out reloadPolicyRequest
-	trimmed := bytes.TrimSpace(payload)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return out, xray.ErrPolicyInvalid
-	}
-	val, err := share.DecodeStrictJSONNumbers(trimmed)
-	if err != nil {
-		return out, xray.ErrPolicyInvalid
-	}
-	obj, ok := val.(map[string]any)
-	if !ok {
-		return out, xray.ErrPolicyInvalid
-	}
-	for k := range obj {
-		switch k {
-		case "configJSON", "policyManifest", "session", "expectedRevision", "assetRevision":
-		default:
-			return out, xray.ErrPolicyInvalid
-		}
-	}
-	cfg, ok := obj["configJSON"].(string)
-	if !ok || cfg == "" {
-		return out, xray.ErrPolicyInvalid
-	}
-	session, ok := obj["session"].(string)
-	if !ok || session == "" || len(session) > 128 || strings.IndexFunc(session, unicode.IsControl) >= 0 {
-		return out, xray.ErrPolicyInvalid
-	}
-	rev, ok := parseStrictUint64Number(obj["expectedRevision"])
-	if !ok {
-		return out, xray.ErrPolicyInvalid
-	}
-	if ar, has := obj["assetRevision"]; has && ar != nil {
-		s, ok := ar.(string)
-		if !ok || (s != "" && !assetRevision.MatchString(s)) {
-			return out, xray.ErrPolicyInvalid
-		}
-		if s != "" && proxyAssetRevision != "" && s != proxyAssetRevision {
-			return out, xray.ErrRestartNeeded
-		}
-	}
-	var rawFields map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &rawFields); err != nil {
-		return out, xray.ErrPolicyInvalid
-	}
-	manifestRaw := bytes.TrimSpace(rawFields["policyManifest"])
-	if len(manifestRaw) == 0 || manifestRaw[0] != '{' {
-		return out, xray.ErrPolicyInvalid
-	}
-	if len(manifestRaw) > xray.MaxPolicyManifestBytes {
-		return out, xray.ErrPolicyManifestOversized
-	}
-	return reloadPolicyRequest{
-		ConfigJSON:       cfg,
-		PolicyManifest:   manifestRaw,
-		Session:          session,
-		ExpectedRevision: rev,
-	}, nil
-}
-
-func decodeReadConnectionsPayload(payload json.RawMessage) (libxray.ReadConnectionsRequest, error) {
-	var out libxray.ReadConnectionsRequest
-	trimmed := bytes.TrimSpace(payload)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return out, nil
-	}
-	if len(trimmed) > 1024 {
-		return out, xray.ErrPolicyInvalid
-	}
-	val, err := share.DecodeStrictJSONNumbers(trimmed)
-	if err != nil {
-		return out, xray.ErrPolicyInvalid
-	}
-	obj, ok := val.(map[string]any)
-	if !ok {
-		return out, xray.ErrPolicyInvalid
-	}
-	for k, v := range obj {
-		switch k {
-		case "epoch":
-			n, ok := parseStrictUint64Number(v)
-			if !ok || n > 1<<62 {
-				return out, xray.ErrPolicyInvalid
-			}
-			out.Epoch = int64(n)
-		case "after":
-			n, ok := parseStrictUint64Number(v)
-			if !ok {
-				return out, xray.ErrPolicyInvalid
-			}
-			out.After = n
-		default:
-			return out, xray.ErrPolicyInvalid
-		}
-	}
-	return out, nil
+	return nil
 }
 
 func handleLocalSessionControl(method string, payload json.RawMessage) (any, error, bool) {
 	switch method {
 	case "readConnections":
-		req, err := decodeReadConnectionsPayload(payload)
-		if err != nil {
-			return nil, err, true
+		var req libxray.ReadConnectionsRequest
+		if len(payload) > 0 && string(payload) != "null" && share.DecodeClosedJSON(payload, &req) != nil || req.Epoch < 0 {
+			return nil, xray.ErrPolicyInvalid, true
 		}
 		if !xray.GetXrayState() {
 			return &xray.ConnectionsResult{}, nil, true
@@ -1143,43 +980,32 @@ func handleLocalSessionControl(method string, payload json.RawMessage) (any, err
 		}
 		return &libxray.ReadFailoverResponse{Running: true, Status: &status}, nil, true
 	case "reloadRouting":
-		trimmed := bytes.TrimSpace(payload)
-		val, err := share.DecodeStrictJSONNumbers(trimmed)
-		if err != nil {
+		var req struct {
+			ConfigJSON    string `json:"configJSON"`
+			AssetRevision string `json:"assetRevision"`
+		}
+		if share.DecodeClosedJSON(payload, &req) != nil || req.ConfigJSON == "" {
 			return nil, xray.ErrPolicyInvalid, true
 		}
-		obj, ok := val.(map[string]any)
-		if !ok {
-			return nil, xray.ErrPolicyInvalid, true
+		if err := checkAssetRevision(req.AssetRevision); err != nil {
+			return nil, err, true
 		}
-		for k := range obj {
-			if k != "configJSON" && k != "assetRevision" {
-				return nil, xray.ErrPolicyInvalid, true
-			}
-		}
-		if ar, has := obj["assetRevision"]; has && ar != nil {
-			s, ok := ar.(string)
-			if !ok || (s != "" && !assetRevision.MatchString(s)) {
-				return nil, xray.ErrPolicyInvalid, true
-			}
-			if s != "" && proxyAssetRevision != "" && s != proxyAssetRevision {
-				return nil, xray.ErrRestartNeeded, true
-			}
-		}
-		cfg, ok := obj["configJSON"].(string)
-		if !ok || cfg == "" {
-			return nil, xray.ErrPolicyInvalid, true
-		}
-		if err := xray.ReloadRouting(cfg); err != nil {
+		if err := xray.ReloadRouting(req.ConfigJSON); err != nil {
 			return nil, err, true
 		}
 		return map[string]any{}, nil, true
 	case "reloadRoutingWithPolicy":
-		req, err := decodeReloadPolicyPayload(payload)
-		if err != nil {
+		var req struct {
+			libxray.ReloadRoutingWithPolicyRequest
+			AssetRevision string `json:"assetRevision"`
+		}
+		if share.DecodeClosedJSON(payload, &req) != nil {
+			return nil, xray.ErrPolicyInvalid, true
+		}
+		if err := checkAssetRevision(req.AssetRevision); err != nil {
 			return nil, err, true
 		}
-		snap, err := xray.ReloadRoutingWithPolicy(req.ConfigJSON, req.PolicyManifest, req.Session, req.ExpectedRevision)
+		snap, err := req.Run()
 		if err != nil {
 			return nil, err, true
 		}

@@ -1,7 +1,6 @@
 package xray
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -11,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -237,10 +235,10 @@ type PolicySelectRequest struct {
 
 // PolicyCheckRequest asks for an immediate check of one installed fallback or url-test group.
 type PolicyCheckRequest struct {
-	Session                 string
-	Revision                uint64
-	ExpectedGroupGeneration uint64
-	Group                   int
+	Session                 string `json:"session"`
+	Revision                uint64 `json:"revision"`
+	ExpectedGroupGeneration uint64 `json:"expectedGroupGeneration"`
+	Group                   int    `json:"group"`
 }
 
 // PolicyStrategy is a managed policy group's selection strategy.
@@ -714,266 +712,42 @@ func newPolicySessionWithID(sessionID string, manifest *PolicyManifest, replay *
 	}
 }
 
+// decodeClosed reads a JSON request of ours that holds every required field and nothing else (share.DecodeExactJSON).
+// Its error names nothing the caller sent.
+func decodeClosed(raw json.RawMessage, limit int, name string, out any) error {
+	if len(raw) > limit {
+		return fmt.Errorf("%w: %s exceeds %d bytes", ErrPolicyInvalid, name, limit)
+	}
+	if share.DecodeExactJSON(raw, out) != nil {
+		return fmt.Errorf("%w: invalid %s", ErrPolicyInvalid, name)
+	}
+	return nil
+}
+
+// HasPolicyManifest says whether a request brings a policy.
+func HasPolicyManifest(raw json.RawMessage) bool {
+	return len(raw) > 0 && string(raw) != "null"
+}
+
 // DecodePolicyManifest strictly decodes and structurally validates a closed PolicyManifest v1.
 func DecodePolicyManifest(raw json.RawMessage) (*PolicyManifest, error) {
 	if len(raw) > MaxPolicyManifestBytes {
 		return nil, fmt.Errorf("%w: %w: manifest exceeds %d bytes", ErrPolicyInvalid, ErrPolicyManifestOversized, MaxPolicyManifestBytes)
 	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil, fmt.Errorf("%w: policyManifest must be a JSON object", ErrPolicyInvalid)
+	var head struct {
+		Version int `json:"version"`
 	}
-	rootVal, err := share.DecodeStrictJSONNumbers(trimmed)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrPolicyInvalid, err)
+	if json.Unmarshal(raw, &head) == nil && head.Version != PolicyManifestVersion {
+		return nil, fmt.Errorf("%w: %w: unsupported version %d", ErrPolicyInvalid, ErrPolicyManifestVersion, head.Version)
 	}
-	root, ok := rootVal.(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("%w: policyManifest must be a JSON object", ErrPolicyInvalid)
-	}
-	verRaw, hasVersion := root["version"]
-	if !hasVersion {
-		return nil, fmt.Errorf("%w: missing required field version", ErrPolicyInvalid)
-	}
-	ver, err := strictNonNegInt(verRaw, "version")
-	if err != nil {
-		return nil, err
-	}
-	if ver != PolicyManifestVersion {
-		return nil, fmt.Errorf("%w: %w: unsupported version %d", ErrPolicyInvalid, ErrPolicyManifestVersion, ver)
-	}
-	if err := checkClosedKeys(root,
-		[]string{"version", "revision", "configDigest", "blockTag", "requiresDefaultProxy", "groups", "rules", "owners"},
-		[]string{"requiredRuleSets"}, "policyManifest"); err != nil {
-		return nil, err
-	}
-	manifest := PolicyManifest{Version: ver}
-	if manifest.Revision, err = strictUint64(root["revision"], "revision"); err != nil {
-		return nil, err
-	}
-	digest, err := strictNonEmptyString(root["configDigest"], "configDigest")
-	if err != nil {
-		return nil, err
-	}
-	if !isLowerHexSHA256(digest) {
-		return nil, fmt.Errorf("%w: configDigest must be 64 lowercase hex characters", ErrPolicyInvalid)
-	}
-	manifest.ConfigDigest = digest
-	if manifest.BlockTag, err = strictValidTag(root["blockTag"], "blockTag"); err != nil {
-		return nil, err
-	}
-	if reqProxy, ok := root["requiresDefaultProxy"].(bool); ok {
-		manifest.RequiresDefaultProxy = reqProxy
-	} else {
-		return nil, fmt.Errorf("%w: requiresDefaultProxy must be a boolean", ErrPolicyInvalid)
-	}
-	if rawSets, ok := root["requiredRuleSets"]; ok {
-		sets, err := strictStringSlice(rawSets, "requiredRuleSets", maxPolicyRequiredRuleSets)
-		if err != nil {
-			return nil, err
-		}
-		seen := make(map[string]struct{}, len(sets))
-		for _, name := range sets {
-			if _, dup := seen[name]; dup {
-				return nil, fmt.Errorf("%w: duplicate requiredRuleSets entry %q", ErrPolicyInvalid, name)
-			}
-			seen[name] = struct{}{}
-		}
-		manifest.RequiredRuleSets = sets
-	}
-	if manifest.Groups, err = decodePolicyGroups(root["groups"]); err != nil {
-		return nil, err
-	}
-	if manifest.Rules, err = decodePolicyRules(root["rules"]); err != nil {
-		return nil, err
-	}
-	if manifest.Owners, err = decodePolicyOwners(root["owners"]); err != nil {
+	var manifest PolicyManifest
+	if err := decodeClosed(raw, MaxPolicyManifestBytes, "policyManifest", &manifest); err != nil {
 		return nil, err
 	}
 	if err := validatePolicyManifestStructure(&manifest); err != nil {
 		return nil, err
 	}
 	return &manifest, nil
-}
-
-func decodePolicyGroups(val any) ([]PolicyGroup, error) {
-	items, ok := val.([]any)
-	if !ok {
-		return nil, fmt.Errorf("%w: groups must be an array", ErrPolicyInvalid)
-	}
-	if len(items) > maxPolicyGroups {
-		return nil, fmt.Errorf("%w: groups count %d exceeds limit %d", ErrPolicyInvalid, len(items), maxPolicyGroups)
-	}
-	groups := make([]PolicyGroup, len(items))
-	for i, item := range items {
-		obj, ok := item.(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("%w: groups[%d] must be an object", ErrPolicyInvalid, i)
-		}
-		if err := checkClosedKeys(obj, []string{"slot", "balancer", "strategy", "members"}, []string{"selected", "intervalSeconds", "toleranceMs"}, "policy group"); err != nil {
-			return nil, err
-		}
-		var (
-			g   PolicyGroup
-			err error
-		)
-		if g.Slot, err = strictNonNegInt(obj["slot"], "groups.slot"); err != nil {
-			return nil, err
-		}
-		if g.Balancer, err = strictValidTag(obj["balancer"], "groups.balancer"); err != nil {
-			return nil, err
-		}
-		strat, err := strictNonEmptyString(obj["strategy"], "groups.strategy")
-		if err != nil {
-			return nil, err
-		}
-		switch PolicyStrategy(strat) {
-		case PolicyStrategySelect, PolicyStrategyFallback, PolicyStrategyURLTest:
-			g.Strategy = PolicyStrategy(strat)
-		default:
-			return nil, fmt.Errorf("%w: unsupported group strategy %q", ErrPolicyInvalid, strat)
-		}
-		if g.Members, err = decodePolicyMembers(obj["members"]); err != nil {
-			return nil, err
-		}
-		if selRaw, ok := obj["selected"]; ok {
-			if selRaw == nil {
-				return nil, fmt.Errorf("%w: groups.selected must be omitted when unset, not null", ErrPolicyInvalid)
-			}
-			n, err := strictNonNegInt(selRaw, "groups.selected")
-			if err != nil {
-				return nil, err
-			}
-			g.Selected = &n
-		}
-		if intervalRaw, ok := obj["intervalSeconds"]; ok {
-			if intervalRaw == nil {
-				return nil, fmt.Errorf("%w: groups.intervalSeconds must be omitted when unset, not null", ErrPolicyInvalid)
-			}
-			n, err := strictNonNegInt(intervalRaw, "groups.intervalSeconds")
-			if err != nil {
-				return nil, err
-			}
-			g.IntervalSeconds = &n
-		}
-		if tolRaw, ok := obj["toleranceMs"]; ok {
-			if tolRaw == nil {
-				return nil, fmt.Errorf("%w: groups.toleranceMs must be omitted when unset, not null", ErrPolicyInvalid)
-			}
-			n, err := strictNonNegInt(tolRaw, "groups.toleranceMs")
-			if err != nil {
-				return nil, err
-			}
-			g.ToleranceMs = &n
-		}
-		groups[i] = g
-	}
-	return groups, nil
-}
-
-func decodePolicyMembers(val any) ([]PolicyMember, error) {
-	items, ok := val.([]any)
-	if !ok {
-		return nil, fmt.Errorf("%w: members must be an array", ErrPolicyInvalid)
-	}
-	if len(items) > maxPolicyMembersPerGroup {
-		return nil, fmt.Errorf("%w: members count %d exceeds limit %d", ErrPolicyInvalid, len(items), maxPolicyMembersPerGroup)
-	}
-	members := make([]PolicyMember, len(items))
-	for i, item := range items {
-		obj, ok := item.(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("%w: members[%d] must be an object", ErrPolicyInvalid, i)
-		}
-		if err := checkClosedKeys(obj, []string{"slot", "tag", "prepared"}, nil, "policy member"); err != nil {
-			return nil, err
-		}
-		slot, err := strictNonNegInt(obj["slot"], "members.slot")
-		if err != nil {
-			return nil, err
-		}
-		tag, err := strictValidTag(obj["tag"], "members.tag")
-		if err != nil {
-			return nil, err
-		}
-		prepared, ok := obj["prepared"].(bool)
-		if !ok {
-			return nil, fmt.Errorf("%w: members.prepared must be a boolean", ErrPolicyInvalid)
-		}
-		members[i] = PolicyMember{Slot: slot, Tag: tag, Prepared: prepared}
-	}
-	return members, nil
-}
-
-func decodePolicyRules(val any) ([]PolicyRule, error) {
-	items, ok := val.([]any)
-	if !ok {
-		return nil, fmt.Errorf("%w: rules must be an array", ErrPolicyInvalid)
-	}
-	if len(items) > maxPolicyRules {
-		return nil, fmt.Errorf("%w: rules count %d exceeds limit %d", ErrPolicyInvalid, len(items), maxPolicyRules)
-	}
-	rules := make([]PolicyRule, len(items))
-	for i, item := range items {
-		obj, ok := item.(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("%w: rules[%d] must be an object", ErrPolicyInvalid, i)
-		}
-		if err := checkClosedKeys(obj, []string{"slot", "tags", "group"}, nil, "policy rule"); err != nil {
-			return nil, err
-		}
-		slot, err := strictNonNegInt(obj["slot"], "rules.slot")
-		if err != nil {
-			return nil, err
-		}
-		tags, err := strictStringSlice(obj["tags"], "rules.tags", maxPolicyRules)
-		if err != nil {
-			return nil, err
-		}
-		if len(tags) == 0 {
-			return nil, fmt.Errorf("%w: rules[%d].tags must not be empty", ErrPolicyInvalid, i)
-		}
-		group, err := strictNonNegInt(obj["group"], "rules.group")
-		if err != nil {
-			return nil, err
-		}
-		rules[i] = PolicyRule{Slot: slot, Tags: tags, Group: group}
-	}
-	return rules, nil
-}
-
-func decodePolicyOwners(val any) ([]PolicyOwner, error) {
-	items, ok := val.([]any)
-	if !ok {
-		return nil, fmt.Errorf("%w: owners must be an array", ErrPolicyInvalid)
-	}
-	if len(items) > maxPolicyOwners {
-		return nil, fmt.Errorf("%w: owners count %d exceeds limit %d", ErrPolicyInvalid, len(items), maxPolicyOwners)
-	}
-	owners := make([]PolicyOwner, len(items))
-	for i, item := range items {
-		obj, ok := item.(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("%w: owners[%d] must be an object", ErrPolicyInvalid, i)
-		}
-		if err := checkClosedKeys(obj, []string{"tag", "group", "member"}, nil, "policy owner"); err != nil {
-			return nil, err
-		}
-		tag, err := strictValidTag(obj["tag"], "owners.tag")
-		if err != nil {
-			return nil, err
-		}
-		group, err := strictNonNegInt(obj["group"], "owners.group")
-		if err != nil {
-			return nil, err
-		}
-		member, err := strictNonNegInt(obj["member"], "owners.member")
-		if err != nil {
-			return nil, err
-		}
-		owners[i] = PolicyOwner{Tag: tag, Group: group, Member: member}
-	}
-	return owners, nil
 }
 
 func validatePolicyManifestStructure(m *PolicyManifest) error {
@@ -983,8 +757,22 @@ func validatePolicyManifestStructure(m *PolicyManifest) error {
 	if !isValidPolicyOwnedTag(m.BlockTag) {
 		return fmt.Errorf("%w: blockTag %q must use the reserved %q namespace", ErrPolicyInvalid, m.BlockTag, policyManagedPrefix)
 	}
+	if len(m.Groups) > maxPolicyGroups || len(m.Rules) > maxPolicyRules || len(m.Owners) > maxPolicyOwners || len(m.RequiredRuleSets) > maxPolicyRequiredRuleSets {
+		return fmt.Errorf("%w: policyManifest exceeds its limits", ErrPolicyInvalid)
+	}
+	for i, name := range m.RequiredRuleSets {
+		if !isPlainText(name) || slices.Contains(m.RequiredRuleSets[:i], name) {
+			return fmt.Errorf("%w: invalid requiredRuleSets entry %q", ErrPolicyInvalid, name)
+		}
+	}
 	balancers := make(map[string]struct{}, len(m.Groups))
 	for i, g := range m.Groups {
+		if !slices.Contains([]PolicyStrategy{PolicyStrategySelect, PolicyStrategyFallback, PolicyStrategyURLTest}, g.Strategy) {
+			return fmt.Errorf("%w: unsupported group strategy %q", ErrPolicyInvalid, g.Strategy)
+		}
+		if len(g.Members) > maxPolicyMembersPerGroup {
+			return fmt.Errorf("%w: members count %d exceeds limit %d", ErrPolicyInvalid, len(g.Members), maxPolicyMembersPerGroup)
+		}
 		if g.Slot != i {
 			return fmt.Errorf("%w: group slot %d must be contiguous at index %d", ErrPolicyInvalid, g.Slot, i)
 		}
@@ -1046,9 +834,12 @@ func validatePolicyManifestStructure(m *PolicyManifest) error {
 		if r.Group < 0 || r.Group >= len(m.Groups) {
 			return fmt.Errorf("%w: rule %d references out-of-bounds group %d", ErrPolicyInvalid, r.Slot, r.Group)
 		}
+		if len(r.Tags) == 0 || len(r.Tags) > maxPolicyRules {
+			return fmt.Errorf("%w: rule %d has %d tags", ErrPolicyInvalid, r.Slot, len(r.Tags))
+		}
 		for _, tag := range r.Tags {
-			if _, dup := seenRuleTags[tag]; dup {
-				return fmt.Errorf("%w: duplicate rule tag %q", ErrPolicyInvalid, tag)
+			if _, dup := seenRuleTags[tag]; dup || !isPlainText(tag) {
+				return fmt.Errorf("%w: invalid or duplicate rule tag %q", ErrPolicyInvalid, tag)
 			}
 			seenRuleTags[tag] = struct{}{}
 		}
@@ -1504,43 +1295,22 @@ func xraySelectorMatches(tag, selector string) bool {
 }
 
 func validatePolicyMarker(val any, manifest *PolicyManifest) error {
-	if b, ok := val.(bool); ok {
-		if !b {
-			return fmt.Errorf("%w: %s marker must be true", ErrPolicyInvalid, policyMarkerKey)
-		}
+	if enabled, ok := val.(bool); ok && enabled {
 		return nil
 	}
-	obj, ok := val.(map[string]any)
-	if !ok {
-		return fmt.Errorf("%w: %s marker must be true or an object", ErrPolicyInvalid, policyMarkerKey)
+	want := map[string]any{
+		"version":  json.Number(strconv.Itoa(manifest.Version)),
+		"revision": json.Number(strconv.FormatUint(manifest.Revision, 10)),
+		"blockTag": manifest.BlockTag,
 	}
-	if err := checkClosedKeys(obj, []string{"version"}, []string{"revision", "blockTag"}, policyMarkerKey+" marker"); err != nil {
-		return err
+	marker, _ := val.(map[string]any)
+	valid := marker["version"] != nil
+	for key, value := range marker {
+		expected, known := want[key]
+		valid = valid && known && value == expected
 	}
-	n, err := strictNonNegInt(obj["version"], policyMarkerKey+".version")
-	if err != nil {
-		return err
-	}
-	if n != manifest.Version {
-		return fmt.Errorf("%w: %s version %d does not match manifest version %d", ErrPolicyInvalid, policyMarkerKey, n, manifest.Version)
-	}
-	if v, ok := obj["revision"]; ok {
-		n, err := strictUint64(v, policyMarkerKey+".revision")
-		if err != nil {
-			return err
-		}
-		if n != manifest.Revision {
-			return fmt.Errorf("%w: %s revision %d does not match manifest revision %d", ErrPolicyInvalid, policyMarkerKey, n, manifest.Revision)
-		}
-	}
-	if v, ok := obj["blockTag"]; ok {
-		s, err := strictValidTag(v, policyMarkerKey+".blockTag")
-		if err != nil {
-			return err
-		}
-		if s != manifest.BlockTag {
-			return fmt.Errorf("%w: %s blockTag %q does not match manifest blockTag %q", ErrPolicyInvalid, policyMarkerKey, s, manifest.BlockTag)
-		}
+	if !valid {
+		return fmt.Errorf("%w: %s marker does not match the manifest", ErrPolicyInvalid, policyMarkerKey)
 	}
 	return nil
 }
@@ -1688,72 +1458,27 @@ func isUsablePolicyMemberHandler(h outbound.Handler) bool {
 	return h != nil && !isForbiddenPolicyMemberHandler(h)
 }
 
-// decodePolicyCommand strictly decodes a closed live command with the session and the group it is for.
-func decodePolicyCommand(raw json.RawMessage, method string, fields ...string) (map[string]any, PolicyCheckRequest, error) {
-	var guard PolicyCheckRequest
-	if len(raw) > maxPolicySelectPayloadBytes {
-		return nil, guard, fmt.Errorf("%w: %s payload exceeds %d bytes", ErrPolicyInvalid, method, maxPolicySelectPayloadBytes)
-	}
-	val, err := share.DecodeStrictJSONNumbers(bytes.TrimSpace(raw))
-	if err != nil {
-		return nil, guard, fmt.Errorf("%w: %v", ErrPolicyInvalid, err)
-	}
-	root, ok := val.(map[string]any)
-	if !ok {
-		return nil, guard, fmt.Errorf("%w: %s payload must be a JSON object", ErrPolicyInvalid, method)
-	}
-	if err := checkClosedKeys(root, append(fields, "session", "revision", "expectedGroupGeneration", "group"), nil, method); err != nil {
-		return nil, guard, err
-	}
-	if guard.Session, err = strictValidTag(root["session"], "session"); err != nil {
-		return nil, guard, err
-	}
-	if len(guard.Session) > maxPolicySessionIDBytes {
-		return nil, guard, fmt.Errorf("%w: invalid session", ErrPolicyInvalid)
-	}
-	if guard.Revision, err = strictUint64(root["revision"], "revision"); err != nil {
-		return nil, guard, err
-	}
-	if guard.ExpectedGroupGeneration, err = strictUint64(root["expectedGroupGeneration"], "expectedGroupGeneration"); err != nil {
-		return nil, guard, err
-	}
-	guard.Group, err = strictNonNegInt(root["group"], "group")
-	return root, guard, err
-}
-
 // DecodePolicyCheckRequest strictly decodes a closed checkPolicyGroup JSON payload.
-func DecodePolicyCheckRequest(raw json.RawMessage) (PolicyCheckRequest, error) {
-	_, req, err := decodePolicyCommand(raw, "checkPolicyGroup")
+func DecodePolicyCheckRequest(raw json.RawMessage) (req PolicyCheckRequest, err error) {
+	if err = decodeClosed(raw, maxPolicySelectPayloadBytes, "checkPolicyGroup payload", &req); err == nil && !isPolicySessionID(req.Session) {
+		err = fmt.Errorf("%w: invalid session", ErrPolicyInvalid)
+	}
 	return req, err
 }
 
 // DecodePolicySelectRequest strictly decodes a closed selectPolicyMember JSON payload.
-func DecodePolicySelectRequest(raw json.RawMessage) (PolicySelectRequest, error) {
-	root, guard, err := decodePolicyCommand(raw, "selectPolicyMember", "requestId", "member")
-	if err != nil {
-		return PolicySelectRequest{}, err
+func DecodePolicySelectRequest(raw json.RawMessage) (req PolicySelectRequest, err error) {
+	if err = decodeClosed(raw, maxPolicySelectPayloadBytes, "selectPolicyMember payload", &req); err == nil {
+		err = validatePolicySelectRequest(req)
 	}
-	req := PolicySelectRequest{
-		Session: guard.Session, Revision: guard.Revision,
-		ExpectedGroupGeneration: guard.ExpectedGroupGeneration, Group: guard.Group,
-	}
-	if req.RequestID, err = strictValidTag(root["requestId"], "requestId"); err != nil {
-		return PolicySelectRequest{}, err
-	}
-	if req.Member, err = strictNonNegInt(root["member"], "member"); err != nil {
-		return PolicySelectRequest{}, err
-	}
-	if err := validatePolicySelectRequest(req); err != nil {
-		return PolicySelectRequest{}, err
-	}
-	return req, nil
+	return req, err
 }
 
 func validatePolicySelectRequest(req PolicySelectRequest) error {
-	if req.Session == "" || len(req.Session) > maxPolicySessionIDBytes || strings.IndexFunc(req.Session, unicode.IsControl) >= 0 {
+	if !isPolicySessionID(req.Session) {
 		return fmt.Errorf("%w: invalid session", ErrPolicyInvalid)
 	}
-	if req.RequestID == "" || strings.TrimSpace(req.RequestID) == "" || len(req.RequestID) > MaxPolicyRequestIDBytes || strings.IndexFunc(req.RequestID, unicode.IsControl) >= 0 {
+	if !isPlainText(req.RequestID) || strings.TrimSpace(req.RequestID) == "" || len(req.RequestID) > MaxPolicyRequestIDBytes {
 		return fmt.Errorf("%w: invalid requestId", ErrPolicyInvalid)
 	}
 	if req.Group < 0 || req.Member < 0 {
@@ -2253,20 +1978,6 @@ func checkPolicyFailoverCompatibility(spec *FailoverSpec, nextSession *PolicySes
 	return nil
 }
 
-func checkClosedKeys(obj map[string]any, required, optional []string, label string) error {
-	for key := range obj {
-		if !slices.Contains(required, key) && !slices.Contains(optional, key) {
-			return fmt.Errorf("%w: unknown %s field", ErrPolicyInvalid, label)
-		}
-	}
-	for _, key := range required {
-		if _, ok := obj[key]; !ok {
-			return fmt.Errorf("%w: %s missing required field %q", ErrPolicyInvalid, label, key)
-		}
-	}
-	return nil
-}
-
 func foldedEntry(obj map[string]any, want string) (any, bool) {
 	for key, val := range obj {
 		if folded, _ := share.FoldJSONKey(key); folded == want {
@@ -2290,78 +2001,12 @@ func foldedString(obj map[string]any, want string) (string, bool) {
 	return text, ok
 }
 
-func strictUint64(val any, field string) (uint64, error) {
-	num, ok := val.(json.Number)
-	if !ok {
-		return 0, fmt.Errorf("%w: %s must be an unsigned integer", ErrPolicyInvalid, field)
-	}
-	s := num.String()
-	if s == "" || !allASCIIDigits(s) {
-		return 0, fmt.Errorf("%w: %s must be an unsigned integer", ErrPolicyInvalid, field)
-	}
-	n, err := strconv.ParseUint(s, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("%w: %s out of uint64 range", ErrPolicyInvalid, field)
-	}
-	return n, nil
+func isPlainText(s string) bool {
+	return s != "" && strings.IndexFunc(s, unicode.IsControl) < 0
 }
 
-func strictNonNegInt(val any, field string) (int, error) {
-	n, err := strictUint64(val, field)
-	if err != nil {
-		return 0, err
-	}
-	if n > math.MaxInt32 {
-		return 0, fmt.Errorf("%w: %s out of range", ErrPolicyInvalid, field)
-	}
-	return int(n), nil
-}
-
-func allASCIIDigits(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-func strictNonEmptyString(val any, field string) (string, error) {
-	s, ok := val.(string)
-	if !ok || s == "" {
-		return "", fmt.Errorf("%w: %s must be a non-empty string", ErrPolicyInvalid, field)
-	}
-	return s, nil
-}
-
-func strictValidTag(val any, field string) (string, error) {
-	s, err := strictNonEmptyString(val, field)
-	if err != nil {
-		return "", err
-	}
-	if strings.IndexFunc(s, unicode.IsControl) >= 0 {
-		return "", fmt.Errorf("%w: %s contains control characters", ErrPolicyInvalid, field)
-	}
-	return s, nil
-}
-
-func strictStringSlice(val any, field string, limit int) ([]string, error) {
-	items, ok := val.([]any)
-	if !ok {
-		return nil, fmt.Errorf("%w: %s must be an array", ErrPolicyInvalid, field)
-	}
-	if len(items) > limit {
-		return nil, fmt.Errorf("%w: %s count %d exceeds limit %d", ErrPolicyInvalid, field, len(items), limit)
-	}
-	out := make([]string, len(items))
-	for i, item := range items {
-		s, err := strictValidTag(item, field)
-		if err != nil {
-			return nil, err
-		}
-		out[i] = s
-	}
-	return out, nil
+func isPolicySessionID(s string) bool {
+	return isPlainText(s) && len(s) <= maxPolicySessionIDBytes
 }
 
 func isLowerHexSHA256(s string) bool {
@@ -2378,7 +2023,7 @@ func isLowerHexSHA256(s string) bool {
 }
 
 func isValidPolicyOwnedTag(tag string) bool {
-	return strings.HasPrefix(tag, policyManagedPrefix) && len(tag) > len(policyManagedPrefix)
+	return strings.HasPrefix(tag, policyManagedPrefix) && len(tag) > len(policyManagedPrefix) && isPlainText(tag)
 }
 
 func hasPolicyPrefixFold(tag string) bool {

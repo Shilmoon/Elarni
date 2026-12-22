@@ -175,8 +175,7 @@ func readVPNRequest(payload json.RawMessage) (vpnRequest, error) {
 		return request, err
 	}
 	// Validate before consent and again inside the elevated process.
-	hasManifest := len(bytes.TrimSpace(request.PolicyManifest)) > 0 && !bytes.Equal(bytes.TrimSpace(request.PolicyManifest), []byte("null"))
-	if err := validatePolicySpecs(hasManifest, request.PolicyFallback, request.PolicyLatency); err != nil {
+	if err := xray.ValidatePolicySpecs(request.PolicyManifest, request.PolicyFallback, request.PolicyLatency); err != nil {
 		return request, errors.New(tunnelConfigErrorCode(err))
 	}
 	if _, _, err := prepareTunnelConfigWithPolicy(request.Config, request.PolicyManifest, func(raw []byte) ([]byte, error) {
@@ -1044,8 +1043,7 @@ func reloadVPNTunnel(running *vpnCommand, next vpnCommand, adapter string) (*xra
 	if !sameSession(running.vpnHandshake, next.vpnHandshake, strip) {
 		return nil, xray.ErrRestartNeeded
 	}
-	hasManifest := len(bytes.TrimSpace(next.PolicyManifest)) > 0 && !bytes.Equal(bytes.TrimSpace(next.PolicyManifest), []byte("null"))
-	if hasManifest {
+	if xray.HasPolicyManifest(next.PolicyManifest) {
 		if xray.ActivePolicySession() == nil {
 			return nil, xray.ErrRestartNeeded
 		}
@@ -1192,8 +1190,7 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 		return fail("adapter", err)
 	}
 	adapter := tunnelAdapter(session)
-	hasManifest := len(bytes.TrimSpace(request.PolicyManifest)) > 0 && !bytes.Equal(bytes.TrimSpace(request.PolicyManifest), []byte("null"))
-	if err := validatePolicySpecs(hasManifest, request.PolicyFallback, request.PolicyLatency); err != nil {
+	if err := xray.ValidatePolicySpecs(request.PolicyManifest, request.PolicyFallback, request.PolicyLatency); err != nil {
 		writeFrame(pipe, map[string]any{"ready": false, "error": tunnelConfigErrorCode(err)})
 		return 1, false, false
 	}
@@ -1364,7 +1361,7 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 		}
 		return fail("core", nil)
 	}
-	if err := startPolicyControllers(request.PolicyFallback, request.PolicyLatency, request.Failover); err != nil {
+	if err := xray.StartPolicyControllers(request.PolicyFallback, request.PolicyLatency); err != nil {
 		writeFrame(pipe, map[string]any{"ready": false, "error": policyErrorCode(err)})
 		return 1, false, false
 	}

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/xray-core/app/dispatcher"
@@ -584,7 +583,7 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 	if len(manifestRaw) > MaxPolicyManifestBytes {
 		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: %w: manifest exceeds %d bytes", ErrPolicyInvalid, ErrPolicyManifestOversized, MaxPolicyManifestBytes)
 	}
-	if expectedSession == "" || len(expectedSession) > maxPolicySessionIDBytes || strings.IndexFunc(expectedSession, unicode.IsControl) >= 0 {
+	if !isPolicySessionID(expectedSession) {
 		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: invalid session", ErrPolicyInvalid)
 	}
 	if caps.Selection < 1 {

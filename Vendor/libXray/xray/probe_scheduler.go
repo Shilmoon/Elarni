@@ -1,7 +1,6 @@
 package xray
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -2507,115 +2506,14 @@ func normalizeInternalProbeKeys(raw []string) ([]string, error) {
 	return out, nil
 }
 
-func checkClosedKeysSecretFree(obj map[string]any, required, optional []string, label string) error {
-	for key := range obj {
-		if !slices.Contains(required, key) && !slices.Contains(optional, key) {
-			return fmt.Errorf("%w: unknown %s field", ErrPolicyInvalid, label)
-		}
-	}
-	for _, key := range required {
-		if _, ok := obj[key]; !ok {
-			return fmt.Errorf("%w: %s missing required field %q", ErrPolicyInvalid, label, key)
-		}
-	}
-	return nil
-}
-
 // DecodeProbeReserveRequest strictly decodes a closed reserveProbeStart JSON payload.
 // Validation errors never echo caller-supplied values, keys, or URLs.
-func DecodeProbeReserveRequest(raw json.RawMessage) (ProbeReserveRequest, error) {
-	if len(raw) > maxProbeReservePayloadBytes {
-		return ProbeReserveRequest{}, fmt.Errorf("%w: reserveProbeStart payload exceeds %d bytes", ErrPolicyInvalid, maxProbeReservePayloadBytes)
+func DecodeProbeReserveRequest(raw json.RawMessage) (req ProbeReserveRequest, err error) {
+	if len(raw) > maxProbeReservePayloadBytes || share.DecodeClosedJSON(raw, &req) != nil {
+		return req, fmt.Errorf("%w: invalid reserveProbeStart payload", ErrPolicyInvalid)
 	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return ProbeReserveRequest{}, fmt.Errorf("%w: reserveProbeStart payload must be a JSON object", ErrPolicyInvalid)
-	}
-	rootVal, err := share.DecodeStrictJSONNumbers(trimmed)
-	if err != nil {
-		return ProbeReserveRequest{}, fmt.Errorf("%w: invalid reserveProbeStart JSON", ErrPolicyInvalid)
-	}
-	root, ok := rootVal.(map[string]any)
-	if !ok {
-		return ProbeReserveRequest{}, fmt.Errorf("%w: reserveProbeStart payload must be a JSON object", ErrPolicyInvalid)
-	}
-	if err := checkClosedKeysSecretFree(root,
-		[]string{"session", "target"},
-		[]string{"keys", "priority", "ttlMs", "maxQueueWaitMs"},
-		"reserveProbeStart"); err != nil {
-		return ProbeReserveRequest{}, err
-	}
-	var req ProbeReserveRequest
-	if req.Session, err = strictValidTag(root["session"], "session"); err != nil {
-		return ProbeReserveRequest{}, err
-	}
-	targetObj, ok := root["target"].(map[string]any)
-	if !ok {
-		return ProbeReserveRequest{}, fmt.Errorf("%w: target must be a JSON object", ErrPolicyInvalid)
-	}
-	target := &ProbeReserveTarget{}
-	if _, hasTag := targetObj["outboundTag"]; hasTag {
-		if err := checkClosedKeysSecretFree(targetObj, []string{"outboundTag"}, nil, "reserveProbeStart.target"); err != nil {
-			return ProbeReserveRequest{}, err
-		}
-		if target.OutboundTag, err = strictValidTag(targetObj["outboundTag"], "target.outboundTag"); err != nil {
-			return ProbeReserveRequest{}, err
-		}
-	} else {
-		if err := checkClosedKeysSecretFree(targetObj, []string{"group", "member"}, nil, "reserveProbeStart.target"); err != nil {
-			return ProbeReserveRequest{}, err
-		}
-		g, err := strictNonNegInt(targetObj["group"], "target.group")
-		if err != nil {
-			return ProbeReserveRequest{}, err
-		}
-		m, err := strictNonNegInt(targetObj["member"], "target.member")
-		if err != nil {
-			return ProbeReserveRequest{}, err
-		}
-		target.Group = &g
-		target.Member = &m
-	}
-	req.Target = target
-
-	if rawKeys, present := root["keys"]; present {
-		if req.Keys, err = strictStringSlice(rawKeys, "keys", maxProbeKeysPerRequest); err != nil {
-			return ProbeReserveRequest{}, err
-		}
-	}
-	if rawPriority, present := root["priority"]; present {
-		p, err := strictNonEmptyString(rawPriority, "priority")
-		if err != nil {
-			return ProbeReserveRequest{}, err
-		}
-		req.Priority = p
-	}
-	if rawTTL, present := root["ttlMs"]; present {
-		v, err := strictUint64(rawTTL, "ttlMs")
-		if err != nil {
-			return ProbeReserveRequest{}, err
-		}
-		if v == 0 || v > maxExternalReservationRequestTTLMs {
-			return ProbeReserveRequest{}, fmt.Errorf("%w: ttlMs out of bounds", ErrPolicyInvalid)
-		}
-		ms := int64(v)
-		req.TTLMs = &ms
-	}
-	if rawWait, present := root["maxQueueWaitMs"]; present {
-		v, err := strictUint64(rawWait, "maxQueueWaitMs")
-		if err != nil {
-			return ProbeReserveRequest{}, err
-		}
-		if v > maxExternalQueueWaitRequestMs {
-			return ProbeReserveRequest{}, fmt.Errorf("%w: maxQueueWaitMs out of bounds", ErrPolicyInvalid)
-		}
-		ms := int64(v)
-		req.MaxQueueWaitMs = &ms
-	}
-	if _, _, _, _, err := validateProbeReserveRequest(req); err != nil {
-		return ProbeReserveRequest{}, err
-	}
-	return req, nil
+	_, _, _, _, err = validateProbeReserveRequest(req)
+	return req, err
 }
 
 func validateProbeReserveTarget(target *ProbeReserveTarget) error {
@@ -2640,7 +2538,7 @@ func validateProbeReserveTarget(target *ProbeReserveTarget) error {
 }
 
 func validateProbeReserveRequest(req ProbeReserveRequest) ([]string, ProbePriority, time.Duration, time.Duration, error) {
-	if req.Session == "" || len(req.Session) > maxPolicySessionIDBytes || strings.IndexFunc(req.Session, unicode.IsControl) >= 0 {
+	if !isPolicySessionID(req.Session) {
 		return nil, 0, 0, 0, fmt.Errorf("%w: invalid session", ErrPolicyInvalid)
 	}
 	if err := validateProbeReserveTarget(req.Target); err != nil {
@@ -2677,43 +2575,18 @@ func validateProbeReserveRequest(req ProbeReserveRequest) ([]string, ProbePriori
 
 // DecodeProbeReleaseRequest strictly decodes a closed releaseProbeStart JSON payload.
 // Validation errors never echo caller-supplied values or keys.
-func DecodeProbeReleaseRequest(raw json.RawMessage) (ProbeReleaseRequest, error) {
-	if len(raw) > maxProbeReservePayloadBytes {
-		return ProbeReleaseRequest{}, fmt.Errorf("%w: releaseProbeStart payload exceeds %d bytes", ErrPolicyInvalid, maxProbeReservePayloadBytes)
+func DecodeProbeReleaseRequest(raw json.RawMessage) (req ProbeReleaseRequest, err error) {
+	if len(raw) > maxProbeReservePayloadBytes || share.DecodeClosedJSON(raw, &req) != nil {
+		return req, fmt.Errorf("%w: invalid releaseProbeStart payload", ErrPolicyInvalid)
 	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return ProbeReleaseRequest{}, fmt.Errorf("%w: releaseProbeStart payload must be a JSON object", ErrPolicyInvalid)
-	}
-	rootVal, err := share.DecodeStrictJSONNumbers(trimmed)
-	if err != nil {
-		return ProbeReleaseRequest{}, fmt.Errorf("%w: invalid releaseProbeStart JSON", ErrPolicyInvalid)
-	}
-	root, ok := rootVal.(map[string]any)
-	if !ok {
-		return ProbeReleaseRequest{}, fmt.Errorf("%w: releaseProbeStart payload must be a JSON object", ErrPolicyInvalid)
-	}
-	if err := checkClosedKeysSecretFree(root, []string{"session", "permitId"}, nil, "releaseProbeStart"); err != nil {
-		return ProbeReleaseRequest{}, err
-	}
-	var req ProbeReleaseRequest
-	if req.Session, err = strictValidTag(root["session"], "session"); err != nil {
-		return ProbeReleaseRequest{}, err
-	}
-	if req.PermitID, err = strictValidTag(root["permitId"], "permitId"); err != nil {
-		return ProbeReleaseRequest{}, err
-	}
-	if err := validateProbeReleaseRequest(req); err != nil {
-		return ProbeReleaseRequest{}, err
-	}
-	return req, nil
+	return req, validateProbeReleaseRequest(req)
 }
 
 func validateProbeReleaseRequest(req ProbeReleaseRequest) error {
-	if req.Session == "" || len(req.Session) > maxPolicySessionIDBytes || strings.IndexFunc(req.Session, unicode.IsControl) >= 0 {
+	if !isPolicySessionID(req.Session) {
 		return fmt.Errorf("%w: invalid session", ErrPolicyInvalid)
 	}
-	if req.PermitID == "" || strings.TrimSpace(req.PermitID) == "" || len(req.PermitID) > maxProbePermitIDBytes || strings.IndexFunc(req.PermitID, unicode.IsControl) >= 0 {
+	if !isPlainText(req.PermitID) || strings.TrimSpace(req.PermitID) == "" || len(req.PermitID) > maxProbePermitIDBytes {
 		return fmt.Errorf("%w: invalid permitId", ErrPolicyInvalid)
 	}
 	return nil

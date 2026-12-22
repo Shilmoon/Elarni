@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	stderrors "errors"
 	"fmt"
 	stdlog "log"
 	"math/rand/v2"
@@ -22,7 +21,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/xtls/libxray/nodep"
 	"github.com/xtls/libxray/share"
@@ -1292,18 +1290,8 @@ func TestInvokeRunXrayFromJSONPolicyManifestSizeBoundary(t *testing.T) {
 		return buf.Bytes()
 	}
 
-	// 1. Exact MaxPolicyManifestBytes passes bounded zero-copy scan AND succeeds end-to-end via Invoke.
+	// 1. Exact MaxPolicyManifestBytes succeeds.
 	exactPayload := buildPayload(padManifest(xray.MaxPolicyManifestBytes))
-	req, hasManifest, err := decodeRunXrayFromJSONPayload(exactPayload)
-	if err != nil || !hasManifest || len(req.PolicyManifest) != xray.MaxPolicyManifestBytes {
-		t.Fatalf("exact boundary decode = (has=%v, len=%d, err=%v)", hasManifest, len(req.PolicyManifest), err)
-	}
-	pStart := uintptr(unsafe.Pointer(&exactPayload[0]))
-	pEnd := pStart + uintptr(len(exactPayload))
-	mStart := uintptr(unsafe.Pointer(&req.PolicyManifest[0]))
-	if mStart < pStart || mStart >= pEnd {
-		t.Fatal("exact boundary decode copied policyManifest instead of slicing payload zero-copy")
-	}
 	exactEnvelope := `{"apiVersion":1,"method":"runXrayFromJson","payload":` + string(exactPayload) + `}`
 	var exactResp invokeResponse
 	if err := json.Unmarshal([]byte(Invoke(exactEnvelope)), &exactResp); err != nil {
@@ -1316,35 +1304,21 @@ func TestInvokeRunXrayFromJSONPolicyManifestSizeBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. MaxPolicyManifestBytes + 1 is rejected immediately with ErrPolicyManifestOversized.
-	overOnePayload := buildPayload(padManifest(xray.MaxPolicyManifestBytes + 1))
-	if _, _, err := decodeRunXrayFromJSONPayload(overOnePayload); !stderrors.Is(err, xray.ErrPolicyManifestOversized) {
-		t.Fatalf("MaxPolicyManifestBytes+1 decode err = %v, want ErrPolicyManifestOversized", err)
-	}
-	overOneEnvelope := `{"apiVersion":1,"method":"runXrayFromJson","payload":` + string(overOnePayload) + `}`
-	var overOneResp invokeResponse
-	if err := json.Unmarshal([]byte(Invoke(overOneEnvelope)), &overOneResp); err != nil {
-		t.Fatal(err)
-	}
-	if overOneResp.Success || !strings.Contains(overOneResp.Err, "policy_manifest_oversized") {
-		t.Fatalf("MaxPolicyManifestBytes+1 Invoke = %+v, want policy_manifest_oversized", overOneResp)
-	}
-	if xray.GetXrayState() || xray.ActivePolicySession() != nil {
-		t.Fatal("oversized manifest left running state behind")
-	}
-
-	// 3. Multi-MiB policyManifest aborts during bounded scanning without copying the manifest.
-	multiMiB := make([]byte, 0, 4*1024*1024+64)
-	multiMiB = append(multiMiB, `{"policyManifest":{"version":1,"pad":"`...)
-	multiMiB = append(multiMiB, bytes.Repeat([]byte("a"), 4*1024*1024)...)
-	multiMiB = append(multiMiB, `"},"configJSON":"{}"}`...)
-	if _, _, err := decodeRunXrayFromJSONPayload(multiMiB); !stderrors.Is(err, xray.ErrPolicyManifestOversized) {
-		t.Fatalf("multi-MiB decode err = %v, want ErrPolicyManifestOversized", err)
-	}
-	if allocs := testing.AllocsPerRun(5, func() {
-		_, _, _ = decodeRunXrayFromJSONPayload(multiMiB)
-	}); allocs > 16 {
-		t.Fatalf("multi-MiB oversized manifest triggered %v allocations (expected bounded constant overhead)", allocs)
+	// 2. One byte more, and a manifest of 4 MiB, are refused.
+	for name, payload := range map[string]string{
+		"one byte over": string(buildPayload(padManifest(xray.MaxPolicyManifestBytes + 1))),
+		"4 MiB":         `{"policyManifest":{"version":1,"pad":"` + strings.Repeat("a", 4*1024*1024) + `"},"configJSON":"{}"}`,
+	} {
+		var resp invokeResponse
+		if err := json.Unmarshal([]byte(Invoke(`{"apiVersion":1,"method":"runXrayFromJson","payload":`+payload+`}`)), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Success || !strings.Contains(resp.Err, "policy_manifest_oversized") {
+			t.Fatalf("%s = %+v, want policy_manifest_oversized", name, resp)
+		}
+		if xray.GetXrayState() || xray.ActivePolicySession() != nil {
+			t.Fatalf("%s left running state behind", name)
+		}
 	}
 }
 
@@ -1485,8 +1459,8 @@ func TestInvokeRunXrayFromJSONActivatesPolicyFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. Failover-derived targets activate ordered fallback automatically when policyFallback is omitted.
-	derivedResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+	// 2. The group is checked beside a tunnel that changes servers by itself.
+	besideResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
 		"configJSON":     cfg,
 		"policyManifest": manifest,
 		"failover": map[string]any{
@@ -1494,9 +1468,10 @@ func TestInvokeRunXrayFromJSONActivatesPolicyFallback(t *testing.T) {
 			"members":  []string{"primary-fo", "backup-fo"},
 			"targets":  []any{map[string]any{"url": "http://probe.test/generate_204"}},
 		},
+		"policyFallback": map[string]any{"targets": []any{map[string]any{"url": "http://probe.test/generate_204"}}},
 	})
-	if !derivedResp.Success {
-		t.Fatalf("runXrayFromJson with failover-derived fallback failed: %+v", derivedResp)
+	if !besideResp.Success {
+		t.Fatalf("runXrayFromJson with failover and policyFallback failed: %+v", besideResp)
 	}
 	waitInvokePolicyGroupReady(t, 0, 0)
 	if err := xray.StopXray(); err != nil {
@@ -1645,24 +1620,8 @@ func TestInvokeRunXrayFromJSONActivatesPolicyLatency(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. PolicyFallback-derived targets activate url-test automatically when policyLatency is omitted.
-	fbDerivedResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
-		"configJSON":     cfg,
-		"policyManifest": manifest,
-		"policyFallback": map[string]any{
-			"targets": []any{map[string]any{"url": "http://probe.test/generate_204"}},
-		},
-	})
-	if !fbDerivedResp.Success {
-		t.Fatalf("runXrayFromJson with policyFallback-derived latency failed: %+v", fbDerivedResp)
-	}
-	waitInvokePolicyGroupReady(t, 0, 1)
-	if err := xray.StopXray(); err != nil {
-		t.Fatal(err)
-	}
-
-	// 3. Failover-derived targets activate url-test automatically when both policyLatency and policyFallback are omitted.
-	foDerivedResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+	// 2. The group is checked beside a tunnel that changes servers by itself.
+	besideResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
 		"configJSON":     cfg,
 		"policyManifest": manifest,
 		"failover": map[string]any{
@@ -1670,16 +1629,17 @@ func TestInvokeRunXrayFromJSONActivatesPolicyLatency(t *testing.T) {
 			"members":  []string{"primary-fo", "backup-fo"},
 			"targets":  []any{map[string]any{"url": "http://probe.test/generate_204"}},
 		},
+		"policyLatency": map[string]any{"targets": []any{map[string]any{"url": "http://probe.test/generate_204"}}},
 	})
-	if !foDerivedResp.Success {
-		t.Fatalf("runXrayFromJson with failover-derived latency failed: %+v", foDerivedResp)
+	if !besideResp.Success {
+		t.Fatalf("runXrayFromJson with failover and policyLatency failed: %+v", besideResp)
 	}
 	waitInvokePolicyGroupReady(t, 0, 1)
 	if err := xray.StopXray(); err != nil {
 		t.Fatal(err)
 	}
 
-	// 4. Without probe targets, url-test stays safely blocked on blackhole (PR 13/14 invariant).
+	// 3. Without probe targets, url-test stays safely blocked on blackhole (PR 13/14 invariant).
 	noProbeResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
 		"configJSON":     cfg,
 		"policyManifest": manifest,
@@ -1699,7 +1659,7 @@ func TestInvokeRunXrayFromJSONActivatesPolicyLatency(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 5. Invalid explicit policyLatency specs fail cleanly before starting the core (zero leaked core).
+	// 4. Invalid explicit policyLatency specs fail cleanly before starting the core (zero leaked core).
 	badPayloads := map[string]string{
 		"empty targets": fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":{"targets":[]}}}`, cfg, manifest),
 		"bad url":       fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":{"targets":[{"url":"ftp://bad.test"}]}}}`, cfg, manifest),

@@ -201,7 +201,7 @@ type ReloadRoutingWithPolicyRequest struct {
 	ConfigJSON       string          `json:"configJSON"`
 	PolicyManifest   json.RawMessage `json:"policyManifest"`
 	Session          string          `json:"session"`
-	ExpectedRevision uint64          `json:"expectedRevision"`
+	ExpectedRevision *uint64         `json:"expectedRevision"`
 }
 
 // RestoreFailoverRequest is the outbounds of missing servers (xray.RestoreFailover), under the
