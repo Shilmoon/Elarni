@@ -1904,6 +1904,21 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
           );
         }
 
+        // Compiled once: from source, each of the many calls compiles it again.
+        late final Directory cli;
+        setUpAll(() async {
+          cli = await Directory.systemTemp.createTemp('elarni-cli-');
+          final compiled = await Process.run(dartExecutable(), [
+            'compile',
+            'kernel',
+            'bin/elarni.dart',
+            '-o',
+            '${cli.path}/elarni.dill',
+          ]);
+          expect(compiled.exitCode, 0, reason: '${compiled.stderr}');
+        });
+        tearDownAll(() => cli.delete(recursive: true));
+
         Future<({int code, CatalogMap body})> runCli(
           String dart,
           String socketPath,
@@ -1911,7 +1926,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
           String? stdinJson,
         }) async {
           final process = await Process.start(dart, [
-            'bin/elarni.dart',
+            '${cli.path}/elarni.dill',
             '--socket',
             socketPath,
             ...args,
