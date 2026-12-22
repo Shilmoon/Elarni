@@ -8,7 +8,7 @@ import 'package:elarni/desktop_integration.dart';
 import 'package:elarni/elarni_app.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'support/fake_tunnel_control.dart';
-import 'support/subscription_domain.dart';
+import 'support/live_domain.dart';
 import 'support/subscriptions_page.dart';
 
 SubscriptionNode _node(String id, String name, {bool selected = false}) =>
@@ -559,48 +559,7 @@ void main() {
           'assignments': {'s1': 'p1'},
         },
         (_, _) async => {},
-        (op, payload) {
-          if (op == 'catalogMutation') {
-            return subscriptionDomain(op, payload)!;
-          }
-          if (op == 'catalogIdentity' || op == 'catalogStableIdentity') {
-            return {'identity': DesktopCatalog.identity(payload)};
-          }
-          if (op == 'routingPolicyImpact') {
-            final cat = catalogMap(payload['catalog']);
-            return {
-              'policyVersion': 1,
-              'revision': cat['revision'],
-              'hasImpact': true,
-              'requiresResolution': true,
-              'affectedProfiles': [
-                {'profileId': 'p1'},
-              ],
-              'affectedGroups': const <Object?>[],
-              'affectedPerApp': [
-                {
-                  'appId': 'app.exe',
-                  'server': {'subscriptionId': 's1', 'nodeId': 'drop'},
-                  'consequence': 'followRoutingRules',
-                },
-              ],
-              'affectedAssignments': const <Object?>[],
-            };
-          }
-          if (op == 'reconcileRoutingPolicy') {
-            return {
-              'policyVersion': 1,
-              'revision': payload['revision'],
-              'profiles': payload['profiles'],
-              'policyGroups': payload['policyGroups'],
-              'bindings': payload['bindings'],
-              'outcomes': const <Object?>[],
-              'cacheInvalidated': true,
-              'pendingIdentityChanges': 0,
-            };
-          }
-          throw StateError(op);
-        },
+        liveDomain,
       );
 
       // Without explicit policyResolution, delete refuses and Per-App target stays untouched.
