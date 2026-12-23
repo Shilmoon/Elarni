@@ -1031,15 +1031,18 @@ code does the same, so nothing of them is left to carry over:
   was written is still read, and then the read fails, as from a socket that was reset after its last
   bytes; `Interrupt`, which discards it, stays for connections that are cut. A server that answers and
   closes with the upload unread resets the connection at once, and its answer was lost. `Done` waits
-  until the app has read what is left, so a rule change, a server change or Stop still discards it.
+  until what is left has been taken out of the pipe, so a rule change, a server change or Stop still
+  discards what is in it.
   `pipe.Fail` is used by `common/mux/session.go` and passed on by `app/dispatcher/stats.go`;
   `pipe.FailReply`, which interrupts the reply when the connection's own context has ended, by
   `app/proxyman/outbound/handler.go`, `proxy/wireguard/client.go` and `proxy/tuic/client.go`. The last
-  two also discarded a reply that had ended, once the app's side was idle for a second.
-  `proxy/http/server.go` lets go of the reply's pipe after a plain HTTP response. Test:
+  two also discarded a reply that had ended, once the app's side was idle for a second; TUIC decides
+  that before `Process` returns, as the dispatcher ends the connection's context after it.
+  `proxy/http/server.go` lets go of the reply's pipe after a plain HTTP response, and resets the
+  client's connection when a response without a length or chunks was cut short. Test:
   `transport/pipe/fail_test.go`, `app/proxyman/outbound/handler_test.go`,
   `app/dispatcher/open_connections_test.go`, `common/mux/carrier_end_test.go`,
-  `proxy/{wireguard/client,tuic/reply,http/interrupt}_test.go`.
+  `proxy/{wireguard/client,tuic/reply,http/interrupt,http/upload_end}_test.go`.
 
 ## Configuration
 

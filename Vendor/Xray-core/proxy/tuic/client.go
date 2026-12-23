@@ -462,8 +462,6 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		return errors.New("TUIC supports TCP and UDP")
 	}
 	defer closer.Close()
-	stop := context.AfterFunc(ctx, func() { closer.Close(); common.Interrupt(link.Reader); pipe.FailReply(connection, link.Writer) })
-	defer stop()
 	request := func() error {
 		defer timer.SetTimeout(p.Timeouts.DownlinkOnly)
 		if handshake != nil {
@@ -483,7 +481,15 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		defer timer.SetTimeout(p.Timeouts.UplinkOnly)
 		return buf.Copy(reader, link.Writer, buf.UpdateActivity(timer))
 	}
-	return task.Run(ctx, request, task.OnSuccess(response, task.Close(link.Writer)))
+	err := task.Run(ctx, request, task.OnSuccess(response, task.Close(link.Writer)))
+	if ctx.Err() != nil {
+		// Here, before the dispatcher lets go of the connection: it ends the connection's context then, and a
+		// reply that has ended would pass for one that was cut.
+		closer.Close()
+		common.Interrupt(link.Reader)
+		pipe.FailReply(connection, link.Writer)
+	}
+	return err
 }
 
 // quicSocketBuffer is the size quic-go asks for on sockets it owns.

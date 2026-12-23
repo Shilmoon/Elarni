@@ -1,19 +1,32 @@
 package tuic
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
+	"runtime/debug"
 	"testing"
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/xtls/xray-core/app/dispatcher"
+	policy_app "github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/proxyman"
+	_ "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet"
+	_ "github.com/xtls/xray-core/transport/internet/tcp"
+	xTLS "github.com/xtls/xray-core/transport/internet/tls"
 	"github.com/xtls/xray-core/transport/pipe"
 )
 
@@ -68,5 +81,65 @@ func TestAnEndedReplyIsReadAfterTheIdleTimeout(t *testing.T) {
 		if _, err := reply.ReadMultiBufferTimeout(5 * time.Second); err != io.EOF {
 			t.Errorf("then read %v; want %v", err, io.EOF)
 		}
+	}
+}
+
+// lateUpload is the app's side of a connection. An interruption that does not come from the dispatch itself but
+// from a goroutine beside it is held up until the dispatch has returned, or for a moment when that waits for it.
+type lateUpload struct {
+	*pipe.Reader
+	returned chan struct{}
+}
+
+func (r *lateUpload) Interrupt() {
+	if !bytes.Contains(debug.Stack(), []byte("DispatchLink")) {
+		select {
+		case <-r.returned:
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	r.Reader.Interrupt()
+}
+
+// The dispatcher ends the context of a connection that is over. What the outbound does at the connection's
+// idle timeout must not take that for a cut and discard the reply, however late it comes.
+func TestTheDispatchersCleanupKeepsAnEndedReply(t *testing.T) {
+	at := startService(t, answers{}).(*net.UDPAddr)
+	instance, err := core.New(&core.Config{
+		App: []*serial.TypedMessage{
+			serial.ToTypedMessage(&dispatcher.Config{}),
+			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
+			// The connection is idle as soon as the reply has ended.
+			serial.ToTypedMessage(&policy_app.Config{Level: map[uint32]*policy_app.Policy{0: {Timeout: &policy_app.Policy_Timeout{UplinkOnly: &policy_app.Second{Value: 0}}}}}),
+		},
+		Outbound: []*core.OutboundHandlerConfig{{
+			SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{StreamSettings: &internet.StreamConfig{
+				SecurityType:     serial.GetMessageType(&xTLS.Config{}),
+				SecuritySettings: []*serial.TypedMessage{serial.ToTypedMessage(&xTLS.Config{ServerName: "localhost", AllowInsecure: true})},
+			}}),
+			ProxySettings: serial.ToTypedMessage(&ClientConfig{Address: xnet.NewIPOrDomain(xnet.IPAddress(at.IP)), Port: uint32(at.Port), Uuid: userID[:], Password: "p", Heartbeat: int64(10 * time.Second)}),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	common.Must(instance.Start())
+	defer instance.Close()
+
+	uplink, upload := pipe.New()
+	reply, output := pipe.New()
+	common.Must(upload.WriteMultiBuffer(buf.MergeBytes(nil, []byte("request"))))
+	app := &lateUpload{Reader: uplink, returned: make(chan struct{})}
+	d := instance.GetFeature(routing.DispatcherType()).(routing.Dispatcher)
+	if err := d.DispatchLink(context.Background(), xnet.TCPDestination(xnet.LocalHostIP, 80), &transport.Link{Reader: app, Writer: output}); err != nil {
+		t.Fatal(err)
+	}
+	close(app.returned)
+	time.Sleep(20 * time.Millisecond) // what was held up runs now
+	if got, err := reply.ReadMultiBufferTimeout(5 * time.Second); got.String() != "reply" || err != nil {
+		t.Errorf("read %q, %v", got, err)
+	}
+	if _, err := reply.ReadMultiBufferTimeout(5 * time.Second); err != io.EOF {
+		t.Errorf("then read %v; want %v", err, io.EOF)
 	}
 }

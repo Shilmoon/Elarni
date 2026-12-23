@@ -337,6 +337,11 @@ func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, wri
 			result = nil
 		}
 		if err := response.Write(writer); err != nil {
+			if response.ContentLength < 0 && len(response.TransferEncoding) == 0 {
+				// Elarni: only the connection's end tells the client that such a reply is whole. One that was cut
+				// short is reset, as in a CONNECT tunnel.
+				common.Interrupt(proxy.NewReplyWriter(writer))
+			}
 			return errors.New("failed to write response").Base(err)
 		}
 		limitBody()

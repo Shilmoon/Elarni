@@ -245,3 +245,58 @@ func TestPlainHTTPLetsGoOfWhatFollowsTheResponse(t *testing.T) {
 		t.Fatal("the inbound still holds the reply's pipe")
 	}
 }
+
+// partialReply answers with reply and, once the client has read it, ends as an outbound does: fails, or not.
+type partialReply struct {
+	routing.Dispatcher
+	reply string
+	read  chan struct{}
+	fails bool
+}
+
+func (d partialReply) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
+	uplink, upload := pipe.New(pipe.WithoutSizeLimit())
+	reply, output := pipe.New(pipe.WithoutSizeLimit())
+	go buf.Copy(uplink, buf.Discard)
+	common.Must(output.WriteMultiBuffer(buf.MergeBytes(nil, []byte(d.reply))))
+	go func() {
+		<-d.read
+		if d.fails {
+			output.Fail()
+		} else {
+			output.Close()
+		}
+	}()
+	return &transport.Link{Reader: reply, Writer: upload}, nil
+}
+
+// A reply without a length ends with its connection. One that was cut short must not look whole: the client
+// gets a reset. A reply that says itself where it ends needs none.
+func TestAPlainReplyThatWasCutShortDoesNotLookWhole(t *testing.T) {
+	for _, c := range []struct {
+		name, header string
+		fails, reset bool
+	}{
+		{"no length, cut", "", true, true},
+		{"no length, whole", "", false, false},
+		{"with a length, cut", "Content-Length: 9\r\n", true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d := partialReply{reply: "HTTP/1.1 200 OK\r\n" + c.header + "\r\npart", read: make(chan struct{}), fails: c.fails}
+			client, _ := proxied(t, d)
+			if _, err := client.Write([]byte("GET http://192.0.2.1/ HTTP/1.1\r\nHost: 192.0.2.1\r\n\r\n")); err != nil {
+				t.Fatal(err)
+			}
+			var got []byte
+			for one := make([]byte, 1); !bytes.HasSuffix(got, []byte("\r\n\r\npart")); got = append(got, one[0]) {
+				if _, err := client.Read(one); err != nil {
+					t.Fatalf("%v after %q", err, got)
+				}
+			}
+			close(d.read)
+			if rest, err := io.ReadAll(client); len(rest) != 0 || isReset(err) != c.reset || !c.reset && err != nil {
+				t.Errorf("then read %q, %v; want a reset: %t", rest, err, c.reset)
+			}
+		})
+	}
+}

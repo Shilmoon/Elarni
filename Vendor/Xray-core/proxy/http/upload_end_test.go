@@ -31,6 +31,7 @@ const (
 type refuser struct {
 	routing.Dispatcher
 	reply []byte
+	fails bool // it ends with an error, as when the server resets the connection after its reply
 }
 
 func (d refuser) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
@@ -41,7 +42,11 @@ func (d refuser) Dispatch(context.Context, net.Destination) (*transport.Link, er
 		<-blocked
 		common.Must(reply.WriteMultiBuffer(buf.MergeBytes(nil, d.reply)))
 		uplink.Interrupt()
-		reply.Close()
+		if d.fails {
+			reply.Fail()
+		} else {
+			reply.Close()
+		}
 	}()
 	return &transport.Link{Reader: downlink, Writer: &offered{Writer: upload, full: blocked}}, nil
 }
@@ -121,11 +126,13 @@ func readRefusal(t *testing.T, reader *bufio.Reader, size int) {
 // the same connection is served.
 func TestTheReplyOfAnOutboundThatEndedDuringAnUploadArrivesWhole(t *testing.T) {
 	const size = 8 << 20 // more than the sockets hold, so that it is under way when the upload ends
-	client, _ := proxied(t, refuser{reply: refusal(size)})
-	reader := bufio.NewReader(client)
-	for range 2 {
-		startUpload(t, client, uploadSize)
-		readRefusal(t, reader, size)
+	for _, fails := range []bool{false, true} {
+		client, _ := proxied(t, refuser{reply: refusal(size), fails: fails})
+		reader := bufio.NewReader(client)
+		for range 2 {
+			startUpload(t, client, uploadSize)
+			readRefusal(t, reader, size)
+		}
 	}
 }
 

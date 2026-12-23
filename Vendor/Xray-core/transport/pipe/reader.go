@@ -26,9 +26,9 @@ func (r *Reader) Interrupt() {
 	r.pipe.Interrupt()
 }
 
-// Done is closed once the pipe is closed or interrupted, from either end, or failed and read to its end
-// (Elarni: the dispatcher keeps a connection that an outbound handed on, as Mux.Cool does, until its link
-// ends, so that a cut still discards what a failed outbound left).
+// Done is closed once the pipe is closed or interrupted, from either end, or has failed and what was left has
+// been taken out of the pipe (Elarni: the dispatcher keeps a connection that an outbound handed on, as Mux.Cool
+// does, until its link ends, so that a cut still discards what a failed outbound left in the pipe).
 func (r *Reader) Done() <-chan struct{} {
 	return r.pipe.ended.Wait()
 }
