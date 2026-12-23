@@ -80,6 +80,7 @@ final class IOSAppModel {
   @ObservationIgnored private var commands: TunnelCommandCoordinator
   @ObservationIgnored private let defaults: UserDefaults
   @ObservationIgnored private var maintenance: Task<Void, Never>?
+  @ObservationIgnored private var remindersTask: Task<Void, Never>?
   @ObservationIgnored private var trafficTask: Task<Void, Never>?
   @ObservationIgnored private var probeTask: Task<Void, Never>?
   @ObservationIgnored let probeStarts = ProbeStartSpacing()
@@ -714,7 +715,13 @@ final class IOSAppModel {
         }
       }
     }
-    await refreshReminders()
+    // On its own: a notification service that does not answer must not hold recovery.
+    if remindersTask == nil {
+      remindersTask = Task { [weak self] in
+        await self?.refreshReminders()
+        self?.remindersTask = nil
+      }
+    }
     await recoverIfNeeded()
   }
 
@@ -845,13 +852,16 @@ final class IOSAppModel {
   }
 
   /// Disconnect alerts come from the VPN extension under the app's notification permission.
-  private func requestAlertPermission() async {
+  private func requestAlertPermission() {
 #if targetEnvironment(simulator)
     if vpn.allowSimulatorConnect { return }
 #endif
-    let center = UNUserNotificationCenter.current()
-    guard await center.notificationSettings().authorizationStatus == .notDetermined else { return }
-    _ = try? await center.requestAuthorization(options: [.alert, .sound])
+    IOSNotifications.ask { center in
+      center.getNotificationSettings { settings in
+        guard settings.authorizationStatus == .notDetermined else { return }
+        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+      }
+    }
   }
 
   private func catalog() throws -> SubscriptionStore {
@@ -1323,7 +1333,7 @@ final class IOSAppModel {
         recoveryStatus = String(localized: "Connected, awaiting check")
       }
     }
-    if connected { await requestAlertPermission() }
+    if connected { requestAlertPermission() }
   }
 
   func disconnect() async {
@@ -2213,14 +2223,20 @@ final class IOSAppModel {
 
   func setReminders(_ enabled: Bool) async throws {
     if enabled {
-      guard try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) else { throw IOSAppError.notificationPermission }
+      let allowed: Bool = try await IOSNotifications.answer { answered in
+        IOSNotifications.ask {
+          $0.requestAuthorization(options: [.alert, .sound]) { allowed, error in
+            answered(error.map { .failure($0) } ?? .success(allowed))
+          }
+        }
+      }
+      guard allowed else { throw IOSAppError.notificationPermission }
     }
     var next = preferences; next.expiryReminders = enabled; try savePreferences(next)
     await refreshReminders(force: true)
   }
 
   private func refreshReminders(force: Bool = false) async {
-    let center = UNUserNotificationCenter.current()
     let now = Date()
     let signature = "\(preferences.expiryReminders)|\(Calendar.current.startOfDay(for: now))|" + subscriptions.map { "\($0.id):\($0.expireSeconds ?? 0)" }.sorted().joined(separator: "|")
     guard signature != reminderSnapshot else { return }
@@ -2236,16 +2252,19 @@ final class IOSAppModel {
     do {
       saved = try read([String: Double].self, name: "ios-reminders.json") ?? [:]
       let plan = IOSExpiryReminders.plan(sources: subscriptions, enabled: preferences.expiryReminders, recorded: saved, now: now)
-      let pending = await center.pendingNotificationRequests()
+      let pending = try await IOSNotifications.pendingIdentifiers()
       let desired = Set((Array(plan.retained.keys) + plan.additions.map(\.id)).map { "elarni.expiry.\($0)" })
-      center.removePendingNotificationRequests(withIdentifiers: pending.map(\.identifier).filter { $0.hasPrefix("elarni.expiry.") && !desired.contains($0) } + plan.removals.map { "elarni.expiry.\($0)" })
+      IOSNotifications.removePending(pending.filter { $0.hasPrefix("elarni.expiry.") && !desired.contains($0) } + plan.removals.map { "elarni.expiry.\($0)" })
       var updated = plan.retained
       recorded = updated
       for reminder in plan.additions {
         let content = UNMutableNotificationContent(); content.title = String(localized: "Subscription expiry")
         content.body = String(localized: "Check your subscription in Elarni before it expires."); content.sound = .default
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: reminder.delay, repeats: false)
-        try await center.add(UNNotificationRequest(identifier: "elarni.expiry.\(reminder.id)", content: content, trigger: trigger))
+        let request = UNNotificationRequest(identifier: "elarni.expiry.\(reminder.id)", content: content, trigger: trigger)
+        let _: Void = try await IOSNotifications.answer { added in
+          IOSNotifications.add(request) { error in added(error.map { .failure($0) } ?? .success(())) }
+        }
         updated[reminder.id] = reminder.expiration
         recorded = updated
       }
@@ -2258,6 +2277,8 @@ final class IOSAppModel {
       if let recorded, recorded != saved {
         try? write(recorded, name: "ios-reminders.json")
       }
+      // Stop cut the wait short: nothing failed, and the next round goes on.
+      if error is CancellationError { return }
       reminderBackoff = reminderBackoff == 0 ? 30 : min(reminderBackoff * 2, 1_800)
       reminderRetryAfter = now.addingTimeInterval(reminderBackoff)
       if force || reminderFailureSignature != signature {

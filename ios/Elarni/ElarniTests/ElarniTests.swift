@@ -4263,6 +4263,87 @@ final class ElarniTests: XCTestCase {
     XCTAssertFalse(IOSConnectionAlerts.stoppedByUser())
   }
 
+  // A removal holds its thread until the notification service answers, and a busy simulator's did not for minutes:
+  // Connect and Stop then held the main thread.
+  func testConnectAndStopDoNotWaitForTheNotificationService() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#Silent%20Alerts")
+    let node = try XCTUnwrap(group.nodes.first)
+    try await model.select(node)
+    let tunnel = FixtureTunnel(plan: try await model.makePlan(nodeID: node.id))
+    tunnel.session.fixtureStatus = .disconnected
+    model.vpn.manager = tunnel
+    try await model.vpn.refreshProvider()
+    let silent = SilentNotificationService()
+    let service = IOSNotifications.service
+    IOSNotifications.service = { silent }
+    defer { silent.release(); IOSNotifications.service = service }
+    // The simulator cannot start a tunnel, but Connect still clears the alerts of the one before.
+    await model.connect()
+    await model.disconnect()
+    XCTAssertFalse(silent.gaveUp, "Connect or Stop waited for a notification service that does not answer")
+    silent.release()
+    let answered = expectation(description: "every call reached the service")
+    IOSNotifications.afterAnswers(within: 30) { answered.fulfill() }
+    await fulfillment(of: [answered], timeout: 10)
+    let cleared = ["remove pending elarni.connection.lost", "remove delivered elarni.connection.lost",
+                   "remove delivered elarni.ondemand.restart"]
+    // The app that hosts the tests may ask about its expiry reminders meanwhile.
+    XCTAssertEqual(silent.asked.filter(cleared.contains), cleared + cleared, "a call was lost or overtook another")
+    model.vpn.manager = nil
+    try await model.delete(group)
+  }
+
+  // The pending alert tells the user of a tunnel that died, so its calls keep their order, and the extension reports a
+  // stop or a sleep, after which iOS may end or suspend it, once they are out.
+  func testTheTunnelsAlertIsOutBeforeItReportsAStop() async throws {
+    let service = IOSNotifications.service
+    let directory = IOSConnectionAlerts.directory
+    IOSConnectionAlerts.directory = nil
+    let silent = SilentNotificationService()
+    IOSNotifications.service = { silent }
+    defer { silent.release(); IOSNotifications.service = service; IOSConnectionAlerts.directory = directory }
+    let lost: Set = [IOSConnectionAlerts.identifier]
+    func alert(after calls: () -> Void) async -> Set<String> {
+      calls()
+      return await withCheckedContinuation { reported in
+        IOSNotifications.afterAnswers(within: 30) { reported.resume(returning: silent.pending) }
+      }
+    }
+
+    // A service that does not answer holds neither the tunnel nor, for longer than the limit, its stop.
+    IOSConnectionAlerts.connected()
+    let unanswered = expectation(description: "a stop is reported without the service's answer")
+    IOSNotifications.afterAnswers(within: 0.05) { unanswered.fulfill() }
+    await fulfillment(of: [unanswered], timeout: 4)
+    XCTAssertFalse(silent.gaveUp, "the tunnel waited for a notification service that does not answer")
+
+    let release = Task.detached { try? await Task.sleep(for: .milliseconds(50)); silent.release() }
+    let armed = await alert {}
+    XCTAssertEqual(armed, lost, "a tunnel that died right after its start would not be reported")
+    await release.value
+    let stopped = await alert { IOSConnectionAlerts.arm(); IOSConnectionAlerts.disarm() }
+    XCTAssertEqual(stopped, [], "the user's own stop left the alert armed")
+    let restarted = await alert { IOSConnectionAlerts.disarm(); IOSConnectionAlerts.arm() }
+    XCTAssertEqual(restarted, lost, "an earlier removal took the new tunnel's alert")
+    let ended = await alert { IOSConnectionAlerts.disarm(); IOSConnectionAlerts.stopped("fixture") }
+    XCTAssertEqual(ended, lost, "a stop by iOS was not reported")
+  }
+
+  // Stop cancels the commands ahead of it, so one that waits for the service's answer has to let go.
+  func testACancelledWaitForTheNotificationServiceEnds() async {
+    let waiting = Task { try await IOSNotifications.answer { (_: @escaping @Sendable (Result<Bool, Error>) -> Void) in } }
+    waiting.cancel()
+    let ended = expectation(description: "the wait ended")
+    Task {
+      do { _ = try await waiting.value; XCTFail("an answer nobody gave") }
+      catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+      ended.fulfill()
+    }
+    await fulfillment(of: [ended], timeout: 5)
+  }
+
   // The app reports a VPN that went down without a Stop, but not one the user stopped with iOS's switch.
   func testAStopFromTheSystemSwitchIsNotReportedAsALostConnection() async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -15058,6 +15139,47 @@ private final class ProbeConnections: @unchecked Sendable {
   var valueBinding: Binding<Value> { Binding(get: { self.value }, set: { self.value = $0 }) }
   var baseBinding: Binding<Value> { Binding(get: { self.base }, set: { self.base = $0 }) }
   var queuedBinding: Binding<QueuedSaves<Value>?> { Binding(get: { self.queued }, set: { self.queued = $0 }) }
+}
+
+/// A notification service that answers nothing until it is released. It keeps what it was asked, in order, and the
+/// alerts that are left pending.
+private final class SilentNotificationService: NotificationService, @unchecked Sendable {
+  private let lock = NSLock()
+  private let answers = DispatchGroup()
+  private var state = (asked: [String](), pending: Set<String>(), released: false, gaveUp: false)
+  init() { answers.enter() }
+  var asked: [String] { lock.withLock { state.asked } }
+  var pending: Set<String> { lock.withLock { state.pending } }
+  /// Whether a caller was held until the time ran out.
+  var gaveUp: Bool { lock.withLock { state.gaveUp } }
+
+  func release() {
+    let first = lock.withLock { defer { state.released = true }; return !state.released }
+    if first { answers.leave() }
+  }
+
+  private func take(_ call: String, _ change: (inout Set<String>) -> Void = { _ in }) {
+    lock.withLock { state.asked.append(call); change(&state.pending) }
+    // Lets a held main thread go in the end, so the test fails instead of hanging.
+    guard answers.wait(timeout: .now() + 10) == .timedOut else { return }
+    lock.withLock { state.gaveUp = true }
+    release()
+  }
+
+  func add(_ request: UNNotificationRequest, withCompletionHandler completionHandler: (@Sendable (Error?) -> Void)?) {
+    take("add \(request.identifier)") { $0.insert(request.identifier) }
+    completionHandler?(nil)
+  }
+  func removePendingNotificationRequests(withIdentifiers identifiers: [String]) {
+    take("remove pending \(identifiers.joined(separator: " "))") { $0.subtract(identifiers) }
+  }
+  func removeDeliveredNotifications(withIdentifiers identifiers: [String]) {
+    take("remove delivered \(identifiers.joined(separator: " "))")
+  }
+  func setNotificationCategories(_ categories: Set<UNNotificationCategory>) { take("categories") }
+  func getPendingNotificationRequests(completionHandler: @escaping @Sendable ([UNNotificationRequest]) -> Void) {
+    completionHandler([])
+  }
 }
 
 // Every OS preference call is overridden; the fixture never saves a VPN profile.

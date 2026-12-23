@@ -337,7 +337,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     let completion = {
       self.alerts.stopped(stoppedGeneration, cause: cause)
       DiagnosticLog.stop()
-      completionHandler()
+      // iOS may end this process next: the alert, or its removal after the user's own stop, has to be out by then.
+      IOSNotifications.afterAnswers { completionHandler() }
     }
 #else
     let completion = {
@@ -630,10 +631,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       sleepClock.sleep(at: .now)
     }
 #if os(iOS)
-    // A sleeping extension cannot push the pending alert back; the monitor re-arms after wake.
+    // A sleeping extension cannot push the pending alert back; the monitor re-arms after wake. The alert has to be
+    // gone before iOS suspends this process, or it would show for a tunnel that only sleeps.
     alerts.sleep()
-#endif
+    IOSNotifications.afterAnswers { completionHandler() }
+#else
     completionHandler()
+#endif
   }
   override func wake() {
 #if os(macOS)
