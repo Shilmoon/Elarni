@@ -258,9 +258,11 @@ extension _ProxyCommands on DesktopProxy {
         DesktopAutomation.validate(configuration, proposed);
         _automation.invalidate();
         _interruptTransferCheck();
-        if (_automationBusy) await _operation?.future;
+        if (_automaticWork case final work?) await work;
         await _mutate((candidate) async {
           if (selected != null) candidate.data['selectedNodeId'] = selected;
+          // The servers may have changed during the wait.
+          DesktopAutomation.validate(configuration, candidate);
           candidate.data['automation'] = copyCatalog(configuration);
           return {};
         });
@@ -388,6 +390,7 @@ extension _ProxyCommands on DesktopProxy {
           },
         };
       case 'restoreCatalogBackup':
+        if (_automaticWork case final work?) await work;
         if (_operation != null ||
             !{'disconnected', 'prepared', 'failed'}.contains(_state)) {
           throw desktopError('busy');
@@ -833,7 +836,7 @@ extension _ProxyCommands on DesktopProxy {
     if (!automatic) {
       _automation.invalidate();
       _interruptTransferCheck();
-      if (_automationBusy) await _operation?.future;
+      if (_automaticWork case final work?) await work;
       if (_automation.intent) _automation.healthAt = _now;
     }
     PlatformException? refreshError;

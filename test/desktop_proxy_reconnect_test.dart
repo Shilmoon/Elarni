@@ -879,6 +879,36 @@ void main() {
     }
   });
 
+  test('restoring a backup waits for a scheduled refresh', () async {
+    var due = true;
+    final fetching = Completer<void>(), fetched = Completer<void>();
+    final fixture = await connectedProxy(
+      livenessTargets: const [], livenessInterval: const Duration(hours: 1), transferTargets: const [],
+      sourceURL: 'https://provider.test/sub', refreshInterval: const Duration(milliseconds: 20),
+      domainSync: (operation, payload) => operation == 'subscriptionSchedule' && payload['op'] == 'due'
+          ? {'due': due}
+          : subscriptionDomain(operation, payload) ?? {},
+      onCore: (request, _) async {
+        if (request['method'] == 'fetchSubscription') {
+          due = false;
+          fetching.complete();
+          await fetched.future;
+          return {'success': false, 'error': 'fetch_failed'};
+        }
+        return {'success': false, 'error': 'invalid_backup'};
+      },
+    );
+    await fixture.proxy.request('state');
+    await fetching.future;
+    final restored = expectLater(
+      fixture.proxy.request('restoreCatalogBackup', {'headless': true, 'content': 'backup', 'password': 'password'}),
+      throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_backup')),
+    );
+    await pumpEventQueue();
+    fetched.complete();
+    await restored;
+  });
+
   test('a scheduled refresh that gives the verified server another config leaves it unverified', () async {
     var due = false;
     final sampled = <String>[];

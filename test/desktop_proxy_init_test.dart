@@ -8,6 +8,7 @@ import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/system_proxy.dart';
 import 'package:elarni/tunnel_channel.dart';
+import 'package:elarni/wifi_network.dart';
 
 import 'support/live_domain.dart';
 import 'support/subscription_domain.dart';
@@ -143,6 +144,8 @@ final class _ReserveGroup {
   CatalogMap? tracePayload;
   Future<void>? reloadReply;
   bool perApp = false, third = false;
+  // The joined Wi-Fi network, read often (null: not read).
+  Future<WiFiReading> Function()? wifi;
   // B's XDNS resolvers, as profileEndpoints names them (none: B is ordinary).
   List<String> resolvers = const [];
   // The members compileTunnel took (null: both), and the core's first status,
@@ -319,6 +322,8 @@ final class _ReserveGroup {
       automationProbeSeconds: 1,
       automationRetrySeconds: 1,
       clock: () => now,
+      wifiNetwork: wifi,
+      wifiInterval: wifi == null ? null : const Duration(milliseconds: 20),
       livenessTargets: const [
         {'id': 't1', 'url': 'http://127.0.0.1:9/204', 'expectedStatus': 204},
       ],
@@ -2187,6 +2192,45 @@ void main() {
     expect(catalogMap(group.started.last['failover'])['missing'], ['proxy']);
   });
 
+  test('a change waits while the core takes back a server', () async {
+    final reply = Completer<void>();
+    final group = _ReserveGroup()..reloadReply = reply.future;
+    await group.open();
+    await group.proxy.request('connect');
+    group.lookup = () async => ['192.0.2.10'];
+    group.ask(1, 'token-1');
+    await group.until(() => group.reloads.isNotEmpty);
+    final favorite = group.proxy.request('setNodeFavorite', {
+      'nodeId': 'node-b',
+      'favorite': true,
+    });
+    await pumpEventQueue();
+    reply.complete();
+    await favorite;
+    expect(jsonEncode(group.committed['subscriptions']), contains('"favorite":true'));
+  });
+
+  test('a pick waits for the connect that joining a Wi-Fi network started', () async {
+    final group = _ReserveGroup(reserve: false)
+      ..lookup = (() async => ['192.0.2.10'])
+      ..wifi = () async => (name: 'Cafe', denied: false);
+    await group.open();
+    (group.committed['settings']! as Map)['connectOnUntrustedWiFi'] = true;
+    final entered = Completer<void>(), saved = Completer<void>();
+    group.saving = () {
+      if (!entered.isCompleted) entered.complete();
+      return saved.future;
+    };
+    await group.proxy.request('state');
+    await entered.future;
+    final picked = group.proxy.request('selectNode', {'id': 'node-b'});
+    await pumpEventQueue();
+    saved.complete();
+    expect((await picked)['state'], 'connected');
+    expect(group.committed['selectedNodeId'], 'node-b');
+    expect(group.started, hasLength(1));
+  });
+
   test('an old queued restore cannot cross a network change', () async {
     final group = _ReserveGroup();
     await group.open();
@@ -3477,21 +3521,148 @@ void main() {
     });
 
     test('a newer pick cancels the next server while it is checked', () async {
-      final group = await connected(third: true, setup: failover(() => true));
-      await group.until(() => group.switchedTo.isNotEmpty, tries: 1500);
       final entered = Completer<void>(), held = Completer<void>();
-      group.validating = () {
-        if (!entered.isCompleted) entered.complete();
-        return held.future;
-      };
+      final group = await connected(
+        third: true,
+        setup: (group) => failover(() => true)(group).validating = () async {
+          if (group.compiledFor != 'node-c') return;
+          if (!entered.isCompleted) entered.complete();
+          await held.future;
+        },
+      );
       await entered.future;
       final newer = pick(group, 'node-b');
       await Future<void>.delayed(const Duration(milliseconds: 100));
-      group.validating = null;
       held.complete();
       await newer;
       expect(group.switchedTo.first, 'node-b');
       expect(group.switchedTo, isNot(contains('node-c')));
+    });
+
+    // Recovery saves its state as soon as the way back is done.
+    test('a pick while a failed recovery goes back to the old server follows it', () async {
+      final entered = Completer<void>(), held = Completer<void>();
+      final group = await connected(
+        third: true,
+        setup: (group) => failover(() => true)(group).validating = () async {
+          if (group.switchedTo.length != 2) return;
+          if (!entered.isCompleted) entered.complete();
+          await held.future;
+        },
+      );
+      await entered.future;
+      final newer = pick(group, 'node-b');
+      held.complete();
+      await newer;
+      expect(group.switchedTo, ['node-b', 'node-c', 'node-a', 'node-b']);
+      expect(group.committed['selectedNodeId'], 'node-b');
+    });
+
+    group('while the app saves the server the core moved to', () {
+      late Completer<void> saved;
+      late _ReserveGroup group;
+      setUp(() async {
+        saved = Completer<void>();
+        group = await connected(third: true, setup: failover(() => false));
+        final entered = Completer<void>();
+        group.saving = () async {
+          if (entered.isCompleted) return;
+          entered.complete();
+          await saved.future;
+        };
+        group.emit('failover', {
+          'seq': 2,
+          'active': 'elarni-failover-b',
+          'switches': 1,
+          'exhausted': false,
+          'members': [
+            {'tag': 'proxy', 'state': 'failed'},
+            {'tag': 'elarni-failover-b', 'state': 'active'},
+            {'tag': 'elarni-failover-c', 'state': 'available'},
+          ],
+        });
+        await entered.future;
+      });
+      Future<String> change(String method, CatalogMap arguments) => group.proxy
+          .request(method, arguments)
+          .then((_) => 'done', onError: (Object e) => (e as PlatformException).code);
+      Map<Object?, Map> servers() => {
+        for (final node
+            in ((group.committed['subscriptions']! as List).single as Map)['nodes']
+                as List)
+          (node as Map)['id']: node,
+      };
+
+      test('changes wait for it, in their order, and see what each left', () async {
+        final changes = [
+          change('setNodeFavorite', {'nodeId': 'node-a', 'favorite': true}),
+          change('renameNode', {'nodeId': 'node-b', 'name': 'Renamed'}),
+          change('deleteNode', {'nodeId': 'node-c'}),
+          change('selectNode', {'id': 'node-c'}),
+          change('renameNode', {'nodeId': 'node-c', 'name': 'Gone'}),
+          // Selected since: it was not when the change was asked for.
+          change('deleteNode', {'nodeId': 'node-b'}),
+          change('configureAutomation', {
+            ...catalogMap(group.committed['automation']! as Map),
+            'policy': 'fixed',
+          }),
+        ];
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        saved.complete();
+        expect(await Future.wait(changes), [
+          'done',
+          'done',
+          'done',
+          'invalid_profile',
+          'invalid_profile',
+          'invalid_profile',
+          'invalid_automation',
+        ]);
+        expect(group.committed['selectedNodeId'], 'node-b');
+        expect(servers().keys, ['node-a', 'node-b']);
+        expect(servers()['node-a']!['favorite'], isTrue);
+        expect(servers()['node-b']!['manualName'], 'Renamed');
+      });
+
+      test('a change follows it also when it fails', () async {
+        final favourite = change('setNodeFavorite', {
+          'nodeId': 'node-a',
+          'favorite': true,
+        });
+        saved.completeError(const FileSystemException('disk full'));
+        expect(await favourite, 'done');
+        expect(servers()['node-a']!['favorite'], isTrue);
+      });
+
+      for (final method in ['disconnect', 'repairTunnel'])
+        test('$method goes before a waiting pick, which is then only saved', () async {
+          final newer = change('selectNode', {'id': 'node-c'});
+          await Future<void>.delayed(Duration.zero);
+          final stop = change(method, {});
+          await group.until(() => group.stops.isNotEmpty);
+          expect(group.stops, hasLength(1));
+          saved.complete();
+          expect(await stop, 'done');
+          expect(await newer, 'done');
+          expect(group.committed['selectedNodeId'], 'node-c');
+          expect(group.committed['connectionIntent'], isFalse);
+          expect(await state(group), 'prepared');
+          expect(group.started, hasLength(1));
+          expect(group.switches, isEmpty);
+        });
+
+      test('a quit ends the wait of a pick', () async {
+        String? ended;
+        unawaited(
+          change('selectNode', {'id': 'node-c'}).then((code) => ended = code),
+        );
+        await Future<void>.delayed(Duration.zero);
+        final quit = group.proxy.dispose();
+        saved.complete();
+        await quit;
+        expect(ended, 'cancelled');
+        expect(group.committed['selectedNodeId'], 'node-b');
+      });
     });
 
     test('other geofiles take the stop and start', () async {

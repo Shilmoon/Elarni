@@ -48,6 +48,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Windows and Linux: a server you pick, a setting or another change you make while Elarni itself recovers the connection,
+  refreshes a subscription or saves the server it moved to waits for that instead of being refused with "Another
+  operation is in progress."
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - Windows and Linux: after the connection moves to a backup server, a change of routing rules gives that server its own rules
   and geofiles, not those of the server it replaced.

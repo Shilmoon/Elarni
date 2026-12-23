@@ -747,6 +747,7 @@ extension _ProxyCatalog on DesktopProxy {
     // The arguments of `selectPolicyMember`: its group, and what the caller read of the running tunnel.
     CatalogMap? selection,
   }) async {
+    if (_disposed) throw desktopError('cancelled');
     if (_operation != null || {'connecting', 'disconnecting'}.contains(_state))
       throw desktopError('busy');
     final done = _operation = Completer<void>();
