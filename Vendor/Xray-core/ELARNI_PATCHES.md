@@ -438,6 +438,12 @@ and a path that ends with `/` for the whole folder.
   moves only the flows of that group. Test:
   `proxy/tun/{udp_fullcone,udp_moves,udp_fake_names}_test.go`,
   `transport/internet/udp/dispatcher_moves_test.go`.
+- `proxy/tun/{flow_numbers,udp_fullcone,udp_moves,socket_flows}.go`, `common/session/context.go`,
+  `common/xudp/xudp.go`: each flow of an app socket behind `SocketFlows` has an XUDP id of its own. Of
+  two flows with one id a server ends the first. The first flow of a socket has the id made of the
+  socket's address, as upstream. Another one adds a number that no other flow of the process had, and
+  a flow that starts again takes the number of the ended flow its peer was in last. Test:
+  `proxy/tun/flow_numbers_test.go`, `common/xudp/xudp_test.go`, `proxy/socks/udp_flow_ids_test.go`.
 
 ## TUN on Windows
 
@@ -1011,6 +1017,8 @@ code does the same, so nothing of them is left to carry over:
   share goes on. Test: `common/mux/carrier_end_test.go`.
 - `common/mux/server.go`: the server passes on what the dispatcher tells of the tunnel's moves,
   because an inbound gets this server as its dispatcher.
+- `common/mux/server.go`: the server sets the status of an XUDP session under the lock with which the cleanup of
+  the ended ones reads it. Test: `common/mux/xudp_status_test.go` (it fails only with the race detector).
 - `common/mux/reader.go`, `common/xudp/xudp.go`: a large UDP frame is read whole, while frames for
   the server stay within the 8 KiB that standard servers accept. Test: `common/mux/reader_test.go`.
 - `common/mux/client.go`: connections of different owners and checks never share a carrier. Test:
