@@ -43,6 +43,7 @@ type line struct {
 	next     int
 	nextFree time.Time
 	stalled  time.Duration // how long the line stood still because the machine did not run schedule
+	carried  int64         // bytes it has sent
 }
 
 type lineConn struct {
@@ -90,6 +91,7 @@ func (l *line) schedule() {
 		data := c.pending[0]
 		c.pending = c.pending[1:]
 		c.queued -= len(data)
+		l.carried += int64(len(data))
 		now := time.Now()
 		start := l.nextFree
 		if start.Before(now) {
@@ -114,6 +116,13 @@ func (l *line) standstill() time.Duration {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.stalled
+}
+
+// sent returns how many bytes the line has sent so far.
+func (l *line) sent() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.carried
 }
 
 // relay accepts client connections and forwards them to target through the line.
