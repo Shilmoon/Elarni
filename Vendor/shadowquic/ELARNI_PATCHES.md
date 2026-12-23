@@ -12,7 +12,8 @@ The "Unreleased" section of `CHANGELOG.md` lists them: 0-RTT requests that the s
 rejects are sent again, a ClientHello spanning several packets, address-family changes
 of the server name, bounded UDP state, UDP over stream with many destinations, SOCKS
 replies and malformed input, the handshake queue of the inbounds, and a device that
-refuses a UDP socket for both address families. They change no wire format: a patched
+refuses a UDP socket for both address families, and the answer to a refused upload
+(`src/utils/copy.rs`). They change no wire format: a patched
 client or server works with a stock v0.4.12 peer.
 
 ## Changes made for Elarni

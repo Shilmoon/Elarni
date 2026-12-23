@@ -24,6 +24,8 @@ Version links compare each release with the preceding tag.
 
 ### Fixed
 
+- The answer of a TCP server that refuses an upload (HTTP 413, for example) and closes is relayed to its end,
+  by the client and by the direct and SOCKS outbounds. The first failed write ended the relay and dropped it.
 - A UDP socket for both address families that cannot be bound to a device is replaced by one
   of its destination's family: Windows refuses the IPv6 interface option on an adapter with
   IPv6 switched off (error 10022), so a client bound to such an adapter could not reach an
