@@ -461,7 +461,7 @@ void main() {
         final runEntered = Completer<void>();
         final releaseRun = Completer<void>();
         final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
-          helperExitGrace: const Duration(milliseconds: 600),
+          helperExitGrace: DesktopProxy.defaultHelperExitGrace,
           onRequest: (method, payload) async {
             if (method == 'runVPN') {
               events.add('runVPN');
@@ -495,7 +495,8 @@ void main() {
         await runEntered.future;
 
         final disposing = proxy.dispose(keepBlock: false);
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await pumpEventQueue();
+        expect(events, ['runVPN'], reason: 'The helper takes one command');
         releaseRun.complete();
 
         await disposing;
@@ -511,7 +512,7 @@ void main() {
         final reloadEntered = Completer<void>();
         final releaseReload = Completer<void>();
         final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
-          helperExitGrace: const Duration(milliseconds: 600),
+          helperExitGrace: DesktopProxy.defaultHelperExitGrace,
           onRequest: (method, payload) async {
             if (method == 'reloadVPN') {
               events.add('reloadVPN');
@@ -549,7 +550,8 @@ void main() {
         await reloadEntered.future;
 
         final disposing = proxy.dispose(keepBlock: false);
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await pumpEventQueue();
+        expect(events, ['runVPN', 'reloadVPN'], reason: 'The helper takes one command');
         releaseReload.complete();
 
         await disposing;
