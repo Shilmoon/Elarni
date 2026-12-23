@@ -234,17 +234,50 @@ pub(crate) struct DirectSourcesContext<'a> {
     pub(crate) verified_block_tag: Option<Option<&'a str>>,
 }
 
+/// The leaf options each group reaches through any groups it names, without the active one. The
+/// groups and leaves a group names are bits, so groups that all name one another take milliseconds
+/// to follow instead of seconds.
 fn collect_manual_group_alternatives(
     groups: &[(&str, Vec<&str>, &str)],
 ) -> BTreeMap<String, Vec<String>> {
-    let options: BTreeMap<&str, &[&str]> = groups
+    fn set(bits: &mut [u64], index: usize) {
+        bits[index / 64] |= 1 << (index % 64);
+    }
+    let group_index: BTreeMap<&str, usize> = groups
         .iter()
-        .map(|(name, opts, _)| (*name, opts.as_slice()))
+        .enumerate()
+        .map(|(index, (name, _, _))| (*name, index))
+        .collect();
+    let leaves: BTreeSet<&str> = groups
+        .iter()
+        .flat_map(|(_, options, _)| options.iter().copied())
+        .filter(|option| !group_index.contains_key(option))
+        .collect();
+    let leaf_index: BTreeMap<&str, usize> = leaves
+        .iter()
+        .enumerate()
+        .map(|(index, leaf)| (*leaf, index))
+        .collect();
+    let no_groups = vec![0u64; groups.len().div_ceil(64)];
+    let no_leaves = vec![0u64; leaves.len().div_ceil(64)];
+    let named: Vec<(Vec<u64>, Vec<u64>)> = groups
+        .iter()
+        .map(|(_, options, _)| {
+            let (mut inner, mut own) = (no_groups.clone(), no_leaves.clone());
+            for option in options {
+                if let Some(&index) = group_index.get(option) {
+                    set(&mut inner, index);
+                } else if let Some(&index) = leaf_index.get(option) {
+                    set(&mut own, index);
+                }
+            }
+            (inner, own)
+        })
         .collect();
     let selected: BTreeMap<&str, &str> =
         groups.iter().map(|(name, _, sel)| (*name, *sel)).collect();
     let mut result = BTreeMap::new();
-    for &(name, _, _) in groups {
+    for (&name, &start) in &group_index {
         // Resolve the currently active leaf (guarded against any cycle).
         let mut active = name;
         let mut seen_active = BTreeSet::new();
@@ -254,28 +287,28 @@ fn collect_manual_group_alternatives(
             }
             active = next;
         }
-        // Collect all transitive leaf options reachable from `name`.
-        let mut leaves = BTreeSet::new();
-        let mut visited_groups = BTreeSet::new();
-        let mut stack = vec![name];
-        while let Some(curr) = stack.pop() {
-            if !visited_groups.insert(curr) {
-                continue;
+        let (mut visited, mut found) = (no_groups.clone(), no_leaves.clone());
+        set(&mut visited, start);
+        let mut stack = vec![start];
+        while let Some(group) = stack.pop() {
+            let (inner, own) = &named[group];
+            for (found, own) in found.iter_mut().zip(own) {
+                *found |= own;
             }
-            if let Some(&opts) = options.get(curr) {
-                for &opt in opts {
-                    if options.contains_key(opt) {
-                        stack.push(opt);
-                    } else {
-                        leaves.insert(opt);
-                    }
+            for (word, (visited, inner)) in visited.iter_mut().zip(inner).enumerate() {
+                let mut unvisited = inner & !*visited;
+                *visited |= inner;
+                while unvisited != 0 {
+                    stack.push(word * 64 + unvisited.trailing_zeros() as usize);
+                    unvisited &= unvisited - 1;
                 }
             }
         }
         let alts: Vec<String> = leaves
-            .into_iter()
-            .filter(|&leaf| leaf != active)
-            .map(str::to_owned)
+            .iter()
+            .enumerate()
+            .filter(|&(index, &leaf)| found[index / 64] >> (index % 64) & 1 == 1 && leaf != active)
+            .map(|(_, leaf)| (*leaf).to_owned())
             .collect();
         if !alts.is_empty() {
             result.insert(name.to_owned(), alts);

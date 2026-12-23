@@ -88,6 +88,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - All platforms: a Clash file with tens of thousands of keys in one section, or a long chain of groups that name skipped servers, no longer freezes the import. Such a section is refused, and groups are cleaned up in one pass.
 - All platforms: a Clash file that merges a mapping (`<<`) beside a key that is a list or a mapping is refused as an unreadable profile instead of failing with an internal error.
 - All platforms: a subscription of AmneziaVPN keys may unpack to 16 MiB in total. One of 3 MB could take a gigabyte of memory before.
+- All platforms: a profile with hundreds of nested server groups no longer takes seconds each time the app works out which traffic goes direct.
 
 ## 0.7.1 - 2026-12-16
 
