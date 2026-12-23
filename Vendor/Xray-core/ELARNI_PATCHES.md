@@ -145,6 +145,10 @@ and a path that ends with `/` for the whole folder.
   change of a group's server ends only the connections of that owner. Recent connections name the
   group and the server they took. Test:
   `app/dispatcher/{open_connections,flow_route,recent}_test.go`.
+- `common/buf/io.go`, `app/dispatcher/default.go`: `TimeoutWrapperReader` and `cachedReader` pass the
+  outbound's `Interrupt` on to a pipe that they wrap, not to a connection, which it would close. Behind
+  a loopback outbound the inbound's pipe is wrapped so, and an upload to a blocked host waited for room
+  in it for good. Test: `app/dispatcher/wrapped_link_test.go`.
 
 ## Routing and rule sets
 

@@ -199,8 +199,8 @@ func (r *cachedReader) Interrupt() {
 		r.overflow = buf.ReleaseMulti(r.overflow)
 	}
 	r.Unlock()
-	if p, ok := r.reader.(*pipe.Reader); ok {
-		p.Interrupt()
+	if reader, ok := r.reader.(common.Interruptible); ok { // Elarni: a wrapped pipe too (WrapLink)
+		reader.Interrupt()
 	}
 }
 

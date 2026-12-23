@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -72,6 +73,14 @@ func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (M
 		return r.mb, r.err
 	case <-timer.C:
 		return nil, ErrReadTimeout
+	}
+}
+
+// Interrupt implements common.Interruptible (Elarni): the embedded interface hides a pipe's, whose writer would
+// wait on it for good. A connection is not closed for it: its other half may still be sending.
+func (r *TimeoutWrapperReader) Interrupt() {
+	if reader, ok := r.Reader.(common.Interruptible); ok {
+		reader.Interrupt()
 	}
 }
 
