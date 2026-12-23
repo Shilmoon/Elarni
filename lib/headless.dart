@@ -1284,8 +1284,12 @@ Future<void> serveHeadless(
 /// Ends the daemon's process after its last lines: a reply timer left by an
 /// interrupted request must not hold the service for minutes.
 Future<void> exitHeadless(int code) async {
-  // The flush of a log without a reader never completes.
-  await Future.any([stderr.flush(), stderr.done.catchError((Object _) {})]);
+  // The flush of a log without a reader never completes, or fails if it is the first to find out.
+  void unread(Object _) {}
+  await Future.any([
+    stderr.flush().catchError(unread),
+    stderr.done.catchError(unread),
+  ]);
   exit(code);
 }
 

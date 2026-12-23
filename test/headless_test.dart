@@ -577,8 +577,12 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
   });
 
   // The Linux daemon is a program of its own: a failed write of its log ended it before it cleaned up.
-  test(
-    'a daemon whose log has no reader still ends with its cleanup',
+  for (final (name, last) in [
+    ('', <String>[]),
+    // Its first write without a reader is the one its exit flushes.
+    (', also when its last line is the first to fail', ['ended']),
+  ]) test(
+    'a daemon whose log has no reader still ends with its cleanup$name',
     () async {
       final temporary = await Directory.systemTemp.createTemp('rv-daemon-');
       addTearDown(() => temporary.delete(recursive: true));
@@ -587,6 +591,7 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
         'test/support/headless_daemon.dart',
         path,
         liveDomainPath,
+        ...last,
       ]);
       addTearDown(() => process.kill(ProcessSignal.sigkill));
       final output = StreamIterator(
@@ -600,9 +605,11 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
             .first,
         'Elarni headless control ready.',
       );
-      process.stdin.writeln();
-      expect(await output.moveNext(), isTrue);
-      expect(output.current, 'noticed');
+      if (last.isEmpty) {
+        process.stdin.writeln();
+        expect(await output.moveNext(), isTrue);
+        expect(output.current, 'noticed');
+      }
       expect((await headlessClient(path, {'command': 'shutdown'}))['data'], {
         'stopping': true,
       });

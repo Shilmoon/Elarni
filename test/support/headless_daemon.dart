@@ -8,9 +8,9 @@ import 'package:elarni/headless.dart';
 
 /// The Linux daemon as a program of its own, without a core: it serves the control socket named by its first argument
 /// with the elarni-domain library named by the second, logs a notice for each line on its input, and says on its output
-/// when it has cleaned up.
+/// when it has cleaned up. Then it logs its third argument, if there is one.
 Future<void> main(List<String> arguments) async {
-  final [socketPath, domainPath] = arguments;
+  final [socketPath, domainPath, ...last] = arguments;
   final proxy = DesktopProxy(
     corePath: 'unused-core',
     domainPath: domainPath,
@@ -44,6 +44,7 @@ Future<void> main(List<String> arguments) async {
     await stdout.flush();
     // What an interrupted request leaves.
     Timer(const Duration(hours: 1), () {});
+    last.forEach(stderr.writeln);
     await exitHeadless(0);
   }
 }
