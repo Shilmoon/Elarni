@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::compiler::{
-    CompileError, FNV_PRIME, apply_outbound_runtime, compile_owned_config, compile_routes,
-    fallback_rule, fnv1a_64_from, is_client_protocol, normalize_legacy_reality_names,
+    CompileError, apply_outbound_runtime, compile_owned_config, compile_routes, fallback_rule,
+    fnv1a_64, is_client_protocol, normalize_legacy_reality_names,
 };
 use crate::dns_names::{DnsName, canonical_query_name, parse_dns_name};
 use crate::model::{
@@ -239,68 +239,12 @@ impl std::fmt::Debug for CompiledProfileReconciled {
 /// of which a view holds only which ones are its own: a table may hold long lists.
 #[derive(Clone, Default)]
 pub struct OutboundDnsView {
-    hosts: Arc<ExactHosts>,
+    hosts: Arc<Vec<(String, Vec<Value>)>>,
     /// The places of its entries in `hosts`, a bit for each.
     places: Arc<[u64]>,
     pub patterns: Arc<BTreeMap<String, Value>>,
-}
-
-/// The exact entries of a `dns.hosts` table in the order of their names, and the text of the table
-/// as far as the views were hashed.
-#[derive(Default)]
-struct ExactHosts {
-    entries: Vec<(String, Vec<Value>)>,
-    /// The entries as JSON.
-    texts: OnceLock<Vec<String>>,
-    /// For each word of `OutboundDnsView::places` the entries of the first view that had any there.
-    words: Vec<OnceLock<(u64, HashedText)>>,
-    patterns: OnceLock<HashedText>,
-}
-
-impl ExactHosts {
-    /// The entries at the `places` of one word as JSON.
-    fn texts(&self, word: usize, places: u64) -> impl Iterator<Item = &str> {
-        let texts = self.texts.get_or_init(|| {
-            let entries = self.entries.iter();
-            entries
-                .map(|(name, values)| format!("{}:{}", json!(name), json!(values)))
-                .collect()
-        });
-        places_in(word, places).map(|place| texts[place].as_str())
-    }
-}
-
-fn places_in(word: usize, places: u64) -> impl Iterator<Item = usize> {
-    let bits = (0..64).filter(move |bit| places >> bit & 1 == 1);
-    bits.map(move |bit| word * 64 + bit)
-}
-
-/// A text that many hashes take in. FNV-1a changes the low byte of its state by each byte and
-/// multiplies the state, so a state leads over a text to where its low byte alone leads, plus the rest
-/// of it times the power of the prime: one pass over the text for each low byte it is reached with.
-struct HashedText {
-    text: String,
-    power: u64,
-    from: [OnceLock<u64>; 256],
-}
-
-impl HashedText {
-    fn new(text: String) -> Self {
-        let power = text
-            .bytes()
-            .fold(1, |power: u64, _| power.wrapping_mul(FNV_PRIME));
-        Self {
-            text,
-            power,
-            from: [const { OnceLock::new() }; 256],
-        }
-    }
-
-    fn hash(&self, state: u64) -> u64 {
-        let low = state & 0xff;
-        let led = self.from[low as usize].get_or_init(|| fnv1a_64_from(low, self.text.as_bytes()));
-        (state - low).wrapping_mul(self.power).wrapping_add(*led)
-    }
+    /// Alike for equal views: the sum of what each entry and pattern hashes to, 0 without any.
+    pub(crate) hash: u64,
 }
 
 impl OutboundDnsView {
@@ -311,42 +255,11 @@ impl OutboundDnsView {
     /// Its exact entries, in the order of their names.
     pub(crate) fn exact(&self) -> impl Iterator<Item = &(String, Vec<Value>)> {
         let words = self.places.iter().enumerate();
-        words
-            .flat_map(|(word, places)| places_in(word, *places))
-            .map(|place| &self.hosts.entries[place])
-    }
-
-    /// The FNV-1a `state` after this view as JSON: `{"exact":{...},"patterns":{...}}`.
-    pub(crate) fn hash(&self, state: u64) -> u64 {
-        let mut state = fnv1a_64_from(state, br#"{"exact":{"#);
-        let words = self.places.iter().enumerate();
-        let joined = |state, (index, text): (usize, &str)| {
-            let state = if index == 0 {
-                state
-            } else {
-                fnv1a_64_from(state, b",")
-            };
-            fnv1a_64_from(state, text.as_bytes())
-        };
-        for (index, (word, &places)) in words.filter(|(_, places)| **places != 0).enumerate() {
-            if index != 0 {
-                state = fnv1a_64_from(state, b",");
-            }
-            let (known, hashed) = self.hosts.words[word].get_or_init(|| {
-                let texts: Vec<_> = self.hosts.texts(word, places).collect();
-                (places, HashedText::new(texts.join(",")))
-            });
-            state = if *known == places {
-                hashed.hash(state)
-            } else {
-                let texts = self.hosts.texts(word, places).enumerate();
-                texts.fold(state, joined)
-            };
-        }
-        let patterns = self.hosts.patterns.get_or_init(|| {
-            HashedText::new(format!(r#"}},"patterns":{}}}"#, json!(*self.patterns)))
+        let places = words.flat_map(|(word, places)| {
+            let bits = (0..64).filter(move |bit| places >> bit & 1 == 1);
+            bits.map(move |bit| word * 64 + bit)
         });
-        patterns.hash(state)
+        places.map(|place| &self.hosts[place])
     }
 }
 
@@ -433,17 +346,23 @@ fn canonicalize_dns_host_name(name: String, wildcards: bool) -> String {
     name
 }
 
+fn json_hash<T: Serialize>(entry: &T) -> u64 {
+    fnv1a_64(&serde_json::to_vec(entry).unwrap_or_default())
+}
+
 /// Pre-indexed normalized `dns.hosts` table built once per DNS map so every hostname-based
 /// outbound shares a single `Arc<BTreeMap<String, Value>>` of pattern rules and resolves exact
 /// alias chains without cloning or rescanning the full `dns.hosts` table per outbound.
 pub(crate) struct DnsHostViewIndex {
     wildcards: bool,
     patterns: Arc<BTreeMap<String, Value>>,
-    hosts: Arc<ExactHosts>,
+    hosts: Arc<Vec<(String, Vec<Value>)>>,
+    /// What each entry of `hosts` hashes to.
+    hashes: Vec<u64>,
     /// The places of the names each entry of `hosts` leads to.
     leads: Vec<Vec<usize>>,
-    /// The places the patterns lead to, which every view has: a bit for each.
-    led: Vec<u64>,
+    /// The places the patterns lead to, which every view has: a bit for each, and the hash so far.
+    led: (Vec<u64>, u64),
 }
 
 impl DnsHostViewIndex {
@@ -474,25 +393,23 @@ impl DnsHostViewIndex {
             matched.sort_by_cached_key(Value::to_string);
         }
         let entries: Vec<_> = exact_by_canonical.into_iter().collect();
-        let words = entries.len().div_ceil(64);
+        let none_led = vec![0; entries.len().div_ceil(64)];
+        let of_patterns = patterns.iter().map(|entry| json_hash(&entry));
+        let led = (none_led, of_patterns.fold(0, u64::wrapping_add));
         let mut index = Self {
             wildcards,
             patterns: Arc::new(patterns),
-            hosts: Arc::new(ExactHosts {
-                entries,
-                texts: OnceLock::new(),
-                words: (0..words).map(|_| OnceLock::new()).collect(),
-                patterns: OnceLock::new(),
-            }),
+            hashes: entries.iter().map(json_hash).collect(),
+            hosts: Arc::new(entries),
             leads: Vec::new(),
-            led: vec![0; words],
+            led,
         };
         let places = |values: &mut dyn Iterator<Item = &Value>| {
             let names = values.flat_map(alias_targets);
             names.filter_map(|name| index.place(name)).collect()
         };
-        let entries = index.hosts.entries.iter();
-        let leads = entries.map(|(_, values)| places(&mut values.iter()));
+        let hosts = index.hosts.iter();
+        let leads = hosts.map(|(_, values)| places(&mut values.iter()));
         let leads = leads.collect();
         let led = places(&mut index.patterns.values());
         index.leads = leads;
@@ -503,21 +420,23 @@ impl DnsHostViewIndex {
     /// Where the entry of a name is.
     fn place(&self, name: &str) -> Option<usize> {
         let name = canonicalize_dns_host_name(name.to_owned(), self.wildcards);
-        let entries = &self.hosts.entries;
-        entries.binary_search_by(|(known, _)| known.cmp(&name)).ok()
+        self.hosts
+            .binary_search_by(|(known, _)| known.cmp(&name))
+            .ok()
     }
 
     /// The places the patterns lead to, the `next` ones and those they lead to.
-    fn follow(&self, mut next: Vec<usize>) -> Vec<u64> {
-        let mut found = self.led.clone();
+    fn follow(&self, mut next: Vec<usize>) -> (Vec<u64>, u64) {
+        let (mut found, mut hash) = self.led.clone();
         while let Some(place) = next.pop() {
             let (word, bit) = (&mut found[place / 64], 1 << (place % 64));
             if *word & bit == 0 {
                 *word |= bit;
+                hash = hash.wrapping_add(self.hashes[place]);
                 next.extend(&self.leads[place]);
             }
         }
-        found
+        (found, hash)
     }
 
     pub(crate) fn view_for(&self, endpoints: &[ProfileEndpoint], index: usize) -> OutboundDnsView {
@@ -531,11 +450,13 @@ impl DnsHostViewIndex {
         if names.is_empty() {
             return OutboundDnsView::default();
         }
-        let places = names.iter().filter_map(|name| self.place(name)).collect();
+        let (places, hash) =
+            self.follow(names.iter().filter_map(|name| self.place(name)).collect());
         OutboundDnsView {
             hosts: Arc::clone(&self.hosts),
-            places: self.follow(places).into(),
+            places: places.into(),
             patterns: Arc::clone(&self.patterns),
+            hash,
         }
     }
 }

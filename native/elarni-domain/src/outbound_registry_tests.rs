@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::compiler::{PER_APP_NAME_PLACEHOLDER, fnv1a_64, per_app_name_settings};
 use crate::model::{DeviceClass, PreferredIp};
@@ -1845,10 +1845,10 @@ fn from_compiled_config_preserves_freedom_chained_physical_endpoints() {
     assert!(proxy_chained.effective.dns_view.is_empty());
 }
 
-/// A view holds each entry its server's name and the patterns lead to, however many, and counts in the
-/// server's digest as its whole JSON, in whatever order the servers of a table are hashed.
+/// A view holds each entry its server's name and the patterns lead to, however many, and hashes like
+/// the same view of another table.
 #[test]
-fn dns_views_hold_all_names_they_lead_to_and_are_hashed_as_json() {
+fn dns_views_hold_all_names_they_lead_to() {
     let name = |index: usize| format!("n{index:03}.example");
     let mut hosts = json!({
         "domain:p.example": [name(140), "192.0.2.7"], "keyword:q": "#3", "full:N140.example": name(141),
@@ -1869,50 +1869,30 @@ fn dns_views_hold_all_names_they_lead_to_and_are_hashed_as_json() {
         .to_vec();
     let config = json!({"outbounds": outbounds, "dns": {"hosts": hosts}});
     let endpoints = profile_endpoints(&config).unwrap();
-    let digests = |order: [usize; 4]| -> BTreeMap<usize, u64> {
-        let index = DnsHostViewIndex::new(&config["dns"]["hosts"]);
-        let digest = |at: usize| {
-            let effective = EffectiveOutboundConfig::new(
-                outbounds[at].clone(),
-                PreferredIp::Ipv6,
-                index.view_for(&endpoints, at),
-                BTreeMap::from([("b.example".to_owned(), vec!["192.0.2.9".to_owned()])]),
-            )
-            .unwrap();
-            (at, effective.sanitized_hash(OwnershipDomain::PolicyFixed))
-        };
-        order.map(digest).into()
-    };
-    let known = digests([0, 1, 2, 3]);
-    assert_eq!(known, digests([3, 2, 1, 0]));
+    let mut other = hosts.clone();
+    other["n000.example"] = json!("192.0.2.200");
+    other["n129.example"] = json!("192.0.2.200");
+    let [table, other] = [&hosts, &other].map(DnsHostViewIndex::new);
     let led = |extra: &[usize]| -> Vec<usize> { [extra, &[140, 141]].concat() };
     let list: Vec<usize> = std::iter::once(10).chain(20..130).collect();
-    for (at, names) in [
-        (0, led(&list)),
-        (1, led(&[&list[..], &[11, 12]].concat())),
-        (2, led(&[12])),
-        (3, led(&[])),
+    for (at, names, differs) in [
+        (0, led(&list), true),
+        (1, led(&[&[10, 11, 12], &list[1..]].concat()), true),
+        (2, led(&[12]), false),
+        (3, led(&[]), false),
     ] {
         let value = |index: usize| match &hosts[name(index)] {
-            Value::Null => json!([[name(141)]]),
-            Value::Array(values) => json!([values]),
-            value => json!([[value]]),
+            Value::Null => vec![json!([name(141)])],
+            Value::Array(values) => vec![json!(values)],
+            value => vec![json!([value])],
         };
-        let exact: Map<String, Value> = names
-            .iter()
-            .map(|&index| (name(index), value(index)))
-            .collect();
-        let mut settings = outbounds[at].clone();
-        settings.as_object_mut().unwrap().remove("tag");
-        let json = json!({
-            "outbound": sanitized_outbound_name_settings(&settings), "preferredIp": "ipv6",
-            "bootstrapHosts": {"b.example": ["192.0.2.9"]},
-            "dnsView": {"exact": exact, "patterns": {"domain:p.example": [name(140), "192.0.2.7"], "keyword:q": ["#3"]}},
-        });
+        let expected: Vec<_> = names.iter().map(|&i| (name(i), value(i))).collect();
+        let [view, others] = [&table, &other].map(|table| table.view_for(&endpoints, at));
+        assert!(view.exact().eq(&expected), "server {at}");
+        assert_eq!(view.patterns.len(), 2);
         assert_eq!(
-            known[&at],
-            fnv1a_64(json.to_string().as_bytes()),
-            "server {at}"
+            (view != others, view.hash != others.hash),
+            (differs, differs)
         );
     }
 }

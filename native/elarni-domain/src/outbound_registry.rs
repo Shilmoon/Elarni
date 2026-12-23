@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
-use crate::compiler::{PER_APP_NAME_PLACEHOLDER, fnv1a_64, fnv1a_64_from};
+use crate::compiler::{PER_APP_NAME_PLACEHOLDER, fnv1a_64};
 use crate::model::PreferredIp;
 use crate::policy_budget::{
     BudgetDimension, BudgetError, COMMON_MAX_OUTBOUNDS, FinalConfigMeasurement, PolicyBudgetLimits,
@@ -736,23 +736,8 @@ impl EffectiveOutboundConfig {
         if !include_env {
             return fnv1a_64(sanitized.to_string().as_bytes());
         }
-        // The keys of one JSON object, in their order.
-        let mut hash = fnv1a_64(b"{");
-        if !self.bootstrap_hosts.is_empty() {
-            let hosts = format!(r#""bootstrapHosts":{},"#, json!(self.bootstrap_hosts));
-            hash = fnv1a_64_from(hash, hosts.as_bytes());
-        }
-        if !self.dns_view.is_empty() {
-            hash = self.dns_view.hash(fnv1a_64_from(hash, br#""dnsView":"#));
-            hash = fnv1a_64_from(hash, b",");
-        }
-        let preferred_ip = match self.preferred_ip {
-            PreferredIp::Automatic => "",
-            PreferredIp::Ipv4 => r#","preferredIp":"ipv4""#,
-            PreferredIp::Ipv6 => r#","preferredIp":"ipv6""#,
-        };
-        let rest = format!(r#""outbound":{sanitized}{preferred_ip}}}"#);
-        fnv1a_64_from(hash, rest.as_bytes())
+        let (ip, view, hosts) = (self.preferred_ip, self.dns_view.hash, &self.bootstrap_hosts);
+        fnv1a_64(json!([sanitized, ip, view, hosts]).to_string().as_bytes())
     }
 }
 
