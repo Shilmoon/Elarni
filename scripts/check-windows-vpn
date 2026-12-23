@@ -4,6 +4,7 @@ import ctypes
 import argparse
 import base64
 from contextlib import ExitStack
+import hashlib
 import http.client
 import http.server
 import ipaddress
@@ -40,7 +41,9 @@ from check_report import record_check
 from shadowquic_fixture import shadowquic_outbound, shadowquic_peer
 from tuic_fixture import android_tuic_peer
 record_check(Path(__file__).resolve().parent.parent)
-modes = ('graceful', 'reconnect', 'startup-cancel', 'helper-death', 'broker-death', 'block-broker-death', 'app-owner-death', 'route-enforcement', 'session-limits', 'adapter-loss', 'per-app-reload', 'switch', 'per-app')
+modes = ('graceful', 'reconnect', 'startup-cancel', 'helper-death', 'broker-death', 'block-broker-death', 'app-owner-death', 'route-enforcement', 'session-limits', 'adapter-loss', 'per-app-reload', 'switch', 'policy-fixed', 'policy-ipc', 'per-app')
+# A policy case needs a core built for it (docs/TESTING.md), so it runs only when named.
+ordinary = [mode for mode in modes if not mode.startswith('policy-')]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--deny-elevation', action='store_true')
 parser.add_argument('--case', choices=modes, action='append')
@@ -57,6 +60,8 @@ core = Path(os.environ.get('ELARNI_TEST_CORE', root / 'build/windows/x64/runner/
 if not core.is_file():
     raise SystemExit('Build the Windows release first.')
 body = b'elarni-windows-vpn-synthetic-response'
+fixed_body = b'elarni-windows-vpn-fixed-exit'
+fixed_http_hits = [0]
 user_id = '00000000-0000-4000-8000-000000000001'
 fixture_name = uuid.uuid4().hex + '.elarni.test'
 processes = []
@@ -123,12 +128,13 @@ def native(method, payload):
         process.wait(timeout=15)
 
 
-def http_target(address, port, expect_success=True):
+def http_target(address, port, expect_success=True, expected_body=None):
+    want_body = body if expected_body is None else expected_body
     client = http.client.HTTPConnection(address, port, timeout=4)
     try:
         client.request('GET', '/synthetic-fixture')
         response = client.getresponse()
-        good = response.status == 200 and response.read() == body
+        good = response.status == 200 and response.read() == want_body
     except (OSError, http.client.HTTPException):
         good = False
     finally:
@@ -145,6 +151,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
         except ConnectionError:
             # The admission test deliberately closes an incomplete HTTP request.
+            pass
+    def log_message(self, *_):
+        pass
+
+
+class FixedHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        fixed_http_hits[0] += 1
+        self.send_response(200)
+        self.send_header('Content-Length', str(len(fixed_body)))
+        self.end_headers()
+        try:
+            self.wfile.write(fixed_body)
+        except ConnectionError:
             pass
     def log_message(self, *_):
         pass
@@ -361,11 +381,13 @@ if deny_elevation:
 
 http_server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
 threading.Thread(target=http_server.serve_forever, daemon=True).start()
+fixed_http_server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), FixedHandler)
+threading.Thread(target=fixed_http_server.serve_forever, daemon=True).start()
 dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 dns.bind(('127.0.0.1', 0))
 dns_port = dns.getsockname()[1]
 threading.Thread(target=dns_server, args=(dns,), daemon=True).start()
-upstream_port, socks_port = free_port(), free_port()
+upstream_port, fixed_upstream_port, socks_port = free_port(), free_port(), free_port()
 # The ShadowQUIC peer's requests leave through the upstream core, whose rules lead to the fixtures.
 upstream_socks = [{'listen': '127.0.0.1', 'port': free_port(), 'protocol': 'socks', 'settings': {'udp': True}}] if arguments.protocol == 'shadowquic' else []
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route_probe:
@@ -399,10 +421,19 @@ try:
     server = start_process([str(core)])
     request(server, 'runXrayFromJson', {'configJSON': json.dumps({
         'log': {'loglevel': 'none'},
-        'inbounds': [{'listen': physical_address, 'port': upstream_port, 'protocol': 'vless', 'settings': {'decryption': 'none', 'clients': [{'id': user_id}]}}] + upstream_socks,
-        'outbounds': [{'tag': 'block', 'protocol': 'blackhole'}, freedom('http-fixture', http_server.server_port), freedom('dns-fixture', dns_port)],
+        'inbounds': [
+            {'tag': 'default-vless', 'listen': physical_address, 'port': upstream_port, 'protocol': 'vless', 'settings': {'decryption': 'none', 'clients': [{'id': user_id}]}},
+            {'tag': 'fixed-vless', 'listen': physical_address, 'port': fixed_upstream_port, 'protocol': 'vless', 'settings': {'decryption': 'none', 'clients': [{'id': user_id}]}},
+        ] + upstream_socks,
+        'outbounds': [
+            {'tag': 'block', 'protocol': 'blackhole'},
+            freedom('http-fixture', http_server.server_port),
+            freedom('fixed-http-fixture', fixed_http_server.server_port),
+            freedom('dns-fixture', dns_port),
+        ],
         'routing': {'rules': [
             {'type': 'field', 'ip': ['198.18.0.53/32'], 'network': 'udp', 'port': str(dns_port), 'outboundTag': 'dns-fixture'},
+            {'type': 'field', 'inboundTag': ['fixed-vless'], 'ip': ['198.18.0.1/32', '2001:db8::1/128'], 'network': 'tcp', 'port': str(http_server.server_port), 'outboundTag': 'fixed-http-fixture'},
             {'type': 'field', 'ip': ['198.18.0.1/32', '2001:db8::1/128'], 'network': 'tcp', 'port': str(http_server.server_port), 'outboundTag': 'http-fixture'},
         ]},
     })})
@@ -425,7 +456,7 @@ try:
     print('Tunnel protocol: ' + arguments.protocol, flush=True)
     dns_probe(True)
     http_target('198.18.0.1', http_server.server_port, False)
-    for mode in arguments.case or modes:
+    for mode in arguments.case or ordinary:
         if mode == 'per-app':
             # The Dart suite drives the app's controller against the release bundle with its own peers.
             flutter = root / '.toolchains/flutter/bin/flutter.bat'
@@ -479,7 +510,97 @@ try:
             current['stats'] = {}
             current['policy'] = {'levels': {'0': {'connIdle': 1}},
                 'system': {'statsInboundUplink': True, 'statsInboundDownlink': True}}
-        ready = request(broker, 'runVPN', {'configJSON': json.dumps(current), **options})
+        policy_caps = {}
+        if mode == 'policy-fixed':
+            options['reuseSession'] = True
+            policy_caps = native('policyCapabilities', {})
+            assert (
+                policy_caps.get('manifest') == 1
+                and policy_caps.get('selection') == 0
+                and policy_caps.get('reload') == 1
+                and policy_caps.get('dns') == 1
+                and policy_caps.get('clashGroupImport') == 0
+            ), 'policy-fixed requires a fixed-only core (manifest=1, selection=0, reload=1, dns=1, clashGroupImport=0): ' + str(policy_caps)
+            # Unconditionally verify fixed-only builds refuse a real group-bearing manifest with policy_runtime_unsupported.
+            grp_cfg = json.loads(json.dumps(config))
+            g0 = json.loads(json.dumps(grp_cfg['outbounds'][0])); g0['tag'] = 'elarni-policy-s0'
+            g1 = {'tag': 'elarni-policy-s1', 'protocol': 'vless', 'settings': {'vnext': [{'address': physical_address, 'port': fixed_upstream_port, 'users': [{'id': user_id, 'encryption': 'none'}]}]}}
+            grp_cfg['outbounds'].extend([g0, g1, {'tag': 'elarni-policy-block', 'protocol': 'blackhole', 'settings': {'response': {'type': 'none'}}}])
+            grp_cfg['routing'] = {
+                'balancers': [{'tag': 'elarni-policy-g0', 'selector': ['elarni-exact:elarni-policy-block']}],
+                'rules': [{'type': 'field', 'ip': ['198.18.0.1/32'], 'balancerTag': 'elarni-policy-g0', 'ruleTag': 'elarni-policy-r0'}],
+            }
+            grp_cfg['elarniPolicy'] = {'version': 1, 'revision': 1, 'blockTag': 'elarni-policy-block'}
+            grp_text = json.dumps(grp_cfg)
+            grp_manifest = {
+                'version': 1, 'revision': 1,
+                'configDigest': hashlib.sha256(grp_text.encode('utf-8')).hexdigest(),
+                'blockTag': 'elarni-policy-block', 'requiresDefaultProxy': True,
+                'groups': [{'slot': 0, 'balancer': 'elarni-policy-g0', 'strategy': 'select', 'selected': 0,
+                    'members': [{'slot': 0, 'tag': 'elarni-policy-s0', 'prepared': True}, {'slot': 1, 'tag': 'elarni-policy-s1', 'prepared': True}]}],
+                'rules': [{'slot': 0, 'tags': ['elarni-policy-r0'], 'group': 0}],
+                'owners': [{'tag': 'elarni-policy-s0', 'group': 0, 'member': 0}, {'tag': 'elarni-policy-s1', 'group': 0, 'member': 1}],
+            }
+            probe_fixed = start_process([str(core)])
+            try:
+                request(probe_fixed, 'runVPN', {'configJSON': grp_text, 'policyManifest': grp_manifest, **options})
+                raise AssertionError('Fixed-only core accepted a real group-bearing manifest')
+            except RuntimeError as error:
+                assert 'policy_runtime_unsupported' in str(error), str(error)
+            finally:
+                probe_fixed.stdin.close(); probe_fixed.wait(timeout=15)
+            cfg = json.loads(json.dumps(config))
+            # Distinct observable exit pointing to fixed_upstream_port -> fixed_http_server (distinct body + counter).
+            fixed_out = {'tag': 'elarni-policy-fixed-a', 'protocol': 'vless', 'settings': {'vnext': [{'address': physical_address, 'port': fixed_upstream_port, 'users': [{'id': user_id, 'encryption': 'none'}]}]}}
+            cfg['outbounds'].extend([fixed_out, {'tag': 'elarni-policy-block', 'protocol': 'blackhole', 'settings': {'response': {'type': 'none'}}}])
+            cfg['routing'] = {
+                'rules': [{'type': 'field', 'ip': ['198.18.0.1/32'], 'outboundTag': 'elarni-policy-fixed-a', 'ruleTag': 'elarni-policy-r0'}],
+            }
+            cfg['elarniPolicy'] = {'version': 1, 'revision': 1, 'blockTag': 'elarni-policy-block'}
+            cfg_text = json.dumps(cfg)
+            fixed_manifest = {
+                'version': 1, 'revision': 1,
+                'configDigest': hashlib.sha256(cfg_text.encode('utf-8')).hexdigest(),
+                'blockTag': 'elarni-policy-block', 'requiresDefaultProxy': True,
+                'groups': [], 'rules': [], 'owners': [],
+            }
+            ready = request(broker, 'runVPN', {'configJSON': cfg_text, 'policyManifest': fixed_manifest, **options})
+        elif mode == 'policy-ipc':
+            options['reuseSession'] = True
+            def build_policy_bundle(rev, target_ip):
+                cfg = json.loads(json.dumps(config))
+                m0 = json.loads(json.dumps(cfg['outbounds'][0])); m0['tag'] = 'elarni-policy-s0'
+                m1 = json.loads(json.dumps(cfg['outbounds'][0])); m1['tag'] = 'elarni-policy-s1'
+                cfg['outbounds'].extend([m0, m1, {'tag': 'elarni-policy-block', 'protocol': 'blackhole', 'settings': {'response': {'type': 'none'}}}])
+                cfg['routing'] = {
+                    'balancers': [{'tag': 'elarni-policy-g0', 'selector': ['elarni-exact:elarni-policy-block']}],
+                    'rules': [{'type': 'field', 'ip': [target_ip], 'balancerTag': 'elarni-policy-g0', 'ruleTag': 'elarni-policy-r0'}],
+                }
+                cfg['elarniPolicy'] = {'version': 1, 'revision': rev, 'blockTag': 'elarni-policy-block'}
+                cfg_text = json.dumps(cfg)
+                manifest = {
+                    'version': 1, 'revision': rev,
+                    'configDigest': hashlib.sha256(cfg_text.encode('utf-8')).hexdigest(),
+                    'blockTag': 'elarni-policy-block', 'requiresDefaultProxy': True,
+                    'groups': [{'slot': 0, 'balancer': 'elarni-policy-g0', 'strategy': 'select', 'selected': 0,
+                        'members': [{'slot': 0, 'tag': 'elarni-policy-s0', 'prepared': True}, {'slot': 1, 'tag': 'elarni-policy-s1', 'prepared': True}]}],
+                    'rules': [{'slot': 0, 'tags': ['elarni-policy-r0'], 'group': 0}],
+                    'owners': [{'tag': 'elarni-policy-s0', 'group': 0, 'member': 0}, {'tag': 'elarni-policy-s1', 'group': 0, 'member': 1}],
+                }
+                return cfg_text, manifest
+            policy_cfg_1, policy_manifest_1 = build_policy_bundle(1, '198.18.0.1/32')
+            # Marker without manifest must fail closed before starting the tunnel.
+            probe_refuse = start_process([str(core)])
+            try:
+                request(probe_refuse, 'runVPN', {'configJSON': policy_cfg_1, **options})
+                raise AssertionError('runVPN accepted elarniPolicy without policyManifest')
+            except RuntimeError as error:
+                assert 'policy_invalid' in str(error), str(error)
+            finally:
+                probe_refuse.stdin.close(); probe_refuse.wait(timeout=15)
+            ready = request(broker, 'runVPN', {'configJSON': policy_cfg_1, 'policyManifest': policy_manifest_1, **options})
+        else:
+            ready = request(broker, 'runVPN', {'configJSON': json.dumps(current), **options})
         metrics = {}
         if mode == 'session-limits':
             def read_metrics():
@@ -570,10 +691,11 @@ try:
                     str([row for row in table if ipaddress.ip_address(address) in ipaddress.ip_network(row['DestinationPrefix'])]) + \
                     ' ' + powershell('Get-NetIPInterface -InterfaceAlias \'' + adapter + '\' -ErrorAction SilentlyContinue | '
                         'Select-Object AddressFamily,InterfaceMetric,ConnectionState | ConvertTo-Json -Compress')
-        http_target('2001:db8::1' if mode == 'session-limits' else '198.18.0.1', http_server.server_port)
-        if mode == 'session-limits':
-            wait_sessions('Tcp')
-        http_target('198.18.0.1' if mode == 'session-limits' else '2001:db8::1', http_server.server_port)
+        if mode != 'policy-fixed':
+            http_target('2001:db8::1' if mode == 'session-limits' else '198.18.0.1', http_server.server_port)
+            if mode == 'session-limits':
+                wait_sessions('Tcp')
+            http_target('198.18.0.1' if mode == 'session-limits' else '2001:db8::1', http_server.server_port)
         if mode == 'session-limits':
             wait_sessions('Tcp')
             with socket.create_connection(('198.18.0.1', http_server.server_port), timeout=2) as held:
@@ -674,6 +796,65 @@ try:
             http_target('198.18.0.1', http_server.server_port)
             http_target('2001:db8::1', http_server.server_port)
             assert powershell("(Get-NetAdapter -IncludeHidden -Name '" + adapter + "').ifIndex") == index, 'The reload replaced the adapter'
+            broker.stdin.close()
+        elif mode == 'policy-fixed':
+            pol_session = ready['session']
+            assert pol_session, 'Missing policy session ID in fixed-only runVPN ready reply'
+            snap = request(broker, 'readPolicyGroups', {})
+            assert snap['session'] == pol_session and snap['revision'] == 1 and snap['groups'] == [], str(snap)
+            # Fixed rule target (198.18.0.1) MUST traverse the distinct fixed responder; default target (2001:db8::1) MUST stay on default proxy.
+            hits_before = fixed_http_hits[0]
+            http_target('198.18.0.1', http_server.server_port, expected_body=fixed_body)
+            assert fixed_http_hits[0] > hits_before, 'Fixed rule traffic did not hit the distinct fixed exit responder'
+            hits_after_fixed = fixed_http_hits[0]
+            http_target('2001:db8::1', http_server.server_port, expected_body=body)
+            assert fixed_http_hits[0] == hits_after_fixed, 'Default traffic leaked into fixed exit responder'
+            if policy_caps.get('selection', 0) == 0:
+                try:
+                    request(broker, 'selectPolicyMember', {'session': pol_session, 'revision': 1, 'expectedGroupGeneration': 1,
+                        'requestId': 'win-fixed-denied', 'group': 0, 'member': 0})
+                    raise AssertionError('Fixed-only session accepted selectPolicyMember')
+                except RuntimeError as error:
+                    assert 'policy_runtime_unsupported' in str(error), str(error)
+            broker.stdin.close()
+        elif mode == 'policy-ipc':
+            index = powershell("(Get-NetAdapter -IncludeHidden -Name '" + adapter + "').ifIndex")
+            pol_session = ready['session']
+            assert pol_session, 'Missing policy session ID in runVPN ready reply'
+            snap = request(broker, 'readPolicyGroups', {})
+            assert snap['session'] == pol_session and snap['revision'] == 1 and snap['groups'][0]['active'] == 0, str(snap)
+            gen0 = snap['groups'][0]['generation']
+            req_id = 'win-ipc-' + uuid.uuid4().hex
+            sel_payload = {'session': pol_session, 'revision': 1, 'expectedGroupGeneration': gen0, 'requestId': req_id, 'group': 0, 'member': 1}
+            switched = request(broker, 'selectPolicyMember', sel_payload)
+            assert switched['groups'][0]['active'] == 1, str(switched)
+            # Idempotent retry with identical requestId returns recorded ack even after generation advanced.
+            replayed = request(broker, 'selectPolicyMember', sel_payload)
+            assert replayed['groups'][0]['active'] == 1, str(replayed)
+            try:
+                request(broker, 'selectPolicyMember', {**sel_payload, 'requestId': 'win-ipc-stale-' + uuid.uuid4().hex, 'member': 0})
+                raise AssertionError('Stale expectedGroupGeneration was accepted')
+            except RuntimeError as error:
+                assert 'policy_revision_conflict' in str(error), str(error)
+            # Atomic manifest-paired reload preserves live choice and adapter identity.
+            policy_cfg_2, policy_manifest_2 = build_policy_bundle(2, '198.18.0.1/32')
+            reloaded = request(broker, 'reloadVPN', {'configJSON': policy_cfg_2, 'policyManifest': policy_manifest_2,
+                'policySession': pol_session, 'expectedRevision': 1, **options})
+            assert reloaded['revision'] == 2 and reloaded['groups'][0]['active'] == 1, str(reloaded)
+            # Config-only reload on a policy session must fail closed.
+            try:
+                request(broker, 'reloadVPN', {'configJSON': json.dumps(current), **options})
+                raise AssertionError('Config-only reloadVPN was accepted on a policy session')
+            except RuntimeError as error:
+                assert 'policy_invalid' in str(error), str(error)
+            # External probe reservation + release over the authenticated VPN channel.
+            permit = request(broker, 'reserveProbeStart', {'session': pol_session,
+                'target': {'group': 0, 'member': 1}, 'priority': 'normal', 'ttlMs': 10000, 'maxQueueWaitMs': 500})
+            assert permit.get('permitId'), str(permit)
+            released = request(broker, 'releaseProbeStart', {'session': pol_session, 'permitId': permit['permitId']})
+            assert released.get('released') is True, str(released)
+            http_target('198.18.0.1', http_server.server_port)
+            assert powershell("(Get-NetAdapter -IncludeHidden -Name '" + adapter + "').ifIndex") == index, 'Policy reload replaced the adapter'
             broker.stdin.close()
         elif mode == 'switch':
             # Another server's core over the running tunnel (switchVPN): the adapter and the elevated owner
@@ -815,7 +996,7 @@ try:
             with physical_connection():
                 pass
         print(mode + ': IPv4/IPv6 traffic and resource cleanup passed', flush=True)
-    print('Windows VPN acceptance passed: ' + ', '.join(arguments.case or modes), flush=True)
+    print('Windows VPN acceptance passed: ' + ', '.join(arguments.case or ordinary), flush=True)
 finally:
     give_up = math.inf
     fixtures.close()
@@ -835,3 +1016,5 @@ finally:
     loopback_probe.close()
     http_server.shutdown()
     http_server.server_close()
+    fixed_http_server.shutdown()
+    fixed_http_server.server_close()

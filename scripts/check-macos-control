@@ -27,7 +27,7 @@ swiftc -swift-version 5 -D DEBUG -D ELARNI_CONTROL_CHECKS -parse-as-library \
   macos/Runner/TunnelCommandCoordinator.swift macos/Runner/AppleProtectionPolicy.swift macos/Runner/DiagnosticsAllowlists.generated.swift macos/Runner/ConnectionAutomation.swift \
   macos/Runner/ConnectionIntents.swift \
   macos/Runner/SubscriptionStore.swift macos/Runner/SubscriptionSafety.swift \
-  macos/Runner/RoutingStore.swift macos/Runner/SubscriptionFeedFetcher.swift \
+  macos/Runner/RoutingStore.swift macos/Runner/PolicyPlan.swift macos/Runner/LivePolicy.swift macos/Runner/SubscriptionFeedFetcher.swift \
   macos/Runner/CatalogImportPanels.swift \
   macos/Runner/CatalogStorage.swift macos/Runner/DarwinNetworkProbe.swift \
   macos/Runner/ProfileTitle.swift macos/Runner/ProbeProcess.swift \
@@ -35,7 +35,8 @@ swiftc -swift-version 5 -D DEBUG -D ELARNI_CONTROL_CHECKS -parse-as-library \
   macos/ElarniPacketTunnel/ProviderDebugFaults.swift \
   macos/ElarniPacketTunnel/DomainBridge.swift \
   macos/ElarniPacketTunnel/AssetRevision.swift \
-  macos/Checks/NativeControlChecks.swift \
+  macos/ElarniPacketTunnel/TunnelPlan.swift macos/ElarniPacketTunnel/TunnelSettingsFactory.swift \
+  macos/Checks/RunningGroupsFake.swift macos/Checks/NativeControlChecks.swift \
   .build/rust-macos/current/libelarni_domain.a \
   -o .build/checks/native-control
 .build/checks/native-control .build/libxray-macos-arm64/elarni-core

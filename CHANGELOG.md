@@ -14,6 +14,19 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Windows Android acceptance tests use the host GPU with a software fallback and balance work across three emulators.
   The runner checks guest readiness, records stage timings and failure diagnostics, rejects duplicate devices and
   reports a failure if it cannot stop an emulator it started.
+- Each routing rule can use its own server or a shared group of servers (your choice, the first one that works, or the
+  fastest) beside Direct, Block and the default proxy, on every platform. You can write your own domain and IP rules,
+  reorder all rules, change a group's server without reconnecting and see which server a site goes through and why. A rule
+  whose server disappears blocks its traffic until you pick another, and a blocked group says why. Off in builds without
+  `ELARNI_POLICY_RELEASE`: see `docs/POLICY_ROUTING.md`.
+- With server groups enabled, encrypted backups also hold rules and groups (older backups still open), and automatic groups
+  of Clash/Mihomo subscriptions are imported.
+- A routing profile can be exported for other apps; Elarni says first what such a copy cannot hold.
+- Headless CLI: `groups`, `routing` and `connections` commands (`docs/HEADLESS.md`).
+- Every exit server keeps its own DNS answers and DNS connections, and each new UDP destination is routed by the rules, also
+  inside an open UDP session.
+- For contributors: the rule logic of all apps is in `elarni-domain` (edits, repair, compiling, limits, explanations) and
+  `libXray` (the `PolicyManifest` of a tunnel, live groups, one scheduler for all checks of servers).
 - For contributors: `scripts/bump-version <version>` sets the version, and the next build number, in every file that holds it, and a test fails when one differs from `pubspec.yaml`. The release machine's scripts are in `scripts/release-machine`; a download cut short no longer leaves a folder the next run takes for whole.
 - For contributors: the Flutter tests run on the real `elarni-domain` library instead of Dart copies of its rules. `scripts/check-tests flutter` builds it.
 - For contributors: the checks workflow picks its jobs and their runners in `scripts/ci_plan.py`, tested by `scripts/ci_routing_test.py`, instead of shell inside `checks.yml`.
@@ -35,6 +48,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
+- Windows and Linux: after the connection moves to a backup server, a change of routing rules gives that server its own rules
+  and geofiles, not those of the server it replaced.
+- A backup server's own address is no longer replaced by a wildcard entry of the profile's DNS hosts, and on iPhone and Mac
+  another server with the same name keeps its own address.
+- Mac: an encrypted backup that does not open, as with a wrong password, says so instead of "operation failed".
 - The command in `docs/RELEASING.md` that checks the signature of `SHA256SUMS` refused every real release: it named the repository in lower case. The publish stage now runs the same command on the signature it has just made.
 - ShadowQUIC: UDP and DNS work again through a server that sends its traffic on through a SOCKS5 server. Since 0.7.0
   only TCP passed there, on every platform.

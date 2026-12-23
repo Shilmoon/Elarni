@@ -450,7 +450,14 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
     var tabs by rememberSaveable { mutableStateOf(emptyMap<String, String>()) }
     // The routing profile the Routing tab shows when it is not the one in use; empty shows that one.
     var routingViewed by rememberSaveable { mutableStateOf("") }
+    var routingConnectionsSheet by rememberSaveable { mutableStateOf(false) }
     var perAppSheet by rememberSaveable { mutableStateOf("") }
+    val uiLifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(uiLifecycle) {
+        uiLifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            activity.repository.reconcilePolicyGroups()
+        }
+    }
     var reselect by remember { mutableIntStateOf(0) }
     val screenStates = rememberSaveableStateHolder()
     var confirmation by remember { mutableStateOf<Confirmation?>(null) }
@@ -471,6 +478,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
         val prefixes = when (detail) {
             "settingsEditor" -> listOf("settings-$id")
             "route", "routeDNS", "routeJSON" -> listOf("routing-")
+            "policyGroup" -> listOf("policy-group-$id")
             "customDNS" -> listOf("custom-dns-")
             "credentials" -> listOf("proxy-")
             "automation" -> listOf("automation-")
@@ -552,9 +560,22 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                     // back by itself, so it offers Retry, and Troubleshooting the reset as well.
                     val unreadable = error in Repository.unreadable && activity.repository.catalogUnreadable
                     val retry = !unreadable && error == "storage_unavailable" && activity.repository.catalogUnavailable
-                    val action = if (unreadable) tr(R.string.reset_elarni) else if (retry) tr(R.string.retry) else null
+                    val repairAction = !unreadable && !retry && error in setOf(PolicyRouting.ERR_IDENTITY_CHANGED, PolicyRouting.ERR_REFERENCE_MISSING, PolicyRouting.ERR_MEMBER_UNAVAILABLE)
+                    val groupsAction = !unreadable && !retry && !repairAction && error == PolicyRouting.ERR_GROUP_IN_USE
+                    val action = when {
+                        unreadable -> tr(R.string.reset_elarni)
+                        retry -> tr(R.string.retry)
+                        repairAction -> tr(R.string.policy_review_and_repair)
+                        groupsAction -> tr(R.string.policy_server_groups)
+                        else -> null
+                    }
                     if (snackbar.showSnackbar(errorMessage(error, unreadable, state.eventApps), action, withDismissAction = true) == SnackbarResult.ActionPerformed) {
-                        if (unreadable) confirmReset() else activity.repository.scope.launch { activity.repository.retryOpen() }
+                        when {
+                            unreadable -> confirmReset()
+                            retry -> activity.repository.scope.launch { activity.repository.retryOpen() }
+                            repairAction -> navigate("policyRepair", "")
+                            groupsAction -> navigate("policyGroups", "")
+                        }
                     }
                     // A notice says that something is back to normal: once shown, it is no longer the state's error.
                     if (error in Repository.notices) activity.repository.clearError(error)
@@ -594,7 +615,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                 val expanded = maxWidth >= 600.dp
                 val splitHome = maxWidth >= 840.dp || expanded && maxHeight < 480.dp
                 val destinations = listOf("home" to tr(R.string.home), "sources" to tr(R.string.subscriptions), "routing" to tr(R.string.routing), "settings" to tr(R.string.settings))
-                val title = when (detail) { "scanQR" -> tr(R.string.scan_qr_code); "backupSupport" -> tr(R.string.backup_and_repair); "source" -> catalog.sources.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.subscription); "node" -> tr(R.string.server_details); "nodeConfig" -> tr(R.string.configuration); "route", "routeDNS" -> if (id.isEmpty()) tr(R.string.new_profile) else catalog.routes.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.edit_routing); "routeJSON" -> tr(R.string.routing_json); "customDNS" -> tr(R.string.custom_dns); "routeDetail" -> catalog.routes.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.routing); "shortcuts" -> tr(R.string.shortcuts); "perApp" -> tr(R.string.per_app_routing); "automation" -> tr(R.string.connection_recovery); "trustedWiFi" -> tr(R.string.trusted_wi_fi_networks); "settingsEditor" -> Settings.sectionTitle(id); "credentials" -> tr(R.string.proxy_login); "backup" -> tr(R.string.create_encrypted_backup); "restore" -> tr(R.string.restore_backup); "ping" -> if (id.isEmpty()) tr(R.string.test_all_servers) else tr(R.string.test_server); "sourcePing" -> tr(R.string.test_subscription_servers); "sourceNodes" -> catalog.sources.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.subscription_servers); "sourceOptions" -> tr(R.string.download_options); "diagnostics" -> tr(R.string.troubleshooting); "logs" -> tr(R.string.logs); "systemInfo" -> tr(R.string.system_info); "routeTable" -> tr(R.string.route_table); "notices" -> tr(R.string.licenses_and_notices); else -> destinations.first { it.first == page }.second }
+                val title = when (detail) { "scanQR" -> tr(R.string.scan_qr_code); "backupSupport" -> tr(R.string.backup_and_repair); "source" -> catalog.sources.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.subscription); "node" -> tr(R.string.server_details); "nodeConfig" -> tr(R.string.configuration); "route", "routeDNS" -> if (id.isEmpty()) tr(R.string.new_profile) else catalog.routes.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.edit_routing); "routeJSON" -> tr(R.string.routing_json); "policyGroups" -> tr(R.string.policy_server_groups); "policyGroup" -> if (id.isEmpty()) tr(R.string.policy_new_server_group) else catalog.policyGroups.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.policy_target_group); "policyRepair" -> tr(R.string.policy_repair_title); "customDNS" -> tr(R.string.custom_dns); "routeDetail" -> catalog.routes.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.routing); "shortcuts" -> tr(R.string.shortcuts); "perApp" -> tr(R.string.per_app_routing); "automation" -> tr(R.string.connection_recovery); "trustedWiFi" -> tr(R.string.trusted_wi_fi_networks); "settingsEditor" -> Settings.sectionTitle(id); "credentials" -> tr(R.string.proxy_login); "backup" -> tr(R.string.create_encrypted_backup); "restore" -> tr(R.string.restore_backup); "ping" -> if (id.isEmpty()) tr(R.string.test_all_servers) else tr(R.string.test_server); "sourcePing" -> tr(R.string.test_subscription_servers); "sourceNodes" -> catalog.sources.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.subscription_servers); "sourceOptions" -> tr(R.string.download_options); "diagnostics" -> tr(R.string.troubleshooting); "logs" -> tr(R.string.logs); "systemInfo" -> tr(R.string.system_info); "routeTable" -> tr(R.string.route_table); "notices" -> tr(R.string.licenses_and_notices); else -> destinations.first { it.first == page }.second }
                 Row(Modifier.fillMaxSize()) {
                     if (expanded) NavigationRail(Modifier.width(112.dp).fillMaxHeight().statusBarsPadding().verticalScroll(rememberScrollState()), containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                         Image(painterResource(R.drawable.elarni_icon), null, Modifier.padding(16.dp).size(36.dp).clip(MaterialTheme.shapes.small))
@@ -622,7 +643,8 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                                 if (detail.isEmpty() && (page == "home" || page == "sources")) ImportMenu(activity, !state.loading && !state.busy) { navigate("scanQR") }
                                 if (detail.isEmpty() && page == "routing" && !state.loading) {
                                     ImportMenu(activity, !state.busy) { navigate("scanQR") }
-                                    RoutingActions(catalog, routingViewed, { routingViewed = it }, state.busy, expanded, activity, ::navigate) { titleText, text, button, action -> confirmation = Confirmation(titleText, text, action, button) }
+                                    RoutingActions(catalog, routingViewed, { routingViewed = it }, state.busy, expanded, activity, ::navigate,
+                                        onShowConnections = { routingConnectionsSheet = true }) { titleText, text, button, action -> confirmation = Confirmation(titleText, text, action, button) }
                                 }
                                 if (detail == "scanQR") IconButton({ activity.pick("qr") }, enabled = !state.busy, colors = actionIconColors()) { RouteIcon("image", tr(R.string.choose_qr_image)) }
                                 if (detail == "perApp") {
@@ -638,7 +660,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                                     }
                                 }
                                 // The routing editor saves from the top bar, as its pages scroll under it.
-                                if (detail == "route" || detail == "routeDNS" || detail == "customDNS") TextButton({ activity.interaction.editorSave?.invoke() }, enabled = !state.busy,
+                                if (detail == "route" || detail == "routeDNS" || detail == "customDNS" || detail == "policyGroup") TextButton({ activity.interaction.editorSave?.invoke() }, enabled = !state.busy,
                                     modifier = Modifier.testTag("routing-editor-save")) { Text(tr(R.string.save), fontWeight = FontWeight.SemiBold) }
                             }) },
                         bottomBar = { if (!expanded && detail != "scanQR") NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow, tonalElevation = 0.dp) {
@@ -661,11 +683,14 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                                 "source" -> SourceScreen(catalog, id, activity, state.busy, state.pings, state.dnsTunnels, ::navigate, { routingViewed = it }) { titleText, text, button, destructive, action -> confirmation = Confirmation(titleText, text, action, button, destructive) }
                                 "node" -> NodeScreen(catalog, id, activity, state, ::navigate, ::back) { titleText, text, button, destructive, action -> confirmation = Confirmation(titleText, text, action, button, destructive) }
                                 "nodeConfig" -> NodeConfigEditor(catalog, id, state.busy, activity) { back() }
-                                "route" -> RoutingRulesEditor(catalog, catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity)
-                                "routeDNS" -> RoutingRulesEditor(catalog, catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity, initialSection = "dns")
+                                "route" -> RoutingRulesEditor(catalog, catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity, navigate = ::navigate)
+                                "routeDNS" -> RoutingRulesEditor(catalog, catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity, initialSection = "dns", navigate = ::navigate)
+                                "policyGroups" -> PolicyGroupsListScreen(catalog, state, state.busy, activity, ::navigate)
+                                "policyGroup" -> PolicyGroupEditorScreen(catalog, id, state.busy, activity, ::navigate) { back() }
+                                "policyRepair" -> PolicyRepairScreen(catalog, state, state.busy, activity, ::navigate)
                                 "customDNS" -> CustomDnsEditor(catalog, state.busy, activity)
-                                "routeJSON" -> RoutingJsonEditor(catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity) { back() }
-                                "routeDetail" -> RoutingDetailScreen(catalog, id, state.busy, activity, ::navigate) { titleText, text, action -> confirmation = Confirmation(titleText, text, action) }
+                                "routeJSON" -> RoutingJsonEditor(catalog, catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity) { back() }
+                                "routeDetail" -> RoutingDetailScreen(catalog, state, id, state.busy, activity, ::navigate) { titleText, text, action -> confirmation = Confirmation(titleText, text, action) }
                                 // Each server with its subscription's name, read once per catalog (Catalog.targetServerList).
                                 "perApp" -> PerAppEditor(catalog.settings, catalog.targetServerList, state.busy, activity, perAppSheet, { perAppSheet = "" }) { back() }
                                 "automation" -> AutomationEditor(catalog, state.busy, activity) { back() }
@@ -718,6 +743,10 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                                         tunnelOpen = state.tunnelOpen,
                                         tunnelKeepDiscovery = state.keepDiscovery,
                                         lockdown = state.lockdown,
+                                        appState = state,
+                                        showConnections = routingConnectionsSheet,
+                                        onShowConnections = { routingConnectionsSheet = true },
+                                        onDismissConnections = { routingConnectionsSheet = false },
                                     )
                                     "settings" -> SettingsScreen(catalog, activity, ::navigate)
                                 } }
@@ -761,11 +790,19 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
 }
 
 // Compact, so the server list starts on the first screen; Troubleshooting and recovery live in Settings.
-@Composable private fun ConnectionPanel(catalog: Catalog, state: AppState, activity: MainActivity, scrollServers: () -> Unit, freshness: @Composable () -> Unit = {}) {
+@Composable private fun ConnectionPanel(catalog: Catalog, state: AppState, activity: MainActivity, scrollServers: () -> Unit, navigate: (String, String) -> Unit = { _, _ -> }, freshness: @Composable () -> Unit = {}) {
     val active = state.controlConnection in listOf("connected", "connecting", "paused", "disconnecting")
     val selected = catalog.nodes.firstOrNull { it.string("id") == catalog.selected }
+    val policyHealth = remember(catalog) { PolicyRouting.summarizePolicyHealth(catalog) }
     Column(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 8.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         freshness()
+        if (state.usingPreviousConfig) {
+            HomeNotice(
+                tr(R.string.policy_using_previous_configuration),
+                trPlural(R.plurals.policy_repair_affected_count, policyHealth.affectedCount.coerceAtLeast(1), policyHealth.affectedCount.coerceAtLeast(1)),
+                tr(R.string.policy_review_and_repair) to { navigate("policyRepair", "") },
+            )
+        }
         val prefs = remember { activity.getSharedPreferences("ui", android.content.Context.MODE_PRIVATE) }
         // Strict Private DNS sends apps' lookups to its provider over TLS, past the tunnel's DNS; hidden per provider.
         var hiddenPrivateDns by remember { mutableStateOf(prefs.getStringSet("hiddenPrivateDns", emptySet()).orEmpty().toSet()) }
@@ -979,9 +1016,9 @@ fun updatedAgo(seconds: Double): String = when {
                 FreshnessLine(fetched, failed, clock, refreshing, hint = !pulled, enabled = !state.busy, modifier = modifier, cancel = if (sourceId.isEmpty()) {{ activity.repository.cancelUpdate() }} else null, refresh = refresh)
             }
         }
-        if (expanded) Box(Modifier.widthIn(max = 360.dp).weight(0.38f).verticalScroll(rememberScrollState())) { ConnectionPanel(catalog, state, activity, scrollServers) { freshness(Modifier) } }
+        if (expanded) Box(Modifier.widthIn(max = 360.dp).weight(0.38f).verticalScroll(rememberScrollState())) { ConnectionPanel(catalog, state, activity, scrollServers, navigate) { freshness(Modifier) } }
         LazyColumn(Modifier.weight(if (expanded) 0.62f else 1f), state = listState, contentPadding = PaddingValues(bottom = 24.dp)) {
-            if (!expanded && sourceId.isEmpty()) item { ConnectionPanel(catalog, state, activity, scrollServers) { freshness(Modifier) } }
+            if (!expanded && sourceId.isEmpty()) item { ConnectionPanel(catalog, state, activity, scrollServers, navigate) { freshness(Modifier) } }
             if (sourceId.isNotEmpty()) item { TextButton({ navigate("sourcePing", sourceId) }, Modifier.padding(horizontal = 24.dp), enabled = !state.busy) { Text(tr(R.string.test_subscription_servers)) } }
             // Elarni ships no servers, so a new install starts with where one comes from.
             if (catalog.nodes.isEmpty()) item {
@@ -1433,6 +1470,8 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     var renaming by rememberSaveable { mutableStateOf(false) }
     var sharing by rememberSaveable { mutableStateOf(false) }
     var showingHidden by rememberSaveable { mutableStateOf(false) }
+    var deletingSourceImpact by rememberSaveable { mutableStateOf(false) }
+    var deletingNodesImpact by rememberSaveable { mutableStateOf<List<String>?>(null) }
     val hidden = source.objects("hiddenNodes")
     val metadata = source.mapObject("metadata")
     val remote = source.has("url")
@@ -1512,7 +1551,8 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
         }
         SettingsGroup {
             ActionTile(tr(if (remote) R.string.delete_subscription else R.string.delete_group), "trash", enabled = !busy, destructive = true) {
-                confirm(tr(if (remote) R.string.delete_this_subscription_and_its_servers else R.string.delete_this_group_and_its_servers), routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, nodes.map { it.string("id") }), tr(R.string.delete), true) {
+                if (catalog.hasPolicyState) deletingSourceImpact = true
+                else confirm(tr(if (remote) R.string.delete_this_subscription_and_its_servers else R.string.delete_this_group_and_its_servers), routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, nodes.map { it.string("id") }), tr(R.string.delete), true) {
                     activity.run("deleteSource", obj("id" to id)) { navigate("", "") }
                 }
             }
@@ -1537,7 +1577,8 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                             chosen = (chosen + nodes.filter { node -> node.string("id") != catalog.selected && pings[node.string("id")]?.let { pingUnreachable(node, it, time) } == true }.map { it.string("id") }).distinct()
                         }) { Text(tr(R.string.select_unreachable)) }
                         TextButton({
-                            confirm(if (remote) tr(R.string.hide, count) else tr(R.string.delete_2, count), routedApps(if (remote) tr(R.string.they_stay_hidden_after_refreshes_show) else tr(R.string.they_are_removed_from, source.string("name")), catalog, ids), if (remote) tr(R.string.hide_2) else tr(R.string.delete), !remote) {
+                            if (catalog.hasPolicyState) deletingNodesImpact = ids
+                            else confirm(if (remote) tr(R.string.hide, count) else tr(R.string.delete_2, count), routedApps(if (remote) tr(R.string.they_stay_hidden_after_refreshes_show) else tr(R.string.they_are_removed_from, source.string("name")), catalog, ids), if (remote) tr(R.string.hide_2) else tr(R.string.delete), !remote) {
                                 activity.run("deleteNodes", obj("ids" to JSONArray(ids))) { selecting = false; chosen = emptyList() }
                             }
                         }, enabled = !busy && ids.isNotEmpty() && ids.size < nodes.size, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(if (remote) tr(R.string.hide_2) else tr(R.string.delete)) }
@@ -1575,6 +1616,51 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     }, confirmButton = { TextButton({ showingHidden = false }) { Text(tr(R.string.close)) } })
     if (renaming) RenameSourceDialog(source, activity, busy) { renaming = false }
     if (sharing) ShareServersSheet(catalog, source, activity, busy, dnsTunnels) { sharing = false }
+    if (deletingSourceImpact) {
+        PolicyImpactDialog(
+            catalog = catalog,
+            title = tr(if (remote) R.string.delete_this_subscription_and_its_servers else R.string.delete_this_group_and_its_servers),
+            baseMessage = remember(catalog, source) { routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, nodes.map { it.string("id") }) },
+            confirmLabel = tr(R.string.delete),
+            destructive = true,
+            mutations = listOf(obj("kind" to "removeSubscription", "subscriptionId" to id)),
+            excludedRefs = (nodes + hidden).mapTo(HashSet()) { id to it.string("id") },
+            busy = busy,
+            activity = activity,
+            onDismiss = { deletingSourceImpact = false },
+            onProceed = { resolution, replacement ->
+                deletingSourceImpact = false
+                val args = obj("id" to id, "expectedRevision" to catalog.revision).apply {
+                    if (resolution != null) put("policyResolution", resolution)
+                    if (replacement != null) put("replacementServer", replacement)
+                }
+                activity.run("deleteSource", args) { navigate("", "") }
+            },
+        )
+    }
+    deletingNodesImpact?.let { ids ->
+        val count = trPlural(R.plurals.server_count, ids.size)
+        PolicyImpactDialog(
+            catalog = catalog,
+            title = if (remote) tr(R.string.hide, count) else tr(R.string.delete_2, count),
+            baseMessage = remember(catalog, ids) { routedApps(if (remote) tr(R.string.they_stay_hidden_after_refreshes_show) else tr(R.string.they_are_removed_from, source.string("name")), catalog, ids) },
+            confirmLabel = if (remote) tr(R.string.hide_2) else tr(R.string.delete),
+            destructive = !remote,
+            mutations = ids.map { nid -> obj("kind" to if (remote) "hideServer" else "deleteServer", "server" to obj("subscriptionId" to id, "nodeId" to nid)) },
+            excludedRefs = ids.mapTo(HashSet()) { id to it },
+            busy = busy,
+            activity = activity,
+            onDismiss = { deletingNodesImpact = null },
+            onProceed = { resolution, replacement ->
+                deletingNodesImpact = null
+                val args = obj("ids" to JSONArray(ids), "expectedRevision" to catalog.revision).apply {
+                    if (resolution != null) put("policyResolution", resolution)
+                    if (replacement != null) put("replacementServer", replacement)
+                }
+                activity.run("deleteNodes", args) { selecting = false; chosen = emptyList() }
+            },
+        )
+    }
 }
 
 internal fun nameValidationErrorRes(text: String): Int? = when (Repository.nameProblem(text)) {
@@ -1634,11 +1720,35 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
     }
     if (renaming) RenameSourceDialog(source, activity, busy) { renaming = false }
     if (sharing) ShareServersSheet(catalog, source, activity, busy, dnsTunnels) { sharing = false }
-    if (deleting) AlertDialog(onDismissRequest = { deleting = false }, title = { Text(tr(if (remote) R.string.delete_this_subscription_and_its_servers else R.string.delete_this_group_and_its_servers)) },
-        text = { Text(remember(catalog, source) { routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, source.objects("nodes").map { it.string("id") }) }) },
-        confirmButton = { TextButton({ deleting = false; activity.run("deleteSource", obj("id" to id)) },
-            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(tr(R.string.delete)) } },
-        dismissButton = { TextButton({ deleting = false }) { Text(tr(R.string.cancel)) } })
+    if (deleting) {
+        if (catalog.hasPolicyState) {
+            val allNodes = source.objects("nodes") + source.objects("hiddenNodes")
+            PolicyImpactDialog(
+                catalog = catalog,
+                title = tr(if (remote) R.string.delete_this_subscription_and_its_servers else R.string.delete_this_group_and_its_servers),
+                baseMessage = remember(catalog, source) { routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, source.objects("nodes").map { it.string("id") }) },
+                confirmLabel = tr(R.string.delete),
+                destructive = true,
+                mutations = listOf(obj("kind" to "removeSubscription", "subscriptionId" to id)),
+                excludedRefs = allNodes.mapTo(HashSet()) { id to it.string("id") },
+                busy = busy,
+                activity = activity,
+                onDismiss = { deleting = false },
+                onProceed = { resolution, replacement ->
+                    deleting = false
+                    val args = obj("id" to id, "expectedRevision" to catalog.revision).apply {
+                        if (resolution != null) put("policyResolution", resolution)
+                        if (replacement != null) put("replacementServer", replacement)
+                    }
+                    activity.run("deleteSource", args)
+                },
+            )
+        } else AlertDialog(onDismissRequest = { deleting = false }, title = { Text(tr(if (remote) R.string.delete_this_subscription_and_its_servers else R.string.delete_this_group_and_its_servers)) },
+            text = { Text(remember(catalog, source) { routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, source.objects("nodes").map { it.string("id") }) }) },
+            confirmButton = { TextButton({ deleting = false; activity.run("deleteSource", obj("id" to id)) },
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(tr(R.string.delete)) } },
+            dismissButton = { TextButton({ deleting = false }) { Text(tr(R.string.cancel)) } })
+    }
 }
 
 /** Explanation shown in ShareServersSheet when some servers in [source] are omitted from [linkableIds]; null when none are omitted. */
@@ -1687,10 +1797,12 @@ internal fun shareServersNotice(source: JSONObject, linkableIds: Set<String>): I
     val node = catalog.nodes.firstOrNull { it.string("id") == id }
     if (node == null) { EmptyDetail(); return }
     val telegram = node.string("format") == "telegram"
-    // A provider's server is hidden, so that its refresh keeps it out.
     val source = catalog.sourceFor(id)
+    val sourceId = source.string("id")
+    // A provider's server is hidden, so that its refresh keeps it out.
     val remote = source.has("url")
     val canDelete = catalog.selected != id && source.objects("nodes").size > 1
+    var deletingNodeImpact by rememberSaveable(id) { mutableStateOf(false) }
     SettingsColumn {
         SettingsGroup {
             SettingsText(tr(R.string.name), node.string("name"), enabled = !state.busy, label = tr(R.string.name), dialogTitle = tr(R.string.rename_server), confirm = tr(R.string.save),
@@ -1722,34 +1834,71 @@ internal fun shareServersNotice(source: JSONObject, linkableIds: Set<String>): I
                 if (refusal == null) navigate("nodeConfig", id) else activity.repository.report(AppFailure(refusal))
             }
             if (canDelete) ActionTile(if (remote) tr(R.string.hide_server_2) else tr(R.string.delete_server_2), if (remote) "hide" else "trash", enabled = !state.busy, destructive = true) {
-                if (remote) confirm(tr(R.string.hide_server), routedApps(tr(R.string.stays_hidden_after_refreshes_show_it, node.string("name")), catalog, listOf(id)), tr(R.string.hide_2), false) { activity.run("deleteNode", obj("id" to id)) { navigate("", "") } }
+                if (catalog.hasPolicyState) deletingNodeImpact = true
+                else if (remote) confirm(tr(R.string.hide_server), routedApps(tr(R.string.stays_hidden_after_refreshes_show_it, node.string("name")), catalog, listOf(id)), tr(R.string.hide_2), false) { activity.run("deleteNode", obj("id" to id)) { navigate("", "") } }
                 else confirm(tr(R.string.delete_server), routedApps(tr(R.string.delete_2, node.string("name")), catalog, listOf(id)), tr(R.string.delete), true) { activity.run("deleteNode", obj("id" to id)) { navigate("", "") } }
             }
         }
     }
+    if (deletingNodeImpact) {
+        PolicyImpactDialog(
+            catalog = catalog,
+            title = if (remote) tr(R.string.hide_server) else tr(R.string.delete_server),
+            baseMessage = remember(catalog, id) {
+                routedApps(if (remote) tr(R.string.stays_hidden_after_refreshes_show_it, node.string("name")) else tr(R.string.delete_2, node.string("name")), catalog, listOf(id))
+            },
+            confirmLabel = if (remote) tr(R.string.hide_2) else tr(R.string.delete),
+            destructive = !remote,
+            mutations = listOf(obj("kind" to if (remote) "hideServer" else "deleteServer", "server" to obj("subscriptionId" to sourceId, "nodeId" to id))),
+            excludedRefs = setOf(sourceId to id),
+            busy = state.busy,
+            activity = activity,
+            onDismiss = { deletingNodeImpact = false },
+            onProceed = { resolution, replacement ->
+                deletingNodeImpact = false
+                val args = obj("id" to id, "expectedRevision" to catalog.revision).apply {
+                    if (resolution != null) put("policyResolution", resolution)
+                    if (replacement != null) put("replacementServer", replacement)
+                }
+                activity.run("deleteNode", args) { navigate("", "") }
+            },
+        )
+    }
 }
 
-@Composable private fun RoutingDetailScreen(catalog: Catalog, id: String, busy: Boolean, activity: MainActivity,
+@Composable private fun RoutingDetailScreen(catalog: Catalog, state: AppState, id: String, busy: Boolean, activity: MainActivity,
     navigate: (String, String) -> Unit, confirm: (String, String, () -> Unit) -> Unit) {
     val route = catalog.routes.firstOrNull { it.string("id") == id }
     if (route == null) { EmptyDetail(); return }
     var reset by remember { mutableStateOf(false) }
+    var resetRemovedBindings by remember { mutableIntStateOf(0) }
     var assign by remember { mutableStateOf(false) }
+    var exportAction by rememberSaveable(id) { mutableStateOf<String?>(null) }
     val assigned = catalog.sources.filter { catalog.assignments.string(it.string("id")) == id }
     val provider = route.string("providerSubscriptionId")
     val profileOn = route.optBoolean("enabled", true)
     val detailModifier = Modifier.alpha(if (profileOn) 1f else 0.55f)
+    val policyHealth = remember(catalog) { PolicyRouting.summarizePolicyHealth(catalog) }
+    val hasLocalPolicy = route.optJSONObject("policy") != null
     SettingsColumn {
+        if (state.usingPreviousConfig || policyHealth.hasIssues) {
+            PolicyRepairBanner(state.usingPreviousConfig, policyHealth.affectedCount.coerceAtLeast(1)) { navigate("policyRepair", "") }
+        }
         SettingsGroup {
             SettingsSwitch(tr(R.string.profile_on), profileOn, enabled = !busy) { activity.run("enableRouting", obj("id" to id, "value" to it)) }
             if (provider.isNotEmpty()) SettingsTile(tr(R.string.provider), (catalog.sources.firstOrNull { it.string("id") == provider }?.string("name") ?: tr(R.string.unavailable)) + if (route.optBoolean("edited")) " · " + tr(R.string.local_override) else "")
         }
         SettingsGroup(modifier = detailModifier) {
             SettingsTile(tr(R.string.edit_routing_and_dns), icon = "settings", enabled = !busy) { navigate("route", id) }
+            if (catalog.policyGroups.isNotEmpty() || hasLocalPolicy) {
+                SettingsTile(tr(R.string.policy_server_groups), trPlural(R.plurals.policy_group_count, catalog.policyGroups.size, catalog.policyGroups.size), icon = "routing", enabled = !busy) { navigate("policyGroups", "") }
+            }
             SettingsTile(tr(R.string.edit_json), icon = "code", enabled = !busy) { navigate("routeJSON", id) }
-            ActionTile(tr(R.string.share_routing_profile), "share", enabled = !busy) { activity.run("exportRouting", obj("id" to id)) { activity.shareText(it.getString("text")) } }
+            ActionTile(tr(R.string.share_routing_profile), "share", enabled = !busy, modifier = Modifier.testTag("routing-detail-share")) { exportAction = "share" }
+            ActionTile(tr(R.string.policy_copy_portable_json), "copy", enabled = !busy, modifier = Modifier.testTag("routing-detail-copy")) { exportAction = "copy" }
+            ActionTile(tr(R.string.policy_share_qr_code), "image", enabled = !busy, modifier = Modifier.testTag("routing-detail-qr")) { exportAction = "qr" }
             ActionTile(tr(R.string.duplicate), "copy", enabled = !busy) { activity.run("duplicateRouting", obj("id" to id)) }
-            ActionTile(tr(R.string.export_json), "export", enabled = !busy) { activity.run("exportRouting", obj("id" to id)) { activity.save(it.getString("text"), "elarni-routing.json") } }
+            ActionTile(tr(R.string.export_json), "export", enabled = !busy, modifier = Modifier.testTag("routing-detail-export")) { exportAction = "save" }
         }
         SettingsGroup(tr(R.string.assignments), modifier = detailModifier) {
             Box {
@@ -1797,11 +1946,23 @@ internal fun shareServersNotice(source: JSONObject, linkableIds: Set<String>): I
             ActionTile(tr(R.string.refresh_lists), "refresh", enabled = !busy) { activity.run("refreshManaged", obj("id" to id)) }
         }
         SettingsGroup {
-            if (provider.isNotEmpty() || route.optBoolean("edited")) ActionTile(if (provider.isNotEmpty()) tr(R.string.reset_to_subscription_version) else tr(R.string.reset_to_original), "reset", enabled = !busy, destructive = true) { reset = true }
+            if (provider.isNotEmpty() || route.optBoolean("edited")) ActionTile(if (provider.isNotEmpty()) tr(R.string.reset_to_subscription_version) else tr(R.string.reset_to_original), "reset", enabled = !busy, destructive = true) {
+                resetRemovedBindings = route.optJSONObject("policy")?.objects("rules")?.count {
+                    it.optJSONObject("target")?.string("kind") in setOf("server", "group", "unavailable")
+                } ?: 0
+                reset = true
+            }
             ActionTile(tr(R.string.delete_routing_profile), "trash", enabled = !busy, destructive = true) { confirm(tr(R.string.delete_this_routing_profile), tr(R.string.subscriptions_using_it_return_to_their)) { activity.run("deleteRouting", obj("id" to id)) { navigate("", "") } } }
         }
     }
-    if (reset) AlertDialog(onDismissRequest = { reset = false }, title = { Text(tr(R.string.reset_routing_profile)) }, text = { Text(tr(R.string.this_discards_your_local_edits_and)) },
+    exportAction?.let { action ->
+        SafeRoutingExportDialog(id, action, busy, activity) { exportAction = null }
+    }
+    if (reset) AlertDialog(onDismissRequest = { reset = false }, title = { Text(tr(R.string.reset_routing_profile)) }, text = {
+        Text(if (resetRemovedBindings > 0) {
+            "${tr(R.string.this_discards_your_local_edits_and)} ${trPlural(R.plurals.policy_reset_removes_bindings, resetRemovedBindings, resetRemovedBindings)}"
+        } else tr(R.string.this_discards_your_local_edits_and))
+    },
         confirmButton = { TextButton({ reset = false; activity.run("resetRouting", obj("id" to id)) },
             colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(tr(R.string.reset)) } },
         dismissButton = { TextButton({ reset = false }) { Text(tr(R.string.cancel)) } })
@@ -1907,7 +2068,14 @@ internal fun noticeParagraphs(text: String): List<String> = text.replace("\r\n",
     SecureWindow(activity)
     val png = result.string("png")
     val bitmap = remember(png) { if (png.isEmpty()) null else runCatching { val bytes = Base64.decode(png, Base64.DEFAULT); BitmapFactory.decodeByteArray(bytes, 0, bytes.size).asImageBitmap() }.getOrNull() }
-    val titleRes = when (result.string("kind")) { "subscription" -> R.string.share_subscription; "servers" -> R.string.share_servers; else -> R.string.share_server }
+    val kind = result.string("kind")
+    val isRouting = kind == "routing"
+    val titleRes = when (kind) {
+        "subscription" -> R.string.share_subscription
+        "servers" -> R.string.share_servers
+        "routing" -> R.string.share_routing_profile
+        else -> R.string.share_server
+    }
     AlertDialog(onDismissRequest = dismiss, title = { Text(tr(titleRes)) }, text = {
         val dialogView = LocalView.current
         DisposableEffect(dialogView) {
@@ -1916,10 +2084,10 @@ internal fun noticeParagraphs(text: String): List<String> = text.replace("\r\n",
             onDispose { dialogWindow?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) }
         }
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(tr(R.string.anyone_with_this_profile_can_use))
+        Text(tr(if (isRouting) R.string.policy_share_routing_qr_note else R.string.anyone_with_this_profile_can_use))
         if (bitmap != null) Image(bitmap, tr(R.string.connection_qr_code), Modifier.fillMaxWidth().aspectRatio(1f)) else Text(tr(R.string.this_profile_is_too_large_for))
-        TextButton({ activity.copy(result.getString("text"), sensitive = true) }) { Text(tr(R.string.copy_profile)) }
-        TextButton({ activity.save(result.getString("text"), "elarni-profile.txt") }) { Text(tr(R.string.save_profile_file)) }
+        TextButton({ activity.copy(result.getString("text"), sensitive = !isRouting) }) { Text(tr(R.string.copy_profile)) }
+        TextButton({ activity.save(result.getString("text"), if (isRouting) "elarni-routing.json" else "elarni-profile.txt") }) { Text(tr(R.string.save_profile_file)) }
         if (bitmap != null) TextButton({ activity.shareQR(png) }) { Text(tr(R.string.share_qr_image)) }
     } }, confirmButton = { TextButton({ activity.shareText(result.getString("text")) }) { Text(tr(R.string.share_text)) } }, dismissButton = { TextButton(dismiss) { Text(tr(R.string.done)) } })
 }
@@ -1947,7 +2115,7 @@ internal fun connectionUncheckable(connection: String, uncheckable: Boolean) = c
 fun pingUnreachable(node: JSONObject, result: JSONObject, time: Double): Boolean {
     if (!pingFresh(node, result, time) || result.string("status") == "success" && result.optLong("latencyMs", -1) >= 0) return false
     val code = result.string("error")
-    return code !in pingNotRun && !code.startsWith("invalid_") && !code.startsWith("storage_")
+    return code !in pingNotRun && listOf("invalid_", "storage_", "policy_").none(code::startsWith)
 }
 internal fun connectionStatusRes(connection: String): Int? = when (connection) {
     "connected" -> R.string.connected
@@ -2255,6 +2423,23 @@ internal fun errorMessageRes(code: String, unreadable: Boolean = false): Int? = 
     "encrypted_feed" -> R.string.the_provider_encrypted_this_subscription_for
     "not_connected" -> R.string.connect_to_this_server_before_testing
     "assets_unavailable", "invalid_assets", "invalid_geodata" -> R.string.routing_data_is_missing_or_invalid
+    PolicyRouting.ERR_POLICY_INVALID -> R.string.policy_error_invalid
+    PolicyRouting.ERR_REFERENCE_MISSING -> R.string.policy_error_reference_missing
+    PolicyRouting.ERR_IDENTITY_CHANGED -> R.string.policy_error_identity_changed
+    PolicyRouting.ERR_TARGET_CHAINED -> R.string.policy_error_target_chained
+    PolicyRouting.ERR_TARGET_AMBIGUOUS -> R.string.policy_error_target_ambiguous
+    PolicyRouting.ERR_GROUP_CYCLE -> R.string.policy_error_group_cycle
+    PolicyRouting.ERR_GROUP_EMPTY -> R.string.policy_error_group_empty
+    PolicyRouting.ERR_GROUP_IN_USE -> R.string.policy_error_group_in_use
+    PolicyRouting.ERR_MEMBER_UNAVAILABLE -> R.string.policy_error_member_unavailable
+    PolicyRouting.ERR_GROUP_IMPORT_DISABLED, PolicyRouting.ERR_STRATEGY_UNSUPPORTED -> R.string.policy_error_strategy_unsupported
+    PolicyRouting.ERR_BUDGET_EXCEEDED -> R.string.policy_error_budget_exceeded
+    PolicyRouting.ERR_ASSETS_MISSING -> R.string.policy_error_assets_missing
+    PolicyRouting.ERR_DNS_CONFLICT -> R.string.policy_error_dns_conflict
+    PolicyRouting.ERR_RUNTIME_UNSUPPORTED -> R.string.policy_error_runtime_unsupported
+    PolicyRouting.ERR_REVISION_CONFLICT, "revision_conflict" -> R.string.policy_error_revision_conflict
+    PolicyRouting.ERR_SESSION_CHANGED -> R.string.policy_error_session_changed
+    PolicyRouting.ERR_EXPORT_NOT_REPRESENTABLE -> R.string.policy_error_export_not_representable
     else -> null
 }
 

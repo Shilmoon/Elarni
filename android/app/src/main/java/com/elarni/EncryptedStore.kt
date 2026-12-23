@@ -12,12 +12,15 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** One private, atomic, authenticated catalog. Key loss never creates a blank replacement. */
+/** One private, atomic, authenticated catalog with a sibling encrypted staging file so full-size catalogs keep the entire 12 MiB cap. */
 class EncryptedStore(private val context: Context, name: String = "catalog") {
     private val file = AtomicFile(File(context.noBackupFilesDir, "$name.v1.enc"))
+    private val pendingFile = AtomicFile(File(context.noBackupFilesDir, "$name.v1.pending.enc"))
     private val alias = "${context.packageName}.$name.v1"
     private val aad = alias.toByteArray(Charsets.UTF_8)
+    private val pendingAad = "$alias.pending".toByteArray(Charsets.UTF_8)
     private fun exists() = file.baseFile.exists() || File(file.baseFile.path + ".bak").exists()
+    @Synchronized fun hasPending() = pendingFile.baseFile.exists() || File(pendingFile.baseFile.path + ".bak").exists()
     private fun key(create: Boolean): SecretKey {
         existingKey { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.getKey(alias, null) as? SecretKey }?.let { return it }
         // The file outlived its key, which nothing brings back: only a reset gets past it.
@@ -38,18 +41,29 @@ class EncryptedStore(private val context: Context, name: String = "catalog") {
         } catch (error: Exception) { throw if (error is AppFailure) error else AppFailure(openFailure(error)) }
     }
     @Synchronized fun save(value: JSONObject) {
+        writeAtomic(file, aad, value)
+    }
+    /** Stages a pending transaction candidate in a separate sibling encrypted file so committed + candidate never share one 12 MiB cap. */
+    @Synchronized fun savePending(value: JSONObject) {
+        writeAtomic(pendingFile, pendingAad, value)
+    }
+    @Synchronized fun clearPending() {
+        pendingFile.delete()
+    }
+    private fun writeAtomic(target: AtomicFile, targetAad: ByteArray, value: JSONObject) {
         val plain = value.toString().toByteArray(Charsets.UTF_8)
-        if (plain.size > 12 * 1024 * 1024) throw AppFailure("input_too_large")
+        if (plain.size > MAX_BYTES) throw AppFailure("input_too_large")
         try {
-            val sealed = seal(plain, aad, key(!exists()))
-            val output = file.startWrite()
+            val sealed = seal(plain, targetAad, key(!exists()))
+            val output = target.startWrite()
             try {
                 output.write(sealed)
-                file.finishWrite(output)
-            } catch (error: Exception) { file.failWrite(output); throw error }
+                target.finishWrite(output)
+            } catch (error: Exception) { target.failWrite(output); throw error }
         } catch (error: Exception) { throw if (error is AppFailure) error else AppFailure(saveFailure(error)) }
     }
     companion object {
+        const val MAX_BYTES = 12 * 1024 * 1024
         /** The key [find] returns, or null once it is gone for good. Android 11's Keystore reports a key it could not reach as missing
          *  (later versions only one that is not there), so only a second miss, through a fresh connection, counts. A Keystore that
          *  fails is unavailable, not a lost key, so it never offers the reset a lost key does. */

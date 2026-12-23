@@ -13,6 +13,7 @@ import (
 type ResolvableContext struct {
 	routing.Context
 	dnsClient dns.Client
+	lookupCtx context.Context
 	cacheIPs  []net.IP
 	hasError  bool
 }
@@ -28,11 +29,24 @@ func (ctx *ResolvableContext) GetTargetIPs() []net.IP {
 	}
 
 	if domain := ctx.GetTargetDomain(); len(domain) != 0 {
-		ips, _, err := ctx.dnsClient.LookupIP(domain, dns.IPOption{
+		opt := dns.IPOption{
 			IPv4Enable: true,
 			IPv6Enable: true,
 			FakeEnable: false,
-		})
+		}
+		var (
+			ips []net.IP
+			err error
+		)
+		if ctx.lookupCtx != nil {
+			if cc, ok := ctx.dnsClient.(dns.ContextClient); ok {
+				ips, _, err = cc.LookupIPContext(ctx.lookupCtx, domain, opt)
+			} else {
+				ips, _, err = ctx.dnsClient.LookupIP(domain, opt)
+			}
+		} else {
+			ips, _, err = ctx.dnsClient.LookupIP(domain, opt)
+		}
 		if err == nil {
 			ctx.cacheIPs = ips
 			return ips
@@ -53,4 +67,10 @@ func (ctx *ResolvableContext) GetTargetIPs() []net.IP {
 // Resolved domain IPs can be retrieved by GetTargetIPs().
 func ContextWithDNSClient(ctx routing.Context, client dns.Client) routing.Context {
 	return &ResolvableContext{Context: ctx, dnsClient: client}
+}
+
+// ContextWithDNSClientAndContext creates a new routing context that performs preliminary lookups
+// via dns.ContextClient with lookupCtx when supported (Elarni F6).
+func ContextWithDNSClientAndContext(ctx routing.Context, client dns.Client, lookupCtx context.Context) routing.Context {
+	return &ResolvableContext{Context: ctx, dnsClient: client, lookupCtx: lookupCtx}
 }

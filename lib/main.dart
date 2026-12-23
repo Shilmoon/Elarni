@@ -13,6 +13,7 @@ import 'desktop_camera.dart';
 import 'headless.dart';
 import 'system_proxy.dart';
 import 'strings.dart';
+import 'tunnel_channel.dart' show NativeTunnelControl;
 
 Future<void> main(List<String> arguments) async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -86,18 +87,22 @@ Future<void> main(List<String> arguments) async {
     try {
       if (server == null) throw StateError('control_unavailable');
       if (desktop != null) {
-        final started = await desktop.request('state');
         // No window shows the notices; the daemon's output gets them.
-        logHeadlessNotices(
+        await attachHeadlessDaemonNotices(
           desktop.control,
           desktop.request,
           stderr.writeln,
-          state: started['state'],
         );
       } else {
-        await const MethodChannel(
-          'com.elarni/tunnel',
-        ).invokeMethod<Object?>('state');
+        await attachHeadlessDaemonNotices(
+          NativeTunnelControl(),
+          (method, args) async =>
+              await const MethodChannel(
+                'com.elarni/tunnel',
+              ).invokeMapMethod<String, Object?>(method, args) ??
+              {},
+          stderr.writeln,
+        );
       }
     } on Object {
       if (server != null) stderr.writeln('Elarni local control unavailable.');

@@ -163,6 +163,12 @@ and a path that ends with `/` for the whole folder.
   `share/xdns_policy_test.go` with `share/testdata/{xdns_cases,xdns_capacity_cases}.json`.
   Synthetic panel templates replay XDNS feeds through import and the provider reply while the app
   still refuses them. Test: `share/xdns_panels_test.go` with `share/testdata/xdns_panels.json`.
+- `share/closed_json.go`: strict reading of closed requests, without unknown, repeated or missing
+  fields. Test: `share/closed_json_test.go`.
+- `share/{clash_profiles,client_profiles,client_policy}.go`: automatic groups of a Clash or Mihomo
+  subscription are imported as server groups when the app asks for them. Nothing in the feed can ask
+  for it (`share/provider_reply.go`). Test:
+  `share/{client_import,client_policy_parity,r2_security}_test.go`.
 
 ## Config preparation and building
 
@@ -303,6 +309,18 @@ and a path that ends with `/` for the whole folder.
   reports a link that leads nowhere as missing, warns of a link only where routing does not follow
   it, and reports the Xcode command shims of macOS (an `__xcrun_shim` section in `__DATA`) as
   launchers. Test: `process_rules_test.go`, `cmd/elarni-core/process_rules_test.go`.
+- `xray/policy.go`, `xray/{reload,rule_sets,switch,xray,failover}.go`: a tunnel may bring a
+  `PolicyManifest`: the outbounds of the rules' own servers and the groups with their members. It is
+  read strictly, checked against the configuration and installed with it in one step, for each rule
+  set. Hosts read the state of the groups by number, never by tag or address, and may pick another
+  server of a group live. `getXrayState` says which of this the build supports, by the stage it was
+  built with. Test: `xray/{policy,policy_reasons,reload}_test.go`, `android_policy_test.go`,
+  `invoke_policy_test.go`.
+- `xray/policy_command.go`: every host sends the live commands for groups and checks through this
+  one function.
+- `xray/policy_fallback.go`, `xray/policy_latency.go`: groups that choose by themselves, the first
+  server that works in the user's order or the fastest one. They judge a server by the traffic of
+  the group and confirm with a check. Test: `xray/policy_{fallback,latency}_test.go`.
 
 ## Probes
 
@@ -338,6 +356,11 @@ and a path that ends with `/` for the whole folder.
 - `nodep/transfer.go`, `xray/ping.go`: a transfer check downloads through a server and says ok,
   stalled or inconclusive. It finds servers that answer small probes while larger downloads hang.
   Test: `transfer_test.go`.
+- `xray/probe_scheduler.go`, `xray/{ping,failover}.go`, `nodep/transfer.go`: one scheduler starts
+  all checks of servers that the running core or the app makes. It keeps 500 ms between two checks
+  that share a server address, limits how many run, answers equal checks with one result, and never
+  counts a check that waited or was cancelled as a failure. Test: `xray/probe_scheduler_test.go`,
+  `xray/ping_test.go`.
 
 ## Backups and catalog
 
@@ -355,6 +378,9 @@ and a path that ends with `/` for the whole folder.
 - `cmd/elarni-core/{main,platform_windows}.go`: the Windows catalog is encrypted, and the process
   that holds the catalog lease serves `loadCatalog` and `saveCatalog` for its owner. Test:
   `cmd/elarni-core/catalog_windows_test.go`.
+- `share/catalog_backup.go`, `share/testdata/backup_v2.sealed.json`: format 2, for apps with server
+  groups on, also holds rules and groups. The domain library checks it; the core checks that it can
+  import every server. Format 1 is still read. Test: `share/catalog_backup_test.go`.
 
 ## Updates
 
@@ -479,7 +505,8 @@ or owns a tunnel through a privileged copy of itself.
 - `cmd/elarni-core/{awake,awake_windows,awake_other}.go`: startup waits count only the time the
   machine was awake. Go's timers on Windows count sleep, so a wait that straddled one expired at
   resume. Test: `cmd/elarni-core/awake_test.go`.
-- `cmd/elarni-core/{other_vpn,other_vpn_names,other_vpn_names_linux,other_vpn_names_windows,other_vpn_report,other_vpn_report_linux,other_vpn_windows}.go`:
+-
+  `cmd/elarni-core/{other_vpn,other_vpn_names,other_vpn_names_linux,other_vpn_names_windows,other_vpn_report,other_vpn_report_linux,other_vpn_windows}.go`:
   find the other VPNs that are up. The DNS guard lets their resolvers through, the system proxy
   leaves their names direct, and the app names a VPN that takes all traffic. Test:
   `cmd/elarni-core/{other_vpn,other_vpn_names,other_vpn_report}_test.go`.
@@ -487,6 +514,11 @@ or owns a tunnel through a privileged copy of itself.
   starts the flight recorder in the core that carries traffic; a diagnostic build records from the
   start. Directories come from the process, never from a request. Test:
   `cmd/elarni-core/{diagnostics,diagnostics_enabled,recording_disabled}_test.go`.
+- `cmd/elarni-core/{main,platform_dispatch,vpn_ipc,vpn_linux,vpn_windows}.go`,
+  `cmd/elarni-core/{linux_tun_config,network_linux,platform_linux,platform_windows}.go`: the policy
+  of a tunnel and its live commands reach the core in the privileged process, bounded and checked
+  there again. Test:
+  `cmd/elarni-core/{main,vpn_ipc,vpn_windows,network_linux,linux_tun_config,supervisor_linux}_test.go`.
 
 ## elarni-core on Windows
 

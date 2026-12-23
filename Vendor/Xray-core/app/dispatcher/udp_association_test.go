@@ -78,25 +78,33 @@ func TestAfterAMoveANewDestinationOfAnAssociationGoesWhereTheRulesInUseSendIt(t 
 	if got := a.send("10.0.0.5"); got != "10.0.0.5 by link 1 to a1" {
 		t.Fatalf("the first datagram: %s", got)
 	}
-	// Full cone: the socket's other destinations share its link.
-	if got := a.send("192.0.2.5"); got != "192.0.2.5 by link 1 to a1" {
-		t.Fatalf("before a move the second destination: %s", got)
+	// Compatible peers share the existing full-cone link even with per-peer evaluation active.
+	if got := a.send("10.0.0.6"); got != "10.0.0.6 by link 1 to a1" {
+		t.Fatalf("compatible second destination before a move: %s", got)
+	}
+	// Incompatible peers are evaluated and split even without a move (PR 16).
+	if got := a.send("192.0.2.5"); got != "192.0.2.5 by link 2 to default" {
+		t.Fatalf("incompatible destination before a move: %s", got)
 	}
 	if _, err := a.sets.router.Select("servers", "b1", "other"); err != nil {
 		t.Fatal(err)
 	}
-	if got := a.send("192.0.2.5"); got != "192.0.2.5 by link 1 to a1" {
-		t.Fatalf("after the move a destination the socket talks to: %s", got)
-	}
-	// The rules in use send it to their server: not by the link to the server left.
-	if got := a.send("192.0.2.6"); got != "192.0.2.6 by link 2 to b1" {
-		t.Fatalf("after the move a new destination: %s", got)
-	}
-	if got := a.send("192.0.2.7"); got != "192.0.2.7 by link 2 to b1" {
-		t.Fatalf("the next new destination: %s", got)
+	// Established peers keep their existing links after the move (no transport migration).
+	if got := a.send("192.0.2.5"); got != "192.0.2.5 by link 2 to default" {
+		t.Fatalf("after the move an established destination left its link: %s", got)
 	}
 	if got := a.send("10.0.0.5"); got != "10.0.0.5 by link 1 to a1" {
-		t.Fatalf("the socket's first destination: %s", got)
+		t.Fatalf("after the move the socket's first destination left its link: %s", got)
+	}
+	// New destinations are evaluated under the rules in use and share their new link.
+	if got := a.send("192.0.2.6"); got != "192.0.2.6 by link 3 to b1" {
+		t.Fatalf("after the move a new destination: %s", got)
+	}
+	if got := a.send("192.0.2.7"); got != "192.0.2.7 by link 3 to b1" {
+		t.Fatalf("the next new destination: %s", got)
+	}
+	if got := a.send("10.0.0.6"); got != "10.0.0.6 by link 1 to a1" {
+		t.Fatalf("the established compatible destination left link 1: %s", got)
 	}
 }
 

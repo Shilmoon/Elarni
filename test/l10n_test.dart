@@ -48,6 +48,38 @@ void main() {
     }
   });
 
+  test('per-rule routing glossary matches English and Russian verbatim', () {
+    const glossary = <String, (String, String)>{
+      'policyDefaultProxy': ('Default proxy', 'Прокси по умолчанию'),
+      'policyTargetServer': ('Server', 'Сервер'),
+      'policyTargetServerGroup': ('Server group', 'Группа серверов'),
+      'policyStrategySelect': ('Manual selection', 'Ручной выбор'),
+      'policyStrategyFallback': ('Ordered fallback', 'Резерв по порядку'),
+      'policyStrategyUrlTest': ('Fastest available', 'Быстрейший доступный'),
+      'policyActiveServer': ('Active server', 'Активный сервер'),
+      'policyNoAvailableServers': (
+        'No available servers',
+        'Нет доступных серверов',
+      ),
+      'policyTrafficIsBlocked': ('Traffic is blocked', 'Трафик заблокирован'),
+      'policyChooseReplacement': ('Choose a replacement', 'Выбрать замену'),
+      'policyUsingPreviousConfiguration': (
+        'Using previous configuration',
+        'Используется предыдущая конфигурация',
+      ),
+      'policyConfirmServerChange': (
+        'Confirm server change',
+        'Подтвердить замену сервера',
+      ),
+    };
+    final english = _messages('en');
+    final russian = _messages('ru');
+    for (final MapEntry(:key, value: (en, ru)) in glossary.entries) {
+      expect(english[key], en, reason: 'en: $key');
+      expect(russian[key], ru, reason: 'ru: $key');
+    }
+  });
+
   test('the interface words every subscription download failure', () {
     for (final MapEntry(:key, :value) in subscriptionFailures.entries)
       expect(subscriptionFailureText(key, 'The provider'), value, reason: key);

@@ -6,6 +6,73 @@ const supportStates = DiagnosticsAllowlists.states;
 
 const supportIssueCodes = DiagnosticsAllowlists.desktopIssueCodes;
 
+const _policySnapshotStates = {'active', 'inactive', 'stale', 'unknown'};
+const _policyStrategies = {'select', 'fallback', 'url-test'};
+const _policyGroupStates = {'inactive', 'checking', 'ready', 'degraded', 'blocked'};
+
+/// Allowlists a policy runtime/diagnostics summary so zero credentials, raw
+/// server URLs, labels, domains, IPs, IDs, session tokens, or internal tags
+/// can ever enter diagnostics exports or support recordings.
+Map<String, Object?> redactedPolicyDiagnostics(Map<String, Object?> raw) {
+  final state = raw['snapshotState'];
+  final rawGroups = raw['groups'];
+  final groups = <Map<String, Object?>>[];
+  var blockedCount = 0;
+  if (rawGroups is List) {
+    for (final item in rawGroups.take(128)) {
+      if (item is! Map) continue;
+      final strategy = item['strategy'];
+      final groupState = item['state'];
+      if (!_policyStrategies.contains(strategy) ||
+          !_policyGroupStates.contains(groupState)) {
+        continue;
+      }
+      if (groupState == 'blocked') blockedCount++;
+      int nonNeg(Object? v) => v is int && v >= 0 ? v : 0;
+      final members = item['members'];
+      final memberCount = item['memberCount'] is int
+          ? nonNeg(item['memberCount'])
+          : (members is List ? members.length : 0);
+      final availableCount = item['availableCount'] is int
+          ? nonNeg(item['availableCount'])
+          : (members is List
+                ? members
+                      .whereType<Map>()
+                      .where((m) => m['state'] == 'available' || m['state'] == 'active')
+                      .length
+                : 0);
+      final reason = item['reasonCode'] ?? item['reason'];
+      groups.add({
+        'strategy': strategy,
+        'state': groupState,
+        'memberCount': memberCount,
+        'availableCount': availableCount,
+        if (reason is String && DiagnosticsAllowlists.policyReasonCodes.contains(reason))
+          'reasonCode': reason,
+      });
+    }
+  }
+  final groupCount = raw['groupCount'] is int && (raw['groupCount']! as int) >= 0
+      ? raw['groupCount']! as int
+      : groups.length;
+  final blockedGroupCount =
+      raw['blockedGroupCount'] is int && (raw['blockedGroupCount']! as int) >= 0
+      ? raw['blockedGroupCount']! as int
+      : blockedCount;
+  final pendingRepairCount =
+      raw['pendingRepairCount'] is int && (raw['pendingRepairCount']! as int) >= 0
+      ? raw['pendingRepairCount']! as int
+      : 0;
+  return {
+    'snapshotState': _policySnapshotStates.contains(state) ? state : 'unknown',
+    'diverged': raw['diverged'] == true,
+    'groupCount': groupCount,
+    'blockedGroupCount': blockedGroupCount,
+    'pendingRepairCount': pendingRepairCount,
+    'groups': groups,
+  };
+}
+
 final _wintunFailure = RegExp(r'^vpn_wintun_failed(_\d{1,10})?$');
 
 /// Whether [code] is the Windows helper's: Wintun, the network driver, could not
@@ -20,6 +87,7 @@ Map<String, Object?> connectionDiagnostics({
   required Map<String, Object?> provider,
   required Map<String, Object?> automation,
   Iterable<String> issueCodes = const [],
+  Map<String, Object?>? policy,
 }) => {
   'schemaVersion': DiagnosticsAllowlists.schemaVersion,
   'platform': {'windows', 'linux'}.contains(platform) ? platform : 'macos',
@@ -63,6 +131,7 @@ Map<String, Object?> connectionDiagnostics({
             key: value,
       },
   },
+  if (policy != null) 'policy': redactedPolicyDiagnostics(policy),
 };
 
 /// The public issue code for a native or automation error code.
@@ -85,6 +154,7 @@ String supportIssueCode(String code) => switch (code.replaceFirst(
   'missingCredentials' || 'missing_credentials' => 'missing_credentials',
   'invalid_automation' || 'invalidConfiguration' => 'invalid_recovery',
   'unsupported_profile' ||
+  'policy_group_import_disabled' ||
   'unsupported_protection' ||
   'unencrypted_server' ||
   'invalid_profile' ||
@@ -115,6 +185,23 @@ String supportIssueCode(String code) => switch (code.replaceFirst(
   'missing_geodata' => 'missing_geodata',
   'invalid_route_enforcement' => 'invalid_route_enforcement',
   'route_model_too_large' => 'route_model_too_large',
+  'policy_invalid' => 'policy_invalid',
+  'policy_reference_missing' => 'policy_reference_missing',
+  'policy_identity_changed' => 'policy_identity_changed',
+  'policy_target_chained' => 'policy_target_chained',
+  'policy_target_ambiguous' => 'policy_target_ambiguous',
+  'policy_group_cycle' => 'policy_group_cycle',
+  'policy_group_empty' => 'policy_group_empty',
+  'policy_group_in_use' => 'policy_group_in_use',
+  'policy_member_unavailable' => 'policy_member_unavailable',
+  'policy_strategy_unsupported' => 'policy_strategy_unsupported',
+  'policy_budget_exceeded' => 'policy_budget_exceeded',
+  'policy_assets_missing' => 'policy_assets_missing',
+  'policy_dns_conflict' => 'policy_dns_conflict',
+  'policy_runtime_unsupported' => 'policy_runtime_unsupported',
+  'policy_revision_conflict' => 'policy_revision_conflict',
+  'policy_session_changed' => 'policy_session_changed',
+  'routing_export_not_representable' => 'routing_export_not_representable',
   'cancelled' || 'operation_cancelled' => 'cancelled',
   final wintun when wintunFailure(wintun) => wintun,
   _ => 'operation_failed',

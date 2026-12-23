@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,6 +55,8 @@ var vpnBroker struct {
 type vpnHandshake struct {
 	Version           int                       `json:"version"`
 	Action            string                    `json:"action,omitempty"`
+	Method            string                    `json:"method,omitempty"`
+	Payload           json.RawMessage           `json:"payload,omitempty"`
 	Hold              bool                      `json:"hold,omitempty"`    // a stop the app follows with another start
 	Release           bool                      `json:"release,omitempty"` // a stop after which the user wants no VPN
 	Config            string                    `json:"config"`
@@ -69,6 +72,11 @@ type vpnHandshake struct {
 	RecordDiagnostics bool                      `json:"recordDiagnostics"`
 	Failover          *xray.FailoverSpec        `json:"failover,omitempty"`
 	RestoreToken      string                    `json:"restoreToken,omitempty"`
+	PolicyManifest    json.RawMessage           `json:"policyManifest,omitempty"`
+	PolicyFallback    *xray.PolicyFallbackSpec  `json:"policyFallback,omitempty"`
+	PolicyLatency     *xray.PolicyLatencySpec   `json:"policyLatency,omitempty"`
+	PolicySession     string                    `json:"policySession,omitempty"`
+	ExpectedRevision  uint64                    `json:"expectedRevision,omitempty"`
 }
 
 type vpnReply struct {
@@ -167,8 +175,13 @@ func readVPNRequest(payload json.RawMessage) (vpnRequest, error) {
 		return request, err
 	}
 	// Validate before consent and again inside the elevated process.
-	if _, err := share.WindowsTunnelConfig([]byte(request.Config), "elarni-validation", request.RoutePolicy); err != nil {
-		return request, err
+	if err := xray.ValidatePolicySpecs(request.PolicyManifest, request.PolicyFallback, request.PolicyLatency); err != nil {
+		return request, errors.New(tunnelConfigErrorCode(err))
+	}
+	if _, _, err := prepareTunnelConfigWithPolicy(request.Config, request.PolicyManifest, func(raw []byte) ([]byte, error) {
+		return share.WindowsTunnelConfig(raw, "elarni-validation", request.RoutePolicy)
+	}); err != nil {
+		return request, errors.New(tunnelConfigErrorCode(err))
 	}
 	return request, nil
 }
@@ -212,6 +225,7 @@ func startVPN(payload json.RawMessage) (any, error) {
 	}
 	// The last tunnel's selector went with it.
 	relayFailover(nil)
+	relayPolicy(nil)
 	handshake := request.handshake("")
 	handshake.ReuseAssets = reuse
 	reply, ok, err := sendVPNStart(pipe, replies, handshake, assets)
@@ -232,6 +246,12 @@ func startVPN(payload json.RawMessage) (any, error) {
 		if !ok || !platformRunning() {
 			platformStop()
 		}
+		if code := policyErrorFromText(reply.Error); code != "" {
+			return nil, errors.New(code)
+		}
+		if reply.Error == "invalid_vpn_config" {
+			return nil, errors.New(reply.Error)
+		}
 		if strings.HasPrefix(reply.Error, "vpn_") && len(reply.Error) < 96 {
 			return nil, errors.New(reply.Error)
 		}
@@ -246,7 +266,17 @@ func startVPN(payload json.RawMessage) (any, error) {
 		vpnBroker.assets = request.AssetRevision
 	}
 	vpnBroker.Unlock()
-	return map[string]any{"adapter": reply.Adapter, "helperPid": expected}, nil
+	if reply.Policy != nil {
+		relayPolicy(reply.Policy)
+	}
+	result := map[string]any{"adapter": reply.Adapter, "helperPid": expected}
+	if reply.Session != "" {
+		result["session"] = reply.Session
+	}
+	if reply.Policy != nil {
+		result["policy"] = reply.Policy
+	}
+	return result, nil
 }
 
 var (
@@ -312,7 +342,9 @@ func (request vpnRequest) handshake(action string) vpnHandshake {
 	return vpnHandshake{Version: 1, Action: action, Config: request.Config, AssetRevision: request.AssetRevision, MemoryLimitMB: request.MemoryLimitMB,
 		LogLevel: request.LogLevel, StreamMetrics: request.StreamMetrics, TCPMaxConnections: request.TCPMaxConnections, UDPMaxConnections: request.UDPMaxConnections,
 		RoutePolicy: request.RoutePolicy, RecordDiagnostics: request.RecordDiagnostics, Failover: request.Failover,
-		RestoreToken: request.RestoreToken}
+		RestoreToken:   request.RestoreToken,
+		PolicyManifest: request.PolicyManifest, PolicyFallback: request.PolicyFallback, PolicyLatency: request.PolicyLatency,
+		PolicySession: request.PolicySession, ExpectedRevision: request.ExpectedRevision}
 }
 
 // reloadVPN hands the running tunnel another configuration. vpn_reload_restart says the tunnel
@@ -335,14 +367,67 @@ func reloadVPN(payload json.RawMessage) (any, error) {
 	select {
 	case reply, ok := <-replies:
 		if ok && reply.Ready && reply.Error == "" {
+			if reply.Policy != nil {
+				relayPolicy(reply.Policy)
+				return reply.Policy, nil
+			}
 			return map[string]any{}, nil
 		}
-		if ok && strings.HasPrefix(reply.Error, "vpn_reload_") {
-			return nil, errors.New(reply.Error)
+		if ok && reply.Error != "" {
+			if code := policyErrorFromText(reply.Error); code != "" {
+				return nil, errors.New(code)
+			}
+			if strings.HasPrefix(reply.Error, "vpn_reload_") {
+				return nil, errors.New(reply.Error)
+			}
 		}
 	case <-awakeAfter(reloadWait):
 	}
 	// No answer, or one out of turn: the next reply could not be told from this one.
+	platformStop()
+	return nil, errors.New("vpn_failed")
+}
+
+// controlVPN runs one allowlisted in-session policy, probe-scheduler, or read command on the
+// active elevated tunnel without recreating the Wintun adapter or dropping the session.
+func controlVPN(method string, payload json.RawMessage) (any, error) {
+	if !slices.Contains(vpnControlMethods, method) || len(payload) > maxControlPayloadBytes {
+		return nil, errors.New("policy_invalid")
+	}
+	vpnBroker.Lock()
+	pipe, replies, up := vpnBroker.pipe, vpnBroker.replies, vpnBroker.up
+	vpnBroker.Unlock()
+	if pipe == nil || !up {
+		return nil, errors.New("policy_session_changed")
+	}
+	if writeFrame(pipe, vpnHandshake{Version: 1, Action: "control", Method: method, Payload: payload}) != nil {
+		return nil, errors.New("vpn_failed")
+	}
+	wait := 8 * time.Second
+	switch method {
+	case "reserveProbeStart":
+		wait = xray.MaxExternalQueueWait + 5*time.Second
+	case "checkPolicyGroup":
+		wait = reloadWait
+	}
+	select {
+	case reply, ok := <-replies:
+		if ok && reply.Ready && reply.Error == "" {
+			if len(reply.Data) == 0 {
+				return map[string]any{}, nil
+			}
+			return reply.Data, nil
+		}
+		if ok && reply.Error != "" {
+			if code := policyErrorFromText(reply.Error); code != "" {
+				return nil, errors.New(code)
+			}
+			if reply.Ready {
+				return nil, errors.New("policy_invalid")
+			}
+		}
+	case <-awakeAfter(wait):
+	}
 	platformStop()
 	return nil, errors.New("vpn_failed")
 }
@@ -361,7 +446,7 @@ func switchVPN(payload json.RawMessage) (any, error) {
 	switch {
 	case err != nil:
 	case ok && reply.Switched:
-		return map[string]any{"adapter": reply.Adapter}, nil
+		return map[string]any{"adapter": reply.Adapter, "session": reply.Session}, nil
 	case ok && reply.Ready && strings.HasPrefix(reply.Error, "vpn_reload_"):
 		// Refused: the tunnel runs on.
 		return nil, errors.New(reply.Error)
@@ -515,9 +600,10 @@ func readVPNReplies(pipe *os.File, replies chan<- vpnReply) {
 		if readFrame(pipe, &reply) != nil {
 			return
 		}
-		// Metrics, log lines, connections, the failover's status, the path generation, System DNS's state
-		// and a tunnel loss are events, not replies.
-		event := reply.Metrics != nil || len(reply.Logs) > 0 || reply.Connections != nil || reply.Failover != nil || reply.Lost || reply.PathGeneration != nil || reply.SystemDNS != nil
+		// Metrics, log lines, connections, the failover's status, policy updates, the path generation,
+		// System DNS's state and a tunnel loss are events, not replies.
+		policyPush := reply.Policy != nil && !reply.Ready && reply.Error == "" && len(reply.Data) == 0
+		event := reply.Metrics != nil || len(reply.Logs) > 0 || reply.Connections != nil || reply.Failover != nil || reply.Lost || reply.PathGeneration != nil || reply.SystemDNS != nil || policyPush
 		vpnBroker.Lock()
 		if vpnBroker.pipe == pipe && !vpnBroker.closed {
 			if reply.Metrics != nil || reply.Lost {
@@ -537,6 +623,9 @@ func readVPNReplies(pipe *os.File, replies chan<- vpnReply) {
 			relayedConnections.add(reply.Connections)
 			if reply.Failover != nil || reply.Lost {
 				relayFailover(reply.Failover)
+			}
+			if reply.Policy != nil || reply.Lost {
+				relayPolicy(reply.Policy)
 			}
 			if reply.Switched {
 				// Before the next frame, which may be the new core's first event (switch.go).
@@ -620,6 +709,7 @@ func platformStop() error {
 	vpnBroker.systemDNS = nil
 	vpnBroker.Unlock()
 	relayFailover(nil)
+	relayPolicy(nil)
 	if pipe != nil {
 		windows.CancelIoEx(windows.Handle(pipe.Fd()), nil)
 		windows.DisconnectNamedPipe(windows.Handle(pipe.Fd()))
@@ -780,6 +870,15 @@ func vpnChild(name string, brokerPID uint32) int {
 				}
 				continue
 			}
+			if command.Action == "control" {
+				if !slices.Contains(vpnControlMethods, command.Method) {
+					return 1
+				}
+				if writeFrame(pipe, vpnReply{vpnReplyBase: vpnReplyBase{Error: "policy_session_changed"}}) != nil {
+					return 1
+				}
+				continue
+			}
 			if command.Action != "stop" {
 				var code int
 				var ready bool
@@ -916,10 +1015,20 @@ func (held *heldAssets) load(command vpnCommand) error {
 
 func readVPNCommand(pipe io.Reader) (vpnCommand, error) {
 	request := vpnCommand{assets: map[string][]byte{}}
-	if readFrame(pipe, &request.vpnHandshake) != nil || request.Version != 1 || (request.Action != "" && request.Action != "stop" && request.Action != "reload" && request.Action != "switch") ||
+	if readFrame(pipe, &request.vpnHandshake) != nil || request.Version != 1 || (request.Action != "" && request.Action != "stop" && request.Action != "reload" && request.Action != "switch" && request.Action != "control") ||
 		len(request.Assets) > 2 || request.AssetRevision != "" && !assetRevision.MatchString(request.AssetRevision) ||
 		request.ReuseAssets && (request.AssetRevision == "" || len(request.Assets) > 0) ||
 		!validVPNConnectionLimits(request.MemoryLimitMB, request.TCPMaxConnections, request.UDPMaxConnections) {
+		return request, errors.New("invalid_vpn_request")
+	}
+	if request.Action == "control" {
+		if !slices.Contains(vpnControlMethods, request.Method) || len(request.Payload) > maxControlPayloadBytes ||
+			len(request.Assets) > 0 || request.ReuseAssets || request.Config != "" || len(bytes.TrimSpace(request.PolicyManifest)) > 0 {
+			return request, errors.New("invalid_vpn_request")
+		}
+		return request, nil
+	}
+	if request.Method != "" || len(request.Payload) > 0 {
 		return request, errors.New("invalid_vpn_request")
 	}
 	for name, size := range request.Assets {
@@ -958,23 +1067,50 @@ func tunnelInterface(guid *windows.GUID) (*winipcfg.MibIfRow2, error) {
 
 // reloadVPNTunnel gives the running tunnel the next configuration's routing. Everything else the
 // tunnel was started with must be the same: its adapter, routes and limits stay as they are.
-func reloadVPNTunnel(running *vpnCommand, next vpnCommand, adapter string) error {
+func reloadVPNTunnel(running *vpnCommand, next vpnCommand, adapter string) (*xray.PolicyGroupsSnapshot, error) {
 	strip := func(handshake *vpnHandshake) {
 		handshake.Action, handshake.Config, handshake.Assets, handshake.ReuseAssets, handshake.RestoreToken = "", "", nil, false, ""
+		handshake.PolicyManifest, handshake.PolicySession, handshake.ExpectedRevision = nil, "", 0
 	}
 	if !sameSession(running.vpnHandshake, next.vpnHandshake, strip) {
-		return xray.ErrRestartNeeded
+		return nil, xray.ErrRestartNeeded
+	}
+	if xray.HasPolicyManifest(next.PolicyManifest) {
+		if xray.ActivePolicySession() == nil {
+			return nil, xray.ErrRestartNeeded
+		}
+		config, reboundManifest, err := prepareTunnelConfigWithPolicy(next.Config, next.PolicyManifest, func(raw []byte) ([]byte, error) {
+			return share.WindowsTunnelConfig(raw, adapter, next.RoutePolicy)
+		})
+		if err != nil {
+			return nil, err
+		}
+		snap, err := xray.ReloadRoutingWithPolicyRestoring(string(config), reboundManifest, next.PolicySession, next.ExpectedRevision, next.RestoreToken)
+		if err != nil {
+			return nil, err
+		}
+		running.Config = next.Config
+		running.PolicyManifest = next.PolicyManifest
+		recordRuntimeConfig(next.Config, next.MemoryLimitMB, next.TCPMaxConnections, next.UDPMaxConnections, true)
+		return &snap, nil
+	}
+	// Config-only VPN reload applies strictly to legacy (non-policy) sessions.
+	if xray.ActivePolicySession() != nil {
+		return nil, xray.ErrPolicyManifestRequired
+	}
+	if marked, err := xray.HasPolicyMarker(next.Config); err == nil && marked {
+		return nil, xray.ErrPolicyManifestRequired
 	}
 	config, err := share.WindowsTunnelConfig([]byte(next.Config), adapter, next.RoutePolicy)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := xray.ReloadRoutingRestoring(string(config), next.RestoreToken); err != nil {
-		return err
+		return nil, err
 	}
 	running.Config = next.Config
 	recordRuntimeConfig(next.Config, next.MemoryLimitMB, next.TCPMaxConnections, next.UDPMaxConnections, true)
-	return nil
+	return nil, nil
 }
 
 // switchVPNTunnel runs another server's core over the running tunnel's adapter (switch.go). stopMoves ends
@@ -1107,9 +1243,15 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 		return fail("adapter", err)
 	}
 	adapter := tunnelAdapter(session)
-	config, err := share.WindowsTunnelConfig([]byte(request.Config), adapter, request.RoutePolicy)
+	if err := xray.ValidatePolicySpecs(request.PolicyManifest, request.PolicyFallback, request.PolicyLatency); err != nil {
+		writeFrame(pipe, map[string]any{"ready": false, "error": tunnelConfigErrorCode(err)})
+		return 1, false, false
+	}
+	config, reboundManifest, err := prepareTunnelConfigWithPolicy(request.Config, request.PolicyManifest, func(raw []byte) ([]byte, error) {
+		return share.WindowsTunnelConfig(raw, adapter, request.RoutePolicy)
+	})
 	if err != nil {
-		writeFrame(pipe, map[string]any{"ready": false, "error": "invalid_vpn_config"})
+		writeFrame(pipe, map[string]any{"ready": false, "error": tunnelConfigErrorCode(err)})
 		return 1, false, false
 	}
 	// Claimed before any route or adapter exists, so another user's live helper
@@ -1189,7 +1331,12 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	// the tunnel is gone. Clear the pre-start hook only after RunXrayFromJSON exits so
 	// an abandoned start still sees the registered callback and aborts before Wintun setup.
 	go func() {
-		err := xray.RunXrayFromJSON(string(config))
+		var err error
+		if len(reboundManifest) > 0 {
+			err = xray.RunXrayFromJSONWithPolicy(string(config), reboundManifest)
+		} else {
+			err = xray.RunXrayFromJSON(string(config))
+		}
 		tun.SetBeforeStart(nil)
 		started <- err
 	}()
@@ -1230,6 +1377,10 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	}
 	guardInstalled, dnsErr := preStart.finish()
 	if err != nil {
+		if code := policyErrorCode(err); code != "" {
+			writeFrame(pipe, map[string]any{"ready": false, "error": code})
+			return 1, false, false
+		}
 		stage, cause := startFailure(err, dnsErr)
 		return fail(stage, cause)
 	}
@@ -1270,7 +1421,21 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 		}
 		return fail("core", nil)
 	}
-	if writeFrame(pipe, map[string]any{"ready": true, "adapter": iface.Alias()}) != nil {
+	if err := xray.StartPolicyControllers(request.PolicyFallback, request.PolicyLatency, request.Failover); err != nil {
+		writeFrame(pipe, map[string]any{"ready": false, "error": policyErrorCode(err)})
+		return 1, false, false
+	}
+	readyReply := vpnReply{
+		vpnReplyBase: vpnReplyBase{
+			Ready:   true,
+			Adapter: iface.Alias(),
+			Session: xray.ActiveCoreSessionID(),
+		},
+	}
+	if snap, err := xray.ReadPolicyGroups(); err == nil {
+		readyReply.Policy = &snap
+	}
+	if writeFrame(pipe, readyReply) != nil {
 		return 1, true, true
 	}
 	// Windows keeps a connection on the network it was opened on: one opened before this tunnel
@@ -1296,6 +1461,7 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	var gate metricsGate
 	var connections connectionsCursor
 	var failover failoverCursor
+	var policy policyCursor
 	// The path generation last sent to the broker, which passes it on to the app.
 	var pathSent bool
 	var pathLast uint64
@@ -1307,12 +1473,31 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 		case <-closed:
 			return 1, true, true
 		case command := <-commands:
+			if command.Action == "control" {
+				if !slices.Contains(vpnControlMethods, command.Method) {
+					return 1, true, true
+				}
+				reply := vpnReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: iface.Alias()}}
+				data, err, _ := handleLocalSessionControl(command.Method, command.Payload)
+				if err != nil {
+					reply.Error = controlErrorCode(command.Method, err)
+				} else if encoded, merr := json.Marshal(data); merr != nil {
+					reply.Error = "policy_invalid"
+				} else {
+					reply.Data = encoded
+				}
+				if writeFrame(pipe, reply) != nil {
+					return 1, true, true
+				}
+				continue
+			}
 			if command.Action == "reload" {
 				// Answered as a running tunnel either way: a refused reload changed nothing.
 				reply := vpnReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: iface.Alias()}}
-				if err := reloadVPNTunnel(&request, command, adapter); err != nil {
-					reply.Error = reloadCode(err)
+				if snap, err := reloadVPNTunnel(&request, command, adapter); err != nil {
+					reply.Error = reloadPolicyErrorCode(err)
 				} else {
+					reply.Policy = snap
 					// As at the start, for the apps the change put into the tunnel: they have
 					// connections outside it. The other apps' are left as they are.
 					startMove(xray.ReplacedPerAppGate())
@@ -1334,7 +1519,7 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 					return fail("core", nil)
 				case switched:
 					gate, connections, failover = metricsGate{}, connectionsCursor{}, failoverCursor{}
-					reply.Error, reply.Switched = "", true
+					reply.Error, reply.Switched, reply.Session = "", true, xray.ActiveCoreSessionID()
 				}
 				if stopped {
 					// As at the start; a refused switch had its pass cut short. The deferred stop cancels it.
@@ -1392,6 +1577,7 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 				reply.Connections = connections.read()
 			}
 			reply.Failover = failover.read()
+			reply.Policy = policy.read()
 			if generation := internet.PathGeneration(); !pathSent || generation != pathLast {
 				if pathSent {
 					// Another physical network: its servers and settings.
@@ -1404,7 +1590,7 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 			if reason := systemDNS.unavailable(30 * time.Second); !systemDNSSent || reason != systemDNSLast {
 				reply.SystemDNS, systemDNSSent, systemDNSLast = &reason, true, reason
 			}
-			if (reply.Metrics != nil || reply.Logs != nil || reply.Connections != nil || reply.Failover != nil || reply.PathGeneration != nil || reply.SystemDNS != nil) && writeFrame(pipe, reply) != nil {
+			if (reply.Metrics != nil || reply.Logs != nil || reply.Connections != nil || reply.Failover != nil || reply.Policy != nil || reply.PathGeneration != nil || reply.SystemDNS != nil) && writeFrame(pipe, reply) != nil {
 				return 1, true, true
 			}
 		}

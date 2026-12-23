@@ -370,7 +370,7 @@ class RoutingDraftTest {
             }
         }
 
-        val changes = RoutingChanges.describe(before, after, stubDomain)
+        val changes = RoutingChanges.describe(before, after, domain = stubDomain)
         assertEquals(listOf(
             "+ Added domain:example.org →direct []",
             "→ Moved 192.0.2.1 proxy→direct []",
@@ -387,7 +387,7 @@ class RoutingDraftTest {
         assertFalse(changes[6].rawKey)
         assertTrue(changes[7].rawKey)
 
-        val reverted = changes[6].revert()
+        val reverted = changes[6].revert().profile
         assertEquals("Home", reverted.string("Name"))
         assertEquals("routingDraft", calls[0].first)
         assertEquals("describe", calls[0].second.getString("op"))
@@ -402,7 +402,7 @@ class RoutingDraftTest {
         val before = obj("RouteOrder" to "block-direct-proxy", "DirectSites" to JSONArray(beforeDirect), "ProxySites" to JSONArray(listOf("domain:keep.example")))
         val after = obj("RouteOrder" to "block-direct-proxy", "DirectSites" to JSONArray(afterDirect), "ProxySites" to JSONArray(listOf("domain:keep.example", beforeDirect[count - 2])))
         val start = System.nanoTime()
-        val changes = RoutingChanges.describe(before, after) { op, payload ->
+        val changes = RoutingChanges.describe(before, after, domain = { op, payload ->
             assertEquals("routingDraft", op)
             assertEquals("describe", payload.getString("op"))
             assertEquals(count, payload.getJSONObject("before").getJSONArray("DirectSites").length())
@@ -414,7 +414,7 @@ class RoutingDraftTest {
                     obj("id" to "rule:remove:DirectSites:domain:s${count - 1}.example", "sign" to "−", "kind" to "ruleRemoved", "rule" to "domain:s${count - 1}.example", "from" to "direct", "network" to false),
                 )),
             )
-        }
+        })
         val elapsedMs = (System.nanoTime() - start) / 1_000_000
         assertEquals(listOf(
             "+ Added domain:added.example →direct []",
@@ -533,7 +533,7 @@ class RoutingDraftTest {
         val after = edited.compose()
         val changes = RoutingChanges.describe(before, after)
         val fakeDnsChange = changes.single { it.subject == "keepDomainIdentity" }
-        val reloaded = RoutingDraft.load(fakeDnsChange.revert(), edited)
+        val reloaded = RoutingDraft.load(fakeDnsChange.revert().profile, edited)
 
         // Materialized DnsLookups now holds row 1 explicitly scoped with the DNS list, while pending text survives.
         assertTrue(reloaded.dns.rows[0].general)
@@ -688,5 +688,345 @@ class RoutingDraftTest {
                 DnsEditorBoundary.isDirty(editedIntoFailure, failedPreview, cleanBaseline, cleanOpen),
             )
         }
+    }
+
+    @Test fun legacyV1OpenAndDismissNeverRewritesOrMaterializesPolicy() {
+        val original = JSONObject(profile)
+        val opened = RoutingDraft.open(original)
+        assertFalse(opened.hasPolicy)
+        assertNull(opened.composePolicy())
+        assertFalse("Encoded v1 draft must omit policy", JSONObject(opened.encode()).has("policy"))
+        val restored = RoutingDraft.decode(opened.encode())
+        assertFalse(restored.hasPolicy)
+        assertNull(restored.composePolicy())
+        assertTrue(RoutingChanges.describe(opened.compose(), restored.compose(), null, restored.composePolicy()).isEmpty())
+
+        // Ordinary legacy edits (chip moves, RouteOrder shift, built-in managed destination change) stay v1.
+        val legacyEdited = opened
+            .add(PathAction.Direct, "domain:stay-v1.example", false)
+            .moveChipToTarget(PathAction.Proxy, "geosite:youtube", false, PolicyDestination.Direct)
+            .setManagedTarget("a", PolicyDestination.Proxy)
+            .shift(PathAction.Proxy, -1)
+        assertFalse(legacyEdited.hasPolicy)
+        assertNull(legacyEdited.composePolicy())
+        assertEquals("proxy", legacyEdited.sources.single().string("destination"))
+    }
+
+    @Test fun policyMaterializationCustomRulesManagedTargetsAndRouteOrderSync() {
+        val withDns = JSONObject(profile).put("ManagedSources", JSONArray(listOf(
+            obj("id" to "m-ads", "url" to "https://lists.example/ads.txt", "destination" to "direct", "matchMode" to "subdomains"),
+            obj("id" to "m-dns", "url" to "https://lists.example/dns.txt", "destination" to "dns", "matchMode" to "exact"),
+        )))
+        val base = RoutingDraft.open(withDns)
+        val office = PolicyDestination.Server("sub-1", "node-office")
+        val media = PolicyDestination.Group("g-media")
+
+        // First local binding materializes 3 built-ins + non-DNS managed sources (never DNS lists) and adds custom rule.
+        val d1 = base.addCustomRule(listOf("domain:office.example.invalid"), listOf("10.20.0.0/16"), office, id = "r-office")
+        assertTrue(d1.hasPolicy)
+        val pol1 = d1.composePolicy(strict = true)!!
+        val rules1 = pol1.objects("rules")
+        assertEquals(listOf("builtin", "builtin", "builtin", "custom", "managed"), rules1.map { it.string("kind") })
+        assertTrue("DNS list must never enter policy rules", rules1.none { it.string("sourceId") == "m-dns" })
+        assertEquals("block-direct-proxy", d1.compose().string("RouteOrder"))
+
+        // Target-only edit on managed list binds it to Media group, sets base Happ destination to "block",
+        // and preserves id/url/matchMode untouched.
+        val d2 = d1.setManagedTarget("m-ads", media)
+        val managedSrc = d2.compose().objects("ManagedSources").first { it.string("id") == "m-ads" }
+        assertEquals("block", managedSrc.string("destination"))
+        assertEquals("https://lists.example/ads.txt", managedSrc.string("url"))
+        assertEquals("subdomains", managedSrc.string("matchMode"))
+        assertEquals(media, d2.managedTarget("m-ads"))
+
+        // Move custom rule above built-in proxy and shift built-in proxy up: RouteOrder stays synced!
+        val d3 = d2.shiftPolicyRule(3, -1).shiftPolicyRule(2, -1) // move r-office up, then move r-office/proxy
+        val pol3 = d3.composePolicy(strict = true)!!
+        assertEquals(PolicyRouting.deriveRouteOrder(pol3), d3.compose().string("RouteOrder"))
+
+        // Shift built-in Direct up above Block -> RouteOrder flips to direct-block-proxy.
+        val d4 = d2.shift(PathAction.Direct, -1)
+        assertEquals("direct-block-proxy", d4.compose().string("RouteOrder"))
+        assertEquals("direct-block-proxy", PolicyRouting.deriveRouteOrder(d4.composePolicy(strict = true)!!))
+
+        // Single fixed server target works without any group; moving chip to Server materializes cleanly.
+        val chipMoved = base.moveChipToTarget(PathAction.Proxy, "geosite:youtube", false, office, customRuleId = "r-yt")
+        assertTrue(chipMoved.hasPolicy)
+        assertFalse("geosite:youtube" in chipMoved.rules(PathAction.Proxy))
+        val ytRule = chipMoved.composePolicy(strict = true)!!.objects("rules").single { it.string("id") == "r-yt" }
+        assertEquals(listOf("geosite:youtube"), ytRule.strings("domains"))
+        assertEquals("server", ytRule.getJSONObject("target").string("kind"))
+
+        // Never allow constructing an unavailable target as a new user edit shortcut.
+        val unavail = PolicyDestination.Unavailable("missing")
+        assertEquals(PolicyRouting.ERR_POLICY_INVALID, assertThrows(AppFailure::class.java) {
+            base.addCustomRule(listOf("domain:x.example"), emptyList(), unavail)
+        }.code)
+        assertEquals(PolicyRouting.ERR_POLICY_INVALID, assertThrows(AppFailure::class.java) {
+            d1.setCustomRuleTarget("r-office", unavail)
+        }.code)
+        assertEquals(PolicyRouting.ERR_POLICY_INVALID, assertThrows(AppFailure::class.java) {
+            d1.setManagedTarget("m-ads", unavail)
+        }.code)
+        assertEquals(PolicyRouting.ERR_POLICY_INVALID, assertThrows(AppFailure::class.java) {
+            base.moveChipToTarget(PathAction.Direct, "domain:ru", false, unavail)
+        }.code)
+
+        // Rotation / Activity recreation round-trip preserves full policy and matchers.
+        val decoded = RoutingDraft.decode(d4.encode())
+        assertTrue(RoutingChanges.same(d4.compose(), decoded.compose()))
+        assertTrue(RoutingChanges.same(d4.composePolicy(), decoded.composePolicy()))
+    }
+
+    @Test fun undoRedoAndPerChangeRevertWorkForTargetOnlyEditsChipMovesAndReorders() {
+        val original = JSONObject(profile)
+        val serverA = PolicyDestination.Server("s1", "n1")
+        val serverB = PolicyDestination.Server("s2", "n2")
+        val start = RoutingDraft.open(original)
+        var history = RoutingDraftHistory()
+        var current = start
+
+        fun applyEdit(next: RoutingDraft) {
+            history = history.push(current.encode())
+            current = next
+        }
+
+        // 1. Target-only edit on managed list (materializes policy from legacy v1)
+        applyEdit(current.setManagedTarget("a", serverA))
+        assertTrue(current.hasPolicy)
+        assertEquals(serverA, current.managedTarget("a"))
+
+        // 2. Move chip to fixed server B
+        applyEdit(current.moveChipToTarget(PathAction.Proxy, "geosite:youtube", false, serverB, customRuleId = "r-yt"))
+        // 3. Reorder custom rule up
+        val ytIdx = current.policyRules().indexOfFirst { it.string("id") == "r-yt" }
+        applyEdit(current.shiftPolicyRule(ytIdx, -1))
+        // 4. Target-only edit on custom rule (server B -> server A)
+        applyEdit(current.setCustomRuleTarget("r-yt", serverA))
+
+        // History survives rotation via encode/decode.
+        history = RoutingDraftHistory.decode(history.encode())
+        assertTrue(history.canUndo)
+        assertFalse(history.canRedo)
+
+        // Step-by-step Undo returns through every edit all the way back to pure v1 (hasPolicy == false).
+        val (u1, h1) = history.undo(current.encode())!!
+        current = RoutingDraft.decode(u1); history = h1
+        assertEquals(serverB, PolicyDestination.fromJson(current.policyRules().single { it.string("id") == "r-yt" }.getJSONObject("target")))
+        assertTrue(history.canRedo)
+
+        // Redo restores the target-only edit cleanly.
+        val (r1, hr1) = history.redo(current.encode())!!
+        current = RoutingDraft.decode(r1); history = hr1
+        assertEquals(serverA, PolicyDestination.fromJson(current.policyRules().single { it.string("id") == "r-yt" }.getJSONObject("target")))
+
+        // Undo all 4 edits -> back to original v1 profile with policy == null!
+        repeat(4) {
+            val (prev, nextH) = history.undo(current.encode())!!
+            current = RoutingDraft.decode(prev); history = nextH
+        }
+        assertFalse(history.canUndo)
+        assertFalse("Undoing back to legacy baseline restores null policy", current.hasPolicy)
+        assertTrue(RoutingChanges.same(start.compose(), current.compose()))
+
+        // Per-change revert via RoutingChanges.describe(..., beforePolicy, afterPolicy)
+        val afterTarget = start.setManagedTarget("a", serverA)
+        val changes = RoutingChanges.describe(start.compose(), afterTarget.compose(), null, afterTarget.composePolicy()) {
+            when (it) {
+                is PolicyDestination.Server -> "Server ${it.nodeId}"
+                else -> it.kind
+            }
+        }
+        assertEquals(1, changes.size)
+        assertEquals(ChangeKind.Moved, changes.single().kind)
+        assertEquals("Server n1", changes.single().toLabel)
+        assertEquals("the label is apart from what the profile says", "block", changes.single().to)
+        val reverted = changes.single().revertDraft(afterTarget)
+        assertFalse("Reverting the only policy edit restores legacy v1 (null policy)", reverted.hasPolicy)
+        assertTrue(RoutingChanges.same(start.compose(), reverted.compose()))
+    }
+
+    @Test fun undoingManagedAndCustomRuleDeletionRestoresOriginalPriorityPosition() {
+        val m1 = obj("id" to "m1", "url" to "https://first.example/list.txt", "destination" to "block", "matchMode" to "subdomains")
+        val m2 = obj("id" to "m2", "url" to "https://second.example/list.txt", "destination" to "block", "matchMode" to "subdomains")
+        val baseProfile = JSONObject(profile).put("ManagedSources", JSONArray(listOf(m1, m2)))
+        val srv = PolicyDestination.Server("sub-1", "n1")
+        val basePolicy = obj("version" to 1, "rules" to JSONArray(listOf(
+            obj("kind" to "managed", "sourceId" to "m1", "target" to srv.toJson()),
+            obj("kind" to "builtin", "action" to "block"),
+            obj("kind" to "custom", "id" to "c1", "domains" to JSONArray(listOf("domain:mid.example")), "target" to srv.toJson()),
+            obj("kind" to "managed", "sourceId" to "m2", "target" to obj("kind" to "direct")),
+            obj("kind" to "builtin", "action" to "direct"),
+            obj("kind" to "builtin", "action" to "proxy"),
+        )))
+        fun keysOf(d: RoutingDraft) = d.policyRules().map { r ->
+            when (r.string("kind")) {
+                "builtin" -> "b:${r.string("action")}"
+                "custom" -> "c:${r.string("id")}"
+                "managed" -> "m:${r.string("sourceId")}"
+                else -> r.string("kind")
+            }
+        }
+        val opened = RoutingDraft.open(baseProfile, basePolicy)
+        val expectedOrder = listOf("m:m1", "b:block", "c:c1", "m:m2", "b:direct", "b:proxy")
+        assertEquals(expectedOrder, keysOf(opened))
+
+        // 1. Delete managed list m1 (at index 0): step undo restores m1 at index 0.
+        var history = RoutingDraftHistory().push(opened.encode())
+        val afterDeleteM1 = opened.sources(listOf(m2))
+        assertEquals(listOf("b:block", "c:c1", "m:m2", "b:direct", "b:proxy"), keysOf(afterDeleteM1))
+        val (stepUndoneEnc, _) = history.undo(afterDeleteM1.encode())!!
+        assertEquals(expectedOrder, keysOf(RoutingDraft.decode(stepUndoneEnc)))
+
+        // 2. Changes-sheet undo of deleting m1 ALSO restores m1 at index 0 with its original Server target!
+        val changesM1 = RoutingChanges.describe(opened.compose(), afterDeleteM1.compose(), opened.composePolicy(), afterDeleteM1.composePolicy())
+        val removeM1Change = changesM1.single { it.kind == ChangeKind.Removed && it.subject == "first.example" }
+        val sheetUndoneM1 = removeM1Change.revertDraft(afterDeleteM1)
+        assertEquals("Changes-sheet undo must restore m1 at index 0, not append to end", expectedOrder, keysOf(sheetUndoneM1))
+        assertEquals(srv, sheetUndoneM1.managedTarget("m1"))
+
+        // 3. Delete m1 AND add a new custom rule c2, then undo m1 via changes sheet:
+        //    m1 still restores before b:block (index 0), preserving overlapping-rule precedence!
+        val deleteM1AndAddC2 = afterDeleteM1.addCustomRule(listOf("domain:new.example"), emptyList(), srv, id = "c2")
+        val changesCombo = RoutingChanges.describe(opened.compose(), deleteM1AndAddC2.compose(), opened.composePolicy(), deleteM1AndAddC2.composePolicy())
+        val undoneM1KeepC2 = changesCombo.single { it.kind == ChangeKind.Removed && it.subject == "first.example" }.revertDraft(deleteM1AndAddC2)
+        assertEquals(listOf("m:m1", "b:block", "c:c1", "c:c2", "m:m2", "b:direct", "b:proxy"), keysOf(undoneM1KeepC2))
+
+        // 4. Delete custom rule c1 (middle) AND delete m1 (index 0), then undo c1 via changes sheet:
+        //    c1 restores between b:block and m:m2 (neighbor-anchored)!
+        val deleteBoth = afterDeleteM1.removeCustomRule("c1")
+        val changesBoth = RoutingChanges.describe(opened.compose(), deleteBoth.compose(), opened.composePolicy(), deleteBoth.composePolicy())
+        val undoneC1Only = changesBoth.single { it.kind == ChangeKind.Removed && it.subject == "domain:mid.example" }.revertDraft(deleteBoth)
+        assertEquals(listOf("b:block", "c:c1", "m:m2", "b:direct", "b:proxy"), keysOf(undoneC1Only))
+
+        // 5. Delete custom rule A at index 0, insert new custom rule B at index 0 ([B, M, built-ins]),
+        //    then undo deletion of A via changes sheet -> A MUST restore ahead of B ([A, B, M, built-ins])!
+        val policyAFirst = obj("version" to 1, "rules" to JSONArray(listOf(
+            obj("kind" to "custom", "id" to "ruleA", "domains" to JSONArray(listOf("domain:overlap.example")), "target" to obj("kind" to "block")),
+            obj("kind" to "managed", "sourceId" to "m1", "target" to srv.toJson()),
+            obj("kind" to "builtin", "action" to "block"),
+            obj("kind" to "builtin", "action" to "direct"),
+            obj("kind" to "builtin", "action" to "proxy"),
+        )))
+        val profileOneM = JSONObject(profile).put("ManagedSources", JSONArray(listOf(m1)))
+        val openedA = RoutingDraft.open(profileOneM, policyAFirst)
+        assertEquals(listOf("c:ruleA", "m:m1", "b:block", "b:direct", "b:proxy"), keysOf(openedA))
+        val deletedA = openedA.removeCustomRule("ruleA")
+        val bAtZero = deletedA.addCustomRule(listOf("domain:overlap.example"), emptyList(), PolicyDestination.Direct, id = "ruleB", insertAt = 0)
+        assertEquals(listOf("c:ruleB", "m:m1", "b:block", "b:direct", "b:proxy"), keysOf(bAtZero))
+        val changesAB = RoutingChanges.describe(openedA.compose(), bAtZero.compose(), openedA.composePolicy(), bAtZero.composePolicy())
+        val undoneA = changesAB.single { it.kind == ChangeKind.Removed && it.subject == "domain:overlap.example" }.revertDraft(bAtZero)
+        assertEquals(
+            "Undoing deleted rule A at original index 0 must place A ahead of newly added rule B",
+            listOf("c:ruleA", "c:ruleB", "m:m1", "b:block", "b:direct", "b:proxy"),
+            keysOf(undoneA),
+        )
+
+        // 6. Sibling managed case: delete managed rule m1 at index 0, add new custom rule B at index 0,
+        //    then undo deletion of m1 via changes sheet -> m1 restores ahead of B ([m:m1, c:ruleB, built-ins])!
+        val deletedM1AtZero = opened.sources(listOf(m2))
+        val bForM1AtZero = deletedM1AtZero.addCustomRule(listOf("domain:overlap.example"), emptyList(), PolicyDestination.Direct, id = "ruleB", insertAt = 0)
+        val changesM1B = RoutingChanges.describe(opened.compose(), bForM1AtZero.compose(), opened.composePolicy(), bForM1AtZero.composePolicy())
+        val undoneM1AheadOfB = changesM1B.single { it.kind == ChangeKind.Removed && it.subject == "first.example" }.revertDraft(bForM1AtZero)
+        assertEquals(
+            "Undoing deleted managed rule m1 at original index 0 must place m1 ahead of newly added rule B",
+            listOf("m:m1", "c:ruleB", "b:block", "c:c1", "m:m2", "b:direct", "b:proxy"),
+            keysOf(undoneM1AheadOfB),
+        )
+    }
+
+    @Test fun ruleOrderNamesTheSectionsOnlyWhenNothingElseMoved() {
+        fun builtin(action: String) = obj("kind" to "builtin", "action" to action)
+        fun policy(vararg rules: JSONObject) = obj("version" to 1, "rules" to JSONArray(rules.toList()))
+        val custom = obj("kind" to "custom", "id" to "c1", "domains" to JSONArray(listOf("domain:example.com")), "ips" to JSONArray(), "target" to obj("kind" to "proxy"))
+        val before = obj("Name" to "Home", "RouteOrder" to "block-direct-proxy", "GlobalProxy" to "true")
+        val after = before.copy().put("RouteOrder", "direct-block-proxy")
+        val sections = policy(builtin("block"), builtin("direct"), builtin("proxy"))
+
+        val order = RoutingChanges.describe(before, after, sections, policy(builtin("direct"), builtin("block"), builtin("proxy"))).single()
+        assertEquals(ChangeKind.Order, order.kind)
+        assertEquals(listOf(PathAction.Direct, PathAction.Block, PathAction.Proxy), order.order)
+        val undone = order.revert()
+        assertTrue(RoutingChanges.same(before, undone.profile))
+        assertTrue(RoutingChanges.same(sections, undone.policy))
+
+        val first = policy(custom, builtin("block"), builtin("direct"), builtin("proxy"))
+        val second = policy(builtin("block"), custom, builtin("direct"), builtin("proxy"))
+        val moved = RoutingChanges.describe(before, before, first, second).single()
+        assertEquals(ChangeKind.Setting, moved.kind)
+        assertEquals("policyRuleOrder", moved.subject)
+        assertTrue(RoutingChanges.same(first, moved.revert().policy))
+    }
+
+    /** A new target and new matchers of one rule are two changes, and each undoes alone. */
+    @Test fun aCustomRulesTargetAndMatchersUndoSeparately() {
+        val server = PolicyDestination.Server("sub-1", "n1")
+        val opened = RoutingDraft.open(JSONObject(profile))
+            .addCustomRule(listOf("domain:a.example"), emptyList(), server, id = "c1")
+        val edited = opened.updateCustomRule("c1", listOf("domain:a.example", "domain:b.example"), listOf("192.0.2.0/24"), PolicyDestination.Direct)
+        val changes = RoutingChanges.describe(opened.compose(), edited.compose(), opened.composePolicy(), edited.composePolicy()) {
+            if (it is PolicyDestination.Server) "Server ${it.nodeId}" else it.kind
+        }
+        assertEquals(
+            listOf("→ Moved domain:a.example (+2) Server n1→direct []", "~ Edited domain:a.example (+2) → []"),
+            changes.map { it.toString() },
+        )
+        val target = changes[0].revertDraft(edited).policyRules().single { it.string("id") == "c1" }
+        assertEquals(server, PolicyDestination.fromJson(target.getJSONObject("target")))
+        assertEquals(listOf("192.0.2.0/24"), target.strings("ips"))
+        val matchers = changes[1].revertDraft(edited).policyRules().single { it.string("id") == "c1" }
+        assertEquals(PolicyDestination.Direct, PolicyDestination.fromJson(matchers.getJSONObject("target")))
+        assertEquals(listOf("domain:a.example"), matchers.strings("domains"))
+        assertTrue(matchers.strings("ips").isEmpty())
+    }
+
+    @Test fun editAsTextPreservesOriginalPolicyOnDecodeAndTransportFallback() {
+        val original = JSONObject(profile)
+        val originalPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
+            obj("kind" to "builtin", "action" to "block"),
+            obj(
+                "kind" to "custom",
+                "id" to "c-keep",
+                "domains" to JSONArray(listOf("domain:pinned.example")),
+                "ips" to JSONArray(),
+                "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1")),
+            ),
+            obj("kind" to "builtin", "action" to "direct"),
+            obj("kind" to "builtin", "action" to "proxy"),
+        )))
+
+        // 1. Normal encoded policy draft: Edit as text preserves policy and updates sites/networks.
+        val opened = RoutingDraft.open(original, policy = originalPolicy)
+        val edited = applyEditAsText(
+            encoded = opened.encode(),
+            original = original,
+            originalPolicy = originalPolicy,
+            action = PathAction.Direct,
+            sites = "domain:one.example\ndomain:two.example",
+            networks = "198.51.100.0/24",
+        )
+        assertTrue(edited.hasPolicy)
+        assertTrue(RoutingChanges.same(originalPolicy, edited.policy))
+        assertEquals(listOf("domain:one.example", "domain:two.example"), edited.list("DirectSites"))
+        assertEquals(listOf("198.51.100.0/24"), edited.list("DirectIp"))
+
+        // 2. Transport failure during decode (encoded draft without cached `dns` triggers `dnsDraft`, which throws AppFailure):
+        //    DnsEditorBoundary.decode falls back to transportFailedDraft and MUST retain originalPolicy!
+        val legacyEncodedWithoutDns = obj("profile" to original).toString()
+        val failingDomain: (String, JSONObject) -> JSONObject = { _, _ -> throw AppFailure("response_too_large") }
+        val fallbackEdited = applyEditAsText(
+            encoded = legacyEncodedWithoutDns,
+            original = original,
+            originalPolicy = originalPolicy,
+            action = PathAction.Direct,
+            sites = "domain:fallback.example",
+            networks = "203.0.113.0/24",
+            domain = failingDomain,
+        )
+        assertTrue(fallbackEdited.transportFailed)
+        assertTrue("Edit as text must pass policy = originalPolicy so fallback preserves policy", fallbackEdited.hasPolicy)
+        assertTrue(RoutingChanges.same(originalPolicy, fallbackEdited.policy))
+        assertEquals(listOf("domain:fallback.example"), fallbackEdited.list("DirectSites"))
+        assertEquals(listOf("203.0.113.0/24"), fallbackEdited.list("DirectIp"))
     }
 }

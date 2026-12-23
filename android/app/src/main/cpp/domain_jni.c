@@ -11,7 +11,7 @@ static void fail(JNIEnv *env, const char *message) {
 }
 
 JNIEXPORT jbyteArray JNICALL
-Java_com_elarni_NativeBindings_domain(JNIEnv *env, jobject self, jbyteArray input) {
+Java_com_elarni_NativeBindings_domain(JNIEnv *env, jobject self, jbyteArray input, jintArray status) {
     (void)self;
     if (!input || elarni_abi_version() != 1 || elarni_schema_min() > 1 || elarni_schema_max() < 1) {
         fail(env, "native_unavailable"); return NULL;
@@ -24,17 +24,11 @@ Java_com_elarni_NativeBindings_domain(JNIEnv *env, jobject self, jbyteArray inpu
     jbyte *bytes = (*env)->GetByteArrayElements(env, input, NULL);
     if (!bytes) { elarni_handle_free(handle); return NULL; }
     ElarniBuffer output = {0};
-    ElarniStatus status = elarni_request(handle, (const uint8_t *)bytes, (size_t)size, &output);
+    jint code = elarni_request(handle, (const uint8_t *)bytes, (size_t)size, &output);
     (*env)->ReleaseByteArrayElements(env, input, bytes, JNI_ABORT);
-    jbyteArray result = NULL;
-    if (status == ELARNI_STATUS_OK && output.len <= 12 * 1024 * 1024) {
-        result = (*env)->NewByteArray(env, (jsize)output.len);
-        if (result) (*env)->SetByteArrayRegion(env, result, 0, (jsize)output.len, (const jbyte *)output.data);
-    } else {
-        fail(env, status == ELARNI_STATUS_PER_APP_TARGET_CHAINED ? "per_app_target_chained"
-                  : status == ELARNI_STATUS_RESPONSE_TOO_LARGE ? "response_too_large"
-                  : status == ELARNI_STATUS_COMPILE_ERROR ? "unsupported_profile" : "invalid_input");
-    }
+    (*env)->SetIntArrayRegion(env, status, 0, 1, &code);
+    jbyteArray result = (*env)->NewByteArray(env, (jsize)output.len);
+    if (result && output.len) (*env)->SetByteArrayRegion(env, result, 0, (jsize)output.len, (const jbyte *)output.data);
     elarni_buffer_free(output);
     elarni_handle_free(handle);
     return result;

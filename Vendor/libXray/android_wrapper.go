@@ -137,6 +137,29 @@ func SetCoreListener(listener CoreListener) {
 	xray.SetCoreListener(listener.OnCoreChanged)
 }
 
+// PolicyListener -> implemented by the app to hear that installed policy group state changed
+// independently of CoreListener / global Recovery.
+type PolicyListener interface {
+	OnPolicyChanged()
+}
+
+// SetPolicyListener -> tells the app when installed policy group state changed (xray.SetPolicyListener).
+// Pass nil to unregister.
+func SetPolicyListener(listener PolicyListener) {
+	if listener == nil {
+		xray.SetPolicyListener(nil)
+		return
+	}
+	xray.SetPolicyListener(listener.OnPolicyChanged)
+}
+
+// ActiveCoreSessionID returns the running core's session identifier, or empty when stopped.
+func ActiveCoreSessionID() string { return xray.ActiveCoreSessionID() }
+
+// ReloadRouting reloads routing rules and outbounds for a legacy non-policy session.
+// Policy-managed sessions and configs with policy markers fail closed.
+func ReloadRouting(configJSON string) error { return xray.ReloadRouting(configJSON) }
+
 // SocketPathChanged reports that the default network moved: new sockets now
 // leave through another network, so the core moves its long-lived ones there.
 func SocketPathChanged() { xinternet.SocketPathChanged() }

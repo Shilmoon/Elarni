@@ -41,8 +41,12 @@ final class IOSVPNController {
   /// Called when VPN status changes so the app model can flush or clear pending live updates.
   @ObservationIgnored var onGroupMove: ((String, String) -> Void)?
   @ObservationIgnored var onStatusChange: (() -> Void)?
+  /// Called after `refreshProvider()` updates `provider` so the model can reconcile active-vs-pending revision banners.
+  @ObservationIgnored var onProviderRefreshed: (() -> Void)?
   /// Invoked after `persist()` saves a plan so the model can stop treating its digest as rolled back.
   @ObservationIgnored var onPersistedPlan: ((Data) -> Void)?
+  /// Invoked when `replacePlan` begins (used by tests to verify rollback passes `running:`).
+  @ObservationIgnored var onReplacePlan: ((Data, Data?) -> Void)?
   @ObservationIgnored private var publishedWidget: ConnectionWidgetStatus.State?
   /// Injectable preference loader so tests can exercise duplicate-manager load and repair without OS VPN preferences.
   @ObservationIgnored var loadPreferences: (() async throws -> [NETunnelProviderManager])?
@@ -178,6 +182,14 @@ final class IOSVPNController {
 
   func persist(_ data: Data, settings: IOSTunnelSettings, allowOnDemand: Bool) async throws {
     try Task.checkCancellation()
+    guard data.count <= TunnelPlanEnvelope.maxPayloadBytes else {
+      throw TunnelPlanError.invalidBounds
+    }
+    let digest = Data(SHA256.hash(data: data))
+    if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+       obj["schemaVersion"] != nil || obj["policy"] != nil || obj["secretRef"] != nil {
+      _ = try TunnelPlanEnvelope(payload: data, digest: digest).validatedPlan()
+    }
     if duplicateManagers {
       let matches = try await ownedManagers()
       guard matches.count <= 1 else { throw IOSAppError.providerUnavailable }
@@ -190,7 +202,7 @@ final class IOSVPNController {
     let tunnel = NETunnelProviderProtocol()
     tunnel.providerBundleIdentifier = extensionID
     tunnel.serverAddress = "Elarni"
-    tunnel.providerConfiguration = ["planPayload": data, "planDigest": Data(SHA256.hash(data: data))]
+    tunnel.providerConfiguration = ["planPayload": data, "planDigest": digest]
     let protection = settings.protectionSettings
     protection.apply(to: tunnel)
     selected.protocolConfiguration = tunnel
@@ -378,11 +390,11 @@ final class IOSVPNController {
     provider = reply
     noTrafficSince = noTraffic ? noTrafficSince ?? Date() : nil
     if groupExhausted != wasExhausted { updateStatus() }
+    onProviderRefreshed?()
   }
 
-  /// The running extension's log after a line number; it also applies the level the app last chose.
-  func logs(after: Int64) async throws -> [String: Any] {
-    try await message(try JSONSerialization.data(withJSONObject: ["operation": "logs", "after": after]), timeout: 5)
+  func send(_ request: [String: Any], timeout: Double) async throws -> [String: Any] {
+    try await message(JSONSerialization.data(withJSONObject: request), timeout: timeout)
   }
 
   /// Marks or flushes the running provider's recording; false when it records nothing.
@@ -392,8 +404,9 @@ final class IOSVPNController {
   }
 
   static func canSwitchLive(from old: Data?, to next: Data) -> Bool {
-    guard let old, let previous = try? JSONDecoder().decode(TunnelPlan.self, from: old),
-          let candidate = try? JSONDecoder().decode(TunnelPlan.self, from: next) else { return false }
+    guard let old,
+          let previous = try? TunnelPlanEnvelope(payload: old, digest: Data(SHA256.hash(data: old))).validatedPlan(),
+          let candidate = try? TunnelPlanEnvelope(payload: next, digest: Data(SHA256.hash(data: next))).validatedPlan() else { return false }
     return previous.effectiveBackend == .nativeTun2Proxy && candidate.effectiveBackend == .nativeTun2Proxy &&
       previous.runtimeSettings.matchesForLiveSwitch(candidate.runtimeSettings) && previous.socksPort == candidate.socksPort && previous.mtu == candidate.mtu
   }
@@ -402,6 +415,7 @@ final class IOSVPNController {
                    automatic: Bool = false,
                    allowBridgeRestart: () -> Bool = { true },
                    onMutated: () -> Void = {}) async throws {
+    onReplacePlan?(data, running)
     if connected && !bridgeLost && Self.canSwitchLive(from: running ?? savedPlan, to: data) {
       onMutated()
       do {
@@ -448,8 +462,9 @@ final class IOSVPNController {
   }
 
   func switchPlan(_ data: Data, running: Data? = nil) async throws {
-    let id = UUID().uuidString
     let digest = Data(SHA256.hash(data: data))
+    _ = try TunnelPlanEnvelope(payload: data, digest: digest).validatedPlan()
+    let id = UUID().uuidString
     let request = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "operation": "switch", "operationID": id,
       "envelope": ["payload": data.base64EncodedString(), "digest": digest.base64EncodedString()]])
     let response: [String: Any]
@@ -483,7 +498,7 @@ final class IOSVPNController {
   /// Asks the running extension to take `data` for its plan without starting its core again: the plan of the server
   /// its core already moved to (the provider's "adopt"). False when it refuses, which changes nothing. With no
   /// answer, the plan the extension says it runs decides; one that cannot say leaves the error.
-  func adoptPlan(_ data: Data) async throws -> Bool {
+  func adoptPlan(_ data: Data, previousDigest: String? = nil) async throws -> Bool {
     let digest = Data(SHA256.hash(data: data)).base64EncodedString()
     let request = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "operation": "adopt",
       "envelope": ["payload": data.base64EncodedString(), "digest": digest]])
@@ -495,7 +510,7 @@ final class IOSVPNController {
       provider = try await message(Data("state".utf8), timeout: 5)
       let running = provider["configurationDigest"] as? String
       if running == digest { return true }
-      if let running, running == saved { return false }
+      if let running, running == saved || (previousDigest != nil && running == previousDigest) { return false }
       throw error
     }
   }

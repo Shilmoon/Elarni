@@ -880,7 +880,8 @@ Future<bool> _reaches(String page) async {
 // The process that holds the tunnel, of all the app [started]. The last one may be a check of the
 // connection, which the app starts beside the tunnel and kills when it quits.
 Future<Process> _tunnelBroker(List<Process> started) async {
-  for (final process in started.reversed) {
+  // A copy: the app may start another check meanwhile.
+  for (final process in started.reversed.toList()) {
     if ((await _tunnelOwners(process.pid)).isNotEmpty) return process;
   }
   throw StateError('No process the app started holds a tunnel');

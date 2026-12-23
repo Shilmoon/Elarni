@@ -26,7 +26,12 @@ type vpnRequest struct {
 	// The servers the core changes between by itself (failover.go); none without it.
 	Failover *xray.FailoverSpec `json:"failover,omitempty"`
 	// A reload's: the failover status's restoreToken its missing servers were looked up under.
-	RestoreToken string `json:"restoreToken,omitempty"`
+	RestoreToken     string                   `json:"restoreToken,omitempty"`
+	PolicyManifest   json.RawMessage          `json:"policyManifest,omitempty"`
+	PolicyFallback   *xray.PolicyFallbackSpec `json:"policyFallback,omitempty"`
+	PolicyLatency    *xray.PolicyLatencySpec  `json:"policyLatency,omitempty"`
+	PolicySession    string                   `json:"policySession,omitempty"`
+	ExpectedRevision uint64                   `json:"expectedRevision,omitempty"`
 }
 
 // vpnReplyBase holds the reply and event fields shared by the privileged Linux and Windows VPN
@@ -44,6 +49,10 @@ type vpnReplyBase struct {
 	Lost     bool                 `json:"lost,omitempty"` // the tunnel ended without a stop; its elevated owner waits
 	// The tunnel's path generation (SocketPathChanged calls), sent when it changed and first by each tunnel.
 	PathGeneration *uint64 `json:"pathGeneration,omitempty"`
+	// Policy runtime identity, snapshot updates, and in-session control replies.
+	Session string                     `json:"session,omitempty"`
+	Policy  *xray.PolicyGroupsSnapshot `json:"policy,omitempty"`
+	Data    json.RawMessage            `json:"data,omitempty"`
 	// The reply of a switch that took place: the core of another server runs the tunnel (switch.go).
 	Switched bool `json:"switched,omitempty"`
 }
@@ -52,18 +61,21 @@ type vpnReplyBase struct {
 // between adapter and metrics, and error before adapter).
 func (b vpnReplyBase) marshalLinux(pid int, service string) ([]byte, error) {
 	return json.Marshal(struct {
-		Ready          bool                    `json:"ready"`
-		Error          string                  `json:"error,omitempty"`
-		Adapter        string                  `json:"adapter,omitempty"`
-		PID            int                     `json:"helperPid,omitempty"`
-		Metrics        *xray.RuntimeMetrics    `json:"metrics,omitempty"`
-		Logs           []xray.LogEntry         `json:"logs,omitempty"`
-		Connections    *xray.ConnectionsResult `json:"connections,omitempty"`
-		Failover       *xray.FailoverStatus    `json:"failover,omitempty"`
-		Lost           bool                    `json:"lost,omitempty"`
-		PathGeneration *uint64                 `json:"pathGeneration,omitempty"`
-		Service        string                  `json:"service,omitempty"`
-		Switched       bool                    `json:"switched,omitempty"`
+		Ready          bool                       `json:"ready"`
+		Error          string                     `json:"error,omitempty"`
+		Adapter        string                     `json:"adapter,omitempty"`
+		PID            int                        `json:"helperPid,omitempty"`
+		Metrics        *xray.RuntimeMetrics       `json:"metrics,omitempty"`
+		Logs           []xray.LogEntry            `json:"logs,omitempty"`
+		Connections    *xray.ConnectionsResult    `json:"connections,omitempty"`
+		Failover       *xray.FailoverStatus       `json:"failover,omitempty"`
+		Lost           bool                       `json:"lost,omitempty"`
+		PathGeneration *uint64                    `json:"pathGeneration,omitempty"`
+		Service        string                     `json:"service,omitempty"`
+		Session        string                     `json:"session,omitempty"`
+		Policy         *xray.PolicyGroupsSnapshot `json:"policy,omitempty"`
+		Data           json.RawMessage            `json:"data,omitempty"`
+		Switched       bool                       `json:"switched,omitempty"`
 	}{
 		Ready:          b.Ready,
 		Error:          b.Error,
@@ -76,6 +88,9 @@ func (b vpnReplyBase) marshalLinux(pid int, service string) ([]byte, error) {
 		Lost:           b.Lost,
 		PathGeneration: b.PathGeneration,
 		Service:        service,
+		Session:        b.Session,
+		Policy:         b.Policy,
+		Data:           b.Data,
 		Switched:       b.Switched,
 	})
 }
@@ -84,17 +99,20 @@ func (b vpnReplyBase) marshalLinux(pid int, service string) ([]byte, error) {
 // lost before failover, and systemDNS trailing).
 func (b vpnReplyBase) marshalWindows(systemDNS *string) ([]byte, error) {
 	return json.Marshal(struct {
-		Ready          bool                    `json:"ready"`
-		Adapter        string                  `json:"adapter,omitempty"`
-		Error          string                  `json:"error,omitempty"`
-		Metrics        *xray.RuntimeMetrics    `json:"metrics,omitempty"`
-		Logs           []xray.LogEntry         `json:"logs,omitempty"`
-		Connections    *xray.ConnectionsResult `json:"connections,omitempty"`
-		Lost           bool                    `json:"lost,omitempty"`
-		Failover       *xray.FailoverStatus    `json:"failover,omitempty"`
-		PathGeneration *uint64                 `json:"pathGeneration,omitempty"`
-		SystemDNS      *string                 `json:"systemDNS,omitempty"`
-		Switched       bool                    `json:"switched,omitempty"`
+		Ready          bool                       `json:"ready"`
+		Adapter        string                     `json:"adapter,omitempty"`
+		Error          string                     `json:"error,omitempty"`
+		Metrics        *xray.RuntimeMetrics       `json:"metrics,omitempty"`
+		Logs           []xray.LogEntry            `json:"logs,omitempty"`
+		Connections    *xray.ConnectionsResult    `json:"connections,omitempty"`
+		Lost           bool                       `json:"lost,omitempty"`
+		Failover       *xray.FailoverStatus       `json:"failover,omitempty"`
+		PathGeneration *uint64                    `json:"pathGeneration,omitempty"`
+		SystemDNS      *string                    `json:"systemDNS,omitempty"`
+		Session        string                     `json:"session,omitempty"`
+		Policy         *xray.PolicyGroupsSnapshot `json:"policy,omitempty"`
+		Data           json.RawMessage            `json:"data,omitempty"`
+		Switched       bool                       `json:"switched,omitempty"`
 	}{
 		Ready:          b.Ready,
 		Adapter:        b.Adapter,
@@ -106,6 +124,9 @@ func (b vpnReplyBase) marshalWindows(systemDNS *string) ([]byte, error) {
 		Failover:       b.Failover,
 		PathGeneration: b.PathGeneration,
 		SystemDNS:      systemDNS,
+		Session:        b.Session,
+		Policy:         b.Policy,
+		Data:           b.Data,
 		Switched:       b.Switched,
 	})
 }

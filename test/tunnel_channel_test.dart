@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/routing_explain.dart';
+import 'package:elarni/routing_policy.dart';
 import 'package:elarni/tunnel_channel.dart';
 
 import 'support/live_domain.dart';
@@ -987,5 +988,439 @@ void main() {
       control.dnsCompose(input),
       throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'native_unavailable')),
     );
+  });
+
+  group('live policyGroups strict decoding and controls', () {
+    Map<String, Object?> validLiveSnapshot() => {
+      'active': true,
+      'session': 'sess-1',
+      'revision': 5,
+      'policySequence': 12,
+      'groups': [
+        {
+          'groupId': 'g-media',
+          'slot': 0,
+          'generation': 3,
+          'strategy': 'select',
+          'state': 'ready',
+          'active': 1,
+          'activeMemberId': 'm2',
+          'members': [
+            {'memberId': 'm1', 'slot': 0, 'state': 'available'},
+            {'memberId': 'm2', 'slot': 1, 'state': 'active', 'latencyMs': 38, 'sampleAgeMs': 1200},
+          ],
+        },
+        {
+          'groupId': 'g-auto',
+          'slot': 1,
+          'generation': 2,
+          'strategy': 'url-test',
+          'state': 'blocked',
+          'reason': 'no_available_members',
+          'members': [
+            {'memberId': 'm3', 'slot': 0, 'state': 'unavailable', 'reason': 'probe_failed'},
+          ],
+        },
+      ],
+    };
+
+    test('reads active, stale, inactive and unknown statuses', () {
+      final active = LivePolicyGroupsSnapshot.decode(validLiveSnapshot());
+      expect(active.isFresh, isTrue);
+      expect(active.session, 'sess-1');
+      expect(active.revision, 5);
+      expect(active.policySequence, 12);
+      expect(active.groupById('g-media')?.activeMember?.id, 'm2');
+      expect(active.groupById('g-auto')?.state, 'blocked');
+      expect(active.explained(usingPreviousConfig: true), {...validLiveSnapshot(), 'usingPreviousConfig': true});
+
+      final stale = active.markStale();
+      expect(stale.isStale, isTrue);
+      expect(stale.explained(usingPreviousConfig: false), isNull);
+
+      // The tunnel runs an older catalog: its status is still true. One kept after a failed reading may not be.
+      final diverged = {...validLiveSnapshot(), 'stale': true, 'usingPreviousConfig': true};
+      final older = LivePolicyGroupsSnapshot.decode(diverged);
+      expect(older.isStale, isTrue);
+      expect(older.explained(usingPreviousConfig: false), diverged);
+      final kept = LivePolicyGroupsSnapshot.decode({...diverged, 'error': 'status_unavailable'});
+      expect(kept.isStale, isTrue);
+      expect(kept.explained(usingPreviousConfig: true), isNull);
+
+      final inactive = LivePolicyGroupsSnapshot.decode({'active': false, 'groups': const []});
+      expect(inactive.isInactive, isTrue);
+      expect(inactive.explained(usingPreviousConfig: false), isNull);
+
+      // What the shared library refused is unknown (`policy_live.rs`), as is anything without a status.
+      final badPayloads = <Object?>[
+        null,
+        'not-a-map',
+        const <String, Object?>{},
+        const {'active': true, 'unknown': true, 'error': 'policy_invalid', 'groups': <Object?>[]},
+        {...validLiveSnapshot(), 'unknown': true},
+      ];
+      for (final bad in badPayloads) {
+        final decoded = LivePolicyGroupsSnapshot.decode(bad);
+        expect(decoded.isUnknown, isTrue, reason: '$bad');
+        expect(decoded.groups, isEmpty);
+        expect(decoded.explained(usingPreviousConfig: false), isNull);
+      }
+    });
+
+    test('selectPolicyMember and checkPolicyGroup forward concurrency guards and never send url/target', () async {
+      reply = {
+        'revision': 6,
+        'group': {
+          'id': 'g-media',
+          'name': 'Media',
+          'strategy': 'select',
+          'selectedMemberId': 'm2',
+          'members': [
+            {'id': 'm1', 'server': {'subscriptionId': 's1', 'nodeId': 'n1'}},
+            {'id': 'm2', 'server': {'subscriptionId': 's1', 'nodeId': 'n2'}},
+          ],
+        },
+        'groups': const [],
+        'live': validLiveSnapshot(),
+      };
+      final selected = await control.selectPolicyMember(
+        'g-media',
+        'm2',
+        expectedRevision: 6,
+        expectedLiveRevision: 5,
+        session: 'sess-1',
+        expectedGroupGeneration: 3,
+        requestId: 'req-42',
+      );
+      expect(calls.single.method, 'selectPolicyMember');
+      expect(calls.single.arguments, {
+        'id': 'g-media',
+        'memberId': 'm2',
+        'expectedRevision': 6,
+        'expectedLiveRevision': 5,
+        'session': 'sess-1',
+        'expectedGroupGeneration': 3,
+        'requestId': 'req-42',
+      });
+      expect(selected.live?.isFresh, isTrue);
+
+      calls.clear();
+      reply = validLiveSnapshot();
+      final checked = await control.checkPolicyGroup(
+        'g-auto',
+        session: 'sess-1',
+        expectedRevision: 5,
+        expectedGroupGeneration: 2,
+      );
+      expect(checked.isFresh, isTrue);
+      expect(calls.single.method, 'checkPolicyGroup');
+      final checkArgs = Map<String, Object?>.from(calls.single.arguments! as Map);
+      expect(checkArgs, {
+        'id': 'g-auto',
+        'session': 'sess-1',
+        'expectedRevision': 5,
+        'expectedGroupGeneration': 2,
+      });
+      expect(checkArgs.containsKey('url'), isFalse);
+      expect(checkArgs.containsKey('target'), isFalse);
+
+      await expectLater(
+        control.checkPolicyGroup(
+          'g-auto',
+          session: '',
+          expectedRevision: 5,
+          expectedGroupGeneration: 2,
+        ),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_invalid')),
+      );
+    });
+
+    test('older native hosts returning MissingPluginException map cleanly to unsupported_operation', () async {
+      messenger.setMockMethodCallHandler(channel, (call) async => throw MissingPluginException(call.method));
+      for (final call in [
+        () => control.policyGroupStatus(),
+        () => control.checkPolicyGroup(
+              'g-auto',
+              session: 'sess-1',
+              expectedRevision: 1,
+              expectedGroupGeneration: 1,
+            ),
+        () => control.selectPolicyMember(
+              'g-media',
+              'm1',
+              expectedRevision: 1,
+              session: 'sess-1',
+              expectedGroupGeneration: 1,
+              requestId: 'req-1',
+            ),
+      ]) {
+        await expectLater(
+          call(),
+          throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'unsupported_operation')),
+        );
+      }
+    });
+
+    test('RecentConnection parses policy slots and PolicyRevisionLabelStore isolates revisions', () {
+      final conn = RecentConnection.fromMap({
+        'key': 1,
+        'seq': 10,
+        'time': 1700000000000,
+        'network': 'tcp',
+        'host': 'video.example',
+        'port': 443,
+        'outbound': 'elarni-policy-client',
+        'kind': 'proxy',
+        'ruleSet': 'primary',
+        'policyRevision': 3,
+        'policyGroupSlot': 0,
+        'policyMemberSlot': 1,
+        'policyRuleSlot': 2,
+        'policyGroupGeneration': 4,
+        'policyRouteGeneration': 1,
+      })!;
+      expect(conn.hasPolicyOwnership, isTrue);
+      expect(conn.policyRevision, 3);
+      expect(conn.policyGroupSlot, 0);
+      expect(conn.policyMemberSlot, 1);
+
+      final store = PolicyRevisionLabelStore();
+      final rev3Groups = [
+        PolicyGroup(
+          id: 'g1',
+          name: 'Original Media',
+          strategy: 'select',
+          selectedMemberId: 'm2',
+          members: const [
+            PolicyGroupMember(id: 'm1', server: ServerRef(subscriptionId: 's1', nodeId: 'n1')),
+            PolicyGroupMember(id: 'm2', server: ServerRef(subscriptionId: 's1', nodeId: 'n2')),
+          ],
+        ),
+      ];
+      final liveRev3 = LivePolicyGroupsSnapshot.decode({
+        'active': true,
+        'session': 'sess-3',
+        'revision': 3,
+        'policySequence': 1,
+        'groups': [
+          {
+            'groupId': 'g1',
+            'slot': 0,
+            'generation': 1,
+            'strategy': 'select',
+            'state': 'ready',
+            'active': 1,
+            'activeMemberId': 'm2',
+            'members': [
+              {'memberId': 'm1', 'slot': 0, 'state': 'available'},
+              {'memberId': 'm2', 'slot': 1, 'state': 'active'},
+            ],
+          },
+        ],
+      });
+      store.captureFromSnapshot(
+        revision: 3,
+        catalogRevision: 3,
+        groups: rev3Groups,
+        serverLabelsByNodeId: const {'n1': 'DE-1', 'n2': 'NL-Original'},
+        live: liveRev3,
+      );
+      // Later revision renames, reorders, and deletes original entries.
+      final rev4Groups = [
+        PolicyGroup(
+          id: 'g1',
+          name: 'Renamed Group',
+          strategy: 'select',
+          selectedMemberId: 'm1',
+          members: const [
+            PolicyGroupMember(id: 'm1', server: ServerRef(subscriptionId: 's1', nodeId: 'n1')),
+          ],
+        ),
+      ];
+      final liveRev4 = LivePolicyGroupsSnapshot.decode({
+        'active': true,
+        'session': 'sess-4',
+        'revision': 4,
+        'policySequence': 2,
+        'groups': [
+          {
+            'groupId': 'g1',
+            'slot': 0,
+            'generation': 1,
+            'strategy': 'select',
+            'state': 'ready',
+            'active': 0,
+            'activeMemberId': 'm1',
+            'members': [
+              {'memberId': 'm1', 'slot': 0, 'state': 'active'},
+            ],
+          },
+        ],
+      });
+      store.captureFromSnapshot(
+        revision: 4,
+        catalogRevision: 4,
+        groups: rev4Groups,
+        serverLabelsByNodeId: const {'n1': 'DE-Renamed'},
+        live: liveRev4,
+      );
+
+      // Historical row under rev 3 retains its original dispatch-time label.
+      final resolved3 = store.resolve(conn);
+      expect(resolved3?.groupName, 'Original Media');
+      expect(resolved3?.memberName, 'NL-Original');
+
+      // Row from an uncaptured revision NEVER falls back to rev 4 (catalog.revision).
+      final unknownRevConn = RecentConnection.fromMap({
+        'key': 2,
+        'seq': 11,
+        'time': 1700000001000,
+        'network': 'tcp',
+        'host': 'old.example',
+        'port': 443,
+        'outbound': 'elarni-policy-client',
+        'kind': 'proxy',
+        'policyRevision': 1,
+        'policyGroupSlot': 0,
+        'policyMemberSlot': 0,
+      })!;
+      expect(store.resolve(unknownRevConn), isNull);
+    });
+
+    test('PolicyRevisionLabelStore never guesses catalog order for [unused, used] slots and isolates pending renames', () {
+      const catalogGroups = [
+        PolicyGroup(
+          id: 'g-unused',
+          name: 'Unused Group',
+          strategy: 'select',
+          selectedMemberId: 'm-unused',
+          members: [
+            PolicyGroupMember(id: 'm-unused', server: ServerRef(subscriptionId: 's1', nodeId: 'n-unused')),
+          ],
+        ),
+        PolicyGroup(
+          id: 'g-used',
+          name: 'Used Group',
+          strategy: 'select',
+          selectedMemberId: 'm-used',
+          members: [
+            PolicyGroupMember(id: 'm-used', server: ServerRef(subscriptionId: 's1', nodeId: 'n-used')),
+          ],
+        ),
+      ];
+      final slot0Conn = RecentConnection.fromMap({
+        'key': 10,
+        'seq': 1,
+        'time': 1700000002000,
+        'network': 'tcp',
+        'host': 'used.example',
+        'port': 443,
+        'outbound': 'elarni-policy-client',
+        'kind': 'proxy',
+        'policyRevision': 5,
+        'policyGroupSlot': 0,
+        'policyMemberSlot': 0,
+      })!;
+
+      final store = PolicyRevisionLabelStore();
+      // Before live status arrives (inactive/unknown/stale), capture must refuse
+      // to guess slot 0 = Unused Group from catalog order.
+      for (final unauthoritative in [
+        const LivePolicyGroupsSnapshot.inactive(),
+        const LivePolicyGroupsSnapshot.unknown('pending'),
+      ]) {
+        store.captureFromSnapshot(
+          revision: 5,
+          catalogRevision: 5,
+          groups: catalogGroups,
+          serverLabelsByNodeId: const {'n-unused': 'Unused-Node', 'n-used': 'Used-Node'},
+          live: unauthoritative,
+        );
+      }
+      expect(store.resolve(slot0Conn), isNull);
+
+      // Authoritative live snapshot arrives with runtime slot 0 = g-used.
+      final freshLive = LivePolicyGroupsSnapshot.decode({
+        'active': true,
+        'session': 'sess-5',
+        'revision': 5,
+        'policySequence': 1,
+        'groups': [
+          {
+            'groupId': 'g-used',
+            'slot': 0,
+            'generation': 1,
+            'strategy': 'select',
+            'state': 'ready',
+            'active': 0,
+            'activeMemberId': 'm-used',
+            'members': [
+              {'memberId': 'm-used', 'slot': 0, 'state': 'active'},
+            ],
+          },
+        ],
+      });
+      // Stale snapshot is also rejected.
+      store.captureFromSnapshot(
+        revision: 5,
+        catalogRevision: 5,
+        groups: catalogGroups,
+        serverLabelsByNodeId: const {'n-unused': 'Unused-Node', 'n-used': 'Used-Node'},
+        live: freshLive.markStale(),
+      );
+      expect(store.resolve(slot0Conn), isNull);
+
+      // Pending rename (catalogRevision 6 != live revision 5) is NEVER attributed to rev 5.
+      final pendingStore = PolicyRevisionLabelStore();
+      pendingStore.captureFromSnapshot(
+        revision: 5,
+        catalogRevision: 6,
+        groups: const [
+          PolicyGroup(
+            id: 'g-used',
+            name: 'Pending Renamed Group',
+            strategy: 'select',
+            selectedMemberId: 'm-used',
+            members: [
+              PolicyGroupMember(id: 'm-used', server: ServerRef(subscriptionId: 's1', nodeId: 'n-used')),
+            ],
+          ),
+        ],
+        serverLabelsByNodeId: const {'n-used': 'Pending-Renamed-Node'},
+        live: freshLive,
+      );
+      expect(pendingStore.resolve(slot0Conn), isNull);
+
+      // Matching authoritative live snapshot (rev 5 == catalogRev 5) binds slot 0 strictly to Used Group.
+      store.captureFromSnapshot(
+        revision: 5,
+        catalogRevision: 5,
+        groups: catalogGroups,
+        serverLabelsByNodeId: const {'n-unused': 'Unused-Node', 'n-used': 'Used-Node'},
+        live: freshLive,
+        ruleGroupSlots: const {2: 0},
+      );
+      final resolved = store.resolve(slot0Conn);
+      expect(resolved?.groupName, 'Used Group');
+      expect(resolved?.memberName, 'Used-Node');
+
+      // Rule-slot-only ownership resolves through PolicyRuleManifest {slot, group}.
+      final ruleOnlyConn = RecentConnection.fromMap({
+        'key': 11,
+        'seq': 2,
+        'time': 1700000003000,
+        'network': 'tcp',
+        'host': 'rule.example',
+        'port': 443,
+        'outbound': 'elarni-policy-client',
+        'kind': 'proxy',
+        'policyRevision': 5,
+        'policyRuleSlot': 2,
+        'policyMemberSlot': 0,
+      })!;
+      final ruleResolved = store.resolve(ruleOnlyConn);
+      expect(ruleResolved?.groupName, 'Used Group');
+      expect(ruleResolved?.memberName, 'Used-Node');
+    });
   });
 }

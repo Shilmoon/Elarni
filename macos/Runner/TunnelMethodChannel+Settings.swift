@@ -164,6 +164,11 @@ extension TunnelMethodChannel {
     return map
   }
 
+  /// Whether `config`'s first outbound dials through another server, delegated to the shared
+  /// `SubscriptionStore.outboundDialsThrough(_:)` classifier used on both macOS and iOS.
+  static func outboundDialsThrough(_ config: [String: Any]) -> Bool {
+    SubscriptionStore.outboundDialsThrough(config)
+  }
   /// Per-app server targets whose server is missing or dials through another server.
   func perAppBrokenTargets(store: SubscriptionStore) -> (missing: Set<String>, chained: Set<String>) {
     let settings = settingsStore.current

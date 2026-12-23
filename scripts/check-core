@@ -26,7 +26,7 @@ swiftc -swift-version 5 -D DEBUG -parse-as-library \
   macos/Runner/ConnectionAutomation.swift \
   macos/Runner/TunnelCommandCoordinator.swift \
   macos/Runner/AppleProtectionPolicy.swift \
-  macos/Checks/CoreChecks.swift \
+  macos/Checks/RunningGroupsFake.swift macos/Checks/CoreChecks.swift \
   .build/rust-macos/current/libelarni_domain.a \
   -o .build/checks/core
 .build/checks/core

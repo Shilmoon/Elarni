@@ -35,6 +35,10 @@
 		A10000000000000000000013 /* ProviderDebugFaults.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000012 /* ProviderDebugFaults.swift */; };
 		A10000000000000000000043 /* DomainBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000042 /* DomainBridge.swift */; };
 		A10000000000000000000045 /* AssetRevision.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000044 /* AssetRevision.swift */; };
+		A10000000000000000000049 /* TunnelPlan.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000048 /* TunnelPlan.swift */; };
+		A10000000000000000000051 /* TunnelSettingsFactory.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000050 /* TunnelSettingsFactory.swift */; };
+		A10000000000000000000053 /* PolicyPlan.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000052 /* PolicyPlan.swift */; };
+		A10000000000000000000055 /* LivePolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000054 /* LivePolicy.swift */; };
 		335BBD1B22A9A15E00E9071D /* GeneratedPluginRegistrant.swift in Sources */ = {isa = PBXBuildFile; fileRef = 335BBD1A22A9A15E00E9071D /* GeneratedPluginRegistrant.swift */; };
 		D10913010000000000000001 /* DiagnosticLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10913010000000000000002 /* DiagnosticLog.swift */; };
 		33CC10F12044A3C60003C045 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33CC10F02044A3C60003C045 /* AppDelegate.swift */; };
@@ -126,6 +130,10 @@
 		A10000000000000000000012 /* ProviderDebugFaults.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../ElarniPacketTunnel/ProviderDebugFaults.swift; sourceTree = "<group>"; };
 		A10000000000000000000042 /* DomainBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../ElarniPacketTunnel/DomainBridge.swift; sourceTree = "<group>"; };
 		A10000000000000000000044 /* AssetRevision.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../ElarniPacketTunnel/AssetRevision.swift; sourceTree = "<group>"; };
+		A10000000000000000000048 /* TunnelPlan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../ElarniPacketTunnel/TunnelPlan.swift; sourceTree = "<group>"; };
+		A10000000000000000000050 /* TunnelSettingsFactory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../ElarniPacketTunnel/TunnelSettingsFactory.swift; sourceTree = "<group>"; };
+		A10000000000000000000052 /* PolicyPlan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PolicyPlan.swift; sourceTree = "<group>"; };
+		A10000000000000000000054 /* LivePolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LivePolicy.swift; sourceTree = "<group>"; };
 		333000ED22D3DE5D00554162 /* Warnings.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Warnings.xcconfig; sourceTree = "<group>"; };
 		335BBD1A22A9A15E00E9071D /* GeneratedPluginRegistrant.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = GeneratedPluginRegistrant.swift; sourceTree = "<group>"; };
 		33CC10ED2044A3C60003C045 /* Elarni.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Elarni.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -292,6 +300,10 @@
 				A10000000000000000000012 /* ProviderDebugFaults.swift */,
 				A10000000000000000000042 /* DomainBridge.swift */,
 				A10000000000000000000044 /* AssetRevision.swift */,
+				A10000000000000000000048 /* TunnelPlan.swift */,
+				A10000000000000000000050 /* TunnelSettingsFactory.swift */,
+				A10000000000000000000052 /* PolicyPlan.swift */,
+				A10000000000000000000054 /* LivePolicy.swift */,
 				A10000000000000000000003 /* SubscriptionStore.swift */,
 				A10000000000000000000005 /* ProfileTitle.swift */,
 				A10000000000000000000008 /* SubscriptionSafety.swift */,
@@ -576,6 +588,10 @@
 				A10000000000000000000013 /* ProviderDebugFaults.swift in Sources */,
 				A10000000000000000000043 /* DomainBridge.swift in Sources */,
 				A10000000000000000000045 /* AssetRevision.swift in Sources */,
+				A10000000000000000000049 /* TunnelPlan.swift in Sources */,
+				A10000000000000000000051 /* TunnelSettingsFactory.swift in Sources */,
+				A10000000000000000000053 /* PolicyPlan.swift in Sources */,
+				A10000000000000000000055 /* LivePolicy.swift in Sources */,
 				A10000000000000000000004 /* SubscriptionStore.swift in Sources */,
 				A10000000000000000000006 /* ProfileTitle.swift in Sources */,
 				A10000000000000000000009 /* SubscriptionSafety.swift in Sources */,

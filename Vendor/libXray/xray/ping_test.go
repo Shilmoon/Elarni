@@ -120,12 +120,14 @@ func startUnadmitted(t *testing.T, configJSON string) (*core.Instance, *ruleSets
 // runUnadmitted makes such a core the running one, as RunXrayFromJSON does.
 func runUnadmitted(t *testing.T, configJSON string) {
 	t.Helper()
-	server, sets := startUnadmitted(t, configJSON)
-	coreServerMu.Lock()
-	coreServer, coreRuleSets, runningConfig = server, sets, configJSON
-	tunnelRules, tunnelRest = perAppGate(configJSON)
-	noteCoreFacts(configJSON)
-	coreServerMu.Unlock()
+	coreLifecycleMu.Lock()
+	defer coreLifecycleMu.Unlock()
+	if err := runCore(configJSON, func() (*core.Instance, *ruleSets, *PolicySession, error) {
+		server, sets := startUnadmitted(t, configJSON)
+		return server, sets, nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = StopXray() })
 }
 
@@ -282,7 +284,7 @@ func TestRestoredServerIsCheckedAsTheServerItIs(t *testing.T) {
 		Transfers: []FailoverTarget{{URL: "https://probe.test/big"}}}, timings); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := runningCoreClient(0, false, "b"); errorText(err) != "outbound_not_a_server" {
+	if _, err := newRunningCoreCheck("https://probe.test/204", "b"); errorText(err) != "outbound_not_a_server" {
 		t.Fatalf("a check of the missing server before its restore: %s", errorText(err))
 	}
 	status, _ := ReadFailover()
@@ -290,7 +292,7 @@ func TestRestoredServerIsCheckedAsTheServerItIs(t *testing.T) {
 	if err := RestoreFailover(status.RestoreToken, []json.RawMessage{json.RawMessage(restored)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := runningCoreClient(0, false, "b"); err != nil {
+	if _, err := newRunningCoreCheck("https://probe.test/204", "b"); err != nil {
 		t.Errorf("a check of the restored server: %s", errorText(err))
 	}
 }
@@ -435,7 +437,7 @@ func TestTaggedCheckOfAChangedCoreIsStale(t *testing.T) {
 			if change.apply == nil {
 				coreServerMu.Lock()
 				release <- struct{}{}
-				waited := waitLocking("runningCoreClient.func")
+				waited := waitLocking("(*runningCoreCheck).stale(")
 				coreGeneration.Add(1)
 				coreServerMu.Unlock()
 				if !waited {

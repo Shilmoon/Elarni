@@ -52,3 +52,6 @@ Elarni shows a notice that names the other VPN in both cases.
   kill switch is off. With the kill switch on, such connections are blocked.
 - Linux: without systemd-resolved, Elarni cannot tell which names belong to the other VPN, so
   System proxy mode keeps only the private address ranges and 100.64.0.0/10 direct.
+- Per-rule policy routing beside another VPN keeps the same split-tunnel and kill-switch limits;
+  macOS, iOS, and Android coexistence with policy routing remains unmeasured
+  ([POLICY_ROUTING.md](POLICY_ROUTING.md)).

@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_android_offload as offload
@@ -301,7 +302,9 @@ class Watching(unittest.TestCase):
 
     def test_the_container_runs_check_android_as_ci_does_with_the_memory_cap(self):
         previous = os.environ.get('ELARNI_LINUX_MEMORY')
-        _, _, seen, _ = self.offloaded([FakeGitHub()], finishes_by_itself=True)
+        with mock.patch.dict(os.environ):
+            os.environ.pop('ELARNI_POLICY_RELEASE', None)
+            _, _, seen, _ = self.offloaded([FakeGitHub()], finishes_by_itself=True)
         command = seen['command']
         self.assertEqual(command[2:6], ['--host', HOST, '--', 'bash'])
         self.assertTrue(Path(command[1]).as_posix().endswith('scripts/check-linux-container'), command[1])
@@ -309,6 +312,13 @@ class Watching(unittest.TestCase):
                                       'python scripts/check-android --avd Elarni_API_36_16K --case native')
         self.assertEqual(seen['memory'], '9g')
         self.assertEqual(os.environ.get('ELARNI_LINUX_MEMORY'), previous)
+
+    def test_an_asked_for_release_stage_reaches_the_container(self):
+        for stage in ('legacy', 'fixed', 'groups'):
+            with self.subTest(stage), mock.patch.dict(os.environ, ELARNI_POLICY_RELEASE=stage):
+                _, _, seen, _ = self.offloaded([FakeGitHub()], finishes_by_itself=True)
+                self.assertTrue(seen['command'][-1].endswith(
+                    f'; ELARNI_POLICY_RELEASE={stage} python scripts/check-android --avd Elarni_API_36_16K --case native'))
 
 
 class Fallback(unittest.TestCase):

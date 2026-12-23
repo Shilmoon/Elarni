@@ -53,7 +53,7 @@ type gateConfig struct {
 func (c *gateConfig) gate(r gateRouting) (rules []perAppRule, rest bool) {
 	direct := map[string]bool{}
 	for _, outbound := range c.Outbounds {
-		if outbound.Protocol == "freedom" {
+		if strings.EqualFold(outbound.Protocol, "freedom") {
 			direct[outbound.Tag] = true
 		}
 	}

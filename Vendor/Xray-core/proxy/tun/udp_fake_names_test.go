@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"context"
 	stdnet "net"
 	"sync/atomic"
 	"testing"
@@ -389,10 +390,11 @@ func TestUDPLiteralPeerBeforeFirstNameResolvesKeepsLiteralAddress(t *testing.T) 
 		t.Run(strategy.name, func(t *testing.T) {
 			stun, _ := reflector(t, "127.0.0.1")
 			relay, _ := reflector(t, "127.0.0.1")
+			relayAfter, _ := reflector(t, "127.0.0.1")
 			f := newFakeNameCoreWithStrategy(t, strategy.strategy, map[string]string{"stun.test": "127.0.0.1"})
 
 			// Hold flow dispatch until both datagrams have been submitted to HandlePacket,
-			// guaranteeing the literal peer is noted before FlowRoute.Resolve runs.
+			// guaranteeing the literal peer is submitted before FlowRoute.Resolve runs.
 			release := make(chan struct{})
 			origHandle := f.udp.handleConnection
 			f.udp.handleConnection = func(conn net.Conn, dst net.Destination) {
@@ -406,29 +408,32 @@ func TestUDPLiteralPeerBeforeFirstNameResolvesKeepsLiteralAddress(t *testing.T) 
 			f.udp.HandlePacket(src, relay, buf.FromBytes([]byte("relay")))
 			close(release)
 
-			seen := map[net.Destination]bool{}
-			ports := map[string]bool{}
+			seen := map[net.Destination]string{}
 			for range 2 {
 				select {
 				case r := <-f.replies:
-					seen[r.from] = true
 					_, port, err := stdnet.SplitHostPort(r.reported)
 					if err != nil {
 						t.Fatalf("unexpected reply %q from %v", r.reported, r.from)
 					}
-					ports[port] = true
+					seen[r.from] = port
 				case <-time.After(5 * time.Second):
 					t.Fatalf("timed out waiting for replies; got %v", seen)
 				}
 			}
-			if !seen[first] || !seen[relay] {
+			if seen[first] == "" || seen[relay] == "" {
 				t.Errorf("got replies from %v, want both %v and %v", seen, first, relay)
 			}
-			if len(ports) != 1 {
-				t.Errorf("servers saw ports %v, want one port", ports)
+			// Once FlowRoute.Resolve has published stun.test's authoritative IPv4 family, a
+			// compatible IPv4 literal peer on another port must share an existing flow's port
+			// without opening a new flow.
+			flowsBefore := len(f.started)
+			afterPort := f.ask(t, src, relayAfter)
+			if afterPort != seen[first] && afterPort != seen[relay] {
+				t.Errorf("post-resolution literal peer used port %s, want shared port %s or %s", afterPort, seen[first], seen[relay])
 			}
-			if n := len(f.started); n != 1 {
-				t.Errorf("%d flows started, want 1", n)
+			if len(f.started) != flowsBefore {
+				t.Errorf("post-resolution compatible literal peer opened an extra flow (%d -> %d)", flowsBefore, len(f.started))
 			}
 		})
 	}
@@ -463,5 +468,146 @@ func TestUDPLiteralPeerNotedWhenFakeNameTableFull(t *testing.T) {
 	// First name's own port still maps back to the fake address.
 	if got := c.appPeer(net.UDPDestination(host, fakeFirst.Port)); got != fakeFirst {
 		t.Errorf("appPeer(first port) = %v, want %v", got, fakeFirst)
+	}
+}
+
+// PR 21 (F6, Round 1 Finding 6): FakeDNS keeps one shared dual-stack IPv4 (198.18.0.0/15) +
+// IPv6 (fc00::/18) mapping pool across real policy group selection switches (G1: member-a ->
+// member-b) inside a live Xray core instance and resolves secondary real addresses inside the
+// flow's effective F5 ownership context.
+func TestFakeDNSV4AndV6SharedPoolAcrossPolicySelections(t *testing.T) {
+	const (
+		groupTag = "elarni-policy-group-0"
+		blockTag = "elarni-policy-block"
+		memberA  = "elarni-policy-client-a"
+		memberB  = "elarni-policy-client-b"
+	)
+	inst, err := core.New(&core.Config{
+		App: []*serial.TypedMessage{
+			serial.ToTypedMessage(&applog.Config{}),
+			serial.ToTypedMessage(&dispatcher.Config{}),
+			serial.ToTypedMessage(&proxyman.InboundConfig{}),
+			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
+			serial.ToTypedMessage(&fakedns.FakeDnsPoolMulti{
+				Pools: []*fakedns.FakeDnsPool{
+					{IpPool: "198.18.0.0/15", LruSize: 256},
+					{IpPool: "fc00::/18", LruSize: 256},
+				},
+			}),
+			serial.ToTypedMessage(&dnsapp.Config{
+				QueryStrategy: dnsapp.QueryStrategy_USE_IP,
+				NameServer: []*dnsapp.NameServer{
+					{Address: &net.Endpoint{Address: net.NewIPOrDomain(net.DomainAddress("fakedns"))}},
+				},
+			}),
+			serial.ToTypedMessage(&router.Config{
+				DomainStrategy: router.Config_AsIs,
+				BalancingRule: []*router.BalancingRule{{
+					Tag:              groupTag,
+					OutboundSelector: []string{"elarni-exact:" + blockTag},
+				}},
+				Rule: []*router.RoutingRule{{
+					Domain:    named(t, "app.policy.test"),
+					TargetTag: &router.RoutingRule_BalancingTag{BalancingTag: groupTag},
+				}},
+			}),
+		},
+		Outbound: []*core.OutboundHandlerConfig{
+			{Tag: blockTag, ProxySettings: serial.ToTypedMessage(&blackhole.Config{})},
+			{Tag: memberA, ProxySettings: serial.ToTypedMessage(&freedom.Config{})},
+			{Tag: memberB, ProxySettings: serial.ToTypedMessage(&freedom.Config{})},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inst.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+
+	r := inst.GetFeature(routing.RouterType()).(*router.Router)
+	if _, err := r.InstallPolicyGroups(router.PolicyConfig{
+		Revision: 1,
+		BlockTag: blockTag,
+		Groups: []router.PolicyGroupConfig{{
+			Balancer: groupTag,
+			Member:   memberA,
+			Members:  []string{memberA, memberB},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dnsClient := inst.GetFeature(featuredns.ClientType()).(featuredns.ContextClient)
+	fakeEngine := inst.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)
+
+	pickAndLookup := func(wantMember string) (net.IP, net.IP, routing.PolicyPinned) {
+		t.Helper()
+		snap := r.Snapshot()
+		route, err := r.PickRoute(&routing_session.Context{
+			Outbound: &session.Outbound{Target: net.TCPDestination(net.DomainAddress("app.policy.test"), 443)},
+			Pinned:   snap,
+		})
+		if err != nil || route.GetOutboundTag() != wantMember {
+			t.Fatalf("PickRoute under %s = (%v, %v), want %s", wantMember, route, err, wantMember)
+		}
+		gen, ok := snap.GroupGeneration(groupTag)
+		if !ok {
+			t.Fatalf("missing group generation for %s", groupTag)
+		}
+		ctx := routing.ContextWithPinned(context.Background(), snap)
+		ctx = routing.ContextWithDNSContext(ctx, routing.DNSContextKey{
+			Owner:           routing.FlowOwnerKey{Role: routing.FlowOwnerPolicyGroup, PolicyGroup: groupTag},
+			Member:          wantMember,
+			OwnerGeneration: gen,
+		})
+		ips4, _, err := dnsClient.LookupIPContext(ctx, "app.policy.test", featuredns.IPOption{IPv4Enable: true, IPv6Enable: false, FakeEnable: true})
+		if err != nil || len(ips4) != 1 || ips4[0].To4() == nil {
+			t.Fatalf("v4 FakeDNS lookup under %s = (%v, %v)", wantMember, ips4, err)
+		}
+		ips6, _, err := dnsClient.LookupIPContext(ctx, "app.policy.test", featuredns.IPOption{IPv4Enable: false, IPv6Enable: true, FakeEnable: true})
+		if err != nil || len(ips6) != 1 || ips6[0].To4() != nil {
+			t.Fatalf("v6 FakeDNS lookup under %s = (%v, %v)", wantMember, ips6, err)
+		}
+		return ips4[0], ips6[0], snap
+	}
+
+	v4A, v6A, snapA := pickAndLookup(memberA)
+	// Switch real policy group selection G1: memberA -> memberB.
+	if _, err := r.SelectPolicyGroup(groupTag, memberB); err != nil {
+		t.Fatal(err)
+	}
+	v4B, v6B, snapB := pickAndLookup(memberB)
+	genA, _ := snapA.GroupGeneration(groupTag)
+	genB, _ := snapB.GroupGeneration(groupTag)
+	if genB <= genA {
+		t.Fatalf("group generation did not advance on switch: %d -> %d", genA, genB)
+	}
+	if !v4A.Equal(v4B) || !v6A.Equal(v6B) {
+		t.Fatalf("shared dual-stack FakeDNS pool diverged across G1 switch: v4 %v->%v, v6 %v->%v", v4A, v4B, v6A, v6B)
+	}
+	if fakeEngine.GetDomainFromFakeDNS(net.IPAddress(v4A)) != "app.policy.test" ||
+		fakeEngine.GetDomainFromFakeDNS(net.IPAddress(v6A)) != "app.policy.test" {
+		t.Fatalf("reverse FakeDNS lookup failed for v4=%v v6=%v", v4A, v6A)
+	}
+
+	// flowLookupContext propagates the flow's settled F5 policy group ownership and selected member
+	// so real-address lookups for secondary FakeDNS v4/v6 peers stay in the effective F5 context.
+	flow := &udpConn{route: routing_session.NewFlowRoute()}
+	flow.route.SettleWithOwnership(memberB, routing.FlowOwnership{
+		Role:            routing.FlowOwnerPolicyGroup,
+		PolicyGroup:     groupTag,
+		SelectedTag:     memberB,
+		GroupGeneration: genB,
+		HasPolicies:     true,
+	})
+	enriched := flowLookupContext(context.Background(), flow)
+	owner, ok := routing.FlowOwnerFromContext(enriched)
+	if !ok || owner.Role != routing.FlowOwnerPolicyGroup || owner.PolicyGroup != groupTag {
+		t.Fatalf("enriched FlowOwner = (%+v, %v), want policy_group %s", owner, ok, groupTag)
+	}
+	outbounds := session.OutboundsFromContext(enriched)
+	if len(outbounds) == 0 || outbounds[len(outbounds)-1].Tag != memberB {
+		t.Fatalf("enriched outbound tag = %+v, want %s", outbounds, memberB)
 	}
 }

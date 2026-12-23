@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/session"
 )
 
 var ErrRetryFailed = errors.New("all retry attempts failed")
@@ -40,6 +41,10 @@ func (r *retryer) On(method func() error) error {
 		if err == nil {
 			return nil
 		}
+		var terminal interface{ RetryFutile() bool }
+		if goerrors.As(err, &terminal) && terminal.RetryFutile() {
+			return err
+		}
 		numErrors := len(accumulatedError)
 		if numErrors == 0 || err.Error() != accumulatedError[numErrors-1].Error() {
 			accumulatedError = append(accumulatedError, err)
@@ -63,11 +68,15 @@ func (r *retryer) OnContext(ctx context.Context, method func() error) error {
 		if err == nil {
 			return nil
 		}
+		var terminal interface{ RetryFutile() bool }
+		if goerrors.As(err, &terminal) && terminal.RetryFutile() {
+			return err
+		}
 		numErrors := len(accumulatedError)
 		if numErrors == 0 || err.Error() != accumulatedError[numErrors-1].Error() {
 			accumulatedError = append(accumulatedError, err)
 		}
-		if attempt >= r.totalAttempt || ctx.Err() != nil || futile(err) {
+		if attempt >= r.totalAttempt || session.IsProbe(ctx) || session.ProbeDialObserverFromContext(ctx) != nil || ctx.Err() != nil || futile(err) {
 			break
 		}
 		timer := time.NewTimer(time.Duration(r.nextDelay()) * time.Millisecond)
@@ -91,10 +100,11 @@ func Again(err error) error {
 	return again{err}
 }
 
-// futile reports whether repeating the attempt cannot help: it timed out (each try
-// already waited its full budget), the port refused the connection or the failover gave it up.
+// futile reports whether repeating the attempt cannot help: a terminal fail-closed error,
+// a timeout (each try already waited its full budget), a refused port, or a dial the failover gave up.
 func futile(err error) bool {
-	if goerrors.Is(err, ErrGivenUp) {
+	var terminal interface{ RetryFutile() bool }
+	if goerrors.Is(err, ErrGivenUp) || goerrors.As(err, &terminal) && terminal.RetryFutile() {
 		return true
 	}
 	if goerrors.As(err, new(again)) {

@@ -34,6 +34,7 @@ type ClassicNameServer struct {
 	// resendAfter is when a query still unanswered is sent once more. It belongs to the server, set before its
 	// first query: a lookup may return while a query it started is still being sent.
 	resendAfter time.Duration
+	closed      bool
 }
 
 // udpResendAfter is when a query still unanswered is sent once more.
@@ -41,7 +42,8 @@ const udpResendAfter = time.Second
 
 type udpDnsRequest struct {
 	dnsRequest
-	ctx context.Context
+	ctx         context.Context
+	resendTimer *retiring
 }
 
 // NewClassicNameServer creates udp server object for remote resolving.
@@ -77,15 +79,37 @@ func (s *ClassicNameServer) Name() string {
 // retire sends new queries on a fresh flow after a socket path change (contract C1); the old flow
 // still delivers the answers to the queries it carries until it closes.
 func (s *ClassicNameServer) retire(grace time.Duration) {
-	old := s.udpServer.Swap(udp.NewDispatcher(s.dispatcher, s.HandleResponse).KeptByReplies())
+	s.RLock()
+	closed := s.closed
+	s.RUnlock()
+	if closed {
+		return
+	}
+	fresh := udp.NewDispatcher(s.dispatcher, s.HandleResponse).KeptByReplies()
+	old := s.udpServer.Swap(fresh)
 	s.retired.after(grace, old.RemoveRay)
+	s.RLock()
+	closedNow := s.closed
+	s.RUnlock()
+	if closedNow {
+		fresh.RemoveRay()
+	}
 }
 
 // Close implements common.Closable.
 func (s *ClassicNameServer) Close() error {
+	s.Lock()
+	s.closed = true
+	pending := s.requests
+	s.requests = nil
+	s.Unlock()
+	for _, req := range pending {
+		req.resendTimer.cancel()
+	}
+	_ = s.requestsCleanup.Close()
 	s.retired.closeNow()
 	s.udpServer.Load().RemoveRay()
-	return nil
+	return s.cacheController.Close()
 }
 
 // IsDisableCache implements Server.
@@ -99,12 +123,13 @@ func (s *ClassicNameServer) RequestsCleanup() error {
 	s.Lock()
 	defer s.Unlock()
 
-	if len(s.requests) == 0 {
+	if s.closed || len(s.requests) == 0 {
 		return errors.New(s.Name(), " nothing to do. stopping...")
 	}
 
 	for id, req := range s.requests {
 		if req.expire.Before(now) {
+			req.resendTimer.cancel()
 			delete(s.requests, id)
 		}
 	}
@@ -138,6 +163,7 @@ func (s *ClassicNameServer) HandleResponse(ctx context.Context, packet *udp_prot
 		errors.LogInfo(ctx, s.Name(), " got an answer to no pending request") // a resent query answered twice
 		return
 	}
+	req.resendTimer.cancel()
 
 	// if truncated, retry with EDNS0 option(udp payload size: 1350)
 	if ipRec.RawHeader.Truncated {
@@ -150,12 +176,14 @@ func (s *ClassicNameServer) HandleResponse(ctx context.Context, packet *udp_prot
 			opt.Body = &dnsmessage.OPTResource{}
 			newMsg := *req.msg
 			newReq := *req
+			newReq.resendTimer = nil
 			newMsg.Additionals = append(newMsg.Additionals, *opt)
 			newMsg.ID = s.newReqID()
 			newReq.msg = &newMsg
-			s.addPendingRequest(&newReq)
-			b, _ := dns.PackMessage(newReq.msg)
-			s.udpServer.Load().Dispatch(toDnsContext(newReq.ctx, s.address.String()), *s.address, b)
+			if s.addPendingRequest(&newReq) {
+				b, _ := dns.PackMessage(newReq.msg)
+				s.udpServer.Load().Dispatch(toDnsContext(newReq.ctx, s.address.String()), *s.address, b)
+			}
 			return
 		}
 	}
@@ -167,13 +195,30 @@ func (s *ClassicNameServer) newReqID() uint16 {
 	return uint16(atomic.AddUint32(&s.reqID, 1))
 }
 
-func (s *ClassicNameServer) addPendingRequest(req *udpDnsRequest) {
+func (s *ClassicNameServer) addPendingRequest(req *udpDnsRequest) bool {
 	s.Lock()
+	if s.closed {
+		s.Unlock()
+		return false
+	}
 	id := req.msg.ID
 	req.expire = time.Now().Add(time.Second * 8)
+	if prev := s.requests[id]; prev != nil {
+		prev.resendTimer.cancel()
+	}
 	s.requests[id] = req
 	s.Unlock()
-	common.Must(s.requestsCleanup.Start())
+	// requestsCleanup.Start returns a benign stop error if Close() concurrently cleared pending
+	// requests (or a fast reply already consumed the sole request); handle without panicking.
+	_ = s.requestsCleanup.Start()
+	s.RLock()
+	closedAfter := s.closed
+	s.RUnlock()
+	if closedAfter {
+		_ = s.requestsCleanup.Close()
+		return false
+	}
+	return true
 }
 
 // getCacheController implements CachedNameserver.
@@ -204,7 +249,12 @@ func (s *ClassicNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<
 			dnsRequest: *req,
 			ctx:        ctx,
 		}
-		s.addPendingRequest(udpReq)
+		if !s.addPendingRequest(udpReq) {
+			if noResponseErrCh != nil {
+				noResponseErrCh <- errors.New("dns client closed")
+			}
+			return
+		}
 		b, err := dns.PackMessage(req.msg)
 		if err != nil {
 			errors.LogErrorInner(ctx, err, "failed to pack dns query")
@@ -215,14 +265,24 @@ func (s *ClassicNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<
 		}
 		s.udpServer.Load().Dispatch(toDnsContext(ctx, s.address.String()), *s.address, b)
 		// Elarni: a lost datagram cost the whole query timeout, since an app's own retry joins this query.
-		time.AfterFunc(s.resendAfter, func() { s.resend(udpReq) })
+		entry := &retiring{close: func() { s.resend(udpReq) }}
+		s.Lock()
+		if !s.closed && s.requests[udpReq.msg.ID] == udpReq {
+			udpReq.resendTimer = entry
+			entry.Lock()
+			entry.timer = time.AfterFunc(s.resendAfter, entry.run)
+			entry.Unlock()
+		} else {
+			entry.close = nil
+		}
+		s.Unlock()
 	}
 }
 
 // resend sends req once more if it is still pending and its lookup still waits.
 func (s *ClassicNameServer) resend(req *udpDnsRequest) {
 	s.RLock()
-	pending := s.requests[req.msg.ID] == req
+	pending := !s.closed && s.requests[req.msg.ID] == req
 	s.RUnlock()
 	if !pending || req.ctx.Err() != nil {
 		return

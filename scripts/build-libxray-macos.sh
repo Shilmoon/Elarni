@@ -21,6 +21,12 @@ esac
 [ "$#" -le 1 ] || exit 2
 # A build made with the connection recording option (ELARNI_RECORDING=1) compiles the recorder.
 [ "${ELARNI_RECORDING:-}" != 1 ] || TAGS="$TAGS,elarni_recording"
+# Build-time policy release stage (Plan §5.1): unset or unknown values fail closed to legacy.
+case "${ELARNI_POLICY_RELEASE:-legacy}" in
+  legacy|fixed|groups) POLICY_RELEASE="${ELARNI_POLICY_RELEASE:-legacy}" ;;
+  *) POLICY_RELEASE=legacy ;;
+esac
+GO_LDFLAGS="-s -w -buildid= -X github.com/xtls/libxray.policyReleaseStage=$POLICY_RELEASE"
 
 if [ "$DEV_MODE" -eq 0 ] && [ -d "$OUTPUT" ]; then
   printf '%s\n' "existing immutable artifact: $OUTPUT"
@@ -59,12 +65,12 @@ FLAGS="-isysroot $SDK -mmacosx-version-min=13.0 -arch arm64"
   CGO_LDFLAGS="$FLAGS -Wl,-Bsymbolic-functions" \
   CGO_ENABLED=1 \
   DARWIN_SDK=macosx \
-  "$GO" build -mod=readonly -trimpath -ldflags '-s -w -buildid=' \
+  "$GO" build -mod=readonly -trimpath -ldflags "$GO_LDFLAGS" \
     -buildmode=c-archive -o "$STAGING/libXray.a" ./cgo_bridge
 )
 
 GOWORK="$ROOT/go.work" GOTOOLCHAIN="$TOOLCHAIN" GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 GOFLAGS="-tags=$TAGS" \
-  "$GO" build -mod=readonly -trimpath -ldflags '-s -w -buildid=' \
+  "$GO" build -mod=readonly -trimpath -ldflags "$GO_LDFLAGS" \
     -o "$STAGING/elarni-core" "$SOURCE/cmd/elarni-core"
 
 for file in libXray.a libXray.h elarni-core; do

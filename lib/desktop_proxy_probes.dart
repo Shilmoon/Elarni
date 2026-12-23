@@ -201,8 +201,29 @@ extension _ProxyProbes on DesktopProxy {
         _state == 'connected' &&
         catalog.settings.xrayTunEnabled)
       throw desktopError('unavailableProbePath');
+    Future<void> Function()? releasePermit;
+    if (protocol != 'icmp') {
+      releasePermit = await _acquireExternalProbePermit(
+        catalog,
+        id,
+        automatic: automatic,
+        generation: generation,
+        manualProbe: manualProbe,
+        deadline: deadline,
+        timeout: limit,
+        interrupt: interrupt,
+      );
+      // Queue waiting time is excluded from the probe's network timeout.
+      if (probeClock == null) {
+        clock
+          ..reset()
+          ..start();
+      }
+    }
     int? reserved;
     try {
+      // Ended while its start was granted: the permit goes back below.
+      if (interrupt?.isCompleted ?? false) throw desktopError('cancelled');
       // A check that names no outbound cannot tell an XDNS server from Direct
       // or another server: its latency is shown only for a server known to
       // name no endpoint with a role (_roleFree), and automation keeps nothing
@@ -302,27 +323,37 @@ extension _ProxyProbes on DesktopProxy {
           // borrow this listener while the probe runs.
           final username = desktopID(), password = desktopID();
           // A bulk test runs this for every server: the probe reads the
-          // catalog's server in place instead of copying the catalog.
-          final probe = catalog.only(id, {
-            'selectedNodeId': id,
-            'inboundCredentials': {'username': username, 'password': password},
-            'settings': catalog.settings
-                .copyWith(
-                  xrayTunEnabled: false,
-                  systemProxyEnabled: false,
-                  perAppMode: 'off',
-                  socksPort: port,
-                  httpInboundEnabled: false,
-                  allowLAN: false,
-                  inboundAuthEnabled: true,
-                  // The VPN blocks DNS outside the tunnel, so the probe core
-                  // dials the address the app resolved through it.
-                  resolveServer:
-                      catalog.settings.resolveServer ||
-                      _state == 'connected' && catalog.settings.xrayTunEnabled,
-                )
-                .toMap(),
-          });
+          // catalog's server in place instead of copying the catalog. Policy
+          // markers are stripped so the standalone probe core tests the target
+          // server directly and passes ValidateClientFileAccess.
+          final probe = catalog.only(
+            id,
+            {
+              'selectedNodeId': id,
+              'inboundCredentials': {
+                'username': username,
+                'password': password,
+              },
+              'settings': catalog.settings
+                  .copyWith(
+                    xrayTunEnabled: false,
+                    systemProxyEnabled: false,
+                    perAppMode: 'off',
+                    socksPort: port,
+                    httpInboundEnabled: false,
+                    allowLAN: false,
+                    inboundAuthEnabled: true,
+                    // The VPN blocks DNS outside the tunnel, so the probe core
+                    // dials the address the app resolved through it.
+                    resolveServer:
+                        catalog.settings.resolveServer ||
+                        _state == 'connected' &&
+                            catalog.settings.xrayTunEnabled,
+                  )
+                  .toMap(),
+            },
+            includePolicyDependencies: false,
+          );
           payload.addAll(DesktopProxy._runtimeAssets(probe));
           payload['configJSON'] = await _prepareConfig(
             probe,
@@ -376,7 +407,18 @@ extension _ProxyProbes on DesktopProxy {
     } on Object catch (error) {
       checkSession();
       if (error is PlatformException &&
-          {'unsupported_ping_method', 'deadline', 'cancelled'}.contains(error.code)) {
+          ({'unsupported_ping_method', 'deadline', 'cancelled'}.contains(
+                error.code,
+              ) ||
+              _isProbeSchedulerNonFailureError(error))) {
+        final schedCode = _probeSchedulerNonFailureCode(error);
+        if (schedCode != null && schedCode != error.code) {
+          throw PlatformException(
+            code: schedCode,
+            message: desktopError(schedCode).message,
+            details: error.details,
+          );
+        }
         rethrow;
       }
       const code = 'ping_failed';
@@ -387,6 +429,155 @@ extension _ProxyProbes on DesktopProxy {
       );
     } finally {
       if (reserved != null) _probePorts.remove(reserved);
+      await releasePermit?.call();
+    }
+  }
+
+  static const Set<String> _probeSchedulerNonFailureCodes = {
+    'probe_queue_timeout',
+    'probe_rate_limited',
+    'probe_cancelled',
+    'probe_network_changed',
+    'probe_scheduler_closed',
+    'probe_busy',
+    'probe_budget_exhausted',
+    'policy_session_changed',
+    'policy_invalid',
+  };
+
+  static bool _isProbeSchedulerNonFailure(String code) =>
+      _probeSchedulerNonFailureCodes.contains(code);
+
+  static String? _probeSchedulerNonFailureCode(PlatformException error) {
+    if (_isProbeSchedulerNonFailure(error.code)) return error.code;
+    final details = error.details;
+    if (details is Map) {
+      final detailCode = details['code'];
+      if (detailCode is String && _isProbeSchedulerNonFailure(detailCode)) {
+        return detailCode;
+      }
+      final diag = details['diagnostics'];
+      if (diag is Map) {
+        final diagCode = diag['code'];
+        if (diagCode is String && _isProbeSchedulerNonFailure(diagCode)) {
+          return diagCode;
+        }
+      }
+    }
+    return null;
+  }
+
+  static bool _isProbeSchedulerNonFailureError(PlatformException error) =>
+      _probeSchedulerNonFailureCode(error) != null;
+
+  List<String> _normalizedExternalProbeKeys(
+    DesktopCatalog catalog,
+    String nodeId,
+  ) {
+    final raw = catalog.probeLanes(catalog.node(nodeId));
+    final out = <String>[];
+    final seen = <String>{};
+    for (final item in raw) {
+      final key = item.trim().toLowerCase();
+      if (key.isEmpty ||
+          utf8.encode(key).length > 253 ||
+          key.contains('://') ||
+          RegExp(r'[\s\x00-\x1f\x7f]').hasMatch(key)) {
+        continue;
+      }
+      if (seen.add(key)) {
+        out.add(key);
+        if (out.length >= 16) break;
+      }
+    }
+    return out;
+  }
+
+  CatalogMap? _externalProbeTarget(
+    DesktopCatalog catalog,
+    String nodeId,
+    List<String> keys,
+  ) {
+    for (final info in _runningPolicySlotMap.values) {
+      for (final entry in info.memberNodes.entries) {
+        if (entry.value == nodeId) {
+          return {'group': info.slot, 'member': entry.key};
+        }
+      }
+    }
+    if (nodeId == catalog.selected && _corePrimaryOutboundTag != null) {
+      return {'outboundTag': _corePrimaryOutboundTag};
+    }
+    if (_coreNeutralOutboundTag != null && keys.isNotEmpty) {
+      return {'outboundTag': _coreNeutralOutboundTag};
+    }
+    if (_corePrimaryOutboundTag != null) {
+      return {'outboundTag': _corePrimaryOutboundTag};
+    }
+    return null;
+  }
+
+  // While connected, a probe outside the running core starts only with the
+  // permit of that core's probe scheduler (reserveProbeStart), which spaces and
+  // limits the starts of the whole session. Queue waiting time is excluded from
+  // the probe's network timeout, and scheduler errors never count as server
+  // failure evidence. Returns the release, or null when no session runs.
+  Future<Future<void> Function()?> _acquireExternalProbePermit(
+    DesktopCatalog catalog,
+    String nodeId, {
+    required bool automatic,
+    required int generation,
+    int? manualProbe,
+    double? deadline,
+    required Duration timeout,
+    Completer<void>? interrupt,
+  }) async {
+    final session = _coreSessionId;
+    if (_state != 'connected' || session == null) return null;
+    final keys = _normalizedExternalProbeKeys(catalog, nodeId);
+    final target = _externalProbeTarget(catalog, nodeId, keys);
+    if (target == null) throw desktopError('probe_scheduler_closed');
+    final queue = Stopwatch()..start();
+    final queueMs = (timeout.inMilliseconds * 2).clamp(500, 30000);
+    for (;;) {
+      _checkGeneration(generation, manualProbe);
+      if (interrupt?.isCompleted ?? false) throw desktopError('cancelled');
+      if (deadline != null && _now >= deadline) throw desktopError('deadline');
+      if (_state != 'connected' || _coreSessionId != session) {
+        throw desktopError('probe_scheduler_closed');
+      }
+      final leftMs = queueMs - queue.elapsedMilliseconds;
+      if (leftMs <= 0) throw desktopError('probe_queue_timeout');
+      try {
+        final permit = await _reserveProbeStartLive({
+          'session': session,
+          'target': target,
+          if (target['group'] == null &&
+              target['outboundTag'] != _corePrimaryOutboundTag &&
+              keys.isNotEmpty)
+            'keys': keys,
+          'priority': automatic ? 'background' : 'normal',
+          'ttlMs': (timeout.inMilliseconds + 10000).clamp(5000, 120000),
+          // Keep each reserveProbeStart slice short so releaseProbeStart and
+          // session control commands never deadlock behind a queued waiter.
+          'maxQueueWaitMs': min(100, leftMs),
+        });
+        final id = permit['permitId'];
+        if (id is! String || id.isEmpty) {
+          throw desktopError('probe_scheduler_closed');
+        }
+        return () => _releaseProbeStartLive(session, id);
+      } on PlatformException catch (error) {
+        // The scheduler is full, or the network changed while this one waited.
+        if (!const {
+          'probe_queue_timeout',
+          'probe_rate_limited',
+          'probe_network_changed',
+        }.contains(error.code)) {
+          rethrow;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
     }
   }
 
@@ -506,18 +697,23 @@ extension _ProxyProbes on DesktopProxy {
     }
 
     final target = () async {
-      final config = await _compile(catalog, node);
-      final endpoint = catalogList(
-        (await _domainOffCall('profileEndpoints', {
+      final compiled = await _compileFull(catalog, node);
+      final config = compiled.raw;
+      final reply = await _domainOffCall('profileEndpoints', {
+        if (compiled.policyManifest != null) ...{
+          'configUtf8': config,
+          'policyManifest': compiled.policyManifest,
+        } else
           'config': jsonDecode(config),
-        }))['endpoints'],
-      ).where((e) => e['physical'] == true).firstOrNull;
+      });
+      final endpoint = _ProxyCatalog._physicalEndpoints(reply).firstOrNull;
       if (endpoint == null ||
           endpoint['host'] is! String ||
           (endpoint['host']! as String).isEmpty)
         throw desktopError('invalid_profile');
       final mapping = _hostMappings(
-        config,
+        reply,
+        endpoint['dnsSection'],
         [endpoint],
         assets: DesktopProxy._runtimeAssets(catalog, nodeId: id),
         manualProbe: manualProbe,
@@ -678,15 +874,18 @@ extension _ProxyProbes on DesktopProxy {
     }
     // The VPN answers this app's lookups, with Fake DNS addresses that lead
     // nowhere outside it; the core asks a real resolver instead.
+    final useCustomLookup = !identical(_lookupHostFn, InternetAddress.lookup);
     final found =
-        _state == 'connected' && _catalog?.settings.xrayTunEnabled == true
+        !useCustomLookup &&
+            _state == 'connected' &&
+            _catalog?.settings.xrayTunEnabled == true
         ? [
             for (final address
                 in (await _native('lookupHost', {'host': host}, manualProbe: manualProbe))['addresses']!
                     as List)
               InternetAddress(address as String),
           ]
-        : await _hostLookupIO(host).timeout(const Duration(seconds: 5));
+        : await _lookupHostFn(host).timeout(const Duration(seconds: 5));
     if (found.isNotEmpty) {
       // Servers that were deleted since leave their entries behind.
       if (names == null && _hostAddresses.length >= 2048) {
@@ -705,30 +904,37 @@ extension _ProxyProbes on DesktopProxy {
   Future<void> _rememberAddresses(DesktopCatalog catalog) async {
     try {
       final node = catalog.node(catalog.selected!);
-      // With the backups the next tunnel's core may move to.
-      final config = catalogMap(
-        jsonDecode(
-          (await _compileTunnel(catalog, node, _coreBackups(catalog))).raw,
-        ),
+      // With the backups and policy targets the next tunnel's core may dial.
+      final compiled = await _compileTunnel(
+        catalog,
+        node,
+        _coreBackups(catalog),
       );
-      final endpoints = catalogList(
-        (await DesktopProxy._domainOff(domainPath, 'profileEndpoints', {
-          'config': config,
-        }))['endpoints'],
-      ).where((e) => e['physical'] == true).toList();
+      final reply = await _domainOffCall('profileEndpoints', {
+        if (compiled.policyManifest != null) ...{
+          'configUtf8': compiled.raw,
+          'policyManifest': compiled.policyManifest,
+        } else
+          'config': jsonDecode(compiled.raw),
+        if (compiled.failover != null) 'failover': compiled.failover,
+      });
       final (:mappings, :failed) = await _endpointMappings(
-        config,
-        endpoints,
+        reply,
         assets: DesktopProxy._runtimeAssets(catalog),
-        optional: (_) => true,
+        allOptional: true,
+      );
+      final standby = DesktopAutomation.coreServers(
+        compiled.failover,
+        _coreBackups(catalog),
       );
       await Future.wait([
-        for (final endpoint in endpoints)
+        for (final endpoint in _ProxyCatalog._physicalEndpoints(reply))
           if (!failed.contains(endpoint['addressPath']))
             _endpointAddresses(
               endpoint,
-              DesktopProxy._nodeSettings(catalog, node),
+              _ProxyCatalog._endpointSettings(catalog, node, endpoint, standby),
               mapping: mappings[endpoint['addressPath']],
+              optional: true,
             ).then<void>((_) {}, onError: (Object _) {}),
         // A dead tunnel answers nothing; the restart must not wait for it.
       ]).timeout(const Duration(seconds: 3));
@@ -737,60 +943,29 @@ extension _ProxyProbes on DesktopProxy {
     }
   }
 
-  // The tag of the outbound an endpoint of a config with [outbounds] is of.
-  static Object? _endpointOutbound(List outbounds, CatalogMap endpoint) {
-    final index = int.tryParse(
-      (endpoint['addressPath']! as String).split('/').elementAtOrNull(2) ?? '',
-    );
-    return index != null &&
-            index >= 0 &&
-            index < outbounds.length &&
-            outbounds[index] is Map
-        ? (outbounds[index] as Map)['tag']
-        : null;
-  }
-
-  // What the hosts of the DNS each of a tunnel's [endpoints] is found under
-  // say of its name, by the endpoint's address path. A server that stands in
-  // under a rule set (the "elarniRuleSets" of [config]) is found as its own
-  // tunnel finds it: by that rule set's DNS, whose hosts may give its name
-  // another address than the tunnel's own give the same name. A section whose
-  // endpoints are all [optional] (backups) is isolated: a matcher error (such
-  // as a missing geosite list) marks only those endpoints failed rather than
-  // aborting the primary's startup.
+  // What the hosts of the DNS each physical endpoint of a profileEndpoints
+  // [reply] is found under say of its name, by the endpoint's address path. A
+  // section whose endpoints are all optional (backups) is isolated: a matcher
+  // error (such as a missing geosite list) marks only those endpoints failed
+  // rather than aborting the primary's startup.
   Future<({Map<String, Map> mappings, Set<String> failed})> _endpointMappings(
-    CatalogMap config,
-    List<CatalogMap> endpoints, {
+    CatalogMap reply, {
     CatalogMap assets = const {},
-    bool Function(CatalogMap endpoint)? optional,
+    bool allOptional = false,
     int? manualProbe,
   }) async {
-    final outbounds = config['outbounds'] as List? ?? const [];
-    final sets = switch (config['elarniRuleSets']) {
-      {'sets': final List sets} => sets,
-      _ => const [],
-    };
-    // The endpoints under each DNS section.
-    final sections = <String, List<CatalogMap>>{};
-    for (final endpoint in endpoints) {
-      final tag = _endpointOutbound(outbounds, endpoint);
-      var dns = config['dns'];
-      for (final set in sets) {
-        if (set case {
-          'members': final List members,
-        } when tag != null && members.contains(tag))
-          dns = set['dns'];
-      }
-      (sections[jsonEncode({'dns': dns})] ??= []).add(endpoint);
+    final sections = <Object?, List<CatalogMap>>{};
+    for (final endpoint in _ProxyCatalog._physicalEndpoints(reply)) {
+      (sections[endpoint['dnsSection']] ??= []).add(endpoint);
     }
     final found = <String, Map>{};
     final failed = <String>{};
     await Future.wait([
       for (final MapEntry(key: section, value: its) in sections.entries)
         () async {
-          final allOptional = optional != null && its.every(optional);
           try {
             final mappings = await _hostMappings(
+              reply,
               section,
               its,
               assets: assets,
@@ -801,7 +976,7 @@ extension _ProxyProbes on DesktopProxy {
                 found[endpoint['addressPath']! as String] = mapping;
             }
           } on Object {
-            if (!allOptional ||
+            if (!allOptional && !its.every((e) => e['optional'] == true) ||
                 (manualProbe != null && _manualProbeGeneration != manualProbe))
               rethrow;
             for (final endpoint in its) {
@@ -814,7 +989,8 @@ extension _ProxyProbes on DesktopProxy {
   }
 
   Future<CatalogMap> _hostMappings(
-    String config,
+    CatalogMap reply,
+    Object? section,
     List<CatalogMap> endpoints, {
     CatalogMap assets = const {},
     int? manualProbe,
@@ -824,7 +1000,10 @@ extension _ProxyProbes on DesktopProxy {
         .where((host) => InternetAddress.tryParse(host) == null)
         .toSet()
         .toList();
-    return hosts.isEmpty || !_mayMapHosts(config, hosts)
+    final config = section == null
+        ? null
+        : (reply['dnsSections']! as List)[section as int] as String;
+    return hosts.isEmpty || config == null || !_mayMapHosts(config, hosts)
         ? Future.value({})
         : _native('profileHostMappings', {
             'configJSON': config,

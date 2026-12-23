@@ -1416,8 +1416,49 @@ extension _HomePages on _ElarniHomeState {
     );
   }
 
-  List<Widget> _homeNotices(BuildContext context) => [
-    if (_blockingWithoutVPN)
+  List<Widget> _homeNotices(BuildContext context) {
+    final blockedGroup =
+        _state == TunnelState.connected && _livePolicyGroups.isFresh
+        ? _livePolicyGroups.groups.where((g) => g.state == 'blocked').firstOrNull
+        : null;
+    String blockedGroupLine(LivePolicyGroupStatus group) {
+      final name = _effectivePolicyGroups
+          .where((cfg) => cfg.id == group.id)
+          .firstOrNull
+          ?.name;
+      final reason = policyGroupReasonText(group.reason);
+      return '${name ?? l10n.policyTargetServerGroup}: '
+          '${reason[0].toLowerCase()}${reason.substring(1)}';
+    }
+
+    return [
+      if (blockedGroup != null)
+        _homeNotice(
+          context,
+          title: l10n.policyTrafficIsBlocked,
+          body: blockedGroupLine(blockedGroup),
+          severe: true,
+          actions: [
+            TextButton(
+              onPressed: () => unawaited(_openRoutingTab(null)),
+              child: Text(l10n.routing),
+            ),
+          ],
+        ),
+      if (_state == TunnelState.connected &&
+          _policyRepair['runningSnapshotDiverged'] == true)
+        _homeNotice(
+          context,
+          title: l10n.policyUsingPreviousConfiguration,
+          body: l10n.policyLiveUsingPreviousDetail,
+          actions: [
+            TextButton(
+              onPressed: () => unawaited(_openRoutingTab(null)),
+              child: Text(l10n.routing),
+            ),
+          ],
+        ),
+      if (_blockingWithoutVPN)
       _homeNotice(
         context,
         // Standard keeps the tunnel's routes, not every connection.
@@ -1473,6 +1514,7 @@ extension _HomePages on _ElarniHomeState {
       ),
     ?_updateNotice(context),
   ];
+  }
 
   // The VPN is on or coming up, so an update interrupts it.
   bool get _updateReconnects =>
@@ -3212,7 +3254,8 @@ extension _HomePages on _ElarniHomeState {
                 selecting: selecting,
               ),
               for (final choice in node.groups)
-                Padding(
+                if (choice.isManualSelect)
+                  Padding(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 20,
                     vertical: 8,

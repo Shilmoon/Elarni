@@ -12,9 +12,11 @@ import (
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/flightrecorder"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/infra/conf"
 )
 
 // Elarni: a change of per-app routing while connected used to stop the core and start it again,
@@ -26,7 +28,12 @@ import (
 var ErrRestartNeeded = errors.New("restart_needed")
 
 // runningConfig is the configuration the running core was started with, or last reloaded to.
-var runningConfig string
+// coreConfigSeq is a monotonically increasing version incremented under coreServerMu whenever
+// runningConfig changes so delayed readers can never overwrite newer scheduler descriptors.
+var (
+	runningConfig string
+	coreConfigSeq uint64
+)
 
 // routingChange is what a configuration changes against the running one, when the running core
 // can take it: the outbounds to add and the tags to remove. The rules are replaced as a whole.
@@ -101,10 +108,40 @@ func ruleSetsRest(raw json.RawMessage) (rest []string, ok bool) {
 	return rest, true
 }
 
+// policyMarkerRest returns the canonical policy marker without its mutable revision field
+// so ReloadRoutingWithPolicy can advance revision without relaxing any other top-level check.
+func policyMarkerRest(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "", false
+	}
+	if bytes.Equal(trimmed, []byte("true")) {
+		return "true", true
+	}
+	var marker map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &marker) != nil {
+		return "", false
+	}
+	delete(marker, "revision")
+	text, err := json.Marshal(marker)
+	if err != nil {
+		return "", false
+	}
+	return canonical(text), true
+}
+
 // routingDiff compares two configurations. Everything but the routing rules, of the tunnel's own
 // and of each rule set, and the list of outbounds must be the same; an outbound both have must
 // be the same, and so must the first, which takes what no rule matches.
 func routingDiff(running, next string) (routingChange, error) {
+	return diffRoutingConfigs(running, next, false)
+}
+
+func routingDiffForPolicy(running, next string) (routingChange, error) {
+	return diffRoutingConfigs(running, next, true)
+}
+
+func diffRoutingConfigs(running, next string, allowPolicyMarkerRevision bool) (routingChange, error) {
 	var change routingChange
 	var before, after map[string]json.RawMessage
 	if json.Unmarshal([]byte(running), &before) != nil || json.Unmarshal([]byte(next), &after) != nil {
@@ -122,6 +159,14 @@ func routingDiff(running, next string) (routingChange, error) {
 			setsBefore, okBefore := ruleSetsRest(before[key])
 			setsAfter, okAfter := ruleSetsRest(after[key])
 			if !okBefore || !okAfter || !slices.Equal(setsBefore, setsAfter) {
+				return change, ErrRestartNeeded
+			}
+			continue
+		}
+		if allowPolicyMarkerRevision && key == policyMarkerKey {
+			markerBefore, okBefore := policyMarkerRest(before[key])
+			markerAfter, okAfter := policyMarkerRest(after[key])
+			if !okBefore || !okAfter || markerBefore != markerAfter {
 				return change, ErrRestartNeeded
 			}
 			continue
@@ -273,6 +318,74 @@ func perAppRulesChanged(running, next string) bool {
 	return !okBefore || !okAfter || !slices.Equal(before, after)
 }
 
+func loadReloadConfigAndSets(configJSON string, held *ruleSets) (*core.Config, *router.Config, map[string]*router.Config, error) {
+	var (
+		config *core.Config
+		sets   map[string]*router.Config
+	)
+	if err := WithAssetScope(nil, func() error {
+		var loadErr error
+		config, loadErr = core.LoadConfig("json", bytes.NewReader([]byte(configJSON)))
+		if loadErr != nil {
+			return coreFailure("xray_config_invalid", loadErr)
+		}
+		sets, loadErr = ruleSetRules(configJSON, held)
+		if errors.Is(loadErr, ErrRestartNeeded) {
+			return loadErr
+		} else if loadErr != nil {
+			return coreFailure("xray_config_invalid", loadErr)
+		}
+		return nil
+	}); err != nil {
+		return nil, nil, nil, err
+	}
+	var rules *router.Config
+	for _, app := range config.App {
+		if instance, err := app.GetInstance(); err == nil {
+			if found, ok := instance.(*router.Config); ok {
+				rules = found
+			}
+		}
+	}
+	return config, rules, sets, nil
+}
+
+// routingAndRuleSetsEqual reports whether routing, elarniRuleSets, and elarniPolicy are
+// canonically identical between running and next (used to permit pure failover outbound reopens
+// at equal manifest revision without weakening F5).
+func routingAndRuleSetsEqual(running, next string) bool {
+	var before, after map[string]json.RawMessage
+	if json.Unmarshal([]byte(running), &before) != nil || json.Unmarshal([]byte(next), &after) != nil {
+		return false
+	}
+	return canonical(before["routing"]) == canonical(after["routing"]) &&
+		canonical(before[ruleSetsKey]) == canonical(after[ruleSetsKey]) &&
+		canonical(before[policyMarkerKey]) == canonical(after[policyMarkerKey])
+}
+
+func buildReopenedFromRaw(reopenedMap map[string]json.RawMessage) ([]restoring, error) {
+	tags := make([]string, 0, len(reopenedMap))
+	for tag := range reopenedMap {
+		tags = append(tags, tag)
+	}
+	slices.Sort(tags)
+	all := make([]restoring, 0, len(tags))
+	for _, tag := range tags {
+		raw := reopenedMap[tag]
+		var detour conf.OutboundDetourConfig
+		leads, err := outboundLeads(raw)
+		if err != nil || json.Unmarshal(raw, &detour) != nil || detour.Tag != tag || closedOutbound(raw) {
+			return nil, errors.New("failover_invalid")
+		}
+		cfg, err := detour.Build()
+		if err != nil {
+			return nil, coreFailure("xray_config_invalid", err)
+		}
+		all = append(all, restoring{tag: tag, config: cfg, leads: leads})
+	}
+	return all, nil
+}
+
 // ReloadRouting gives the running core the routing rules of configJSON, the tunnel's own and
 // those of every rule set it holds in one step, with the outbounds they newly name, and takes
 // away the outbounds it no longer has. The server in use stays in use. New connections follow
@@ -294,10 +407,16 @@ func ReloadRouting(configJSON string) error {
 // token. The restored servers, the rules and the outbounds change all together, or nothing does.
 func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 	coreServerMu.Lock()
-	running, held, alive := runningConfig, coreRuleSets, coreServer != nil && coreServer.IsHealthy()
+	running, held, hasPolicy, alive := runningConfig, coreRuleSets, corePolicy != nil, coreServer != nil && coreServer.IsHealthy()
 	coreServerMu.Unlock()
 	if !alive {
 		return errors.New("xray is not running")
+	}
+	if hasPolicy {
+		return fmt.Errorf("%w: %w: active policy session requires ReloadRoutingWithPolicy", ErrPolicyInvalid, ErrPolicyManifestRequired)
+	}
+	if marked, err := HasPolicyMarker(configJSON); err == nil && marked {
+		return fmt.Errorf("%w: %w: configuration carries policy markers without a policyManifest", ErrPolicyInvalid, ErrPolicyManifestRequired)
 	}
 	// Comparing and parsing need nothing of the running core, and geodata makes the parse slow:
 	// the core's lock, which its metrics and connection readers wait for, is taken after them.
@@ -305,43 +424,23 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 	if err != nil {
 		return err
 	}
+	if err := checkStagedOutboundsBalancerIsolation(running, held, nil, change.added); err != nil {
+		return err
+	}
 	if err := share.ValidateClientFileAccess([]byte(configJSON)); err != nil {
 		return coreFailure("xray_config_invalid", err)
 	}
-	var (
-		config *core.Config
-		sets   map[string]*router.Config
-	)
-	if err := WithAssetScope(nil, func() error {
-		var loadErr error
-		config, loadErr = core.LoadConfig("json", bytes.NewReader([]byte(configJSON)))
-		if loadErr != nil {
-			return coreFailure("xray_config_invalid", loadErr)
-		}
-		sets, loadErr = ruleSetRules(configJSON, held)
-		if errors.Is(loadErr, ErrRestartNeeded) {
-			return loadErr
-		} else if loadErr != nil {
-			return coreFailure("xray_config_invalid", loadErr)
-		}
-		return nil
-	}); err != nil {
+	config, rules, sets, err := loadReloadConfigAndSets(configJSON, held)
+	if err != nil {
 		return err
-	}
-	// The router's own configuration, as the core would start with it. Without one the new
-	// configuration has no rules, which a running router cannot be told.
-	var rules *router.Config
-	for _, app := range config.App {
-		if instance, err := app.GetInstance(); err == nil {
-			if found, ok := instance.(*router.Config); ok {
-				rules = found
-			}
-		}
 	}
 	coreServerMu.Lock()
 	defer coreServerMu.Unlock()
 	if coreServer == nil || !coreServer.IsHealthy() {
 		return errors.New("xray is not running")
+	}
+	if corePolicy != nil {
+		return fmt.Errorf("%w: %w: active policy session requires ReloadRoutingWithPolicy", ErrPolicyInvalid, ErrPolicyManifestRequired)
 	}
 	// Another core, or another reload, came in between: the comparison was with what no longer runs.
 	if runningConfig != running || coreRuleSets != held {
@@ -381,6 +480,15 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 	// any is in use, on the path the restores' lookups were made on, which does not change until
 	// the selector has them: rules that fail, a path that changed, or one that does not build leave
 	// the core as it was.
+	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	if !managed || manager == nil {
+		return ErrRestartNeeded
+	}
+	for _, tag := range change.added {
+		if manager.GetHandler(tag) != nil {
+			return fmt.Errorf("xray_reload_failed: outbound tag %q already registered", tag)
+		}
+	}
 	var swap *restoreSwap
 	if restoreTo != nil {
 		swap, err = stageRestore(reopened)
@@ -439,8 +547,7 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 		return coreFailure("xray_reload_failed", err)
 	}
 	swap.closeReplaced()
-	runningConfig = configJSON
-	noteCoreFacts(configJSON)
+	noteRunningConfig(configJSON)
 	if restoreTo != nil {
 		restoreTo.restoredAll(swap.done)
 		restoreTo.path.Unlock()
@@ -457,4 +564,393 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 		open.CloseMovedPerAppConnections()
 	}
 	return nil
+}
+
+// ReloadRoutingWithPolicy atomically reloads routing rules, rule sets, added/removed non-retained
+// outbounds, and the paired PolicyManifest for the active policy session without restarting the
+// core or losing compatible live manual policy selections. Declared policy group membership,
+// strategy, balancer set, blockTag, and retained outbound settings cannot change live
+// (ErrRestartNeeded); on any validation or commit failure nothing in the running core changes.
+func ReloadRoutingWithPolicy(configJSON string, manifestRaw json.RawMessage, expectedSession string, expectedRevision uint64) (PolicyGroupsSnapshot, error) {
+	return ReloadRoutingWithPolicyRestoring(configJSON, manifestRaw, expectedSession, expectedRevision, "")
+}
+
+// ReloadRoutingWithPolicyRestoring is ReloadRoutingWithPolicy for a configuration that may also
+// reopen missing reserve failover outbounds (RestoreFailover) under restoreToken. At equal
+// revision, only an exact idempotent retry or a pure reopen of missing reserve failover outbounds
+// with a valid restoreToken is allowed; any other equal-revision change fails with
+// ErrPolicyRevisionConflict. At a strictly newer revision, reopened reserve outbounds commit
+// atomically together with added/removed outbounds, rules, and policy state via
+// ReloadPublishingWithPolicy.
+func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMessage, expectedSession string, expectedRevision uint64, restoreToken string) (PolicyGroupsSnapshot, error) {
+	caps := ActivePolicyReleaseCapabilities()
+	if caps.Manifest < PolicyManifestVersion || caps.Reload < 1 {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: policy reload disabled in this release stage", ErrPolicyRuntimeUnsupported)
+	}
+	if len(manifestRaw) > MaxPolicyManifestBytes {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: %w: manifest exceeds %d bytes", ErrPolicyInvalid, ErrPolicyManifestOversized, MaxPolicyManifestBytes)
+	}
+	if !isPolicySessionID(expectedSession) {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: invalid session", ErrPolicyInvalid)
+	}
+	if caps.Selection < 1 {
+		if manifest, err := DecodePolicyManifest(manifestRaw); err == nil && len(manifest.Groups) > 0 {
+			return PolicyGroupsSnapshot{}, fmt.Errorf("%w: policy groups disabled in this release stage", ErrPolicyRuntimeUnsupported)
+		}
+	}
+
+	coreServerMu.Lock()
+	alive := coreServer != nil && coreServer.IsHealthy()
+	running, held, pol := runningConfig, coreRuleSets, corePolicy
+	var failoverSpec *FailoverSpec
+	if coreFailover != nil {
+		specCopy := coreFailover.spec
+		specCopy.Members = slices.Clone(coreFailover.spec.Members)
+		failoverSpec = &specCopy
+	}
+	coreServerMu.Unlock()
+
+	if !alive || pol == nil || pol.sessionID != expectedSession {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: active policy session does not match", ErrPolicySessionChanged)
+	}
+	if pol.manifest.Revision != expectedRevision {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: manifest revision mismatch", ErrPolicyRevisionConflict)
+	}
+
+	nextManifest, err := DecodePolicyManifest(manifestRaw)
+	if err != nil {
+		return PolicyGroupsSnapshot{}, err
+	}
+	if nextManifest.Revision < pol.manifest.Revision {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: manifest revision regressed", ErrPolicyRevisionConflict)
+	}
+	if err := share.ValidateClientFileAccessWithPolicy([]byte(configJSON)); err != nil {
+		return PolicyGroupsSnapshot{}, coreFailure("xray_config_invalid", err)
+	}
+	graph, err := parseCompiledPolicyGraph(configJSON)
+	if err != nil {
+		return PolicyGroupsSnapshot{}, coreFailure("xray_config_invalid", err)
+	}
+	if err := validatePolicyGraph(configJSON, graph, nextManifest); err != nil {
+		return PolicyGroupsSnapshot{}, err
+	}
+	// Equal revision is permitted ONLY for (1) an exact idempotent retry of the already-installed
+	// config and manifest, or (2) a pure in-place restore of missing reserve failover outbounds
+	// carrying a valid restoreToken; any other publication must advance revision strictly (F5).
+	if nextManifest.Revision == pol.manifest.Revision {
+		if configJSON == running && policyManifestsEqual(&pol.manifest, nextManifest) {
+			coreServerMu.Lock()
+			defer coreServerMu.Unlock()
+			if coreServer == nil || !coreServer.IsHealthy() || corePolicy == nil || corePolicy.sessionID != expectedSession {
+				return PolicyGroupsSnapshot{}, fmt.Errorf("%w: active policy session does not match", ErrPolicySessionChanged)
+			}
+			if corePolicy.manifest.Revision != expectedRevision || corePolicy != pol || runningConfig != running || coreRuleSets != held {
+				return PolicyGroupsSnapshot{}, fmt.Errorf("%w: active policy state changed concurrently", ErrPolicyRevisionConflict)
+			}
+			routes, ok := coreServer.GetFeature(routing.RouterType()).(*router.Router)
+			manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+			if !ok || routes == nil || !managed || manager == nil {
+				return PolicyGroupsSnapshot{}, fmt.Errorf("%w: policy router unavailable", ErrPolicySessionChanged)
+			}
+			return buildPolicyGroupsSnapshotFromRouter(corePolicy, routes.Snapshot(), manager)
+		}
+		if restoreToken != "" && policyManifestsEqualIgnoringConfigDigest(&pol.manifest, nextManifest) {
+			change, diffErr := routingDiffForPolicy(running, configJSON)
+			if diffErr == nil && len(change.reopened) > 0 && len(change.added) == 0 && len(change.removed) == 0 && routingAndRuleSetsEqual(running, configJSON) {
+				reopened, buildErr := buildReopenedFromRaw(change.reopened)
+				if buildErr != nil {
+					return PolicyGroupsSnapshot{}, buildErr
+				}
+				restoreMu.Lock()
+				defer restoreMu.Unlock()
+				coreServerMu.Lock()
+				defer coreServerMu.Unlock()
+				if coreServer == nil || !coreServer.IsHealthy() || corePolicy == nil || corePolicy.sessionID != expectedSession {
+					return PolicyGroupsSnapshot{}, fmt.Errorf("%w: active policy session does not match", ErrPolicySessionChanged)
+				}
+				if corePolicy.manifest.Revision != expectedRevision || corePolicy != pol || runningConfig != running || coreRuleSets != held {
+					return PolicyGroupsSnapshot{}, fmt.Errorf("%w: active policy state changed concurrently", ErrPolicyRevisionConflict)
+				}
+				routes, ok := coreServer.GetFeature(routing.RouterType()).(*router.Router)
+				manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+				if !ok || routes == nil || !managed || manager == nil {
+					return PolicyGroupsSnapshot{}, fmt.Errorf("%w: policy router unavailable", ErrPolicySessionChanged)
+				}
+				restoreTo, rErr := restorable(reopened, restoreToken)
+				if errors.Is(rErr, ErrRestoreStale) {
+					return PolicyGroupsSnapshot{}, rErr
+				} else if rErr != nil {
+					return PolicyGroupsSnapshot{}, fmt.Errorf("%w: %v", ErrPolicyRevisionConflict, rErr)
+				}
+				swap, sErr := stageRestore(reopened)
+				if sErr != nil {
+					return PolicyGroupsSnapshot{}, sErr
+				}
+				if !restoreTo.restoring(restoreToken) {
+					swap.discard()
+					return PolicyGroupsSnapshot{}, ErrRestoreStale
+				}
+				defer restoreTo.path.Unlock()
+				swap.commit()
+				swap.closeReplaced()
+				corePolicy = corePolicy.withConfigDigest(nextManifest.ConfigDigest)
+				noteRunningConfig(configJSON)
+				restoreTo.restoredAll(swap.done)
+				return buildPolicyGroupsSnapshotFromRouter(corePolicy, routes.Snapshot(), manager)
+			}
+		}
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: changed manifest requires a strictly newer revision", ErrPolicyRevisionConflict)
+	}
+	if err := checkPolicyManifestReloadCompatible(&pol.manifest, nextManifest); err != nil {
+		return PolicyGroupsSnapshot{}, err
+	}
+	change, err := routingDiffForPolicy(running, configJSON)
+	if err != nil {
+		return PolicyGroupsSnapshot{}, err
+	}
+	if len(change.reopened) != 0 && restoreToken == "" {
+		return PolicyGroupsSnapshot{}, ErrRestartNeeded
+	}
+	if err := checkStagedOutboundsBalancerIsolation(running, held, pol, change.added); err != nil {
+		return PolicyGroupsSnapshot{}, err
+	}
+	if err := validatePolicyReloadScopes(held, graph, nextManifest); err != nil {
+		return PolicyGroupsSnapshot{}, err
+	}
+	nextSession := newPolicySessionWithID(pol.sessionID, nextManifest, nil, nil)
+	if err := checkPolicyFailoverCompatibility(failoverSpec, nextSession, change.removed); err != nil {
+		return PolicyGroupsSnapshot{}, err
+	}
+
+	config, rules, sets, err := loadReloadConfigAndSets(configJSON, held)
+	if err != nil {
+		return PolicyGroupsSnapshot{}, err
+	}
+	var reopened []restoring
+	if len(change.reopened) != 0 {
+		reopenedTags := make([]string, 0, len(change.reopened))
+		for tag := range change.reopened {
+			reopenedTags = append(reopenedTags, tag)
+		}
+		slices.Sort(reopenedTags)
+		for _, tag := range reopenedTags {
+			leads, lErr := outboundLeads(change.reopened[tag])
+			index := slices.IndexFunc(config.Outbound, func(handler *core.OutboundHandlerConfig) bool { return handler.Tag == tag })
+			if lErr != nil || index < 0 {
+				return PolicyGroupsSnapshot{}, ErrRestartNeeded
+			}
+			reopened = append(reopened, restoring{tag: tag, config: config.Outbound[index], leads: leads})
+		}
+	}
+
+	notify := false
+	defer func() {
+		if notify {
+			policyChanged()
+		}
+	}()
+	if len(reopened) != 0 {
+		restoreMu.Lock()
+		defer restoreMu.Unlock()
+	}
+	coreServerMu.Lock()
+	defer coreServerMu.Unlock()
+	if coreServer == nil || !coreServer.IsHealthy() || corePolicy == nil || corePolicy.sessionID != expectedSession {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: active policy session does not match", ErrPolicySessionChanged)
+	}
+	if corePolicy.manifest.Revision != expectedRevision {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: manifest revision mismatch", ErrPolicyRevisionConflict)
+	}
+	if corePolicy != pol || runningConfig != running || coreRuleSets != held {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: active policy state changed concurrently", ErrPolicyRevisionConflict)
+	}
+	// As without a policy (ReloadRoutingRestoring).
+	if coreFailover.holdsXDNS(change.removed) {
+		return PolicyGroupsSnapshot{}, ErrRestartNeeded
+	}
+	if coreFailover != nil {
+		if err := checkPolicyFailoverCompatibility(&coreFailover.spec, nextSession, change.removed); err != nil {
+			return PolicyGroupsSnapshot{}, err
+		}
+	}
+	var restoreTo *failover
+	if len(reopened) != 0 {
+		if restoreTo, err = restorable(reopened, restoreToken); errors.Is(err, ErrRestoreStale) {
+			return PolicyGroupsSnapshot{}, err
+		} else if err != nil {
+			return PolicyGroupsSnapshot{}, ErrRestartNeeded
+		}
+	}
+	routes, ok := coreServer.GetFeature(routing.RouterType()).(*router.Router)
+	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	if rules == nil || !ok || routes == nil || !managed || manager == nil {
+		return PolicyGroupsSnapshot{}, ErrRestartNeeded
+	}
+	if !isBlackholeHandler(manager.GetHandler(nextManifest.BlockTag)) {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: blockTag is not a blackhole outbound handler", ErrPolicyInvalid)
+	}
+	// Refuse any tag already registered in outbound.Manager (for example dynamically registered
+	// handlers absent from JSON outbounds) before staging or mutating live manager state.
+	for _, tag := range change.added {
+		if manager.GetHandler(tag) != nil {
+			return PolicyGroupsSnapshot{}, fmt.Errorf("xray_reload_failed: outbound tag %q already registered", tag)
+		}
+	}
+	var swap *restoreSwap
+	if restoreTo != nil {
+		swap, err = stageRestore(reopened)
+	} else {
+		swap, err = stageOutbounds()
+	}
+	if err != nil {
+		if restoreTo != nil {
+			return PolicyGroupsSnapshot{}, err
+		}
+		return PolicyGroupsSnapshot{}, ErrRestartNeeded
+	}
+	stagedByTag := make(map[string]outbound.Handler, len(swap.staged)+len(change.added))
+	for _, h := range swap.staged {
+		stagedByTag[h.Tag()] = h
+	}
+	for _, tag := range change.added {
+		for _, handlerCfg := range config.Outbound {
+			if handlerCfg.Tag != tag {
+				continue
+			}
+			rawHandler, err := core.CreateObject(coreServer, handlerCfg)
+			added, isHandler := rawHandler.(outbound.Handler)
+			if err == nil && !isHandler {
+				err = errors.New("not an OutboundHandler")
+			}
+			if err != nil {
+				if rawHandler != nil {
+					_ = common.Close(rawHandler)
+				}
+				swap.discard()
+				return PolicyGroupsSnapshot{}, coreFailure("xray_reload_failed", err)
+			}
+			swap.staged = append(swap.staged, added)
+			stagedByTag[tag] = added
+		}
+	}
+
+	curSnap := routes.Snapshot()
+	if curSnap == nil || !curSnap.HasPolicies() {
+		swap.discard()
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: policy router snapshot unavailable", ErrPolicySessionChanged)
+	}
+	routerCfg := router.PolicyConfig{
+		Revision: nextManifest.Revision,
+		BlockTag: nextManifest.BlockTag,
+		Groups:   make([]router.PolicyGroupConfig, 0, len(nextManifest.Groups)),
+	}
+	retainedPolicyTags := map[string]bool{nextManifest.BlockTag: true}
+	for _, g := range nextManifest.Groups {
+		preparedTags := make([]string, 0, len(g.Members))
+		for _, m := range g.Members {
+			handler, staged := stagedByTag[m.Tag]
+			if !staged {
+				handler = manager.GetHandler(m.Tag)
+			}
+			if m.Prepared {
+				if !isUsablePolicyMemberHandler(handler) {
+					swap.discard()
+					return PolicyGroupsSnapshot{}, fmt.Errorf("%w: prepared member handler unavailable for group %d member %d", ErrPolicyInvalid, g.Slot, m.Slot)
+				}
+				preparedTags = append(preparedTags, m.Tag)
+				retainedPolicyTags[m.Tag] = true
+			} else if handler != nil && !isBlackholeHandler(handler) && !slices.Contains(change.removed, m.Tag) {
+				swap.discard()
+				return PolicyGroupsSnapshot{}, fmt.Errorf("%w: unprepared member handler invalid for group %d member %d", ErrPolicyInvalid, g.Slot, m.Slot)
+			}
+		}
+		liveMember := ""
+		if g.Strategy == PolicyStrategySelect {
+			intended := corePolicy.manualChoices[g.Balancer]
+			if intended == "" {
+				if curChoice, found := curSnap.PolicySelection(g.Balancer); found {
+					intended = curChoice.Member
+				}
+			}
+			if intended != "" && slices.Contains(preparedTags, intended) {
+				liveMember = intended
+			}
+		} else if curChoice, found := curSnap.PolicySelection(g.Balancer); found && curChoice.Member != "" && slices.Contains(preparedTags, curChoice.Member) {
+			liveMember = curChoice.Member
+		}
+		routerCfg.Groups = append(routerCfg.Groups, router.PolicyGroupConfig{
+			Balancer: g.Balancer,
+			Member:   liveMember,
+			BlockTag: nextManifest.BlockTag,
+			Members:  preparedTags,
+		})
+	}
+	for _, tag := range change.removed {
+		if retainedPolicyTags[tag] {
+			continue
+		}
+		swap.removed = append(swap.removed, tag)
+	}
+	routingCommitMu.Lock()
+	defer routingCommitMu.Unlock()
+	if restoreTo != nil && !restoreTo.restoring(restoreToken) {
+		swap.discard()
+		return PolicyGroupsSnapshot{}, ErrRestoreStale
+	}
+	var publish func()
+	if len(swap.staged) != 0 || len(swap.removed) != 0 {
+		publish = swap.commit
+	}
+	err = WithAssetScope(nil, func() error {
+		return routes.ReloadPublishingWithPolicy(rules, sets, &routerCfg, publish)
+	})
+	if err != nil {
+		swap.discard()
+		if restoreTo != nil {
+			restoreTo.path.Unlock()
+		}
+		return PolicyGroupsSnapshot{}, coreFailure("xray_reload_failed", err)
+	}
+	swap.closeReplaced()
+	postSnap := routes.Snapshot()
+
+	nextSession.inheritRevisionHistory(corePolicy)
+	nextSession.replay = corePolicy.replay
+	nextSession.manualChoices = corePolicy.manualChoices
+	corePolicy = nextSession
+	noteRunningConfig(configJSON)
+	if restoreTo != nil {
+		restoreTo.restoredAll(swap.done)
+		restoreTo.path.Unlock()
+	}
+	if corePolicyFallback != nil {
+		corePolicyFallback.onReloadLocked(nextSession, postSnap, manager)
+	}
+	if corePolicyLatency != nil {
+		corePolicyLatency.onReloadLocked(nextSession, postSnap, manager)
+	}
+	replacedGate = &PerAppGate{rules: tunnelRules, rest: tunnelRest}
+	tunnelRules, tunnelRest = perAppGate(configJSON)
+	if perAppRulesChanged(running, configJSON) {
+		if open, ok := coreServer.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher); ok {
+			open.CloseMovedPerAppConnections()
+		}
+	}
+	snapshot, err := buildPolicyGroupsSnapshotFromRouter(corePolicy, routes.Snapshot(), manager)
+	if err != nil {
+		return PolicyGroupsSnapshot{}, err
+	}
+	if flightrecorder.Enabled() {
+		flightrecorder.Record(flightrecorder.Event{
+			Name: "policy_reload",
+			Code: "ok",
+			Values: map[string]int64{
+				"revision": int64(snapshot.Revision),
+				"groups":   int64(len(snapshot.Groups)),
+				"sequence": int64(snapshot.PolicySequence),
+			},
+		})
+	}
+	notify = true
+	return snapshot, nil
 }

@@ -616,3 +616,406 @@ fn fuzz_subscription_schedule_and_merge() {
         true
     });
 }
+
+#[test]
+fn fuzz_routing_export() {
+    use crate::model::RouteAction;
+    use crate::policy::{PolicyRule, PolicyTarget, RoutingPolicy, ServerRef, UnavailableReason};
+    use crate::routing::{
+        HappRoutingProfile, ManagedDestination, ManagedMatchMode, ManagedSource, RoutingImport,
+        merge_managed_routing, without_system_dns,
+    };
+    use crate::routing_export::{
+        ExportFormat, ExportManagedListState, ExportMode, ExportRoutingRequest, ExportStatus,
+        export_routing_profile,
+    };
+
+    const SUB_SENTINEL: &str = "FUZZ_SENTINEL_SUB_771";
+    const NODE_SENTINEL: &str = "FUZZ_SENTINEL_NODE_772";
+    const GROUP_SENTINEL: &str = "FUZZ_SENTINEL_GRP_773";
+    const RESTRICTED_SENTINEL: &str = "https://restricted.fuzz.invalid/FUZZ_SECRET_774";
+
+    let base_profile: HappRoutingProfile = match decode_routing(
+        &json!({
+            "Name": "FuzzBase",
+            "GlobalProxy": "true",
+            "RouteOrder": "block-proxy-direct",
+            "BlockSites": ["geosite:category-ads-all"],
+            "DirectSites": ["domain:direct.fuzz"],
+            "ProxySites": ["domain:proxy.fuzz"]
+        })
+        .to_string(),
+    )
+    .expect("base routing profile")
+    {
+        RoutingImport::Add { profile, .. } => profile,
+        RoutingImport::Off => unreachable!(),
+    };
+
+    // 1. Fuzz arbitrary rule interleavings + managed lists + formats + normalization:
+    // every accepted Exported output MUST round-trip via decode_routing/merge_managed_routing,
+    // leak ZERO sentinels, and NEVER downgrade a protected target to Proxy or Direct!
+    let mut fuzzer = Fuzzer::new();
+    let rounds = fuzzer.iterations.min(2_000);
+    for round in 0..rounds {
+        let mut profile = base_profile.clone();
+        if fuzzer.below(3) == 0 {
+            profile.block_sites.clear();
+        }
+        if fuzzer.below(3) == 0 {
+            profile.direct_sites.clear();
+        }
+        if fuzzer.below(3) == 0 {
+            profile.proxy_sites.clear();
+        }
+        if fuzzer.below(4) == 0 {
+            profile.global_proxy = false;
+        }
+        if fuzzer.below(5) == 0 {
+            let urls = [
+                "https://geo.example/geoip.dat",
+                "https://u:p@geo.example/geoip.dat",
+                "https://geo.example/geoip.dat?access_token=FUZZ_SECRET_774",
+                "https://restricted.fuzz.invalid:443/%46UZZ_SECRET_774",
+                "file:///etc/passwd",
+                RESTRICTED_SENTINEL,
+                "not-a-url",
+            ];
+            profile.geoip_url = urls[fuzzer.below(urls.len())].to_owned();
+        }
+        let has_managed = fuzzer.below(2) == 0;
+        let mut managed_lists = BTreeMap::new();
+        let mut rules = vec![
+            PolicyRule::Builtin {
+                action: RouteAction::Block,
+            },
+            PolicyRule::Builtin {
+                action: RouteAction::Direct,
+            },
+            PolicyRule::Builtin {
+                action: RouteAction::Proxy,
+            },
+        ];
+        // Shuffle the 3 built-ins.
+        for i in (1..rules.len()).rev() {
+            let j = fuzzer.below(i + 1);
+            rules.swap(i, j);
+        }
+        let mut protected_domains: Vec<String> = Vec::new();
+        let extra = fuzzer.below(6);
+        for k in 0..extra {
+            let domain = format!("domain:fuzz-{round}-{k}.example");
+            let target = match fuzzer.below(6) {
+                0 => PolicyTarget::Block,
+                1 => PolicyTarget::Direct,
+                2 => PolicyTarget::Proxy,
+                3 => {
+                    protected_domains.push(domain.clone());
+                    PolicyTarget::Server {
+                        server: ServerRef {
+                            subscription_id: SUB_SENTINEL.into(),
+                            node_id: NODE_SENTINEL.into(),
+                        },
+                    }
+                }
+                4 => {
+                    protected_domains.push(domain.clone());
+                    PolicyTarget::Group {
+                        group_id: GROUP_SENTINEL.into(),
+                    }
+                }
+                _ => {
+                    protected_domains.push(domain.clone());
+                    PolicyTarget::Unavailable {
+                        reason: UnavailableReason::Missing,
+                    }
+                }
+            };
+            let pos = fuzzer.below(rules.len() + 1);
+            let ips = match fuzzer.below(10) {
+                0 => vec!["!192.0.2.0/24".into()],
+                1 => vec!["!198.51.100.0/24".into()],
+                2 => vec!["!geoip:cn".into()],
+                3 => vec!["!geoip:us".into()],
+                4 => vec!["198.51.100.0/24".into()],
+                _ => vec![],
+            };
+            rules.insert(
+                pos,
+                PolicyRule::Custom {
+                    id: format!("r-{k}"),
+                    domains: vec![domain],
+                    ips,
+                    target,
+                },
+            );
+        }
+        let mut managed_protected = false;
+        let managed_domain = format!("domain:managed-{round}.example");
+        if has_managed {
+            profile.managed_sources.push(ManagedSource {
+                id: "m1".into(),
+                url: if fuzzer.below(6) == 0 {
+                    RESTRICTED_SENTINEL.into()
+                } else {
+                    "https://lists.example/m1.txt".into()
+                },
+                destination: ManagedDestination::Block,
+                match_mode: ManagedMatchMode::Subdomains,
+            });
+            let target = match fuzzer.below(4) {
+                0 => PolicyTarget::Block,
+                1 => PolicyTarget::Direct,
+                2 => {
+                    managed_protected = true;
+                    PolicyTarget::Server {
+                        server: ServerRef {
+                            subscription_id: SUB_SENTINEL.into(),
+                            node_id: NODE_SENTINEL.into(),
+                        },
+                    }
+                }
+                _ => {
+                    managed_protected = true;
+                    PolicyTarget::Group {
+                        group_id: GROUP_SENTINEL.into(),
+                    }
+                }
+            };
+            let pos = fuzzer.below(rules.len() + 1);
+            rules.insert(
+                pos,
+                PolicyRule::Managed {
+                    source_id: "m1".into(),
+                    target,
+                },
+            );
+            managed_lists.insert(
+                "m1".into(),
+                if fuzzer.below(4) == 0 {
+                    ExportManagedListState::Missing
+                } else {
+                    ExportManagedListState::Ready {
+                        domains: vec![managed_domain.clone()],
+                    }
+                },
+            );
+        }
+        let format = if fuzzer.below(2) == 0 {
+            ExportFormat::Json
+        } else {
+            ExportFormat::Base64
+        };
+        let req = ExportRoutingRequest {
+            policy_version: 1,
+            profile: profile.into(),
+            policy: Some(RoutingPolicy {
+                version: 1,
+                rules: rules.clone(),
+            }),
+            managed_lists: managed_lists.clone(),
+            mode: ExportMode::Export,
+            format,
+            accept_loss: true,
+            allow_managed_snapshot: true,
+            hide_url: false,
+            restricted_urls: vec![RESTRICTED_SENTINEL.into()],
+        };
+        let Ok(res) = export_routing_profile(&req) else {
+            continue;
+        };
+        assert_eq!(res.status, ExportStatus::Exported);
+        let payload = res.exported.as_ref().expect("exported payload");
+        let raw_json = match payload.format {
+            ExportFormat::Json => payload.content.clone(),
+            ExportFormat::Base64 => String::from_utf8(
+                STANDARD
+                    .decode(
+                        payload
+                            .content
+                            .strip_prefix("elarni://routing/add/")
+                            .expect("elarni routing prefix"),
+                    )
+                    .expect("valid standard base64"),
+            )
+            .expect("utf8 json"),
+        };
+        let dbg = format!("{req:?} {res:?}");
+        for s in [
+            SUB_SENTINEL,
+            NODE_SENTINEL,
+            GROUP_SENTINEL,
+            RESTRICTED_SENTINEL,
+        ] {
+            assert!(!payload.content.contains(s), "sentinel {s} in wire content");
+            assert!(!raw_json.contains(s), "sentinel {s} in decoded json");
+            assert!(!dbg.contains(s), "sentinel {s} in Debug output");
+        }
+        let RoutingImport::Add {
+            profile: decoded_profile,
+            route_model: decoded_base,
+            ..
+        } = without_system_dns(
+            decode_routing(&payload.content).expect("exported output decodes cleanly"),
+        )
+        .expect("public import filtering succeeds")
+        else {
+            panic!("expected Add");
+        };
+        // Conflicting independently negated CIDRs or GeoIPs must never be merged into one rule.
+        for rule in &decoded_base.rules {
+            let has_neg_cidr_a = rule.ips.iter().any(|ip| ip == "!192.0.2.0/24");
+            let has_neg_cidr_b = rule.ips.iter().any(|ip| ip == "!198.51.100.0/24");
+            assert!(
+                !(has_neg_cidr_a && has_neg_cidr_b),
+                "conflicting negated CIDRs collapsed into one rule: {:?}",
+                rule.ips
+            );
+            let has_neg_geo_cn = rule
+                .ips
+                .iter()
+                .any(|ip| ip == "!geoip:cn" || ip == "geoip:!cn");
+            let has_neg_geo_us = rule
+                .ips
+                .iter()
+                .any(|ip| ip == "!geoip:us" || ip == "geoip:!us");
+            assert!(
+                !(has_neg_geo_cn && has_neg_geo_us),
+                "conflicting negated GeoIPs collapsed into one rule: {:?}",
+                rule.ips
+            );
+        }
+        // Any protected managed list MUST be statically snapshotted into decoded_base (empty
+        // cache), NEVER exported as a remote ManagedSource or accepted when Missing.
+        if managed_protected {
+            assert!(
+                matches!(
+                    managed_lists.get("m1"),
+                    Some(ExportManagedListState::Ready { .. })
+                ),
+                "missing protected managed list must never export"
+            );
+            assert!(
+                !decoded_profile.managed_sources.iter().any(|s| s.id == "m1"),
+                "protected managed list must not remain a remote ManagedSource"
+            );
+            let fresh_winner = decoded_base
+                .rules
+                .iter()
+                .find(|r| r.domains.contains(&managed_domain))
+                .expect("protected managed domain must be present in empty-cache RouteModel");
+            assert_eq!(fresh_winner.action, RouteAction::Block);
+        }
+        let ready: BTreeMap<String, Vec<String>> = managed_lists
+            .iter()
+            .filter_map(|(k, v)| match v {
+                ExportManagedListState::Ready { domains }
+                    if decoded_profile.managed_sources.iter().any(|s| s.id == *k) =>
+                {
+                    Some((k.clone(), domains.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let merged = if decoded_profile.managed_sources.is_empty() {
+            decoded_base
+        } else {
+            merge_managed_routing(&decoded_profile, &ready).expect("managed merge succeeds")
+        };
+        // Every protected custom rule domain MUST match under Block, never Proxy or Direct!
+        for dom in &protected_domains {
+            let winner = merged
+                .rules
+                .iter()
+                .find(|r| r.domains.contains(dom))
+                .expect("protected domain present in exported RouteModel");
+            assert_eq!(
+                winner.action,
+                RouteAction::Block,
+                "protected domain {dom} downgraded to {:?}",
+                winner.action
+            );
+        }
+        // Strict relative-order preservation across every distinct-action rule pair!
+        let mut expected_positions: Vec<(RouteAction, usize)> = Vec::new();
+        for rule in &rules {
+            let (dom, action) = match rule {
+                PolicyRule::Custom {
+                    domains, target, ..
+                } => {
+                    let act = match target {
+                        PolicyTarget::Direct => RouteAction::Direct,
+                        PolicyTarget::Proxy => RouteAction::Proxy,
+                        _ => RouteAction::Block,
+                    };
+                    (&domains[0], act)
+                }
+                PolicyRule::Managed { target, .. }
+                    if matches!(
+                        managed_lists.get("m1"),
+                        Some(ExportManagedListState::Ready { .. })
+                    ) =>
+                {
+                    let act = match target {
+                        PolicyTarget::Direct => RouteAction::Direct,
+                        PolicyTarget::Proxy => RouteAction::Proxy,
+                        _ => RouteAction::Block,
+                    };
+                    (&managed_domain, act)
+                }
+                _ => continue,
+            };
+            let pos = merged
+                .rules
+                .iter()
+                .position(|r| r.domains.contains(dom))
+                .expect("rule domain present in merged RouteModel");
+            assert_eq!(merged.rules[pos].action, action);
+            expected_positions.push((action, pos));
+        }
+        for i in 0..expected_positions.len() {
+            for j in (i + 1)..expected_positions.len() {
+                let (act_i, pos_i) = expected_positions[i];
+                let (act_j, pos_j) = expected_positions[j];
+                if act_i == act_j {
+                    assert!(pos_i <= pos_j, "equal-action rule reordered");
+                } else {
+                    assert!(
+                        pos_i < pos_j,
+                        "distinct-action rule reordered: {act_i:?}@{pos_i} vs {act_j:?}@{pos_j}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Mutation-fuzz raw ExportRoutingRequest JSON (normalization, URL fields, size/shape).
+    let seeds = vec![
+        json!({"policyVersion": 1, "profile": {"Name": "Seed", "GlobalProxy": "true",
+            "Geoipurl": "https://geo.example/geoip.dat", "BlockSites": ["domain:ads.example"]},
+            "mode": "preview"}),
+        json!({"policyVersion": 1, "profile": {"Name": "Seed2", "GlobalProxy": "true",
+            "ManagedSources": [{"id": "l1", "url": "https://lists.example/a.txt", "destination": "block", "matchMode": "subdomains"}]},
+            "managedLists": {"l1": {"state": "ready", "domains": ["domain:a.example"]}},
+            "mode": "export", "format": "base64", "acceptLoss": true, "allowManagedSnapshot": true}),
+    ];
+    let mut keys = BTreeSet::new();
+    seeds.iter().for_each(|s| keys_of(s, &mut keys));
+    let keys: Vec<String> = keys.into_iter().collect();
+    let donors = seeds.clone();
+    let mutate = |f: &mut Fuzzer, s: &Value, _: &[Value]| mutate_json(f, s, &donors, &keys);
+    Fuzzer::new().run("routing_export", seeds, mutate, |val| {
+        let Ok(req) = serde_json::from_value::<ExportRoutingRequest>(val.clone()) else {
+            return false;
+        };
+        if let Ok(res) = export_routing_profile(&req)
+            && let Some(payload) = &res.exported
+        {
+            assert!(
+                decode_routing(&payload.content).is_ok(),
+                "exported payload failed decode_routing"
+            );
+        }
+        true
+    });
+}

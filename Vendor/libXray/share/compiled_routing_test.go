@@ -1,19 +1,26 @@
 package share
 
 import (
+	"bytes"
+	"context"
 	_ "embed"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	dnsapp "github.com/xtls/xray-core/app/dns"
+	appRouter "github.com/xtls/xray-core/app/router"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/platform/filesystem"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/routing"
 	routingsession "github.com/xtls/xray-core/features/routing/session"
@@ -445,4 +452,367 @@ func TestCompiledTunClosesPrivateDNSProbeAtOnce(t *testing.T) {
 func isTimeout(err error) bool {
 	timeout, ok := err.(net.Error)
 	return ok && timeout.Timeout()
+}
+
+// PR 21 (Round 2 Finding 6): Exercises ACTUAL Rust-compiled output (inherited IPv4-only fakedns +
+// queryStrategy UseIP + 2-member select policy group) through a real Xray core instance and live
+// policy group selection switch, verifying the compiled dual-stack v4/v6 FakeDNS pool stays shared.
+func TestCompiledPolicyInheritedDualStackFakeDNSSwitch(t *testing.T) {
+	var all map[string]map[string]any
+	if err := json.Unmarshal(compiledRoutingJSON, &all); err != nil {
+		t.Fatal(err)
+	}
+	bundle := all["policy-fakedns-inherited-dual-stack"]
+	if bundle == nil {
+		t.Fatal("missing policy-fakedns-inherited-dual-stack fixture")
+	}
+	cfg := bundle["config"].(map[string]any)
+	cfg["inbounds"] = []any{}
+	manifestRaw, err := json.Marshal(bundle["manifest"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		Revision uint64 `json:"revision"`
+		BlockTag string `json:"blockTag"`
+		Groups   []struct {
+			BalancerTag string `json:"balancer"`
+			Members     []struct {
+				Tag string `json:"tag"`
+			} `json:"members"`
+		} `json:"groups"`
+	}
+	if err := json.Unmarshal(manifestRaw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.Groups) != 1 || len(manifest.Groups[0].Members) != 2 {
+		t.Fatalf("unexpected compiled policy manifest: %+v", manifest)
+	}
+	group := manifest.Groups[0]
+	memberA := group.Members[0].Tag
+	memberB := group.Members[1].Tag
+
+	instance, stop := startTrafficCore(t, cfg)
+	defer stop()
+
+	r := instance.GetFeature(routing.RouterType()).(*appRouter.Router)
+	if _, err := r.InstallPolicyGroups(appRouter.PolicyConfig{
+		Revision: manifest.Revision,
+		BlockTag: manifest.BlockTag,
+		Groups: []appRouter.PolicyGroupConfig{{
+			Balancer: group.BalancerTag,
+			Member:   memberA,
+			Members:  []string{memberA, memberB},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dnsClient := instance.GetFeature(dns.ClientType()).(dns.ContextClient)
+	fakeEngine := instance.GetFeature((*dns.FakeDNSEngine)(nil)).(dns.FakeDNSEngine)
+
+	pickAndLookup := func(wantMember string) (net.IP, net.IP, uint64) {
+		t.Helper()
+		snap := r.Snapshot()
+		route, err := r.PickRoute(&routingsession.Context{
+			Inbound:  &session.Inbound{Tag: "elarni-tun"},
+			Outbound: &session.Outbound{Target: xnet.TCPDestination(xnet.DomainAddress("app.policy.test"), 443)},
+			Content:  &session.Content{},
+			Pinned:   snap,
+		})
+		if err != nil || route.GetOutboundTag() != wantMember {
+			t.Fatalf("PickRoute(%s) = (%v, %v), want %s", wantMember, route, err, wantMember)
+		}
+		gen, ok := snap.GroupGeneration(group.BalancerTag)
+		if !ok {
+			t.Fatalf("missing generation for %s", group.BalancerTag)
+		}
+		ctx := routing.ContextWithPinned(context.Background(), snap)
+		ctx = routing.ContextWithDNSContext(ctx, routing.DNSContextKey{
+			Owner:           routing.FlowOwnerKey{Role: routing.FlowOwnerPolicyGroup, PolicyGroup: group.BalancerTag},
+			Member:          wantMember,
+			OwnerGeneration: gen,
+		})
+		ips4, _, err := dnsClient.LookupIPContext(ctx, "app.policy.test", dns.IPOption{IPv4Enable: true, IPv6Enable: false, FakeEnable: true})
+		if err != nil || len(ips4) != 1 || ips4[0].To4() == nil {
+			t.Fatalf("compiled FakeDNS v4 lookup under %s = (%v, %v)", wantMember, ips4, err)
+		}
+		ips6, _, err := dnsClient.LookupIPContext(ctx, "app.policy.test", dns.IPOption{IPv4Enable: false, IPv6Enable: true, FakeEnable: true})
+		if err != nil || len(ips6) != 1 || ips6[0].To4() != nil {
+			t.Fatalf("compiled FakeDNS v6 lookup under %s = (%v, %v)", wantMember, ips6, err)
+		}
+		return ips4[0], ips6[0], gen
+	}
+
+	v4A, v6A, genA := pickAndLookup(memberA)
+	if _, err := r.SelectPolicyGroup(group.BalancerTag, memberB); err != nil {
+		t.Fatal(err)
+	}
+	v4B, v6B, genB := pickAndLookup(memberB)
+	if genB <= genA {
+		t.Fatalf("group generation did not advance: %d -> %d", genA, genB)
+	}
+	if !v4A.Equal(v4B) || !v6A.Equal(v6B) {
+		t.Fatalf("compiled dual-stack FakeDNS pool diverged across switch: v4 %v->%v, v6 %v->%v", v4A, v4B, v6A, v6B)
+	}
+	if fakeEngine.GetDomainFromFakeDNS(xnet.IPAddress(v4A)) != "app.policy.test" ||
+		fakeEngine.GetDomainFromFakeDNS(xnet.IPAddress(v6A)) != "app.policy.test" {
+		t.Fatalf("compiled reverse FakeDNS failed for v4=%v v6=%v", v4A, v6A)
+	}
+}
+
+// PR 21 (Round 2 Finding 1): Exercises ACTUAL Rust-compiled inherited-provider configs through
+// Xray's real Router.PickRoute for per-server custom DNS tag, domain-matched skipFallback:true
+// resolver, and array-valued network:["tcp"] provider rule ahead of MATCH,DIRECT.
+func TestCompiledPolicyInheritedDNSPinVariants(t *testing.T) {
+	var all map[string]map[string]any
+	if err := json.Unmarshal(compiledRoutingJSON, &all); err != nil {
+		t.Fatal(err)
+	}
+	variants := all["policy-dns-pin-variants"]
+	if variants == nil {
+		t.Fatal("missing policy-dns-pin-variants fixture")
+	}
+	cases := []struct {
+		name       string
+		inboundTag string
+		resolverIP string
+	}{
+		{"custom-tag", "dns-sec", "192.0.2.54"},
+		{"skip-fallback-domain", "dns-main", "192.0.2.55"},
+		{"network-array-tcp", "dns-main", "192.0.2.53"},
+		{"network-array-comma", "dns-main", "192.0.2.53"},
+		{"domains-plural-restrict", "dns-main", "192.0.2.53"},
+		{"direct-comma-ip", "dns-main", "192.0.2.53"},
+		{"direct-local-os", "dns-main", "192.0.2.53"},
+		{"protected-empty-local-os", "dns-main", "192.0.2.53"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := variants[tc.name].(map[string]any)
+			cfg["inbounds"] = []any{}
+			instance, stop := startTrafficCore(t, cfg)
+			defer stop()
+			r := instance.GetFeature(routing.RouterType()).(routing.Router)
+			route, err := r.PickRoute(&routingsession.Context{
+				Inbound:  &session.Inbound{Tag: tc.inboundTag},
+				Outbound: &session.Outbound{Target: xnet.UDPDestination(xnet.ParseAddress(tc.resolverIP), 53)},
+				Content:  &session.Content{},
+			})
+			if err != nil {
+				t.Fatalf("PickRoute(%s -> %s:53/udp): %v", tc.inboundTag, tc.resolverIP, err)
+			}
+			if got := route.GetOutboundTag(); got != "proxy" {
+				t.Fatalf("%s: UDP/53 resolver route = %q, want %q (must never escape to direct)", tc.name, got, "proxy")
+			}
+		})
+	}
+}
+
+// PR 22: Compares Rust routingCheck policy decisions directly against real Xray Router.PickRoute
+// across geosite, CIDR, IDN/punycode, overlapping equal text with different targets, two groups
+// sharing one active member (plus live switch isolation), missing lists, alternate matches,
+// IPOnDemand uncertainty, unavailable/blocked groups, and fixed server vs provider Default Proxy.
+func TestCompiledPolicyExplainParityAgainstXrayRouter(t *testing.T) {
+	var all map[string]json.RawMessage
+	if err := json.Unmarshal(compiledRoutingJSON, &all); err != nil {
+		t.Fatal(err)
+	}
+	rawBundle := all["policy-explain-parity"]
+	if len(rawBundle) == 0 {
+		t.Fatal("missing policy-explain-parity fixture")
+	}
+	var bundle struct {
+		GeositeBase64 string `json:"geositeBase64"`
+		GeoipBase64   string `json:"geoipBase64"`
+		Main          struct {
+			Config   map[string]any `json:"config"`
+			Manifest struct {
+				Revision uint64 `json:"revision"`
+				BlockTag string `json:"blockTag"`
+				Groups   []struct {
+					Balancer string `json:"balancer"`
+					Members  []struct {
+						Tag string `json:"tag"`
+					} `json:"members"`
+				} `json:"groups"`
+			} `json:"manifest"`
+			MediaBalancer   string `json:"mediaBalancer"`
+			WorkBalancer    string `json:"workBalancer"`
+			BlockedBalancer string `json:"blockedBalancer"`
+			MediaMemberATag string `json:"mediaMemberATag"`
+			SharedMemberTag string `json:"sharedMemberTag"`
+			Cases           []struct {
+				Name             string `json:"name"`
+				XrayTarget       string `json:"xrayTarget"`
+				IsIP             bool   `json:"isIp"`
+				WantTag          string `json:"wantTag"`
+				RuleID           string `json:"ruleId"`
+				Blocked          bool   `json:"blocked"`
+				AlsoMatchCount   int    `json:"alsoMatchCount"`
+				FirstAlsoKind    string `json:"firstAlsoKind"`
+				GroupID          string `json:"groupId"`
+				DefaultProxyKind string `json:"defaultProxyKind"`
+			} `json:"cases"`
+		} `json:"main"`
+		MissingGeoConfig map[string]any `json:"missingGeoConfig"`
+		OnDemand         struct {
+			Config        map[string]any `json:"config"`
+			FixedTag      string         `json:"fixedTag"`
+			RustNote      string         `json:"rustNote"`
+			RustUncertain bool           `json:"rustUncertain"`
+		} `json:"onDemand"`
+	}
+	if err := json.Unmarshal(rawBundle, &bundle); err != nil {
+		t.Fatal(err)
+	}
+
+	geositeBytes, err := base64.StdEncoding.DecodeString(bundle.GeositeBase64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	geoipBytes, err := base64.StdEncoding.DecodeString(bundle.GeoipBase64)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prevReader := filesystem.NewAssetReader
+	filesystem.NewAssetReader = func(name string) (io.ReadCloser, error) {
+		switch name {
+		case "geosite.dat":
+			return filesystem.MemoryAsset{Reader: bytes.NewReader(geositeBytes)}, nil
+		case "geoip.dat":
+			return filesystem.MemoryAsset{Reader: bytes.NewReader(geoipBytes)}, nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+	filesystem.AssetGeneration.Add(1)
+	t.Cleanup(func() {
+		filesystem.NewAssetReader = prevReader
+		filesystem.AssetGeneration.Add(1)
+	})
+
+	// 1. Main compiled policy graph parity.
+	cfg := bundle.Main.Config
+	cfg["inbounds"] = []any{}
+	instance, stop := startTrafficCore(t, cfg)
+	defer stop()
+
+	r := instance.GetFeature(routing.RouterType()).(*appRouter.Router)
+	var groupConfigs []appRouter.PolicyGroupConfig
+	for _, g := range bundle.Main.Manifest.Groups {
+		members := make([]string, len(g.Members))
+		for i, m := range g.Members {
+			members[i] = m.Tag
+		}
+		initial := ""
+		switch g.Balancer {
+		case bundle.Main.MediaBalancer, bundle.Main.WorkBalancer:
+			initial = bundle.Main.SharedMemberTag
+		case bundle.Main.BlockedBalancer:
+			initial = "" // blocked / no available servers -> fail closed to BlockTag
+		}
+		groupConfigs = append(groupConfigs, appRouter.PolicyGroupConfig{
+			Balancer: g.Balancer,
+			Member:   initial,
+			Members:  members,
+		})
+	}
+	if _, err := r.InstallPolicyGroups(appRouter.PolicyConfig{
+		Revision: bundle.Main.Manifest.Revision,
+		BlockTag: bundle.Main.Manifest.BlockTag,
+		Groups:   groupConfigs,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pick := func(inbound string, target string, isIP bool) string {
+		t.Helper()
+		var addr xnet.Address
+		if isIP {
+			addr = xnet.ParseAddress(target)
+		} else {
+			addr = xnet.DomainAddress(target)
+		}
+		route, err := r.PickRoute(&routingsession.Context{
+			Inbound:  &session.Inbound{Tag: inbound},
+			Outbound: &session.Outbound{Target: xnet.TCPDestination(addr, 443)},
+			Content:  &session.Content{},
+			Pinned:   r.Snapshot(),
+		})
+		if err != nil {
+			t.Fatalf("PickRoute(%s, %s): %v", inbound, target, err)
+		}
+		return route.GetOutboundTag()
+	}
+
+	for _, tc := range bundle.Main.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			got := pick("elarni-tun", tc.XrayTarget, tc.IsIP)
+			if got != tc.WantTag {
+				t.Fatalf("%s (%s): Xray picked %q, Rust routingCheck wanted %q (ruleId=%q blocked=%v groupId=%q)",
+					tc.Name, tc.XrayTarget, got, tc.WantTag, tc.RuleID, tc.Blocked, tc.GroupID)
+			}
+		})
+	}
+	// Verify Default Proxy provider routing re-entry distinguishes provider profile from fixed node.
+	if got := pick("elarni-provider", "provider-only.test", false); got != "direct" {
+		t.Fatalf("provider-only.test on elarni-provider = %q, want direct", got)
+	}
+	if got := pick("elarni-provider", "default-proxy.test", false); got != "proxy" {
+		t.Fatalf("default-proxy.test on elarni-provider = %q, want proxy", got)
+	}
+
+	// Verify live group switch on g-media updates youtube.com while leaving g-work on SharedMemberTag.
+	if _, err := r.SelectPolicyGroup(bundle.Main.MediaBalancer, bundle.Main.MediaMemberATag); err != nil {
+		t.Fatal(err)
+	}
+	if got := pick("elarni-tun", "www.youtube.com", false); got != bundle.Main.MediaMemberATag {
+		t.Fatalf("after switch: www.youtube.com = %q, want %q", got, bundle.Main.MediaMemberATag)
+	}
+	if got := pick("elarni-tun", "work-shared.test", false); got != bundle.Main.SharedMemberTag {
+		t.Fatalf("after switch: work-shared.test = %q, want %q (g-work must stay intact)", got, bundle.Main.SharedMemberTag)
+	}
+
+	// 2. Missing geosite list code fails closed in Xray just as Rust reports assets.state=missing.
+	t.Run("missing-geosite-code-refused", func(t *testing.T) {
+		missingCfg := bundle.MissingGeoConfig
+		missingCfg["inbounds"] = []any{}
+		raw, err := json.Marshal(missingCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed conf.Config
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		built, buildErr := parsed.Build()
+		if buildErr == nil {
+			inst, newErr := core.New(built)
+			if newErr == nil {
+				inst.Close()
+				t.Fatal("expected Xray to refuse geosite:nonexistent against test geosite.dat")
+			}
+		}
+	})
+
+	// 3. IPOnDemand uncertainty parity: earlier Direct IP rule supersedes later fixed domain rule
+	// when the name resolves into 198.51.100.0/24, matching Rust note=addressFirst & uncertain=true.
+	t.Run("ip-on-demand-uncertainty", func(t *testing.T) {
+		if bundle.OnDemand.RustNote != "addressFirst" || !bundle.OnDemand.RustUncertain {
+			t.Fatalf("unexpected Rust IPOnDemand verdict: note=%q uncertain=%v",
+				bundle.OnDemand.RustNote, bundle.OnDemand.RustUncertain)
+		}
+		odCfg := bundle.OnDemand.Config
+		odCfg["inbounds"] = []any{}
+		odInst, odStop := startTrafficCore(t, odCfg)
+		defer odStop()
+		odRouter := odInst.GetFeature(routing.RouterType()).(routing.Router)
+		if got := pickCompiledRoute(t, odRouter, "elarni-tun", xnet.DomainAddress("ondemand-hit-ip.test")); got != "elarni-direct" {
+			t.Fatalf("ondemand-hit-ip.test = %q, want elarni-direct (earlier IP rule wins under IPOnDemand)", got)
+		}
+		if got := pickCompiledRoute(t, odRouter, "elarni-tun", xnet.DomainAddress("ondemand-miss-ip.test")); got != bundle.OnDemand.FixedTag {
+			t.Fatalf("ondemand-miss-ip.test = %q, want %q", got, bundle.OnDemand.FixedTag)
+		}
+	})
 }

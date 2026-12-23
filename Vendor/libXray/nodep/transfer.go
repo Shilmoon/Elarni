@@ -59,9 +59,21 @@ func MeasureTransferContext(ctx context.Context, url, proxy string, limits Trans
 // TransferHTTPRequestContext runs one transfer check with the caller's client, such as one that dials through a
 // running core. The client must not follow redirects or reuse connections.
 func TransferHTTPRequestContext(parent context.Context, c *http.Client, url string, limits TransferLimits) TransferResult {
+	return TransferHTTPRequestWithHeaderTimeout(parent, c, url, 0, limits)
+}
+
+// TransferHTTPRequestWithHeaderTimeout runs one transfer check with an optional headerTimeout that
+// bounds only dialing and waiting for HTTP response headers. Once headers arrive, headerTimeout is
+// disarmed and limits.Total and limits.Idle govern the body download independently. Any parent
+// cancellation returns TransferInconclusive rather than TransferStalled, and the idle watchdog
+// goroutine always exits before returning.
+func TransferHTTPRequestWithHeaderTimeout(parent context.Context, c *http.Client, url string, headerTimeout time.Duration, limits TransferLimits) TransferResult {
 	start := time.Now()
 	result := func(verdict string, bytes int64, err error) TransferResult {
 		return TransferResult{Verdict: verdict, Bytes: bytes, Elapsed: time.Since(start).Milliseconds(), Err: err}
+	}
+	if err := parent.Err(); err != nil {
+		return result(TransferInconclusive, 0, err)
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
@@ -71,7 +83,31 @@ func TransferHTTPRequestContext(parent context.Context, c *http.Client, url stri
 	}
 	// A compressed body could end below the threshold; this also keeps Go from decompressing it.
 	req.Header.Set("Accept-Encoding", "identity")
+	var (
+		headersReceived atomic.Bool
+		headerTimer     *time.Timer
+	)
+	if headerTimeout > 0 {
+		headerTimer = time.AfterFunc(headerTimeout, func() {
+			if headersReceived.CompareAndSwap(false, true) {
+				cancel()
+			}
+		})
+	}
 	response, err := c.Do(req)
+	if headerTimer != nil {
+		timedOut := !headersReceived.CompareAndSwap(false, true)
+		headerTimer.Stop()
+		if timedOut {
+			if response != nil {
+				_ = response.Body.Close()
+			}
+			if err == nil {
+				err = context.DeadlineExceeded
+			}
+			return result(TransferInconclusive, 0, err)
+		}
+	}
 	if err != nil {
 		return result(TransferInconclusive, 0, err)
 	}
@@ -91,8 +127,9 @@ func TransferHTTPRequestContext(parent context.Context, c *http.Client, url stri
 	var lastByte, stalledAt atomic.Int64
 	stalledAt.Store(-1)
 	done := make(chan struct{})
-	defer close(done)
+	watchdogDone := make(chan struct{})
 	go func() {
+		defer close(watchdogDone)
 		timer := time.NewTimer(limits.Idle)
 		defer timer.Stop()
 		for {
@@ -113,6 +150,10 @@ func TransferHTTPRequestContext(parent context.Context, c *http.Client, url stri
 			return
 		}
 	}()
+	defer func() {
+		close(done)
+		<-watchdogDone
+	}()
 	var received int64
 	buffer := make([]byte, 32*1024)
 	for received < limits.Pass {
@@ -124,6 +165,10 @@ func TransferHTTPRequestContext(parent context.Context, c *http.Client, url stri
 		if err != nil {
 			if received >= limits.Pass {
 				break
+			}
+			// Parent cancellation (shutdown, network change, caller abort) is never a stall.
+			if parentErr := parent.Err(); parentErr != nil {
+				return result(TransferInconclusive, received, parentErr)
 			}
 			// A stall only when no byte came within the idle limit before the watchdog ended the check:
 			// one read just as it fired leaves the check inconclusive instead.

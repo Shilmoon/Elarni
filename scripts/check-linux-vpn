@@ -5,6 +5,7 @@ import base64
 from contextlib import ExitStack
 import concurrent.futures
 import copy
+import hashlib
 import http.client
 import http.server
 import ipaddress
@@ -22,6 +23,7 @@ import tempfile
 import time
 
 BODY = b'elarni-linux-controlled-response'
+FIXED_BODY = b'elarni-linux-fixed-exit-response'
 # Xray refuses plain VLESS to a public server address, and 192.0.2.0/24 counts as public.
 CLIENT4, PEER4 = '10.212.77.1', '10.212.77.2'
 CLIENT6, PEER6 = 'fd42:726f:7574::1', 'fd42:726f:7574::2'
@@ -105,11 +107,14 @@ class Core:
     def send(self, method, payload):
         self.process.stdin.write(json.dumps({'apiVersion': 1, 'method': method, 'payload': payload})+'\n')
         self.process.stdin.flush()
-    def request(self, method, payload, success=True):
+    def request(self, method, payload, success=True, expected_error=None):
         self.send(method, payload)
         reply = self.replies.get(timeout=55)
         if bool(reply.get('success')) != success:
             raise AssertionError(f'{method}: {reply.get("error", "unexpected success")}; data={reply.get("data")}')
+        if not success and expected_error is not None:
+            err = str(reply.get('error', ''))
+            assert expected_error in err, f'{method}: expected error {expected_error!r}, got {err!r}'
         return reply.get('data') or {}
     def close(self):
         if not self.process.stdin.closed:
@@ -128,7 +133,7 @@ def dns_packet(kind, name='fixture.elarni.test'):
 
 
 def peer_main(core, protocol='vless'):
-    counts = {'directHTTP': 0, 'proxyHTTP': 0, 'directUDP': 0, 'proxyUDP': 0, 'physicalDNS': 0, 'profileDNS': 0, 'directProbe': 0, 'proxyProbe': 0}
+    counts = {'directHTTP': 0, 'proxyHTTP': 0, 'fixedHTTP': 0, 'directUDP': 0, 'proxyUDP': 0, 'physicalDNS': 0, 'profileDNS': 0, 'directProbe': 0, 'proxyProbe': 0}
     # Who asked for what a test marks: the page /seen/<mark> and the name seen-<mark>.<domain>, by
     # the address each request came from.
     seen = {}
@@ -158,6 +163,18 @@ def peer_main(core, protocol='vless'):
             except (BrokenPipeError, ConnectionResetError):
                 pass
         def log_message(self, *_): pass
+    class FixedHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            counts['fixedHTTP'] += 1
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(FIXED_BODY)))
+            self.send_header('X-Elarni-Path', 'fixed')
+            self.end_headers()
+            try:
+                self.wfile.write(FIXED_BODY)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        def log_message(self, *_): pass
     class V6HTTP(http.server.ThreadingHTTPServer):
         address_family = socket.AF_INET6
         def server_bind(self):
@@ -168,6 +185,9 @@ def peer_main(core, protocol='vless'):
         server = cls((address, 18081), Handler)
         servers.append(server)
         threading.Thread(target=server.serve_forever, daemon=True).start()
+    fixed_server = http.server.ThreadingHTTPServer((TARGET4, 18085), FixedHandler)
+    servers.append(fixed_server)
+    threading.Thread(target=fixed_server.serve_forever, daemon=True).start()
     def udp(server):
         while True:
             packet, peer = server.recvfrom(65536)
@@ -243,12 +263,20 @@ def peer_main(core, protocol='vless'):
     upstream.request('runXrayFromJson', {'configJSON': json.dumps({
         'log': {'loglevel': 'debug' if os.environ.get('ELARNI_TRACE') == '1' else 'none'},
         'inbounds': [
-            {'listen': PEER4, 'port': 18080, 'protocol': 'vless',
+            {'tag': 'default-vless', 'listen': PEER4, 'port': 18080, 'protocol': 'vless',
+             'settings': {'decryption': 'none', 'clients': [{'id': USER_ID}]}},
+            {'tag': 'fixed-vless', 'listen': PEER4, 'port': 18084, 'protocol': 'vless',
              'settings': {'decryption': 'none', 'clients': [{'id': USER_ID}]}},
             {'listen': '127.0.0.1', 'port': 18083, 'protocol': 'shadowsocks',
              'settings': {'method': 'aes-256-gcm', 'password': 'elarni-probe-fixture-password', 'network': 'tcp'}},
         ],
-        'outbounds': [{'protocol': 'freedom', 'settings': FIXTURE_FREEDOM}],
+        'outbounds': [
+            {'tag': 'default-freedom', 'protocol': 'freedom', 'settings': FIXTURE_FREEDOM},
+            {'tag': 'fixed-http', 'protocol': 'freedom', 'settings': {'redirect': TARGET4 + ':18085', 'finalRules': FIXTURE_FREEDOM['finalRules']}},
+        ],
+        'routing': {'rules': [
+            {'type': 'field', 'inboundTag': ['fixed-vless'], 'ip': [TARGET4 + '/32'], 'network': 'tcp', 'port': '18081', 'outboundTag': 'fixed-http'},
+        ]},
     })})
     try:
         with ExitStack() as fixtures:
@@ -271,7 +299,8 @@ def peer_main(core, protocol='vless'):
         upstream.close()
 
 
-def check_http(address, expected='proxy', interface=None, allowed=True):
+def check_http(address, expected='proxy', interface=None, allowed=True, expected_body=None):
+    want_body = BODY if expected_body is None else expected_body
     connection = http.client.HTTPConnection(address, 18081, timeout=3)
     if interface:
         family = socket.AF_INET if ':' not in address else socket.AF_INET6
@@ -289,7 +318,7 @@ def check_http(address, expected='proxy', interface=None, allowed=True):
         connection.request('GET', '/fixture')
         response = connection.getresponse()
         assert allowed, 'Physical bypass escaped enforced routes'
-        assert response.status == 200 and response.read() == BODY, 'Incorrect controlled response'
+        assert response.status == 200 and response.read() == want_body, 'Incorrect controlled response'
         assert response.getheader('X-Elarni-Path') == expected, 'Traffic used the wrong path'
     except (OSError, http.client.HTTPException):
         if allowed: raise
@@ -517,10 +546,100 @@ def isolated_main(core, selected, protocol='vless'):
                         {'type':'field','network':'tcp,udp','outboundTag':'direct','ruleTag':'elarni-per-app-other'}]}
             # The router a reload hands its rules to exists only when the configuration has a routing section.
             if case == 'per-app-reload': current['routing'] = {'rules': []}
-            if case=='session-limits':
-                current['stats']={}
-                current['policy']={'levels':{'0':{'connIdle':1}},'system':{'statsInboundUplink':True,'statsInboundDownlink':True}}
-            options = {'configJSON':json.dumps(current),'routePolicy':routes,'reuseSession':True,'streamMetrics':True,'memoryLimitMB':64}
+            policy_caps = {}
+            if case == 'policy-fixed':
+                cap_owner = Core(core); owners.append(cap_owner)
+                try:
+                    policy_caps = cap_owner.request('policyCapabilities', {})
+                finally:
+                    cap_owner.close()
+                assert (
+                    policy_caps.get('manifest') == 1
+                    and policy_caps.get('selection') == 0
+                    and policy_caps.get('reload') == 1
+                    and policy_caps.get('dns') == 1
+                    and policy_caps.get('clashGroupImport') == 0
+                ), 'policy-fixed requires a fixed-only core (manifest=1, selection=0, reload=1, dns=1, clashGroupImport=0): ' + json.dumps(policy_caps)
+                # Unconditionally verify fixed-only builds reject a real group-bearing manifest with policy_runtime_unsupported.
+                grp_cfg = copy.deepcopy(config)
+                g0 = copy.deepcopy(grp_cfg['outbounds'][0]); g0['tag'] = 'elarni-policy-s0'
+                g1 = {'tag': 'elarni-policy-s1', 'protocol': 'vless', 'settings': {'vnext': [{'address': PEER4, 'port': 18084, 'users': [{'id': USER_ID, 'encryption': 'none'}]}]}}
+                grp_cfg['outbounds'].extend([g0, g1, {'tag': 'elarni-policy-block', 'protocol': 'blackhole', 'settings': {'response': {'type': 'none'}}}])
+                grp_cfg['routing'] = {
+                    'balancers': [{'tag': 'elarni-policy-g0', 'selector': ['elarni-exact:elarni-policy-block']}],
+                    'rules': [{'type': 'field', 'ip': [TARGET4 + '/32'], 'balancerTag': 'elarni-policy-g0', 'ruleTag': 'elarni-policy-r0'}],
+                }
+                grp_cfg['elarniPolicy'] = {'version': 1, 'revision': 1, 'blockTag': 'elarni-policy-block'}
+                grp_text = json.dumps(grp_cfg)
+                grp_manifest = {
+                    'version': 1, 'revision': 1,
+                    'configDigest': hashlib.sha256(grp_text.encode('utf-8')).hexdigest(),
+                    'blockTag': 'elarni-policy-block', 'requiresDefaultProxy': True,
+                    'groups': [{'slot': 0, 'balancer': 'elarni-policy-g0', 'strategy': 'select', 'selected': 0,
+                        'members': [{'slot': 0, 'tag': 'elarni-policy-s0', 'prepared': True}, {'slot': 1, 'tag': 'elarni-policy-s1', 'prepared': True}]}],
+                    'rules': [{'slot': 0, 'tags': ['elarni-policy-r0'], 'group': 0}],
+                    'owners': [{'tag': 'elarni-policy-s0', 'group': 0, 'member': 0}, {'tag': 'elarni-policy-s1', 'group': 0, 'member': 1}],
+                }
+                refuse_owner = Core(core); owners.append(refuse_owner)
+                try:
+                    refuse_owner.request('runVPN', {'configJSON': grp_text, 'policyManifest': grp_manifest, 'routePolicy': routes, 'reuseSession': True, 'streamMetrics': True, 'memoryLimitMB': 64},
+                        success=False, expected_error='policy_runtime_unsupported')
+                finally:
+                    refuse_owner.close()
+                cfg = copy.deepcopy(config)
+                # Distinct observable VLESS exit on PEER4:18084 -> FixedHandler (X-Elarni-Path: fixed + FIXED_BODY + counts['fixedHTTP']).
+                fixed_out = {'tag': 'elarni-policy-fixed-a', 'protocol': 'vless', 'settings': {'vnext': [{'address': PEER4, 'port': 18084, 'users': [{'id': USER_ID, 'encryption': 'none'}]}]}}
+                cfg['outbounds'].extend([fixed_out, {'tag': 'elarni-policy-block', 'protocol': 'blackhole', 'settings': {'response': {'type': 'none'}}}])
+                cfg['routing'] = {
+                    'rules': [
+                        {'type': 'field', 'ip': [TARGET4 + '/32'], 'outboundTag': 'elarni-policy-fixed-a', 'ruleTag': 'elarni-policy-r0'},
+                    ],
+                }
+                cfg['elarniPolicy'] = {'version': 1, 'revision': 1, 'blockTag': 'elarni-policy-block'}
+                cfg_text = json.dumps(cfg)
+                fixed_manifest = {
+                    'version': 1, 'revision': 1,
+                    'configDigest': hashlib.sha256(cfg_text.encode('utf-8')).hexdigest(),
+                    'blockTag': 'elarni-policy-block', 'requiresDefaultProxy': True,
+                    'groups': [], 'rules': [], 'owners': [],
+                }
+                options = {'configJSON': cfg_text, 'policyManifest': fixed_manifest, 'routePolicy': routes, 'reuseSession': True, 'streamMetrics': True, 'memoryLimitMB': 64}
+            elif case == 'policy-ipc':
+                def build_policy_bundle(rev):
+                    cfg = copy.deepcopy(config)
+                    m0 = copy.deepcopy(cfg['outbounds'][0]); m0['tag'] = 'elarni-policy-s0'
+                    m1 = copy.deepcopy(cfg['outbounds'][0]); m1['tag'] = 'elarni-policy-s1'
+                    cfg['outbounds'].extend([m0, m1, {'tag': 'elarni-policy-block', 'protocol': 'blackhole', 'settings': {'response': {'type': 'none'}}}])
+                    cfg['routing'] = {
+                        'balancers': [{'tag': 'elarni-policy-g0', 'selector': ['elarni-exact:elarni-policy-block']}],
+                        'rules': [{'type': 'field', 'ip': [TARGET4 + '/32'], 'balancerTag': 'elarni-policy-g0', 'ruleTag': 'elarni-policy-r0'}],
+                    }
+                    cfg['elarniPolicy'] = {'version': 1, 'revision': rev, 'blockTag': 'elarni-policy-block'}
+                    cfg_text = json.dumps(cfg)
+                    manifest = {
+                        'version': 1, 'revision': rev,
+                        'configDigest': hashlib.sha256(cfg_text.encode('utf-8')).hexdigest(),
+                        'blockTag': 'elarni-policy-block', 'requiresDefaultProxy': True,
+                        'groups': [{'slot': 0, 'balancer': 'elarni-policy-g0', 'strategy': 'select', 'selected': 0,
+                            'members': [{'slot': 0, 'tag': 'elarni-policy-s0', 'prepared': True}, {'slot': 1, 'tag': 'elarni-policy-s1', 'prepared': True}]}],
+                        'rules': [{'slot': 0, 'tags': ['elarni-policy-r0'], 'group': 0}],
+                        'owners': [{'tag': 'elarni-policy-s0', 'group': 0, 'member': 0}, {'tag': 'elarni-policy-s1', 'group': 0, 'member': 1}],
+                    }
+                    return cfg_text, manifest
+                policy_cfg_1, policy_manifest_1 = build_policy_bundle(1)
+                # Marker without manifest must fail closed before supervisor/worker start
+                # (use an isolated broker since pre-supervisor refusal exits the process).
+                bad_owner = Core(core); owners.append(bad_owner)
+                try:
+                    bad_owner.request('runVPN', {'configJSON': policy_cfg_1, 'routePolicy': routes, 'reuseSession': True, 'streamMetrics': True, 'memoryLimitMB': 64}, success=False)
+                finally:
+                    bad_owner.close()
+                options = {'configJSON': policy_cfg_1, 'policyManifest': policy_manifest_1, 'routePolicy': routes, 'reuseSession': True, 'streamMetrics': True, 'memoryLimitMB': 64}
+            else:
+                if case=='session-limits':
+                    current['stats']={}
+                    current['policy']={'levels':{'0':{'connIdle':1}},'system':{'statsInboundUplink':True,'statsInboundDownlink':True}}
+                options = {'configJSON':json.dumps(current),'routePolicy':routes,'reuseSession':True,'streamMetrics':True,'memoryLimitMB':64}
             if case=='session-limits': options.update(tcpMaxConnections=1,udpMaxConnections=1)
             if case == 'startup-cancel':
                 owner.send('runVPN', options); owner.close(); wait_clean()
@@ -599,9 +718,10 @@ def isolated_main(core, selected, protocol='vless'):
                 check_limits(owner)
                 owner.close();wait_clean()
                 passed.append(case);print(case+': passed',flush=True);continue
-            for address in (TARGET4, TARGET6):
-                print(case+': testing TCP/UDP '+address,flush=True)
-                check_http(address,expected); check_udp(address,expected)
+            if case != 'policy-fixed':
+                for address in (TARGET4, TARGET6):
+                    print(case+': testing TCP/UDP '+address,flush=True)
+                    check_http(address,expected); check_udp(address,expected)
             if case not in ('exclusions',):
                 before = counts()
                 # A lookup to PEER6 that passed the tunnel by reaches the peer's port 53 and counts as
@@ -665,6 +785,45 @@ def isolated_main(core, selected, protocol='vless'):
                 check_http(TARGET4, 'direct'); check_http(TARGET6, 'direct')
                 owner.request('reloadVPN', options)
                 assert resource_state()['links'] == [ready['adapter']], 'The reload replaced the tunnel'
+                for address in (TARGET4, TARGET6):
+                    check_http(address); check_udp(address)
+            if case == 'policy-fixed':
+                pol_session = ready['session']
+                assert pol_session, 'Missing policy session ID in fixed-only Linux runVPN reply'
+                snap = owner.request('readPolicyGroups', {})
+                assert snap['session'] == pol_session and snap['revision'] == 1 and snap['groups'] == [], json.dumps(snap)
+                # Fixed rule target (TARGET4) MUST hit the distinct fixed exit responder; TARGET6 MUST stay on default proxy.
+                before_fixed = counts()['fixedHTTP']
+                check_http(TARGET4, 'fixed', expected_body=FIXED_BODY)
+                after_fixed = counts()['fixedHTTP']
+                assert after_fixed > before_fixed, 'Fixed rule traffic did not hit the distinct fixed exit responder'
+                check_http(TARGET6, 'proxy', expected_body=BODY)
+                assert counts()['fixedHTTP'] == after_fixed, 'Default proxy traffic leaked into fixed exit responder'
+                check_udp(TARGET4, 'proxy'); check_udp(TARGET6, 'proxy')
+                if policy_caps.get('selection', 0) == 0:
+                    owner.request('selectPolicyMember', {'session': pol_session, 'revision': 1, 'expectedGroupGeneration': 1,
+                        'requestId': 'linux-fixed-denied', 'group': 0, 'member': 0}, success=False, expected_error='policy_runtime_unsupported')
+            if case == 'policy-ipc':
+                pol_session = ready['session']
+                assert pol_session, 'Missing policy session ID in Linux runVPN ready reply'
+                snap = owner.request('readPolicyGroups', {})
+                assert snap['session'] == pol_session and snap['revision'] == 1 and snap['groups'][0]['active'] == 0, json.dumps(snap)
+                gen0 = snap['groups'][0]['generation']
+                sel_payload = {'session': pol_session, 'revision': 1, 'expectedGroupGeneration': gen0, 'requestId': 'linux-ipc-switch-1', 'group': 0, 'member': 1}
+                switched = owner.request('selectPolicyMember', sel_payload)
+                assert switched['groups'][0]['active'] == 1, json.dumps(switched)
+                replayed = owner.request('selectPolicyMember', sel_payload)
+                assert replayed['groups'][0]['active'] == 1, json.dumps(replayed)
+                owner.request('selectPolicyMember', {**sel_payload, 'requestId': 'linux-ipc-stale-1', 'member': 0}, success=False)
+                policy_cfg_2, policy_manifest_2 = build_policy_bundle(2)
+                reloaded = owner.request('reloadVPN', dict(options, configJSON=policy_cfg_2, policyManifest=policy_manifest_2, policySession=pol_session, expectedRevision=1))
+                assert reloaded['revision'] == 2 and reloaded['groups'][0]['active'] == 1 and resource_state()['links'] == [ready['adapter']], json.dumps(reloaded)
+                owner.request('reloadVPN', {'configJSON': json.dumps(config), 'routePolicy': routes, 'reuseSession': True, 'streamMetrics': True, 'memoryLimitMB': 64}, success=False)
+                permit = owner.request('reserveProbeStart', {'session': pol_session,
+                    'target': {'group': 0, 'member': 1}, 'priority': 'normal', 'ttlMs': 10000, 'maxQueueWaitMs': 500})
+                assert permit.get('permitId'), json.dumps(permit)
+                released = owner.request('releaseProbeStart', {'session': pol_session, 'permitId': permit['permitId']})
+                assert released.get('released') is True, json.dumps(released)
                 for address in (TARGET4, TARGET6):
                     check_http(address); check_udp(address)
             if case == 'switch':
@@ -826,7 +985,9 @@ def isolated_main(core, selected, protocol='vless'):
 if __name__ == '__main__':
     from check_report import record_check
     record_check(ROOT)
-    cases=['graceful','reconnect','dns-kept-socket','startup-cancel','include-all','enforcement','exclusions','per-app-path','per-app-name','per-app-folder','per-app-case','per-app-only-selected','per-app-only-other','per-app-only-kept','per-app-reload','switch','session-limits','physical-probes','worker-death','supervisor-death','launcher-death','block-worker-death','block-launcher-death']
+    cases=['graceful','reconnect','dns-kept-socket','startup-cancel','include-all','enforcement','exclusions','per-app-path','per-app-name','per-app-folder','per-app-case','per-app-only-selected','per-app-only-other','per-app-only-kept','per-app-reload','switch','policy-fixed','policy-ipc','session-limits','physical-probes','worker-death','supervisor-death','launcher-death','block-worker-death','block-launcher-death']
+    # A policy case needs a core built for it (docs/TESTING.md), so it runs only when named.
+    ordinary=[case for case in cases if not case.startswith('policy-')]
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--core',type=Path,default=ROOT/'build/linux/x64/release/bundle/elarni-core')
     parser.add_argument('--case',choices=cases,action='append')
@@ -837,7 +998,7 @@ if __name__ == '__main__':
     args=parser.parse_args()
     if args.trace: os.environ['ELARNI_TRACE']='1'
     if args.peer: peer_main(args.core,args.protocol)
-    elif args.isolated: isolated_main(args.core,args.case or cases,args.protocol)
+    elif args.isolated: isolated_main(args.core,args.case or ordinary,args.protocol)
     else:
         if sys.platform!='linux' or os.geteuid()!=0: raise SystemExit('Run with sudo on the disposable Linux test machine.')
         if not args.core.is_file(): raise SystemExit('Build the Linux core first.')

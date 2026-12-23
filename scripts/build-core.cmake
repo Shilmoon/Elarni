@@ -17,9 +17,16 @@ set(arguments build -trimpath)
 if(TAGS)
   list(APPEND arguments "${TAGS}")
 endif()
+set(policy_release "${ELARNI_POLICY_RELEASE}")
+if(NOT policy_release)
+  set(policy_release "$ENV{ELARNI_POLICY_RELEASE}")
+endif()
+if(NOT policy_release MATCHES "^(legacy|fixed|groups)$")
+  set(policy_release "legacy")
+endif()
 execute_process(
   COMMAND "${CMAKE_COMMAND}" -E env ${environment} "${GO}" ${arguments}
-    -ldflags "-X main.shadowquicSHA256=${digest}" -o "${OUTPUT}" ./Vendor/libXray/cmd/elarni-core
+    -ldflags "-X main.shadowquicSHA256=${digest} -X github.com/xtls/libxray.policyReleaseStage=${policy_release}" -o "${OUTPUT}" ./Vendor/libXray/cmd/elarni-core
   WORKING_DIRECTORY "${ROOT}" RESULT_VARIABLE result)
 if(NOT result EQUAL 0)
   message(FATAL_ERROR "elarni-core did not build.")

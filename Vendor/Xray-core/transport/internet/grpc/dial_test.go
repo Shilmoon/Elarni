@@ -2,7 +2,10 @@ package grpc
 
 import (
 	"context"
+	goerrors "errors"
+	gonet "net"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 	"weak"
@@ -75,4 +78,62 @@ func dialWithSession(t *testing.T, config *internet.MemoryStreamConfig) (*grpc.C
 		t.Fatal(err)
 	}
 	return client.ClientConn, weak.Make(values), weak.Make(outbound)
+}
+
+// Regression for PR 17 Round 2 Finding #3: gRPC probe dials must propagate
+// session.ProbeDialObserver and session.IsProbe into the underlying system dialer,
+// issue strictly one physical dial attempt, and never pool the probe client.
+func TestDialgRPCPropagatesProbeDialObserverAndIsProbe(t *testing.T) {
+	ln, err := gonet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().(*gonet.TCPAddr)
+	_ = ln.Close()
+
+	dest := net.TCPDestination(net.IPAddress(addr.IP), net.Port(addr.Port))
+	config := &internet.MemoryStreamConfig{
+		ProtocolName:     protocolName,
+		ProtocolSettings: &Config{ServiceName: "TunService"},
+	}
+
+	var calls atomic.Int32
+	var sawProbe atomic.Bool
+	var sawAddr atomic.Value
+	abortErr := goerrors.New("probe-observer-stop")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ctx = session.ContextWithProbe(ctx)
+	ctx = session.ContextWithProbeDialObserver(ctx, func(obsCtx context.Context, _, resolvedAddr string) error {
+		calls.Add(1)
+		sawProbe.Store(session.IsProbe(obsCtx))
+		sawAddr.Store(resolvedAddr)
+		return abortErr
+	})
+
+	conn, dialErr := Dial(ctx, dest, config)
+	if conn != nil {
+		_ = conn.Close()
+	}
+	if dialErr == nil {
+		t.Fatal("Dial unexpectedly succeeded when observer aborted")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("ProbeDialObserver invocations = %d, want 1", got)
+	}
+	if !sawProbe.Load() {
+		t.Fatal("session.IsProbe was not propagated into gRPC WithContextDialer")
+	}
+	wantAddr := addr.String()
+	if got, _ := sawAddr.Load().(string); got != wantAddr {
+		t.Fatalf("ProbeDialObserver resolvedAddr = %q, want %q", got, wantAddr)
+	}
+
+	globalDialerAccess.Lock()
+	_, pooled := globalDialerMap[dialerConf{dest, config}]
+	globalDialerAccess.Unlock()
+	if pooled {
+		t.Fatal("probe gRPC client must not be cached in globalDialerMap")
+	}
 }

@@ -142,7 +142,12 @@ def check(bundle):
             passed.append('refresh-applies-catalog-changes')
             methods = command('commands')['methods']
             assert {'updateRoutingProfile', 'updateInboundCredentials', 'exportCatalogBackup',
-                    'restoreCatalogBackup', 'exportEvidence', 'systemInfo', 'routeTable', 'readLogs'} <= set(methods)
+                    'restoreCatalogBackup', 'exportEvidence', 'systemInfo', 'routeTable', 'readLogs',
+                    'policyGroups', 'createPolicyGroup', 'updatePolicyGroup', 'deletePolicyGroup',
+                    'selectPolicyMember', 'policyGroupStatus', 'checkPolicyGroup', 'routingPolicy',
+                    'updateRoutingPolicy', 'validateRoutingPolicy', 'routingPolicyImpact',
+                    'confirmRoutingTarget', 'routingOverview', 'routingCheck',
+                    'exportRoutingProfile', 'readConnections'} <= set(methods)
             assert 'setLaunchAtLogin' not in methods  # systemd owns service startup
             node = sources[0]['nodes'][0]['id']
             command('call', 'setNodeFavorite', '-', data=json.dumps({'nodeId': node, 'favorite': True}))
@@ -635,6 +640,110 @@ def check(bundle):
             daemon = start()
             wait_connected(); vpn_traffic()
             passed.append('daemon-crash-cleanup-and-durable-intent-recovery')
+            # PR 35E headless policy routing parity: shortcuts, revision guards, impact, safe export, and connections.
+            assert isinstance(command('connections').get('connections'), list)
+            initial_groups = command('groups', 'list')
+            rev0 = initial_groups['revision']
+            group_status = command('groups', 'status')
+            assert isinstance(group_status.get('groups'), list), group_status
+            url_rejected = command('call', 'checkPolicyGroup', '-', success=False,
+                                   data=json.dumps({'id': 'g-any', 'url': 'https://evil.example/'}))
+            assert url_rejected['error'] == 'policy_invalid', url_rejected
+            profiles_path_rejected = command('call', 'routingProfiles', '-', success=False,
+                                             data=json.dumps({'files': {'sites': '/etc/passwd'}}))
+            assert profiles_path_rejected['error'] == 'invalid_request', profiles_path_rejected
+            policy_profile = profile('Headless policy', '198.18.77.20', [], [])
+            nested_dest_rejected = command('call', 'routingPolicy', '-', success=False,
+                                           data=json.dumps({'id': policy_profile, 'options': {'destination': '/tmp/escape.zip'}}))
+            assert nested_dest_rejected['error'] == 'policy_invalid', nested_dest_rejected
+            missing_rev_policy = command('call', 'updateRoutingPolicy', '-', success=False, data=json.dumps({
+                'id': policy_profile,
+                'policy': {'version': 1, 'rules': [
+                    {'kind': 'builtin', 'action': 'block'},
+                    {'kind': 'builtin', 'action': 'proxy'},
+                    {'kind': 'builtin', 'action': 'direct'},
+                ]},
+            }))
+            assert missing_rev_policy['error'] == 'policy_revision_conflict', missing_rev_policy
+            caps = command('call', 'policyCapabilities')
+            group_payload = {
+                'name': 'Headless group',
+                'strategy': 'select',
+                'expectedRevision': rev0,
+                'members': [
+                    {'id': 'm1', 'server': {'subscriptionId': local, 'nodeId': selected}},
+                    {'id': 'm2', 'server': {'subscriptionId': local, 'nodeId': ruling}},
+                ],
+            }
+            if caps.get('policyGroupsEnabled'):
+                created_group = command('groups', 'create', '-', data=json.dumps(group_payload))
+                group_id = created_group['group']['id']
+                rev1 = created_group['revision']
+                assert command('groups', 'show', group_id)['group']['id'] == group_id
+                stale_group = command('groups', 'update', group_id, '-', success=False,
+                                      data=json.dumps({'name': 'Stale', 'expectedRevision': rev0}))
+                assert stale_group['error'] == 'policy_revision_conflict', stale_group
+                missing_rev_group = command('call', 'updatePolicyGroup', '-', success=False,
+                                            data=json.dumps({'id': group_id, 'name': 'NoRev'}))
+                assert missing_rev_group['error'] == 'policy_revision_conflict', missing_rev_group
+                command('groups', 'update', group_id, '-', data=json.dumps({'name': 'Headless group 2', 'expectedRevision': rev1}))
+                selected_group = command('groups', 'select', group_id, 'm2')
+                assert selected_group['group']['selectedMemberId'] == 'm2', selected_group
+                policy_before = command('routing', 'policy', policy_profile)
+                policy_doc = {
+                    'version': 1,
+                    'rules': [
+                        {'kind': 'builtin', 'action': 'block'},
+                        {'kind': 'custom', 'id': 'r-headless', 'domains': ['domain:headless.example.invalid'],
+                         'ips': [], 'target': {'kind': 'group', 'groupId': group_id}},
+                        {'kind': 'builtin', 'action': 'proxy'},
+                        {'kind': 'builtin', 'action': 'direct'},
+                    ],
+                }
+                command('routing', 'update-policy', policy_profile, '-',
+                        data=json.dumps({'expectedRevision': policy_before['revision'], 'policy': policy_doc}))
+                stale_policy = command('routing', 'update-policy', policy_profile, '-', success=False,
+                                       data=json.dumps({'expectedRevision': policy_before['revision'], 'policy': policy_doc}))
+                assert stale_policy['error'] == 'policy_revision_conflict', stale_policy
+                assert command('routing', 'show', policy_profile)['policyVersion'] == 1
+                assert command('routing', 'validate', policy_profile)['valid'] is True
+                checked = command('routing', 'check', policy_profile, 'headless.example.invalid')
+                assert checked['policyVersion'] == 1 and checked['hit']['ruleId'] == 'r-headless', checked
+                path_rejected = command('call', 'routingCheck', '-', success=False,
+                                        data=json.dumps({'id': policy_profile, 'target': 'headless.example.invalid',
+                                                         'files': {'sites': '/etc/passwd'}}))
+                assert path_rejected['error'] == 'policy_invalid', path_rejected
+                impact = command('routing', 'impact', policy_profile)
+                assert group_id in impact['referencedGroups'], impact
+                in_use = command('groups', 'delete', group_id, success=False)
+                assert in_use['error'] == 'policy_group_in_use' and in_use['impact']['hasImpact'] is True, in_use
+                stale_confirm = command('routing', 'confirm-target', '-', success=False, data=json.dumps({
+                    'locator': {'kind': 'groupMember', 'groupId': group_id, 'memberId': 'm1'},
+                    'candidateServer': {'subscriptionId': local, 'nodeId': selected},
+                    'candidateIdentityDigest': 'a' * 64,
+                    'expectedRevision': 0,
+                    'decision': {'kind': 'acceptCandidate'},
+                }))
+                assert stale_confirm['error'] == 'policy_revision_conflict', stale_confirm
+                export_preview = command('routing', 'export', policy_profile)
+                assert export_preview['status'] == 'consentRequired' and export_preview.get('exported') is None, export_preview
+                export_accepted = command('call', 'exportRoutingProfile', '-',
+                                          data=json.dumps({'id': policy_profile, 'acceptLoss': True}))
+                assert export_accepted['status'] == 'exported' and group_id not in json.dumps(export_accepted['exported']), export_accepted
+                command('call', 'deleteRoutingProfile', '-', data=json.dumps({'id': policy_profile}))
+                command('groups', 'delete', group_id)
+            else:
+                disabled_group = command('groups', 'create', '-', success=False, data=json.dumps(group_payload))
+                assert disabled_group['error'] == 'policy_runtime_unsupported', disabled_group
+                assert command('routing', 'show', policy_profile)['policyVersion'] == 1
+                assert command('routing', 'validate', policy_profile)['valid'] is True
+                path_rejected = command('call', 'routingCheck', '-', success=False,
+                                        data=json.dumps({'id': policy_profile, 'target': 'headless.example.invalid',
+                                                         'files': {'sites': '/etc/passwd'}}))
+                assert path_rejected['error'] == 'policy_invalid', path_rejected
+                assert command('routing', 'export', policy_profile)['status'] == 'exported'
+                command('call', 'deleteRoutingProfile', '-', data=json.dumps({'id': policy_profile}))
+            passed.append('headless-policy-routing-parity')
             command('shutdown')
             # A requested stop exits 0, so systemd's Restart=on-failure leaves it stopped.
             assert daemon.wait(timeout=30) == 0, (root / 'daemon.log').read_text()[-6000:]

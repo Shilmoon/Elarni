@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/binary"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -26,6 +28,11 @@ type TCPNameServer struct {
 	reqID           uint32
 	dial            func(context.Context) (net.Conn, error)
 	clientIP        net.IP
+
+	mu      sync.Mutex
+	closed  bool
+	active  map[net.Conn]struct{}
+	retired retired
 }
 
 // NewTCPNameServer creates DNS over TCP server object for remote resolving.
@@ -45,10 +52,18 @@ func NewTCPNameServer(
 		if err != nil {
 			return nil, err
 		}
+		cc := common.ChainedClosable{}
+		if cw, ok := link.Writer.(common.Closable); ok {
+			cc = append(cc, cw)
+		}
+		if cr, ok := link.Reader.(common.Closable); ok {
+			cc = append(cc, cr)
+		}
 
 		return cnc.NewConnection(
 			cnc.ConnectionInputMulti(link.Writer),
 			cnc.ConnectionOutputMulti(link.Reader),
+			cnc.ConnectionOnClose(cc),
 		), nil
 	}
 
@@ -93,6 +108,59 @@ func baseTCPNameServer(url *url.URL, prefix string, disableCache bool, serveStal
 // Name implements Server.
 func (s *TCPNameServer) Name() string {
 	return s.cacheController.name
+}
+
+func (s *TCPNameServer) trackConn(conn net.Conn) bool {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return false
+	}
+	if s.active == nil {
+		s.active = make(map[net.Conn]struct{})
+	}
+	s.active[conn] = struct{}{}
+	s.mu.Unlock()
+	return true
+}
+
+func (s *TCPNameServer) untrackConn(conn net.Conn) {
+	s.mu.Lock()
+	delete(s.active, conn)
+	s.mu.Unlock()
+}
+
+// retire bounds in-flight TCP connections to grace so stalled sockets close on path or context retirement.
+func (s *TCPNameServer) retire(grace time.Duration) {
+	s.mu.Lock()
+	if s.closed || len(s.active) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	snapshot := make([]net.Conn, 0, len(s.active))
+	for conn := range s.active {
+		snapshot = append(snapshot, conn)
+	}
+	s.mu.Unlock()
+	s.retired.after(grace, func() {
+		for _, conn := range snapshot {
+			_ = conn.Close()
+		}
+	})
+}
+
+// Close implements common.Closable.
+func (s *TCPNameServer) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	active := s.active
+	s.active = nil
+	s.mu.Unlock()
+	s.retired.closeNow()
+	for conn := range active {
+		_ = conn.Close()
+	}
+	return s.cacheController.Close()
 }
 
 // IsDisableCache implements Server.
@@ -168,7 +236,18 @@ func (s *TCPNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- er
 				}
 				return
 			}
+			if !s.trackConn(conn) {
+				_ = conn.Close()
+				if noResponseErrCh != nil {
+					noResponseErrCh <- errors.New("dns client closed")
+				}
+				return
+			}
+			defer s.untrackConn(conn)
 			defer conn.Close()
+			_ = conn.SetDeadline(deadline)
+			stopCancel := context.AfterFunc(dnsCtx, func() { _ = conn.Close() })
+			defer stopCancel()
 			dnsReqBuf := buf.New()
 			err = binary.Write(dnsReqBuf, binary.BigEndian, uint16(b.Len()))
 			if err != nil {

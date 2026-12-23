@@ -17,11 +17,33 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// What a list in a geofile holds.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ListKind {
     Sites,
     Networks,
+}
+
+/// Read status of one geofile asset, without exposing local filesystem paths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GeoFileState {
+    NotProvided,
+    Ready,
+    Missing,
+    Unreadable,
+}
+
+/// Path-free status summary for one geofile asset (safe for FFI responses and cache keys).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoFileStatus {
+    pub kind: ListKind,
+    pub state: GeoFileState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub byte_length: Option<u64>,
 }
 
 /// A geofile the reader refuses: its protobuf is cut short or malformed.
@@ -79,6 +101,7 @@ pub struct GeoIndex {
     pub path: String,
     pub kind: ListKind,
     stamp: Option<Stamp>,
+    content_digest: Option<String>,
     lists: Vec<(String, GeoListInfo)>,
     codes: HashMap<String, usize>,
     attributes: HashMap<String, Vec<GeoAttributeGroup>>,
@@ -91,6 +114,7 @@ impl GeoIndex {
             path: path.to_owned(),
             kind,
             stamp: None,
+            content_digest: None,
             lists: Vec::new(),
             codes: HashMap::new(),
             attributes: HashMap::new(),
@@ -111,6 +135,7 @@ impl GeoIndex {
         let mut attributes = HashMap::new();
         let lists = index_file(bytes, kind, Some(&mut attributes))?;
         let mut index = Self::new(path, kind, Vec::new());
+        index.content_digest = Some(crate::catalog::sha256_hex(bytes));
         for (code, info) in lists {
             index.codes.insert(code.clone(), index.lists.len());
             index.lists.push((code, info));
@@ -122,6 +147,21 @@ impl GeoIndex {
     /// The lists by lowercase code, in file order.
     pub fn lists(&self) -> impl Iterator<Item = (&str, &GeoListInfo)> {
         self.lists.iter().map(|(code, info)| (code.as_str(), info))
+    }
+
+    /// Number of distinct lists indexed in this geofile.
+    pub fn list_count(&self) -> usize {
+        self.lists.len()
+    }
+
+    /// Byte length of the indexed file on disk, when loaded from disk.
+    pub fn byte_length(&self) -> Option<u64> {
+        self.stamp.map(|stamp| stamp.len)
+    }
+
+    /// SHA-256 content digest of the raw geofile bytes, when read from bytes or disk.
+    pub fn content_digest(&self) -> Option<&str> {
+        self.content_digest.as_deref()
     }
 
     /// The list [code] names, whatever its case.
@@ -209,6 +249,7 @@ pub struct SiteEntry {
     pub attributes: Vec<String>,
 }
 
+#[cfg(test)]
 impl SiteEntry {
     pub fn new(kind: SiteMatch, value: &str) -> Self {
         Self {
@@ -286,11 +327,6 @@ pub fn last_address(v6: bool) -> u128 {
 /// The address after [address]; None after the last one.
 pub fn next_address(address: u128, v6: bool) -> Option<u128> {
     (address < last_address(v6)).then(|| address + 1)
-}
-
-/// The address before [address]; None before the first one.
-pub fn previous_address(address: u128) -> Option<u128> {
-    address.checked_sub(1)
 }
 
 /// A network: its address and prefix.
@@ -523,6 +559,7 @@ impl GeoEntries {
 
     /// Whether [address] is in one of the networks. As the core's matcher reads it, an
     /// IPv4-mapped IPv6 address is the IPv4 address it holds.
+    #[cfg(test)]
     pub fn matches_address(&self, address: IpAddr) -> bool {
         self.holds(Addr::unmapped(address))
     }
@@ -627,6 +664,7 @@ impl<'a> Reader<'a> {
 
 /// The lists in a GeoSiteList or GeoIPList [bytes], by lowercase code in file order: code, size,
 /// and a few entries to show (the shortest site names; the first networks).
+#[cfg(test)]
 pub fn index_geodata(
     bytes: &[u8],
     kind: ListKind,
@@ -1025,13 +1063,85 @@ impl GeodataFiles {
     }
 
     /// The paths of the files that stay read, the one used last at the end.
+    #[cfg(test)]
     pub fn cached_files(&self) -> Vec<String> {
         self.lock().iter().map(|file| file.path.clone()).collect()
     }
 
-    /// Forgets every file read.
-    pub fn clear(&self) {
-        self.lock().clear();
+    /// Inspects the geofile at [path] and returns its path-free [`GeoFileStatus`] alongside the
+    /// loaded [`GeoIndex`] when readable.
+    pub fn inspect(
+        &self,
+        path: Option<&str>,
+        kind: ListKind,
+    ) -> (GeoFileStatus, Option<Arc<GeoIndex>>) {
+        let Some(path) = path.filter(|path| !path.is_empty()) else {
+            return (
+                GeoFileStatus {
+                    kind,
+                    state: GeoFileState::NotProvided,
+                    list_count: None,
+                    byte_length: None,
+                },
+                None,
+            );
+        };
+        let metadata = match fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return (
+                    GeoFileStatus {
+                        kind,
+                        state: GeoFileState::Missing,
+                        list_count: None,
+                        byte_length: None,
+                    },
+                    None,
+                );
+            }
+            Err(_) => {
+                return (
+                    GeoFileStatus {
+                        kind,
+                        state: GeoFileState::Unreadable,
+                        list_count: None,
+                        byte_length: None,
+                    },
+                    None,
+                );
+            }
+        };
+        if !metadata.is_file() || metadata.len() > Self::MAX_BYTES {
+            return (
+                GeoFileStatus {
+                    kind,
+                    state: GeoFileState::Unreadable,
+                    list_count: None,
+                    byte_length: None,
+                },
+                None,
+            );
+        }
+        match self.index(path, kind) {
+            Some(index) => (
+                GeoFileStatus {
+                    kind,
+                    state: GeoFileState::Ready,
+                    list_count: Some(index.list_count()),
+                    byte_length: index.byte_length().or(Some(metadata.len())),
+                },
+                Some(index),
+            ),
+            None => (
+                GeoFileStatus {
+                    kind,
+                    state: GeoFileState::Unreadable,
+                    list_count: None,
+                    byte_length: None,
+                },
+                None,
+            ),
+        }
     }
 
     /// The lists in the file at [path], or None when it cannot be read: missing, too large or
@@ -1176,6 +1286,7 @@ pub struct GeodataRequirements {
 
 /// Canonical list name (`geoip:<code>` or `geosite:<code>`, lowercase, without `!` or `@attr`),
 /// or `None` for external, non-list, or empty-code selectors.
+#[cfg(test)]
 pub fn geodata_list(selector: &str) -> Option<String> {
     parse_selector(selector, false).and_then(|(v, ext, _)| (!ext).then_some(v))
 }
@@ -1217,7 +1328,14 @@ fn walk(value: &Value, scope: u8, visit: &mut impl FnMut(&str, bool)) {
         Value::Array(items) => items.iter().for_each(|v| walk(v, scope, visit)),
         Value::Object(map) => map.iter().for_each(|(k, v)| {
             visit(k, scope == 4);
-            let skip = |r: &Value| matches!(r["action"].as_str(), Some("direct" | "block"));
+            let skip = |r: &Value| {
+                matches!(
+                    r["action"]
+                        .as_str()
+                        .or_else(|| r["target"]["kind"].as_str()),
+                    Some("direct" | "block")
+                )
+            };
             match (scope, k.as_str(), v) {
                 (0, "rules", Value::Array(rs)) => rs
                     .iter()

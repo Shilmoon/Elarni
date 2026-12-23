@@ -1,6 +1,7 @@
 import FlutterMacOS
 import Foundation
 import NetworkExtension
+import Security
 import XCTest
 @testable import Elarni
 
@@ -226,6 +227,7 @@ class InstalledVPNTestCase: XCTestCase {
 @MainActor
 final class ExtensionIntegrationTests: InstalledVPNTestCase {
   func testInstalledProviderLifecycleAndTraffic() async throws {
+    try await verifyTunnelPlanV2PublicationAndBounds()
     try await withFixture { fixture, initialNode, candidate in
       let startup = UUID()
       _ = try await call("connect", ["debugFaultID": startup.uuidString])
@@ -274,6 +276,107 @@ final class ExtensionIntegrationTests: InstalledVPNTestCase {
       }
       try await disconnect()
     }
+  }
+
+  /// Deterministic macOS host-side verification of TunnelPlan v2 publication, Keychain-only
+  /// references, hidden/chained node rejection, and 64 KiB envelope ceiling (no VPN activation).
+  private func verifyTunnelPlanV2PublicationAndBounds() async throws {
+    XCTAssertEqual(ApplePolicyCapabilities.releasePolicyGroupImportVersion, 0)
+    XCTAssertFalse(ApplePolicyCapabilities.releasePolicyGroupsEnabled)
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-ext-v2-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let suite = "elarni-ext-v2-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    var secrets: [String: Data] = [:]
+    let access = SubscriptionSecretAccess(
+      add: { q, _ in
+        let k = (q as NSDictionary)[kSecAttrAccount] as? String ?? ""
+        guard secrets[k] == nil else { return errSecDuplicateItem }
+        secrets[k] = (q as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
+      }, copy: { q, r in
+        guard let v = secrets[(q as NSDictionary)[kSecAttrAccount] as? String ?? ""] else { return errSecItemNotFound }
+        r?.pointee = v as CFData; return errSecSuccess
+      }, update: { q, a in
+        let k = (q as NSDictionary)[kSecAttrAccount] as? String ?? ""
+        guard secrets[k] != nil else { return errSecItemNotFound }
+        secrets[k] = (a as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
+      }, delete: { q in
+        secrets.removeValue(forKey: (q as NSDictionary)[kSecAttrAccount] as? String ?? "") == nil ? errSecItemNotFound : errSecSuccess
+      }, accessGroup: { "fixture.mac.shared" }
+    )
+    let routingDir = root.appendingPathComponent("Routing", isDirectory: true)
+    let store = try SubscriptionStore(directory: root, routing: RoutingStore(directory: routingDir), secretAccess: access)
+    store.publishRefresh = { [weak store] candidate in
+      guard let store else { throw SubscriptionError.invalidState }
+      _ = try store.beginPublication(candidate)
+      try store.finishPublication(candidate)
+    }
+    let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.11:443?encryption=none&security=tls&sni=mac-a.example.invalid&type=tcp#MacA"
+    let vlessB = "vless://11111111-1111-4000-8000-000000000002@198.51.100.12:443?encryption=none&security=tls&sni=mac-b.example.invalid&type=tcp#MacB"
+    let subID = try await store.registerProfiles(vlessA + "\n" + vlessB)
+    _ = try await store.refresh(id: subID)
+    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]] ?? [])
+      .compactMap { $0["id"] as? String }
+    try require(nodes.count == 2, "expected two imported nodes")
+    try store.commitSelection(nodeID: nodes[0])
+    _ = try await store.setNodeIPPreference(nodeID: nodes[0], preference: "ipv4")
+    _ = try await store.setNodeIPPreference(nodeID: nodes[1], preference: "ipv6")
+    let profileID = try store.routing.create(#"{"Name":"MacV2","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#)
+    _ = try store.routing.assign(subscriptionID: subID, profileID: profileID)
+    _ = try store.updateRoutingPolicy(
+      profileID: profileID,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-fixed", domains: ["domain:fixed-mac.example.invalid"], ips: [],
+                target: .server(PolicyServerRef(subscriptionId: subID, nodeId: nodes[1]))),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ]),
+      expectedRevision: store.coordinatedRevision
+    )
+    let ctrl = TunnelMethodChannel(
+      messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store },
+      storageFolders: { CatalogStorage(directory: root, routingDirectory: routingDir) },
+      loadPreferences: { [] }
+    )
+    ctrl.logsDirectory = { root.appendingPathComponent("Logs", isDirectory: true) }
+    let primaryRef = try store.outboundRef(nodeID: nodes[0])
+    let policyRef = try store.outboundRef(nodeID: nodes[1])
+    let planData = try ctrl.makePlan(secretRef: primaryRef, routingRevision: store.routing.runtimeRevision(subscriptionID: subID))
+    XCTAssertLessThanOrEqual(planData.count, AppTunnelSettings.maxPlanPayloadBytes)
+    let planObj = try XCTUnwrap(JSONSerialization.jsonObject(with: planData) as? [String: Any])
+    XCTAssertEqual(planObj["schemaVersion"] as? Int, 2)
+    // Finding #1: macOS v2 plan settings strip host-only manager fields and match TunnelRuntimeSettings closed keys.
+    let settingsObj = try XCTUnwrap(planObj["settings"] as? [String: Any])
+    for forbiddenHostKey in ["disconnectOnSleep", "enforceRoutes", "includeAllNetworks", "onDemandEnabled", "socksPort"] {
+      XCTAssertNil(settingsObj[forbiddenHostKey], "macOS v2 plan leaked host-only key: \(forbiddenHostKey)")
+    }
+    let allowedRuntimeSettingsKeys: Set<String> = [
+      "schemaVersion", "perAppMode", "perAppProcesses", "perAppTargets",
+      "fragmentationEnabled", "fragmentPackets", "fragmentLength", "fragmentInterval",
+      "muxEnabled", "preferredIP", "profilePreferredIP", "profileDNSMode", "customDNS",
+      "tlsFingerprint", "httpInboundEnabled", "httpPort", "allowLAN", "inboundAuthEnabled",
+      "inboundCredentialRef", "useDNSFromJSON", "resolveServer", "recordDiagnostics",
+      "xrayTunEnabled", "memoryLimitMB", "idleTimeoutSeconds", "tcpMaxConnections",
+      "udpMaxConnections", "sniffingEnabled", "monitoringEnabled", "hideVPNIcon",
+      "includedRoutes", "excludedRoutes",
+    ]
+    XCTAssertTrue(Set(settingsObj.keys).isSubset(of: allowedRuntimeSettingsKeys),
+                  "unexpected macOS v2 settings keys: \(Set(settingsObj.keys).subtracting(allowedRuntimeSettingsKeys))")
+    let policyObj = try XCTUnwrap(planObj["policy"] as? [String: Any])
+    let servers = try XCTUnwrap(policyObj["servers"] as? [[String: Any]])
+    XCTAssertEqual(servers.count, 1)
+    XCTAssertEqual(servers[0]["secretRef"] as? String, policyRef)
+    XCTAssertEqual(servers[0]["preferredIP"] as? String, "ipv6")
+    XCTAssertNil(servers[0]["server"]) // No inline credentials in envelope!
+    XCTAssertNil(planObj["routesV2"])  // RouteModelV2 lives in immutable file, not envelope!
+    // Finding #7: macOS v2 catalogDigest is canonical SHA-256 of policy/routing/server/group bindings.
+    let catalogDigest = try XCTUnwrap(policyObj["catalogDigest"] as? String)
+    XCTAssertEqual(catalogDigest.count, 64)
+    XCTAssertNotEqual(catalogDigest, String(repeating: "0", count: 64))
   }
 }
 

@@ -3,6 +3,8 @@ package share
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"reflect"
@@ -1003,6 +1005,470 @@ func TestWindowsTunnelOwnsTheRuleSetsItCarries(t *testing.T) {
 		if _, err := WindowsTunnelConfig(fixture(change), "elarni-fixture"); err == nil || err.Error() != "invalid_vpn_config" {
 			t.Errorf("%s: %v, want invalid_vpn_config", name, err)
 		}
+	}
+}
+
+func TestWindowsTunnelConfigPolicyAndElevationInvariants(t *testing.T) {
+	validPolicyFixture := func() map[string]any {
+		return map[string]any{
+			"elarniPolicy": map[string]any{
+				"version":  1,
+				"revision": 7,
+				"blockTag": "elarni-policy-block",
+			},
+			"inbounds": []any{
+				map[string]any{"tag": "elarni-tun", "protocol": "tun", "port": 0, "settings": map[string]any{"name": "elarni-tun", "mtu": 1500}},
+				map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890, "settings": map[string]any{"auth": "noauth", "udp": true}},
+			},
+			"outbounds": []any{
+				map[string]any{"tag": "elarni-proxy", "protocol": "vless", "settings": map[string]any{}},
+				map[string]any{"tag": "elarni-policy-client-a", "protocol": "vless", "settings": map[string]any{}},
+				map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole", "settings": map[string]any{}},
+				map[string]any{
+					"tag":      "elarni-dns",
+					"protocol": "dns",
+					"settings": map[string]any{"address": "1.1.1.1", "port": 53, "network": "tcp", "checkIPv6": true},
+				},
+			},
+			"dns": map[string]any{
+				"tag":            "elarni-dns-client",
+				"servers":        []any{"tcp://1.1.1.1:53"},
+				"useSystemHosts": false,
+			},
+			"routing": map[string]any{
+				"domainStrategy": "IPIfNonMatch",
+				"balancers": []any{
+					map[string]any{
+						"tag":      "elarni-policy-group-0",
+						"selector": []any{"elarni-exact:elarni-policy-block"},
+					},
+				},
+				"rules": []any{
+					map[string]any{
+						"type":        "field",
+						"domain":      []any{"domain:work.example"},
+						"balancerTag": "elarni-policy-group-0",
+						"ruleTag":     "elarni-policy-group-rule-0-domain",
+					},
+				},
+			},
+			"elarniRuleSets": map[string]any{
+				"sets": []any{
+					map[string]any{
+						"name": "elarni-rules-1",
+						"dns": map[string]any{
+							"tag":            "elarni-dns-client",
+							"servers":        []any{"https://9.9.9.9/dns-query"},
+							"useSystemHosts": false,
+						},
+						"routing": map[string]any{
+							"balancers": []any{
+								map[string]any{
+									"tag":      "elarni-policy-group-0",
+									"selector": []any{"elarni-exact:elarni-policy-block"},
+								},
+							},
+							"rules": []any{},
+						},
+					},
+				},
+			},
+		}
+	}
+	encode := func(v map[string]any) []byte {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	// Valid policy-compiled config succeeds and preserves elarniPolicy, managed balancers,
+	// TCP DNS forwarding, checkIPv6, and elarniRuleSets DNS settings.
+	outRaw, err := WindowsTunnelConfig(encode(validPolicyFixture()), "elarni-policy-tun")
+	if err != nil {
+		t.Fatalf("WindowsTunnelConfig rejected valid policy config: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(outRaw, &out); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := out["elarniPolicy"].(map[string]any); !ok {
+		t.Fatalf("elarniPolicy marker lost: %v", out["elarniPolicy"])
+	}
+	obs := out["outbounds"].([]any)
+	winDNS := obs[len(obs)-1].(map[string]any)
+	if winDNS["tag"] != "elarni-windows-dns" {
+		t.Fatalf("last outbound = %v, want elarni-windows-dns", winDNS["tag"])
+	}
+	winDNSSettings := winDNS["settings"].(map[string]any)
+	if winDNSSettings["network"] != "tcp" || winDNSSettings["checkIPv6"] != true || winDNSSettings["address"] != "1.1.1.1" {
+		t.Fatalf("unexpected elarni-windows-dns settings: %v", winDNSSettings)
+	}
+
+	// Forged / malformed policy markers, invalid balancers, spoofed tags, and useSystemHosts != false must be rejected.
+	badCases := map[string]func(cfg map[string]any){
+		"boolean elarniPolicy": func(cfg map[string]any) { cfg["elarniPolicy"] = true },
+		"wrong version":        func(cfg map[string]any) { cfg["elarniPolicy"].(map[string]any)["version"] = 2 },
+		"unknown marker field": func(cfg map[string]any) { cfg["elarniPolicy"].(map[string]any)["extra"] = true },
+		"non-reserved blockTag": func(cfg map[string]any) {
+			cfg["elarniPolicy"].(map[string]any)["blockTag"] = "block"
+		},
+		"blockTag not blackhole": func(cfg map[string]any) {
+			cfg["outbounds"].([]any)[2].(map[string]any)["protocol"] = "freedom"
+		},
+		"missing blockTag outbound": func(cfg map[string]any) {
+			obs := cfg["outbounds"].([]any)
+			cfg["outbounds"] = append(obs[:2], obs[3:]...)
+		},
+		"managed balancer non-block selector": func(cfg map[string]any) {
+			cfg["routing"].(map[string]any)["balancers"].([]any)[0].(map[string]any)["selector"] = []any{"elarni-exact:elarni-policy-client-a"}
+		},
+		"managed balancer fallbackTag": func(cfg map[string]any) {
+			cfg["routing"].(map[string]any)["balancers"].([]any)[0].(map[string]any)["fallbackTag"] = "elarni-proxy"
+		},
+		"rule set managed balancer bad selector": func(cfg map[string]any) {
+			set := cfg["elarniRuleSets"].(map[string]any)["sets"].([]any)[0].(map[string]any)
+			set["routing"].(map[string]any)["balancers"].([]any)[0].(map[string]any)["selector"] = []any{"elarni-proxy"}
+		},
+		"reserved policy tags without elarniPolicy": func(cfg map[string]any) {
+			delete(cfg, "elarniPolicy")
+		},
+		"useSystemHosts true": func(cfg map[string]any) {
+			cfg["dns"].(map[string]any)["useSystemHosts"] = true
+		},
+		"useSystemHosts null": func(cfg map[string]any) {
+			cfg["dns"].(map[string]any)["useSystemHosts"] = nil
+		},
+		"rule targets elarni-windows-dns": func(cfg map[string]any) {
+			r := cfg["routing"].(map[string]any)["rules"].([]any)
+			cfg["routing"].(map[string]any)["rules"] = append(r, map[string]any{"type": "field", "outboundTag": "elarni-windows-dns"})
+		},
+		"forbidden policyManifest": func(cfg map[string]any) {
+			cfg["policyManifest"] = map[string]any{"version": 1}
+		},
+		// Round 1 audit (Finding 4): alternate field casing and missing revision.
+		"missing elarniPolicy revision": func(cfg map[string]any) {
+			delete(cfg["elarniPolicy"].(map[string]any), "revision")
+		},
+		"managed balancer bad selector via alternate casing": func(cfg map[string]any) {
+			delete(cfg["routing"].(map[string]any), "balancers")
+			cfg["routing"].(map[string]any)["Balancers"] = []any{map[string]any{
+				"Tag":      "elarni-policy-group-0",
+				"Selector": []any{"elarni-exact:elarni-policy-client-a"},
+			}}
+		},
+		"rule set managed balancer bad selector via alternate casing": func(cfg map[string]any) {
+			set := cfg["elarniRuleSets"].(map[string]any)["sets"].([]any)[0].(map[string]any)
+			delete(set["routing"].(map[string]any), "balancers")
+			set["routing"].(map[string]any)["Balancers"] = []any{map[string]any{
+				"Tag":      "elarni-policy-group-0",
+				"Selector": []any{"elarni-proxy"},
+			}}
+		},
+		"rule targets elarni-windows-dns via alternate OutboundTag casing": func(cfg map[string]any) {
+			r := cfg["routing"].(map[string]any)["rules"].([]any)
+			cfg["routing"].(map[string]any)["rules"] = append(r, map[string]any{"type": "field", "OutboundTag": "elarni-windows-dns"})
+		},
+		"rule targets elarni-windows-dns-forward via alternate Rules casing": func(cfg map[string]any) {
+			delete(cfg["routing"].(map[string]any), "rules")
+			cfg["routing"].(map[string]any)["Rules"] = []any{map[string]any{"type": "field", "outboundTag": "elarni-windows-dns-forward"}}
+		},
+		// Round 2 audit (Finding 4): ordinary balancers and outbounds must never target reserved Windows DNS helpers.
+		"ordinary balancer exact selector targets elarni-windows-dns-forward": func(cfg map[string]any) {
+			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
+			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
+				"Tag":      "other",
+				"Selector": []any{"elarni-exact:elarni-windows-dns-forward"},
+			})
+			r := cfg["routing"].(map[string]any)["rules"].([]any)
+			cfg["routing"].(map[string]any)["rules"] = append(r, map[string]any{"type": "field", "balancerTag": "other"})
+		},
+		"ordinary balancer exact selector targets elarni-windows-dns": func(cfg map[string]any) {
+			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
+			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
+				"tag":      "other",
+				"selector": []any{"elarni-exact:elarni-windows-dns"},
+			})
+		},
+		"ordinary balancer prefix selector matches elarni-windows-dns": func(cfg map[string]any) {
+			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
+			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
+				"tag":      "other",
+				"selector": []any{"elarni-windows"},
+			})
+		},
+		"ordinary balancer empty prefix selector matches elarni-windows-dns": func(cfg map[string]any) {
+			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
+			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
+				"tag":      "other",
+				"selector": []any{""},
+			})
+		},
+		"ordinary balancer string selector targets elarni-windows-dns-forward": func(cfg map[string]any) {
+			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
+			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
+				"tag":      "other",
+				"selector": "elarni-exact:elarni-windows-dns-forward",
+			})
+		},
+		"ordinary balancer comma-separated string selector targets elarni-windows-dns-forward": func(cfg map[string]any) {
+			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
+			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
+				"tag":      "other",
+				"selector": "unmatched,elarni-exact:elarni-windows-dns-forward",
+			})
+			r := cfg["routing"].(map[string]any)["rules"].([]any)
+			cfg["routing"].(map[string]any)["rules"] = append(r, map[string]any{"type": "field", "balancerTag": "other"})
+		},
+		"ordinary balancer comma-separated trailing empty selector matches elarni-windows-dns": func(cfg map[string]any) {
+			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
+			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
+				"tag":      "other",
+				"selector": "elarni-exact:elarni-proxy,",
+			})
+		},
+		"rule set ordinary balancer comma-separated string selector targets elarni-windows-dns-forward": func(cfg map[string]any) {
+			set := cfg["elarniRuleSets"].(map[string]any)["sets"].([]any)[0].(map[string]any)
+			bals := set["routing"].(map[string]any)["balancers"].([]any)
+			set["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
+				"tag":      "other",
+				"selector": "unmatched,elarni-exact:elarni-windows-dns-forward",
+			})
+		},
+		"ordinary balancer fallbackTag targets elarni-windows-dns-forward": func(cfg map[string]any) {
+			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
+			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
+				"tag":         "other",
+				"selector":    []any{"elarni-exact:elarni-proxy"},
+				"fallbackTag": "elarni-windows-dns-forward",
+			})
+		},
+		"rule set ordinary balancer targets elarni-windows-dns-forward": func(cfg map[string]any) {
+			set := cfg["elarniRuleSets"].(map[string]any)["sets"].([]any)[0].(map[string]any)
+			bals := set["routing"].(map[string]any)["balancers"].([]any)
+			set["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
+				"tag":      "other",
+				"selector": []any{"elarni-exact:elarni-windows-dns-forward"},
+			})
+		},
+		"outbound dialerProxy targets elarni-windows-dns-forward": func(cfg map[string]any) {
+			obs := cfg["outbounds"].([]any)
+			obs[0].(map[string]any)["streamSettings"] = map[string]any{
+				"sockopt": map[string]any{"dialerProxy": "elarni-windows-dns-forward"},
+			}
+		},
+		"outbound proxySettings.tag targets elarni-windows-dns": func(cfg map[string]any) {
+			obs := cfg["outbounds"].([]any)
+			obs[0].(map[string]any)["proxySettings"] = map[string]any{
+				"tag": "elarni-windows-dns",
+			}
+		},
+	}
+	for name, mutate := range badCases {
+		cfg := validPolicyFixture()
+		mutate(cfg)
+		if _, err := WindowsTunnelConfig(encode(cfg), "elarni-policy-tun"); err == nil || err.Error() != "invalid_vpn_config" {
+			t.Errorf("%s: got err=%v, want invalid_vpn_config", name, err)
+		}
+	}
+
+	// Non-policy config (no elarniPolicy) must ALSO reject ordinary balancers targeting reserved Windows DNS tags.
+	t.Run("non-policy ordinary balancer targets elarni-windows-dns-forward", func(t *testing.T) {
+		nonPolicy := map[string]any{
+			"inbounds": []any{
+				map[string]any{"tag": "elarni-tun", "protocol": "tun", "port": 0},
+				map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890},
+			},
+			"outbounds": []any{
+				map[string]any{"tag": "elarni-proxy", "protocol": "vless", "settings": map[string]any{"address": "198.51.100.1", "port": 443, "id": "00000000-0000-4000-8000-000000000001"}},
+				map[string]any{"tag": "elarni-direct", "protocol": "freedom"},
+			},
+			"dns": map[string]any{"tag": "elarni-dns-client", "useSystemHosts": false, "servers": []any{"192.0.2.53"}},
+			"routing": map[string]any{
+				"balancers": []any{map[string]any{"Tag": "other", "Selector": []any{"elarni-exact:elarni-windows-dns-forward"}}},
+				"rules":     []any{map[string]any{"type": "field", "balancerTag": "other"}},
+			},
+		}
+		if _, err := WindowsTunnelConfig(encode(nonPolicy), "elarni-nonpolicy-tun"); err == nil || err.Error() != "invalid_vpn_config" {
+			t.Fatalf("non-policy reserved-DNS balancer: got err=%v, want invalid_vpn_config", err)
+		}
+	})
+
+	// Round 1 audit (Finding 3): named-DoH-only config must never invent 1.1.1.1:53 in
+	// WindowsTunnelConfig (main outbound or elarniRuleSets); non-A/AAAA (TXT/HTTPS/SVCB) return empty.
+	t.Run("named DoH never invents 1.1.1.1:53 and returns TXT empty", func(t *testing.T) {
+		cfg := validPolicyFixture()
+		cfg["dns"].(map[string]any)["servers"] = []any{"https://dns.example/dns-query"}
+		set := cfg["elarniRuleSets"].(map[string]any)["sets"].([]any)[0].(map[string]any)
+		set["dns"].(map[string]any)["servers"] = []any{"https://dns.example/dns-query"}
+		rawNamed, err := WindowsTunnelConfig(encode(cfg), "elarni-policy-tun")
+		if err != nil {
+			t.Fatalf("WindowsTunnelConfig rejected named-DoH policy config: %v", err)
+		}
+		var outNamed map[string]any
+		if err := json.Unmarshal(rawNamed, &outNamed); err != nil {
+			t.Fatal(err)
+		}
+		obsNamed := outNamed["outbounds"].([]any)
+		winDNSNamed := obsNamed[len(obsNamed)-1].(map[string]any)["settings"].(map[string]any)
+		if _, hasAddr := winDNSNamed["address"]; hasAddr {
+			t.Fatalf("named DoH invented forwarding address: %v", winDNSNamed)
+		}
+		wantRules := []any{
+			map[string]any{"action": "hijack", "qType": "1,28"},
+			map[string]any{"action": "return"},
+		}
+		if !reflect.DeepEqual(winDNSNamed["rules"], wantRules) {
+			t.Fatalf("named DoH elarni-windows-dns rules = %v, want %v", winDNSNamed["rules"], wantRules)
+		}
+		setNamed := outNamed["elarniRuleSets"].(map[string]any)["sets"].([]any)[0].(map[string]any)
+		setWinDNS := setNamed["dnsOutbounds"].(map[string]any)["elarni-windows-dns"].(map[string]any)
+		if _, hasAddr := setWinDNS["address"]; hasAddr || !reflect.DeepEqual(setWinDNS["rules"], wantRules) {
+			t.Fatalf("named DoH ruleSet elarni-windows-dns = %v, want no address and return rules", setWinDNS)
+		}
+
+		// Start a real Xray core with the resulting elarni-windows-dns settings and verify TXT
+		// returns empty NOERROR without attempting any upstream dial to 1.1.1.1:53.
+		tunPort := trafficPort(t)
+		socksPort := trafficPort(t)
+		liveCfg := map[string]any{
+			"log": map[string]any{"loglevel": "none"},
+			"inbounds": []any{
+				map[string]any{
+					"tag":      "elarni-tun",
+					"protocol": "dokodemo-door",
+					"listen":   "127.0.0.1",
+					"port":     tunPort,
+					"settings": map[string]any{"address": TunDNS4, "port": 53, "network": "udp"},
+				},
+				map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": socksPort},
+			},
+			"outbounds": []any{
+				map[string]any{"tag": "elarni-block", "protocol": "blackhole"},
+				map[string]any{"tag": "elarni-windows-dns-forward", "protocol": "loopback", "settings": map[string]any{"inboundTag": "elarni-dns-client"}},
+				map[string]any{
+					"tag":            "elarni-windows-dns",
+					"protocol":       "dns",
+					"streamSettings": map[string]any{"sockopt": map[string]any{"dialerProxy": "elarni-windows-dns-forward"}},
+					"settings":       winDNSNamed,
+				},
+			},
+			"dns": map[string]any{
+				"tag":            "elarni-dns-client",
+				"useSystemHosts": false,
+				"servers":        []any{"https://dns.example/dns-query"},
+			},
+			"routing": map[string]any{
+				"rules": []any{
+					map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "port": "53", "network": "tcp,udp", "outboundTag": "elarni-windows-dns"},
+				},
+			},
+		}
+		_, stop := startTrafficCore(t, liveCfg)
+		defer stop()
+		conn, err := net.Dial("udp", net.JoinHostPort("127.0.0.1", strconv.Itoa(tunPort)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		q := dnsmessage.Message{
+			Header:    dnsmessage.Header{ID: 77, RecursionDesired: true},
+			Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName("named-doh.example."), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET}},
+		}
+		pkt, err := q.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write(pkt); err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 2048)
+		n, err := conn.Read(buf)
+		if err != nil {
+			t.Fatalf("TXT over named-DoH-only WindowsTunnelConfig failed: %v", err)
+		}
+		var ans dnsmessage.Message
+		if err := ans.Unpack(buf[:n]); err != nil {
+			t.Fatal(err)
+		}
+		if ans.ID != 77 || ans.RCode != dnsmessage.RCodeSuccess || len(ans.Answers) != 0 {
+			t.Fatalf("TXT reply = id %d rcode %v answers %d, want empty NOERROR", ans.ID, ans.RCode, len(ans.Answers))
+		}
+	})
+}
+
+func TestWindowsTunnelConfigPostTunDNSBudgetRecheck(t *testing.T) {
+	makeCfg := func(outboundCount int, withPolicy bool, extraPad int) []byte {
+		outbounds := make([]any, 0, outboundCount)
+		for i := range outboundCount {
+			tag := fmt.Sprintf("out-%d", i)
+			if withPolicy && i == 0 {
+				tag = "elarni-policy-block"
+			}
+			outbounds = append(outbounds, map[string]any{
+				"tag":      tag,
+				"protocol": "blackhole",
+			})
+		}
+		cfg := map[string]any{
+			"inbounds": []any{
+				map[string]any{"protocol": "tun", "settings": map[string]any{}},
+				map[string]any{"protocol": "socks", "listen": "127.0.0.1", "port": float64(10890)},
+			},
+			"outbounds": outbounds,
+		}
+		if withPolicy {
+			cfg["elarniPolicy"] = map[string]any{"version": 1, "revision": 1, "blockTag": "elarni-policy-block"}
+		}
+		if extraPad > 0 {
+			ruleTag := "out-0"
+			if withPolicy {
+				ruleTag = "elarni-policy-block"
+			}
+			cfg["routing"] = map[string]any{
+				"rules": []any{
+					map[string]any{"type": "field", "domain": []any{strings.Repeat("a", extraPad)}, "outboundTag": ruleTag},
+				},
+			}
+		}
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	// 1022 caller outbounds + 2 inserted TUN DNS outbounds == MaxTunnelOutbounds (1024): allowed.
+	if _, err := WindowsTunnelConfig(makeCfg(MaxTunnelOutbounds-2, true, 0), "elarni-fixture"); err != nil {
+		t.Fatalf("1022 outbounds + 2 TUN DNS rejected: %v", err)
+	}
+	// 1023 caller outbounds + 2 inserted TUN DNS outbounds == 1025 > 1024: policy_budget_exceeded.
+	if _, err := WindowsTunnelConfig(makeCfg(MaxTunnelOutbounds-1, true, 0), "elarni-fixture"); !errors.Is(err, ErrTunnelBudgetExceeded) {
+		t.Fatalf("policy 1023 outbounds err = %v, want ErrTunnelBudgetExceeded", err)
+	}
+	// An ordinary config is held to the cap as it comes, not with the TUN's DNS in it.
+	if _, err := WindowsTunnelConfig(makeCfg(MaxTunnelOutbounds, false, 0), "elarni-fixture"); err != nil {
+		t.Fatalf("ordinary 1024 outbounds rejected: %v", err)
+	}
+	if _, err := WindowsTunnelConfig(makeCfg(MaxTunnelOutbounds+1, false, 0), "elarni-fixture"); err == nil || err.Error() != "invalid_vpn_config" {
+		t.Fatalf("ordinary 1025 outbounds err = %v, want invalid_vpn_config", err)
+	}
+	// Serialized size under 8 MiB before TUN DNS insertion that crosses MaxTunnelConfigBytes
+	// after TUN DNS helper insertion fails closed with ErrTunnelBudgetExceeded; an ordinary config may cross it.
+	policyNearCap := makeCfg(2, true, MaxTunnelConfigBytes-512)
+	if len(policyNearCap) > MaxTunnelConfigBytes {
+		t.Fatalf("test fixture already exceeds MaxTunnelConfigBytes before TUN insertion: %d", len(policyNearCap))
+	}
+	if _, err := WindowsTunnelConfig(policyNearCap, "elarni-fixture"); !errors.Is(err, ErrTunnelBudgetExceeded) {
+		t.Fatalf("policy oversized post-TUN-DNS err = %v, want ErrTunnelBudgetExceeded", err)
+	}
+	legacyNearCap := makeCfg(2, false, MaxTunnelConfigBytes-512)
+	if len(legacyNearCap) > MaxTunnelConfigBytes {
+		t.Fatalf("legacy fixture already exceeds MaxTunnelConfigBytes before TUN insertion: %d", len(legacyNearCap))
+	}
+	if _, err := WindowsTunnelConfig(legacyNearCap, "elarni-fixture"); err != nil {
+		t.Fatalf("ordinary config near the cap rejected: %v", err)
 	}
 }
 

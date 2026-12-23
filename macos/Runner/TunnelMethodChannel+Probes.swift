@@ -100,7 +100,7 @@ extension TunnelMethodChannel {
         if CoreRestartBudget.bridgeLost(before) { throw AutomationFailure.providerFailure }
         guard before["resourceRecoveryRequired"] as? Bool != true else { throw AutomationFailure.quarantine }
         guard before["state"] as? String == "connected",
-              before["configurationDigest"] as? String == Data(SHA256.hash(data: plan)).base64EncodedString(),
+              providerMatchesPlan(before["configurationDigest"] as? String, plan: plan),
               let generation = before["generation"] as? UInt64,
               let instance = before["instanceID"] as? String, !instance.isEmpty else {
           throw AutomationFailure.providerFailure
@@ -363,14 +363,18 @@ extension TunnelMethodChannel {
   }
 
   /// The `directSources` request for the selected server, nil without one: the preview's payload under the saved
-  /// settings and the routing of its subscription, with the per-app targets and UDP socket flows the extension
-  /// adds (compileUnchecked, TunnelRuntimeSettings.compilerPerAppTargets), and that routing's geofiles.
+  /// settings and the routing of its subscription, with the per-app targets, UDP socket flows, Standard vs Strict
+  /// kill-switch DNS context, and v2 policy routing (`routesV2`, `policyRouting`, `failoverCandidates`, `liveState`)
+  /// when policy routing is active — for both PacketTunnel (`nativeTun2Proxy`) and macOS `xrayTun`.
   func directSourcesRequest(store: SubscriptionStore) throws -> [String: Any]? {
     guard let nodeID = store.selectedNodeID() else { return nil }
     let subscription = try store.subscriptionID(nodeID: nodeID)
+    let secretRef = try store.outboundRef(nodeID: nodeID)
+    let format = try store.outboundFormat(secretRef: secretRef)
+    let baseSettings = settingsStore.current
     var (_, payload, settings) = try Self.tunnelCompilePayload(outbound: store.outbound(nodeID: nodeID),
       routes: store.routing.previewRoutes(subscriptionID: subscription), preference: store.ipPreference(nodeID: nodeID),
-      settings: settingsStore.current, credentials: store.inboundCredentials)
+      settings: baseSettings, credentials: store.inboundCredentials)
     var runtime = payload["runtime"] as? [String: Any] ?? [:]
     let targets = try connectionPlanSettings(settings, store: store)["perAppTargets"] as? [String: String] ?? [:]
     let perApp = try targets.sorted { $0.key < $1.key }.map { process, target -> [String: Any] in
@@ -383,7 +387,31 @@ extension TunnelMethodChannel {
     }
     if !perApp.isEmpty { runtime["perAppTargets"] = perApp }
     if !settings.xrayTunEnabled { runtime["udpSocketFlows"] = true }
+    let core = AutomationConfiguration.core(
+      automationConfiguration,
+      group: store.providerGroup(nodeID: nodeID)
+    )
+    let failover = format == "xrayProfile" ? coreFailover(
+      nodeID: nodeID,
+      routingRevision: try? store.routing.runtimeRevision(subscriptionID: subscription),
+      store: store,
+      automation: core.configuration,
+      edited: false,
+      reserve: core.reserve,
+      settings: baseSettings
+    ) : nil
     payload["runtime"] = runtime
+    payload["policyVersion"] = 1
+    payload["strictKillSwitch"] = baseSettings.includeAllNetworks
+    payload["systemDnsUnavailable"] = baseSettings.includeAllNetworks
+    if let policy = try policyPlan(nodeID: nodeID, failover: failover, store: store) {
+      payload = policy.request(payload)
+      if !policy.backups.isEmpty, var runtime = payload["runtime"] as? [String: Any] {
+        runtime["failoverCandidates"] = policy.backups.map(\.candidate)
+        payload["runtime"] = runtime
+      }
+      if !policyRepairStatus.runningSnapshotDiverged { payload["liveState"] = policy.liveState(livePolicy.snapshot) }
+    }
     payload["files"] = store.routing.geoFiles(subscriptionID: subscription)
     return payload
   }
@@ -399,8 +427,11 @@ extension TunnelMethodChannel {
     let key = Data(SHA256.hash(data: body))
     if let kept = directSourcesAnswer, kept.key == key { return kept.answer }
     directSourcesRequests += 1
-    // As decodeDirectSources (lib/routing_explain.dart) reads it: another schema or an unknown certainty is not known.
+    let requiresV2 = (request["policyVersion"] as? Int) == 1
+    // As decodeDirectSources (lib/routing_explain.dart) reads it: another schema, missing policyVersion marker
+    // when v2 was requested, or an unknown certainty is not known.
     guard let answer = await directSourcesDomain(request), answer["schemaVersion"] as? Int == 1,
+          (!requiresV2 || answer["policyVersion"] as? Int == 1),
           let sources = answer["sources"] as? [[String: Any]],
           sources.allSatisfy({ ["certain", "possible"].contains($0["certainty"] as? String) }) else { return nil }
     directSourcesAnswer = (key, answer)
@@ -474,8 +505,15 @@ extension TunnelMethodChannel {
   nonisolated private static func decodeCoreResponse(_ data: Data, method: String, probeConfiguration: [String: Any]?) throws -> [String: Any] {
     guard let response = try JSONSerialization.jsonObject(
       with: data
-    ) as? [String: Any],
-          var result = response["data"] as? [String: Any] else {
+    ) as? [String: Any] else {
+      throw RunnerTunnelError.pingFailure
+    }
+    // A backup that does not open or gets no usable password says so; it was "operation failed".
+    if method != "ping", response["success"] as? Bool != true,
+       case SubscriptionError.fetchClass(let code) = SubscriptionFeedFetcher.error(from: response) {
+      throw SubscriptionError.fetchClass(code)
+    }
+    guard var result = response["data"] as? [String: Any] else {
       throw RunnerTunnelError.pingFailure
     }
     if method == "ping", let probeConfiguration,

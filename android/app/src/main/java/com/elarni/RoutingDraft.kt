@@ -281,7 +281,11 @@ data class RoutingDraftNormalizeResult(
     val proxyFallback: Boolean?,
 )
 
-/** One decoded change item from Rust `routingDraft` `op: "describe"`. */
+/** What the editor compares: a profile and, once it has one, its policy. */
+data class RoutingDraftState(val profile: JSONObject, val policy: JSONObject? = null)
+
+/** One decoded change item from Rust `routingDraft` `op: "describe"`. [from] and [to] name what the profile itself can
+ *  say; [fromTarget] and [toTarget] are the server or group behind them. */
 data class RoutingDraftChange(
     val id: String,
     val sign: Char,
@@ -292,6 +296,9 @@ data class RoutingDraftChange(
     val host: String? = null,
     val from: String? = null,
     val to: String? = null,
+    val fromTarget: PolicyDestination? = null,
+    val toTarget: PolicyDestination? = null,
+    val matchers: List<String> = emptyList(),
     val orderHosts: List<String> = emptyList(),
     val order: List<PathAction> = emptyList(),
     val proxy: Boolean = false,
@@ -318,21 +325,27 @@ object RoutingDraftDomain {
         val hasMore: Boolean,
     )
 
+    /** The request for [op] over both sides; a side without a policy names none. */
+    private fun pair(op: String, before: RoutingDraftState, after: RoutingDraftState) =
+        obj("op" to op, "before" to before.profile, "after" to after.profile).apply {
+            before.policy?.let { put("beforePolicy", it) }
+            after.policy?.let { put("afterPolicy", it) }
+        }
+
     fun describe(
-        before: JSONObject,
-        after: JSONObject,
+        before: RoutingDraftState,
+        after: RoutingDraftState,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
     ): List<RoutingDraftChange> = try {
-        val response = domain("routingDraft", obj("op" to "describe", "before" to before, "after" to after))
-        decodeDescribe(response)
+        decodeDescribe(domain("routingDraft", pair("describe", before, after)))
     } catch (error: AppFailure) {
         if (error.code != "response_too_large") throw error
         describePaged(before, after, domain)
     }
 
     private fun describePaged(
-        before: JSONObject,
-        after: JSONObject,
+        before: RoutingDraftState,
+        after: RoutingDraftState,
         domain: (String, JSONObject) -> JSONObject,
     ): List<RoutingDraftChange> {
         val changes = mutableListOf<RoutingDraftChange>()
@@ -341,16 +354,7 @@ object RoutingDraftDomain {
         while (true) {
             val page = try {
                 decodeDescribePage(
-                    domain(
-                        "routingDraft",
-                        obj(
-                            "op" to "describe",
-                            "before" to before,
-                            "after" to after,
-                            "offset" to offset,
-                            "limit" to limit,
-                        ),
-                    ),
+                    domain("routingDraft", pair("describe", before, after).put("offset", offset).put("limit", limit)),
                 )
             } catch (error: AppFailure) {
                 if (error.code == "response_too_large" && limit > 1) {
@@ -368,17 +372,11 @@ object RoutingDraftDomain {
     }
 
     fun undo(
-        before: JSONObject,
-        after: JSONObject,
+        before: RoutingDraftState,
+        after: RoutingDraftState,
         changeId: String,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
-    ): JSONObject {
-        val response = domain(
-            "routingDraft",
-            obj("op" to "undo", "before" to before, "after" to after, "changeId" to changeId),
-        )
-        return decodeUndo(response)
-    }
+    ): RoutingDraftState = decodeUndo(domain("routingDraft", pair("undo", before, after).put("changeId", changeId)))
 
     fun matchPending(
         previous: List<PendingResolverRow>,
@@ -421,9 +419,12 @@ object RoutingDraftDomain {
         DescribePage(changes, total, hasMore)
     }
 
-    internal fun decodeUndo(response: JSONObject): JSONObject = strictReply {
+    internal fun decodeUndo(response: JSONObject): RoutingDraftState = strictReply {
         response.requireSchemaV1()
-        response.strictObject("profile").copy()
+        RoutingDraftState(
+            response.strictObject("profile").copy(),
+            if (response.isNull("policy")) null else response.strictObject("policy").copy(),
+        )
     }
 
     internal fun decodeMatchPending(response: JSONObject, previousSize: Int): List<Int?> = strictReply {
@@ -473,6 +474,7 @@ object RoutingDraftDomain {
                 sourceId = item.strictString("sourceId"),
                 host = item.strictString("host"),
                 to = strictIn(item.strictString("to"), destinations),
+                toTarget = strictTarget(item, "toTarget"),
             )
             "sourceMoved" -> RoutingDraftChange(
                 id = id, sign = sign, kind = kind,
@@ -480,6 +482,8 @@ object RoutingDraftDomain {
                 host = item.strictString("host"),
                 from = strictIn(item.strictString("from"), destinations),
                 to = strictIn(item.strictString("to"), destinations),
+                fromTarget = strictTarget(item, "fromTarget"),
+                toTarget = strictTarget(item, "toTarget"),
             )
             "sourceEdited" -> RoutingDraftChange(
                 id = id, sign = sign, kind = kind,
@@ -491,11 +495,21 @@ object RoutingDraftDomain {
                 sourceId = item.strictString("sourceId"),
                 host = item.strictString("host"),
                 from = strictIn(item.strictString("from"), destinations),
+                fromTarget = strictTarget(item, "fromTarget"),
             )
             "managedSourcesOrder" -> RoutingDraftChange(
                 id = id, sign = sign, kind = kind,
                 orderHosts = item.strictArray("orderHosts").strictStrings(),
             )
+            "customAdded", "customMoved", "customEdited", "customRemoved" -> RoutingDraftChange(
+                id = id, sign = sign, kind = kind,
+                matchers = item.strictArray("matchers").strictStrings(),
+                from = if (kind == "customMoved" || kind == "customRemoved") strictIn(item.strictString("from"), actions) else null,
+                to = if (kind == "customMoved" || kind == "customAdded") strictIn(item.strictString("to"), actions) else null,
+                fromTarget = strictTarget(item, "fromTarget"),
+                toTarget = strictTarget(item, "toTarget"),
+            )
+            "ruleOrder" -> RoutingDraftChange(id = id, sign = sign, kind = kind)
             "order" -> RoutingDraftChange(
                 id = id, sign = sign, kind = kind,
                 order = strictRouteOrder(item.strictArray("order")),
@@ -522,6 +536,10 @@ object RoutingDraftDomain {
         return parsed
     }
 
+    private fun strictTarget(item: JSONObject, key: String): PolicyDestination? =
+        if (item.isNull(key)) null
+        else PolicyDestination.fromJson(item.strictObject(key)) ?: throw AppFailure("invalid_input")
+
     private fun strictIn(value: String, allowed: Set<String>): String =
         if (value in allowed) value else throw AppFailure("invalid_input")
 
@@ -534,9 +552,10 @@ object RoutingDraftDomain {
     }
 }
 
-/** The draft: the profile as edited, its DNS host rows (which may be empty or repeat a name until saved), and its
+/** The draft: the profile as edited, its DNS host rows (which may be empty or repeat a name until saved), its
  *  resolvers and System DNS names (validated and composed by Rust `dnsCompose` on demand, cached per immutable draft
- *  instance so preview and Save at the same revision share one call). Each edit returns a new draft. */
+ *  instance so preview and Save at the same revision share one call), and its optional local policy v1 ([policy],
+ *  kept null on legacy v1 profiles until the user makes a policy-requiring edit). Each edit returns a new draft. */
 class RoutingDraft private constructor(
     private val profile: JSONObject,
     val hosts: List<Pair<String, String>>,
@@ -549,6 +568,7 @@ class RoutingDraft private constructor(
     internal val transportFailed: Boolean = false,
     private val cachedOrder: List<PathAction>? = null,
     private val cachedFallback: Boolean? = null,
+    private val policyJson: JSONObject? = null,
 ) {
     companion object {
         /** The rule lists, written one rule per entry, trimmed and once each. */
@@ -566,9 +586,11 @@ class RoutingDraft private constructor(
             maxOf(rows.size, rows.mapNotNull { it.id.removePrefix("r").toIntOrNull()?.plus(1) }.maxOrNull() ?: 0)
 
         /** The draft of [original], or of a new profile from [defaults] (or Rust `routingPresets`, or Custom DNS defaults
-         *  when [customDns] is true), normalized via Rust `routingDraft` `op: "normalize"` and read via Rust `dnsDraft`. */
+         *  when [customDns] is true), normalized via Rust `routingDraft` `op: "normalize"` and read via Rust `dnsDraft`,
+         *  with optional local [policy] v1. */
         fun open(
             original: JSONObject?,
+            policy: JSONObject? = null,
             defaults: JSONObject? = null,
             customDns: Boolean = false,
             domain: (String, JSONObject) -> JSONObject = Native::domain,
@@ -590,6 +612,7 @@ class RoutingDraft private constructor(
                 domain,
                 cachedOrder = normalized.routeOrder,
                 cachedFallback = normalized.proxyFallback,
+                policyJson = policy?.copy(),
             )
         }
 
@@ -600,6 +623,7 @@ class RoutingDraft private constructor(
             composed: JSONObject,
             previous: RoutingDraft? = null,
             domain: (String, JSONObject) -> JSONObject = previous?.domain ?: Native::domain,
+            policy: JSONObject? = previous?.policy,
         ): RoutingDraft {
             val profile = composed.copy()
             val drafted = DnsDomain.dnsDraft(profile, domain = domain)
@@ -613,6 +637,7 @@ class RoutingDraft private constructor(
                 previous?.customDns ?: false,
                 nextRowIdFor(dns.rows),
                 domain,
+                policyJson = policy?.copy(),
             )
         }
 
@@ -660,12 +685,14 @@ class RoutingDraft private constructor(
                 }, saved.optJSONArray("system")?.let { saved.strings("system") }, saved.optBoolean("domesticDomainsAbsent"),
                     if (saved.isNull("implicitOwnerId")) null else saved.opt("implicitOwnerId") as? String, saved.optBoolean("unsupported", false))
             } ?: stashed(DnsDomain.dnsDraft(profile, domain = domain), null, domain)
+            val policy = value.optJSONObject("policy")?.copy()
             return RoutingDraft(profile, hosts, dns, originalDns, importedHosts, customDns, maxOf(value.optInt("nextRowId", 0), nextRowIdFor(dns.rows)), domain,
-                transportFailed = value.optBoolean("transportFailed", false))
+                transportFailed = value.optBoolean("transportFailed", false), policyJson = policy)
         }
         /** Fail-closed draft preserving the opening profile when Rust `dnsDraft` fails on open/decode. */
         internal fun transportFailedDraft(
             original: JSONObject?,
+            policy: JSONObject? = null,
             defaults: JSONObject? = null,
             customDns: Boolean = false,
             domain: (String, JSONObject) -> JSONObject = Native::domain,
@@ -676,7 +703,7 @@ class RoutingDraft private constructor(
             val hosts = originalDns.mapObject("DnsHosts").let { map ->
                 map.keys().asSequence().toList().sorted().map { key -> key to map.string(key) }
             }
-            return RoutingDraft(profile, hosts, DnsLookupsDraft(emptyList()), originalDns, hosts.map(Pair<String, String>::first), customDns, 0, domain, transportFailed = true)
+            return RoutingDraft(profile, hosts, DnsLookupsDraft(emptyList()), originalDns, hosts.map(Pair<String, String>::first), customDns, 0, domain, transportFailed = true, policyJson = policy?.copy())
         }
         /** The key of [action]'s site ([network] false) or network rules. */
         fun key(action: PathAction, network: Boolean) = action.name + if (network) "Ip" else "Sites"
@@ -694,6 +721,19 @@ class RoutingDraft private constructor(
         RoutingDraftDomain.normalize(profile, domain)
     }
 
+    val hasPolicy: Boolean get() = policyJson != null
+    val policy: JSONObject? get() = policyJson?.copy()
+    val usesAdvancedTargets: Boolean get() = policyJson?.objects("rules")?.any { rule ->
+        when (rule.string("kind")) {
+            "custom" -> true
+            "managed" -> rule.optJSONObject("target")?.string("kind") !in PolicyRouting.VALID_BUILTIN_ACTIONS
+            else -> false
+        }
+    } == true
+    val hasUnavailableTargets: Boolean get() = policyJson?.objects("rules")?.any {
+        it.optJSONObject("target")?.string("kind") == "unavailable"
+    } == true
+
     fun encode(): String = obj("profile" to profile, "hosts" to JSONArray(hosts.map { JSONArray(listOf(it.first, it.second)) }), "dns" to JSONObject().apply {
         put("rows", JSONArray(dns.rows.map { row ->
             JSONObject().put("id", row.id).put("type", row.type).put("url", row.url).put("ip", row.ip)
@@ -703,10 +743,17 @@ class RoutingDraft private constructor(
         put("implicitOwnerId", dns.implicitOwnerId); put("unsupported", dns.unsupported)
     }, "originalDns" to originalDns, "importedHosts" to JSONArray(importedHosts), "customDns" to customDns, "nextRowId" to nextRowId).apply {
         if (transportFailed) put("transportFailed", true)
+        if (policyJson != null) put("policy", policyJson)
     }.toString()
     internal fun rawProfileCopy(): JSONObject = if (customDns) DnsChoice.customFields(profile.copy()) else profile.copy()
-    private fun edit(change: JSONObject.() -> Unit) = RoutingDraft(profile.copy().apply(change), hosts, dns, originalDns, importedHosts, customDns, nextRowId, domain, transportFailed)
-    private fun dns(next: DnsLookupsDraft, nextId: Int = nextRowId) = RoutingDraft(profile, hosts, next, originalDns, importedHosts, customDns, nextId, domain, transportFailed, cachedOrder, cachedFallback)
+    private fun edit(change: JSONObject.() -> Unit) = RoutingDraft(profile.copy().apply(change), hosts, dns, originalDns, importedHosts, customDns, nextRowId, domain, transportFailed, policyJson = policyJson)
+    private fun dns(next: DnsLookupsDraft, nextId: Int = nextRowId) = RoutingDraft(profile, hosts, next, originalDns, importedHosts, customDns, nextId, domain, transportFailed, cachedOrder, cachedFallback, policyJson)
+    private fun withPolicy(nextPolicy: JSONObject, change: JSONObject.() -> Unit = {}): RoutingDraft {
+        val nextProfile = profile.copy().apply(change)
+        PolicyRouting.syncProfileWithPolicy(nextProfile, nextPolicy)
+        return RoutingDraft(nextProfile, hosts, dns, originalDns, importedHosts, customDns, nextRowId, domain, transportFailed, policyJson = nextPolicy)
+    }
+    private fun materializedPolicy(): JSONObject = policyJson?.copy() ?: PolicyRouting.materializeRoutingPolicy(profile)
 
     fun string(key: String, fallback: String = "") = profile.string(key, fallback)
     /** A flag as the decoder reads it: true, "true", false or "false" (Fake DNS also under its legacy key); else its default. */
@@ -726,12 +773,188 @@ class RoutingDraft private constructor(
     /** [action]'s site rules as a set: read once per group, it tells which stored field ("sites" or "ips") holds a rule. */
     fun sites(action: PathAction) = list(key(action, false)).toSet()
     val order: List<PathAction> get() = cachedOrder ?: normalizedLazy.routeOrder
-    /** Moves [action] by [step] in the order: up is -1. */
+    /** Moves [action] by [step] in the order: up is -1. When a local policy is active, shifts the built-in entry
+     *  within the ordered policy sequence and keeps RouteOrder synchronized. */
     fun shift(action: PathAction, step: Int): RoutingDraft {
+        if (policyJson != null) {
+            val rules = policyJson.objects("rules")
+            val at = rules.indexOfFirst { it.string("kind") == "builtin" && it.string("action") == action.name.lowercase() }
+            if (at < 0) return this
+            return shiftPolicyRule(at, step)
+        }
         val order = order.toMutableList(); val to = order.indexOf(action) + step
         if (to !in order.indices) return this
         order.add(to, order.removeAt(order.indexOf(action)))
         return edit { put("RouteOrder", order.joinToString("-") { it.name.lowercase() }) }
+    }
+
+    /** Ordered rules in the active local policy, or the virtual legacy view when no local policy exists yet. */
+    fun policyRules(): List<JSONObject> =
+        policyJson?.objects("rules")?.map { it.copy() } ?: PolicyRouting.materializeRoutingPolicy(profile).objects("rules")
+
+    /** Effective destination of a non-DNS managed source (reads local policy target when materialized). */
+    fun managedTarget(sourceId: String): PolicyDestination {
+        policyJson?.objects("rules")?.firstOrNull { it.string("kind") == "managed" && it.string("sourceId") == sourceId }?.let { rule ->
+            return PolicyDestination.fromJson(rule.optJSONObject("target")) ?: PolicyDestination.Block
+        }
+        val dest = sources.firstOrNull { it.string("id") == sourceId }?.string("destination")
+        return PathAction.of(dest)?.let(PolicyDestination::fromAction) ?: PolicyDestination.Block
+    }
+
+    private fun validateMatchers(domains: List<String>, ips: List<String>): Pair<List<String>, List<String>> {
+        val cleanDomains = domains.map(String::trim).filter(String::isNotEmpty).distinct()
+        val cleanIps = ips.map(String::trim).filter(String::isNotEmpty).distinct()
+        if (cleanDomains.isEmpty() && cleanIps.isEmpty()) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+        if (cleanDomains.any { !PolicyRouting.validMatcher(it, false) } || cleanIps.any { !PolicyRouting.validMatcher(it, true) }) {
+            throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+        }
+        return cleanDomains to cleanIps
+    }
+
+    /** Adds a custom policy rule with unique [id] and validated domain/IP matchers; materializes local policy on first edit. */
+    fun addCustomRule(
+        domains: List<String>,
+        ips: List<String>,
+        target: PolicyDestination,
+        id: String = newId(),
+        insertAt: Int? = null,
+    ): RoutingDraft {
+        if (!target.isUserSelectable) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+        val (cleanDomains, cleanIps) = validateMatchers(domains, ips)
+        val next = materializedPolicy()
+        val rules = next.objects("rules").toMutableList()
+        if (rules.size >= PolicyRouting.MAX_POLICY_RULES) throw AppFailure(PolicyRouting.ERR_BUDGET_EXCEEDED)
+        if (rules.any { it.string("kind") == "custom" && it.string("id") == id }) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+        val entry = obj(
+            "kind" to "custom",
+            "id" to id,
+            "domains" to JSONArray(cleanDomains),
+            "ips" to JSONArray(cleanIps),
+            "target" to target.toJson(),
+        )
+        val defaultPos = rules.indexOfFirst { it.string("kind") == "managed" }.let { if (it < 0) rules.size else it }
+        rules.add((insertAt ?: defaultPos).coerceIn(0, rules.size), entry)
+        next.put("rules", JSONArray(rules))
+        return withPolicy(next)
+    }
+
+    /** Updates a custom rule's matchers and destination in place, keeping its ID and sequence position. */
+    fun updateCustomRule(ruleId: String, domains: List<String>, ips: List<String>, target: PolicyDestination): RoutingDraft {
+        if (!target.isUserSelectable) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+        val (cleanDomains, cleanIps) = validateMatchers(domains, ips)
+        val current = policyJson ?: return this
+        val rules = current.objects("rules").toMutableList()
+        val at = rules.indexOfFirst { it.string("kind") == "custom" && it.string("id") == ruleId }
+        if (at < 0) return this
+        rules[at] = obj(
+            "kind" to "custom",
+            "id" to ruleId,
+            "domains" to JSONArray(cleanDomains),
+            "ips" to JSONArray(cleanIps),
+            "target" to target.toJson(),
+        )
+        return withPolicy(current.copy().put("rules", JSONArray(rules)))
+    }
+
+    /** Changes only a custom rule's target (e.g. target-only edit or unavailable-target replacement). */
+    fun setCustomRuleTarget(ruleId: String, target: PolicyDestination): RoutingDraft {
+        if (!target.isUserSelectable) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+        val current = policyJson ?: return this
+        val rules = current.objects("rules").toMutableList()
+        val at = rules.indexOfFirst { it.string("kind") == "custom" && it.string("id") == ruleId }
+        if (at < 0) return this
+        rules[at] = rules[at].copy().put("target", target.toJson())
+        return withPolicy(current.copy().put("rules", JSONArray(rules)))
+    }
+
+    /** Removes a custom rule from the local policy sequence. */
+    fun removeCustomRule(ruleId: String): RoutingDraft {
+        val current = policyJson ?: return this
+        val rules = current.objects("rules").filterNot { it.string("kind") == "custom" && it.string("id") == ruleId }
+        if (rules.size == current.objects("rules").size) return this
+        return withPolicy(current.copy().put("rules", JSONArray(rules)))
+    }
+
+    /** Moves a built-in chip to any destination: built-in moves stay legacy v1 when no policy exists; Server/Group
+     *  materializes local policy and inserts a custom rule immediately after [from]'s built-in section. */
+    fun moveChipToTarget(
+        from: PathAction,
+        rule: String,
+        network: Boolean,
+        target: PolicyDestination,
+        customRuleId: String = newId(),
+    ): RoutingDraft {
+        if (!target.isUserSelectable) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+        PolicyDestination.toAction(target)?.let { toAction -> return move(from, toAction, rule) }
+        val isSite = rule in list(key(from, false))
+        val isIp = rule in list(key(from, true))
+        val domains = if (isSite || (!isIp && !network)) listOf(rule) else emptyList()
+        val ips = if (isIp || (!isSite && network)) listOf(rule) else emptyList()
+        val (cleanDomains, cleanIps) = validateMatchers(domains, ips)
+        val next = materializedPolicy()
+        val rules = next.objects("rules").toMutableList()
+        if (rules.size >= PolicyRouting.MAX_POLICY_RULES) throw AppFailure(PolicyRouting.ERR_BUDGET_EXCEEDED)
+        val afterBuiltin = rules.indexOfFirst { it.string("kind") == "builtin" && it.string("action") == from.name.lowercase() }
+            .let { if (it < 0) rules.size else it + 1 }
+        rules.add(afterBuiltin, obj(
+            "kind" to "custom",
+            "id" to customRuleId,
+            "domains" to JSONArray(cleanDomains),
+            "ips" to JSONArray(cleanIps),
+            "target" to target.toJson(),
+        ))
+        next.put("rules", JSONArray(rules))
+        return withPolicy(next) {
+            for (net in listOf(false, true)) {
+                val k = key(from, net)
+                val existing = strings(k)
+                if (rule in existing) put(k, JSONArray(existing.filter { it != rule }))
+            }
+        }
+    }
+
+    /** Changes a non-DNS managed list's destination while preserving its `id`, `url`, and `matchMode` so verified list
+     *  contents and digests remain valid without re-downloading. */
+    fun setManagedTarget(sourceId: String, target: PolicyDestination): RoutingDraft {
+        if (!target.isUserSelectable) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+        val idx = sources.indexOfFirst { it.string("id") == sourceId && it.string("destination") != "dns" }
+        if (idx < 0) return this
+        val builtIn = PolicyDestination.toAction(target)
+        if (policyJson == null && builtIn != null) {
+            val nextSources = sources.mapIndexed { at, src ->
+                if (at == idx) src.copy().put("destination", builtIn.name.lowercase()) else src.copy()
+            }
+            return edit { put("ManagedSources", JSONArray(nextSources)) }
+        }
+        val next = materializedPolicy()
+        val rules = next.objects("rules").toMutableList()
+        val ruleAt = rules.indexOfFirst { it.string("kind") == "managed" && it.string("sourceId") == sourceId }
+        if (ruleAt >= 0) {
+            rules[ruleAt] = rules[ruleAt].copy().put("target", target.toJson())
+        } else {
+            if (rules.size >= PolicyRouting.MAX_POLICY_RULES) throw AppFailure(PolicyRouting.ERR_BUDGET_EXCEEDED)
+            rules.add(obj("kind" to "managed", "sourceId" to sourceId, "target" to target.toJson()))
+        }
+        next.put("rules", JSONArray(rules))
+        return withPolicy(next)
+    }
+
+    /** Moves an entry at [index] in the unified rule sequence by [step] (-1 up, +1 down), keeping `RouteOrder` synced. */
+    fun shiftPolicyRule(index: Int, step: Int): RoutingDraft {
+        val currentRules = policyRules()
+        val to = index + step
+        if (index !in currentRules.indices || to !in currentRules.indices || step == 0) return this
+        // Keep a legacy v1 draft pure v1 when simply swapping two built-in sections.
+        if (policyJson == null && currentRules[index].string("kind") == "builtin" && currentRules[to].string("kind") == "builtin") {
+            val action = PathAction.of(currentRules[index].string("action")) ?: return this
+            return shift(action, step)
+        }
+        val next = materializedPolicy()
+        val rules = next.objects("rules").toMutableList()
+        if (index !in rules.indices || to !in rules.indices) return this
+        rules.add(to, rules.removeAt(index))
+        next.put("rules", JSONArray(rules))
+        return withPolicy(next)
     }
     // A chip's rule is wherever the group holds it, site or network rules, whatever its text looks like: an ext: list can be either.
     fun remove(action: PathAction, rule: String) = edit {
@@ -828,10 +1051,43 @@ class RoutingDraft private constructor(
         return AddSystemNamesResult.Added(system(normalized))
     }
 
-    fun hosts(rows: List<Pair<String, String>>) = RoutingDraft(profile, rows, dns, originalDns, importedHosts, customDns, nextRowId, domain, transportFailed, cachedOrder, cachedFallback)
+    fun hosts(rows: List<Pair<String, String>>) = RoutingDraft(profile, rows, dns, originalDns, importedHosts, customDns, nextRowId, domain, transportFailed, cachedOrder, cachedFallback, policyJson)
 
     val sources: List<JSONObject> get() = profile.objects("ManagedSources")
-    fun sources(items: List<JSONObject>) = edit { put("ManagedSources", JSONArray(items)) }
+    fun sources(items: List<JSONObject>): RoutingDraft {
+        if (policyJson == null) return edit { put("ManagedSources", JSONArray(items)) }
+        val previousById = sources.associateBy { it.string("id") }
+        val nonDnsById = items.filter { it.string("destination") != "dns" }.associateBy { it.string("id") }
+        val nextRules = mutableListOf<JSONObject>()
+        val seenManaged = HashSet<String>()
+        for (rule in policyJson.objects("rules")) {
+            if (rule.string("kind") != "managed") {
+                nextRules += rule.copy()
+                continue
+            }
+            val sid = rule.string("sourceId")
+            val updated = nonDnsById[sid] ?: continue
+            seenManaged += sid
+            val prevDest = previousById[sid]?.string("destination")
+            val nextDest = updated.string("destination")
+            val nextRule = if (prevDest != null && prevDest != nextDest && nextDest in PolicyRouting.VALID_BUILTIN_ACTIONS) {
+                rule.copy().put("target", obj("kind" to nextDest))
+            } else {
+                rule.copy()
+            }
+            nextRules += nextRule
+        }
+        for (src in items) {
+            val sid = src.string("id")
+            val dest = src.string("destination")
+            if (dest != "dns" && sid !in seenManaged) {
+                val kind = if (dest in PolicyRouting.VALID_BUILTIN_ACTIONS) dest else "block"
+                nextRules += obj("kind" to "managed", "sourceId" to sid, "target" to obj("kind" to kind))
+            }
+        }
+        val nextPolicy = policyJson.copy().put("rules", JSONArray(nextRules))
+        return withPolicy(nextPolicy) { put("ManagedSources", JSONArray(items.map { it.copy() })) }
+    }
     /** Moves downloaded list at [index] by [step]: up is -1. */
     fun shiftSource(index: Int, step: Int): RoutingDraft {
         val items = sources.toMutableList()
@@ -860,7 +1116,106 @@ class RoutingDraft private constructor(
         }
         if (result.ok) DnsDomain.applyDnsPatch(value, result.set, result.remove)
         else if (result.previewSet != null && result.previewRemove != null) DnsDomain.applyDnsPatch(value, result.previewSet, result.previewRemove)
+        policyJson?.let { PolicyRouting.syncProfileWithPolicy(value, it) }
         return if (customDns) DnsChoice.customFields(value) else value
+    }
+
+    /** Normalized local policy v1 for saving, or null for pure legacy v1 profiles. When [strict] is true,
+     *  rejects unavailable repair targets (unless explicitly preserved in [allowPreservedUnavailable] as
+     *  untouched sibling repair states), invalid custom matchers, missing built-ins, or exceeded rule limits. */
+    fun composePolicy(strict: Boolean = false, allowPreservedUnavailable: Map<String, String> = emptyMap()): JSONObject? {
+        val current = policyJson ?: return null
+        val rules = current.objects("rules")
+        if (strict && rules.size > PolicyRouting.MAX_POLICY_RULES) throw AppFailure(PolicyRouting.ERR_BUDGET_EXCEEDED)
+        val out = JSONArray()
+        val seenBuiltins = HashSet<String>()
+        val seenCustom = HashSet<String>()
+        val seenManaged = HashSet<String>()
+        val nonDnsSources = sources.filter { it.string("destination") != "dns" }.mapTo(HashSet()) { it.string("id") }
+        fun targetAllowed(ruleKey: String, target: PolicyDestination?): Boolean = when {
+            target == null -> false
+            target.isUserSelectable -> true
+            target is PolicyDestination.Unavailable -> allowPreservedUnavailable[ruleKey] == target.reason
+            else -> false
+        }
+        for (rule in rules) {
+            when (rule.string("kind")) {
+                "builtin" -> {
+                    val action = rule.string("action")
+                    if (strict && (action !in PolicyRouting.VALID_BUILTIN_ACTIONS || !seenBuiltins.add(action))) {
+                        throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+                    }
+                    out.put(obj("kind" to "builtin", "action" to action))
+                }
+                "custom" -> {
+                    val rid = rule.string("id")
+                    val domains = rule.strings("domains").map(String::trim).filter(String::isNotEmpty).distinct()
+                    val ips = rule.strings("ips").map(String::trim).filter(String::isNotEmpty).distinct()
+                    val target = PolicyDestination.fromJson(rule.optJSONObject("target"))
+                    if (strict) {
+                        if (rid.isEmpty() || !seenCustom.add(rid)) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+                        validateMatchers(domains, ips)
+                        if (!targetAllowed("c:$rid", target)) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+                    }
+                    out.put(obj(
+                        "kind" to "custom",
+                        "id" to rid,
+                        "domains" to JSONArray(domains),
+                        "ips" to JSONArray(ips),
+                        "target" to (target?.toJson() ?: rule.mapObject("target").copy()),
+                    ))
+                }
+                "managed" -> {
+                    val sid = rule.string("sourceId")
+                    val target = PolicyDestination.fromJson(rule.optJSONObject("target"))
+                    if (strict) {
+                        if (sid !in nonDnsSources || !seenManaged.add(sid)) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+                        if (!targetAllowed("m:$sid", target)) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+                    }
+                    out.put(obj(
+                        "kind" to "managed",
+                        "sourceId" to sid,
+                        "target" to (target?.toJson() ?: rule.mapObject("target").copy()),
+                    ))
+                }
+                else -> if (strict) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+            }
+        }
+        if (strict && (seenBuiltins.size != 3 || nonDnsSources.any { it !in seenManaged })) {
+            throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+        }
+        return obj("version" to PolicyRouting.ROUTING_POLICY_VERSION, "rules" to out)
+    }
+}
+
+/** Serializable linear Undo/Redo stack for [RoutingDraft] edits, surviving rotation and Activity recreation. */
+data class RoutingDraftHistory(
+    val past: List<String> = emptyList(),
+    val future: List<String> = emptyList(),
+) {
+    val canUndo: Boolean get() = past.isNotEmpty()
+    val canRedo: Boolean get() = future.isNotEmpty()
+
+    fun push(currentEncoded: String, maxDepth: Int = 64): RoutingDraftHistory =
+        RoutingDraftHistory(past = (past + currentEncoded).takeLast(maxDepth), future = emptyList())
+
+    fun undo(currentEncoded: String, maxDepth: Int = 64): Pair<String, RoutingDraftHistory>? {
+        val prev = past.lastOrNull() ?: return null
+        return prev to RoutingDraftHistory(past = past.dropLast(1), future = (listOf(currentEncoded) + future).take(maxDepth))
+    }
+
+    fun redo(currentEncoded: String, maxDepth: Int = 64): Pair<String, RoutingDraftHistory>? {
+        val next = future.firstOrNull() ?: return null
+        return next to RoutingDraftHistory(past = (past + currentEncoded).takeLast(maxDepth), future = future.drop(1))
+    }
+
+    fun encode(): String = obj("past" to JSONArray(past), "future" to JSONArray(future)).toString()
+
+    companion object {
+        fun decode(text: String): RoutingDraftHistory = runCatching {
+            val value = JSONObject(text)
+            RoutingDraftHistory(value.strings("past"), value.strings("future"))
+        }.getOrDefault(RoutingDraftHistory())
     }
 }
 
@@ -886,16 +1241,16 @@ internal object DnsEditorBoundary {
         data class Rejected(val problem: DnsProblem) : SaveResult
     }
 
-    fun open(original: JSONObject?, defaults: JSONObject? = null, customDns: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): RoutingDraft =
-        try { RoutingDraft.open(original, defaults = defaults, customDns = customDns, domain = domain) }
-        catch (_: AppFailure) { RoutingDraft.transportFailedDraft(original, defaults = defaults, customDns = customDns, domain = domain) }
+    fun open(original: JSONObject?, policy: JSONObject? = null, defaults: JSONObject? = null, customDns: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): RoutingDraft =
+        try { RoutingDraft.open(original, policy = policy, defaults = defaults, customDns = customDns, domain = domain) }
+        catch (_: AppFailure) { RoutingDraft.transportFailedDraft(original, policy = policy, defaults = defaults, customDns = customDns, domain = domain) }
 
-    fun decode(encoded: String, original: JSONObject?, customDns: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): RoutingDraft =
+    fun decode(encoded: String, original: JSONObject?, policy: JSONObject? = null, customDns: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): RoutingDraft =
         try { RoutingDraft.decode(encoded, domain) }
-        catch (_: AppFailure) { RoutingDraft.transportFailedDraft(original, customDns = customDns, domain = domain) }
+        catch (_: AppFailure) { RoutingDraft.transportFailedDraft(original, policy = policy, customDns = customDns, domain = domain) }
 
-    fun load(composed: JSONObject, previous: RoutingDraft, domain: (String, JSONObject) -> JSONObject = previous.domain): RoutingDraft? =
-        try { RoutingDraft.load(composed, previous, domain) }
+    fun load(composed: JSONObject, previous: RoutingDraft, policy: JSONObject? = previous.policy, domain: (String, JSONObject) -> JSONObject = previous.domain): RoutingDraft? =
+        try { RoutingDraft.load(composed, previous, domain = domain, policy = policy) }
         catch (_: AppFailure) { null }
 
     fun preview(draft: RoutingDraft): Preview {
@@ -913,8 +1268,8 @@ internal object DnsEditorBoundary {
         hasChanges || !DnsDomain.sameJson(preview.profile, baseline) ||
             (preview.transportFailed && (draft.dns != opened.dns || draft.hosts != opened.hosts))
 
-    fun baseline(original: JSONObject?, defaults: JSONObject? = null, customDns: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
-        preview(open(original, defaults = defaults, customDns = customDns, domain = domain)).profile
+    fun baseline(original: JSONObject?, policy: JSONObject? = null, defaults: JSONObject? = null, customDns: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
+        preview(open(original, policy = policy, defaults = defaults, customDns = customDns, domain = domain)).profile
 
     fun save(draft: RoutingDraft): SaveResult {
         if (draft.transportFailed) return SaveResult.Rejected(DnsProblem.Other("dns_failed"))
@@ -937,7 +1292,7 @@ enum class ChangeKind { Added, Removed, Moved, Order, Fallback, Setting, Edited 
  * A change Save makes, as the desktop's ChangeLine: [sign] '+' added, '−' removed, '→' moved, '~' changed. [subject] is
  * the rule ([rule] true), a downloaded list's host, or for [ChangeKind.Setting] the Rust setting ID (or literal key when
  * [rawKey] is true). [from] and [to] are groups ("block", "direct", "proxy") or "dns" for a list that gives direct DNS
- * its sites. [revert] delegates to Rust `routingDraft` `op: "undo"` for [id].
+ * its sites; [fromLabel] and [toLabel] are the policy's own names for them. [revert] delegates to Rust `routingDraft` `op: "undo"` for [id].
  */
 class RoutingChange(
     val sign: Char,
@@ -946,14 +1301,19 @@ class RoutingChange(
     val rule: Boolean = false,
     val from: String? = null,
     val to: String? = null,
+    val fromLabel: String? = null,
+    val toLabel: String? = null,
     val order: List<PathAction> = emptyList(),
     val proxy: Boolean = false,
     val id: String = "",
     val network: Boolean = false,
     val rawKey: Boolean = false,
-    val revert: () -> JSONObject,
+    val revert: () -> RoutingDraftState,
 ) {
-    override fun toString() = "$sign $kind $subject ${from.orEmpty()}→${to.orEmpty()} $order"
+    /** Undoes this change against [current], restoring both profile and optional local policy. */
+    fun revertDraft(current: RoutingDraft): RoutingDraft =
+        revert().let { RoutingDraft.load(it.profile, current, policy = it.policy) }
+    override fun toString() = "$sign $kind $subject ${(fromLabel ?: from).orEmpty()}→${(toLabel ?: to).orEmpty()} $order"
 }
 
 object RoutingChanges {
@@ -969,22 +1329,45 @@ object RoutingChanges {
         domain: (String, JSONObject) -> JSONObject = Native::domain,
     ): Boolean? = RoutingDraftDomain.normalize(profile, domain).proxyFallback
 
-    /** What saving [after] changes in [before], computed by Rust `routingDraft` `op: "describe"`, each with independent
-     *  undo via Rust `routingDraft` `op: "undo"`. */
+    /** What saving [after] with [afterPolicy] changes in [before] with [beforePolicy], computed by Rust `routingDraft`
+     *  `op: "describe"`, each with independent undo via `op: "undo"`. [labelTarget] names a server or group. */
     fun describe(
         before: JSONObject,
         after: JSONObject,
+        beforePolicy: JSONObject? = null,
+        afterPolicy: JSONObject? = null,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
-    ): List<RoutingChange> = RoutingDraftDomain.describe(before, after, domain).map { change ->
-        val revert: () -> JSONObject = { RoutingDraftDomain.undo(before, after, change.id, domain) }
-        when (change.kind) {
+        labelTarget: (PolicyDestination) -> String = { it.kind },
+    ): List<RoutingChange> {
+        val old = RoutingDraftState(before, beforePolicy)
+        val new = RoutingDraftState(after, afterPolicy)
+        return RoutingDraftDomain.describe(old, new, domain).map { change ->
+            present(change, labelTarget) { RoutingDraftDomain.undo(old, new, change.id, domain) }
+        }
+    }
+
+    private fun present(
+        change: RoutingDraftChange,
+        labelTarget: (PolicyDestination) -> String,
+        revert: () -> RoutingDraftState,
+    ): RoutingChange {
+        val fromLabel = change.fromTarget?.let(labelTarget)
+        val toLabel = change.toTarget?.let(labelTarget)
+        val custom = change.matchers.firstOrNull().orEmpty() +
+            if (change.matchers.size > 1) " (+${change.matchers.size - 1})" else ""
+        return when (change.kind) {
             "ruleAdded" -> RoutingChange(change.sign, ChangeKind.Added, change.rule!!, rule = true, to = change.to, id = change.id, network = change.network, revert = revert)
             "ruleMoved" -> RoutingChange(change.sign, ChangeKind.Moved, change.rule!!, rule = true, from = change.from, to = change.to, id = change.id, network = change.network, revert = revert)
             "ruleRemoved" -> RoutingChange(change.sign, ChangeKind.Removed, change.rule!!, rule = true, from = change.from, id = change.id, network = change.network, revert = revert)
-            "sourceAdded" -> RoutingChange(change.sign, ChangeKind.Added, change.host!!, to = change.to, id = change.id, revert = revert)
-            "sourceMoved" -> RoutingChange(change.sign, ChangeKind.Moved, change.host!!, from = change.from, to = change.to, id = change.id, revert = revert)
+            "sourceAdded" -> RoutingChange(change.sign, ChangeKind.Added, change.host!!, to = change.to, toLabel = toLabel, id = change.id, revert = revert)
+            "sourceMoved" -> RoutingChange(change.sign, ChangeKind.Moved, change.host!!, from = change.from, to = change.to, fromLabel = fromLabel, toLabel = toLabel, id = change.id, revert = revert)
             "sourceEdited" -> RoutingChange(change.sign, ChangeKind.Edited, change.host!!, id = change.id, revert = revert)
-            "sourceRemoved" -> RoutingChange(change.sign, ChangeKind.Removed, change.host!!, from = change.from, id = change.id, revert = revert)
+            "sourceRemoved" -> RoutingChange(change.sign, ChangeKind.Removed, change.host!!, from = change.from, fromLabel = fromLabel, id = change.id, revert = revert)
+            "customAdded" -> RoutingChange(change.sign, ChangeKind.Added, custom, to = change.to, toLabel = toLabel, id = change.id, revert = revert)
+            "customMoved" -> RoutingChange(change.sign, ChangeKind.Moved, custom, from = change.from, to = change.to, fromLabel = fromLabel, toLabel = toLabel, id = change.id, revert = revert)
+            "customEdited" -> RoutingChange(change.sign, ChangeKind.Edited, custom, id = change.id, revert = revert)
+            "customRemoved" -> RoutingChange(change.sign, ChangeKind.Removed, custom, from = change.from, fromLabel = fromLabel, id = change.id, revert = revert)
+            "ruleOrder" -> RoutingChange(change.sign, ChangeKind.Setting, "policyRuleOrder", id = change.id, revert = revert)
             "managedSourcesOrder" -> RoutingChange(change.sign, ChangeKind.Setting, "managedSourcesOrder", id = change.id, revert = revert)
             "order" -> RoutingChange(change.sign, ChangeKind.Order, "RouteOrder", order = change.order, id = change.id, revert = revert)
             "fallback" -> RoutingChange(change.sign, ChangeKind.Fallback, "GlobalProxy", proxy = change.proxy, id = change.id, revert = revert)
@@ -992,4 +1375,6 @@ object RoutingChanges {
             else -> throw AppFailure("invalid_input")
         }
     }
+
+    fun same(a: Any?, b: Any?): Boolean = DnsDomain.sameJson(a, b)
 }

@@ -267,3 +267,11 @@ support these groups.
 
 The policy is a preference, not a quota: Elarni does not cap, meter or bill
 reserve traffic.
+
+## Per-rule policy release checkpoints
+
+Provider headers, Clash YAML directives, and raw JSON payloads cannot enable or override
+Elarni's build-time policy release checkpoints. Automatic Clash/Mihomo group admission
+(`fallback` and `url-test`) stays closed until a `groups` release build passes full F7
+capability negotiation and validation; forged capability keys are rejected fail-closed
+(see [POLICY_ROUTING.md](POLICY_ROUTING.md)).

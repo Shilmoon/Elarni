@@ -14,6 +14,14 @@ const usage = '''Elarni headless controls (Linux, macOS, Windows)
   elarni-cli [--socket PATH] refresh SUBSCRIPTION_ID [CHALLENGE_TOKEN]
   elarni-cli [--socket PATH] failover PRIMARY BACKUP [TARGETS_JSON_FILE]
   elarni-cli [--socket PATH] settings [JSON_FILE|-]
+  elarni-cli [--socket PATH] groups list | show ID | status | check ID
+  elarni-cli [--socket PATH] groups create JSON_FILE|- | update ID JSON_FILE|-
+  elarni-cli [--socket PATH] groups delete ID [JSON_FILE|-] | select ID MEMBER_ID
+  elarni-cli [--socket PATH] routing show ID | policy ID | export ID
+  elarni-cli [--socket PATH] routing update-policy ID JSON_FILE|- | validate ID [JSON_FILE|-]
+  elarni-cli [--socket PATH] routing check ID HOST | impact ID|JSON_FILE|-
+  elarni-cli [--socket PATH] routing confirm-target JSON_FILE|-
+  elarni-cli [--socket PATH] connections [JSON_FILE|-]
   elarni-cli [--socket PATH] commands
   elarni-cli [--socket PATH] call METHOD [JSON_FILE|-]
   elarni-cli [--socket PATH] call readLogs [JSON_FILE|-] # {"after":SEQ}: newer lines
@@ -171,6 +179,141 @@ Future<void> main(List<String> arguments) async {
         request['fallback'] = args[1];
         if (args.length == 3)
           request['targets'] = jsonDecode(await content(args[2]));
+      case 'connections':
+        if (args.length > 1) throw const FormatException('unexpected_argument');
+        if (args.isNotEmpty) {
+          request['arguments'] = headlessObject(
+            jsonDecode(await content(args.single)),
+          );
+        }
+      case 'groups':
+        if (args.isEmpty) throw const FormatException('expected_subcommand');
+        final action = args.removeAt(0);
+        request['action'] = action;
+        switch (action) {
+          case 'list':
+          case 'status':
+            if (args.isNotEmpty) {
+              throw const FormatException('unexpected_argument');
+            }
+          case 'show':
+          case 'check':
+            if (args.length != 1) {
+              throw const FormatException('expected_group_id');
+            }
+            request['id'] = args.single;
+          case 'create':
+            if (args.length != 1) {
+              throw const FormatException('expected_json_file');
+            }
+            request['group'] = headlessObject(
+              jsonDecode(await content(args.single)),
+            );
+          case 'update':
+            if (args.length != 2) {
+              throw const FormatException('expected_group_id_and_json_file');
+            }
+            request['id'] = args[0];
+            request['group'] = headlessObject(
+              jsonDecode(await content(args[1])),
+            );
+          case 'delete':
+            if (args.isEmpty || args.length > 2) {
+              throw const FormatException('expected_group_id');
+            }
+            request['id'] = args[0];
+            if (args.length == 2) {
+              request['options'] = headlessObject(
+                jsonDecode(await content(args[1])),
+              );
+            }
+          case 'select':
+            if (args.length < 2 || args.length > 3) {
+              throw const FormatException('expected_group_and_member');
+            }
+            request['id'] = args[0];
+            request['memberId'] = args[1];
+            if (args.length == 3) {
+              request['options'] = headlessObject(
+                jsonDecode(await content(args[2])),
+              );
+            }
+          default:
+            throw const FormatException('unknown_command');
+        }
+      case 'routing':
+        if (args.isEmpty) throw const FormatException('expected_subcommand');
+        final action = args.removeAt(0);
+        request['action'] = action;
+        switch (action) {
+          case 'show':
+          case 'policy':
+          case 'export':
+            if (args.length != 1) {
+              throw const FormatException('expected_profile_id');
+            }
+            request['id'] = args.single;
+          case 'update-policy':
+            if (args.length != 2) {
+              throw const FormatException('expected_profile_id_and_json_file');
+            }
+            request['id'] = args[0];
+            request['policy'] = headlessObject(
+              jsonDecode(await content(args[1])),
+            );
+          case 'validate':
+            if (args.isEmpty || args.length > 2) {
+              throw const FormatException('expected_profile_id');
+            }
+            request['id'] = args[0];
+            if (args.length == 2) {
+              request['policy'] = headlessObject(
+                jsonDecode(await content(args[1])),
+              );
+            }
+          case 'check':
+            if (args.length != 2) {
+              throw const FormatException('expected_profile_id_and_host');
+            }
+            request['id'] = args[0];
+            request['target'] = args[1];
+          case 'impact':
+            if (args.isEmpty || args.length > 2) {
+              throw const FormatException('expected_profile_id');
+            }
+            if (args.length == 2) {
+              request['id'] = args[0];
+              request['payload'] = headlessObject(
+                jsonDecode(await content(args[1])),
+              );
+            } else if (args.single == '-') {
+              request['payload'] = headlessObject(
+                jsonDecode(await content('-')),
+              );
+            } else if (File(args.single).existsSync()) {
+              final decoded = headlessObject(
+                jsonDecode(await content(args.single)),
+              );
+              if (decoded.containsKey('mutation') ||
+                  decoded.containsKey('mutations') ||
+                  decoded.containsKey('kind')) {
+                request['payload'] = decoded;
+              } else {
+                request['id'] = args.single;
+              }
+            } else {
+              request['id'] = args.single;
+            }
+          case 'confirm-target':
+            if (args.length != 1) {
+              throw const FormatException('expected_json_file');
+            }
+            request['confirmation'] = headlessObject(
+              jsonDecode(await content(args.single)),
+            );
+          default:
+            throw const FormatException('unknown_command');
+        }
       default:
         throw const FormatException('unknown_command');
     }

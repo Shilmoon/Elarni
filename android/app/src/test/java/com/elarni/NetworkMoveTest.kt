@@ -24,7 +24,7 @@ class NetworkMoveTest {
     private fun ipv6Only(nat64: Boolean) = Link(listOf(ip("2001:db8:1::40"), ip("fe80::40")), listOf(Route(ip("::"), 0), Route(ip("fe80::"), 64)), nat64)
     private fun entry(selected: String?, host: String = "server.example", preference: String = "automatic", strategy: String = "UseIP",
         pinned: Boolean = false, fixed: Boolean = false, written: Boolean = true, closed: String? = null, path: String = "/outbounds/0/settings/address") =
-        EndpointTable.Entry(path, host, selected?.let(::ip), preference, strategy, pinned, fixed, written, closed)
+        EndpointTable.Entry(path, "proxy", host, selected?.let(::ip), preference, strategy, pinned, fixed, written, closed)
     private fun answer(vararg addresses: String, host: String = "server.example") = mapOf(host to Result.success(addresses.map(::ip)))
     private fun failed(host: String = "server.example") = mapOf(host to Result.failure<List<InetAddress>>(java.net.UnknownHostException(host)))
     private fun reason(entry: EndpointTable.Entry, answers: Map<String, Result<List<InetAddress>>>, link: Link = dualStack) =

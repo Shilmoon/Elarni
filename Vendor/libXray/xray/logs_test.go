@@ -30,6 +30,18 @@ func TestRedactLogKeepsTheMessageAndHidesKeysHostsAndAddresses(t *testing.T) {
 		{"proxy/vless/outbound: tunneling request to tcp:пример.рф:443, then 例え.example.com", "proxy/vless/outbound: tunneling request to tcp:[host]:443, then [host]"},
 		{"dial tcp: Попытка установить соединение была безуспешной, т.к. от другого компьютера не получен отклик.",
 			"dial tcp: Попытка установить соединение была безуспешной, т.к. от другого компьютера не получен отклик."},
+		{"app/dispatcher: Hit route rule: [elarni-rule-media-0] so taking detour [elarni-policy-client-a] for [tcp:media.example.com:443]",
+			"app/dispatcher: Hit route rule: [[policy]] so taking detour [[policy]] for [tcp:[host]:443]"},
+		{"app/dispatcher: Hit route rule: [outer_ElArNi-RuLe-sentinel-media] so taking detour [elarni-policy-client:privateLabel] for [tcp:media.example.com:443]",
+			"app/dispatcher: Hit route rule: [[policy]] so taking detour [[policy]] for [tcp:[host]:443]"},
+		{"failed detour elarni-policy-client/secret@label and prefix:elarni-rule-x+1=2#frag,tail",
+			"failed detour [policy] and [policy]"},
+		{"app/dispatcher: taking detour elarni-policy-client:alpha@privateLabel and elarni-policy-client[privateLabel]",
+			"app/dispatcher: taking detour [policy] and [policy]"},
+		{"from tcp:127.0.0.1:4000 accepted tcp:media.example.com:443 [in -> elarni-policy-client[privateLabel]]",
+			"from tcp:127.0.0.1:4000 accepted tcp:[host]:443 [in -> [policy]]"},
+		{"app/dispatcher: Hit route rule: [elarni-rule-x[innerTag]] so taking detour [elarni-policy-client:alpha@privateLabel]",
+			"app/dispatcher: Hit route rule: [[policy]] so taking detour [[policy]]"},
 	} {
 		if got := redactLog(item.input); got != item.want {
 			t.Errorf("redactLog(%q)\n got %q\nwant %q", item.input, got, item.want)

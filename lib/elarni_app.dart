@@ -19,10 +19,14 @@ import 'routing_explain.dart'
         DirectSourceId,
         GeoFilePaths,
         RoutingExplainClient,
-        RoutingPresetsData;
+        RoutingPresetsData,
+        hasPossibleDirectSource;
 import 'routing_overview.dart'
     show ProfileAction, RoutingOverview;
-import 'routing_rule_text.dart' show systemDnsUnavailableText;
+import 'policy_group_editor.dart';
+import 'routing_policy.dart';
+import 'routing_rule_text.dart'
+    show policyErrorMessage, policyGroupReasonText, systemDnsUnavailableText;
 import 'update_check.dart' show isHttpsURL;
 import 'logs_view.dart';
 import 'elarni_widgets.dart';
@@ -363,6 +367,7 @@ typedef _RoutingEditing = ({
   String? id,
   String name,
   String json,
+  RoutingPolicy? policy,
   int section,
   DesktopPage from,
   int? back,
@@ -381,7 +386,15 @@ PingFailure? pingFailureFor(
   bool cutShort = false,
 }) {
   final code = error is PlatformException ? error.code : null;
-  if (const {'busy', 'cancelled', 'operation_cancelled'}.contains(code))
+  if (const {
+    'busy',
+    'cancelled',
+    'operation_cancelled',
+    'probe_cancelled',
+    'probe_network_changed',
+    'probe_scheduler_closed',
+    'policy_session_changed',
+  }.contains(code))
     return null;
   final notRun =
       error is FormatException ||
@@ -406,7 +419,9 @@ PingFailure? pingFailureFor(
               // Settings and catalog checks, and macOS's checks of the active tunnel.
               code.startsWith('invalid_') ||
               code.startsWith('storage_') ||
-              code.startsWith('automation_'));
+              code.startsWith('automation_') ||
+              code.startsWith('probe_') ||
+              code.startsWith('policy_'));
   return (at: at, unreachable: !notRun && !cutShort);
 }
 
@@ -482,6 +497,21 @@ class _ElarniHomeState extends State<ElarniHome> {
     profiles: <RoutingProfile>[],
     assignments: <String, String>{},
   );
+  List<PolicyGroup>? _policyGroupsOverride;
+  int? _policyRevisionOverride;
+  Map<String, Object?> _policyRepair = const <String, Object?>{};
+  LivePolicyGroupsSnapshot _livePolicyGroups =
+      const LivePolicyGroupsSnapshot.inactive();
+  int _livePolicyEpoch = 0;
+  int _livePolicyRequestSeq = 0;
+  int _livePolicyAppliedSeq = 0;
+  String? _livePolicyLastSession;
+  int? _livePolicyLastSequence;
+  final PolicyRevisionLabelStore _policyRevisionLabels =
+      PolicyRevisionLabelStore();
+  bool _policyUnsupported = false;
+  AppLifecycleState? _lastLifecycleState;
+  bool _refreshedOnReveal = false;
   bool _subscriptionsLoaded = false;
   TunnelSettings _settings = const TunnelSettings();
   // Saving sends the whole object, so defaults shown before a load must not.
@@ -695,19 +725,39 @@ class _ElarniHomeState extends State<ElarniHome> {
     widget.desktop.addListener(_restorePingSettings);
     _adoptPingSettings();
     _wasWindowShown = _windowShown;
+    _lastLifecycleState = WidgetsBinding.instance.lifecycleState;
     // The rates are read only while the window is shown; returning from hidden
-    // refreshes state, recovery and servers at once.
+    // or regaining foreground focus refreshes state, recovery, servers, and
+    // live policy groups without reconnecting.
     _lifecycle = AppLifecycleListener(
-      onStateChange: (_) {
+      onStateChange: (state) {
         if (!mounted) return;
         final shown = _windowShown;
         final revealed = shown && !_wasWindowShown;
+        final regainedFocus =
+            !revealed &&
+            !_refreshedOnReveal &&
+            state == AppLifecycleState.resumed &&
+            _lastLifecycleState == AppLifecycleState.inactive;
         _wasWindowShown = shown;
+        _lastLifecycleState = state;
+        if (!shown) {
+          _refreshedOnReveal = false;
+        } else if (revealed) {
+          _refreshedOnReveal = true;
+        } else if (state == AppLifecycleState.resumed) {
+          _refreshedOnReveal = false;
+        }
         _followMonitoring();
         if (revealed) {
           unawaited(_refreshState(queue: true));
           unawaited(_refreshAutomation());
           unawaited(_refreshSubscriptions());
+          unawaited(_refreshPolicyState());
+          unawaited(_refreshLivePolicyGroups());
+        } else if (regainedFocus) {
+          unawaited(_refreshPolicyState());
+          unawaited(_refreshLivePolicyGroups());
         }
       },
     );
@@ -720,7 +770,12 @@ class _ElarniHomeState extends State<ElarniHome> {
       _load();
     });
     widget.tunnelControl.setStateListener(() {
-      if (mounted) unawaited(_refreshState(queue: true));
+      if (mounted) {
+        unawaited(_refreshState(queue: true));
+        if (_state == TunnelState.connected) {
+          unawaited(_refreshLivePolicyGroups());
+        }
+      }
     });
     _load(pingOnLoad: true);
     // A hidden window reads a calm connection every 10 s; a visible calmly
@@ -746,6 +801,9 @@ class _ElarniHomeState extends State<ElarniHome> {
         _refreshState(onlyWhenIdle: true);
       if (mounted && !_busy && timer.tick % (_hiddenCalm ? 60 : 5) == 0) {
         unawaited(_refreshAutomation());
+        if (_state == TunnelState.connected && !_hiddenCalm) {
+          unawaited(_refreshLivePolicyGroups());
+        }
         // Windows and Linux report each catalog change, so they poll only
         // until a snapshot loads.
         if (!widget.desktopCore || !_subscriptionsLoaded)
@@ -969,6 +1027,7 @@ class _ElarniHomeState extends State<ElarniHome> {
       windows: widget.windows,
       linux: widget.linux,
       servers: perAppServers,
+      policyRevisionLabels: _policyRevisionLabels,
       enabled: !_busy,
       settingsLoaded: _settingsLoaded,
       connected: _state == TunnelState.connected,
@@ -1062,13 +1121,35 @@ class _ElarniHomeState extends State<ElarniHome> {
       subscriptionName: routedGroup?.name,
       servers: perAppServers,
       enabled: !_busy,
+      connected: _state == TunnelState.connected,
+      policyGroups: _effectivePolicyGroups,
+      policyServers: policyExplainServersFromSnapshot(_subscriptions),
+      policyRevision: _effectivePolicyRevision,
+      livePolicyGroups: _livePolicyGroups,
+      runningSnapshotDiverged: _policyRepair['runningSnapshotDiverged'] == true,
+      directSources: _directSources,
+      strictKillSwitch: _settings.killSwitchLevel == KillSwitchLevel.strict,
+      onSwitchToStandard: () => _saveKillSwitchLevel(KillSwitchLevel.standard),
+      onSelectPolicyMember: _policyControl == null || _policyUnsupported
+          ? null
+          : _selectPolicyMemberLive,
+      onCheckPolicyGroup: _policyControl == null || _policyUnsupported
+          ? null
+          : _checkPolicyGroupLive,
+      onRefreshLiveGroups: _policyControl == null || _policyUnsupported
+          ? null
+          : _refreshLivePolicyGroups,
       onEditNetworkRoutes: () => unawaited(_openRoutingTab(2)),
       onEditApps: () => unawaited(_openRoutingTab(1)),
       subscriptions: {
         for (final group in _subscriptions.subscriptions) group.id: group.name,
       },
-      onProfileAction: (profile, action) =>
-          unawaited(_profileAction(profile, action)),
+      onProfileAction: (profile, action) => unawaited(switch (action) {
+        ProfileAction.share => _shareRouting(profile),
+        ProfileAction.export => _exportRoutingFile(profile),
+        ProfileAction.reset => _resetRoutingWithPreview(profile),
+        _ => _profileAction(profile, action),
+      }),
       onEditProfile: (profile, {section = 0}) =>
           unawaited(_editStructuredRouting(profile, initialSection: section)),
       onNewProfile: ({edit = false}) =>

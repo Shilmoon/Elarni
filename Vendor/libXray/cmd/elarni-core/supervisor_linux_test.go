@@ -125,7 +125,7 @@ func TestLinuxWorkerFixture(t *testing.T) {
 			}
 		}
 	}
-	if linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: command.Network.Name}}) != nil {
+	if linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: command.Network.Name, Session: "fixture-session"}}) != nil {
 		os.Exit(1)
 	}
 	if mode == "events" {
@@ -147,6 +147,18 @@ func TestLinuxWorkerFixture(t *testing.T) {
 			}
 			continue
 		}
+		if err == nil && next.Action == "control" {
+			reply := linuxReply{vpnReplyBase: vpnReplyBase{Ready: true}}
+			if next.Method == "readPolicyGroups" {
+				reply.Data = json.RawMessage(`{"session":"fixture-session","revision":1,"groups":[]}`)
+			} else if next.Method == "selectPolicyMember" {
+				reply.Error = "policy_revision_conflict"
+			}
+			if linuxWriteFrame(os.Stdout, reply) != nil {
+				os.Exit(1)
+			}
+			continue
+		}
 		if err == nil && next.Action == "switch" {
 			// Refused, ended, not answered, or switched with the new core's first status right behind
 			// the reply, by the request's memory limit.
@@ -162,7 +174,7 @@ func TestLinuxWorkerFixture(t *testing.T) {
 					}
 				}
 			default:
-				_ = linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: command.Network.Name, Switched: true}})
+				_ = linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: command.Network.Name, Session: "switched-session", Switched: true}})
 				_ = linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Failover: &xray.FailoverStatus{Seq: 1, Since: 2, Active: "b"}}})
 			}
 			continue
@@ -920,7 +932,7 @@ func TestLinuxReloadCarriesTheRestoreToken(t *testing.T) {
 	policy := &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}}
 	running := linuxCommand{Network: network, Request: vpnRequest{Config: linuxConfigFixture, RoutePolicy: policy}}
 	next := linuxCommand{Network: network, Request: vpnRequest{Config: linuxConfigFixture, RoutePolicy: policy, RestoreToken: "token"}}
-	if err := reloadLinuxTunnel(&running, next); errors.Is(err, xray.ErrRestartNeeded) {
+	if _, err := reloadLinuxTunnel(&running, next); errors.Is(err, xray.ErrRestartNeeded) {
 		t.Fatalf("the token made another session: %v", err)
 	}
 }
@@ -931,6 +943,59 @@ func TestLinuxPolicyStartWaitHoldsTheVerdict(t *testing.T) {
 	if linuxWorkerPolicyStartWait < 30*time.Second+xray.FailoverVerdictBudget()+5*time.Second ||
 		linuxWorkerPolicyStartWait >= linuxStartWait {
 		t.Fatalf("worker wait %s, verdict budget %s", linuxWorkerPolicyStartWait, xray.FailoverVerdictBudget())
+	}
+}
+
+func TestLinuxSupervisorForwardsControlCommandsAndRejectsDisallowedMethods(t *testing.T) {
+	lock := filepath.Join(t.TempDir(), "vpn.lock")
+	host := linuxTunnelHost{
+		lock: func() (*os.File, error) { return acquireLinuxVPNLock(lock) },
+		reserve: func() (linuxNetwork, error) {
+			return linuxNetwork{Name: "rv000000000001", Table: 12001, Priority: 12001, Mark: 0x52560000 | 12001, DNSPort: 5353}, nil
+		},
+		cleanup: func(linuxNetwork) error { return nil },
+		forget:  func(linuxNetwork) {},
+		worker: func(events func(linuxReply)) (*linuxChild, error) {
+			return startLinuxChild(linuxWorkerFixture("run"), events)
+		},
+	}
+	commands, closed, replies := make(chan linuxCommand), make(chan struct{}), make(chan linuxReply, 4)
+	done := make(chan int, 1)
+	go func() {
+		done <- superviseLinuxTunnels(context.Background(), commands, closed, func(reply linuxReply) error { replies <- reply; return nil }, os.Getuid(), host)
+	}()
+	// Without an active worker, control answers policy_session_changed and keeps supervisor alive.
+	commands <- linuxCommand{Action: "control", Method: "readPolicyGroups", Payload: json.RawMessage(`{}`)}
+	if r := <-replies; r.Ready || r.Error != "policy_session_changed" {
+		t.Fatalf("idle control reply = %+v, want policy_session_changed", r)
+	}
+	req := vpnRequest{Config: linuxConfigFixture, RoutePolicy: &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}}}
+	commands <- linuxCommand{Action: "start", Request: req}
+	if r := <-replies; !r.Ready || r.Session != "fixture-session" {
+		t.Fatalf("start reply = %+v, want Ready with Session", r)
+	}
+	// Active control forwards to worker and preserves Ready + Adapter so broker keeps child.up = true.
+	commands <- linuxCommand{Action: "control", Method: "readPolicyGroups", Payload: json.RawMessage(`{}`)}
+	if r := <-replies; !r.Ready || r.Adapter != "rv000000000001" || r.Error != "" || !bytes.Contains(r.Data, []byte(`"fixture-session"`)) {
+		t.Fatalf("readPolicyGroups reply = %+v", r)
+	}
+	// Non-fatal policy error stays Ready + Adapter so tunnel keeps running.
+	commands <- linuxCommand{Action: "control", Method: "selectPolicyMember", Payload: json.RawMessage(`{}`)}
+	if r := <-replies; !r.Ready || r.Adapter != "rv000000000001" || r.Error != "policy_revision_conflict" {
+		t.Fatalf("selectPolicyMember conflict reply = %+v", r)
+	}
+	// Disallowed control method fails closed and exits supervisor with 1.
+	commands <- linuxCommand{Action: "control", Method: "importClientProfiles", Payload: json.RawMessage(`{}`)}
+	if r := <-replies; r.Ready || r.Error != "invalid_vpn_request" {
+		t.Fatalf("disallowed control reply = %+v, want invalid_vpn_request", r)
+	}
+	select {
+	case code := <-done:
+		if code != 1 {
+			t.Fatalf("exit = %d, want 1", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("supervisor did not exit after disallowed control method")
 	}
 }
 
@@ -1003,7 +1068,7 @@ func TestLinuxSupervisorSwitchesInItsWorker(t *testing.T) {
 		t.Fatalf("start answered %+v", reply)
 	}
 	for round := range 20 {
-		if reply := ask("switch", switchTo(0)); !reply.Ready || !reply.Switched || reply.Adapter != "rv000000000001" || reply.Error != "" {
+		if reply := ask("switch", switchTo(0)); !reply.Ready || !reply.Switched || reply.Adapter != "rv000000000001" || reply.Session != "switched-session" || reply.Error != "" {
 			t.Fatalf("round %d: the switch answered %+v", round, reply)
 		}
 		if event := next("the new core's status"); event.Failover == nil || event.Failover.Active != "b" {
@@ -1087,8 +1152,8 @@ func TestLinuxBrokerSwitchKeepsTheNewCoresFirstStatus(t *testing.T) {
 		linuxBroker.Lock()
 		linuxBroker.metrics = &xray.RuntimeMetrics{UplinkBytes: 7}
 		linuxBroker.Unlock()
-		if _, err := switchVPN(payload); err != nil {
-			t.Fatalf("round %d: the switch answered %v", round, err)
+		if data, err := switchVPN(payload); err != nil || data.(map[string]any)["session"] != "switched-session" {
+			t.Fatalf("round %d: the switch answered %v, %v", round, data, err)
 		}
 		for limit := time.Now().Add(5 * time.Second); relayed() == nil || relayed().Active != "b"; time.Sleep(time.Millisecond) {
 			if time.Now().After(limit) {
@@ -1165,11 +1230,11 @@ func TestLinuxWorkerSwitchTakesTheNewServer(t *testing.T) {
 	// server's failover servers another.
 	reload := next
 	reload.Request.RestoreToken = "token"
-	if err := reloadLinuxTunnel(&running, reload); errors.Is(err, xray.ErrRestartNeeded) {
+	if _, err := reloadLinuxTunnel(&running, reload); errors.Is(err, xray.ErrRestartNeeded) {
 		t.Fatalf("a reload after the switch: %v", err)
 	}
 	reload.Request.Failover = testSwitchSpec()
-	if err := reloadLinuxTunnel(&running, reload); !errors.Is(err, xray.ErrRestartNeeded) {
+	if _, err := reloadLinuxTunnel(&running, reload); !errors.Is(err, xray.ErrRestartNeeded) {
 		t.Fatalf("a reload with the old server's failover: %v", err)
 	}
 }

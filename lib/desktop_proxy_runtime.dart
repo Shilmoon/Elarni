@@ -1,6 +1,284 @@
 part of 'desktop_proxy.dart';
 
 extension _ProxyRuntime on DesktopProxy {
+  Future<CatalogMap> _handleRequest(
+    String method,
+    CatalogMap? arguments, {
+    bool automatic = false,
+  }) async {
+    if (_disposed) throw desktopError('cancelled');
+    if (method == 'readPolicyGroups' || method == 'policyGroupStatus') {
+      await _initialize();
+      if (_disposed) throw desktopError('cancelled');
+      if (_storageLost) throw desktopError('storage_unavailable');
+      if (_state != 'connected') {
+        return {
+          'active': false,
+          'unknown': false,
+          'stale': false,
+          'usingPreviousConfig': false,
+          'runningSnapshotDiverged': false,
+          'catalogRevision': _catalog!.revision,
+          'groups': const <Object?>[],
+        };
+      }
+      if (_runningPolicyManifest != null && _coreSessionId != null) {
+        try {
+          return {
+            ..._namedPolicyGroups(await _readPolicyGroupsLive()),
+            'stale': _runningSnapshotDiverged,
+            'usingPreviousConfig': _runningSnapshotDiverged,
+            'runningSnapshotDiverged': _runningSnapshotDiverged,
+            'catalogRevision': _catalog!.revision,
+          };
+        } on PlatformException catch (error) {
+          if (error.code == 'policy_session_changed') {
+            return {
+              'active': false,
+              'unknown': false,
+              'stale': false,
+              'groups': const <Object?>[],
+            };
+          }
+          if (_policyGroupsSnapshot case final cached?) {
+            return {
+              ..._namedPolicyGroups(cached),
+              'stale': true,
+              'error': error.code,
+              'usingPreviousConfig': _runningSnapshotDiverged,
+              'runningSnapshotDiverged': _runningSnapshotDiverged,
+              'catalogRevision': _catalog!.revision,
+            };
+          }
+          rethrow;
+        }
+      }
+      if (_policyGroupsSnapshot case final cached?) {
+        return {
+          ..._namedPolicyGroups(cached),
+          'stale': _runningSnapshotDiverged,
+          'usingPreviousConfig': _runningSnapshotDiverged,
+          'runningSnapshotDiverged': _runningSnapshotDiverged,
+          'catalogRevision': _catalog!.revision,
+        };
+      }
+      return {
+        'active': false,
+        'unknown': false,
+        'stale': false,
+        'usingPreviousConfig': _runningSnapshotDiverged,
+        'runningSnapshotDiverged': _runningSnapshotDiverged,
+        'catalogRevision': _catalog!.revision,
+        'groups': const <Object?>[],
+      };
+    }
+    if (method == 'checkPolicyGroup') {
+      if (_disconnecting != null) throw desktopError('busy');
+      await _initialize();
+      if (_disposed) throw desktopError('cancelled');
+      if (_storageLost) throw desktopError('storage_unavailable');
+      const allowedCheckKeys = {
+        'id',
+        'groupId',
+        'session',
+        'revision',
+        'expectedRevision',
+        'expectedGroupGeneration',
+      };
+      if (arguments != null &&
+          arguments.keys.any((key) => !allowedCheckKeys.contains(key))) {
+        throw desktopError('policy_invalid');
+      }
+      final rawId = arguments?['id'];
+      final rawGroupId = arguments?['groupId'];
+      if (rawId != null && rawGroupId != null && rawId != rawGroupId) {
+        throw desktopError('policy_invalid');
+      }
+      final groupId = rawId ?? rawGroupId;
+      if (groupId is! String || groupId.isEmpty) {
+        throw desktopError('policy_invalid');
+      }
+      if (!_policyGroupsEnabled) {
+        throw desktopError('policy_runtime_unsupported');
+      }
+      if (_state != 'connected' ||
+          _coreSessionId == null ||
+          _runningPolicyManifest == null) {
+        throw desktopError('policy_session_changed');
+      }
+      final callerSession = arguments?['session'];
+      if (callerSession != null &&
+          (callerSession is! String || callerSession != _coreSessionId)) {
+        throw desktopError('policy_session_changed');
+      }
+      final revA = arguments?['expectedRevision'];
+      final revB = arguments?['revision'];
+      final expectedGen = arguments?['expectedGroupGeneration'];
+      if ([revA, revB, expectedGen].any((v) => v != null && (v is! int || v < 0)) ||
+          (revA != null && revB != null && revA != revB)) {
+        throw desktopError('policy_invalid');
+      }
+      return _namedPolicyGroups(
+        await _checkPolicyGroupLive(
+          groupId,
+          revision: (revA ?? revB) as int?,
+          generation: expectedGen as int?,
+        ),
+      );
+    }
+    return _invoke(method, arguments, automatic: automatic);
+  }
+
+  /// What the core says of its server groups with their IDs and names, or `unknown` when it does not fit the groups
+  /// this tunnel was started with.
+  CatalogMap _namedPolicyGroups(CatalogMap status) {
+    try {
+      return {
+        ..._domainRequest('policyLiveStatus', {
+          'policyVersion': routingPolicyVersion,
+          'status': status,
+          'groups': [
+            for (final info in _runningPolicySlotMap.values) info.installed,
+          ],
+        }),
+        'active': true,
+        'unknown': false,
+      };
+    } on PlatformException catch (error) {
+      return {
+        'active': true,
+        'unknown': true,
+        'error': error.code,
+        'groups': const <Object?>[],
+      };
+    }
+  }
+
+  void _clearPolicyRuntimeState() {
+    _policyRepairToken++;
+    _policyRepair = null;
+    _coreSessionId = null;
+    _corePrimaryOutboundTag = null;
+    _coreNeutralOutboundTag = null;
+    _runningPolicyManifest = null;
+    _runningPolicySlotMap = const {};
+    _policyGroupsSnapshot = null;
+    _runningPolicyRevision = null;
+  }
+
+  void _capturePolicyRevisionLabels(
+    DesktopCatalog catalog,
+    _Prepared ready,
+    int? revision,
+  ) {
+    final manifest = ready.policyManifest;
+    if (manifest == null) return;
+    final manifestRev = (manifest['revision'] as num?)?.toInt() ?? revision;
+    if (manifestRev == null || manifestRev < 0) return;
+    final nodeNames = <String, String>{};
+    for (final source in catalog.sources) {
+      for (final node in [
+        ...catalogList(source['nodes']),
+        ...catalogList(source['hiddenNodes'] ?? const []),
+      ]) {
+        final id = node['id'] as String?;
+        final manual = node['manualName'] as String?;
+        final name = (manual != null && manual.isNotEmpty)
+            ? manual
+            : node['name'] as String?;
+        if (id != null && name != null && name.isNotEmpty) {
+          nodeNames[id] = name;
+        }
+      }
+    }
+    final groupsById = {
+      for (final g in catalog.policyGroups)
+        if (g['id'] is String) g['id']! as String: g,
+    };
+    final slotInfoBySlot = {
+      for (final info in ready.policySlotMap.values) info.slot: info,
+    };
+    final groupsBySlot = <int, PolicyGroupLabelSnapshot>{};
+    for (final rawGroup in catalogList(manifest['groups'])) {
+      final slot = (rawGroup['slot'] as num?)?.toInt();
+      if (slot == null || slot < 0) continue;
+      final info = slotInfoBySlot[slot];
+      if (info == null) continue;
+      final rawCfg = groupsById[info.groupId];
+      final groupName = rawCfg?['name'] as String?;
+      if (groupName == null || groupName.isEmpty) continue;
+      final memberLabels = <int, String>{};
+      for (final rawMember in catalogList(rawGroup['members'])) {
+        final mSlot = (rawMember['slot'] as num?)?.toInt();
+        if (mSlot == null || mSlot < 0) continue;
+        final nId = info.memberNodes[mSlot];
+        final label = nId == null ? null : nodeNames[nId];
+        if (label != null && label.isNotEmpty) memberLabels[mSlot] = label;
+      }
+      groupsBySlot[slot] = PolicyGroupLabelSnapshot(
+        name: groupName,
+        memberLabels: Map.unmodifiable(memberLabels),
+      );
+    }
+    // Rust `PolicyRuleManifest` (`policy_manifest.rs:268`) maps `{slot, tags, group}`
+    // for policy-group rules; map rule slots strictly to their owning manifest group slot.
+    final ruleGroupSlots = <int, int>{};
+    for (final r in catalogList(manifest['rules'])) {
+      final rSlot = (r['slot'] as num?)?.toInt();
+      final gSlot = (r['group'] as num?)?.toInt();
+      if (rSlot != null &&
+          rSlot >= 0 &&
+          gSlot != null &&
+          groupsBySlot.containsKey(gSlot)) {
+        ruleGroupSlots[rSlot] = gSlot;
+      }
+    }
+    if (groupsBySlot.isEmpty) return;
+    _policyRevisionLabels.record(
+      PolicyRevisionLabels(
+        revision: manifestRev,
+        groupsBySlot: Map.unmodifiable(groupsBySlot),
+        ruleGroupSlots: Map.unmodifiable(ruleGroupSlots),
+      ),
+    );
+  }
+
+  void _armPolicyRepair(_Prepared ready) {
+    _policyRepairToken++;
+    final seed = ready.repairSeed;
+    final sessionId = _coreSessionId;
+    if (seed == null || seed.unresolvedPaths.isEmpty || sessionId == null) {
+      _policyRepair = null;
+      return;
+    }
+    final rev =
+        (_policyGroupsSnapshot?['revision'] as num?)?.toInt() ??
+        (ready.policyManifest?['revision'] as num?)?.toInt() ??
+        0;
+    _policyRepair = _PolicyRepairState(
+      sessionId: sessionId,
+      revision: rev,
+      pathEpoch: _pathEpoch,
+      generation: _generation,
+      server: ready.server,
+      backups: List<String>.from(ready.backups),
+      rawConfig: seed.rawConfig,
+      rawManifest: copyCatalog(seed.rawManifest),
+      failoverCompiled: seed.failoverCompiled,
+      resolvedEndpoints: Map<String, String>.from(seed.resolvedEndpoints),
+      unresolvedPaths: Set<String>.from(seed.unresolvedPaths),
+      staticUnavailable: Set<String>.from(seed.staticUnavailable),
+      nonPolicyUnavailable: Set<String>.from(seed.nonPolicyUnavailable),
+      preserveFailover: seed.preserveFailover,
+      whole: seed.whole,
+      endpointMeta: Map<String, CatalogMap>.from(seed.endpointMeta),
+      endpointMappings: Map<String, Map>.from(seed.endpointMappings),
+      slotMap: Map<String, _PolicyGroupSlotInfo>.from(seed.slotMap),
+      preparedDigest: seed.preparedDigest,
+      nextRetryAt: _now + _policyRepairBaseBackoff.inMilliseconds / 1000,
+    );
+  }
+
   // [listsMissing]: the routing profile still lacks a list Connect could not
   // download, which the window hears once the connection is up. [automatic]:
   // recovery's connect, not the user's.
@@ -580,20 +858,54 @@ extension _ProxyRuntime on DesktopProxy {
   // A provider group's start waits in the core for a server that qualifies,
   // the ordinary ones first and then the reserve (xray failoverVerdictBudget,
   // 75 s): its reply may come that much later.
-  Future<void> _startCore(DesktopCatalog catalog, _Prepared ready) {
+  Future<void> _startCore(DesktopCatalog catalog, _Prepared ready) async {
+    if (ready.policyManifest != null) {
+      final caps = await _queryPolicyCapabilities();
+      final manifestGroups = ready.policyManifest!['groups'];
+      final hasGroups = manifestGroups is List && manifestGroups.isNotEmpty;
+      if (!caps.supportsManifest ||
+          (hasGroups && !caps.supportsSelection) ||
+          !caps.supportsReload ||
+          !caps.supportsDns) {
+        throw desktopError('policy_runtime_unsupported');
+      }
+    }
     final payload = _corePayload(
       catalog,
       ready.config,
       failover: ready.failover?.spec,
+      policyManifest: ready.policyManifest,
+      policyFallback: ready.policyFallback,
+      policyLatency: ready.policyLatency,
     );
     _coreSession = payload;
-    return _native(
+    final data = await _native(
       catalog.settings.xrayTunEnabled ? 'runVPN' : 'runXrayFromJson',
       payload,
       timeout: ready.failover?.spec['reserve'] == null
           ? null
           : const Duration(seconds: 150),
     );
+    _coreNamed(data, ready);
+    _runningPolicyManifest = ready.policyManifest;
+    _runningPolicySlotMap = ready.policySlotMap;
+    _policyGroupsSnapshot = data['policy'] is Map
+        ? catalogMap(data['policy'])
+        : null;
+    _runningPolicyRevision = ready.policyManifest != null
+        ? ((_policyGroupsSnapshot?['revision'] as num?)?.toInt() ??
+              (ready.policyManifest!['revision'] as num?)?.toInt())
+        : null;
+    _capturePolicyRevisionLabels(catalog, ready, _runningPolicyRevision);
+    _armPolicyRepair(ready);
+  }
+
+  // The session and the outbounds the core that now runs answers to.
+  void _coreNamed(CatalogMap data, _Prepared ready) {
+    final session = data['session'];
+    _coreSessionId = session is String && session.isNotEmpty ? session : null;
+    _corePrimaryOutboundTag = ready.primaryTag;
+    _coreNeutralOutboundTag = ready.neutralTag;
   }
 
   // What a core is started with. [failover] names the servers it changes
@@ -603,10 +915,20 @@ extension _ProxyRuntime on DesktopProxy {
     DesktopCatalog catalog,
     String config, {
     CatalogMap? failover,
+    CatalogMap? policyManifest,
+    CatalogMap? policyFallback,
+    CatalogMap? policyLatency,
+    String? policySession,
+    int? expectedRevision,
     bool running = false,
   }) => {
     'configJSON': config,
     'failover': ?failover,
+    if (policyManifest != null) 'policyManifest': policyManifest,
+    if (policyFallback != null) 'policyFallback': policyFallback,
+    if (policyLatency != null) 'policyLatency': policyLatency,
+    if (policySession != null) 'policySession': policySession,
+    if (expectedRevision != null) 'expectedRevision': expectedRevision,
     'memoryLimitMB': catalog.settings.memoryLimitMB,
     'logLevel': catalog.settings.logLevel,
     'streamMetrics': true,
@@ -627,6 +949,361 @@ extension _ProxyRuntime on DesktopProxy {
     ...running ? _heldAssets(catalog) : DesktopProxy._runtimeAssets(catalog),
   };
 
+  Future<CatalogMap> _sendLiveControl(
+    String method,
+    CatalogMap payload, {
+    bool priority = false,
+    Duration? timeout,
+  }) => _inControlTurn(
+    () => _sendLiveControlNow(method, payload, timeout: timeout),
+    priority: priority,
+  );
+
+  // Runs [command] when no live command is in flight: the tunnel's helper
+  // takes one request at a time and ends when another meets it.
+  Future<T> _inControlTurn<T>(
+    Future<T> Function() command, {
+    bool priority = false,
+  }) {
+    final result = Completer<T>();
+    final entry = _ControlEntry(() async {
+      try {
+        final data = await command();
+        if (!result.isCompleted) result.complete(data);
+      } on Object catch (error, stack) {
+        if (!result.isCompleted) result.completeError(error, stack);
+      }
+    }, priority: priority);
+    if (priority) {
+      final idx = _controlQueue.indexWhere((item) => !item.priority);
+      if (idx < 0) {
+        _controlQueue.add(entry);
+      } else {
+        _controlQueue.insert(idx, entry);
+      }
+    } else {
+      _controlQueue.add(entry);
+    }
+    unawaited(_drainControlQueue());
+    return result.future;
+  }
+
+  Future<void> _drainControlQueue() async {
+    if (_controlBusy) return;
+    _controlBusy = true;
+    try {
+      while (_controlQueue.isNotEmpty) {
+        final next = _controlQueue.removeAt(0);
+        await next.run();
+      }
+    } finally {
+      _controlBusy = false;
+    }
+  }
+
+  bool get _hasActiveVPNReply => _vpnPendingReplies.any((p) => !p.timedOut);
+  bool get _hasActiveProxyReply => _proxyPendingReplies.any((p) => !p.timedOut);
+  // Whether the tunnel's helper owes an answer to more than a live command (a
+  // check's permit), which the next command waits for (_inControlTurn).
+  bool get _vpnReplyOwed =>
+      _vpnPendingReplies.any((p) => p.id == null || p.timedOut);
+
+  void _rememberTimedOutControlId(String? id) {
+    if (id == null) return;
+    _timedOutControlIds.add(id);
+    if (_timedOutControlIds.length > 64) {
+      _timedOutControlIds.removeAt(0);
+    }
+  }
+
+  void _failPendingReplies(List<_PendingControlReply> queue) {
+    final drained = queue.toList();
+    queue.clear();
+    for (final entry in drained) {
+      if (!entry.timedOut && !entry.completer.isCompleted) {
+        entry.completer.completeError(desktopError('operation_failed'));
+      }
+    }
+  }
+
+  void _deliverRuntimeReply(
+    bool session,
+    Process process,
+    CatalogMap value,
+  ) {
+    if (session && _vpnReplyProcess != process) {
+      throw const FormatException();
+    }
+    if (!session && _proxyReplyProcess != process) {
+      throw const FormatException();
+    }
+    final queue = session ? _vpnPendingReplies : _proxyPendingReplies;
+    final replyId = value['id'] is String ? value['id']! as String : null;
+    if (replyId != null) {
+      final idx = queue.indexWhere((e) => e.id == replyId);
+      if (idx >= 0) {
+        final entry = queue.removeAt(idx);
+        // Any older entries before a matched id that already timed out can be
+        // pruned from the active queue while keeping their ids remembered so
+        // late arrivals are still silently discarded.
+        for (var i = idx - 1; i >= 0; i--) {
+          if (queue[i].timedOut) {
+            _rememberTimedOutControlId(queue[i].id);
+            queue.removeAt(i);
+          }
+        }
+        if (entry.timedOut) return;
+        if (entry.completer.isCompleted) throw const FormatException();
+        if (value['success'] == true)
+          entry.succeeded?.call(catalogMap(value['data'] ?? const {}));
+        entry.completer.complete(value);
+        return;
+      }
+      if (_timedOutControlIds.remove(replyId)) return;
+      throw const FormatException();
+    }
+    if (queue.isEmpty) throw const FormatException();
+    final head = queue.removeAt(0);
+    if (head.timedOut) return;
+    if (head.completer.isCompleted) throw const FormatException();
+    if (value['success'] == true)
+      head.succeeded?.call(catalogMap(value['data'] ?? const {}));
+    head.completer.complete(value);
+  }
+
+  Future<CatalogMap> _sendLiveControlNow(
+    String method,
+    CatalogMap payload, {
+    Duration? timeout,
+  }) async {
+    final launch = _process;
+    if (_disposed ||
+        launch == null ||
+        _state != 'connected' ||
+        _stopping != null) {
+      throw desktopError('policy_session_changed');
+    }
+    final isVpn = launch == _vpnSession && _vpnSession != null;
+    final Process process;
+    try {
+      process = await launch;
+    } on Object {
+      throw desktopError('policy_session_changed');
+    }
+    if (_process != launch || _state != 'connected' || _stopping != null) {
+      throw desktopError('policy_session_changed');
+    }
+    final queue = isVpn ? _vpnPendingReplies : _proxyPendingReplies;
+    if (isVpn) {
+      if (_vpnReplyProcess != process || _hasActiveVPNReply) {
+        throw desktopError('policy_session_changed');
+      }
+    } else {
+      if (_proxyReplyProcess != process || _hasActiveProxyReply) {
+        throw desktopError('policy_session_changed');
+      }
+    }
+    if (queue.length >= 8) {
+      throw PlatformException(
+        code: 'operation_failed',
+        message: desktopError('operation_failed').message,
+        details: 'control_timeout',
+      );
+    }
+    final controlId = 'c${++_controlReplySeq}';
+    final encoded = jsonEncode({
+      'apiVersion': 1,
+      'id': controlId,
+      'method': method,
+      'payload': payload,
+    });
+    const limit = 16 * 1024 * 1024;
+    if (encoded.length * 3 > limit && utf8.encode(encoded).length > limit) {
+      throw desktopError('request_too_large');
+    }
+    final completer = Completer<CatalogMap>();
+    final pending = _PendingControlReply(completer, id: controlId);
+    queue.add(pending);
+    final response = awakeTimeout(
+      completer.future,
+      timeout ?? _replyTimeout,
+    );
+    var wrote = false;
+    final write = Future<void>(() async {
+      await _writeLine(process, encoded);
+      wrote = true;
+    });
+    final CatalogMap reply;
+    try {
+      final values = await Future.wait<Object?>([
+        response,
+        write,
+      ], eagerError: true);
+      reply = catalogMap(values.first);
+    } on TimeoutException {
+      // Keep the timed-out entry in the queue so any late reply on this pipe
+      // is discarded rather than misassociated with a subsequent command.
+      pending.timedOut = true;
+      _rememberTimedOutControlId(controlId);
+      throw PlatformException(
+        code: 'operation_failed',
+        message: desktopError('operation_failed').message,
+        details: 'control_timeout',
+      );
+    } on Object catch (error) {
+      if (wrote) {
+        pending.timedOut = true;
+        _rememberTimedOutControlId(controlId);
+      } else {
+        queue.remove(pending);
+      }
+      if (error is PlatformException) rethrow;
+      throw desktopError('policy_session_changed');
+    }
+    if (reply['success'] != true) {
+      final failure = desktopFailureCode(
+        reply['error'],
+        runtime: false,
+        method: method,
+      );
+      throw PlatformException(
+        code: failure,
+        message: desktopError(failure).message,
+      );
+    }
+    return catalogMap(reply['data'] ?? const {});
+  }
+
+  Future<CatalogMap> _readPolicyGroupsLive() =>
+      _policyGroupsLive('readPolicyGroups', const {});
+
+  /// Sends a command of the running groups and keeps what the core answers.
+  Future<CatalogMap> _policyGroupsLive(
+    String method,
+    CatalogMap payload, {
+    Duration? timeout,
+  }) async {
+    final session = _coreSessionId;
+    final status = await _sendLiveControl(method, payload, timeout: timeout);
+    if (_disposed) throw desktopError('cancelled');
+    if (_state != 'connected' ||
+        _coreSessionId != session ||
+        status['session'] != session) {
+      throw desktopError('policy_session_changed');
+    }
+    return _policyGroupsSnapshot = status;
+  }
+
+  /// The running group [groupId] as the core compares it before a command: the revision and the generation the caller
+  /// read, else the present ones.
+  Future<CatalogMap> _policyGroupGuards(
+    String groupId, {
+    int? revision,
+    int? generation,
+  }) async {
+    final slot = _runningPolicySlotMap[groupId]?.slot;
+    if (slot == null) throw desktopError('policy_reference_missing');
+    if (revision == null || generation == null) {
+      final now = await _readPolicyGroupsLive();
+      revision ??= now['revision'] as int?;
+      generation ??= catalogList(now['groups'])
+          .where((group) => group['slot'] == slot)
+          .firstOrNull?['generation'] as int?;
+    }
+    return {
+      'session': _coreSessionId,
+      'revision': revision,
+      'expectedGroupGeneration': generation,
+      'group': slot,
+    };
+  }
+
+  /// Selects a member of a running group. A lost reply is asked for once more: the core answers a request it has done
+  /// with what it did. `operation_failed` when that fails too, and nobody knows what the core has.
+  Future<CatalogMap> _selectPolicyMemberLive(CatalogMap payload) async {
+    try {
+      return await _policyGroupsLive('selectPolicyMember', payload);
+    } on PlatformException catch (error) {
+      if (error.code != 'operation_failed') rethrow;
+    }
+    try {
+      return await _policyGroupsLive('selectPolicyMember', payload);
+    } on PlatformException catch (error) {
+      if (error.code == 'policy_session_changed') rethrow;
+      throw desktopError('operation_failed');
+    }
+  }
+
+  Future<CatalogMap> _checkPolicyGroupLive(
+    String groupId, {
+    int? revision,
+    int? generation,
+  }) async => _policyGroupsLive(
+    'checkPolicyGroup',
+    await _policyGroupGuards(
+      groupId,
+      revision: revision,
+      generation: generation,
+    ),
+    timeout: const Duration(seconds: 35),
+  );
+
+  Future<CatalogMap> _reserveProbeStartLive(CatalogMap payload) =>
+      _sendLiveControl(
+        'reserveProbeStart',
+        payload,
+        timeout: const Duration(seconds: 35),
+      );
+
+  Future<void> _releaseProbeStartLive(String session, String permitId) async {
+    try {
+      await _sendLiveControl(
+        'releaseProbeStart',
+        {'session': session, 'permitId': permitId},
+        priority: true,
+        timeout: const Duration(seconds: 5),
+      );
+    } on Object {
+      // Expiring permit TTL bounds stale permits if the session already stopped.
+    }
+  }
+
+  Future<CatalogMap> _applyPolicyReloadLive({
+    required DesktopCatalog catalog,
+    required _Prepared ready,
+    required String session,
+    required int expectedRevision,
+  }) async {
+    if (catalog.settings.xrayTunEnabled) {
+      return _sendLiveControl(
+        'reloadVPN',
+        _corePayload(
+          catalog,
+          ready.config,
+          failover: ready.failover?.spec,
+          policyManifest: ready.policyManifest,
+          policyFallback: ready.policyFallback,
+          policyLatency: ready.policyLatency,
+          policySession: session,
+          expectedRevision: expectedRevision,
+          running: true,
+        ),
+        timeout: const Duration(seconds: 50),
+      );
+    }
+    return _sendLiveControl(
+      'reloadRoutingWithPolicy',
+      {
+        'configJSON': ready.config,
+        'policyManifest': ready.policyManifest,
+        'session': session,
+        'expectedRevision': expectedRevision,
+        ..._heldAssets(catalog),
+      },
+      timeout: const Duration(seconds: 50),
+    );
+  }
+
   // Whether the running tunnel took the candidate's configuration as it is.
   // The helper takes one that differs from the running one only in routing
   // rules and the outbounds they name; it refuses any other and changes
@@ -643,37 +1320,84 @@ extension _ProxyRuntime on DesktopProxy {
       ..remove('perAppTargets');
     if (_state != 'connected' ||
         launch == null ||
-        launch != _vpnSession ||
-        _vpnReply != null ||
         _stopping != null ||
-        !before.settings.xrayTunEnabled ||
-        !candidate.settings.xrayTunEnabled ||
         candidate.selected == null ||
         candidate.selected != before.selected ||
+        before.settings.xrayTunEnabled != candidate.settings.xrayTunEnabled ||
         jsonEncode(_corePayload(candidate, '', running: true)) !=
             jsonEncode(_corePayload(before, '', running: true)) ||
-        // Of the settings only per-app routing compiles to rules alone; any
-        // other would be prepared here and then again for its restart.
         jsonEncode(perAppLess(candidate.settings)) !=
-            jsonEncode(perAppLess(before.settings)) ||
-        // And only a change of it: a routing profile's rules are meant for
-        // the connections that are open too, which a restart moves.
-        jsonEncode(_runtimeSettings(candidate.settings)) ==
-            jsonEncode(_runtimeSettings(before.settings)))
+            jsonEncode(perAppLess(before.settings)))
       return false;
+    final policyReload =
+        _runningPolicyManifest != null && _coreSessionId != null;
+    if (!policyReload) {
+      if (launch != _vpnSession ||
+          _vpnReplyOwed ||
+          !before.settings.xrayTunEnabled ||
+          // Legacy reload handles per-app routing edits only.
+          jsonEncode(_runtimeSettings(candidate.settings)) ==
+              jsonEncode(_runtimeSettings(before.settings)))
+        return false;
+    } else if (candidate.settings.xrayTunEnabled && launch != _vpnSession) {
+      return false;
+    }
     try {
       final ready = await _prepareTunnel(candidate, reload: true, automatic: true);
       _checkGeneration(generation);
       if (_process != launch || _state != 'connected') return false;
-      await _native(
-        'reloadVPN',
-        _corePayload(
-          candidate,
-          ready.config,
-          failover: ready.failover?.spec,
-          running: true,
-        ),
-      );
+      if (policyReload) {
+        if (ready.policyManifest == null || _coreSessionId == null) {
+          return false;
+        }
+        final expectedRev =
+            (_policyGroupsSnapshot?['revision'] as num?)?.toInt() ??
+            (_runningPolicyManifest?['revision'] as num?)?.toInt() ??
+            0;
+        final snap = await _applyPolicyReloadLive(
+          catalog: candidate,
+          ready: ready,
+          session: _coreSessionId!,
+          expectedRevision: expectedRev,
+        );
+        _runningPolicyManifest = ready.policyManifest;
+        _runningPolicySlotMap = ready.policySlotMap;
+        _corePrimaryOutboundTag = ready.primaryTag;
+        _coreNeutralOutboundTag = ready.neutralTag;
+        if (snap.containsKey('groups')) {
+          _policyGroupsSnapshot = snap;
+          _runningPolicyRevision =
+              (snap['revision'] as num?)?.toInt() ?? candidate.revision;
+        } else {
+          _runningPolicyRevision = candidate.revision;
+        }
+        _capturePolicyRevisionLabels(candidate, ready, _runningPolicyRevision);
+        _armPolicyRepair(ready);
+      } else {
+        await _sendLiveControl(
+          'reloadVPN',
+          _corePayload(
+            candidate,
+            ready.config,
+            failover: ready.failover?.spec,
+            running: true,
+          ),
+          priority: true,
+          // Longer than the helper waits for its tunnel to load the
+          // configuration, so the helper's answer is the one that counts.
+          timeout: const Duration(seconds: 50),
+        );
+      }
+      // Keep the stored session payload synced with the reloaded tunnel so a
+      // subsequent failover restore submits the live config and manifest.
+      if (_coreSession case final session?) {
+        _coreSession = {
+          ...session,
+          'configJSON': ready.config,
+          if (ready.policyManifest != null)
+            'policyManifest': ready.policyManifest,
+        };
+      }
       // The same outbounds, which the candidate may know by other servers
       // and revisions.
       _coreRuns(candidate, ready);
@@ -719,7 +1443,7 @@ extension _ProxyRuntime on DesktopProxy {
         _process == launch &&
         launch == _vpnSession &&
         _coreReady == ready &&
-        _vpnReply == null &&
+        !_vpnReplyOwed &&
         _stopping == null &&
         (_state == 'connected' || _state == 'connecting' && _coreSwitched);
     if (!live() ||
@@ -728,6 +1452,9 @@ extension _ProxyRuntime on DesktopProxy {
         to.selected == null ||
         !running.settings.xrayTunEnabled ||
         to.settings.blockWithoutVPN ||
+        // A core takes the servers of routing rules at its start only.
+        ready.policyManifest != null ||
+        _ProxyCatalog._nodeHasActivePolicy(to, to.node(to.selected!)) ||
         (first
             ? running.selected == to.selected
             : to.selected == ready.server ||
@@ -757,43 +1484,48 @@ extension _ProxyRuntime on DesktopProxy {
       _checkGeneration(generation);
       return false;
     }
-    _checkGeneration(generation);
-    if (automationEpoch != null)
-      _checkAutomation(automationEpoch, failover: false);
-    if (!live()) return false;
-    final payload = _corePayload(to, next.config, failover: next.failover?.spec);
-    final previous = _state;
-    _state = 'connecting';
-    _vpnSwitched = () {
-      // As at a start, before the new core's first status: nothing of the
-      // old core's selector is left.
-      _coreRuns(to, null);
-      _coreRuns(to, next);
-      _coreSession = payload;
-      _coreSwitched = true;
-      _coreStatus = null;
-      _latestMetrics = {};
-      _metricsAt = null;
-      _connections.clear();
-    };
-    try {
-      await _native('switchVPN', payload);
-    } on PlatformException catch (error) {
-      if (error.code == 'vpn_reload_restart' && _process == launch) {
-        _state = previous;
-        return false;
+    final switched = await _inControlTurn(() async {
+      _checkGeneration(generation);
+      if (automationEpoch != null)
+        _checkAutomation(automationEpoch, failover: false);
+      if (!live()) return false;
+      final payload = _corePayload(to, next.config, failover: next.failover?.spec);
+      final previous = _state;
+      _state = 'connecting';
+      _vpnSwitched = (data) {
+        // As at a start, before the new core's first status: nothing of the
+        // old core's selector is left.
+        _coreRuns(to, null);
+        _coreRuns(to, next);
+        _coreNamed(data, next);
+        _coreSession = payload;
+        _coreSwitched = true;
+        _coreStatus = null;
+        _latestMetrics = {};
+        _metricsAt = null;
+        _connections.clear();
+      };
+      try {
+        await _native('switchVPN', payload);
+      } on PlatformException catch (error) {
+        if (error.code == 'vpn_reload_restart' && _process == launch) {
+          _state = previous;
+          return false;
+        }
+        // Ended, as a failed start.
+        changed?.call();
+        if (_process == launch) {
+          _process = null;
+          _metricsProcess = null;
+        }
+        _coreRuns(to, null);
+        rethrow;
+      } finally {
+        _vpnSwitched = null;
       }
-      // Ended, as a failed start.
-      changed?.call();
-      if (_process == launch) {
-        _process = null;
-        _metricsProcess = null;
-      }
-      _coreRuns(to, null);
-      rethrow;
-    } finally {
-      _vpnSwitched = null;
-    }
+      return true;
+    }, priority: true);
+    if (!switched) return false;
     changed?.call();
     _checkGeneration(generation);
     publish?.call();
@@ -814,7 +1546,6 @@ extension _ProxyRuntime on DesktopProxy {
     final session = {
       'runVPN',
       'stopVPN',
-      'reloadVPN',
       'switchVPN',
     }.contains(method);
     final request = jsonEncode({
@@ -917,7 +1648,16 @@ extension _ProxyRuntime on DesktopProxy {
         lease || leased
             ? _readLine(_leaseOutput!)
             : reused
-            ? (_vpnReply = Completer<CatalogMap>()).future
+            ? () {
+                final completer = Completer<CatalogMap>();
+                _vpnPendingReplies.add(
+                  _PendingControlReply(
+                    completer,
+                    succeeded: method == 'switchVPN' ? _vpnSwitched : null,
+                  ),
+                );
+                return completer.future;
+              }()
             : runtime
             ? _readRuntimeResponse(process, session: session)
             : _readResponse(process),
@@ -929,10 +1669,6 @@ extension _ProxyRuntime on DesktopProxy {
                 ? const Duration(seconds: 370)
                 : method == 'runVPN' || method == 'switchVPN'
                 ? const Duration(seconds: 120)
-                // Longer than the helper waits for its tunnel to load the
-                // configuration, so the helper's answer is the one that counts.
-                : method == 'reloadVPN'
-                ? const Duration(seconds: 50)
                 : _replyTimeout),
       );
       // A lease that missed a reply can no longer pair replies with requests,
@@ -947,10 +1683,7 @@ extension _ProxyRuntime on DesktopProxy {
             },
           ),
         );
-      final write = Future<void>(() async {
-        process.stdin.writeln(request);
-        await process.stdin.flush();
-      });
+      final write = Future<void>(() => _writeLine(process, request));
       final values = await Future.wait<Object?>([
         response,
         write,
@@ -1039,19 +1772,26 @@ extension _ProxyRuntime on DesktopProxy {
     bool session = false,
   }) {
     final ready = Completer<CatalogMap>();
-    if (session) _vpnReply = ready;
+    if (session) {
+      _vpnPendingReplies.clear();
+      _vpnPendingReplies.add(_PendingControlReply(ready));
+    } else {
+      _proxyPendingReplies.clear();
+      _proxyPendingReplies.add(_PendingControlReply(ready));
+      _proxyReplyProcess = process;
+    }
     final bytes = BytesBuilder(copy: false);
     void failed() {
       if (!ready.isCompleted)
         ready.completeError(desktopError('operation_failed'));
-      if (session &&
-          _vpnReplyProcess == process &&
-          _vpnReply != null &&
-          !_vpnReply!.isCompleted) {
-        _vpnReply!.completeError(desktopError('operation_failed'));
-        _vpnReply = null;
+      if (session && _vpnReplyProcess == process) {
+        _failPendingReplies(_vpnPendingReplies);
+        _vpnReplyProcess = null;
       }
-      if (session && _vpnReplyProcess == process) _vpnReplyProcess = null;
+      if (!session && _proxyReplyProcess == process) {
+        _failPendingReplies(_proxyPendingReplies);
+        _proxyReplyProcess = null;
+      }
       process.kill();
     }
 
@@ -1071,25 +1811,17 @@ extension _ProxyRuntime on DesktopProxy {
               jsonDecode(utf8.decode(bytes.takeBytes())),
             );
             final event = value['event'];
-            if (event != 'metrics' &&
-                event != 'logs' &&
-                event != 'connections' &&
-                event != 'failover' &&
-                event != 'path' &&
-                event != 'systemDNS' &&
-                event != 'stopped' &&
-                session) {
-              final pending = _vpnReply;
-              if (_vpnReplyProcess != process ||
-                  pending == null ||
-                  pending.isCompleted)
-                throw const FormatException();
-              _vpnReply = null;
-              if (value['success'] == true) _vpnSwitched?.call();
-              _vpnSwitched = null;
-              pending.complete(value);
-            } else if (!ready.isCompleted && !session) {
-              ready.complete(value);
+            final isKnownEvent =
+                event == 'metrics' ||
+                event == 'logs' ||
+                event == 'connections' ||
+                event == 'failover' ||
+                event == 'policyGroups' ||
+                event == 'path' ||
+                event == 'systemDNS' ||
+                event == 'stopped';
+            if (!isKnownEvent) {
+              _deliverRuntimeReply(session, process, value);
             } else if (event == 'stopped' && session) {
               // The tunnel ended by itself. Its elevated owner waits for the
               // next connect, which then needs no new consent.
@@ -1109,6 +1841,11 @@ extension _ProxyRuntime on DesktopProxy {
             } else if (event == 'failover' && value['data'] is Map) {
               if (_metricsProcess == process)
                 _coreChanged(catalogMap(value['data']));
+            } else if (event == 'policyGroups' && value['data'] is Map) {
+              if (_metricsProcess == process) {
+                _policyGroupsSnapshot = catalogMap(value['data']);
+                if (!_disposed) _stateListener?.call();
+              }
             } else if (event == 'path' && value['data'] is Map) {
               final generation = catalogMap(value['data'])['generation'];
               if (generation is! int) throw const FormatException();
@@ -1155,6 +1892,14 @@ extension _ProxyRuntime on DesktopProxy {
     if (known == null || known == generation) return;
     _pathEpoch++;
     _restoreAsked = null;
+    // Invalidate any in-flight F3 repair lookups from the previous path and
+    // trigger an immediate bounded retry on the new path.
+    _policyRepairToken++;
+    if (_policyRepair case final repair?) {
+      repair.pathEpoch = _pathEpoch;
+      repair.failures = 0;
+      repair.nextRetryAt = _now;
+    }
     final suspected = _livenessFailures > 0 || _transferStalls > 0;
     final stalled = _transferStalls > 0;
     _livenessFailures = 0;
@@ -1170,6 +1915,7 @@ extension _ProxyRuntime on DesktopProxy {
   }
 
   void _reportUnexpectedStop({required bool session}) {
+    _clearPolicyRuntimeState();
     _state = 'failed';
     if (session && _catalog?.settings.blockWithoutVPN == true)
       _guardKept = true;
@@ -1201,7 +1947,12 @@ extension _ProxyRuntime on DesktopProxy {
     } on Object {
       return;
     }
-    unawaited(process.stdin.close().catchError((Object _) {}));
+    unawaited(
+      (_writes[process] ?? Future<void>.value())
+          .catchError((Object _) {})
+          .then<void>((_) => process.stdin.close())
+          .catchError((Object _) {}),
+    );
     try {
       // The VPN broker waits for its elevated child and owned network cleanup.
       await process.exitCode.timeout(grace ?? _helperExitGrace);
@@ -1215,6 +1966,20 @@ extension _ProxyRuntime on DesktopProxy {
         // Shutdown and later stops must still complete.
       }
     }
+  }
+
+  // Input that is still flushed takes no other write and cannot be closed. On
+  // Windows a flush can end after the answer to what it wrote.
+  Future<void> _writeLine(Process process, String line) {
+    Future<void> write() async {
+      process.stdin.writeln(line);
+      await process.stdin.flush();
+    }
+
+    return _writes[process] = switch (_writes[process]) {
+      final last? => last.then((_) => write(), onError: (Object _) => write()),
+      null => write(),
+    };
   }
 
   static Duration _remainingBudget(DateTime? deadline, Duration fallback) {
@@ -1242,6 +2007,23 @@ extension _ProxyRuntime on DesktopProxy {
           'invalid_geodata',
           'missing_geodata',
           'vpn_firewall_unavailable',
+          'invalid_vpn_config',
+          'policy_invalid',
+          'policy_reference_missing',
+          'policy_identity_changed',
+          'policy_target_chained',
+          'policy_target_ambiguous',
+          'policy_group_cycle',
+          'policy_group_empty',
+          'policy_group_in_use',
+          'policy_member_unavailable',
+          'policy_strategy_unsupported',
+          'policy_budget_exceeded',
+          'policy_assets_missing',
+          'policy_dns_conflict',
+          'policy_runtime_unsupported',
+          'policy_revision_conflict',
+          'policy_session_changed',
         }.contains(code) ||
         wintunFailure(code);
   }
@@ -1249,25 +2031,30 @@ extension _ProxyRuntime on DesktopProxy {
   Duration _inFlightReleaseWait() =>
       Duration(milliseconds: max(1, _helperExitGrace.inMilliseconds ~/ 4));
 
-  // Waits briefly for an in-flight runVPN/reloadVPN reply so explicit release
-  // can send stopVPN {release: true} over the live elevated session instead of
-  // reaping via stdin EOF (which keeps Block without VPN armed).
+  // Waits briefly for the in-flight replies so that stopVPN can follow over
+  // the live elevated session instead of reaping via stdin EOF, which keeps
+  // Block without VPN armed and costs the next start another prompt. [live]:
+  // only for the replies to live commands.
   Future<({bool timedOut, Duration elapsed})> _awaitInFlightVPNReply({
     DateTime? deadline,
+    bool live = false,
   }) async {
-    final inFlight = _vpnReply;
-    if (inFlight == null) return (timedOut: false, elapsed: Duration.zero);
+    final clock = Stopwatch();
     final limit = _remainingBudget(deadline, _inFlightReleaseWait());
-    if (limit <= Duration.zero) return (timedOut: true, elapsed: Duration.zero);
-    final clock = Stopwatch()..start();
-    try {
-      await inFlight.future.timeout(limit);
-      return (timedOut: false, elapsed: clock.elapsed);
-    } on TimeoutException {
-      return (timedOut: true, elapsed: clock.elapsed);
-    } on Object {
-      // An error reply or broken pipe already completed the in-flight call.
-      return (timedOut: false, elapsed: clock.elapsed);
+    for (;;) {
+      final inFlight = _vpnPendingReplies.where((p) => !p.timedOut).firstOrNull;
+      if (inFlight == null || live && inFlight.id == null)
+        return (timedOut: false, elapsed: clock.elapsed);
+      final left = limit - clock.elapsed;
+      if (left <= Duration.zero) return (timedOut: true, elapsed: clock.elapsed);
+      clock.start();
+      try {
+        await inFlight.completer.future.timeout(left);
+      } on TimeoutException {
+        return (timedOut: true, elapsed: clock.elapsed);
+      } on Object {
+        // An error reply or broken pipe already completed the in-flight call.
+      }
     }
   }
 
@@ -1292,19 +2079,23 @@ extension _ProxyRuntime on DesktopProxy {
         _catalog?.settings.blockWithoutVPN == true;
     var inFlightTimedOut = false;
     var inFlightElapsed = Duration.zero;
-    if (release &&
-        !hold &&
-        blockingSession &&
-        _vpnReply != null &&
-        !_storageLost) {
-      final result = await _awaitInFlightVPNReply(deadline: deadline);
+    // A quit that comes during the wait below lifts what this stop holds.
+    final asksHelper =
+        launch != null &&
+        launch == _vpnSession &&
+        (!_disposed || release) &&
+        !_storageLost;
+    if (asksHelper) {
+      final result = await _awaitInFlightVPNReply(
+        deadline: deadline,
+        live: !release || hold || !blockingSession,
+      );
       inFlightTimedOut = result.timedOut;
       inFlightElapsed = result.elapsed;
     }
-    if (launch != null &&
+    if (asksHelper &&
         launch == _vpnSession &&
-        _vpnReply == null &&
-        (!_disposed || release) &&
+        _vpnPendingReplies.isEmpty &&
         !_storageLost) {
       try {
         final stopped = await _native(
@@ -1340,7 +2131,7 @@ extension _ProxyRuntime on DesktopProxy {
               : null,
         );
         if (_vpnSession == launch) _vpnSession = null;
-        if (release && blockingSession) _guardKept = true;
+        if ((release || hold) && blockingSession) _guardKept = true;
       }
     } else {
       Duration? reapGrace;
@@ -1369,7 +2160,7 @@ extension _ProxyRuntime on DesktopProxy {
             : null,
       );
       if (_vpnSession == launch) _vpnSession = null;
-      if (release && blockingSession) {
+      if ((release || hold) && blockingSession) {
         _guardKept = true;
         if (inFlightTimedOut) _inFlightReaped = true;
       }
@@ -1377,8 +2168,11 @@ extension _ProxyRuntime on DesktopProxy {
     }
     if (_process == launch) _process = null;
     _metricsProcess = null;
+    _failPendingReplies(_proxyPendingReplies);
+    _proxyReplyProcess = null;
     _coreStatus = null;
     _systemDnsUnavailable = null;
+    _clearPolicyRuntimeState();
     _connections.clear();
   }().whenComplete(() => _stopping = null);
 
@@ -1390,14 +2184,14 @@ extension _ProxyRuntime on DesktopProxy {
     if (!_guardHeld && !(release && _guardKept)) return;
     if (release &&
         _vpnSession != null &&
-        _vpnReply != null &&
+        _hasActiveVPNReply &&
         !_storageLost) {
       await _awaitInFlightVPNReply(deadline: deadline);
     }
     final session = _vpnSession;
     final reachable =
         session != null &&
-        _vpnReply == null &&
+        _vpnPendingReplies.isEmpty &&
         (!_disposed || release) &&
         !_storageLost;
     if (!release || reachable) _guardKept = _guardHeld = false;
@@ -1524,8 +2318,8 @@ String desktopFailureCode(
     'invalid_catalog',
     'invalid_configuration',
     'unsupported_profile',
+    'policy_group_import_disabled',
     'unencrypted_server',
-    'connection_failed',
     'elevation_denied',
     'elevation_failed',
     'vpn_firewall_unavailable',
@@ -1556,6 +2350,17 @@ String desktopFailureCode(
     'update_unsupported',
     'update_unavailable',
     'update_failed',
+    'invalid_vpn_config',
+    'vpn_reload_restart',
+    'vpn_reload_failed',
+    'probe_queue_timeout',
+    'probe_rate_limited',
+    'probe_cancelled',
+    'probe_network_changed',
+    'probe_scheduler_closed',
+    'probe_busy',
+    'probe_budget_exhausted',
+    ...policyErrorCodes,
   };
   if (code is String && (safe.contains(code) || wintunFailure(code)))
     return code;

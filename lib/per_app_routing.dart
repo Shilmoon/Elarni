@@ -14,6 +14,8 @@ import 'desktop_catalog.dart' show CatalogMap, DomainRequest;
 import 'desktop_integration.dart';
 import 'elarni_widgets.dart';
 import 'per_app_presets.dart';
+import 'routing_policy.dart';
+import 'routing_rule_text.dart';
 import 'tunnel_channel.dart';
 import 'strings.dart';
 
@@ -92,6 +94,207 @@ Map<String, String> serverLabels(
         : l10n.serverInSubscription(name, details.join(', '));
   }
   return labels;
+}
+
+/// Disambiguated labels for [PolicyServerOption] entries keyed by [ServerRef],
+/// reusing [serverLabels] so repeated labels across subscriptions stay distinct.
+Map<ServerRef, String> policyServerLabels(List<PolicyServerOption> servers) {
+  String key(ServerRef ref) => '${ref.subscriptionId}\x00${ref.nodeId}';
+  final raw = serverLabels([
+    for (final s in servers)
+      (key(s.ref), s.name, s.subscriptionName, s.protocol),
+  ]);
+  return {
+    for (final s in servers) s.ref: raw[key(s.ref)] ?? s.name,
+  };
+}
+
+/// Shared searchable server picker dialog reused across Windows, macOS, and
+/// Linux for fixed rule targets, group membership, and replacement repair.
+Future<PolicyServerOption?> pickPolicyServer(
+  BuildContext context, {
+  required List<PolicyServerOption> servers,
+  ServerRef? selected,
+  Set<ServerRef> excluded = const {},
+  String? title,
+  bool showHidden = true,
+}) => showDialog<PolicyServerOption>(
+  context: context,
+  builder: (context) => _PolicyServerPickerDialog(
+    title: title ?? l10n.policyPickServer,
+    servers: servers,
+    selected: selected,
+    excluded: excluded,
+    showHidden: showHidden,
+  ),
+);
+
+class _PolicyServerPickerDialog extends StatefulWidget {
+  const _PolicyServerPickerDialog({
+    required this.title,
+    required this.servers,
+    required this.selected,
+    required this.excluded,
+    required this.showHidden,
+  });
+
+  final String title;
+  final List<PolicyServerOption> servers;
+  final ServerRef? selected;
+  final Set<ServerRef> excluded;
+  final bool showHidden;
+
+  @override
+  State<_PolicyServerPickerDialog> createState() =>
+      _PolicyServerPickerDialogState();
+}
+
+class _PolicyServerPickerDialogState extends State<_PolicyServerPickerDialog> {
+  final _search = TextEditingController();
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final selectedColors = elarniSelectedColors(context);
+    final visible = [
+      for (final server in widget.servers)
+        if (widget.showHidden || !server.hidden) server,
+    ];
+    final labels = policyServerLabels(visible);
+    final query = _search.text.trim().toLowerCase();
+    final filtered = [
+      for (final server in visible)
+        if (query.isEmpty ||
+            server.name.toLowerCase().contains(query) ||
+            (labels[server.ref] ?? '').toLowerCase().contains(query) ||
+            server.subscriptionName.toLowerCase().contains(query) ||
+            server.protocol.toLowerCase().contains(query))
+          server,
+    ];
+    return AlertDialog(
+      key: const Key('policy-server-picker-dialog'),
+      constraints: const BoxConstraints(minWidth: 280, maxWidth: 508),
+      title: Text(widget.title),
+      content: SizedBox(
+        width: 460,
+        height: 420,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (visible.isNotEmpty) ...[
+              TextField(
+                key: const Key('policy-server-picker-search'),
+                controller: _search,
+                autofocus: true,
+                decoration: InputDecoration(
+                  hintText: l10n.searchServers,
+                  prefixIcon: const Icon(CupertinoIcons.search, size: 18),
+                ),
+                onChanged: (_) => setState(() {}),
+              ),
+              const SizedBox(height: 10),
+            ],
+            Expanded(
+              child: visible.isEmpty
+                  ? Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text(
+                        l10n.policyEmptyCatalog,
+                        key: const Key('policy-server-picker-empty'),
+                        style: TextStyle(color: scheme.onSurfaceVariant),
+                      ),
+                    )
+                  : filtered.isEmpty
+                  ? Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text(
+                        l10n.policyNoMatchingServers,
+                        key: const Key('policy-server-picker-no-match'),
+                        style: TextStyle(color: scheme.onSurfaceVariant),
+                      ),
+                    )
+                  : ListView.builder(
+                      itemCount: filtered.length,
+                      itemBuilder: (context, index) {
+                        final server = filtered[index];
+                        final label = labels[server.ref] ?? server.name;
+                        final excluded = widget.excluded.contains(server.ref);
+                        final selectable = server.isEligible && !excluded;
+                        final isSelected = server.ref == widget.selected;
+                        final reason = excluded
+                            ? l10n.policyServerAlreadyInGroup
+                            : !server.isEligible
+                            ? policyEligibilityReason(
+                                server.eligibility,
+                                hidden: server.hidden,
+                              )
+                            : null;
+                        final details = [
+                          if (server.subscriptionName.isNotEmpty)
+                            server.subscriptionName,
+                          if (server.protocol.isNotEmpty) server.protocol,
+                        ].join(' · ');
+                        final subtitle = reason ?? details;
+                        return Opacity(
+                          opacity: selectable
+                              ? 1.0
+                              : ElarniPalette.disabledOpacity,
+                          child: ListTile(
+                            key: ValueKey(
+                              'policy-server-option:${server.ref.subscriptionId}:${server.ref.nodeId}',
+                            ),
+                            dense: true,
+                            enabled: selectable,
+                            selected: isSelected,
+                            selectedTileColor: selectedColors.fill,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            title: Text(
+                              label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            subtitle: subtitle.isEmpty
+                                ? null
+                                : Text(
+                                    subtitle,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                            trailing: isSelected
+                                ? Icon(
+                                    CupertinoIcons.check_mark,
+                                    size: 16,
+                                    color: scheme.primary,
+                                  )
+                                : null,
+                            onTap: selectable
+                                ? () => Navigator.pop(context, server)
+                                : null,
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(l10n.cancel),
+        ),
+      ],
+    );
+  }
 }
 
 /// A routing-only exchange format. Runtime settings and credentials never enter it.
@@ -960,6 +1163,7 @@ class PerAppRoutingEditor extends StatefulWidget {
     this.draft,
     this.onCancel,
     this.servers = const [],
+    this.policyRevisionLabels,
     this.checkRules,
     this.readConnections,
     this.appListRetryDelay = const Duration(seconds: 1),
@@ -989,6 +1193,11 @@ class PerAppRoutingEditor extends StatefulWidget {
   /// The servers an app can be sent through, as (ID, name, subscription
   /// name, protocol).
   final List<(String, String, String, String)> servers;
+
+  /// Immutable dispatch-time labels keyed strictly by `policyRevision` so
+  /// historical connection rows keep their original group/server names across
+  /// renames, reorders, and deletions without falling back to newer revisions.
+  final PolicyRevisionLabelStore? policyRevisionLabels;
   final Future<void> Function(TunnelSettings) onSave;
 
   /// Opens the tab where the included and excluded routes are set.
@@ -1979,15 +2188,52 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           ?.name ??
       perAppRuleName(via);
 
-  String _connectionRoute(RecentConnection connection) =>
-      switch (connection.kind) {
-        'direct' => l10n.perAppConnectionDirect,
-        'block' => l10n.perAppConnectionBlocked,
-        'dns' => l10n.perAppConnectionDns,
-        'routing' => l10n.perAppConnectionRouting,
-        'proxy' => _chosenThrough(connection) ?? l10n.perAppConnectionProxy,
-        _ => l10n.perAppConnectionProxy,
-      };
+  String _connectionRoute(RecentConnection connection) {
+    final policyLabel = _policyRouteLabel(connection);
+    if (policyLabel != null) return policyLabel;
+    return switch (connection.kind) {
+      'direct' => l10n.perAppConnectionDirect,
+      'block' => l10n.perAppConnectionBlocked,
+      'dns' => l10n.perAppConnectionDns,
+      'routing' => l10n.perAppConnectionRouting,
+      'proxy' => _chosenThrough(connection) ?? l10n.perAppConnectionProxy,
+      _ => l10n.perAppConnectionProxy,
+    };
+  }
+
+  String? _policyRouteLabel(RecentConnection connection) {
+    if (!connection.hasPolicyOwnership) return null;
+    final resolved =
+        widget.policyRevisionLabels?.resolve(connection) ??
+        (connection.policyGroupLabel != null ||
+                connection.policyServerLabel != null
+            ? ResolvedConnectionPolicyLabel(
+                groupName: connection.policyGroupLabel,
+                memberName: connection.policyMemberLabel,
+                serverName: connection.policyServerLabel,
+              )
+            : null);
+    if (resolved == null) {
+      return connection.kind == 'block'
+          ? l10n.perAppConnectionBlocked
+          : l10n.policyConnectionHistoricalUnavailable;
+    }
+    if (resolved.groupName case final group?) {
+      if (connection.kind == 'block') {
+        return l10n.connectionPolicyGroupBlocked(group);
+      }
+      if (resolved.memberName case final member?) {
+        return l10n.connectionPolicyGroupExit(group, member);
+      }
+      return group;
+    }
+    if (resolved.serverName case final server?) {
+      return connection.kind == 'block'
+          ? l10n.connectionPolicyServerBlocked(server)
+          : l10n.perAppConnectionServer(server);
+    }
+    return null;
+  }
 
   // The outbound of a per-app server or local proxy target: elarni-app-...,
   // or elarni<N>-app-... beside a routing profile's own elarni- tags.

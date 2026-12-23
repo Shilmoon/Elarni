@@ -449,6 +449,7 @@ struct HomeView: View {
   @State private var share: SharedText?
   @State private var list = ServerListCache()
   @State private var confirmingReset = false
+  @State private var repairSnapshot: PolicyEditingSnapshot?
   @Environment(\.verticalSizeClass) private var verticalSizeClass
   // Compact, so servers show on the first screen; Troubleshooting and recovery live in Settings.
   var body: some View {
@@ -469,6 +470,9 @@ struct HomeView: View {
         .refreshable { await model.refreshAll() }
         .sheet(item: $details) { node in NavigationStack { ServerDetailView(nodeID: node.id) } }
         .sheet(item: $share) { ShareView(item: $0) }
+        .sheet(isPresented: Binding(get: { repairSnapshot != nil }, set: { if !$0 { repairSnapshot = nil } })) {
+          if let snap = repairSnapshot { PolicyRepairSheet(snapshot: snap) }
+        }
         .resetStorageDialog(isPresented: $confirmingReset, model: model)
     }
   }
@@ -492,6 +496,24 @@ struct HomeView: View {
           }
         }
         if let notice = model.notice { Section { Text(notice); AppActionRow("Dismiss", systemImage: "xmark.circle") { model.notice = nil } } }
+        if model.policyRepairSummary.hasRepairs {
+          Section {
+            Label {
+              VStack(alignment: .leading, spacing: 3) {
+                Text("Routing needs attention · \(model.policyRepairSummary.affectedCount) items").font(.headline)
+                Text("Traffic is blocked for affected rules or server groups until repaired.")
+                  .font(.footnote).foregroundStyle(AppPalette.secondary)
+              }
+            } icon: {
+              Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppPalette.warning)
+            }
+            .accessibilityIdentifier("home.policyRepairWarning")
+            AppActionRow("Repair routing", systemImage: "wrench.and.screwdriver") {
+              repairSnapshot = model.policyEditingSnapshot()
+            }
+            .disabled(model.busy).accessibilityIdentifier("home.repairRouting")
+          }
+        }
         if let warning = model.strictDirectNotice {
           Section {
             Label { Text(warning) } icon: { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppPalette.warning) }
@@ -829,6 +851,8 @@ struct ServerDetailView: View {
   @State private var config: LoadedConfig?
   @State private var renaming = false
   @State private var deleting = false
+  @State private var deleteRevision: UInt64 = 0
+  @State private var deleteImpact: (snapshot: PolicyEditingSnapshot, impact: PolicyImpactPreview, node: ServerNode)?
   @State private var name = ""
   static func securityLabel(_ security: String) -> String {
     switch security.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -891,7 +915,9 @@ struct ServerDetailView: View {
           AppActionRow("Rename", systemImage: "pencil") { name = node.name; renaming = true }
           // The selected server and a subscription's last one stay, as the store requires.
           if model.selectedID != node.id, (model.subscriptions.first { $0.id == node.subscriptionID }?.nodes.count ?? 0) > 1 {
-            AppActionRow(local ? String(localized: "Delete server") : String(localized: "Hide server"), systemImage: local ? "trash" : "eye.slash", role: .destructive) { deleting = true }
+            AppActionRow(local ? String(localized: "Delete server") : String(localized: "Hide server"), systemImage: local ? "trash" : "eye.slash", role: .destructive) {
+              beginDeleteServer(node)
+            }
           }
         }.disabled(model.busy)
       } else {
@@ -905,15 +931,62 @@ struct ServerDetailView: View {
     } message: { Text("Leave the name empty to use the provider’s name.") }
     // A provider's server is hidden, so that its refresh keeps it out.
     .confirmationDialog(local ? String(localized: "Delete this server?") : String(localized: "Hide this server?"), isPresented: $deleting, titleVisibility: .visible) {
-      Button(local ? String(localized: "Delete server") : String(localized: "Hide server"), role: .destructive) { if let node = model.nodes.first(where: { $0.id == nodeID }) { model.launch { try await model.deleteNode(node); dismiss() } } }
+      Button(local ? String(localized: "Delete server") : String(localized: "Hide server"), role: .destructive) {
+        if let node = model.nodes.first(where: { $0.id == nodeID }) {
+          let expected = deleteRevision
+          model.launch {
+            try await model.deleteServerWithResolution(node, expectedRevision: expected, resolution: nil)
+            dismiss()
+          }
+        }
+      }
     } message: {
       let name = model.nodes.first { $0.id == nodeID }?.name ?? String(localized: "This server")
       Text(local ? String(localized: "Delete \(name)?") : String(localized: "\(name) stays hidden after refreshes. Show it again from Hidden servers."))
+    }
+    .sheet(isPresented: Binding(get: { deleteImpact != nil }, set: { if !$0 { deleteImpact = nil } })) {
+      if let pending = deleteImpact {
+        let ref = PolicyServerRef(subscriptionId: pending.node.subscriptionID, nodeId: pending.node.id)
+        PolicyImpactSheet(
+          title: local ? String(localized: "Delete \(pending.node.name)?") : String(localized: "Hide \(pending.node.name)?"),
+          subjectDescription: String(localized: "This server is used by the routing rules or server groups below."),
+          impact: pending.impact,
+          snapshot: pending.snapshot,
+          excludedServers: [ref],
+          excludedGroupIDs: [],
+          allowGroupTargetReplacement: false
+        ) { expectedRevision, resolution in
+          try await model.deleteServerWithResolution(pending.node, expectedRevision: expectedRevision, resolution: resolution)
+          deleteImpact = nil
+          dismiss()
+        } reloadImpact: {
+          let fresh = model.policyEditingSnapshot()
+          let mutation: PolicyCatalogMutation = local ? .deleteServer(ref) : .hideServer(ref)
+          return (fresh, try model.previewPolicyImpact(mutations: [mutation]))
+        }
+      }
     }
     .navigationTitle(model.nodes.first(where: { $0.id == nodeID })?.name ?? String(localized: "Server")).navigationBarTitleDisplayMode(.inline)
     .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.appConfirmButton() } }
     .sheet(item: $share) { ShareView(item: $0) }
     .sheet(item: $config) { ServerConfigView(nodeID: nodeID, original: $0.text) }.appErrors()
+  }
+
+  private func beginDeleteServer(_ node: ServerNode) {
+    let snap = model.policyEditingSnapshot()
+    let ref = PolicyServerRef(subscriptionId: node.subscriptionID, nodeId: node.id)
+    let mutation: PolicyCatalogMutation = local ? .deleteServer(ref) : .hideServer(ref)
+    do {
+      let impact = try model.previewPolicyImpact(mutations: [mutation])
+      if impact.hasImpact {
+        deleteImpact = (snap, impact, node)
+      } else {
+        deleteRevision = impact.revision
+        deleting = true
+      }
+    } catch {
+      model.show(error)
+    }
   }
 }
 

@@ -668,7 +668,7 @@ func TestVPNStartForgetsTheLastTunnelsFailoverStatus(t *testing.T) {
 func TestReloadWithOtherFailoverServersNeedsARestart(t *testing.T) {
 	for name, next := range map[string]*xray.FailoverSpec{"another list": testFailoverSpec("a", "c"), "none": nil} {
 		running := vpnCommand{vpnHandshake: vpnHandshake{Version: 1, Config: testVPNConfig, Failover: testFailoverSpec("a", "b")}}
-		err := reloadVPNTunnel(&running, vpnCommand{vpnHandshake: vpnHandshake{Version: 1, Action: "reload", Config: testVPNConfig, Failover: next}}, "elarni-test")
+		_, err := reloadVPNTunnel(&running, vpnCommand{vpnHandshake: vpnHandshake{Version: 1, Action: "reload", Config: testVPNConfig, Failover: next}}, "elarni-test")
 		if !errors.Is(err, xray.ErrRestartNeeded) || reloadCode(err) != "vpn_reload_restart" {
 			t.Errorf("a reload with %s: %v", name, err)
 		}
@@ -828,7 +828,7 @@ func TestVPNBrokerAndChildRefuseAnXDNSTunnel(t *testing.T) {
 		t.Errorf("the broker read an XDNS request with %v, want invalid_vpn_config", err)
 	}
 	running := vpnCommand{vpnHandshake: vpnHandshake{Version: 1, Config: testVPNConfig}}
-	err := reloadVPNTunnel(&running, vpnCommand{vpnHandshake: vpnHandshake{Version: 1, Action: "reload", Config: testXDNSConfig}}, "elarni-test")
+	_, err := reloadVPNTunnel(&running, vpnCommand{vpnHandshake: vpnHandshake{Version: 1, Action: "reload", Config: testXDNSConfig}}, "elarni-test")
 	if err == nil || err.Error() != "invalid_vpn_config" || errors.Is(err, xray.ErrRestartNeeded) {
 		t.Errorf("a reload into an XDNS tunnel: %v, want invalid_vpn_config", err)
 	}
@@ -927,7 +927,7 @@ func TestReloadCarriesTheRestoreToken(t *testing.T) {
 		t.Fatalf("handshake %+v", next)
 	}
 	running := vpnCommand{vpnHandshake: vpnHandshake{Version: 1, Config: testVPNConfig, Failover: testFailoverSpec("a", "b")}}
-	if err := reloadVPNTunnel(&running, vpnCommand{vpnHandshake: next}, "elarni-test"); errors.Is(err, xray.ErrRestartNeeded) {
+	if _, err := reloadVPNTunnel(&running, vpnCommand{vpnHandshake: next}, "elarni-test"); errors.Is(err, xray.ErrRestartNeeded) {
 		t.Fatalf("the token made another session: %v", err)
 	}
 }
@@ -1003,6 +1003,40 @@ func TestClosingPipeCancelsPendingFailoverAndReleasesDNSGuard(t *testing.T) {
 	}
 }
 
+func TestWindowsVPNPolicyCommandAndRequestValidation(t *testing.T) {
+	// Valid control command passes readVPNCommand; disallowed method, assets, or config fail closed.
+	var goodBuf bytes.Buffer
+	if err := writeFrame(&goodBuf, vpnHandshake{Version: 1, Action: "control", Method: "readPolicyGroups", Payload: json.RawMessage(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if cmd, err := readVPNCommand(&goodBuf); err != nil || cmd.Action != "control" || cmd.Method != "readPolicyGroups" {
+		t.Fatalf("valid control readVPNCommand = %+v, %v", cmd, err)
+	}
+	for name, bad := range map[string]vpnHandshake{
+		"disallowed method":   {Version: 1, Action: "control", Method: "importClientProfiles", Payload: json.RawMessage(`{}`)},
+		"control with config": {Version: 1, Action: "control", Method: "readPolicyGroups", Config: testVPNConfig},
+		"control with assets": {Version: 1, Action: "control", Method: "readPolicyGroups", Assets: map[string]int{"geoip.dat": 1}},
+		"oversized payload":   {Version: 1, Action: "control", Method: "selectPolicyMember", Payload: json.RawMessage(`"` + strings.Repeat("a", maxControlPayloadBytes+1) + `"`)},
+		"start with method":   {Version: 1, Action: "", Method: "readPolicyGroups", Config: testVPNConfig},
+	} {
+		var buf bytes.Buffer
+		_ = writeFrame(&buf, bad)
+		if _, err := readVPNCommand(&buf); err == nil {
+			t.Errorf("%s: accepted invalid VPN control command", name)
+		}
+	}
+	// Policy-marked VPN start without manifest fails closed before elevation.
+	markedCfg, _ := json.Marshal(map[string]any{
+		"inbounds":     []any{map[string]any{"protocol": "tun"}, map[string]any{"protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
+		"outbounds":    []any{map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole"}},
+		"elarniPolicy": map[string]any{"version": 1, "revision": 1, "blockTag": "elarni-policy-block"},
+	})
+	payload, _ := json.Marshal(map[string]any{"configJSON": string(markedCfg)})
+	if _, err := readVPNRequest(payload); err == nil || err.Error() != "policy_invalid" {
+		t.Fatalf("readVPNRequest without policyManifest = %v, want policy_invalid", err)
+	}
+}
+
 // The broker forgets the old core's metrics and selector status when the reply of a switch arrives,
 // before the new core's first event that the child wrote right behind it; the child reads a switch.
 func TestVPNBrokerSwitchKeepsTheNewCoresFirstStatus(t *testing.T) {
@@ -1067,6 +1101,37 @@ func TestVPNBrokerSwitchKeepsTheNewCoresFirstStatus(t *testing.T) {
 	}
 }
 
+// The broker's answer to a switch names the session of the new core, which the app's checks go by.
+func TestVPNSwitchAnswersTheNewCoresSession(t *testing.T) {
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	replies := make(chan vpnReply, 1)
+	vpnBroker.Lock()
+	vpnBroker.pipe, vpnBroker.replies, vpnBroker.closed, vpnBroker.up, vpnBroker.assets = write, replies, false, true, ""
+	vpnBroker.Unlock()
+	t.Cleanup(func() {
+		write.Close()
+		read.Close()
+		vpnBroker.Lock()
+		vpnBroker.pipe, vpnBroker.replies, vpnBroker.closed, vpnBroker.up = nil, nil, false, false
+		vpnBroker.Unlock()
+	})
+	go func() {
+		if command, err := readVPNCommand(read); err == nil && command.Action == "switch" {
+			replies <- vpnReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: "elarni-test", Session: "switched-session", Switched: true}}
+		} else {
+			close(replies)
+		}
+	}()
+	payload, _ := json.Marshal(map[string]any{"configJSON": testVPNConfig})
+	data, err := switchVPN(payload)
+	if err != nil || data.(map[string]any)["session"] != "switched-session" {
+		t.Fatalf("the switch answered %v, %v", data, err)
+	}
+}
+
 // The child's switch ends the mover's pass, then runs the other server's core over the adapter; the
 // running request becomes the new one, so that later reloads compare with it. A request the tunnel
 // cannot take is refused before either. A switch that hangs returns at once when the broker's pipe
@@ -1117,11 +1182,11 @@ func TestVPNChildSwitchTakesTheNewServer(t *testing.T) {
 		}
 	}
 	reload := vpnCommand{vpnHandshake: vpnRequest{Config: other, RestoreToken: "token"}.handshake("reload")}
-	if err := reloadVPNTunnel(&running, reload, "elarni-test"); errors.Is(err, xray.ErrRestartNeeded) {
+	if _, err := reloadVPNTunnel(&running, reload, "elarni-test"); errors.Is(err, xray.ErrRestartNeeded) {
 		t.Fatalf("a reload after the switch: %v", err)
 	}
 	reload.Failover = testFailoverSpec("a", "b")
-	if err := reloadVPNTunnel(&running, reload, "elarni-test"); !errors.Is(err, xray.ErrRestartNeeded) {
+	if _, err := reloadVPNTunnel(&running, reload, "elarni-test"); !errors.Is(err, xray.ErrRestartNeeded) {
 		t.Fatalf("a reload with the old server's failover: %v", err)
 	}
 	answer = errSwitchHangs

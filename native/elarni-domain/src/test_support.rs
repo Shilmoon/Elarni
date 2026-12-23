@@ -1,11 +1,18 @@
 //! What the tests share: requests through the C ABI and the golden fixture files.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
 use serde_json::{Value, json};
 
+use crate::compiler::{CompileError, CompiledRoutesV2, PolicyRouteTargets, compile_policy_layer};
 use crate::ffi::{
     ELARNI_STATUS_OK, ELARNI_STATUS_RESPONSE_TOO_LARGE, ElarniBuffer, ElarniStatus,
     elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
 };
+use crate::model::{PreferredIp, RouteModelV2, RuntimeOptions};
+use crate::outbound_registry::{OutboundRegistry, ProviderNamespace};
+use crate::profile::{PrepareOptions, PreparedConfigReport, evaluate_prepare_config_with_reserve};
 
 /// [request] through `elarni_request` on a handle of its own: the status and the response text,
 /// none without a buffer. The handle and the buffer are freed before the text is checked.
@@ -45,6 +52,71 @@ pub(crate) fn ffi(operation: &str, payload: Value) -> (ElarniStatus, Value) {
         return (status, response.unwrap_or_default());
     }
     (status, response.expect("a response"))
+}
+
+/// The routes of [model] as a compile without a server target makes them.
+pub(crate) fn compile_policy_routes(
+    model: &RouteModelV2,
+) -> Result<CompiledRoutesV2, CompileError> {
+    let targets = PolicyRouteTargets {
+        proxy_tag: "elarni-proxy",
+        direct_tag: "elarni-direct",
+        block_tag: "elarni-block",
+        fallback_when_none: "elarni-block",
+        fallback_when_none_uses_proxy: false,
+        default_graph_has_client: true,
+    };
+    compile_policy_layer(
+        model,
+        None,
+        &RuntimeOptions::default(),
+        PreferredIp::Automatic,
+        &json!({}),
+        &mut OutboundRegistry::new("elarni-", ProviderNamespace::new()).unwrap(),
+        &[],
+        &mut Vec::new(),
+        targets,
+    )
+    .map(|layer| layer.routes)
+}
+
+/// `evaluate_prepare_config_with_reserve` without a server reserve.
+pub(crate) fn evaluate_prepare_config(
+    config: Value,
+    resolved: &BTreeMap<String, String>,
+    unavailable: &BTreeSet<String>,
+    pin: bool,
+    pin_hosts: &BTreeSet<String>,
+    options: &PrepareOptions<'_>,
+) -> Result<PreparedConfigReport, CompileError> {
+    evaluate_prepare_config_with_reserve(
+        config,
+        resolved,
+        unavailable,
+        pin,
+        pin_hosts,
+        options,
+        None,
+    )
+}
+
+/// [evaluate_prepare_config], refused as `prepareConfig` refuses a config without a default path.
+pub(crate) fn prepare_config_with_manifest(
+    config: Value,
+    resolved: &BTreeMap<String, String>,
+    unavailable: &BTreeSet<String>,
+    pin: bool,
+    pin_hosts: &BTreeSet<String>,
+    options: &PrepareOptions<'_>,
+) -> Result<PreparedConfigReport, CompileError> {
+    evaluate_prepare_config(config, resolved, unavailable, pin, pin_hosts, options).and_then(
+        |report| {
+            if report.readiness.default_ready {
+                return Ok(report);
+            }
+            Err(CompileError::InvalidOutbound)
+        },
+    )
 }
 
 /// A golden fixture as the tests write it: the [header] fields, then each of [arrays] with one
@@ -120,4 +192,37 @@ pub(crate) fn outbound<'a>(config: &'a Value, tag: &str) -> &'a Value {
         .collect();
     assert_eq!(found.len(), 1, "outbounds tagged {tag}");
     found[0]
+}
+
+/// Measures work done on the calling thread, for tests that limit it. On Unix it counts the
+/// processor time of that thread, so a busy machine does not use up the limit; elsewhere it is the
+/// time passed. Requests run on the thread that sends them.
+pub(crate) struct WorkClock(Duration);
+
+impl WorkClock {
+    pub(crate) fn start() -> Self {
+        Self(Self::now())
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        Self::now() - self.0
+    }
+
+    #[cfg(unix)]
+    fn now() -> Duration {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // The call only fills the struct it is given.
+        let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+        assert_eq!(result, 0, "the thread's processor time");
+        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+    }
+
+    #[cfg(not(unix))]
+    fn now() -> Duration {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
+    }
 }

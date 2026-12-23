@@ -188,7 +188,18 @@ void main() {
           case _ when unreachable.contains(name): await expectLater(proxy.request('updateStatus'), _throwsCode(wantDart!));
           default: fail('unhandled fixture case: $name');
         }
-        if (!unreachable.contains(name)) expect(captured, req, reason: name);
+        if (!unreachable.contains(name)) {
+          final expectedReq = targetMethod == 'importClientProfiles'
+              ? {
+                  ...req,
+                  'payload': {
+                    ...(req['payload']! as Map).cast<String, Object?>(),
+                    'policyGroupImportVersion': 0,
+                  },
+                }
+              : req;
+          expect(captured, expectedReq, reason: name);
+        }
       } finally { await proxy.dispose(); }
     }
   });

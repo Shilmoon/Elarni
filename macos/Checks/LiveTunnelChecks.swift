@@ -29,6 +29,8 @@ struct LiveTunnelChecks {
     try await backupWithDifferingProviderDNSCompilesAsRuleSet()
     try await backupLimitPreservesUserOrderAcrossRuledAndShared()
     try await backupDnsMatcherUsesSelectedAssetsAndIsolatesFailures()
+    try await livePolicySwitchKeepsDirectAndG2Alive()
+    try await policyFixedCheckpointAndBlockedPathQualification()
     try await xdnsResolvers()
     try await xdnsCheckBinding()
     try require(elarni_packet_abi_version() == ELARNI_PACKET_ABI_VERSION, "packet bridge ABI")
@@ -788,7 +790,7 @@ struct LiveTunnelChecks {
     try FileManager.default.createDirectory(at: revisions, withIntermediateDirectories: true)
     func model(blocking address: String) throws -> (name: String, digest: String) {
       let data = try JSONSerialization.data(withJSONObject: ["rules": [["action": "block", "domains": [], "ips": [address + "/32"]]],
-        "dnsServers": ["1.1.1.1"], "staticHosts": [:], "fallbackAction": "proxy"], options: [.sortedKeys])
+        "dnsServers": ["192.0.2.53"], "staticHosts": [:], "fallbackAction": "proxy"], options: [.sortedKeys])
       let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
       try data.write(to: revisions.appendingPathComponent("route-model-\(digest).json"))
       return ("route-model-\(digest).json", digest)
@@ -912,10 +914,10 @@ struct LiveTunnelChecks {
       return (((server?["settings"] as? [String: Any])?["vnext"] as? [[String: Any]])?.first)?["address"] as? String
     }
     let hosts = (config["dns"] as? [String: Any])?["hosts"] as? [String: Any] ?? [:]
-    // The backup is reached by the address its own hosts give; the plan's own server by the lookup, not by that
-    // answer, which the DNS section of its endpoint does not have.
+    // The backup is reached by the address its own hosts give. The plan's own server of that name is looked up, and
+    // keeps its name as it would without the backup: only the endpoint with the answer is pinned.
     try require(address(failover.members[1]) == "127.0.0.9", "the backup's address: \(String(describing: address(failover.members[1])))")
-    try require(address(failover.members[0]) == "127.0.0.1" && asked.all == ["bank.example"],
+    try require(address(failover.members[0]) == "bank.example" && asked.all == ["bank.example"],
       "the plan's own server: \(String(describing: address(failover.members[0]))), names looked up \(asked.all)")
     try require(!hosts.keys.contains { $0.lowercased().hasSuffix("bank.example") } && config["elarniFailoverHosts"] == nil,
       "the backup's own hosts reached the core: \(hosts.keys.sorted())")
@@ -1082,7 +1084,7 @@ struct LiveTunnelChecks {
     // With none left the server is closed, as one with no address is, never sent direct: as the plan's only way out
     // the tunnel does not start; beside the plan's own server it is a blackhole.
     let refused: Bool
-    do { _ = try await prepare([xdns([both[1]])], preferredIP: "ipv4"); refused = false } catch NativeAdapterError.operationFailed {
+    do { _ = try await prepare([xdns([both[1]])], preferredIP: "ipv4"); refused = false } catch NativeAdapterError.resolutionFailed {
       refused = true
     }
     try require(refused, "an XDNS profile with no resolver left started")
@@ -1458,6 +1460,579 @@ struct LiveTunnelChecks {
     let goodAddr = goodVnext?.first?["address"] as? String
     try require(goodAddr == "127.0.0.8", "geosite:custom backup resolved to \(String(describing: goodAddr)) instead of 127.0.0.8")
     print("PASS backup DNS matcher uses selected routing assets and isolates failing backups from primary startup")
+  }
+
+  /// Live policy control end-to-end: switching G1 (A -> B) through `ProviderLivePolicyController` + `NativeXrayCore`
+  /// updates only G1's balancer without restarting Xray, replacing `NativePacketBridge`, or interrupting already-open
+  /// Direct and G2 TCP streams; verifies replay/conflict guards, `checkPolicyGroup`, dispatch-time `readConnections`,
+  /// and atomic `reloadRoutingWithPolicy` preserving live manual selections.
+  static func livePolicySwitchKeepsDirectAndG2Alive() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+
+    func taggedEchoServer(tag: String) throws -> (fd: Int32, port: UInt16) {
+      let listener = try boundSocket(SOCK_STREAM)
+      try require(listen(listener.fd, 16) == 0, "tagged echo listen \(tag)")
+      let prefix = Array("\(tag):".utf8)
+      Thread.detachNewThread {
+        while true {
+          let peer = accept(listener.fd, nil, nil)
+          guard peer >= 0 else { return }
+          Thread.detachNewThread {
+            setSocketTimeouts(peer, seconds: 10)
+            defer { Darwin.close(peer) }
+            var pending: [UInt8] = []
+            var buf = [UInt8](repeating: 0, count: 1024)
+            while true {
+              let n = Darwin.recv(peer, &buf, buf.count, 0)
+              if n <= 0 { break }
+              pending.append(contentsOf: buf[0..<n])
+              while let nl = pending.firstIndex(of: 10) {
+                let line = Array(pending[0...nl])
+                pending.removeFirst(nl + 1)
+                let reply = prefix + line
+                if (try? writeAll(peer, reply)) == nil { return }
+              }
+            }
+          }
+        }
+      }
+      return listener
+    }
+
+    func openSocksStream(socksPort: UInt16, address: String, port: UInt16) throws -> Int32 {
+      let client = try boundSocket(SOCK_STREAM)
+      setSocketTimeouts(client.fd, seconds: 10)
+      var inbound = sockaddr_in()
+      inbound.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+      inbound.sin_family = sa_family_t(AF_INET)
+      inbound.sin_port = socksPort.bigEndian
+      inbound.sin_addr.s_addr = inet_addr("127.0.0.1")
+      let connected = withUnsafePointer(to: &inbound) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          Darwin.connect(client.fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+      }
+      guard connected == 0 else { Darwin.close(client.fd); throw Failure(message: "SOCKS connect to \(address)") }
+      let octets = address.split(separator: ".").compactMap { UInt8($0) }
+      guard octets.count == 4 else { Darwin.close(client.fd); throw Failure(message: "invalid IPv4 \(address)") }
+      do {
+        try writeAll(client.fd, [5, 1, 0])
+        try require(try readExactly(client.fd, 2) == [5, 0], "SOCKS auth")
+        var req: [UInt8] = [5, 1, 0, 1] + octets
+        appendWord(port, to: &req)
+        try writeAll(client.fd, req)
+        try require(try readExactly(client.fd, 10)[1] == 0, "SOCKS connect reply for \(address)")
+        return client.fd
+      } catch {
+        Darwin.close(client.fd)
+        throw error
+      }
+    }
+
+    func exchangeLine(_ fd: Int32, _ text: String) throws -> String {
+      try writeAll(fd, Array((text + "\n").utf8))
+      var line: [UInt8] = []
+      while line.count < 256 {
+        let byte = try readExactly(fd, 1)[0]
+        if byte == 10 { return String(decoding: line, as: UTF8.self) }
+        line.append(byte)
+      }
+      throw Failure(message: "line reply exceeded 256 bytes")
+    }
+
+    let respA = try taggedEchoServer(tag: "A")
+    let respB = try taggedEchoServer(tag: "B")
+    let respC = try taggedEchoServer(tag: "C")
+    let respD = try taggedEchoServer(tag: "D")
+    defer {
+      Darwin.close(respA.fd); Darwin.close(respB.fd); Darwin.close(respC.fd); Darwin.close(respD.fd)
+    }
+
+    let exitA = try serverProcess(target: respA.port)
+    defer { if exitA.process.isRunning { stop(exitA.process, exitA.exited) } }
+    let exitB = try serverProcess(target: respB.port)
+    defer { if exitB.process.isRunning { stop(exitB.process, exitB.exited) } }
+    let exitC = try serverProcess(target: respC.port)
+    defer { if exitC.process.isRunning { stop(exitC.process, exitC.exited) } }
+
+    func vlessProfile(_ port: UInt16) throws -> SecretValue {
+      let outbound: [String: Any] = [
+        "protocol": "vless",
+        "streamSettings": ["network": "tcp", "security": "none"],
+        "settings": ["vnext": [["address": "127.0.0.1", "port": Int(port),
+                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]],
+      ]
+      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]], options: [.sortedKeys]))
+    }
+
+    let container = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-live-policy-\(UUID().uuidString)")
+    let revisionsDir = container.appendingPathComponent("Routing/Revisions", isDirectory: true)
+    try FileManager.default.createDirectory(at: revisionsDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: container) }
+
+    func writeV2Model(extraDirectDomain: String?) throws -> (name: String, digest: String) {
+      var rules: [[String: Any]] = [
+        ["id": "r-direct", "target": ["kind": "direct"], "domains": [String](), "ips": ["127.0.0.1/32"],
+         "origin": ["kind": "custom", "index": 0]],
+        ["id": "r-g1", "target": ["kind": "group", "slot": 0], "domains": [String](), "ips": ["198.51.100.1/32"],
+         "origin": ["kind": "custom", "index": 1]],
+        ["id": "r-g2", "target": ["kind": "group", "slot": 1], "domains": [String](), "ips": ["198.51.100.2/32"],
+         "origin": ["kind": "custom", "index": 2]],
+        ["id": "r-g3", "target": ["kind": "group", "slot": 2], "domains": [String](), "ips": ["198.51.100.3/32"],
+         "origin": ["kind": "custom", "index": 3]],
+      ]
+      if let extraDirectDomain {
+        rules.append(["id": "r-reload", "target": ["kind": "direct"], "domains": [extraDirectDomain], "ips": [String](),
+                      "origin": ["kind": "custom", "index": 4]])
+      }
+      let model: [String: Any] = [
+        "version": 2,
+        "rules": rules,
+        "dnsServers": ["192.0.2.53"],
+        "fallbackAction": "proxy",
+        "domainStrategy": "IPIfNonMatch",
+      ]
+      let data = try JSONSerialization.data(withJSONObject: model, options: [.sortedKeys])
+      let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+      let name = "route-model-\(digest).json"
+      try data.write(to: revisionsDir.appendingPathComponent(name))
+      return (name, digest)
+    }
+
+    let rm42 = try writeV2Model(extraDirectDomain: nil)
+    let rm43 = try writeV2Model(extraDirectDomain: "full:reload-check.example.invalid")
+    let socks = try boundSocket(SOCK_STREAM)
+    Darwin.close(socks.fd)
+
+    let servers: [TunnelPolicyRouting.Server] = [
+      .init(slot: 0, secretRef: "policy.a"),
+      .init(slot: 1, secretRef: "policy.b"),
+      .init(slot: 2, secretRef: "policy.c"),
+    ]
+    let groups: [TunnelPolicyRouting.Group] = [
+      .init(slot: 0, strategy: "select", members: [0, 1], selected: 0),
+      .init(slot: 1, strategy: "select", members: [2], selected: 0),
+      .init(slot: 2, strategy: "fallback", members: [2], selected: nil),
+    ]
+    func makePlan(revision: UInt64, rm: (name: String, digest: String)) throws -> TunnelPlan {
+      let dig = try TunnelPolicyRouting.canonicalCatalogDigest(
+        revision: revision, primarySecretRef: "policy.a", primaryRoutingDigest: rm.digest,
+        failover: nil, servers: servers, groups: groups
+      )
+      return TunnelPlan(
+        schemaVersion: 2, secretRef: "policy.a", socksPort: socks.port, mtu: 1500,
+        dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:],
+        outboundFormat: .xrayProfile, fallbackAction: .proxy,
+        routingRevision: rm.name, routingDigest: rm.digest, assetRevision: nil,
+        backend: .nativeTun2Proxy, settings: .defaults, failover: nil,
+        policy: TunnelPolicyRouting(version: 1, revision: revision, catalogDigest: dig, servers: servers, groups: groups)
+      )
+    }
+
+    let plan42 = try makePlan(revision: 42, rm: rm42)
+    try plan42.validate(budget: .desktop)
+    let plan43 = try makePlan(revision: 43, rm: rm43)
+    try plan43.validate(budget: .desktop)
+
+    let core = NativeXrayCore()
+    core.routingContainer = { container }
+    var endpoint = try vlessProfile(exitA.port)
+    defer { endpoint.clear() }
+    let secretMap: [String: SecretValue] = [
+      "policy.a": try vlessProfile(exitA.port),
+      "policy.b": try vlessProfile(exitB.port),
+      "policy.c": try vlessProfile(exitC.port),
+    ]
+    let prepared42 = try await core.prepare(
+      plan: plan42, endpoint: &endpoint, servers: secretMap, inboundCredentials: nil, attempt: attempt
+    )
+    try require(prepared42.policyManifest != nil, "v2 policy plan compiled without PolicyManifest")
+
+    let bridge = NativePacketBridge()
+    try await core.start(prepared42, attempt: attempt)
+    try await bridge.start(socksPort: socks.port, mtu: 1500, tcpMaxConnections: 8, udpMaxConnections: 8,
+                           inboundCredentials: nil, attempt: attempt)
+    var directFD: Int32 = -1
+    var g2FD: Int32 = -1
+    do {
+      // 1. Establish persistent TCP streams on Direct (D) and G2 (C), and probe G1 (initially A).
+      directFD = try openSocksStream(socksPort: socks.port, address: "127.0.0.1", port: respD.port)
+      try require(try exchangeLine(directFD, "d-before") == "D:d-before", "Direct stream failed before G1 switch")
+      g2FD = try openSocksStream(socksPort: socks.port, address: "198.51.100.2", port: 80)
+      try require(try exchangeLine(g2FD, "g2-before") == "C:g2-before", "G2 stream failed before G1 switch")
+      let g1Before = try openSocksStream(socksPort: socks.port, address: "198.51.100.1", port: 80)
+      defer { Darwin.close(g1Before) }
+      try require(try exchangeLine(g1Before, "g1-before") == "A:g1-before", "G1 did not initially exit via A")
+
+      // 2. Verify live policyCapabilities & readPolicyGroups through ProviderLivePolicyController.
+      final class PlanHolder: @unchecked Sendable {
+        let lock = NSLock()
+        var plan: TunnelPlan
+        init(_ plan: TunnelPlan) { self.plan = plan }
+      }
+      let runningPlan = PlanHolder(plan42)
+      let controller = ProviderLivePolicyController(
+        xray: core,
+        isRunning: { true },
+        onSelected: { groupSlot, memberSlot in
+          runningPlan.lock.lock()
+          defer { runningPlan.lock.unlock() }
+          _ = runningPlan.plan.applyLiveSelection(groupSlot: groupSlot, memberSlot: memberSlot)
+        }
+      )
+      func control(_ payload: [String: Any]) async throws -> [String: Any] {
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        guard let raw = await controller.reply(to: data),
+              let obj = try JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
+          throw Failure(message: "live policy controller returned nil for \(payload)")
+        }
+        return obj
+      }
+      let caps = try await core.policyCapabilities()
+      try require(caps.manifest == 1 && caps.selection == 1 && caps.reload == 1 && caps.dns == 1 && (caps.clashGroupImport == 0 || caps.clashGroupImport == 1),
+                  "unexpected native policyCapabilities: \(caps)")
+      let initialSnap = try await core.readPolicyGroups()
+      try require(initialSnap.revision == 42 && initialSnap.groups.count == 3
+                  && initialSnap.groups[0].active == 0 && initialSnap.groups[1].active == 0,
+                  "unexpected initial live policy snapshot: \(initialSnap)")
+
+      // 3. Live switch G1 from A (slot 0) -> B (slot 1) without restarting Xray or touching NativePacketBridge.
+      let g1Gen = initialSnap.groups[0].generation
+      let switchReply = try await control([
+        "schemaVersion": 1, "operation": "selectPolicyMember",
+        "session": initialSnap.session, "revision": 42, "expectedGroupGeneration": g1Gen,
+        "requestId": "live-g1-to-b", "group": 0, "member": 1,
+      ])
+      try require(switchReply["code"] as? String == "ok", "live selectPolicyMember failed: \(switchReply)")
+      let afterSnap = try JSONDecoder().decode(
+        ProviderPolicySnapshot.self, from: JSONSerialization.data(withJSONObject: switchReply["snapshot"] ?? [:]))
+      try require(afterSnap.session == initialSnap.session && afterSnap.groups[0].active == 1
+                  && afterSnap.groups[0].generation > g1Gen,
+                  "G1 live select did not advance cleanly: \(afterSnap)")
+
+      // Finding 1 pinning: after live G1 switch A -> B, the running plan's catalogDigest MUST stay
+      // valid so subsequent TunnelPlan.validate and NativeXrayCore.prepare (path/endpoint re-prep) succeed.
+      let updatedPlan = runningPlan.lock.withLock { runningPlan.plan }
+      try require(updatedPlan.policy?.groups[0].selected == 1
+                  && updatedPlan.policy?.catalogDigest != plan42.policy?.catalogDigest,
+                  "live select did not update running plan selection and recompute catalogDigest")
+      try updatedPlan.validate(budget: .desktop)
+      var reprepEndpoint = try vlessProfile(exitA.port)
+      defer { reprepEndpoint.clear() }
+      let reprepared = try await core.prepare(
+        plan: updatedPlan, endpoint: &reprepEndpoint, servers: secretMap, inboundCredentials: nil, attempt: attempt
+      )
+      if let manifestData = reprepared.policyManifest,
+         let manifestObj = try? JSONSerialization.jsonObject(with: manifestData) as? [String: Any],
+         let manifestGroups = manifestObj["groups"] as? [[String: Any]] {
+        try require((manifestGroups.first?["selected"] as? NSNumber)?.intValue == 1,
+                    "re-prepared manifest after live select did not retain selected=1: \(manifestGroups)")
+      } else {
+        throw Failure(message: "re-preparation after live select produced no PolicyManifest")
+      }
+
+      // 4. Prove Direct and G2 TCP streams stayed alive AND new G1 traffic exits via B!
+      try require(try exchangeLine(directFD, "d-after") == "D:d-after", "Direct TCP stream broke on G1 live switch")
+      try require(try exchangeLine(g2FD, "g2-after") == "C:g2-after", "G2 TCP stream broke on G1 live switch")
+      let g1After = try openSocksStream(socksPort: socks.port, address: "198.51.100.1", port: 80)
+      defer { Darwin.close(g1After) }
+      try require(try exchangeLine(g1After, "g1-after") == "B:g1-after", "G1 did not switch live to exit B")
+      let stillRunning = await core.isRunning()
+      try require(stillRunning, "Xray stopped during live selectPolicyMember")
+
+      // 5. Idempotent requestId replay succeeds; reused requestId with different payload rejects; stale generation rejects.
+      let replayReply = try await control([
+        "schemaVersion": 1, "operation": "selectPolicyMember",
+        "session": initialSnap.session, "revision": 42, "expectedGroupGeneration": g1Gen,
+        "requestId": "live-g1-to-b", "group": 0, "member": 1,
+      ])
+      try require(replayReply["code"] as? String == "ok", "idempotent requestId replay failed: \(replayReply)")
+      let conflictReply = try await control([
+        "schemaVersion": 1, "operation": "selectPolicyMember",
+        "session": initialSnap.session, "revision": 42, "expectedGroupGeneration": g1Gen,
+        "requestId": "live-g1-to-b", "group": 0, "member": 0,
+      ])
+      try require(conflictReply["error"] as? String == "policy_invalid",
+                  "reused requestId with different payload was not rejected: \(conflictReply)")
+      let staleGenReply = try await control([
+        "schemaVersion": 1, "operation": "selectPolicyMember",
+        "session": initialSnap.session, "revision": 42, "expectedGroupGeneration": g1Gen,
+        "requestId": "live-stale-gen", "group": 0, "member": 0,
+      ])
+      try require(staleGenReply["error"] as? String == "policy_revision_conflict",
+                  "stale expectedGroupGeneration was not rejected: \(staleGenReply)")
+
+      // 6. checkPolicyGroup rejects url/target, rejects select strategy, enforces fresh generation, runs for a fallback group.
+      let g3Snap = try await core.readPolicyGroups()
+      let g3Gen = g3Snap.groups[2].generation
+      let urlCheck = try await control([
+        "schemaVersion": 1, "operation": "checkPolicyGroup",
+        "session": g3Snap.session, "revision": 42, "expectedGroupGeneration": g3Gen,
+        "group": 2, "url": "http://127.0.0.1/",
+      ])
+      try require(urlCheck["error"] as? String == "policy_invalid", "checkPolicyGroup accepted url: \(urlCheck)")
+      let selectCheck = try await control([
+        "schemaVersion": 1, "operation": "checkPolicyGroup",
+        "session": g3Snap.session, "revision": 42, "expectedGroupGeneration": afterSnap.groups[0].generation,
+        "group": 0,
+      ])
+      try require(selectCheck["error"] as? String == "policy_strategy_unsupported",
+                  "checkPolicyGroup on select group did not return policy_strategy_unsupported: \(selectCheck)")
+      let staleCheck = try await control([
+        "schemaVersion": 1, "operation": "checkPolicyGroup",
+        "session": g3Snap.session, "revision": 42, "expectedGroupGeneration": g3Gen + 99,
+        "group": 2,
+      ])
+      try require(staleCheck["error"] as? String == "policy_revision_conflict",
+                  "checkPolicyGroup with stale generation did not reject: \(staleCheck)")
+      let groupCheck = try await control([
+        "schemaVersion": 1, "operation": "checkPolicyGroup",
+        "session": g3Snap.session, "revision": 42, "expectedGroupGeneration": g3Gen,
+        "group": 2,
+      ])
+      try require(groupCheck["code"] as? String == "ok"
+                  && (groupCheck["snapshot"] as? [String: Any])?["session"] as? String == g3Snap.session,
+                  "checkPolicyGroup of a fallback group failed: \(groupCheck)")
+
+      // 7. readConnections preserves dispatch-time policyRevision and group/member slots.
+      let connRaw = try await core.readConnections(epoch: 0, after: 0)
+      let connObj = try JSONSerialization.jsonObject(with: connRaw) as? [String: Any] ?? [:]
+      let connEntries = connObj["connections"] as? [[String: Any]] ?? []
+      let g1Slots = Set(connEntries.filter {
+        ($0["policyRevision"] as? NSNumber)?.uint64Value == 42
+          && ($0["policyGroupSlot"] as? NSNumber)?.intValue == 0
+      }.compactMap { ($0["policyMemberSlot"] as? NSNumber)?.intValue })
+      try require(g1Slots.contains(0) && g1Slots.contains(1),
+                  "readConnections did not record dispatch-time G1 slots 0 and 1 at revision 42: \(connEntries)")
+
+      // 8. Atomic reloadRoutingWithPolicy bumps revision 42 -> 43 without restarting Xray, preserving G1's live selection (B)
+      //    and keeping Direct & G2 TCP streams alive!
+      var endpoint43 = try vlessProfile(exitA.port)
+      defer { endpoint43.clear() }
+      let prepared43 = try await core.prepare(
+        plan: plan43, endpoint: &endpoint43, servers: secretMap, inboundCredentials: nil, attempt: attempt
+      )
+      guard let manifest43 = prepared43.policyManifest else {
+        throw Failure(message: "plan43 compiled without PolicyManifest")
+      }
+      let reloadedSnap = try await core.reloadRoutingWithPolicy(
+        configJSON: prepared43.config,
+        policyManifest: manifest43,
+        session: afterSnap.session,
+        expectedRevision: 42
+      )
+      try require(reloadedSnap.session == afterSnap.session && reloadedSnap.revision == 43
+                  && reloadedSnap.groups[0].active == 1,
+                  "atomic reloadRoutingWithPolicy did not preserve G1 live selection or session: \(reloadedSnap)")
+      try require(try exchangeLine(directFD, "d-reload") == "D:d-reload", "Direct TCP stream broke on atomic reload")
+      try require(try exchangeLine(g2FD, "g2-reload") == "C:g2-reload", "G2 TCP stream broke on atomic reload")
+      let g1PostReload = try openSocksStream(socksPort: socks.port, address: "198.51.100.1", port: 80)
+      defer { Darwin.close(g1PostReload) }
+      try require(try exchangeLine(g1PostReload, "g1-reload") == "B:g1-reload", "G1 lost live exit B after atomic reload")
+
+      Darwin.close(directFD); directFD = -1
+      Darwin.close(g2FD); g2FD = -1
+      try await bridge.stop(deadline: .seconds(5))
+      try await core.stop()
+    } catch {
+      if directFD >= 0 { Darwin.close(directFD) }
+      if g2FD >= 0 { Darwin.close(g2FD) }
+      try? await bridge.stop(deadline: .seconds(5))
+      try? await core.stop()
+      throw error
+    }
+    print("PASS live G1 selectPolicyMember and atomic reloadRoutingWithPolicy keep Direct and G2 TCP streams alive without bridge or core replacement")
+  }
+
+  /// PR 36 qualification: real loopback controlled responders (Exit A, Exit B, Direct D) verifying
+  /// fixed-only v2 policy routing (zero groups), fail-closed unavailable/blocked path, old-library/forged
+  /// manifest refusal, and clean rollback to a legacy v1 plan.
+  static func policyFixedCheckpointAndBlockedPathQualification() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+
+    func taggedServer(tag: String) throws -> (fd: Int32, port: UInt16) {
+      let listener = try boundSocket(SOCK_STREAM)
+      try require(listen(listener.fd, 16) == 0, "qual echo listen \(tag)")
+      let prefix = Array("\(tag):".utf8)
+      Thread.detachNewThread {
+        while true {
+          let peer = accept(listener.fd, nil, nil)
+          guard peer >= 0 else { return }
+          Thread.detachNewThread {
+            setSocketTimeouts(peer, seconds: 5)
+            defer { Darwin.close(peer) }
+            var buf = [UInt8](repeating: 0, count: 256)
+            let n = Darwin.recv(peer, &buf, buf.count, 0)
+            if n > 0 { _ = try? writeAll(peer, prefix + Array(buf[0..<n])) }
+          }
+        }
+      }
+      return listener
+    }
+
+    func socksRoundTrip(socksPort: UInt16, ip: String, port: UInt16, msg: String) throws -> String {
+      let client = try boundSocket(SOCK_STREAM)
+      defer { Darwin.close(client.fd) }
+      setSocketTimeouts(client.fd, seconds: 5)
+      var inbound = sockaddr_in()
+      inbound.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+      inbound.sin_family = sa_family_t(AF_INET)
+      inbound.sin_port = socksPort.bigEndian
+      inbound.sin_addr.s_addr = inet_addr("127.0.0.1")
+      let connected = withUnsafePointer(to: &inbound) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          Darwin.connect(client.fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+      }
+      guard connected == 0 else { throw Failure(message: "SOCKS connect failed for \(ip)") }
+      let octets = ip.split(separator: ".").compactMap { UInt8($0) }
+      try writeAll(client.fd, [5, 1, 0])
+      try require(try readExactly(client.fd, 2) == [5, 0], "SOCKS greeting")
+      var req: [UInt8] = [5, 1, 0, 1] + octets
+      appendWord(port, to: &req)
+      try writeAll(client.fd, req)
+      let reply = try readExactly(client.fd, 10)
+      guard reply[1] == 0 else { throw Failure(message: "SOCKS refused \(ip) with code \(reply[1])") }
+      try writeAll(client.fd, Array(msg.utf8))
+      var out = [UInt8](repeating: 0, count: 256)
+      let n = Darwin.recv(client.fd, &out, out.count, 0)
+      guard n > 0 else { throw Failure(message: "empty reply for \(ip)") }
+      return String(decoding: out[0..<n], as: UTF8.self)
+    }
+
+    let respA = try taggedServer(tag: "A")
+    let respB = try taggedServer(tag: "B")
+    let respD = try taggedServer(tag: "D")
+    defer { Darwin.close(respA.fd); Darwin.close(respB.fd); Darwin.close(respD.fd) }
+
+    let exitA = try serverProcess(target: respA.port)
+    defer { if exitA.process.isRunning { stop(exitA.process, exitA.exited) } }
+    let exitB = try serverProcess(target: respB.port)
+    defer { if exitB.process.isRunning { stop(exitB.process, exitB.exited) } }
+
+    func vlessSecret(_ port: UInt16) throws -> SecretValue {
+      let outbound: [String: Any] = [
+        "protocol": "vless",
+        "streamSettings": ["network": "tcp", "security": "none"],
+        "settings": ["vnext": [["address": "127.0.0.1", "port": Int(port),
+                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]],
+      ]
+      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]], options: [.sortedKeys]))
+    }
+
+    let container = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-pr36-qual-\(UUID().uuidString)")
+    let revisionsDir = container.appendingPathComponent("Routing/Revisions", isDirectory: true)
+    try FileManager.default.createDirectory(at: revisionsDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: container) }
+
+    // Fixed-only v2 route model: Direct -> D, fixed server slot 0 -> B, unavailable -> Block, fallback -> A.
+    let model: [String: Any] = [
+      "version": 2,
+      "rules": [
+        ["id": "r-direct", "target": ["kind": "direct"], "domains": [String](), "ips": ["127.0.0.1/32"],
+         "origin": ["kind": "custom", "index": 0]],
+        ["id": "r-fixed-b", "target": ["kind": "server", "slot": 0], "domains": [String](), "ips": ["198.51.100.10/32"],
+         "origin": ["kind": "custom", "index": 1]],
+        ["id": "r-unavail", "target": ["kind": "unavailable", "reason": "missing"], "domains": [String](), "ips": ["198.51.100.11/32"],
+         "origin": ["kind": "custom", "index": 2]],
+      ],
+      "dnsServers": ["192.0.2.53"],
+      "fallbackAction": "proxy",
+      "domainStrategy": "IPIfNonMatch",
+    ]
+    let modelData = try JSONSerialization.data(withJSONObject: model, options: [.sortedKeys])
+    let modelDigest = SHA256.hash(data: modelData).map { String(format: "%02x", $0) }.joined()
+    let modelName = "route-model-\(modelDigest).json"
+    try modelData.write(to: revisionsDir.appendingPathComponent(modelName))
+
+    let socks = try boundSocket(SOCK_STREAM)
+    Darwin.close(socks.fd)
+
+    let servers: [TunnelPolicyRouting.Server] = [.init(slot: 0, secretRef: "policy.fixed.b")]
+    let dig = try TunnelPolicyRouting.canonicalCatalogDigest(
+      revision: 1, primarySecretRef: "policy.primary.a", primaryRoutingDigest: modelDigest,
+      failover: nil, servers: servers, groups: []
+    )
+    let fixedPlan = TunnelPlan(
+      schemaVersion: 2, secretRef: "policy.primary.a", socksPort: socks.port, mtu: 1500,
+      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:],
+      outboundFormat: .xrayProfile, fallbackAction: .proxy,
+      routingRevision: modelName, routingDigest: modelDigest, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: .defaults, failover: nil,
+      policy: TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: dig, servers: servers, groups: [])
+    )
+    try fixedPlan.validate(budget: .desktop)
+
+    let core = NativeXrayCore()
+    core.routingContainer = { container }
+    var primary = try vlessSecret(exitA.port)
+    defer { primary.clear() }
+    let preparedFixed = try await core.prepare(
+      plan: fixedPlan, endpoint: &primary, servers: ["policy.fixed.b": try vlessSecret(exitB.port)],
+      inboundCredentials: nil, attempt: attempt
+    )
+    try require(preparedFixed.policyManifest != nil, "fixed-only plan did not produce PolicyManifest")
+
+    try await core.start(preparedFixed, attempt: attempt)
+    do {
+      let defaultReply = try socksRoundTrip(socksPort: socks.port, ip: "198.51.100.12", port: 80, msg: "def")
+      try require(defaultReply == "A:def", "default route expected A:def, got \(defaultReply)")
+      let fixedReply = try socksRoundTrip(socksPort: socks.port, ip: "198.51.100.10", port: 80, msg: "fix")
+      try require(fixedReply == "B:fix", "fixed rule expected B:fix, got \(fixedReply)")
+      let directReply = try socksRoundTrip(socksPort: socks.port, ip: "127.0.0.1", port: respD.port, msg: "dir")
+      try require(directReply == "D:dir", "direct rule expected D:dir, got \(directReply)")
+      // Unavailable target MUST block fail-closed without leaking to Exit A, Exit B, or Direct D.
+      if let leaked = try? socksRoundTrip(socksPort: socks.port, ip: "198.51.100.11", port: 80, msg: "blk") {
+        throw Failure(message: "unavailable rule leaked reply: \(leaked)")
+      }
+      let snap = try await core.readPolicyGroups()
+      try require(snap.groups.isEmpty, "fixed-only manifest unexpectedly exposed groups: \(snap.groups)")
+      try await core.stop()
+    } catch {
+      try? await core.stop()
+      throw error
+    }
+
+    // Old-library / unsupported manifest version refusal & forged elarniPolicy refusal.
+    if (try? invoke("runXrayFromJson", [
+      "configJSON": #"{"log":{"loglevel":"none"},"outbounds":[{"protocol":"freedom"}]}"#,
+      "policyManifest": ["version": 2, "revision": 1, "blockTag": "elarni-policy-block",
+                         "requiresDefaultProxy": true, "groups": [], "rules": [], "owners": []],
+    ])) != nil {
+      throw Failure(message: "unsupported policyManifest version 2 was accepted")
+    }
+    if (try? invoke("importClientProfiles", [
+      "text": #"{"elarniPolicy":{"version":1},"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}}]}"#,
+      "policyGroupImportVersion": 0,
+    ])) != nil {
+      throw Failure(message: "forged elarniPolicy input was accepted")
+    }
+
+    // Rollback to legacy v1 TunnelPlan works cleanly after stopping v2 fixed plan.
+    let v1Plan = TunnelPlan(
+      schemaVersion: 1, secretRef: "policy.primary.a", socksPort: socks.port, mtu: 1500,
+      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:],
+      outboundFormat: .xrayProfile, fallbackAction: .proxy,
+      routingRevision: nil, routingDigest: nil, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: .defaults, failover: nil, policy: nil
+    )
+    try v1Plan.validate()
+    var v1Primary = try vlessSecret(exitA.port)
+    defer { v1Primary.clear() }
+    let preparedV1 = try await core.prepare(plan: v1Plan, endpoint: &v1Primary, servers: [:], inboundCredentials: nil, attempt: attempt)
+    try require(preparedV1.policyManifest == nil, "legacy v1 rollback plan unexpectedly emitted PolicyManifest")
+    try await core.start(preparedV1, attempt: attempt)
+    do {
+      let v1Reply = try socksRoundTrip(socksPort: socks.port, ip: "198.51.100.12", port: 80, msg: "v1")
+      try require(v1Reply == "A:v1", "v1 rollback plan expected A:v1, got \(v1Reply)")
+      try await core.stop()
+    } catch {
+      try? await core.stop()
+      throw error
+    }
+    print("PASS PR 36 fixed-target exits (A/B/Direct), blocked-path, unsupported-version refusal, and v1 plan rollback")
   }
 
   // Packet-flow readers must accept complete offloaded packets and IP fragments.

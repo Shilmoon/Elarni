@@ -200,9 +200,12 @@ rules of either platform change.
   mount over `/etc/systemd/system` lists the user, so Connect needs no prompt and reuses
   its root supervisor; without the user in the unit it ends in `elevation_denied`.
 - Windows: `python scripts/check-windows-vpn` from an elevated terminal.
+- Linux and Windows, per-rule servers and groups: `--case policy-fixed` with a core built with
+  `ELARNI_POLICY_RELEASE=fixed`, `--case policy-ipc` with one built with `groups`. Ordinary builds have both off,
+  so these cases run only when named; `vpn-acceptance.yml` builds the two cores for them.
 - macOS: `python3 scripts/check-extension --disposable-machine --fixture <file>` on a disposable Mac
   account, with `macos/Checks/AcceptanceResponder.py` serving the network
-  fixture (`--list` shows the cases, `--build-only` only compiles).
+  fixture (`--list` shows the cases including `policy-routing`, `--build-only` / `--compile-only` only compiles).
   The `standard-protection` case selects the Standard kill switch (Include all networks off,
   `protectOnFailure` on) on both backends, holds a stopped core and contrasts Strict. Its fixture
   adds `network.directRoutedIPv4` and `directRoutedIPv6`: a second responder pair on the same
@@ -213,3 +216,6 @@ rules of either platform change.
   the failure as a query that met no resolver. It does not see a query whose answer was lost.
 - Android: `scripts/check-android`, see [android/README.md](../android/README.md).
 - iOS: `scripts/check-ios <simulator-udid>`, see [ios/README.md](../ios/README.md).
+- Per-rule policy routing release checkpoints (`legacy`, `fixed`, `groups`), build flags, and unmeasured
+  hardware/host combinations (including the signed iOS device memory gate) are documented in
+  [POLICY_ROUTING.md](POLICY_ROUTING.md).

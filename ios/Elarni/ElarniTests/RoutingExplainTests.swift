@@ -313,4 +313,315 @@ final class RoutingExplainTests: XCTestCase {
     XCTAssertFalse(splitIncluded.contains("2001:2::1/128"))
     XCTAssertTrue(splitExcluded.contains("fc00::/7"))
   }
+
+  func testPolicyV2OverviewCheckManagedListsDNSEvidenceOverlapUncertaintyAndUnsupportedVersion() async throws {
+    let sites = try geosite(["youtube": ["youtube.com"]])
+    let files = RoutingFiles(sites: sites, networks: nil)
+    let profileJSON = """
+    {"Name":"PolicyExplainV2","GlobalProxy":"true","RouteOrder":"block-direct-proxy","DomainStrategy":"IPOnDemand",
+     "DirectSites":["domain:direct.lan"],"DirectIp":["10.0.0.0/8"],
+     "ManagedSources":[
+       {"id":"ml-ready","url":"https://lists.example/media.txt","destination":"block","matchMode":"subdomains"},
+       {"id":"ml-missing","url":"https://lists.example/pending.txt","destination":"block","matchMode":"subdomains"}
+     ],
+     "DnsLookups":{"Version":1,"Resolvers":[{"Type":"DoU","IP":"1.1.1.1"}],"SystemDomains":["secret.corp.lan","direct.lan"]},
+     "DnsHosts":{"fixed.lan":"192.0.2.10"},"FakeDNS":"false"}
+    """
+    let catalog: [String: Any] = [
+      "servers": [
+        ["server": ["subscriptionId": "s1", "nodeId": "n-a"], "label": "Exit A", "sourceLabel": "Sub1", "carriesUdp": true],
+        ["server": ["subscriptionId": "s1", "nodeId": "n-b"], "label": "Exit B", "sourceLabel": "Sub1", "carriesUdp": true],
+        ["server": ["subscriptionId": "s1", "nodeId": "n-http"], "label": "HTTP Only", "sourceLabel": "Sub1", "carriesUdp": false],
+      ],
+      "groups": [
+        [
+          "id": "g-media", "name": "Media", "strategy": "select", "selectedMemberId": "m-a",
+          "members": [
+            ["id": "m-a", "server": ["subscriptionId": "s1", "nodeId": "n-a"]],
+            ["id": "m-b", "server": ["subscriptionId": "s1", "nodeId": "n-b"]],
+          ],
+        ],
+        [
+          "id": "g-auto", "name": "Auto", "strategy": "fallback",
+          "members": [["id": "f-1", "server": ["subscriptionId": "s1", "nodeId": "n-a"]]],
+        ],
+      ],
+    ]
+    let policy: [String: Any] = [
+      "version": 1,
+      "rules": [
+        ["kind": "custom", "id": "r-secret", "domains": ["full:secret.corp.lan"], "ips": [String](),
+         "target": ["kind": "server", "server": ["subscriptionId": "s1", "nodeId": "n-http"]]],
+        ["kind": "custom", "id": "r-media", "domains": ["domain:media.test"], "ips": [String](),
+         "target": ["kind": "group", "groupId": "g-media"]],
+        ["kind": "custom", "id": "r-conflict", "domains": ["domain:media.test"], "ips": [String](),
+         "target": ["kind": "server", "server": ["subscriptionId": "s1", "nodeId": "n-a"]]],
+        ["kind": "managed", "sourceId": "ml-ready", "target": ["kind": "group", "groupId": "g-media"]],
+        ["kind": "managed", "sourceId": "ml-missing", "target": ["kind": "block"]],
+        ["kind": "custom", "id": "r-auto", "domains": ["domain:auto.test"], "ips": [String](),
+         "target": ["kind": "group", "groupId": "g-auto"]],
+        ["kind": "builtin", "action": "block"],
+        ["kind": "builtin", "action": "direct"],
+        ["kind": "builtin", "action": "proxy"],
+      ],
+    ]
+    let managedLists: [String: Any] = [
+      "ml-ready": ["state": "ready", "domains": ["domain:managed-hit.test"]],
+      "ml-missing": ["state": "missing"],
+    ]
+    let runtimeSnapshot: [String: Any] = [
+      "policyVersion": 1, "session": "s", "revision": 7, "policySequence": 3, "usingPreviousConfig": false,
+      "groups": [
+        [
+          "groupId": "g-media", "strategy": "select", "generation": 2, "state": "ready", "activeMemberId": "m-b",
+          "members": [
+            ["memberId": "m-a", "server": ["subscriptionId": "s1", "nodeId": "n-a"], "state": "available", "latencyMs": 95],
+            ["memberId": "m-b", "server": ["subscriptionId": "s1", "nodeId": "n-b"], "state": "active", "latencyMs": 21],
+          ],
+        ],
+        [
+          "groupId": "g-auto", "strategy": "fallback", "generation": 1, "state": "blocked",
+          "members": [
+            ["memberId": "f-1", "server": ["subscriptionId": "s1", "nodeId": "n-a"], "state": "unavailable", "reason": "timeout"],
+          ],
+        ],
+      ],
+    ]
+
+    let ovPayload: [String: Any] = [
+      "policyVersion": 1, "profile": profileJSON, "policy": policy, "catalog": catalog,
+      "managedLists": managedLists, "files": files.payload, "runtimeSnapshot": runtimeSnapshot,
+      "systemDnsUnavailable": false,
+    ]
+    let overview = try await RoutingExplain.policyOverview(ovPayload)
+    XCTAssertEqual(overview.policyVersion, 1)
+    XCTAssertFalse(overview.overlapsComplete)
+    XCTAssertTrue(overview.overlaps.contains { $0.ruleId == "r-conflict" && $0.kind == "identicalTextDifferentTarget" })
+    XCTAssertTrue(overview.dns.systemSuppressed.contains { $0.domain == "secret.corp.lan" && $0.ruleId == "r-secret" })
+    XCTAssertTrue(overview.warnings.contains { $0.code == "policy_dns_conflict" })
+
+    // Managed ready list matches cleanly with live group active member Exit B and pinned protected DNS.
+    var checkBase = ovPayload
+    checkBase["target"] = "sub.managed-hit.test"
+    let managedCheck = try await RoutingExplain.policyCheck(checkBase)
+    XCTAssertEqual(managedCheck.hit?.ruleId, "managed:ml-ready")
+    XCTAssertEqual(managedCheck.uncertain, false)
+    if case .groupMember(_, let gName, let member)? = managedCheck.decision?.actualChoice {
+      XCTAssertEqual(gName, "Media")
+      XCTAssertEqual(member.label, "Exit B")
+    } else {
+      XCTFail("expected live groupMember actualChoice, got \(String(describing: managedCheck.decision?.actualChoice))")
+    }
+    XCTAssertEqual(managedCheck.dns?.path, "pinnedToTarget")
+    let dnsLines = RoutingWords.policyCheckDNS(try XCTUnwrap(managedCheck.dns), overview.dns, systemDNSUnavailable: false)
+    XCTAssertTrue(dnsLines.contains { $0.contains("Media") && $0.contains("Exit B") })
+
+    // Rule after missing managed list + exhausted blocked automatic group -> uncertain + blocked + blocked protected DNS.
+    checkBase["target"] = "auto.test"
+    let autoCheck = try await RoutingExplain.policyCheck(checkBase)
+    XCTAssertEqual(autoCheck.hit?.ruleId, "r-auto")
+    XCTAssertTrue(autoCheck.uncertain)
+    XCTAssertTrue(autoCheck.uncertaintyReasons.contains("missingManagedList"))
+    XCTAssertEqual(autoCheck.decision?.blocked, true)
+    XCTAssertEqual(autoCheck.decision?.blockedReason, "no_available_members")
+    XCTAssertEqual(autoCheck.dns?.path, "blocked")
+
+    // Protected domain suppresses SystemDomains and flags F6 TCP-only / UDP-DNS conflict.
+    checkBase["target"] = "secret.corp.lan"
+    let secretCheck = try await RoutingExplain.policyCheck(checkBase)
+    XCTAssertEqual(secretCheck.dns?.systemSuppressed, true)
+    XCTAssertTrue(secretCheck.dns?.warnings.contains { $0.code == "policy_dns_conflict" } == true)
+    let secretDNSLines = RoutingWords.policyCheckDNS(try XCTUnwrap(secretCheck.dns), overview.dns, systemDNSUnavailable: false)
+    XCTAssertTrue(secretDNSLines.contains { $0.contains("HTTP Only") })
+    XCTAssertTrue(secretDNSLines.contains { $0.contains("System DNS") })
+    XCTAssertTrue(secretDNSLines.contains { $0.contains("TCP") })
+
+    // With FakeDNS enabled, Rust reports `fakeDns` while preserving `pinnedTarget` and Fake DNS evidence.
+    var fakePayload = checkBase
+    fakePayload["profile"] = profileJSON.replacingOccurrences(of: "\"FakeDNS\":\"false\"", with: "\"FakeDNS\":\"true\"")
+    fakePayload["target"] = "sub.managed-hit.test"
+    let fakeCheck = try await RoutingExplain.policyCheck(fakePayload)
+    XCTAssertEqual(fakeCheck.dns?.path, "fakeDns")
+    XCTAssertEqual(fakeCheck.dns?.fake, true)
+    let fakeDNSLines = RoutingWords.policyCheckDNS(try XCTUnwrap(fakeCheck.dns), overview.dns, systemDNSUnavailable: false)
+    XCTAssertTrue(fakeDNSLines.contains { $0.contains("Media") && $0.contains("Exit B") })
+    XCTAssertTrue(fakeDNSLines.contains { $0.contains("Fake DNS") })
+
+    // Unknown response/request policyVersion fails closed with unsupportedVersion.
+    var badPayload = ovPayload
+    badPayload["policyVersion"] = 2
+    do {
+      _ = try await RoutingExplain.policyOverview(badPayload)
+      XCTFail("unsupported policyVersion 2 must fail closed")
+    } catch let failure as RoutingExplain.Failure {
+      XCTAssertEqual(failure, .unsupportedVersion)
+    }
+    // A policy the library refuses keeps the library's code.
+    badPayload["policyVersion"] = 1
+    badPayload["policy"] = ["version": 1, "rules": "none"] as [String: Any]
+    do {
+      _ = try await RoutingExplain.policyOverview(badPayload)
+      XCTFail("a policy without a list of rules must be refused")
+    } catch RoutingStoreError.policy(let refusal) {
+      XCTAssertEqual(refusal.code, "policy_invalid")
+    }
+  }
+
+  func testDirectSourcesWarningsHonorBothStandardAndStrictModes() async throws {
+    let outbound: [String: Any] = [
+      "protocol": "vless",
+      "settings": ["vnext": [["address": "198.51.100.70", "port": 443,
+                              "users": [["id": "11111111-1111-4000-8000-000000000001", "encryption": "none"]]]]],
+      "streamSettings": ["network": "tcp", "security": "tls", "tlsSettings": ["serverName": "a.example.invalid"]],
+    ]
+    let routesV2WithDirectAndSystemDNS: [String: Any] = [
+      "version": 2,
+      "rules": [[
+        "id": "builtin:direct", "target": ["kind": "direct"],
+        "domains": ["domain:direct.lan"], "ips": [String](),
+        "origin": ["kind": "builtin", "action": "direct", "index": 0],
+      ]],
+      "fallbackAction": "proxy",
+      "domainStrategy": "AsIs",
+      "dnsServers": ["1.1.1.1"],
+      "dnsPolicy": [
+        "remote": ["address": "1.1.1.1", "bootstrapIps": [String]()],
+        "domestic": ["address": "8.8.8.8", "bootstrapIps": [String]()],
+        "lookups": [["address": "1.1.1.1", "bootstrapIps": [String]()]],
+        "systemDomains": ["corp.lan"],
+      ],
+    ]
+    let baseRuntime: [String: Any] = ["udpSocketFlows": true, "policyRouting": [
+      "version": 1, "revision": 1, "budgetClass": "ios", "servers": [Any](), "groups": [Any](),
+    ]]
+
+    // Standard mode (includeAllNetworks == false): SystemDomains keeps DNS Direct alongside routing rules.
+    let standardResp = try await RoutingExplain.directSources([
+      "policyVersion": 1, "outbound": outbound, "routesV2": routesV2WithDirectAndSystemDNS,
+      "socksPort": 10808, "packetBackend": "nativeTun2Proxy", "runtime": baseRuntime,
+      "strictKillSwitch": false, "systemDnsUnavailable": false,
+    ])
+    XCTAssertEqual(standardResp.policyVersion, 1)
+    XCTAssertTrue(standardResp.sources.contains { $0.id == .rules })
+    XCTAssertTrue(standardResp.sources.contains { $0.id == .dns })
+    var standardSettings = IOSTunnelSettings()
+    standardSettings.killSwitch = .standard
+    let stdWarning = try XCTUnwrap(standardSettings.directWarning(standardResp.sources))
+    XCTAssertEqual(stdWarning.mode, .standard)
+    XCTAssertNil(standardSettings.strictDirectWarning(standardResp.sources))
+
+    // Strict mode (includeAllNetworks == true): SystemDomains suppressed (no .dns), Direct rules still warned.
+    let strictResp = try await RoutingExplain.directSources([
+      "policyVersion": 1, "outbound": outbound, "routesV2": routesV2WithDirectAndSystemDNS,
+      "socksPort": 10808, "packetBackend": "nativeTun2Proxy", "runtime": baseRuntime,
+      "strictKillSwitch": true, "systemDnsUnavailable": true,
+    ])
+    XCTAssertTrue(strictResp.sources.contains { $0.id == .rules })
+    XCTAssertFalse(strictResp.sources.contains { $0.id == .dns })
+    var strictSettings = IOSTunnelSettings()
+    strictSettings.killSwitch = .strict
+    let strWarning = try XCTUnwrap(strictSettings.directWarning(strictResp.sources))
+    XCTAssertEqual(strWarning.mode, .strict)
+    XCTAssertNil(strictSettings.standardDirectWarning(strictResp.sources))
+
+    // Server-only policy group with no Direct rules and no SystemDomains -> empty directSources in both modes.
+    let serverOnlyRoutes: [String: Any] = [
+      "version": 2,
+      "rules": [[
+        "id": "r-grp", "target": ["kind": "group", "slot": 0],
+        "domains": ["domain:media.test"], "ips": [String](),
+        "origin": ["kind": "custom", "index": 0],
+      ]],
+      "fallbackAction": "proxy", "domainStrategy": "AsIs", "dnsServers": ["1.1.1.1"],
+    ]
+    let serverOnlyRuntime: [String: Any] = [
+      "udpSocketFlows": true,
+      "policyRouting": [
+        "version": 1, "revision": 1, "budgetClass": "ios",
+        "servers": [["slot": 0, "server": outbound, "preferredIp": "automatic"]],
+        "groups": [["slot": 0, "strategy": "select", "members": [0], "selected": 0]],
+      ],
+    ]
+    for strict in [false, true] {
+      let resp = try await RoutingExplain.directSources([
+        "policyVersion": 1, "outbound": outbound, "routesV2": serverOnlyRoutes,
+        "socksPort": 10808, "packetBackend": "nativeTun2Proxy", "runtime": serverOnlyRuntime,
+        "strictKillSwitch": strict, "systemDnsUnavailable": strict,
+      ])
+      XCTAssertTrue(resp.sources.isEmpty, "server-only group must not trigger Direct warning (strict=\(strict))")
+      XCTAssertNil(standardSettings.directWarning(resp.sources))
+      XCTAssertNil(strictSettings.directWarning(resp.sources))
+    }
+  }
+
+  /// Round 1 Findings 5 & 6:
+  /// - Unsupported Overview fails closed to `.unavailable` (never falling back to `nil` profile / Default Proxy).
+  /// - Exact Go wire reason codes map to localized group/degraded/member copy without falsely marking
+  ///   individual member failures as whole-group traffic blocks.
+  @MainActor
+  func testUnsupportedOverviewDecisionFailsClosedAndWireReasonMappings() async throws {
+    // Finding 5: resolveCheckProfile fails closed on `.unsupportedVersion`, unlike `.invalid`.
+    XCTAssertEqual(RoutingView.resolveCheckProfile(activeProfileID: "p1", overviewState: .unsupportedVersion), .unavailable)
+    XCTAssertEqual(RoutingView.resolveCheckProfile(activeProfileID: "p1", overviewState: .loading), .wait)
+    XCTAssertEqual(RoutingView.resolveCheckProfile(activeProfileID: "p1", overviewState: .invalid), .check(profileID: nil))
+    XCTAssertEqual(RoutingView.resolveCheckProfile(activeProfileID: "p1", overviewState: .failed), .check(profileID: "p1"))
+    XCTAssertEqual(RoutingView.resolveCheckProfile(activeProfileID: nil, overviewState: .unsupportedVersion), .check(profileID: nil))
+
+    // Verify RoutingExplainCache transitions to `.unsupportedVersion` on an unsupported policyVersion via real Rust FFI,
+    // and that a subsequent `resolveCheckProfile` blocks calling `routingCheck` with a nil profile fallback.
+    let cache = RoutingExplainCache()
+    let profileJSON = #"{"Name":"BlockedRules","GlobalProxy":"true","RouteOrder":"block-direct-proxy","BlockSites":["domain:blocked.test"]}"#
+    let key = RoutingExplainCache.PolicyKey(
+      profileID: "p1", profileJSON: profileJSON, files: RoutingFiles(), isViewedOnly: false,
+      catalogRevision: 1, coordinatedRevision: 1, selectedID: nil, serverCarriesUdp: true,
+      serverRouting: false, systemDNSUnavailable: false, liveSession: nil, liveRevision: nil,
+      livePolicySequence: nil, liveUnknown: false, usingPreviousConfig: false
+    )
+    await cache.loadPolicy(key, profileJSON: profileJSON) {
+      ["policyVersion": 2, "profile": profileJSON, "files": RoutingFiles().payload]
+    }
+    XCTAssertEqual(cache.policyOverview(key), .unsupportedVersion)
+    XCTAssertEqual(RoutingView.resolveCheckProfile(activeProfileID: "p1", overviewState: cache.policyOverview(key)), .unavailable)
+
+    // Finding 6: exact Go wire group codes (`Vendor/libXray/xray/policy.go`) & member failure codes.
+    let genericBlocked = RoutingWords.blockedReason("unknown_code_xyz")
+    for (code, expected) in [
+      ("empty_group", "Group has no servers"),
+      ("member_unavailable", "Selected server unavailable"),
+      ("no_available_members", "No available servers"),
+      ("all_members_failed", "All servers failed health checks"),
+      ("unselected", "No server is selected"),
+    ] {
+      XCTAssertEqual(RoutingWords.blockedReason(code), expected)
+      XCTAssertEqual(RoutingWords.blocked(code), "Blocked · \(expected)")
+      XCTAssertNotEqual(expected, genericBlocked, "wire code \(code) fell through to generic blocked text")
+    }
+
+    // Every shared code has its own words, as a group's reason or as a member's.
+    let genericMember = RoutingWords.memberReason("unknown_code_xyz")
+    for code in DiagnosticsAllowlists.policyReasonCodes where code != "unavailable" {
+      XCTAssertTrue(RoutingWords.blockedReason(code) != genericBlocked || RoutingWords.memberReason(code) != genericMember,
+        "\(code) has no text")
+    }
+
+    // `higher_priority_unavailable` is a non-blocked degraded fallback state.
+    let degraded = RoutingWords.degradedReason("higher_priority_unavailable")
+    XCTAssertEqual(degraded, "Higher-priority server is unavailable")
+    XCTAssertEqual(RoutingWords.blockedReason("higher_priority_unavailable"), degraded)
+
+    // Individual member failure reasons NEVER claim whole-group traffic is blocked.
+    for (code, expectedSubstring) in [
+      ("unprepared", "Not prepared"),
+      ("unavailable", "Unavailable"),
+      ("probe", "Health check failed"),
+      ("stalled", "stalled"),
+      ("dial", "Connection failed"),
+      ("silent", "No response"),
+      ("unresolved", "resolved"),
+    ] {
+      let text = RoutingWords.memberReason(code)
+      XCTAssertTrue(text.localizedCaseInsensitiveContains(expectedSubstring), "\(code) -> \(text)")
+      XCTAssertFalse(text.localizedCaseInsensitiveContains("blocked"), "member failure \(code) falsely says blocked: \(text)")
+    }
+  }
 }

@@ -47,6 +47,10 @@ pub(crate) struct FailoverPlanRequest {
     reserve: Vec<String>,
     #[serde(default)]
     group: Vec<String>,
+    /// The backup the tunnel starts on while the selected server's name has no address
+    /// (prepareConfig's `"selectedRecoveryTag"`).
+    #[serde(default)]
+    promoted: Option<String>,
     /// No member's name is blocked or unusable on every network.
     #[serde(default = "whole_group")]
     whole: bool,
@@ -111,9 +115,12 @@ fn plan(request: &FailoverPlanRequest) -> Option<(FailoverSpec<'_>, Vec<&str>)> 
         && members.iter().any(|(tag, _)| open.contains(tag));
     if !strict {
         // Without a whole group the tunnel does not start without the selected server's own
-        // outbound, and no metered server takes the traffic.
+        // outbound or the backup promoted in its place, and no metered server takes the traffic.
         if !open.contains(members.first()?.0) {
-            return None;
+            let promoted = request.promoted.as_deref();
+            let promoted = promoted.filter(|tag| open.contains(tag))?;
+            let place = members.iter().position(|(tag, _)| *tag == promoted)?;
+            members[..=place].rotate_right(1);
         }
         members.retain(|(tag, server)| open.contains(tag) && !reserved.contains(server));
     }

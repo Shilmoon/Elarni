@@ -83,13 +83,13 @@ final class RoutingDraftTests: XCTestCase {
     ])
     for change in changes {
       var undone = RoutingDraft(object: [:])
-      undone.load(change.revert())
+      undone.load(change.revert().profile)
       let left = RoutingChanges.describe(before, undone.composed(), name: { $0 }).map { "\($0.sign) \($0.text)" }
       XCTAssertEqual(left, changes.filter { $0.id != change.id }.map { "\($0.sign) \($0.text)" }, "undoing \(change.text) undid something else")
     }
     // The move undone puts the rule back where it was.
     var moved = RoutingDraft(object: [:])
-    moved.load(changes[1].revert())
+    moved.load(changes[1].revert().profile)
     XCTAssertEqual(moved.lines("ProxySites"), ["geosite:youtube"])
     XCTAssertEqual(moved.lines("DirectSites"), ["domain:ru", "full:intranet.example", "domain:example.org"])
   }
@@ -206,7 +206,7 @@ final class RoutingDraftTests: XCTestCase {
 
     let changes = RoutingChanges.describe(before, composed, name: { $0 })
     XCTAssertEqual(changes.count, 1)
-    reloaded.load(changes[0].revert())
+    reloaded.load(changes[0].revert().profile)
     XCTAssertTrue(reloaded.dnsRows[1].general)
     XCTAssertNil(reloaded.composed()["DomesticDNSDomains"])
 
@@ -468,7 +468,7 @@ final class RoutingDraftTests: XCTestCase {
     draft.sources.removeAll { $0["id"] as? String == id }
     let changes = RoutingChanges.describe(before, draft.composed(), name: { $0 })
     let change = try XCTUnwrap(changes.first { $0.text.contains("lists.example") })
-    draft.load(change.revert())
+    draft.load(change.revert().profile)
     XCTAssertEqual(draft.dnsRows[2].lists, [id])
     draft.hosts = [DNSHostDraft(host: "a..lan", address: "127.0.0.1")]
     draft.load(draft.composed())
@@ -489,7 +489,7 @@ final class RoutingDraftTests: XCTestCase {
     // One change, undone as one.
     let changes = RoutingChanges.describe(RoutingDraft(object: base).composed(), saved, name: { $0 })
     XCTAssertEqual(changes.map(\.text), ["Lookups changed"])
-    XCTAssertTrue(RoutingChanges.describe(RoutingDraft(object: base).composed(), changes[0].revert(), name: { $0 }).isEmpty)
+    XCTAssertTrue(RoutingChanges.describe(RoutingDraft(object: base).composed(), changes[0].revert().profile, name: { $0 }).isEmpty)
     // Moved first, the scoped resolver is asked first; the general one stays Remote for older readers.
     var moved = draft
     moved.moveDNSRow(2, by: -1); moved.moveDNSRow(1, by: -1)
@@ -574,14 +574,14 @@ final class RoutingDraftTests: XCTestCase {
     // Undoing each change individually leaves all other changes intact.
     for change in changes {
       var undone = RoutingDraft(object: [:])
-      undone.load(change.revert())
+      undone.load(change.revert().profile)
       let remaining = RoutingChanges.describe(before, undone.composed(), name: { $0 }).map { "\($0.sign) \($0.text)" }
       XCTAssertEqual(remaining, changes.filter { $0.id != change.id }.map { "\($0.sign) \($0.text)" }, "undoing \(change.text) affected other changes")
     }
 
     // Undoing just the reorder restores [a, b, c] order while keeping a's edit and d.
     var orderUndone = RoutingDraft(object: [:])
-    orderUndone.load(changes[2].revert())
+    orderUndone.load(changes[2].revert().profile)
     XCTAssertEqual(orderUndone.sources.prefix(3).compactMap { $0["id"] as? String }, ["a", "b", "c"])
     XCTAssertEqual(orderUndone.sources[0]["matchMode"] as? String, "exact")
     XCTAssertEqual(orderUndone.sources.count, 4)
@@ -619,7 +619,7 @@ final class RoutingDraftTests: XCTestCase {
     let changes = RoutingChanges.describe(before, draft.composed(), name: { $0 })
     let fakeDNSLabel = RoutingChanges.settingLabel("keepDomainIdentity")
     let fakeDNSChange = try XCTUnwrap(changes.first { $0.text.contains(fakeDNSLabel) })
-    draft.load(fakeDNSChange.revert())
+    draft.load(fakeDNSChange.revert().profile)
 
     // Materialized DnsLookups now holds row 1 explicitly scoped with the DNS list, while pending text survives.
     XCTAssertTrue(draft.dns.rows[0].general)
@@ -644,7 +644,7 @@ final class RoutingDraftTests: XCTestCase {
       "~ profileName changed",
     ])
     for change in changes {
-      let undone = change.revert()
+      let undone = change.revert().profile
       let remaining = RoutingChanges.describe(before, undone, name: { $0 }).map { "\($0.sign) \($0.text)" }
       XCTAssertEqual(remaining, changes.filter { $0.id != change.id }.map { "\($0.sign) \($0.text)" })
     }
@@ -672,7 +672,367 @@ final class RoutingDraftTests: XCTestCase {
     XCTAssertEqual(draft.dnsRows.map(\.pending), ["", "second.lan", "first.lan"])
     let lookupChanges = RoutingChanges.describe(initial, draft.composed(), name: { $0 })
     XCTAssertEqual(lookupChanges.count, 1)
-    draft.load(lookupChanges[0].revert())
+    draft.load(lookupChanges[0].revert().profile)
     XCTAssertEqual(draft.dnsRows.map(\.pending), ["", "first.lan", "second.lan"])
+  }
+
+  // MARK: - PR 35A: Policy Drafts, Managed Targets, Undo/Redo, Group Draft & Server Eligibility
+
+  func testPolicyDraftLegacyFidelityAndSingleServerWithoutGroup() throws {
+    let refA = PolicyServerRef(subscriptionId: "sub-1", nodeId: "node-a")
+    let refB = PolicyServerRef(subscriptionId: "sub-2", nodeId: "node-b")
+
+    // Opening a legacy profile leaves policy nil and preserves JSON byte-for-byte on no-op.
+    var draft = RoutingDraft(object: base, policy: nil)
+    XCTAssertNil(draft.policy)
+    let beforeJSON = try json(draft.validated())
+    XCTAssertEqual(beforeJSON, try json(RoutingDraft(object: base).validated()))
+
+    // Adding a single fixed-server custom rule requires NO PolicyGroup and keeps provider keys intact.
+    let ruleID = try XCTUnwrap(draft.addCustomRule(domains: ["domain:media.example.invalid"], ips: [], target: .server(refA)))
+    let pol = try XCTUnwrap(draft.policy)
+    XCTAssertTrue(pol.referencedGroupIDs.isEmpty)
+    XCTAssertEqual(pol.referencedServers, [refA])
+    XCTAssertEqual(pol.rules.count, 4, "3 builtin buckets + 1 single-server custom rule")
+
+    let saved = try draft.validated()
+    XCTAssertEqual(saved["GeositeHash"] as? String, "abc123")
+    XCTAssertEqual(saved["UseTags"] as? [String], ["one", "two"])
+    XCTAssertEqual(saved["Extra"] as? [String: Int], ["nested": 1])
+
+    // Moving a chip directly to a fixed server removes it from DirectSites and appends a fixed-server custom rule.
+    draft.moveChip("full:intranet.example", from: .direct, to: .server(refB))
+    XCTAssertFalse(draft.lines("DirectSites").contains("full:intranet.example"))
+    XCTAssertTrue(draft.policy?.rules.contains(where: {
+      if case .custom(_, let domains, let ips, .server(refB)) = $0 {
+        return domains == ["full:intranet.example"] && ips.isEmpty
+      }
+      return false
+    }) == true)
+
+    // Target-only edit preserves the rule's ID, matchers, and exact index.
+    let idxBefore = try XCTUnwrap(draft.policy?.rules.firstIndex(where: {
+      if case .custom(let id, _, _, _) = $0 { return id == ruleID }
+      return false
+    }))
+    draft.setCustomRuleTarget(id: ruleID, target: .server(refB))
+    let idxAfter = try XCTUnwrap(draft.policy?.rules.firstIndex(where: {
+      if case .custom(let id, _, _, _) = $0 { return id == ruleID }
+      return false
+    }))
+    XCTAssertEqual(idxBefore, idxAfter)
+    if case .custom(let id, let domains, let ips, let target) = draft.policy?.rules[idxAfter] {
+      XCTAssertEqual(id, ruleID)
+      XCTAssertEqual(domains, ["domain:media.example.invalid"])
+      XCTAssertEqual(ips, [])
+      XCTAssertEqual(target, .server(refB))
+    } else {
+      XCTFail("expected custom rule preserved in place after target-only edit")
+    }
+  }
+
+  func testPolicyDraftManagedListTargetOnlyEditAndUnifiedReordering() throws {
+    let refA = PolicyServerRef(subscriptionId: "sub-1", nodeId: "node-a")
+    var initial = base
+    initial["ManagedSources"] = [
+      [
+        "id": "src-1",
+        "url": "https://lists.example/media.txt",
+        "destination": "direct",
+        "matchMode": "exact",
+        "providerOpaqueKey": "keep-me",
+      ],
+    ]
+    var draft = RoutingDraft(object: initial, policy: nil)
+    XCTAssertNil(draft.policy)
+
+    // Target-only edit binds managed source to fixed server while keeping untouched provider keys.
+    draft.setManagedTarget(sourceID: "src-1", target: .server(refA))
+    XCTAssertEqual(draft.managedTarget(for: "src-1"), .server(refA))
+    XCTAssertEqual(draft.sources[0]["url"] as? String, "https://lists.example/media.txt")
+    XCTAssertEqual(draft.sources[0]["matchMode"] as? String, "exact")
+    XCTAssertEqual(draft.sources[0]["providerOpaqueKey"] as? String, "keep-me")
+    XCTAssertEqual(draft.sources[0]["destination"] as? String, "block", "fail-closed portable projection for bound managed list")
+
+    // Reordering in unified sequence moves the managed rule above builtin buckets and syncs RouteOrder.
+    let managedIdx = try XCTUnwrap(draft.policy?.rules.firstIndex(where: {
+      if case .managed("src-1", _) = $0 { return true }
+      return false
+    }))
+    draft.shiftPolicyRule(at: managedIdx, by: -managedIdx)
+    if case .managed("src-1", .server(refA)) = draft.policy?.rules[0] {} else {
+      XCTFail("managed rule did not move to index 0")
+    }
+    let proxyIdx = try XCTUnwrap(draft.policy?.rules.firstIndex(where: {
+      if case .builtin("proxy") = $0 { return true }
+      return false
+    }))
+    draft.shiftPolicyRule(at: proxyIdx, by: 1 - proxyIdx)
+    XCTAssertEqual(draft["RouteOrder"] as? String, "proxy-block-direct")
+
+    // Switching the managed list to Direct DNS detaches it from policy routing and attaches it to DNS.
+    draft.setSourceDestination(at: 0, destination: "dns")
+    XCTAssertFalse(draft.policy?.rules.contains(where: {
+      if case .managed("src-1", _) = $0 { return true }
+      return false
+    }) == true)
+    XCTAssertEqual(draft.sources[0]["destination"] as? String, "dns")
+    XCTAssertTrue(draft.dnsRows.contains { $0.lists.contains("src-1") })
+
+    // Switching back to proxy and removing the source removes both the source and any policy managed rule.
+    draft.setSourceDestination(at: 0, destination: "proxy")
+    draft.setManagedTarget(sourceID: "src-1", target: .server(refA))
+    draft.removeSource(at: 0)
+    XCTAssertTrue(draft.sources.isEmpty)
+    XCTAssertFalse(draft.policy?.rules.contains(where: {
+      if case .managed("src-1", _) = $0 { return true }
+      return false
+    }) == true)
+  }
+
+  func testPolicyDraftUndoRedoAndSingleChangeRevertWithoutDoubleReporting() throws {
+    let refA = PolicyServerRef(subscriptionId: "sub-1", nodeId: "node-a")
+    var initial = base
+    initial["ManagedSources"] = [
+      ["id": "src-1", "url": "https://lists.example/stream.txt", "destination": "direct", "matchMode": "subdomains"],
+    ]
+    var draft = RoutingDraft(object: initial, policy: nil)
+    let beforeObj = draft.composed()
+
+    XCTAssertFalse(draft.canUndo)
+    XCTAssertFalse(draft.canRedo)
+
+    draft.setManagedTarget(sourceID: "src-1", target: .server(refA))
+    XCTAssertTrue(draft.canUndo)
+    XCTAssertFalse(draft.canRedo)
+
+    // Describe changes MUST emit exactly ONE managed target change (NOT a duplicate Direct -> Block line).
+    let changesAfterManaged = RoutingChanges.describe(
+      beforeObj, beforePolicy: nil,
+      draft.composed(), afterPolicy: draft.policy,
+      name: { $0 },
+      targetName: { target in
+        switch target {
+        case .server(refA): return "Tokyo-01"
+        case .server: return "Other server"
+        case .direct: return "Direct"
+        case .block: return "Block"
+        case .proxy: return "Default proxy"
+        case .group(let id): return "Group \(id)"
+        case .unavailable: return "Unavailable"
+        }
+      }
+    )
+    let managedDescriptions = changesAfterManaged.map { "\($0.sign) \($0.text)" }
+    XCTAssertEqual(managedDescriptions, ["→ lists.example: Direct to Tokyo-01"])
+
+    // Single-change revert restores legacy policy == nil and base destination == "direct".
+    var reverted = RoutingDraft(object: [:])
+    let onlyChange = try XCTUnwrap(changesAfterManaged.first)
+    let undone = onlyChange.revert()
+    reverted.load(undone.profile, policy: undone.policy)
+    XCTAssertNil(reverted.policy)
+    XCTAssertEqual(reverted.sources[0]["destination"] as? String, "direct")
+    XCTAssertTrue(RoutingChanges.describe(
+      beforeObj, beforePolicy: nil,
+      reverted.composed(), afterPolicy: reverted.policy,
+      name: { $0 }, targetName: { _ in "" }
+    ).isEmpty)
+
+    // Multi-step undo / redo stack restores exact snapshots back to legacy nil policy and forward again.
+    let customID = try XCTUnwrap(draft.addCustomRule(domains: ["domain:video.example.invalid"], ips: [], target: .server(refA)))
+    XCTAssertTrue(draft.policy?.rules.contains(where: {
+      if case .custom(customID, _, _, _) = $0 { return true }
+      return false
+    }) == true)
+
+    XCTAssertTrue(draft.undo())
+    XCTAssertFalse(draft.policy?.rules.contains(where: {
+      if case .custom(customID, _, _, _) = $0 { return true }
+      return false
+    }) == true)
+    XCTAssertEqual(draft.managedTarget(for: "src-1"), .server(refA))
+    XCTAssertTrue(draft.canRedo)
+
+    XCTAssertTrue(draft.undo())
+    XCTAssertNil(draft.policy)
+    XCTAssertEqual(draft.sources[0]["destination"] as? String, "direct")
+    XCTAssertFalse(draft.canUndo)
+
+    XCTAssertTrue(draft.redo())
+    XCTAssertEqual(draft.managedTarget(for: "src-1"), .server(refA))
+    XCTAssertTrue(draft.redo())
+    XCTAssertTrue(draft.policy?.rules.contains(where: {
+      if case .custom(customID, _, _, _) = $0 { return true }
+      return false
+    }) == true)
+    XCTAssertFalse(draft.canRedo)
+  }
+
+  func testPolicyGroupDraftLimitsStrategiesAndEligibility() throws {
+    let refs = (1...5).map { PolicyServerRef(subscriptionId: "s1", nodeId: "n\($0)") }
+    var draft = PolicyGroupDraft(newID: "g-media")
+    draft.name = "Media"
+
+    // Ineligible servers are rejected before saving with the right policy error codes.
+    let badCases: [(PolicyServerEligibility, String)] = [
+      (.chained, "policy_target_chained"),
+      (.ambiguous, "policy_target_ambiguous"),
+      (.hidden, "policy_member_unavailable"),
+      (.cycle, "policy_group_cycle"),
+      (.unsupported(reason: nil), "policy_member_unavailable"),
+      (.missing, "policy_reference_missing"),
+    ]
+    for (elig, expectedCode) in badCases {
+      do {
+        try draft.addMember(refs[0], eligibility: elig)
+        XCTFail("expected \(expectedCode) for \(elig)")
+      } catch RoutingStoreError.policy(let err) {
+        XCTAssertEqual(err.code, expectedCode)
+      }
+    }
+
+    // Add 4 eligible members (iOS cap); 5th rejected with policy_budget_exceeded; duplicate rejected.
+    for idx in 0..<4 {
+      try draft.addMember(refs[idx], eligibility: .eligible)
+    }
+    XCTAssertEqual(draft.selectedMemberId, draft.members[0].id)
+    do {
+      try draft.addMember(refs[4], eligibility: .eligible)
+      XCTFail("5th member exceeded iOS member cap")
+    } catch RoutingStoreError.policy(let err) {
+      XCTAssertEqual(err.code, "policy_budget_exceeded")
+      XCTAssertEqual(err.dimension, "membersPerReachableGroup")
+      XCTAssertEqual(err.allowed, 4)
+    }
+
+    // Remove down to 1 member, verify duplicate check & last-member deletion refusal.
+    try draft.removeMember(id: draft.members[3].id)
+    do {
+      try draft.addMember(refs[0], eligibility: .eligible)
+      XCTFail("duplicate member accepted")
+    } catch RoutingStoreError.policy(let err) {
+      XCTAssertEqual(err.code, "policy_invalid")
+      XCTAssertEqual(err.reason, "duplicateMember")
+    }
+    try draft.removeMember(id: draft.members[2].id)
+    try draft.removeMember(id: draft.members[1].id)
+    XCTAssertFalse(draft.canRemoveMember)
+    do {
+      try draft.removeMember(id: draft.members[0].id)
+      XCTFail("removing last member should be refused")
+    } catch RoutingStoreError.policy(let err) {
+      XCTAssertEqual(err.code, "policy_group_empty")
+      XCTAssertEqual(err.reason, "lastMemberCannotBeRemoved")
+    }
+
+    // Strategy switches preserve invariants: fallback/urlTest clear selectedMemberId; select restores it.
+    draft.setStrategy(.fallback)
+    XCTAssertNil(draft.selectedMemberId)
+    let fallbackGroup = try draft.validate(existingGroupCount: 0, eligibility: { _ in .eligible })
+    XCTAssertNil(fallbackGroup.selectedMemberId)
+    draft.setStrategy(.urlTest)
+    XCTAssertNil(draft.selectedMemberId)
+    draft.setStrategy(.select)
+    XCTAssertEqual(draft.selectedMemberId, draft.members[0].id)
+    let selectGroup = try draft.validate(existingGroupCount: 15, eligibility: { _ in .eligible })
+    XCTAssertEqual(selectGroup.selectedMemberId, draft.members[0].id)
+
+    // 16-group catalog cap refuses a 17th new group, while editing an existing group at count 16 succeeds.
+    do {
+      _ = try draft.validate(existingGroupCount: 16, eligibility: { _ in .eligible })
+      XCTFail("17th policy group accepted")
+    } catch RoutingStoreError.policy(let err) {
+      XCTAssertEqual(err.code, "policy_budget_exceeded")
+      XCTAssertEqual(err.dimension, "policyGroups")
+      XCTAssertEqual(err.allowed, 16)
+    }
+    let existingDraft = PolicyGroupDraft(group: selectGroup)
+    XCTAssertNoThrow(try existingDraft.validate(existingGroupCount: 16, eligibility: { _ in .eligible }))
+
+    // Empty or >128-UTF8-byte names rejected.
+    var badName = draft
+    badName.name = "   "
+    XCTAssertThrowsError(try badName.validate(existingGroupCount: 0, eligibility: { _ in .eligible }))
+    badName.name = String(repeating: "a", count: 129)
+    XCTAssertThrowsError(try badName.validate(existingGroupCount: 0, eligibility: { _ in .eligible }))
+  }
+
+  /// Round 1 Finding 7: `draft.applyRevert(change)` (used verbatim by `RoutingEditor`) restores an intentional
+  /// `nil` policy back to legacy v1 AND keeps ManagedSources and policy managed-rule IDs in sync on source add/remove reverts.
+  func testSingleChangeRevertRestoresNilPolicyAndReconcilesManagedSources() throws {
+    let refA = PolicyServerRef(subscriptionId: "sub-1", nodeId: "node-a")
+    let refB = PolicyServerRef(subscriptionId: "sub-2", nodeId: "node-b")
+    var initial = base
+    initial["ManagedSources"] = [
+      ["id": "src-1", "url": "https://lists.example/one.txt", "destination": "direct", "matchMode": "subdomains"],
+    ]
+
+    // 1. Reverting the first fixed-server change on a legacy profile via `applyRevert` restores `policy == nil` and `.direct`.
+    var legacyDraft = RoutingDraft(object: initial, policy: nil)
+    let legacyBefore = legacyDraft.composed()
+    legacyDraft.setManagedTarget(sourceID: "src-1", target: .server(refA))
+    XCTAssertNotNil(legacyDraft.policy)
+    XCTAssertEqual(legacyDraft.managedTarget(for: "src-1"), .server(refA))
+    let firstChanges = RoutingChanges.describe(
+      legacyBefore, beforePolicy: nil,
+      legacyDraft.composed(), afterPolicy: legacyDraft.policy,
+      name: { $0 },
+      targetName: { target in
+        switch target {
+        case .server(refA): return "Node A"
+        case .direct: return "Direct"
+        default: return "Other"
+        }
+      }
+    )
+    XCTAssertEqual(firstChanges.count, 1)
+    legacyDraft.applyRevert(firstChanges[0])
+    XCTAssertNil(legacyDraft.policy, "applyRevert MUST apply intentional nil policy rather than preserving draft.policy")
+    XCTAssertEqual(legacyDraft.managedTarget(for: "src-1"), .direct)
+    XCTAssertEqual(legacyDraft.sources[0]["destination"] as? String, "direct")
+    XCTAssertTrue(RoutingChanges.describe(
+      legacyBefore, beforePolicy: nil,
+      legacyDraft.composed(), afterPolicy: legacyDraft.policy,
+      name: { $0 }, targetName: { _ in "" }
+    ).isEmpty)
+
+    // 2. Reverting a managed-source addition removes BOTH the ManagedSources entry AND its policy managed rule.
+    var policyDraft = RoutingDraft(object: initial, policy: nil)
+    policyDraft.setManagedTarget(sourceID: "src-1", target: .server(refA))
+    _ = try XCTUnwrap(policyDraft.addCustomRule(domains: ["domain:keep.example.invalid"], ips: [], target: .server(refA)))
+    let beforeAddObj = policyDraft.composed()
+    let beforeAddPolicy = policyDraft.policy
+
+    policyDraft.addSource(url: "https://lists.example/added.txt", destination: "proxy", target: .server(refB))
+    let addedID = try XCTUnwrap(policyDraft.sources.last?["id"] as? String)
+    XCTAssertTrue(policyDraft.policy?.rules.contains(where: { if case .managed(addedID, .server(refB)) = $0 { return true }; return false }) == true)
+    let addChanges = RoutingChanges.describe(
+      beforeAddObj, beforePolicy: beforeAddPolicy,
+      policyDraft.composed(), afterPolicy: policyDraft.policy,
+      name: { $0 }, targetName: { _ in "Target" }
+    )
+    let addChange = try XCTUnwrap(addChanges.first { $0.sign == "+" && $0.text.contains("lists.example") })
+    policyDraft.applyRevert(addChange)
+    XCTAssertFalse(policyDraft.sources.contains(where: { $0["id"] as? String == addedID }))
+    XCTAssertFalse(policyDraft.policy?.rules.contains(where: { if case .managed(addedID, _) = $0 { return true }; return false }) == true,
+                   "reverting managed-source addition must remove its matching policy rule ID")
+    XCTAssertEqual(policyDraft.policy, beforeAddPolicy)
+
+    // 3. Reverting a managed-source removal restores BOTH the ManagedSources entry AND its original server-bound policy rule.
+    policyDraft.removeSource(at: 0)
+    XCTAssertTrue(policyDraft.sources.isEmpty)
+    XCTAssertFalse(policyDraft.policy?.rules.contains(where: { if case .managed("src-1", _) = $0 { return true }; return false }) == true)
+    let removeChanges = RoutingChanges.describe(
+      beforeAddObj, beforePolicy: beforeAddPolicy,
+      policyDraft.composed(), afterPolicy: policyDraft.policy,
+      name: { $0 }, targetName: { _ in "Target" }
+    )
+    let removeChange = try XCTUnwrap(removeChanges.first { $0.sign == "−" && $0.text.contains("lists.example") })
+    policyDraft.applyRevert(removeChange)
+    XCTAssertEqual(policyDraft.sources.compactMap { $0["id"] as? String }, ["src-1"])
+    XCTAssertTrue(policyDraft.policy?.rules.contains(where: { if case .managed("src-1", .server(refA)) = $0 { return true }; return false }) == true,
+                  "reverting managed-source removal must restore its matching policy rule ID and target")
+    XCTAssertEqual(policyDraft.policy, beforeAddPolicy)
   }
 }

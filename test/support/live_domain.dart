@@ -6,6 +6,7 @@ import 'package:elarni/desktop_proxy.dart' show domainFailureCode;
 import 'package:elarni/domain_ffi.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+/// The shared library the tests open: ELARNI_TEST_DOMAIN, or the local debug build.
 final String _path = switch (Platform.environment['ELARNI_TEST_DOMAIN']) {
   final path? when path.isNotEmpty => path,
   _ => 'target/debug/${Platform.isWindows

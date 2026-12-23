@@ -19,15 +19,19 @@ import (
 
 // SwitchXrayFromJSON replaces the running core by one of configJSON, which takes over its TUN device, its FakeDNS
 // addresses and the names of its QUIC connections. It refuses with ErrRestartNeeded, the running core untouched,
-// when no core runs, the per-app gate differs or configJSON does not load. started is called once the new core
-// runs, before it reads the device and without the core's lock: the selector starts there. Any other error ends
+// when no core runs, the per-app gate differs, either configuration has a policy (rules or groups with servers of
+// their own, whose session a restart renews) or configJSON does not load. started is called once the new core
+// runs, before it reads the device and without the core's locks: the selector starts there. Any other error ends
 // the tunnel: no core runs and the device is closed, as after StopXray.
 func SwitchXrayFromJSON(configJSON string, started func()) error {
+	if marked, err := HasPolicyMarker(configJSON); err != nil || marked {
+		return ErrRestartNeeded
+	}
 	rules, rest := perAppGate(configJSON)
 	coreServerMu.Lock()
 	previous := coreServer
 	takes := func() bool {
-		return coreServer != nil && coreServer == previous && coreServer.IsHealthy() && samePerAppGate(tunnelRules, tunnelRest, rules, rest)
+		return coreServer != nil && coreServer == previous && coreServer.IsHealthy() && corePolicy == nil && samePerAppGate(tunnelRules, tunnelRest, rules, rest)
 	}
 	running := takes()
 	coreServerMu.Unlock()
@@ -52,27 +56,35 @@ func SwitchXrayFromJSON(configJSON string, started func()) error {
 		return fmt.Errorf("%w: %w", ErrRestartNeeded, err)
 	}
 
+	coreLifecycleMu.Lock()
 	coreServerMu.Lock()
-	if !takes() {
-		coreServerMu.Unlock()
+	running = takes()
+	coreServerMu.Unlock()
+	if !running {
+		coreLifecycleMu.Unlock()
 		return ErrRestartNeeded
 	}
 	hold := tun.HoldDevice()
 	_ = stopCore()
-	err = runCore(configJSON, func() (*core.Instance, *ruleSets, error) {
-		return startLoaded(configJSON, config, section, previous)
+	err = runCore(configJSON, func() (*core.Instance, *ruleSets, *PolicySession, error) {
+		return startLoaded(configJSON, config, section, nil, nil, previous)
 	})
+	coreServerMu.Lock()
 	server := coreServer
 	coreServerMu.Unlock()
+	coreLifecycleMu.Unlock()
 	if err != nil {
 		return errors.Join(err, hold.End())
 	}
 	if started != nil {
 		started()
 	}
+	coreLifecycleMu.Lock()
+	defer coreLifecycleMu.Unlock()
 	coreServerMu.Lock()
-	defer coreServerMu.Unlock()
-	if coreServer != server {
+	stopped := coreServer != server
+	coreServerMu.Unlock()
+	if stopped {
 		return errors.Join(errors.New("xray was stopped during the switch"), hold.End())
 	}
 	if err := hold.Resume(); err != nil {

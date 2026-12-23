@@ -191,18 +191,18 @@ final class _ControlledExplain implements RoutingExplain {
 
   @override
   Future<RoutingDraftDescribeData> routingDraftDescribe({
-    required Map<String, Object?> before,
-    required Map<String, Object?> after,
-  }) => _run('draftDescribe', '${before['Name'] ?? ''}->${after['Name'] ?? ''}', () =>
+    required RoutingDraftState before,
+    required RoutingDraftState after,
+  }) => _run('draftDescribe', '${before.profile['Name'] ?? ''}->${after.profile['Name'] ?? ''}', () =>
       const RoutingDraftDescribeData(changes: []));
 
   @override
   Future<RoutingDraftUndoData> routingDraftUndo({
-    required Map<String, Object?> before,
-    required Map<String, Object?> after,
+    required RoutingDraftState before,
+    required RoutingDraftState after,
     required String changeId,
   }) => _run('draftUndo', changeId, () => RoutingDraftUndoData(
-        profile: Map<String, Object?>.from(before),
+        profile: Map<String, Object?>.from(before.profile),
       ));
 
   @override

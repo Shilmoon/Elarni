@@ -4,18 +4,48 @@ import 'dart:math';
 
 import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'elarni_widgets.dart';
 import 'latest_request.dart';
+import 'per_app_routing.dart' show policyServerLabels;
 import 'routing_explain.dart';
 import 'routing_overview.dart';
+import 'routing_policy.dart';
 import 'routing_rule_text.dart';
 import 'routing_rules_editor.dart';
 import 'strings.dart';
+import 'tunnel_channel.dart' show RoutingProfile, RoutingSnapshot;
 
 /// What the app asks an open editor before it leaves it.
 final class RoutingEditorDraft {
+  RoutingEditorDraft({this.openedRevision = 0, RoutingProfile? profile})
+    : _opened = _stored(profile);
+
   /// Whether Save would change the profile.
   bool dirty = false;
+
+  /// Catalog revision captured when this draft was opened or explicitly reloaded.
+  int openedRevision;
+  String _opened;
+
+  static String _stored(RoutingProfile? profile) =>
+      jsonEncode([profile?.json, profile?.policy?.toMap()]);
+
+  /// Starts again from [profile] as [now] stores it.
+  void reopen(RoutingSnapshot now, RoutingProfile profile) {
+    openedRevision = now.revision;
+    _opened = _stored(profile);
+  }
+
+  /// The revision a save of the profile [id] names, [now] being what is
+  /// stored. A change elsewhere in the catalog, such as a refreshed
+  /// subscription or a group made from the editor, does not hold the save up;
+  /// one of this profile does.
+  int revisionToSave(String? id, RoutingSnapshot now) {
+    final profile = now.profiles.where((p) => p.id == id).firstOrNull;
+    if (_stored(profile) == _opened) openedRevision = now.revision;
+    return openedRevision;
+  }
 }
 
 /// A routing profile's editor, as a page of the Routing page: the rules, DNS
@@ -37,6 +67,19 @@ class RoutingEditor extends StatefulWidget {
     this.customDns = false,
     this.systemDnsUnavailable = false,
     this.systemDnsNotice,
+    this.policyEnabled = false,
+    this.initialPolicy,
+    this.servers = const [],
+    this.policyGroups = const [],
+    this.linkedGroupCounts = const {},
+    this.onSaveWithPolicy,
+    this.onCreateGroup,
+    this.onEditGroup,
+    this.onDeleteGroup,
+    this.runningSnapshotDiverged = false,
+    this.pendingRepairCount = 0,
+    this.onOpenRepair,
+    this.onReload,
   });
   final String json;
 
@@ -47,6 +90,47 @@ class RoutingEditor extends StatefulWidget {
   /// App-lifetime explanation client backed by `elarni-domain`.
   final RoutingExplainClient explain;
   final Future<bool> Function(String)? onSave;
+
+  /// Policy-aware save callback: [policy] is `null` for untouched legacy v1
+  /// profiles, and [policyOnly] is `true` when only local policy/order/target
+  /// bindings changed so verified managed lists keep their content and digests.
+  final Future<bool> Function(
+    String json,
+    RoutingPolicy? policy, {
+    required bool policyOnly,
+  })? onSaveWithPolicy;
+
+  /// Enables v2 per-rule targets, custom rules, and server groups.
+  final bool policyEnabled;
+
+  /// Existing v2 local policy, or `null` for a legacy v1 profile.
+  final RoutingPolicy? initialPolicy;
+
+  /// Catalog servers eligible/disabled for target selection.
+  final List<PolicyServerOption> servers;
+
+  /// Shared catalog policy groups.
+  final List<PolicyGroup> policyGroups;
+
+  /// Number of routing profiles referencing each group ID.
+  final Map<String, int> linkedGroupCounts;
+
+  /// Group CRUD callbacks provided by the app shell.
+  final Future<PolicyGroup?> Function()? onCreateGroup;
+  final Future<void> Function(PolicyGroup group)? onEditGroup;
+  final Future<void> Function(PolicyGroup group)? onDeleteGroup;
+
+  /// Whether the running tunnel is still using a previous snapshot.
+  final bool runningSnapshotDiverged;
+
+  /// Number of pending identity confirmations or broken targets needing repair.
+  final int pendingRepairCount;
+
+  /// Opens the target repair flow.
+  final VoidCallback? onOpenRepair;
+
+  /// Reloads the latest profile and policy after a revision conflict.
+  final Future<({String json, RoutingPolicy? policy})?> Function()? onReload;
 
   /// Called with the saved profile, or null on Cancel; without it the editor
   /// closes its route.
@@ -85,7 +169,7 @@ class RoutingEditor extends StatefulWidget {
 }
 
 class _RoutingEditorState extends State<RoutingEditor> {
-  late final Map<String, dynamic> _original;
+  late Map<String, dynamic> _original;
   late Map<String, dynamic> _profile;
   final _fields = <String, TextEditingController>{};
 
@@ -113,12 +197,18 @@ class _RoutingEditorState extends State<RoutingEditor> {
   bool _loadingDns = false;
   DnsComposeInput? _baselineDnsInput;
   String? _error;
+  bool _staleConflict = false;
   bool _saving = false;
   RoutingPresetsData? _presets;
   var _presetsGeneration = 0;
   bool _undoing = false;
   DnsComposeData? _baselineDnsComposed;
   Map<String, dynamic>? _normalizedProfile;
+  RoutingPolicy? _baselinePolicy;
+  RoutingPolicy? _policy;
+  final _undoStack = <({Map<String, dynamic> profile, RoutingPolicy? policy})>[];
+  final _redoStack = <({Map<String, dynamic> profile, RoutingPolicy? policy})>[];
+  final _editorFocus = FocusNode();
   final _pendingAdds = <void Function({bool notify})>{};
   void Function({bool notify})? _pendingSystemAdd;
   late int _section;
@@ -208,17 +298,28 @@ class _RoutingEditorState extends State<RoutingEditor> {
   void initState() {
     super.initState();
     _section = widget.initialSection;
-    _original = Map<String, dynamic>.from(jsonDecode(widget.json) as Map);
+    _initFromSource(widget.json, widget.initialPolicy);
+  }
+
+  void _initFromSource(String rawJson, RoutingPolicy? initialPolicy) {
+    _original = Map<String, dynamic>.from(jsonDecode(rawJson) as Map);
     final profile = _cloneProfile(_original);
     _initialRawProfile = _cloneProfile(_original);
     _initialRouteOrder = profile['RouteOrder'];
     _initialGlobalProxy = profile['GlobalProxy'];
+    _initialNormalized = false;
+    _normalizedProfile = null;
+    _dnsReady = false;
+    _geofileTexts.clear();
+    _geofileSaved.clear();
     for (final MapEntry(key: key, value: alias) in _geofiles.entries) {
       _geofileTexts[key] = '${profile[key] ?? profile[alias] ?? ''}';
       for (final name in [key, alias]) {
         if (profile.containsKey(name)) _geofileSaved[name] = profile[name];
       }
     }
+    _baselinePolicy = _clonePolicy(initialPolicy);
+    _policy = _clonePolicy(_baselinePolicy);
     _load(profile, initial: true);
     _loadPresets();
     if (_dnsReady) _syncNormalize(_profile, notify: false);
@@ -330,6 +431,13 @@ class _RoutingEditorState extends State<RoutingEditor> {
         _syncOverview(draftJson, notify: false);
       }
       _syncNormalize(_profile, notify: false);
+    }
+    if (!routingPolicyEquals(widget.initialPolicy, oldWidget.initialPolicy) &&
+        routingPolicyEquals(_policy, _baselinePolicy) &&
+        _dnsReady &&
+        _sameJson(_compose(), _baseline)) {
+      _baselinePolicy = _clonePolicy(widget.initialPolicy);
+      _policy = _clonePolicy(_baselinePolicy);
     }
   }
 
@@ -582,8 +690,6 @@ class _RoutingEditorState extends State<RoutingEditor> {
         key.$3 == input;
   }
 
-  void _undo(ChangeLine change) => unawaited(_undoChange(change));
-
   Future<void> _undoChange(ChangeLine change) async {
     if (!_dnsReady ||
         _loadingDns ||
@@ -596,28 +702,30 @@ class _RoutingEditorState extends State<RoutingEditor> {
     if (!_isDnsComposeCurrent(input)) return;
     final afterComposed = _dnsCompose.value!;
     final client = widget.explain;
-    final before = _cloneProfile(_baseline);
-    final after = _composeWith(afterComposed);
-    final afterJson = jsonEncode(after);
+    final after = (profile: _composeWith(afterComposed), policy: _policy);
+    final afterJson = jsonEncode(after.profile);
     final previousPlaced = _effectivePlaced(dnsComposeCurrent: true);
     setState(() => _undoing = true);
     try {
       final undone = await client.routingDraftUndo(
-        before: before,
+        before: (profile: _cloneProfile(_baseline), policy: _baselinePolicy),
         after: after,
         changeId: change.id,
       );
       if (!mounted ||
           !identical(widget.explain, client) ||
           _dnsComposeInput() != input ||
+          !routingPolicyEquals(_policy, after.policy) ||
           jsonEncode(_composeWith(afterComposed)) != afterJson) {
         return;
       }
-      final nextProfile = undone.cloneProfile();
-      setState(() {
-        _error = null;
-        _load(nextProfile, initial: false, previousPlaced: previousPlaced);
-      });
+      _pushUndo();
+      setState(
+        () => _applySnapshot(
+          (profile: undone.cloneProfile(), policy: undone.policy),
+          previousPlaced: previousPlaced,
+        ),
+      );
     } on Object {
       if (mounted) setState(() => _error = l10n.routingChangeFailed);
     } finally {
@@ -740,19 +848,354 @@ class _RoutingEditorState extends State<RoutingEditor> {
     required bool notify,
   }) {
     final client = widget.explain;
-    final key = (client, client.cacheEpoch, _baselineJson, draftJson);
-    final cached = client.peekDraftDescribe(before: _baseline, after: draft);
+    final before = (profile: _baseline, policy: _baselinePolicy);
+    final after = (profile: draft, policy: _policy);
+    final key = (
+      client,
+      client.cacheEpoch,
+      _baselineJson,
+      jsonEncode(before.policy?.toMap()),
+      draftJson,
+      jsonEncode(after.policy?.toMap()),
+    );
+    final cached = client.peekDraftDescribe(before: before, after: after);
     if (cached != null) {
       _draftDescribe.resolve(key, cached, notify: notify);
       return;
     }
-    final before = _cloneProfile(_baseline);
-    final after = _cloneProfile(draft);
+    final snapshots = (
+      before: (profile: _cloneProfile(_baseline), policy: before.policy),
+      after: (profile: _cloneProfile(draft), policy: after.policy),
+    );
     _draftDescribe.ask(
       key,
-      () => client.routingDraftDescribe(before: before, after: after),
+      () => client.routingDraftDescribe(
+        before: snapshots.before,
+        after: snapshots.after,
+      ),
       notify: notify,
     );
+  }
+
+  Map<String, dynamic> _compose() =>
+      _composeWith(_dnsCompose.value ?? _dnsCompose.lastGood);
+
+  static RoutingPolicy? _clonePolicy(RoutingPolicy? policy) =>
+      policy == null ? null : RoutingPolicy.fromMap(policy.toMap());
+
+  ({Map<String, dynamic> profile, RoutingPolicy? policy}) _captureSnapshot() => (
+    profile: Map<String, dynamic>.from(
+      jsonDecode(jsonEncode(_compose())) as Map,
+    ),
+    policy: _clonePolicy(_policy),
+  );
+
+  void _pushUndo() {
+    _undoStack.add(_captureSnapshot());
+    if (_undoStack.length > 50) _undoStack.removeAt(0);
+    _redoStack.clear();
+    _error = null;
+    _staleConflict = false;
+  }
+
+  void _applySnapshot(
+    ({Map<String, dynamic> profile, RoutingPolicy? policy}) snapshot, {
+    List<DnsDraftRow>? previousPlaced,
+  }) {
+    final copy = Map<String, dynamic>.from(
+      jsonDecode(jsonEncode(snapshot.profile)) as Map,
+    );
+    _load(copy, initial: false, previousPlaced: previousPlaced);
+    _policy = _clonePolicy(snapshot.policy);
+    _error = null;
+    _staleConflict = false;
+  }
+
+  void _undoStep() {
+    if (_undoStack.isEmpty) return;
+    _redoStack.add(_captureSnapshot());
+    final previous = _undoStack.removeLast();
+    setState(() => _applySnapshot(previous));
+    _editorFocus.requestFocus();
+  }
+
+  void _redoStep() {
+    if (_redoStack.isEmpty) return;
+    _undoStack.add(_captureSnapshot());
+    final next = _redoStack.removeLast();
+    setState(() => _applySnapshot(next));
+    _editorFocus.requestFocus();
+  }
+
+  void _discardAll() {
+    setState(() {
+      _undoStack.clear();
+      _redoStack.clear();
+      _applySnapshot((profile: _baseline, policy: _baselinePolicy));
+    });
+  }
+
+  Future<void> _reloadFromServer() async {
+    final reload = widget.onReload;
+    if (reload == null || _saving) return;
+    setState(() => _saving = true);
+    try {
+      final fresh = await reload();
+      if (fresh == null || !mounted) return;
+      setState(() {
+        _undoStack.clear();
+        _redoStack.clear();
+        _error = null;
+        _staleConflict = false;
+        _initFromSource(fresh.json, fresh.policy);
+      });
+    } on PlatformException catch (e) {
+      if (mounted) setState(() => _error = policyErrorMessage(e));
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    if (FocusManager.instance.primaryFocus?.context?.widget is EditableText) {
+      return KeyEventResult.ignored;
+    }
+    final primary = HardwareKeyboard.instance.isMetaPressed ||
+        HardwareKeyboard.instance.isControlPressed;
+    if (!primary) return KeyEventResult.ignored;
+    if (event.logicalKey == LogicalKeyboardKey.keyZ) {
+      if (HardwareKeyboard.instance.isShiftPressed) {
+        if (_redoStack.isNotEmpty) {
+          _redoStep();
+          return KeyEventResult.handled;
+        }
+      } else if (_undoStack.isNotEmpty) {
+        _undoStep();
+        return KeyEventResult.handled;
+      }
+    } else if (event.logicalKey == LogicalKeyboardKey.keyY &&
+        HardwareKeyboard.instance.isControlPressed &&
+        _redoStack.isNotEmpty) {
+      _redoStep();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  String _newPolicyRuleId() =>
+      'r-${List.generate(8, (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0')).join()}';
+
+  RoutingPolicy _ensurePolicy() {
+    if (_policy case final existing?) return existing;
+    final rules = <PolicyRule>[
+      for (final action in _order)
+        PolicyRule(kind: 'builtin', action: action.name),
+      for (final row in _sources)
+        if (RuleAction.values.any((a) => a.name == row.source['destination']))
+          PolicyRule(
+            kind: 'managed',
+            sourceId: '${row.source['id']}',
+            target: _targetForActionName(row.source['destination'] as String?),
+          ),
+    ];
+    return _policy = RoutingPolicy(version: routingPolicyVersion, rules: rules);
+  }
+
+  PolicyTarget _targetForActionName(String? name) => switch (name) {
+    'direct' => PolicyTarget.direct,
+    'proxy' => PolicyTarget.proxy,
+    _ => PolicyTarget.block,
+  };
+
+  void _syncSourcesWithPolicy(RoutingPolicy policy) {
+    final order = policy.routeOrder;
+    if (order.isNotEmpty) _profile['RouteOrder'] = order;
+    final targetBySourceId = <String, PolicyTarget>{
+      for (final rule in policy.rules)
+        if (rule.kind == 'managed' &&
+            rule.sourceId != null &&
+            rule.target != null)
+          rule.sourceId!: rule.target!,
+    };
+    for (final row in _sources) {
+      if (row.source['destination'] == 'dns') continue;
+      final sid = '${row.source['id'] ?? ''}';
+      final target = targetBySourceId[sid];
+      if (target != null) {
+        row.source['destination'] = switch (target.kind) {
+          'direct' => 'direct',
+          'proxy' => 'proxy',
+          _ => 'block',
+        };
+      }
+    }
+  }
+
+  void _onPolicyChanged(RoutingPolicy next) {
+    _pushUndo();
+    setState(() {
+      _policy = next;
+      _syncSourcesWithPolicy(next);
+    });
+  }
+
+  void _moveRuleToTarget(
+    RuleAction from,
+    String rule,
+    RuleField field,
+    PolicyTarget target,
+  ) {
+    if (target.kind == 'unavailable') return;
+    _pushUndo();
+    setState(() {
+      for (final suffix in ['Sites', 'Ip']) {
+        final key = '${ruleKey(from)}$suffix';
+        final lines = _fields[key]!.text
+            .split(RegExp(r'[\r\n]+'))
+            .map((l) => l.trim())
+            .where((l) => l.isNotEmpty && l != rule)
+            .toList();
+        _fields[key]!.text = lines.join('\n');
+      }
+      final builtIn = switch (target.kind) {
+        'block' => RuleAction.block,
+        'direct' => RuleAction.direct,
+        'proxy' => RuleAction.proxy,
+        _ => null,
+      };
+      if (builtIn != null && _policy == null) {
+        final key =
+            '${ruleKey(builtIn)}${field == RuleField.ips ? 'Ip' : 'Sites'}';
+        final lines = _fields[key]!.text
+            .split(RegExp(r'[\r\n]+'))
+            .map((l) => l.trim())
+            .where((l) => l.isNotEmpty)
+            .toList();
+        if (!lines.contains(rule)) lines.add(rule);
+        _fields[key]!.text = lines.join('\n');
+        return;
+      }
+      final policy = _ensurePolicy();
+      final created = PolicyRule(
+        kind: 'custom',
+        id: _newPolicyRuleId(),
+        domains: field == RuleField.sites ? [rule] : const [],
+        ips: field == RuleField.ips ? [rule] : const [],
+        target: target,
+      );
+      final idx = policy.rules.indexWhere(
+        (r) => r.kind == 'builtin' && r.action == from.name,
+      );
+      final nextRules = [...policy.rules];
+      nextRules.insert(idx < 0 ? nextRules.length : idx, created);
+      _policy = RoutingPolicy(version: policy.version, rules: nextRules);
+      _syncSourcesWithPolicy(_policy!);
+    });
+  }
+
+  void _setManagedTarget(ManagedRow row, PolicyTarget target) {
+    if (target.kind == 'unavailable') return;
+    _pushUndo();
+    setState(() {
+      final builtIn = switch (target.kind) {
+        'block' => 'block',
+        'direct' => 'direct',
+        'proxy' => 'proxy',
+        _ => null,
+      };
+      if (builtIn != null && _policy == null) {
+        row.source['destination'] = builtIn;
+        return;
+      }
+      final sid = '${row.source['id'] ?? ''}';
+      final policy = _ensurePolicy();
+      var found = false;
+      final nextRules = [
+        for (final r in policy.rules)
+          if (r.kind == 'managed' && r.sourceId == sid) ...[
+            (() {
+              found = true;
+              return PolicyRule(kind: 'managed', sourceId: sid, target: target);
+            })(),
+          ] else
+            r,
+      ];
+      if (!found && sid.isNotEmpty) {
+        nextRules.add(
+          PolicyRule(kind: 'managed', sourceId: sid, target: target),
+        );
+      }
+      _policy = RoutingPolicy(version: policy.version, rules: nextRules);
+      _syncSourcesWithPolicy(_policy!);
+    });
+  }
+
+  void _syncPolicySourceRemoved(String sid) {
+    final policy = _policy;
+    if (policy == null || sid.isEmpty) return;
+    _policy = RoutingPolicy(
+      version: policy.version,
+      rules: [
+        for (final r in policy.rules)
+          if (!(r.kind == 'managed' && r.sourceId == sid)) r,
+      ],
+    );
+  }
+
+  void _syncPolicySourceDestination(String sid, String? dest) {
+    final policy = _policy;
+    if (policy == null || sid.isEmpty) return;
+    if (dest == 'dns' || dest == null) {
+      _syncPolicySourceRemoved(sid);
+      return;
+    }
+    final target = _targetForActionName(dest);
+    var found = false;
+    final nextRules = [
+      for (final r in policy.rules)
+        if (r.kind == 'managed' && r.sourceId == sid) ...[
+          (() {
+            found = true;
+            return PolicyRule(kind: 'managed', sourceId: sid, target: target);
+          })(),
+        ] else
+          r,
+    ];
+    if (!found) {
+      nextRules.add(PolicyRule(kind: 'managed', sourceId: sid, target: target));
+    }
+    _policy = RoutingPolicy(version: policy.version, rules: nextRules);
+  }
+
+  /// Whether [after] differs from [before] solely in fields managed by
+  /// `updateRoutingPolicy` (`RouteOrder` and non-DNS `ManagedSources[].destination`),
+  /// allowing target-only edits to preserve verified managed list digests.
+  static bool _isPolicyOnlyEdit(
+    Map<String, dynamic> before,
+    Map<String, dynamic> after,
+  ) {
+    Map<String, dynamic> normalize(Map<String, dynamic> raw) {
+      final copy = Map<String, dynamic>.from(
+        jsonDecode(jsonEncode(raw)) as Map,
+      );
+      copy.remove('RouteOrder');
+      if (copy['ManagedSources'] case final List sources) {
+        copy['ManagedSources'] = [
+          for (final item in sources)
+            if (item is Map)
+              {
+                ...Map<String, dynamic>.from(item),
+                if (item['destination'] != 'dns') 'destination': 'block',
+              }
+            else
+              item,
+        ];
+      }
+      return copy;
+    }
+
+    return _sameJson(normalize(before), normalize(after));
   }
 
   void _onOverviewChanged() {
@@ -823,6 +1266,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
 
   @override
   void dispose() {
+    _editorFocus.dispose();
     _overview
       ..removeListener(_onOverviewChanged)
       ..dispose();
@@ -969,6 +1413,11 @@ class _RoutingEditorState extends State<RoutingEditor> {
         jsonEncode(sources) != jsonEncode(profile['ManagedSources'])) {
       profile['ManagedSources'] = sources;
     }
+    if (_policy case final policy?) {
+      final order = policy.routeOrder;
+      if (order.isNotEmpty) profile['RouteOrder'] = order;
+      syncManagedDestinationsOnProfile(profile, policy);
+    }
     return profile;
   }
 
@@ -1015,13 +1464,20 @@ class _RoutingEditorState extends State<RoutingEditor> {
     final profile = _composeBase();
     for (final key in ['DirectIp', 'ProxyIp', 'BlockIp']) {
       if (!(profile[key] as List).cast<String>().every(validIpTarget)) {
-        setState(() => _error = l10n.routingIpTargetsInvalid(key));
+        setState(() {
+          _error = l10n.routingIpTargetsInvalid(key);
+          _staleConflict = false;
+        });
         return;
       }
     }
     final input = _dnsComposeInput();
     final route = ModalRoute.of(context);
-    setState(() => _saving = true);
+    setState(() {
+      _saving = true;
+      _error = null;
+      _staleConflict = false;
+    });
     try {
       final DnsComposeData composed;
       try {
@@ -1058,7 +1514,23 @@ class _RoutingEditorState extends State<RoutingEditor> {
               }
             : profile,
       );
-      if (widget.onSave != null && !await widget.onSave!(content)) {
+      final policyOnly =
+          !widget.customDns &&
+          _policy != null &&
+          _isPolicyOnlyEdit(_baseline, profile);
+      final bool saved;
+      if (widget.onSaveWithPolicy != null) {
+        saved = await widget.onSaveWithPolicy!(
+          content,
+          widget.customDns ? null : _policy,
+          policyOnly: policyOnly,
+        );
+      } else if (widget.onSave != null) {
+        saved = await widget.onSave!(content);
+      } else {
+        saved = true;
+      }
+      if (!saved) {
         if (mounted) setState(() => _error = l10n.routingChangeFailed);
         return;
       }
@@ -1068,6 +1540,15 @@ class _RoutingEditorState extends State<RoutingEditor> {
         close(content);
       } else if (route?.isCurrent == true) {
         Navigator.pop(context, content);
+      }
+    } on PlatformException catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = policyErrorMessage(e);
+          _staleConflict =
+              e.code == 'policy_revision_conflict' ||
+              e.code == 'revision_conflict';
+        });
       }
     } finally {
       if (mounted) setState(() => _saving = false);
@@ -1102,6 +1583,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
 
   // Keeps the user's lines first and adds each preset entry once.
   void _addSites(String key, List<String> sites) {
+    _pushUndo();
     final field = _fields[key]!;
     final current = field.text
         .split(RegExp(r'[\r\n]+'))
@@ -1117,6 +1599,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
   void _moveSource(int index, int delta) {
     final target = index + delta;
     if (target < 0 || target >= _sources.length) return;
+    _pushUndo();
     setState(() {
       final item = _sources.removeAt(index);
       _sources.insert(target, item);
@@ -1125,12 +1608,15 @@ class _RoutingEditorState extends State<RoutingEditor> {
 
   bool _addSource(String url, RuleAction action) {
     if (_sources.length >= _maxSources) return false;
-    setState(
-      () => _sources.add((
-        source: {..._newSource(), 'destination': action.name},
+    _pushUndo();
+    final created = {..._newSource(), 'destination': action.name};
+    setState(() {
+      _sources.add((
+        source: created,
         url: TextEditingController(text: url),
-      )),
-    );
+      ));
+      _syncPolicySourceDestination('${created['id']}', action.name);
+    });
     return true;
   }
 
@@ -1140,6 +1626,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     bool Function() isInline,
   ) {
     final client = widget.explain, files = _draftFiles;
+    final before = _captureSnapshot();
     var cancelled = false;
     late final void Function({bool notify}) cancel;
     void finish({bool notify = true}) {
@@ -1163,6 +1650,14 @@ class _RoutingEditorState extends State<RoutingEditor> {
           cancelled: () =>
               cancelled || !mounted || !identical(widget.explain, client),
         );
+        if (error == null &&
+            !cancelled &&
+            mounted &&
+            !_sameJson(before.profile, _compose())) {
+          _undoStack.add(before);
+          if (_undoStack.length > 50) _undoStack.removeAt(0);
+          _redoStack.clear();
+        }
         if (error != null && !cancelled && !isInline() && mounted)
           _error = error;
         return error;
@@ -1182,32 +1677,57 @@ class _RoutingEditorState extends State<RoutingEditor> {
     unreadable: unreadable,
     fields: _fields,
     order: _order,
-    onOrder: (order) => setState(() {
-      _profile['RouteOrder'] = order.map((action) => action.name).join('-');
-      _routeOrder = order;
-    }),
+    onOrder: (order) {
+      _pushUndo();
+      setState(() {
+        _profile['RouteOrder'] = order.map((action) => action.name).join('-');
+        _routeOrder = order;
+      });
+    },
     // The decoder sends what no rule takes to the server unless told not to.
     proxyFallback:
         _proxyFallback ??
         (_profile['GlobalProxy'] == null || _enabled('GlobalProxy')),
-    onFallback: (value) => setState(() {
-      _profile['GlobalProxy'] = value.toString();
-      _proxyFallback = value;
-    }),
+    onFallback: (value) {
+      _pushUndo();
+      setState(() {
+        _profile['GlobalProxy'] = value.toString();
+        _proxyFallback = value;
+      });
+    },
     sources: _sources,
     onAddSource: _addSource,
-    onSource: (row, to) => setState(() {
-      if (to == null) {
-        _sources.remove(row);
-        _removed.add(row.url);
-      } else {
-        row.source['destination'] = to.name;
-      }
-    }),
+    onSource: (row, to) {
+      _pushUndo();
+      setState(() {
+        final sid = '${row.source['id'] ?? ''}';
+        if (to == null) {
+          _sources.remove(row);
+          _removed.add(row.url);
+          _syncPolicySourceRemoved(sid);
+        } else {
+          row.source['destination'] = to.name;
+          _syncPolicySourceDestination(sid, to.name);
+        }
+      });
+    },
     explain: widget.explain,
     files: _draftFiles,
     describeSettle: widget.describeSettle ?? widget.overviewSettle,
     onSubmitRules: _submitRules,
+    policyEnabled: widget.policyEnabled && !widget.customDns,
+    policy: _policy,
+    onPolicyChanged: _onPolicyChanged,
+    onBeforeEdit: _pushUndo,
+    servers: widget.servers,
+    policyGroups: widget.policyGroups,
+    linkedGroupCounts: widget.linkedGroupCounts,
+    onCreateGroup: widget.onCreateGroup,
+    onEditGroup: widget.onEditGroup,
+    onDeleteGroup: widget.onDeleteGroup,
+    onMoveRuleToTarget: _moveRuleToTarget,
+    onManagedTargetChanged: _setManagedTarget,
+    onOpenRepair: widget.onOpenRepair,
     extras: {
       RuleAction.direct: MenuAnchor(
         menuChildren: [
@@ -2074,12 +2594,20 @@ class _RoutingEditorState extends State<RoutingEditor> {
             key: const Key('routing-source-add'),
             onPressed: _sources.length >= _maxSources
                 ? null
-                : () => setState(
-                    () => _sources.add((
-                      source: _newSource(),
-                      url: TextEditingController(),
-                    )),
-                  ),
+                : () {
+                    _pushUndo();
+                    final created = _newSource();
+                    setState(() {
+                      _sources.add((
+                        source: created,
+                        url: TextEditingController(),
+                      ));
+                      _syncPolicySourceDestination(
+                        '${created['id']}',
+                        '${created['destination']}',
+                      );
+                    });
+                  },
             icon: const Icon(CupertinoIcons.plus, size: 18),
             label: Text(l10n.addList),
           ),
@@ -2129,10 +2657,15 @@ class _RoutingEditorState extends State<RoutingEditor> {
                           key: ValueKey('routing-source-remove:$index'),
                           tooltip: l10n.removeList,
                           iconSize: 16,
-                          onPressed: () => setState(() {
-                            _sources.remove(row);
-                            _removed.add(row.url);
-                          }),
+                          onPressed: () {
+                            _pushUndo();
+                            setState(() {
+                              final sid = '${row.source['id'] ?? ''}';
+                              _sources.remove(row);
+                              _removed.add(row.url);
+                              _syncPolicySourceRemoved(sid);
+                            });
+                          },
                           icon: const Icon(CupertinoIcons.xmark),
                         ),
                       ],
@@ -2152,8 +2685,16 @@ class _RoutingEditorState extends State<RoutingEditor> {
                             (value: 'dns', label: l10n.directDns),
                           ],
                           selected: row.source['destination'] as String?,
-                          onSelected: (value) =>
-                              setState(() => row.source['destination'] = value),
+                          onSelected: (value) {
+                            _pushUndo();
+                            setState(() {
+                              row.source['destination'] = value;
+                              _syncPolicySourceDestination(
+                                '${row.source['id'] ?? ''}',
+                                value,
+                              );
+                            });
+                          },
                         ),
                         SegmentSwitch<String?>(
                           keyPrefix: 'routing-source-matchMode:$index',
@@ -2165,8 +2706,10 @@ class _RoutingEditorState extends State<RoutingEditor> {
                             ),
                           ],
                           selected: row.source['matchMode'] as String?,
-                          onSelected: (value) =>
-                              setState(() => row.source['matchMode'] = value),
+                          onSelected: (value) {
+                            _pushUndo();
+                            setState(() => row.source['matchMode'] = value);
+                          },
                         ),
                       ],
                     ),
@@ -2229,13 +2772,40 @@ class _RoutingEditorState extends State<RoutingEditor> {
         ? const <RoutingDraftChange>[]
         : (_draftDescribe.value ?? _draftDescribe.lastGood)?.changes ??
             const <RoutingDraftChange>[];
-    final changes = formatRoutingDraftChanges(rawChanges, _ruleNameOf);
-    // What Save would write, whether or not the change list names it.
-    widget.draft?.dirty = _dnsReady &&
+    final serverNames = policyServerLabels(widget.servers);
+    final groupsById = {for (final g in widget.policyGroups) g.id: g};
+    final changes = formatRoutingDraftChanges(
+      rawChanges,
+      _ruleNameOf,
+      (target) => policyTargetLabel(
+        target,
+        serverNames: serverNames,
+        groupsById: groupsById,
+      ),
+    );
+    final dirty =
+        _dnsReady &&
         (changes.isNotEmpty ||
             !_sameJson(draft, _baseline) ||
+            !routingPolicyEquals(_policy, _baselinePolicy) ||
             _pendingAdds.isNotEmpty ||
-            (dnsComposed == null && dnsInput != null && dnsInput != _baselineDnsInput));
+            (dnsComposed == null &&
+                dnsInput != null &&
+                dnsInput != _baselineDnsInput));
+    // What Save would write, whether or not the change list names it.
+    widget.draft?.dirty = dirty;
+    final brightness = Theme.of(context).brightness;
+    final unavailableCount = _policy == null
+        ? 0
+        : _policy!.rules
+              .where((r) => r.target?.kind == 'unavailable')
+              .length;
+    final repairTotal = max(widget.pendingRepairCount, unavailableCount);
+    final showRepairBanner =
+        !widget.customDns &&
+        (widget.runningSnapshotDiverged || repairTotal > 0);
+    final showPendingBar =
+        !widget.customDns && (dirty || _redoStack.isNotEmpty);
     final side = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -2253,7 +2823,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
         ChangesPanel(
           changes: changes,
           failed: _draftDescribe.error != null,
-          onUndo: canUndo ? _undo : null,
+          onUndo: canUndo ? _undoChange : null,
         ),
       ],
     );
@@ -2266,7 +2836,10 @@ class _RoutingEditorState extends State<RoutingEditor> {
       },
     );
     final content = _blockEdits(_loadingDns, section);
-    return Column(
+    return Focus(
+      focusNode: _editorFocus,
+      onKeyEvent: _handleKeyEvent,
+      child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         LayoutBuilder(
@@ -2343,14 +2916,174 @@ class _RoutingEditorState extends State<RoutingEditor> {
             onSelected: (index) => setState(() => _section = index),
           ),
         ),
+        if (showRepairBanner)
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Container(
+              key: const Key('routing-repair-banner'),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: (unavailableCount > 0
+                        ? ElarniPalette.dangerBackground
+                        : ElarniPalette.warningBackground)
+                    .of(brightness),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: (unavailableCount > 0
+                          ? ElarniPalette.danger
+                          : ElarniPalette.warning)
+                      .of(brightness)
+                      .withValues(alpha: 0.35),
+                ),
+              ),
+              child: Wrap(
+                spacing: 10,
+                runSpacing: 6,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        CupertinoIcons.exclamationmark_triangle_fill,
+                        size: 16,
+                        color: (unavailableCount > 0
+                                ? ElarniPalette.danger
+                                : ElarniPalette.warning)
+                            .of(brightness),
+                      ),
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Text(
+                          [
+                            if (widget.runningSnapshotDiverged)
+                              l10n.policyUsingPreviousConfiguration,
+                            if (repairTotal > 0)
+                              l10n.policyRepairSummary(repairTotal),
+                          ].join(' · '),
+                          style: TextStyle(
+                            color: (unavailableCount > 0
+                                    ? ElarniPalette.danger
+                                    : ElarniPalette.warning)
+                                .of(brightness),
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (widget.onOpenRepair case final openRepair?)
+                    OutlinedButton(
+                      key: const Key('routing-open-repair'),
+                      onPressed: openRepair,
+                      child: Text(l10n.policyRepairAction),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        if (showPendingBar)
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Container(
+              key: const Key('routing-pending-bar'),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              decoration: BoxDecoration(
+                color: ElarniPalette.inverse.of(brightness),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (dirty)
+                    Text(
+                      l10n.policyPendingChanges(max(1, changes.length)),
+                      style: TextStyle(
+                        color: ElarniPalette.onInverse.of(brightness),
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  Wrap(
+                    spacing: 4,
+                    runSpacing: 4,
+                    children: [
+                      TextButton.icon(
+                        key: const Key('routing-undo-action'),
+                        style: TextButton.styleFrom(
+                          foregroundColor: ElarniPalette.onInverse.of(
+                            brightness,
+                          ),
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        onPressed: _undoStack.isEmpty ? null : _undoStep,
+                        icon: const Icon(
+                          CupertinoIcons.arrow_uturn_left,
+                          size: 14,
+                        ),
+                        label: Text(l10n.undoChange),
+                      ),
+                      TextButton.icon(
+                        key: const Key('routing-redo-action'),
+                        style: TextButton.styleFrom(
+                          foregroundColor: ElarniPalette.onInverse.of(
+                            brightness,
+                          ),
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        onPressed: _redoStack.isEmpty ? null : _redoStep,
+                        icon: const Icon(
+                          CupertinoIcons.arrow_uturn_right,
+                          size: 14,
+                        ),
+                        label: Text(l10n.policyRedo),
+                      ),
+                      if (dirty)
+                        TextButton(
+                          key: const Key('routing-discard-action'),
+                          style: TextButton.styleFrom(
+                            foregroundColor: ElarniPalette.onInverse.of(
+                              brightness,
+                            ),
+                            visualDensity: VisualDensity.compact,
+                          ),
+                          onPressed: _discardAll,
+                          child: Text(l10n.perAppDiscardAll),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
         if (_error != null)
           Padding(
             padding: const EdgeInsets.only(top: 12),
             child: Semantics(
               liveRegion: true,
-              child: Text(
-                _error!,
-                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              child: Wrap(
+                spacing: 10,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    _error!,
+                    style: TextStyle(
+                      color: ElarniPalette.danger.of(brightness),
+                    ),
+                  ),
+                  if (_staleConflict && widget.onReload != null)
+                    OutlinedButton(
+                      key: const Key('routing-error-reload'),
+                      onPressed: _saving ? null : _reloadFromServer,
+                      child: Text(l10n.policyReload),
+                    ),
+                ],
               ),
             ),
           ),
@@ -2403,6 +3136,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
           ),
         ),
       ],
+    ),
     );
   }
 }

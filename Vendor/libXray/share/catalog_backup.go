@@ -9,12 +9,15 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
 
 const maxBackupBytes = 8 * 1024 * 1024
-const backupAAD = "elarni.backup.v1"
+
+// What each backup version is sealed with, so that a file cannot claim another one.
+var backupAAD = map[int]string{1: "elarni.backup.v1", 2: "elarni.backup.v2"}
 
 // Whole hours from 1 to 168, without a leading zero.
 var validRefreshHours = regexp.MustCompile(`^([1-9]|[1-9][0-9]|1[0-5][0-9]|16[0-8])$`)
@@ -154,6 +157,50 @@ func ValidateCatalogBackup(data json.RawMessage) (*CatalogBackup, error) {
 	return &backup, nil
 }
 
+// The config of a server as the core imports it; ok is false when the core refuses it.
+func importedBackupNode(node *BackupNode, options ClientImportOptions) (config json.RawMessage, ok bool) {
+	content, _ := node.Config["url"].(string)
+	switch node.Format {
+	case "xrayProfile":
+		// Escaped for HTML, a config within the import's limit could exceed it.
+		var encoded strings.Builder
+		encoder := json.NewEncoder(&encoded)
+		encoder.SetEscapeHTML(false)
+		if encoder.Encode(node.Config) != nil {
+			return nil, false
+		}
+		content = strings.TrimSuffix(encoded.String(), "\n") // Encode ends with one.
+	case "telegram":
+		if len(node.Config) != 1 || !strings.HasPrefix(content, "tg://proxy?") {
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+	imported, err := ImportClientProfilesWithOptions(content, options)
+	if err != nil || len(imported.Profiles) != 1 || imported.Profiles[0].Format != node.Format {
+		return nil, false
+	}
+	return imported.Profiles[0].Config, true
+}
+
+// Whether the core imports every server of a version 2 catalog, the hidden ones too. The domain library
+// checks the rest: it does not know what the core accepts.
+func backupServersImport(catalog json.RawMessage) bool {
+	var backup CatalogBackup
+	if json.Unmarshal(catalog, &backup) != nil {
+		return false
+	}
+	for _, source := range backup.Subscriptions {
+		for _, node := range slices.Concat(source.Nodes, source.HiddenNodes) {
+			if _, ok := importedBackupNode(&node, ClientImportOptions{PolicyGroupImportVersion: PolicyGroupImportV1}); !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // Checks one server and normalizes its profile in place; seen collects every server ID.
 func validBackupNode(node *BackupNode, seen map[string]bool, validID *regexp.Regexp) bool {
 	if node.IPPreference != "" && (node.Format != "xrayProfile" ||
@@ -164,28 +211,15 @@ func validBackupNode(node *BackupNode, seen map[string]bool, validID *regexp.Reg
 		return false
 	}
 	seen[node.ID] = true
-	var content string
-	switch node.Format {
-	case "xrayProfile":
-		encoded, err := json.Marshal(node.Config)
-		if err != nil {
-			return false
-		}
-		content = string(encoded)
-	case "telegram":
-		content, _ = node.Config["url"].(string)
-		if !strings.HasPrefix(content, "tg://proxy?") {
-			return false
-		}
-	default:
+	config, ok := importedBackupNode(node, ClientImportOptions{})
+	if !ok {
 		return false
 	}
-	imported, err := ImportClientProfiles(content)
-	if err != nil || len(imported.Profiles) != 1 || imported.Profiles[0].Format != node.Format {
-		return false
-	}
-	if node.Format == "xrayProfile" && json.Unmarshal(imported.Profiles[0].Config, &node.Config) != nil {
-		return false
+	if node.Format == "xrayProfile" {
+		node.Config = nil // A map would keep what the import replaced.
+		if json.Unmarshal(config, &node.Config) != nil {
+			return false
+		}
 	}
 	if len(node.GroupOverrides) > 256 {
 		return false
@@ -222,15 +256,42 @@ func backupCipher(password string, salt []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
+// The version a catalog names, and whether it still carries the marks an export gives its
+// subscriptions and routes. A version 2 catalog is checked by the domain library: the host seals what
+// its sanitizeCatalogBackupV2 returned, without what may not be shared and without the marks.
+func backupHeader(catalog json.RawMessage) (version int, marked bool) {
+	type item struct {
+		SharingStatus json.RawMessage `json:"sharingStatus"`
+		HideURL       json.RawMessage `json:"hideURL"`
+	}
+	var header struct {
+		Version       int    `json:"version"`
+		Subscriptions []item `json:"subscriptions"`
+		Routes        []item `json:"routes"`
+	}
+	if json.Unmarshal(catalog, &header) != nil {
+		return 0, false
+	}
+	return header.Version, slices.ContainsFunc(append(header.Subscriptions, header.Routes...), func(i item) bool {
+		return i.SharingStatus != nil || i.HideURL != nil
+	})
+}
+
 func SealCatalogBackup(catalog json.RawMessage, password string) (string, error) {
-	if len(catalog) == 0 || len(catalog) > maxBackupBytes || !json.Valid(catalog) {
+	version, marked := backupHeader(catalog)
+	aad, known := backupAAD[version]
+	if !known || len(catalog) > maxBackupBytes || version == 2 && marked {
 		return "", errors.New("invalid_backup")
 	}
 	// A backup that restore would reject must fail now, not when it is needed.
-	if _, err := ValidateCatalogBackup(catalog); err != nil {
-		return "", err
+	if version == 1 {
+		if _, err := ValidateCatalogBackup(catalog); err != nil {
+			return "", err
+		}
+	} else if !backupServersImport(catalog) {
+		return "", errors.New("invalid_backup")
 	}
-	envelope := backupEnvelope{Format: "elarni-backup", Version: 1, Salt: make([]byte, 16)}
+	envelope := backupEnvelope{Format: "elarni-backup", Version: version, Salt: make([]byte, 16)}
 	if _, err := rand.Read(envelope.Salt); err != nil {
 		return "", errors.New("backup_failed")
 	}
@@ -242,25 +303,34 @@ func SealCatalogBackup(catalog json.RawMessage, password string) (string, error)
 	if _, err := rand.Read(envelope.Nonce); err != nil {
 		return "", errors.New("backup_failed")
 	}
-	envelope.Data = aead.Seal(nil, envelope.Nonce, catalog, []byte(backupAAD))
+	envelope.Data = aead.Seal(nil, envelope.Nonce, catalog, []byte(aad))
 	text, err := json.Marshal(envelope)
 	return string(text), err
 }
 
+// Returns the catalog of either version; the host then checks it with validateCatalogBackup or the
+// domain library's validateCatalogBackupV2.
 func OpenCatalogBackup(text, password string) (json.RawMessage, error) {
 	invalid := errors.New("invalid_backup")
 	var envelope backupEnvelope
-	if len(text) > 12*1024*1024 || json.Unmarshal([]byte(text), &envelope) != nil ||
-		envelope.Format != "elarni-backup" || envelope.Version != 1 || len(envelope.Salt) != 16 ||
+	if len(text) > 12*1024*1024 || DecodeExactJSON([]byte(text), &envelope) != nil ||
+		envelope.Format != "elarni-backup" || len(envelope.Salt) != 16 ||
 		len(envelope.Nonce) != 12 || len(envelope.Data) < 16 || len(envelope.Data) > maxBackupBytes+16 {
+		return nil, invalid
+	}
+	aad, known := backupAAD[envelope.Version]
+	if !known {
 		return nil, invalid
 	}
 	aead, err := backupCipher(password, envelope.Salt)
 	if err != nil {
 		return nil, err
 	}
-	plain, err := aead.Open(nil, envelope.Nonce, envelope.Data, []byte(backupAAD))
-	if err != nil || !json.Valid(plain) {
+	plain, err := aead.Open(nil, envelope.Nonce, envelope.Data, []byte(aad))
+	if err != nil {
+		return nil, invalid
+	}
+	if version, _ := backupHeader(plain); version != envelope.Version || version == 2 && !backupServersImport(plain) {
 		return nil, invalid
 	}
 	return json.RawMessage(plain), nil

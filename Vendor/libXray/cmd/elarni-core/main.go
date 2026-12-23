@@ -4,7 +4,11 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,16 +16,37 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	libxray "github.com/xtls/libxray"
 	libdns "github.com/xtls/libxray/dns"
+	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/xray"
+	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
 )
 
-const maxMessage = 16 * 1024 * 1024
+const (
+	maxMessage             = 16 * 1024 * 1024
+	maxControlPayloadBytes = 32 * 1024
+)
+
+var vpnControlMethods = []string{
+	"readPolicyGroups",
+	"selectPolicyMember",
+	"checkPolicyGroup",
+	"reserveProbeStart",
+	"releaseProbeStart",
+	"readConnections",
+	"readFailover",
+}
+
+var proxySessionMethods = append([]string{
+	"reloadRouting",
+	"reloadRoutingWithPolicy",
+}, vpnControlMethods...)
 
 type response struct {
 	text    string
@@ -65,8 +90,20 @@ func dispatch(raw string) (result response) {
 		}
 		return
 	}
+	if data, err, handled := validatePolicyConfigRequest(string(request.Method), request.Payload); handled {
+		result.text = nativeResponse(data, err)
+		return
+	}
 	if data, err, handled := dataRequest(string(request.Method), request.Payload); handled {
 		result.text = nativeResponse(data, err)
+		return
+	}
+	if data, err, handled := handleLocalSessionControl(string(request.Method), request.Payload); handled {
+		if err != nil {
+			result.text = nativeResponse(nil, errors.New(controlErrorCode(string(request.Method), err)))
+		} else {
+			result.text = nativeResponse(data, nil)
+		}
 		return
 	}
 	var code string
@@ -84,6 +121,8 @@ func dispatch(raw string) (result response) {
 		code = "invalid_target"
 	case "sealCatalogBackup", "openCatalogBackup", "validateCatalogBackup":
 		code = "invalid_backup"
+	case libxray.LibXrayMethodPolicyCapabilities:
+		code = "policy_runtime_unsupported"
 	case libxray.LibXrayMethodCheckProcessRules:
 		code = "invalid_rules"
 	case libxray.LibXrayMethodRunXrayFromJson:
@@ -91,12 +130,14 @@ func dispatch(raw string) (result response) {
 		var limits struct {
 			MemoryLimitMB int                `json:"memoryLimitMB"`
 			LogLevel      string             `json:"logLevel"`
+			AssetRevision string             `json:"assetRevision"`
 			Failover      *xray.FailoverSpec `json:"failover"`
 		}
 		if json.Unmarshal(request.Payload, &limits) != nil || limits.MemoryLimitMB < 0 || limits.MemoryLimitMB > 4096 ||
 			limits.LogLevel != "" && xray.SetLogLevel(limits.LogLevel) != nil {
 			return
 		}
+		proxyAssetRevision = limits.AssetRevision
 		// This local-proxy process has no DNS redirect. Ask the OS resolver for
 		// scoped names, leaving the separate VPN workers to provide their own adapter.
 		if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
@@ -120,8 +161,11 @@ func dispatch(raw string) (result response) {
 		Error   string `json:"error"`
 	}
 	if json.Unmarshal([]byte(result.text), &reply) != nil || !reply.Success {
-		// The one import failure whose reason the user can act on keeps its own code.
-		if code == "unsupported_profile" && reply.Error == "unencrypted_server" {
+		// The import failures the apps treat apart keep their own code.
+		if code == "unsupported_profile" && (reply.Error == "unencrypted_server" || reply.Error == share.ErrPolicyGroupImportDisabled.Error()) {
+			code = reply.Error
+		}
+		if code == "invalid_backup" && reply.Error == "invalid_backup_password" {
 			code = reply.Error
 		}
 		// Clash and WireGuard refusals keep a fixed category the apps word apart, never the core's text.
@@ -142,6 +186,11 @@ func dispatch(raw string) (result response) {
 				return
 			}
 		}
+		if request.Method == libxray.LibXrayMethodRunXrayFromJson {
+			if mapped := policyErrorFromText(reply.Error); mapped != "" {
+				code = mapped
+			}
+		}
 		result.text = fmt.Sprintf(`{"success":false,"error":%q}`, code)
 		return
 	}
@@ -149,10 +198,17 @@ func dispatch(raw string) (result response) {
 	if result.run && !xray.GetXrayState() {
 		return response{text: `{"success":false,"error":"connection_failed"}`}
 	}
-	if result.run && failover != nil && proxyPathWatch == nil {
+	if result.run && (failover != nil || xray.ActivePolicySession() != nil) && proxyPathWatch == nil {
 		// The request started the selector with the core (libXray's invoke). No tunnel worker
 		// watches the network of a core this process runs itself.
 		watchLocalProxyPath()
+	}
+	if result.run {
+		data := map[string]any{"session": xray.ActiveCoreSessionID()}
+		if snap, err := xray.ReadPolicyGroups(); err == nil {
+			data["policy"] = snap
+		}
+		result.text = nativeResponse(data, nil)
 	}
 	return
 }
@@ -167,6 +223,29 @@ func importFailureCategory(detail string) string {
 		return "wireguard"
 	}
 	return ""
+}
+
+func attachReplyID(text, id string) string {
+	if id == "" || len(id) > 64 {
+		return text
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < 0x20 || id[i] >= 0x7f {
+			return text
+		}
+	}
+	trimmed := strings.TrimSpace(text)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return text
+	}
+	encodedID, err := json.Marshal(id)
+	if err != nil {
+		return text
+	}
+	if len(trimmed) == 2 {
+		return `{"id":` + string(encodedID) + `}`
+	}
+	return `{"id":` + string(encodedID) + `,` + trimmed[1:]
 }
 
 func nativeResponse(data any, err error) string {
@@ -207,7 +286,8 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 			raw := scanner.Text()
 			_ = json.Unmarshal([]byte(raw), &request)
 			requests <- raw
-			if request.Method == "runVPN" && request.Payload.ReuseSession || request.Method == "acquireCatalog" {
+			if request.Method == "runVPN" && request.Payload.ReuseSession ||
+				request.Method == "acquireCatalog" {
 				for scanner.Scan() {
 					select {
 					case requests <- scanner.Text():
@@ -216,20 +296,26 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 						return
 					}
 				}
-			} else if request.Method == "runXrayFromJson" {
-				// A running local proxy core takes the outbounds of a reserve policy's missing
-				// servers (xray.RestoreFailover); any other command is a protocol violation.
+			} else if request.Method == string(libxray.LibXrayMethodRunXrayFromJson) {
+				// A running local proxy core accepts both fire-and-forget reserve restores
+				// (xray.RestoreFailover) and session-scoped control/reload commands.
 				for scanner.Scan() {
 					line := scanner.Text()
 					var next struct {
 						Method string `json:"method"`
 					}
-					if json.Unmarshal([]byte(line), &next) != nil || next.Method != "restoreFailover" {
-						break
+					if json.Unmarshal([]byte(line), &next) == nil && next.Method == "restoreFailover" {
+						select {
+						case restores <- line:
+						default: // One restore at a time; the core asks again for the next.
+						}
+						continue
 					}
 					select {
-					case restores <- line:
-					default: // One restore at a time; the core asks again for the next.
+					case requests <- line:
+					default: // Only one outstanding session command is allowed.
+						close(closed)
+						return
 					}
 				}
 			} else {
@@ -304,6 +390,7 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 	var gate metricsGate
 	var connections connectionsCursor
 	var failover failoverCursor
+	var policy policyCursor
 	for {
 		select {
 		case <-closed:
@@ -312,6 +399,32 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 			// Its outcome shows in the failover status the app reads; nothing answers it.
 			if result.run {
 				go invoke(raw)
+			}
+		case raw := <-requests:
+			var next struct {
+				APIVersion int    `json:"apiVersion"`
+				Method     string `json:"method"`
+				ID         string `json:"id"`
+			}
+			if json.Unmarshal([]byte(raw), &next) != nil || next.APIVersion != 1 || !slices.Contains(proxySessionMethods, next.Method) {
+				return 1
+			}
+			done := make(chan response, 1)
+			go func() { done <- invoke(raw) }()
+			select {
+			case res := <-done:
+				replyText := attachReplyID(res.text, next.ID)
+				go func() { _, err := fmt.Fprintln(output, replyText); written <- err }()
+				select {
+				case err := <-written:
+					if err != nil {
+						return 1
+					}
+				case <-closed:
+					return 0
+				}
+			case <-closed:
+				return 0
 			}
 		case <-pathChanged:
 			if !request.Payload.StreamMetrics {
@@ -353,6 +466,9 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 			if event := failoverEvent(&failover); result.run && event != nil {
 				events = append(events, event)
 			}
+			if event := policyEvent(&policy); result.run && event != nil {
+				events = append(events, event)
+			}
 			for _, event := range events {
 				go func() { written <- json.NewEncoder(output).Encode(event) }()
 				select {
@@ -381,6 +497,7 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 	var gate metricsGate
 	var connections connectionsCursor
 	var failover failoverCursor
+	var policy policyCursor
 	// The path generation of the running tunnel last reported to the app.
 	var pathReported bool
 	var pathLast uint64
@@ -405,18 +522,39 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 			var request struct {
 				APIVersion int    `json:"apiVersion"`
 				Method     string `json:"method"`
+				ID         string `json:"id"`
 				Payload    struct {
 					StreamMetrics bool `json:"streamMetrics"`
 				} `json:"payload"`
 			}
-			if json.Unmarshal([]byte(raw), &request) != nil || request.APIVersion != 1 ||
-				(request.Method != "runVPN" && request.Method != "stopVPN" && request.Method != "reloadVPN" && request.Method != "switchVPN") || request.Method == "runVPN" && active {
+			if json.Unmarshal([]byte(raw), &request) != nil || request.APIVersion != 1 {
+				return 1
+			}
+			isControl := slices.Contains(vpnControlMethods, request.Method)
+			if (request.Method != "runVPN" && request.Method != "stopVPN" && request.Method != "reloadVPN" && request.Method != "switchVPN" && !isControl) ||
+				request.Method == "runVPN" && active {
 				return 1
 			}
 			if (request.Method == "reloadVPN" || request.Method == "switchVPN") && !active {
 				// The tunnel ended while the app asked: there is nothing to reload, and the app starts one.
-				if !write(json.RawMessage(`{"success":false,"error":"vpn_reload_restart"}`)) {
-					return 1
+				if !write(json.RawMessage(attachReplyID(`{"success":false,"error":"vpn_reload_restart"}`, request.ID))) {
+					select {
+					case <-closed:
+						return 0
+					default:
+						return 1
+					}
+				}
+				continue
+			}
+			if isControl && !active {
+				if !write(json.RawMessage(attachReplyID(inactiveVPNControlReply(request.Method), request.ID))) {
+					select {
+					case <-closed:
+						return 0
+					default:
+						return 1
+					}
 				}
 				continue
 			}
@@ -424,7 +562,7 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 			go func() { done <- invoke(raw) }()
 			select {
 			case result := <-done:
-				if !write(json.RawMessage(result.text)) {
+				if !write(json.RawMessage(attachReplyID(result.text, request.ID))) {
 					select {
 					case <-closed:
 						return 0
@@ -439,8 +577,8 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 				if (json.Unmarshal([]byte(result.text), &reply) != nil || !reply.Success) && !running() {
 					return 1
 				}
-				if request.Method == "reloadVPN" {
-					// The tunnel runs on, with the new routing or the old.
+				if request.Method == "reloadVPN" || isControl {
+					// The tunnel runs on, with the new routing, selection, or the old.
 					continue
 				}
 				if request.Method == "switchVPN" {
@@ -488,6 +626,9 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 			}
 			if active {
 				if event := failoverEvent(&failover); event != nil && !write(event) {
+					return 1
+				}
+				if event := policyEvent(&policy); event != nil && !write(event) {
 					return 1
 				}
 				if reason, known := platformSystemDNSState(); known && (!systemDNSReported || reason != systemDNSLast) {
@@ -621,4 +762,327 @@ func main() {
 		func() bool { return platformRunning() || xray.GetXrayState() }, platformTunnelUp)
 	diagnosticsFlush()
 	os.Exit(code)
+}
+
+func policyErrorCode(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, xray.ErrRestartNeeded):
+		return "vpn_reload_restart"
+	case errors.Is(err, xray.ErrPolicyManifestVersion):
+		return "policy_runtime_unsupported"
+	case errors.Is(err, xray.ErrPolicyManifestOversized), errors.Is(err, share.ErrTunnelBudgetExceeded):
+		return "policy_budget_exceeded"
+	case errors.Is(err, xray.ErrPolicySessionChanged):
+		return "policy_session_changed"
+	case errors.Is(err, xray.ErrPolicyRevisionConflict):
+		return "policy_revision_conflict"
+	case errors.Is(err, xray.ErrPolicyStrategyUnsupported):
+		return "policy_strategy_unsupported"
+	case errors.Is(err, xray.ErrPolicyMemberUnavailable):
+		return "policy_member_unavailable"
+	case errors.Is(err, xray.ErrPolicyInvalid), errors.Is(err, xray.ErrPolicyManifestRequired), errors.Is(err, xray.ErrPolicyInstallFailed):
+		return "policy_invalid"
+	case errors.Is(err, xray.ErrProbeQueueTimeout):
+		return "probe_queue_timeout"
+	case errors.Is(err, xray.ErrProbeRateLimited):
+		return "probe_rate_limited"
+	case errors.Is(err, xray.ErrProbeCancelled):
+		return "probe_cancelled"
+	case errors.Is(err, xray.ErrProbeNetworkChanged):
+		return "probe_network_changed"
+	case errors.Is(err, xray.ErrProbeSchedulerClosed):
+		return "probe_scheduler_closed"
+	default:
+		return policyErrorFromText(err.Error())
+	}
+}
+
+func policyErrorFromText(text string) string {
+	switch {
+	case strings.Contains(text, "policy_manifest_unsupported_version"), strings.Contains(text, "policy_runtime_unsupported"):
+		return "policy_runtime_unsupported"
+	case strings.Contains(text, "policy_manifest_oversized"), strings.Contains(text, "policy_budget_exceeded"):
+		return "policy_budget_exceeded"
+	case strings.Contains(text, "policy_session_changed"):
+		return "policy_session_changed"
+	case strings.Contains(text, "policy_revision_conflict"):
+		return "policy_revision_conflict"
+	case strings.Contains(text, "policy_strategy_unsupported"):
+		return "policy_strategy_unsupported"
+	case strings.Contains(text, "policy_member_unavailable"):
+		return "policy_member_unavailable"
+	case strings.Contains(text, "policy_manifest_required"), strings.Contains(text, "policy_install_failed"), strings.Contains(text, "policy_invalid"):
+		return "policy_invalid"
+	case strings.Contains(text, "probe_queue_timeout"):
+		return "probe_queue_timeout"
+	case strings.Contains(text, "probe_rate_limited"):
+		return "probe_rate_limited"
+	case strings.Contains(text, "probe_cancelled"):
+		return "probe_cancelled"
+	case strings.Contains(text, "probe_network_changed"):
+		return "probe_network_changed"
+	case strings.Contains(text, "probe_scheduler_closed"):
+		return "probe_scheduler_closed"
+	case strings.Contains(text, "vpn_reload_restart"):
+		return "vpn_reload_restart"
+	default:
+		return ""
+	}
+}
+
+func tunnelConfigErrorCode(err error) string {
+	if code := policyErrorCode(err); code != "" {
+		return code
+	}
+	return "invalid_vpn_config"
+}
+
+func reloadPolicyErrorCode(err error) string {
+	if code := policyErrorCode(err); code != "" {
+		return code
+	}
+	return reloadCode(err)
+}
+
+func controlErrorCode(method string, err error) string {
+	if err == nil {
+		return ""
+	}
+	if method == "reloadRouting" || method == "reloadRoutingWithPolicy" {
+		return reloadPolicyErrorCode(err)
+	}
+	if code := policyErrorCode(err); code != "" {
+		return code
+	}
+	if method == "readConnections" || method == "readFailover" {
+		return "not_running"
+	}
+	return "policy_invalid"
+}
+
+var proxyAssetRevision string
+
+func rebindPolicyManifestDigest(manifest *xray.PolicyManifest, configJSON []byte) (json.RawMessage, error) {
+	rebound := *manifest
+	sum := sha256.Sum256(configJSON)
+	rebound.ConfigDigest = hex.EncodeToString(sum[:])
+	encoded, err := json.Marshal(&rebound)
+	if err != nil {
+		return nil, xray.ErrPolicyInvalid
+	}
+	if len(encoded) > xray.MaxPolicyManifestBytes {
+		return nil, xray.ErrPolicyManifestOversized
+	}
+	return encoded, nil
+}
+
+// prepareTunnelConfigWithPolicy validates the caller's config and optional PolicyManifest before
+// applying the platform TUN transform (which enforces elevation invariants and post-TUN-DNS
+// outbound/byte budgets), then rebinds only ConfigDigest and re-validates the transformed graph.
+func prepareTunnelConfigWithPolicy(
+	rawConfig string,
+	manifestRaw json.RawMessage,
+	transform func([]byte) ([]byte, error),
+) ([]byte, json.RawMessage, error) {
+	if !xray.HasPolicyManifest(manifestRaw) {
+		if marked, err := xray.HasPolicyMarker(rawConfig); err != nil || marked {
+			return nil, nil, xray.ErrPolicyManifestRequired
+		}
+		rewritten, err := transform([]byte(rawConfig))
+		return rewritten, nil, err
+	}
+	manifest, err := xray.DecodePolicyManifest(manifestRaw)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := share.ValidateClientFileAccessWithPolicy([]byte(rawConfig)); err != nil {
+		return nil, nil, xray.ErrPolicyInvalid
+	}
+	if err := xray.ValidatePolicyManifestConfig(rawConfig, manifest); err != nil {
+		return nil, nil, err
+	}
+	rewritten, err := transform([]byte(rawConfig))
+	if err != nil {
+		return nil, nil, err
+	}
+	reboundRaw, err := rebindPolicyManifestDigest(manifest, rewritten)
+	if err != nil {
+		return nil, nil, err
+	}
+	reboundManifest, err := xray.DecodePolicyManifest(reboundRaw)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := xray.ValidatePolicyManifestConfig(string(rewritten), reboundManifest); err != nil {
+		return nil, nil, err
+	}
+	return rewritten, reboundRaw, nil
+}
+
+func validatePolicyConfigRequest(method string, payload json.RawMessage) (any, error, bool) {
+	if method != "validateConfig" {
+		return nil, nil, false
+	}
+	var probe struct {
+		ConfigJSON     string          `json:"configJSON"`
+		AssetRevision  string          `json:"assetRevision"`
+		PolicyManifest json.RawMessage `json:"policyManifest"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&probe) != nil {
+		return nil, nil, false
+	}
+	if !xray.HasPolicyManifest(probe.PolicyManifest) {
+		return nil, nil, false
+	}
+	if probe.ConfigJSON == "" {
+		return nil, errors.New("invalid_configuration"), true
+	}
+	manifest, err := xray.DecodePolicyManifest(probe.PolicyManifest)
+	if err != nil {
+		return nil, errors.New(policyErrorCode(err)), true
+	}
+	if err := share.ValidateClientFileAccessWithPolicy([]byte(probe.ConfigJSON)); err != nil {
+		return nil, errors.New("invalid_configuration"), true
+	}
+	if err := xray.ValidatePolicyManifestConfig(probe.ConfigJSON, manifest); err != nil {
+		return nil, errors.New(policyErrorCode(err)), true
+	}
+	if _, err := core.LoadConfig("json", bytes.NewReader([]byte(probe.ConfigJSON))); err != nil {
+		return nil, errors.New("invalid_configuration"), true
+	}
+	return map[string]bool{"valid": true}, nil, true
+}
+
+// checkAssetRevision refuses a reload whose geofiles are not the ones the running core was started with.
+func checkAssetRevision(revision string) error {
+	if revision != "" && !assetRevision.MatchString(revision) {
+		return xray.ErrPolicyInvalid
+	}
+	if revision != "" && proxyAssetRevision != "" && revision != proxyAssetRevision {
+		return xray.ErrRestartNeeded
+	}
+	return nil
+}
+
+func handleLocalSessionControl(method string, payload json.RawMessage) (any, error, bool) {
+	switch method {
+	case "readConnections":
+		var req libxray.ReadConnectionsRequest
+		if len(payload) > 0 && string(payload) != "null" && share.DecodeClosedJSON(payload, &req) != nil || req.Epoch < 0 {
+			return nil, xray.ErrPolicyInvalid, true
+		}
+		if !xray.GetXrayState() {
+			return &xray.ConnectionsResult{}, nil, true
+		}
+		res, err := xray.ReadConnections(req.Epoch, req.After)
+		if err != nil {
+			return nil, err, true
+		}
+		return &res, nil, true
+	case "readFailover":
+		if err := xray.DecodeEmptyPayload(payload, method); err != nil {
+			return nil, err, true
+		}
+		status, running := xray.ReadFailover()
+		if !running {
+			return &libxray.ReadFailoverResponse{Running: false}, nil, true
+		}
+		return &libxray.ReadFailoverResponse{Running: true, Status: &status}, nil, true
+	case "reloadRouting":
+		var req struct {
+			ConfigJSON    string `json:"configJSON"`
+			AssetRevision string `json:"assetRevision"`
+		}
+		if share.DecodeClosedJSON(payload, &req) != nil || req.ConfigJSON == "" {
+			return nil, xray.ErrPolicyInvalid, true
+		}
+		if err := checkAssetRevision(req.AssetRevision); err != nil {
+			return nil, err, true
+		}
+		if err := xray.ReloadRouting(req.ConfigJSON); err != nil {
+			return nil, err, true
+		}
+		return map[string]any{}, nil, true
+	case "reloadRoutingWithPolicy":
+		var req struct {
+			libxray.ReloadRoutingWithPolicyRequest
+			AssetRevision string `json:"assetRevision"`
+		}
+		if share.DecodeClosedJSON(payload, &req) != nil {
+			return nil, xray.ErrPolicyInvalid, true
+		}
+		if err := checkAssetRevision(req.AssetRevision); err != nil {
+			return nil, err, true
+		}
+		snap, err := req.Run()
+		if err != nil {
+			return nil, err, true
+		}
+		return &snap, nil, true
+	default:
+		return xray.RunPolicyCommand(method, payload)
+	}
+}
+
+func inactiveVPNControlReply(method string) string {
+	switch method {
+	case "readConnections":
+		return nativeResponse(&xray.ConnectionsResult{}, nil)
+	case "readFailover":
+		return nativeResponse(&libxray.ReadFailoverResponse{Running: false}, nil)
+	default:
+		return `{"success":false,"error":"policy_session_changed"}`
+	}
+}
+
+var relayedPolicy struct {
+	sync.Mutex
+	snapshot *xray.PolicyGroupsSnapshot
+}
+
+func relayPolicy(snapshot *xray.PolicyGroupsSnapshot) {
+	relayedPolicy.Lock()
+	relayedPolicy.snapshot = snapshot
+	relayedPolicy.Unlock()
+}
+
+type policyCursor struct {
+	session  string
+	revision uint64
+	seq      uint64
+}
+
+func (c *policyCursor) read() *xray.PolicyGroupsSnapshot {
+	snap, err := xray.ReadPolicyGroups()
+	if err != nil || !c.news(snap) {
+		return nil
+	}
+	return &snap
+}
+
+func (c *policyCursor) news(snap xray.PolicyGroupsSnapshot) bool {
+	if snap.Session == c.session && snap.Revision == c.revision && snap.PolicySequence == c.seq {
+		return false
+	}
+	c.session, c.revision, c.seq = snap.Session, snap.Revision, snap.PolicySequence
+	return true
+}
+
+func policyEvent(cursor *policyCursor) any {
+	relayedPolicy.Lock()
+	snap := relayedPolicy.snapshot
+	relayedPolicy.Unlock()
+	if snap == nil {
+		snap = cursor.read()
+	} else if !cursor.news(*snap) {
+		snap = nil
+	}
+	if snap == nil {
+		return nil
+	}
+	return map[string]any{"event": "policyGroups", "data": snap}
 }

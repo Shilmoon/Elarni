@@ -4,6 +4,7 @@ import 'dart:math';
 import 'connection_diagnostics.dart' show wintunFailure;
 import 'desktop_automation.dart';
 import 'platform_services.dart';
+import 'routing_policy.dart';
 
 import 'tunnel_channel.dart';
 
@@ -11,6 +12,14 @@ typedef CatalogMap = Map<String, Object?>;
 typedef DesktopRequest = Future<CatalogMap> Function(String, CatalogMap);
 typedef DomainRequest = CatalogMap Function(String, CatalogMap);
 typedef _EndpointFacts = ({Set<String> lanes, bool? roles, bool dnsTunnel});
+
+/// What the routing policy needs to know about a server: whether a rule may
+/// name it, and the digests that recognize it after a refresh.
+typedef NodeFacts = ({
+  String eligibility,
+  String identityDigest,
+  String stableIdentityDigest,
+});
 typedef PerAppTargetEligibility = ({
   List<String> chained,
   List<String> missing,
@@ -35,12 +44,14 @@ String desktopID() => List.generate(
 PlatformException desktopError(
   String code, {
   Object? missing,
+  Object? details,
   ({int port, String reason})? listener,
 }) => PlatformException(
   code: code,
   // The port a listener failure names, or the per-app rules whose server is
   // gone or connects through another server, which the window names.
   details:
+      details ??
       listener?.port ??
       (const {
         'per_app_target_missing',
@@ -120,42 +131,39 @@ PlatformException desktopError(
       'The input exceeds the supported size. Use a smaller file or profile.',
     'no_selected_subscription' =>
       'Select a server first. This routing link turns its profile on for the selected server’s subscription.',
+    'policy_invalid' => 'The routing policy is invalid.',
+    'policy_reference_missing' =>
+      'A server or server group referenced by routing rules is unavailable.',
+    'policy_identity_changed' =>
+      'A referenced server changed its identity and requires confirmation.',
+    'policy_target_chained' =>
+      'A server that connects through another server cannot be a routing policy target.',
+    'policy_target_ambiguous' =>
+      'This server profile has an ambiguous outbound and cannot be a routing policy target.',
+    'policy_group_cycle' => 'Server groups cannot reference each other in a cycle.',
+    'policy_group_empty' => 'A server group must contain at least one server.',
+    'policy_group_in_use' =>
+      'This server group is referenced by routing rules. Choose a replacement or Block first.',
+    'policy_member_unavailable' => 'The selected server group member is unavailable.',
+    'policy_strategy_unsupported' =>
+      'This server group strategy is not supported for this operation.',
+    'policy_budget_exceeded' =>
+      'The routing policy exceeds the supported resource limits.',
+    'policy_assets_missing' =>
+      'Required routing assets for this policy are missing.',
+    'policy_dns_conflict' =>
+      'The profile DNS settings are incompatible with a routing policy target.',
+    'policy_runtime_unsupported' =>
+      'The installed runtime does not support this routing policy version.',
+    'policy_revision_conflict' =>
+      'The catalog changed meanwhile. Refresh and try again.',
+    'policy_session_changed' =>
+      'The active connection session changed. Retry on the current session.',
+    'routing_export_not_representable' =>
+      'This routing profile cannot be safely projected to a portable Happ profile.',
     _ => 'The operation failed. Endpoint details were redacted.',
   },
 );
-
-/// Whether one of the endpoints at [paths] ("/outbounds/<index>/...", as
-/// profileEndpoints names them) of a compiled [config] belongs to a server or
-/// proxy that only per-app routing uses. The compiler adds those outbounds as
-/// "elarni-app-N", or as "elarni-app-<16 hex digits>" with "-N" after a name
-/// that would repeat; "elarniN-" replaces "elarni-" beside a profile's own
-/// "elarni-" tags. Only its rules for listed apps, "elarni-per-app-listed-N",
-/// send to them.
-bool perAppOnlyEndpoint(CatalogMap config, Iterable<String> paths) {
-  final routing = config['routing'], outbounds = config['outbounds'];
-  final rules = routing is Map ? routing['rules'] : null;
-  if (rules is! List || outbounds is! List) return false;
-  final appTag = RegExp(r'^elarni\d*-app-[0-9a-f]+(-\d+)?$');
-  final tags = {
-    for (final rule in rules)
-      if (rule
-          case {
-            'ruleTag': final String ruleTag,
-            'outboundTag': final String tag,
-          }
-          when ruleTag.startsWith('elarni-per-app-listed-') &&
-              appTag.hasMatch(tag))
-        tag,
-  };
-  return paths.any((path) {
-    final index = int.tryParse(path.split('/').elementAtOrNull(2) ?? '');
-    return index != null &&
-        index >= 0 &&
-        index < outbounds.length &&
-        outbounds[index] is Map &&
-        tags.contains((outbounds[index] as Map)['tag']);
-  });
-}
 
 // The encrypted catalog is a value: edit a copy, validate it, then publish it.
 // Runtime and storage ownership remain in DesktopProxy.
@@ -166,15 +174,37 @@ final class DesktopCatalog {
     this.domain, {
     DateTime Function()? clock,
     CatalogMap? portableDefaults,
-  }) : clock = clock ?? DateTime.now,
-       _portableDefaults = portableDefaults;
+    int policyGroupImportVersion = policyGroupImportDisabled,
+    this.releaseCheckpoint = hostPolicyReleaseCheckpoint,
+    Map<Object?, NodeFacts>? facts,
+  }) : _facts = facts ?? {},
+       clock = clock ?? DateTime.now,
+       _portableDefaults = portableDefaults,
+       policyGroupImportVersion = _checkedImportCap(policyGroupImportVersion);
+
+  static int _checkedImportCap(int version) {
+    if (version != policyGroupImportDisabled &&
+        version != policyGroupImportV1) {
+      throw desktopError('policy_runtime_unsupported');
+    }
+    return version;
+  }
   final CatalogMap data;
+  // By configurationRevision, shared with the copies.
+  final Map<Object?, NodeFacts> _facts;
   final DesktopRequest native;
   final DomainRequest domain;
   // Tests move the refresh schedule's clock instead of waiting for it.
   final DateTime Function() clock;
   final CatalogMap? _portableDefaults;
   CatalogMap? get portableDefaults => _portableDefaults;
+  // Host-computed trusted F7 capability (0 while disabled); never read from
+  // YAML, JSON, headers, remote directives, or CLI payloads.
+  final int policyGroupImportVersion;
+  // Build-time release checkpoint enforced unconditionally on mutations and
+  // backup activation (constructor injection is strictly for deterministic tests).
+  final PolicyReleaseCheckpoint releaseCheckpoint;
+
   static CatalogMap empty({CatalogMap? portableDefaults}) {
     final defaults = TunnelSettings.fromMap({
       ...?portableDefaults,
@@ -183,7 +213,7 @@ final class DesktopCatalog {
       'inboundAuthEnabled': true,
     });
     return {
-      'version': 1,
+      'version': catalogVersionV1,
       'installationID': desktopID(),
       'selectedNodeId': null,
       'settings': defaults.toMap(),
@@ -203,20 +233,47 @@ final class DesktopCatalog {
     domain,
     clock: clock,
     portableDefaults: _portableDefaults,
+    policyGroupImportVersion: policyGroupImportVersion,
+    releaseCheckpoint: releaseCheckpoint,
+    facts: _facts,
   );
 
   /// What a compile of one server reads: that server alone in its
   /// subscription, the routing profile assigned to it, and this catalog's
-  /// other values with [overrides] in their place. The server, the profile and
-  /// those values are this catalog's own objects, so the result is only read.
-  DesktopCatalog only(String nodeId, CatalogMap overrides) {
-    for (final Map source in data['subscriptions'] as List? ?? const []) {
+  /// other values with [overrides] in their place. When
+  /// [includePolicyDependencies] is true (default), minimal cross-source
+  /// visible nodes and reachable policy groups referenced by the assigned
+  /// enabled policy are retained so compilation succeeds without deep copying
+  /// unrelated nodes; when false (standalone probe cores), policy state is
+  /// stripped so the probed server compiles cleanly without policy markers.
+  DesktopCatalog only(
+    String nodeId,
+    CatalogMap overrides, {
+    bool includePolicyDependencies = true,
+  }) {
+    final allSources = data['subscriptions'] as List? ?? const [];
+    final allProfiles = data['profiles'] as List? ?? const [];
+    for (final Map source in allSources) {
       for (final Map node in source['nodes'] as List? ?? const []) {
         if (node['id'] != nodeId) continue;
-        final route = (data['assignments'] as Map?)?[source['id']];
-        return DesktopCatalog(
-          {
+        final sourceId = source['id'];
+        final routeId = (data['assignments'] as Map?)?[sourceId];
+        Map? matchedProfile;
+        for (final Map profile in allProfiles) {
+          if (profile['id'] == routeId) {
+            matchedProfile = profile;
+            break;
+          }
+        }
+        if (!includePolicyDependencies) {
+          final strippedProfile = matchedProfile == null
+              ? null
+              : matchedProfile['policy'] is Map
+              ? (catalogMap(matchedProfile)..remove('policy'))
+              : matchedProfile;
+          final sliced = <String, Object?>{
             ...data,
+            'version': catalogVersionV1,
             'subscriptions': [
               {
                 ...catalogMap(source),
@@ -224,16 +281,99 @@ final class DesktopCatalog {
                 'hiddenNodes': const <Object?>[],
               },
             ],
-            'profiles': [
-              for (final Map profile in data['profiles'] as List? ?? const [])
-                if (profile['id'] == route) profile,
-            ],
+            'profiles': [if (strippedProfile != null) strippedProfile],
+            ...overrides,
+          };
+          sliced.remove('policyGroups');
+          sliced.remove('policyBindings');
+          return DesktopCatalog(
+            sliced,
+            native,
+            domain,
+            clock: clock,
+            portableDefaults: _portableDefaults,
+            policyGroupImportVersion: policyGroupImportVersion,
+            releaseCheckpoint: releaseCheckpoint,
+          );
+        }
+        final keptSubscriptions = <CatalogMap>[];
+        final keptGroupIds = <String>{};
+        final neededNodesBySource = <Object?, Set<Object?>>{
+          sourceId: {nodeId},
+        };
+        if (matchedProfile != null &&
+            matchedProfile['enabled'] == true &&
+            matchedProfile['policy'] is Map) {
+          final rawPolicy = matchedProfile['policy'] as Map;
+          final allGroups = data['policyGroups'] as List? ?? const [];
+          final groupById = <String, Map>{
+            for (final g in allGroups)
+              if (g is Map && g['id'] is String) g['id']! as String: g,
+          };
+          void keepServerRef(Object? ref) {
+            if (ref is Map &&
+                ref['subscriptionId'] != null &&
+                ref['nodeId'] != null) {
+              (neededNodesBySource[ref['subscriptionId']] ??= <Object?>{}).add(
+                ref['nodeId'],
+              );
+            }
+          }
+
+          for (final rule in rawPolicy['rules'] as List? ?? const []) {
+            if (rule is! Map || rule['target'] is! Map) continue;
+            final target = rule['target'] as Map;
+            if (target['kind'] == 'server') {
+              keepServerRef(target['server']);
+            } else if (target['kind'] == 'group' &&
+                target['groupId'] is String) {
+              final gid = target['groupId']! as String;
+              if (keptGroupIds.add(gid)) {
+                final group = groupById[gid];
+                if (group != null) {
+                  for (final member in group['members'] as List? ?? const []) {
+                    if (member is Map) keepServerRef(member['server']);
+                  }
+                }
+              }
+            }
+          }
+        }
+        for (final Map candidateSource in allSources) {
+          final sid = candidateSource['id'];
+          final needed = neededNodesBySource[sid];
+          if (needed == null) continue;
+          final keptNodes = <Object?>[
+            for (final Map item in candidateSource['nodes'] as List? ?? const [])
+              if (needed.contains(item['id'])) item,
+          ];
+          if (keptNodes.isEmpty) continue;
+          keptSubscriptions.add({
+            ...catalogMap(candidateSource),
+            'nodes': keptNodes,
+            'hiddenNodes': const <Object?>[],
+          });
+        }
+        final keptGroups = keptGroupIds.isEmpty
+            ? null
+            : [
+                for (final g in data['policyGroups'] as List? ?? const [])
+                  if (g is Map && keptGroupIds.contains(g['id'])) g,
+              ];
+        return DesktopCatalog(
+          {
+            ...data,
+            'subscriptions': keptSubscriptions,
+            'profiles': [if (matchedProfile != null) matchedProfile],
+            if (keptGroups != null) 'policyGroups': keptGroups,
             ...overrides,
           },
           native,
           domain,
           clock: clock,
           portableDefaults: _portableDefaults,
+          policyGroupImportVersion: policyGroupImportVersion,
+          releaseCheckpoint: releaseCheckpoint,
         );
       }
     }
@@ -310,13 +450,36 @@ final class DesktopCatalog {
     return v as String?;
   }
 
+  String? _backupExclusionReason(CatalogMap source) {
+    final metadata = catalogMap(source['metadata'] ?? {});
+    if (metadata['hideURL'] == true ||
+        catalogList(source['nodes']).any((node) => node['hideURL'] == true) ||
+        catalogList(
+          source['hiddenNodes'] ?? const [],
+        ).any((node) => node['hideURL'] == true)) {
+      return 'sharing_disabled';
+    }
+    if (source['url'] != null && metadata['hideURL'] == null) {
+      return 'sharing_refresh_required';
+    }
+    if (source['url'] != null &&
+        const {'pending', 'needsApproval'}.contains(source['status'])) {
+      return 'unconfirmed';
+    }
+    return null;
+  }
+
+  bool _sourceIsRestrictedForBackup(CatalogMap source) =>
+      _backupExclusionReason(source) != null;
+
   /// The backup [document], without the subscriptions a backup may not hold,
   /// which [excluded] names with the reason: their provider forbids sharing
-  /// (`sharing_disabled`), or they were downloaded and never refreshed, so
-  /// whether it allows it is unknown (`sharing_refresh_required`). Nothing of
-  /// such a subscription is saved: not its servers, not its provider's routing
-  /// profiles, not the assignments or the selection that point at them. When
-  /// that leaves nothing to save, the first refusal stands.
+  /// (`sharing_disabled`), they were downloaded and never refreshed
+  /// (`sharing_refresh_required`), or remain unconfirmed (`unconfirmed`).
+  /// Nothing of such a subscription is saved: not its servers, not its
+  /// provider's routing profiles or derived copies, not the assignments or
+  /// the selection that point at them. When that leaves nothing to save,
+  /// the first refusal stands.
   ({CatalogMap document, List<CatalogMap> excluded}) backup() {
     final reply = _catalogBackup({
       'op': 'exportPlan',
@@ -350,18 +513,67 @@ final class DesktopCatalog {
     final rawExcluded = reply['excluded'];
     if (rawExcluded is! List) throw desktopError('invalid_backup');
     final excluded = <CatalogMap>[];
+    final excludedIds = <Object?>{};
     for (final item in rawExcluded) {
       if (item is! Map || item['id'] is! String || item['name'] is! String || item['reason'] is! String) {
         throw desktopError('invalid_backup');
       }
+      excludedIds.add(item['id']);
       excluded.add({'name': item['name'], 'reason': item['reason']});
     }
     final sourcesById = {for (final s in sources) s['id']! as String: s};
     final routesById = {for (final r in routes) r['id']! as String: r};
-    final included = [for (final id in _backupStrings(reply, 'includedSourceIds')) if (sourcesById[id] case final s?) s];
-    final kept = [for (final id in _backupStrings(reply, 'keptRouteIds')) if (routesById[id] case final r?) r];
-    final keptAssignments = _backupStringMap(reply, 'keptAssignments');
-    final keptSelected = _backupOptString(reply, 'selectedNodeId');
+    final included = <CatalogMap>[];
+    for (final id in _backupStrings(reply, 'includedSourceIds')) {
+      final source = sourcesById[id];
+      if (source == null) continue;
+      if (source['url'] != null &&
+          const {'pending', 'needsApproval'}.contains(source['status'])) {
+        excludedIds.add(id);
+        excluded.add({'name': source['name'] as String? ?? '', 'reason': 'unconfirmed'});
+      } else {
+        included.add(source);
+      }
+    }
+    final includedIds = {for (final s in included) s['id']};
+    bool routeRestricted(CatalogMap route) {
+      if (route['hideURL'] == true) return true;
+      if (excludedIds.contains(route['providerSubscriptionId'])) return true;
+      if (route['derivedFromSubscriptionIds'] case final List deps) {
+        for (final dep in deps) {
+          if (excludedIds.contains(dep) || !includedIds.contains(dep)) return true;
+        }
+      }
+      return false;
+    }
+
+    final kept = [
+      for (final id in _backupStrings(reply, 'keptRouteIds'))
+        if (routesById[id] case final r? when !routeRestricted(r)) r,
+    ];
+    final hadRestrictedRoute = routes.any(routeRestricted);
+    if ((excluded.isNotEmpty || hadRestrictedRoute) &&
+        included.isEmpty &&
+        kept.isEmpty) {
+      final first = excluded.isNotEmpty
+          ? excluded.first['reason']! as String
+          : 'sharing_disabled';
+      throw desktopError(first == 'unconfirmed' ? 'approval_required' : first);
+    }
+    final keptRouteIds = {for (final r in kept) r['id']};
+    final keptAssignments = {
+      for (final entry in _backupStringMap(reply, 'keptAssignments').entries)
+        if (includedIds.contains(entry.key) && keptRouteIds.contains(entry.value))
+          entry.key: entry.value,
+    };
+    final keptShownNodes = {
+      for (final source in included)
+        for (final node in catalogList(source['nodes'])) node['id'],
+    };
+    final rawSelected = _backupOptString(reply, 'selectedNodeId');
+    final keptSelected = rawSelected != null && keptShownNodes.contains(rawSelected)
+        ? rawSelected
+        : null;
     final document = {
       'version': 1,
       if (keptSelected != null) 'selectedNodeId': keptSelected,
@@ -385,6 +597,373 @@ final class DesktopCatalog {
       'assignments': <String, Object?>{...keptAssignments},
     };
     return (document: document, excluded: excluded);
+  }
+
+  /// Pre-sanitization backup v2 catalog input carrying local sharing/eligibility
+  /// metadata for Rust `sanitizeCatalogBackupV2`. Never includes private
+  /// credentials, approvals, bindings, runtime choices, or downloaded assets.
+  CatalogMap backupV2Input() {
+    final presentSourceIds = {
+      for (final source in sources)
+        if (source['id'] case final String sid) sid,
+    };
+    CatalogMap backupNodeV2(CatalogMap node) {
+      final base = backupNode(node);
+      if (node['hideURL'] == true) base['hideURL'] = true;
+      return base;
+    }
+
+    return {
+      'version': catalogBackupVersionV2,
+      if (selected != null) 'selectedNodeId': selected,
+      'subscriptions': [
+        for (final source in sources)
+          () {
+            final metadata = catalogMap(source['metadata'] ?? const {});
+            final reason = _backupExclusionReason(source);
+            final rawFetch = source['fetchOptions'];
+            final fetchOptions = rawFetch is Map
+                ? <String, String>{
+                    for (final MapEntry(:key, :value) in rawFetch.entries)
+                      if (key is String && value != null) key: '$value',
+                  }
+                : const <String, String>{};
+            return <String, Object?>{
+              for (final key in [
+                'id',
+                'name',
+                'url',
+                'shareLink',
+                'fallbackHosts',
+                'manualRouting',
+              ])
+                if (source[key] != null) key: source[key],
+              if (fetchOptions.isNotEmpty) 'fetchOptions': fetchOptions,
+              'nodes': [
+                for (final node in catalogList(source['nodes']))
+                  backupNodeV2(node),
+              ],
+              if (catalogList(source['hiddenNodes'] ?? const []).isNotEmpty)
+                'hiddenNodes': [
+                  for (final node in catalogList(
+                    source['hiddenNodes'] ?? const [],
+                  ))
+                    backupNodeV2(node),
+                ],
+              if (metadata['hideURL'] == true) 'hideURL': true,
+              'sharingStatus': reason ?? 'eligible',
+              'confirmed': reason == null,
+            };
+          }(),
+      ],
+      'routes': [
+        for (final route in routes)
+          () {
+            final rawDeps = route['derivedFromSubscriptionIds'] is List
+                ? [
+                    for (final dep
+                        in route['derivedFromSubscriptionIds'] as List)
+                      if (dep is String && dep.isNotEmpty) dep,
+                  ]
+                : const <String>[];
+            final presentDeps = [
+              for (final dep in rawDeps)
+                if (presentSourceIds.contains(dep)) dep,
+            ];
+            final hideUrl =
+                route['hideURL'] == true ||
+                rawDeps.any((dep) => !presentSourceIds.contains(dep));
+            return <String, Object?>{
+              'id': route['id'],
+              'profile': route['profile'],
+              'enabled': route['enabled'] == true,
+              'edited': route['edited'] == true,
+              if (route['providerSubscriptionId'] != null)
+                'providerSubscriptionId': route['providerSubscriptionId'],
+              if (route['providerSubscriptionId'] != null &&
+                  route['original'] != null)
+                'providerProfile': route['original'],
+              if (route['policy'] is Map) 'policy': route['policy'],
+              if (hideUrl) 'hideURL': true,
+              if (presentDeps.isNotEmpty)
+                'derivedFromSubscriptionIds': presentDeps,
+            };
+          }(),
+      ],
+      'assignments': {
+        for (final MapEntry(:key, :value) in assignments.entries)
+          if (value is String) key: value,
+      },
+      'policyGroups': [for (final group in policyGroups) copyCatalog(group)],
+    };
+  }
+
+  /// Produces a v1 backup when the catalog has no v2 policy state, or a
+  /// Rust-sanitized, normalized v2 backup DTO plus local exclusion reports
+  /// when v2 policy groups or profile policies are present.
+  ({
+    int version,
+    CatalogMap document,
+    List<CatalogMap> excluded,
+    CatalogMap? exclusionCounts,
+  })
+  backupAuto() {
+    if (!hasV2Features) {
+      final v1 = backup();
+      return (
+        version: catalogVersionV1,
+        document: v1.document,
+        excluded: v1.excluded,
+        exclusionCounts: null,
+      );
+    }
+    final excluded = <CatalogMap>[];
+    for (final source in sources) {
+      final reason = _backupExclusionReason(source);
+      if (reason != null) {
+        excluded.add({'name': source['name'], 'reason': reason});
+      }
+    }
+    final sanitized = RoutingPolicyBridge.sanitizeCatalogBackupV2(
+      domain,
+      catalog: backupV2Input(),
+      policyGroupImportVersion: policyGroupImportVersion,
+    );
+    final normalized = catalogMap(sanitized['catalog']);
+    final counts = catalogMap(sanitized['excluded']);
+    final hadRestrictedRoute = routes.any((r) => r['hideURL'] == true);
+    if ((excluded.isNotEmpty || hadRestrictedRoute) &&
+        catalogList(normalized['subscriptions']).isEmpty &&
+        catalogList(normalized['routes']).isEmpty) {
+      final first = excluded.isNotEmpty
+          ? excluded.first['reason']! as String
+          : 'sharing_disabled';
+      throw desktopError(
+        first == 'unconfirmed' ? 'approval_required' : first,
+      );
+    }
+    return (
+      version: catalogBackupVersionV2,
+      document: normalized,
+      excluded: excluded,
+      exclusionCounts: counts,
+    );
+  }
+
+  /// Restores a validated backup v2 DTO using fresh IDs (never recovering lost
+  /// targets by local server name, and never transferring OS credentials,
+  /// approvals, runtime choices, or downloaded assets).
+  CatalogMap restoreBackupV2(CatalogMap validatedCatalog) {
+    final result = RoutingPolicyBridge.validateCatalogBackupV2(
+      domain,
+      catalog: validatedCatalog,
+      policyGroupImportVersion: policyGroupImportVersion,
+      remapIds: true,
+    );
+    final normalized = catalogMap(result['catalog']);
+    enforcePolicyCheckpointForBackupActivation(
+      checkpoint: releaseCheckpoint,
+      backupCatalog: normalized,
+    );
+    final remap = catalogMap(result['remap']);
+    final priorRevision = revision;
+    final previous = [
+      for (final source in sources) ...[
+        ...catalogList(source['nodes']),
+        ...catalogList(source['hiddenNodes'] ?? const []),
+      ],
+    ];
+    final restoredGroups = catalogList(normalized['policyGroups']);
+    final restoredRoutes = catalogList(normalized['routes']);
+    final hasPolicy =
+        restoredGroups.isNotEmpty ||
+        restoredRoutes.any((r) => r['policy'] is Map);
+
+    data['subscriptions'] = <Object?>[];
+    data['profiles'] = <Object?>[];
+    data['assignments'] = <String, Object?>{};
+    data['selectedNodeId'] = null;
+    if (hasPolicy) {
+      data['version'] = catalogVersionV2;
+      data['revision'] = priorRevision + 1;
+      data['policyGroups'] = <Object?>[];
+      data['policyBindings'] = <Object?>[];
+    } else {
+      data['version'] = catalogVersionV1;
+      data.remove('revision');
+      data.remove('policyGroups');
+      data.remove('policyBindings');
+    }
+
+    final nodeRemap = catalogMap(remap['nodes'] ?? const {});
+    for (final source in catalogList(normalized['subscriptions'])) {
+      final id = source['id']! as String;
+      final shownRaw = catalogList(source['nodes']);
+      final hiddenRaw = catalogList(source['hiddenNodes'] ?? const []);
+      List<CatalogMap> buildNodes(List<CatalogMap> rawItems) => [
+        for (final (index, raw) in rawItems.indexed)
+          <String, Object?>{
+            'id': raw['id']! as String,
+            'name': raw['providerName'] ?? raw['name'],
+            if (raw['providerName'] != null) 'manualName': raw['name'],
+            'format': raw['format'],
+            'config': catalogMap(raw['config']),
+            if (raw['ipPreference'] != null)
+              'ipPreference': raw['ipPreference'],
+            if (raw['groupOverrides'] != null)
+              'groupOverrides': catalogMap(raw['groupOverrides']),
+            'favorite': raw['favorite'] == true,
+            'feedIndex': index,
+            'configurationRevision': desktopID(),
+          },
+      ];
+      final shown = buildNodes(shownRaw);
+      final hidden = buildNodes(hiddenRaw);
+      final local = source['url'] == null;
+      putSource({
+        ...source,
+        'id': id,
+        'manualName': source['name'],
+        'nodes': [...shown, ...hidden],
+        'hiddenNodes': <Object?>[],
+        'format': 'source',
+        'status': local ? 'ready' : 'needsApproval',
+        'metadata': local ? {'hideURL': false} : <String, Object?>{},
+        'approvedChain': <String>[],
+        'links': {if (!local) 'source': source['url']},
+      });
+      final allRaw = [...shownRaw, ...hiddenRaw];
+      for (final raw in allRaw) {
+        for (final choice in catalogMap(
+          raw['groupOverrides'] ?? const {},
+        ).entries) {
+          try {
+            selectGroup(
+              raw['id']! as String,
+              choice.key,
+              choice.value! as String,
+            );
+          } on PlatformException catch (error) {
+            if (error.code != 'invalid_group' &&
+                error.code != 'policy_strategy_unsupported') {
+              rethrow;
+            }
+          }
+        }
+      }
+      if (hidden.isNotEmpty) {
+        final restored = this.source(id);
+        final all = catalogList(restored['nodes']);
+        putSource({
+          ...restored,
+          'nodes': all.sublist(0, all.length - hidden.length),
+          'hiddenNodes': all.sublist(all.length - hidden.length),
+        });
+      }
+    }
+
+    for (final route in restoredRoutes) {
+      final decoded = catalogMap(
+        domain('decodeRouting', {
+          'content': jsonEncode(route['profile']),
+          'keepSystemDns': true,
+        })['import'],
+      );
+      final profile = catalogMap(decoded['profile']);
+      CatalogMap? original;
+      if (route['providerProfile'] != null) {
+        original = catalogMap(
+          catalogMap(
+            domain('decodeRouting', {
+              'content': jsonEncode(route['providerProfile']),
+            })['import'],
+          )['profile'],
+        );
+      }
+      putRoute({
+        'id': route['id']! as String,
+        'name': display(profile['Name']) ?? 'Routing profile',
+        'profile': profile,
+        'original': original ?? profile,
+        'providerSubscriptionId': route['providerSubscriptionId'],
+        'source': original == null ? 'local' : 'provider',
+        'edited': route['edited'] == true,
+        'enabled': route['enabled'] == true,
+        if (route['policy'] is Map)
+          'policy': copyCatalog(catalogMap(route['policy'])),
+        'lists': <String, Object?>{},
+        'managedRevisions': <String, Object?>{},
+        'routeModel': domain('mergeManagedRouting', {
+          'profile': profile,
+          'lists': <String, Object?>{},
+        })['routeModel'],
+        'geofileStatus':
+            ['Geoipurl', 'Geositeurl'].any(
+              (key) => (profile[key] as String? ?? '').isNotEmpty,
+            )
+            ? 'pending'
+            : 'ready',
+        'geofiles': <Object?>[],
+        'reductionStatus': profile['UseChunkFiles'] == 'true'
+            ? 'pending'
+            : 'disabled',
+        'nextManagedRefreshAt': catalogList(profile['ManagedSources']).isEmpty
+            ? null
+            : now,
+        'nextGeoRefreshAt':
+            ['Geoipurl', 'Geositeurl'].any(
+              (key) => (profile[key] as String? ?? '').isNotEmpty,
+            )
+            ? now
+            : null,
+      });
+    }
+
+    data['assignments'] = catalogMap(normalized['assignments']);
+    data['selectedNodeId'] = normalized['selectedNodeId'];
+    CatalogMap? budgetPreview;
+    if (hasPolicy) {
+      data['policyGroups'] = [for (final g in restoredGroups) copyCatalog(g)];
+      reconcilePolicies();
+      final active = [
+        for (final item in routes)
+          if (item['enabled'] == true && item['policy'] is Map) item,
+      ];
+      final unactivatableRoutes = [
+        for (final over in RoutingPolicyBridge.routingPolicyBudget(
+          domain,
+          active,
+          policyGroups,
+        ))
+          {
+            'profileId': active[over['route']! as int]['id'],
+            'name': active[over['route']! as int]['name'],
+            'code': 'policy_budget_exceeded',
+            'rejected': {...over}..remove('route'),
+          },
+      ];
+      budgetPreview = {
+        'admitted': unactivatableRoutes.isEmpty,
+        'unactivatableRoutes': unactivatableRoutes,
+      };
+    }
+    final visibleNodeIds = {
+      for (final source in sources)
+        for (final node in catalogList(source['nodes'])) node['id']! as String,
+    };
+    _remapPerAppAfterRestore(previous, {
+      for (final MapEntry(:key, :value) in nodeRemap.entries)
+        if (value is String && visibleNodeIds.contains(value)) key: value,
+    });
+    data.remove('automation');
+    data.remove('automationEpisode');
+    data['connectionIntent'] = false;
+    return {
+      'version': catalogBackupVersionV2,
+      'remap': remap,
+      'repair': result['repair'],
+      if (budgetPreview != null) 'budget': budgetPreview,
+    };
   }
 
   // A renamed server carries the provider's name beside the user's.
@@ -489,6 +1068,10 @@ final class DesktopCatalog {
     final plannedSelected = _backupOptString(plan, 'selectedNodeId');
     final remappedTargets = _backupStringMap(plan, 'remappedPerAppTargets');
 
+    data['version'] = catalogVersionV1;
+    data.remove('revision');
+    data.remove('policyGroups');
+    data.remove('policyBindings');
     data['subscriptions'] = <Object?>[];
     data['profiles'] = <Object?>[];
     data['assignments'] = <String, Object?>{};
@@ -522,7 +1105,10 @@ final class DesktopCatalog {
           try {
             selectGroup(nodes[index]['id']! as String, choice.key, choice.value! as String);
           } on PlatformException catch (error) {
-            if (error.code != 'invalid_group') rethrow;
+            if (error.code != 'invalid_group' &&
+                error.code != 'policy_strategy_unsupported') {
+              rethrow;
+            }
           }
         }
       }
@@ -558,6 +1144,57 @@ final class DesktopCatalog {
       data['settings'] = settings;
     }
     data..remove('automation')..remove('automationEpisode')..['connectionIntent'] = false;
+  }
+
+  void _remapPerAppAfterRestore(
+    List<CatalogMap> previous,
+    Map<String, String> nodeIDs,
+  ) {
+    // Per-app server targets name servers by ID, which the restore renumbered.
+    final settings = catalogMap(data['settings'] ?? {});
+    if (settings['perAppTargets'] case final Map targets) {
+      // A server's identity, or null where the core refuses its
+      // configuration: such a server matches none, and the restore goes on.
+      String? identity(CatalogMap node) {
+        try {
+          return catalogIdentity(node);
+        } on PlatformException {
+          return null;
+        }
+      }
+
+      // Each restored configuration's first shown server. A hidden one is no
+      // target: per-app routing compiles only shown servers, so every
+      // Connect would fail for it. Built only when a target needs it.
+      Map<String, String>? restored;
+      String? sameServer(String id) {
+        final old = previous.where((node) => node['id'] == id).firstOrNull;
+        final key = old == null ? null : identity(old);
+        if (key == null) return null;
+        if (restored == null) {
+          final found = restored = <String, String>{};
+          for (final source in sources)
+            for (final node in catalogList(source['nodes']))
+              if (identity(node) case final same?)
+                found.putIfAbsent(same, () => node['id']! as String);
+        }
+        return restored![key];
+      }
+
+      // A target that names no restored server follows the routing rules, as
+      // after a delete: with none, Bypass would send its app around the VPN.
+      String placed(String id) => switch (nodeIDs[id] ?? sameServer(id)) {
+        final String found => 'node:$found',
+        null => 'routing',
+      };
+      settings['perAppTargets'] = {
+        for (final MapEntry(:key, :value) in targets.entries)
+          key: value is String && value.startsWith('node:')
+              ? placed(value.substring(5))
+              : value,
+      };
+      data['settings'] = settings;
+    }
   }
 
   /// The core's per-app targets for these settings, with each server's profile.
@@ -728,10 +1365,85 @@ final class DesktopCatalog {
       .where((node) => node['id'] == target.substring(5))
       .firstOrNull?['config'];
 
+  static Object? _revisionOf(CatalogMap node) =>
+      node['configurationRevision'] ?? node['id'];
+
+  /// The library's [NodeFacts] of [node]. The first question asks for every
+  /// server it was not asked about yet.
+  NodeFacts nodeFacts(CatalogMap node) {
+    if (_facts[_revisionOf(node)] case final known?) return known;
+    final servers = {
+      for (final source in sources)
+        for (final key in const ['nodes', 'hiddenNodes'])
+          for (final item in catalogList(source[key] ?? const []))
+            _revisionOf(item): item,
+      _revisionOf(node): node,
+    };
+    _facts.removeWhere((revision, _) => !servers.containsKey(revision));
+    servers.removeWhere((revision, _) => _facts.containsKey(revision));
+    final reply = domain('policyNodeFacts', {
+      'policyVersion': routingPolicyVersion,
+      'nodes': [
+        for (final item in servers.values)
+          {'format': item['format'] ?? '', 'config': item['config']},
+      ],
+    });
+    for (final (index, facts) in catalogList(reply['nodes']).indexed) {
+      _facts[servers.keys.elementAt(index)] = _readFacts(facts);
+    }
+    return _facts[_revisionOf(node)]!;
+  }
+
+  static NodeFacts _readFacts(CatalogMap facts) => (
+    eligibility: facts['eligibility']! as String,
+    identityDigest: facts['identityDigest']! as String,
+    stableIdentityDigest: facts['stableIdentityDigest']! as String,
+  );
+
   List<CatalogMap> get sources => catalogList(data['subscriptions']);
   List<CatalogMap> get routes => catalogList(data['profiles']);
   CatalogMap get assignments => catalogMap(data['assignments']);
   String? get selected => data['selectedNodeId'] as String?;
+  int get catalogVersion =>
+      data['version'] is int ? data['version']! as int : catalogVersionV1;
+  bool get isV2 => catalogVersion == catalogVersionV2;
+  int get revision => data['revision'] is int ? data['revision']! as int : 0;
+  List<CatalogMap> get policyGroups =>
+      catalogList(data['policyGroups'] ?? const []);
+  List<CatalogMap> get policyBindings =>
+      catalogList(data['policyBindings'] ?? const []);
+  bool get hasV2Features =>
+      isV2 ||
+      policyGroups.isNotEmpty ||
+      routes.any((route) => route['policy'] is Map);
+
+  void checkExpectedRevision(int? expectedRevision) {
+    if (expectedRevision != null && expectedRevision != revision) {
+      throw desktopError(
+        'policy_revision_conflict',
+        details: {
+          'expectedRevision': expectedRevision,
+          'currentRevision': revision,
+        },
+      );
+    }
+  }
+
+  void _ensureV2() {
+    data['version'] = catalogVersionV2;
+    data.putIfAbsent('revision', () => 0);
+    data.putIfAbsent('policyGroups', () => <Object?>[]);
+    data.putIfAbsent('policyBindings', () => <Object?>[]);
+  }
+
+  /// Monotonically advances the catalog revision when v2 is active.
+  int bumpRevision() {
+    if (!isV2) return 0;
+    final next = revision + 1;
+    data['revision'] = next;
+    return next;
+  }
+
   TunnelSettings get settings {
     final stored = catalogMap(data['settings']);
     final merged = <String, Object?>{
@@ -798,9 +1510,29 @@ final class DesktopCatalog {
     if (sources.length > 1024 || routes.length > 256)
       throw desktopError('catalog_limit');
     try {
-      if (data['version'] != 1 ||
-          (data['installationID'] as String).length != 64)
+      final version = data['version'];
+      if ((version != catalogVersionV1 && version != catalogVersionV2) ||
+          (data['installationID'] as String).length != 64) {
         throw const FormatException();
+      }
+      if (version == catalogVersionV1) {
+        if (data.containsKey('revision') ||
+            data.containsKey('policyGroups') ||
+            data.containsKey('policyBindings') ||
+            routes.any((route) => route['policy'] != null)) {
+          throw const FormatException();
+        }
+      } else {
+        if (data['revision'] is! int || (data['revision']! as int) < 0) {
+          throw const FormatException();
+        }
+        if (data['policyGroups'] != null && data['policyGroups'] is! List) {
+          throw const FormatException();
+        }
+        if (data['policyBindings'] != null && data['policyBindings'] is! List) {
+          throw const FormatException();
+        }
+      }
       final sourceIDs = <String>{}, nodeIDs = <String>{}, routeIDs = <String>{};
       for (final source in sources) {
         if (!sourceIDs.add(source['id'] as String) ||
@@ -826,6 +1558,30 @@ final class DesktopCatalog {
                   ))
             throw const FormatException();
         }
+      }
+      if (version == catalogVersionV2) {
+        // What removing nothing changes is told only of a sound catalog.
+        RoutingPolicyBridge.routingPolicyImpact(
+          domain,
+          revision: revision,
+          policyGroups: policyGroups,
+          profiles: [
+            for (final route in routes)
+              if (route['policy'] != null)
+                {
+                  'id': route['id'],
+                  'enabled': true,
+                  'policy': route['policy'],
+                  'managedSources': [
+                    for (final list in catalogList(
+                      catalogMap(route['profile'])['ManagedSources'],
+                    ))
+                      {'id': list['id'], 'destination': list['destination']},
+                  ],
+                },
+          ],
+          policyBindings: policyBindings,
+        );
       }
       for (final route in routes) {
         if (!routeIDs.add(route['id'] as String) ||
@@ -960,6 +1716,11 @@ final class DesktopCatalog {
     ]);
     return {
       'selectedNodeId': selected,
+      if (isV2) ...{
+        'catalogVersion': catalogVersion,
+        'revision': revision,
+        'policyGroups': policyGroupsSnapshot(),
+      },
       'subscriptions': [
         for (final source in sources)
           {
@@ -1007,6 +1768,8 @@ final class DesktopCatalog {
                       node['lastSuccessRevision'] ==
                           (node['configurationRevision'] ?? node['id']),
                   'groups': catalogMap(node['config'])['elarniGroups'] ?? [],
+                  if (releaseCheckpoint.fixedTargetsEnabled)
+                    'eligibility': nodeFacts(node).eligibility,
                 },
             ],
           },
@@ -1175,6 +1938,11 @@ final class DesktopCatalog {
 
   CatalogMap routingSnapshot() => {
     'assignments': assignments,
+    if (isV2) ...{
+      'catalogVersion': catalogVersion,
+      'revision': revision,
+      'policyGroups': policyGroupsSnapshot(),
+    },
     'profiles': [
       for (final item in routes)
         () {
@@ -1201,6 +1969,14 @@ final class DesktopCatalog {
             'reductionStatus': item['reductionStatus'] ?? 'disabled',
             'skippedGeodata': item['skippedGeodata'] ?? const <Object?>[],
             'json': jsonEncode(item['profile']),
+            if (item['policy'] is Map)
+              'policy': copyCatalog(catalogMap(item['policy'])),
+            if (_snapshotManagedLists(item) case final managed
+                when managed.isNotEmpty)
+              'managedLists': managed,
+            if (_snapshotManagedRevisions(item) case final revs
+                when revs.isNotEmpty)
+              'managedRevisions': revs,
             'managedStatus': _managedStatus(item, managedCode),
             'managedError': managedCode == null
                 ? null
@@ -1210,6 +1986,801 @@ final class DesktopCatalog {
         }(),
     ],
   };
+
+  static Map<String, List<String>> _snapshotManagedLists(CatalogMap item) {
+    final rawLists = item['lists'];
+    if (rawLists is! Map || rawLists.isEmpty) return const {};
+    final profile = item['profile'];
+    if (profile is! Map) return const {};
+    final out = <String, List<String>>{};
+    for (final src in catalogList(profile['ManagedSources'])) {
+      final sid = src['id'];
+      if (sid is String && rawLists[sid] is List) {
+        out[sid] = [
+          for (final d in rawLists[sid] as List)
+            if (d is String) d,
+        ];
+      }
+    }
+    return out;
+  }
+
+  static Map<String, String> _snapshotManagedRevisions(CatalogMap item) {
+    final rawRevs = item['managedRevisions'];
+    if (rawRevs is! Map || rawRevs.isEmpty) return const {};
+    final profile = item['profile'];
+    if (profile is! Map) return const {};
+    final out = <String, String>{};
+    for (final src in catalogList(profile['ManagedSources'])) {
+      final sid = src['id'];
+      if (sid is String && rawRevs[sid] is String) {
+        out[sid] = rawRevs[sid] as String;
+      }
+    }
+    return out;
+  }
+
+  List<CatalogMap> policyGroupsSnapshot() => [
+    for (final group in policyGroups) copyCatalog(group),
+  ];
+
+  /// Looks up a visible or hidden server node by `(subscriptionId, nodeId)`.
+  ({String subscriptionId, CatalogMap node, bool hidden})? findServer(
+    ServerRef server,
+  ) {
+    for (final source in sources) {
+      if (source['id'] != server.subscriptionId) continue;
+      for (final item in catalogList(source['nodes'])) {
+        if (item['id'] == server.nodeId) {
+          return (
+            subscriptionId: server.subscriptionId,
+            node: item,
+            hidden: false,
+          );
+        }
+      }
+      for (final item in catalogList(source['hiddenNodes'] ?? const [])) {
+        if (item['id'] == server.nodeId) {
+          return (
+            subscriptionId: server.subscriptionId,
+            node: item,
+            hidden: true,
+          );
+        }
+      }
+      return null;
+    }
+    return null;
+  }
+
+  /// Looks up a visible or hidden server node across all subscriptions by ID.
+  ({String subscriptionId, CatalogMap node, bool hidden})? findNodeById(
+    String nodeId,
+  ) {
+    for (final source in sources) {
+      final subId = source['id']! as String;
+      for (final item in catalogList(source['nodes'])) {
+        if (item['id'] == nodeId) {
+          return (subscriptionId: subId, node: item, hidden: false);
+        }
+      }
+      for (final item in catalogList(source['hiddenNodes'] ?? const [])) {
+        if (item['id'] == nodeId) {
+          return (subscriptionId: subId, node: item, hidden: true);
+        }
+      }
+    }
+    return null;
+  }
+
+  /// Secret-free `ExplainServerMeta` list for Rust policy validation/overview.
+  List<CatalogMap> explainServerMetadata() => [
+    for (final source in sources)
+      for (final hidden in [false, true])
+        for (final item in catalogList(
+          source[hidden ? 'hiddenNodes' : 'nodes'] ?? const [],
+        ))
+          {
+            'server': {
+              'subscriptionId': source['id']! as String,
+              'nodeId': item['id']! as String,
+            },
+            'label': (item['manualName'] ?? item['name'] ?? '') as String,
+            if (source['name'] is String) 'sourceLabel': source['name'],
+            'hidden': hidden,
+            'eligibility': nodeFacts(item).eligibility,
+            'carriesUdp': _nodeDisplay(item)['protocol'] != 'HTTP',
+          },
+  ];
+
+  /// Secret-free `ReconcileCatalogNode` list for Rust `reconcileRoutingPolicy`.
+  List<CatalogMap> reconcileCatalogNodes({
+    Map<ServerRef, CatalogMap> mergeEvidenceByServer = const {},
+  }) {
+    CatalogMap entry(CatalogMap source, CatalogMap item, bool hidden) {
+      final ref = ServerRef(
+        subscriptionId: source['id']! as String,
+        nodeId: item['id']! as String,
+      );
+      final facts = nodeFacts(item);
+      final label = (item['manualName'] ?? item['name']) as String?;
+      final merge = mergeEvidenceByServer[ref];
+      return {
+        'server': ref.toMap(),
+        'hidden': hidden,
+        'eligibility': facts.eligibility,
+        'identityDigest': facts.identityDigest,
+        'stableIdentityDigest': facts.stableIdentityDigest,
+        if (label != null && label.isNotEmpty) 'label': label,
+        if (merge != null) 'mergeEvidence': merge,
+      };
+    }
+
+    return [
+      for (final source in sources) ...[
+        for (final item in catalogList(source['nodes']))
+          entry(source, item, false),
+        for (final item in catalogList(source['hiddenNodes'] ?? const []))
+          entry(source, item, true),
+      ],
+    ];
+  }
+
+  /// What the catalog loses when all [mutations] are applied, via Rust
+  /// `routingPolicyImpact`.
+  CatalogMap policyImpact(List<CatalogMap> mutations) {
+    final perApp = <CatalogMap>[];
+    final currentSettings = settings;
+    if (currentSettings.perAppMode != 'off') {
+      for (final MapEntry(key: appId, :value)
+          in currentSettings.perAppTargets.entries) {
+        if (!value.startsWith('node:')) continue;
+        final found = findNodeById(value.substring(5));
+        if (found != null) {
+          perApp.add({
+            'appId': appId,
+            'server': {
+              'subscriptionId': found.subscriptionId,
+              'nodeId': found.node['id']! as String,
+            },
+          });
+        }
+      }
+    }
+    return RoutingPolicyBridge.routingPolicyImpact(
+      domain,
+      revision: revision,
+      policyGroups: policyGroups,
+      profiles: [
+        for (final r in routes)
+          {
+            'id': r['id']! as String,
+            'enabled': r['enabled'] == true,
+            if (r['providerSubscriptionId'] case final String subId)
+              'subscriptionId': subId,
+            if (r['policy'] is Map) 'policy': r['policy'],
+          },
+      ],
+      perAppTargets: perApp,
+      sourceAssignments: [
+        for (final MapEntry(:key, :value) in assignments.entries)
+          if (value is String) {'subscriptionId': key, 'profileId': value},
+      ],
+      mutations: mutations,
+    );
+  }
+
+  /// Creates a shared policy server group, lazily migrating v1 -> v2.
+  CatalogMap createPolicyGroup({
+    required String name,
+    String strategy = 'select',
+    required List<CatalogMap> members,
+    String? selectedMemberId,
+    int? expectedRevision,
+  }) {
+    enforcePolicyCheckpointForMutation(
+      checkpoint: releaseCheckpoint,
+      requiresPolicyGroups: true,
+    );
+    checkExpectedRevision(expectedRevision);
+    final built = _groupMembers(members);
+    final selected =
+        selectedMemberId ??
+        (strategy == 'select' ? built.map((m) => m['id']).firstOrNull : null);
+    return _editGroup({
+      'id': desktopID(),
+      'name': name,
+      'strategy': strategy,
+      'members': built,
+      if (selected != null) 'selectedMemberId': selected,
+    });
+  }
+
+  static List<CatalogMap> _groupMembers(List<CatalogMap> members) => [
+    for (final m in members)
+      {
+        'id': (m['id'] as String?) ?? desktopID(),
+        'server':
+            m['server'] ??
+            {'subscriptionId': m['subscriptionId'], 'nodeId': m['nodeId']},
+      },
+  ];
+
+  CatalogMap _editGroup(CatalogMap group) {
+    reconcilePolicies(edit: {'kind': 'saveGroup', 'group': group});
+    bumpRevision();
+    return copyCatalog(policyGroups.firstWhere((g) => g['id'] == group['id']));
+  }
+
+  /// Updates an existing shared policy server group.
+  CatalogMap updatePolicyGroup(
+    String groupId, {
+    String? name,
+    String? strategy,
+    List<CatalogMap>? members,
+    String? selectedMemberId,
+    bool clearSelectedMember = false,
+    int? expectedRevision,
+  }) {
+    enforcePolicyCheckpointForMutation(
+      checkpoint: releaseCheckpoint,
+      requiresPolicyGroups: true,
+    );
+    checkExpectedRevision(expectedRevision);
+    final current = policyGroups.where((g) => g['id'] == groupId).firstOrNull;
+    if (current == null) throw desktopError('policy_reference_missing');
+    final nextMembers = members == null
+        ? catalogList(current['members'])
+        : _groupMembers(members);
+    final nextStrategy = strategy ?? current['strategy'];
+    Object? nextSelected = clearSelectedMember
+        ? null
+        : (selectedMemberId ?? current['selectedMemberId']);
+    if (nextSelected != null &&
+        !nextMembers.any((m) => m['id'] == nextSelected)) {
+      nextSelected = nextStrategy == 'select'
+          ? nextMembers.map((m) => m['id']).firstOrNull
+          : null;
+    }
+    return _editGroup({
+      'id': groupId,
+      'name': name ?? current['name'],
+      'strategy': nextStrategy,
+      'members': nextMembers,
+      if (nextSelected != null) 'selectedMemberId': nextSelected,
+    });
+  }
+
+  /// Changes the active member of a `select` policy group.
+  CatalogMap selectPolicyMember(
+    String groupId,
+    String memberId, {
+    int? expectedRevision,
+  }) {
+    enforcePolicyCheckpointForMutation(
+      checkpoint: releaseCheckpoint,
+      requiresPolicyGroups: true,
+    );
+    checkExpectedRevision(expectedRevision);
+    reconcilePolicies(
+      edit: {
+        'kind': 'selectMember',
+        'groupId': groupId,
+        'memberId': memberId,
+      },
+    );
+    bumpRevision();
+    return copyCatalog(policyGroups.firstWhere((g) => g['id'] == groupId));
+  }
+
+  /// Deletes a shared policy group. Refuses with `policy_group_in_use` when
+  /// referenced by any profile unless an explicit [resolution] is supplied.
+  CatalogMap deletePolicyGroup(
+    String groupId, {
+    int? expectedRevision,
+    CatalogMap? resolution,
+  }) {
+    enforcePolicyCheckpointForMutation(
+      checkpoint: releaseCheckpoint,
+      requiresPolicyGroups: true,
+    );
+    checkExpectedRevision(expectedRevision);
+    if (!policyGroups.any((g) => g['id'] == groupId)) {
+      throw desktopError('policy_reference_missing');
+    }
+    final impact = policyImpact([
+      {'kind': 'deleteGroup', 'groupId': groupId},
+    ]);
+    if (resolution == null &&
+        (impact['requiresResolution'] == true ||
+            impact['blockingError'] == 'policy_group_in_use')) {
+      throw desktopError('policy_group_in_use', details: impact);
+    }
+    reconcilePolicies(
+      edit: {
+        'kind': 'deleteGroup',
+        'groupId': groupId,
+        if (resolution != null) 'resolution': resolution,
+      },
+    );
+    // Only these leave a list elsewhere for a version that knows no policies.
+    if (catalogMap(resolution?['target'] ?? const {})['kind']
+        case 'direct' || 'proxy') {
+      for (final affected in catalogList(impact['affectedProfiles'])) {
+        final id = affected['profileId']! as String;
+        _savePolicy(id, catalogMap(route(id)['policy']));
+      }
+    }
+    bumpRevision();
+    return impact;
+  }
+
+  /// Saves a profile-local [policy], lazily migrating v1 -> v2, and reports on
+  /// it. The rules it leaves as they were may still wait for their server.
+  CatalogMap updateRoutingPolicy(
+    String routeId,
+    CatalogMap policy, {
+    int? expectedRevision,
+  }) {
+    enforcePolicyCheckpointForMutation(
+      checkpoint: releaseCheckpoint,
+      requiresFixedTargets: true,
+      requiresPolicyGroups: policyDocumentUsesGroups(policy),
+    );
+    checkExpectedRevision(expectedRevision);
+    _savePolicy(routeId, policy);
+    _keepAssigned(routeId);
+    bumpRevision();
+    return {
+      ...policyReport(routeId),
+      'revision': revision,
+      'profileId': routeId,
+    };
+  }
+
+  void _savePolicy(String routeId, CatalogMap policy) {
+    final item = route(routeId);
+    final reply = _requestPolicies(
+      edit: _policyEdit(routeId, item['profile'], policy),
+    );
+    putRoute({
+      ...item,
+      'profile': reply['profile'],
+      'routeModel': domain('mergeManagedRouting', {
+        'profile': reply['profile'],
+        'lists': item['lists'] ?? const <String, Object?>{},
+      })['routeModel'],
+      'edited': true,
+    });
+    _storePolicies(reply);
+  }
+
+  static CatalogMap _policyEdit(
+    String routeId,
+    Object? profile,
+    CatalogMap policy,
+  ) => {
+    'kind': 'savePolicy',
+    'profileId': routeId,
+    'profile': profile,
+    'policy': policy,
+  };
+
+  /// A provider's directive must not take a profile with a policy from the
+  /// subscriptions assigned to it.
+  void _keepAssigned(String routeId) {
+    for (final src in sources) {
+      if (assignments[src['id']] == routeId && src['manualRouting'] != true) {
+        putSource({...src, 'manualRouting': true});
+      }
+    }
+  }
+
+  /// What Rust `routingOverview` says of the policy of [routeId], or of [draft]
+  /// in its place: one that cannot be saved throws.
+  CatalogMap policyReport(String routeId, {CatalogMap? draft}) {
+    if (draft != null) {
+      return (copy().._savePolicy(routeId, draft)).policyReport(routeId);
+    }
+    final item = route(routeId);
+    final policy = RoutingPolicy.fromMap(catalogMap(item['policy']));
+    final reply = domain('routingOverview', overviewRequest(item));
+    assertPolicyVersion(reply);
+    if (reply['schemaVersion'] != 1) {
+      throw desktopError('policy_runtime_unsupported');
+    }
+    return {
+      'policyVersion': routingPolicyVersion,
+      'policy': policy.toMap(),
+      'routeOrder': policy.routeOrder,
+      'warnings': reply['warnings'] ?? const <Object?>[],
+      'overlaps': reply['overlaps'] ?? const <Object?>[],
+      'assets': reply['assets'] ?? const <String, Object?>{},
+      'cacheKey': reply['cacheKey'],
+    };
+  }
+
+  /// The request of Rust `routingOverview` and `routingCheck` for a stored
+  /// routing profile.
+  CatalogMap overviewRequest(CatalogMap item) {
+    final profile = catalogMap(item['profile']);
+    final lists = catalogMap(item['lists'] ?? const {});
+    final revisions = catalogMap(item['managedRevisions'] ?? const {});
+    final managedLists = {
+      for (final src in catalogList(profile['ManagedSources']))
+        if (src['id'] case final String id)
+          id: lists[id] is List
+              ? {
+                  'state': 'ready',
+                  'domains': lists[id],
+                  if (revisions[id] is String) 'revision': revisions[id],
+                }
+              : const {'state': 'missing'},
+    };
+    return {
+      'policyVersion': routingPolicyVersion,
+      'profile': jsonEncode(profile),
+      if (item['policy'] is Map) 'policy': item['policy'],
+      'catalog': {'servers': explainServerMetadata(), 'groups': policyGroups},
+      if (managedLists.isNotEmpty) 'managedLists': managedLists,
+    };
+  }
+
+  /// Settles what the rules and groups of the stored policies are bound to,
+  /// after [edit], one change of them, via Rust `reconcileRoutingPolicy`. Never
+  /// silently downgrades unavailable rules to Direct or Default Proxy.
+  CatalogMap reconcilePolicies({
+    CatalogMap? edit,
+    Map<ServerRef, CatalogMap> mergeEvidenceByServer = const {},
+    List<CatalogMap> confirmations = const [],
+  }) {
+    if (edit == null &&
+        policyGroups.isEmpty &&
+        !routes.any((route) => route['policy'] is Map)) {
+      if (isV2) data['policyBindings'] = <Object?>[];
+      return {
+        'policyVersion': routingPolicyVersion,
+        'revision': revision,
+        'pendingIdentityChanges': 0,
+      };
+    }
+    final reply = _requestPolicies(
+      edit: edit,
+      mergeEvidenceByServer: mergeEvidenceByServer,
+      confirmations: confirmations,
+    );
+    _storePolicies(reply);
+    return reply;
+  }
+
+  CatalogMap _requestPolicies({
+    CatalogMap? edit,
+    Map<ServerRef, CatalogMap> mergeEvidenceByServer = const {},
+    List<CatalogMap> confirmations = const [],
+  }) => RoutingPolicyBridge.reconcileRoutingPolicy(
+    domain,
+    revision: revision,
+    catalogNodes: reconcileCatalogNodes(
+      mergeEvidenceByServer: mergeEvidenceByServer,
+    ),
+    profiles: [
+      for (final r in routes)
+        if (r['policy'] is Map) {'id': r['id'], 'policy': r['policy']},
+    ],
+    policyGroups: policyGroups,
+    bindings: policyBindings,
+    edit: edit,
+    confirmations: confirmations,
+  );
+
+  void _storePolicies(CatalogMap reply) {
+    _ensureV2();
+    final policies = {
+      for (final p in catalogList(reply['profiles'])) p['id']: p['policy'],
+    };
+    for (final r in routes) {
+      if (policies[r['id']] case final policy?) putRoute({...r, 'policy': policy});
+    }
+    data['policyGroups'] = catalogList(reply['policyGroups']);
+    data['policyBindings'] = catalogList(reply['bindings']);
+  }
+
+  /// Applies explicit revision-bound confirmations for pending identity changes.
+  CatalogMap confirmRoutingTargets(
+    List<CatalogMap> confirmations, {
+    int? expectedRevision,
+  }) {
+    checkExpectedRevision(expectedRevision);
+    if (confirmations.isEmpty) throw desktopError('policy_invalid');
+    final reply = reconcilePolicies(confirmations: confirmations);
+    bumpRevision();
+    return {...reply, 'revision': revision};
+  }
+
+  /// Summarizes any blocked groups, unavailable rules, or pending identity
+  /// confirmations currently stored in the catalog.
+  CatalogMap policyRepairSummary() {
+    var unavailableRules = 0;
+    var blockedGroups = 0;
+    var pendingConfirmations = 0;
+    final items = <CatalogMap>[];
+    for (final r in routes) {
+      if (r['policy'] is! Map) continue;
+      final policy = RoutingPolicy.fromMap(catalogMap(r['policy']));
+      for (final rule in policy.rules) {
+        if (rule.target?.kind == 'unavailable') {
+          unavailableRules++;
+          items.add({
+            'kind': rule.kind == 'custom' ? 'customRule' : 'managedRule',
+            'profileId': r['id'],
+            if (rule.id != null) 'ruleId': rule.id,
+            if (rule.sourceId != null) 'sourceId': rule.sourceId,
+            'reason': rule.target!.reason,
+          });
+        }
+      }
+    }
+    for (final g in policyGroups) {
+      if (g['blockedReason'] case final String reason) {
+        blockedGroups++;
+        items.add({
+          'kind': 'group',
+          'groupId': g['id'],
+          'reason': reason,
+        });
+      }
+    }
+    final pendingList = <CatalogMap>[];
+    for (final b in policyBindings) {
+      if (b['pending'] is Map) {
+        pendingConfirmations++;
+        pendingList.add({
+          'locator': copyCatalog(catalogMap(b['locator'])),
+          'pending': copyCatalog(catalogMap(b['pending'])),
+        });
+      }
+    }
+    return {
+      'revision': revision,
+      'unavailableRules': unavailableRules,
+      'blockedGroups': blockedGroups,
+      'pendingConfirmations': pendingConfirmations,
+      'needsRepair':
+          unavailableRules > 0 || blockedGroups > 0 || pendingConfirmations > 0,
+      'items': items,
+      'pending': pendingList,
+    };
+  }
+
+  /// Safe portable Happ export via Rust `exportRoutingProfile`. Never mutates
+  /// catalog state and never leaks local references, labels, or restricted URLs.
+  CatalogMap exportRoutingProfile(
+    String routeId, {
+    String mode = 'preview',
+    String format = 'json',
+    bool acceptLoss = false,
+    bool allowManagedSnapshot = false,
+  }) {
+    final item = route(routeId);
+    final profile = sanitizeHappProfileMap(catalogMap(item['profile']));
+    final lists = catalogMap(item['lists'] ?? const {});
+    final managedInput = <String, CatalogMap>{
+      for (final src in catalogList(profile['ManagedSources']))
+        if (src['id'] case final String sid)
+          sid: lists[sid] is List
+              ? {'state': 'ready', 'domains': lists[sid]}
+              : const {'state': 'missing'},
+    };
+    var hideUrl = item['hideURL'] == true;
+    final provenanceIds = <String>{
+      if (item['providerSubscriptionId'] case final String pid when pid.isNotEmpty)
+        pid,
+      if (item['derivedFromSubscriptionIds'] case final List deps)
+        for (final dep in deps)
+          if (dep is String && dep.isNotEmpty) dep,
+    };
+    final sourceById = <String, CatalogMap>{
+      for (final src in sources)
+        if (src['id'] case final String sid) sid: src,
+    };
+    for (final pid in provenanceIds) {
+      final src = sourceById[pid];
+      if (src == null || _sourceIsRestrictedForBackup(src)) {
+        hideUrl = true;
+      }
+    }
+    final restrictedUrls = <String>{};
+    for (final src in sources) {
+      if (_sourceIsRestrictedForBackup(src)) {
+        if (src['url'] case final String u when u.isNotEmpty) {
+          restrictedUrls.add(u);
+        }
+        if (src['shareLink'] case final String s when s.isNotEmpty) {
+          restrictedUrls.add(s);
+        }
+      }
+    }
+    return RoutingPolicyBridge.exportRoutingProfile(
+      domain,
+      profile: profile,
+      policy: item['policy'] is Map ? catalogMap(item['policy']) : null,
+      managedLists: managedInput,
+      mode: mode,
+      format: format,
+      acceptLoss: acceptLoss,
+      allowManagedSnapshot: allowManagedSnapshot,
+      hideUrl: hideUrl,
+      restrictedUrls: restrictedUrls.toList()..sort(),
+    );
+  }
+
+  /// Compiled dependency digest covering a server's active route policy,
+  /// managed list revisions, referenced policy groups, and every transitively
+  /// referenced server across all subscriptions.
+  String compiledDependencyKey(String nodeId) {
+    final found = findNodeById(nodeId);
+    if (found == null) return '';
+    final routeId = assignments[found.subscriptionId] as String?;
+    if (routeId == null) return '';
+    final activeRoute = routes.where((r) => r['id'] == routeId).firstOrNull;
+    return computeCompiledDependencyKey(
+      route: activeRoute,
+      policyGroups: policyGroups,
+      sources: sources,
+    );
+  }
+
+  static String _boundedCopyName(String rawBase, {int maxBytes = 128}) {
+    const suffix = ' copy';
+    const maxBaseBytes = 128 - 5;
+    final budget = maxBytes > 5 ? maxBytes - 5 : maxBaseBytes;
+    final trimmed = rawBase.trim();
+    if (trimmed.isEmpty) return 'Routing profile$suffix';
+    final sb = StringBuffer();
+    var used = 0;
+    for (final rune in trimmed.runes) {
+      final ch = String.fromCharCode(rune);
+      final n = utf8.encode(ch).length;
+      if (used + n > budget) break;
+      sb.write(ch);
+      used += n;
+    }
+    final prefix = sb.toString().trimRight();
+    return prefix.isEmpty ? 'Routing profile$suffix' : '$prefix$suffix';
+  }
+
+  /// Duplicates [id] into a new local routing profile. When the profile has a
+  /// local policy, custom rule IDs are minted fresh, shared group IDs remain
+  /// shared, and tracked rule bindings are cloned to the new IDs.
+  CatalogMap duplicateRoute(String id) {
+    final old = route(id);
+    final copyId = desktopID();
+    final copyName = _boundedCopyName('${old['name'] ?? ''}');
+    final profile = {...copyCatalog(catalogMap(old['profile'])), 'Name': copyName};
+    CatalogMap? duplicatedPolicy;
+    var ruleIds = const <String, String>{};
+    if (old['policy'] is Map) {
+      final parsed = RoutingPolicy.fromMap(catalogMap(old['policy']));
+      final cloned = parsed.duplicateWithFreshIds(desktopID);
+      duplicatedPolicy = cloned.policy.toMap();
+      ruleIds = cloned.ruleIdMap;
+    }
+    final lists = copyCatalog(catalogMap(old['lists'] ?? const {}));
+    final rebuiltRouteModel = old['routeModel'] is! Map
+        ? domain('mergeManagedRouting', {
+            'profile': profile,
+            'lists': lists,
+          })['routeModel']
+        : null;
+    final derived = <String>{
+      if (old['providerSubscriptionId'] case final String pid when pid.isNotEmpty)
+        pid,
+      if (old['derivedFromSubscriptionIds'] case final List deps)
+        for (final dep in deps)
+          if (dep is String && dep.isNotEmpty) dep,
+    };
+    final sourceById = <String, CatalogMap>{
+      for (final src in sources)
+        if (src['id'] case final String sid) sid: src,
+    };
+    final derivedHideUrl =
+        old['hideURL'] == true ||
+        derived.any((sid) {
+          final src = sourceById[sid];
+          return src == null || _backupExclusionReason(src) == 'sharing_disabled';
+        });
+    final created = <String, Object?>{
+      ...copyCatalog(old),
+      'id': copyId,
+      'name': copyName,
+      'profile': copyCatalog(profile),
+      'original': copyCatalog(profile),
+      'lists': lists,
+      if (rebuiltRouteModel != null) 'routeModel': rebuiltRouteModel,
+      'source': 'local',
+      'providerSubscriptionId': null,
+      'edited': false,
+      if (derived.isNotEmpty)
+        'derivedFromSubscriptionIds': (derived.toList()..sort()),
+      if (derivedHideUrl) 'hideURL': true,
+      if (duplicatedPolicy != null) 'policy': duplicatedPolicy,
+    };
+    putRoute(created);
+    if (isV2 && duplicatedPolicy != null) {
+      data['policyBindings'] = [
+        ...policyBindings,
+        for (final binding in policyBindings)
+          if (catalogMap(binding['locator']) case final locator
+              when locator['profileId'] == id)
+            {
+              ...copyCatalog(binding),
+              'locator': {
+                ...locator,
+                'profileId': copyId,
+                if (locator['ruleId'] case final String rule)
+                  'ruleId': ruleIds[rule] ?? rule,
+              },
+            },
+      ];
+      reconcilePolicies();
+      bumpRevision();
+    }
+    return created;
+  }
+
+  /// Previews what resetting [id] to its provider original will discard.
+  CatalogMap resetRoutePreview(String id) {
+    final item = route(id);
+    if (item['policy'] is! Map) {
+      return {
+        'id': id,
+        'hasPolicy': false,
+        'removedCustomRuleCount': 0,
+        'removedManagedBindingCount': 0,
+        'referencedGroupIds': const <String>[],
+      };
+    }
+    final policy = RoutingPolicy.fromMap(catalogMap(item['policy']));
+    return {
+      'id': id,
+      'hasPolicy': true,
+      'removedCustomRuleCount':
+          policy.rules.where((r) => r.kind == 'custom').length,
+      'removedManagedBindingCount':
+          policy.rules.where((r) => r.kind == 'managed').length,
+      'referencedGroupIds': policy.referencedGroups.toList()..sort(),
+    };
+  }
+
+  /// Resets [id] to its stored `original` profile and clears any local policy
+  /// and its tracked bindings.
+  CatalogMap resetRoute(String id, {int? expectedRevision}) {
+    checkExpectedRevision(expectedRevision);
+    final preview = resetRoutePreview(id);
+    final old = route(id);
+    importRouting(
+      jsonEncode(old['original']),
+      update: id,
+      discardPolicy: true,
+    );
+    putRoute({...route(id), 'edited': false});
+    if (isV2) bumpRevision();
+    return preview;
+  }
+
+  void deleteRoute(String id, {int? expectedRevision}) {
+    checkExpectedRevision(expectedRevision);
+    final targetId = route(id)['id']! as String;
+    data['profiles'] = routes
+        .where((item) => item['id'] != targetId)
+        .toList();
+    data['assignments'] = assignments
+      ..removeWhere((_, value) => value == targetId);
+    if (hasV2Features) {
+      reconcilePolicies();
+      bumpRevision();
+    }
+  }
 
   // Canonical identities omit only root display fields. Matching
   // exact identities first preserves selection when a provider reorders nodes.
@@ -1359,6 +2930,7 @@ final class DesktopCatalog {
     CatalogMap? reserve,
     bool hideURL,
     CatalogMap formatLinks,
+    Map<String, CatalogMap> mergeEvidence,
   })
   mergeNodes(
     CatalogMap imported,
@@ -1422,7 +2994,12 @@ final class DesktopCatalog {
             node['id'],
     };
     final eligibleElsewhere = listed.where(elsewhere.contains).toList();
-    final reply = domain('subscriptionMerge', {
+    final usePolicyMerge = hasV2Features;
+    final mergeRequest = <String, Object?>{
+      if (usePolicyMerge) ...{
+        'policyVersion': routingPolicyVersion,
+        'policyGroupImportVersion': policyGroupImportVersion,
+      },
       'previous': [
         for (final node in previous)
           {
@@ -1454,7 +3031,7 @@ final class DesktopCatalog {
               item['kind'],
         ],
       },
-      'selected': selected,
+      if (!usePolicyMerge || selected != null) 'selected': selected,
       'automation': {
         'enabled': automation['enabled'] == true,
         'nodeIDs': listed,
@@ -1466,7 +3043,9 @@ final class DesktopCatalog {
           case final Map reserve)
         'reserve': reserve,
       'previousAnchor': ?previousAnchor,
-    });
+    };
+    final reply = domain('subscriptionMerge', mergeRequest);
+    if (usePolicyMerge) assertPolicyVersion(reply);
     final accepted = [
       for (final (index, item) in parsed.indexed)
         if (!refused.contains(index)) item,
@@ -1559,15 +3138,17 @@ final class DesktopCatalog {
     };
     final byID = {for (final node in previous) node['id']: node};
     final nodes = <CatalogMap>[], hiddenNodes = <CatalogMap>[];
+    final mergeEvidence = <String, CatalogMap>{};
     for (final nodePlan in catalogList(plan['nodePlans'])) {
       final position = nodePlan['position']! as int;
       final item = accepted[position];
       final merged = mergedByPosition[position]!;
       final prevId = nodePlan['previousId'];
       final old = prevId == null ? null : byID[prevId];
+      final id = nodePlan['id']! as String;
       final node = <String, Object?>{
         ...item,
-        'id': nodePlan['id']! as String,
+        'id': id,
         'name': nodePlan['providerName']! as String,
         // Its place in this feed, the order the next refresh pairs in.
         'feedIndex': nodePlan['feedIndex']! as int,
@@ -1586,6 +3167,18 @@ final class DesktopCatalog {
         if (nodePlan['manualName'] != null)
           'manualName': nodePlan['manualName'],
       };
+      if (merged['matchQuality'] case final String quality) {
+        mergeEvidence[id] = {
+          if (merged['previousId'] case final String prevNodeId)
+            'previousNodeId': prevNodeId,
+          'matchQuality': quality,
+          'ambiguous': merged['ambiguous'] == true,
+          'unchanged': merged['unchanged'] == true,
+        };
+      }
+      if (merged['eligibility'] != null) {
+        _facts[_revisionOf(node)] = _readFacts(merged);
+      }
       (nodePlan['hidden'] == true ? hiddenNodes : nodes).add(node);
     }
     final positions = {
@@ -1626,6 +3219,7 @@ final class DesktopCatalog {
             },
       hideURL: plan['hideURL'] == true,
       formatLinks: catalogMap(plan['formatLinks'] ?? const {}),
+      mergeEvidence: mergeEvidence,
     );
   }
 
@@ -1664,10 +3258,25 @@ final class DesktopCatalog {
 
   /// The selected server and a subscription's last one stay. A provider's
   /// server is hidden instead, so that its next refresh keeps it out.
-  void deleteNode(String id) => deleteNodes([id]);
+  /// When v2 policy rules or groups reference the server, requires an explicit
+  /// [policyResolution] rather than silently falling back to Direct or Proxy.
+  CatalogMap? deleteNode(
+    String id, {
+    int? expectedRevision,
+    CatalogMap? policyResolution,
+  }) => deleteNodes(
+    [id],
+    expectedRevision: expectedRevision,
+    policyResolution: policyResolution,
+  );
 
   /// All-or-none delete/hide of [ids] planned by Rust `catalogMutation`.
-  void deleteNodes(List<String> ids) {
+  CatalogMap? deleteNodes(
+    List<String> ids, {
+    int? expectedRevision,
+    CatalogMap? policyResolution,
+  }) {
+    checkExpectedRevision(expectedRevision);
     final plan = _catalogMutation({
       'op': 'deleteNodes',
       'selectedNodeId': selected,
@@ -1690,6 +3299,41 @@ final class DesktopCatalog {
       'automation': _automationInput(),
     });
     if (plan['ok'] != true) throw desktopError('invalid_profile');
+    CatalogMap? impact;
+    if (hasV2Features) {
+      final removed = [
+        for (final change in catalogList(plan['subscriptions']))
+          for (final (key, kind) in const [
+            ('hideIds', 'hideServer'),
+            ('removeIds', 'deleteServer'),
+          ])
+            for (final nodeId in List<String>.from(change[key]! as List))
+              (
+                kind: kind,
+                server: ServerRef(
+                  subscriptionId: change['id']! as String,
+                  nodeId: nodeId,
+                ),
+              ),
+      ];
+      impact = policyImpact([
+        for (final (:kind, :server) in removed)
+          {'kind': kind, 'server': server.toMap()},
+      ]);
+      if (impact['requiresResolution'] == true) {
+        if (policyResolution == null) {
+          throw desktopError('policy_reference_missing', details: impact);
+        }
+      }
+      reconcilePolicies(
+        edit: {
+          'kind': 'removeServers',
+          'servers': [for (final (kind: _, :server) in removed) server.toMap()],
+          if (policyResolution != null) 'resolution': policyResolution,
+        },
+      );
+      bumpRevision();
+    }
     for (final change in catalogList(plan['subscriptions'])) {
       final subId = change['id']! as String;
       final source = this.source(subId);
@@ -1717,9 +3361,73 @@ final class DesktopCatalog {
     }
     data['selectedNodeId'] = plan['selectedNodeId'];
     _applyReconciledAutomation(catalogMap(plan['automation']));
+    return impact;
   }
 
-  void showNode(String id) {
+  /// Removes subscription [subId], checking cross-source v2 policy impact and
+  /// preserving Per-App target cleanup (`Follow routing rules`).
+  CatalogMap? deleteSubscription(
+    String subId, {
+    int? expectedRevision,
+    CatalogMap? policyResolution,
+  }) {
+    checkExpectedRevision(expectedRevision);
+    final current = source(subId);
+    final id = current['id']! as String;
+    CatalogMap? impact;
+    if (hasV2Features) {
+      impact = policyImpact([
+        {'kind': 'removeSubscription', 'subscriptionId': id},
+      ]);
+      if (impact['requiresResolution'] == true) {
+        if (policyResolution == null) {
+          throw desktopError('policy_reference_missing', details: impact);
+        }
+      }
+      reconcilePolicies(
+        edit: {
+          'kind': 'removeServers',
+          'subscriptionIds': [id],
+          if (policyResolution != null) 'resolution': policyResolution,
+        },
+      );
+    }
+    final deletedRestricted = _sourceIsRestrictedForBackup(current);
+    reconcileSelection(removedSourceId: id, rewritePerAppTargets: true);
+    data['subscriptions'] = sources.where((item) => item['id'] != id).toList();
+    data['profiles'] = [
+      for (final item in routes)
+        if (item['providerSubscriptionId'] != id)
+          () {
+            final rawDeps = item['derivedFromSubscriptionIds'];
+            if (rawDeps is! List || !rawDeps.contains(id)) return item;
+            final nextDeps = [
+              for (final dep in rawDeps)
+                if (dep is String && dep.isNotEmpty && dep != id) dep,
+            ];
+            final updated = copyCatalog(item);
+            if (nextDeps.isEmpty) {
+              updated.remove('derivedFromSubscriptionIds');
+            } else {
+              updated['derivedFromSubscriptionIds'] = nextDeps;
+            }
+            if (deletedRestricted) {
+              updated['hideURL'] = true;
+            }
+            return updated;
+          }(),
+    ];
+    final validRoutes = routes.map((item) => item['id']).toSet();
+    data['assignments'] = assignments
+      ..removeWhere((_, value) => !validRoutes.contains(value));
+    if (hasV2Features) {
+      reconcilePolicies();
+      bumpRevision();
+    }
+    return impact;
+  }
+
+  CatalogMap? showNode(String id) {
     final plan = _catalogMutation({
       'op': 'showNode',
       'subscriptions': [
@@ -1753,6 +3461,12 @@ final class DesktopCatalog {
         for (final hid in plan['hiddenNodeIds']! as List) byId[hid]!,
       ],
     });
+    if (hasV2Features) {
+      final summary = reconcilePolicies();
+      bumpRevision();
+      return summary;
+    }
+    return null;
   }
 
   void updateNode(String id, CatalogMap fields) {
@@ -1769,7 +3483,7 @@ final class DesktopCatalog {
 
   /// A hand edit must still parse as one Xray server; the provider's next
   /// refresh replaces it like any other change.
-  Future<void> replaceNodeConfig(String id, String content) async {
+  Future<CatalogMap?> replaceNodeConfig(String id, String content) async {
     final current = node(id);
     final source = sources.firstWhere(
       (source) => catalogList(source['nodes']).any((node) => node['id'] == id),
@@ -1784,11 +3498,25 @@ final class DesktopCatalog {
       throw desktopError(eligibility['reason']! as String);
     }
     final profiles = catalogList(
-      (await native('importClientProfiles', {'text': content}))['profiles'],
+      (await native('importClientProfiles', {
+        'text': content,
+        'policyGroupImportVersion': policyGroupImportVersion,
+      }))['profiles'],
     );
     if (profiles.length != 1 || profiles.single['format'] != 'xrayProfile')
       throw desktopError('unsupported_profile');
-    updateNode(id, {'config': catalogMap(profiles.single['config'])});
+    final nextConfig = catalogMap(profiles.single['config']);
+    updateNode(id, {
+      'config': nextConfig,
+      if (identity(current['config']) != identity(nextConfig))
+        'configurationRevision': desktopID(),
+    });
+    if (hasV2Features) {
+      final summary = reconcilePolicies();
+      bumpRevision();
+      return summary;
+    }
+    return null;
   }
 
   void recordSuccess(String id) {
@@ -1857,7 +3585,11 @@ final class DesktopCatalog {
   Future<({String id, List<CatalogMap> added})> importLocal(
     String content,
   ) async {
-    final imported = await native('importClientProfiles', {'text': content});
+    final imported = await native('importClientProfiles', {
+      'text': content,
+      'policyGroupImportVersion': policyGroupImportVersion,
+    });
+    final fresh = freshNodes(imported);
     final group = imported['hideURL'] == true
         ? null
         : sources
@@ -1873,7 +3605,7 @@ final class DesktopCatalog {
     final kept = catalogList(group?['nodes']);
     final known = {for (final node in kept) catalogIdentity(node): node};
     final added = <CatalogMap>[];
-    for (final node in freshNodes(imported)) {
+    for (final node in fresh) {
       known.putIfAbsent(catalogIdentity(node), () {
         added.add(node..['hideURL'] = imported['hideURL'] == true);
         return node;
@@ -2093,11 +3825,14 @@ final class DesktopCatalog {
         },
       };
     }
+    final body = feed['body']! as String;
+    final feedHeaders = catalogMap(feed['headers'] ?? {});
     final imported = await native('importClientProfiles', {
-      'text': feed['body']! as String,
+      'text': body,
       'sourceURL': url,
       // The core reads what the provider said (headers, body directives).
-      'headers': catalogMap(feed['headers'] ?? {}),
+      'headers': feedHeaders,
+      'policyGroupImportVersion': policyGroupImportVersion,
     });
     return {'feed': feed, 'imported': imported, 'format': targetFormat};
   }
@@ -2297,8 +4032,23 @@ final class DesktopCatalog {
     if (merged.selection['action'] != 'keep')
       data['selectedNodeId'] = merged.selection['id'];
     reconcileSelection();
+    if (hasV2Features) {
+      final mergeEvidenceByServer = <ServerRef, CatalogMap>{
+        for (final MapEntry(:key, :value) in merged.mergeEvidence.entries)
+          ServerRef(subscriptionId: id, nodeId: key): value,
+      };
+      lastReconcileSummary = reconcilePolicies(
+        mergeEvidenceByServer: mergeEvidenceByServer,
+      );
+      bumpRevision();
+    } else {
+      lastReconcileSummary = null;
+    }
     return merged.selection['ended'] == true;
   }
+
+  /// Most recent policy reconciliation summary produced by [applyFeed].
+  CatalogMap? lastReconcileSummary;
 
   static const _directiveNotice = 'Unsupported provider directives';
 
@@ -2525,6 +4275,7 @@ final class DesktopCatalog {
       nodes[index] = {
         ...node,
         'config': config,
+        'configurationRevision': desktopID(),
         'groupOverrides': {
           ...catalogMap(node['groupOverrides'] ?? {}),
           groupName: choice,
@@ -2536,11 +4287,21 @@ final class DesktopCatalog {
     throw desktopError('invalid_profile');
   }
 
-  // Once the user assigns a subscription's routing, the provider's directives
-  // no longer change it; refreshes still update the provider's own profile.
+  // Once the user assigns a subscription's routing, or attaches a local policy
+  // to its assigned profile, the provider's directives no longer change it;
+  // refreshes still update the provider's own profile.
   void assignRouting(String sourceID, String? routeID, {bool byUser = true}) {
     final current = source(sourceID);
-    if (!byUser && current['manualRouting'] == true) return;
+    if (!byUser) {
+      if (current['manualRouting'] == true) return;
+      final existingRouteId = assignments[sourceID];
+      if (existingRouteId is String && existingRouteId != routeID) {
+        final existingRoute = routes
+            .where((item) => item['id'] == existingRouteId)
+            .firstOrNull;
+        if (existingRoute != null && existingRoute['policy'] is Map) return;
+      }
+    }
     data['assignments'] = routeID == null
         ? (assignments..remove(sourceID))
         : (assignments..[sourceID] = routeID);
@@ -2552,12 +4313,25 @@ final class DesktopCatalog {
   /// [asNew] is New profile's save: one more local profile, under a free name
   /// when another has its name, never replacing or assigning one; as the
   /// user's own, it keeps its System DNS names too.
+  /// [policy] is saved with the profile: refused, neither is stored.
   String? importRouting(
     String content, {
     String? provider,
     String? update,
     bool asNew = false,
+    CatalogMap? policy,
+    bool overwritePolicy = false,
+    bool discardPolicy = false,
+    int? expectedRevision,
   }) {
+    if (policy != null) {
+      enforcePolicyCheckpointForMutation(
+        checkpoint: releaseCheckpoint,
+        requiresFixedTargets: true,
+        requiresPolicyGroups: policyDocumentUsesGroups(policy),
+      );
+    }
+    checkExpectedRevision(expectedRevision);
     final parsed = catalogMap(
       domain('decodeRouting', {
         'content': content,
@@ -2565,7 +4339,8 @@ final class DesktopCatalog {
           'keepSystemDns': true,
       })['import'],
     );
-    if (asNew && (parsed['action'] == 'off' || parsed['activate'] == true))
+    if (parsed['action'] == 'off' && (asNew || policy != null) ||
+        asNew && parsed['activate'] == true)
       throw desktopError('invalid_profile');
     final target =
         provider ??
@@ -2582,7 +4357,7 @@ final class DesktopCatalog {
       assignRouting(target, null, byUser: provider == null);
       return null;
     }
-    final profile = catalogMap(parsed['profile']);
+    var profile = catalogMap(parsed['profile']);
     if (asNew) {
       final base = display(profile['Name']) ?? 'Routing profile';
       var name = base;
@@ -2616,27 +4391,64 @@ final class DesktopCatalog {
         assignRouting(target!, id, byUser: provider == null);
     }
 
-    if (provider != null && previous?['edited'] == true) {
+    if (provider != null &&
+        (previous?['edited'] == true || previous?['policy'] is Map)) {
       activate();
       putRoute({...previous!, 'original': profile});
       return id;
     }
+    if (provider == null &&
+        update == null &&
+        !asNew &&
+        previous?['policy'] is Map &&
+        !overwritePolicy) {
+      throw desktopError(
+        'policy_revision_conflict',
+        details: {
+          'profileId': previous!['id'],
+          'reason': 'local_policy_exists',
+        },
+      );
+    }
+    // The user's own save of the profile keeps its policy.
+    final kept =
+        policy ??
+        (update != null && provider == null && !discardPolicy
+            ? previous!['policy'] as Map?
+            : null);
+    final policies = kept == null
+        ? null
+        : _requestPolicies(edit: _policyEdit(id, profile, catalogMap(kept)));
+    if (policies != null) profile = catalogMap(policies['profile']);
     final managed = catalogList(profile['ManagedSources']);
     final oldSources = catalogList(
       catalogMap(previous?['profile'] ?? {})['ManagedSources'],
     );
     final oldLists = catalogMap(previous?['lists'] ?? {});
+    final oldRevs = catalogMap(previous?['managedRevisions'] ?? {});
     final retained = <String, Object?>{};
+    final retainedRevs = <String, Object?>{};
     for (final item in managed) {
       if (oldSources.any(
-            (old) => [
-              'id',
-              'destination',
-              'matchMode',
-            ].every((key) => old[key] == item[key]),
+            (old) =>
+                ['id', 'matchMode'].every((k) => old[k] == item[k]) &&
+                // A list with a new URL keeps its last download until the
+                // new one arrives, and one whose rule has a new target.
+                (old['destination'] == item['destination'] ||
+                    policy != null &&
+                        old['url'] == item['url'] &&
+                        old['destination'] != 'dns' &&
+                        item['destination'] != 'dns'),
           ) &&
-          oldLists.containsKey(item['id']))
-        retained[item['id']! as String] = oldLists[item['id']];
+          oldLists.containsKey(item['id'])) {
+        final sid = item['id']! as String;
+        retained[sid] = oldLists[sid];
+        if (oldRevs[sid] is String) {
+          retainedRevs[sid] = oldRevs[sid];
+        } else if (oldLists[sid] is List) {
+          retainedRevs[sid] = managedListRevision(oldLists[sid]! as List);
+        }
+      }
     }
     final retainedApproval = previous == null ? <String>[] : ((managedApprovalRequired(previous)..retainWhere(_managedUrls(managed).contains)).toList()..sort());
     final hasGeo = ['Geoipurl', 'Geositeurl'].any(
@@ -2648,7 +4460,7 @@ final class DesktopCatalog {
     })['routeModel'];
     activate();
     final managedChanged = jsonEncode(managed) != jsonEncode(oldSources);
-    putRoute({
+    final nextRoute = <String, Object?>{
       if (previous != null) ...previous,
       'id': id,
       'name': display(profile['Name']) ?? 'Routing profile',
@@ -2656,7 +4468,7 @@ final class DesktopCatalog {
           ? (previous?['source'] ?? 'local')
           : 'provider',
       'providerSubscriptionId': provider ?? previous?['providerSubscriptionId'],
-      'edited': update != null,
+      'edited': update != null || policy != null,
       'enabled': previous?['enabled'] ?? true,
       'profile': profile,
       'original': provider != null ? profile : previous?['original'] ?? profile,
@@ -2678,7 +4490,23 @@ final class DesktopCatalog {
         'managedError': retainedApproval.isEmpty ? null : 'approval_required',
         if (retainedApproval.isEmpty) 'managedFailures': 0,
       },
-    });
+    };
+    if (retainedRevs.isNotEmpty) {
+      nextRoute['managedRevisions'] = retainedRevs;
+    } else {
+      nextRoute.remove('managedRevisions');
+    }
+    nextRoute.remove('policy');
+    putRoute(nextRoute);
+    if (policies != null) {
+      _storePolicies(policies);
+    } else if (previous?['policy'] is Map) {
+      reconcilePolicies();
+    }
+    if (policy != null) {
+      _keepAssigned(id);
+      policyReport(id);
+    }
     return id;
   }
 
@@ -2759,10 +4587,20 @@ final class DesktopCatalog {
           })
         : null;
     final sortedApproval = approvalRequired.toList()..sort();
+    final managedRevisions = routeModel == null
+        ? null
+        : <String, Object?>{
+            for (final MapEntry(:key, :value) in lists.entries)
+              if (value is List) key: managedListRevision(value),
+          };
     putRoute({
       ...item,
       'managedApprovalRequired': sortedApproval,
-      if (routeModel != null) ...{'lists': lists, 'routeModel': routeModel},
+      if (routeModel != null) ...{
+        'lists': lists,
+        'managedRevisions': managedRevisions,
+        'routeModel': routeModel,
+      },
       if (outcome != null) ...{
         'nextManagedRefreshAt': outcome['nextRefreshAt'],
         'managedError': error,

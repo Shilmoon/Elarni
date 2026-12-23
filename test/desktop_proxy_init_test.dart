@@ -46,14 +46,24 @@ final class _FakeCore implements Process {
     FutureOr<String?> Function(Map request) answer, {
     bool oneShot = false,
     bool Function(Map request)? closeAfter,
+    // As the tunnel's helper, which ends when a request meets another.
+    bool oneAtATime = false,
+    Future<void>? Function()? flushing,
   }) {
+    var answering = false;
     stdin = _Requests((line) async {
+      if (oneAtATime && answering) {
+        kill();
+        return;
+      }
       final decoded = jsonDecode(line) as Map;
+      answering = true;
       final reply = await answer(decoded);
+      answering = false;
       if (reply != null && !_exit.isCompleted)
         _output.add(utf8.encode('$reply\n'));
       if (oneShot || (closeAfter?.call(decoded) ?? false)) kill();
-    }, kill);
+    }, kill, flushing);
   }
   final _output = StreamController<List<int>>();
   void emit(Map<String, Object?> event) {
@@ -83,15 +93,33 @@ final class _FakeCore implements Process {
 }
 
 final class _Requests implements IOSink {
-  _Requests(this._line, this._closed);
+  _Requests(this._line, this._closed, this._flushing);
   final void Function(String) _line;
   final void Function() _closed;
+  final Future<void>? Function()? _flushing;
+  bool _bound = false;
   @override
-  void writeln([Object? object = '']) => _line('$object');
+  void writeln([Object? object = '']) {
+    if (_bound) throw StateError('StreamSink is bound to a stream');
+    _line('$object');
+  }
+
   @override
-  Future<void> flush() async {}
+  Future<void> flush() async {
+    final flushing = _flushing?.call();
+    if (flushing == null) return;
+    _bound = true;
+    await flushing;
+    _bound = false;
+  }
+
+  // Throws at once, as dart:io's sink and its writeln do while it is flushed.
   @override
-  Future<void> close() async => _closed();
+  Future<void> close() {
+    if (_bound) throw StateError('StreamSink is bound to a stream');
+    _closed();
+    return Future.value();
+  }
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
@@ -132,6 +160,14 @@ final class _ReserveGroup {
   Future<String?> Function()? switchReply;
   CatalogMap? switchEvent;
   final switches = <CatalogMap>[];
+  // The session a start or a switch answers with (null: none), and what the
+  // core's probe scheduler is asked.
+  String? session;
+  final reserved = <CatalogMap>[], released = <CatalogMap>[];
+  // What the answer to a permit waits for, and each request's flush.
+  Future<void>? permitReply;
+  Future<void>? Function()? flushing;
+  Duration exitGrace = const Duration(milliseconds: 50);
   // The server each switch was prepared for, and what each validation waits
   // for.
   final switchedTo = <Object?>[];
@@ -142,7 +178,7 @@ final class _ReserveGroup {
   DateTime now = DateTime(2026, 12, 18);
   late CatalogMap committed;
   // The store holds a change's marker until the change is saved.
-  bool pending = false;
+  Object? pending;
   _FakeCore? core;
   late final DesktopProxy proxy;
   static const entryPath = '/outbounds/0/settings/servers/0/address';
@@ -279,7 +315,7 @@ final class _ReserveGroup {
       domainPath: 'unused-domain',
       coreFailover: true,
       replyTimeout: const Duration(seconds: 2),
-      helperExitGrace: const Duration(milliseconds: 50),
+      helperExitGrace: exitGrace,
       automationProbeSeconds: 1,
       automationRetrySeconds: 1,
       clock: () => now,
@@ -296,7 +332,7 @@ final class _ReserveGroup {
             'catalog': {
               'version': 1,
               'committed': committed,
-              if (pending) 'pending': true,
+              'pending': ?pending,
             },
           };
         }
@@ -305,7 +341,7 @@ final class _ReserveGroup {
           committed = catalogMap(
             (payload['catalog'] as Map)['committed'] as Map,
           );
-          pending = (payload['catalog'] as Map)['pending'] == true;
+          pending = (payload['catalog'] as Map)['pending'];
           revision++;
         }
         return {'revision': '$revision'};
@@ -313,7 +349,7 @@ final class _ReserveGroup {
       platformIO: (_, _) async => {},
       domainSync: (operation, payload) =>
           subscriptionDomain(operation, payload) ??
-          (operation == 'recoveryDecision'
+          (const {'recoveryDecision', 'perAppRouting'}.contains(operation)
               ? liveDomain(operation, payload)
               : const {}),
       domainIO: (operation, payload) async {
@@ -356,25 +392,14 @@ final class _ReserveGroup {
               },
             };
           case 'profileEndpoints':
+            final reply = liveDomain(operation, payload);
             return {
+              ...reply,
               'endpoints': [
-                {
-                  'addressPath': entryPath,
-                  'host': host,
-                  'port': 1080,
-                  'physical': true,
-                  'addresses': <String>[],
-                  'domainStrategy': 'AsIs',
-                },
-                if (perApp)
+                for (final endpoint in catalogList(reply['endpoints']))
                   {
-                    'addressPath':
-                        '/outbounds/${((payload['config'] as Map)['outbounds'] as List).indexWhere((o) => (o as Map)['tag'] == 'elarni-app-1')}/settings/servers/0/address',
-                    'host': 'app.example',
-                    'port': 1082,
-                    'physical': true,
-                    'addresses': <String>[],
-                    'domainStrategy': 'AsIs',
+                    ...endpoint,
+                    if (endpoint['addressPath'] == entryPath) 'host': host,
                   },
                 for (final (index, host) in resolvers.indexed)
                   {
@@ -385,6 +410,9 @@ final class _ReserveGroup {
                     'addresses': [host],
                     'domainStrategy': 'AsIs',
                     'role': 'xdnsResolver',
+                    'outboundTag': 'elarni-failover-b',
+                    'ownerKind': 'recovery',
+                    'optional': true,
                   },
               ],
             };
@@ -416,6 +444,7 @@ final class _ReserveGroup {
             final method = request['method'] as String;
             final payload = catalogMap(request['payload'] as Map? ?? const {});
             methods.add(method);
+            if (method == 'reserveProbeStart') await permitReply;
             switch (method) {
               case 'profileHostMappings':
                 return ok({'edge-a.example': ?mapping});
@@ -449,10 +478,15 @@ final class _ReserveGroup {
                   socks = null;
                 }
                 return [
-                  reply ?? ok({'adapter': 'elarni-tun'}),
+                  reply ?? ok({'adapter': 'elarni-tun', 'session': ?session}),
                   if (reply == null && switchEvent != null)
                     jsonEncode(switchEvent),
                 ].join('\n');
+              case 'reserveProbeStart':
+                reserved.add(payload);
+                return ok({'permitId': 'permit-${reserved.length}'});
+              case 'releaseProbeStart':
+                released.add(payload);
               // A running local proxy core answers no restore.
               case 'restoreFailover':
                 restores.add(payload);
@@ -465,8 +499,13 @@ final class _ReserveGroup {
                 if (payload['trace'] == true) tracePayload = payload;
                 return await ping?.call() ?? ok({'delay': 5});
             }
-            return ok(<String, Object?>{});
+            return ok({
+              if (const {'runVPN', 'runXrayFromJson'}.contains(method))
+                'session': ?session,
+            });
           },
+          oneAtATime: tun,
+          flushing: () => flushing?.call(),
           closeAfter: (request) => !{
             'runVPN',
             'reloadVPN',
@@ -474,6 +513,8 @@ final class _ReserveGroup {
             'stopVPN',
             'runXrayFromJson',
             'restoreFailover',
+            'reserveProbeStart',
+            'releaseProbeStart',
           }.contains(request['method']),
         );
         return process;
@@ -655,18 +696,7 @@ final class _Failover {
           };
         }
         if (operation == 'profileEndpoints') {
-          return {
-            'endpoints': [
-              {
-                'addressPath': '/outbounds/0/settings/servers/0/address',
-                'host': 'edge-a.example',
-                'port': 1080,
-                'physical': true,
-                'addresses': <String>[],
-                'domainStrategy': 'AsIs',
-              },
-            ],
-          };
+          return liveDomain(operation, payload);
         }
         if (operation == 'digests') {
           final ids = (payload['nodeIds'] as List).cast<String>();
@@ -2025,6 +2055,7 @@ void main() {
       expect(reload['restoreToken'], 'token-2');
       expect(group.prepared.last['resolved'], {
         _ReserveGroup.entryPath: '192.0.2.20',
+        '/outbounds/1/settings/servers/0/address': '127.0.0.1',
       });
     },
   );
@@ -2811,6 +2842,7 @@ void main() {
           }
           if (operation == 'prepareConfig')
             return {'config': payload['config']};
+          if (operation == 'refused') return {'nodeIds': <String>[]};
           throw StateError('unexpected domain op: $operation');
         },
         startProcess: (_) async {
@@ -3090,6 +3122,32 @@ void main() {
     },
   );
 
+  test('a Disconnect while a check still writes its request ends the core', () async {
+    final group = _ReserveGroup(tun: false)
+      ..session = 'core-1'
+      ..exitGrace = const Duration(seconds: 20);
+    await group.open();
+    await group.proxy.request('connect');
+    final written = Completer<void>();
+    group.flushing = () => written.future;
+    int asked() => group.methods.where((m) => m == 'reserveProbeStart').length;
+    final before = asked();
+    final check = group.proxy.control
+        .pingNode(
+          'node-b', protocol: 'proxy', method: 'GET', mode: 'default',
+          timeout: 5, url: 'https://127.0.0.1:9/204',
+        )
+        .then<void>((_) {}, onError: (Object _) {});
+    await group.until(() => asked() > before);
+    final disconnect = group.proxy.request('disconnect');
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    written.complete();
+    group.flushing = null;
+    await disconnect;
+    await check;
+    expect((await group.proxy.request('state'))['state'], 'disconnected');
+  }, timeout: const Timeout(Duration(seconds: 15)));
+
   // Kill switch off, the tunnel's helper starts the other server's core over
   // the device it holds (switchVPN), so no app traffic leaves past the tunnel
   // (plan 4b). Both servers compile to the same config here: the change of
@@ -3102,6 +3160,7 @@ void main() {
       bool reserve = false,
       bool perApp = false,
       bool third = false,
+      Duration? exitGrace,
       void Function(_ReserveGroup)? setup,
     }) async {
       final group = _ReserveGroup(reserve: reserve, block: block)
@@ -3109,6 +3168,7 @@ void main() {
         ..pool = pool
         ..perApp = perApp
         ..third = third;
+      if (exitGrace != null) group.exitGrace = exitGrace;
       await group.open();
       setup?.call(group);
       await group.proxy.request('connect');
@@ -3175,6 +3235,87 @@ void main() {
         (await group.proxy.request('runtimeMetrics'))['counters'],
         {'uplinkBytes': 42},
       );
+    });
+
+    test('a check of another server asks the core the switch started, not the old one', () async {
+      final group = await connected(setup: (group) => group.session = 'core-1');
+      Future<void> check(String id) => group.proxy.control.pingNode(
+        id, protocol: 'proxy', method: 'GET', mode: 'default',
+        timeout: 5, url: 'https://127.0.0.1:9/204',
+      );
+      List<Object?> sessions(List<CatalogMap> asked) =>
+          [for (final payload in asked) payload['session']];
+      await check('node-b');
+      group.session = 'core-2';
+      await pick(group, 'node-b');
+      expect((group.switches.length, group.started.length), (1, 1));
+      await check('node-a');
+      final asked = group.reserved.where((payload) => payload['priority'] == 'normal').toList();
+      expect(sessions(asked), ['core-1', 'core-2']);
+      expect(sessions(group.released), sessions(group.reserved));
+    });
+
+    // The helper is elevated: another one is another prompt.
+    test('a check that waits for its start does not cost the tunnel its helper', () async {
+      TunnelSettings settings(_ReserveGroup group) => TunnelSettings.fromMap(
+        catalogMap(group.committed['settings']! as Map),
+      );
+      for (final (name, change, commands) in <
+        (String, Future<void> Function(_ReserveGroup), (int, int, int))
+      >[
+        ('server', (group) => pick(group, 'node-b'), (1, 0, 0)),
+        (
+          'per-app rules',
+          (group) => group.proxy.control.updateTunnelSettings(
+            settings(group).copyWith(
+              perAppMode: 'bypass',
+              perAppProcesses: ['fixture-app'],
+            ),
+          ),
+          (0, 1, 0),
+        ),
+        (
+          'restart',
+          (group) => group.proxy.control.updateTunnelSettings(
+            settings(group).copyWith(
+              resolveServer: !settings(group).resolveServer,
+            ),
+          ),
+          (0, 0, 1),
+        ),
+      ]) {
+        final permit = Completer<void>();
+        final group = await connected(
+          exitGrace: const Duration(seconds: 20),
+          setup: (group) => group
+            ..session = 'core-1'
+            ..permitReply = permit.future
+            // As on Windows, the flush ends after the answer.
+            ..flushing = () => group.methods.last == 'reserveProbeStart'
+                ? permit.future.then(
+                    (_) => Future<void>.delayed(
+                      const Duration(milliseconds: 20),
+                    ),
+                  )
+                : null,
+        );
+        var exited = false;
+        unawaited(group.core!.exitCode.then((_) => exited = true));
+        // The app's own check of the new connection.
+        await group.until(() => group.methods.contains('reserveProbeStart'));
+        expect(group.methods, contains('reserveProbeStart'), reason: name);
+        final changed = change(group);
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        permit.complete();
+        await changed;
+        expect(
+          (group.switches.length, group.reloads.length, group.stops.length),
+          commands,
+          reason: name,
+        );
+        expect(exited, isFalse, reason: name);
+        expect(await state(group), 'connected', reason: name);
+      }
     });
 
     test('stops and starts when the tunnel cannot take the other server', () async {

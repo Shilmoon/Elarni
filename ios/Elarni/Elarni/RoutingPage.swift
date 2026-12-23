@@ -16,23 +16,42 @@ struct RoutingView: View {
   @State private var routes = false
   @State private var deleting = false
   @State private var resetting = false
-  @State private var share: SharedText?
+  @State private var exportTarget: ExportTarget?
+  @State private var repairSnapshot: PolicyEditingSnapshot?
   @State private var showHosts = false
   /// New profile's name is being asked.
   @State private var creating = false
   /// Set by Duplicate: the profile it adds is the one to look at.
   @State private var expectingNew = false
-  /// While the saved kill switch is Strict, the warning that what goes Direct is dropped.
-  @State private var strictWarning: String?
+  /// While the saved kill switch is Strict or Standard, the Direct-traffic warning from Rust `directSources`.
+  @State private var directWarning: (mode: IOSTunnelSettings.KillSwitch, text: String)?
 
   /// The answer for a checked text, kept while the next one is worked out.
-  struct CheckState: Equatable { let text: String; let outcome: RoutingCheckOutcome? }
+  struct CheckState: Equatable { let text: String; let outcome: PolicyCheckOutcome? }
   struct CheckKey: Equatable {
     let text: String
-    let profile: String?
-    let files: RoutingFiles
+    let overviewKey: RoutingExplainCache.PolicyKey?
+    let overviewUnavailable: Bool
     let routes: RoutingNetworkRoutes
-    let overview: RoutingOverviewData?
+    let overview: PolicyOverviewData?
+  }
+
+  /// Determines how Check a site reacts to the current overview state; `.unsupportedVersion`
+  /// fails closed to `.unavailable` instead of falling back to a `nil` (empty/Default Proxy) profile.
+  enum CheckProfileDecision: Equatable {
+    case wait
+    case unavailable
+    case check(profileID: String?)
+  }
+
+  static func resolveCheckProfile(activeProfileID: String?, overviewState: PolicyOverviewState?) -> CheckProfileDecision {
+    guard let activeProfileID else { return .check(profileID: nil) }
+    switch overviewState {
+    case .loading: return .wait
+    case .unsupportedVersion: return .unavailable
+    case .invalid: return .check(profileID: nil)
+    case .ready, .failed, nil: return .check(profileID: activeProfileID)
+    }
   }
 
   // MARK: What the page shows
@@ -50,25 +69,39 @@ struct RoutingView: View {
   private var serverCarriesUdp: Bool { model.selected?.protocolName.uppercased() != "HTTP" }
   /// Full Xray configurations with their own routing graph delegate Proxy outcomes to the server config.
   private var serverRouting: Bool { model.selected?.serverRouting == true }
-  private var overviewKey: RoutingExplainCache.OverviewKey? {
-    active.map { .init(profile: $0.json, files: $0.explainFiles, udp: serverCarriesUdp) }
+  private var overviewKey: RoutingExplainCache.PolicyKey? {
+    active.map { model.policyOverviewCacheKey(profile: $0, isViewedOnly: viewing) }
   }
-  private var overviewState: RoutingOverviewState? {
+  private var overviewState: PolicyOverviewState? {
     guard let overviewKey else { return nil }
-    return cache.overview(overviewKey) ?? .loading
+    return cache.policyOverview(overviewKey) ?? .loading
   }
-  private var rules: RoutingOverviewData? { overviewState?.data }
+  private var rules: PolicyOverviewData? { overviewState?.data }
+  private var liveGroups: [PolicyLiveSnapshot.Group] {
+    guard model.vpn.connected, !viewing else { return [] }
+    return model.activeLivePolicyGroups(forProfileID: active?.id)
+  }
   private var networkRoutes: RoutingNetworkRoutes { RoutingNetworkRoutes(model.settings) }
   private var trimmed: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
-  private var outcome: RoutingCheckOutcome? { trimmed.isEmpty ? nil : check?.outcome }
+  private var outcome: PolicyCheckOutcome? { trimmed.isEmpty ? nil : check?.outcome }
   private var stopStep: Int? { outcome?.step }
-  private var fallback: RuleAction { rules?.proxyFallback == false ? .direct : .proxy }
+  private var fallbackTarget: PolicyExplainTarget {
+    rules?.fallback ?? .proxy(defaultProxyKind: serverRouting ? "providerProfile" : "node",
+                              label: model.selected?.name, sourceLabel: model.selectedSubscription?.name)
+  }
 
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 12) {
         if model.routingProfiles.isEmpty { emptyState } else { profileSection }
-        if model.settings.killSwitch == .strict, let strictWarning { strictNote(strictWarning) }
+        if model.usingPreviousConfig || model.runningSnapshotDiverged { previousConfigNote }
+        if model.isLivePolicyUnknown && model.hasActiveLivePolicyContext { liveUnknownNote }
+        if model.policyRepairSummary.hasRepairs { repairNote(model.policyRepairSummary) }
+        if let directWarning {
+          if directWarning.mode == .strict { strictNote(directWarning.text) }
+          else { standardDirectNote(directWarning.text) }
+        }
+        if !liveGroups.isEmpty { liveGroupsSection }
         answer
         networkStep
         rulesStep
@@ -89,14 +122,23 @@ struct RoutingView: View {
     .navigationDestination(item: $details) { RoutingDetailView(profileID: $0) }
     .navigationDestination(isPresented: $routes) { ConnectionEditor(kind: .routes, initial: model.settings, inline: true) }
     .navigationDestination(item: $editing) { target in
-      RoutingEditor(profile: target.profileID.flatMap { id in model.routingProfiles.first { $0.id == id } }, initialSection: target.section)
+      RoutingEditor(
+        profile: target.profileID.flatMap { id in target.snapshot?.profile(id: id) ?? model.routingProfiles.first { $0.id == id } },
+        initialSection: target.section,
+        initialSnapshot: target.snapshot
+      )
     }
     .sheet(item: $sheet) { sheet in
       switch sheet.kind {
-      case .json(let profile): RoutingJSONEditor(profile: profile)
+      case .json(let profile, let snap): RoutingJSONEditor(profile: profile, initialSnapshot: snap)
       }
     }
-    .sheet(item: $share) { ShareView(item: $0) }
+    .sheet(item: $exportTarget) { target in
+      RoutingExportSheet(profileID: target.profileID, profileName: target.name)
+    }
+    .sheet(isPresented: Binding(get: { repairSnapshot != nil }, set: { if !$0 { repairSnapshot = nil } })) {
+      if let snap = repairSnapshot { PolicyRepairSheet(snapshot: snap) }
+    }
     .sheet(isPresented: $editingCustomDNS) {
       NavigationStack { RoutingEditor(customDNS: RoutingDomainDecoder.customDNSFields(model.settings.customDNS)) }
     }
@@ -105,16 +147,32 @@ struct RoutingView: View {
     }
     .confirmationDialog("Replace your edits with the provider’s version?", isPresented: $resetting, titleVisibility: .visible, presenting: shown) { profile in
       Button("Reset edits", role: .destructive) { model.launch { try await model.editRouting { _ = try $0.reset(id: profile.id) } } }
+    } message: { profile in
+      if let preview = model.resetPreview(profileID: profile.id), preview.hasPolicy,
+         preview.removedCustomRules > 0 || preview.removedManagedBindings > 0 {
+        Text("Resets to the provider’s version and removes \(preview.removedCustomRules) custom rules and \(preview.removedManagedBindings) downloaded list bindings.")
+      } else {
+        Text("Your edits to this profile will be replaced with the provider’s version.")
+      }
     }
-    .task(id: overviewKey) { if let overviewKey { await cache.load(overviewKey) } }
-    // Asked again when the saved settings, the selected server or the routing changes.
+    .task(id: overviewKey) {
+      if let overviewKey, let active {
+        await cache.loadPolicy(overviewKey, profileJSON: active.json) {
+          try model.policyOverviewPayload(profile: active, isViewedOnly: viewing)
+        }
+      }
+    }
+    // Asked again when the saved settings, selected server, routing, or live group selection changes.
     .task(id: model.directSourcesKey()) {
-      guard model.settings.killSwitch == .strict else { strictWarning = nil; return }
+      guard model.settings.killSwitch == .strict || model.settings.killSwitch == .standard else {
+        directWarning = nil; return
+      }
       let sources = await model.directSources()
-      if !Task.isCancelled { strictWarning = model.settings.strictDirectWarning(sources) }
+      if !Task.isCancelled { directWarning = model.settings.directWarning(sources) }
     }
     .task(id: model.routingProfiles.map(\.json)) { await cache.loadCounts(model.routingProfiles.map(\.json)) }
-    .task(id: CheckKey(text: trimmed, profile: overviewState == .invalid ? nil : active?.json, files: active?.explainFiles ?? RoutingFiles(),
+    .task(id: CheckKey(text: trimmed, overviewKey: overviewState == .invalid ? nil : overviewKey,
+                       overviewUnavailable: overviewState == .unsupportedVersion,
                        routes: networkRoutes, overview: rules)) { await runCheck() }
     // A profile copied here is the one to look at; a new one and an import pick their own (IOSAppModel).
     .onChange(of: model.routingProfiles.map(\.id)) { old, new in
@@ -129,18 +187,33 @@ struct RoutingView: View {
   private func runCheck() async {
     let text = trimmed
     guard !text.isEmpty else { check = nil; return }
+    let profileDecision = Self.resolveCheckProfile(activeProfileID: active?.id, overviewState: overviewState)
+    if case .unavailable = profileDecision {
+      // Unsupported overview schema must fail closed to Unavailable and clear stale check results
+      // instead of falling back to a nil profile (which would return a misleading Default Proxy answer).
+      check = CheckState(text: text, outcome: nil)
+      return
+    }
     if RoutingCheckOutcome.isWord(text) {
-      check = CheckState(text: text, outcome: rules.flatMap { RoutingCheckOutcome.namedRule(text, in: $0) }.map { .named($0) } ?? .nothingNamed(text))
+      check = CheckState(text: text, outcome: rules.flatMap { PolicyCheckOutcome.namedRule(text, in: $0) }.map { .named($0) } ?? .nothingNamed(text))
       return
     }
     // A pause while typing, so each keystroke does not read the lists again.
     try? await Task.sleep(for: .milliseconds(150))
     guard !Task.isCancelled else { return }
     // While the overview loads the check waits: it answers for the profile on the page.
-    if active != nil, overviewState == .loading { return }
-    let profile = overviewState == .invalid ? nil : active?.json
+    let currentDecision = Self.resolveCheckProfile(activeProfileID: active?.id, overviewState: overviewState)
+    let profileForCheck: RoutingProfile?
+    switch currentDecision {
+    case .wait: return
+    case .unavailable:
+      check = CheckState(text: text, outcome: nil)
+      return
+    case .check(let id):
+      profileForCheck = id == nil ? nil : active
+    }
     do {
-      let data = try await RoutingExplain.check(profile: profile, files: active?.explainFiles ?? RoutingFiles(), target: text, routes: networkRoutes)
+      let data = try await model.checkPolicyRoute(profile: profileForCheck, isViewedOnly: viewing, target: text, routes: networkRoutes)
       check = CheckState(text: text, outcome: .site(data))
     } catch is CancellationError {
     } catch {
@@ -148,11 +221,25 @@ struct RoutingView: View {
     }
   }
 
-  /// How a rule reads in the answer: a downloaded list by its host, else as its chip shows it.
-  private func ruleName(_ rule: String) -> String {
-    if rule.lowercased().hasPrefix("http://") || rule.lowercased().hasPrefix("https://") { return RoutingWords.managedList(rule) }
-    for group in rules?.groups ?? [] { if let found = group.rules.first(where: { $0.text == rule }) { return RoutingWords.name(found) } }
-    return rule
+  /// How a matched rule reads in the answer: a downloaded list by its host, else as its chip shows it.
+  private func ruleName(_ hit: PolicyRuleHit) -> String {
+    if case .managed(_, let url, _) = hit.origin { return RoutingWords.managedList(url ?? hit.matcher) }
+    for rule in rules?.rules ?? [] where rule.id == hit.ruleId {
+      if let found = rule.matchers.first(where: { $0.field == hit.field && ($0.normalized == hit.normalizedMatcher || $0.text == hit.matcher) }) {
+        return RoutingWords.name(found.legacyView)
+      }
+    }
+    return hit.matcher
+  }
+
+  private func uncheckedName(_ entry: PolicyUncheckedEntry) -> String {
+    if case .managed(_, let url, _) = entry.origin { return RoutingWords.managedList(url ?? entry.matcher) }
+    for rule in rules?.rules ?? [] where rule.id == entry.ruleId {
+      if let found = rule.matchers.first(where: { $0.text == entry.matcher || $0.normalized == entry.matcher }) {
+        return RoutingWords.name(found.legacyView)
+      }
+    }
+    return entry.matcher
   }
 
   /// One answer: where the path stops, with one tag, then what may change it.
@@ -160,7 +247,7 @@ struct RoutingView: View {
     if !trimmed.isEmpty, let check {
       VStack(alignment: .leading, spacing: 4) {
         answerLine(check)
-        ForEach(notes(check), id: \.self) { Text($0).font(.footnote).foregroundStyle(AppPalette.secondary) }
+        ForEach(notes(check), id: \.self) { Text($0).font(.footnote).foregroundStyle(AppPalette.secondary).fixedSize(horizontal: false, vertical: true) }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(.horizontal, 12).padding(.vertical, 9)
@@ -168,42 +255,36 @@ struct RoutingView: View {
     }
   }
 
-  @ViewBuilder private func outcomeTag(_ action: RuleAction) -> some View {
-    if serverRouting && action == .proxy {
-      RoutingPill(text: String(localized: "By the server configuration’s rules"),
-                  colors: (background: AppPalette.field, foreground: AppPalette.text))
-    } else {
-      RuleTag(action: action)
-    }
-  }
-
   @ViewBuilder private func answerLine(_ check: CheckState) -> some View {
     switch check.outcome {
     case .named(let hit)?:
-      stops(2, tag: hit.action, ruleName(hit.rule) + ".", lead: String(localized: "Matching rule in step \(2):"))
-    case .nothingNamed(let word)?: Text("No rule has “\(word)” in its name.").font(.subheadline).accessibilityIdentifier("routing.check.answer")
+      stops(2, target: hit.target, ruleName(hit) + ".", lead: String(localized: "Matching rule in step \(2):"))
+    case .nothingNamed(let word)?:
+      Text("No rule has “\(word)” in its name.").font(.subheadline).accessibilityIdentifier("routing.check.answer")
     case .site(let data)?:
       if data.target == nil {
         Text("Enter a site name or an address.").font(.subheadline).foregroundStyle(AppPalette.secondary).accessibilityIdentifier("routing.check.answer")
       } else if data.outsideVpn {
-        stops(1, tag: nil, String(localized: "this address does not go into the VPN."))
+        stops(1, target: nil, String(localized: "this address does not go into the VPN."))
       } else if let hit = data.hit {
-        stops(2, tag: hit.action, String(localized: "by \(ruleName(hit.rule))") + ".", uncertain: data.uncertain)
+        let target = data.decision?.target ?? hit.target
+        stops(2, target: target, String(localized: "by \(ruleName(hit))") + ".", uncertain: data.uncertain)
       } else {
-        let action = data.action ?? fallback
-        let providerHandled = serverRouting && action == .proxy
-        stops(3, tag: action, providerHandled ? "" : String(localized: "no rule takes it."), uncertain: data.uncertain)
+        let target = data.decision?.target ?? fallbackTarget
+        let providerHandled: Bool = if case .proxy(let kind, _, _) = target { kind == "providerProfile" || serverRouting } else { false }
+        stops(3, target: target, providerHandled ? "" : String(localized: "no rule takes it."), uncertain: data.uncertain)
       }
-    case nil: Text("Unavailable").font(.subheadline).foregroundStyle(AppPalette.secondary).accessibilityIdentifier("routing.check.answer")
+    case nil:
+      Text("Unavailable").font(.subheadline).foregroundStyle(AppPalette.secondary).accessibilityIdentifier("routing.check.answer")
     }
   }
 
-  private func stops(_ step: Int, tag: RuleAction?, _ rest: String, uncertain: Bool = false, lead: String? = nil) -> some View {
+  private func stops(_ step: Int, target: PolicyExplainTarget?, _ rest: String, uncertain: Bool = false, lead: String? = nil) -> some View {
     FlowLayout(spacing: 5, lineSpacing: 4) {
       if let lead { Text(lead) }
       else if uncertain { Text("May stop at step \(step):") }
       else { Text("Stops at step \(step):") }
-      if let tag { outcomeTag(tag) }
+      if let target { PolicyTargetTag(target: target, serverRouting: serverRouting) }
       if !rest.isEmpty { Text(rest) }
     }
     .font(.subheadline)
@@ -211,23 +292,50 @@ struct RoutingView: View {
     .accessibilityIdentifier("routing.check.answer")
   }
 
-  /// What may change the answer: the address checked next, and lists not read.
+  /// What may change the answer: active/intended choice, blocked reason, overlaps, address checks, unread lists, and DNS evidence.
   private func notes(_ check: CheckState) -> [String] {
     switch check.outcome {
     case .named(let hit)?:
-      if let overlap = rules?.overlap(hit.action, hit.rule) {
-        return [overlap.never ? String(localized: "Earlier rules take all of it.") : String(localized: "Earlier rules take some of it.")]
+      if let overlap = rules?.overlap(ruleID: hit.ruleId, field: hit.field, normalized: hit.normalizedMatcher) {
+        return [RoutingWords.overlapDescription(overlap)]
       }
       return []
     case .nothingNamed?: return [String(localized: "Type a site to see where it goes.")]
     case .site(let data)?:
       var lines: [String] = []
+      if let decision = data.decision {
+        if decision.blocked, decision.target.ruleAction != .block {
+          lines.append(RoutingWords.blocked(decision.blockedReason))
+        } else if let actual = decision.actualChoice, case .groupMember = actual {
+          lines.append(String(localized: "Active server: \(RoutingWords.choiceLabel(actual))."))
+        } else if let intended = decision.intendedChoice, case .groupMember = intended {
+          lines.append(String(localized: "Selected server (preview): \(RoutingWords.choiceLabel(intended))."))
+        } else if decision.actualChoice == nil, decision.possibleChoices.count > 1,
+                  case .group = decision.target {
+          let names = decision.possibleChoices.map(RoutingWords.choiceLabel)
+          lines.append(String(localized: "Possible servers (preview): \(RoutingWords.join(names))."))
+        }
+      }
+      if !data.alsoMatch.isEmpty {
+        let alts = data.alsoMatch.prefix(2).map { alt -> String in
+          let dest = RoutingWords.targetLabel(alt.target)
+          switch alt.kind {
+          case "identicalTextDifferentTarget": return String(localized: "Also matches \(dest) (same matcher)")
+          case "duplicateSameTarget": return String(localized: "Also matches \(dest) (duplicate)")
+          default: return String(localized: "Also matches \(dest)")
+          }
+        }
+        lines.append(alts.joined(separator: "; ") + ".")
+      }
       if data.note == "addressNext" { lines.append(String(localized: "No site rule takes it, so Xray checks its address against the network rules next. Enter the address to check that.")) }
       if data.note == "addressFirst" { lines.append(String(localized: "Network rules above are checked against its address first. Enter the address to check them.")) }
-      if !data.unchecked.isEmpty { lines.append(String(localized: "Not checked, their contents are not read: \(data.unchecked.map(ruleName).joined(separator: ", "))")) }
-      // How the name is looked up, when the profile's DNS is in use.
-      if let dns = data.dns, dns.fixed != nil || (dnsFromProfile && !dns.resolvers.isEmpty) {
-        lines.append(RoutingWords.checkDNS(dns, rules?.dns, systemDNSUnavailable: model.settings.includeAllNetworks))
+      if !data.unchecked.isEmpty {
+        lines.append(String(localized: "Not checked, their contents are not read: \(data.unchecked.map(uncheckedName).joined(separator: ", "))"))
+      } else {
+        lines.append(contentsOf: RoutingWords.uncertaintyNotes(data.uncertaintyReasons))
+      }
+      if let dns = data.dns, dns.fixed != nil || (dnsFromProfile && (!dns.resolvers.isEmpty || dns.path == "blocked")) {
+        lines.append(contentsOf: RoutingWords.policyCheckDNS(dns, rules?.dns, systemDNSUnavailable: model.settings.includeAllNetworks))
       }
       return lines
     default: return []
@@ -410,6 +518,114 @@ struct RoutingView: View {
     .background(RoutingColors.failure.background, in: RoundedRectangle(cornerRadius: 12))
   }
 
+  /// Active vs pending revision divergence banner when the tunnel safely keeps a previous configuration.
+  private var previousConfigNote: some View {
+    let status = model.policyRepairStatus
+    return VStack(alignment: .leading, spacing: 6) {
+      Label(String(localized: "Using previous configuration"), systemImage: "clock.arrow.circlepath")
+        .font(.subheadline.weight(.semibold))
+      Text(status.hasRepairs
+           ? String(localized: "The tunnel keeps its previous configuration while \(status.affectedCount) policy items await review.")
+           : String(localized: "The running tunnel uses an earlier configuration than your latest saved changes."))
+        .font(.footnote).fixedSize(horizontal: false, vertical: true)
+      if status.hasRepairs {
+        Button {
+          repairSnapshot = model.policyEditingSnapshot()
+        } label: { Text("Repair routing").underline() }
+        .font(.subheadline).buttonStyle(.borderless).foregroundStyle(RoutingColors.caution.foreground)
+        .disabled(model.busy).accessibilityIdentifier("routing.previousConfig.repair")
+      }
+    }
+    .foregroundStyle(RoutingColors.caution.foreground)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.horizontal, 12).padding(.vertical, 9)
+    .background(RoutingColors.caution.background, in: RoundedRectangle(cornerRadius: 12))
+    .accessibilityElement(children: .contain).accessibilityIdentifier("routing.previousConfigBanner")
+  }
+
+  /// Fail-closed unknown live snapshot banner: disables live manual selection and check buttons.
+  private var liveUnknownNote: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Label(String(localized: "Live server group status unknown"), systemImage: "questionmark.circle.fill")
+        .font(.subheadline.weight(.semibold))
+      Text(model.livePolicy.error == "policy_runtime_unsupported"
+           ? String(localized: "The running tunnel returned an unsupported status version. Live group controls are disabled.")
+           : String(localized: "Live server group status could not be verified. Live selection and check controls are disabled."))
+        .font(.footnote).fixedSize(horizontal: false, vertical: true)
+      Button {
+        model.launch { await model.reconcileForegroundState() }
+      } label: { Text("Refresh status").underline() }
+      .font(.subheadline).buttonStyle(.borderless).foregroundStyle(RoutingColors.caution.foreground)
+      .disabled(model.busy).accessibilityIdentifier("routing.liveUnknown.refresh")
+    }
+    .foregroundStyle(RoutingColors.caution.foreground)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.horizontal, 12).padding(.vertical, 9)
+    .background(RoutingColors.caution.background, in: RoundedRectangle(cornerRadius: 12))
+    .accessibilityElement(children: .contain).accessibilityIdentifier("routing.liveUnknownBanner")
+  }
+
+  /// Standard kill switch lets Direct rules leave outside the VPN.
+  private func standardDirectNote(_ text: String) -> some View {
+    let colors = RoutingColors.tag(.direct)
+    return VStack(alignment: .leading, spacing: 4) {
+      Label(String(localized: "Standard kill switch"), systemImage: "info.circle.fill")
+        .font(.subheadline.weight(.semibold))
+      Text(text).font(.footnote).fixedSize(horizontal: false, vertical: true)
+    }
+    .foregroundStyle(colors.foreground)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.horizontal, 12).padding(.vertical, 9)
+    .background(colors.background, in: RoundedRectangle(cornerRadius: 12))
+    .accessibilityElement(children: .combine).accessibilityIdentifier("routing.standardDirectWarning")
+  }
+
+  /// Live policy group cards with manual switching (no reconnect) and on-demand automatic checks.
+  private var liveGroupsSection: some View {
+    let controlsEnabled = model.isPolicyGroupsEnabled && !model.isLivePolicyUnknown
+    return VStack(alignment: .leading, spacing: 8) {
+      Text("Active server groups").font(.footnote.weight(.semibold)).foregroundStyle(AppPalette.secondary)
+        .padding(.horizontal, 4)
+      ForEach(liveGroups) { group in
+        LivePolicyGroupCard(
+          group: group,
+          controlsEnabled: controlsEnabled,
+          busy: model.busy,
+          onSelectMember: { memberID in
+            model.launch { try await model.selectPolicyMemberFromUI(groupID: group.groupId, memberID: memberID) }
+          },
+          onCheckNow: {
+            model.launch { try await model.checkPolicyGroupFromUI(groupID: group.groupId) }
+          }
+        )
+      }
+    }
+    .accessibilityElement(children: .contain).accessibilityIdentifier("routing.liveGroups")
+  }
+
+  /// Static catalog repair banner for pending server identity changes, unavailable rules, or blocked/empty groups.
+  private func repairNote(_ summary: RoutingStore.PolicyRepairSummary) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Label(
+        String(localized: "Routing needs attention · \(summary.affectedCount) items"),
+        systemImage: "exclamationmark.triangle.fill"
+      )
+      .font(.subheadline.weight(.semibold))
+      Text("Traffic is blocked for affected targets until you confirm server changes or choose replacements.")
+        .font(.footnote).fixedSize(horizontal: false, vertical: true)
+      Button {
+        repairSnapshot = model.policyEditingSnapshot()
+      } label: { Text("Repair routing").underline() }
+      .font(.subheadline).buttonStyle(.borderless).foregroundStyle(RoutingColors.caution.foreground)
+      .disabled(model.busy).accessibilityIdentifier("routing.repair")
+    }
+    .foregroundStyle(RoutingColors.caution.foreground)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.horizontal, 12).padding(.vertical, 9)
+    .background(RoutingColors.caution.background, in: RoundedRectangle(cornerRadius: 12))
+    .accessibilityElement(children: .contain).accessibilityIdentifier("routing.repairBanner")
+  }
+
   /// Strict drops what goes Direct; Standard keeps Direct working.
   private func strictNote(_ text: String) -> some View {
     VStack(alignment: .leading, spacing: 6) {
@@ -502,7 +718,7 @@ struct RoutingView: View {
   private var rulesOpen: (() -> Void)? {
     // A profile that is off opens too: turning it on is not the only way to change it.
     guard let shown, !model.busy else { return nil }
-    return { editing = RoutingEditorTarget(profileID: shown.id, section: "rules") }
+    return { editing = RoutingEditorTarget(profileID: shown.id, section: "rules", snapshot: model.policyEditingSnapshot()) }
   }
 
   @ViewBuilder private var rulesContent: some View {
@@ -516,6 +732,7 @@ struct RoutingView: View {
       switch overviewState {
       case .ready(let overview)?: lanes(overview)
       case .invalid?: subtle(String(localized: "This profile can’t be read, so its rules aren’t shown.")).accessibilityIdentifier("routing.invalid")
+      case .unsupportedVersion?: subtle(String(localized: "This routing profile requires a newer version of Elarni.")).accessibilityIdentifier("routing.unsupportedVersion")
       case .failed?: subtle(String(localized: "Unavailable"))
       case .loading?, nil: ProgressView().frame(maxWidth: .infinity, alignment: .leading)
       }
@@ -526,35 +743,23 @@ struct RoutingView: View {
     Text(text).font(.footnote).foregroundStyle(AppPalette.secondary).fixedSize(horizontal: false, vertical: true)
   }
 
-  @ViewBuilder private func lanes(_ overview: RoutingOverviewData) -> some View {
-    let marked = stopStep == 2 ? outcome?.marked : nil
-    let tagWidth = RuleTag.width(overview.groups.map(\.action) + overview.managed.map(\.action))
-    if overview.groups.isEmpty && overview.managed.isEmpty {
+  @ViewBuilder private func lanes(_ overview: PolicyOverviewData) -> some View {
+    let marked = stopStep == 2 ? outcome?.markedHit : nil
+    let builtinActions = overview.rules.compactMap { $0.target.ruleAction }
+    let tagWidth = RuleTag.width(builtinActions.isEmpty ? RuleAction.allCases : builtinActions)
+    if overview.rules.isEmpty {
       subtle(String(localized: "No rules: every connection goes on to step \(3)."))
     }
-    ForEach(Array(overview.groups.enumerated()), id: \.offset) { index, group in
+    ForEach(Array(overview.rules.enumerated()), id: \.element.id) { index, rule in
       if index > 0 { Divider() }
-      RuleLane(action: group.action, chips: RuleChips.chips(group, overview: overview), tagWidth: tagWidth,
-               ring: marked?.action == group.action ? marked?.rule : nil,
-               dim: marked != nil && marked?.action != group.action)
-    }
-    let runs = managedRuns(overview.managed)
-    if !runs.isEmpty {
-      if !overview.groups.isEmpty { Divider() }
-      Text("Downloaded lists — checked after the rules above, in this order").font(.caption.weight(.semibold)).foregroundStyle(AppPalette.secondary)
-      ForEach(Array(runs.enumerated()), id: \.offset) { _, run in
-        let ringed = marked.flatMap { mark in run.urls.contains(mark.rule) && mark.action == run.action ? mark.rule : nil }
-        HStack(alignment: .top, spacing: 8) {
-          RuleTag(action: run.action).frame(width: tagWidth, alignment: .leading).padding(.top, 2)
-          FlowLayout(spacing: 5, lineSpacing: 5) {
-            ForEach(run.urls, id: \.self) { url in
-              RuleChipView(chip: RuleChip(rule: url, name: RoutingWords.managedList(url), detail: nil, overlap: nil),
-                           ring: url == ringed, dim: ringed != nil && url != ringed)
-            }
-          }
-        }
-        .opacity(marked != nil && ringed == nil ? routingDimmed : 1)
-      }
+      PolicyRuleLane(
+        rule: rule,
+        chips: RuleChips.policyChips(rule, overview: overview),
+        tagWidth: tagWidth,
+        markedHit: marked,
+        dim: marked != nil && marked?.ruleId != rule.id,
+        serverRouting: serverRouting
+      )
     }
     // How a name meets the network lists matters only when there are any.
     if let note = overview.networkNote {
@@ -563,21 +768,11 @@ struct RoutingView: View {
     }
   }
 
-  /// Runs of downloaded lists that go the same way, in the profile's order.
-  private func managedRuns(_ managed: [ManagedListView]) -> [(action: RuleAction, urls: [String])] {
-    var runs: [(action: RuleAction, urls: [String])] = []
-    for list in managed {
-      if let last = runs.indices.last, runs[last].action == list.action { runs[last].urls.append(list.url) }
-      else { runs.append((list.action, [list.url])) }
-    }
-    return runs
-  }
-
   private var otherStep: some View {
     RoutingStep(number: 3, title: String(localized: "Everything else"), stop: stopStep == 3,
                 dim: (stopStep != nil && stopStep != 3) || (stopStep == nil && profileInactive),
                 identifier: "routing.step.other") {
-      outcomeTag(fallback)
+      PolicyTargetTag(target: fallbackTarget, serverRouting: serverRouting)
     } content: {
       EmptyView()
     }
@@ -588,7 +783,7 @@ struct RoutingView: View {
   private var dnsFromProfile: Bool { !["default", "custom"].contains(model.settings.profileDNSMode) }
 
   private var dnsCard: some View {
-    let open: (() -> Void)? = if let active, dnsFromProfile, !model.busy { { editing = RoutingEditorTarget(profileID: active.id, section: "dns") } } else { nil }
+    let open: (() -> Void)? = if let active, dnsFromProfile, !model.busy { { editing = RoutingEditorTarget(profileID: active.id, section: "dns", snapshot: model.policyEditingSnapshot()) } } else { nil }
     return VStack(alignment: .leading, spacing: 8) {
       Group {
         if let open {
@@ -605,7 +800,7 @@ struct RoutingView: View {
       // which is the app's, apart from any profile.
       HStack(spacing: 8) {
         if let shown, dnsFromProfile {
-          Button("Edit profile DNS") { editing = RoutingEditorTarget(profileID: shown.id, section: "dns") }
+          Button("Edit profile DNS") { editing = RoutingEditorTarget(profileID: shown.id, section: "dns", snapshot: model.policyEditingSnapshot()) }
             .accessibilityIdentifier("routing.dns.editProfile")
         }
         Button("Custom DNS") { editingCustomDNS = true }.accessibilityIdentifier("routing.dns.custom")
@@ -644,13 +839,13 @@ struct RoutingView: View {
     }
   }
 
-  @ViewBuilder private func dnsRows(_ overview: RoutingOverviewData) -> some View {
+  @ViewBuilder private func dnsRows(_ overview: PolicyOverviewData) -> some View {
     let dns = overview.dns
     if let system = dns.system {
       dnsRow(String(localized: "System DNS")) {
         Text(RoutingWords.join(system.names)).lineLimit(2)
         Group {
-          if model.settings.includeAllNetworks {
+          if dns.systemDisabledByStrict || model.settings.includeAllNetworks {
             Text("The Strict kill switch keeps lookups off your network: until you choose Standard or Off, these names go to the resolvers below. The list stays saved.")
           } else {
             Text("Only these domains · DNS goes directly to your network")
@@ -658,18 +853,39 @@ struct RoutingView: View {
         }.font(.caption).foregroundStyle(AppPalette.secondary)
       }
       .accessibilityElement(children: .combine).accessibilityIdentifier("routing.dns.system")
+    } else if dns.systemDisabledByStrict {
+      dnsRow(String(localized: "System DNS")) {
+        Text("The Strict kill switch keeps lookups off your network: until you choose Standard or Off, these names go to the resolvers below. The list stays saved.")
+          .font(.caption).foregroundStyle(AppPalette.secondary)
+      }
+      .accessibilityElement(children: .combine).accessibilityIdentifier("routing.dns.system")
+    }
+    if !dns.systemSuppressed.isEmpty {
+      dnsRow(String(localized: "Protected DNS")) {
+        Text("System DNS suppressed for protected domains: \(RoutingWords.join(dns.systemSuppressed.map(\.domain))).")
+          .font(.caption).foregroundStyle(RoutingColors.caution.foreground)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      .accessibilityIdentifier("routing.dns.suppressed")
     }
     dnsRow(String(localized: "Lookups")) {
       ForEach(Array(dns.resolvers.enumerated()), id: \.offset) { index, resolver in
         HStack(spacing: 6) {
-          Text(verbatim: resolver.type == "DoH" ? "\(resolver.host.isEmpty ? resolver.address : resolver.host) · DoH" : "\(resolver.address) · UDP")
+          let kindText = resolver.type == "DoH" ? "DoH" : resolver.type == "Tcp" ? "TCP" : "UDP"
+          Text(verbatim: resolver.type == "DoH" ? "\(resolver.host.isEmpty ? resolver.address : resolver.host) · \(kindText)" : "\(resolver.address) · \(kindText)")
             .lineLimit(1).truncationMode(.middle)
-          if let route = resolver.route { RuleTag(action: route, compact: true) }
+          if let route = resolver.route { PolicyTargetTag(target: route, compact: true) }
         }
-        if let caption = RoutingWords.resolverCaption(dns.resolvers, index) {
+        if let caption = RoutingWords.policyResolverCaption(dns.resolvers, index) {
           Text(caption).font(.caption).foregroundStyle(AppPalette.secondary).accessibilityIdentifier("routing.dns.caption.\(index)")
         }
       }
+    }
+    if overview.warnings.contains(where: { $0.code == "policy_dns_conflict" }) {
+      Text("DNS conflict: TCP-only target requires a TCP or DoH resolver.")
+        .font(.caption).foregroundStyle(AppPalette.danger)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityIdentifier("routing.dns.conflict")
     }
     if !dns.hosts.isEmpty {
       dnsRow(String(localized: "Fixed addresses")) {
@@ -702,11 +918,19 @@ struct RoutingView: View {
     ToolbarItem(placement: .topBarTrailing) {
       Menu {
         if let shown {
-          Button("Edit routing and DNS", systemImage: "slider.horizontal.3") { editing = RoutingEditorTarget(profileID: shown.id, section: "rules") }
-          Button("Edit JSON", systemImage: "curlybraces") { sheet = RoutingSheet(kind: .json(shown)) }
+          Button("Edit routing and DNS", systemImage: "slider.horizontal.3") {
+            editing = RoutingEditorTarget(profileID: shown.id, section: "rules", snapshot: model.policyEditingSnapshot())
+          }
+          Button("Edit JSON", systemImage: "curlybraces") {
+            let snap = model.policyEditingSnapshot()
+            let resolved = snap.profile(id: shown.id) ?? shown
+            sheet = RoutingSheet(kind: .json(resolved, snap))
+          }
           Button("Profile details", systemImage: "info.circle") { details = shown.id }
           Divider()
-          Button("Share routing profile", systemImage: "square.and.arrow.up") { share = SharedText(title: shown.name, text: shown.json) }
+          Button("Share routing profile", systemImage: "square.and.arrow.up") {
+            exportTarget = ExportTarget(profileID: shown.id, name: shown.name)
+          }
           Button("Duplicate", systemImage: "doc.on.doc") {
             expectingNew = true
             model.launch { try await model.editRouting { _ = try $0.duplicate(id: shown.id) } }
@@ -759,16 +983,31 @@ extension View {
   func newRoutingProfileAlert(isPresented: Binding<Bool>) -> some View { modifier(NewRoutingProfileAlert(isPresented: isPresented)) }
 }
 
-/// The rules editor the Routing tab pushes: a profile opened on a tab.
+/// The rules editor the Routing tab pushes: a profile, or a new one, opened on a tab from one snapshot.
 struct RoutingEditorTarget: Identifiable, Hashable {
   let profileID: String?
   let section: String
+  let snapshot: PolicyEditingSnapshot?
   let id = UUID()
+  init(profileID: String?, section: String, snapshot: PolicyEditingSnapshot? = nil) {
+    self.profileID = profileID
+    self.section = section
+    self.snapshot = snapshot
+  }
+  static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+  func hash(into hasher: inout Hasher) { hasher.combine(id) }
+}
+
+/// Safe portable export sheet target.
+struct ExportTarget: Identifiable {
+  let id = UUID()
+  let profileID: String
+  let name: String
 }
 
 /// A sheet the Routing tab opens.
 struct RoutingSheet: Identifiable {
-  enum Kind { case json(RoutingProfile) }
+  enum Kind { case json(RoutingProfile, PolicyEditingSnapshot) }
   let id = UUID()
   let kind: Kind
 }

@@ -17,23 +17,87 @@ import (
 
 // Manager is to manage all outbound handlers.
 type Manager struct {
+	// Elarni: serializes lifecycle mutations (AddHandler, RemoveHandler, Close) with their
+	// post-unlock notifyHandlerChange() calls so concurrent RemoveHandler + AddHandler cannot
+	// overtake each other's reconciliation and suppress F5 generation updates.
+	// Lock order: mutateMu -> access (released before notifyHandlerChange) -> router.mu -> access.RLock;
+	// listenersMu is an isolated leaf lock never held across callbacks or other locks.
+	mutateMu sync.Mutex
+
 	access           sync.RWMutex
 	defaultHandler   outbound.Handler
 	taggedHandler    map[string]outbound.Handler
 	untaggedHandlers []outbound.Handler
 	running          bool
+	// Elarni: strictly monotonic per-tag incarnation assigned on AddHandler and cleared on
+	// RemoveHandler/Close under m.access so policy availability reconciliation always detects
+	// handler replacements and remove/re-add cycles.
+	nextIncarnation uint64
+	tagIncarnations map[string]uint64
 	// Elarni: Select reads the cache outside the lock that AddHandler and RemoveHandler replace
 	// it under, for every connection a balancer routes.
 	tagsCache atomic.Pointer[sync.Map]
+	// Elarni: listeners notified strictly outside m.access after AddHandler, RemoveHandler, or Close.
+	listenersMu  sync.Mutex
+	nextListener uint64
+	listeners    map[uint64]func()
+}
+
+// AddHandlerChangeListener registers fn to be invoked after AddHandler, RemoveHandler, or Close
+// updates the manager's handlers (Elarni: automatic policy availability reconciliation). Callbacks
+// always run after m.access and m.listenersMu are released. The returned function unregisters fn.
+func (m *Manager) AddHandlerChangeListener(fn func()) func() {
+	if fn == nil {
+		return func() {}
+	}
+	m.listenersMu.Lock()
+	if m.listeners == nil {
+		m.listeners = make(map[uint64]func())
+	}
+	m.nextListener++
+	id := m.nextListener
+	m.listeners[id] = fn
+	m.listenersMu.Unlock()
+	return func() {
+		m.listenersMu.Lock()
+		delete(m.listeners, id)
+		m.listenersMu.Unlock()
+	}
+}
+
+func (m *Manager) notifyHandlerChange() {
+	m.listenersMu.Lock()
+	if len(m.listeners) == 0 {
+		m.listenersMu.Unlock()
+		return
+	}
+	fns := make([]func(), 0, len(m.listeners))
+	for _, fn := range m.listeners {
+		fns = append(fns, fn)
+	}
+	m.listenersMu.Unlock()
+	for _, fn := range fns {
+		fn()
+	}
 }
 
 // New creates a new Manager.
 func New(ctx context.Context, config *proxyman.OutboundConfig) (*Manager, error) {
 	m := &Manager{
-		taggedHandler: make(map[string]outbound.Handler),
+		taggedHandler:   make(map[string]outbound.Handler),
+		tagIncarnations: make(map[string]uint64),
 	}
 	m.tagsCache.Store(&sync.Map{})
 	return m, nil
+}
+
+// TagIncarnation returns the strictly monotonic incarnation assigned to the currently registered
+// handler for tag, or (0, false) when tag is absent (Elarni: policy availability reconciliation).
+func (m *Manager) TagIncarnation(tag string) (uint64, bool) {
+	m.access.RLock()
+	defer m.access.RUnlock()
+	inc, ok := m.tagIncarnations[tag]
+	return inc, ok
 }
 
 // Type implements common.HasType.
@@ -65,21 +129,30 @@ func (m *Manager) Start() error {
 
 // Close implements core.Feature
 func (m *Manager) Close() error {
-	m.access.Lock()
-	m.running = false
-	handlers := make([]outbound.Handler, 0, len(m.taggedHandler)+len(m.untaggedHandlers))
-	for _, h := range m.taggedHandler {
-		handlers = append(handlers, h)
-	}
-	handlers = append(handlers, m.untaggedHandlers...)
-	clear(m.taggedHandler)
-	m.untaggedHandlers = nil
-	m.defaultHandler = nil
-	m.tagsCache.Store(&sync.Map{})
-	m.access.Unlock()
+	var handlers []outbound.Handler
+	func() {
+		m.mutateMu.Lock()
+		defer m.mutateMu.Unlock()
 
-	// Close handlers outside m.access so workers shutting down (e.g. VLESS testpre with dialerProxy)
-	// cannot deadlock waiting on Manager.GetHandler's read lock.
+		m.access.Lock()
+		m.running = false
+		handlers = make([]outbound.Handler, 0, len(m.taggedHandler)+len(m.untaggedHandlers))
+		for _, h := range m.taggedHandler {
+			handlers = append(handlers, h)
+		}
+		handlers = append(handlers, m.untaggedHandlers...)
+		clear(m.taggedHandler)
+		clear(m.tagIncarnations)
+		m.untaggedHandlers = nil
+		m.defaultHandler = nil
+		m.tagsCache.Store(&sync.Map{})
+		m.access.Unlock()
+
+		m.notifyHandlerChange()
+	}()
+
+	// Close handlers outside m.mutateMu and m.access so workers shutting down (e.g. VLESS
+	// testpre with dialerProxy) cannot deadlock waiting on Manager.GetHandler or lifecycle mutations.
 	var errs []error
 	for _, h := range handlers {
 		errs = append(errs, h.Close())
@@ -111,30 +184,44 @@ func (m *Manager) GetHandler(tag string) outbound.Handler {
 
 // AddHandler implements outbound.Manager.
 func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) error {
-	m.access.Lock()
-	defer m.access.Unlock()
+	m.mutateMu.Lock()
+	defer m.mutateMu.Unlock()
 
-	m.tagsCache.Store(&sync.Map{})
+	added, err := func() (bool, error) {
+		m.access.Lock()
+		defer m.access.Unlock()
 
-	if m.defaultHandler == nil {
-		m.defaultHandler = handler
-	}
+		m.tagsCache.Store(&sync.Map{})
 
-	tag := handler.Tag()
-	if len(tag) > 0 {
-		if _, found := m.taggedHandler[tag]; found {
-			return errors.New("existing tag found: " + tag)
+		if m.defaultHandler == nil {
+			m.defaultHandler = handler
 		}
-		m.taggedHandler[tag] = handler
-	} else {
-		m.untaggedHandlers = append(m.untaggedHandlers, handler)
-	}
 
-	if m.running {
-		return handler.Start()
-	}
+		tag := handler.Tag()
+		if len(tag) > 0 {
+			if _, found := m.taggedHandler[tag]; found {
+				return false, errors.New("existing tag found: " + tag)
+			}
+			m.taggedHandler[tag] = handler
+			if m.tagIncarnations == nil {
+				m.tagIncarnations = make(map[string]uint64)
+			}
+			m.nextIncarnation++
+			m.tagIncarnations[tag] = m.nextIncarnation
+		} else {
+			m.untaggedHandlers = append(m.untaggedHandlers, handler)
+		}
 
-	return nil
+		if m.running {
+			return true, handler.Start()
+		}
+
+		return true, nil
+	}()
+	if added {
+		m.notifyHandlerChange()
+	}
+	return err
 }
 
 // RemoveHandler implements outbound.Manager.
@@ -142,23 +229,32 @@ func (m *Manager) RemoveHandler(ctx context.Context, tag string) error {
 	if tag == "" {
 		return common.ErrNoClue
 	}
-	m.access.Lock()
-	defer m.access.Unlock()
+	m.mutateMu.Lock()
+	defer m.mutateMu.Unlock()
 
-	m.tagsCache.Store(&sync.Map{})
+	func() {
+		m.access.Lock()
+		defer m.access.Unlock()
 
-	delete(m.taggedHandler, tag)
-	if m.defaultHandler != nil && m.defaultHandler.Tag() == tag {
-		m.defaultHandler = nil
-	}
+		m.tagsCache.Store(&sync.Map{})
 
+		delete(m.taggedHandler, tag)
+		delete(m.tagIncarnations, tag)
+		if m.defaultHandler != nil && m.defaultHandler.Tag() == tag {
+			m.defaultHandler = nil
+		}
+	}()
+	m.notifyHandlerChange()
 	return nil
 }
 
 // ReplaceHandlers puts handlers in place in one step (Elarni): each takes the place of the handler
 // of its tag, or is added where there is none, and starts as AddHandler's do. A connection routed
-// meanwhile finds the handlers before or all of these. It returns the handlers removed or replaced, which the
-// caller closes; with a handler without a tag nothing changes.
+// meanwhile finds the handlers before or all of these. It updates tagIncarnations under m.access
+// without calling notifyHandlerChange (callers invoke it from Router publish callbacks while
+// Router.mu is held, preserving mutateMu -> access -> router.mu lock order). It returns the
+// handlers removed or replaced, which the caller closes; with a handler without a tag nothing
+// changes.
 func (m *Manager) ReplaceHandlers(handlers []outbound.Handler, removed ...string) (replaced []outbound.Handler, err error) {
 	for _, handler := range handlers {
 		if handler.Tag() == "" {
@@ -177,15 +273,22 @@ func (m *Manager) ReplaceHandlers(handlers []outbound.Handler, removed ...string
 				m.defaultHandler = nil
 			}
 		}
+		delete(m.tagIncarnations, tag)
 	}
 	for _, handler := range handlers {
-		if old, found := m.taggedHandler[handler.Tag()]; found {
+		tag := handler.Tag()
+		if old, found := m.taggedHandler[tag]; found {
 			replaced = append(replaced, old)
 			if m.defaultHandler == old {
 				m.defaultHandler = handler
 			}
 		}
-		m.taggedHandler[handler.Tag()] = handler
+		m.taggedHandler[tag] = handler
+		if m.tagIncarnations == nil {
+			m.tagIncarnations = make(map[string]uint64)
+		}
+		m.nextIncarnation++
+		m.tagIncarnations[tag] = m.nextIncarnation
 		if m.defaultHandler == nil {
 			m.defaultHandler = handler
 		}

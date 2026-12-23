@@ -162,8 +162,9 @@ class AndroidUIE2E {
         ui.waitUntil(10_000) { !repo.state.value.loading }
         repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
         call("reject")
-        snapshot().sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
         snapshot().routes.forEach { call("deleteRouting", obj("id" to it.getString("id"))) }
+        snapshot().policyGroups.forEach { call("deletePolicyGroup", obj("id" to it.getString("id"))) }
+        snapshot().sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
         // Defaults hold no Custom DNS; a draft one test saved would outlive the merge.
         call("settings", obj("settings" to Settings.defaults().put("customDNS", JSONObject.NULL)))
         // Home remembers its closed groups; each test starts with all of them open.
@@ -3176,6 +3177,137 @@ class AndroidUIE2E {
         click("Server tests")
         click("HTTP method"); click("HEAD")
         ui.onNode(hasText("Expected response body") and hasClickAction()).performScrollTo().assertIsNotEnabled()
+    }
+    @Test fun policyEditingPickerGroupsUndoTalkBackAndRotation() {
+        if (!PolicyRouting.RELEASE_POLICY_GROUPS_ENABLED) return
+        fun node(tag: String) = ui.onNodeWithTag(tag)
+        fun has(tag: String) = ui.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
+        fun list() = ui.onNode(hasScrollToIndexAction() and hasAnyAncestor(hasTestTag("routing-editor")))
+        // Once idle: a Back sent before the frame that follows typing finds an editor that does not know of the edit yet.
+        fun back() = ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
+
+        call("import", obj("text" to "vless://00000000-0000-4000-8000-000000000011@198.51.100.1:443?encryption=none&security=tls&sni=a.example#Tokyo"))
+        val localId = snapshot().sources.single().string("id")
+        call("renameSource", obj("id" to localId, "name" to "Alpha"))
+        val chainedJson = obj(
+            "remarks" to "Chained hop",
+            "outbounds" to JSONArray(listOf(
+                obj("tag" to "proxy", "protocol" to "vless",
+                    "settings" to obj("vnext" to JSONArray(listOf(obj("address" to "198.51.100.9", "port" to 443,
+                        "users" to JSONArray(listOf(obj("id" to "00000000-0000-4000-8000-000000000019", "encryption" to "none"))))))),
+                    "streamSettings" to obj("security" to "tls", "sockopt" to obj("dialerProxy" to "hop"))),
+                obj("tag" to "hop", "protocol" to "socks",
+                    "settings" to obj("servers" to JSONArray(listOf(obj("address" to "198.51.100.8", "port" to 1080))))),
+            )),
+        ).toString()
+        call("import", obj("text" to chainedJson))
+        HTTPFixture().use { feed ->
+            feed.body = "vless://00000000-0000-4000-8000-000000000012@203.0.113.5:8443?encryption=none&security=tls&sni=b.example#Tokyo"
+            call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+        }
+        val remoteId = snapshot().sources.single { it.string("id") != localId }.string("id")
+        call("renameSource", obj("id" to remoteId, "name" to "Beta"))
+        val alphaTokyo = snapshot().source(localId).objects("nodes").first { it.string("name") == "Tokyo" }.string("id")
+        val chainedId = snapshot().source(localId).objects("nodes").first { it.string("name") == "Chained hop" }.string("id")
+        val betaTokyo = snapshot().source(remoteId).objects("nodes").single().string("id")
+        call("select", obj("id" to alphaTokyo))
+        call("saveRouting", obj("text" to obj(
+            "Name" to "Policy E2E", "RouteOrder" to "block-direct-proxy", "GlobalProxy" to "true",
+            "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8",
+        ).toString()))
+        val routeId = snapshot().routes.single().string("id")
+        call("assignRouting", obj("id" to localId, "routeId" to routeId))
+
+        // 1. Opening and dismissing a legacy v1 profile never materializes a local policy.
+        ui.onNode(hasText("Routing") and hasClickAction()).performClick()
+        ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("routing-step-rules"))
+        node("routing-step-rules").performClick()
+        ui.waitUntil(5000) { has("routing-editor") }
+        back(); ui.waitUntil(5000) { !has("routing-editor") }
+        assertNull("Dismissing unchanged v1 profile must keep policy absent", snapshot().route(routeId).optJSONObject("policy"))
+
+        // 2. Destination picker order + disambiguated searchable server picker + disabled chained node + TalkBack.
+        node("routing-step-rules").performClick()
+        ui.waitUntil(5000) { has("routing-editor") }
+        list().performScrollToNode(hasTestTag("routing-editor-add-custom"))
+        node("routing-editor-add-custom").performClick()
+        ui.waitUntil(5000) { has("routing-custom-rule-sheet") }
+        node("routing-custom-rule-dest").performClick()
+        ui.waitUntil(5000) { has("policy-destination-picker") }
+        val orderTops = listOf("policy-dest-block", "policy-dest-direct", "policy-dest-proxy", "policy-dest-server", "policy-dest-group")
+            .map { node(it).fetchSemanticsNode().boundsInRoot.top }
+        assertEquals("Destination picker must order Block, Direct, Default proxy before Server and Server group", orderTops.sorted(), orderTops)
+
+        node("policy-dest-server").performClick()
+        ui.waitUntil(5000) { has("policy-server-picker") }
+        node("policy-server-option:$localId:$alphaTokyo").assert(hasText("Tokyo (Alpha)", substring = true)).assertIsEnabled()
+        node("policy-server-option:$remoteId:$betaTokyo").assert(hasText("Tokyo (Beta)", substring = true)).assertIsEnabled()
+        val chainedNode = node("policy-server-option:$localId:$chainedId")
+        chainedNode.assertIsNotEnabled()
+        val chainedDesc = chainedNode.fetchSemanticsNode().config.getOrNull(SemanticsProperties.ContentDescription).orEmpty().joinToString(" ")
+        assertTrue("TalkBack label must explain chained node", chainedDesc.contains("Chained", ignoreCase = true))
+
+        node("policy-server-search").performTextInput("beta")
+        ui.waitUntil(5000) { !has("policy-server-option:$localId:$alphaTokyo") && has("policy-server-option:$remoteId:$betaTokyo") }
+        node("policy-server-option:$remoteId:$betaTokyo").performClick()
+        ui.waitUntil(5000) { !has("policy-server-picker") && has("routing-custom-rule-sheet") }
+        node("routing-custom-rule-domains").performTextInput("domain:stream.example")
+        dismissKeyboard()
+        node("routing-custom-rule-save").performClick()
+        ui.waitUntil(5000) { !has("routing-custom-rule-sheet") && has("routing-undo-step") }
+
+        // 3. Undo / Redo + Activity recreation survival + Save.
+        node("routing-undo-step").assertIsEnabled().performClick()
+        ui.waitUntil(5000) { !has("routing-changes-bar") }
+        node("routing-redo-step").assertIsEnabled().performClick()
+        ui.waitUntil(5000) { has("routing-changes-bar") }
+        ui.activityRule.scenario.recreate()
+        ui.waitUntil(10_000) { has("routing-editor") && has("routing-changes-bar") }
+        saveRoutingEditor()
+        ui.waitUntil(5000) { snapshot().route(routeId).optJSONObject("policy") != null }
+        val customRule = snapshot().route(routeId).getJSONObject("policy").objects("rules").single { it.string("kind") == "custom" }
+        assertEquals(betaTokyo, customRule.getJSONObject("target").getJSONObject("server").string("nodeId"))
+
+        // 4. Shared Server Groups inside Rules: create, reorder, save, and discard on cancel.
+        ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("routing-step-rules"))
+        node("routing-step-rules").performClick()
+        ui.waitUntil(5000) { has("routing-editor") }
+        list().performScrollToNode(hasTestTag("routing-editor-server-groups"))
+        node("routing-editor-server-groups").performClick()
+        ui.waitUntil(5000) { has("policy-groups-screen") }
+        node("policy-group-add").performClick()
+        ui.waitUntil(5000) { has("policy-group-editor") }
+        node("policy-group-name").performTextInput("Streaming")
+        dismissKeyboard()
+        node("policy-group-strategy:fallback").performClick()
+        node("policy-group-add-member").performScrollTo().performClick()
+        ui.waitUntil(5000) { has("policy-server-picker") }
+        node("policy-server-option:$localId:$alphaTokyo").performClick()
+        ui.waitUntil(5000) { !has("policy-server-picker") }
+        node("policy-group-add-member").performScrollTo().performClick()
+        ui.waitUntil(5000) { has("policy-server-picker") }
+        node("policy-server-option:$remoteId:$betaTokyo").performClick()
+        ui.waitUntil(5000) { !has("policy-server-picker") }
+        node("policy-group-member-up:1").performScrollTo().performClick()
+        dismissKeyboard()
+        node("routing-editor-save").performClick()
+        ui.waitUntil(5000) { snapshot().policyGroups.size == 1 }
+        val savedGroup = snapshot().policyGroups.single()
+        assertEquals("Streaming", savedGroup.string("name"))
+        assertEquals("fallback", savedGroup.string("strategy"))
+        assertEquals(listOf(betaTokyo, alphaTokyo), savedGroup.objects("members").map { it.getJSONObject("server").string("nodeId") })
+
+        // Re-open group, make an unsaved edit, press Back, and discard cleanly without leaking partial edits.
+        ui.waitUntil(5000) { has("policy-group-row:${savedGroup.string("id")}") }
+        node("policy-group-row:${savedGroup.string("id")}").performClick()
+        ui.waitUntil(5000) { has("policy-group-editor") }
+        node("policy-group-name").performTextReplacement("Should Not Save")
+        dismissKeyboard()
+        back()
+        ui.waitUntil(5000) { ui.onAllNodesWithText("Discard changes?").fetchSemanticsNodes().isNotEmpty() }
+        click("Discard")
+        ui.waitUntil(5000) { !has("policy-group-editor") }
+        assertEquals("Streaming", snapshot().policyGroups.single().string("name"))
     }
     // A control's darkest pixel on the light theme is its ink: the icon's or the label's color.
     private fun ink(node: SemanticsNodeInteraction): androidx.compose.ui.graphics.Color {

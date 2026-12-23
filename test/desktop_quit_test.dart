@@ -638,6 +638,63 @@ void main() {
       },
     );
 
+    // A restart keeps the kill switch between its two tunnels. A Disconnect or
+    // a quit that joins it lifts that one, also when the helper hangs.
+    for (final quit in [false, true])
+      test(
+        '${quit ? 'a quit' : 'a Disconnect'} during a restart of a hung helper lifts the kill switch',
+        () async {
+          final events = <String>[];
+          final asked = Completer<void>();
+          var stale = false;
+          final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+            helperExitGrace: const Duration(milliseconds: 800),
+            staleGuard: () => stale,
+            onRequest: (method, payload) async {
+              if (const {'runVPN', 'reloadVPN', 'stopVPN', 'clearVPNGuard'}
+                  .contains(method)) {
+                events.add(method);
+              }
+              if (method == 'runVPN') {
+                return {
+                  'success': true,
+                  'data': {'session': 'core-1'},
+                };
+              }
+              if (method == 'reserveProbeStart') {
+                if (!asked.isCompleted) asked.complete();
+                return Completer<Map<String, Object?>>().future;
+              }
+              if (method == 'clearVPNGuard') stale = false;
+              return {'success': true, 'data': {}};
+            },
+          );
+          addTearDown(cleanup);
+          if (!quit) addTearDown(proxy.dispose);
+
+          await proxy.request('connect');
+          await asked.future;
+          final current = await proxy.control.tunnelSettings();
+          final restart = expectLater(
+            proxy.control.updateTunnelSettings(
+              current.copyWith(resolveServer: !current.resolveServer),
+            ),
+            throwsA(isA<PlatformException>()),
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          // The helper goes with the kill switch in place.
+          stale = true;
+          if (quit) {
+            await proxy.dispose(keepBlock: false);
+          } else {
+            await proxy.request('disconnect');
+          }
+          await restart;
+          expect(events, ['runVPN', 'clearVPNGuard']);
+          expect(stale, isFalse);
+        },
+      );
+
     test(
       'non-kill-switch disconnect during hung runVPN reaps immediately without waiting for helperExitGrace',
       () async {

@@ -1,6 +1,8 @@
 package share
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -87,6 +89,44 @@ func TestCatalogBackupValidatesPortableReferencesAndProfiles(t *testing.T) {
 				t.Fatal("invalid catalog accepted")
 			}
 		})
+	}
+}
+
+// A Telegram proxy is its link alone: what else a backup says about it would reach the saved subscriptions unread.
+func TestCatalogBackupTelegramIsItsLinkAlone(t *testing.T) {
+	for _, extra := range []string{"", "elarniGroups", "policyGroupImportVersion"} {
+		for _, hidden := range []bool{false, true} {
+			node := BackupNode{ID: "node", Name: "Telegram", Format: "telegram", Config: map[string]any{"url": "tg://proxy?server=proxy.example&port=443&secret=000102030405060708090a0b0c0d0e0f"}}
+			if extra != "" {
+				node.Config[extra] = map[string]any{}
+			}
+			source := BackupSubscription{ID: "source", Name: "Fixture", URL: "https://provider.invalid/feed"}
+			if hidden {
+				source.HiddenNodes = []BackupNode{node}
+			} else {
+				source.Nodes = []BackupNode{node}
+			}
+			data, _ := json.Marshal(CatalogBackup{Version: 1, Subscriptions: []BackupSubscription{source}})
+			if _, err := ValidateCatalogBackup(data); (err == nil) != (extra == "") {
+				t.Errorf("extra field %q, hidden %v: %v", extra, hidden, err)
+			}
+		}
+	}
+}
+
+func TestCatalogBackupKeepsANormalizedCatalog(t *testing.T) {
+	first, err := ValidateCatalogBackup([]byte(`{"version":1,"subscriptions":[{"id":"s","name":"S","nodes":[
+		{"id":"n","name":"N","format":"xrayProfile","config":{"protocol":"freedom","tag":"proxy"}}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	normalized, _ := json.Marshal(first)
+	second, err := ValidateCatalogBackup(normalized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := json.Marshal(second); !bytes.Equal(again, normalized) || first.Subscriptions[0].Nodes[0].Config["protocol"] != nil {
+		t.Fatalf("normalized to %s, then to %s", normalized, again)
 	}
 }
 
@@ -318,5 +358,168 @@ func TestCatalogBackupCrossWriterRoundTripAndInvalidPassword(t *testing.T) {
 				t.Fatalf("%s round-trip lost fields: %+v", writer, validated)
 			}
 		})
+	}
+}
+
+// The domain library checks a version 2 catalog (policy_references.rs); Go only seals and opens it.
+func TestCatalogBackupV2SealsWhatTheDomainLibraryReturned(t *testing.T) {
+	const password = "synthetic backup v2 password"
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "native", "elarni-domain", "tests", "fixtures", "policy_backup.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		ExportInput        json.RawMessage `json:"exportInput"`
+		ExpectedNormalized json.RawMessage `json:"expectedNormalized"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	var want bytes.Buffer
+	if err := json.Compact(&want, fixture.ExpectedNormalized); err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := SealCatalogBackup(want.Bytes(), password)
+	if err != nil || strings.Contains(sealed, "eligible.invalid") {
+		t.Fatalf("seal failed or leaked plaintext: %v", err)
+	}
+	// Sealed by the build that still checked version 2 catalogs in Go.
+	earlier, err := os.ReadFile(filepath.Join("testdata", "backup_v2.sealed.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{"this build": sealed, "an earlier build": string(earlier)} {
+		if plain, err := OpenCatalogBackup(text, password); err != nil || !bytes.Equal(plain, want.Bytes()) {
+			t.Fatalf("a backup sealed by %s opened as %s (%v)", name, plain, err)
+		}
+	}
+	for name, catalog := range map[string]string{
+		"an export not sanitized yet": string(fixture.ExportInput),
+		"a hidden route":              `{"version":2,"subscriptions":[],"routes":[{"id":"r","hideURL":true}]}`,
+		"an unknown version":          `{"version":3,"subscriptions":[]}`,
+		"no version":                  `{"subscriptions":[]}`,
+		"no JSON":                     `{"version":2`,
+		"more than 8 MiB":             `{"version":2,"subscriptions":[],"pad":"` + strings.Repeat("a", maxBackupBytes) + `"}`,
+	} {
+		if _, err := SealCatalogBackup(json.RawMessage(catalog), password); err == nil || err.Error() != "invalid_backup" {
+			t.Fatalf("sealing %s: got %v, want invalid_backup", name, err)
+		}
+	}
+	if _, err := SealCatalogBackup(want.Bytes(), "short"); err == nil || err.Error() != "invalid_backup_password" {
+		t.Fatalf("a short password: got %v, want invalid_backup_password", err)
+	}
+}
+
+// The domain library, which checks the rest of a version 2 catalog, does not know what the core accepts.
+func TestCatalogBackupV2RefusesServersTheCoreRefuses(t *testing.T) {
+	const password = "synthetic backup v2 password"
+	server := func(address string) string {
+		return `{"id":"n","name":"N","format":"xrayProfile","config":{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"` + address +
+			`","port":443,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]}}]}}`
+	}
+	catalog := func(nodes, hidden string) string {
+		return `{"version":2,"subscriptions":[{"id":"s","name":"S","nodes":[` + nodes + `],"hiddenNodes":[` + hidden + `]}],"routes":[],"assignments":{},"policyGroups":[]}`
+	}
+	private, public := server("10.0.0.1"), server("8.8.8.8")
+	var envelope backupEnvelope
+	for _, valid := range []string{catalog(private, ""), catalog("", private)} {
+		sealed, err := SealCatalogBackup(json.RawMessage(valid), password)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenCatalogBackup(sealed, password); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(sealed), &envelope); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aead, err := backupCipher(password, envelope.Salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, unencrypted := range map[string]string{"a server": catalog(public, ""), "a hidden server": catalog("", public)} {
+		if _, err := SealCatalogBackup(json.RawMessage(unencrypted), password); err == nil || err.Error() != "invalid_backup" {
+			t.Fatalf("sealing %s without encryption: got %v, want invalid_backup", name, err)
+		}
+		envelope.Data = aead.Seal(nil, envelope.Nonce, []byte(unencrypted), []byte(backupAAD[2]))
+		raw, _ := json.Marshal(envelope)
+		if _, err := OpenCatalogBackup(string(raw), password); err == nil || err.Error() != "invalid_backup" {
+			t.Fatalf("opening %s without encryption: got %v, want invalid_backup", name, err)
+		}
+	}
+}
+
+func TestCatalogBackupEnvelopeAuthenticatesItsVersion(t *testing.T) {
+	const password = "synthetic backup v2 password"
+	catalogs := map[int]string{
+		1: `{"version":1,"subscriptions":[{"id":"s1","name":"V1","nodes":[]}],"routes":[],"assignments":{}}`,
+		2: `{"version":2,"subscriptions":[{"id":"s1","name":"V2","nodes":[]}],"routes":[],"assignments":{},"policyGroups":[]}`,
+	}
+	for version, catalog := range catalogs {
+		other := 3 - version
+		sealed, err := SealCatalogBackup(json.RawMessage(catalog), password)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plain, err := OpenCatalogBackup(sealed, password); err != nil || string(plain) != catalog {
+			t.Fatalf("version %d opened as %s (%v)", version, plain, err)
+		}
+		reseal := func(e *backupEnvelope, catalog, aad string) {
+			aead, err := backupCipher(password, e.Salt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.Data = aead.Seal(nil, e.Nonce, []byte(catalog), []byte(aad))
+		}
+		for name, change := range map[string]func(*backupEnvelope){
+			"an altered ciphertext":          func(e *backupEnvelope) { e.Data[0] ^= 0xff },
+			"an altered nonce":               func(e *backupEnvelope) { e.Nonce[0] ^= 0xff },
+			"an altered salt":                func(e *backupEnvelope) { e.Salt[0] ^= 0xff },
+			"the other version":              func(e *backupEnvelope) { e.Version = other },
+			"an unknown version":             func(e *backupEnvelope) { e.Version = 3 },
+			"another format":                 func(e *backupEnvelope) { e.Format = "other" },
+			"the other version's AAD":        func(e *backupEnvelope) { reseal(e, catalog, backupAAD[other]) },
+			"a catalog of the other version": func(e *backupEnvelope) { reseal(e, catalogs[other], backupAAD[version]) },
+		} {
+			var envelope backupEnvelope
+			if err := json.Unmarshal([]byte(sealed), &envelope); err != nil {
+				t.Fatal(err)
+			}
+			change(&envelope)
+			raw, _ := json.Marshal(envelope)
+			if _, err := OpenCatalogBackup(string(raw), password); err == nil || err.Error() != "invalid_backup" {
+				t.Fatalf("version %d with %s: got %v, want invalid_backup", version, name, err)
+			}
+		}
+		var written backupEnvelope
+		if err := json.Unmarshal([]byte(sealed), &written); err != nil {
+			t.Fatal(err)
+		}
+		// The same 16 bytes in other forms: as numbers, and with one of the four bits set that the last
+		// character does not use.
+		numbers := strings.ReplaceAll(fmt.Sprint(written.Salt), " ", ",")
+		salt := base64.StdEncoding.EncodeToString(written.Salt)
+		loose := salt[:21] + string(salt[21]+1) + "=="
+		for name, text := range map[string]string{
+			"an unknown key":        strings.Replace(sealed, `"version":`, `"extra":1,"version":`, 1),
+			"a boolean version":     strings.Replace(sealed, fmt.Sprintf(`"version":%d`, version), `"version":true`, 1),
+			"text after the end":    sealed + "{}",
+			"a brace after the end": sealed + "}",
+			"a repeated version":    strings.Replace(sealed, `"version":`, fmt.Sprintf(`"Version":%d,"version":`, version), 1),
+			"another case":          strings.Replace(sealed, `"format":`, `"Format":`, 1),
+			"a salt of numbers":     strings.Replace(sealed, `"`+salt+`"`, numbers, 1),
+			"a loose salt":          strings.Replace(sealed, salt, loose, 1),
+		} {
+			if text == sealed {
+				t.Fatalf("version %d with %s: the backup is unchanged", version, name)
+			}
+			if _, err := OpenCatalogBackup(text, password); err == nil || err.Error() != "invalid_backup" {
+				t.Fatalf("version %d with %s: got %v, want invalid_backup", version, name, err)
+			}
+		}
+		if _, err := OpenCatalogBackup(sealed, "wrong backup v2 password"); err == nil || err.Error() != "invalid_backup" {
+			t.Fatalf("version %d with a wrong password: got %v, want invalid_backup", version, err)
+		}
 	}
 }

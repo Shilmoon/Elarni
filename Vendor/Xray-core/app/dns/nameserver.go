@@ -92,6 +92,22 @@ func (e *retiring) done() bool {
 	return e.close == nil
 }
 
+// cancel stops the timer and drops its callback reference so a stopped timer never retains
+// closed connections or DNS contexts until its deadline expires.
+func (e *retiring) cancel() {
+	if e == nil {
+		return
+	}
+	e.Lock()
+	timer := e.timer
+	e.close = nil
+	e.timer = nil
+	e.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
+}
+
 // after runs close once grace has passed, or when the name server closes.
 func (r *retired) after(grace time.Duration, close func()) {
 	r.Lock()
@@ -146,6 +162,10 @@ type Client struct {
 	policyID      uint32
 	// Elarni: where the server answers plain DNS, the zero Destination when it does not; see plainEndpoint.
 	endpoint net.Destination
+	// Elarni F5: factory for creating an isolated per-context Server sharing immutable settings
+	// (expectedIPs, unexpectedIPs, policyID, endpoint, and the single shared FakeDNS pool).
+	newServer  func(ctx context.Context) (Server, error)
+	ownsServer bool
 }
 
 // NewServer creates a name server object according to the network destination url.
@@ -242,13 +262,15 @@ func NewClient(
 ) (*Client, error) {
 	client := &Client{id: ns.Id}
 	err := core.RequireFeatures(ctx, func(dispatcher routing.Dispatcher) error {
+		dest := ns.Address.AsDestination()
 		// Create a new server for each client for now
-		server, err := NewServer(ctx, ns.Address.AsDestination(), dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP)
+		server, err := NewServer(ctx, dest, dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP)
 		if err != nil {
 			return errors.New("failed to create nameserver").Base(err)
 		}
 
 		_, isLocalDNS := server.(*LocalNameServer)
+		_, isFakeDNS := server.(*FakeDNSServer)
 		updateRules(isLocalDNS)
 
 		// Establish expected IPs
@@ -297,10 +319,52 @@ func NewClient(
 		client.ipOption = &ipOption
 		client.checkSystem = checkSystem
 		client.policyID = ns.PolicyID
-		client.endpoint = plainEndpoint(ns.Address.AsDestination())
+		client.endpoint = plainEndpoint(dest)
+		client.ownsServer = !isFakeDNS && !isLocalDNS
+		if isFakeDNS || isLocalDNS {
+			// Share the single FakeDNSEngine pool (and stateless localhost resolver) across all
+			// isolated F5 contexts instead of duplicating pools.
+			shared := server
+			client.newServer = func(context.Context) (Server, error) {
+				return shared, nil
+			}
+		} else {
+			client.newServer = func(callCtx context.Context) (Server, error) {
+				return NewServer(callCtx, dest, dispatcher, disableCache, serveStale, serveExpiredTTL, clientIP)
+			}
+		}
 		return nil
 	})
 	return client, err
+}
+
+// cloneForContext creates a lightweight Client for an isolated F5 DNS context, sharing immutable
+// matchers, timeouts, and FakeDNS pools while giving remote/cached resolvers isolated caches and
+// transports (Elarni F5).
+func (c *Client) cloneForContext(ctx context.Context) (*Client, error) {
+	cloned := *c
+	if c.newServer != nil {
+		server, err := c.newServer(ctx)
+		if err != nil {
+			return nil, err
+		}
+		cloned.server = server
+		cloned.ownsServer = server != c.server
+		return &cloned, nil
+	}
+	if cloner, ok := c.server.(interface {
+		cloneForContext(context.Context) (Server, error)
+	}); ok {
+		server, err := cloner.cloneForContext(ctx)
+		if err != nil {
+			return nil, err
+		}
+		cloned.server = server
+		cloned.ownsServer = server != c.server
+		return &cloned, nil
+	}
+	cloned.ownsServer = false
+	return &cloned, nil
 }
 
 // Name returns the server name the client manages.

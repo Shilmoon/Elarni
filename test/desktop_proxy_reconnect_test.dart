@@ -585,6 +585,9 @@ void main() {
     void Function(String method)? onRuntimeCommand,
     bool coreFailover = false,
     List<String> nodes = const ['node-a', 'node-b'],
+    // What the running core names itself; its probe scheduler then grants each
+    // check outside it (reserveProbeStart, in [onCore]).
+    String? session,
   }) async {
     final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final socksPort = probe.port;
@@ -657,9 +660,14 @@ void main() {
           }),
         },
         'profileEndpoints' => {
-          'endpoints': endpointsFor != null
-              ? endpointsFor((payload['config'] as Map?)?['elarniTestNode'] as String?)
-              : endpoints,
+          // As the domain engine does, each endpoint names the DNS it is found under.
+          'endpoints': [
+            for (final endpoint in endpointsFor != null
+                ? endpointsFor((payload['config'] as Map?)?['elarniTestNode'] as String?)
+                : endpoints)
+              {if (dns != null) 'dnsSection': 0, ...endpoint},
+          ],
+          'dnsSections': [if (dns != null) jsonEncode({'dns': dns})],
         },
         'digests' => {for (final id in (payload['nodeIds'] as List).cast<String>()) id: '$id-off'},
         'prepareConfig' => prepare?.call(payload) ?? {'config': payload['config']},
@@ -682,14 +690,14 @@ void main() {
               await socks?.close();
               await http?.close();
             };
-            return {'success': true, 'data': {}};
+            return {'success': true, 'data': {'session': ?session}};
           }
           if (const {'stopVPN', 'staleVPNGuard', 'otherVPNNames', 'otherVPNs'}.contains(method)) {
             return {'success': true, 'data': {'stale': false, 'names': const [], 'vpns': const []}};
           }
           if (method == 'validateConfig') return {'success': true, 'data': {'valid': true}};
           return onCore(request, proc);
-        }, keepOpen: (r) => const {'runXrayFromJson', 'runVPN', 'stopVPN'}.contains(r['method']));
+        }, keepOpen: (r) => const {'runXrayFromJson', 'runVPN', 'stopVPN', 'reserveProbeStart', 'releaseProbeStart'}.contains(r['method']));
       },
     );
     addTearDown(() async { await proxy.dispose(); await socksServer?.close(); await httpServer?.close(); });
@@ -749,7 +757,7 @@ void main() {
       for (final (hosts, unresolved) in [(resolvers, false), (['2001:db8::53', '2001:db8::54'], true)]) {
         final prepared = <CatalogMap>[], native = <String>[];
         final notices = <String?>[];
-        final endpoints = [ordinary, ...xdnsResolvers(1, hosts)];
+        final endpoints = [ordinary, for (final e in xdnsResolvers(1, hosts)) {...e, 'ownerKind': 'perApp', 'outboundTag': 'elarni-app-0'}];
         final fixture = await connectedProxy(
           xrayTunEnabled: tun, livenessTargets: const [], transferTargets: const [],
           settings: (s) => s.copyWith(preferredIP: 'ipv4'),
@@ -1429,7 +1437,7 @@ void main() {
         transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}],
         transferDelay: const Duration(milliseconds: 300),
         endpointsFor: (nodeId) => nodeId == 'node-b'
-            ? [{'physical': true, 'host': 'probe.example.test', 'port': 443, 'addressPath': '/outbounds/0/settings/servers/0/address'}]
+            ? [{'physical': true, 'host': 'probe.example.test', 'port': 443, 'addressPath': '/outbounds/0/settings/servers/0/address', if (stalledMethod == 'profileHostMappings') 'dnsSection': 0}]
             : const [],
         onCore: (request, proc) async {
           final method = request['method'] as String;
@@ -1610,6 +1618,42 @@ void main() {
     // The second page, to the same server, waits until 500 ms after the first.
     expect(watch.elapsed, lessThan(const Duration(milliseconds: 350)));
     expect(fixture.runningNode(), 'node-b');
+  });
+
+  test('a server pick ends a transfer check that waits for its start', () async {
+    // The running core's scheduler is full, or grants the start after the pick.
+    for (final late in [false, true]) {
+      final asked = Completer<void>(), released = <Object?>[];
+      var pages = 0;
+      final fixture = await connectedProxy(
+        session: 'core-1',
+        livenessTargets: const [],
+        transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}],
+        transferDelay: const Duration(milliseconds: 50),
+        onCore: (request, proc) async {
+          final payload = catalogMap(request['payload'] ?? {});
+          switch (request['method']) {
+            case 'reserveProbeStart':
+              if (!asked.isCompleted) asked.complete();
+              if (!late) return {'success': false, 'error': 'probe_queue_timeout'};
+              await Future<void>.delayed(const Duration(milliseconds: 200));
+              return {'success': true, 'data': {'permitId': 'late'}};
+            case 'releaseProbeStart':
+              released.add(payload['permitId']);
+          }
+          if (payload['transfer'] == true) pages++;
+          return {'success': true, 'data': {'delay': 5}};
+        },
+      );
+      await fixture.proxy.request('connect');
+      await asked.future.timeout(const Duration(seconds: 5));
+      final watch = Stopwatch()..start();
+      await fixture.proxy.request('selectNode', {'id': 'node-b'});
+      expect(watch.elapsed, lessThan(const Duration(milliseconds: 700)), reason: 'late: $late');
+      expect(fixture.runningNode(), 'node-b');
+      expect(pages, 0, reason: 'late: $late');
+      expect(released, [if (late) 'late'], reason: 'late: $late');
+    }
   });
 
   test('a server pick still waits for a recovery health check', () async {

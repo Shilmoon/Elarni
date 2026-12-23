@@ -50,6 +50,8 @@ type syntheticLinuxNetwork struct {
 
 type syntheticLinuxCommand struct {
 	Action     string                `json:"action"`
+	Method     string                `json:"method,omitempty"`
+	Payload    json.RawMessage       `json:"payload,omitempty"`
 	Hold       bool                  `json:"hold,omitempty"`
 	Release    bool                  `json:"release,omitempty"`
 	Request    vpnRequest            `json:"request"`
@@ -61,6 +63,8 @@ type syntheticLinuxCommand struct {
 type syntheticWindowsHandshake struct {
 	Version           int                       `json:"version"`
 	Action            string                    `json:"action,omitempty"`
+	Method            string                    `json:"method,omitempty"`
+	Payload           json.RawMessage           `json:"payload,omitempty"`
 	Hold              bool                      `json:"hold,omitempty"`
 	Release           bool                      `json:"release,omitempty"`
 	Config            string                    `json:"config"`
@@ -75,6 +79,12 @@ type syntheticWindowsHandshake struct {
 	RoutePolicy       *share.WindowsRoutePolicy `json:"routePolicy"`
 	RecordDiagnostics bool                      `json:"recordDiagnostics"`
 	Failover          *xray.FailoverSpec        `json:"failover,omitempty"`
+	RestoreToken      string                    `json:"restoreToken,omitempty"`
+	PolicyManifest    json.RawMessage           `json:"policyManifest,omitempty"`
+	PolicyFallback    *xray.PolicyFallbackSpec  `json:"policyFallback,omitempty"`
+	PolicyLatency     *xray.PolicyLatencySpec   `json:"policyLatency,omitempty"`
+	PolicySession     string                    `json:"policySession,omitempty"`
+	ExpectedRevision  uint64                    `json:"expectedRevision,omitempty"`
 }
 
 func makeRawFrame(t testing.TB, length uint32, body []byte) []byte {

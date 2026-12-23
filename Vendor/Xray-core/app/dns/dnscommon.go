@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"encoding/binary"
+	"maps"
 	"math"
 	"strings"
 	"time"
@@ -270,6 +271,22 @@ L:
 	return ipRecord, nil
 }
 
+type dnsForcedOutboundKey struct{}
+
+func contextWithForcedDNSOutbound(ctx context.Context, tag string) context.Context {
+	return context.WithValue(ctx, dnsForcedOutboundKey{}, tag)
+}
+
+func forcedDNSOutboundFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if tag, ok := ctx.Value(dnsForcedOutboundKey{}).(string); ok {
+		return tag
+	}
+	return session.GetForcedOutboundTagFromContext(ctx)
+}
+
 // toDnsContext create a new background context with parent inbound, session and dns log
 func toDnsContext(ctx context.Context, addr string) context.Context {
 	dnsCtx := probe.DNSContext(core.ToBackgroundDetachedContext(ctx), ctx)
@@ -281,10 +298,27 @@ func toDnsContext(ctx context.Context, addr string) context.Context {
 	if origin, ok := ctx.Value(ownLinkKey{}).(*DNS); ok && origin != nil {
 		dnsCtx = context.WithValue(dnsCtx, ownLinkKey{}, origin)
 	}
+	if key, ok := routing.DNSContextFromContext(ctx); ok {
+		dnsCtx = routing.ContextWithDNSContext(dnsCtx, key)
+	}
+	if owner, ok := routing.FlowOwnerFromContext(ctx); ok {
+		dnsCtx = routing.ContextWithFlowOwner(dnsCtx, owner)
+	}
 	if inbound := session.InboundFromContext(ctx); inbound != nil {
 		dnsCtx = session.ContextWithInbound(dnsCtx, inbound)
 	}
-	dnsCtx = session.ContextWithContent(dnsCtx, session.ContentFromContext(ctx))
+	var content *session.Content
+	if orig := session.ContentFromContext(ctx); orig != nil {
+		copied := *orig
+		copied.Attributes = maps.Clone(orig.Attributes)
+		content = &copied
+	}
+	if content != nil {
+		dnsCtx = session.ContextWithContent(dnsCtx, content)
+	}
+	if forced := forcedDNSOutboundFromContext(ctx); forced != "" {
+		dnsCtx = session.SetForcedOutboundTagToContext(dnsCtx, forced)
+	}
 	dnsCtx = log.ContextWithAccessMessage(dnsCtx, &log.AccessMessage{
 		From:   "DNS",
 		To:     addr,

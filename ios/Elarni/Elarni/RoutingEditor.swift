@@ -18,6 +18,9 @@ struct RoutingEditor: View {
 
   @State private var draft: RoutingDraft
   @State private var baseline: [String: Any]
+  @State private var baselinePolicy: RoutingPolicyDocument?
+  @State private var snapshot: PolicyEditingSnapshot?
+  @State private var openedRevision: UInt64 = 0
   @State private var section: String
   @State private var leaving = false
   @State private var overview: RoutingOverviewData?
@@ -28,8 +31,15 @@ struct RoutingEditor: View {
   @State private var query = ""
   @State private var check: RoutingCheckData?
   @State private var chip: RuleSelection?
+  @State private var movingChipTarget: RuleSelection?
   @State private var adding: GroupSelection?
   @State private var asText: GroupSelection?
+  @State private var customRuleSheet: CustomRuleEditorRoute?
+  @State private var pickingTargetFor: TargetEditRoute?
+  @State private var managingGroups = false
+  @State private var conflictMessage: String?
+  @State private var saveProblem: String?
+  @State private var deletedRemotely = false
   @State private var showChanges = false
   @State private var showAll: Set<RuleAction> = []
   /// What each resolver's site field holds before it is added, by row.
@@ -37,14 +47,20 @@ struct RoutingEditor: View {
   /// A System DNS name that is no name, kept in the field.
   @State private var systemInvalid: String?
 
-  init(profile: RoutingProfile?, initialSection: String = "rules", backTitle: String = String(localized: "Routing"), inSheet: Bool = false) {
-    self.profile = profile
+  init(profile: RoutingProfile?, initialSection: String = "rules", backTitle: String = String(localized: "Routing"),
+       inSheet: Bool = false, initialSnapshot: PolicyEditingSnapshot? = nil) {
+    let resolvedProfile = initialSnapshot.flatMap { snap in profile.flatMap { snap.profile(id: $0.id) } } ?? profile
+    let resolvedPolicy = initialSnapshot.flatMap { snap in resolvedProfile.flatMap { snap.policy(profileID: $0.id) } } ?? resolvedProfile?.policy
+    self.profile = resolvedProfile
     self.backTitle = backTitle
     self.inSheet = inSheet
-    presetsLoadFailed = profile == nil && (try? RoutingPresets.load()) == nil
-    let draft = RoutingDraft(profile)
+    presetsLoadFailed = resolvedProfile == nil && (try? RoutingPresets.load()) == nil
+    let draft = RoutingDraft(resolvedProfile, policy: resolvedPolicy)
     _draft = State(initialValue: draft)
     _baseline = State(initialValue: draft.composed())
+    _baselinePolicy = State(initialValue: draft.policy)
+    _snapshot = State(initialValue: initialSnapshot)
+    _openedRevision = State(initialValue: initialSnapshot?.revision ?? 0)
     _section = State(initialValue: initialSection)
   }
 
@@ -58,11 +74,36 @@ struct RoutingEditor: View {
     let draft = RoutingDraft(object: fields ?? RoutingDraft.newCustomDNS, customDNS: true)
     _draft = State(initialValue: draft)
     _baseline = State(initialValue: draft.composed())
+    _baselinePolicy = State(initialValue: nil)
+    _snapshot = State(initialValue: nil)
+    _openedRevision = State(initialValue: 0)
     _section = State(initialValue: "dns")
   }
 
   struct RuleSelection: Identifiable { let action: RuleAction; let rule: String; var id: String { "\(action.rawValue):\(rule)" } }
   struct GroupSelection: Identifiable { let action: RuleAction; var id: String { action.rawValue } }
+  struct CustomRuleEditorRoute: Identifiable {
+    let id = UUID()
+    let ruleID: String?
+    let domains: [String]
+    let ips: [String]
+    let target: PolicyTarget
+  }
+  enum TargetEditRoute: Identifiable {
+    case customRule(id: String, current: PolicyTarget)
+    case managedSource(id: String, current: PolicyTarget)
+    var id: String {
+      switch self {
+      case .customRule(let id, _): "custom:\(id)"
+      case .managedSource(let id, _): "managed:\(id)"
+      }
+    }
+    var current: PolicyTarget {
+      switch self {
+      case .customRule(_, let t), .managedSource(_, let t): t
+      }
+    }
+  }
   private struct OverviewInput: Equatable { let json: String; let files: RoutingFiles; let udp: Bool }
   private struct CheckInput: Equatable { let text: String; let json: String; let invalid: Bool }
 
@@ -74,6 +115,13 @@ struct RoutingEditor: View {
           let right = try? JSONSerialization.data(withJSONObject: b, options: [.sortedKeys]) else { return false }
     return left == right
   }
+  private var activeSnapshot: PolicyEditingSnapshot { snapshot ?? model.policyEditingSnapshot() }
+  private var dirty: Bool { !Self.sameJSON(baseline, composed) || baselinePolicy != draft.policy }
+  private var policyProblem: String? {
+    draft.policy.flatMap {
+      model.draftPolicyProblem(profileID: profile?.id, profileObject: composed, policy: $0, groups: activeSnapshot.policyGroups)
+    }.map(IOSAppModel.describePolicyError)
+  }
   private var title: String {
     if custom { return String(localized: "Custom DNS") }
     let name = draft.string("Name").trimmingCharacters(in: .whitespaces)
@@ -82,13 +130,15 @@ struct RoutingEditor: View {
 
   var body: some View {
     let current = composed
-    let changesResult = RoutingChanges.describeResult(baseline, current, name: ruleName)
-    let changes = (try? changesResult.get()) ?? []
-    let describeFailed: Bool = {
-      if case .failure = changesResult { return true }
-      return false
-    }()
-    let dirty = !changes.isEmpty || !Self.sameJSON(baseline, current)
+    let snap = activeSnapshot
+    let described = RoutingChanges.describeResult(
+      RoutingDraftState(profile: baseline, policy: baselinePolicy),
+      RoutingDraftState(profile: current, policy: draft.policy),
+      name: ruleName, targetName: { snap.targetLabel($0) }
+    )
+    let changes = (try? described.get()) ?? []
+    let describeFailed = if case .failure = described { true } else { false }
+    let dirty = !Self.sameJSON(baseline, current) || baselinePolicy != draft.policy
     AppForm {
       if custom {
         // Its scope, before Save: every server, while it is chosen.
@@ -123,7 +173,21 @@ struct RoutingEditor: View {
           }.accessibilityIdentifier("routing.editor.back")
         }
       }
-      ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.appConfirmButton().disabled(model.busy).accessibilityIdentifier("routing.editor.save") }
+      ToolbarItem(placement: .confirmationAction) {
+        HStack(spacing: 8) {
+          if !custom && (draft.canUndo || draft.canRedo) {
+            Button { draft.undo(); saveProblem = nil } label: { Image(systemName: "arrow.uturn.backward") }
+              .disabled(!draft.canUndo || model.busy)
+              .accessibilityLabel("Undo").accessibilityIdentifier("routing.editor.undo")
+            Button { draft.redo(); saveProblem = nil } label: { Image(systemName: "arrow.uturn.forward") }
+              .disabled(!draft.canRedo || model.busy)
+              .accessibilityLabel("Redo").accessibilityIdentifier("routing.editor.redo")
+          }
+          Button("Save") { save() }.appConfirmButton()
+            .disabled(model.busy || deletedRemotely || policyProblem != nil)
+            .accessibilityIdentifier("routing.editor.save")
+        }
+      }
     }
     .safeAreaInset(edge: .bottom) {
       if !changes.isEmpty || (dirty && describeFailed) {
@@ -157,8 +221,22 @@ struct RoutingEditor: View {
                        files: files,
                        overlap: overview?.overlap(selection.action, selection.rule), name: ruleName,
                        move: { draft.move(selection.rule, from: selection.action, to: $0) },
+                       pickDestination: { movingChipTarget = selection },
                        remove: { draft.remove(selection.rule, from: selection.action) },
                        replace: { draft.replace(selection.rule, with: $0, in: selection.action) })
+    }
+    .sheet(item: $movingChipTarget) { selection in
+      PolicyDestinationPickerSheet(
+        title: String(localized: "Destination"),
+        snapshot: activeSnapshot,
+        current: RoutingDraft.builtInTarget(for: selection.action.rawValue),
+        excludedGroupIDs: [],
+        onSelect: { target in
+          draft.moveChip(selection.rule, from: selection.action, to: target)
+          saveProblem = nil
+        },
+        onManageGroups: { managingGroups = true }
+      )
     }
     .sheet(item: $adding) { group in
       RoutingAddSheet(action: group.action, files: files, lists: lists, used: usedLists, sources: draft.sources.count,
@@ -171,14 +249,71 @@ struct RoutingEditor: View {
         draft.setText(group.action, network: true, ips)
       }
     }
+    .sheet(item: $customRuleSheet) { route in
+      RoutingCustomRuleSheet(
+        isNew: route.ruleID == nil,
+        domains: route.domains,
+        ips: route.ips,
+        target: route.target,
+        snapshot: activeSnapshot,
+        onManageGroups: { managingGroups = true }
+      ) { domains, ips, target in
+        saveProblem = nil
+        if let ruleID = route.ruleID {
+          if domains == route.domains && ips == route.ips {
+            _ = draft.setCustomRuleTarget(id: ruleID, target: target)
+          } else {
+            _ = draft.updateCustomRule(id: ruleID, domains: domains, ips: ips, target: target)
+          }
+        } else {
+          _ = draft.addCustomRule(domains: domains, ips: ips, target: target)
+        }
+      }
+    }
+    .sheet(item: $pickingTargetFor) { route in
+      PolicyDestinationPickerSheet(
+        title: String(localized: "Destination"),
+        snapshot: activeSnapshot,
+        current: route.current,
+        excludedGroupIDs: [],
+        onSelect: { target in
+          saveProblem = nil
+          switch route {
+          case .customRule(let id, _):
+            _ = draft.setCustomRuleTarget(id: id, target: target)
+          case .managedSource(let id, _):
+            _ = draft.setManagedTarget(sourceID: id, target: target)
+          }
+        },
+        onManageGroups: { managingGroups = true }
+      )
+    }
+    .sheet(isPresented: $managingGroups, onDismiss: { followCatalog() }) {
+      PolicyGroupsListSheet(snapshot: model.policyEditingSnapshot())
+    }
     .sheet(isPresented: $showChanges) {
       RoutingChangesSheet(
         changes: changes,
         describeFailed: describeFailed,
-        undo: { draft.load($0.revert()) },
-        discard: { draft.load(baseline) },
+        undo: { change in
+          draft.applyRevert(change)
+        },
+        discard: { draft.load(baseline, policy: baselinePolicy, resetHistory: true) },
         save: save
       )
+    }
+    .onAppear {
+      if !custom && snapshot == nil {
+        let captured = model.policyEditingSnapshot()
+        snapshot = captured
+        openedRevision = captured.revision
+        if !dirty, let id = profile?.id, let freshProfile = captured.profile(id: id) {
+          let freshDraft = RoutingDraft(freshProfile, policy: captured.policy(profileID: id))
+          draft = freshDraft
+          baseline = freshDraft.composed()
+          baselinePolicy = freshDraft.policy
+        }
+      }
     }
     .task(id: OverviewInput(json: draft.json, files: files, udp: serverCarriesUdp)) { await loadOverview() }
     .task(id: files) { lists = await RoutingListsCache.shared.lists(files) }
@@ -233,6 +368,28 @@ struct RoutingEditor: View {
   // MARK: Rules
 
   @ViewBuilder private var rulesTab: some View {
+    if let conflictMessage {
+      Section {
+        VStack(alignment: .leading, spacing: 8) {
+          Text(conflictMessage).font(.footnote).foregroundStyle(AppPalette.warning)
+          Button("Reload") { reloadAtomically() }
+            .buttonStyle(.bordered).accessibilityIdentifier("routing.editor.reload")
+        }
+      }
+    }
+    if let saveProblem {
+      Section {
+        Text(saveProblem).font(.footnote).foregroundStyle(AppPalette.danger)
+          .accessibilityIdentifier("routing.editor.saveProblem")
+      }
+    }
+    if let problem = policyProblem {
+      Section {
+        Label(problem, systemImage: "exclamationmark.triangle.fill")
+          .font(.footnote).foregroundStyle(AppPalette.danger)
+          .accessibilityIdentifier("routing.editor.budgetWarning")
+      }
+    }
     Section {
       HStack(spacing: 8) {
         Image(systemName: "magnifyingglass").foregroundStyle(AppPalette.secondary)
@@ -245,8 +402,45 @@ struct RoutingEditor: View {
         } else if let check { checkResult(check) }
       }
     } footer: { Text("Checked from the top; the first group that matches decides.") }
-    ForEach(draft.order, id: \.self) { action in group(action) }
-    managedSection
+    if draft.policy != nil {
+      let seq = draft.effectiveSequence
+      ForEach(Array(seq.enumerated()), id: \.offset) { index, rule in
+        switch rule {
+        case .builtin(let rawAction):
+          if let action = RuleAction(rawValue: rawAction) {
+            group(action, sequenceIndex: index, sequenceCount: seq.count)
+          }
+        case .custom(let id, let domains, let ips, let target):
+          customRuleSection(id: id, domains: domains, ips: ips, target: target, index: index, total: seq.count)
+        case .managed(let sourceID, let target):
+          managedRuleSection(sourceID: sourceID, target: target, index: index, total: seq.count)
+        }
+      }
+    } else {
+      ForEach(draft.order, id: \.self) { action in group(action) }
+      managedSection
+    }
+    Section {
+      AppActionRow("Add custom rule", systemImage: "plus.circle") {
+        customRuleSheet = CustomRuleEditorRoute(ruleID: nil, domains: [], ips: [], target: .proxy)
+      }
+      .disabled(model.busy || draft.effectiveSequence.count >= RoutingDraft.maxPolicyRules)
+      .accessibilityIdentifier("routing.editor.addCustomRule")
+      if activeSnapshot.policyGroupsEnabled || !activeSnapshot.policyGroups.isEmpty || draft.policy != nil {
+        AppActionRow(
+          activeSnapshot.policyGroups.isEmpty
+            ? String(localized: "Server groups")
+            : String(localized: "Server groups (\(activeSnapshot.policyGroups.count))"),
+          systemImage: "rectangle.stack"
+        ) {
+          managingGroups = true
+        }
+        .disabled(model.busy)
+        .accessibilityIdentifier("routing.editor.serverGroups")
+      }
+    } footer: {
+      Text("Send specific sites or lists to a single server (no group needed) or a shared server group.")
+    }
     Section {
       Picker("Everything else", selection: Binding(get: { draft.proxyFallback }, set: { draft.proxyFallback = $0 })) {
         Text("Use proxy").tag(true); Text("Connect directly").tag(false)
@@ -300,11 +494,13 @@ struct RoutingEditor: View {
   // Single sites past this many share one chip until it is opened.
   private static let shownSingles = 8
 
-  private func group(_ action: RuleAction) -> some View {
+  private func group(_ action: RuleAction, sequenceIndex: Int? = nil, sequenceCount: Int = 3) -> some View {
     let (named, singles) = chips(action)
     let collapse = singles.count > Self.shownSingles && !showAll.contains(action)
     let order = draft.order
     let count = named.count + singles.count
+    let canMoveUp = sequenceIndex.map { $0 > 0 } ?? (order.first != action)
+    let canMoveDown = sequenceIndex.map { $0 < sequenceCount - 1 } ?? (order.last != action)
     return Section {
       // The header and its chips share one row, so the chips sit right under it.
       VStack(alignment: .leading, spacing: 10) {
@@ -313,8 +509,12 @@ struct RoutingEditor: View {
           Text(count == 0 ? String(localized: "No rules") : String(localized: "\(count) rules")).font(.subheadline).foregroundStyle(AppPalette.secondary)
           Spacer()
           Menu {
-            Button("Move up", systemImage: "arrow.up") { draft.shift(action, by: -1) }.disabled(order.first == action)
-            Button("Move down", systemImage: "arrow.down") { draft.shift(action, by: 1) }.disabled(order.last == action)
+            Button("Move up", systemImage: "arrow.up") {
+              if let sequenceIndex { draft.shiftPolicyRule(at: sequenceIndex, by: -1) } else { draft.shift(action, by: -1) }
+            }.disabled(!canMoveUp)
+            Button("Move down", systemImage: "arrow.down") {
+              if let sequenceIndex { draft.shiftPolicyRule(at: sequenceIndex, by: 1) } else { draft.shift(action, by: 1) }
+            }.disabled(!canMoveDown)
             Button("Edit as text", systemImage: "text.alignleft") { asText = GroupSelection(action: action) }
             if action == .direct {
               Button {
@@ -348,20 +548,120 @@ struct RoutingEditor: View {
     }
   }
 
-  /// The downloaded lists whose sites go to a group, checked after every rule; edited on the Advanced tab.
+  private func customRuleSection(id: String, domains: [String], ips: [String], target: PolicyTarget, index: Int, total: Int) -> some View {
+    let snap = activeSnapshot
+    let allMatchers = domains + ips
+    return Section {
+      VStack(alignment: .leading, spacing: 8) {
+        HStack(spacing: 8) {
+          Button { pickingTargetFor = .customRule(id: id, current: target) } label: {
+            PolicyTargetBadge(target: target, label: snap.targetLabel(target))
+          }
+          .buttonStyle(.plain)
+          .accessibilityIdentifier("routing.editor.custom.\(id).target")
+          Text(allMatchers.count == 1 ? String(localized: "1 matcher") : String(localized: "\(allMatchers.count) matchers"))
+            .font(.subheadline).foregroundStyle(AppPalette.secondary)
+          Spacer()
+          Menu {
+            Button("Move up", systemImage: "arrow.up") { draft.shiftPolicyRule(at: index, by: -1) }.disabled(index == 0)
+            Button("Move down", systemImage: "arrow.down") { draft.shiftPolicyRule(at: index, by: 1) }.disabled(index >= total - 1)
+            Button("Change destination", systemImage: "arrow.triangle.branch") { pickingTargetFor = .customRule(id: id, current: target) }
+            Button("Edit rule", systemImage: "pencil") {
+              customRuleSheet = CustomRuleEditorRoute(ruleID: id, domains: domains, ips: ips, target: target)
+            }
+            Divider()
+            Button("Remove", systemImage: "trash", role: .destructive) { draft.removeCustomRule(id: id) }
+          } label: {
+            Image(systemName: "ellipsis.circle").imageScale(.large).frame(width: 36, height: 30).contentShape(Rectangle())
+          }
+          .buttonStyle(.borderless)
+          .accessibilityLabel("Actions for custom rule")
+          .accessibilityIdentifier("routing.editor.custom.\(id).menu")
+        }
+        if let subtitle = snap.targetSubtitle(target) {
+          Text(subtitle).font(.caption).foregroundStyle(AppPalette.secondary)
+        }
+        FlowLayout(spacing: 6, lineSpacing: 6) {
+          ForEach(allMatchers.prefix(8), id: \.self) { matcher in
+            RuleChipView(chip: RuleChip(rule: matcher, name: ruleName(matcher), detail: nil, overlap: nil))
+          }
+          if allMatchers.count > 8 { MoreChip(count: allMatchers.count - 8) }
+        }
+      }
+      .padding(.vertical, 2)
+      .accessibilityElement(children: .contain)
+      .accessibilityIdentifier("routing.editor.custom.\(id)")
+    }
+  }
+
+  private func managedRuleSection(sourceID: String, target: PolicyTarget, index: Int, total: Int) -> some View {
+    let snap = activeSnapshot
+    let url = (draft.sources.first { $0["id"] as? String == sourceID }?["url"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+    let label = url.isEmpty ? String(localized: "downloaded list") : RoutingWords.managedList(url)
+    return Section {
+      HStack(spacing: 8) {
+        Button { pickingTargetFor = .managedSource(id: sourceID, current: target) } label: {
+          PolicyTargetBadge(target: target, label: snap.targetLabel(target))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("routing.editor.managed.\(sourceID).target")
+        VStack(alignment: .leading, spacing: 2) {
+          Text(label).font(.subheadline).lineLimit(1).truncationMode(.middle)
+          if let subtitle = snap.targetSubtitle(target) {
+            Text(subtitle).font(.caption).foregroundStyle(AppPalette.secondary)
+          }
+        }
+        Spacer(minLength: 4)
+        Menu {
+          Button("Move up", systemImage: "arrow.up") { draft.shiftPolicyRule(at: index, by: -1) }.disabled(index == 0)
+          Button("Move down", systemImage: "arrow.down") { draft.shiftPolicyRule(at: index, by: 1) }.disabled(index >= total - 1)
+          Button("Change destination", systemImage: "arrow.triangle.branch") { pickingTargetFor = .managedSource(id: sourceID, current: target) }
+        } label: {
+          Image(systemName: "ellipsis.circle").imageScale(.large).frame(width: 36, height: 30).contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("Actions for \(label)")
+        .accessibilityIdentifier("routing.editor.managed.\(sourceID).menu")
+      }
+      .accessibilityElement(children: .contain)
+      .accessibilityIdentifier("routing.editor.managed.\(sourceID)")
+    }
+  }
+
+  /// The downloaded lists whose sites go to a group, checked after every rule; tapping a list lets the user
+  /// change its target (including to a server or group) or move it into the ordered rule sequence.
   @ViewBuilder private var managedSection: some View {
-    let rows = draft.sources.enumerated().compactMap { index, source -> (Int, RuleAction, String)? in
-      guard let action = (source["destination"] as? String).flatMap(RuleAction.init(rawValue:)) else { return nil }
+    let rows = draft.sources.enumerated().compactMap { index, source -> (Int, String, PolicyTarget, String)? in
+      guard let sid = source["id"] as? String, !sid.isEmpty,
+            let target = draft.managedTarget(for: sid) else { return nil }
       let url = (source["url"] as? String ?? "").trimmingCharacters(in: .whitespaces)
-      return (index, action, url)
+      return (index, sid, target, url)
     }
     if !rows.isEmpty {
+      let snap = activeSnapshot
+      let seqOffset = draft.order.count
       Section {
-        ForEach(rows, id: \.0) { _, action, url in
+        ForEach(Array(rows.enumerated()), id: \.element.1) { offset, row in
+          let (_, sid, target, url) = row
+          let seqIndex = seqOffset + offset
+          let label = url.isEmpty ? String(localized: "downloaded list") : RoutingWords.managedList(url)
           HStack(spacing: 8) {
-            RuleTag(action: action)
-            Text(url.isEmpty ? String(localized: "downloaded list") : RoutingWords.managedList(url)).lineLimit(1).truncationMode(.middle)
-          }.font(.subheadline)
+            Button { pickingTargetFor = .managedSource(id: sid, current: target) } label: {
+              PolicyTargetBadge(target: target, label: snap.targetLabel(target))
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("routing.editor.managed.\(sid).target")
+            Text(label).font(.subheadline).lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 4)
+            Menu {
+              Button("Move above rules", systemImage: "arrow.up") { draft.shiftPolicyRule(at: seqIndex, by: -1) }
+              Button("Change destination", systemImage: "arrow.triangle.branch") { pickingTargetFor = .managedSource(id: sid, current: target) }
+            } label: {
+              Image(systemName: "ellipsis.circle").imageScale(.large).frame(width: 36, height: 30).contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Actions for \(label)")
+          }
         }
       } header: { Text("Downloaded lists — checked after the rules above, in this order").textCase(nil) }
     }
@@ -652,12 +952,32 @@ struct RoutingEditor: View {
                 .accessibilityLabel(Text("Move down"))
                 .accessibilityIdentifier("routing.editor.source.\(index).down")
             }
-            Button { draft.sources.remove(at: index) } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(AppPalette.secondary) }
+            Button { draft.removeSource(at: index) } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(AppPalette.secondary) }
               .buttonStyle(.borderless).accessibilityLabel(Text("Remove list"))
           }
-          Picker("Sites go to", selection: source(index, "destination")) {
-            ForEach(RuleAction.allCases, id: \.self) { Text(RoutingWords.action($0)).tag($0.rawValue) }
-            Text("Direct DNS").tag("dns")
+          let isDNS = draft.sources[index]["destination"] as? String == "dns"
+          let sourceID = draft.sources[index]["id"] as? String
+          let effectiveTarget = sourceID.flatMap { draft.managedTarget(for: $0) }
+          if !isDNS, let sourceID, let effectiveTarget {
+            HStack {
+              Text("Sites go to")
+              Spacer()
+              Button { pickingTargetFor = .managedSource(id: sourceID, current: effectiveTarget) } label: {
+                PolicyTargetBadge(target: effectiveTarget, label: activeSnapshot.targetLabel(effectiveTarget))
+              }
+              .buttonStyle(.plain)
+              .accessibilityIdentifier("routing.editor.source.\(index).destination")
+            }
+            Button("Use for Direct DNS instead") { draft.setSourceDestination(at: index, destination: "dns") }
+              .font(.caption).buttonStyle(.borderless)
+          } else {
+            Picker("Sites go to", selection: Binding(
+              get: { draft.sources.indices.contains(index) ? draft.sources[index]["destination"] as? String ?? "block" : "block" },
+              set: { draft.setSourceDestination(at: index, destination: $0) }
+            )) {
+              ForEach(RuleAction.allCases, id: \.self) { Text(RoutingWords.action($0)).tag($0.rawValue) }
+              Text("Direct DNS").tag("dns")
+            }
           }
           Picker("Match", selection: source(index, "matchMode")) { Text("Exact domains").tag("exact"); Text("Include subdomains").tag("subdomains") }
             .pickerStyle(.segmented)
@@ -673,16 +993,97 @@ struct RoutingEditor: View {
   // MARK: Save
 
   /// Saves as the previous editor did; a profile the store refuses keeps the page open with the error.
+  /// Revision conflicts surface cleanly with an explicit Reload option instead of silently overwriting.
   private func save() {
     if custom { return saveCustomDNS() }
+    saveProblem = nil
+    conflictMessage = nil
+    if let problem = policyProblem {
+      saveProblem = problem
+      return
+    }
+    takeRevision(of: model.policyEditingSnapshot())
+    let expectedRevision = snapshot?.revision ?? openedRevision
     model.launch {
-      let text = try prettyJSON(draft.validated())
-      if let profile { try await model.editRouting { _ = try $0.update(id: profile.id, content: text) } }
-      else { try await model.addRoutingProfile(text) }
-      baseline = draft.composed()
-      // A page under a sheet does not go back: the change list closes first.
-      if showChanges { showChanges = false; try? await Task.sleep(for: .milliseconds(450)) }
-      dismiss()
+      do {
+        let text = try prettyJSON(draft.validated())
+        let savedID = try await model.saveRoutingProfile(
+          profileID: profile?.id,
+          content: text,
+          policy: draft.policy,
+          expectedRevision: expectedRevision,
+          discardRemovedPolicyRules: true
+        )
+        let fresh = model.policyEditingSnapshot()
+        snapshot = fresh
+        openedRevision = fresh.revision
+        baseline = draft.composed()
+        baselinePolicy = draft.policy
+        draft.clearHistory()
+        // The Routing tab shows a profile just made.
+        if profile == nil { model.routingViewedID = savedID }
+        // A page under a sheet does not go back: the change list closes first.
+        if showChanges { showChanges = false; try? await Task.sleep(for: .milliseconds(450)) }
+        dismiss()
+      } catch RoutingStoreError.policy(let err) where err.code == "policy_revision_conflict" {
+        conflictMessage = model.describe(RoutingStoreError.policy(err))
+        if showChanges { showChanges = false }
+      } catch RoutingStoreError.policy(let err) {
+        saveProblem = model.describe(RoutingStoreError.policy(err))
+        if showChanges { showChanges = false }
+      }
+    }
+  }
+
+  private func reloadAtomically() {
+    let fresh = model.policyEditingSnapshot()
+    snapshot = fresh
+    openedRevision = fresh.revision
+    conflictMessage = nil
+    saveProblem = nil
+    if let id = profile?.id {
+      if let reloaded = fresh.profile(id: id) {
+        let next = RoutingDraft(reloaded, policy: fresh.policy(profileID: id))
+        draft = next
+        baseline = next.composed()
+        baselinePolicy = next.policy
+        deletedRemotely = false
+      } else {
+        deletedRemotely = true
+        saveProblem = String(localized: "This routing profile was deleted.")
+      }
+    }
+  }
+
+  /// Moves the draft on to `fresh` when it stores this profile as the draft opened it: a change elsewhere does not hold
+  /// the save up, one of this profile does. The draft itself stays as it is.
+  @discardableResult private func takeRevision(of fresh: PolicyEditingSnapshot) -> Bool {
+    guard let existing = snapshot, profile.map({ existing.same(in: fresh, profile: $0.id) }) ?? true else { return false }
+    snapshot = fresh
+    openedRevision = fresh.revision
+    return true
+  }
+
+  /// Takes the groups as they are after Server groups closes, and this profile when nothing in it was edited.
+  private func followCatalog() {
+    let fresh = model.policyEditingSnapshot()
+    if !dirty {
+      snapshot = fresh
+      openedRevision = fresh.revision
+      if let id = profile?.id {
+        if let reloaded = fresh.profile(id: id) {
+          let next = RoutingDraft(reloaded, policy: fresh.policy(profileID: id))
+          draft = next
+          baseline = next.composed()
+          baselinePolicy = next.policy
+          deletedRemotely = false
+        } else {
+          deletedRemotely = true
+          saveProblem = String(localized: "This routing profile was deleted.")
+        }
+      }
+    } else if snapshot != nil, !takeRevision(of: fresh) {
+      conflictMessage = model.describe(RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict")))
     }
   }
 }

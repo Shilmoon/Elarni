@@ -169,6 +169,7 @@ extension TunnelMethodChannel {
       try commands.requireReadableIntent()
       rolledBackPlanDigests.removeAll()
       perAppUnresolvedNotified = nil
+      clearLivePolicySessionState()
       return
     }
     try await prepareProviderStop(selected)
@@ -179,6 +180,7 @@ extension TunnelMethodChannel {
     try await disconnectAndWait(selected, since: stopRequestedAt)
     rolledBackPlanDigests.removeAll()
     perAppUnresolvedNotified = nil
+    clearLivePolicySessionState()
     if suspensionFailed { throw RunnerTunnelError.onDemandSuspensionFailed }
     try commands.requireReadableIntent()
     try? subscriptions?.reclaimRetiredSecrets()
@@ -223,6 +225,7 @@ extension TunnelMethodChannel {
     observedProviderStatus = .disconnected
     rolledBackPlanDigests.removeAll()
     perAppUnresolvedNotified = nil
+    clearLivePolicySessionState()
     let generation = currentManagerCacheGeneration()
     let remaining = try await loadAllOwnedManagers()
     guard remaining.isEmpty else { throw firstError ?? RunnerTunnelError.invalidState }
@@ -500,7 +503,97 @@ extension TunnelMethodChannel {
     try Task.checkCancellation()
     let candidate = try JSONSerialization.jsonObject(with: plan) as? [String: Any]
     let saved = (selected.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
-    if candidate?["backend"] as? String == "xrayTun" ||
+    let savedObj = saved.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    let isXrayTun = candidate?["backend"] as? String == "xrayTun"
+    let canAttemptXrayTunAtomicReload = isXrayTun && !refreshOnly && debugFault == nil &&
+      (savedObj?["schemaVersion"] as? NSNumber)?.intValue == 2 &&
+      (candidate?["schemaVersion"] as? NSNumber)?.intValue == 2 &&
+      Self.canSwitchLive(from: saved, to: candidate)
+    if canAttemptXrayTunAtomicReload, let session = selected.connection as? NETunnelProviderSession {
+      let digest = Data(SHA256.hash(data: plan)).base64EncodedString()
+      let previousDigest = (runningPolicyPlanData ?? saved).map { Data(SHA256.hash(data: $0)).base64EncodedString() }
+      let operationID = UUID().uuidString
+      let req = try JSONSerialization.data(withJSONObject: [
+        "schemaVersion": 1, "operation": "switch", "operationID": operationID,
+        "envelope": ["payload": plan.base64EncodedString(), "digest": digest],
+      ])
+      let cancellation = try JSONSerialization.data(withJSONObject: [
+        "schemaVersion": 1, "operation": "cancelSwitch", "operationID": operationID,
+      ])
+      var replyData: Data?
+      var sendError: Error?
+      do {
+        replyData = try await withTaskCancellationHandler {
+          try await sendProviderMessage(req, session: session, timeout: 20)
+        } onCancel: {
+          Task { @MainActor in try? session.sendProviderMessage(cancellation) { _ in } }
+        }
+      } catch {
+        try? session.sendProviderMessage(cancellation) { _ in }
+        sendError = error
+      }
+      var handledExplicitOutcome = false
+      if sendError == nil, let data = replyData,
+         let response = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+         let code = response["code"] {
+        switch code {
+        case "switched" where response["digest"] == digest:
+          onMutated()
+          runningPolicyPlanData = plan
+          return
+        case "rejected", "restored", "unchanged", "missing_credentials", "invalid_configuration", "resolution_failed":
+          // Provider explicitly confirmed the old plan is still running untouched;
+          // safe to fall through to protected reconnect below.
+          handledExplicitOutcome = true
+        case "quarantined":
+          onMutated()
+          if let metrics = try? await runtimeMetrics(), CoreRestartBudget.bridgeLost(metrics) {
+            throw RunnerTunnelError.bridgeLost
+          }
+          throw AutomationFailure.quarantine
+        case "restore_failed", "cancelled":
+          // Provider may have mutated native routing or could not restore the previous plan.
+          onMutated()
+          throw RunnerTunnelError.nodeSwitchRestoreFailed
+        default:
+          handledExplicitOutcome = false
+        }
+      }
+      if !handledExplicitOutcome {
+        // Reply was lost, timed out, cancelled, or unreadable after the switch message was sent.
+        // Never treat a lost reply as a harmless refusal (`protectedRestartForbidden`): reconcile
+        // against actual provider state first, and fail closed as ambiguous mutation if unconfirmed.
+        if sendError is CancellationError || Task.isCancelled {
+          onMutated()
+          throw CancellationError()
+        }
+        if let metrics = try? await runtimeMetrics(),
+           let runningDigest = metrics["configurationDigest"] as? String, !runningDigest.isEmpty,
+           metrics["state"] as? String == "connected" {
+          if runningDigest == digest {
+            // Reconciled: provider already committed the candidate atomic switch.
+            onMutated()
+            runningPolicyPlanData = plan
+            return
+          }
+          if let previousDigest, runningDigest == previousDigest {
+            // Reconciled: provider is confirmed still healthy on the previous plan;
+            // safe to fall through to protected reconnect / refusal below.
+          } else {
+            onMutated()
+            throw RunnerTunnelError.nodeSwitchRestoreFailed
+          }
+        } else {
+          // Cannot confirm provider state after an in-flight switch: mark mutated and fail closed
+          // so callers never treat the old plan as confirmed restored (`keptPreviousPlan` == false).
+          onMutated()
+          throw RunnerTunnelError.nodeSwitchRestoreFailed
+        }
+      }
+      // Provider explicitly declined atomic reload (or confirmed still healthy on previous plan);
+      // fall through to protected reconnect below.
+    }
+    if isXrayTun ||
        (!refreshOnly && debugFault == nil && !Self.canSwitchLive(from: saved, to: candidate)) {
       guard debugFault == nil, !refreshOnly, let previous = saved else {
         throw RunnerTunnelError.invalidState
@@ -712,6 +805,12 @@ extension TunnelMethodChannel {
       configurationChanged: configurationChanged, untrustedWiFi: untrustedWiFiArmed)
     manager = selected
     rolledBackPlanDigests.remove(Self.planDigest(plan))
+    if let obj = try? JSONSerialization.jsonObject(with: plan) as? [String: Any],
+       (obj["schemaVersion"] as? NSNumber)?.intValue == 2 {
+      runningPolicyPlanData = plan
+    } else {
+      runningPolicyPlanData = nil
+    }
   }
   @MainActor
   func disconnectAndWait(since stopRequestedAt: Date = Date()) async throws {
@@ -971,44 +1070,60 @@ extension TunnelMethodChannel {
     let nodeID = try store.nodeID(secretRef: secretRef)
     let baseSettings = overrideSettings ?? settingsStore.current
     let settings = baseSettings.applyingIPPreference(try store.ipPreference(nodeID: nodeID))
-    let routesIPv6 = settings.routesIPv6
-    var plan: [String: Any] = [
-      "schemaVersion": 1,
-      "secretRef": secretRef,
-      "socksPort": baseSettings.socksPort,
-      "mtu": 1_500,
-      "dnsServers": routesIPv6 ? ["198.18.0.1", "2001:2::1"] : ["198.18.0.1"],
-      "controlledRoutes": [],
-      "staticHosts": [:],
-      "settings": try connectionPlanSettings(settings, store: store),
-    ]
     let format = try store.outboundFormat(secretRef: secretRef)
-    plan["outboundFormat"] = format
-    if format == "xrayOutbound" { plan["fallbackAction"] = "proxy" }
-    if let routingRevision {
-      plan["routingRevision"] = routingRevision.name
-      plan["routingDigest"] = routingRevision.digest
-      if let assetRevision = routingRevision.assetRevision {
-        plan["assetRevision"] = assetRevision
-      }
-    }
-    if baseSettings.xrayTunEnabled {
-      plan["backend"] = "xrayTun"
-    }
     // A provider's reserve group runs the core's selector on its automatic entry while the user's recovery is off.
     let core = AutomationConfiguration.core(automation ?? automationConfiguration,
                                             group: store.providerGroup(nodeID: nodeID))
-    if format == "xrayProfile", let failover = coreFailover(nodeID: nodeID, routingRevision: routingRevision, store: store,
-         automation: core.configuration,
-         edited: automation.map { $0.nodeIDs != automationConfiguration.nodeIDs } ?? false, reserve: core.reserve,
-         settings: baseSettings) {
-      plan["failover"] = failover
+    let failover = format == "xrayProfile" ? coreFailover(nodeID: nodeID, routingRevision: routingRevision, store: store,
+      automation: core.configuration,
+      edited: automation.map { $0.nodeIDs != automationConfiguration.nodeIDs } ?? false, reserve: core.reserve,
+      settings: baseSettings) : nil
+    let policy = try policyPlan(nodeID: nodeID, failover: failover, store: store)
+    var planSettings = try connectionPlanSettings(settings, store: store)
+    if let policy {
+      let compile = try Self.tunnelCompilePayload(outbound: policy.server, routes: nil, preference: store.ipPreference(nodeID: nodeID),
+                                                  settings: baseSettings, credentials: store.inboundCredentials)
+      do {
+        _ = try policy.inputBytes()
+        try policy.check(compile.operation, policy.request(compile.payload))
+      } catch is TunnelPlanError { throw RunnerTunnelError.invalidSettings }
+      try policy.writeRouteModels(to: store.routing.revisionsDirectory)
+      // What the slots of its core stand for, for the connections list and the live groups.
+      policyRevisionHistory.record(policy.mapping)
+      // The app's alone: a plan with policies holds only what TunnelRuntimeSettings reads.
+      for hostOnly in ["disconnectOnSleep", "enforceRoutes", "includeAllNetworks", "onDemandEnabled", "socksPort"] {
+        planSettings[hostOnly] = nil
+      }
     }
+    var plan: [String: Any] = [
+      "schemaVersion": policy == nil ? TunnelPlan.schemaVersion : TunnelPlan.policySchemaVersion,
+      "secretRef": secretRef,
+      "socksPort": baseSettings.socksPort,
+      "mtu": 1_500,
+      "dnsServers": settings.routesIPv6 ? ["198.18.0.1", "2001:2::1"] : ["198.18.0.1"],
+      "controlledRoutes": [],
+      "staticHosts": [:],
+      "outboundFormat": format,
+      "settings": planSettings,
+    ]
+    if format == "xrayOutbound" { plan["fallbackAction"] = "proxy" }
+    plan["routingRevision"] = policy?.routes.name ?? routingRevision?.name
+    plan["routingDigest"] = policy?.routes.digest ?? routingRevision?.digest
+    plan["assetRevision"] = routingRevision?.assetRevision
+    if baseSettings.xrayTunEnabled { plan["backend"] = "xrayTun" }
+    plan["failover"] = try policy?.failover.map(RoutingDomainDecoder.encodeJSONObject) ?? failover
+    plan["policy"] = try (policy?.routing).map(RoutingDomainDecoder.encodeJSONObject)
     let data = try JSONSerialization.data(withJSONObject: plan, options: [.sortedKeys])
     guard data.count <= AppTunnelSettings.maxPlanPayloadBytes else {
       throw RunnerTunnelError.invalidSettings
     }
     return data
+  }
+
+  /// The tunnel of `nodeID` under the policies of its routing profiles, with the backups `coreFailover` gave.
+  func policyPlan(nodeID: String, failover: [String: Any]?, store: SubscriptionStore) throws -> PolicyPlan? {
+    try PolicyPlan(store: store, nodeID: nodeID,
+                   failover: failover.map { try RoutingDomainDecoder.decodeJSONObject(TunnelFailover.self, from: $0) })
   }
 }
 

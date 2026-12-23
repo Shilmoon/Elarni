@@ -628,3 +628,54 @@ fn geodata_requirements_fixture_matches_the_library() {
         ffi("geodataRequirements", case["payload"].clone())
     });
 }
+
+#[test]
+fn geodata_requirements_route_model_v2_direct_and_block_rules_are_optional() {
+    let (status, actual) = ffi(
+        "geodataRequirements",
+        json!({
+            "routeModel": {
+                "version": 2,
+                "rules": [
+                    {
+                        "id": "r-direct",
+                        "target": {"kind": "direct"},
+                        "domains": ["geosite:cn"],
+                        "ips": ["geoip:cn"],
+                        "origin": "user"
+                    },
+                    {
+                        "id": "r-block",
+                        "target": {"kind": "block"},
+                        "domains": ["geosite:category-ads-all"],
+                        "ips": ["!geoip:private"],
+                        "origin": "user"
+                    },
+                    {
+                        "id": "r-proxy",
+                        "target": {"kind": "proxy"},
+                        "domains": ["geosite:google"],
+                        "ips": [],
+                        "origin": "user"
+                    },
+                    {
+                        "id": "r-group",
+                        "target": {"kind": "group", "slot": 0},
+                        "domains": [],
+                        "ips": ["geoip:us"],
+                        "origin": "user"
+                    }
+                ]
+            }
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{actual}");
+    assert_eq!(
+        actual["optional"],
+        json!(["geoip:cn", "geosite:category-ads-all", "geosite:cn"])
+    );
+    assert_eq!(
+        actual["selectors"],
+        json!(["geoip:private", "geoip:us", "geosite:google"])
+    );
+}

@@ -1064,23 +1064,10 @@ class AutomationTest {
         assertEquals(held, rules { sources, _, _, _ -> sources.getValue("three").add(obj("id" to "e", "format" to "xrayProfile", "config" to JSONObject())) })
     }
 
-    // Each of a tunnel's servers is found as its own tunnel finds it: an endpoint of a server that stands in under a rule set
-    // ("elarniRuleSets") by that rule set's DNS, whose hosts may give its name another address than the tunnel's own give it.
-    @Test fun anEndpointIsLookedUpUnderTheDnsOfItsServersRuleSet() {
-        val own = obj("hosts" to obj("node.example" to "192.0.2.1")); val other = obj("hosts" to obj("node.example" to "192.0.2.2"))
-        val config = obj("dns" to own, "outbounds" to JSONArray(listOf("proxy", "f-1", "f-2", "direct").map { obj("tag" to it) }),
-            "elarniRuleSets" to obj("sets" to JSONArray(listOf(obj("name" to "s1", "members" to JSONArray(listOf("f-1")), "dns" to other)))))
-        fun endpoint(path: String) = obj("host" to "node.example", "addressPath" to path)
-        val endpoints = listOf(endpoint("/outbounds/0/settings/vnext/0/address"), endpoint("/outbounds/1/settings/vnext/0/address"),
-            endpoint("/outbounds/2/settings/vnext/0/address"), endpoint("/outbounds/9/settings/address"), endpoint("/inbounds/0/listen"))
-        val sections = Automation.endpointSections(config, endpoints)
-        assertEquals(mapOf(Catalog.canonical(obj("dns" to own)) to listOf(0, 2, 3, 4), Catalog.canonical(obj("dns" to other)) to listOf(1)),
-            sections.entries.associate { (section, its) -> Catalog.canonical(JSONObject(section)) to its.map(endpoints::indexOf) })
-        assertEquals("A tunnel without rule sets has one DNS", 1, Automation.endpointSections(obj("dns" to own, "outbounds" to config.getJSONArray("outbounds")), endpoints).size)
-        // The backup an endpoint is of, by its outbound: its own IP preference chooses among its addresses.
+    // The backup an endpoint is of, by its outbound: its own IP preference chooses among its addresses.
+    @Test fun anOutboundBehindTheSelectedOneIsOfTheCandidateTheCompilerNames() {
         val compiled = obj("balancer" to "elarni-failover", "members" to JSONArray(listOf(obj("tag" to "proxy"), obj("tag" to "f-1", "candidate" to 1), obj("tag" to "f-2", "candidate" to 7))))
         assertEquals(mapOf("f-1" to "y"), Automation.coreServers(compiled, listOf("x", "y")))
-        assertEquals(listOf("proxy", "f-1", "f-2", null, null), endpoints.map { Automation.endpointOutbound(config, it) })
     }
 
     @Test fun theCoreIsToldTheServersTheCompilerKeptAndThatHaveAnAddress() {
@@ -1208,62 +1195,251 @@ class AutomationTest {
     }
 
     @Test fun backupDnsMatcherFailureDoesNotAbortPrimaryStartup() {
-        val ownDns = obj("hosts" to obj("primary.example" to "192.0.2.1"))
-        val badBackupDns = obj("hosts" to obj("geosite:missing" to "192.0.2.9"))
-        val goodBackupDns = obj("hosts" to obj("good.example" to "192.0.2.2"))
-        val config = obj(
-            "dns" to ownDns,
-            "outbounds" to JSONArray(listOf("proxy", "f-bad", "f-bad-helper", "f-good").map { obj("tag" to it) }),
-            "elarniRuleSets" to obj("sets" to JSONArray(listOf(
-                obj("name" to "s-bad", "members" to JSONArray(listOf("f-bad", "f-bad-helper")), "dns" to badBackupDns),
-                obj("name" to "s-good", "members" to JSONArray(listOf("f-good")), "dns" to goodBackupDns),
-            ))),
+        fun endpoint(index: Int, host: String, section: Int?, optional: Boolean = true) = obj("host" to host, "addressPath" to "/outbounds/$index/address", "physical" to true)
+            .apply { section?.let { put("dnsSection", it) }; if (optional) put("optional", true) }
+        val reply = obj(
+            "dnsSections" to JSONArray(listOf("own", "bad", "good")),
+            "endpoints" to JSONArray(listOf(
+                endpoint(0, "primary.example", 0, optional = false),
+                endpoint(1, "bad.example", 1),
+                endpoint(2, "good.example", 2),
+                endpoint(3, "unnamed.example", null),
+                endpoint(4, "shared.example", 0),
+                endpoint(5, "tunnelled.example", 0).put("physical", false),
+            )),
         )
-        val compiled = obj("balancer" to "elarni-failover", "members" to JSONArray(listOf(
-            obj("tag" to "proxy"),
-            obj("tag" to "f-bad", "candidate" to 0),
-            obj("tag" to "f-good", "candidate" to 1),
-        )))
-        val owners = Automation.ruleSetOwners(config, Automation.coreServers(compiled, listOf("b-bad", "b-good")))
-        assertEquals("b-bad", owners["f-bad-helper"])
-        // Two backups sharing one rule set must each retain their own server owner (and IP preference).
-        val sharedConfig = obj(
-            "elarniRuleSets" to obj("sets" to JSONArray(listOf(
-                obj("name" to "s-shared", "members" to JSONArray(listOf("f-v4", "f-v6", "f-helper"))),
-            ))),
-        )
-        val sharedOwners = Automation.ruleSetOwners(sharedConfig, mapOf("f-v4" to "b-v4", "f-v6" to "b-v6"))
-        assertEquals("b-v4", sharedOwners["f-v4"])
-        assertEquals("b-v6", sharedOwners["f-v6"])
-        assertEquals("b-v4", sharedOwners["f-helper"])
-        val endpoints = listOf(
-            obj("host" to "primary.example", "addressPath" to "/outbounds/0/settings/vnext/0/address"),
-            obj("host" to "bad.example", "addressPath" to "/outbounds/1/settings/vnext/0/address"),
-            obj("host" to "helper.example", "addressPath" to "/outbounds/2/settings/address"),
-            obj("host" to "good.example", "addressPath" to "/outbounds/3/settings/vnext/0/address"),
-        )
-        val (mappings, failed) = Automation.resolveEndpointMappings(
-            config,
-            endpoints,
-            optional = { Automation.endpointOutbound(config, it) in owners },
-        ) { section, _ ->
-            if (section.contains("geosite:missing")) throw AppFailure("invalid_profile")
-            if (section.contains("primary.example")) obj("primary.example" to obj("addresses" to JSONArray(listOf("192.0.2.1"))))
-            else obj("good.example" to obj("addresses" to JSONArray(listOf("192.0.2.2"))))
+        val endpoints = Automation.physicalEndpoints(reply)
+        val asked = mutableMapOf<String, List<String>>()
+        val (mappings, failed) = Automation.resolveEndpointMappings(reply, endpoints) { section, hosts ->
+            asked[section] = hosts
+            if (section == "bad") throw AppFailure("invalid_profile")
+            // Every section names every host, each with an address of its own.
+            obj(*endpoints.map { it.getString("host") to obj("addresses" to JSONArray(listOf(section))) }.toTypedArray())
         }
-        assertEquals(setOf("/outbounds/1/settings/vnext/0/address", "/outbounds/2/settings/address"), failed)
-        assertEquals(listOf("192.0.2.1"), mappings.getValue("/outbounds/0/settings/vnext/0/address").strings("addresses"))
-        assertEquals(listOf("192.0.2.2"), mappings.getValue("/outbounds/3/settings/vnext/0/address").strings("addresses"))
+        assertEquals("Each server is asked for under the hosts it is found by",
+            mapOf("own" to listOf("primary.example", "shared.example"), "bad" to listOf("bad.example"), "good" to listOf("good.example")), asked)
+        assertEquals(setOf("/outbounds/1/address"), failed)
+        assertEquals(mapOf("/outbounds/0/address" to "own", "/outbounds/4/address" to "own", "/outbounds/2/address" to "good"),
+            mappings.mapValues { it.value.strings("addresses").single() })
         // A matcher failure on the primary's own section must still fail startup.
         var threw = false
         try {
-            Automation.resolveEndpointMappings(config, endpoints, optional = { Automation.endpointOutbound(config, it) in owners }) { section, _ ->
-                if (section.contains("primary.example")) throw AppFailure("invalid_profile")
+            Automation.resolveEndpointMappings(reply, endpoints) { section, _ ->
+                if (section == "own") throw AppFailure("invalid_profile")
                 JSONObject()
             }
         } catch (_: AppFailure) {
             threw = true
         }
         assertTrue("Primary DNS matcher failure must propagate", threw)
+    }
+
+    @Test fun endpointRecoveryBackoffScheduleCoalescingDozeNetworkMoveAndMembershipInvalidation() {
+        val backoff = EndpointRecoveryBackoff()
+        val m1 = EndpointRecoveryBackoff.Target("/outbounds/2/address", "shared.example", "elarni-policy-m1", "g:g1:m1", retryable = true)
+        val m2 = EndpointRecoveryBackoff.Target("/outbounds/3/address", "shared.example", "elarni-policy-m2", "g:g1:m2", retryable = true)
+        val blocked = EndpointRecoveryBackoff.Target("/outbounds/4/address", "blocked.example", "elarni-policy-m3", "g:g1:m3", retryable = false)
+
+        // Arm at t = 100 on a stable network: blocked target ignored; first retry due at +30 s.
+        backoff.arm("sess-1", networkGeneration = 7L, failedTargets = listOf(m1, m2, blocked), now = 100.0, online = true, doze = false)
+        assertEquals(setOf(m1.path, m2.path), backoff.pendingPaths)
+        assertEquals(130.0, backoff.nextRetryAt!!, 0.0)
+        assertFalse(backoff.due(129.9, online = true))
+        assertTrue(backoff.due(130.0, online = true))
+
+        // Quiet background tickWait wakes up specifically at nextRetryAt on a stable network (independent of network loss).
+        val quietWait = Repository.tickWait(
+            Repository.TickView(inFront = false, running = true, connection = "connected", due = listOf(backoff.nextRetryAt)),
+            time = 120.0,
+            start = 120.0,
+        )
+        assertEquals(10.0, quietWait, 0.01)
+
+        // Coalesces identical hostnames across multiple failed members into one host lookup and doubles delay to 300 s cap.
+        var t = 130.0
+        for (expectedNextDelay in listOf(60.0, 120.0, 240.0, 300.0, 300.0)) {
+            val attempt = backoff.begin(t, online = true)!!
+            assertEquals("Identical hosts must coalesce", listOf("shared.example"), attempt.hosts)
+            assertTrue(backoff.complete(attempt, listOf(m1, m2), now = t, online = true))
+            assertEquals(t + expectedNextDelay, backoff.nextRetryAt!!, 0.0)
+            t += expectedNextDelay
+        }
+
+        // Entering Doze cancels in-flight attempt and pauses timer; leaving Doze schedules immediate retry.
+        val preDoze = backoff.begin(t, online = true)!!
+        backoff.onDozeChanged(idle = true, now = t + 1.0, online = true)
+        assertNull("Doze pauses F3 retries", backoff.nextRetryAt)
+        assertFalse("Stale pre-Doze completion must be rejected", backoff.complete(preDoze, emptyList(), now = t + 2.0, online = true))
+        backoff.onDozeChanged(idle = false, now = t + 10.0, online = true)
+        assertEquals("Leaving Doze triggers immediate retry", t + 10.0, backoff.nextRetryAt!!, 0.0)
+
+        // Network move invalidates in-flight attempt and triggers immediate retry on the new path.
+        val oldPathAttempt = backoff.begin(t + 10.0, online = true)!!
+        backoff.onNetworkChanged(newNetworkGeneration = 8L, now = t + 11.0, online = true)
+        assertFalse("Obsolete network completion must be rejected", backoff.complete(oldPathAttempt, emptyList(), now = t + 12.0, online = true))
+        assertEquals(t + 11.0, backoff.nextRetryAt!!, 0.0)
+
+        // Membership removal drops removed member and rejects stale completions attempting resurrection.
+        val beforeEdit = backoff.begin(t + 11.0, online = true)!!
+        backoff.updateMembership("sess-1", activeMemberKeys = setOf("g:g1:m1"), failedTargets = listOf(m1), now = t + 12.0, online = true)
+        assertEquals(setOf(m1.path), backoff.pendingPaths)
+        assertFalse("Stale completion before membership edit must not apply", backoff.complete(beforeEdit, listOf(m1, m2), now = t + 13.0, online = true))
+        val afterEdit = backoff.begin(t + 42.0, online = true)!!
+        assertTrue(backoff.complete(afterEdit, listOf(m1, m2), now = t + 42.0, online = true))
+        assertEquals("Removed member m2 must never be resurrected", setOf(m1.path), backoff.pendingPaths)
+
+        // Full recovery clears pending state; session stop clears and invalidates in-flight work.
+        val finalAttempt = backoff.begin(t + 102.0, online = true)!!
+        assertTrue(backoff.complete(finalAttempt, emptyList(), now = t + 102.0, online = true))
+        assertFalse(backoff.hasPending)
+        assertNull(backoff.nextRetryAt)
+        backoff.arm("sess-2", 9L, listOf(m1), now = 500.0)
+        val stoppedAttempt = backoff.begin(530.0, online = true)!!
+        backoff.clear()
+        assertFalse("Completion after session stop must be rejected", backoff.complete(stoppedAttempt, emptyList(), now = 531.0, online = true))
+    }
+
+    @Test fun coreCandidatesPolicyModeUsesSameRoutesOrRoutesV2WithoutExplicitNulls() {
+        val nodeA = obj("id" to "a", "format" to "xrayProfile", "config" to obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless")))))
+        val nodeB = obj("id" to "b", "format" to "xrayProfile", "config" to obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless")))))
+        val nodeC = obj("id" to "c", "format" to "xrayProfile", "config" to obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless")))))
+        val route1 = obj("id" to "r1", "enabled" to true, "geofileStatus" to "ready",
+            "profile" to obj("RouteOrder" to "block-proxy-direct"),
+            "policy" to obj("version" to 1, "rules" to JSONArray()),
+            "routeModel" to obj("rules" to JSONArray()))
+        val route2 = obj("id" to "r2", "enabled" to true, "geofileStatus" to "ready",
+            "profile" to obj("RouteOrder" to "block-proxy-direct"),
+            "policy" to obj("version" to 1, "rules" to JSONArray()),
+            "routeModel" to obj("rules" to JSONArray()))
+        val sources = listOf(
+            obj("id" to "s1", "nodes" to JSONArray(listOf(nodeA, nodeB))),
+            obj("id" to "s2", "nodes" to JSONArray(listOf(nodeC))),
+        )
+        val candidates = Automation.coreCandidates(
+            sources = sources,
+            routes = listOf(route1, route2),
+            assignments = obj("s1" to "r1", "s2" to "r2"),
+            settings = obj("profilePreferredIP" to "inherit"),
+            selected = "a",
+            backups = listOf("b", "c"),
+            routesV2 = listOf<String?>("r1", "r2").associateWith { obj("version" to 2, "rules" to JSONArray(), "fallbackAction" to "proxy", "domainStrategy" to "AsIs", "tagMarker" to it) },
+        )
+        assertEquals(2, candidates.size)
+        // Backup b shares primary's route r1 -> sameRoutes: true, neither routes nor routesV2.
+        assertTrue(candidates[0].optBoolean("sameRoutes"))
+        assertFalse(candidates[0].has("routes"))
+        assertFalse(candidates[0].has("routesV2"))
+        // Backup c has distinct policy route r2 -> routesV2, not routes or sameRoutes.
+        assertFalse(candidates[1].optBoolean("sameRoutes"))
+        assertFalse(candidates[1].has("routes"))
+        assertEquals("r2", candidates[1].getJSONObject("routesV2").getString("tagMarker"))
+    }
+
+    @Test fun coreMembersForwardsPolicyGroupsToGeodataRequirementsAndDetectsDifferingGeofiles() {
+        val primaryNode = obj("id" to "a", "format" to "xrayProfile", "config" to obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless")))))
+        val backupNode = obj("id" to "b", "format" to "xrayProfile", "config" to obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless")))))
+        val groupMemberConfig = obj(
+            "outbounds" to JSONArray(listOf(obj("protocol" to "vless"))),
+            "routing" to obj("rules" to JSONArray(listOf(obj("ip" to JSONArray(listOf("geoip:ru")), "outboundTag" to "proxy")))),
+        )
+        val groupMemberNode = obj("id" to "m1", "format" to "xrayProfile", "config" to groupMemberConfig)
+
+        val r1 = obj(
+            "id" to "r1",
+            "enabled" to true,
+            "profile" to obj("Geoipurl" to "https://fixture.invalid/geoip.dat"),
+            "geofileStatus" to "ready",
+            "skippedGeodata" to JSONArray(listOf("geoip:ru")),
+            "geofiles" to JSONArray(listOf(obj("name" to "geoip", "originalSha256" to "geoip-v1"))),
+            "routeModel" to obj("rules" to JSONArray()),
+        )
+        val r2 = obj(
+            "id" to "r2",
+            "enabled" to true,
+            "profile" to obj("Geoipurl" to "https://fixture.invalid/geoip.dat"),
+            "geofileStatus" to "ready",
+            "skippedGeodata" to JSONArray(),
+            "geofiles" to JSONArray(listOf(obj("name" to "geoip", "originalSha256" to "geoip-v1"))),
+            "routeModel" to obj("rules" to JSONArray()),
+            "policy" to obj(
+                "version" to 1,
+                "rules" to JSONArray(listOf(
+                    obj("kind" to "builtin", "action" to "block"),
+                    obj(
+                        "kind" to "custom",
+                        "id" to "c-group",
+                        "domains" to JSONArray(listOf("domain:media.example")),
+                        "ips" to JSONArray(),
+                        "target" to obj("kind" to "group", "groupId" to "g-media"),
+                    ),
+                    obj("kind" to "builtin", "action" to "proxy"),
+                    obj("kind" to "builtin", "action" to "direct"),
+                )),
+            ),
+        )
+        val policyGroup = obj(
+            "id" to "g-media",
+            "name" to "Media",
+            "strategy" to "select",
+            "members" to JSONArray(listOf(
+                obj("id" to "mem-1", "server" to obj("subscriptionId" to "three", "nodeId" to "m1")),
+            )),
+        )
+        val sources = listOf(
+            obj("id" to "one", "nodes" to JSONArray(listOf(primaryNode))),
+            obj("id" to "two", "nodes" to JSONArray(listOf(backupNode))),
+            obj("id" to "three", "nodes" to JSONArray(listOf(groupMemberNode))),
+        )
+        val routes = listOf(r1, r2)
+        val assignments = obj("one" to "r1", "two" to "r2")
+
+        var seenServersCount = -1
+        val domain: (JSONObject) -> JSONObject = { req ->
+            val servers = req.objects("servers")
+            seenServersCount = servers.size
+            val usesGeoipRu = servers.any { it.toString().contains("geoip:ru") }
+            val lists = if (usesGeoipRu) listOf("geoip:ru") else emptyList()
+            obj(
+                "schemaVersion" to 1,
+                "selectors" to JSONArray(lists),
+                "optional" to JSONArray(),
+                "lists" to JSONArray(lists),
+                "hasExternal" to false,
+                "digest" to if (usesGeoipRu) "with-ru" else "empty",
+            )
+        }
+
+        // With policyGroups forwarded, geodataRequirements sees m1's config (backupNode + groupMemberNode = 2 servers)
+        // and detects that r2's group member depends on geoip:ru (skipped in r1), so sameGeofiles is false.
+        val withGroups = Automation.coreCandidates(
+            sources = sources,
+            routes = routes,
+            assignments = assignments,
+            settings = JSONObject(),
+            selected = "a",
+            backups = listOf("b"),
+            domain = domain,
+            policyGroups = listOf(policyGroup),
+        ).single()
+        assertEquals("Policy group member server config must be forwarded to geodataRequirements", 2, seenServersCount)
+        assertFalse("Backup route referencing policy-group member with geoip:ru must not report sameGeofiles=true", withGroups.getBoolean("sameGeofiles"))
+
+        // coreRules must also forward policyGroups to coreMembers so sameGeofiles is false there too.
+        val rulesWithGroups = Automation.coreRules(sources, routes, assignments, JSONObject(), "a", listOf("a", "b"), listOf(policyGroup), domain)
+        val backupRuleState = JSONObject(rulesWithGroups).objects("servers").single { it.string("id") == "b" }
+        assertFalse("coreRules must record sameGeofiles=false for backup b", backupRuleState.getBoolean("sameGeofiles"))
+
+        // Contrast: without policyGroups, m1 is invisible and sameGeofiles would report true.
+        val withoutGroups = Automation.coreCandidates(
+            sources = sources,
+            routes = routes,
+            assignments = assignments,
+            settings = JSONObject(),
+            selected = "a",
+            backups = listOf("b"),
+            domain = domain,
+        ).single()
+        assertEquals(1, seenServersCount)
+        assertTrue(withoutGroups.getBoolean("sameGeofiles"))
     }
 }

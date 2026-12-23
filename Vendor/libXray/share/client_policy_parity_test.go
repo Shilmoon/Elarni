@@ -205,7 +205,8 @@ func compiledRoutingEntries(t *testing.T) map[string]json.RawMessage {
 	}
 	entries := make(map[string]json.RawMessage)
 	for name, raw := range top {
-		if name == "rule-sets" {
+		switch name {
+		case "rule-sets":
 			var ruleSets struct {
 				Combined json.RawMessage   `json:"combined"`
 				Alone    []json.RawMessage `json:"alone"`
@@ -217,9 +218,41 @@ func compiledRoutingEntries(t *testing.T) map[string]json.RawMessage {
 			for i, alone := range ruleSets.Alone {
 				entries[fmt.Sprintf("rule-sets/alone/%d", i)] = alone
 			}
-			continue
+		case "policy-dns-pin-variants":
+			var variants map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &variants); err != nil {
+				t.Fatalf("unmarshal policy-dns-pin-variants: %v", err)
+			}
+			for variant, cfg := range variants {
+				entries["policy-dns-pin-variants/"+variant] = cfg
+			}
+		case "policy-explain-parity":
+			var parity struct {
+				Main struct {
+					Config json.RawMessage `json:"config"`
+				} `json:"main"`
+				MissingGeoConfig json.RawMessage `json:"missingGeoConfig"`
+				OnDemand         struct {
+					Config json.RawMessage `json:"config"`
+				} `json:"onDemand"`
+			}
+			if err := json.Unmarshal(raw, &parity); err != nil {
+				t.Fatalf("unmarshal policy-explain-parity: %v", err)
+			}
+			entries["policy-explain-parity/main"] = parity.Main.Config
+			entries["policy-explain-parity/missingGeoConfig"] = parity.MissingGeoConfig
+			entries["policy-explain-parity/onDemand"] = parity.OnDemand.Config
+		case "policy-fakedns-inherited-dual-stack":
+			var bundle struct {
+				Config json.RawMessage `json:"config"`
+			}
+			if err := json.Unmarshal(raw, &bundle); err != nil {
+				t.Fatalf("unmarshal policy-fakedns-inherited-dual-stack: %v", err)
+			}
+			entries["policy-fakedns-inherited-dual-stack/config"] = bundle.Config
+		default:
+			entries[name] = raw
 		}
-		entries[name] = raw
 	}
 	return entries
 }
@@ -249,7 +282,19 @@ func TestExecutionBoundaryAcceptsCompiledRoutingFixtures(t *testing.T) {
 	tunnelCount := 0
 	for _, name := range slices.Sorted(maps.Keys(entries)) {
 		raw := entries[name]
-		if err := ValidateClientFileAccess(raw); err != nil {
+		var top map[string]json.RawMessage
+		_, hasPolicy := top["elarniPolicy"]
+		if json.Unmarshal(raw, &top) == nil {
+			_, hasPolicy = top["elarniPolicy"]
+		}
+		if hasPolicy {
+			if err := ValidateClientFileAccessWithPolicy(raw); err != nil {
+				t.Errorf("ValidateClientFileAccessWithPolicy rejected compiled fixture %s: %v", name, err)
+			}
+			if err := ValidateClientFileAccess(raw); err == nil {
+				t.Errorf("ValidateClientFileAccess unexpectedly accepted policy-marked fixture %s", name)
+			}
+		} else if err := ValidateClientFileAccess(raw); err != nil {
 			t.Errorf("ValidateClientFileAccess rejected compiled fixture %s: %v", name, err)
 		}
 		if isTunnelShapedConfig(raw) {

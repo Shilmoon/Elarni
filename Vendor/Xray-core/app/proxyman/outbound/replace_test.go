@@ -93,3 +93,55 @@ func TestManagerReplacesNoHandlerWithoutATag(t *testing.T) {
 		t.Fatal("a replacement that failed changed the outbounds")
 	}
 }
+
+func TestManagerReplaceHandlersUpdatesTagIncarnations(t *testing.T) {
+	manager, err := New(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []outbound.Handler{taggedHandler{tag: "a"}, taggedHandler{tag: "b"}} {
+		if err := manager.AddHandler(context.Background(), h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	incA1, okA1 := manager.TagIncarnation("a")
+	incB1, okB1 := manager.TagIncarnation("b")
+	if !okA1 || !okB1 || incA1 == 0 || incB1 <= incA1 {
+		t.Fatalf("initial incarnations = a:(%d,%v) b:(%d,%v)", incA1, okA1, incB1, okB1)
+	}
+
+	// Replace "a", add "c", and remove "b" atomically.
+	replaced, err := manager.ReplaceHandlers(
+		[]outbound.Handler{taggedHandler{tag: "a"}, taggedHandler{tag: "c"}},
+		"b",
+	)
+	if err != nil {
+		t.Fatalf("ReplaceHandlers failed: %v", err)
+	}
+	if len(replaced) != 2 {
+		t.Fatalf("replaced count = %d, want 2", len(replaced))
+	}
+	if incB, okB := manager.TagIncarnation("b"); okB || incB != 0 {
+		t.Fatalf("removed tag b still has incarnation (%d, %v)", incB, okB)
+	}
+	incA2, okA2 := manager.TagIncarnation("a")
+	incC1, okC1 := manager.TagIncarnation("c")
+	if !okA2 || incA2 <= incB1 {
+		t.Fatalf("replaced tag a incarnation = (%d, %v), want > %d", incA2, okA2, incB1)
+	}
+	if !okC1 || incC1 <= incA2 {
+		t.Fatalf("added tag c incarnation = (%d, %v), want > %d", incC1, okC1, incA2)
+	}
+
+	// Re-adding "b" via ReplaceHandlers gets a strictly newer incarnation than its original one.
+	if _, err := manager.ReplaceHandlers([]outbound.Handler{taggedHandler{tag: "b"}}); err != nil {
+		t.Fatalf("re-add b failed: %v", err)
+	}
+	incB2, okB2 := manager.TagIncarnation("b")
+	if !okB2 || incB2 <= incC1 || incB2 <= incB1 {
+		t.Fatalf("re-added tag b incarnation = (%d, %v), want > %d", incB2, okB2, incC1)
+	}
+}

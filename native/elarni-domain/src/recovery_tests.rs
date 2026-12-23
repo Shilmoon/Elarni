@@ -1007,6 +1007,18 @@ fn fixture_cases() -> Vec<(&'static str, Value)> {
             failover_plan(json!({"outbounds": failover_outbounds(&["proxy"])})),
         ),
         (
+            "failoverPlan: the backup promoted while the selected server has no address comes first",
+            failover_plan(
+                json!({"outbounds": failover_outbounds(&["proxy"]), "order": ["b", "d"], "promoted": "f-d"}),
+            ),
+        ),
+        (
+            "failoverPlan: a promoted backup without an address starts nothing",
+            failover_plan(
+                json!({"outbounds": failover_outbounds(&["proxy", "f-d"]), "promoted": "f-d"}),
+            ),
+        ),
+        (
             "failoverPlan: no plan with one server left",
             failover_plan(json!({"outbounds": failover_outbounds(&["f-b", "f-d"])})),
         ),

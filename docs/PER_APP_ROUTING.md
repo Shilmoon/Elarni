@@ -449,6 +449,14 @@ username) but no servers or credentials. Each platform has its own profile.
 }
 ```
 
+## Interaction with per-rule policy routing
+
+Per-app routing runs before site/domain rules: an app pinned to a specific server, Direct, or Block
+always follows its per-app target rather than a site rule's server or server group. Apps left on
+**Follow routing rules** continue into the active profile's ordered per-rule policy sequence. See
+[POLICY_ROUTING.md](POLICY_ROUTING.md) for build-time release checkpoints, server groups, and
+v1/v2 catalog rollback rules.
+
 `platform` is `macos`, `windows`, `linux` or `android`; `mode` is `off`, `bypass`
 or `proxyOnly`. Imports accept up to 256 rules of 1024 bytes each and reject paths
 from another platform.

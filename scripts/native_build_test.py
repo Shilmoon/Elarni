@@ -34,6 +34,18 @@ class EnvironmentReuse(unittest.TestCase):
         second, _ = native_build.environment_identity(dict(BASE, GOROOT='/mise/go/1.27.5'))
         self.assertNotEqual(first, second)
 
+    def test_policy_release_stage_is_part_of_cache_identity_and_fails_closed(self):
+        default_id, reusable_default = native_build.environment_identity(dict(BASE))
+        legacy_id, reusable_legacy = native_build.environment_identity(dict(BASE, ELARNI_POLICY_RELEASE='legacy'))
+        unknown_id, _ = native_build.environment_identity(dict(BASE, ELARNI_POLICY_RELEASE='experimental'))
+        fixed_id, reusable_fixed = native_build.environment_identity(dict(BASE, ELARNI_POLICY_RELEASE='fixed'))
+        groups_id, reusable_groups = native_build.environment_identity(dict(BASE, ELARNI_POLICY_RELEASE='groups'))
+        self.assertTrue(reusable_default and reusable_legacy and reusable_fixed and reusable_groups)
+        self.assertEqual(default_id, legacy_id)
+        self.assertEqual(default_id, unknown_id)
+        self.assertNotEqual(legacy_id, fixed_id)
+        self.assertNotEqual(fixed_id, groups_id)
+
     def test_flags_count_by_value_and_unknown_values_are_not_kept(self):
         first, _ = native_build.environment_identity(dict(BASE, RUSTFLAGS='-Copt-level=1'))
         second, _ = native_build.environment_identity(dict(BASE, RUSTFLAGS='-Copt-level=2'))

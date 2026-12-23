@@ -1,27 +1,37 @@
-pub mod catalog;
-pub mod cidr;
-pub mod client_input;
-pub mod compiler;
+mod catalog;
+mod cidr;
+mod client_input;
+mod closed;
+mod compiler;
 mod direct_sources;
-pub mod dns_editor;
-pub mod dns_names;
+mod dns_editor;
+mod dns_names;
 mod failover;
-pub mod ffi;
-pub mod geodata;
-pub mod link_action;
-pub mod model;
-pub mod parser;
+mod ffi;
+mod geodata;
+mod link_action;
+mod model;
+mod outbound_registry;
+mod parser;
 mod per_app;
-pub mod profile;
-pub mod recovery;
-pub mod routing;
-pub mod routing_draft;
-pub mod routing_explain;
+mod policy;
+mod policy_budget;
+mod policy_edit;
+mod policy_live;
+mod policy_manifest;
+mod policy_plan;
+mod policy_references;
+mod profile;
+mod recovery;
+mod routing;
+mod routing_draft;
+mod routing_explain;
+mod routing_export;
 mod rule_sets;
-pub mod server_location;
-pub mod settings;
+mod server_location;
+mod settings;
 mod strict_json;
-pub mod subscription;
+mod subscription;
 mod xdns_policy;
 
 #[cfg(test)]
@@ -95,3 +105,12 @@ mod dns_editor_tests;
 
 #[cfg(test)]
 mod routing_draft_tests;
+
+#[cfg(test)]
+mod policy_edit_tests;
+
+#[cfg(test)]
+mod policy_tests;
+
+#[cfg(test)]
+mod outbound_registry_tests;

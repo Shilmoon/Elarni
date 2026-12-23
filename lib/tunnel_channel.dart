@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'platform_services.dart';
 import 'routing_explain.dart';
+import 'routing_policy.dart';
 import 'update_check.dart' show UpdateAsset;
 
 /// Connection recording exists only in builds made with
@@ -364,7 +365,143 @@ abstract interface class TunnelControl implements RoutingExplain {
   Future<void> exportRecording();
 }
 
-final class NativeTunnelControl implements TunnelControl {
+/// Policy-routing and shared-group control surface implemented by desktop
+/// backends supporting Catalog v2 (Plan §§3.1, 3.3, 3.5, 4.7 PR 34A).
+abstract interface class RoutingPolicyControl {
+  Future<({int revision, List<PolicyGroup> groups})> policyGroups();
+
+  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
+  createPolicyGroup({
+    required String name,
+    required String strategy,
+    required List<PolicyGroupMember> members,
+    String? selectedMemberId,
+    int? expectedRevision,
+  });
+
+  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
+  updatePolicyGroup(
+    String id, {
+    String? name,
+    String? strategy,
+    List<PolicyGroupMember>? members,
+    String? selectedMemberId,
+    bool clearSelectedMember = false,
+    int? expectedRevision,
+  });
+
+  Future<
+    ({int revision, Map<String, Object?> impact, List<PolicyGroup> groups})
+  >
+  deletePolicyGroup(
+    String id, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  });
+
+  Future<
+    ({
+      int revision,
+      PolicyGroup group,
+      List<PolicyGroup> groups,
+      LivePolicyGroupsSnapshot? live,
+    })
+  >
+  selectPolicyMember(
+    String id,
+    String memberId, {
+    int? expectedRevision,
+    int? expectedLiveRevision,
+    String? session,
+    int? expectedGroupGeneration,
+    String? requestId,
+  });
+
+  Future<LivePolicyGroupsSnapshot> policyGroupStatus();
+
+  Future<LivePolicyGroupsSnapshot> checkPolicyGroup(
+    String id, {
+    required String session,
+    required int expectedRevision,
+    required int expectedGroupGeneration,
+  });
+
+  Future<({String id, int revision, RoutingPolicy? policy})> routingPolicy(
+    String id,
+  );
+
+  Future<Map<String, Object?>> validateRoutingPolicy(
+    String id,
+    RoutingPolicy policy,
+  );
+
+  Future<Map<String, Object?>> updateRoutingPolicy(
+    String id,
+    RoutingPolicy policy, {
+    int? expectedRevision,
+  });
+
+  Future<Map<String, Object?>> routingPolicyImpact(
+    Map<String, Object?> mutation,
+  );
+
+  Future<Map<String, Object?>> routingPolicyBatchImpact(
+    List<Map<String, Object?>> mutations,
+  );
+
+  Future<Map<String, Object?>> exportRoutingProfile(
+    String id, {
+    String mode = 'preview',
+    String format = 'json',
+    bool acceptLoss = false,
+    bool allowManagedSnapshot = false,
+  });
+
+  Future<Map<String, Object?>> policyRepairState();
+
+  Future<Map<String, Object?>> confirmRoutingTarget(
+    List<Map<String, Object?>> confirmations, {
+    int? expectedRevision,
+  });
+
+  Future<Map<String, Object?>> resetRoutingProfilePreview(String id);
+
+  Future<SubscriptionSnapshot> deleteNodeWithPolicy(
+    String nodeId, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  });
+
+  Future<SubscriptionSnapshot> deleteNodesWithPolicy(
+    List<String> nodeIds, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  });
+
+  Future<SubscriptionSnapshot> deleteSubscriptionWithPolicy(
+    String id, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  });
+
+  Future<RoutingSnapshot> updateRoutingProfileWithPolicy(
+    String id,
+    String content, {
+    RoutingPolicy? policy,
+    int? expectedRevision,
+    bool overwritePolicy = false,
+    bool discardPolicy = false,
+  });
+
+  Future<RoutingSnapshot> createRoutingProfileWithPolicy(
+    String content, {
+    RoutingPolicy? policy,
+    int? expectedRevision,
+  });
+}
+
+final class NativeTunnelControl
+    implements TunnelControl, RoutingPolicyControl, PolicyRoutingExplain {
   NativeTunnelControl({
     Future<Map<String, Object?>> Function(String, Map<String, Object?>?)?
     invoke,
@@ -380,6 +517,7 @@ final class NativeTunnelControl implements TunnelControl {
   final void Function(void Function(String?)?)? _importListener;
   final void Function(void Function()?)? _stateListenerRegistrar;
   void Function()? _stateListener;
+  bool? _policySupported;
 
   @override
   Future<SubscriptionSnapshot> setNodeFavorite(
@@ -972,8 +1110,8 @@ final class NativeTunnelControl implements TunnelControl {
 
   @override
   Future<RoutingDraftDescribeData> routingDraftDescribe({
-    required Map<String, Object?> before,
-    required Map<String, Object?> after,
+    required RoutingDraftState before,
+    required RoutingDraftState after,
   }) async {
     try {
       return RoutingDraftDescribeData.fromMap(
@@ -989,8 +1127,8 @@ final class NativeTunnelControl implements TunnelControl {
   }
 
   Future<RoutingDraftDescribeData> _routingDraftDescribePaged({
-    required Map<String, Object?> before,
-    required Map<String, Object?> after,
+    required RoutingDraftState before,
+    required RoutingDraftState after,
   }) async {
     final changes = <RoutingDraftChange>[];
     var offset = 0;
@@ -1028,8 +1166,8 @@ final class NativeTunnelControl implements TunnelControl {
 
   @override
   Future<RoutingDraftUndoData> routingDraftUndo({
-    required Map<String, Object?> before,
-    required Map<String, Object?> after,
+    required RoutingDraftState before,
+    required RoutingDraftState after,
     required String changeId,
   }) async => RoutingDraftUndoData.fromMap(
     await _mapResult(
@@ -1048,6 +1186,38 @@ final class NativeTunnelControl implements TunnelControl {
       routingDraftMatchPendingPayload(previous: previous, next: next),
     ),
   );
+
+  @override
+  Future<PolicyOverviewData> policyRoutingOverview(
+    Map<String, Object?> payload,
+  ) async {
+    try {
+      return PolicyOverviewData.fromMap(
+        await _mapResult('routingOverview', payload),
+      );
+    } on MissingPluginException {
+      throw PlatformException(
+        code: 'policy_runtime_unsupported',
+        details: 'routingOverview',
+      );
+    }
+  }
+
+  @override
+  Future<PolicyCheckData> policyRoutingCheck(
+    Map<String, Object?> payload,
+  ) async {
+    try {
+      return PolicyCheckData.fromMap(
+        await _mapResult('routingCheck', payload),
+      );
+    } on MissingPluginException {
+      throw PlatformException(
+        code: 'policy_runtime_unsupported',
+        details: 'routingCheck',
+      );
+    }
+  }
 
   @override
   Future<List<DirectSource>?> directSources() async {
@@ -1171,6 +1341,410 @@ final class NativeTunnelControl implements TunnelControl {
 
   @override
   Future<void> exportRecording() => _mapResult('exportRecording');
+
+  static List<PolicyGroup> _parsePolicyGroups(Object? raw) => [
+    for (final item in raw as List? ?? const <Object?>[])
+      if (item is Map) PolicyGroup.fromMap(Map<String, Object?>.from(item)),
+  ];
+
+  /// Invokes a v2 routing-policy method channel call, translating unimplemented
+  /// host methods (`MissingPluginException`, e.g. macOS before PR 29) into a
+  /// structured `PlatformException(code: 'unsupported_operation')`.
+  Future<Map<String, Object?>> _policyMapResult(
+    String method, [
+    Map<String, Object?>? arguments,
+  ]) async {
+    try {
+      return await _mapResult(method, arguments);
+    } on MissingPluginException {
+      _policySupported = false;
+      throw PlatformException(
+        code: 'unsupported_operation',
+        details: method,
+      );
+    }
+  }
+
+  /// Confirms the native channel actually implements v2 policy handlers before
+  /// calling legacy-named write methods (`createRoutingProfile`,
+  /// `updateRoutingProfile`, `deleteNode`, `deleteNodes`, `deleteSubscription`)
+  /// that older native hosts (such as macOS before PR 29) accept while silently
+  /// ignoring extra policy arguments.
+  Future<void> _ensurePolicySupported(String method) async {
+    final supported = _policySupported;
+    if (supported == true) return;
+    if (supported == false) {
+      throw PlatformException(
+        code: 'unsupported_operation',
+        details: method,
+      );
+    }
+    try {
+      final reply = await _policyMapResult('policyGroups');
+      if (!reply.containsKey('groups') && !reply.containsKey('revision')) {
+        _policySupported = false;
+        throw PlatformException(
+          code: 'unsupported_operation',
+          details: method,
+        );
+      }
+      _policySupported = true;
+    } on PlatformException catch (e) {
+      if (e.code == 'unsupported_operation') {
+        _policySupported = false;
+        throw PlatformException(
+          code: 'unsupported_operation',
+          details: method,
+        );
+      }
+      rethrow;
+    }
+  }
+
+  @override
+  Future<({int revision, List<PolicyGroup> groups})> policyGroups() async {
+    final reply = await _policyMapResult('policyGroups');
+    if (reply.containsKey('groups') || reply.containsKey('revision')) {
+      _policySupported = true;
+    }
+    return (
+      revision: reply['revision'] as int? ?? 0,
+      groups: _parsePolicyGroups(reply['groups']),
+    );
+  }
+
+  @override
+  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
+  createPolicyGroup({
+    required String name,
+    required String strategy,
+    required List<PolicyGroupMember> members,
+    String? selectedMemberId,
+    int? expectedRevision,
+  }) async {
+    final reply = await _policyMapResult(
+      'createPolicyGroup',
+      <String, Object?>{
+        'name': name,
+        'strategy': strategy,
+        'members': [for (final m in members) m.toMap()],
+        if (selectedMemberId != null) 'selectedMemberId': selectedMemberId,
+        if (expectedRevision != null) 'expectedRevision': expectedRevision,
+      },
+    );
+    return (
+      revision: reply['revision'] as int? ?? 0,
+      group: PolicyGroup.fromMap(
+        Map<String, Object?>.from(reply['group']! as Map),
+      ),
+      groups: _parsePolicyGroups(reply['groups']),
+    );
+  }
+
+  @override
+  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
+  updatePolicyGroup(
+    String id, {
+    String? name,
+    String? strategy,
+    List<PolicyGroupMember>? members,
+    String? selectedMemberId,
+    bool clearSelectedMember = false,
+    int? expectedRevision,
+  }) async {
+    final reply = await _policyMapResult(
+      'updatePolicyGroup',
+      <String, Object?>{
+        'id': id,
+        if (name != null) 'name': name,
+        if (strategy != null) 'strategy': strategy,
+        if (members != null) 'members': [for (final m in members) m.toMap()],
+        if (selectedMemberId != null) 'selectedMemberId': selectedMemberId,
+        if (clearSelectedMember) 'clearSelectedMember': true,
+        if (expectedRevision != null) 'expectedRevision': expectedRevision,
+      },
+    );
+    return (
+      revision: reply['revision'] as int? ?? 0,
+      group: PolicyGroup.fromMap(
+        Map<String, Object?>.from(reply['group']! as Map),
+      ),
+      groups: _parsePolicyGroups(reply['groups']),
+    );
+  }
+
+  @override
+  Future<
+    ({int revision, Map<String, Object?> impact, List<PolicyGroup> groups})
+  >
+  deletePolicyGroup(
+    String id, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  }) async {
+    final reply = await _policyMapResult(
+      'deletePolicyGroup',
+      <String, Object?>{
+        'id': id,
+        if (expectedRevision != null) 'expectedRevision': expectedRevision,
+        if (policyResolution != null) 'policyResolution': policyResolution,
+      },
+    );
+    return (
+      revision: reply['revision'] as int? ?? 0,
+      impact: Map<String, Object?>.from(
+        reply['impact'] as Map? ?? const <String, Object?>{},
+      ),
+      groups: _parsePolicyGroups(reply['groups']),
+    );
+  }
+
+  @override
+  Future<
+    ({
+      int revision,
+      PolicyGroup group,
+      List<PolicyGroup> groups,
+      LivePolicyGroupsSnapshot? live,
+    })
+  >
+  selectPolicyMember(
+    String id,
+    String memberId, {
+    int? expectedRevision,
+    int? expectedLiveRevision,
+    String? session,
+    int? expectedGroupGeneration,
+    String? requestId,
+  }) async {
+    final reply = await _policyMapResult(
+      'selectPolicyMember',
+      <String, Object?>{
+        'id': id,
+        'memberId': memberId,
+        if (expectedRevision != null) 'expectedRevision': expectedRevision,
+        if (expectedLiveRevision != null)
+          'expectedLiveRevision': expectedLiveRevision,
+        if (session != null) 'session': session,
+        if (expectedGroupGeneration != null)
+          'expectedGroupGeneration': expectedGroupGeneration,
+        if (requestId != null) 'requestId': requestId,
+      },
+    );
+    return (
+      revision: reply['revision'] as int? ?? 0,
+      group: PolicyGroup.fromMap(
+        Map<String, Object?>.from(reply['group']! as Map),
+      ),
+      groups: _parsePolicyGroups(reply['groups']),
+      live: reply.containsKey('live')
+          ? LivePolicyGroupsSnapshot.decode(reply['live'])
+          : null,
+    );
+  }
+
+  @override
+  Future<LivePolicyGroupsSnapshot> policyGroupStatus() async {
+    final reply = await _policyMapResult('policyGroupStatus');
+    return LivePolicyGroupsSnapshot.decode(reply);
+  }
+
+  @override
+  Future<LivePolicyGroupsSnapshot> checkPolicyGroup(
+    String id, {
+    required String session,
+    required int expectedRevision,
+    required int expectedGroupGeneration,
+  }) async {
+    if (id.isEmpty ||
+        session.isEmpty ||
+        expectedRevision < 0 ||
+        expectedGroupGeneration < 0) {
+      throw PlatformException(code: 'policy_invalid');
+    }
+    final reply = await _policyMapResult(
+      'checkPolicyGroup',
+      <String, Object?>{
+        'id': id,
+        'session': session,
+        'expectedRevision': expectedRevision,
+        'expectedGroupGeneration': expectedGroupGeneration,
+      },
+    );
+    return LivePolicyGroupsSnapshot.decode(reply);
+  }
+
+  @override
+  Future<({String id, int revision, RoutingPolicy? policy})> routingPolicy(
+    String id,
+  ) async {
+    final reply = await _policyMapResult('routingPolicy', <String, Object?>{
+      'id': id,
+    });
+    return (
+      id: reply['id'] as String? ?? id,
+      revision: reply['revision'] as int? ?? 0,
+      policy: reply['policy'] is Map
+          ? RoutingPolicy.fromMap(
+              Map<String, Object?>.from(reply['policy']! as Map),
+            )
+          : null,
+    );
+  }
+
+  @override
+  Future<Map<String, Object?>> validateRoutingPolicy(
+    String id,
+    RoutingPolicy policy,
+  ) => _policyMapResult('validateRoutingPolicy', <String, Object?>{
+    'id': id,
+    'policy': policy.toMap(),
+  });
+
+  @override
+  Future<Map<String, Object?>> updateRoutingPolicy(
+    String id,
+    RoutingPolicy policy, {
+    int? expectedRevision,
+  }) => _policyMapResult('updateRoutingPolicy', <String, Object?>{
+    'id': id,
+    'policy': policy.toMap(),
+    if (expectedRevision != null) 'expectedRevision': expectedRevision,
+  });
+
+  @override
+  Future<Map<String, Object?>> routingPolicyImpact(
+    Map<String, Object?> mutation,
+  ) => _policyMapResult('routingPolicyImpact', <String, Object?>{
+    'mutation': mutation,
+  });
+
+  @override
+  Future<Map<String, Object?>> routingPolicyBatchImpact(
+    List<Map<String, Object?>> mutations,
+  ) => _policyMapResult('routingPolicyImpact', <String, Object?>{
+    'mutations': mutations,
+  });
+
+  @override
+  Future<Map<String, Object?>> exportRoutingProfile(
+    String id, {
+    String mode = 'preview',
+    String format = 'json',
+    bool acceptLoss = false,
+    bool allowManagedSnapshot = false,
+  }) => _policyMapResult('exportRoutingProfile', <String, Object?>{
+    'id': id,
+    'mode': mode,
+    'format': format,
+    'acceptLoss': acceptLoss,
+    'allowManagedSnapshot': allowManagedSnapshot,
+  });
+
+  @override
+  Future<Map<String, Object?>> policyRepairState() =>
+      _policyMapResult('policyRepairState');
+
+  @override
+  Future<Map<String, Object?>> confirmRoutingTarget(
+    List<Map<String, Object?>> confirmations, {
+    int? expectedRevision,
+  }) => _policyMapResult('confirmRoutingTarget', <String, Object?>{
+    'confirmations': confirmations,
+    if (expectedRevision != null) 'expectedRevision': expectedRevision,
+  });
+
+  @override
+  Future<Map<String, Object?>> resetRoutingProfilePreview(String id) =>
+      _policyMapResult('resetRoutingProfilePreview', <String, Object?>{
+        'id': id,
+      });
+
+  @override
+  Future<SubscriptionSnapshot> deleteNodeWithPolicy(
+    String nodeId, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  }) async {
+    await _ensurePolicySupported('deleteNode');
+    return SubscriptionSnapshot.fromMap(
+      await _policyMapResult('deleteNode', <String, Object?>{
+        'nodeId': nodeId,
+        if (expectedRevision != null) 'expectedRevision': expectedRevision,
+        if (policyResolution != null) 'policyResolution': policyResolution,
+      }),
+    );
+  }
+
+  @override
+  Future<SubscriptionSnapshot> deleteNodesWithPolicy(
+    List<String> nodeIds, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  }) async {
+    await _ensurePolicySupported('deleteNodes');
+    return SubscriptionSnapshot.fromMap(
+      await _policyMapResult('deleteNodes', <String, Object?>{
+        'nodeIds': nodeIds,
+        if (expectedRevision != null) 'expectedRevision': expectedRevision,
+        if (policyResolution != null) 'policyResolution': policyResolution,
+      }),
+    );
+  }
+
+  @override
+  Future<SubscriptionSnapshot> deleteSubscriptionWithPolicy(
+    String id, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  }) async {
+    await _ensurePolicySupported('deleteSubscription');
+    return SubscriptionSnapshot.fromMap(
+      await _policyMapResult('deleteSubscription', <String, Object?>{
+        'id': id,
+        if (expectedRevision != null) 'expectedRevision': expectedRevision,
+        if (policyResolution != null) 'policyResolution': policyResolution,
+      }),
+    );
+  }
+
+  @override
+  Future<RoutingSnapshot> updateRoutingProfileWithPolicy(
+    String id,
+    String content, {
+    RoutingPolicy? policy,
+    int? expectedRevision,
+    bool overwritePolicy = false,
+    bool discardPolicy = false,
+  }) async {
+    await _ensurePolicySupported('updateRoutingProfile');
+    return RoutingSnapshot.fromMap(
+      await _policyMapResult('updateRoutingProfile', <String, Object?>{
+        'id': id,
+        'content': content,
+        if (policy != null) 'policy': policy.toMap(),
+        if (expectedRevision != null) 'expectedRevision': expectedRevision,
+        if (overwritePolicy) 'overwritePolicy': true,
+        if (discardPolicy) 'discardPolicy': true,
+      }),
+    );
+  }
+
+  @override
+  Future<RoutingSnapshot> createRoutingProfileWithPolicy(
+    String content, {
+    RoutingPolicy? policy,
+    int? expectedRevision,
+  }) async {
+    await _ensurePolicySupported('createRoutingProfile');
+    return RoutingSnapshot.fromMap(
+      await _policyMapResult('createRoutingProfile', <String, Object?>{
+        'content': content,
+        if (policy != null) 'policy': policy.toMap(),
+        if (expectedRevision != null) 'expectedRevision': expectedRevision,
+      }),
+    );
+  }
 
   Future<String> _stateResult(String method) async {
     final value = await _mapResult(method);
@@ -1306,6 +1880,16 @@ final class RecentConnection {
     this.app = '',
     this.via = '',
     this.before = '',
+    this.ruleSet = '',
+    this.policyRevision,
+    this.policyGroupSlot,
+    this.policyMemberSlot,
+    this.policyRuleSlot,
+    this.policyGroupGeneration,
+    this.policyRouteGeneration,
+    this.policyGroupLabel,
+    this.policyMemberLabel,
+    this.policyServerLabel,
   });
 
   static RecentConnection? fromMap(Object? value) {
@@ -1313,7 +1897,15 @@ final class RecentConnection {
       return null;
     }
     String text(String key) => value[key] is String ? value[key] as String : '';
+    String? optText(String key) {
+      final raw = value[key];
+      return raw is String && raw.isNotEmpty ? raw : null;
+    }
     int number(String key) => value[key] is int ? value[key] as int : 0;
+    int? nonNegativeInt(String key) {
+      final raw = value[key];
+      return raw is int && raw >= 0 ? raw : null;
+    }
     return RecentConnection(
       key: value['key'] as int,
       seq: value['seq'] as int,
@@ -1335,6 +1927,17 @@ final class RecentConnection {
       app: text('app'),
       via: text('via'),
       before: text('before'),
+      ruleSet: text('ruleSet'),
+      policyRevision: nonNegativeInt('policyRevision'),
+      policyGroupSlot: nonNegativeInt('policyGroupSlot'),
+      policyMemberSlot: nonNegativeInt('policyMemberSlot'),
+      policyRuleSlot: nonNegativeInt('policyRuleSlot'),
+      policyGroupGeneration: nonNegativeInt('policyGroupGeneration'),
+      policyRouteGeneration: nonNegativeInt('policyRouteGeneration'),
+      policyGroupLabel:
+          optText('policyGroupLabel') ?? optText('policyGroupName'),
+      policyMemberLabel: optText('policyMemberLabel'),
+      policyServerLabel: optText('policyServerLabel'),
     );
   }
 
@@ -1365,6 +1968,24 @@ final class RecentConnection {
   /// when no per-app rule asked.
   final String owner;
 
+  /// Dispatch-time policy ownership slots and optional immutable revision labels.
+  final String ruleSet;
+  final int? policyRevision;
+  final int? policyGroupSlot;
+  final int? policyMemberSlot;
+  final int? policyRuleSlot;
+  final int? policyGroupGeneration;
+  final int? policyRouteGeneration;
+  final String? policyGroupLabel;
+  final String? policyMemberLabel;
+  final String? policyServerLabel;
+
+  bool get hasPolicyOwnership =>
+      policyGroupLabel != null ||
+      policyServerLabel != null ||
+      (policyRevision != null &&
+          (policyGroupSlot != null || policyRuleSlot != null));
+
   /// A per-app rule for a listed app (or unidentified traffic) took it; each
   /// listed rule is numbered, and one target can have several:
   /// elarni-per-app-listed-0, -1, ...
@@ -1373,6 +1994,330 @@ final class RecentConnection {
 
   /// The per-app rules passed it on: not listed.
   bool get unlisted => rules.contains('elarni-per-app-other');
+}
+
+/// Freshness state of a live policy group runtime snapshot.
+enum LivePolicySnapshotState { active, inactive, stale, unknown }
+
+final class LivePolicyMemberStatus {
+  const LivePolicyMemberStatus({
+    this.id,
+    required this.slot,
+    required this.state,
+    this.reason,
+    this.latencyMs,
+    this.sampleAgeMs,
+  });
+
+  LivePolicyMemberStatus._read(Map map)
+    : this(
+        id: map['memberId'] as String?,
+        slot: map['slot'] as int,
+        state: map['state'] as String,
+        reason: map['reason'] as String?,
+        latencyMs: map['latencyMs'] as int?,
+        sampleAgeMs: map['sampleAgeMs'] as int?,
+      );
+
+  final String? id;
+  final int slot;
+  final String state; // available | active | unavailable
+  final String? reason;
+  final int? latencyMs;
+  final int? sampleAgeMs;
+}
+
+final class LivePolicyGroupStatus {
+  const LivePolicyGroupStatus({
+    this.id,
+    required this.slot,
+    required this.generation,
+    required this.strategy,
+    required this.state,
+    this.activeSlot,
+    this.activeMemberId,
+    this.reason,
+    required this.members,
+  });
+
+  LivePolicyGroupStatus._read(Map map)
+    : this(
+        id: map['groupId'] as String?,
+        slot: map['slot'] as int,
+        generation: map['generation'] as int,
+        strategy: map['strategy'] as String,
+        state: map['state'] as String,
+        activeSlot: map['active'] as int?,
+        activeMemberId: map['activeMemberId'] as String?,
+        reason: map['reason'] as String?,
+        members: [
+          for (final member in map['members'] as List)
+            LivePolicyMemberStatus._read(member as Map),
+        ],
+      );
+
+  final String? id;
+  final int slot;
+  final int generation;
+  final String strategy; // select | fallback | url-test
+  final String state; // inactive | checking | ready | degraded | blocked
+  final int? activeSlot;
+  final String? activeMemberId;
+  final String? reason;
+  final List<LivePolicyMemberStatus> members;
+
+  LivePolicyMemberStatus? get activeMember {
+    final slot = activeSlot;
+    if (slot == null) return null;
+    for (final m in members) {
+      if (m.slot == slot) return m;
+    }
+    return null;
+  }
+}
+
+/// What the running core says of its server groups, as the shared library checked and named it (`policyLiveStatus`).
+final class LivePolicyGroupsSnapshot {
+  const LivePolicyGroupsSnapshot._({
+    required this.snapshotState,
+    this.session,
+    this.revision,
+    this.policySequence,
+    this.groups = const [],
+    this.errorCode,
+    Map<String, Object?> status = const {},
+  }) : _status = status;
+
+  const LivePolicyGroupsSnapshot.inactive()
+    : this._(snapshotState: LivePolicySnapshotState.inactive);
+
+  const LivePolicyGroupsSnapshot.unknown([String? errorCode])
+    : this._(
+        snapshotState: LivePolicySnapshotState.unknown,
+        errorCode: errorCode,
+      );
+
+  static LivePolicyGroupsSnapshot decode(Object? raw) {
+    if (raw case {'unknown': true}) {
+      return LivePolicyGroupsSnapshot.unknown(
+        raw['error'] as String? ?? 'policy_invalid',
+      );
+    }
+    if (raw case {'active': false}) {
+      return const LivePolicyGroupsSnapshot.inactive();
+    }
+    if (raw case {
+      'session': final String session,
+      'revision': final int revision,
+      'policySequence': final int policySequence,
+      'groups': final List groups,
+    }) {
+      return LivePolicyGroupsSnapshot._(
+        snapshotState: raw['stale'] == true
+            ? LivePolicySnapshotState.stale
+            : LivePolicySnapshotState.active,
+        session: session,
+        revision: revision,
+        policySequence: policySequence,
+        groups: [
+          for (final group in groups) LivePolicyGroupStatus._read(group as Map),
+        ],
+        status: raw.containsKey('error') ? const {} : raw.cast(),
+      );
+    }
+    return const LivePolicyGroupsSnapshot.unknown('policy_invalid');
+  }
+
+  final LivePolicySnapshotState snapshotState;
+  final String? session;
+  final int? revision;
+  final int? policySequence;
+  final List<LivePolicyGroupStatus> groups;
+  final String? errorCode;
+
+  /// The reply itself; empty for one that is kept after a failed reading.
+  final Map<String, Object?> _status;
+
+  bool get isFresh => snapshotState == LivePolicySnapshotState.active;
+  bool get isInactive => snapshotState == LivePolicySnapshotState.inactive;
+  bool get isStale => snapshotState == LivePolicySnapshotState.stale;
+  bool get isUnknown => snapshotState == LivePolicySnapshotState.unknown;
+
+  LivePolicyGroupsSnapshot markStale() => isFresh || isStale
+      ? LivePolicyGroupsSnapshot._(
+          snapshotState: LivePolicySnapshotState.stale,
+          session: session,
+          revision: revision,
+          policySequence: policySequence,
+          groups: groups,
+          errorCode: errorCode,
+        )
+      : this;
+
+  LivePolicyGroupStatus? groupById(String id) {
+    for (final g in groups) {
+      if (g.id == id) return g;
+    }
+    return null;
+  }
+
+  /// What an explanation of the routing takes as `runtimeSnapshot`: the status as it came. The library leaves out the
+  /// groups that the catalog changed since the tunnel started.
+  Map<String, Object?>? explained({required bool usingPreviousConfig}) => _status.isEmpty
+      ? null
+      : {..._status, 'usingPreviousConfig': usingPreviousConfig || isStale};
+}
+
+/// Immutable dispatch-time labels for one policy group in a specific revision.
+final class PolicyGroupLabelSnapshot {
+  const PolicyGroupLabelSnapshot({
+    required this.name,
+    this.memberLabels = const {},
+  });
+
+  final String name;
+  final Map<int, String> memberLabels;
+}
+
+/// Immutable dispatch-time labels captured for a single policy revision.
+final class PolicyRevisionLabels {
+  const PolicyRevisionLabels({
+    required this.revision,
+    this.groupsBySlot = const {},
+    this.ruleServerLabels = const {},
+    this.ruleGroupSlots = const {},
+  });
+
+  final int revision;
+  final Map<int, PolicyGroupLabelSnapshot> groupsBySlot;
+  final Map<int, String> ruleServerLabels;
+  final Map<int, int> ruleGroupSlots;
+}
+
+/// Resolved historical connection policy exit label.
+final class ResolvedConnectionPolicyLabel {
+  const ResolvedConnectionPolicyLabel({
+    this.groupName,
+    this.memberName,
+    this.serverName,
+  });
+
+  final String? groupName;
+  final String? memberName;
+  final String? serverName;
+}
+
+/// Bounded revision-keyed store for historical connection policy labels.
+/// Strictly matches `connection.policyRevision` and NEVER falls back to a
+/// newer or different catalog revision when `policyRevision != catalog.revision`.
+final class PolicyRevisionLabelStore {
+  PolicyRevisionLabelStore({this.maxRevisions = 32});
+
+  final int maxRevisions;
+  final Map<int, PolicyRevisionLabels> _revisions = {};
+
+  void record(PolicyRevisionLabels labels) {
+    if (_revisions.containsKey(labels.revision)) return;
+    _revisions[labels.revision] = labels;
+    while (_revisions.length > maxRevisions) {
+      _revisions.remove(_revisions.keys.first);
+    }
+  }
+
+  /// Captures immutable group and member labels for [revision] strictly from an
+  /// authoritative live runtime snapshot whose revision matches BOTH [revision]
+  /// and [catalogRevision]. Never guesses runtime slots from catalog order and
+  /// never attributes a newer/pending catalog's labels to an older revision.
+  void captureFromSnapshot({
+    required int revision,
+    required int catalogRevision,
+    required List<PolicyGroup> groups,
+    required Map<String, String> serverLabelsByNodeId,
+    required LivePolicyGroupsSnapshot live,
+    Map<int, String> ruleServerLabels = const {},
+    Map<int, int> ruleGroupSlots = const {},
+  }) {
+    if (revision < 0 ||
+        catalogRevision != revision ||
+        _revisions.containsKey(revision) ||
+        !live.isFresh ||
+        live.revision != revision ||
+        live.groups.isEmpty) {
+      return;
+    }
+    final groupsById = {for (final g in groups) g.id: g};
+    final groupsBySlot = <int, PolicyGroupLabelSnapshot>{};
+    for (final liveGroup in live.groups) {
+      final cfg = liveGroup.id == null ? null : groupsById[liveGroup.id!];
+      if (cfg == null) continue;
+      final cfgMembers = {for (final m in cfg.members) m.id: m};
+      final memberLabels = <int, String>{};
+      for (final lm in liveGroup.members) {
+        final cm = lm.id == null ? null : cfgMembers[lm.id!];
+        final label = cm == null ? null : serverLabelsByNodeId[cm.server.nodeId];
+        if (label != null && label.isNotEmpty) {
+          memberLabels[lm.slot] = label;
+        }
+      }
+      groupsBySlot[liveGroup.slot] = PolicyGroupLabelSnapshot(
+        name: cfg.name,
+        memberLabels: Map.unmodifiable(memberLabels),
+      );
+    }
+    if (groupsBySlot.isEmpty && ruleServerLabels.isEmpty) return;
+    record(
+      PolicyRevisionLabels(
+        revision: revision,
+        groupsBySlot: Map.unmodifiable(groupsBySlot),
+        ruleServerLabels: Map.unmodifiable(ruleServerLabels),
+        ruleGroupSlots: Map.unmodifiable(ruleGroupSlots),
+      ),
+    );
+  }
+
+  PolicyRevisionLabels? lookup(int revision) => _revisions[revision];
+
+  ResolvedConnectionPolicyLabel? resolve(RecentConnection connection) {
+    if (connection.policyGroupLabel != null ||
+        connection.policyServerLabel != null) {
+      return ResolvedConnectionPolicyLabel(
+        groupName: connection.policyGroupLabel,
+        memberName: connection.policyMemberLabel,
+        serverName: connection.policyServerLabel,
+      );
+    }
+    final rev = connection.policyRevision;
+    if (rev == null) return null;
+    final labels = _revisions[rev];
+    if (labels == null) return null;
+    if (connection.policyGroupSlot case final gSlot?) {
+      final group = labels.groupsBySlot[gSlot];
+      if (group == null) return null;
+      final mSlot = connection.policyMemberSlot;
+      return ResolvedConnectionPolicyLabel(
+        groupName: group.name,
+        memberName: mSlot == null ? null : group.memberLabels[mSlot],
+      );
+    }
+    if (connection.policyRuleSlot case final rSlot?) {
+      final server = labels.ruleServerLabels[rSlot];
+      if (server != null) {
+        return ResolvedConnectionPolicyLabel(serverName: server);
+      }
+      final gSlot = labels.ruleGroupSlots[rSlot];
+      if (gSlot != null) {
+        final group = labels.groupsBySlot[gSlot];
+        if (group != null) {
+          final mSlot = connection.policyMemberSlot;
+          return ResolvedConnectionPolicyLabel(
+            groupName: group.name,
+            memberName: mSlot == null ? null : group.memberLabels[mSlot],
+          );
+        }
+      }
+    }
+    return null;
+  }
 }
 
 final class RecentConnections {
@@ -2025,6 +2970,9 @@ final class SubscriptionSnapshot {
     required this.subscriptions,
     this.selectedNodeId,
     this.signature,
+    this.catalogVersion = 1,
+    this.revision = 0,
+    this.policyGroups = const <PolicyGroup>[],
   });
 
   factory SubscriptionSnapshot.fromMap(Map<String, Object?> value) {
@@ -2039,6 +2987,13 @@ final class SubscriptionSnapshot {
     return SubscriptionSnapshot(
       signature: signature,
       selectedNodeId: value['selectedNodeId'] as String?,
+      catalogVersion: value['catalogVersion'] as int? ?? 1,
+      revision: value['revision'] as int? ?? 0,
+      policyGroups: [
+        for (final item in value['policyGroups'] as List? ?? const [])
+          if (item is Map)
+            PolicyGroup.fromMap(Map<String, Object?>.from(item)),
+      ],
       subscriptions: groups
           .map(
             (item) => SubscriptionGroup.fromMap(
@@ -2051,6 +3006,9 @@ final class SubscriptionSnapshot {
 
   final List<SubscriptionGroup> subscriptions;
   final String? selectedNodeId;
+  final int catalogVersion;
+  final int revision;
+  final List<PolicyGroup> policyGroups;
 
   /// Encoded source map, when known; equal signatures describe equal snapshots.
   final String? signature;
@@ -2343,6 +3301,7 @@ final class SubscriptionNode {
     this.lastSuccessCurrent = false,
     this.probeKeys = const {},
     this.location,
+    this.eligibility,
     this.dnsTunnel = false,
   });
 
@@ -2379,6 +3338,7 @@ final class SubscriptionNode {
           )
           .toList(),
       location: location,
+      eligibility: value['eligibility'] as String?,
       dnsTunnel: value['dnsTunnel'] == true,
     );
   }
@@ -2403,6 +3363,7 @@ final class SubscriptionNode {
   // share one are spaced (hashed on Apple platforms).
   final Set<String> probeKeys;
   final ParsedServerLocation? location;
+  final String? eligibility;
   // A DNS tunnel (XDNS): the domain names the resolvers of the outbound whose
   // transport this summary shows (Windows and Linux).
   final bool dnsTunnel;
@@ -2415,16 +3376,23 @@ final class ProfileGroupChoice {
     required this.name,
     required this.options,
     required this.selected,
+    this.type = 'select',
   });
-  factory ProfileGroupChoice.fromMap(Map<String, Object?> value) =>
-      ProfileGroupChoice(
-        name: value['name']! as String,
-        options: (value['options']! as List).cast<String>(),
-        selected: value['selected']! as String,
-      );
+  factory ProfileGroupChoice.fromMap(Map<String, Object?> value) {
+    final options = (value['options']! as List).cast<String>();
+    final selected = value['selected'] as String?;
+    return ProfileGroupChoice(
+      name: value['name']! as String,
+      options: options,
+      selected: selected ?? (options.isNotEmpty ? options.first : ''),
+      type: value['type'] as String? ?? 'select',
+    );
+  }
   final String name;
   final List<String> options;
   final String selected;
+  final String type;
+  bool get isManualSelect => type == 'select';
 }
 
 final class NodeSelectionResult {
@@ -2440,6 +3408,9 @@ final class RoutingSnapshot {
     required this.assignments,
     this.duplicatedId,
     this.createdId,
+    this.catalogVersion = 1,
+    this.revision = 0,
+    this.policyGroups = const <PolicyGroup>[],
   });
 
   factory RoutingSnapshot.fromMap(Map<String, Object?> value) =>
@@ -2456,6 +3427,13 @@ final class RoutingSnapshot {
         ),
         duplicatedId: value['duplicatedId'] as String?,
         createdId: value['createdId'] as String?,
+        catalogVersion: value['catalogVersion'] as int? ?? 1,
+        revision: value['revision'] as int? ?? 0,
+        policyGroups: [
+          for (final item in value['policyGroups'] as List? ?? const [])
+            if (item is Map)
+              PolicyGroup.fromMap(Map<String, Object?>.from(item)),
+        ],
       );
 
   final List<RoutingProfile> profiles;
@@ -2464,6 +3442,9 @@ final class RoutingSnapshot {
   final String? duplicatedId;
   // Returned by createRoutingProfile: the profile New profile saved.
   final String? createdId;
+  final int catalogVersion;
+  final int revision;
+  final List<PolicyGroup> policyGroups;
 }
 
 /// Per-list status of a routing profile's managed domain source.
@@ -2557,6 +3538,9 @@ final class RoutingProfile {
     this.managedStatus = const [],
     this.managedError,
     this.managedErrorCode,
+    this.managedLists = const {},
+    this.managedRevisions = const {},
+    this.policy,
   });
 
   bool get fromSubscription =>
@@ -2593,9 +3577,69 @@ final class RoutingProfile {
       managedStatus: managedStatus,
       managedError: managed.message,
       managedErrorCode: managed.code,
+      managedLists: _parseManagedLists(value['managedLists'] ?? value['lists']),
+      managedRevisions: _parseManagedRevisions(
+        value['managedRevisions'],
+        value['managedLists'] ?? value['lists'],
+      ),
+      policy: value['policy'] is Map
+          ? RoutingPolicy.fromMap(
+              Map<String, Object?>.from(value['policy']! as Map),
+            )
+          : null,
     );
   }
 
+  static Map<String, List<String>> _parseManagedLists(Object? raw) {
+    if (raw is! Map || raw.isEmpty) return const {};
+    final out = <String, List<String>>{};
+    for (final MapEntry(:key, :value) in raw.entries) {
+      if (key is! String || key.isEmpty) continue;
+      if (value is List) {
+        out[key] = List.unmodifiable([
+          for (final item in value)
+            if (item is String) item,
+        ]);
+      } else if (value is Map &&
+          value['state'] == 'ready' &&
+          value['domains'] is List) {
+        out[key] = List.unmodifiable([
+          for (final item in value['domains']! as List)
+            if (item is String) item,
+        ]);
+      }
+    }
+    return out.isEmpty ? const {} : Map.unmodifiable(out);
+  }
+
+  static Map<String, String> _parseManagedRevisions(
+    Object? rawRevs,
+    Object? rawLists,
+  ) {
+    final out = <String, String>{};
+    if (rawLists is Map) {
+      for (final MapEntry(:key, :value) in rawLists.entries) {
+        if (key is String &&
+            key.isNotEmpty &&
+            value is Map &&
+            value['revision'] is String &&
+            (value['revision']! as String).isNotEmpty) {
+          out[key] = value['revision']! as String;
+        }
+      }
+    }
+    if (rawRevs is Map) {
+      for (final MapEntry(:key, :value) in rawRevs.entries) {
+        if (key is String &&
+            key.isNotEmpty &&
+            value is String &&
+            value.isNotEmpty) {
+          out[key] = value;
+        }
+      }
+    }
+    return out.isEmpty ? const {} : Map.unmodifiable(out);
+  }
   final String id;
   final String name;
   final String source;
@@ -2616,4 +3660,54 @@ final class RoutingProfile {
   // Why the last managed list refresh failed; the lists in use are kept.
   final String? managedError;
   final String? managedErrorCode;
+  final Map<String, List<String>> managedLists;
+  final Map<String, String> managedRevisions;
+  final RoutingPolicy? policy;
+}
+
+/// The servers a routing overview explains, by the picker's word on each.
+List<ExplainServerMeta> policyExplainServersFromSnapshot(
+  SubscriptionSnapshot snapshot,
+) => [
+  for (final server in policyServerOptionsFromSnapshot(snapshot))
+    if (!server.hidden)
+      ExplainServerMeta(
+        subscriptionId: server.ref.subscriptionId,
+        nodeId: server.ref.nodeId,
+        label: server.name,
+        sourceLabel: server.subscriptionName,
+        eligibility: server.eligibility,
+        carriesUdp: server.protocol != 'HTTP',
+      ),
+];
+
+/// Derives searchable [PolicyServerOption] entries from [snapshot], preserving
+/// subscription disambiguation and including hidden nodes as disabled choices.
+List<PolicyServerOption> policyServerOptionsFromSnapshot(
+  SubscriptionSnapshot snapshot,
+) {
+  return [
+    for (final group in snapshot.subscriptions) ...[
+      for (final node in group.nodes)
+        PolicyServerOption(
+          ref: ServerRef(subscriptionId: group.id, nodeId: node.id),
+          name: node.name,
+          subscriptionName: group.name,
+          protocol: node.protocol,
+          eligibility:
+              node.eligibility ??
+              // A server saved before the app asked; saving a rule asks.
+              (node.isVPN ? 'eligible' : 'ineligible'),
+        ),
+      for (final hidden in group.hiddenNodes)
+        PolicyServerOption(
+          ref: ServerRef(subscriptionId: group.id, nodeId: hidden.id),
+          name: hidden.name,
+          subscriptionName: group.name,
+          protocol: '',
+          hidden: true,
+          eligibility: 'ineligible',
+        ),
+    ],
+  ];
 }

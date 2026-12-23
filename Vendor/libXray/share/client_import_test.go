@@ -1204,3 +1204,467 @@ func TestClientProfileValidationRejectsLuaScripts(t *testing.T) {
 		t.Fatal("ImportClientProfiles accepted WireGuard link with finalmask Lua script")
 	}
 }
+
+func TestClashCapabilityGatedParsingAndValidation(t *testing.T) {
+	v1 := ClientImportOptions{PolicyGroupImportVersion: PolicyGroupImportV1}
+	v1Consent := ClientImportOptions{PolicyGroupImportVersion: PolicyGroupImportV1, AllowBuiltinProbeSubstitution: true}
+	const baseProxies = `proxies:
+  - {name: one, type: socks5, server: 127.0.0.1, port: 1080}
+  - {name: two, type: http, server: 127.0.0.1, port: 8080}
+`
+	// 1. Disabled (0) rejects url-test & fallback identically to legacy behavior; invalid option version rejected.
+	for name, group := range map[string]string{
+		"url-test":          `{name: AUTO, type: url-test, proxies: [one, two]}`,
+		"fallback":          `{name: FB, type: fallback, proxies: [one, two]}`,
+		"url-test interval": `{name: AUTO, type: url-test, proxies: [one, two], interval: 300}`,
+	} {
+		yamlText := baseProxies + "proxy-groups:\n  - " + group + "\n"
+		if _, err := ImportClientProfiles(yamlText); err == nil {
+			t.Fatalf("disabled import accepted %s", name)
+		}
+	}
+	for _, badVer := range []int{-1, 2, 99} {
+		if _, err := ImportClientProfilesWithOptions(baseProxies, ClientImportOptions{PolicyGroupImportVersion: badVer}); !errors.Is(err, ErrUnsupportedPolicyGroupImport) {
+			t.Fatalf("version %d error = %v, want ErrUnsupportedPolicyGroupImport", badVer, err)
+		}
+	}
+
+	// 2. Enabled (1) parses select -> (select | fallback | url-test | DIRECT | REJECT), interval 60..3600,
+	//    tolerance 0..60000, no-resolve, MATCH, and DNS into exact provider-local elarniGroups DTO.
+	validYAML := baseProxies + `proxy-groups:
+  - {name: AUTO, type: url-test, proxies: [one, two], interval: 300, tolerance: 50}
+  - {name: AUTO_MIN, type: url-test, proxies: [one, two], interval: 60, tolerance: 0}
+  - {name: AUTO_MAX, type: url-test, proxies: [one, two], interval: 3600, tolerance: 60000}
+  - {name: AUTO_DEFAULT, type: url-test, proxies: [one]}
+  - {name: FB, type: fallback, proxies: [two, one], interval: 120}
+  - {name: FB_DEFAULT, type: fallback, proxies: [one]}
+  - {name: INNER, type: select, proxies: [AUTO, DIRECT, REJECT], selected: DIRECT}
+  - {name: PROXY, type: select, proxies: [INNER, FB, one, REJECT]}
+rules:
+  - DOMAIN-SUFFIX,example.org,AUTO
+  - IP-CIDR,192.0.2.0/24,DIRECT,no-resolve
+  - MATCH,PROXY
+dns:
+  enable: true
+  nameserver: [1.1.1.1]
+`
+	res, err := ImportClientProfilesWithOptions(validYAML, v1)
+	if err != nil {
+		t.Fatalf("valid enabled Clash YAML failed: %v", err)
+	}
+	var parsed struct {
+		Groups  []map[string]any `json:"elarniGroups"`
+		Routing struct {
+			DomainStrategy string `json:"domainStrategy"`
+			Rules          []struct {
+				Tag string `json:"outboundTag"`
+			} `json:"rules"`
+		} `json:"routing"`
+	}
+	if err := json.Unmarshal(res.Profiles[0].Config, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Groups) != 8 || parsed.Routing.DomainStrategy != "AsIs" || len(parsed.Routing.Rules) != 3 ||
+		parsed.Routing.Rules[0].Tag != "AUTO" || parsed.Routing.Rules[2].Tag != "PROXY" {
+		t.Fatalf("unexpected parsed result: %s", res.Profiles[0].Config)
+	}
+	if parsed.Groups[0]["type"] != "url-test" || parsed.Groups[0]["intervalSeconds"] != float64(300) ||
+		parsed.Groups[0]["toleranceMs"] != float64(50) || parsed.Groups[0]["selected"] != nil {
+		t.Fatalf("AUTO DTO mismatch: %+v", parsed.Groups[0])
+	}
+	if parsed.Groups[1]["toleranceMs"] != float64(0) || parsed.Groups[2]["toleranceMs"] != float64(60000) ||
+		parsed.Groups[3]["intervalSeconds"] != nil || parsed.Groups[3]["toleranceMs"] != nil {
+		t.Fatalf("url-test boundary DTO mismatch: %+v %+v %+v", parsed.Groups[1], parsed.Groups[2], parsed.Groups[3])
+	}
+	if parsed.Groups[4]["type"] != "fallback" || parsed.Groups[4]["intervalSeconds"] != float64(120) ||
+		parsed.Groups[4]["toleranceMs"] != nil || parsed.Groups[4]["selected"] != nil ||
+		parsed.Groups[5]["intervalSeconds"] != nil {
+		t.Fatalf("fallback DTO mismatch: %+v %+v", parsed.Groups[4], parsed.Groups[5])
+	}
+	if parsed.Groups[6]["selected"] != "DIRECT" || parsed.Groups[7]["selected"] != "INNER" {
+		t.Fatalf("select DTO mismatch: %+v %+v", parsed.Groups[6], parsed.Groups[7])
+	}
+
+	// 3. mode: global with automatic groups (synthetic GLOBAL and explicit automatic GLOBAL).
+	globalSynth := "mode: global\n" + baseProxies + "proxy-groups:\n  - {name: AUTO, type: url-test, proxies: [one, two], interval: 300}\n"
+	if gRes, err := ImportClientProfilesWithOptions(globalSynth, v1); err != nil {
+		t.Fatalf("mode: global synthetic with url-test failed: %v", err)
+	} else if !bytes.Contains(gRes.Profiles[0].Config, []byte(`"name":"GLOBAL"`)) ||
+		!bytes.Contains(gRes.Profiles[0].Config, []byte(`"selected":"AUTO"`)) {
+		t.Fatalf("synthetic GLOBAL unexpected: %s", gRes.Profiles[0].Config)
+	}
+	globalExplicit := "mode: global\n" + baseProxies + "proxy-groups:\n  - {name: GLOBAL, type: url-test, proxies: [one, two], interval: 300}\n"
+	if _, err := ImportClientProfilesWithOptions(globalExplicit, v1); err != nil {
+		t.Fatalf("mode: global explicit url-test failed: %v", err)
+	}
+
+	// 4. Custom probe URL consent (active + unselected branches, stripping, malformed URL rejection).
+	unselectedURL := baseProxies + `proxy-groups:
+  - {name: PROXY, type: select, proxies: [one, AUTO]}
+  - {name: AUTO, type: url-test, proxies: [one, two], url: "https://www.gstatic.com/generate_204", interval: 300}
+rules:
+  - MATCH,PROXY
+`
+	if _, err := ImportClientProfilesWithOptions(unselectedURL, v1); !errors.Is(err, ErrClashCustomProbeURLRequiresConsent) {
+		t.Fatalf("unselected custom url without consent = %v, want ErrClashCustomProbeURLRequiresConsent", err)
+	}
+	consented, err := ImportClientProfilesWithOptions(unselectedURL, v1Consent)
+	if err != nil || !consented.BuiltinProbeSubstituted || bytes.Contains(consented.Profiles[0].Config, []byte("gstatic.com")) {
+		t.Fatalf("consented custom url failed or leaked: %+v %v", consented, err)
+	}
+	for name, badURL := range map[string]string{
+		"file scheme":   `url: "file:///etc/passwd"`,
+		"ftp scheme":    `url: "ftp://probe.example/check"`,
+		"userinfo":      `url: "https://user:pass@probe.example/204"`,
+		"empty":         `url: ""`,
+		"non-string":    `url: 123`,
+		"url on select": `type: select, url: "https://probe.example/204"`,
+	} {
+		group := `{name: AUTO, type: url-test, proxies: [one], ` + badURL + `}`
+		if name == "url on select" {
+			group = `{name: AUTO, proxies: [one], ` + badURL + `}`
+		}
+		if _, err := ImportClientProfilesWithOptions(baseProxies+"proxy-groups:\n  - "+group+"\n", v1Consent); err == nil {
+			t.Fatalf("bad probe url (%s) accepted even with consent", name)
+		}
+	}
+
+	// 5. Partial pruning of automatic groups vs implicit DIRECT after pruning vs explicit manual DIRECT.
+	const withSkipped = `proxies:
+  - {name: one, type: socks5, server: 127.0.0.1, port: 1080}
+  - {name: Bad, type: snell, server: 127.0.0.1, port: 1080}
+  - {name: two, type: http, server: 127.0.0.1, port: 8080}
+`
+	partialAuto := withSkipped + "proxy-groups:\n  - {name: AUTO, type: url-test, proxies: [Bad, one, two], interval: 300}\nrules:\n  - MATCH,AUTO\n"
+	if pRes, err := ImportClientProfilesWithOptions(partialAuto, v1); err != nil || pRes.SkippedCount != 1 ||
+		!bytes.Contains(pRes.Profiles[0].Config, []byte(`"options":["one","two"]`)) {
+		t.Fatalf("partial auto pruning failed: %+v %v", pRes, err)
+	}
+	explicitDirectWithSkip := withSkipped + "proxy-groups:\n  - {name: P1, type: select, proxies: [DIRECT, Bad]}\n  - {name: P2, type: select, proxies: [Bad, DIRECT], selected: DIRECT}\n"
+	if _, err := ImportClientProfilesWithOptions(explicitDirectWithSkip, v1); err != nil {
+		t.Fatalf("explicit manual DIRECT should survive pruning of unrelated proxy: %v", err)
+	}
+
+	// 6. Unusual addresses: valid IPv6 works in url-test; unsafe/malformed addresses are rejected/skipped.
+	ipv6YAML := `proxies:
+  - {name: v6raw, type: socks5, server: "2001:db8::1", port: 1080}
+  - {name: v6br, type: socks5, server: "[2001:db8::2]", port: 1080}
+proxy-groups:
+  - {name: AUTO, type: url-test, proxies: [v6raw, v6br], interval: 300}
+rules:
+  - MATCH,AUTO
+`
+	if _, err := ImportClientProfilesWithOptions(ipv6YAML, v1); err != nil {
+		t.Fatalf("valid IPv6 proxies in url-test failed: %v", err)
+	}
+	for name, badServer := range map[string]string{
+		"unix path":    `"/tmp/proxy.sock"`,
+		"unix scheme":  `"unix:/tmp/proxy.sock"`,
+		"env var":      `"env:PROXY_HOST"`,
+		"ipv6 zone":    `"fe80::1%eth0"`,
+		"whitespace":   `"bad host"`,
+		"port zero":    `"127.0.0.1", port: 0`,
+		"proxy dialer": `"127.0.0.1", port: 1080, dialer-proxy: one`,
+	} {
+		line := `  - {name: only, type: socks5, server: ` + badServer
+		if !strings.Contains(badServer, "port:") {
+			line += `, port: 1080`
+		}
+		line += "}\n"
+		if _, err := ImportClientProfilesWithOptions("proxies:\n"+line+"proxy-groups:\n  - {name: AUTO, type: url-test, proxies: [only], interval: 300}\n", v1); err == nil {
+			t.Fatalf("unusual/unsafe proxy (%s) accepted", name)
+		}
+	}
+
+	// 7. Exhaustive negative matrix for PR 24 invariants (bounds, cycles, unselected branches,
+	//    DIRECT/REJECT in auto, nested auto, pruning to DIRECT, unimplemented directives, forged keys).
+	rejected := map[string]string{
+		"interval below 60":         baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one], interval: 59}\n",
+		"interval above 3600":       baseProxies + "proxy-groups:\n  - {name: A, type: fallback, proxies: [one], interval: 3601}\n",
+		"interval float":            baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one], interval: 300.0}\n",
+		"interval string":           baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one], interval: \"300\"}\n",
+		"interval hex":              baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one], interval: 0x12c}\n",
+		"interval on select":        baseProxies + "proxy-groups:\n  - {name: A, type: select, proxies: [one], interval: 300}\n",
+		"tolerance negative":        baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one], tolerance: -1}\n",
+		"tolerance above max":       baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one], tolerance: 60001}\n",
+		"tolerance float":           baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one], tolerance: 50.5}\n",
+		"tolerance on fallback":     baseProxies + "proxy-groups:\n  - {name: A, type: fallback, proxies: [one], tolerance: 50}\n",
+		"tolerance on select":       baseProxies + "proxy-groups:\n  - {name: A, type: select, proxies: [one], tolerance: 50}\n",
+		"selected on url-test":      baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one], selected: one}\n",
+		"selected on fallback":      baseProxies + "proxy-groups:\n  - {name: A, type: fallback, proxies: [one], selected: \"\"}\n",
+		"DIRECT in url-test":        baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one, DIRECT], interval: 300}\n",
+		"REJECT in fallback":        baseProxies + "proxy-groups:\n  - {name: A, type: fallback, proxies: [one, REJECT], interval: 300}\n",
+		"REJECT-DROP in url-test":   baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one, REJECT-DROP], interval: 300}\n",
+		"unselected bad auto":       baseProxies + "proxy-groups:\n  - {name: P, type: select, proxies: [one, BAD]}\n  - {name: BAD, type: url-test, proxies: [one, DIRECT]}\n",
+		"nested auto in auto":       baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one]}\n  - {name: B, type: fallback, proxies: [A, two]}\n",
+		"nested select in auto":     baseProxies + "proxy-groups:\n  - {name: S, type: select, proxies: [one]}\n  - {name: A, type: url-test, proxies: [S, two]}\n",
+		"nested pruned grp in auto": withSkipped + "proxy-groups:\n  - {name: E, type: select, proxies: [Bad]}\n  - {name: A, type: url-test, proxies: [E, one]}\n",
+		"dup option in auto":        baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one, one]}\n",
+		"dangling proxy in auto":    baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one, MISSING]}\n",
+		"hidden unselected cycle":   baseProxies + "proxy-groups:\n  - {name: P, type: select, proxies: [one, C1]}\n  - {name: C1, type: select, proxies: [C2]}\n  - {name: C2, type: select, proxies: [C1]}\n",
+		"implicit DIRECT prune":     withSkipped + "proxy-groups:\n  - {name: P, type: select, proxies: [Bad, DIRECT]}\n",
+		"implicit DIRECT fallback":  withSkipped + "proxy-groups:\n  - {name: P, type: select, proxies: [Bad, DIRECT, one], selected: Bad}\n",
+		"implicit DIRECT via auto":  withSkipped + "proxy-groups:\n  - {name: A, type: url-test, proxies: [Bad]}\n  - {name: P, type: select, proxies: [A, DIRECT]}\n",
+		"implicit DIRECT nested":    withSkipped + "proxy-groups:\n  - {name: D, type: select, proxies: [DIRECT]}\n  - {name: P, type: select, proxies: [Bad, D]}\n",
+		"MATCH emptied auto":        withSkipped + "proxy-groups:\n  - {name: A, type: url-test, proxies: [Bad]}\nrules:\n  - MATCH,A\n",
+		"reserved exact tag":        baseProxies + "proxy-groups:\n  - {name: \"elarni-exact:x\", type: url-test, proxies: [one]}\n",
+		"lazy directive":            baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one], lazy: true}\n",
+		"use directive":             baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one], use: [prov]}\n",
+		"include-all":               baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one], include-all: true}\n",
+		"include-all-proxies":       baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one], include-all-proxies: true}\n",
+		"include-all-providers":     baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one], include-all-providers: true}\n",
+		"filter":                    baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one], filter: \".*\"}\n",
+		"exclude-filter":            baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one], exclude-filter: \"bad\"}\n",
+		"exclude-type":              baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one], exclude-type: \"ss\"}\n",
+		"expected-status":           baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one], expected-status: 204}\n",
+		"group dialer-proxy":        baseProxies + "proxy-groups:\n  - {name: A, type: url-test, proxies: [one], dialer-proxy: two}\n",
+		"load-balance strategy":     baseProxies + "proxy-groups:\n  - {name: A, type: load-balance, proxies: [one, two]}\n",
+		"relay strategy":            baseProxies + "proxy-groups:\n  - {name: A, type: relay, proxies: [one, two]}\n",
+		"proxy-providers":           baseProxies + "proxy-providers:\n  p: {type: http, url: https://example.invalid/p.yaml}\n",
+		"rule-providers":            baseProxies + "rule-providers:\n  r: {type: http, url: https://example.invalid/r.yaml}\n",
+		"top-level script":          baseProxies + "script:\n  code: \"return 'DIRECT'\"\n",
+		"yaml merge key in group":   baseProxies + "proxy-groups:\n  - &g {name: A, type: url-test, proxies: [one]}\n  - {<<: *g, name: B}\n",
+		"forged cap in yaml":        baseProxies + "policyGroupImportVersion: 1\n",
+	}
+	for name, yamlText := range rejected {
+		if _, err := ImportClientProfilesWithOptions(yamlText, v1Consent); err == nil {
+			t.Errorf("invalid Clash case %q unexpectedly imported", name)
+		}
+	}
+}
+
+func TestClashRound1FindingsGlobalPruningScalarNamesAndStaticErrors(t *testing.T) {
+	v0 := ClientImportOptions{PolicyGroupImportVersion: PolicyGroupImportDisabled}
+	v1 := ClientImportOptions{PolicyGroupImportVersion: PolicyGroupImportV1}
+
+	const withSkipped = `proxies:
+  - {name: one, type: socks5, server: 127.0.0.1, port: 1080}
+  - {name: Bad, type: snell, server: 127.0.0.1, port: 1080}
+`
+	// Finding 1: mode: global pruning must never silently introduce DIRECT (explicit or implicit GLOBAL).
+	globalRejected := map[string]struct {
+		yaml string
+		opts ClientImportOptions
+	}{
+		"explicit fallback GLOBAL emptied": {
+			yaml: "mode: global\n" + withSkipped + `proxy-groups:
+  - {name: GLOBAL, type: fallback, proxies: [Bad]}
+  - {name: D, type: select, proxies: [DIRECT, one]}
+`,
+			opts: v1,
+		},
+		"explicit url-test GLOBAL emptied": {
+			yaml: "mode: global\n" + withSkipped + `proxy-groups:
+  - {name: GLOBAL, type: url-test, proxies: [Bad]}
+  - {name: D, type: select, proxies: [DIRECT, one]}
+`,
+			opts: v1,
+		},
+		"explicit select GLOBAL emptied v0": {
+			yaml: "mode: global\n" + withSkipped + `proxy-groups:
+  - {name: GLOBAL, type: select, proxies: [Bad]}
+  - {name: D, type: select, proxies: [DIRECT, one]}
+`,
+			opts: v0,
+		},
+		"implicit GLOBAL shifted to DIRECT via emptied fallback": {
+			yaml: "mode: global\n" + withSkipped + `proxy-groups:
+  - {name: A, type: fallback, proxies: [Bad]}
+  - {name: D, type: select, proxies: [DIRECT, one]}
+`,
+			opts: v1,
+		},
+		"implicit GLOBAL shifted to DIRECT via emptied select v0": {
+			yaml: "mode: global\n" + withSkipped + `proxy-groups:
+  - {name: A, type: select, proxies: [Bad]}
+  - {name: D, type: select, proxies: [DIRECT, one]}
+`,
+			opts: v0,
+		},
+		"explicit GLOBAL pruned into DIRECT": {
+			yaml: "mode: global\n" + withSkipped + `proxy-groups:
+  - {name: GLOBAL, type: select, proxies: [Bad, DIRECT, one]}
+`,
+			opts: v1,
+		},
+	}
+	for name, tc := range globalRejected {
+		if _, err := ImportClientProfilesWithOptions(tc.yaml, tc.opts); err == nil {
+			t.Errorf("mode: global pruning case %q unexpectedly imported", name)
+		}
+	}
+	// Explicit manual DIRECT on GLOBAL or already-first implicit GLOBAL group stays allowed.
+	for name, tc := range map[string]struct {
+		yaml string
+		opts ClientImportOptions
+	}{
+		"explicit GLOBAL DIRECT": {
+			yaml: "mode: global\n" + withSkipped + `proxy-groups:
+  - {name: GLOBAL, type: select, proxies: [DIRECT, one]}
+`,
+			opts: v0,
+		},
+		"implicit GLOBAL already first DIRECT": {
+			yaml: "mode: global\n" + withSkipped + `proxy-groups:
+  - {name: D, type: select, proxies: [DIRECT, one]}
+`,
+			opts: v0,
+		},
+	} {
+		if _, err := ImportClientProfilesWithOptions(tc.yaml, tc.opts); err != nil {
+			t.Errorf("valid mode: global case %q failed: %v", name, err)
+		}
+	}
+
+	// Finding 4: unquoted YAML scalar names (123, 2025-01-01, true) stay accepted in manual select
+	// groups at capability 0 and 1, while automatic numeric fields remain strict integers.
+	scalarSelectYAML := `proxies:
+  - {name: 123, type: socks5, server: 127.0.0.1, port: 1080}
+  - {name: 2025-01-02, type: socks5, server: 127.0.0.1, port: 1081}
+  - {name: true, type: socks5, server: 127.0.0.1, port: 1082}
+  - {name: 999, type: snell, server: 127.0.0.1, port: 1083}
+proxy-groups:
+  - {name: 2025-01-01, type: select, proxies: [999, 123, 2025-01-02, true], selected: 2025-01-02}
+  - {name: false, type: select, proxies: [2025-01-02, true], selected: true}
+  - {name: 456, type: select, proxies: [123, true], selected: null}
+rules:
+  - MATCH,456
+`
+	for _, opts := range []ClientImportOptions{v0, v1} {
+		res, err := ImportClientProfilesWithOptions(scalarSelectYAML, opts)
+		if err != nil {
+			t.Fatalf("unquoted scalar select YAML failed (v=%d): %v", opts.PolicyGroupImportVersion, err)
+		}
+		var parsed struct {
+			Groups []struct {
+				Name     string   `json:"name"`
+				Options  []string `json:"options"`
+				Selected string   `json:"selected"`
+			} `json:"elarniGroups"`
+		}
+		if err := json.Unmarshal(res.Profiles[0].Config, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		if len(parsed.Groups) != 3 ||
+			parsed.Groups[0].Name != "2025-01-01" || parsed.Groups[0].Selected != "2025-01-02" ||
+			!slices.Equal(parsed.Groups[0].Options, []string{"123", "2025-01-02", "true"}) ||
+			parsed.Groups[1].Name != "false" || parsed.Groups[1].Selected != "true" ||
+			parsed.Groups[2].Name != "456" || parsed.Groups[2].Selected != "123" {
+			t.Fatalf("unexpected decoded scalar groups (v=%d): %+v", opts.PolicyGroupImportVersion, parsed.Groups)
+		}
+	}
+	// Strict integer enforcement for automatic fields remains intact.
+	for name, badField := range map[string]string{
+		"bool interval":    "interval: true",
+		"bool tolerance":   "tolerance: true",
+		"string tolerance": `tolerance: "50"`,
+	} {
+		yamlText := "proxies:\n  - {name: 123, type: socks5, server: 127.0.0.1, port: 1080}\n" +
+			"proxy-groups:\n  - {name: 456, type: url-test, proxies: [123], " + badField + "}\n"
+		if _, err := ImportClientProfilesWithOptions(yamlText, v1); err == nil {
+			t.Errorf("automatic group with %s unexpectedly accepted", name)
+		}
+	}
+
+	// Finding 5: Go error strings must not echo untrusted raw group type/field/name values.
+	for name, tc := range map[string]struct {
+		yaml     string
+		opts     ClientImportOptions
+		sentinel string
+	}{
+		"unknown group type v0": {
+			yaml:     "proxies:\n  - {name: one, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: A, type: secret-sentinel-type-v0, proxies: [one]}\n",
+			opts:     v0,
+			sentinel: "secret-sentinel-type-v0",
+		},
+		"unknown group type v1": {
+			yaml:     "proxies:\n  - {name: one, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: A, type: secret-sentinel-type-v1, proxies: [one]}\n",
+			opts:     v1,
+			sentinel: "secret-sentinel-type-v1",
+		},
+		"unknown group field": {
+			yaml:     "proxies:\n  - {name: one, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: A, type: url-test, proxies: [one], secret-sentinel-field: 1}\n",
+			opts:     v1,
+			sentinel: "secret-sentinel-field",
+		},
+		"reserved proxy name": {
+			yaml:     "proxies:\n  - {name: elarni-policy-secret-xyz, type: socks5, server: 127.0.0.1, port: 1080}\n",
+			opts:     v1,
+			sentinel: "elarni-policy-secret-xyz",
+		},
+	} {
+		_, err := ImportClientProfilesWithOptions(tc.yaml, tc.opts)
+		if err == nil {
+			t.Fatalf("%s unexpectedly succeeded", name)
+		}
+		if strings.Contains(err.Error(), tc.sentinel) {
+			t.Errorf("%s echoed untrusted value %q in error: %v", name, tc.sentinel, err)
+		}
+	}
+}
+
+// What the build does not import is told apart from a broken input, however the input is written and whatever else in it is
+// refused first: the apps keep the saved subscription as it is.
+func TestImportNamesDisabledPolicyGroups(t *testing.T) {
+	const proxies = "proxies:\n  - {name: A, type: socks5, server: 127.0.0.1, port: 1080}\n"
+	const auto = "proxy-groups:\n  - {name: Auto, type: url-test, proxies: [A], interval: 300}\n"
+	const outbounds = `"outbounds":[{"tag":"a","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}},{"tag":"Auto","protocol":"blackhole","settings":{}}]`
+	const group = `[{"name":"Auto","type":"fallback","options":["a"]}]`
+	disabled := map[string]string{
+		"automatic group":                              proxies + auto,
+		"automatic group, not a proxy":                 auto,
+		"automatic group beside another refused field": proxies + "tun: {enable: true}\n" + auto,
+		"quoted keys":                                  proxies + "\"proxy-groups\":\n  - \"name\": Auto\n    \"type\": \"fallback\"\n    \"proxies\": [A]\n",
+		"merged from an anchor":                        proxies + "proxy-groups:\n  - &base {name: Auto, type: url-test, proxies: [A]}\n  - {<<: *base, name: Other}\n",
+		"relay":                                        proxies + "proxy-groups:\n  - {name: R, type: relay, proxies: [A]}\n",
+		"providers":                                    proxies + "tun: {enable: true}\nproxy-providers: {p: {type: http}}\n",
+		"providers alone":                              "proxy-providers:\n  p: {type: http}\n",
+		"rule providers":                               proxies + "rule-providers: {}\n",
+		"forged capability":                            proxies + "policyGroupImportVersion: 1\n",
+		"forged policy":                                proxies + "elarniPolicy: {}\n",
+		"Clash file in JSON":                           `{"proxies":[{"name":"A","type":"socks5","server":"127.0.0.1","port":1080}],"proxy-groups":[{"name":"Auto","type":"url-test","proxies":["A"]}]}`,
+		"group in Xray JSON":                           `{` + outbounds + `,"elarniGroups":` + group + `}`,
+		"group with escaped name":                      `{` + outbounds + `,"\u0065larniGroups":` + group + `}`,
+		"group with a folded key":                      `{` + outbounds + `,"elarniGroup\u017f":` + group + `}`,
+		"group with an escaped type":                   `{` + outbounds + `,"elarniGroups":[{"name":"Auto","type":"fall\u0062ack","options":["a"]}]}`,
+		"forged in Xray JSON":                          `{` + outbounds + `,"\u0070olicyGroupImportVersion":1}`,
+		"group in an Xray array":                       `[{` + outbounds + `},{` + outbounds + `,"elarniGroups":` + group + `}]`,
+		"compiled policy in an Xray array":             `[{` + outbounds + `},{` + outbounds + `,"elarniPolicy":{}}]`,
+		"manifest in an Xray array":                    `[{` + outbounds + `},{` + outbounds + `,"policyManifest":{},"routing":{"script":"return 1"}}]`,
+		"manifest alone in an Xray array":              `[{` + outbounds + `,"policyManifest":{}}]`,
+		"group beside an escaped emoji":                `{"proxies":[{"name":"\ud83c\udf0d","type":"socks5","server":"127.0.0.1","port":1080}],"proxy-groups":[{"name":"Auto","type":"url-test","proxies":["\ud83c\udf0d"]}]}`,
+		"providers beside an escaped emoji":            `{"proxies":[{"name":"\ud83c\udf0d","type":"socks5","server":"127.0.0.1","port":1080}],"proxy-providers":{}}`,
+		"manifest beside an escaped emoji":             `{"remarks":"\ud83c\udf0d",` + outbounds + `,"policyManifest":{}}`,
+		"providers beside a large number":              `{"proxy-providers":{},"note":"\ud83c\udf0d","n":1e400}`,
+		"providers beside a control character":         `{"proxy-providers":{},"note":"\u007f"}`,
+		"providers beside half an emoji":               `{"proxy-providers":{},"note":"\ud83c"}`,
+		"providers beside a repeated key":              `{"n":null,"n":[true,{}],"proxy-providers":{}}`,
+		"group with a repeated key":                    `{"proxy-groups":[{"name":"A","name":"B","type":"url-test","proxies":["X"]}]}`,
+	}
+	ordinary := map[string]string{
+		"broken manual group":  proxies + "proxy-groups:\n  - {name: M, type: select, proxies: [Missing]}\n",
+		"other refused field":  proxies + "tun: {enable: true}\n",
+		"broken link":          "vless://broken",
+		"broken Xray":          `{"outbounds":[{"protocol":"unknown"}]}`,
+		"name in a comment":    "# policyGroupImportVersion: 1\nvless://broken",
+		"broken Clash in JSON": `{"proxies":[],"name":"\ud83c\udf0d"}`,
+		"group without a type": `{"proxies":[],"proxy-groups":[{"name":"M","type":null},{"name":"N","type":"select"}]}`,
+		"list in JSON":         `["proxy-providers",{"proxy-providers":{}}]`,
+		"group typed twice":    `{"proxy-groups":[{"name":"M","type":"url-test","type":"select"}]}`,
+	}
+	for want, inputs := range map[bool]map[string]string{true: disabled, false: ordinary} {
+		for name, input := range inputs {
+			for form, text := range map[string]string{"plain": input, "base64": base64.StdEncoding.EncodeToString([]byte(input))} {
+				_, err := ImportFeedProfiles(text, "https://feed.example/sub")
+				if err == nil || (err == ErrPolicyGroupImportDisabled) != want {
+					t.Errorf("%s (%s): %v, disabled should be %v", name, form, err, want)
+				}
+			}
+		}
+	}
+	// With the capability a refused input is a broken one.
+	_, err := ImportClientProfilesWithOptions(proxies+"tun: {}\n"+auto, ClientImportOptions{PolicyGroupImportVersion: PolicyGroupImportV1})
+	if err == nil || errors.Is(err, ErrPolicyGroupImportDisabled) {
+		t.Errorf("enabled import: %v", err)
+	}
+}

@@ -9,6 +9,7 @@ import 'elarni_widgets.dart';
 import 'latest_request.dart';
 import 'per_app_routing.dart' show perAppRuleName, rulePath, serverLabels;
 import 'routing_explain.dart';
+import 'routing_policy.dart';
 import 'routing_rule_text.dart';
 import 'strings.dart';
 import 'tunnel_channel.dart';
@@ -123,6 +124,18 @@ class RoutingOverview extends StatefulWidget {
     this.serverCarriesUdp = true,
     this.serverRouting = false,
     this.notice,
+    this.connected = false,
+    this.policyGroups = const [],
+    this.policyServers = const [],
+    this.policyRevision,
+    this.livePolicyGroups,
+    this.runningSnapshotDiverged = false,
+    this.directSources,
+    this.strictKillSwitch,
+    this.onSwitchToStandard,
+    this.onSelectPolicyMember,
+    this.onCheckPolicyGroup,
+    this.onRefreshLiveGroups,
   });
 
   /// The settings as saved, with network route checkboxes flipped and not
@@ -199,6 +212,57 @@ class RoutingOverview extends StatefulWidget {
   /// What the page says over the steps about the kill switch, or null.
   final Widget? notice;
 
+  /// Whether the tunnel is currently connected.
+  final bool connected;
+
+  /// Shared policy groups available in the catalog.
+  final List<PolicyGroup> policyGroups;
+
+  /// Secret-free server metadata passed to policy-aware Rust explain calls.
+  final List<ExplainServerMeta> policyServers;
+
+  /// Current catalog revision for catalog-level optimistic concurrency checks.
+  final int? policyRevision;
+
+  /// Strictly validated live runtime snapshot for policy groups.
+  final LivePolicyGroupsSnapshot? livePolicyGroups;
+
+  /// Whether the running tunnel is still using an older configuration snapshot.
+  final bool runningSnapshotDiverged;
+
+  /// Optional Rust `directSources` findings surfaced on the overview.
+  final List<DirectSource>? directSources;
+
+  /// Whether Kill Switch is Strict (`true`) vs Standard (`false`); defaults to
+  /// `settings.killSwitchLevel == KillSwitchLevel.strict`.
+  final bool? strictKillSwitch;
+  final VoidCallback? onSwitchToStandard;
+
+  /// Live manual group switch callback (concurrency-guarded on both catalog
+  /// revision and live runtime manifest revision).
+  final Future<void> Function(
+    String groupId,
+    String memberId, {
+    required String session,
+    required int expectedRevision,
+    int? expectedLiveRevision,
+    required int expectedGroupGeneration,
+    required String requestId,
+  })?
+  onSelectPolicyMember;
+
+  /// Live coalesced check callback for `fallback` / `url-test` groups.
+  final Future<void> Function(
+    String groupId, {
+    required String session,
+    required int expectedRevision,
+    required int expectedGroupGeneration,
+  })?
+  onCheckPolicyGroup;
+
+  /// Refreshes the live policy group snapshot without reconnecting.
+  final Future<void> Function()? onRefreshLiveGroups;
+
   @override
   State<RoutingOverview> createState() => _RoutingOverviewState();
 }
@@ -212,8 +276,10 @@ typedef _Found = ({
   bool word,
   bool pending,
   bool unreadable,
+  bool siteErrorKept,
   ({RuleAction action, String rule})? named,
   ({int step, RoutingCheckData check})? site,
+  ({int step, PolicyCheckData check})? policySite,
   int? step,
 });
 
@@ -235,9 +301,31 @@ class _RoutingOverviewState extends State<RoutingOverview> {
   final _check = TextEditingController();
   late final _overview = LatestRequest<RoutingOverviewData>(settle: Duration.zero)
     ..addListener(_onAsyncChanged);
+  late final _policyOverview = LatestRequest<PolicyOverviewData>(
+    settle: Duration.zero,
+  )..addListener(_onAsyncChanged);
   late LatestRequest<RoutingCheckData> _checkRequest =
       LatestRequest<RoutingCheckData>(settle: widget.checkSettle)
         ..addListener(_onAsyncChanged);
+  late LatestRequest<PolicyCheckData> _policyCheckRequest =
+      LatestRequest<PolicyCheckData>(settle: widget.checkSettle)
+        ..addListener(_onAsyncChanged);
+
+  final _liveActionBusy = <String>{};
+  final _liveGroupErrors = <String, String>{};
+  var _liveRequestSeq = 0;
+
+  bool get _usePolicyExplain => _active?.policy != null;
+
+  bool get _usingPreviousConfig =>
+      widget.runningSnapshotDiverged ||
+      _policyOverview.value?.runtime?.usingPreviousConfig == true;
+
+  bool get _hasOverviewError =>
+      _usePolicyExplain ? _policyOverview.error != null : _overview.error != null;
+
+  bool get _isOverviewPending =>
+      _usePolicyExplain ? _policyOverview.pending : _overview.pending;
 
   // Picker rule counts learned from the client cache or completed overviews.
   final _pickerCounts = <(RoutingExplainClient, String), int>{};
@@ -259,6 +347,12 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         ..dispose();
       _checkRequest = LatestRequest<RoutingCheckData>(settle: widget.checkSettle)
         ..addListener(_onAsyncChanged);
+      _policyCheckRequest
+        ..removeListener(_onAsyncChanged)
+        ..dispose();
+      _policyCheckRequest = LatestRequest<PolicyCheckData>(
+        settle: widget.checkSettle,
+      )..addListener(_onAsyncChanged);
     }
     _syncOverview(notify: false);
     _syncPickerCounts();
@@ -270,7 +364,13 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     _overview
       ..removeListener(_onAsyncChanged)
       ..dispose();
+    _policyOverview
+      ..removeListener(_onAsyncChanged)
+      ..dispose();
     _checkRequest
+      ..removeListener(_onAsyncChanged)
+      ..dispose();
+    _policyCheckRequest
       ..removeListener(_onAsyncChanged)
       ..dispose();
     _check.dispose();
@@ -278,8 +378,13 @@ class _RoutingOverviewState extends State<RoutingOverview> {
   }
 
   void _onAsyncChanged() {
-    if (_active case final active? when _overview.value != null) {
-      _pickerCounts[(widget.explain, active.json)] = _overview.value!.ruleCount;
+    if (_active case final active?) {
+      final count = _usePolicyExplain
+          ? _policyOverview.value?.ruleCount
+          : _overview.value?.ruleCount;
+      if (count != null) {
+        _pickerCounts[(widget.explain, active.json)] = count;
+      }
     }
     if (mounted) setState(() {});
   }
@@ -289,10 +394,74 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     null => GeoFilePaths.none,
   };
 
+  Map<String, Object?>? get _runtimeExplainSnapshot =>
+      widget.connected && !_viewing
+      ? widget.livePolicyGroups?.explained(
+          usingPreviousConfig: widget.runningSnapshotDiverged,
+        )
+      : null;
+
+  Map<String, Object?> _policyExplainBasePayload(RoutingProfile active) =>
+      policyRoutingOverviewPayload(
+        profile: active.json,
+        policy: active.policy?.toMap(),
+        servers: widget.policyServers,
+        groups: [for (final g in widget.policyGroups) g.toMap()],
+        managedLists: {
+          for (final MapEntry(:key, :value) in active.managedLists.entries)
+            key: ManagedListInput.ready(
+              domains: value,
+              revision: active.managedRevisions[key],
+            ),
+        },
+        files: _activeFiles,
+        defaultProxy: DefaultProxyMeta(
+          kind: _serverRouting
+              ? DefaultProxyKind.providerProfile
+              : DefaultProxyKind.node,
+          carriesUdp: serverCarriesUdp,
+        ),
+        serverCarriesUdp: serverCarriesUdp,
+        systemDnsUnavailable: _systemDnsNotice != null,
+        runtimeSnapshot: _runtimeExplainSnapshot,
+      );
+
   void _syncOverview({required bool notify}) {
     final active = _active;
-    if (active == null) return _overview.clear(notify: notify);
+    if (active == null) {
+      _overview.clear(notify: notify);
+      _policyOverview.clear(notify: notify);
+      return;
+    }
     final client = widget.explain, files = _activeFiles;
+    if (active.policy != null) {
+      _overview.clear(notify: false);
+      final payload = _policyExplainBasePayload(active);
+      final key = (
+        client,
+        client.cacheEpoch,
+        active.id,
+        active.json,
+        active.policy,
+        files,
+        serverCarriesUdp,
+        _systemDnsNotice != null,
+        widget.policyGroups.length,
+        widget.policyServers.length,
+        payload.toString(),
+      );
+      final cached = client.peekPolicyOverview(payload);
+      if (cached != null) {
+        _pickerCounts[(client, active.json)] = cached.ruleCount;
+        return _policyOverview.resolve(key, cached, notify: notify);
+      }
+      return _policyOverview.ask(
+        key,
+        () => client.policyRoutingOverview(payload),
+        notify: notify,
+      );
+    }
+    _policyOverview.clear(notify: false);
     final key = (client, client.cacheEpoch, active.json, files, serverCarriesUdp);
     final cached = client.peekOverview(
       profile: active.json, files: files, serverCarriesUdp: serverCarriesUdp,
@@ -359,9 +528,29 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     final app = text.isEmpty ? null : _namedApps(text).firstOrNull;
     final word = !RegExp(r'[.:/\\]').hasMatch(text);
     final listed = settings.xrayTunEnabled && app != null && _appTarget(app) != 'routing';
-    if (text.isEmpty || word || listed) return _checkRequest.clear(notify: notify);
-    final client = widget.explain, profile = _active?.json, files = _activeFiles;
+    if (text.isEmpty || word || listed) {
+      _checkRequest.clear(notify: notify);
+      _policyCheckRequest.clear(notify: notify);
+      return;
+    }
+    final client = widget.explain, active = _active, profile = active?.json, files = _activeFiles;
     if (desktopCore && !settings.xrayTunEnabled) {
+      if (active?.policy != null) {
+        _checkRequest.clear(notify: false);
+        final payload = {
+          ..._policyExplainBasePayload(active!),
+          'target': text,
+        };
+        final key = (client, client.cacheEpoch, text, null, payload.toString());
+        final cached = client.peekPolicyCheck(payload);
+        if (cached != null) return _policyCheckRequest.resolve(key, cached, notify: notify);
+        return _policyCheckRequest.ask(
+          key,
+          () => client.policyRoutingCheck(payload),
+          notify: notify,
+        );
+      }
+      _policyCheckRequest.clear(notify: false);
       final key = (client, client.cacheEpoch, profile, files, text, null);
       final cached = client.peekCheck(profile: profile, files: files, target: text);
       if (cached != null) return _checkRequest.resolve(key, cached, notify: notify);
@@ -387,7 +576,6 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         hideVpnIcon: hideVpnIcon,
       ),
     );
-    final key = (client, client.cacheEpoch, profile, files, text, routeKey);
     final cachedPlan = client.peekRoutePlan(
       platform: platform,
       includedRoutes: included,
@@ -396,6 +584,48 @@ class _RoutingOverviewState extends State<RoutingOverview> {
       blockWithoutVpn: blockWithoutVpn,
       hideVpnIcon: hideVpnIcon,
     );
+    if (active?.policy != null) {
+      _checkRequest.clear(notify: false);
+      final basePayload = _policyExplainBasePayload(active!);
+      final key = (client, client.cacheEpoch, text, routeKey, basePayload.toString());
+      if (cachedPlan != null) {
+        final routes = cachedPlan.ok ? cachedPlan.preview : null;
+        final payload = {
+          ...basePayload,
+          'target': text,
+          if (routes != null) 'routes': routes.toMap(),
+        };
+        final cached = client.peekPolicyCheck(payload);
+        if (cached != null) return _policyCheckRequest.resolve(key, cached, notify: notify);
+        return _policyCheckRequest.ask(
+          key,
+          () => client.policyRoutingCheck(payload),
+          notify: notify,
+        );
+      }
+      return _policyCheckRequest.ask(
+        key,
+        () async {
+          final plan = await client.routePlan(
+            platform: platform,
+            includedRoutes: included,
+            excludedRoutes: excluded,
+            includeAllNetworks: includeAll,
+            blockWithoutVpn: blockWithoutVpn,
+            hideVpnIcon: hideVpnIcon,
+          );
+          final routes = plan.ok ? plan.preview : null;
+          return client.policyRoutingCheck({
+            ...basePayload,
+            'target': text,
+            if (routes != null) 'routes': routes.toMap(),
+          });
+        },
+        notify: notify,
+      );
+    }
+    _policyCheckRequest.clear(notify: false);
+    final key = (client, client.cacheEpoch, profile, files, text, routeKey);
     if (cachedPlan != null) {
       final routes = cachedPlan.ok ? cachedPlan.preview : null;
       final cached = client.peekCheck(
@@ -475,8 +705,11 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     final shown = _shown;
     final noProfiles = profiles.isEmpty;
     final profileInactive = active == null;
-    final overview = active == null ? null : _overview.value;
-    final found = _find(overview);
+    final overview = active == null || _usePolicyExplain ? null : _overview.value;
+    final policyOverview = active == null || !_usePolicyExplain
+        ? null
+        : _policyOverview.value;
+    final found = _find(overview, policyOverview);
     final step = found?.step;
     final app = found?.app;
     // An app the list does not have stops at Other apps.
@@ -484,14 +717,18 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     // While the Apps list is in use the path forks after it: steps 3 and 4
     // are only for the apps that go on.
     final listed = settings.xrayTunEnabled && _appList;
+    final hasAnyOverview = _usePolicyExplain
+        ? policyOverview != null
+        : overview != null;
     final path = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         AnimatedOpacity(
           opacity: noProfiles && _check.text.trim().isEmpty ? _Card.faded : 1,
           duration: _Card.fading,
-          child: _checkField(context, overview, found),
+          child: _checkField(context, overview, policyOverview, found),
         ),
+        ?_liveGroupsSection(context, policyOverview),
         _Step(
           key: const Key('routing-step-network'),
           number: 1,
@@ -543,11 +780,13 @@ class _RoutingOverviewState extends State<RoutingOverview> {
                 },
           editKey: const Key('routing-edit-rules'),
           showEdit: shown != null || widget.onNewProfile != null,
-          children: _rules(
-            context,
-            overview,
-            step == 3 ? _marked(found!) : const {},
-          ),
+          children: _usePolicyExplain
+              ? _policyRules(context, policyOverview, found)
+              : _rules(
+                  context,
+                  overview,
+                  step == 3 ? _marked(found!) : const {},
+                ),
         ),
         _Step(
           key: const Key('routing-step-other'),
@@ -558,20 +797,36 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           accent: listed,
           last: true,
           compact: true,
-          trailing: active != null && overview == null ? null : _outcomeTag(
-            overview == null || overview.proxyFallback
-                ? RuleAction.proxy
-                : RuleAction.direct,
-            serverKey: const Key('routing-server-rules'),
-          ),
+          trailing: active != null && !hasAnyOverview
+              ? null
+              : _usePolicyExplain && policyOverview != null
+              ? _explainTargetTag(
+                  context,
+                  policyOverview.fallback,
+                  serverKey: const Key('routing-server-rules'),
+                )
+              : _outcomeTag(
+                  overview == null || overview.proxyFallback
+                      ? RuleAction.proxy
+                      : RuleAction.direct,
+                  serverKey: const Key('routing-server-rules'),
+                ),
           children: [
-            if (active != null && overview == null)
-              Text(_overview.pending ? l10n.checkReading : l10n.checkUnreadable, style: _subtle(context)),
+            if (active != null && !hasAnyOverview)
+              Text(
+                _isOverviewPending ? l10n.checkReading : l10n.checkUnreadable,
+                style: _subtle(context),
+              ),
           ],
         ),
       ],
     );
-    final side = _dns(active, overview, dim: profileInactive || step != null);
+    final side = _dns(
+      active,
+      overview,
+      policyOverview,
+      dim: profileInactive || step != null,
+    );
     return LayoutBuilder(
       builder: (context, constraints) => Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -583,8 +838,11 @@ class _RoutingOverviewState extends State<RoutingOverview> {
             ?_problemNote(context),
             ?_viewingStrip(context),
           ],
+          ?_divergedBanner(context),
           if (widget.notice case final notice?)
-            Padding(padding: const EdgeInsets.only(top: 10), child: notice),
+            Padding(padding: const EdgeInsets.only(top: 10), child: notice)
+          else
+            ?_directSourcesBanner(context),
           const SizedBox(height: 16),
           if (constraints.maxWidth >= 760)
             Row(
@@ -642,7 +900,10 @@ class _RoutingOverviewState extends State<RoutingOverview> {
   /// a site: a connection never names a host "telegram", and the rules would
   /// answer for that name alone. It stops at step 3 when a rule is named like
   /// it. Null when the field is empty.
-  _Found? _find(RoutingOverviewData? overview) {
+  _Found? _find(
+    RoutingOverviewData? overview,
+    PolicyOverviewData? policyOverview,
+  ) {
     final text = _check.text.trim();
     if (text.isEmpty) return null;
     final app = _namedApps(text).firstOrNull;
@@ -651,29 +912,54 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     _Found found({
       bool pending = false,
       bool unreadable = false,
+      bool siteErrorKept = false,
       ({RuleAction action, String rule})? named,
       ({int step, RoutingCheckData check})? site,
+      ({int step, PolicyCheckData check})? policySite,
       int? step,
     }) => (
       app: app,
       word: word,
       pending: pending,
       unreadable: unreadable,
+      siteErrorKept: siteErrorKept,
       named: named,
       site: site,
+      policySite: policySite,
       step: step,
     );
-    // A listed app first, then a rule named like the word, then the word as
-    // an app the list leaves out.
-    if (tun && app != null && _appTarget(app) != 'routing') return found(step: 2);
+    // Prioritize an explicit Step-2 Per-App target verdict over site-overview
+    // errors while keeping any site-overview error visible.
+    if (tun && app != null && _appTarget(app) != 'routing') {
+      return found(step: 2, siteErrorKept: _active != null && _hasOverviewError);
+    }
     if (word) {
-      if (_active != null && _overview.pending) return found(pending: true);
-      if (_active != null && _overview.error != null) return found(unreadable: true);
-      final named = _namedRule(overview, text);
+      if (_active != null && _isOverviewPending) {
+        if (tun && app != null) return found(step: 2);
+        return found(pending: true);
+      }
+      if (_active != null && _hasOverviewError) {
+        // Explicit Step-2 Per-App verdict (including apps set to follow rules
+        // or unlisted apps in proxyOnly mode) stays visible alongside site error.
+        if (tun && app != null) return found(siteErrorKept: true);
+        if (tun && _appList && settings.perAppMode == 'proxyOnly') {
+          return found(step: 2, siteErrorKept: true);
+        }
+        return found(unreadable: true);
+      }
+      final named = _usePolicyExplain ? null : _namedRule(overview, text);
       // Only listed apps use the VPN: other apps go directly.
       final otherApp =
           tun && app == null && named == null && _appList && settings.perAppMode == 'proxyOnly';
       return found(named: named, step: otherApp ? 2 : named != null ? 3 : null);
+    }
+    if (_usePolicyExplain) {
+      if (_policyCheckRequest.pending) return found(pending: true);
+      if (_policyCheckRequest.error != null) return found(unreadable: true);
+      final check = _policyCheckRequest.value;
+      if (check == null || check.target == null) return found();
+      final step = check.outsideVpn ? 1 : check.hit == null ? 4 : 3;
+      return found(policySite: (step: step, check: check), step: step);
     }
     if (_checkRequest.pending) return found(pending: true);
     if (_checkRequest.error != null) return found(unreadable: true);
@@ -787,9 +1073,11 @@ class _RoutingOverviewState extends State<RoutingOverview> {
   Widget _checkField(
     BuildContext context,
     RoutingOverviewData? overview,
+    PolicyOverviewData? policyOverview,
     _Found? found,
   ) {
     final stop = found?.site;
+    final policyStop = found?.policySite;
     final subtle = _subtle(context).copyWith(fontSize: 12.5);
     final text = _check.text.trim();
     void clear() => setState(() {
@@ -797,10 +1085,15 @@ class _RoutingOverviewState extends State<RoutingOverview> {
       _syncCheck(notify: false);
     });
     final check = stop?.check;
+    final policyCheck = policyStop?.check;
     final tun = settings.xrayTunEnabled;
     final namedOverlap = found?.named == null
         ? null
         : overview?.overlap(found!.named!.action, found.named!.rule);
+    final hasCustomPerAppTargets =
+        tun &&
+        _appList &&
+        settings.perAppProcesses.any((p) => _appTarget(p) != 'routing');
     // The check gives one answer with one tag: where the path stops.
     final lines = <Widget>[
       if (found?.app case final app? when !tun)
@@ -810,7 +1103,15 @@ class _RoutingOverviewState extends State<RoutingOverview> {
               : l10n.perAppNeedsXrayTun,
           style: subtle,
         ),
-      if (found != null) ?_answer(context, found, overview, subtle),
+      if (found != null) ?_answer(context, found, overview, policyOverview, subtle),
+      if (found != null && found.siteErrorKept)
+        Text(
+          l10n.policyCheckSiteErrorKept,
+          key: const Key('routing-check-site-error'),
+          style: subtle.copyWith(
+            color: ElarniPalette.danger.of(Theme.of(context).brightness),
+          ),
+        ),
       if (namedOverlap != null)
         Text(
           namedOverlap.never
@@ -824,8 +1125,10 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           !found.unreadable &&
           found.step == null)
         Text(l10n.checkAppTypeSite, style: subtle),
-      // What may change the answer: the address checked next, lists not
-      // read yet, and apps the rules never see.
+      // Policy-aware check details (blocked reason, overlaps, unchecked, DNS).
+      if (policyCheck != null && !policyCheck.outsideVpn)
+        ..._policyCheckDetails(context, policyCheck, policyOverview, subtle),
+      // Legacy check details.
       if (check != null && !check.outsideVpn) ...[
         if (check.note case final note?)
           Text(
@@ -853,11 +1156,25 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           ),
       ],
       if ((stop != null && stop.step != 1 ||
+              policyStop != null && policyStop.step != 1 ||
               found?.named != null && found?.app == null) &&
           tun &&
-          _appList &&
-          settings.perAppMode == 'proxyOnly')
-        Text(l10n.checkOnlyListedApps, style: subtle),
+          _appList) ...[
+        if (settings.perAppMode == 'proxyOnly')
+          Text(
+            hasCustomPerAppTargets
+                ? l10n.policyCheckPerAppOverlapProxyOnly
+                : l10n.checkOnlyListedApps,
+            key: const Key('routing-check-per-app-overlap'),
+            style: subtle,
+          )
+        else if (hasCustomPerAppTargets)
+          Text(
+            l10n.policyCheckPerAppOverlapBypass,
+            key: const Key('routing-check-per-app-overlap'),
+            style: subtle,
+          ),
+      ],
     ];
     return Padding(
       padding: const EdgeInsetsDirectional.only(
@@ -922,6 +1239,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     BuildContext context,
     _Found found,
     RoutingOverviewData? overview,
+    PolicyOverviewData? policyOverview,
     TextStyle subtle,
   ) {
     const key = Key('routing-check-result');
@@ -975,6 +1293,21 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         '${overviewRuleName(overview, named.rule, action: named.action)}.',
         lead: l10n.checkNamedRule(3),
       );
+    }
+    if (found.policySite case final stop?) {
+      if (stop.step == 1) return stops(1, null, l10n.checkOutsideVpn);
+      final decision = stop.check.decision;
+      final hit = stop.check.hit;
+      final target = decision?.target ?? hit?.target ?? policyOverview?.fallback;
+      final tag = target == null ? null : _explainTargetTag(context, target);
+      final providerHandled =
+          target?.kind == ExplainTargetKind.proxy &&
+          (target?.defaultProxyKind == DefaultProxyKind.providerProfile ||
+              _serverRouting);
+      final rest = hit == null
+          ? (providerHandled ? '' : l10n.checkStopsNoRule)
+          : '${l10n.checkBy(hit.matcher)}.';
+      return stops(stop.step, tag, rest, uncertain: stop.check.uncertain);
     }
     if (found.site case final stop?) {
       if (stop.step == 1) return stops(1, null, l10n.checkOutsideVpn);
@@ -1742,7 +2075,8 @@ class _RoutingOverviewState extends State<RoutingOverview> {
 
   Widget _dns(
     RoutingProfile? active,
-    RoutingOverviewData? overview, {
+    RoutingOverviewData? overview,
+    PolicyOverviewData? policyOverview, {
     required bool dim,
   }) {
     final custom = settings.profileDNSMode == 'custom';
@@ -1754,7 +2088,8 @@ class _RoutingOverviewState extends State<RoutingOverview> {
       systemDnsNotice: _systemDnsNotice,
       hasProfile: active != null,
       dns: overview?.dns,
-      pending: active != null && _overview.pending,
+      policyDns: policyOverview?.dns,
+      pending: active != null && _isOverviewPending,
       dim: dim,
       // A turned-off profile's DNS can be edited before it is turned on.
       onEditProfile:
@@ -1762,6 +2097,990 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           ? () => widget.onEditProfile(shown, section: 1)
           : null,
       onCustomDns: enabled ? widget.onCustomDns : null,
+    );
+  }
+
+  String _explainTargetText(ExplainTarget target) => switch (target.kind) {
+    ExplainTargetKind.block => l10n.ruleGroupBlock,
+    ExplainTargetKind.direct => l10n.ruleGroupDirect,
+    ExplainTargetKind.proxy =>
+      target.defaultProxyKind == DefaultProxyKind.providerProfile ||
+              _serverRouting
+          ? l10n.routingServerRules
+          : (target.label ?? l10n.policyDefaultProxy),
+    ExplainTargetKind.server =>
+      target.blocked
+          ? '${target.label ?? l10n.policyTargetMissingServer} · ${l10n.policyTrafficIsBlocked}'
+          : (target.label ?? l10n.policyTargetMissingServer),
+    ExplainTargetKind.group =>
+      target.blocked
+          ? l10n.policyGroupBlockedShort(
+              target.name ?? l10n.policyTargetServerGroup,
+            )
+          : target.activeMember?.label != null
+          ? l10n.connectionPolicyGroupExit(
+              target.name ?? l10n.policyTargetServerGroup,
+              target.activeMember!.label!,
+            )
+          : (target.name ?? l10n.policyTargetServerGroup),
+    ExplainTargetKind.unavailable =>
+      '${policyUnavailableReasonText(target.reason)} · ${l10n.policyTrafficIsBlocked}',
+  };
+
+  Widget _explainTargetTag(
+    BuildContext context,
+    ExplainTarget target, {
+    Key? serverKey,
+  }) {
+    final brightness = Theme.of(context).brightness;
+    final scheme = Theme.of(context).colorScheme;
+    switch (target.kind) {
+      case ExplainTargetKind.block:
+        return const RuleOutcome(RuleAction.block);
+      case ExplainTargetKind.direct:
+        return const RuleOutcome(RuleAction.direct);
+      case ExplainTargetKind.proxy:
+        if (target.defaultProxyKind == DefaultProxyKind.providerProfile ||
+            _serverRouting) {
+          return _Chip(key: serverKey, label: l10n.routingServerRules);
+        }
+        return const RuleOutcome(RuleAction.proxy);
+      case ExplainTargetKind.server:
+        return _Tag(
+          key: serverKey,
+          label: _explainTargetText(target),
+          icon: target.blocked
+              ? CupertinoIcons.exclamationmark_triangle
+              : CupertinoIcons.globe,
+          background: target.blocked
+              ? ElarniPalette.dangerBackground.of(brightness)
+              : scheme.primaryContainer,
+          foreground: target.blocked
+              ? ElarniPalette.danger.of(brightness)
+              : scheme.onPrimaryContainer,
+        );
+      case ExplainTargetKind.group:
+        final degraded =
+            target.groupState == ExplainGroupState.degraded ||
+            target.groupState == ExplainGroupState.checking;
+        return _Tag(
+          key: serverKey,
+          label: _explainTargetText(target),
+          icon: target.blocked
+              ? CupertinoIcons.exclamationmark_triangle
+              : CupertinoIcons.layers_alt,
+          background: target.blocked
+              ? ElarniPalette.dangerBackground.of(brightness)
+              : degraded
+              ? ElarniPalette.warningBackground.of(brightness)
+              : scheme.primaryContainer,
+          foreground: target.blocked
+              ? ElarniPalette.danger.of(brightness)
+              : degraded
+              ? ElarniPalette.warning.of(brightness)
+              : scheme.onPrimaryContainer,
+        );
+      case ExplainTargetKind.unavailable:
+        return _Tag(
+          key: serverKey,
+          label: _explainTargetText(target),
+          icon: CupertinoIcons.exclamationmark_triangle,
+          background: ElarniPalette.dangerBackground.of(brightness),
+          foreground: ElarniPalette.danger.of(brightness),
+        );
+    }
+  }
+
+  String _originLabel(ExplainOrigin origin) => switch (origin.kind) {
+    ExplainOriginKind.builtin => l10n.policyRuleOriginBuiltin,
+    ExplainOriginKind.custom => l10n.policyRuleOriginCustom,
+    ExplainOriginKind.managed => l10n.policyRuleOriginManaged,
+    ExplainOriginKind.fallback => l10n.routingStepOther,
+  };
+
+  List<Widget> _policyRules(
+    BuildContext context,
+    PolicyOverviewData? policyOverview,
+    _Found? found,
+  ) {
+    final shown = _shown;
+    if (shown == null && subscriptionName == null) {
+      return [Text(l10n.routingNoServer, style: _subtle(context))];
+    }
+    if (shown == null) {
+      return [Text(l10n.routingNoProfile, style: _subtle(context))];
+    }
+    if (!shown.enabled) {
+      return [
+        Text(l10n.routingProfileOff(shown.name), style: _subtle(context)),
+      ];
+    }
+    if (policyOverview == null) {
+      return [
+        Text(
+          _policyOverview.pending ? l10n.checkReading : l10n.checkUnreadable,
+          style: _subtle(context),
+        ),
+      ];
+    }
+    if (policyOverview.rules.isEmpty) {
+      return [Text(l10n.routingProfileEmpty, style: _subtle(context))];
+    }
+    final hit = found?.policySite?.check.hit;
+    final brightness = Theme.of(context).brightness;
+    final subtle = _subtle(context).copyWith(fontSize: 12);
+    return [
+      for (final (index, rule) in policyOverview.rules.indexed) ...[
+        if (index > 0) const Divider(height: 1),
+        AnimatedOpacity(
+          opacity: hit != null && hit.ruleId != rule.id ? 0.38 : 1,
+          duration: const Duration(milliseconds: 150),
+          child: Padding(
+            key: ValueKey('routing-policy-rule:${rule.id}'),
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    _explainTargetTag(context, rule.target),
+                    Text(_originLabel(rule.origin), style: subtle),
+                  ],
+                ),
+                if (rule.target.blocked &&
+                    rule.target.kind == ExplainTargetKind.group)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      policyGroupReasonText(rule.target.reason),
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: ElarniPalette.danger.of(brightness),
+                      ),
+                    ),
+                  ),
+                if (rule.matchers.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final matcher in rule.matchers)
+                        _policyMatcherChip(
+                          context,
+                          matcher,
+                          overlap: policyOverview.overlapFor(
+                            rule.id,
+                            matcher.field,
+                            matcher.normalized,
+                          ),
+                          ring:
+                              hit != null &&
+                              hit.ruleId == rule.id &&
+                              hit.normalizedMatcher == matcher.normalized,
+                        ),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ],
+      if (policyOverview.networkNote case final strategy?)
+        Padding(
+          key: const Key('routing-network-matching'),
+          padding: const EdgeInsets.only(top: 4, bottom: 2),
+          child: DefaultTextStyle.merge(
+            style: _subtle(context).copyWith(fontSize: 12.5),
+            child: ElarniHelpLabel(
+              networkNoteText(strategy),
+              help: l10n.routingNetworkHelp(
+                l10n.resolveDomainsForRouting,
+                l10n.settingsAdvanced,
+              ),
+            ),
+          ),
+        ),
+    ];
+  }
+
+  Widget _policyMatcherChip(
+    BuildContext context,
+    PolicyMatcherView matcher, {
+    PolicyOverlapView? overlap,
+    bool ring = false,
+  }) {
+    final brightness = Theme.of(context).brightness;
+    final label = ruleViewName(matcher.toRuleView());
+    String? tooltip;
+    if (overlap != null) {
+      final ex = overlap.examples.firstOrNull;
+      final earlier = ex == null ? overlap.matcher : ex.matcher;
+      tooltip = switch (overlap.kind) {
+        OverlapKind.identicalTextDifferentTarget =>
+          l10n.policyOverlapConflict(earlier),
+        OverlapKind.shadowed => l10n.policyOverlapShadowed(earlier),
+        OverlapKind.duplicateSameTarget => l10n.policyOverlapDuplicate(earlier),
+      };
+    }
+    return _Chip(
+      label: label,
+      tooltip: tooltip ?? matcher.text,
+      ring: ring,
+      muted: overlap?.never == true,
+      badgeColor: overlap == null
+          ? null
+          : overlap.kind == OverlapKind.identicalTextDifferentTarget
+          ? ElarniPalette.danger.of(brightness)
+          : ElarniPalette.warning.of(brightness),
+    );
+  }
+
+  List<Widget> _policyCheckDetails(
+    BuildContext context,
+    PolicyCheckData check,
+    PolicyOverviewData? overview,
+    TextStyle subtle,
+  ) {
+    final brightness = Theme.of(context).brightness;
+    final out = <Widget>[];
+    final decision = check.decision;
+    if (decision != null && decision.blocked) {
+      out.add(
+        Text(
+          decision.target.kind == ExplainTargetKind.group
+              ? policyGroupReasonText(decision.blockedReason)
+              : policyUnavailableReasonText(decision.blockedReason),
+          key: const Key('routing-check-blocked-reason'),
+          style: subtle.copyWith(
+            color: ElarniPalette.danger.of(brightness),
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      );
+    } else if (decision?.actualChoice case final choice?
+        when choice.kind == ExplainChoiceKind.groupMember &&
+            choice.member?.label != null) {
+      out.add(
+        Text(
+          l10n.policyLiveActiveLabel(choice.member!.label!),
+          key: const Key('routing-check-active-member'),
+          style: subtle,
+        ),
+      );
+    }
+    if (check.alsoMatch.isNotEmpty) {
+      final parts = [
+        for (final alt in check.alsoMatch.take(3))
+          '${alt.matcher} (${_explainTargetText(alt.target)})',
+      ];
+      out.add(
+        Text(
+          l10n.policyCheckAlsoMatches(parts.join(', ')),
+          key: const Key('routing-check-overlaps'),
+          style: subtle,
+        ),
+      );
+    }
+    if (check.note case final note?) {
+      out.add(
+        Text(
+          note == CheckNote.addressNext
+              ? l10n.checkAddressNext
+              : l10n.checkAddressFirst,
+          style: subtle,
+        ),
+      );
+    }
+    if (check.unchecked.isNotEmpty) {
+      out.add(
+        Text(
+          l10n.checkUnchecked(
+            [for (final u in check.unchecked) u.matcher].join(', '),
+          ),
+          style: subtle,
+        ),
+      );
+    }
+    if (check.dns case final dns?) {
+      final dnsText = _policyCheckDnsText(dns, overview?.dns);
+      if (dnsText != null) {
+        out.add(
+          Text(dnsText, key: const Key('routing-check-dns'), style: subtle),
+        );
+      }
+    }
+    return out;
+  }
+
+  String? _policyCheckDnsText(PolicyDnsCheckView dns, PolicyDnsOverview? ov) {
+    final names = [
+      if (ov != null)
+        for (final i in dns.resolvers)
+          if (i >= 0 && i < ov.resolvers.length)
+            ov.resolvers[i].host.nonEmpty ?? ov.resolvers[i].address,
+    ];
+    return switch (dns.path) {
+      DnsResolutionPath.fixedHost when dns.fixed != null =>
+        l10n.policyDnsPathFixed(dns.fixed!.name, dns.fixed!.address),
+      DnsResolutionPath.fakeDns => l10n.policyDnsPathFake,
+      DnsResolutionPath.pinnedToTarget when dns.pinnedTarget != null =>
+        l10n.policyDnsPathPinned(_explainTargetText(dns.pinnedTarget!)),
+      DnsResolutionPath.preliminaryPrimaryRemote => l10n.policyDnsPathPreliminary,
+      DnsResolutionPath.blocked => l10n.policyDnsPathBlocked,
+      DnsResolutionPath.systemThenResolvers
+          when dns.system != null &&
+              !dns.systemSuppressed &&
+              !dns.systemDisabledByStrict &&
+              _systemDnsNotice == null =>
+        names.isEmpty
+            ? null
+            : l10n.checkDnsSystem(dns.system!, names.join(', ')),
+      _ => names.isEmpty ? null : l10n.checkDnsResolvers(names.join(', ')),
+    };
+  }
+
+  Widget? _divergedBanner(BuildContext context) {
+    if (!_usingPreviousConfig) return null;
+    final brightness = Theme.of(context).brightness;
+    return Container(
+      key: const Key('routing-running-diverged'),
+      margin: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: ElarniPalette.warningBackground.of(brightness),
+        border: Border.all(
+          color: ElarniPalette.warning.of(brightness).withValues(alpha: 0.45),
+        ),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(
+            CupertinoIcons.exclamationmark_triangle,
+            size: 18,
+            color: ElarniPalette.warning.of(brightness),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  l10n.policyUsingPreviousConfiguration,
+                  style: TextStyle(
+                    fontWeight: FontWeight.w600,
+                    color: ElarniPalette.warning.of(brightness),
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  l10n.policyLiveUsingPreviousDetail,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: ElarniPalette.text.of(brightness),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget? _directSourcesBanner(BuildContext context) {
+    final sources = widget.directSources;
+    if (sources == null || sources.isEmpty) return null;
+    final strict =
+        widget.strictKillSwitch ??
+        settings.killSwitchLevel == KillSwitchLevel.strict;
+    if (!strict &&
+        widget.strictKillSwitch == null &&
+        settings.killSwitchLevel == KillSwitchLevel.off) {
+      return null;
+    }
+    final brightness = Theme.of(context).brightness;
+    final fg = strict
+        ? ElarniPalette.warning.of(brightness)
+        : ElarniPalette.info.of(brightness);
+    final bg = strict
+        ? ElarniPalette.warningBackground.of(brightness)
+        : ElarniPalette.infoBackground.of(brightness);
+    final userNames = [
+      for (final s in sources)
+        if (s.id != DirectSourceId.profileOwn) _directSourceText(s),
+    ];
+    final profileOwn = [
+      for (final s in sources)
+        if (s.id == DirectSourceId.profileOwn) _directSourceText(s),
+    ];
+    final allNames = [for (final s in sources) _directSourceText(s)].join(', ');
+    return Container(
+      key: Key(
+        strict
+            ? 'routing-direct-sources-strict'
+            : 'routing-direct-sources-standard',
+      ),
+      margin: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: bg,
+        border: Border.all(color: fg.withValues(alpha: 0.4)),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(
+                strict
+                    ? CupertinoIcons.exclamationmark_triangle
+                    : CupertinoIcons.info_circle,
+                size: 18,
+                color: fg,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      strict
+                          ? l10n.strictDirectWarningTitle
+                          : l10n.directSourcesStandardTitle,
+                      style: TextStyle(fontWeight: FontWeight.w600, color: fg),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      strict
+                          ? l10n.strictDirectWarningBody(allNames)
+                          : l10n.directSourcesStandardBody(allNames),
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: ElarniPalette.text.of(brightness),
+                      ),
+                    ),
+                    if (userNames.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text(
+                          '${l10n.directSourcesUserLabel}: ${userNames.join(', ')}',
+                          key: const Key('direct-sources-user'),
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: ElarniPalette.secondary.of(brightness),
+                          ),
+                        ),
+                      ),
+                    if (profileOwn.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Text(
+                          '${l10n.directSourcesProfileOwnLabel}: ${profileOwn.join(', ')}',
+                          key: const Key('direct-sources-profile-own'),
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: ElarniPalette.secondary.of(brightness),
+                          ),
+                        ),
+                      ),
+                    if (hasPossibleDirectSource(sources))
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Text(
+                          l10n.directSourcesPossibleLoopbackNote,
+                          key: const Key('direct-sources-possible-note'),
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: ElarniPalette.secondary.of(brightness),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (strict && widget.onSwitchToStandard != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: OutlinedButton(
+                key: const Key('routing-direct-switch-standard'),
+                onPressed: enabled ? widget.onSwitchToStandard : null,
+                child: Text(l10n.switchToStandard),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  String _directSourceText(DirectSource source) {
+    final name = switch (source.id) {
+      DirectSourceId.rules => l10n.directSourceRules,
+      DirectSourceId.defaultRoute => l10n.directSourceDefaultRoute,
+      DirectSourceId.dns => SettingsCategory.dns.label,
+      DirectSourceId.perApp => l10n.directSourcePerApp,
+      DirectSourceId.profileOwn => l10n.directSourceProfileOwn,
+    };
+    return source.certainty == DirectCertainty.possible
+        ? l10n.directSourcePossibly(name)
+        : name;
+  }
+
+  Widget? _liveGroupsSection(
+    BuildContext context,
+    PolicyOverviewData? policyOverview,
+  ) {
+    final snap = widget.livePolicyGroups;
+    final groups = widget.policyGroups;
+    final hasLive = snap != null && !snap.isInactive;
+    if (groups.isEmpty && !hasLive) return null;
+    final brightness = Theme.of(context).brightness;
+    final subtle = _subtle(context).copyWith(fontSize: 12.5);
+    final namesByNode = serverLabels(servers);
+    final canRefresh =
+        widget.connected && !_viewing && widget.onRefreshLiveGroups != null;
+
+    Future<void> triggerSelect(
+      PolicyGroup group,
+      String memberId,
+      LivePolicyGroupStatus live,
+    ) async {
+      final session = snap?.session;
+      final liveRev = snap?.revision;
+      final onSelect = widget.onSelectPolicyMember;
+      if (session == null || liveRev == null || onSelect == null) return;
+      final catalogRev = widget.policyRevision ?? liveRev;
+      final reqId = 'live-select-${++_liveRequestSeq}-${group.id}-$memberId';
+      setState(() {
+        _liveActionBusy.add(group.id);
+        _liveGroupErrors.remove(group.id);
+      });
+      try {
+        await onSelect(
+          group.id,
+          memberId,
+          session: session,
+          expectedRevision: catalogRev,
+          expectedLiveRevision: liveRev,
+          expectedGroupGeneration: live.generation,
+          requestId: reqId,
+        );
+      } on Object catch (error) {
+        if (mounted) {
+          setState(() => _liveGroupErrors[group.id] = policyErrorMessage(error));
+        }
+      } finally {
+        if (mounted) setState(() => _liveActionBusy.remove(group.id));
+      }
+    }
+
+    Future<void> triggerCheck(
+      PolicyGroup group,
+      LivePolicyGroupStatus live,
+    ) async {
+      final session = snap?.session;
+      final rev = snap?.revision;
+      final onCheck = widget.onCheckPolicyGroup;
+      if (session == null || rev == null || onCheck == null) return;
+      setState(() {
+        _liveActionBusy.add(group.id);
+        _liveGroupErrors.remove(group.id);
+      });
+      try {
+        await onCheck(
+          group.id,
+          session: session,
+          expectedRevision: rev,
+          expectedGroupGeneration: live.generation,
+        );
+      } on Object catch (error) {
+        if (mounted) {
+          setState(() => _liveGroupErrors[group.id] = policyErrorMessage(error));
+        }
+      } finally {
+        if (mounted) setState(() => _liveActionBusy.remove(group.id));
+      }
+    }
+
+    return Padding(
+      padding: const EdgeInsetsDirectional.only(
+        start: _Step._number + _Step._gap,
+        bottom: 12,
+      ),
+      child: _Panel(
+        key: const Key('routing-live-groups'),
+        title: l10n.policyServerGroups,
+        dim: false,
+        children: [
+          if (_viewing)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                l10n.policyLivePreviewDisabled,
+                key: const Key('routing-live-preview-note'),
+                style: subtle,
+              ),
+            ),
+          if (widget.connected && !_viewing && (snap != null && (snap.isUnknown || snap.isStale)))
+            Container(
+              key: const Key('routing-live-status-banner'),
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: snap.isUnknown
+                    ? ElarniPalette.dangerBackground.of(brightness)
+                    : ElarniPalette.warningBackground.of(brightness),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      snap.isUnknown
+                          ? l10n.policyLiveSnapshotUnknown
+                          : l10n.policyLiveSnapshotStale,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: snap.isUnknown
+                            ? ElarniPalette.danger.of(brightness)
+                            : ElarniPalette.warning.of(brightness),
+                      ),
+                    ),
+                  ),
+                  if (canRefresh)
+                    TextButton(
+                      key: const Key('routing-live-refresh'),
+                      onPressed: () => unawaited(widget.onRefreshLiveGroups!()),
+                      child: Text(l10n.policyLiveRefresh),
+                    ),
+                ],
+              ),
+            ),
+          for (final (index, group) in groups.indexed) ...[
+            if (index > 0) const SizedBox(height: 8),
+            _liveGroupCard(
+              context,
+              group: group,
+              live: !_viewing ? snap?.groupById(group.id) : null,
+              snap: snap,
+              namesByNode: namesByNode,
+              onSelect: triggerSelect,
+              onCheck: triggerCheck,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _liveGroupCard(
+    BuildContext context, {
+    required PolicyGroup group,
+    required LivePolicyGroupStatus? live,
+    required LivePolicyGroupsSnapshot? snap,
+    required Map<String, String> namesByNode,
+    required Future<void> Function(
+      PolicyGroup group,
+      String memberId,
+      LivePolicyGroupStatus live,
+    )
+    onSelect,
+    required Future<void> Function(
+      PolicyGroup group,
+      LivePolicyGroupStatus live,
+    )
+    onCheck,
+  }) {
+    final brightness = Theme.of(context).brightness;
+    final scheme = Theme.of(context).colorScheme;
+    final busy = _liveActionBusy.contains(group.id);
+    final unknownLive =
+        widget.connected && !_viewing && (snap == null || snap.isUnknown);
+    final effectiveState = unknownLive
+        ? 'unknown'
+        : group.isRepairBlocked
+        ? 'blocked'
+        : live?.state ?? 'inactive';
+    final canControl =
+        widget.connected &&
+        !_viewing &&
+        _assigned != null &&
+        _assigned!.enabled &&
+        !_usingPreviousConfig &&
+        snap != null &&
+        snap.isFresh &&
+        snap.session != null &&
+        snap.revision != null &&
+        live != null &&
+        live.state != 'blocked' &&
+        !group.isRepairBlocked &&
+        enabled &&
+        !busy;
+
+    final (stateLabel, stateFg, stateBg) = switch (effectiveState) {
+      'ready' => (
+        l10n.policyLiveStateReady,
+        ElarniPalette.good.of(brightness),
+        ElarniPalette.goodBackground.of(brightness),
+      ),
+      'degraded' => (
+        l10n.policyLiveStateDegraded,
+        ElarniPalette.warning.of(brightness),
+        ElarniPalette.warningBackground.of(brightness),
+      ),
+      'checking' => (
+        l10n.policyLiveStateChecking,
+        ElarniPalette.warning.of(brightness),
+        ElarniPalette.warningBackground.of(brightness),
+      ),
+      'blocked' => (
+        l10n.policyLiveStateBlocked,
+        ElarniPalette.danger.of(brightness),
+        ElarniPalette.dangerBackground.of(brightness),
+      ),
+      'unknown' => (
+        l10n.policyLiveStateUnknown,
+        ElarniPalette.danger.of(brightness),
+        ElarniPalette.dangerBackground.of(brightness),
+      ),
+      _ => (
+        l10n.policyLiveStateInactive,
+        ElarniPalette.secondary.of(brightness),
+        ElarniPalette.page.of(brightness),
+      ),
+    };
+
+    String memberLabel(PolicyGroupMember m) =>
+        namesByNode[m.server.nodeId] ?? l10n.policyTargetMissingServer;
+
+    final liveMembersById = {
+      if (live != null)
+        for (final lm in live.members)
+          if (lm.id != null) lm.id!: lm,
+    };
+
+    String? activeLine;
+    if (unknownLive) {
+      activeLine = l10n.policyLiveActiveLabel(l10n.policyLiveStateUnknown);
+    } else if (effectiveState == 'blocked') {
+      activeLine = null;
+    } else if (live != null && live.activeSlot != null) {
+      final activeLive = live.activeMember;
+      final activeCfg = group.members
+          .where(
+            (m) =>
+                (live.activeMemberId != null && m.id == live.activeMemberId) ||
+                (activeLive?.id != null && m.id == activeLive!.id),
+          )
+          .firstOrNull;
+      final label = activeCfg != null
+          ? memberLabel(activeCfg)
+          : l10n.policyLiveStateUnknown;
+      final ms = activeLive?.latencyMs;
+      activeLine = ms != null
+          ? '${l10n.policyLiveActiveLabel(label)} · ${l10n.policyLiveLatencyMs(ms)}'
+          : l10n.policyLiveActiveLabel(label);
+    } else if (!widget.connected &&
+        group.strategy == 'select' &&
+        group.selectedMemberId != null) {
+      final saved = group.members
+          .where((m) => m.id == group.selectedMemberId)
+          .firstOrNull;
+      if (saved != null) {
+        activeLine = l10n.policyLiveSavedChoice(memberLabel(saved));
+      }
+    }
+
+    final isAuto =
+        group.strategy == 'fallback' ||
+        group.strategy == 'url-test';
+    final error = _liveGroupErrors[group.id];
+
+    return Container(
+      key: ValueKey('routing-live-group:${group.id}'),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: ElarniPalette.raised.of(brightness),
+        border: Border.all(
+          color: effectiveState == 'blocked'
+              ? ElarniPalette.danger.of(brightness).withValues(alpha: 0.45)
+              : ElarniPalette.border.of(brightness),
+        ),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(group.name, style: elarniGroupStyle(context)),
+                    Text(
+                      policyStrategyLabel(group.strategy),
+                      style: _subtle(context).copyWith(fontSize: 12),
+                    ),
+                    _Tag(
+                      key: ValueKey('routing-live-state:${group.id}'),
+                      label: stateLabel,
+                      background: stateBg,
+                      foreground: stateFg,
+                    ),
+                  ],
+                ),
+              ),
+              if (isAuto && widget.onCheckPolicyGroup != null)
+                OutlinedButton(
+                  key: ValueKey('routing-live-check:${group.id}'),
+                  onPressed:
+                      canControl && live.state != 'checking'
+                          ? () => unawaited(onCheck(group, live))
+                          : null,
+                  child: Text(
+                    busy || live?.state == 'checking'
+                        ? l10n.policyLiveChecking
+                        : l10n.policyLiveCheckNow,
+                  ),
+                ),
+            ],
+          ),
+          if (effectiveState == 'blocked')
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                policyGroupReasonText(
+                  (live?.state == 'blocked' ? live?.reason : null) ??
+                      group.blockedReason ??
+                      (group.members.isEmpty ? 'empty_group' : null),
+                ),
+                key: ValueKey('routing-live-blocked:${group.id}'),
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: ElarniPalette.danger.of(brightness),
+                ),
+              ),
+            )
+          else if (activeLine != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                activeLine,
+                key: ValueKey('routing-live-active:${group.id}'),
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: ElarniPalette.text.of(brightness),
+                ),
+              ),
+            ),
+          if (effectiveState == 'degraded' &&
+              live?.reason == 'higher_priority_unavailable')
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                l10n.policyGroupReasonHigherPriority,
+                key: ValueKey('routing-live-degraded:${group.id}'),
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: ElarniPalette.warning.of(brightness),
+                ),
+              ),
+            ),
+          if (group.members.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final (idx, member) in group.members.indexed)
+                  () {
+                    final lm =
+                        liveMembersById[member.id] ??
+                        (live != null && idx < live.members.length
+                            ? live.members.where((x) => x.slot == idx).firstOrNull
+                            : null);
+                    final isActive =
+                        !unknownLive &&
+                        live != null &&
+                        lm != null &&
+                        lm.state == 'active';
+                    final isUnavailable = lm?.state == 'unavailable';
+                    final ms = lm?.latencyMs;
+                    final label = ms != null
+                        ? '${memberLabel(member)} · ${l10n.policyLiveLatencyMs(ms)}'
+                        : memberLabel(member);
+                    if (group.strategy == 'select') {
+                      final canPick =
+                          canControl &&
+                          widget.onSelectPolicyMember != null &&
+                          !isUnavailable &&
+                          !isActive;
+                      return ChoiceChip(
+                        key: ValueKey(
+                          'routing-live-select:${group.id}:${member.id}',
+                        ),
+                        label: Text(label),
+                        selected: isActive,
+                        onSelected: canPick
+                            ? (_) => unawaited(onSelect(group, member.id, live))
+                            : null,
+                        selectedColor: scheme.primaryContainer,
+                        labelStyle: TextStyle(
+                          fontSize: 12.5,
+                          color: isActive
+                              ? scheme.onPrimaryContainer
+                              : isUnavailable
+                              ? ElarniPalette.danger.of(brightness)
+                              : ElarniPalette.text.of(brightness),
+                        ),
+                      );
+                    }
+                    return _Chip(
+                      key: ValueKey(
+                        'routing-live-member:${group.id}:${member.id}',
+                      ),
+                      label: label,
+                      ring: isActive,
+                      muted: isUnavailable,
+                      badgeColor: isUnavailable
+                          ? ElarniPalette.danger.of(brightness)
+                          : isActive
+                          ? ElarniPalette.good.of(brightness)
+                          : null,
+                    );
+                  }(),
+              ],
+            ),
+          ],
+          if (error != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                error,
+                key: ValueKey('routing-live-error:${group.id}'),
+                style: TextStyle(
+                  fontSize: 12,
+                  color: ElarniPalette.danger.of(brightness),
+                ),
+              ),
+            ),
+        ],
+      ),
     );
   }
 }
@@ -1776,6 +3095,7 @@ class _DnsPanel extends StatefulWidget {
     required this.systemDnsNotice,
     required this.hasProfile,
     required this.dns,
+    this.policyDns,
     required this.pending,
     required this.dim,
     required this.onEditProfile,
@@ -1792,6 +3112,7 @@ class _DnsPanel extends StatefulWidget {
   /// Whether an enabled profile is shown.
   final bool hasProfile;
   final DnsView? dns;
+  final PolicyDnsOverview? policyDns;
   final bool pending;
   final bool dim;
 
@@ -1813,9 +3134,15 @@ class _DnsPanelState extends State<_DnsPanel> {
     final subtle = _subtle(context);
     final small = subtle.copyWith(fontSize: 12);
     final dns = widget.dns;
+    final policyDns = widget.policyDns;
     String resolver(ResolverView resolver) => resolver.type == DnsType.doH
         ? '${resolver.host.nonEmpty ?? resolver.address} · DoH'
         : '${resolver.address} · UDP';
+    String policyResolver(PolicyResolverView resolver) => switch (resolver.type) {
+      PolicyDnsType.doH => '${resolver.host.nonEmpty ?? resolver.address} · DoH',
+      PolicyDnsType.doU => '${resolver.address} · UDP',
+      PolicyDnsType.tcp => '${resolver.host.nonEmpty ?? resolver.address} · TCP',
+    };
     Widget row(String label, Widget value, {Key? key}) => Padding(
       key: key,
       padding: const EdgeInsets.only(top: 6),
@@ -1842,6 +3169,109 @@ class _DnsPanelState extends State<_DnsPanel> {
       children = [Text(l10n.routingDnsFromSettings, style: subtle)];
     } else if (!widget.hasProfile) {
       children = [Text(l10n.routingDnsNoProfile, style: subtle)];
+    } else if (policyDns != null) {
+      final pServers = policyDns.resolvers;
+      final hosts = policyDns.hosts;
+      final brightness = Theme.of(context).brightness;
+      children = [
+        if (policyDns.system case final sys?)
+          row(
+            l10n.dnsSystemTitle,
+            Column(
+              key: const Key('routing-dns-system'),
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  _RoutingOverviewState._join(sys),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                Text(
+                  policyDns.systemDisabledByStrict
+                      ? l10n.dnsSystemStrict
+                      : (widget.systemDnsNotice ?? l10n.dnsSystemOnly),
+                  style: small,
+                ),
+              ],
+            ),
+          ),
+        if (policyDns.systemSuppressedCount > 0)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+              l10n.policyDnsSystemSuppressed(policyDns.systemSuppressedCount),
+              key: const Key('routing-dns-suppressed'),
+              style: small.copyWith(color: ElarniPalette.warning.of(brightness)),
+            ),
+          ),
+        row(
+          l10n.routingDnsLookups,
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final (index, server) in pServers.indexed) ...[
+                if (index > 0) const SizedBox(height: 4),
+                Row(
+                  key: Key('routing-dns-server-$index'),
+                  children: [
+                    Expanded(
+                      child: Text(
+                        policyResolver(server),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    if (server.route case final route?) ...[
+                      const SizedBox(width: 6),
+                      if (route.kind == ExplainTargetKind.block)
+                        const RuleOutcome(RuleAction.block, compact: true)
+                      else if (route.kind == ExplainTargetKind.direct)
+                        const RuleOutcome(RuleAction.direct, compact: true)
+                      else if (route.kind == ExplainTargetKind.proxy)
+                        const RuleOutcome(RuleAction.proxy, compact: true)
+                      else
+                        _Tag(
+                          label: route.name ?? route.label ?? l10n.policyTargetServer,
+                          background: route.blocked
+                              ? ElarniPalette.dangerBackground.of(brightness)
+                              : Theme.of(context).colorScheme.primaryContainer,
+                          foreground: route.blocked
+                              ? ElarniPalette.danger.of(brightness)
+                              : Theme.of(context).colorScheme.onPrimaryContainer,
+                        ),
+                    ],
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+        if (policyDns.preliminaryLookupPossible)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              l10n.policyDnsPreliminaryNote,
+              key: const Key('routing-dns-preliminary'),
+              style: small,
+            ),
+          ),
+        if (hosts.isNotEmpty)
+          row(
+            l10n.routingDnsFixed,
+            Text(l10n.routingSitesCount(hosts.length, '${hosts.length}')),
+          ),
+        row(
+          l10n.routingDnsFake,
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: ElarniHelpLabel(
+              policyDns.fakeDns ? l10n.switchOn : l10n.off,
+              help: l10n.fakeDnsHelp,
+            ),
+          ),
+          key: const Key('routing-dns-fake'),
+        ),
+      ];
     } else if (dns == null) {
       children = [Text(widget.pending ? l10n.checkReading : l10n.checkUnreadable, style: subtle)];
     } else {
@@ -2401,6 +3831,7 @@ class _Card extends StatelessWidget {
 
 class _Panel extends StatelessWidget {
   const _Panel({
+    super.key,
     required this.title,
     required this.children,
     this.dim = false,
@@ -2553,6 +3984,8 @@ class _Chip extends StatelessWidget {
     this.overview,
     this.ring = false,
     this.wrap = false,
+    this.muted = false,
+    this.badgeColor,
   });
 
   final String label;
@@ -2568,55 +4001,73 @@ class _Chip extends StatelessWidget {
   /// Whether a checked connection stops at it.
   final bool ring;
   final bool wrap;
+  final bool muted;
+  final Color? badgeColor;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final chip = Container(
-      height: wrap ? null : _chipHeight,
-      constraints: wrap ? const BoxConstraints(minHeight: _chipHeight) : null,
-      padding: EdgeInsets.symmetric(horizontal: 9, vertical: wrap ? 4 : 0),
-      decoration: BoxDecoration(
-        color: scheme.surfaceContainerLow,
-        border: Border.all(
-          color: ring
-              ? scheme.primary
-              : overlap != null
-              ? statusToneColors(
-                  context,
-                  StatusTone.warning,
-                ).$1.withValues(alpha: 0.45)
-              : scheme.outlineVariant,
-          width: ring ? 2 : 1,
-        ),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          // A name wider than the card ends in "…".
-          Flexible(
-            child: Text.rich(
-              TextSpan(
-                text: label,
-                children: [
-                  if (detail != null)
-                    TextSpan(
-                      text: ' · $detail',
-                      style: TextStyle(color: scheme.onSurfaceVariant),
-                    ),
-                ],
-              ),
-              maxLines: wrap ? null : 1,
-              overflow: wrap ? TextOverflow.clip : TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 12.5),
-            ),
+    final chip = Opacity(
+      opacity: muted ? ElarniPalette.disabledOpacity : 1,
+      child: Container(
+        height: wrap ? null : _chipHeight,
+        constraints: wrap ? const BoxConstraints(minHeight: _chipHeight) : null,
+        padding: EdgeInsets.symmetric(horizontal: 9, vertical: wrap ? 4 : 0),
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainerLow,
+          border: Border.all(
+            color: ring
+                ? scheme.primary
+                : badgeColor != null
+                ? badgeColor!.withValues(alpha: 0.5)
+                : overlap != null
+                ? statusToneColors(
+                    context,
+                    StatusTone.warning,
+                  ).$1.withValues(alpha: 0.45)
+                : scheme.outlineVariant,
+            width: ring ? 2 : 1,
           ),
-          if (overlap != null) ...[
-            const SizedBox(width: 6),
-            OverlapBadge.view(overlap!),
+          borderRadius: BorderRadius.circular(6),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (badgeColor != null) ...[
+              Container(
+                width: 6,
+                height: 6,
+                decoration: BoxDecoration(
+                  color: badgeColor,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 5),
+            ],
+            // A name wider than the card ends in "…".
+            Flexible(
+              child: Text.rich(
+                TextSpan(
+                  text: label,
+                  children: [
+                    if (detail != null)
+                      TextSpan(
+                        text: ' · $detail',
+                        style: TextStyle(color: scheme.onSurfaceVariant),
+                      ),
+                  ],
+                ),
+                maxLines: wrap ? null : 1,
+                overflow: wrap ? TextOverflow.clip : TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12.5),
+              ),
+            ),
+            if (overlap != null) ...[
+              const SizedBox(width: 6),
+              OverlapBadge.view(overlap!),
+            ],
           ],
-        ],
+        ),
       ),
     );
     final words = overlap == null

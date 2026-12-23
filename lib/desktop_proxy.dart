@@ -16,6 +16,7 @@ import 'desktop_catalog.dart';
 import 'desktop_automation.dart';
 import 'desktop_sharing.dart';
 import 'desktop_system_info.dart';
+import 'routing_policy.dart';
 import 'update_check.dart' show isHttpsURL;
 import 'connection_diagnostics.dart';
 import 'system_proxy.dart';
@@ -69,7 +70,10 @@ final class DesktopProxy {
     Future<ProcessResult> Function(String executable, List<String> arguments)?
     runRouteCommand,
     Future<({Future<void> connected, void Function() cancel})> Function(InternetAddress, int)? tcpDial,
+    Duration? policyRepairBackoff,
     Future<List<InternetAddress>> Function(String host)? hostLookup,
+    bool? policyGroupsEnabled,
+    PolicyReleaseCheckpoint? releaseCheckpoint,
   }) : _startProcess =
            startProcess ??
            ((path) => Process.start(path, const [], runInShell: false)),
@@ -112,8 +116,29 @@ final class DesktopProxy {
        _linux = linux ?? Platform.isLinux,
        _runRouteCommand = runRouteCommand,
        _tcpDial = tcpDial ?? ((a, p) => Socket.startConnect(a, p).then((t) => (connected: t.socket.then((s) => s.destroy()), cancel: t.cancel))),
-       _hostLookupIO = hostLookup ?? InternetAddress.lookup;
+       _policyRepairBaseBackoff =
+           policyRepairBackoff ?? const Duration(seconds: 30),
+       _lookupHostFn = hostLookup ?? InternetAddress.lookup,
+       _releaseCheckpoint =
+           releaseCheckpoint ??
+           (policyGroupsEnabled == true
+               ? PolicyReleaseCheckpoint.groups
+               : hostPolicyReleaseCheckpoint),
+       _fixedTargetsEnabled = releaseCheckpoint != null
+           ? releaseCheckpoint.fixedTargetsEnabled
+           : (policyGroupsEnabled == true || hostFixedTargetsReleaseEnabled),
+       _policyGroupsEnabled =
+           policyGroupsEnabled ??
+           (releaseCheckpoint ?? hostPolicyReleaseCheckpoint)
+               .policyGroupsEnabled,
+       _policyGroupImportReleaseCap =
+           (releaseCheckpoint ?? hostPolicyReleaseCheckpoint)
+               .policyGroupImportReleaseCap;
   final String corePath, domainPath;
+  final PolicyReleaseCheckpoint _releaseCheckpoint;
+  final bool _fixedTargetsEnabled;
+  final bool _policyGroupsEnabled;
+  final int _policyGroupImportReleaseCap;
   // Links come from web pages and other apps. Imports and stops wait for the
   // user; without a window to ask, they are declined. The prompt is
   // disconnect, importRouting or importClient; the window words it.
@@ -125,11 +150,17 @@ final class DesktopProxy {
   Future<CatalogMap> request(
     String method, [
     CatalogMap arguments = const {},
-  ]) => _invoke(method, arguments);
+  ]) => _handleRequest(method, arguments);
+
+  Future<CatalogMap> requestAutomatic(
+    String method, [
+    CatalogMap arguments = const {},
+  ]) => _handleRequest(method, arguments, automatic: true);
   final Future<Process> Function(String) _startProcess;
   final Future<({Future<void> connected, void Function() cancel})> Function(InternetAddress, int) _tcpDial;
+  final Duration _policyRepairBaseBackoff;
   // The system resolver, for a name looked up outside a running VPN.
-  final Future<List<InternetAddress>> Function(String host) _hostLookupIO;
+  final Future<List<InternetAddress>> Function(String host) _lookupHostFn;
   final DesktopRequest? _catalogIO, _platformIO, _domainIO;
   final DomainRequest? _domainSync;
   final Future<String> Function(Future<String> Function(Uint8List))?
@@ -292,12 +323,63 @@ final class DesktopProxy {
   final DateTime Function() _refreshClock;
   static final _platform = desktopPlatformChannel(linux: Platform.isLinux);
   late final TunnelControl control = NativeTunnelControl(
-    invoke: _invoke,
+    invoke: _handleRequest,
     importListener: (listener) => _listener = listener,
     stateListener: (listener) => _stateListener = listener,
   );
   ElarniDomainFfi? _domain;
   DesktopCatalog? _catalog;
+  PolicyCapabilities? _policyCapabilities;
+  bool _runningSnapshotDiverged = false;
+  int? _runningPolicyRevision;
+  String? _coreSessionId;
+  String? _coreNeutralOutboundTag;
+  String? _corePrimaryOutboundTag;
+  CatalogMap? _policyGroupsSnapshot;
+  CatalogMap? _runningPolicyManifest;
+  Map<String, _PolicyGroupSlotInfo> _runningPolicySlotMap = const {};
+  final PolicyRevisionLabelStore _policyRevisionLabels =
+      PolicyRevisionLabelStore();
+  _PolicyRepairState? _policyRepair;
+  int _policyRepairToken = 0;
+  bool _policyRepairBusy = false;
+  final List<_PendingControlReply> _proxyPendingReplies = [];
+  Process? _proxyReplyProcess;
+  final List<_PendingControlReply> _vpnPendingReplies = [];
+  // The last write to each process (_writeLine).
+  final _writes = Expando<Future<void>>();
+  int _controlReplySeq = 0;
+  final List<String> _timedOutControlIds = [];
+  final List<_ControlEntry> _controlQueue = [];
+  bool _controlBusy = false;
+
+  PolicyCapabilities _intersectedPolicyCapabilities() {
+    final queried = _policyCapabilities;
+    if (queried == null) return PolicyCapabilities.unsupported;
+    final intersected = intersectReleasePolicyCapabilities(
+      checkpoint: _releaseCheckpoint,
+      helper: queried,
+    );
+    return PolicyCapabilities(
+      manifest: intersected.manifest,
+      selection: _policyGroupsEnabled ? intersected.selection : 0,
+      reload: intersected.reload,
+      dns: intersected.dns,
+      clashGroupImport: intersected.effectivePolicyGroupImportVersion(
+        releaseGate: _policyGroupImportReleaseCap,
+      ),
+    );
+  }
+
+  int _trustedPolicyGroupImportVersion() =>
+      _intersectedPolicyCapabilities().clashGroupImport;
+
+  Future<PolicyCapabilities> _queryPolicyCapabilities() async {
+    _policyCapabilities ??= await RoutingPolicyBridge.queryPolicyCapabilities(
+      _native,
+    );
+    return _intersectedPolicyCapabilities();
+  }
   // A digest of what each server compiles to, by what it compiles from: the
   // route and settings it shares with other servers, then its own config. A
   // catalog edit compiles only the servers whose inputs it changed.
@@ -347,10 +429,9 @@ final class DesktopProxy {
   Future<int>? _leaseExit;
   Future<void> _storageQueue = Future<void>.value();
   Future<Process>? _vpnSession;
-  Completer<CatalogMap>? _vpnReply;
   // Runs as the reply of a switch that took place is read, before the new
   // core's first status that may follow it in the same read.
-  void Function()? _vpnSwitched;
+  void Function(CatalogMap data)? _vpnSwitched;
   Process? _vpnReplyProcess;
   final Set<Process> _workers = {};
   final Set<void Function()> _manualProbeCancels = {};
@@ -397,6 +478,15 @@ final class DesktopProxy {
   Duration? get nextAutomationDelay => _lastAutomationDelay;
   /// Number of automation timer firings since initialization.
   int get automationTicks => _automationTicks;
+  /// Running core config JSON and its bound policy manifest digest, if any.
+  ({String config, String? manifestDigest})? get runningCoreSnapshot =>
+      _coreReady == null
+      ? null
+      : (
+          config: _coreReady!.config,
+          manifestDigest:
+              _coreReady!.policyManifest?['configDigest'] as String?,
+        );
   final CatalogMap _candidateFailures = {};
   int _lastAutomaticProbe = -1000;
   // Automatic probes and failover attempts, by SNI and server address.
@@ -658,6 +748,9 @@ final class DesktopProxy {
         if (document != null) {
           final Object? pending;
           try {
+            if (_policyGroupImportReleaseCap > 0 && _policyCapabilities == null) {
+              await _queryPolicyCapabilities();
+            }
             final envelope = catalogMap(document);
             if (envelope['version'] != 1 || envelope['committed'] is! Map)
               throw const FormatException();
@@ -671,6 +764,8 @@ final class DesktopProxy {
               _domainRequest,
               clock: _refreshClock,
               portableDefaults: portableDefaults,
+              policyGroupImportVersion: _trustedPolicyGroupImportVersion(),
+              releaseCheckpoint: _releaseCheckpoint,
             )..validate();
           } on PlatformException {
             rethrow;
@@ -687,12 +782,17 @@ final class DesktopProxy {
           final portableDefaults = DesktopProxy.portableDefaults(
             _settingsPlanDomain,
           );
+          if (_policyGroupImportReleaseCap > 0 && _policyCapabilities == null) {
+            await _queryPolicyCapabilities();
+          }
           _catalog = DesktopCatalog(
             DesktopCatalog.empty(portableDefaults: portableDefaults),
             _native,
             _domainRequest,
             clock: _refreshClock,
             portableDefaults: portableDefaults,
+            policyGroupImportVersion: _trustedPolicyGroupImportVersion(),
+            releaseCheckpoint: _releaseCheckpoint,
           );
           await _save({'version': 1, 'committed': _catalog!.data});
         }
@@ -854,14 +954,15 @@ final class DesktopProxy {
   // has neither; `error` is a per-app server that is gone, which fails the
   // connect, not every catalog change. [checking]: the inputs that tell
   // whether the compiler refuses a server (N-7): hidden servers too, and
-  // where a per-app server is gone, the context without per-app routing,
-  // which still refuses a server's own config.
+  // where a per-app server is gone or the policy cannot be resolved, the
+  // context without it, which still refuses a server's own config.
   static Iterable<
     ({
       CatalogMap node,
       Object? assetRevision,
       CatalogMap? context,
       String? error,
+      String dependencyKey,
     })
   >
   _compileInputs(DesktopCatalog catalog, {bool checking = false}) sync* {
@@ -876,6 +977,14 @@ final class DesktopProxy {
       late final assetRevision = routing?['enabled'] == true
           ? routing!['assetRevision']
           : null;
+      late final depKey =
+          routing?['enabled'] == true && routing?['policy'] is Map
+          ? computeCompiledDependencyKey(
+              route: routing,
+              policyGroups: catalog.policyGroups,
+              sources: catalog.sources,
+            )
+          : '';
       for (final node in [
         ...catalogList(source['nodes']),
         if (checking) ...catalogList(source['hiddenNodes'] ?? const []),
@@ -905,14 +1014,16 @@ final class DesktopProxy {
                   }
                   return (context: context, error: null);
                 } on PlatformException catch (error) {
-                  if (error.code != 'per_app_target_missing' &&
-                      error.code != 'per_app_target_chained')
-                    rethrow;
+                  final isPerApp =
+                      error.code == 'per_app_target_missing' ||
+                      error.code == 'per_app_target_chained';
+                  final isPolicy = policyErrorCodes.contains(error.code);
+                  if (!isPerApp && !isPolicy) rethrow;
                   if (checking) {
                     return (
                       context: _compileContext(
                         catalog,
-                        routing,
+                        isPolicy ? null : routing,
                         settings.copyWith(perAppMode: 'off'),
                         nodeIpPreference: preference,
                       ),
@@ -927,6 +1038,7 @@ final class DesktopProxy {
           assetRevision: assetRevision,
           context: shared.context,
           error: shared.error,
+          dependencyKey: depKey,
         );
       }
     }
@@ -950,12 +1062,20 @@ final class DesktopProxy {
     CatalogMap data,
     Set<String> nodeIds, {
     CatalogMap? portableDefaults,
+    int policyGroupImportVersion = policyGroupImportDisabled,
+    PolicyReleaseCheckpoint releaseCheckpoint = hostPolicyReleaseCheckpoint,
   }) => Isolate.run(
     () => _withDomain(
       path,
       (request) => {
         for (final input in _compileInputs(
-          _workerCatalog(data, request, portableDefaults: portableDefaults),
+          _workerCatalog(
+            data,
+            request,
+            portableDefaults: portableDefaults,
+            policyGroupImportVersion: policyGroupImportVersion,
+            releaseCheckpoint: releaseCheckpoint,
+          ),
         ))
           if (nodeIds.contains(input.node['id']))
             input.node['id']! as String: sha256
@@ -973,18 +1093,27 @@ final class DesktopProxy {
     ),
   );
 
-  // The servers among [nodeIds] that the compiler refuses, hidden ones and
-  // those whose per-app server is gone included (see _compileInputs).
-  static Future<Set<String>> _refusedOff(
+  // The servers among [nodeIds] that the compiler refuses, each with its code,
+  // hidden ones and those whose per-app server is gone included (see
+  // _compileInputs).
+  static Future<Map<String, String>> _refusedOff(
     String path,
     CatalogMap data,
     Set<String> nodeIds, {
     CatalogMap? portableDefaults,
+    int policyGroupImportVersion = policyGroupImportDisabled,
+    PolicyReleaseCheckpoint releaseCheckpoint = hostPolicyReleaseCheckpoint,
   }) => Isolate.run(
     () => _withDomain(path, (request) {
-      final refused = <String>{};
+      final refused = <String, String>{};
       for (final input in _compileInputs(
-        _workerCatalog(data, request, portableDefaults: portableDefaults),
+        _workerCatalog(
+          data,
+          request,
+          portableDefaults: portableDefaults,
+          policyGroupImportVersion: policyGroupImportVersion,
+          releaseCheckpoint: releaseCheckpoint,
+        ),
         checking: true,
       )) {
         if (input.context == null || !nodeIds.contains(input.node['id']))
@@ -992,8 +1121,8 @@ final class DesktopProxy {
         try {
           _compileIn(request, input.context!, input.node);
         } on PlatformException catch (error) {
-          if (error.code != 'unsupported_profile') rethrow;
-          refused.add(input.node['id']! as String);
+          if (!compilerRefused(error)) rethrow;
+          refused[input.node['id']! as String] = error.code;
         }
       }
       return refused;
@@ -1005,55 +1134,66 @@ final class DesktopProxy {
     DomainRequest request,
     String nodeId, {
     CatalogMap? portableDefaults,
+    int policyGroupImportVersion = policyGroupImportDisabled,
+    PolicyReleaseCheckpoint releaseCheckpoint = hostPolicyReleaseCheckpoint,
   }) {
     final catalog = _workerCatalog(
       data,
       request,
       portableDefaults: portableDefaults,
+      policyGroupImportVersion: policyGroupImportVersion,
+      releaseCheckpoint: releaseCheckpoint,
     );
     return _compileWith(request, catalog, catalog.node(nodeId))['configUtf8']!
         as String;
   }
 
-  static Future<String> _compileOff(
+  static Future<CatalogMap> _compileOff(
     String path,
     CatalogMap data,
     String nodeId, {
     CatalogMap? portableDefaults,
-  }) => Isolate.run(
-    () => _withDomain(
-      path,
-      (request) => compileWithWorker(
-        data,
-        request,
-        nodeId,
-        portableDefaults: portableDefaults,
-      ),
-    ),
-  );
-
-  // The config of a tunnel whose core may move to [backups] by itself, and
-  // under "failover" what the compiler made of them (corePlan reads it).
-  static Future<CatalogMap> _compileTunnelOff(
-    String path,
-    CatalogMap data,
-    String nodeId,
-    List<String> backups, {
-    CatalogMap? portableDefaults,
+    int policyGroupImportVersion = policyGroupImportDisabled,
+    PolicyReleaseCheckpoint releaseCheckpoint = hostPolicyReleaseCheckpoint,
   }) => Isolate.run(
     () => _withDomain(path, (request) {
       final catalog = _workerCatalog(
         data,
         request,
         portableDefaults: portableDefaults,
+        policyGroupImportVersion: policyGroupImportVersion,
+        releaseCheckpoint: releaseCheckpoint,
       );
-      final reply = _compileWith(
+      return _compileWith(request, catalog, catalog.node(nodeId));
+    }),
+  );
+
+  // The config of a tunnel whose core may move to [backups] by itself, and
+  // under "failover" what the compiler made of them (corePlan reads it), plus
+  // any compiled PolicyManifest and host-private policy slot map.
+  static Future<CatalogMap> _compileTunnelOff(
+    String path,
+    CatalogMap data,
+    String nodeId,
+    List<String> backups, {
+    CatalogMap? portableDefaults,
+    int policyGroupImportVersion = policyGroupImportDisabled,
+    PolicyReleaseCheckpoint releaseCheckpoint = hostPolicyReleaseCheckpoint,
+  }) => Isolate.run(
+    () => _withDomain(path, (request) {
+      final catalog = _workerCatalog(
+        data,
+        request,
+        portableDefaults: portableDefaults,
+        policyGroupImportVersion: policyGroupImportVersion,
+        releaseCheckpoint: releaseCheckpoint,
+      );
+      return _compileWith(
         request,
         catalog,
         catalog.node(nodeId),
         backups: backups,
       );
-      return {'configUtf8': reply['configUtf8'], 'failover': reply['failover']};
     }),
   );
 
@@ -1061,11 +1201,15 @@ final class DesktopProxy {
     CatalogMap data,
     DomainRequest request, {
     CatalogMap? portableDefaults,
+    int policyGroupImportVersion = policyGroupImportDisabled,
+    PolicyReleaseCheckpoint releaseCheckpoint = hostPolicyReleaseCheckpoint,
   }) => DesktopCatalog(
     data,
     (_, _) => throw StateError('Compile workers make no platform calls.'),
     request,
     portableDefaults: portableDefaults ?? DesktopProxy.portableDefaults(request),
+    policyGroupImportVersion: policyGroupImportVersion,
+    releaseCheckpoint: releaseCheckpoint,
   );
 
   static T _withDomain<T>(String path, T Function(DomainRequest) work) {
@@ -1131,17 +1275,17 @@ final class DesktopProxy {
           catalogList(source['nodes']).any((item) => item['id'] == node['id']),
     );
     final routeID = catalog.assignments[source['id']];
-    return _compileReply(
-      request,
-      _compileContext(
-        catalog,
-        routeID == null ? null : catalog.route(routeID as String),
-        catalog.settings,
-        nodeIpPreference: node['ipPreference'] as String?,
-        failoverCandidates: DesktopAutomation.coreCandidates(catalog, backups),
-      ),
-      node,
+    final built = _compileContextWithSlots(
+      catalog,
+      routeID == null ? null : catalog.route(routeID as String),
+      catalog.settings,
+      nodeIpPreference: node['ipPreference'] as String?,
+      backups: backups,
     );
+    return {
+      ..._compileReply(request, built.context, node),
+      if (built.plan case final plan?) 'policyGroupSlots': plan['groupIds'],
+    };
   }
 
   static String _compileIn(
@@ -1158,7 +1302,14 @@ final class DesktopProxy {
     CatalogMap node,
   ) {
     try {
-      return request('compileProfile', {...context, 'profile': node['config']});
+      final reply = request('compileProfile', {
+        ...context,
+        'profile': node['config'],
+      });
+      if (context['policyVersion'] != null) {
+        assertPolicyVersion(reply);
+      }
+      return reply;
     } on PlatformException catch (error) {
       if (error.code != 'per_app_target_chained') rethrow;
       throw desktopError(
@@ -1224,6 +1375,14 @@ final class DesktopProxy {
     return mode is String ? mode : fallback;
   }
 
+  /// Exposes [_compileWith] for contract tests covering policy compilation.
+  static CatalogMap compileProfileForTest(
+    DomainRequest request,
+    DesktopCatalog catalog,
+    CatalogMap node, {
+    List<String> backups = const [],
+  }) => _compileWith(request, catalog, node, backups: backups);
+
   // Everything a compile takes besides the server's own config.
   static CatalogMap _compileContext(
     DesktopCatalog catalog,
@@ -1231,7 +1390,23 @@ final class DesktopProxy {
     TunnelSettings nodeSettings, {
     String? nodeIpPreference,
     String? platform,
-    List<CatalogMap> failoverCandidates = const [],
+  }) => _compileContextWithSlots(
+    catalog,
+    routing,
+    nodeSettings,
+    nodeIpPreference: nodeIpPreference,
+    platform: platform,
+  ).context;
+
+  // With the plan of its policies (RoutingPolicyBridge.policyPlan), if it or
+  // one of its [backups] has any.
+  static ({CatalogMap context, CatalogMap? plan}) _compileContextWithSlots(
+    DesktopCatalog catalog,
+    CatalogMap? routing,
+    TunnelSettings nodeSettings, {
+    String? nodeIpPreference,
+    String? platform,
+    List<String> backups = const [],
   }) {
     final settings = nodeSettings.listeners;
     final plan = settingsPlanRequest(catalog.domain, {
@@ -1240,23 +1415,93 @@ final class DesktopProxy {
       'settings': settings.portableMap(),
       if (nodeIpPreference != null) 'nodeIpPreference': nodeIpPreference,
     });
-    return {
-      'routes': routing?['enabled'] == true ? routing!['routeModel'] : null,
-      'socksPort': settings.socksPort,
-      'packetBackend': settings.xrayTunEnabled ? 'xrayTun' : 'nativeTun2Proxy',
-      'tunMtu': 1500,
-      if (plan['profilePreferredIp'] case final String preferredIp)
-        'preferredIp': preferredIp,
-      'runtime': {
-        ...catalogMap(plan['compilerRuntime']),
-        if (settings.inboundAuthEnabled)
-          'inboundAuth': catalog.data['inboundCredentials'],
-        'perAppMode': settings.perAppMode,
-        'perAppProcesses': settings.perAppProcesses,
-        'perAppTargets': catalog.perAppTargets(settings),
-        if (failoverCandidates.isNotEmpty)
-          'failoverCandidates': failoverCandidates,
+    final own = routing?['enabled'] == true ? routing : null;
+    final planned = [
+      own,
+      for (final route in DesktopAutomation.backupPolicies(catalog, backups))
+        if (route['id'] != own?['id']) route,
+    ];
+    final policies = planned.length == 1 && own?['policy'] is! Map
+        ? null
+        : RoutingPolicyBridge.policyPlan(
+            catalog.domain,
+            planned,
+            catalog.policyGroups,
+          );
+    final routesV2 = <Object?, Object?>{};
+    for (final (index, route) in catalogList(policies?['routes']).indexed) {
+      if (planned[index]?['policy'] is Map &&
+          (route['missingManagedSources']! as List).isNotEmpty) {
+        throw desktopError('policy_assets_missing');
+      }
+      routesV2[planned[index]?['id']] = route['routesV2'];
+    }
+    return (
+      context: {
+        if (policies != null ||
+            catalog.policyGroupImportVersion > policyGroupImportDisabled) ...{
+          'policyVersion': routingPolicyVersion,
+          'policyGroupImportVersion': catalog.policyGroupImportVersion,
+        },
+        if (policies != null)
+          'routesV2': routesV2[own?['id']]
+        else if (own?['routeModel'] case final model?)
+          'routes': model,
+        'socksPort': settings.socksPort,
+        'packetBackend': settings.xrayTunEnabled
+            ? 'xrayTun'
+            : 'nativeTun2Proxy',
+        'tunMtu': 1500,
+        if (plan['profilePreferredIp'] case final String preferredIp)
+          'preferredIp': preferredIp,
+        'runtime': {
+          ...catalogMap(plan['compilerRuntime']),
+          if (settings.inboundAuthEnabled)
+            'inboundAuth': catalog.data['inboundCredentials'],
+          'perAppMode': settings.perAppMode,
+          'perAppProcesses': settings.perAppProcesses,
+          'perAppTargets': catalog.perAppTargets(settings),
+          if (policies != null)
+            'policyRouting': _policyRouting(catalog, policies),
+          if (backups.isNotEmpty)
+            'failoverCandidates': DesktopAutomation.coreCandidates(
+              catalog,
+              backups,
+              own: own,
+              routesV2: routesV2,
+            ),
+        },
       },
+      plan: policies,
+    );
+  }
+
+  // The servers and groups of [plan] as the compiler takes them.
+  static CatalogMap _policyRouting(DesktopCatalog catalog, CatalogMap plan) {
+    final nodes = {
+      for (final source in catalog.sources)
+        for (final node in catalogList(source['nodes']))
+          (source['id'], node['id']): node,
+    };
+    return {
+      'version': routingPolicyVersion,
+      'revision': catalog.revision,
+      'budgetClass': 'desktop',
+      'servers': [
+        for (final (slot, server) in catalogList(plan['servers']).indexed)
+          if (nodes[(server['subscriptionId'], server['nodeId'])]
+              case final node?)
+            {
+              'slot': slot,
+              'server': node['config'],
+              if (node['ipPreference'] case final String preference
+                  when preference != 'inherit')
+                'preferredIp': preference,
+            }
+          else
+            throw desktopError('policy_reference_missing'),
+      ],
+      'groups': plan['groups'],
     };
   }
 
@@ -1291,6 +1536,7 @@ final class DesktopProxy {
       _cancelCamera?.call();
       // Cancel probes even when the connection is allowed to remain up.
       _generation++;
+      _policyRepairToken++;
       _killWorkers();
       if (_catalog?.settings.disconnectOnSleep == true) {
         final existing = _disconnecting;
@@ -1307,8 +1553,29 @@ final class DesktopProxy {
           _disconnecting = task;
           await task;
         }
+      } else {
+        // Keep F3 repair alive for the retained session across sleep (including
+        // missed-wake fallback) while invalidating pre-sleep in-flight lookups.
+        final repair = _policyRepair;
+        if (repair != null &&
+            _state == 'connected' &&
+            _coreSessionId == repair.sessionId) {
+          repair.generation = _generation;
+        }
       }
       if (_automation.sleeping) _automation.status = 'sleeping';
+    } else {
+      // System wake: invalidate any pre-sleep F3 repair lookups, rearm the
+      // retained session to the post-wake generation, and retry now.
+      _policyRepairToken++;
+      final repair = _policyRepair;
+      if (repair != null &&
+          _state == 'connected' &&
+          _coreSessionId == repair.sessionId) {
+        repair.generation = _generation;
+        repair.failures = 0;
+        repair.nextRetryAt = _now;
+      }
     }
     _scheduleAutomation();
   }
@@ -1330,6 +1597,7 @@ final class DesktopProxy {
     if (_disposed) return;
     _automationTimer = null;
     _automationTicks++;
+    unawaited(_policyRepairTick());
     if (!_selectionOutsideCore) {
       unawaited(_automationTick());
       unawaited(_livenessTick());
@@ -1403,12 +1671,22 @@ final class DesktopProxy {
       consider(_otherVPNs.nextCheck ?? now);
     if (_systemProxy?.nextSyncDelay(_wantedSystemProxyPort()) case final delay?)
       consider(now + delay.inMilliseconds / 1000);
+    if (_state == 'connected' && !_policyRepairBusy) {
+      if (_policyRepair case final repair?
+          when repair.unresolvedPaths.isNotEmpty) {
+        consider(repair.nextRetryAt);
+      }
+    }
     if (earliest == null) return _maxAutomationDelay;
+    final minDelayMs = min(
+      _minAutomationDelay.inMilliseconds,
+      max(10, _policyRepairBaseBackoff.inMilliseconds),
+    );
     final remainingMs = ((earliest! - now) * 1000).ceil();
     final targetMs = remainingMs > 0 ? remainingMs + 15 : remainingMs;
     return Duration(
       milliseconds: targetMs.clamp(
-        _minAutomationDelay.inMilliseconds,
+        minDelayMs,
         _maxAutomationDelay.inMilliseconds,
       ),
     );
@@ -1546,46 +1824,170 @@ final class DesktopProxy {
   }
 }
 
+/// Whether compiling a server failed for the server or its routing policy, not
+/// for what the app asked.
+bool compilerRefused(PlatformException error) =>
+    error.code == 'unsupported_profile' ||
+    policyErrorCodes.contains(error.code);
+
 /// The code a failed shared-code [operation] surfaces as. A feed whose every
 /// server the compiler refused fails like one refused server; any other failed
 /// merge is a request this app built wrong (duplicate IDs, say), which must not
 /// read as the provider's answer and wait its interval (review #18).
-String domainFailureCode(String operation, Object error) => switch (operation) {
-  'compileProfile' => 'unsupported_profile',
-  'subscriptionMerge' =>
-    error is ElarniDomainFailure && error.refusedInput
-        ? 'unsupported_profile'
-        : 'invalid_profile',
-  'subscriptionSchedule' => 'invalid_profile',
-  'recoveryDecision' || 'recoveryLifecycle' => 'invalid_automation',
-  'perAppTargetEligibility' => 'invalid_configuration',
-  'sharingEligibility' => 'invalid_profile',
-  'routingOverview' || 'routingCheck' =>
-    error is ElarniDomainFailure && error.parseError
-        ? 'invalid_routing'
-        : 'native_unavailable',
-  'routingEntries' =>
-    error is ElarniDomainFailure && error.parseError
-        ? 'not_a_list_rule'
-        : 'native_unavailable',
-  'routingLists' || 'routingDescribe' || 'routePlan' || 'dnsDraft' || 'dnsCompose' || 'routingPresets' => 'native_unavailable',
-  'routingDraft' =>
-    error is ElarniDomainFailure && error.responseTooLarge
-        ? 'response_too_large'
-        : 'native_unavailable',
-  'perAppRouting' => 'invalid_settings',
-  'settingsPlan' => 'invalid_settings',
-  _ => 'invalid_routing',
-};
+String domainFailureCode(String operation, Object error) {
+  if (error case ElarniDomainFailure(
+    :final code?,
+  ) when policyErrorCodes.contains(code) || code == 'invalid_backup') {
+    return code;
+  }
+  return switch (operation) {
+    'routingPolicyImpact' ||
+    'reconcileRoutingPolicy' ||
+    'routingPolicyBudget' ||
+    'policyLiveStatus' ||
+    'exportRoutingProfile' => 'policy_invalid',
+    'sanitizeCatalogBackupV2' || 'validateCatalogBackupV2' => 'invalid_backup',
+    'compileProfile' => 'unsupported_profile',
+    'subscriptionMerge' =>
+      error is ElarniDomainFailure && error.refusedInput
+          ? 'unsupported_profile'
+          : 'invalid_profile',
+    'subscriptionSchedule' => 'invalid_profile',
+    'recoveryDecision' || 'recoveryLifecycle' => 'invalid_automation',
+    'perAppTargetEligibility' => 'invalid_configuration',
+    'sharingEligibility' => 'invalid_profile',
+    'routingOverview' || 'routingCheck' =>
+      error is ElarniDomainFailure && error.parseError
+          ? 'invalid_routing'
+          : 'native_unavailable',
+    'routingEntries' =>
+      error is ElarniDomainFailure && error.parseError
+          ? 'not_a_list_rule'
+          : 'native_unavailable',
+    'routingLists' || 'routingDescribe' || 'routePlan' || 'dnsDraft' || 'dnsCompose' || 'routingPresets' => 'native_unavailable',
+    'routingDraft' =>
+      error is ElarniDomainFailure && error.responseTooLarge
+          ? 'response_too_large'
+          : 'native_unavailable',
+    'perAppRouting' => 'invalid_settings',
+    'settingsPlan' => 'invalid_settings',
+    _ => 'invalid_routing',
+  };
+}
+
+// Host-private mapping for one installed policy group: maps catalog logical
+// group/member IDs to slot numbers without exposing raw Xray tags or balancers.
+typedef _PolicyGroupSlotInfo = ({
+  CatalogMap installed,
+  String groupId,
+  int slot,
+  String strategy,
+  Map<String, int> memberSlots,
+  Map<int, String> memberBySlot,
+  Map<int, String> memberNodes,
+});
+
+typedef _CompiledTunnel = ({
+  String raw,
+  Object? failover,
+  CatalogMap? policyManifest,
+  Map<String, _PolicyGroupSlotInfo> policySlotMap,
+});
+
+typedef _PolicyRepairSeed = ({
+  String rawConfig,
+  CatalogMap rawManifest,
+  Object? failoverCompiled,
+  Map<String, String> resolvedEndpoints,
+  Set<String> unresolvedPaths,
+  Set<String> staticUnavailable,
+  Set<String> nonPolicyUnavailable,
+  bool preserveFailover,
+  bool whole,
+  Map<String, CatalogMap> endpointMeta,
+  Map<String, Map> endpointMappings,
+  Map<String, _PolicyGroupSlotInfo> slotMap,
+  String preparedDigest,
+});
+
+final class _PolicyRepairState {
+  _PolicyRepairState({
+    required this.sessionId,
+    required this.revision,
+    required this.pathEpoch,
+    required this.generation,
+    required this.server,
+    required this.backups,
+    required this.rawConfig,
+    required this.rawManifest,
+    required this.failoverCompiled,
+    required this.resolvedEndpoints,
+    required this.unresolvedPaths,
+    required this.staticUnavailable,
+    required this.nonPolicyUnavailable,
+    required this.preserveFailover,
+    required this.whole,
+    required this.endpointMeta,
+    required this.endpointMappings,
+    required this.slotMap,
+    required this.preparedDigest,
+    required this.nextRetryAt,
+  });
+
+  final String sessionId;
+  int revision;
+  int pathEpoch;
+  int generation;
+  final String server;
+  final List<String> backups;
+  final String rawConfig;
+  final CatalogMap rawManifest;
+  final Object? failoverCompiled;
+  final Map<String, String> resolvedEndpoints;
+  final Set<String> unresolvedPaths;
+  final Set<String> staticUnavailable;
+  final Set<String> nonPolicyUnavailable;
+  final bool preserveFailover;
+  final bool whole;
+  final Map<String, CatalogMap> endpointMeta;
+  final Map<String, Map> endpointMappings;
+  final Map<String, _PolicyGroupSlotInfo> slotMap;
+  String preparedDigest;
+  double nextRetryAt;
+  int failures = 0;
+}
+
+final class _PendingControlReply {
+  _PendingControlReply(this.completer, {this.id, this.succeeded});
+  final String? id;
+
+  // Runs as a reply that succeeded is read, before what may follow it.
+  final void Function(CatalogMap data)? succeeded;
+  final Completer<CatalogMap> completer;
+  bool timedOut = false;
+}
+
+final class _ControlEntry {
+  _ControlEntry(this.run, {required this.priority});
+  final Future<void> Function() run;
+  final bool priority;
+}
 
 // A config ready for a core: of [server], with [backups] behind it, and for a
 // tunnel whose core changes servers by itself what it is asked to do so by
-// (DesktopAutomation.corePlan).
+// (DesktopAutomation.corePlan), plus compiled policy runtime metadata.
 typedef _Prepared = ({
   String config,
   String server,
   List<String> backups,
   ({CatalogMap spec, Map<String, String> nodes})? failover,
+  CatalogMap? policyManifest,
+  CatalogMap? policyFallback,
+  CatalogMap? policyLatency,
+  Map<String, _PolicyGroupSlotInfo> policySlotMap,
+  String? primaryTag,
+  String? neutralTag,
+  _PolicyRepairSeed? repairSeed,
 });
 
 final class _Compiled {
@@ -1597,10 +1999,17 @@ final class _Compiled {
 
 /// What a server's health record is bound to.
 final class _Semantics {
-  _Semantics(this.config, this.key, this.shared, this.assetRevision);
+  _Semantics(
+    this.config,
+    this.key,
+    this.shared,
+    this.assetRevision, {
+    this.dependencyKey = '',
+  });
   final Object? config, assetRevision;
-  // The compile inputs as text: the server's config, and the rest.
-  final String key, shared;
+  // The compile inputs as text: the server's config, the rest, and its
+  // policy compiled dependency digest.
+  final String key, shared, dependencyKey;
   // A digest of the compiled config, the error that kept it from compiling,
   // or null for a server that is not compiled.
   String? compiled;

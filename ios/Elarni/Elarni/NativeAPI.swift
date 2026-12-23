@@ -38,6 +38,7 @@ enum NativeAPI {
           cleanupPending: ["pending", "failed"].contains(diagnostics["cleanupState"] as? String ?? ""),
           receivedHTTP: (diagnostics["httpStatus"] as? Int ?? 0) != 0)
       }
+      if let code = reply["error"] as? String, code.hasPrefix("invalid_backup") { throw SubscriptionError.fetchClass(code) }
       throw IOSAppError.nativeFailure
     }
     return reply["data"] as? [String: Any] ?? [:]

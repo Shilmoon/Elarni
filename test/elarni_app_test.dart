@@ -11,6 +11,7 @@ import 'package:elarni/desktop_integration.dart';
 import 'package:elarni/elarni_app.dart';
 import 'package:elarni/routing_explain.dart'
     show DirectCertainty, DirectSource, DirectSourceId;
+import 'package:elarni/routing_policy.dart';
 import 'package:elarni/strings.dart' show appLocale;
 import 'package:elarni/tunnel_channel.dart';
 import 'support/fake_tunnel_control.dart';
@@ -3146,6 +3147,83 @@ void main() {
       expect(find.text(warningTitle), findsNothing);
     });
 
+    testWidgets('PR 34B R1 #6: Standard mode loads directSources and renders Standard Direct warning on Routing Overview via production controller', (
+      tester,
+    ) async {
+      final stored = desktopPreferences(tester);
+      final control = FakeTunnelControl()
+        ..settings = const TunnelSettings(protectOnFailure: true)
+        ..directSourceReply = const [
+          DirectSource(DirectSourceId.rules, DirectCertainty.certain),
+          DirectSource(DirectSourceId.profileOwn, DirectCertainty.possible),
+        ];
+      await pumpApp(tester, control);
+      expect(control.directSourceCalls, greaterThanOrEqualTo(1));
+      // Standard mode must NEVER trigger the Strict one-time modal or Strict warning.
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(stored()['strictDirectNoticeShown'], isNot(true));
+
+      await openKillSwitch(tester);
+      expect(find.text(warningTitle), findsNothing);
+
+      await openRoutingOverview(tester);
+      final overview = find.byKey(const Key('routing-overview'));
+      expect(
+        find.descendant(
+          of: overview,
+          matching: find.byKey(const Key('routing-direct-sources-standard')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: overview,
+          matching: find.text('Direct traffic is allowed in Standard mode'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: overview,
+          matching: find.byKey(const Key('direct-sources-user')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: overview,
+          matching: find.byKey(const Key('direct-sources-profile-own')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: overview,
+          matching: find.byKey(const Key('direct-sources-possible-note')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: overview,
+          matching: find.byKey(const Key('routing-direct-sources-strict')),
+        ),
+        findsNothing,
+      );
+      expect(find.text(warningTitle), findsNothing);
+
+      // Switching Kill Switch Off clears the Standard Direct banner.
+      await openKillSwitch(tester);
+      await reveal(tester, level(KillSwitchLevel.off));
+      await tester.tap(level(KillSwitchLevel.off));
+      await tester.pumpAndSettle();
+      await openRoutingOverview(tester);
+      expect(
+        find.byKey(const Key('routing-direct-sources-standard')),
+        findsNothing,
+      );
+    });
+
     testWidgets('the answer is asked again on a change, never polled', (
       tester,
     ) async {
@@ -5983,6 +6061,229 @@ void main() {
     expect(find.descendant(of: find.byType(AlertDialog), matching: find.text(expected)), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
+
+  test('Defect #5a: pingFailureFor classifies Phase 1 ProbeScheduler and policy codes as non-unreachable', () {
+    final now = DateTime.utc(2026, 12, 18, 12);
+    for (final code in const [
+      'busy',
+      'cancelled',
+      'operation_cancelled',
+      'probe_cancelled',
+      'probe_network_changed',
+      'probe_scheduler_closed',
+      'policy_session_changed',
+    ]) {
+      expect(
+        pingFailureFor(PlatformException(code: code), now),
+        isNull,
+        reason: code,
+      );
+    }
+    for (final code in const [
+      'probe_busy',
+      'probe_rate_limited',
+      'probe_queue_timeout',
+      'probe_budget_exhausted',
+      'policy_invalid',
+      'policy_runtime_unsupported',
+      'policy_reference_missing',
+    ]) {
+      expect(
+        pingFailureFor(PlatformException(code: code), now),
+        (at: now, unreachable: false),
+        reason: code,
+      );
+    }
+    expect(
+      pingFailureFor(PlatformException(code: 'ping_failed'), now),
+      (at: now, unreachable: true),
+    );
+  });
+
+  testWidgets('Defect #5b: _obsoleteProbe ignores Phase 1 ProbeScheduler codes during health checks without marking tunnel health failed', (tester) async {
+    Object? nextError;
+    var pings = 0;
+    final control = FakeTunnelControl()
+      ..phase = 'connected'
+      ..onPing = (_) async {
+        pings++;
+        throw nextError!;
+      };
+    await pumpApp(tester, control, windows: true);
+    await openTroubleshoot(tester);
+    final check = find.byKey(const Key('troubleshoot-check'));
+
+    for (final code in const [
+      'probe_cancelled',
+      'probe_network_changed',
+      'probe_scheduler_closed',
+      'probe_busy',
+      'probe_rate_limited',
+      'probe_queue_timeout',
+      'probe_budget_exhausted',
+      'policy_session_changed',
+    ]) {
+      nextError = PlatformException(code: code);
+      final before = pings;
+      await tester.tap(check);
+      await tester.pumpAndSettle();
+      expect(pings, before + 1, reason: code);
+      expect(
+        find.textContaining('Health check failed'),
+        findsNothing,
+        reason: code,
+      );
+      expect(
+        find.textContaining('Connection check failed'),
+        findsNothing,
+        reason: code,
+      );
+    }
+
+    // Sanity check: a genuine ping failure still reports a failed connection check.
+    nextError = PlatformException(code: 'ping_failed');
+    await tester.tap(check);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Connection check failed at'), findsWidgets);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Defect #8: Home policy alert banners Routing button navigates to Routing page', (tester) async {
+    // 1) "Traffic is blocked" banner
+    final blockedControl = _HomePolicyBannerControl(
+      liveGroups: LivePolicyGroupsSnapshot.decode({
+        'version': 1,
+        'active': true,
+        'session': 'sess-banner-1',
+        'revision': 2,
+        'policySequence': 1,
+        'groups': [
+          {
+            'groupId': 'g-blocked',
+            'slot': 0,
+            'generation': 1,
+            'strategy': 'select',
+            'state': 'blocked',
+            'reason': 'unselected',
+            'members': const <Object?>[],
+          },
+        ],
+      }),
+      repairState: const {
+        'revision': 2,
+        'runningSnapshotDiverged': false,
+        'pending': <Object?>[],
+        'items': <Object?>[],
+      },
+    );
+    await pumpApp(tester, blockedControl, windows: true);
+    expect(find.text('Traffic is blocked'), findsOneWidget);
+    expect(find.text('Blocked Group: no server is selected'), findsOneWidget);
+    final blockedRoutingBtn = find.descendant(
+      of: find.ancestor(
+        of: find.text('Traffic is blocked'),
+        matching: find.byType(Column),
+      ).first,
+      matching: find.widgetWithText(TextButton, 'Routing'),
+    );
+    expect(blockedRoutingBtn, findsOneWidget);
+    await tester.tap(blockedRoutingBtn);
+    await tester.pumpAndSettle();
+    expect(find.text('Traffic is blocked'), findsNothing);
+    expect(find.byKey(const Key('routing-edit-rules')), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+
+    // 2) "Using previous configuration" banner
+    final divergedControl = _HomePolicyBannerControl(
+      liveGroups: LivePolicyGroupsSnapshot.decode({
+        'version': 1,
+        'active': true,
+        'session': 'sess-banner-2',
+        'revision': 2,
+        'policySequence': 1,
+        'groups': const <Object?>[],
+      }),
+      repairState: const {
+        'revision': 2,
+        'runningSnapshotDiverged': true,
+        'pending': <Object?>[],
+        'items': <Object?>[],
+      },
+    );
+    await pumpApp(tester, divergedControl, windows: true);
+    expect(find.text('Using previous configuration'), findsOneWidget);
+    final divergedRoutingBtn = find.descendant(
+      of: find.ancestor(
+        of: find.text('Using previous configuration'),
+        matching: find.byType(Column),
+      ).first,
+      matching: find.widgetWithText(TextButton, 'Routing'),
+    );
+    expect(divergedRoutingBtn, findsOneWidget);
+    await tester.tap(divergedRoutingBtn);
+    await tester.pumpAndSettle();
+    expect(divergedRoutingBtn, findsNothing);
+    // The Routing page repeats the warning above its rules.
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing-running-diverged')),
+        matching: find.text('Using previous configuration'),
+      ),
+      findsOneWidget,
+    );
+    expect(find.byKey(const Key('routing-edit-rules')), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+}
+
+final class _HomePolicyBannerControl extends FakeTunnelControl
+    implements RoutingPolicyControl {
+  _HomePolicyBannerControl({
+    required this.liveGroups,
+    required this.repairState,
+  }) {
+    phase = 'connected';
+    routingSnapshot = const RoutingSnapshot(
+      catalogVersion: 2,
+      revision: 2,
+      policyGroups: [
+        PolicyGroup(
+          id: 'g-blocked',
+          name: 'Blocked Group',
+          strategy: 'select',
+          members: [],
+          blockedReason: 'missing',
+        ),
+      ],
+      profiles: [
+        RoutingProfile(
+          id: 'route-1',
+          name: 'Default',
+          source: 'local',
+          edited: false,
+          enabled: true,
+          geofileStatus: 'ready',
+          json: '{"Name":"Default"}',
+        ),
+      ],
+      assignments: {'sub-1': 'route-1'},
+    );
+  }
+
+  final LivePolicyGroupsSnapshot liveGroups;
+  final Map<String, Object?> repairState;
+
+  @override
+  Future<({int revision, List<PolicyGroup> groups})> policyGroups() async => (
+    revision: routingSnapshot.revision,
+    groups: routingSnapshot.policyGroups,
+  );
+
+  @override
+  Future<LivePolicyGroupsSnapshot> policyGroupStatus() async => liveGroups;
+
+  @override
+  Future<Map<String, Object?>> policyRepairState() async => repairState;
 }
 
 // A desktop core whose catalog does not load: every read fails with [code]

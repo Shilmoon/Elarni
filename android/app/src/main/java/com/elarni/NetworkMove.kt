@@ -10,7 +10,7 @@ class EndpointTable(entries: List<Entry>) {
     /** A provider group's restore ([restored]) replaces some; the table stays the running core's. */
     @Volatile var entries = entries
         private set
-    /** One endpoint at [path] in the config: [host], the name looked up (a host mapping's alias or the server's own name);
+    /** One endpoint at [path] in the config, of the outbound [tag]: [host], the name looked up (a host mapping's alias or the server's own name);
      *  [selected], the address the start chose, null when it closed the outbound for the reason in [closed] ("blocked" by a
      *  host mapping, "lookup" without an answer, "noAddress" without one the policy allows). The policy: the family
      *  [preference] and the outbound's [strategy]; [pinned], "Resolve server until reconnect"; [fixed], addresses that are the
@@ -19,14 +19,14 @@ class EndpointTable(entries: List<Entry>) {
      *  [resolver], the address of an XDNS outbound's resolver, the provider's literal and one of that outbound's alternatives,
      *  which a start leaves out ("noRoute") while the network's link has no route for it ([Engine.prepareTunnel]);
      *  [managed], a closed outbound a provider group's running selector asks for again itself ([Engine.restore]). */
-    data class Entry(val path: String, val host: String, val selected: InetAddress?, val preference: String, val strategy: String,
+    data class Entry(val path: String, val tag: String, val host: String, val selected: InetAddress?, val preference: String, val strategy: String,
         val pinned: Boolean, val fixed: Boolean, val written: Boolean, val closed: String?, val resolver: InetAddress? = null,
         val managed: Boolean = false)
     /** Whether the answer for [entry]'s name can change the decision: it is not fixed, and the start closed its outbound or
      *  wrote its address into the config without a pin. */
     fun open(entry: Entry) = !entry.fixed && (entry.selected == null && !entry.managed || entry.written && !entry.pinned)
     /** The running core took the outbounds of [updates], entries it started closed, without a restart. */
-    fun restored(updates: List<Entry>) { val byPath = updates.associateBy { it.path }; entries = entries.map { byPath[it.path] ?: it } }
+    fun restored(updates: List<Entry>) { val byPlace = updates.associateBy { it.path to it.tag }; entries = entries.map { byPlace[it.path to it.tag] ?: it } }
     /** The names to look up on the next network: those whose answer can change the decision. */
     fun names() = entries.filter(::open).map { it.host }.distinct()
     /** The XDNS outbounds' resolvers, by outbound ("/outbounds/<index>"). */

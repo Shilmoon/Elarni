@@ -1,8 +1,6 @@
 package xray
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -123,9 +121,7 @@ func readRuleSets(configJSON string) (*ruleSetsSection, error) {
 // installRuleSets gives a core that has not started yet the rule sets of its configuration and
 // the server it starts on.
 func installRuleSets(server *core.Instance, configJSON string, section *ruleSetsSection) *ruleSets {
-	identity := make([]byte, 8)
-	_, _ = rand.Read(identity)
-	sets := &ruleSets{core: hex.EncodeToString(identity), installed: []string{}, members: map[string]string{}, unheld: map[string]bool{}}
+	sets := &ruleSets{core: randomHex(8), installed: []string{}, members: map[string]string{}, unheld: map[string]bool{}}
 	if section == nil {
 		return sets
 	}
@@ -255,6 +251,31 @@ func (s *ruleSets) setOf(member string) (set string, held bool) {
 		return set, true
 	}
 	return "", !s.unheld[member]
+}
+
+// placeOf returns the configuration index of the installed rule set named name.
+func (s *ruleSets) placeOf(name string) (int, bool) {
+	if s == nil {
+		return -1, false
+	}
+	idx := slices.Index(s.installed, name)
+	if idx < 0 || idx >= len(s.places) {
+		return -1, false
+	}
+	return s.places[idx], true
+}
+
+// omittedReason returns the omission reason for name if installRuleSets left it out.
+func (s *ruleSets) omittedReason(name string) string {
+	if s == nil {
+		return ""
+	}
+	for _, entry := range s.omitted {
+		if entry.Name == name {
+			return entry.Reason
+		}
+	}
+	return ""
 }
 
 // start puts the tunnel on the server its configuration names and returns the number of that move.

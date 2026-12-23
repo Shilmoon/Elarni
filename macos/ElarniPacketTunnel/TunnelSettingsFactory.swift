@@ -59,11 +59,37 @@ enum TunnelSettingsFactory {
     return preview.includeAll ? planned.canonicalIncluded : preview.included
   }
 
+  /// Validates and deduplicates endpoint host exclusions strictly as single-host IPv4 (/32)
+  /// or IPv6 (/128) literals. Never widens an endpoint exclusion into a subnet or accepts CIDRs.
+  static func normalizedEndpointHostExclusions(_ addresses: [String]) throws -> (ipv4: [String], ipv6: [String]) {
+    var ipv4 = Set<String>(), ipv6 = Set<String>()
+    for raw in addresses {
+      let isIPv6 = raw.contains(":")
+      let family = isIPv6 ? AF_INET6 : AF_INET
+      // Large enough for either family.
+      var address = in6_addr()
+      var text = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+      guard inet_pton(family, raw, &address) == 1,
+        inet_ntop(family, &address, &text, socklen_t(text.count)) != nil
+      else { throw SettingsError.invalidEndpointExclusion }
+      let canonical = String(cString: text)
+      if isIPv6 { ipv6.insert(canonical) } else { ipv4.insert(canonical) }
+    }
+    return (ipv4.sorted(), ipv6.sorted())
+  }
+
   /// `resolversOnly`: the core dials only XDNS resolvers, which never become exclusions (any app could then reach
   /// them directly), so a server's own outbound needs none.
-  static func make(plan: TunnelPlan, excludedEndpointAddresses: [String], keepDiscovery: Bool = false,
-                   resolversOnly: Bool = false) throws -> NEPacketTunnelNetworkSettings {
-    guard !excludedEndpointAddresses.isEmpty || plan.outboundFormat == .xrayProfile || resolversOnly else {
+  static func make(
+    plan: TunnelPlan,
+    excludedEndpointAddresses: [String],
+    keepDiscovery: Bool = false,
+    allowEmptyEndpoints: Bool = false,
+    resolversOnly: Bool = false
+  ) throws -> NEPacketTunnelNetworkSettings {
+    let endpointHosts = try normalizedEndpointHostExclusions(excludedEndpointAddresses)
+    let hasEndpointHost = !endpointHosts.ipv4.isEmpty || !endpointHosts.ipv6.isEmpty
+    guard hasEndpointHost || allowEmptyEndpoints || plan.outboundFormat == .xrayProfile || resolversOnly else {
       throw SettingsError.missingEndpointExclusion
     }
     let runtime = plan.runtimeSettings
@@ -82,15 +108,19 @@ enum TunnelSettingsFactory {
     let installedIncluded = preview.includeAll ? planned.canonicalIncluded : preview.included
     let ipv4Included = installedIncluded.compactMap(ipv4Route)
     let ipv6Included = installedIncluded.compactMap(ipv6Route)
-    let allExclusions = excludedEndpointAddresses + preview.excluded
 
     let ipv4 = NEIPv4Settings(addresses: ["192.0.2.2"], subnetMasks: ["255.255.255.252"])
     ipv4.includedRoutes = ipv4Included
-    ipv4.excludedRoutes = allExclusions.compactMap { address in
+    // Endpoint exclusions are strictly /32 host routes (never widened into subnets), kept separate from user CIDRs.
+    let ipv4EndpointRoutes = endpointHosts.ipv4.map {
+      NEIPv4Route(destinationAddress: $0, subnetMask: "255.255.255.255")
+    }
+    let ipv4PolicyExclusions = preview.excluded.compactMap { address -> NEIPv4Route? in
       if address.contains("/") { return ipv4Route(address) }
       guard address.contains(".") else { return nil }
       return NEIPv4Route(destinationAddress: address, subnetMask: "255.255.255.255")
     }
+    ipv4.excludedRoutes = ipv4EndpointRoutes + ipv4PolicyExclusions
     // Preferred IP only picks the server address family; routing both families
     // keeps the other one from leaking around the tunnel.
     settings.ipv4Settings = ipv4
@@ -98,11 +128,16 @@ enum TunnelSettingsFactory {
     if planned.routesIpv6 {
       let ipv6 = NEIPv6Settings(addresses: ["2001:db8::2"], networkPrefixLengths: [126])
       ipv6.includedRoutes = ipv6Included
-      ipv6.excludedRoutes = allExclusions.compactMap { address in
+      // Endpoint exclusions are strictly /128 host routes (never widened into subnets), kept separate from user CIDRs.
+      let ipv6EndpointRoutes = endpointHosts.ipv6.map {
+        NEIPv6Route(destinationAddress: $0, networkPrefixLength: 128)
+      }
+      let ipv6PolicyExclusions = preview.excluded.compactMap { address -> NEIPv6Route? in
         if address.contains("/") { return ipv6Route(address) }
         guard address.contains(":") else { return nil }
         return NEIPv6Route(destinationAddress: address, networkPrefixLength: 128)
       }
+      ipv6.excludedRoutes = ipv6EndpointRoutes + ipv6PolicyExclusions
       settings.ipv6Settings = ipv6
     }
 
@@ -161,4 +196,4 @@ enum TunnelSettingsFactory {
   }
 }
 
-enum SettingsError: Error { case missingEndpointExclusion, noReachableDNS, noEffectiveRoutes }
+enum SettingsError: Error { case missingEndpointExclusion, invalidEndpointExclusion, noReachableDNS, noEffectiveRoutes }

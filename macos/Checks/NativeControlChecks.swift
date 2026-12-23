@@ -572,6 +572,15 @@ struct NativeControlChecks {
       }
     }
     print("PASS unreadable catalog does not prevent Stop or profile repair")
+    // Files a saved plan starts from are kept for ordinary and policy plans alike; an unknown plan keeps everything.
+    for version in 1...3 {
+      let plan = try JSONSerialization.data(withJSONObject: ["schemaVersion": version, "routingRevision": "own", "assetRevision": "geo",
+        "failover": ["members": [["routingRevision": "backup"], [:]]]])
+      let files = TunnelMethodChannel.routingFiles(ofPlan: plan)
+      guard version == 3 ? files == nil : files?.routes == ["own", "backup"] && files?.assets == ["geo"] else {
+        throw Failure(message: "routing files of a version \(version) plan: \(String(describing: files))")
+      }
+    }
     guard !TunnelMethodChannel.automationMutationMethods.contains("checkUpdate") else {
       throw Failure(message: "checkUpdate must not be an automation mutation")
     }
@@ -657,6 +666,7 @@ struct NativeControlChecks {
     await record("coreFailoverOrderCheck") { try await coreFailoverOrderCheck(defaults: defaults) }
     await record("providerReserveRefreshCheck") { try await providerReserveRefreshCheck(defaults: defaults) }
     await record("providerReserveDefaultsCheck") { try await providerReserveRefreshCheck(defaults: defaults, strict: false) }
+    await record("providerReserveDirectSourcesCheck") { try await providerReserveDirectSourcesCheck(defaults: defaults) }
     await record("coreFailoverUnderRulesCheck") { try await coreFailoverUnderRulesCheck(defaults: defaults) }
     await record("perAppTargetCheck") { try await perAppTargetCheck(defaults: defaults) }
     await record("perAppTargetRestoreCheck") { try await perAppTargetRestoreCheck(defaults: defaults) }
@@ -686,8 +696,17 @@ struct NativeControlChecks {
     await record("perAppTargetChainedFallbackFailureCheck") { try await perAppTargetChainedFallbackFailureCheck(defaults: defaults) }
     await record("retiredSecretDeletionCheck") { try await retiredSecretDeletionCheck(defaults: defaults) }
     await record("failedDeletionCheck") { try await failedDeletionCheck(defaults: defaults) }
+    await record("malformedDeleteRevisionCheck") { try await malformedDeleteRevisionCheck(defaults: defaults) }
+    await record("policyRevisionHistoryCheck") { try policyRevisionHistoryCheck() }
+    await record("policyDiagnosticsCheck") { try policyDiagnosticsCheck() }
+    await record("livePolicyControlAndConnectionsCheck") { try await livePolicyControlAndConnectionsCheck(defaults: defaults) }
+    await record("livePolicyRecoveryAdoptionAndDirectSourcesCheck") { try await livePolicyRecoveryAdoptionAndDirectSourcesCheck(defaults: defaults) }
+    await record("protectedPolicyRepairPublicationCheck") { try await protectedPolicyRepairPublicationCheck(defaults: defaults) }
+    await record("lostXrayTunSwitchReplyCheck") { try await lostXrayTunSwitchReplyCheck(defaults: defaults) }
+    await record("headlessPolicyChannelParityCheck") { try await headlessPolicyChannelParityCheck(defaults: defaults) }
     await record("coreLogCheck") { try await coreLogCheck(defaults: defaults) }
     await record("nodeConfigCheck") { try await nodeConfigCheck(defaults: defaults) }
+    await record("mixedFeedCheck") { try await mixedFeedCheck(defaults: defaults) }
     await record("shareLinksCheck") { try await shareLinksCheck(defaults: defaults) }
     await record("versionsFolderCheck") { try await versionsFolderCheck() }
     await record("unresponsivePrepareStopDisconnectAndRepairCheck") { try await unresponsivePrepareStopDisconnectAndRepairCheck(defaults: defaults) }
@@ -2510,6 +2529,8 @@ struct NativeControlChecks {
       ("routingOverview", ["profile": "{bad"] as [String: Any], "invalid_routing"),
       ("routingCheck", ["profile": "{bad", "target": "example.com"] as [String: Any], "invalid_routing"),
       ("routingEntries", ["rule": "domain:ru"] as [String: Any], "not_a_list_rule"),
+      ("routingOverview", ["policyVersion": 2] as [String: Any], "policy_runtime_unsupported"),
+      ("routingCheck", ["policyVersion": 2] as [String: Any], "policy_runtime_unsupported"),
       ("routingOverview", ["unknownField": 1] as [String: Any], "native_unavailable"),
       ("routingLists", ["unknownField": 1] as [String: Any], "native_unavailable"),
       ("routePlan", ["unknownField": 1] as [String: Any], "native_unavailable"),
@@ -4651,6 +4672,33 @@ struct NativeControlChecks {
     return (store, selected, other)
   }
 
+  // A feed that carries a routing link is servers, whichever comes first. A link alone is routing, also when it cannot be read.
+  static func mixedFeedCheck(defaults: UserDefaults) async throws {
+    let link = "elarni://routing/add/" + Data(#"{"Name":"In a feed","DirectSites":["full:example.com"]}"#.utf8).base64EncodedString()
+    let server = "socks://127.0.0.1:1091#Beside"
+    try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
+    for (content, refusal) in [(link + "\n" + server, nil), (server + "\n" + link, nil), ("happ://routing/add/broken", "operation_failed")] {
+      let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-mixed-feed-\(UUID())")
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let (store, _, _) = try await twoSubscriptions(directory, selecting: false)
+      // The first imported server becomes the selected one, so its plan is saved.
+      let manager = SwitchManager(plan: Data("{}".utf8))
+      manager.fixtureSession.fixtureStatus = .disconnected
+      let (messenger, controller) = channel(defaults, store, manager)
+      defer { withExtendedLifetime(controller) {} }
+      controller.validateRefresh = { _ in }
+      var failed: String?
+      do { _ = try await messenger.call("importClientProfiles", arguments: ["content": content]) }
+      catch let failure as Failure { failed = failure.message }
+      let nodes = (store.snapshot()["subscriptions"] as! [[String: Any]]).flatMap { $0["nodes"] as! [[String: Any]] }
+      guard failed == refusal.map({ "importClientProfiles: \($0)" }),
+            nodes.contains(where: { $0["name"] as? String == "Beside" }) == (refusal == nil) else {
+        throw Failure(message: "importing \(content) gave \(failed ?? "no error") and \(nodes.count) servers")
+      }
+    }
+    print("PASS a feed with a routing link imports its servers, and an unreadable link alone is a routing error")
+  }
+
   // A server's Xray JSON shows and takes a hand edit under the rules sharing follows, with the
   // Windows and Linux codes. No server is selected: a selected one's new plan needs the core helper.
   static func nodeConfigCheck(defaults: UserDefaults) async throws {
@@ -5676,10 +5724,25 @@ struct NativeControlChecks {
     }
     print("PASS macOS assignRoutingProfile validates subscriptionID before enabling a disabled profile")
 
+    // The editor names this revision when it saves the first rule with a server of its own: no policy is stored yet.
+    guard store.routing.snapshot()["revision"] == nil else { throw Failure(message: "the fixture already has a policy") }
+    let duplicated = try await messenger.call("duplicateRoutingProfile", arguments: ["id": routeId])
+    let revisionOfCopy = store.coordinatedRevision
+    let deleted = try await messenger.call("deleteRoutingProfile", arguments: ["id": duplicated["duplicatedId"] as! String])
+    let revisions = [duplicated, deleted, try await messenger.call("routingProfiles")].map { ($0["revision"] as? NSNumber)?.uint64Value }
+    guard revisions == [revisionOfCopy, store.coordinatedRevision, store.coordinatedRevision], revisionOfCopy > 0 else {
+      throw Failure(message: "routing replies named the revisions \(revisions), not \(revisionOfCopy) and \(store.coordinatedRevision)")
+    }
+    print("PASS a routing reply names the revision before the first policy is stored")
+
     _ = try await messenger.call("disconnect")
     _ = try await update([apps[0]: "node:\(selected.node)"])
     let password = "per-app-target-check"
     let backup = try await messenger.call("exportCatalogBackup", arguments: ["password": password, "headless": true])["text"] as! String
+    do {
+      _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": "another-password", "headless": true, "content": backup])
+      throw Failure(message: "a backup opened with a wrong password")
+    } catch let failure as Failure where failure.message == "restoreCatalogBackup: invalid_backup" {}
     _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": password, "headless": true, "content": backup])
     guard let restored = store.selectedNodeID(), restored != selected.node,
           try await messenger.call("tunnelSettings")["perAppTargets"] as? [String: String] == [apps[0]: "node:\(restored)"] else {
@@ -6549,6 +6612,7 @@ struct NativeControlChecks {
 
   // A store over an in-memory keychain whose entries the check reads and replaces.
   static func keychainStore(_ directory: URL, group: String, keychain: FixtureKeychain = FixtureKeychain(),
+                            policyGroupsEnabled: Bool = false,
                             restorePerAppTargets: (([String: String]) throws -> Void)? = nil) throws -> (store: SubscriptionStore, keychain: FixtureKeychain) {
     func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
     let secrets = SubscriptionSecretAccess(add: { query, _ in
@@ -6566,7 +6630,7 @@ struct NativeControlChecks {
       accessGroup: { group })
     let store = try SubscriptionStore(directory: directory,
       routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets,
-      restorePerAppTargets: restorePerAppTargets)
+      restorePerAppTargets: restorePerAppTargets, policyGroupsEnabled: policyGroupsEnabled)
     store.publishRefresh = { candidate in
       _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
     }
@@ -8814,6 +8878,1572 @@ struct NativeControlChecks {
     guard macCases >= 8 else { throw Failure(message: "expected >= 8 macos cases, saw \(macCases)") }
     print("PASS routePlan v1 FFI (\(cases.count) cases) and macOS AppTunnelSettings parity (\(cidrChecks.count) strict CIDR checks, \(macCases) macOS cases)")
   }
+
+  static func malformedDeleteRevisionCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-malformed-rev-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, selected, other) = try await twoSubscriptions(directory)
+    // Add a distinct 2-node local subscription so deleting one node via deleteNode is permitted.
+    let pairSubID = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1091#PairOne\nsocks://127.0.0.1:1092#PairTwo")
+    _ = try await store.refresh(id: pairSubID)
+    let pairNodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == pairSubID })?["nodes"] as? [[String: Any]] ?? [])
+      .compactMap { $0["id"] as? String }
+    guard pairNodes.count == 2 else { throw Failure(message: "expected 2 nodes in pair subscription") }
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [] })
+    defer { withExtendedLifetime(controller) {} }
+    let badRevisions: [Any] = ["1", true, -1, 1.5, 1.0, ["rev": 1]]
+    for bad in badRevisions {
+      do {
+        _ = try await messenger.call("deleteNode", arguments: ["nodeId": pairNodes[0], "expectedRevision": bad])
+        throw Failure(message: "deleteNode accepted malformed expectedRevision \(bad)")
+      } catch {
+        guard messenger.lastError?.code == "policy_invalid" else {
+          throw Failure(message: "deleteNode malformed expectedRevision \(bad) gave \(messenger.lastError?.code ?? "nil")")
+        }
+      }
+      do {
+        _ = try await messenger.call("deleteNodes", arguments: ["nodeIds": [pairNodes[0]], "expectedRevision": bad])
+        throw Failure(message: "deleteNodes accepted malformed expectedRevision \(bad)")
+      } catch {
+        guard messenger.lastError?.code == "policy_invalid" else {
+          throw Failure(message: "deleteNodes malformed expectedRevision \(bad) gave \(messenger.lastError?.code ?? "nil")")
+        }
+      }
+      do {
+        _ = try await messenger.call("deleteSubscription", arguments: ["id": other.subscription, "expectedRevision": bad])
+        throw Failure(message: "deleteSubscription accepted malformed expectedRevision \(bad)")
+      } catch {
+        guard messenger.lastError?.code == "policy_invalid" else {
+          throw Failure(message: "deleteSubscription malformed expectedRevision \(bad) gave \(messenger.lastError?.code ?? "nil")")
+        }
+      }
+    }
+    // Verify neither unimpacted node nor subscription was deleted by any malformed call,
+    // and that omitting expectedRevision (or passing NSNull()) still succeeds cleanly.
+    let beforeSubs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    let beforePairCount = (beforeSubs.first(where: { $0["id"] as? String == pairSubID })?["nodes"] as? [[String: Any]] ?? []).count
+    guard beforeSubs.count == 3, beforePairCount == 2 else {
+      throw Failure(message: "malformed expectedRevision deleted an unimpacted server or subscription")
+    }
+    _ = try await messenger.call("deleteNode", arguments: ["nodeId": pairNodes[0], "expectedRevision": NSNull()])
+    _ = try await messenger.call("deleteSubscription", arguments: ["id": other.subscription])
+    let afterSubs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    let afterPairCount = (afterSubs.first(where: { $0["id"] as? String == pairSubID })?["nodes"] as? [[String: Any]] ?? []).count
+    guard afterSubs.count == 2, afterPairCount == 1,
+          afterSubs.contains(where: { $0["id"] as? String == selected.subscription }) else {
+      throw Failure(message: "valid delete after malformed revision checks failed")
+    }
+    print("PASS deleteNode, deleteNodes, and deleteSubscription reject non-null malformed expectedRevision with policy_invalid")
+  }
+
+  /// A connection keeps the names its revision had: a later revision neither renames it nor stands in for one that is gone.
+  static func policyRevisionHistoryCheck() throws {
+    func expect(_ holds: Bool, _ message: String) throws { if !holds { throw Failure(message: message) } }
+    var history = PolicyRevisionHistory()
+    let rev1 = PolicyRevisionMapping(
+      policyRevision: 1,
+      groupsBySlot: [0: PolicyRevisionMapping.GroupMapping(
+        slot: 0, groupID: "g1", name: "Old Group", strategy: "select",
+        membersBySlot: [0: PolicyRevisionMapping.MemberMapping(slot: 0, memberID: "m1", subscriptionID: "s1", nodeID: "n1", serverLabel: "Old Exit")]
+      )],
+      serversBySlot: [:],
+      rulesBySlot: [0: PolicyRevisionMapping.RuleMapping(slot: 0, ruleID: "rule-old", label: "Old Rule")]
+    )
+    let rev1Overwrite = PolicyRevisionMapping(
+      policyRevision: 1,
+      groupsBySlot: [0: PolicyRevisionMapping.GroupMapping(
+        slot: 0, groupID: "g1", name: "Mutated Group", strategy: "select",
+        membersBySlot: [0: PolicyRevisionMapping.MemberMapping(slot: 0, memberID: "m1", subscriptionID: "s1", nodeID: "n1", serverLabel: "Mutated Exit")]
+      )],
+      serversBySlot: [:],
+      rulesBySlot: [0: PolicyRevisionMapping.RuleMapping(slot: 0, ruleID: "rule-mutated", label: "Mutated Rule")]
+    )
+    let rev2 = PolicyRevisionMapping(
+      policyRevision: 2,
+      groupsBySlot: [0: PolicyRevisionMapping.GroupMapping(
+        slot: 0, groupID: "g1", name: "New Group", strategy: "select",
+        membersBySlot: [0: PolicyRevisionMapping.MemberMapping(slot: 0, memberID: "m1", subscriptionID: "s1", nodeID: "n1", serverLabel: "New Exit")]
+      )],
+      serversBySlot: [:],
+      rulesBySlot: [0: PolicyRevisionMapping.RuleMapping(slot: 0, ruleID: "rule-new", label: "New Rule")]
+    )
+    history.record(rev1)
+    history.record(rev1Overwrite) // Must NOT overwrite immutable revision 1.
+    history.record(rev2)
+    let enriched = history.enrichConnections([
+      "epoch": 1, "seq": 2,
+      "connections": [
+        ["seq": 1, "policyRevision": 1, "policyGroupSlot": 0, "policyMemberSlot": 0, "policyRuleSlot": 0],
+        ["seq": 2, "policyRevision": 999, "policyGroupSlot": 0, "policyMemberSlot": 0, "policyRuleSlot": 0],
+      ],
+    ])
+    let entries = enriched["connections"] as? [[String: Any]] ?? []
+    try expect(entries.count == 2
+               && entries[0]["policyGroupName"] as? String == "Old Group"
+               && entries[0]["policyMemberLabel"] as? String == "Old Exit"
+               && entries[0]["policyRuleId"] as? String == "rule-old"
+               && entries[0]["policyLabelUnavailable"] == nil,
+               "historical revision 1 label was overwritten or lost: \(entries)")
+    try expect(entries[1]["policyLabelUnavailable"] as? Bool == true
+               && entries[1]["policyGroupName"] == nil,
+               "unknown revision fell back to newer catalog instead of marking unavailable: \(entries)")
+    for r in UInt64(3)...UInt64(70) {
+      history.record(PolicyRevisionMapping(policyRevision: r, groupsBySlot: [:], serversBySlot: [:], rulesBySlot: [:]))
+    }
+    try expect(history.mapping(for: 1) == nil && history.mapping(for: 70) != nil,
+               "revision history did not enforce 64 FIFO bound")
+    print("PASS connections keep the names of the revision they were opened under")
+  }
+
+  /// Live macOS host policy control over BOTH `nativeTun2Proxy` and `xrayTun`:
+  /// `policyCapabilities`, `policyGroups`, `readPolicyGroups`/`policyGroupStatus` (strict + malformed/unknown-version),
+  /// `selectPolicyMember` (zero bridge/settings/provider replacement, repeated request, lost reply, persistence rollback),
+  /// `checkPolicyGroup` (rejects url/target and a changed group), and `readConnections` immutable dispatch-time labels.
+  static func policyDiagnosticsCheck() throws {
+    let secret = "synthetic-private-secret"
+    func group(_ reason: String) -> PolicyLiveSnapshot.Group {
+      .init(slot: 0, groupId: secret, name: secret, generation: 1, strategy: "fallback", state: "blocked", active: nil,
+            activeMemberId: secret, activeMemberLabel: secret, reason: reason, members: [])
+    }
+    var repair = PolicyRepairStatus()
+    repair.usingPreviousConfig = true
+    repair.blockedGroups = 2
+    var live = LivePolicyState()
+    live.accept(PolicyLiveSnapshot(policyVersion: 1, session: secret, revision: 1, policySequence: 1,
+                                   groups: [group("no_available_members"), group(secret)]))
+    let known = ConnectionSupportSnapshot.policy(live, connected: true, repair: repair)
+    let groups = known["activeGroups"] as? [[String: Any]] ?? []
+    guard groups.count == 2, groups[0]["state"] as? String == "blocked", known["liveUnknown"] as? Bool == false,
+          groups[0]["reason"] as? String == "no_available_members", groups[1]["reason"] == nil else {
+      throw Failure(message: "diagnostics do not say why a server group is blocked: \(known)")
+    }
+    guard known["usingPreviousConfig"] as? Bool == true,
+          (known["repairCounts"] as? [String: Any])?["blockedGroups"] as? Int == 2 else {
+      throw Failure(message: "diagnostics lost the repair state: \(known)")
+    }
+    live.fail(secret)
+    let unknown = ConnectionSupportSnapshot.policy(live, connected: true, repair: repair)
+    guard unknown["liveErrorCode"] as? String == "policy_invalid", unknown["liveUnknown"] as? Bool == true else {
+      throw Failure(message: "an unknown error code was not replaced: \(unknown)")
+    }
+    for summary in [known, unknown] where String(decoding: try JSONSerialization.data(withJSONObject: summary), as: UTF8.self).contains(secret) {
+      throw Failure(message: "the policy summary of diagnostics exposed a secret")
+    }
+    print("PASS diagnostics name why a server group is blocked, without its names")
+  }
+
+  static func livePolicyControlAndConnectionsCheck(defaults: UserDefaults) async throws {
+    guard ApplePolicyCapabilities.releasePolicyGroupImportVersion == 0,
+          ApplePolicyCapabilities.releasePolicyGroupsEnabled == false else {
+      throw Failure(message: "release capability gates must remain 0 / false")
+    }
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-pr31-live-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer { defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1") }
+
+    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr31-live", policyGroupsEnabled: true)
+    let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.11:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#ExitA"
+    let vlessB = "vless://11111111-1111-4000-8000-000000000002@198.51.100.12:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#ExitB"
+    let vlessC = "vless://11111111-1111-4000-8000-000000000003@198.51.100.13:443?encryption=none&security=tls&sni=c.example.invalid&type=tcp#ExitC"
+    let subID = try await store.registerProfiles("\(vlessA)\n\(vlessB)\n\(vlessC)")
+    _ = try await store.refresh(id: subID)
+    let subNodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? [])
+    let nodeA = subNodes[0]["id"] as! String
+    let nodeB = subNodes[1]["id"] as! String
+    let nodeC = subNodes[2]["id"] as! String
+    try store.commitSelection(nodeID: nodeA)
+
+    let g1 = PolicyGroup(
+      id: "grp-g1", name: "G1 Manual", strategy: .select,
+      members: [
+        PolicyGroupMember(id: "m-a", server: PolicyServerRef(subscriptionId: subID, nodeId: nodeA)),
+        PolicyGroupMember(id: "m-b", server: PolicyServerRef(subscriptionId: subID, nodeId: nodeB)),
+      ],
+      selectedMemberId: "m-a"
+    )
+    let g2 = PolicyGroup(
+      id: "grp-g2", name: "G2 Auto", strategy: .fallback,
+      members: [PolicyGroupMember(id: "m-c", server: PolicyServerRef(subscriptionId: subID, nodeId: nodeC))]
+    )
+    _ = try store.savePolicyGroup(g1, expectedRevision: store.coordinatedRevision)
+    _ = try store.savePolicyGroup(g2, expectedRevision: store.coordinatedRevision)
+    let profID = try store.routing.create(#"{"Name":"LiveV2","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#)
+    _ = try store.routing.assign(subscriptionID: subID, profileID: profID)
+    _ = try store.updateRoutingPolicy(
+      profileID: profID,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        // Finding 6 pinning: Direct rule BEFORE G1 and fixed server rule BEFORE G2 must NOT consume
+        // PolicyRuleManifest rule slots (compiler.rs assigns slots 0, 1, ... exclusively to group rules).
+        .custom(id: "rule-direct-first", domains: ["domain:direct-first.example.invalid"], ips: [], target: .direct),
+        .custom(id: "rule-g1", domains: ["domain:g1.example.invalid"], ips: [], target: .group("grp-g1")),
+        .custom(id: "rule-server-mid", domains: ["domain:server-mid.example.invalid"], ips: [],
+                target: .server(PolicyServerRef(subscriptionId: subID, nodeId: nodeC))),
+        .custom(id: "rule-g2", domains: ["domain:g2.example.invalid"], ips: [], target: .group("grp-g2")),
+        .custom(id: "rule-direct", domains: ["domain:direct.example.invalid"], ips: [], target: .direct),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ]),
+      expectedRevision: store.coordinatedRevision
+    )
+
+    for xrayTun in [false, true] {
+      let installedRev = store.coordinatedRevision
+      defaults.set(try JSONSerialization.data(withJSONObject: [
+        "xrayTunEnabled": xrayTun, "includeAllNetworks": false,
+      ]), forKey: "ElarniTunnelSettingsV1")
+      try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+      let manager = SwitchManager(plan: Data("{}".utf8))
+      let session = manager.fixtureSession
+      session.startable = true
+      let messenger = ControlMessenger()
+      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+        makeSubscriptions: { store }, loadPreferences: { [manager] })
+      defer { withExtendedLifetime(controller) {} }
+
+      let plan = try controller.makePlan(secretRef: try store.outboundRef(nodeID: nodeA))
+      (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": plan]
+      controller.runningPolicyPlanData = plan
+      session.runningPlan = plan
+
+      let sessionToken = xrayTun ? "sess-xraytun" : "sess-packet"
+      let core = RunningGroupsFake(session: sessionToken, revision: installedRev, groups: [
+        .init(), .init(strategy: "fallback", members: 1),
+      ])
+      core.connections = [
+        ["seq": 1, "policyRevision": installedRev, "policyGroupSlot": 0, "policyMemberSlot": 1, "policyRuleSlot": 0],
+        ["seq": 2, "policyRevision": installedRev, "policyGroupSlot": 1, "policyMemberSlot": 0, "policyRuleSlot": 1],
+        ["seq": 3, "policyRevision": 99999, "policyGroupSlot": 0, "policyMemberSlot": 0, "policyRuleSlot": 0],
+      ]
+      session.livePolicyHandler = { core.reply($0) }
+      func saved() -> String? {
+        store.routing.policyGroupsSnapshot().first(where: { $0.id == "grp-g1" })?.selectedMemberId
+      }
+      func select(_ member: String, generation: UInt64, request: String) async throws -> [String: Any] {
+        try await messenger.call("selectPolicyMember", arguments: [
+          "id": "grp-g1", "memberId": member, "session": sessionToken,
+          "expectedRevision": installedRev, "expectedGroupGeneration": generation, "requestId": request,
+        ])
+      }
+      func refused(_ code: String, _ what: String, _ call: () async throws -> [String: Any]) async throws {
+        do { _ = try await call() } catch {
+          guard messenger.lastError?.code == code else {
+            throw Failure(message: "\(what) gave \(messenger.lastError?.code ?? "nil"), not \(code)")
+          }
+          return
+        }
+        throw Failure(message: "\(what) was accepted")
+      }
+
+      // 1. policyGroups returns both "groups" and "policyGroups"; policyCapabilities keeps clashGroupImport == 0.
+      let pg = try await messenger.call("policyGroups")
+      guard (pg["groups"] as? [[String: Any]])?.count == 2,
+            (pg["policyGroups"] as? [[String: Any]])?.count == 2 else {
+        throw Failure(message: "policyGroups missing groups/policyGroups keys")
+      }
+      let caps = try await messenger.call("policyCapabilities")
+      guard caps["manifest"] as? Int == 1, caps["clashGroupImport"] as? Int == 0 else {
+        throw Failure(message: "unexpected policyCapabilities: \(caps)")
+      }
+
+      // 2. A status names the installed groups; one that does not fit them, or of another version, is shown as unknown.
+      let live = try await messenger.call("readPolicyGroups")
+      let liveGroups = live["groups"] as? [[String: Any]] ?? []
+      guard live["unknown"] as? Bool == false, live["session"] as? String == sessionToken,
+            liveGroups.count == 2, liveGroups[0]["groupId"] as? String == "grp-g1",
+            liveGroups[0]["activeMemberId"] as? String == "m-a" else {
+        throw Failure(message: "readPolicyGroups translation mismatch: \(live)")
+      }
+      for (method, error, change) in [
+        ("policyGroupStatus", "policy_invalid", { (reply: inout [String: Any]) in
+          var snapshot = core.snapshot
+          snapshot["groups"] = Array((snapshot["groups"] as! [[String: Any]]).prefix(1))
+          reply["snapshot"] = snapshot
+        }),
+        ("readPolicyGroups", "policy_runtime_unsupported", { (reply: inout [String: Any]) in reply["schemaVersion"] = 2 }),
+      ] {
+        session.livePolicyHandler = { request in
+          var reply = core.reply(request)!
+          change(&reply)
+          return reply
+        }
+        let unknown = try await messenger.call(method)
+        guard unknown["unknown"] as? Bool == true, unknown["error"] as? String == error else {
+          throw Failure(message: "a status that does not fit was not shown as unknown (\(error)): \(unknown)")
+        }
+      }
+      session.livePolicyHandler = { core.reply($0) }
+
+      // 3. Live selectPolicyMember (A -> B): no switch, start or stop; the same request again confirms it, and its ID
+      // names no other choice.
+      let first = core.groups[0].generation
+      let selected = try await select("m-b", generation: first, request: "req-live-1")
+      let shown = (selected["live"] as? [String: Any])?["groups"] as? [[String: Any]]
+      guard (selected["group"] as? [String: Any])?["selectedMemberId"] as? String == "m-b", saved() == "m-b",
+            shown?.first?["activeMemberId"] as? String == "m-b", core.groups[0].active == 1,
+            session.switches == 0, session.starts == 0, session.stops == 0 else {
+        throw Failure(message: "live selectPolicyMember failed or restarted provider (xrayTun=\(xrayTun)): \(selected)")
+      }
+      _ = try await select("m-b", generation: first, request: "req-live-1")
+      guard core.count["select"] == 1, core.groups[0].generation == first + 1, saved() == "m-b" else {
+        throw Failure(message: "a repeated request switched the group again")
+      }
+      try await refused("policy_invalid", "a requestId of another choice") {
+        try await select("m-a", generation: first, request: "req-live-1")
+      }
+
+      // 4. A lost answer (B -> A): the request is sent again and confirmed. Lost twice, the status tells whether the core
+      // made the choice. Without a status too, nothing is known or saved.
+      core.lostSelections = 1
+      _ = try await select("m-a", generation: core.groups[0].generation, request: "req-lost-1")
+      guard saved() == "m-a", core.groups[0].active == 0, core.count["select"] == 2 else {
+        throw Failure(message: "a selection with a lost answer failed")
+      }
+      core.lostSelections = 2
+      _ = try await select("m-b", generation: core.groups[0].generation, request: "req-lost-2")
+      guard saved() == "m-b", core.groups[0].active == 1, core.count["select"] == 3 else {
+        throw Failure(message: "a selection known only from the status was not saved")
+      }
+      func losing(_ operation: String) -> ([String: Any]) -> [String: Any]? {
+        { $0["operation"] as? String == operation ? nil : core.reply($0) }
+      }
+      core.lostSelections = 2
+      session.livePolicyHandler = losing("readPolicyGroups")
+      try await refused("policy_session_changed", "a selection without an answer") {
+        try await select("m-a", generation: core.groups[0].generation, request: "req-lost-3")
+      }
+      guard saved() == "m-b", controller.livePolicy.error == "policy_session_changed" else {
+        throw Failure(message: "a selection without an answer was saved or its groups stayed known")
+      }
+      session.livePolicyHandler = { core.reply($0) }
+      _ = try await select("m-a", generation: core.groups[0].generation, request: "req-lost-4")
+      session.livePolicyHandler = losing("selectPolicyMember")
+      try await refused("policy_session_changed", "a selection that never arrived") {
+        try await select("m-b", generation: core.groups[0].generation, request: "req-lost-5")
+      }
+      guard saved() == "m-a", core.groups[0].active == 0, controller.livePolicy.snapshot?.groups[0].active == 0 else {
+        throw Failure(message: "a selection that never arrived was saved or left the groups unknown")
+      }
+      session.livePolicyHandler = { core.reply($0) }
+
+      // 5. A choice that cannot be saved goes back to the server before it, and its request is not confirmed later.
+      controller.liveSelectPersistenceFailure = { throw SubscriptionError.invalidState }
+      let failed = core.groups[0].generation
+      try await refused("operation_failed", "a selection that cannot be saved") {
+        try await select("m-b", generation: failed, request: "req-rollback-1")
+      }
+      controller.liveSelectPersistenceFailure = nil
+      guard core.groups[0].active == 0, core.groups[0].generation == failed + 2, saved() == "m-a" else {
+        throw Failure(message: "a selection that was not saved stayed in the tunnel: \(core.groups[0])")
+      }
+      for known in [true, false] {
+        if !known { controller.livePolicy.clear() }
+        try await refused("policy_revision_conflict", "a request taken back (status known: \(known))") {
+          try await select("m-b", generation: failed, request: "req-rollback-1")
+        }
+        guard core.groups[0].active == 0, saved() == "m-a" else {
+          throw Failure(message: "a request taken back changed the choice")
+        }
+      }
+
+      // 6. checkPolicyGroup takes no address to check, and the core refuses a check of a group that changed.
+      func check(_ more: [String: Any] = [:]) async throws -> [String: Any] {
+        try await messenger.call("checkPolicyGroup", arguments: [
+          "id": "grp-g2", "session": sessionToken, "expectedRevision": installedRev, "expectedGroupGeneration": 1,
+        ].merging(more) { $1 })
+      }
+      let messages = core.count["message"]
+      for forbidden in ["url", "target"] {
+        try await refused("policy_invalid", "checkPolicyGroup with \(forbidden)") {
+          try await check([forbidden: "https://evil.invalid/"])
+        }
+      }
+      try await refused("policy_reference_missing", "a check of a group that is not installed") { try await check(["id": "grp-none"]) }
+      guard core.count["message"] == messages else { throw Failure(message: "a check with an address reached the core") }
+      core.groups[1].generation = 2
+      try await refused("policy_revision_conflict", "a check of a group that changed") { try await check() }
+      guard core.count["check"] == nil else { throw Failure(message: "a refused check checked servers") }
+      let checked = try await check(["expectedGroupGeneration": 2])
+      guard core.count["check"] == 1, checked["session"] as? String == sessionToken else {
+        throw Failure(message: "valid checkPolicyGroup failed: \(checked)")
+      }
+
+      // 7. readConnections preserves immutable dispatch-time revision labels even after a newer catalog rename.
+      if !xrayTun {
+        var renamed = g1; renamed.name = "G1 Renamed Later"
+        _ = try store.savePolicyGroup(renamed, expectedRevision: store.coordinatedRevision)
+        let conns = try await messenger.call("readConnections", arguments: ["epoch": 0, "after": 0])
+        let entries = conns["connections"] as? [[String: Any]] ?? []
+        guard entries.count == 3,
+              entries[0]["policyGroupLabel"] as? String == "G1 Manual",
+              entries[0]["policyGroupName"] as? String == "G1 Manual",
+              entries[0]["policyMemberLabel"] as? String == "ExitB",
+              entries[0]["policyRuleId"] as? String == "rule-g1",
+              entries[1]["policyGroupLabel"] as? String == "G2 Auto",
+              entries[1]["policyGroupName"] as? String == "G2 Auto",
+              entries[1]["policyRuleId"] as? String == "rule-g2",
+              entries[2]["policyLabelUnavailable"] as? Bool == true,
+              entries[2]["policyGroupLabel"] == nil,
+              entries[2]["policyGroupName"] == nil else {
+          throw Failure(message: "readConnections did not preserve immutable dispatch-time manifest group rule slots: \(entries)")
+        }
+        // Restore original name for xrayTun iteration.
+        var restored = g1; restored.name = "G1 Manual"
+        _ = try store.savePolicyGroup(restored, expectedRevision: store.coordinatedRevision)
+      }
+    }
+    print("PASS macOS live policy control (nativeTun2Proxy & xrayTun), repeated and lost selections, guarded checkPolicyGroup, and immutable readConnections labels")
+  }
+
+  /// Independent Recovery adoption (`followCore`, lost reply, Standard & Strict kill switch, On Demand)
+  /// alongside live policy selection + Rust v2 `directSources` warnings on both `nativeTun2Proxy` and `xrayTun`.
+  static func livePolicyRecoveryAdoptionAndDirectSourcesCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-pr31-adopt-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer { defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1") }
+
+    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr31-adopt", policyGroupsEnabled: true)
+    let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.21:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#PrimaryA"
+    let vlessB = "vless://11111111-1111-4000-8000-000000000002@198.51.100.22:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#BackupB"
+    let subID = try await store.registerProfiles("\(vlessA)\n\(vlessB)")
+    _ = try await store.refresh(id: subID)
+    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? [])
+      .compactMap { $0["id"] as? String }
+    let nodeA = nodes[0], nodeB = nodes[1]
+    try store.commitSelection(nodeID: nodeA)
+
+    let group = PolicyGroup(
+      id: "grp-sel", name: "Select Group", strategy: .select,
+      members: [
+        PolicyGroupMember(id: "ma", server: PolicyServerRef(subscriptionId: subID, nodeId: nodeA)),
+        PolicyGroupMember(id: "mb", server: PolicyServerRef(subscriptionId: subID, nodeId: nodeB)),
+      ],
+      selectedMemberId: "ma"
+    )
+    _ = try store.savePolicyGroup(group, expectedRevision: store.coordinatedRevision)
+    let profID = try store.routing.create(#"{"Name":"DirectAndGroup","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#)
+    _ = try store.routing.assign(subscriptionID: subID, profileID: profID)
+    _ = try store.updateRoutingPolicy(
+      profileID: profID,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-sel", domains: ["domain:sel.example.invalid"], ips: [], target: .group("grp-sel")),
+        .custom(id: "r-dir", domains: ["domain:direct-warn.example.invalid"], ips: [], target: .direct),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ]),
+      expectedRevision: store.coordinatedRevision
+    )
+
+    // 1. Direct warnings v2 across both nativeTun2Proxy and xrayTun, Standard vs Strict kill switch.
+    for (xrayTun, strict) in [(false, false), (false, true), (true, false), (true, true)] {
+      defaults.set(try JSONSerialization.data(withJSONObject: [
+        "xrayTunEnabled": xrayTun,
+        "includeAllNetworks": strict,
+        "onDemandEnabled": true,
+      ]), forKey: "ElarniTunnelSettingsV1")
+      let messenger = ControlMessenger()
+      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+        makeSubscriptions: { store }, loadPreferences: { [] })
+      defer { withExtendedLifetime(controller) {} }
+      _ = try controller.subscriptionStore()
+      let req = try controller.directSourcesRequest(store: store)
+      guard req?["policyVersion"] as? Int == 1,
+            req?["strictKillSwitch"] as? Bool == strict,
+            req?["systemDnsUnavailable"] as? Bool == strict,
+            req?["routesV2"] is [String: Any],
+            (req?["runtime"] as? [String: Any])?["policyRouting"] is [String: Any] else {
+        throw Failure(message: "directSourcesRequest missing v2 policy/kill-switch context (xrayTun=\(xrayTun), strict=\(strict))")
+      }
+      guard let answer = try await messenger.callAny("directSources") as? [String: Any],
+            answer["policyVersion"] as? Int == 1,
+            let sources = answer["sources"] as? [[String: Any]],
+            sources.contains(where: { $0["id"] as? String == "rules" }) else {
+        throw Failure(message: "Rust v2 directSources did not report Direct rule warning (xrayTun=\(xrayTun), strict=\(strict))")
+      }
+      // Missing policyVersion marker in a v2 reply must fail closed (nil).
+      controller.directSourcesAnswer = nil
+      controller.directSourcesDomain = { _ in ["schemaVersion": 1, "sources": [["id": "rules", "certainty": "certain"]]] }
+      guard try await messenger.callAny("directSources") == nil else {
+        throw Failure(message: "directSources accepted v2 answer without policyVersion marker")
+      }
+    }
+
+    // 2. Independent Recovery adoption (`followCore`) under Standard and Strict with On Demand and lost adopt reply.
+    for strict in [false, true] {
+      defaults.set(try JSONSerialization.data(withJSONObject: [
+        "xrayTunEnabled": false, "includeAllNetworks": strict, "protectOnFailure": !strict, "onDemandEnabled": false,
+      ]), forKey: "ElarniTunnelSettingsV1")
+      try store.commitSelection(nodeID: nodeA)
+      try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+      let manager = SwitchManager(plan: Data("{}".utf8))
+      manager.isOnDemandEnabled = true
+      manager.onDemandRules = [NEOnDemandRuleConnect()]
+      let session = manager.fixtureSession
+      session.startable = true
+      let messenger = ControlMessenger()
+      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+        makeSubscriptions: { store }, loadPreferences: { [manager] })
+      defer { withExtendedLifetime(controller) {} }
+      controller.automationConfiguration.enabled = true
+      controller.automationConfiguration.policy = .orderedFallback
+      controller.automationConfiguration.nodeIDs = [nodeA, nodeB]
+      session.providerState = "connected"
+      let planA = try controller.makePlan(secretRef: try store.outboundRef(nodeID: nodeA))
+      (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": planA]
+      controller.runningPolicyPlanData = planA
+      session.runningPlan = planA
+      let refB = try store.outboundRef(nodeID: nodeB)
+
+      // providerMatchesPlan accepts same topology with live-selected member difference.
+      let updatedSelect = try store.selectPolicyMember(groupID: "grp-sel", memberID: "mb", expectedRevision: nil)
+      let planAMovedSelect = try controller.makePlan(secretRef: try store.outboundRef(nodeID: nodeA))
+      guard updatedSelect.group.selectedMemberId == "mb",
+            controller.providerMatchesPlan(Data(SHA256.hash(data: planA)).base64EncodedString(), plan: planAMovedSelect) else {
+        throw Failure(message: "providerMatchesPlan failed to match topology across live select change")
+      }
+      _ = try store.selectPolicyMember(groupID: "grp-sel", memberID: "ma", expectedRevision: nil)
+
+      // Lost-reply Recovery adoption: provider adopts backup B and drops reply; host reconciles via digest without restart.
+      session.adoptCode = "lost"
+      session.failover = ["active": refB, "switches": 1, "exhausted": false,
+                          "members": [["server": try store.outboundRef(nodeID: nodeA), "state": "failed"],
+                                      ["server": refB, "state": "active"]]]
+      _ = try await messenger.call("runtimeMetrics")
+      let followed = try await controller.followCore()
+      guard followed, store.selectedNodeID() == nodeB, session.adopts == 1,
+            session.switches == 0, session.starts == 0, session.stops == 0,
+            manager.isOnDemandEnabled, connectRuleOnly(manager) else {
+        throw Failure(message: "independent Recovery lost-reply adoption failed (strict=\(strict), followed=\(followed), " +
+          "matched=\(store.selectedNodeID() == nodeB), adopts=\(session.adopts), switches=\(session.switches), " +
+          "starts=\(session.starts), stops=\(session.stops), onDemand=\(manager.isOnDemandEnabled), connectOnly=\(connectRuleOnly(manager)))")
+      }
+    }
+    print("PASS independent Recovery adoption (Standard/Strict, On Demand, lost reply) and Rust v2 directSources warnings (nativeTun2Proxy & xrayTun)")
+  }
+
+  /// Provider reserve-group standbys MUST be included in `directSourcesRequest` (via `AutomationConfiguration.core(..., group:)`)
+  /// even while user Recovery is off (`automationConfiguration.enabled == false`).
+  static func providerReserveDirectSourcesCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-reserve-direct-sources-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    let savedAuto = defaults.data(forKey: TunnelMethodChannel.automationKey)
+    defer {
+      defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
+      defaults.set(savedAuto, forKey: TunnelMethodChannel.automationKey)
+    }
+    defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    defaults.set(try JSONSerialization.data(withJSONObject: [
+      "xrayTunEnabled": false,
+      "includeAllNetworks": false,
+    ]), forKey: "ElarniTunnelSettingsV1")
+
+    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.reserve-direct-sources", policyGroupsEnabled: true)
+    let invoke = store.invokeCore
+    store.invokeCore = { requests in
+      try await invoke(requests.map { request in
+        let prefix = "#elarni-reserve: "
+        guard request.method == "importClientProfiles", let body = request.payload["text"] as? String,
+              let line = body.split(separator: "\n").first(where: { $0.hasPrefix(prefix) }) else { return request }
+        var payload = request.payload
+        var headers = payload["headers"] as? [String: String] ?? [:]
+        headers["elarni-reserve"] = String(line.dropFirst(prefix.count))
+        payload["headers"] = headers
+        payload["sourceURL"] = "https://127.0.0.1/feed"
+        return SubscriptionFeedFetcher.CoreRequest(method: request.method, payload: payload)
+      })
+    }
+    store.publishRefresh = { candidate in
+      _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
+    }
+    let policyHeader = try JSONSerialization.data(
+      withJSONObject: ["v": 1, "primary": ["Auto", "NL"], "reserve": ["Mobile"]],
+      options: [.sortedKeys]
+    ).base64EncodedString()
+      .replacingOccurrences(of: "+", with: "-")
+      .replacingOccurrences(of: "/", with: "_")
+      .replacingOccurrences(of: "=", with: "")
+    let body = """
+      #elarni-reserve: \(policyHeader)
+      vless://11111111-1111-4000-8000-000000000011@198.51.100.31:443?encryption=none&security=tls&sni=auto.example.invalid&type=tcp#Auto
+      vless://11111111-1111-4000-8000-000000000012@198.51.100.32:443?encryption=none&security=tls&sni=nl.example.invalid&type=tcp#NL
+      vless://11111111-1111-4000-8000-000000000013@198.51.100.33:443?encryption=none&security=tls&sni=mobile.example.invalid&type=tcp#Mobile
+      """
+    let server = try LoopbackFeed(body: body)
+    defer { server.close() }
+    let subID = try store.register(urlText: "http://127.0.0.1:\(server.port)/feed")
+    var result = try await store.refresh(id: subID, interactive: true)
+    for _ in 0..<8 {
+      guard let challenge = result.warning?.challenge else { break }
+      result = try await store.refresh(id: subID, interactive: true, challenge: challenge)
+    }
+    guard result.warning == nil else {
+      throw Failure(message: "reserve feed refresh not approved: \(String(describing: result.warning))")
+    }
+    let nodes = (store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).flatMap { $0["nodes"] as? [[String: Any]] ?? [] }
+    guard let autoID = nodes.first(where: { $0["name"] as? String == "Auto" })?["id"] as? String,
+          let mobileID = nodes.first(where: { $0["name"] as? String == "Mobile" })?["id"] as? String else {
+      throw Failure(message: "missing Auto/Mobile nodes from reserve feed")
+    }
+    try store.commitSelection(nodeID: autoID)
+    guard store.providerGroup(nodeID: autoID)?.reserve == [mobileID] else {
+      throw Failure(message: "provider reserve group not loaded: \(String(describing: store.providerGroup(nodeID: autoID)))")
+    }
+    let profID = try store.routing.create(#"{"Name":"ReservePolicy","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#)
+    _ = try store.routing.assign(subscriptionID: subID, profileID: profID)
+    _ = try store.updateRoutingPolicy(
+      profileID: profID,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-dir", domains: ["domain:direct.example.invalid"], ips: [], target: .direct),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ]),
+      expectedRevision: store.coordinatedRevision
+    )
+
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [] })
+    defer { withExtendedLifetime(controller) {} }
+    guard !controller.automationConfiguration.enabled else {
+      throw Failure(message: "expected user recovery to be off")
+    }
+    let req = try controller.directSourcesRequest(store: store)
+    let runtime = req?["runtime"] as? [String: Any]
+    let candidates = runtime?["failoverCandidates"] as? [[String: Any]] ?? []
+    guard candidates.count == 2 else {
+      throw Failure(message: "directSourcesRequest omitted provider reserve-group standbys while user recovery is off: count=\(candidates.count)")
+    }
+    // Verify both NL (198.51.100.32) and Mobile (198.51.100.33) standbys are present in failoverCandidates.
+    let candidateText = String(decoding: try JSONSerialization.data(withJSONObject: candidates, options: [.sortedKeys]), as: UTF8.self)
+    guard candidateText.contains("198.51.100.32") && candidateText.contains("198.51.100.33") else {
+      throw Failure(message: "directSourcesRequest failoverCandidates missing expected reserve-group standby addresses: \(candidateText)")
+    }
+    print("PASS directSourcesRequest includes provider reserve-group standbys when user recovery is off")
+  }
+
+  /// Protected repair publication: when a connected refresh introduces pending policy repairs (target removed/changed),
+  /// the running tunnel stays safely on its previous configuration with previous secrets retained, commits pending repairs,
+  /// and surfaces divergence + repair counts in `state`, `policyRepairState`, and `subscriptionsChanged` notice.
+  static func protectedPolicyRepairPublicationCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-pr31-repair-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer { defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1") }
+    defaults.set(try JSONSerialization.data(withJSONObject: [
+      "xrayTunEnabled": false, "includeAllNetworks": true, "onDemandEnabled": true,
+    ]), forKey: "ElarniTunnelSettingsV1")
+
+    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.pr31-repair", policyGroupsEnabled: true)
+    let vlessPrimary = "vless://11111111-1111-4000-8000-000000000001@198.51.100.31:443?encryption=none&security=tls&sni=p.example.invalid&type=tcp#Primary"
+    let vlessTarget = "vless://11111111-1111-4000-8000-000000000002@198.51.100.32:443?encryption=none&security=tls&sni=t.example.invalid&type=tcp#PolicyTarget"
+    let subID = try await store.registerProfiles("\(vlessPrimary)\n\(vlessTarget)")
+    _ = try await store.refresh(id: subID)
+    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? [])
+    let primaryID = nodes[0]["id"] as! String
+    let targetID = nodes[1]["id"] as! String
+    let targetRef = try store.outboundRef(nodeID: targetID)
+    try store.commitSelection(nodeID: primaryID)
+
+    let profID = try store.routing.create(#"{"Name":"RepairV2","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#)
+    _ = try store.routing.assign(subscriptionID: subID, profileID: profID)
+    _ = try store.updateRoutingPolicy(
+      profileID: profID,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-target", domains: ["domain:repair.example.invalid"], ips: [],
+                target: .server(PolicyServerRef(subscriptionId: subID, nodeId: targetID))),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ]),
+      expectedRevision: store.coordinatedRevision
+    )
+
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    manager.isOnDemandEnabled = true
+    manager.onDemandRules = [NEOnDemandRuleConnect()]
+    let session = manager.fixtureSession
+    session.startable = true
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    controller.validateRefresh = { _ in }
+    _ = try await messenger.call("state")
+
+    let initialPlan = try controller.makePlan(secretRef: try store.outboundRef(nodeID: primaryID))
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": initialPlan]
+    controller.runningPolicyPlanData = initialPlan
+    session.runningPlan = initialPlan
+
+    // Refresh drops the policy target server while connected under Strict kill switch!
+    keychain.values["subscription.\(subID).source"] = Data(vlessPrimary.utf8)
+    let subscriptionsChangedBeforeRefresh = messenger.subscriptionsChangedCount
+    let refreshReply = try await messenger.call("refreshSubscription", arguments: ["id": subID])
+
+    let repairState = try await messenger.call("policyRepairState")
+    let stateReply = try await messenger.call("state")
+    guard session.switches == 0, session.starts == 0, session.stops == 0,
+          keychain.values[targetRef] != nil,
+          messenger.subscriptionsChangedCount > subscriptionsChangedBeforeRefresh,
+          repairState["usingPreviousConfig"] as? Bool == true,
+          repairState["runningSnapshotDiverged"] as? Bool == true,
+          repairState["divergenceReason"] as? String == "policy_repair_required",
+          (repairState["unavailableRules"] as? Int ?? 0) >= 1,
+          stateReply["usingPreviousConfig"] as? Bool == true,
+          stateReply["runningSnapshotDiverged"] as? Bool == true,
+          (stateReply["policyRepairCount"] as? Int ?? 0) >= 1,
+          (refreshReply["notice"] as? String)?.isEmpty == false else {
+      throw Failure(message: "protected repair publication did not preserve live config or publish divergence: " +
+        "switches=\(session.switches), stops=\(session.stops), secretKept=\(keychain.values[targetRef] != nil), " +
+        "repair=\(repairState), state=\(stateReply), notice=\(String(describing: refreshReply["notice"]))")
+    }
+    // Finding 4 pinning: a SECOND consecutive connected refresh with the same unresolved target
+    // (equal repair counts) MUST keep the running tunnel protected instead of replacing the preserved config!
+    let vlessPrimaryUpdated = vlessPrimary.replacingOccurrences(of: "#Primary", with: "#PrimaryV2")
+    keychain.values["subscription.\(subID).source"] = Data(vlessPrimaryUpdated.utf8)
+    let refreshReply2 = try await messenger.call("refreshSubscription", arguments: ["id": subID])
+    let repairState2 = try await messenger.call("policyRepairState")
+    let savedPlanAfterSecondRefresh = (manager.protocolConfiguration as! NETunnelProviderProtocol)
+      .providerConfiguration?["planPayload"] as? Data
+    try await controller.reconcileCorePlan()
+    guard session.switches == 0, session.starts == 0, session.stops == 0,
+          savedPlanAfterSecondRefresh == initialPlan,
+          keychain.values[targetRef] != nil,
+          repairState2["usingPreviousConfig"] as? Bool == true,
+          repairState2["runningSnapshotDiverged"] as? Bool == true,
+          (repairState2["unavailableRules"] as? Int ?? 0) >= 1,
+          (refreshReply2["notice"] as? String)?.isEmpty == false else {
+      throw Failure(message: "second consecutive refresh replaced protected running config: " +
+        "switches=\(session.switches), stops=\(session.stops), planKept=\(savedPlanAfterSecondRefresh == initialPlan), " +
+        "secretKept=\(keychain.values[targetRef] != nil), repair2=\(repairState2)")
+    }
+    // Diagnostics count what waits for repair now, also when no screen asked since the last edit.
+    func unavailableInDiagnostics() async throws -> Int? {
+      let policy = try await messenger.call("exportEvidence", arguments: ["headless": true])["policy"] as? [String: Any]
+      return (policy?["repairCounts"] as? [String: Any])?["unavailableRules"] as? Int
+    }
+    let waiting = try await unavailableInDiagnostics()
+    _ = try store.updateRoutingPolicy(
+      profileID: profID,
+      policy: RoutingPolicyDocument(rules: [.builtin(action: "block"), .builtin(action: "proxy"), .builtin(action: "direct")]),
+      expectedRevision: store.coordinatedRevision
+    )
+    let repaired = try await unavailableInDiagnostics()
+    guard waiting == 1, repaired == 0 else {
+      throw Failure(message: "diagnostics count \(String(describing: waiting)) rules to repair, then \(String(describing: repaired))")
+    }
+    print("PASS protected policy repair publication keeps live tunnel and secrets intact across consecutive refreshes")
+  }
+
+  /// Finding 5 pinning: lost Xray TUN atomic switch replies MUST NOT be treated as harmless refusals
+  /// (`protectedRestartForbidden` with `planMutated == false`). Reconcile against provider state when
+  /// reachable; fail closed as ambiguous mutation (`nodeSwitchRestoreFailed` + `onMutated`) when unconfirmed.
+  static func lostXrayTunSwitchReplyCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-pr31-lost-xraytun-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer { defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1") }
+    defaults.set(try JSONSerialization.data(withJSONObject: [
+      "xrayTunEnabled": true, "includeAllNetworks": true, "onDemandEnabled": true,
+    ]), forKey: "ElarniTunnelSettingsV1")
+
+    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr31-lost-xraytun", policyGroupsEnabled: true)
+    let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.61:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#XrayA"
+    let vlessB = "vless://11111111-1111-4000-8000-000000000002@198.51.100.62:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#XrayB"
+    let subID = try await store.registerProfiles("\(vlessA)\n\(vlessB)")
+    _ = try await store.refresh(id: subID)
+    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? [])
+      .compactMap { $0["id"] as? String }
+    let nodeA = nodes[0], nodeB = nodes[1]
+    try store.commitSelection(nodeID: nodeA)
+
+    let grp = PolicyGroup(
+      id: "grp-xt", name: "XT Group", strategy: .select,
+      members: [PolicyGroupMember(id: "ma", server: PolicyServerRef(subscriptionId: subID, nodeId: nodeA))],
+      selectedMemberId: "ma"
+    )
+    _ = try store.savePolicyGroup(grp, expectedRevision: store.coordinatedRevision)
+    let profID = try store.routing.create(#"{"Name":"XrayTunV2","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#)
+    _ = try store.routing.assign(subscriptionID: subID, profileID: profID)
+    _ = try store.updateRoutingPolicy(
+      profileID: profID,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-xt", domains: ["domain:xt.example.invalid"], ips: [], target: .group("grp-xt")),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ]),
+      expectedRevision: store.coordinatedRevision
+    )
+
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    manager.isOnDemandEnabled = true
+    manager.onDemandRules = [NEOnDemandRuleConnect()]
+    let session = manager.fixtureSession
+    session.startable = true
+    session.providerState = "connected"
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    controller.validateRefresh = { _ in }
+
+    let planA = try controller.makePlan(secretRef: try store.outboundRef(nodeID: nodeA))
+    let planB = try controller.makePlan(secretRef: try store.outboundRef(nodeID: nodeB))
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": planA]
+    controller.runningPolicyPlanData = planA
+    session.runningPlan = planA
+
+    // Case A: Lost Xray TUN switch reply where provider ALREADY committed candidate -> reconciled cleanly via digest!
+    session.switchCode = "lost"
+    var mutatedA = false
+    var restoredA = false
+    try await controller.applyRefreshPlan(
+      planB, previous: planA, selected: manager, health: nil, automatic: true,
+      onMutated: { mutatedA = true }, onRestored: { restoredA = true }
+    )
+    guard mutatedA, !restoredA, session.switches == 1, session.stops == 0, session.starts == 0,
+          controller.runningPolicyPlanData == planB else {
+      throw Failure(message: "Case A lost committed Xray TUN switch reply failed to reconcile: " +
+        "mutated=\(mutatedA), restored=\(restoredA), switches=\(session.switches), stops=\(session.stops)")
+    }
+
+    // Reset to planA for Case B.
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": planA]
+    controller.runningPolicyPlanData = planA
+    session.runningPlan = planA
+    session.switches = 0
+
+    // Case B: Lost Xray TUN switch reply where provider state is ALSO unreachable (ambiguous) ->
+    // MUST mark mutated, MUST NOT report restored, MUST throw nodeSwitchRestoreFailed (NOT protectedRestartForbidden),
+    // and MUST NOT disconnect the Strict kill-switch tunnel.
+    session.switchCode = "lost"
+    session.dropState = true
+    var mutatedB = false
+    var restoredB = false
+    do {
+      try await controller.applyRefreshPlan(
+        planB, previous: planA, selected: manager, health: nil, automatic: true,
+        onMutated: { mutatedB = true }, onRestored: { restoredB = true }
+      )
+      throw Failure(message: "Case B ambiguous lost Xray TUN switch reply unexpectedly succeeded")
+    } catch RunnerTunnelError.nodeSwitchRestoreFailed {
+      guard mutatedB, !restoredB, session.stops == 0, session.starts == 0 else {
+        throw Failure(message: "Case B violated ambiguous-mutation invariants: mutated=\(mutatedB), restored=\(restoredB), stops=\(session.stops)")
+      }
+    } catch {
+      throw Failure(message: "Case B threw \(error) instead of nodeSwitchRestoreFailed (must not be treated as refusal)")
+    }
+
+    // Case C: Explicit provider refusal ("rejected") with healthy state still throws protectedRestartForbidden
+    // with mutated == false and restored == true (old plan genuinely untouched).
+    session.dropState = false
+    session.runningPlan = planA
+    session.switchCode = "rejected"
+    var mutatedC = false
+    var restoredC = false
+    do {
+      try await controller.applyRefreshPlan(
+        planB, previous: planA, selected: manager, health: nil, automatic: true,
+        onMutated: { mutatedC = true }, onRestored: { restoredC = true }
+      )
+      throw Failure(message: "Case C explicit refusal unexpectedly succeeded")
+    } catch RunnerTunnelError.protectedRestartForbidden {
+      guard !mutatedC, restoredC, session.stops == 0, session.starts == 0 else {
+        throw Failure(message: "Case C explicit refusal invariants violated: mutated=\(mutatedC), restored=\(restoredC)")
+      }
+    } catch {
+      throw Failure(message: "Case C threw \(error) instead of protectedRestartForbidden")
+    }
+    print("PASS lost Xray TUN switch replies reconcile committed switches and fail closed on ambiguous mutation")
+  }
+
+  /// What the routing editor and the deletion dialogs send: a profile saved with its rules in one call, and what the
+  /// rules naming a removed group, server or subscription get.
+  static func editorSaveAndDeletionChecks(store: SubscriptionStore, messenger: ControlMessenger) async throws {
+    let subID = try await store.registerProfiles((1...4).map {
+      "vless://11111111-1111-4000-8000-00000000005\($0)@198.51.100.\(110 + $0):443?encryption=none&security=tls&sni=e\($0).example.invalid&type=tcp#Editor\($0)"
+    }.joined(separator: "\n") + ["a1", "b2"].map {
+      "\nvless://11111111-1111-4000-8000-000000000056@198.51.100.116:443?encryption=none&security=reality&sni=twin.example.invalid&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=\($0)&type=tcp#Twin \($0)"
+    }.joined())
+    _ = try await store.refresh(id: subID)
+    // The local list has the servers of other checks, too.
+    let stored = (store.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? []
+    let nodes = try ["Editor1", "Editor2", "Editor3", "Editor4", "Twin a1", "Twin b2"].map { name in
+      guard let id = stored.first(where: { $0["name"] as? String == name })?["id"] as? String else { throw Failure(message: "no \(name)") }
+      return id
+    }
+    // The selected server cannot be deleted: the import selected the first one.
+    try store.commitSelection(nodeID: nodes[3])
+    func server(_ index: Int) -> [String: Any] {
+      ["kind": "server", "server": ["subscriptionId": subID, "nodeId": nodes[index]]]
+    }
+    func content(_ name: String, list: String? = nil) -> String {
+      let sources = list.map { #"[{"id":"list","url":"https://lists.example.invalid/\#($0).txt","destination":"block","matchMode":"subdomains"}]"# } ?? "[]"
+      return #"{"Name":"\#(name)","GlobalProxy":"true","RouteOrder":"block-proxy-direct","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ManagedSources":\#(sources)}"#
+    }
+    func policy(_ rules: [[String: Any]]) -> [String: Any] {
+      ["version": 1, "rules": ["block", "proxy", "direct"].map { ["kind": "builtin", "action": $0] } + rules]
+    }
+    func custom(_ id: String, _ target: [String: Any]) -> [String: Any] {
+      ["kind": "custom", "id": id, "domains": ["domain:\(id).example.invalid"], "ips": [String](), "target": target]
+    }
+    func list(_ target: [String: Any]) -> [String: Any] { ["kind": "managed", "sourceId": "list", "target": target] }
+    func expect(_ condition: Bool, _ what: String) throws {
+      guard condition else {
+        throw Failure(message: "\(what): last error \(messenger.lastError?.code ?? "none") \(messenger.lastError?.message ?? "")")
+      }
+    }
+    func refused(_ code: String, _ method: String, _ arguments: [String: Any]) async throws {
+      let revision = store.coordinatedRevision
+      do {
+        _ = try await messenger.call(method, arguments: arguments)
+      } catch {
+        return try expect(messenger.lastError?.code == code && store.coordinatedRevision == revision, "\(method) was not refused with \(code)")
+      }
+      throw Failure(message: "\(method) was not refused with \(code)")
+    }
+    func rules(_ id: String) -> [PolicyRule] { store.routing.profilePolicy(id: id)?.rules ?? [] }
+    func target(_ rule: String, of id: String) -> PolicyTarget? {
+      rules(id).lazy.compactMap { if case .custom(rule, _, _, let target) = $0 { return target } else { return nil } }.first
+    }
+    func destination(_ id: String) throws -> String? {
+      let profile = try JSONSerialization.jsonObject(with: Data(store.routing.profileWorkingJSON(id: id).utf8)) as? [String: Any]
+      return (profile?["ManagedSources"] as? [[String: Any]])?.first?["destination"] as? String
+    }
+
+    // A new profile comes with its rules, or not at all.
+    let count = (store.routing.snapshot()["profiles"] as? [Any])?.count
+    try await refused("policy_reference_missing", "createRoutingProfile", [
+      "content": content("Editor"), "expectedRevision": store.coordinatedRevision,
+      "policy": policy([list(["kind": "block"])]),
+    ])
+    try expect((store.routing.snapshot()["profiles"] as? [Any])?.count == count, "a refused profile was stored")
+    let created = try await messenger.call("createRoutingProfile", arguments: [
+      "content": content("Editor", list: "a"), "expectedRevision": store.coordinatedRevision,
+      "policy": policy([custom("one", server(0)), list(server(0))]),
+    ])
+    guard let id = created["createdId"] as? String else { throw Failure(message: "no createdId: \(created)") }
+    try expect(rules(id).count == 5 && (created["revision"] as? NSNumber)?.uint64Value == store.coordinatedRevision,
+      "a new profile lost its rules or its revision")
+
+    // So does an edit, against the revision it was opened at: the list goes with its rule, although a server had it.
+    let opened = store.coordinatedRevision
+    let saved = try await messenger.call("updateRoutingProfile", arguments: [
+      "id": id, "content": content("Editor 2"), "expectedRevision": opened, "policy": policy([custom("two", server(1))]),
+    ])
+    let profile = (saved["profiles"] as? [[String: Any]])?.first { $0["id"] as? String == id }
+    try expect(profile?["name"] as? String == "Editor 2" && rules(id).count == 4 && target("two", of: id) != nil &&
+      (saved["revision"] as? NSNumber)?.uint64Value == store.coordinatedRevision && store.coordinatedRevision > opened,
+      "an edit did not store the profile with its rules")
+    try await refused("policy_revision_conflict", "updateRoutingProfile", [
+      "id": id, "content": content("Stale"), "expectedRevision": opened, "policy": policy([]),
+    ])
+    try await refused("policy_revision_conflict", "updateRoutingProfile", [
+      "id": id, "content": content("Stale"), "expectedRevision": opened,
+    ])
+
+    // 128 rules are the most: a list may take the place of one, not come on top.
+    let full = (0..<125).map { custom("c\($0)", ["kind": "direct"]) }
+    _ = try await messenger.call("updateRoutingProfile", arguments: [
+      "id": id, "content": content("Full"), "expectedRevision": store.coordinatedRevision, "policy": policy(full),
+    ])
+    try await refused("policy_budget_exceeded", "updateRoutingProfile", [
+      "id": id, "content": content("Full", list: "b"), "expectedRevision": store.coordinatedRevision,
+      "policy": policy(full + [list(["kind": "block"])]),
+    ])
+    _ = try await messenger.call("updateRoutingProfile", arguments: [
+      "id": id, "content": content("Full", list: "b"), "expectedRevision": store.coordinatedRevision,
+      "policy": policy(full.dropLast() + [list(["kind": "block"])]),
+    ])
+    try expect(rules(id).count == 128, "a list did not take the place of a rule")
+
+    // A group replaced by Direct, Proxy or Block: its list goes there in the profile that is shared, too.
+    func group(_ name: String, _ members: [Int], selected: Int? = nil) async throws -> String {
+      let reply = try await messenger.call("createPolicyGroup", arguments: [
+        "name": name, "strategy": "select", "expectedRevision": store.coordinatedRevision,
+        "selectedMemberId": "m\(selected ?? members[0])",
+        "members": members.map { ["id": "m\($0)", "server": ["subscriptionId": subID, "nodeId": nodes[$0]]] },
+      ])
+      guard let id = (reply["group"] as? [String: Any])?["id"] as? String else { throw Failure(message: "no group: \(reply)") }
+      return id
+    }
+    func setRules(_ rules: [[String: Any]]) async throws {
+      _ = try await messenger.call("updateRoutingProfile", arguments: [
+        "id": id, "content": content("Targets", list: "b"), "expectedRevision": store.coordinatedRevision, "policy": policy(rules),
+      ])
+    }
+    for kind in ["direct", "proxy", "block"] {
+      let groupID = try await group("To \(kind)", [0, 1])
+      try await setRules([custom("by-group", ["kind": "group", "groupId": groupID]), list(["kind": "group", "groupId": groupID])])
+      try expect(try destination(id) == "block", "a list of a group is not Block in the profile")
+      _ = try await messenger.call("deletePolicyGroup", arguments: [
+        "id": groupID, "expectedRevision": store.coordinatedRevision,
+        "policyResolution": ["action": "replaceWith", "target": ["kind": kind]],
+      ])
+      try expect(try destination(id) == kind, "a list of a group replaced by \(kind) stayed \(try destination(id) ?? "nil")")
+    }
+
+    // Servers and subscriptions: a resolution approves the deletion and says what the rules get.
+    let pool = try await group("Pool", [0, 1, 2])
+    try await setRules([custom("one", server(0)), custom("two", server(1)), custom("three", server(2)), list(["kind": "block"])])
+    try await refused("policy_revision_conflict", "deleteNode", ["nodeId": nodes[0], "expectedRevision": store.coordinatedRevision])
+    try await refused("policy_invalid", "deleteNode", [
+      "nodeId": nodes[0], "expectedRevision": store.coordinatedRevision, "policyResolution": "block",
+    ])
+    _ = try await messenger.call("deleteNode", arguments: [
+      "nodeId": nodes[0], "expectedRevision": store.coordinatedRevision,
+      "policyResolution": ["action": "replaceWith", "target": server(3)],
+    ])
+    try expect(target("one", of: id) == .server(PolicyServerRef(subscriptionId: subID, nodeId: nodes[3])),
+      "a deleted server was not replaced by the chosen one")
+    _ = try await messenger.call("deleteNodes", arguments: [
+      "nodeIds": [nodes[1]], "expectedRevision": store.coordinatedRevision, "policyResolution": ["action": "block"],
+    ])
+    try expect(target("two", of: id) == .block, "a deleted server's rule was not blocked")
+    // A group that keeps a member asks for nothing.
+    try await setRules([list(["kind": "block"])])
+    _ = try await messenger.call("deleteNode", arguments: ["nodeId": nodes[2], "expectedRevision": store.coordinatedRevision])
+    let left = store.routing.policyGroupsSnapshot().first { $0.id == pool }?.members.map(\.server.nodeId)
+    try expect(left == [nodes[3]], "the pool kept \(String(describing: left))")
+    // Its twin, the same server with another short id, stays itself.
+    let twins = try await group("Twins", [4, 5], selected: 5)
+    _ = try await messenger.call("deleteNode", arguments: ["nodeId": nodes[4], "expectedRevision": store.coordinatedRevision])
+    let twin = store.routing.policyGroupsSnapshot().first { $0.id == twins }
+    try expect(twin?.members.map(\.server.nodeId) == [nodes[5]] && twin?.selectedMemberId == "m5" && twin?.blockedReason == nil,
+      "deleting a server took its twin's place: \(String(describing: twin))")
+    try await setRules([custom("one", server(3)), list(["kind": "block"])])
+    _ = try await messenger.call("deleteSubscription", arguments: [
+      "id": subID, "expectedRevision": store.coordinatedRevision, "policyResolution": ["action": "block"],
+    ])
+    try expect(target("one", of: id) == .block, "a deleted subscription's rule was not blocked")
+    _ = try await messenger.call("deleteRoutingProfile", arguments: ["id": id])
+  }
+
+  /// PR 35E macOS channel parity check: flat & nested policyGroup CRUD, filtered show/list,
+  /// in-use delete impact details, validateRoutingPolicy, catalog-resolved routingOverview/routingCheck
+  /// with headless path rejection, profile & batch routingPolicyImpact, and safe exportRoutingProfile consent.
+  static func headlessPolicyChannelParityCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-pr35e-channel-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr35e-channel", policyGroupsEnabled: true)
+    let vlessA = "vless://11111111-1111-4000-8000-000000000011@198.51.100.71:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#HeadlessA"
+    let vlessB = "vless://11111111-1111-4000-8000-000000000012@198.51.100.72:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#HeadlessB"
+    let subID = try await store.registerProfiles("\(vlessA)\n\(vlessB)")
+    _ = try await store.refresh(id: subID)
+    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? [])
+      .compactMap { $0["id"] as? String }
+    let nodeA = nodes[0], nodeB = nodes[1]
+    try store.commitSelection(nodeID: nodeA)
+
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    manager.fixtureSession.fixtureStatus = .disconnected
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+
+    // 1. Flat-argument createPolicyGroup + filtered policyGroups show + revision conflict on update.
+    let initialGroups = try await messenger.call("policyGroups")
+    let rev0 = (initialGroups["revision"] as? NSNumber)?.uint64Value ?? 0
+    let created = try await messenger.call("createPolicyGroup", arguments: [
+      "name": "Office",
+      "strategy": "select",
+      "members": [
+        ["id": "m-a", "server": ["subscriptionId": subID, "nodeId": nodeA]],
+        ["id": "m-b", "server": ["subscriptionId": subID, "nodeId": nodeB]],
+      ],
+      "expectedRevision": rev0,
+    ])
+    guard let groupMap = created["group"] as? [String: Any],
+          let groupID = groupMap["id"] as? String, !groupID.isEmpty,
+          let rev1 = (created["revision"] as? NSNumber)?.uint64Value, rev1 > rev0 else {
+      throw Failure(message: "flat createPolicyGroup returned unexpected payload: \(created)")
+    }
+    let shown = try await messenger.call("policyGroups", arguments: ["id": groupID])
+    guard (shown["group"] as? [String: Any])?["id"] as? String == groupID,
+          (shown["groups"] as? [[String: Any]])?.count == 1 else {
+      throw Failure(message: "filtered policyGroups failed: \(shown)")
+    }
+    do {
+      _ = try await messenger.call("updatePolicyGroup", arguments: [
+        "id": groupID, "name": "StaleRace", "expectedRevision": rev0,
+      ])
+      throw Failure(message: "stale updatePolicyGroup unexpectedly succeeded")
+    } catch {
+      guard messenger.lastError?.code == "policy_revision_conflict" else {
+        throw Failure(message: "stale updatePolicyGroup gave \(messenger.lastError?.code ?? "nil")")
+      }
+    }
+    let updated = try await messenger.call("updatePolicyGroup", arguments: [
+      "id": groupID, "name": "Office HQ", "expectedRevision": rev1,
+    ])
+    guard (updated["group"] as? [String: Any])?["name"] as? String == "Office HQ" else {
+      throw Failure(message: "flat updatePolicyGroup failed: \(updated)")
+    }
+
+    // 2. Routing profile + updateRoutingPolicy + validateRoutingPolicy + routingOverview/routingCheck by ID.
+    let createdProfile = try await messenger.call("createRoutingProfile", arguments: [
+      "content": #"{"Name":"HeadlessRoute","GlobalProxy":"true","RouteOrder":"block-proxy-direct","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#,
+    ])
+    guard let profileID = createdProfile["createdId"] as? String else {
+      throw Failure(message: "createRoutingProfile missing createdId")
+    }
+    _ = try await messenger.call("assignRoutingProfile", arguments: ["subscriptionId": subID, "profileId": profileID])
+    let policyBefore = try await messenger.call("routingPolicy", arguments: ["id": profileID])
+    let revPol = (policyBefore["revision"] as? NSNumber)?.uint64Value ?? 0
+    _ = try await messenger.call("updateRoutingPolicy", arguments: [
+      "id": profileID,
+      "expectedRevision": revPol,
+      "policy": [
+        "version": 1,
+        "rules": [
+          ["kind": "builtin", "action": "block"],
+          ["kind": "custom", "id": "r-office", "domains": ["domain:office.example.invalid"], "ips": [String](), "target": ["kind": "group", "groupId": groupID]],
+          ["kind": "builtin", "action": "proxy"],
+          ["kind": "builtin", "action": "direct"],
+        ],
+      ],
+    ])
+    let validated = try await messenger.call("validateRoutingPolicy", arguments: ["id": profileID])
+    guard validated["valid"] as? Bool == true, validated["id"] as? String == profileID else {
+      throw Failure(message: "validateRoutingPolicy stored failed: \(validated)")
+    }
+    let overview = try await messenger.call("routingOverview", arguments: ["id": profileID, "headless": true])
+    guard overview["id"] as? String == profileID, overview["policyVersion"] as? Int == 1 else {
+      throw Failure(message: "catalog-resolved routingOverview failed: \(overview)")
+    }
+    let checked = try await messenger.call("routingCheck", arguments: [
+      "id": profileID, "target": "office.example.invalid", "headless": true,
+    ])
+    guard checked["policyVersion"] as? Int == 1,
+          (checked["hit"] as? [String: Any])?["ruleId"] as? String == "r-office" else {
+      throw Failure(message: "catalog-resolved routingCheck failed: \(checked)")
+    }
+    do {
+      _ = try await messenger.call("routingCheck", arguments: [
+        "id": profileID, "target": "office.example.invalid", "headless": true,
+        "files": ["sites": "/etc/passwd"],
+      ])
+      throw Failure(message: "headless routingCheck accepted arbitrary files path")
+    } catch {
+      guard messenger.lastError?.code == "policy_invalid" else {
+        throw Failure(message: "headless routingCheck path error gave \(messenger.lastError?.code ?? "nil")")
+      }
+    }
+
+    // 3. In-use deletePolicyGroup returns policy_group_in_use WITH structured impact preview in details.
+    do {
+      _ = try await messenger.call("deletePolicyGroup", arguments: [
+        "id": groupID, "expectedRevision": store.coordinatedRevision,
+      ])
+      throw Failure(message: "in-use deletePolicyGroup succeeded")
+    } catch {
+      let details = messenger.lastError?.details as? [String: Any]
+      guard messenger.lastError?.code == "policy_group_in_use",
+            details?["hasImpact"] as? Bool == true,
+            (details?["affectedProfiles"] as? [[String: Any]])?.isEmpty == false else {
+        throw Failure(message: "in-use deletePolicyGroup missing impact details: code=\(messenger.lastError?.code ?? "nil"), details=\(String(describing: messenger.lastError?.details))")
+      }
+    }
+
+    // 4. Profile & batch routingPolicyImpact.
+    let profImpact = try await messenger.call("routingPolicyImpact", arguments: ["id": profileID])
+    guard profImpact["profileId"] as? String == profileID,
+          (profImpact["referencedGroups"] as? [String]) == [groupID],
+          (profImpact["affectedAssignments"] as? [[String: Any]])?.count == 1 else {
+      throw Failure(message: "profile routingPolicyImpact mismatch: \(profImpact)")
+    }
+    let batchImpact = try await messenger.call("routingPolicyImpact", arguments: [
+      "mutations": [["kind": "deleteGroup", "groupId": groupID]],
+    ])
+    guard batchImpact["hasImpact"] as? Bool == true else {
+      throw Failure(message: "batch routingPolicyImpact failed: \(batchImpact)")
+    }
+
+    // 5. Safe exportRoutingProfile: lossy export without acceptLoss returns preview without bytes; acceptLoss: true exports safely.
+    let previewExport = try await messenger.call("exportRoutingProfile", arguments: [
+      "id": profileID, "mode": "export", "acceptLoss": false,
+    ])
+    guard previewExport["status"] as? String == "consentRequired",
+          previewExport["exported"] == nil || previewExport["exported"] is NSNull else {
+      throw Failure(message: "lossy export without consent emitted bytes: \(previewExport)")
+    }
+    let acceptedExport = try await messenger.call("exportRoutingProfile", arguments: [
+      "id": profileID, "mode": "export", "acceptLoss": true,
+    ])
+    guard acceptedExport["status"] as? String == "exported",
+          let exportedContent = (acceptedExport["exported"] as? [String: Any])?["content"] as? String,
+          exportedContent.contains("office.example.invalid"),
+          !exportedContent.contains(groupID) else {
+      throw Failure(message: "accepted lossy export failed or leaked local group ID: \(acceptedExport)")
+    }
+
+    // 6. Offline selectPolicyMember, checkPolicyGroup url rejection, and stale confirmRoutingTarget rejection.
+    let selectedOffline = try await messenger.call("selectPolicyMember", arguments: [
+      "id": groupID, "memberId": "m-b", "expectedRevision": store.coordinatedRevision,
+    ])
+    guard (selectedOffline["group"] as? [String: Any])?["selectedMemberId"] as? String == "m-b" else {
+      throw Failure(message: "offline selectPolicyMember failed: \(selectedOffline)")
+    }
+    do {
+      _ = try await messenger.call("checkPolicyGroup", arguments: [
+        "id": groupID, "url": "https://evil.example/",
+      ])
+      throw Failure(message: "checkPolicyGroup accepted caller url")
+    } catch {
+      guard messenger.lastError?.code == "policy_invalid" else {
+        throw Failure(message: "checkPolicyGroup url rejection gave \(messenger.lastError?.code ?? "nil")")
+      }
+    }
+    do {
+      _ = try await messenger.call("confirmRoutingTarget", arguments: [
+        "locator": ["kind": "groupMember", "groupId": groupID, "memberId": "m-a"],
+        "candidateServer": ["subscriptionId": subID, "nodeId": nodeA],
+        "candidateIdentityDigest": String(repeating: "a", count: 64),
+        "expectedRevision": 0,
+        "decision": ["kind": "acceptCandidate"],
+      ])
+      throw Failure(message: "stale confirmRoutingTarget succeeded")
+    } catch {
+      guard messenger.lastError?.code == "policy_revision_conflict" else {
+        throw Failure(message: "stale confirmRoutingTarget gave \(messenger.lastError?.code ?? "nil")")
+      }
+    }
+
+    // 7. Finding 2: Omitted/null expectedRevision rejected with policy_revision_conflict on policy mutations.
+    for (method, badArgs) in [
+      ("createPolicyGroup", ["name": "NoRev", "strategy": "select", "members": [["id": "m1", "server": ["subscriptionId": subID, "nodeId": nodeA]]]]),
+      ("updatePolicyGroup", ["id": groupID, "name": "NoRev"]),
+      ("deletePolicyGroup", ["id": groupID]),
+      ("updateRoutingPolicy", ["id": profileID, "policy": ["version": 1, "rules": [["kind": "builtin", "action": "block"], ["kind": "builtin", "action": "proxy"], ["kind": "builtin", "action": "direct"]]]]),
+      ("selectPolicyMember", ["id": groupID, "memberId": "m-a", "headless": true]),
+      ("selectPolicyMember", ["id": groupID, "memberId": "m-a", "revision": store.coordinatedRevision, "headless": true]),
+      ("selectPolicyMember", ["id": groupID, "memberId": "m-a", "expectedRevision": NSNull(), "revision": store.coordinatedRevision, "headless": true]),
+      ("confirmRoutingTarget", ["locator": ["kind": "groupMember", "groupId": groupID, "memberId": "m-a"], "candidateServer": ["subscriptionId": subID, "nodeId": nodeA], "candidateIdentityDigest": String(repeating: "a", count: 64), "decision": ["kind": "acceptCandidate"]]),
+    ] as [(String, [String: Any])] {
+      do {
+        _ = try await messenger.call(method, arguments: badArgs)
+        throw Failure(message: "\(method) accepted omitted expectedRevision")
+      } catch {
+        guard messenger.lastError?.code == "policy_revision_conflict" else {
+          throw Failure(message: "\(method) without expectedRevision gave \(messenger.lastError?.code ?? "nil")")
+        }
+      }
+    }
+    // Mismatched `revision` alias alongside valid `expectedRevision` must fail with policy_invalid
+    // and leave both coordinatedRevision and selectedMemberId ("m-b") unchanged.
+    let revBeforeMismatch = store.coordinatedRevision
+    let selectedBeforeMismatch = store.routing.policyGroupsSnapshot().first(where: { $0.id == groupID })?.selectedMemberId
+    guard selectedBeforeMismatch == "m-b" else {
+      throw Failure(message: "expected selectedMemberId m-b before mismatch check, got \(selectedBeforeMismatch ?? "nil")")
+    }
+    do {
+      _ = try await messenger.call("selectPolicyMember", arguments: [
+        "id": groupID,
+        "memberId": "m-a",
+        "expectedRevision": revBeforeMismatch,
+        "revision": revBeforeMismatch + 1,
+        "headless": true,
+      ])
+      throw Failure(message: "selectPolicyMember accepted mismatched revision alias")
+    } catch {
+      guard messenger.lastError?.code == "policy_invalid",
+            store.coordinatedRevision == revBeforeMismatch,
+            store.routing.policyGroupsSnapshot().first(where: { $0.id == groupID })?.selectedMemberId == selectedBeforeMismatch else {
+        throw Failure(message: "selectPolicyMember mismatched revision alias gave \(messenger.lastError?.code ?? "nil") or mutated state")
+      }
+    }
+
+    // 8. Finding 3: Flat & nested createPolicyGroup never overwrite an existing ID; flat & nested updatePolicyGroup reject missing IDs.
+    let dupFlat = try await messenger.call("createPolicyGroup", arguments: [
+      "id": groupID,
+      "name": "Duplicate Flat",
+      "strategy": "select",
+      "members": [["id": "m-dup", "server": ["subscriptionId": subID, "nodeId": nodeA]]],
+      "expectedRevision": store.coordinatedRevision,
+    ])
+    guard let dupFlatID = (dupFlat["group"] as? [String: Any])?["id"] as? String,
+          dupFlatID != groupID else {
+      throw Failure(message: "flat createPolicyGroup overwrote existing group ID: \(dupFlat)")
+    }
+    let dupNested = try await messenger.call("createPolicyGroup", arguments: [
+      "expectedRevision": store.coordinatedRevision,
+      "group": [
+        "id": groupID,
+        "name": "Duplicate Nested",
+        "strategy": "fallback",
+        "members": [
+          ["id": "fb-a", "server": ["subscriptionId": subID, "nodeId": nodeA]],
+          ["id": "fb-b", "server": ["subscriptionId": subID, "nodeId": nodeB]],
+        ],
+      ],
+    ])
+    guard let fbGroupID = (dupNested["group"] as? [String: Any])?["id"] as? String,
+          fbGroupID != groupID else {
+      throw Failure(message: "nested createPolicyGroup overwrote existing group ID: \(dupNested)")
+    }
+    let originalStillIntact = try await messenger.call("policyGroups", arguments: ["id": groupID])
+    guard (originalStillIntact["group"] as? [String: Any])?["name"] as? String == "Office HQ" else {
+      throw Failure(message: "existing group was modified by duplicate-ID create: \(originalStillIntact)")
+    }
+    for (label, missingArgs) in [
+      ("flat", ["id": "nonexistent-group", "name": "Ghost", "expectedRevision": store.coordinatedRevision] as [String: Any]),
+      ("nested", ["expectedRevision": store.coordinatedRevision, "group": ["id": "nonexistent-group", "name": "Ghost", "strategy": "select", "members": [["id": "m1", "server": ["subscriptionId": subID, "nodeId": nodeA]]], "selectedMemberId": "m1"]] as [String: Any]),
+    ] {
+      let countBefore = store.routing.policyGroupsSnapshot().count
+      do {
+        _ = try await messenger.call("updatePolicyGroup", arguments: missingArgs)
+        throw Failure(message: "\(label) updatePolicyGroup created a missing group")
+      } catch {
+        guard messenger.lastError?.code == "policy_reference_missing",
+              store.routing.policyGroupsSnapshot().count == countBefore else {
+          throw Failure(message: "\(label) updatePolicyGroup missing ID gave \(messenger.lastError?.code ?? "nil")")
+        }
+      }
+    }
+
+    // 9. Finding 5: Non-explanation RPCs reject nested prohibited path/destination/files keys.
+    for (method, pathArgs, expectedCode) in [
+      ("routingProfiles", ["files": ["sites": "/etc/passwd"]], "invalid_request"),
+      ("routingPolicy", ["id": profileID, "options": ["destination": "/tmp/escape.zip"]], "policy_invalid"),
+      ("policyGroups", ["path": "/etc/passwd"], "policy_invalid"),
+      ("subscriptions", ["headless": true, "files": ["sites": "/etc/passwd"]], "invalid_request"),
+    ] as [(String, [String: Any], String)] {
+      do {
+        _ = try await messenger.call(method, arguments: pathArgs)
+        throw Failure(message: "\(method) accepted prohibited path argument \(pathArgs)")
+      } catch {
+        guard messenger.lastError?.code == expectedCode else {
+          throw Failure(message: "\(method) path rejection gave \(messenger.lastError?.code ?? "nil"), expected \(expectedCode)")
+        }
+      }
+    }
+
+    // 10. Finding 6: Cumulative batch routingPolicyImpact reports becomesEmptyBlocked when deleting both members of a 2-member fallback group.
+    let combinedImpact = try await messenger.call("routingPolicyImpact", arguments: [
+      "mutations": [
+        ["kind": "deleteServer", "server": ["subscriptionId": subID, "nodeId": nodeA]],
+        ["kind": "deleteServer", "server": ["subscriptionId": subID, "nodeId": nodeB]],
+      ],
+    ])
+    let affectedGroups = combinedImpact["affectedGroups"] as? [[String: Any]] ?? []
+    guard let fbImpact = affectedGroups.first(where: { ($0["groupId"] as? String) == fbGroupID }),
+          fbImpact["consequence"] as? String == "becomesEmptyBlocked",
+          fbImpact["wouldEmptyGroup"] as? Bool == true,
+          fbImpact["wouldBlockGroup"] as? Bool == true,
+          (fbImpact["remainingMemberCount"] as? NSNumber)?.intValue == 0,
+          combinedImpact["requiresResolution"] as? Bool == true else {
+      throw Failure(message: "cumulative batch routingPolicyImpact understated combined deletion: \(combinedImpact)")
+    }
+
+    // 11. Finding 7: deletePolicyGroup honors explicit policyResolution (replaceWith -> group, then block).
+    let replacedDelete = try await messenger.call("deletePolicyGroup", arguments: [
+      "id": groupID,
+      "expectedRevision": store.coordinatedRevision,
+      "policyResolution": ["action": "replaceWith", "target": ["kind": "group", "groupId": dupFlatID]],
+    ])
+    guard (replacedDelete["groups"] as? [[String: Any]])?.contains(where: { ($0["id"] as? String) == groupID }) == false else {
+      throw Failure(message: "deletePolicyGroup with replaceWith did not remove group: \(replacedDelete)")
+    }
+    let policyAfterReplace = store.routing.profilePolicy(id: profileID)
+    guard case .custom(_, _, _, .group(let replacedTarget))? = policyAfterReplace?.rules.first(where: {
+      if case .custom(let rid, _, _, _) = $0 { return rid == "r-office" }
+      return false
+    }), replacedTarget == dupFlatID else {
+      throw Failure(message: "deletePolicyGroup replaceWith did not rewrite profile rule target")
+    }
+    _ = try await messenger.call("deletePolicyGroup", arguments: [
+      "id": dupFlatID,
+      "expectedRevision": store.coordinatedRevision,
+      "policyResolution": ["action": "block"],
+    ])
+    let policyAfterBlock = store.routing.profilePolicy(id: profileID)
+    guard case .custom(_, _, _, .block)? = policyAfterBlock?.rules.first(where: {
+      if case .custom(let rid, _, _, _) = $0 { return rid == "r-office" }
+      return false
+    }) else {
+      throw Failure(message: "deletePolicyGroup block resolution did not rewrite profile rule to block")
+    }
+
+    try await editorSaveAndDeletionChecks(store: store, messenger: messenger)
+
+    // 12. Finding 4: Atomic confirmRoutingTarget batch leaves zero partial persistence on duplicate locator or mismatched digest.
+    let (batchStore, batchKeychain) = try keychainStore(
+      directory.appendingPathComponent("atomic-batch"),
+      group: "TEST.com.elarni.pr35e-atomic-batch",
+      policyGroupsEnabled: true
+    )
+    let rotSub = try await batchStore.registerProfiles(
+      "vless://11111111-1111-4000-8000-000000000031@198.51.100.81:443?encryption=none&security=tls&sni=r1.example.invalid&type=tcp#RotA\n" +
+      "vless://11111111-1111-4000-8000-000000000032@198.51.100.82:443?encryption=none&security=tls&sni=r2.example.invalid&type=tcp#RotB"
+    )
+    _ = try await batchStore.refresh(id: rotSub)
+    let rotNodes = ((batchStore.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == rotSub })?["nodes"] as? [[String: Any]] ?? [])
+      .compactMap { $0["id"] as? String }
+    let batchManager = SwitchManager(plan: Data("{}".utf8))
+    batchManager.fixtureSession.fixtureStatus = .disconnected
+    let batchMessenger = ControlMessenger()
+    let batchController = TunnelMethodChannel(messenger: batchMessenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { batchStore }, loadPreferences: { [batchManager] })
+    defer { withExtendedLifetime(batchController) {} }
+    let batchProf = try await batchMessenger.call("createRoutingProfile", arguments: [
+      "content": #"{"Name":"BatchConfirm","GlobalProxy":"true","RouteOrder":"block-proxy-direct","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#,
+    ])
+    let batchProfID = batchProf["createdId"] as! String
+    _ = try await batchMessenger.call("updateRoutingPolicy", arguments: [
+      "id": batchProfID,
+      "expectedRevision": batchStore.coordinatedRevision,
+      "policy": [
+        "version": 1,
+        "rules": [
+          ["kind": "builtin", "action": "block"],
+          ["kind": "custom", "id": "r1", "domains": ["domain:r1.example.invalid"], "ips": [String](), "target": ["kind": "server", "server": ["subscriptionId": rotSub, "nodeId": rotNodes[0]]]],
+          ["kind": "custom", "id": "r2", "domains": ["domain:r2.example.invalid"], "ips": [String](), "target": ["kind": "server", "server": ["subscriptionId": rotSub, "nodeId": rotNodes[1]]]],
+          ["kind": "builtin", "action": "proxy"],
+          ["kind": "builtin", "action": "direct"],
+        ],
+      ],
+    ])
+    // Rotate both endpoints under the same names/IDs so both rules become pendingConfirmation.
+    batchKeychain.values["subscription.\(rotSub).source"] = Data((
+      "vless://11111111-1111-4000-8000-000000000031@203.0.113.81:443?encryption=none&security=tls&sni=r1.example.invalid&type=tcp#RotA\n" +
+      "vless://11111111-1111-4000-8000-000000000032@203.0.113.82:443?encryption=none&security=tls&sni=r2.example.invalid&type=tcp#RotB"
+    ).utf8)
+    _ = try await batchStore.refresh(id: rotSub)
+    let pendingItems = batchStore.routing.pendingIdentityChangeDetails(forProfileID: batchProfID)
+    guard pendingItems.count == 2 else {
+      throw Failure(message: "expected 2 pending identity confirmations after rotation, got \(pendingItems.count)")
+    }
+    let revBeforeBatch = batchStore.coordinatedRevision
+    let validItem1: [String: Any] = [
+      "locator": pendingItems[0]["locator"]!,
+      "candidateServer": pendingItems[0]["candidateServer"]!,
+      "candidateIdentityDigest": pendingItems[0]["candidateIdentityDigest"]!,
+      "expectedRevision": revBeforeBatch,
+      "decision": ["kind": "acceptCandidate"],
+    ]
+    let validItem2: [String: Any] = [
+      "locator": pendingItems[1]["locator"]!,
+      "candidateServer": pendingItems[1]["candidateServer"]!,
+      "candidateIdentityDigest": pendingItems[1]["candidateIdentityDigest"]!,
+      "expectedRevision": revBeforeBatch,
+      "decision": ["kind": "acceptCandidate"],
+    ]
+    let badDigestItem2: [String: Any] = [
+      "locator": pendingItems[1]["locator"]!,
+      "candidateServer": pendingItems[1]["candidateServer"]!,
+      "candidateIdentityDigest": String(repeating: "f", count: 64),
+      "expectedRevision": revBeforeBatch,
+      "decision": ["kind": "acceptCandidate"],
+    ]
+    // Duplicate locator batch must fail atomically with zero partial commit.
+    do {
+      _ = try await batchMessenger.call("confirmRoutingTarget", arguments: [
+        "expectedRevision": revBeforeBatch,
+        "confirmations": [validItem1, validItem1],
+      ])
+      throw Failure(message: "duplicate-locator confirmRoutingTarget batch succeeded")
+    } catch {
+      guard batchStore.coordinatedRevision == revBeforeBatch,
+            batchStore.routing.pendingIdentityChangeDetails(forProfileID: batchProfID).count == 2 else {
+        throw Failure(message: "duplicate-locator batch partially committed")
+      }
+    }
+    // Mismatched candidate digest on item #2 must fail atomically with zero partial commit of item #1.
+    do {
+      _ = try await batchMessenger.call("confirmRoutingTarget", arguments: [
+        "expectedRevision": revBeforeBatch,
+        "confirmations": [validItem1, badDigestItem2],
+      ])
+      throw Failure(message: "mismatched-digest confirmRoutingTarget batch succeeded")
+    } catch {
+      guard batchStore.coordinatedRevision == revBeforeBatch,
+            batchStore.routing.pendingIdentityChangeDetails(forProfileID: batchProfID).count == 2 else {
+        throw Failure(message: "mismatched-digest batch partially committed item 1")
+      }
+    }
+    // Valid 2-item batch commits atomically in one revision bump.
+    let batchConfirmed = try await batchMessenger.call("confirmRoutingTarget", arguments: [
+      "expectedRevision": revBeforeBatch,
+      "confirmations": [validItem1, validItem2],
+    ])
+    guard (batchConfirmed["pendingIdentityChanges"] as? NSNumber)?.intValue == 0,
+          batchStore.coordinatedRevision == revBeforeBatch + 1,
+          batchStore.routing.pendingIdentityChangeDetails(forProfileID: batchProfID).isEmpty else {
+      throw Failure(message: "valid atomic confirmRoutingTarget batch failed: \(batchConfirmed)")
+    }
+    // 13. R2 #1 sibling: Reopening an existing v2 catalog with release-default policyGroupsEnabled=false
+    // must reject selectPolicyMember on existing groups with policy_runtime_unsupported.
+    let disabledDir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-pr35e-disabled-sel-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: disabledDir) }
+    let (seedStore, seedKeychain) = try keychainStore(disabledDir, group: "TEST.com.elarni.pr35e-disabled-sel", policyGroupsEnabled: true)
+    let seedSub = try await seedStore.registerProfiles(
+      "vless://11111111-1111-4000-8000-000000000041@198.51.100.91:443?encryption=none&security=tls&sni=d1.example.invalid&type=tcp#DisA\n" +
+      "vless://11111111-1111-4000-8000-000000000042@198.51.100.92:443?encryption=none&security=tls&sni=d2.example.invalid&type=tcp#DisB"
+    )
+    _ = try await seedStore.refresh(id: seedSub)
+    let seedNodes = ((seedStore.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == seedSub })?["nodes"] as? [[String: Any]] ?? [])
+      .compactMap { $0["id"] as? String }
+    _ = try seedStore.savePolicyGroup(
+      PolicyGroup(
+        id: "g-disabled-sel",
+        name: "DisabledSelect",
+        strategy: .select,
+        members: [
+          PolicyGroupMember(id: "m1", server: PolicyServerRef(subscriptionId: seedSub, nodeId: seedNodes[0])),
+          PolicyGroupMember(id: "m2", server: PolicyServerRef(subscriptionId: seedSub, nodeId: seedNodes[1])),
+        ],
+        selectedMemberId: "m1"
+      ),
+      expectedRevision: seedStore.coordinatedRevision
+    )
+    let revBeforeDisabledSelect = seedStore.coordinatedRevision
+    let (disabledStore, _) = try keychainStore(
+      disabledDir,
+      group: "TEST.com.elarni.pr35e-disabled-sel",
+      keychain: seedKeychain,
+      policyGroupsEnabled: false
+    )
+    let disabledMessenger = ControlMessenger()
+    let disabledController = TunnelMethodChannel(messenger: disabledMessenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { disabledStore }, loadPreferences: { [] })
+    defer { withExtendedLifetime(disabledController) {} }
+    do {
+      _ = try await disabledMessenger.call("selectPolicyMember", arguments: [
+        "id": "g-disabled-sel",
+        "memberId": "m2",
+        "expectedRevision": revBeforeDisabledSelect,
+        "headless": true,
+      ])
+      throw Failure(message: "disabled policyGroupsEnabled accepted selectPolicyMember on existing v2 group")
+    } catch {
+      guard disabledMessenger.lastError?.code == "policy_runtime_unsupported",
+            disabledStore.coordinatedRevision == revBeforeDisabledSelect,
+            disabledStore.routing.policyGroupsSnapshot().first(where: { $0.id == "g-disabled-sel" })?.selectedMemberId == "m1" else {
+        throw Failure(message: "disabled selectPolicyMember gave \(disabledMessenger.lastError?.code ?? "nil")")
+      }
+    }
+    print("PASS macOS PR 35E channel parity: groups CRUD/show/impact, validate, catalog explain/path guard, safe export, resolution, atomic confirm, and live guards")
+  }
 }
 
 final class SwitchManager: NETunnelProviderManager {
@@ -8894,6 +10524,7 @@ final class SwitchSession: NETunnelProviderSession {
   // "lost": the adoption is taken and not answered; "dropped": neither.
   var adoptCode = "adopted"
   var adopts = 0
+  var livePolicyHandler: (([String: Any]) throws -> [String: Any]?)?
   // The plan the provider says it runs (its digest in the state answer), when a check sets or changes it.
   var runningPlan: Data?
   // The plan of the last adoption asked for.
@@ -8963,6 +10594,15 @@ final class SwitchSession: NETunnelProviderSession {
         response = ["code": "quarantined"]
       } else {
         switched = Data(base64Encoded: (request["envelope"] as! [String: Any])["payload"] as! String)
+        if switchCode == "lost" {
+          if runningPlan != nil { runningPlan = switched }
+          responseHandler?(nil)
+          return
+        }
+        if switchCode == "dropped" {
+          responseHandler?(nil)
+          return
+        }
         response = ["code": switchCode, "digest": (request["envelope"] as! [String: Any])["digest"]!]
         // A switch out of a protected failure starts a new core behind the routes the provider kept.
         if providerState == "protectedFailure", ["switched", "restored"].contains(switchCode) {
@@ -8986,6 +10626,18 @@ final class SwitchSession: NETunnelProviderSession {
       logReads.append(after)
       response = ["level": "warning", "last": after + 1,
                   "entries": [["seq": after + 1, "time": 1_700_000_000_000, "level": "info", "text": "fixture"]]]
+    case "policyCapabilities", "readPolicyGroups", "policyGroups",
+         "selectPolicyMember", "checkPolicyGroup", "connections":
+      if let handler = livePolicyHandler {
+        if let reply = try handler(request) {
+          response = reply
+        } else {
+          responseHandler?(nil)
+          return
+        }
+      } else {
+        throw NativeControlChecks.Failure(message: "unexpected fixture provider operation")
+      }
     default: throw NativeControlChecks.Failure(message: "unexpected fixture provider operation")
     }
     responseHandler?(try JSONSerialization.data(withJSONObject: response))

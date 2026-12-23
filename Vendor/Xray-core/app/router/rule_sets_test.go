@@ -23,17 +23,22 @@ import (
 
 // setDNS answers every name with one address and counts what it was asked.
 type setDNS struct {
-	answer string
-	mu     sync.Mutex
-	asked  int
-	moved  int
+	answer  string
+	mu      sync.Mutex
+	asked   int
+	moved   int
+	onMoved func()
 }
 
 // PathMoved implements dns.PathMover.
 func (d *setDNS) PathMoved() {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	d.moved++
+	hook := d.onMoved
+	d.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 }
 
 // standbyDNS is what setDNS hands out for the checks of a server that stands by.
@@ -438,5 +443,38 @@ func TestACheckOfAServerThatStandsByMovesNothing(t *testing.T) {
 		if _, err := sets.router.PinTo(context.Background(), wrong[0], wrong[1], wrong[2]); err == nil {
 			t.Errorf("a check was pinned to the balancer %q, the server %q and the rule set %q", wrong[0], wrong[1], wrong[2])
 		}
+	}
+}
+
+// Regression for Round 1 Finding #5: Router.Select and Router.SetOverrideTarget must invoke
+// dns.PathMover.PathMoved() strictly outside r.mu so slow retirement or re-entrant router reads/writes
+// cannot stall or deadlock router mutations.
+func TestPathMovedRunsOutsideRouterMutex(t *testing.T) {
+	sets := newTwoSets(t)
+
+	calls := 0
+	sets.own.onMoved = func() {
+		calls++
+		if !sets.router.mu.TryLock() {
+			t.Errorf("call %d: PathMoved() invoked while r.mu was held", calls)
+			return
+		}
+		sets.router.mu.Unlock()
+		// Re-entering a read/mutation path must also succeed without deadlock.
+		_, _, _, _ = sets.router.Selected()
+	}
+
+	if _, err := sets.router.Select("servers", "a2", ""); err != nil {
+		t.Fatalf("Select(a2) failed: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("Select did not invoke PathMoved(): calls=%d, want 1", calls)
+	}
+
+	if err := sets.router.SetOverrideTarget("servers", "a1"); err != nil {
+		t.Fatalf("SetOverrideTarget(a1) failed: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("SetOverrideTarget did not invoke PathMoved(): calls=%d, want 2", calls)
 	}
 }

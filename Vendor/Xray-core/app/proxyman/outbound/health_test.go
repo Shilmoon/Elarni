@@ -14,6 +14,7 @@ import (
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/retry"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -147,7 +148,7 @@ func TestHealthReadsAGivenUpWaitWithItsLength(t *testing.T) {
 // its own connection gave up says nothing about the server but how long it was waited for.
 func TestHealthCountsDialsThatSayWhatTheServerDid(t *testing.T) {
 	health := &Health{}
-	hanging := health.dialBegan(false, func() {})
+	hanging := health.dialBegan(context.Background(), false, func() {})
 	if view := health.View(time.Time{}); view.Asked.IsZero() || view.DialFailures != 0 {
 		t.Fatalf("with a dial in flight: %+v", view)
 	}
@@ -164,13 +165,13 @@ func TestHealthCountsDialsThatSayWhatTheServerDid(t *testing.T) {
 	if view.Left.IsZero() || view.LeftFor < 20*time.Millisecond || view.LeftFor > 10*time.Second {
 		t.Fatalf("the wait that was given up: %+v", view)
 	}
-	health.dialEnded(health.dialBegan(false, func() {}), true, false)
-	health.dialEnded(health.dialBegan(false, func() {}), true, false)
+	health.dialEnded(health.dialBegan(context.Background(), false, func() {}), true, false)
+	health.dialEnded(health.dialBegan(context.Background(), false, func() {}), true, false)
 	view = health.View(time.Time{})
 	if view.DialFailures != 2 || view.FailedAt.IsZero() || !view.Asked.IsZero() {
 		t.Fatalf("after two failed dials: %+v", view)
 	}
-	health.dialEnded(health.dialBegan(false, func() {}), true, true)
+	health.dialEnded(health.dialBegan(context.Background(), false, func() {}), true, true)
 	if view := health.View(time.Time{}); view.DialFailures != 0 || !view.FailedAt.IsZero() {
 		t.Fatalf("after a dial that connected: %+v", view)
 	}
@@ -211,7 +212,7 @@ func TestHealthWaitsFromTheFirstBytesSentToTheNextReceived(t *testing.T) {
 // of the server.
 func TestHealthLeavesProbesOutOfTheEvidence(t *testing.T) {
 	health := &Health{}
-	dial := health.dialBegan(true, nil)
+	dial := health.dialBegan(context.Background(), true, nil)
 	if view := health.View(time.Time{}); !view.Asked.IsZero() {
 		t.Fatalf("with a probe's dial in flight: %+v", view)
 	}
@@ -236,7 +237,7 @@ func TestHealthLeavesProbesOutOfTheEvidence(t *testing.T) {
 		t.Fatalf("after a probe was answered: %+v", view)
 	}
 	// A dial of a probe that fails or connects says what the server did, like any other.
-	health.dialEnded(health.dialBegan(true, nil), true, false)
+	health.dialEnded(health.dialBegan(context.Background(), true, nil), true, false)
 	if view := health.View(time.Time{}); view.DialFailures != 1 {
 		t.Fatalf("after a probe's dial failed: %+v", view)
 	}
@@ -513,6 +514,115 @@ func TestHealthTakesAnAnswerToWritesThatOverlapped(t *testing.T) {
 	}
 }
 
+// Health isolates waits, given-up waits, usage, dial failures, probes, and stalled connection
+// closures per logical owner even when two owners share the same outbound handler.
+func TestHealthIsolatesOwnersAndProbes(t *testing.T) {
+	health := &Health{}
+	recOwner := RecoveryHealthOwner("elarni-failover")
+	g1Owner := PolicyGroupHealthOwner("elarni-policy-g1")
+	g2Owner := PolicyGroupHealthOwner("elarni-policy-g2")
+	perAppOwner := routing.FlowOwnerKey{Role: routing.FlowOwnerPerApp}
+
+	watchAs := func(owner routing.FlowOwnerKey, probe bool) (*stat.CounterConnection, net.Conn) {
+		near, far := net.Pipe()
+		t.Cleanup(func() { _ = near.Close(); _ = far.Close() })
+		ctx := routing.ContextWithFlowOwner(context.Background(), owner)
+		if probe {
+			ctx = ContextWithProbe(ctx)
+		}
+		return health.watch(ctx, near, nil, nil, probe, nil).(*stat.CounterConnection), far
+	}
+
+	g1Conn, g1Far := watchAs(g1Owner, false)
+	g2Conn, g2Far := watchAs(g2Owner, false)
+	recConn, recFar := watchAs(recOwner, false)
+	perAppConn, perAppFar := watchAs(perAppOwner, false)
+
+	// G1 stalls; G2, Recovery, and Per-App must see zero Asked/Left/Used from G1.
+	g1Conn.WriteCounter.Add(16)
+	time.Sleep(15 * time.Millisecond)
+	if v := health.ViewOwner(g1Owner, time.Time{}); v.Asked.IsZero() {
+		t.Fatalf("G1 ViewOwner missed stall: %+v", v)
+	}
+	for name, owner := range map[string]routing.FlowOwnerKey{"G2": g2Owner, "Recovery": recOwner, "PerApp": perAppOwner} {
+		if v := health.ViewOwner(owner, time.Time{}); !v.Asked.IsZero() || !v.Left.IsZero() || !v.Used.IsZero() {
+			t.Fatalf("%s ViewOwner leaked G1 observation: %+v", name, v)
+		}
+	}
+
+	// Owner-scoped CloseStalled for G1 closes ONLY G1.
+	if closed := health.CloseStalledOlderThanForOwner(g1Owner, time.Now(), 5*time.Millisecond, true); closed != 1 {
+		t.Fatalf("CloseStalledOlderThanForOwner(G1) = %d, want 1", closed)
+	}
+	if !ended(g1Far) || ended(g2Far) || ended(recFar) || ended(perAppFar) {
+		t.Fatal("G1 owner-scoped close affected another owner's connection")
+	}
+
+	// A dial in flight ends with its own owner's cleanup, not another's.
+	dialing := func(owner routing.FlowOwnerKey) context.Context {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		health.dialBegan(routing.ContextWithFlowOwner(context.Background(), owner), false, cancel)
+		return ctx
+	}
+	g1Dial, perAppDial := dialing(g1Owner), dialing(perAppOwner)
+	time.Sleep(15 * time.Millisecond)
+	if closed := health.CloseStalledOlderThanForOwner(g1Owner, time.Now(), 5*time.Millisecond, false); closed != 1 {
+		t.Fatalf("the cleanup of G1 ended %d dials, want 1", closed)
+	}
+	if g1Dial.Err() == nil || perAppDial.Err() != nil {
+		t.Fatalf("after the cleanup of G1 its dial: %v, Per-App's: %v", g1Dial.Err(), perAppDial.Err())
+	}
+
+	// Recovery stalls and closes only Recovery, sparing Per-App, G2, and unowned (unknown) flows.
+	unknownConn, unknownFar := watchAs(routing.FlowOwnerKey{}, false)
+	recConn.WriteCounter.Add(16)
+	perAppConn.WriteCounter.Add(16)
+	g2Conn.WriteCounter.Add(16)
+	unknownConn.WriteCounter.Add(16)
+	time.Sleep(15 * time.Millisecond)
+	if closed := health.CloseStalledOlderThanForOwner(recOwner, time.Now(), 5*time.Millisecond, false); closed != 1 {
+		t.Fatalf("CloseStalledOlderThanForOwner(Recovery) = %d, want 1", closed)
+	}
+	if !ended(recFar) || ended(perAppFar) || ended(g2Far) || ended(unknownFar) {
+		t.Fatal("Recovery owner-scoped close affected Per-App, G2, or FlowOwnerUnknown")
+	}
+	if recOwner.Matches(routing.FlowOwnerKey{}) || RecoveryHealthOwner("").Matches(routing.FlowOwnerKey{}) {
+		t.Fatal("Recovery owner filter must never match FlowOwnerUnknown")
+	}
+
+	// Active probes (both failed dials and successful reads) MUST NOT mutate passive per-owner
+	// observations (ViewOwner: DialFailures, FailedAt, Heard, Used, Left), while leaving legacy
+	// handler-wide View behavior intact.
+	fresh := &Health{}
+	recProbeCtx := ContextWithProbe(routing.ContextWithFlowOwner(context.Background(), recOwner))
+	fresh.dialEnded(fresh.dialBegan(recProbeCtx, true, nil), true, false)
+	if v := fresh.ViewOwner(recOwner, time.Time{}); v.DialFailures != 0 || !v.FailedAt.IsZero() || !v.Heard.IsZero() || !v.Used.IsZero() || !v.Left.IsZero() {
+		t.Fatalf("failed active probe mutated passive ViewOwner on fresh health: %+v", v)
+	}
+	if gv := fresh.View(time.Time{}); gv.DialFailures != 1 {
+		t.Fatalf("legacy global View DialFailures = %d, want 1", gv.DialFailures)
+	}
+
+	// On health where Recovery already recorded a passive given-up wait (Left) from app traffic,
+	// a successful Recovery probe read and dial must NOT update ViewOwner.Heard or clear Left.
+	beforeProbe := health.ViewOwner(recOwner, time.Time{})
+	if beforeProbe.Left.IsZero() || !beforeProbe.Heard.IsZero() {
+		t.Fatalf("expected passive Left and zero Heard before probe, got %+v", beforeProbe)
+	}
+	probeConn, _ := watchAs(recOwner, true)
+	probeConn.ReadCounter.Add(8)
+	health.dialEnded(health.dialBegan(recProbeCtx, true, nil), true, true)
+	health.dialEnded(health.dialBegan(recProbeCtx, true, nil), true, false)
+	afterProbe := health.ViewOwner(recOwner, time.Time{})
+	if !afterProbe.Heard.IsZero() || !afterProbe.Used.IsZero() || afterProbe.DialFailures != 0 || afterProbe.Left != beforeProbe.Left || afterProbe.LeftFor != beforeProbe.LeftFor {
+		t.Fatalf("active probe mutated passive Recovery ViewOwner: before=%+v after=%+v", beforeProbe, afterProbe)
+	}
+	if v := health.ViewOwner(g2Owner, time.Time{}); !v.Heard.IsZero() || v.DialFailures != 0 {
+		t.Fatalf("G2 ViewOwner leaked Recovery probe: %+v", v)
+	}
+}
+
 // testTransport is a transport whose server is the dial's own: a testServer in the stream settings.
 const testTransport = "elarni-test-dial"
 
@@ -638,7 +748,7 @@ func TestHealthEndsTheDialsBeforeItClosesConnections(t *testing.T) {
 	health.watch(context.Background(), slow, nil, nil, false, nil).(*stat.CounterConnection).WriteCounter.Add(10)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	health.dialBegan(false, cancel)
+	health.dialBegan(context.Background(), false, cancel)
 	cleaned := make(chan int, 1)
 	go func() { cleaned <- health.CloseStalledOlderThan(time.Now().Add(time.Hour), 0, false) }()
 	<-slow.closing

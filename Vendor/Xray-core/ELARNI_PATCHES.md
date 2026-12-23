@@ -140,6 +140,11 @@ and a path that ends with `/` for the whole folder.
   began with, also when it re-enters the rules. Test: `app/dispatcher/rule_sets_test.go`.
 - `app/dispatcher/stats.go`: `SizeStatWriter` passes on whether the TUN writer it counts for still
   drains what it queued, for the Mux client.
+- `app/dispatcher/{default,flow_route,open_connections}.go`: a connection keeps who owns its route
+  (the default proxy, a rule's server or a group), noted at its first decision, and a failover or a
+  change of a group's server ends only the connections of that owner. Recent connections name the
+  group and the server they took. Test:
+  `app/dispatcher/{open_connections,flow_route,recent}_test.go`.
 
 ## Routing and rule sets
 
@@ -161,6 +166,13 @@ and a path that ends with `/` for the whole folder.
   behind a restored loopback proxy is not sent back to itself.
 - `features/routing/session/context.go`: the process lookup of a routing decision runs once, and
   every rule of that decision reads its result.
+- `app/router/{router,rule_sets,balancing}.go`, `features/routing/pinned.go`: server groups of the
+  user's rules. Every selection sits in one immutable snapshot, so a flow, its DNS and its later
+  decisions see one state, and picking another server for a group needs no reload. A group without a
+  usable server blocks its traffic; it never falls back to another outbound. Test:
+  `app/router/{policy_selection,own_proxy}_test.go`.
+- `features/routing/dns/context.go`: a lookup made while a rule is matched uses the DNS of the flow
+  that asks.
 
 ## Per-app rules and process lookup
 
@@ -269,6 +281,9 @@ and a path that ends with `/` for the whole folder.
   sample counts and the number of checks in one round are bounded, a round continues where the last
   one stopped, and an invalid probe URL is an error instead of a panic. Test:
   `app/observatory/burst/{ping,healthping}_test.go`, `app/observatory/observer_test.go`.
+- `app/proxyman/outbound/{health,handler}.go`: the account of a server is kept for each owner of its
+  traffic, so a rule's own server or a group cannot spoil the failover's verdict. Test:
+  `app/proxyman/outbound/health_test.go`.
 
 ## DNS
 
@@ -328,6 +343,14 @@ and a path that ends with `/` for the whole folder.
   on a connection uses the ones in use when it comes. Test: `proxy/dns/rule_sets_test.go`.
 - `common/protocol/dns/io.go`: a TCP message and its length go out together, as several goroutines
   answer on one connection. Test: `common/protocol/dns/io_test.go`.
+- `app/dns/{views,dns,nameserver,cache_controller}.go`, `features/dns/flow.go`: names of a flow that
+  a rule sends to its own server or group are resolved through that server, with a cache and
+  connections of their own. Their number is bounded, and a changed group retires only its own. Test:
+  `app/dns/{views,nameserver_retired}_test.go`.
+- `app/dns/nameserver_{quic,tcp,doh,udp}.go`: such a DNS can end: `Close` ends its handshakes and
+  connections, a retired one gives them a grace period first, and each query has a deadline on its
+  stream or connection. A QUIC handshake no longer holds the lock of the server. Test:
+  `app/dns/nameserver_retired_test.go`.
 
 ## TUN, all platforms
 
@@ -387,6 +410,12 @@ and a path that ends with `/` for the whole folder.
   the DNS cache as `Close` does. The stack's reader is joined within 2 s. The next core's handler of
   the same configuration takes the device without setting it up again and reads it only after `Resume`.
   `End` closes a device that no handler took, once. Test: `proxy/tun/hold{,_linux,_windows}_test.go`.
+- `proxy/tun/{udp_fullcone,udp_moves,socket_flows,handler}.go`,
+  `transport/internet/udp/{moves,dispatcher}.go`: a UDP socket has one outbound flow for each owner
+  its destinations are routed to, so one app socket can reach two servers, and a change of a group
+  moves only the flows of that group. Test:
+  `proxy/tun/{udp_fullcone,udp_moves,udp_fake_names}_test.go`,
+  `transport/internet/udp/dispatcher_moves_test.go`.
 
 ## TUN on Windows
 
@@ -521,6 +550,12 @@ code does the same, so nothing of them is left to carry over:
 - `common/net/net.go`: a miss in the cached list of local addresses reads the list again, as a TUN
   adapter or an IPv6 address may have appeared, and per-app routing would be skipped for its
   connections.
+- `transport/internet/{dialer,system_dialer,happy_eyeballs,udp_candidates}.go`,
+  `common/session/context.go`: a scheduled check reports the address of every dial it makes and may
+  be told to wait, so checks of servers that share an address keep their distance
+  (`xray/probe_scheduler.go` in libXray). Such a check dials one address instead of racing several.
+  The name of a server is resolved with the DNS of its flow. Test:
+  `transport/internet/flow_dns_test.go`.
 
 ## TLS, REALITY and uTLS
 
@@ -670,7 +705,8 @@ code does the same, so nothing of them is left to carry over:
   bounded number per resolver), and only from the resolver's address. Decoded answers are capped at
   the buffer. `Close` cancels a blocked send or a UDP redial and joins the goroutines. Test:
   `transport/internet/finalmask/xdns/{pending,ownership}_test.go`.
-- `transport/internet/finalmask/xdns/{limits,client,resolver,resolver_udp,resolver_tcp,resolver_doh}.go`,
+-
+  `transport/internet/finalmask/xdns/{limits,client,resolver,resolver_udp,resolver_tcp,resolver_doh}.go`,
   `transport/internet/finalmask/finalmask.go`: every question is paced under an account of the whole
   process: rate, burst, unanswered questions and clients. A question takes its turn inside
   `Resolver.Send` right before it leaves (after a UDP redial, at a free TCP or DoH worker), and the
@@ -687,7 +723,8 @@ code does the same, so nothing of them is left to carry over:
   fixtures of libXray allow for closing mKCP clients while the default query limits hold, and
   `Vendor/libXray/xray/xdns_limits_test.go` checks the defaults on phones and desktops. Test:
   `transport/internet/finalmask/xdns/provider_test.go`.
-- `transport/internet/finalmask/xdns/{counters,client,pending,resp,config,resolver_tcp,resolver_doh}.go`,
+-
+  `transport/internet/finalmask/xdns/{counters,client,pending,resp,config,resolver_tcp,resolver_doh}.go`,
   `transport/internet/memory_settings.go`, `app/proxyman/outbound/handler.go`: XDNS counts for each
   outbound handler what became of its questions and replies, each once: refused, delayed, written,
   handed to a worker, failed, unsent and expired questions, valid answers, empty ones too, and the
@@ -954,6 +991,8 @@ code does the same, so nothing of them is left to carry over:
   because an inbound gets this server as its dispatcher.
 - `common/mux/reader.go`, `common/xudp/xudp.go`: a large UDP frame is read whole, while frames for
   the server stay within the 8 KiB that standard servers accept. Test: `common/mux/reader_test.go`.
+- `common/mux/client.go`: connections of different owners and checks never share a carrier. Test:
+  `common/mux/client_pinned_test.go`.
 
 ## Buffers, pipes and helpers
 

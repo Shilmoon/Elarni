@@ -1,4 +1,5 @@
 //! Server identity of the same configurations consumed by the compiler.
+use serde::Serialize;
 use serde_json::{Value, json};
 
 /// Display metadata is not server identity, nor are the top-level profile keys the compiler
@@ -23,7 +24,9 @@ pub fn node_identity(config: Value) -> Value {
     }
     if let Some(groups) = config.get_mut("elarniGroups").and_then(Value::as_array_mut) {
         for group in groups {
-            if let Some(group) = group.as_object_mut() {
+            if let Some(group) = group.as_object_mut()
+                && group.get("type").and_then(Value::as_str) == Some("select")
+            {
                 group.remove("selected");
             }
         }
@@ -51,6 +54,266 @@ pub fn stable_node_identity(config: Value) -> Value {
     let mut config = node_identity(config);
     forget_rotated_reality(&mut config);
     config
+}
+
+/// Effective server identity for policy digests: like [`node_identity`], but preserves static
+/// `elarniGroups[].selected` choices so a selection-only endpoint/credential switch changes both
+/// policy identity digests while legacy [`node_identity`] / [`stable_node_identity`] keep their
+/// exact pairing semantics for `subscription::merge`.
+fn effective_node_identity(config: Value) -> Value {
+    let mut config = identity(config);
+    if config.get("protocol").is_some() {
+        config = json!({"outbounds": [config]});
+    }
+    if config.as_object().is_some_and(|root| root.len() == 1)
+        && let Some(members) = config.get_mut("outbounds").and_then(Value::as_array_mut)
+        && members.len() == 1
+        && let Some(member) = members[0].as_object_mut()
+    {
+        for field in ["tag", "name", "remarks"] {
+            member.remove(field);
+        }
+    }
+    config
+}
+
+/// Secret-free lowercase hex SHA-256 digest of canonical effective server identity (including
+/// static `elarniGroups[].selected` choices).
+pub fn node_identity_digest(config: &Value) -> String {
+    sha256_hex(
+        effective_node_identity(config.clone())
+            .to_string()
+            .as_bytes(),
+    )
+}
+
+/// Secret-free lowercase hex SHA-256 digest of canonical effective stable server identity
+/// (excluding rotated REALITY fields, while still incorporating static `elarniGroups[].selected`).
+pub fn stable_node_identity_digest(config: &Value) -> String {
+    let mut effective = effective_node_identity(config.clone());
+    forget_rotated_reality(&mut effective);
+    sha256_hex(effective.to_string().as_bytes())
+}
+
+/// What the routing policy needs to know about a server, none of it secret: whether a rule may name
+/// it, and the digests that recognize it after a refresh.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyNodeFacts {
+    pub eligibility: crate::policy::NodeEligibility,
+    pub identity_digest: String,
+    pub stable_identity_digest: String,
+}
+
+pub fn policy_node_facts(format: &str, config: &Value) -> PolicyNodeFacts {
+    PolicyNodeFacts {
+        eligibility: match crate::subscription::normalized_format(format) {
+            "xrayProfile" => crate::compiler::policy_target_eligibility(config),
+            _ => crate::policy::NodeEligibility::Ineligible,
+        },
+        identity_digest: node_identity_digest(config),
+        stable_identity_digest: stable_node_identity_digest(config),
+    }
+}
+
+/// Whether `digest` is a valid 64-character lowercase hexadecimal SHA-256 digest.
+pub fn is_valid_identity_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+const SHA256_INIT: [u32; 8] = [
+    0x6a09_e667,
+    0xbb67_ae85,
+    0x3c6e_f372,
+    0xa54f_f53a,
+    0x510e_527f,
+    0x9b05_688c,
+    0x1f83_d9ab,
+    0x5be0_cd19,
+];
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+/// Streaming FIPS 180-4 SHA-256 hasher reusing the crate's pure-Rust compression function.
+pub(crate) struct Sha256Hasher {
+    state: [u32; 8],
+    pending: [u8; 64],
+    pending_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256Hasher {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: SHA256_INIT,
+            pending: [0u8; 64],
+            pending_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    pub(crate) fn update(&mut self, mut bytes: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(bytes.len() as u64);
+        if self.pending_len > 0 {
+            let take = (64 - self.pending_len).min(bytes.len());
+            self.pending[self.pending_len..self.pending_len + take].copy_from_slice(&bytes[..take]);
+            self.pending_len += take;
+            bytes = &bytes[take..];
+            if self.pending_len == 64 {
+                compress_sha256(&mut self.state, &self.pending);
+                self.pending_len = 0;
+            }
+        }
+        let (blocks, rem) = bytes.as_chunks::<64>();
+        for block in blocks {
+            compress_sha256(&mut self.state, block);
+        }
+        if !rem.is_empty() {
+            self.pending[..rem.len()].copy_from_slice(rem);
+            self.pending_len = rem.len();
+        }
+    }
+
+    pub(crate) fn finish_bytes(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        let mut tail = [0u8; 128];
+        tail[..self.pending_len].copy_from_slice(&self.pending[..self.pending_len]);
+        tail[self.pending_len] = 0x80;
+        let total = if self.pending_len < 56 { 64 } else { 128 };
+        tail[total - 8..total].copy_from_slice(&bit_len.to_be_bytes());
+        for block in tail[..total].as_chunks::<64>().0 {
+            compress_sha256(&mut self.state, block);
+        }
+        let mut digest = [0u8; 32];
+        for (chunk, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *chunk = word.to_be_bytes();
+        }
+        digest
+    }
+
+    pub(crate) fn finish_hex(self) -> String {
+        let digest = self.finish_bytes();
+        let mut out = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+}
+
+/// FIPS 180-4 SHA-256 returning a 64-character lowercase hex digest.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(bytes);
+    hasher.finish_hex()
+}
+
+fn compress_sha256(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+        w[i] = u32::from_be_bytes(*word);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+    for (slot, delta) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        *slot = slot.wrapping_add(delta);
+    }
 }
 
 fn forget_rotated_reality(value: &mut Value) {
@@ -372,6 +635,130 @@ mod tests {
         assert_eq!(
             node_identity(named("Server A")),
             node_identity(json!({"outbounds":[named("Server A")]}))
+        );
+    }
+
+    #[test]
+    fn sha256_matches_fips_180_4_test_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            sha256_hex("a".repeat(64).as_bytes()),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        );
+    }
+
+    #[test]
+    fn identity_digests_are_secret_free_and_follow_canonical_identity_rules() {
+        let server = |remarks: &str, short_id: &str, secret: &str| {
+            json!({
+                "remarks": remarks,
+                "outbounds": [{
+                    "tag": "proxy",
+                    "protocol": "vless",
+                    "settings": {"vnext": [{
+                        "address": "edge.example.invalid",
+                        "port": 443,
+                        "users": [{"id": secret, "encryption": "none"}]
+                    }]},
+                    "streamSettings": {
+                        "network": "tcp",
+                        "security": "reality",
+                        "realitySettings": {
+                            "serverName": "cdn.example.invalid",
+                            "publicKey": "pub-key-1",
+                            "shortId": short_id,
+                            "fingerprint": "chrome"
+                        }
+                    }
+                }]
+            })
+        };
+        let base = server("DE 1", "0a1b", "secret-uuid-sentinel");
+        let renamed = server("DE Renamed", "0a1b", "secret-uuid-sentinel");
+        let rotated = server("DE Rotated", "c2d3", "secret-uuid-sentinel");
+        let changed = server("DE 1", "0a1b", "other-uuid-sentinel");
+
+        let d_base = node_identity_digest(&base);
+        let s_base = stable_node_identity_digest(&base);
+        assert!(is_valid_identity_digest(&d_base));
+        assert!(is_valid_identity_digest(&s_base));
+        assert!(!d_base.contains("secret-uuid-sentinel"));
+        assert!(!d_base.contains("edge.example.invalid"));
+        assert!(!s_base.contains("secret-uuid-sentinel"));
+
+        assert_eq!(d_base, node_identity_digest(&renamed));
+        assert_eq!(s_base, stable_node_identity_digest(&renamed));
+        assert_ne!(d_base, node_identity_digest(&rotated));
+        assert_eq!(s_base, stable_node_identity_digest(&rotated));
+        assert_ne!(d_base, node_identity_digest(&changed));
+        assert_ne!(s_base, stable_node_identity_digest(&changed));
+
+        assert!(!is_valid_identity_digest("short"));
+        assert!(!is_valid_identity_digest(&d_base.to_uppercase()));
+        assert!(!is_valid_identity_digest(&format!("{}z", &d_base[..63])));
+    }
+
+    #[test]
+    fn policy_identity_digests_incorporate_static_group_selections_while_preserving_legacy_identity()
+     {
+        let grouped = |remarks: &str, selected: &str, short_id: &str| {
+            json!({
+                "remarks": remarks,
+                "elarniGroups": [{"name": "auto", "type": "select", "options": ["a", "b"], "selected": selected}],
+                "outbounds": [
+                    {"tag": "auto", "protocol": "blackhole"},
+                    {"tag": "a", "protocol": "vless",
+                     "settings": {"vnext": [{"address": "a.example.invalid", "port": 443, "users": [{"id": "u-a", "encryption": "none"}]}]},
+                     "streamSettings": {"network": "tcp", "security": "reality",
+                         "realitySettings": {"serverName": "s1.example", "publicKey": "pk-a", "shortId": short_id, "fingerprint": "chrome"}}},
+                    {"tag": "b", "protocol": "vless",
+                     "settings": {"vnext": [{"address": "b.example.invalid", "port": 443, "users": [{"id": "u-b", "encryption": "none"}]}]},
+                     "streamSettings": {"network": "tcp", "security": "tls"}}
+                ]
+            })
+        };
+        let sel_a = grouped("Auto", "a", "0a1b");
+        let sel_a_renamed = grouped("Auto Renamed", "a", "0a1b");
+        let sel_a_rotated = grouped("Auto", "a", "c2d3");
+        let sel_b = grouped("Auto", "b", "0a1b");
+
+        // Legacy pairing identities still strip elarniGroups[].selected.
+        assert_eq!(node_identity(sel_a.clone()), node_identity(sel_b.clone()));
+        assert_eq!(
+            stable_node_identity(sel_a.clone()),
+            stable_node_identity(sel_b.clone())
+        );
+
+        // Policy identity digests incorporate static group selections so selection-only endpoint
+        // switches alter both exact and stable digests.
+        assert_ne!(node_identity_digest(&sel_a), node_identity_digest(&sel_b));
+        assert_ne!(
+            stable_node_identity_digest(&sel_a),
+            stable_node_identity_digest(&sel_b)
+        );
+        // Remarks still do not affect digests; REALITY rotation with unchanged selection keeps stable digest.
+        assert_eq!(
+            node_identity_digest(&sel_a),
+            node_identity_digest(&sel_a_renamed)
+        );
+        assert_ne!(
+            node_identity_digest(&sel_a),
+            node_identity_digest(&sel_a_rotated)
+        );
+        assert_eq!(
+            stable_node_identity_digest(&sel_a),
+            stable_node_identity_digest(&sel_a_rotated)
         );
     }
 }

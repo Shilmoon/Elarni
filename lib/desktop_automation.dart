@@ -3,6 +3,7 @@ import 'dart:io' show File, Platform;
 import 'dart:math';
 import 'desktop_catalog.dart';
 import 'domain_ffi.dart';
+import 'routing_policy.dart';
 import 'tunnel_channel.dart';
 
 /// Test-only override for [defaultRecoveryDomain], and for DesktopProxy's
@@ -221,19 +222,74 @@ final class DesktopAutomation {
           '',
   ];
 
+  static CatalogMap _routeModelForGeodata(CatalogMap route) {
+    final model = catalogMap(route['routeModel'] ?? const <String, Object?>{});
+    if (route['policy'] is! Map) return model;
+    final policy = RoutingPolicy.fromMap(catalogMap(route['policy']));
+    final extraRules = <CatalogMap>[];
+    for (final rule in policy.rules) {
+      if (rule.kind != 'custom') continue;
+      final kind = rule.target?.kind;
+      final action = (kind == 'direct' || kind == 'block') ? kind! : 'proxy';
+      if (rule.domains.isNotEmpty || rule.ips.isNotEmpty) {
+        extraRules.add({
+          'action': action,
+          if (rule.domains.isNotEmpty) 'domains': rule.domains,
+          if (rule.ips.isNotEmpty) 'ips': rule.ips,
+        });
+      }
+    }
+    if (extraRules.isEmpty) return model;
+    return {
+      ...model,
+      'rules': [...catalogList(model['rules']), ...extraRules],
+    };
+  }
+
   static List<Object?> _assignedServers(
     DesktopCatalog catalog,
-    Object? routeId,
+    CatalogMap route,
   ) {
+    final routeId = route['id'];
+    final servers = <Object?>[];
+    final seen = <String>{};
     final assignments = catalog.data['assignments'];
-    if (assignments is! Map) return const [];
-    return [
-      for (final source in catalog.sources)
-        if (assignments[source['id']] == routeId)
-          for (final node in catalogList(source['nodes']))
-            if (node['format'] == 'xrayProfile' && node['config'] != null)
-              node['config'],
-    ];
+    if (assignments is Map) {
+      for (final source in catalog.sources) {
+        if (assignments[source['id']] == routeId) {
+          for (final node in catalogList(source['nodes'])) {
+            if (node['format'] == 'xrayProfile' && node['config'] != null) {
+              final key = '${source['id']}:${node['id']}';
+              if (seen.add(key)) servers.add(node['config']);
+            }
+          }
+        }
+      }
+    }
+    if (route['policy'] is Map) {
+      final policy = RoutingPolicy.fromMap(catalogMap(route['policy']));
+      final refServers = <ServerRef>{...policy.referencedServers};
+      final groupById = {
+        for (final g in catalog.policyGroups) g['id'] as String: g,
+      };
+      for (final gid in policy.referencedGroups) {
+        final g = groupById[gid];
+        if (g == null) continue;
+        for (final m in catalogList(g['members'])) {
+          if (m['server'] is Map) {
+            refServers.add(ServerRef.fromMap(catalogMap(m['server'])));
+          }
+        }
+      }
+      for (final srv in refServers) {
+        final found = catalog.findServer(srv);
+        if (found != null && found.node['config'] != null) {
+          final key = '${srv.subscriptionId}:${srv.nodeId}';
+          if (seen.add(key)) servers.add(found.node['config']);
+        }
+      }
+    }
+    return servers;
   }
 
   /// Builds the v1 `geodataRequirements` domain payload for [route].
@@ -246,10 +302,8 @@ final class DesktopAutomation {
     final withRelated = includeRelated && enabled;
     final links = withRelated ? jsonEncode(geofileLinks(route)) : null;
     return {
-      'routeModel': catalogMap(route['routeModel'] ?? const <String, Object?>{}),
-      'servers': enabled
-          ? _assignedServers(catalog, route['id'])
-          : const <Object?>[],
+      'routeModel': _routeModelForGeodata(route),
+      'servers': enabled ? _assignedServers(catalog, route) : const <Object?>[],
       'relatedProfiles': withRelated
           ? [
               for (final other in catalog.routes)
@@ -257,10 +311,8 @@ final class DesktopAutomation {
                     other['id'] != route['id'] &&
                     jsonEncode(geofileLinks(other)) == links)
                   {
-                    'routeModel': catalogMap(
-                      other['routeModel'] ?? const <String, Object?>{},
-                    ),
-                    'servers': _assignedServers(catalog, other['id']),
+                    'routeModel': _routeModelForGeodata(other),
+                    'servers': _assignedServers(catalog, other),
                   },
             ]
           : const <CatalogMap>[],
@@ -348,8 +400,12 @@ final class DesktopAutomation {
     for (final id in ids.whereType<String>()) {
       final server = runnable[id];
       if (id == selected || server == null) continue;
+      // Its own start would be refused.
+      if (server.route case final route? when listsMissing(route)) continue;
       final weight =
-          size(server.node['config']) + size(server.route?['routeModel']);
+          size(server.node['config']) +
+          size(server.route?['routeModel']) +
+          size(server.route?['policy']);
       if (weight > left) continue;
       left -= weight;
       backups.add(id);
@@ -442,6 +498,31 @@ final class DesktopAutomation {
     return result;
   }
 
+  /// Whether a managed list of the policy of [route] was never downloaded.
+  static bool listsMissing(CatalogMap route) {
+    if (route['policy'] is! Map) return false;
+    final lists = catalogMap(route['lists'] ?? const <String, Object?>{});
+    return catalogList(
+      catalogMap(route['profile'])['ManagedSources'],
+    ).any((source) => !lists.containsKey(source['id']));
+  }
+
+  /// The routing profiles with a policy that are on for [backups], each once.
+  static List<CatalogMap> backupPolicies(
+    DesktopCatalog catalog,
+    List<String> backups,
+  ) {
+    if (backups.isEmpty) return const [];
+    final runnable = _coreRunnable(catalog);
+    return [
+      ...{
+        for (final id in backups)
+          if (runnable[id]?.route case final route? when route['policy'] is Map)
+            route['id']: route,
+      }.values,
+    ];
+  }
+
   /// What the compiler is given of each of [backups], its request's
   /// "failoverCandidates": the server, and what its own start would compile
   /// it under, the routing profile that is on for it and its IP preference.
@@ -456,15 +537,21 @@ final class DesktopAutomation {
   /// held files keep its lists (DesktopProxy._assetSelectors), with an empty
   /// one for a list the link's file lacked, where a rule matches nothing and a
   /// negated one everything.
+  ///
+  /// [own] is the profile that is on for the tunnel's own server, which is no
+  /// longer the selected one once the core moved to a backup. [routesV2] are
+  /// the rules of [own] and of the profiles with a policy, by profile, when
+  /// any has one.
   static List<CatalogMap> coreCandidates(
     DesktopCatalog catalog,
-    List<String> backups,
-  ) {
+    List<String> backups, {
+    required CatalogMap? own,
+    Map<Object?, Object?> routesV2 = const {},
+  }) {
     final runnable = _coreRunnable(catalog);
     final inherited = TunnelSettings.fromMap(
       catalogMap(catalog.data['settings'] ?? const <String, Object?>{}),
     ).profilePreferredIP;
-    final own = runnable[catalog.selected]?.route;
     final held = jsonEncode(geofileLinks(own));
     final ownDigests = geofileDigests(own);
     Set<Object?> empty(CatalogMap? route) => {
@@ -507,7 +594,12 @@ final class DesktopAutomation {
         ))
           {
             'server': node['config'],
-            'routes': route?['routeModel'],
+            if (routesV2.isNotEmpty && route?['id'] == own?['id'])
+              'sameRoutes': true
+            else if (routesV2[route?['id']] case final rules?)
+              'routesV2': rules
+            else if (route?['routeModel'] case final model?)
+              'routes': model,
             if (node['ipPreference'] ?? inherited case final String preference
                 when preference != 'inherit')
               'preferredIp': preference,

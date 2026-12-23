@@ -95,6 +95,13 @@ type Balancer struct {
 
 // PickOutbound picks the tag of a outbound
 func (b *Balancer) PickOutbound() (string, error) {
+	return b.pickWithOverride(b.override.Get())
+}
+
+// pickWithOverride picks an outbound using overrideTag instead of reading b.override mutably
+// (Elarni: pinned snapshots capture non-policy balancer overrides at publication time so later
+// Select or SetOverrideTarget calls cannot mutate an already-pinned flow).
+func (b *Balancer) pickWithOverride(overrideTag string) (string, error) {
 	candidates, err := b.SelectOutbounds()
 	if err != nil {
 		if b.fallbackTag != "" {
@@ -103,10 +110,8 @@ func (b *Balancer) PickOutbound() (string, error) {
 		}
 		return "", err
 	}
-	var tag string
-	if o := b.override.Get(); o != "" {
-		tag = o
-	} else {
+	tag := overrideTag
+	if tag == "" {
 		tag = b.strategy.PickOutbound(candidates)
 	}
 	if tag == "" {
@@ -156,22 +161,48 @@ func (r *Router) SetOverrideTarget(tag, target string) error {
 	// Elarni: a reload of the rules copies each balancer's override into the balancer that takes
 	// its place. A change made meanwhile would go to the one on its way out, and be lost.
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	// Elarni: managed policy balancers are updated through policy selection APIs only, so legacy
+	// balancer overrides cannot mutate policy state or advance global recoverySequence.
+	st := r.loadState()
+	chosen := st.current
+	if chosen != nil && chosen.isManagedPolicy(tag) {
+		r.mu.Unlock()
+		return errors.New("balancer ", tag, " is managed by policy selection")
+	}
 	// Elarni: of the rule set in use, and the decisions that begin from now read the target with
 	// their rules and their DNS, in one step (rule_sets.go).
-	chosen := r.current.Load()
-	if b, ok := r.balancersOf(r.inUse())[tag]; ok {
+	activeSet := r.inUse()
+	if b, ok := r.balancersOf(activeSet)[tag]; ok {
 		b.override.Put(target)
-		if chosen == nil || chosen.balancer == tag {
-			r.publish(r.inUse(), tag, target)
+		var eff publishEffect
+		if chosen == nil || chosen.balancer == "" || chosen.balancer == tag {
+			eff = r.publish(activeSet, tag, target)
+		} else {
+			r.refreshOverridesLocked()
+		}
+		r.mu.Unlock()
+		if eff.pathMover != nil {
+			eff.pathMover.PathMoved()
 		}
 		return nil
 	}
+	r.mu.Unlock()
 	return errors.New("cannot find tag")
 }
 
 // GetOverrideTarget implements routing.BalancerOverrider
 func (r *Router) GetOverrideTarget(tag string) (string, error) {
+	if chosen := r.loadState().current; chosen != nil {
+		if choice, ok := chosen.policies[tag]; ok {
+			if r.policyChoiceLive(choice) {
+				return choice.member, nil
+			}
+			return choice.blockTag, nil
+		}
+		if blockTag, ok := chosen.invalidated[tag]; ok {
+			return blockTag, nil
+		}
+	}
 	if b, ok := r.balancersOf(r.inUse())[tag]; ok {
 		return b.override.Get(), nil
 	}

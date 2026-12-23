@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import NetworkExtension
 
@@ -32,6 +33,20 @@ protocol XrayCore: AnyObject, Sendable {
   /// Lists the listed apps' connections that were open before the tunnel started and still run
   /// outside it, for the connections view; macOS lets no program reset another's connections.
   func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async
+  /// Closed policy capability vector supported by the running core.
+  func policyCapabilities() async throws -> ProviderPolicyCapabilities
+  /// Runs `readPolicyGroups`, `selectPolicyMember` or `checkPolicyGroup` in the core, which checks the whole payload,
+  /// and gives the live status of its policy groups.
+  func runPolicyCommand(_ method: String, payload: Data) async throws -> ProviderPolicySnapshot
+  /// Atomically replaces routing rules and PolicyManifest on the running core without restarting Xray.
+  func reloadRoutingWithPolicy(
+    configJSON: String,
+    policyManifest: Data,
+    session: String,
+    expectedRevision: UInt64
+  ) async throws -> ProviderPolicySnapshot
+  /// Recent routing decisions with dispatch-time pinned policy revision and slot indices (JSON UTF-8).
+  func readConnections(epoch: Int64, after: UInt64) async throws -> Data
   #if DEBUG
   func injectExit()
   #endif
@@ -43,11 +58,76 @@ enum CoreRunningState: Equatable, Sendable {
   case unknown
 }
 
+enum ProviderPolicyError: Error, Equatable, Sendable {
+  case code(String)
+
+  var errorCode: String {
+    switch self {
+    case .code(let value): value
+    }
+  }
+}
+
+struct ProviderPolicyCapabilities: Codable, Equatable, Sendable {
+  let manifest: Int
+  let selection: Int
+  let reload: Int
+  let dns: Int
+  let clashGroupImport: Int
+}
+
+struct ProviderPolicyMemberSnapshot: Codable, Equatable, Sendable {
+  let slot: Int
+  let state: String
+  let reason: String?
+  let latencyMs: Int64?
+  let sampleAgeMs: Int64?
+}
+
+struct ProviderPolicyGroupSnapshot: Codable, Equatable, Sendable {
+  let slot: Int
+  let generation: UInt64
+  let strategy: String
+  let state: String
+  let active: Int?
+  let reason: String?
+  let members: [ProviderPolicyMemberSnapshot]
+}
+
+/// The core's live status of its policy groups; the app checks it against the groups it installed.
+struct ProviderPolicySnapshot: Codable, Equatable, Sendable {
+  let session: String
+  let revision: UInt64
+  let policySequence: UInt64
+  let groups: [ProviderPolicyGroupSnapshot]
+}
+
 extension XrayCore {
   func isRunning() async -> Bool { await runningState() == .running }
   var checkRoute: CoreCheckRoute { .routing }
   func clearPreparedCache() {}
+  func restoreFailover(_ outbounds: [Data], token: String) async throws {}
   func moveOpenedConnections() async { await moveOpenedConnections(shouldRun: { true }) }
+  func policyCapabilities() async throws -> ProviderPolicyCapabilities {
+    throw ProviderPolicyError.code("policy_runtime_unsupported")
+  }
+  func readPolicyGroups() async throws -> ProviderPolicySnapshot {
+    try await runPolicyCommand("readPolicyGroups", payload: Data("{}".utf8))
+  }
+  func runPolicyCommand(_ method: String, payload: Data) async throws -> ProviderPolicySnapshot {
+    throw ProviderPolicyError.code("policy_runtime_unsupported")
+  }
+  func reloadRoutingWithPolicy(
+    configJSON: String,
+    policyManifest: Data,
+    session: String,
+    expectedRevision: UInt64
+  ) async throws -> ProviderPolicySnapshot {
+    throw ProviderPolicyError.code("restart_needed")
+  }
+  func readConnections(epoch: Int64, after: UInt64) async throws -> Data {
+    Data("{}".utf8)
+  }
 }
 
 /// Serializes `moveOpenedConnections` passes and binds each queued pass to a monotonic core
@@ -296,10 +376,115 @@ final class ProviderMonitorWake: @unchecked Sendable {
   }
 }
 
+/// Per-path preparation outcome emitted by `prepareConfig` (Plan §2.2 F2/F3).
+struct EndpointPreparationOutcome: Codable, Equatable, Sendable {
+  struct MemberSlot: Codable, Equatable, Sendable {
+    let group: UInt32
+    let member: UInt32
+  }
+
+  let addressPath: String
+  let outboundTag: String
+  let host: String
+  let port: UInt16
+  let physical: Bool
+  let ownerKind: String
+  let groupSlots: [UInt32]
+  let memberSlots: [MemberSlot]
+  let status: String
+  let reason: String?
+  let resolvedAddress: String?
+  let pinned: Bool
+  let domainStrategy: String
+  let staticAddresses: [String]?
+
+  init(
+    addressPath: String, outboundTag: String, host: String, port: UInt16, physical: Bool,
+    ownerKind: String, groupSlots: [UInt32], memberSlots: [MemberSlot], status: String,
+    reason: String?, resolvedAddress: String?, pinned: Bool, domainStrategy: String,
+    staticAddresses: [String]?
+  ) {
+    self.addressPath = addressPath
+    self.outboundTag = outboundTag
+    self.host = host
+    self.port = port
+    self.physical = physical
+    self.ownerKind = ownerKind
+    self.groupSlots = groupSlots
+    self.memberSlots = memberSlots
+    self.status = status
+    self.reason = reason
+    self.resolvedAddress = resolvedAddress
+    self.pinned = pinned
+    self.domainStrategy = domainStrategy
+    self.staticAddresses = staticAddresses
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    addressPath = try c.decode(String.self, forKey: .addressPath)
+    outboundTag = try c.decodeIfPresent(String.self, forKey: .outboundTag) ?? ""
+    host = try c.decode(String.self, forKey: .host)
+    port = try c.decode(UInt16.self, forKey: .port)
+    physical = try c.decode(Bool.self, forKey: .physical)
+    ownerKind = try c.decode(String.self, forKey: .ownerKind)
+    groupSlots = try c.decodeIfPresent([UInt32].self, forKey: .groupSlots) ?? []
+    memberSlots = try c.decodeIfPresent([MemberSlot].self, forKey: .memberSlots) ?? []
+    status = try c.decode(String.self, forKey: .status)
+    reason = try c.decodeIfPresent(String.self, forKey: .reason)
+    resolvedAddress = try c.decodeIfPresent(String.self, forKey: .resolvedAddress)
+    pinned = try c.decode(Bool.self, forKey: .pinned)
+    domainStrategy = try c.decode(String.self, forKey: .domainStrategy)
+    staticAddresses = try c.decodeIfPresent([String].self, forKey: .staticAddresses)
+  }
+}
+
+/// F2 responsibility-based readiness summary emitted by `prepareConfig`.
+struct PreparationReadiness: Codable, Equatable, Sendable {
+  let requiresDefaultProxy: Bool
+  let defaultReady: Bool
+  let primaryUsable: Bool
+  let recoveryRequired: Bool
+  let usableRecoveryTags: [String]
+  let selectedRecoveryTag: String?
+  let explicitDirectFallback: Bool
+  let preparedPolicyGroups: Int
+  let totalPolicyGroups: Int
+
+  init(
+    requiresDefaultProxy: Bool, defaultReady: Bool, primaryUsable: Bool, recoveryRequired: Bool,
+    usableRecoveryTags: [String], selectedRecoveryTag: String?, explicitDirectFallback: Bool,
+    preparedPolicyGroups: Int, totalPolicyGroups: Int
+  ) {
+    self.requiresDefaultProxy = requiresDefaultProxy
+    self.defaultReady = defaultReady
+    self.primaryUsable = primaryUsable
+    self.recoveryRequired = recoveryRequired
+    self.usableRecoveryTags = usableRecoveryTags
+    self.selectedRecoveryTag = selectedRecoveryTag
+    self.explicitDirectFallback = explicitDirectFallback
+    self.preparedPolicyGroups = preparedPolicyGroups
+    self.totalPolicyGroups = totalPolicyGroups
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    requiresDefaultProxy = try c.decode(Bool.self, forKey: .requiresDefaultProxy)
+    defaultReady = try c.decode(Bool.self, forKey: .defaultReady)
+    primaryUsable = try c.decode(Bool.self, forKey: .primaryUsable)
+    recoveryRequired = try c.decode(Bool.self, forKey: .recoveryRequired)
+    usableRecoveryTags = try c.decodeIfPresent([String].self, forKey: .usableRecoveryTags) ?? []
+    selectedRecoveryTag = try c.decodeIfPresent(String.self, forKey: .selectedRecoveryTag)
+    explicitDirectFallback = try c.decode(Bool.self, forKey: .explicitDirectFallback)
+    preparedPolicyGroups = try c.decode(Int.self, forKey: .preparedPolicyGroups)
+    totalPolicyGroups = try c.decode(Int.self, forKey: .totalPolicyGroups)
+  }
+}
+
 struct PreparedXray: Sendable {
-  let config: String
-  let addresses: [String]
-  let memoryLimitBytes: Int
+  var config: String
+  var addresses: [String]
+  var memoryLimitBytes: Int
   /// Digest of everything that produced `config`; equal digests mean an equal configuration.
   var source: Data? = nil
   /// What the core that runs `config` changes servers by; nil when it has one server.
@@ -313,6 +498,18 @@ struct PreparedXray: Sendable {
   var addressesByTag: [String: Set<String>] = [:]
   /// Standby outbounds in a provider group. Ordinary recovery can adopt a new entry without recompiling.
   var standbyTags: Set<String> = []
+  /// Closed v1 `PolicyManifest` JSON paired with `config` for v2 policy sessions.
+  var policyManifest: Data? = nil
+  /// Secret-free per-member preparation digest from `prepareConfig` (F2/F3).
+  var preparationDigest: String? = nil
+  /// F2 responsibility-based readiness report from `prepareConfig`.
+  var readiness: PreparationReadiness? = nil
+  /// Per-endpoint preparation outcomes (resolved address, prepared/failed state, owner role).
+  var pathOutcomes: [EndpointPreparationOutcome] = []
+  /// Failed optional endpoint `addressPath`s eligible for F3 stable-network retry.
+  var retryableOptionalPaths: [String] = []
+
+  var hasRetryableOptionalEndpoints: Bool { !retryableOptionalPaths.isEmpty }
 
   /// Whether this core runs `plan`'s provider group: the plan asks for a reserve and the selector runs. A group the core
   /// cannot hold whole is one too, though its reserve is left out (`failover.reserve` empty: no metered server).
@@ -339,6 +536,24 @@ struct PreparedXray: Sendable {
     return addresses.filter { needed.contains($0) || !standby.contains($0) }
   }
 
+  /// Compares two v1 `PolicyManifest` JSON blobs while ignoring `"configDigest"`, so `refreshPath`
+  /// can take the in-place `restoreMissing` fast path when only missing reserve-group outbounds changed.
+  static func samePolicyManifestIgnoringConfigDigest(_ lhs: Data?, _ rhs: Data?) -> Bool {
+    if lhs == rhs { return true }
+    guard let lhs, let rhs,
+          var left = (try? JSONSerialization.jsonObject(with: lhs)) as? [String: Any],
+          var right = (try? JSONSerialization.jsonObject(with: rhs)) as? [String: Any] else {
+      return false
+    }
+    left.removeValue(forKey: "configDigest")
+    right.removeValue(forKey: "configDigest")
+    guard let leftData = try? JSONSerialization.data(withJSONObject: left, options: [.sortedKeys]),
+          let rightData = try? JSONSerialization.data(withJSONObject: right, options: [.sortedKeys]) else {
+      return false
+    }
+    return leftData == rightData
+  }
+
   /// This core once it took `tags` back (PreparedFailover.restoring) with the addresses `next` found for them, running
   /// `config`. Whose address each is stays known, for the routes of the next change.
   func restoring(_ tags: [String], config: String, from next: PreparedXray) -> PreparedXray {
@@ -350,52 +565,96 @@ struct PreparedXray: Sendable {
       byTag[tag] = next.addressesByTag[tag]
     }
     for owned in byTag.values { updated.formUnion(owned) }
+    let restoredTags = Set(tags)
+    let updatedManifest: Data? = policyManifest.map { manifestData in
+      guard var object = (try? JSONSerialization.jsonObject(with: manifestData)) as? [String: Any] else {
+        return manifestData
+      }
+      object["configDigest"] = SHA256.hash(data: Data(config.utf8)).map { String(format: "%02x", $0) }.joined()
+      return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? manifestData
+    }
+    var restoredPaths = Set<String>()
+    for outcome in pathOutcomes where restoredTags.contains(outcome.outboundTag) {
+      restoredPaths.insert(outcome.addressPath)
+    }
+    for outcome in next.pathOutcomes where restoredTags.contains(outcome.outboundTag) {
+      restoredPaths.insert(outcome.addressPath)
+    }
+    if !retryableOptionalPaths.isEmpty,
+       let data = config.data(using: .utf8),
+       let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+       let outbounds = object["outbounds"] as? [Any] {
+      for path in retryableOptionalPaths {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        if parts.count > 2, parts[0].isEmpty, parts[1] == "outbounds",
+           let index = Int(parts[2]), outbounds.indices.contains(index),
+           let tag = (outbounds[index] as? [String: Any])?["tag"] as? String,
+           restoredTags.contains(tag) {
+          restoredPaths.insert(path)
+        }
+      }
+    }
+    let updatedRetryable = retryableOptionalPaths.filter { !restoredPaths.contains($0) }
+    var updatedOutcomes = pathOutcomes
+    if !restoredTags.isEmpty, !next.pathOutcomes.isEmpty {
+      let nextByPath = Dictionary(
+        next.pathOutcomes.filter { restoredTags.contains($0.outboundTag) }.map { ($0.addressPath, $0) },
+        uniquingKeysWith: { _, latest in latest }
+      )
+      updatedOutcomes = pathOutcomes.map { outcome in
+        if restoredTags.contains(outcome.outboundTag), let replacement = nextByPath[outcome.addressPath] {
+          return replacement
+        }
+        return outcome
+      }
+    }
+    let nextFailover = failover?.restored(tags)
+    let updatedPreparationDigest: String?
+    let updatedReadiness: PreparationReadiness?
+    if restoredTags.isEmpty {
+      updatedPreparationDigest = preparationDigest
+      updatedReadiness = readiness
+    } else if nextFailover?.missing == next.failover?.missing,
+              byTag == next.addressesByTag,
+              updatedOutcomes == next.pathOutcomes,
+              updatedRetryable.sorted() == next.retryableOptionalPaths.sorted() {
+      updatedPreparationDigest = next.preparationDigest
+      updatedReadiness = next.readiness ?? readiness
+    } else {
+      updatedPreparationDigest = nil
+      updatedReadiness = readiness
+    }
     return PreparedXray(config: config, addresses: updated.sorted(),
-                        memoryLimitBytes: memoryLimitBytes, failover: failover?.restored(tags),
-                        perAppTargetUnresolved: perAppTargetUnresolved, checkRoute: checkRoute,
-                        resolversOnly: resolversOnly, addressesByTag: byTag, standbyTags: standbyTags)
+                        memoryLimitBytes: memoryLimitBytes, failover: nextFailover,
+                        perAppTargetUnresolved: perAppTargetUnresolved, checkRoute: checkRoute, resolversOnly: resolversOnly,
+                        addressesByTag: byTag, standbyTags: standbyTags,
+                        policyManifest: updatedManifest, preparationDigest: updatedPreparationDigest,
+                        readiness: updatedReadiness, pathOutcomes: updatedOutcomes, retryableOptionalPaths: updatedRetryable)
   }
 
-  private static let perAppOutboundTag = try! NSRegularExpression(pattern: "\\Aelarni[0-9]*-app-[0-9a-f]+(-[0-9]+)?\\z")
-
-  /// Outbound tags of servers or proxies that only per-app routing uses (`lib/desktop_catalog.dart`).
-  static func perAppOnlyOutboundTags(config: [String: Any]) -> Set<String> {
-    guard let rules = (config["routing"] as? [String: Any])?["rules"] as? [Any] else { return [] }
-    var tags: Set<String> = []
-    for entry in rules {
-      guard let rule = entry as? [String: Any],
-            let ruleTag = rule["ruleTag"] as? String,
-            ruleTag.hasPrefix("elarni-per-app-listed-"),
-            let tag = rule["outboundTag"] as? String,
-            perAppOutboundTag.firstMatch(in: tag, range: NSRange(tag.startIndex..., in: tag)) != nil
-      else { continue }
-      tags.insert(tag)
+  /// Compares full per-member preparation state rather than only the deduplicated exclusion address union.
+  /// When two endpoints share an IP or when member availability changes under an identical exclusion union,
+  /// this returns `false` so the provider refreshes the core instead of returning `"unchanged"`.
+  func preparationMatches(_ other: PreparedXray) -> Bool {
+    guard sameEndpointAddresses(as: other),
+          perAppTargetUnresolved == other.perAppTargetUnresolved,
+          policyManifest == other.policyManifest,
+          readiness == other.readiness,
+          retryableOptionalPaths.sorted() == other.retryableOptionalPaths.sorted() else {
+      return false
     }
-    return tags
-  }
-
-  /// Whether one of `unavailablePaths` ("/outbounds/<index>/…") of a compiled `config` belongs to
-  /// a server or proxy that only per-app routing uses (`lib/desktop_catalog.dart`).
-  static func perAppOnlyEndpoint(config: [String: Any], unavailablePaths: [String]) -> Bool {
-    guard !unavailablePaths.isEmpty, let outbounds = config["outbounds"] as? [Any] else { return false }
-    let tags = perAppOnlyOutboundTags(config: config)
-    guard !tags.isEmpty else { return false }
-    return unavailablePaths.contains { path in
-      let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-      guard parts.count > 2, parts[0].isEmpty, parts[1] == "outbounds",
-            let index = Int(parts[2]), outbounds.indices.contains(index),
-            let tag = (outbounds[index] as? [String: Any])?["tag"] as? String
-      else { return false }
-      return tags.contains(tag)
+    if let lhsDigest = preparationDigest, let rhsDigest = other.preparationDigest {
+      guard lhsDigest == rhsDigest else { return false }
+    } else if preparationDigest != other.preparationDigest {
+      return false
     }
-  }
-
-  static func perAppOnlyEndpoint(configJSON: String, unavailablePaths: [String]) -> Bool {
-    guard !unavailablePaths.isEmpty,
-          let data = configJSON.data(using: .utf8),
-          let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-    else { return false }
-    return perAppOnlyEndpoint(config: object, unavailablePaths: unavailablePaths)
+    if !pathOutcomes.isEmpty || !other.pathOutcomes.isEmpty {
+      guard pathOutcomes == other.pathOutcomes else { return false }
+    }
+    if let lhsSource = source, let rhsSource = other.source {
+      return lhsSource == rhsSource
+    }
+    return source == other.source && config == other.config
   }
 }
 
@@ -542,9 +801,11 @@ struct PreparedFailover: Sendable, Equatable {
   /// and `backups` under the tunnel's own: a member names its place in its list), `order` the order the plan tries
   /// them in, and `config` that configuration once its addresses are resolved, where a server that has none is a closed
   /// outbound. Rust decides (`native/elarni-domain/src/failover.rs`): nil when there is nothing to move to, or no page
-  /// to tell a server that answers by.
+  /// to tell a server that answers by. `promoted` is the backup the tunnel starts on while the plan's own server has no
+  /// address (prepareConfig's "selectedRecoveryTag").
   init?(compiled: Any?, config: [String: Any], selected: String, backups: [String], candidates: [String] = [], order: [String] = [],
-        targets: [String], transfers: [String], reserve metered: [String] = [], excluded: Set<String> = []) {
+        targets: [String], transfers: [String], reserve metered: [String] = [], excluded: Set<String> = [],
+        promoted: String? = nil) {
     let compiled = compiled as? [String: Any], named = compiled?["members"] as? [[String: Any]] ?? []
     let balancers = (config["routing"] as? [String: Any])?["balancers"] as? [[String: Any]] ?? []
     // The names and protocols alone: a config can be megabytes long, and the tunnel has little memory.
@@ -558,6 +819,7 @@ struct PreparedFailover: Sendable, Equatable {
             // A group is checked by the app's own pages, never edited ones.
             "targets": pages(targets), "groupTargets": pages(ProviderLiveness.targets), "transfers": pages(transfers),
             "reserve": metered, "group": order, "whole": excluded.isDisjoint(with: named.compactMap { $0["tag"] as? String }),
+            "promoted": promoted ?? NSNull(),
           ] as [String: Any]), reply.status == DomainBridge.okStatus,
           let object = reply.jsonObject(), object["schemaVersion"] as? Int == 1,
           let spec = object["failover"] as? [String: Any], let balancer = spec["balancer"] as? String,
@@ -1237,6 +1499,632 @@ struct ProviderTransferCheck {
       verdicts.append(await core.transfer(url: target, timeout: timeout, idleMs: idleMs))
     }
     return combine(verdicts)
+  }
+}
+
+/// F3 stable-network bounded exponential backoff coordinator for failed optional policy/backup endpoints.
+/// Runs independently of network path changes so failed optional lookups recover without moving networks,
+/// discards stale completions across generation/session/plan/path changes, and always releases in-flight
+/// state in `defer` even on error so retries never wedge.
+final class EndpointRetryCoordinator: @unchecked Sendable {
+  static let defaultBackoffSeconds: [Double] = [30, 60, 120, 240, 300]
+
+  struct Context: Equatable, Sendable {
+    let generation: UInt64
+    let session: UInt64
+    let planDigest: String
+    let pathToken: UInt64
+  }
+
+  enum Outcome: Equatable, Sendable {
+    case resolved
+    case stillUnresolved(Context, [String])
+    case stale
+  }
+
+  private let lock = NSLock()
+  private let backoffSeconds: [Double]
+  private let sleep: @Sendable (Double) async throws -> Void
+  private var epoch: UInt64 = 0
+  private var armedContext: Context?
+  private var unresolvedPaths: [String] = []
+  private var attempt: Int = 0
+  private var inFlightEpoch: UInt64?
+  private var immediateWake: Bool = false
+  private var sleepTask: Task<Void, Never>?
+  private var loopTask: Task<Void, Never>?
+  /// Tracks every live retry loop task until its body (including any in-flight native startup/stop) finishes,
+  /// so provider cleanup can await and drain all in-flight retry work before the final native stop.
+  private var activeLoopTasks: [UInt64: Task<Void, Never>] = [:]
+
+  init(
+    backoffSeconds: [Double] = EndpointRetryCoordinator.defaultBackoffSeconds,
+    sleep: @escaping @Sendable (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
+  ) {
+    self.backoffSeconds = backoffSeconds.isEmpty ? Self.defaultBackoffSeconds : backoffSeconds
+    self.sleep = sleep
+  }
+
+  var isArmed: Bool { lock.withLock { armedContext != nil } }
+  var isInFlight: Bool { lock.withLock { inFlightEpoch != nil } }
+  var attemptCount: Int { lock.withLock { attempt } }
+  var pendingPaths: [String] { lock.withLock { unresolvedPaths } }
+  var currentContext: Context? { lock.withLock { armedContext } }
+
+  func nextDelay(forAttempt index: Int) -> Double {
+    backoffSeconds[min(max(0, index), backoffSeconds.count - 1)]
+  }
+
+  /// Arms or updates the retry loop for `context` and `unresolvedPaths`.
+  /// Passing empty `unresolvedPaths` cancels any active retry loop cleanly.
+  func arm(
+    context: Context,
+    unresolvedPaths paths: [String],
+    onRetry: @escaping @Sendable (Context) async throws -> Outcome
+  ) {
+    let normalized = Array(Set(paths)).sorted()
+    guard !normalized.isEmpty else {
+      cancel()
+      return
+    }
+    let toCancel: (Task<Void, Never>?, Task<Void, Never>?)? = lock.withLock {
+      if armedContext == context, unresolvedPaths == normalized, loopTask != nil {
+        return nil
+      }
+      let prev = (sleepTask, loopTask)
+      sleepTask = nil
+      loopTask = nil
+      epoch &+= 1
+      let myEpoch = epoch
+      armedContext = context
+      unresolvedPaths = normalized
+      attempt = 0
+      immediateWake = false
+      let task = Task<Void, Never> { [weak self] in
+        guard let self else { return }
+        await self.runLoop(epoch: myEpoch, onRetry: onRetry)
+      }
+      loopTask = task
+      activeLoopTasks[myEpoch] = task
+      return prev
+    }
+    toCancel?.0?.cancel()
+    toCancel?.1?.cancel()
+  }
+
+  /// Wakes an armed retry immediately (for example on a usable path change or device wake),
+  /// resetting backoff to attempt 0 and optionally updating the bound `pathToken`.
+  func triggerNow(newPathToken: UInt64? = nil) {
+    let sleeper: Task<Void, Never>? = lock.withLock {
+      guard let current = armedContext else { return nil }
+      if let newPathToken {
+        armedContext = Context(
+          generation: current.generation,
+          session: current.session,
+          planDigest: current.planDigest,
+          pathToken: newPathToken
+        )
+      }
+      attempt = 0
+      immediateWake = true
+      let task = sleepTask
+      sleepTask = nil
+      return task
+    }
+    sleeper?.cancel()
+  }
+
+  /// Cancels any active retry loop and returns all live loop tasks (including any in-flight attempt)
+  /// so shutdown can join them before stopping native resources.
+  @discardableResult
+  func cancelAndCaptureTasks() -> [Task<Void, Never>] {
+    let captured: (sleeper: Task<Void, Never>?, loops: [Task<Void, Never>]) = lock.withLock {
+      epoch &+= 1
+      armedContext = nil
+      unresolvedPaths = []
+      attempt = 0
+      immediateWake = false
+      let sleeper = sleepTask
+      sleepTask = nil
+      loopTask = nil
+      let loops = Array(activeLoopTasks.values)
+      return (sleeper, loops)
+    }
+    captured.sleeper?.cancel()
+    for task in captured.loops { task.cancel() }
+    return captured.loops
+  }
+
+  /// Cancels any active retry loop and invalidates in-flight attempts without waiting.
+  func cancel() {
+    _ = cancelAndCaptureTasks()
+  }
+
+  private func runLoop(
+    epoch myEpoch: UInt64,
+    onRetry: @escaping @Sendable (Context) async throws -> Outcome
+  ) async {
+    defer {
+      lock.withLock {
+        _ = activeLoopTasks.removeValue(forKey: myEpoch)
+      }
+    }
+    while !Task.isCancelled {
+      let step: (delay: Double, skipSleep: Bool)? = lock.withLock {
+        guard self.epoch == myEpoch, armedContext != nil, !unresolvedPaths.isEmpty else { return nil }
+        let skip = immediateWake
+        immediateWake = false
+        return (nextDelay(forAttempt: attempt), skip)
+      }
+      guard let step else { return }
+      if !step.skipSleep {
+        let sleeper = Task<Void, Never> { [sleep] in
+          _ = try? await sleep(step.delay)
+        }
+        let installed: Bool = lock.withLock {
+          guard self.epoch == myEpoch, !immediateWake else { return false }
+          sleepTask = sleeper
+          return true
+        }
+        if !installed {
+          sleeper.cancel()
+        } else {
+          await sleeper.value
+          lock.withLock {
+            if self.epoch == myEpoch { sleepTask = nil }
+          }
+        }
+      }
+      if Task.isCancelled { return }
+      let context: Context? = lock.withLock {
+        guard self.epoch == myEpoch, let current = armedContext, !unresolvedPaths.isEmpty, inFlightEpoch != myEpoch else {
+          return nil
+        }
+        inFlightEpoch = myEpoch
+        return current
+      }
+      guard let context else {
+        let stillActive = lock.withLock { self.epoch == myEpoch && armedContext != nil }
+        if !stillActive { return }
+        continue
+      }
+      let result: Result<Outcome, Error>
+      do {
+        defer {
+          lock.withLock {
+            if self.inFlightEpoch == myEpoch { self.inFlightEpoch = nil }
+          }
+        }
+        result = .success(try await onRetry(context))
+      } catch is CancellationError {
+        return
+      } catch {
+        result = .failure(error)
+      }
+      let shouldContinue: Bool = lock.withLock {
+        guard self.epoch == myEpoch else { return false }
+        switch result {
+        case .success(.resolved):
+          armedContext = nil
+          unresolvedPaths = []
+          attempt = 0
+          loopTask = nil
+          return false
+        case .success(.stale):
+          // Keep armed only if a newer path token woke us while in flight; otherwise disarm stale loop.
+          if armedContext != context, armedContext != nil {
+            attempt = 0
+            return true
+          }
+          armedContext = nil
+          unresolvedPaths = []
+          attempt = 0
+          loopTask = nil
+          return false
+        case .success(.stillUnresolved(let nextContext, let remaining)):
+          let normalized = Array(Set(remaining)).sorted()
+          if normalized.isEmpty {
+            armedContext = nil
+            unresolvedPaths = []
+            attempt = 0
+            loopTask = nil
+            return false
+          }
+          // Preserve a newer path token if a path move woke us while this attempt was in flight.
+          if let current = armedContext, current.generation == nextContext.generation {
+            armedContext = Context(
+              generation: nextContext.generation,
+              session: nextContext.session,
+              planDigest: nextContext.planDigest,
+              pathToken: max(current.pathToken, nextContext.pathToken)
+            )
+            unresolvedPaths = normalized
+          }
+          attempt += 1
+          return true
+        case .failure:
+          attempt += 1
+          return armedContext != nil
+        }
+      }
+      if !shouldContinue { return }
+    }
+  }
+}
+
+/// Incrementally loads primary, per-app, policy, and optional failover Keychain secrets while
+/// enforcing the active-policy combined input byte budget (768 KiB on iOS) BEFORE allocating
+/// remaining secrets or route files (Plan §2.2). Truly shared `secretRef`s and shared route models
+/// are charged once; exceeding the budget immediately clears loaded secrets and stops reading.
+enum TunnelPlanInputLoader {
+  struct LoadedInputs {
+    var endpoint: SecretValue
+    var servers: [String: SecretValue]
+    var chargedInputBytes: Int
+
+    mutating func clear() {
+      endpoint.clear()
+      for ref in Array(servers.keys) { servers[ref]?.clear() }
+      servers.removeAll()
+    }
+  }
+
+  static func load(
+    plan: TunnelPlan,
+    secretStore: KeychainSecretStore,
+    attempt: ProviderBoundaryAttempt,
+    budget: TunnelPolicyBudget = .current,
+    routingContainer: () -> URL? = { TunnelPlan.routingContainer },
+    onPrimaryResolved: (() -> Void)? = nil
+  ) async throws -> LoadedInputs {
+    let isPolicyV2 = plan.isPolicyV2
+    let container = routingContainer()
+    var runningBytes = 0
+    var chargedSecrets = Set<String>()
+
+    func statRouteModelBytes(_ revision: String) -> Int? {
+      guard let container else { return nil }
+      let url = TunnelPlan.routeModelURL(revision: revision, container: container)
+      return (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+    }
+
+    // Check primary route model file size via stat BEFORE allocating any Keychain secrets.
+    if isPolicyV2, let rev = plan.routingRevision, let modelSize = statRouteModelBytes(rev) {
+      guard modelSize <= budget.maxEffectiveRouteModelBytes else {
+        throw TunnelPlanError.budgetExceeded("effectiveRouteModelBytes")
+      }
+      guard modelSize <= budget.maxInputBytes else {
+        throw TunnelPlanError.budgetExceeded("inputBytes")
+      }
+      runningBytes += modelSize
+    }
+
+    var endpoint = try await ProviderLifecycleRuntime.runBlocking {
+      try secretStore.resolve(secretRef: plan.secretRef, attempt: attempt)
+    }
+    onPrimaryResolved?()
+    var servers: [String: SecretValue] = [:]
+
+    func clearAll() {
+      endpoint.clear()
+      for ref in Array(servers.keys) { servers[ref]?.clear() }
+      servers.removeAll()
+    }
+
+    do {
+      chargedSecrets.insert(plan.secretRef)
+      if isPolicyV2 {
+        runningBytes += endpoint.bytes.count
+        guard runningBytes <= budget.maxInputBytes else {
+          throw TunnelPlanError.budgetExceeded("inputBytes")
+        }
+      }
+
+      for ref in plan.runtimeSettings.perAppServerRefs where servers[ref] == nil {
+        servers[ref] = try await ProviderLifecycleRuntime.runBlocking {
+          try secretStore.resolve(secretRef: ref, attempt: attempt)
+        }
+      }
+
+      for server in plan.policy?.servers ?? [] {
+        if chargedSecrets.contains(server.secretRef) { continue }
+        var secret = try await ProviderLifecycleRuntime.runBlocking {
+          try secretStore.resolve(secretRef: server.secretRef, attempt: attempt)
+        }
+        if isPolicyV2 {
+          guard runningBytes + secret.bytes.count <= budget.maxInputBytes else {
+            secret.clear()
+            throw TunnelPlanError.budgetExceeded("inputBytes")
+          }
+          runningBytes += secret.bytes.count
+        }
+        chargedSecrets.insert(server.secretRef)
+        servers[server.secretRef] = secret
+      }
+
+      if let failover = plan.failover {
+        let mine = [plan.routingDigest, plan.assetRevision, plan.runtimeSettings.profilePreferredIP ?? "automatic"]
+        let members = failover.members
+        for (index, ref) in failover.servers.enumerated() {
+          if !isPolicyV2 {
+            if servers[ref] == nil {
+              servers[ref] = try await ProviderLifecycleRuntime.runBlocking { secretStore.find(secretRef: ref) }
+            }
+            continue
+          }
+          let member = members.flatMap { $0.indices.contains(index) ? $0[index] : nil }
+          let sharesPrimary = member == nil
+            || ([member!.routingDigest, member!.assetRevision, member!.preferredIP ?? "automatic"] == mine
+                && (member!.routingVersion == nil || member!.routingVersion == 2))
+          var modelCharge = 0
+          if !sharesPrimary, let rev = member?.routingRevision {
+            guard let bytes = statRouteModelBytes(rev),
+                  bytes <= budget.maxEffectiveRouteModelBytes,
+                  runningBytes + bytes <= budget.maxInputBytes else {
+              continue
+            }
+            modelCharge = bytes
+          }
+          if chargedSecrets.contains(ref) {
+            if runningBytes + modelCharge <= budget.maxInputBytes {
+              runningBytes += modelCharge
+            }
+            continue
+          }
+          // Stop reading further uncharged optional backup secrets once remaining budget is
+          // exhausted or an optional backup secret overflows the combined input ceiling.
+          guard runningBytes + modelCharge < budget.maxInputBytes else { break }
+          if var optionalSecret = try await ProviderLifecycleRuntime.runBlocking({ secretStore.find(secretRef: ref) }) {
+            let secretBytes = optionalSecret.bytes.count
+            if runningBytes + secretBytes + modelCharge <= budget.maxInputBytes {
+              runningBytes += secretBytes + modelCharge
+              chargedSecrets.insert(ref)
+              servers[ref] = optionalSecret
+            } else {
+              optionalSecret.clear()
+              break
+            }
+          }
+        }
+      }
+      return LoadedInputs(endpoint: endpoint, servers: servers, chargedInputBytes: runningBytes)
+    } catch {
+      clearAll()
+      throw error
+    }
+  }
+}
+
+/// Answers the app's live policy and connection messages from the running core, without restarting
+/// Xray, the packet bridge or the tunnel network settings.
+final class ProviderLivePolicyController: @unchecked Sendable {
+  private struct Reply: Encodable {
+    var schemaVersion = 1
+    var code = "ok"
+    var error: String?
+    var capabilities: ProviderPolicyCapabilities?
+    var snapshot: ProviderPolicySnapshot?
+  }
+
+  private static let maxControlMessageBytes = 16 * 1024
+
+  private let xray: XrayCore
+  private let isRunning: @Sendable () -> Bool
+  private let onSelected: @Sendable (Int, Int) -> Void
+
+  init(
+    xray: XrayCore,
+    isRunning: @escaping @Sendable () -> Bool,
+    onSelected: @escaping @Sendable (Int, Int) -> Void = { _, _ in }
+  ) {
+    self.xray = xray
+    self.isRunning = isRunning
+    self.onSelected = onSelected
+  }
+
+  /// The request when `messageData` is one that `reply` answers.
+  static func request(_ messageData: Data) -> [String: Any]? {
+    guard messageData.count <= maxControlMessageBytes,
+          let request = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any],
+          let operation = request["operation"] as? String,
+          ["policyCapabilities", "readPolicyGroups", "selectPolicyMember", "checkPolicyGroup",
+           "connections"].contains(operation) else {
+      return nil
+    }
+    return request
+  }
+
+  func reply(to messageData: Data) async -> Data? {
+    guard var request = Self.request(messageData),
+          let operation = request.removeValue(forKey: "operation") as? String else { return nil }
+    if operation == "connections" {
+      guard messageData.count <= 256 else { return Data("{}".utf8) }
+      let epoch = (request["epoch"] as? NSNumber)?.int64Value ?? 0
+      let after = (request["after"] as? NSNumber)?.uint64Value ?? 0
+      return (try? await xray.readConnections(epoch: epoch, after: after)) ?? Data("{}".utf8)
+    }
+    var reply = Reply()
+    do {
+      if let version = request.removeValue(forKey: "schemaVersion"), version as? Int != 1 {
+        throw ProviderPolicyError.code("policy_runtime_unsupported")
+      }
+      if operation == "policyCapabilities" {
+        reply.capabilities = try await xray.policyCapabilities()
+      } else {
+        guard isRunning() else { throw ProviderPolicyError.code("policy_session_changed") }
+        let payload = try JSONSerialization.data(withJSONObject: request)
+        reply.snapshot = try await xray.runPolicyCommand(operation, payload: payload)
+        if operation == "selectPolicyMember", let group = request["group"] as? Int, let member = request["member"] as? Int {
+          onSelected(group, member)
+        }
+      }
+    } catch {
+      reply.code = "error"
+      reply.error = (error as? ProviderPolicyError)?.errorCode ?? "policy_invalid"
+    }
+    return try? JSONEncoder().encode(reply)
+  }
+}
+
+/// Coordinates independent Recovery adoption (`operation == "adopt"`) with strict path-move,
+/// path-retry, core-stop, and configuration-epoch fencing so stale adoptions never commit after
+/// a network path move, retry reload, or concurrent switch.
+final class ProviderAdoptionCoordinator: @unchecked Sendable {
+  struct Snapshot: Sendable {
+    let generation: ProviderLifecycleGeneration
+    let plan: TunnelPlan
+    let core: PreparedXray
+    let digest: Data?
+    let coreStops: UInt64
+    let configEpoch: UInt64
+    let pathToken: ProviderPathTracker.Token
+    let pathMoved: Bool
+  }
+
+  struct Hooks: Sendable {
+    let capture: @Sendable () -> Snapshot?
+    let commit: @Sendable (Snapshot, TunnelPlan, PreparedXray, Data) -> Bool
+  }
+
+  enum Outcome: Sendable {
+    case adopted(generation: ProviderLifecycleGeneration, plan: TunnelPlan, core: PreparedXray)
+    case rejected
+  }
+
+  private let xray: XrayCore
+  private let hooks: Hooks
+
+  init(xray: XrayCore, hooks: Hooks) {
+    self.xray = xray
+    self.hooks = hooks
+  }
+
+  func adopt(plan: TunnelPlan, digest: Data) async -> Outcome {
+    guard let read = hooks.capture(),
+          !read.pathMoved,
+          plan.adopts(read.plan) else {
+      return .rejected
+    }
+    guard await xray.failover()?.active == plan.secretRef else {
+      return .rejected
+    }
+    var updatedCore = read.core
+    updatedCore.failover = updatedCore.failover?.starting(on: plan.secretRef)
+    guard hooks.commit(read, plan, updatedCore, digest) else {
+      return .rejected
+    }
+    return .adopted(generation: read.generation, plan: plan, core: updatedCore)
+  }
+}
+
+/// Fences atomic policy routing reloads (`reloadRoutingWithPolicy`) against cancellation,
+/// bridge loss, and network path movement, tracking native mutation before the blocking invoke
+/// and rolling back cleanly if cancellation or a path move arrives in flight.
+enum ProviderAtomicReloadOutcome: Equatable, Sendable {
+  case committed
+  case fallbackToRestart
+  case cancelled(restored: Bool)
+  case pathMoved(needsRestartRollback: Bool)
+}
+
+enum ProviderAtomicReloadCoordinator {
+  struct Hooks: Sendable {
+    let isActive: @Sendable (ProviderLifecycleGeneration) -> Bool
+    let isPathCurrent: @Sendable (ProviderLifecycleGeneration, ProviderPathTracker.Token) -> Bool
+    let markMutated: @Sendable (ProviderLifecycleGeneration) -> Void
+    let clearMutated: @Sendable (ProviderLifecycleGeneration) -> Void
+    let commitCandidate: @Sendable (ProviderLifecycleGeneration, ProviderPathTracker.Token) -> Bool
+  }
+
+  static func attemptReload(
+    xray: XrayCore,
+    generation: ProviderLifecycleGeneration,
+    oldCore: PreparedXray,
+    candidate: PreparedXray,
+    expectedPath: ProviderPathTracker.Token,
+    hooks: Hooks
+  ) async -> ProviderAtomicReloadOutcome {
+    guard let oldManifest = oldCore.policyManifest,
+          let nextManifest = candidate.policyManifest else {
+      return .fallbackToRestart
+    }
+    guard hooks.isActive(generation), !Task.isCancelled else {
+      return .cancelled(restored: true)
+    }
+    guard hooks.isPathCurrent(generation, expectedPath) else {
+      return .pathMoved(needsRestartRollback: false)
+    }
+    guard let currentPolicy = try? await xray.readPolicyGroups() else {
+      guard hooks.isActive(generation), !Task.isCancelled else {
+        return .cancelled(restored: true)
+      }
+      guard hooks.isPathCurrent(generation, expectedPath) else {
+        return .pathMoved(needsRestartRollback: false)
+      }
+      return .fallbackToRestart
+    }
+    // Re-check cancellation and path currency after awaiting `readPolicyGroups()` and BEFORE mutating Go.
+    guard hooks.isActive(generation), !Task.isCancelled else {
+      return .cancelled(restored: true)
+    }
+    guard hooks.isPathCurrent(generation, expectedPath) else {
+      return .pathMoved(needsRestartRollback: false)
+    }
+
+    // Track native mutation BEFORE the blocking Go invoke so cancellation during the invoke
+    // can never falsely claim the old configuration stayed untouched if Go already switched.
+    hooks.markMutated(generation)
+    let reloadedSnap: ProviderPolicySnapshot
+    do {
+      reloadedSnap = try await xray.reloadRoutingWithPolicy(
+        configJSON: candidate.config,
+        policyManifest: nextManifest,
+        session: currentPolicy.session,
+        expectedRevision: currentPolicy.revision
+      )
+    } catch is ProviderPolicyError {
+      // Go's ReloadRoutingWithPolicy validates and swaps atomically: a policy error means
+      // native routing was rejected before replacing the old configuration.
+      hooks.clearMutated(generation)
+      if !hooks.isActive(generation) || Task.isCancelled {
+        return .cancelled(restored: true)
+      }
+      if !hooks.isPathCurrent(generation, expectedPath) {
+        return .pathMoved(needsRestartRollback: false)
+      }
+      return .fallbackToRestart
+    } catch {
+      // Unexpected/ambiguous failure after invoking Go: keep mutation armed (fail closed).
+      if !hooks.isActive(generation) || Task.isCancelled {
+        return .cancelled(restored: false)
+      }
+      return .pathMoved(needsRestartRollback: true)
+    }
+
+    // Atomically verify active generation, non-cancellation, non-bridge-loss, and exact path token
+    // under one lock acquisition when publishing the candidate.
+    if hooks.commitCandidate(generation, expectedPath) {
+      return .committed
+    }
+
+    let wasCancelled = !hooks.isActive(generation) || Task.isCancelled
+    // Go already installed `candidate`, but cancellation or a path move prevented committing it.
+    // Attempt atomic rollback back to `oldCore` when the generation is still active; only clear
+    // mutation if rollback succeeds.
+    if hooks.isActive(generation) {
+      let rolledBack = (try? await xray.reloadRoutingWithPolicy(
+        configJSON: oldCore.config,
+        policyManifest: oldManifest,
+        session: reloadedSnap.session,
+        expectedRevision: reloadedSnap.revision
+      )) != nil
+      if rolledBack {
+        hooks.clearMutated(generation)
+        return wasCancelled ? .cancelled(restored: true) : .pathMoved(needsRestartRollback: false)
+      }
+    }
+    // Native routing still holds `candidate` (or generation already tore down): keep mutation armed.
+    return wasCancelled ? .cancelled(restored: false) : .pathMoved(needsRestartRollback: true)
   }
 }
 

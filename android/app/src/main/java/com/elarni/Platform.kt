@@ -51,6 +51,7 @@ import java.util.concurrent.ConcurrentHashMap
 import libXray.CoreListener
 import libXray.DialerController
 import libXray.LibXray
+import libXray.PolicyListener
 import libXray.ProcessFinder
 import org.json.JSONObject
 import java.net.InetSocketAddress
@@ -67,8 +68,23 @@ class ElarniApplication : Application() {
     @Volatile var vpnServiceRuns = false
         private set
     private val serviceMarker get() = java.io.File(noBackupFilesDir, "service-running")
+    @Volatile internal var protectFdHook: ((Int) -> Boolean)? = null
+    @Volatile internal var protectSocketHook: ((java.net.Socket) -> Boolean)? = null
+    /** Protects a raw socket descriptor via `VpnService.protect` whenever VPN protection is required; denial fails closed. */
+    fun protectFd(fd: Int): Boolean {
+        if (!requiresProtection) return true
+        if (fd < 0) return false
+        protectFdHook?.let { return it(fd) }
+        return vpnOwner?.protect(fd) == true
+    }
+    /** Protects a JVM TCP socket via `VpnService.protect` whenever VPN protection is required; denial fails closed. */
+    fun protectSocket(socket: java.net.Socket): Boolean {
+        if (!requiresProtection) return true
+        protectSocketHook?.let { return it(socket) }
+        return vpnOwner?.protect(socket) == true
+    }
     val socketController = DialerController { fd ->
-        !requiresProtection || fd in 0..Int.MAX_VALUE.toLong() && vpnOwner?.protect(fd.toInt()) == true
+        fd in 0..Int.MAX_VALUE.toLong() && protectFd(fd.toInt())
     }
     override fun onCreate() {
         super.onCreate()
@@ -98,6 +114,8 @@ class ElarniApplication : Application() {
         repository = Repository(this)
         // The core says when it stopped or changed servers by itself; the monitor then reads it at once instead of asking every 2 s.
         LibXray.setCoreListener(CoreListener { repository.wake() })
+        // Policy group state transitions notify independently of CoreListener / global Recovery.
+        LibXray.setPolicyListener(PolicyListener { repository.policyChanged() })
         repository.scope.launch { UpdateCheck.cleanupLegacyCache(this@ElarniApplication) }
         publishShortcuts()
         val connectivity = getSystemService(ConnectivityManager::class.java)
