@@ -242,8 +242,29 @@ func TestFastTunnelDownloadGrowsAboveTheReceiveLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	conn.SetReadDeadline(time.Now().Add(20 * time.Second))
-	for data := make([]byte, 256<<10); taken() == 0; {
+	endpoints := clientStack.RegisteredEndpoints()
+	if len(endpoints) != 1 {
+		t.Fatalf("the client has %d connections, want 1", len(endpoints))
+	}
+	// gVisor grows the buffer when the reader copies more in a round trip than in those before. A reader that takes each
+	// piece as it comes copies what the machine manages, on a loaded one too little to grow at all; one read of what has
+	// waited is a fast download on every machine.
+	deadline := time.Now().Add(20 * time.Second)
+	conn.SetReadDeadline(deadline)
+	for data := make([]byte, 4<<20); taken() == 0; {
+		for {
+			waiting, err := endpoints[0].(tcpip.Endpoint).GetSockOptInt(tcpip.ReceiveQueueSizeOption)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if waiting >= 256<<10 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("the buffer did not grow above the limit; %d bytes wait to be read", waiting)
+			}
+			time.Sleep(time.Millisecond)
+		}
 		if _, err := conn.Read(data); err != nil {
 			t.Fatal(err)
 		}
