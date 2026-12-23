@@ -166,6 +166,7 @@ final class _ReserveGroup {
   final reserved = <CatalogMap>[], released = <CatalogMap>[];
   // What the answer to a permit waits for, and each request's flush.
   Future<void>? permitReply;
+  bool stopFails = false;
   Future<void>? Function()? flushing;
   Duration exitGrace = const Duration(milliseconds: 50);
   // The server each switch was prepared for, and what each validation waits
@@ -495,6 +496,7 @@ final class _ReserveGroup {
                 stops.add(payload);
                 await socks?.close();
                 socks = null;
+                if (stopFails) return jsonEncode({'success': false, 'error': 'vpn_failed'});
               case 'ping':
                 if (payload['trace'] == true) tracePayload = payload;
                 return await ping?.call() ?? ok({'delay': 5});
@@ -3185,6 +3187,23 @@ void main() {
     expect(group.prepared.last['unavailable'], isEmpty);
     expect((await group.proxy.request('state'))['state'], 'connected');
   });
+
+  // The helper lifted its kill switch, but its answer was lost: the next connect
+  // finds none left and looks the server's name up again.
+  test('a sleep whose stop got no answer does not keep the server\'s old address', () async {
+    final group = _ReserveGroup(block: true, reserve: false);
+    var address = '192.0.2.1';
+    group.lookup = () async => [address];
+    await group.open();
+    (group.committed['settings'] as Map)['disconnectOnSleep'] = true;
+    await group.proxy.request('connect');
+    group.stopFails = true;
+    await group.proxy.handleSleep(true);
+    group.stopFails = false;
+    address = '192.0.2.2';
+    await group.proxy.request('connect');
+    expect(jsonEncode(group.prepared.last), contains(address));
+  }, skip: !Platform.isWindows && !Platform.isLinux);
 
   // Kill switch off, the tunnel's helper starts the other server's core over
   // the device it holds (switchVPN), so no app traffic leaves past the tunnel

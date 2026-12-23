@@ -761,11 +761,19 @@ void main() {
         },
       );
 
-    // A helper that refuses its stop ends with the kill switch in place, which
-    // the Disconnect after a sleep, or the quit itself, then clears.
-    for (final stop in ['a sleep', 'a sleep during a restart', 'a quit'])
+    // A helper that refuses its stop, or never answers it, ends with the kill
+    // switch in place, which the Disconnect or the quit after a sleep, or the
+    // quit itself, then clears.
+    for (final (stop, end, refused) in [
+      ('a sleep', 'a Disconnect', true),
+      ('a sleep', 'a quit', true),
+      ('a sleep during a restart', 'a Disconnect', true),
+      ('a sleep during a restart', 'a quit', true),
+      ('a quit', 'the quit', true),
+      ('a quit', 'the quit', false),
+    ])
       test(
-        'the kill switch a helper kept when it refused the stop of $stop is lifted',
+        'the kill switch a helper kept when it ${refused ? 'refused' : 'did not answer'} the stop of $stop is lifted by $end',
         () async {
           final events = <String>[];
           final restarting = Completer<void>();
@@ -783,6 +791,8 @@ void main() {
                 events.add('stopVPN');
                 if (payload['hold'] != true) {
                   stale = true;
+                  if (!refused)
+                    return Completer<Map<String, Object?>>().future;
                   return {'success': false, 'error': 'vpn_failed'};
                 }
               }
@@ -813,7 +823,9 @@ void main() {
             }
             await proxy.handleSleep(true);
             await restart;
-            await proxy.request('disconnect');
+            await (end == 'a quit'
+                ? proxy.dispose(keepBlock: false)
+                : proxy.request('disconnect'));
           }
           expect(events.last, 'clearVPNGuard');
           expect(stale, isFalse);
