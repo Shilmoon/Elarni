@@ -3,6 +3,7 @@ that exits or hangs is restarted once, a failed run stops what it started, and o
 a time and a hung start's qemu does not outlive it."""
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -108,7 +109,7 @@ if command == 'emu kill' and running('listed', port):
         sys.exit()
     if os.environ.get('FAKE_ADB_KILL_TIMEOUT'):
         import time
-        time.sleep(20)
+        time.sleep(7)  # past an allowance of 4 s, and within the 10 s that a shutdown takes at most
     if os.environ.get('FAKE_ADB_KILL_ERROR'):
         sys.exit(1)
     os.kill(running('listed', port), 9)
@@ -261,7 +262,7 @@ elif 'sys.boot_completed' in command:
     if os.environ.get('FAKE_STUCK_PROBE') and not (state / 'stuck-probe').exists():
         import time
         (state / 'stuck-probe').touch()
-        time.sleep(10)
+        time.sleep(4.5)  # past an allowance of 4 s, and within the 5 s that a probe takes at most
     print('1' if running('booted', port) else '')
 elif 'ro.build.version.sdk' in command:
     print('30' if avd == 'Elarni_API_30' else '36')
@@ -293,7 +294,7 @@ if os.environ.get('FAKE_KILL_FAILED'):
     sys.exit(5)
 if os.environ.get('FAKE_KILL_TIMEOUT') and len(Path(calls.name).read_text().splitlines()) == 2:
     import time
-    time.sleep(20)
+    time.sleep(7)  # past an allowance of 4 s, and within any longer limit
 for value in sys.argv[1:]:
     if (pid := re.fullmatch(r'PID eq (\d+)', value)):
         try:
@@ -360,6 +361,10 @@ class EmulatorStartup(unittest.TestCase):
         """How often check-android asked this start whether it is ready."""
         return int((self.directory / f'state/probes-{port}-{attempt}').read_text())
 
+    def failed_after(self, output, port):
+        """The seconds from each start of this emulator to the decision that it failed, before its diagnostics."""
+        return [float(at) for at in re.findall(rf'stage=boot-failed serial=emulator-{port} .* elapsed=([\d.]+)s', output)]
+
     def check(self, plan, avds=('Elarni_API_36_16K',) * 3, windows=False, waits='60,0.05,0.05', report=None, **fake):
         """Run check-android on fake emulators; return its exit code, output and run time.
 
@@ -393,6 +398,8 @@ class EmulatorStartup(unittest.TestCase):
         self.assertIn('emulator-5554 did not boot in 0.1 minutes; restarting it once', output)
         self.assertIn('emulator-5558 did not boot in 0.1 minutes; restarting it once', output)
         self.assertNotIn('emulator-5556 did not boot', output)
+        # Each is given up at the end of its allowance, before a second one could pass.
+        self.assertLess(self.failed_after(output, 5554)[0], 2 * 6, output)
         # Both start again after the diagnostics of both, however slow. The second one does not wait an allowance more.
         first, second = (self.at('launch', port, 1) - self.at('launch', port) for port in (5554, 5558))
         self.assertLess(second - first, 6, output)
@@ -529,22 +536,23 @@ class EmulatorStartup(unittest.TestCase):
 
     def test_windows_persistent_anr_fails_fast_and_restarts_once(self):
         code, output, _ = self.check('5554=boot', avds=('Elarni_API_36_16K',), windows=True,
-                                     waits='20,0.05,0.05', FAKE_QEMU='1',
-                                     FAKE_READINESS='5554=anr,ready')
+                                     FAKE_QEMU='1', FAKE_READINESS='5554=anr,ready')
         self.assertEqual(code, 0, output)
         self.assertEqual(len(self.events('launch')), 2, output)
-        self.assertEqual(self.probes(5554), 2, output)  # two ANR answers end a start, not its allowance
+        # Two ANR answers end a start, not its allowance of a minute.
+        self.assertEqual(self.probes(5554), 2, output)
+        self.assertLess(self.failed_after(output, 5554)[0], 60, output)
         self.assertIn('Application Not Responding: com.android.systemui', output)
         self.assertIn('ANR in com.android.systemui', output)
         self.assertFalse(alive(self.events('qemu')[0][3]), output)
 
     def test_windows_persistent_anr_exhaustion_fails_with_stage_evidence_and_cleanup(self):
         code, output, _ = self.check('5554=boot', avds=('Elarni_API_36_16K',), windows=True,
-                                     waits='20,0.05,0.05', FAKE_QEMU='1',
-                                     FAKE_READINESS='5554=anr,anr')
+                                     FAKE_QEMU='1', FAKE_READINESS='5554=anr,anr')
         self.assertNotEqual(code, 0, output)
         self.assertEqual(len(self.events('launch')), 2, output)
         self.assertEqual([self.probes(5554), self.probes(5554, 1)], [2, 2], output)
+        self.assertLess(max(self.failed_after(output, 5554)), 60, output)
         self.assertIn('after a restart', output)
         self.assertIn('failed_stage=readiness', output)
         diag_dir = self.report_dir / 'android-diagnostics'

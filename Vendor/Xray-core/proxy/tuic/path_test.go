@@ -370,7 +370,9 @@ func TestFallbackRefusesUnprovenOrServerRejectedDials(t *testing.T) {
 			t.Fatal("healthy retired connection did not answer")
 		}
 	}
-	if bad, err := c2.dialTCP(ctx, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80)); err == nil {
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	if bad, err := c2.dialTCP(ctx2, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80)); err == nil {
 		bad.Close()
 		t.Fatal("a TLS verification failure silently fell back to the retired connection")
 	} else if goerrors.Is(err, context.DeadlineExceeded) {

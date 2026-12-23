@@ -1631,7 +1631,12 @@ void main() {
     // The running core's scheduler is full, or grants the start after the pick.
     for (final late in [false, true]) {
       final asked = Completer<void>(), released = <Object?>[], asks = <_FakeSessionProcess>[];
-      var pages = 0;
+      var pages = 0, waited = Duration.zero;
+      // Notes the longest wait that ran out, the check's own waits too, as it starts from a timer of this zone.
+      final waits = ZoneSpecification(createTimer: (_, parent, zone, wait, done) => parent.createTimer(zone, wait, () {
+        if (wait > waited) waited = wait;
+        done();
+      }));
       final fixture = await connectedProxy(
         session: 'core-1',
         livenessTargets: const [],
@@ -1653,14 +1658,16 @@ void main() {
           return {'success': true, 'data': {'delay': 5}};
         },
       );
-      await fixture.proxy.request('connect');
+      await runZoned(() => fixture.proxy.request('connect'), zoneSpecification: waits);
       await asked.future.timeout(const Duration(seconds: 5));
       final core = fixture.runtime();
       int asksOfCore() => asks.where((proc) => proc == core).length;
       final before = asksOfCore();
-      await fixture.proxy.request('selectNode', {'id': 'node-b'});
+      waited = Duration.zero;
+      await runZoned(() => fixture.proxy.request('selectNode', {'id': 'node-b'}), zoneSpecification: waits);
       // The check asks a full scheduler again every 50 ms for up to 16 s. One question can cross the pick.
       expect(asksOfCore() - before, lessThanOrEqualTo(1), reason: 'late: $late');
+      expect(waited, lessThan(const Duration(seconds: 2)), reason: 'late: $late');
       expect(fixture.runningNode(), 'node-b');
       expect(pages, 0, reason: 'late: $late');
       expect(released, [if (late) 'late'], reason: 'late: $late');
