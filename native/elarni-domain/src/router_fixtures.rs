@@ -261,6 +261,7 @@ fn compiled_fixtures() -> Value {
         "per-app": serde_json::from_slice::<Value>(&per_app.config).unwrap(),
         "policy-fakedns-inherited-dual-stack": policy_fakedns_inherited_dual_stack_fixture(),
         "policy-dns-pin-variants": policy_dns_pin_variants_fixture(),
+        "doh-spellings": doh_spellings_fixture(),
         "policy-explain-parity": policy_explain_parity_fixture(),
     });
     for (index, config) in per_app_changes.into_iter().enumerate() {
@@ -700,6 +701,74 @@ fn policy_dns_pin_variants_fixture() -> Value {
             }
         })),
     })
+}
+
+/// By the address as the user saved it: a tunnel whose own rules send everything Direct, so that only
+/// the resolver's rule leads to the server.
+fn doh_spellings_fixture() -> Value {
+    use crate::model::{
+        DnsLookup, DnsPolicy, DnsResolver, ROUTE_MODEL_V2_VERSION, RouteAction, RouteModelV2,
+    };
+
+    let compile_case = |address: &str| -> Value {
+        let named = !address.contains("://192.") && !address.contains("://[");
+        let resolver = DnsResolver {
+            address: address.to_owned(),
+            bootstrap_ips: named.then(|| "192.0.2.53".to_owned()).into_iter().collect(),
+        };
+        let routes = RouteModelV2 {
+            version: ROUTE_MODEL_V2_VERSION,
+            rules: vec![],
+            dns_servers: vec![],
+            static_hosts: BTreeMap::new(),
+            fallback_action: Some(RouteAction::Direct),
+            domain_strategy: None,
+            fake_dns: false,
+            dns_policy: Some(DnsPolicy {
+                remote: resolver.clone(),
+                domestic: resolver.clone(),
+                domestic_domains: None,
+                lookups: vec![DnsLookup {
+                    address: resolver.address,
+                    bootstrap_ips: resolver.bootstrap_ips,
+                    domains: None,
+                    lists: vec![],
+                }],
+                system_domains: vec![],
+            }),
+        };
+        let (compiled, _) = crate::compiler::compile_xray_outbound_config_v2_with_manifest(
+            json!({"tag": "node", "protocol": "vless", "settings": {"address": "127.0.0.1", "port": 1,
+                "id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}}),
+            &routes,
+            10890,
+            PacketBackend::XrayTun,
+            1500,
+            &RuntimeOptions::default(),
+        )
+        .unwrap_or_else(|error| panic!("{address:?}: {error:?}"));
+        serde_json::from_slice(&compiled.config).unwrap()
+    };
+    [
+        "https://dns.example/dns-query",
+        " https://dns.example/dns-query\n",
+        "https://dns.example:/dns-query",
+        "https://192.0.2.1:/dns-query",
+        "https://[2001:db8::1]:/dns-query",
+        "https://[64:ff9b::192.0.2.1]/dns-query",
+        "https://[::ffff:192.0.2.1]/dns-query",
+        "https://DNS.Example:8443/dns-query",
+        "https://dns.example./dns-query",
+        "https://dns.M\u{dc}nchen.example/dns-query",
+        "https://dns.M\u{dc}nchen.example:8443/tenant/%2e%2e/My Phone",
+        "https://dns.example/a%2Fb/My Phone",
+        "https://dns.example/a%2Fb/{\u{e9}}",
+        "https://dns.example/dns-query?name=My Phone%2F",
+    ]
+    .into_iter()
+    .map(|address| (address.to_owned(), compile_case(address)))
+    .collect::<serde_json::Map<_, _>>()
+    .into()
 }
 
 #[test]

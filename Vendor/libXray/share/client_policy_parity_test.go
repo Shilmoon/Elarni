@@ -219,13 +219,13 @@ func compiledRoutingEntries(t *testing.T) map[string]json.RawMessage {
 			for i, alone := range ruleSets.Alone {
 				entries[fmt.Sprintf("rule-sets/alone/%d", i)] = alone
 			}
-		case "policy-dns-pin-variants":
+		case "policy-dns-pin-variants", "doh-spellings":
 			var variants map[string]json.RawMessage
 			if err := json.Unmarshal(raw, &variants); err != nil {
-				t.Fatalf("unmarshal policy-dns-pin-variants: %v", err)
+				t.Fatalf("unmarshal %s: %v", name, err)
 			}
 			for variant, cfg := range variants {
-				entries["policy-dns-pin-variants/"+variant] = cfg
+				entries[name+"/"+variant] = cfg
 			}
 		case "policy-explain-parity":
 			var parity struct {

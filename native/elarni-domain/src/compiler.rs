@@ -1047,7 +1047,7 @@ pub(crate) fn dns_forward_target(server: &Value) -> Option<(String, u16, &'stati
     if server["skipFallback"] == true {
         return None;
     }
-    let address = server.as_str().or_else(|| server["address"].as_str())?;
+    let address = (server.as_str().or_else(|| server["address"].as_str())?).trim();
     if let Ok(ip) = address.parse::<IpAddr>() {
         let port = server["port"]
             .as_u64()
@@ -1277,7 +1277,7 @@ fn compile_owned_config_internal(
         .iter()
         .map(|server| {
             validate_dns_resolver_address(server, false)?;
-            Ok(json!(server))
+            Ok(json!(dns_server_text(server)))
         })
         .collect::<Result<Vec<_>, CompileError>>()?;
     if dns_servers.is_empty() || dns_servers.len() > 4 {
@@ -1341,7 +1341,7 @@ fn compile_owned_config_internal(
         }
         for (index, lookup) in lookups.iter().enumerate() {
             let resolver = &crate::model::DnsResolver {
-                address: lookup.address.clone(),
+                address: dns_server_text(&lookup.address),
                 bootstrap_ips: lookup.bootstrap_ips.clone(),
             };
             let url = valid_doh_dns_server(&resolver.address);
@@ -4406,9 +4406,56 @@ fn parse_strict_url_dns_server(address: &str, expected_scheme: &str) -> Option<u
     Some(url)
 }
 
+/// What Xray escapes itself in the path of a resolver's URL. It then builds the whole path anew, and
+/// an escaped slash in it becomes a plain one.
+const DOH_ESCAPED: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'<')
+    .add(b'>')
+    .add(b'\\')
+    .add(b'^')
+    .add(b'`')
+    .add(b'{')
+    .add(b'|')
+    .add(b'}');
+
+/// The resolver that a DNS over HTTPS address names, and the address in the one form that the config
+/// carries. Saved settings hold spaces around an address and in its path, and an empty port.
+fn doh_dns_server(address: &str) -> Option<(String, url::Url)> {
+    let address = address.trim();
+    if address.chars().any(char::is_control) {
+        return None;
+    }
+    let (scheme, rest) = address.split_once("://")?;
+    let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let authority = authority.strip_suffix(':').unwrap_or(authority);
+    let path = percent_encoding::utf8_percent_encode(path, DOH_ESCAPED);
+    let text = format!("{scheme}://{authority}{path}");
+    let url = parse_strict_url_dns_server(&text, "https")?;
+    // Xray takes "192.0.2.010" and "0x7f.1" for names, so no rule for the address would hold them.
+    if let Some(url::Host::Ipv4(ip)) = url.host()
+        && authority.split(':').next()?.parse() != Ok(ip)
+    {
+        return None;
+    }
+    // Xray checks the certificate of an international name only under its ASCII form.
+    let text = if text.is_ascii() {
+        text
+    } else {
+        text.replacen(authority.split(':').next()?, url.host_str()?, 1)
+    };
+    Some((text, url))
+}
+
 /// Parses a validated `https://` DoH DNS resolver (Plan §2.5 F6).
 pub(crate) fn valid_doh_dns_server(address: &str) -> Option<url::Url> {
-    parse_strict_url_dns_server(address, "https")
+    doh_dns_server(address).map(|(_, url)| url)
+}
+
+/// A resolver's address as the config carries it: what the checks, rules and redirects read.
+pub(crate) fn dns_server_text(address: &str) -> String {
+    doh_dns_server(address).map_or_else(|| address.to_owned(), |(text, _)| text)
 }
 
 fn valid_h2c_dns_server(address: &str) -> Option<url::Url> {
@@ -4454,12 +4501,6 @@ pub(crate) fn validate_dns_resolver_address(
 ) -> Result<DnsServerTransport, CompileError> {
     if allow_provider_schemes && crate::profile::uses_fake_dns(&json!({"servers": [address]})) {
         return Ok(DnsServerTransport::FakeDns);
-    }
-    if address.is_empty()
-        || address.trim() != address
-        || address.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err(CompileError::InvalidDns);
     }
     if address.parse::<IpAddr>().is_ok() {
         return Ok(DnsServerTransport::UdpOnly);

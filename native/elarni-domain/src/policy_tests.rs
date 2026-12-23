@@ -9113,6 +9113,134 @@ mod pr09_policy_manifest_tests {
         check_no_invented_1111("profile-v2-inherited", &prof_inherit.config);
     }
 
+    /// Released versions save these spellings; the core gets the plain one beside each. What it asks then:
+    /// `TestSavedDoHSpellingsAskTheServerTheyName` in Vendor/libXray/share.
+    #[test]
+    fn https_resolvers_of_released_versions_compile_as_their_plain_spelling() {
+        use crate::compiler::compile_xray_outbound_config_v2_with_manifest;
+        use crate::model::{
+            DnsLookup, DnsPolicy, DnsResolver, PacketBackend, ProfileDnsMode,
+            ROUTE_MODEL_V2_VERSION, RouteAction, RouteDomainStrategy, RouteModelV2, RuntimeOptions,
+        };
+        use crate::profile::compile_profile_v2;
+        use serde_json::{Value, json};
+        use std::collections::BTreeMap;
+
+        let vless = json!({
+            "tag": "proxy",
+            "protocol": "vless",
+            "settings": {"vnext": [{"address": "p.example", "port": 443, "users": [{"id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}]}]},
+            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "p.example"}}
+        });
+        let resolver = |address: &str, bootstrap_ips: &[&str]| DnsResolver {
+            address: address.to_owned(),
+            bootstrap_ips: bootstrap_ips.iter().map(|ip| (*ip).to_owned()).collect(),
+        };
+        // The three ways to a config: the resolver list, a DNS policy, the provider's own DNS.
+        let compiled = |address: &str| -> [Value; 3] {
+            let servers = RouteModelV2 {
+                version: ROUTE_MODEL_V2_VERSION,
+                rules: vec![],
+                dns_servers: vec![address.to_owned()],
+                static_hosts: BTreeMap::new(),
+                fallback_action: Some(RouteAction::Direct),
+                domain_strategy: Some(RouteDomainStrategy::AsIs),
+                fake_dns: false,
+                dns_policy: None,
+            };
+            let bootstrap: &[&str] = if address.contains("dns.example") {
+                &["192.0.2.53"]
+            } else {
+                &[]
+            };
+            let policy = RouteModelV2 {
+                dns_servers: vec!["https://1.1.1.1/dns-query".into()],
+                dns_policy: Some(DnsPolicy {
+                    remote: resolver(address, bootstrap),
+                    domestic: resolver("https://1.1.1.1/dns-query", &[]),
+                    domestic_domains: None,
+                    lookups: vec![DnsLookup {
+                        address: address.to_owned(),
+                        bootstrap_ips: resolver(address, bootstrap).bootstrap_ips,
+                        domains: None,
+                        lists: vec![],
+                    }],
+                    system_domains: vec![],
+                }),
+                ..servers.clone()
+            };
+            let user = RouteModelV2 {
+                dns_servers: vec!["https://1.1.1.1/dns-query".into()],
+                ..servers.clone()
+            };
+            let standalone = |routes: &RouteModelV2| {
+                compile_xray_outbound_config_v2_with_manifest(
+                    vless.clone(),
+                    routes,
+                    10890,
+                    PacketBackend::XrayTun,
+                    1500,
+                    &RuntimeOptions::default(),
+                )
+                .unwrap_or_else(|error| panic!("{address:?}: {error:?}"))
+                .0
+                .config
+            };
+            let inherited = compile_profile_v2(
+                json!({"outbounds": [vless.clone()], "dns": {"servers": [address]}}),
+                &user,
+                10890,
+                PacketBackend::XrayTun,
+                1500,
+                &RuntimeOptions {
+                    profile_dns_mode: ProfileDnsMode::Inherit,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap_or_else(|error| panic!("{address:?}: {error:?}"))
+            .config;
+            [standalone(&servers), standalone(&policy), inherited]
+                .map(|config| serde_json::from_slice(&config).unwrap())
+        };
+        for (saved, plain) in [
+            (
+                " https://dns.example/dns-query\n",
+                "https://dns.example/dns-query",
+            ),
+            (
+                "https://dns.example/abc/My Phone",
+                "https://dns.example/abc/My%20Phone",
+            ),
+            (
+                "https://dns.example/dns-query?name=My Phone",
+                "https://dns.example/dns-query?name=My%20Phone",
+            ),
+            (
+                "https://dns.example:/dns-query",
+                "https://dns.example/dns-query",
+            ),
+            (
+                "https://192.0.2.1:/dns-query",
+                "https://192.0.2.1/dns-query",
+            ),
+            (
+                "https://[2001:db8::1]:/dns-query",
+                "https://[2001:db8::1]/dns-query",
+            ),
+            (
+                "https://dns.example/a%2Fb/My Phone",
+                "https://dns.example/a%2Fb/My%20Phone",
+            ),
+        ] {
+            let configs = compiled(saved);
+            assert_eq!(configs, compiled(plain), "{saved:?}");
+            for config in configs {
+                assert!(config["dns"].to_string().contains(plain), "{config}");
+            }
+        }
+    }
+
     #[test]
     fn pr21_round1_invalid_resolvers_rejected_identically_in_standalone_and_inherited_dns() {
         use crate::compiler::{CompileError, compile_xray_outbound_config_v2_with_manifest};
@@ -9142,8 +9270,20 @@ mod pr09_policy_manifest_tests {
             "https://dns.example/%ZZ",
             "https://dns.example/dns-query?a=%2",
             "https://dns.example:+443/dns-query",
-            "https://dns.example:/dns-query",
+            "https://dns.example:0/dns-query",
+            "https://dns.example:/%ZZ",
+            "https://dns .example/dns-query",
+            "https://dns.example /dns-query",
+            "https://dns.example/dns\nquery",
             "https://dns.example\\foo",
+            // The core takes these for names.
+            "https://192.0.2.010/dns-query",
+            "https://192.0.2.010:/dns-query",
+            "https://0x7f.1/dns-query",
+            "https://192.168.1/dns-query",
+            "https://3221225985/dns-query",
+            "https://192.0.2.1./dns-query",
+            "https://\u{ff11}\u{ff19}\u{ff12}.0.2.1/dns-query",
         ] {
             let routes_servers = RouteModelV2 {
                 version: ROUTE_MODEL_V2_VERSION,
@@ -9237,6 +9377,9 @@ mod pr09_policy_manifest_tests {
             "h2c:dns.example",
             "h2c://dns.example/%ZZ",
             "h2c://dns.example:+80/dns-query",
+            "h2c://dns.example:/dns-query",
+            "h2c://dns.example/My Phone",
+            " h2c://dns.example/dns-query",
         ] {
             let err = compile_profile_v2(
                 json!({"outbounds": [vless.clone()], "dns": {"servers": [bad_provider]}}),

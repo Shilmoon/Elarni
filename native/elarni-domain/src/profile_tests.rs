@@ -1329,6 +1329,13 @@ fn provider_resolvers_reach_the_core_in_a_form_it_reads() {
         (json!("192.0.2.53:53"), with_port("192.0.2.53", 53)),
         (json!("[2001:db8::53]:53"), with_port("2001:db8::53", 53)),
         (json!("dns.example:53"), with_port("dns.example", 53)),
+        (json!("[2001:db8::53]"), json!("2001:db8::53")),
+        (json!("\u{a0}192.0.2.53"), json!("192.0.2.53")),
+        (json!("tcp://192.0.2.53:54 "), json!("tcp://192.0.2.53:54")),
+        (
+            json!({"address": " https://dns.example:/a%2Fb/My Phone", "timeoutMs": 900}),
+            json!({"address": "https://dns.example/a%2Fb/My%20Phone", "timeoutMs": 900}),
+        ),
         // Hosts named like a scheme.
         (json!("tcp:5353"), with_port("tcp", 5353)),
         (json!("https:5353"), with_port("https", 5353)),
@@ -1350,11 +1357,11 @@ fn provider_resolvers_reach_the_core_in_a_form_it_reads() {
     }
     for kept in [
         json!("192.0.2.53"),
-        json!("[2001:db8::53]"),
         json!("dns.example"),
+        json!(" FakeDNS "),
         json!("tcp://dns.example:53"),
         json!("HTTPS://dns.example/dns-query"),
-        json!("h2c://192.0.2.53/dns-query"),
+        json!(" h2c://192.0.2.53/dns-query"),
         with_port("192.0.2.53", 5353),
     ] {
         assert_eq!(servers(json!([kept])), json!([kept]));
@@ -1392,6 +1399,32 @@ fn provider_resolvers_reach_the_core_in_a_form_it_reads() {
             );
             assert_eq!(servers(json!([unknown])), own, "{unknown}");
         }
+    }
+}
+
+/// The core trims an address, so record types other than A and AAAA go to that server as well.
+#[test]
+fn a_resolver_with_space_around_it_is_forwarded_to_as_well() {
+    for address in [
+        "\u{a0}https://192.0.2.53/dns-query",
+        "\u{a0}h2c://192.0.2.53/dns-query",
+        "\u{a0}tcp://192.0.2.53",
+        "\u{a0}192.0.2.53",
+    ] {
+        let config = compile(
+            json!({"outbounds": [node("server", "server.example.com")], "dns": {"servers": [address]}}),
+            None,
+        );
+        let forwarder = config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|outbound| outbound["protocol"] == "dns")
+            .unwrap();
+        assert_eq!(
+            forwarder["settings"]["address"], "192.0.2.53",
+            "{address:?}"
+        );
     }
 }
 
