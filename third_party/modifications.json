@@ -261,6 +261,8 @@
         "Vendor/Xray-core/proxy/freedom/freedom.go",
         "Vendor/Xray-core/proxy/freedom/freedom_regression_test.go",
         "Vendor/Xray-core/proxy/freedom/freedom_test.go",
+        "Vendor/Xray-core/proxy/freedom/refused_upload_linux_test.go",
+        "Vendor/Xray-core/proxy/freedom/refused_upload_test.go",
         "Vendor/Xray-core/proxy/freedom/udp_read_test.go",
         "Vendor/Xray-core/proxy/http/client.go",
         "Vendor/Xray-core/proxy/http/client_test.go",
