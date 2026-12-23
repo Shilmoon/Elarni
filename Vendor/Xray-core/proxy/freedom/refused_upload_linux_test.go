@@ -11,6 +11,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport"
 )
 
@@ -85,10 +86,10 @@ func TestTheRestOfASplicedReplyFollowsARefusedUpload(t *testing.T) {
 	const size = 48 << 10 // no more than the socket to the server holds; the app's take nothing of it
 	for _, test := range []struct{ reads, late bool }{{reads: true}, {}, {late: true}} {
 		func() {
-			defer func(d time.Duration) { refusedUploadReplyIdle = d }(refusedUploadReplyIdle)
-			refusedUploadReplyIdle = 300 * time.Millisecond
+			defer func(d time.Duration) { proxy.RefusedUploadReplyIdle = d }(proxy.RefusedUploadReplyIdle)
+			proxy.RefusedUploadReplyIdle = 300 * time.Millisecond
 			if test.reads {
-				refusedUploadReplyIdle = time.Minute
+				proxy.RefusedUploadReplyIdle = time.Minute
 			}
 			listener, err := gonet.Listen("tcp4", "127.0.0.1:0")
 			if err != nil {

@@ -17,6 +17,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/policy"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/pipe"
@@ -184,7 +185,7 @@ func TestTheReplyToARefusedUploadArrivesWhole(t *testing.T) {
 	}
 }
 
-// A server that says nothing more keeps the connection for refusedUploadReplyIdle, and what came before is not
+// A server that says nothing more keeps the connection for proxy.RefusedUploadReplyIdle, and what came before is not
 // passed off as a whole reply.
 func TestASilentServerEndsARefusedUpload(t *testing.T) {
 	inVirtualTime(t, func(t *testing.T) {
@@ -197,8 +198,8 @@ func TestASilentServerEndsARefusedUpload(t *testing.T) {
 		if err := <-r.ended; !goerrors.Is(err, syscall.EPIPE) {
 			t.Errorf("the outbound ended with %v", err)
 		}
-		if took := time.Since(began); took != refusedUploadReplyIdle {
-			t.Errorf("the connection stayed for %v; want %v", took, refusedUploadReplyIdle)
+		if took := time.Since(began); took != proxy.RefusedUploadReplyIdle {
+			t.Errorf("the connection stayed for %v; want %v", took, proxy.RefusedUploadReplyIdle)
 		}
 	})
 }

@@ -27,7 +27,6 @@ import (
 	"github.com/xtls/xray-core/common/net/cnc"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/policy"
@@ -219,6 +218,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			newCancel()
 		}
 	}, sessionPolicy.Timeouts.ConnectionIdle)
+	exchange := proxy.NewExchange(ctx, timer, sessionPolicy.Timeouts, ob.Target)
 
 	if newCtx != nil {
 		ctx = newCtx
@@ -277,20 +277,14 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	}
 
 	requestFunc := func() error {
-		defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
 		return buf.Copy(link.Reader, writer, buf.UpdateActivity(timer))
 	}
 
 	responseFunc := func() error {
-		limit := func() { timer.SetTimeout(sessionPolicy.Timeouts.UplinkOnly) }
-		if err := buf.Copy(reader, link.Writer, buf.UpdateActivity(timer)); err != nil {
-			limit()
-			return err
-		}
-		return pipe.CloseReply(link.Writer, limit)
+		return buf.Copy(reader, link.Writer, buf.UpdateActivity(timer))
 	}
 
-	if err := task.Run(ctx, requestFunc, responseFunc); err != nil {
+	if err := exchange.Run(ctx, link.Writer, requestFunc, responseFunc); err != nil {
 		common.Interrupt(link.Reader)
 		pipe.FailReply(connection, link.Writer)
 		return errors.New("connection ends").Base(err)

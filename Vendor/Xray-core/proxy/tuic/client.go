@@ -27,7 +27,6 @@ import (
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/stats"
@@ -427,6 +426,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	defer cancel()
 	p := c.policy.ForLevel(0)
 	timer := signal.CancelAfterInactivity(ctx, cancel, p.Timeouts.ConnectionIdle)
+	exchange := proxy.NewExchange(ctx, timer, p.Timeouts, target)
 	defer timer.SetTimeout(0)
 	var reader buf.Reader
 	var writer buf.Writer
@@ -463,7 +463,6 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	}
 	defer closer.Close()
 	request := func() error {
-		defer timer.SetTimeout(p.Timeouts.DownlinkOnly)
 		if handshake != nil {
 			// A client that half-closed without data still waits for the server to speak.
 			if !session.SkipFirstPayloadWait(ctx, target) { // Elarni: its client waits for the server's greeting
@@ -478,14 +477,9 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		return buf.Copy(link.Reader, writer, buf.UpdateActivity(timer))
 	}
 	response := func() error {
-		limit := func() { timer.SetTimeout(p.Timeouts.UplinkOnly) }
-		if err := buf.Copy(reader, link.Writer, buf.UpdateActivity(timer)); err != nil {
-			limit()
-			return err
-		}
-		return pipe.CloseReply(link.Writer, limit)
+		return buf.Copy(reader, link.Writer, buf.UpdateActivity(timer))
 	}
-	err := task.Run(ctx, request, response)
+	err := exchange.Run(ctx, link.Writer, request, response)
 	if ctx.Err() != nil {
 		// Here, before the dispatcher lets go of the connection: it ends the connection's context then, and a
 		// reply that has ended would pass for one that was cut.

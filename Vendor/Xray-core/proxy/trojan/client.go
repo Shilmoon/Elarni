@@ -13,9 +13,9 @@ import (
 	"github.com/xtls/xray-core/common/retry"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/common/task"
 	core "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -96,10 +96,9 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 			newCancel()
 		}
 	}, sessionPolicy.Timeouts.ConnectionIdle)
+	exchange := proxy.NewExchange(ctx, timer, sessionPolicy.Timeouts, destination)
 
 	postRequest := func() error {
-		defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
-
 		bufferWriter := buf.NewBufferedWriter(buf.NewWriter(conn))
 
 		connWriter := &ConnWriter{
@@ -141,8 +140,6 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	}
 
 	getResponse := func() error {
-		defer timer.SetTimeout(sessionPolicy.Timeouts.UplinkOnly)
-
 		var reader buf.Reader
 		if network == net.Network_UDP {
 			reader = &PacketReader{
@@ -158,8 +155,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		ctx = newCtx
 	}
 
-	responseDoneAndCloseWriter := task.OnSuccess(getResponse, task.Close(link.Writer))
-	if err := task.Run(ctx, postRequest, responseDoneAndCloseWriter); err != nil {
+	if err := exchange.Run(ctx, link.Writer, postRequest, getResponse); err != nil {
 		return errors.New("connection ends").Base(err)
 	}
 
