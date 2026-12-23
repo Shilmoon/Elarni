@@ -3,6 +3,7 @@ package hysteria
 import (
 	"context"
 	gotls "crypto/tls"
+	goerrors "errors"
 	"io"
 	"net"
 	"os"
@@ -316,8 +317,9 @@ func TestNewStreamsUseTheRetiredConnectionWhileAFreshDialFails(t *testing.T) {
 // A dead retired connection must not take fallback streams before its check closes it, and a
 // server-side TLS/auth rejection on a fresh dial must not silently ride the retired connection.
 func TestFallbackRefusesUnprovenOrAuthRejectedDials(t *testing.T) {
-	defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
-	dialTimeout = 150 * time.Millisecond
+	limit := dialTimeout
+	defer func() { dialTimeout = limit }()
+	dialTimeout = 150 * time.Millisecond // for the server of case 1, which never answers
 
 	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
@@ -340,6 +342,7 @@ func TestFallbackRefusesUnprovenOrAuthRejectedDials(t *testing.T) {
 		t.Fatalf("stream waited %v instead of failing right after dialTimeout (%v)", elapsed, dialTimeout)
 	}
 	old.close()
+	dialTimeout = limit // the server answers now, and a dial that timed out before may use the retired connection
 
 	// Case 2: old connection answered, but fresh dial fails TLS verification against the server.
 	r2 := newRelay(t, echoServer(t).Addr())
@@ -356,6 +359,8 @@ func TestFallbackRefusesUnprovenOrAuthRejectedDials(t *testing.T) {
 	if bad, err := c2.tcp(context.Background()); err == nil {
 		bad.Close()
 		t.Fatal("a server TLS verification failure silently fell back to the retired connection")
+	} else if goerrors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the dial ended before the server's certificate was refused: %v", err)
 	}
 }
 

@@ -3,6 +3,7 @@ package tuic
 import (
 	"context"
 	"crypto/tls"
+	goerrors "errors"
 	"io"
 	"net"
 	"os"
@@ -320,8 +321,8 @@ func TestNewFlowsUseTheRetiredConnectionWhileANewOneCannotDial(t *testing.T) {
 // A dead retired connection must not take fallback flows before its probe closes it, and a
 // server-side TLS/auth rejection on a fresh dial must not silently fall back to the old connection.
 func TestFallbackRefusesUnprovenOrServerRejectedDials(t *testing.T) {
-	defer func(h time.Duration) { handshakeTimeout = h }(handshakeTimeout)
-	handshakeTimeout = 150 * time.Millisecond
+	limit := handshakeTimeout
+	defer func() { handshakeTimeout = limit }()
 
 	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
@@ -339,6 +340,7 @@ func TestFallbackRefusesUnprovenOrServerRejectedDials(t *testing.T) {
 	at := silent.LocalAddr().(*net.UDPAddr)
 	c.config.Address, c.config.Port = xnet.NewIPOrDomain(xnet.IPAddress(at.IP)), uint32(at.Port)
 	r.cut.Store(true)
+	handshakeTimeout = 150 * time.Millisecond // for the server of this case, which never answers
 	signalMove(t, c)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -351,6 +353,7 @@ func TestFallbackRefusesUnprovenOrServerRejectedDials(t *testing.T) {
 		t.Fatalf("flow waited %v instead of failing right after handshakeTimeout (%v)", elapsed, handshakeTimeout)
 	}
 	old.close()
+	handshakeTimeout = limit // the server answers now, and a handshake that timed out before may use the retired connection
 
 	// Case 2: old connection answered, but fresh dial fails with TLS verification error (server answered).
 	r2 := newRelay(t, startService(t, echo{}))
@@ -370,6 +373,8 @@ func TestFallbackRefusesUnprovenOrServerRejectedDials(t *testing.T) {
 	if bad, err := c2.dialTCP(ctx, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80)); err == nil {
 		bad.Close()
 		t.Fatal("a TLS verification failure silently fell back to the retired connection")
+	} else if goerrors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the handshake ended before the server's certificate was refused: %v", err)
 	}
 }
 
