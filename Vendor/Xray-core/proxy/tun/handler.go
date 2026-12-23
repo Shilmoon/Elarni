@@ -233,7 +233,7 @@ type TCPWriter struct {
 	written     int64
 	mu          sync.Mutex
 	ended       bool
-	whole       bool // Close was called: the reply is all here, and only the app's side can still cut it (Elarni)
+	whole       bool // the reply is all here, and only the app's side can still cut it (Elarni)
 	interrupted bool
 	finSent     bool
 	pipe        atomic.Pointer[tcpWritePipe]
@@ -524,6 +524,14 @@ func (w *TCPWriter) Close() error {
 func (w *TCPWriter) Draining() bool {
 	p := w.pipe.Load()
 	return p != nil && p.pending()
+}
+
+// Whole tells before Close that the reply is all here (pipe.CloseReply): Close may come too late for that when the
+// outbound is given up at once.
+func (w *TCPWriter) Whole() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.whole = true
 }
 
 // Drained waits, after Close, until the app has what was queued of the reply, or ctx ends (Elarni). The outbound
@@ -921,6 +929,9 @@ func (t *Handler) serve(conn net.Conn, destination net.Destination, admitted *ad
 		if stream != nil {
 			tcpWriter.CloseWrite, tcpWriter.Reset = stream.CloseWrite, stream.Reset
 			tcpWriter.Idle, tcpWriter.Taken = t.replyIdle, stream.acknowledged
+			if stream.tracked != nil {
+				stream.tracked.writer.Store(tcpWriter)
+			}
 		}
 		defer tcpWriter.finish()
 		writer = tcpWriter

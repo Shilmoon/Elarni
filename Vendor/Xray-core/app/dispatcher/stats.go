@@ -47,6 +47,13 @@ func (w *SizeStatWriter) Draining() bool {
 	return ok && d.Draining()
 }
 
+// Whole passes on that nothing more comes (Elarni: proxy/tun's TCPWriter).
+func (w *SizeStatWriter) Whole() {
+	if d, ok := w.Writer.(interface{ Whole() }); ok {
+		d.Whole()
+	}
+}
+
 // Drained passes the wait for a slow app on (Elarni: proxy/tun's TCPWriter).
 func (w *SizeStatWriter) Drained(ctx context.Context) {
 	if d, ok := w.Writer.(interface{ Drained(context.Context) }); ok {

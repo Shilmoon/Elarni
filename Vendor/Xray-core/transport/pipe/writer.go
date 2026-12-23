@@ -60,10 +60,13 @@ func FailReply(connection context.Context, reply buf.Writer) {
 
 // CloseReply ends a reply that came whole, then calls limit, which starts the time that is left for the app's
 // side (Elarni). That time can be over at once, and a reply that is not closed by then passes for one that was
-// cut. A writer whose Close waits for the app to read (proxy/tun) does not hold that time up, and keeps the reply
-// for the app after it.
+// cut. A writer whose Close waits for the app to read (proxy/tun) does not hold that time up: it is told first that
+// the reply is whole, and keeps it for the app.
 func CloseReply(reply buf.Writer, limit func()) error {
 	if w, ok := reply.(interface{ Draining() bool }); ok && w.Draining() {
+		if w, ok := reply.(interface{ Whole() }); ok {
+			w.Whole()
+		}
 		limit()
 		return common.Close(reply)
 	}

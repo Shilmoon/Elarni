@@ -554,6 +554,9 @@ func (c *tcpConn) acknowledge(s segment) {
 	if acked != 0 {
 		c.sndUna = s.ack
 		c.dupAcks, c.stalled, c.retransmits = 0, 0, 0
+		if c.tracked != nil {
+			c.tracked.touch() // Elarni: an app that reads slowly is not idle, however long one write to it takes
+		}
 		c.release()
 		n := 0
 		for n < len(c.sacked) && int32(c.sacked[n][0]-c.sndUna) <= 0 {

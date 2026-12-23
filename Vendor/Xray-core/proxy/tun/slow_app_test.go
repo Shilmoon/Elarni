@@ -25,6 +25,7 @@ import (
 	"github.com/xtls/xray-core/proxy/blackhole"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/pipe"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
@@ -36,20 +37,18 @@ type windowLink struct{ *link }
 func (windowLink) Window() int32 { return 1 << 20 }
 
 // dialAsOnWindows is dialThroughTun over such a device, for apps whose system takes 64 KiB that they have not read.
-func dialAsOnWindows(t *testing.T, handler *Handler) func(port uint16) *gonet.TCPConn {
+func dialAsOnWindows(t *testing.T, handler *Handler) func(port uint16) (*gonet.TCPConn, error) {
 	t.Helper()
 	fixed := tcpip.TCPModerateReceiveBufferOption(false)
 	dial := connectThroughDevice(t, handler, func(l *link) Tun { return windowLink{l} },
 		&tcpip.TCPReceiveBufferSizeRangeOption{Min: 4096, Default: 64 << 10, Max: 64 << 10}, &fixed)
-	return func(port uint16) *gonet.TCPConn {
-		t.Helper()
+	return func(port uint16) (*gonet.TCPConn, error) {
 		conn, _, err := dial(port)
-		if err != nil {
-			t.Fatal(err)
+		if err == nil {
+			t.Cleanup(func() { conn.Close() })
+			conn.SetDeadline(time.Now().Add(30 * time.Second))
 		}
-		t.Cleanup(func() { conn.Close() })
-		conn.SetDeadline(time.Now().Add(30 * time.Second))
-		return conn
+		return conn, err
 	}
 }
 
@@ -73,10 +72,25 @@ func readAll(t *testing.T, conn io.Reader, left int) error {
 type writesReply struct {
 	routing.Dispatcher
 	ready func(*TCPWriter)
+	ended chan struct{} // if set, gets one for each app that ends its side
 }
 
 func (d writesReply) DispatchLink(_ context.Context, _ net.Destination, link *transport.Link) error {
-	d.ready(link.Writer.(*TCPWriter))
+	if d.ready != nil {
+		d.ready(link.Writer.(*TCPWriter))
+	}
+	if d.ended != nil {
+		go func() {
+			for {
+				mb, err := link.Reader.ReadMultiBuffer()
+				buf.ReleaseMulti(mb)
+				if err != nil {
+					d.ended <- struct{}{}
+					return
+				}
+			}
+		}()
+	}
 	for range slowReply / buf.Size {
 		if err := link.Writer.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, buf.Size))); err != nil {
 			return err
@@ -92,7 +106,7 @@ func TestTheLimitForASlowAppCountsFromItsLastRead(t *testing.T) {
 	t.Run("reads on", func(t *testing.T) {
 		var checks atomic.Int32
 		read := make(chan struct{}, 1)
-		conn := dialAsOnWindows(t, &Handler{dispatcher: writesReply{ready: func(w *TCPWriter) {
+		conn, err := dialAsOnWindows(t, &Handler{dispatcher: writesReply{ready: func(w *TCPWriter) {
 			taken := w.Taken
 			w.Idle = idle
 			// The app reads a little for each look at how far it is.
@@ -109,6 +123,9 @@ func TestTheLimitForASlowAppCountsFromItsLastRead(t *testing.T) {
 				return taken()
 			}
 		}}})(40000)
+		if err != nil {
+			t.Fatal(err)
+		}
 		got, part := 0, make([]byte, 8<<10)
 		for {
 			if got >= slowRead {
@@ -131,12 +148,79 @@ func TestTheLimitForASlowAppCountsFromItsLastRead(t *testing.T) {
 		}
 	})
 	t.Run("stopped", func(t *testing.T) {
-		conn := dialAsOnWindows(t, &Handler{replyIdle: idle, dispatcher: writesReply{ready: func(*TCPWriter) {}}})(40000)
+		conn, err := dialAsOnWindows(t, &Handler{replyIdle: idle, dispatcher: writesReply{}})(40000)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if _, err := io.ReadFull(conn, make([]byte, slowRead)); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(10 * idle)
 		if err := readAll(t, conn, slowReply-slowRead); !isAppReset(err) {
+			t.Errorf("the reply ended with %v; want a reset", err)
+		}
+	})
+}
+
+// A full table keeps a connection whose app reads on, however long one write to it takes and also when the app has
+// ended its side, and replaces one whose app has stopped.
+func TestAFullTableKeepsAnAppThatReadsOn(t *testing.T) {
+	open := func(t *testing.T) (dial func(uint16) (*gonet.TCPConn, error), first *gonet.TCPConn, quietFor func(time.Duration), clock *activity, ended chan struct{}) {
+		ended = make(chan struct{}, 2)
+		handler := &Handler{dispatcher: writesReply{ended: ended},
+			tcpAdmission: sessionAdmission{limit: 1, minIdle: sessionEvictIdle, finishedIdle: tcpFinishedIdle}}
+		dial = dialAsOnWindows(t, handler)
+		first, err := dial(40000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(first, make([]byte, slowRead)); err != nil {
+			t.Fatal(err)
+		}
+		handler.tcpAdmission.mu.Lock()
+		defer handler.tcpAdmission.mu.Unlock()
+		for session := range handler.tcpAdmission.sessions {
+			clock = session.clock
+		}
+		return dial, first, func(d time.Duration) { clock.last.Store(time.Now().Add(-d).UnixNano()) }, clock, ended
+	}
+	t.Run("reads on", func(t *testing.T) {
+		dial, first, quietFor, clock, ended := open(t)
+		quietFor(2 * sessionEvictIdle)
+		part := 32 << 10
+		if _, err := io.ReadFull(first, make([]byte, part)); err != nil {
+			t.Fatal(err)
+		}
+		for deadline := time.Now().Add(5 * time.Second); clock.idle() > sessionEvictIdle; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("what the app took does not count as activity")
+			}
+		}
+		if _, err := dial(40001); err == nil {
+			t.Error("the full table replaced a connection whose app reads on")
+		}
+		first.CloseWrite()
+		<-ended
+		quietFor(2 * tcpFinishedIdle)
+		if _, err := dial(40002); err == nil {
+			t.Error("the full table took a connection whose app has yet to read the reply for a finished one")
+		}
+		if err := readAll(t, first, slowReply-slowRead-part); err != nil {
+			t.Errorf("the reply ended with %v", err)
+		}
+	})
+	t.Run("stopped", func(t *testing.T) {
+		dial, first, quietFor, _, _ := open(t)
+		for port, deadline := uint16(40001), time.Now().Add(5*time.Second); ; port++ {
+			quietFor(2 * sessionEvictIdle)
+			if _, err := dial(port); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the full table refused a new connection while it held one whose app had stopped")
+			}
+		}
+		if err := readAll(t, first, slowReply-slowRead); !isAppReset(err) {
 			t.Errorf("the reply ended with %v; want a reset", err)
 		}
 	})
@@ -223,7 +307,10 @@ func (s *slowCore) tun(t *testing.T) (handler *Handler, ask func(port uint16) *g
 	handler.ctx, handler.cancel = context.WithCancel(context.Background())
 	return handler, func(port uint16) *gonet.TCPConn {
 		t.Helper()
-		conn := dial(port)
+		conn, err := dial(port)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if _, err := conn.Write([]byte("request")); err != nil {
 			t.Fatal(err)
 		}
@@ -335,8 +422,48 @@ func TestACutEndsTheReplyThatASlowAppStillReads(t *testing.T) {
 	noMoreGoroutines(t, before)
 }
 
-// Only a reply that Close declared whole outlives its outbound. One that was cut is reset, also when Close follows or
-// never comes, and does not end as if it were complete.
+// heldWriter is a TCPWriter whose app reads nothing more until readOn, with the last bytes of a reply in its queue.
+type heldWriter struct {
+	*TCPWriter
+	app          *recordingWriter
+	readOn       func()
+	resets, fins atomic.Int32
+}
+
+func newHeldWriter() *heldWriter {
+	reads, entered := make(chan struct{}), make(chan struct{}, 1)
+	w := &heldWriter{app: &recordingWriter{}, readOn: sync.OnceFunc(func() { close(reads) })}
+	w.TCPWriter = &TCPWriter{Writer: w.app, Async: true,
+		CloseWrite: func() error { w.fins.Add(1); return nil },
+		Reset:      func() { w.resets.Add(1); w.readOn() },
+	}
+	common.Must(w.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, tcpAsyncThreshold))))
+	w.app.mu.Lock()
+	w.app.block, w.app.entered = reads, entered
+	w.app.mu.Unlock()
+	common.Must(w.WriteMultiBuffer(buf.MergeBytes(nil, []byte("end"))))
+	<-entered
+	return w
+}
+
+// check checks how the reply ended.
+func (w *heldWriter) check(t *testing.T, whole bool) {
+	t.Helper()
+	w.finish()
+	wantResets, wantFINs := int32(1), int32(0)
+	if whole {
+		wantResets, wantFINs = 0, 1
+	}
+	if w.resets.Load() != wantResets || w.fins.Load() != wantFINs {
+		t.Errorf("%d resets and %d ends, want %d and %d", w.resets.Load(), w.fins.Load(), wantResets, wantFINs)
+	}
+	if got := w.app.written.Len(); whole && got != tcpAsyncThreshold+len("end") {
+		t.Errorf("the app got %d bytes, want %d", got, tcpAsyncThreshold+len("end"))
+	}
+}
+
+// Only a reply that came whole outlives its outbound. One that was cut is reset, also when Close follows or never
+// comes, and does not end as if it were complete.
 func TestTCPWriterKeepsOnlyAWholeReplyForASlowApp(t *testing.T) {
 	for _, test := range []struct {
 		name  string
@@ -352,21 +479,7 @@ func TestTCPWriterKeepsOnlyAWholeReplyForASlowApp(t *testing.T) {
 		{"Interrupt after Close", (*TCPWriter).Interrupt, true, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			reads, entered := make(chan struct{}), make(chan struct{}, 1)
-			readOn := sync.OnceFunc(func() { close(reads) })
-			app := &recordingWriter{}
-			var resets, fins atomic.Int32
-			w := &TCPWriter{Writer: app, Async: true,
-				CloseWrite: func() error { fins.Add(1); return nil },
-				Reset:      func() { resets.Add(1); readOn() },
-			}
-			common.Must(w.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, tcpAsyncThreshold))))
-			app.mu.Lock()
-			app.block, app.entered = reads, entered
-			app.mu.Unlock()
-			common.Must(w.WriteMultiBuffer(buf.MergeBytes(nil, []byte("end"))))
-			<-entered
-
+			w := newHeldWriter()
 			closed := make(chan struct{})
 			if test.whole {
 				go func() { _ = w.Close(); close(closed) }()
@@ -376,29 +489,37 @@ func TestTCPWriterKeepsOnlyAWholeReplyForASlowApp(t *testing.T) {
 					w.mu.Unlock()
 				}
 			}
-			test.end(w)
-			if got := resets.Load(); test.kept != (got == 0) {
+			test.end(w.TCPWriter)
+			if got := w.resets.Load(); test.kept != (got == 0) {
 				t.Errorf("%d resets", got)
 			}
-			readOn()
+			w.readOn()
 			if test.whole {
 				<-closed
-			} else if fins.Load() != 0 {
+			} else if w.fins.Load() != 0 {
 				t.Error("the app got the end of a reply that was cut")
 			} else {
 				_ = w.Close()
 			}
-			w.finish()
-			wantResets, wantFINs := int32(1), int32(0)
-			if test.kept {
-				wantResets, wantFINs = 0, 1
+			w.check(t, test.kept)
+		})
+	}
+}
+
+// The time that is left for the app's side can be over as soon as it starts (policy uplinkOnly 0), and the outbound
+// then gives the connection up before the reply is closed.
+func TestAWholeReplyOutlivesAnOutboundThatEndsAtOnce(t *testing.T) {
+	for name, end := range map[string]func(buf.Writer){
+		"Cancel": func(w buf.Writer) { w.(interface{ Cancel() }).Cancel() },
+		"Fail":   pipe.Fail,
+	} {
+		t.Run(name, func(t *testing.T) {
+			held := newHeldWriter()
+			w := &dispatcher.SizeStatWriter{Counter: &testCounter{}, Writer: held.TCPWriter}
+			if err := pipe.CloseReply(w, func() { end(w); held.readOn() }); err != nil {
+				t.Error(err)
 			}
-			if resets.Load() != wantResets || fins.Load() != wantFINs {
-				t.Errorf("%d resets and %d ends, want %d and %d", resets.Load(), fins.Load(), wantResets, wantFINs)
-			}
-			if got := app.written.Len(); test.kept && got != tcpAsyncThreshold+len("end") {
-				t.Errorf("the app got %d bytes, want %d", got, tcpAsyncThreshold+len("end"))
-			}
+			held.check(t, true)
 		})
 	}
 }

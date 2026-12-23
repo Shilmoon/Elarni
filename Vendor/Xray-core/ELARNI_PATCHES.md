@@ -416,9 +416,14 @@ and a path that ends with `/` for the whole folder.
   came whole stays for a slow app. The outbound is done with it once it is in the pipeline above, gives
   the connection up after policy `uplinkOnly` and cancels what it did not finish, which took the end of
   the reply from an app that needed longer. After `Close`, `Cancel` and `Fail` now leave the reply
-  alone. `Close` gives up an app that took nothing for policy `connIdle`, and the dispatcher keeps the
-  connection open until then (`Drained`), so a rule change, a server change and Stop still cut it. A
-  reply that was cut is reset, as before. Test: `proxy/tun/slow_app_test.go`.
+  alone; `pipe.CloseReply` tells the writer that the reply is whole (`Whole`) before the time of
+  `uplinkOnly` starts, which can be 0. `Close` gives up an app that took nothing for policy `connIdle`,
+  and the dispatcher keeps the connection open until then (`Drained`), so a rule change, a server change
+  and Stop still cut it. A reply that was cut is reset, as before. Test: `proxy/tun/slow_app_test.go`.
+- `proxy/tun/{session_limits,tcp_lightweight}.go`: for a full session table, what an app acknowledges
+  counts as activity, and a connection whose app ended its side is not over while a reply still waits for
+  the app. An app that takes nothing for 10 s can be replaced, as before. Test:
+  `proxy/tun/slow_app_test.go`.
 - `proxy/tun/hold.go`, `proxy/tun/{handler,stack,tun_linux,tun_windows}.go`: a switch of the tunnel's
   core keeps the TUN device. While the hold of `HoldDevice` exists, the stopping core's handler gives
   its device to the hold instead of closing it. Its reads end without a close: by a read deadline in
