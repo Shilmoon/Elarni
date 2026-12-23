@@ -732,28 +732,37 @@ func (tuicLoopbackHandler) NewPacketConnectionEx(ctx context.Context, conn N.Pac
 	if onClose != nil {
 		defer onClose(nil)
 	}
-	upstream, err := net.ListenPacket("udp", "[::]:0")
+	// A socket for each loopback address: macOS may give one on [::] a port that another process has
+	// on 127.0.0.1, which then gets the answers.
+	v4, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		return
 	}
-	stop := context.AfterFunc(ctx, func() { conn.Close(); upstream.Close() })
+	defer v4.Close()
+	v6, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		return
+	}
+	defer v6.Close()
+	stop := context.AfterFunc(ctx, func() { conn.Close(); v4.Close(); v6.Close() })
 	defer stop()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		defer conn.Close()
-		data := make([]byte, 65535)
-		for {
-			n, peer, err := upstream.ReadFrom(data)
-			if err != nil {
-				return
+	var answers sync.WaitGroup
+	for _, upstream := range []net.PacketConn{v4, v6} {
+		answers.Go(func() {
+			defer conn.Close()
+			data := make([]byte, 65535)
+			for {
+				n, peer, err := upstream.ReadFrom(data)
+				if err != nil {
+					return
+				}
+				if err := conn.WritePacket(sbuf.As(data[:n]), M.SocksaddrFromNet(peer)); err != nil {
+					return
+				}
 			}
-			if err := conn.WritePacket(sbuf.As(data[:n]), M.SocksaddrFromNet(peer)); err != nil {
-				return
-			}
-		}
-	}()
-	defer func() { upstream.Close(); conn.Close(); <-done }()
+		})
+	}
+	defer func() { v4.Close(); v6.Close(); conn.Close(); answers.Wait() }()
 	for {
 		buffer := sbuf.NewSize(65535)
 		target, err := conn.ReadPacket(buffer)
@@ -771,6 +780,10 @@ func (tuicLoopbackHandler) NewPacketConnectionEx(ctx context.Context, conn N.Pac
 		}
 		peer, err := net.ResolveUDPAddr("udp", address)
 		if err == nil {
+			upstream := v6
+			if peer.IP.To4() != nil {
+				upstream = v4
+			}
 			_, err = upstream.WriteTo(buffer.Bytes(), peer)
 		}
 		buffer.Release()
