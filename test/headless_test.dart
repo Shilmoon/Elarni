@@ -813,23 +813,20 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
     });
   });
 
-  test('partial settings preserve the controller contract', () async {
+  // The controller puts them over the settings of the moment it saves them.
+  test('partial settings go to the controller as they are', () async {
     final calls = <CatalogMap>[];
     final control = HeadlessControl((method, args) async {
       calls.add({'method': method, ...args});
-      return method == 'tunnelSettings'
-          ? {'socksPort': 1080, 'httpPort': 8080}
-          : {};
+      return {};
     });
     await control.request({
       'command': 'settings',
       'settings': {'httpPort': 8081},
     });
-    expect(calls.last, {
-      'method': 'updateTunnelSettings',
-      'socksPort': 1080,
-      'httpPort': 8081,
-    });
+    expect(calls, [
+      {'method': 'updateTunnelSettings', 'httpPort': 8081},
+    ]);
   });
 
   test(

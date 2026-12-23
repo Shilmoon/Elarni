@@ -258,11 +258,13 @@ extension _ProxyCommands on DesktopProxy {
         DesktopAutomation.validate(configuration, proposed);
         _automation.invalidate();
         _interruptTransferCheck();
-        if (_automationBusy) await _operation?.future;
+        if (_automaticWork case final work?) await work;
         // If the save fails, the old settings stay in force and need their next check.
         if (_automation.intent) _automation.healthAt = _now;
         await _mutate((candidate) async {
           if (selected != null) candidate.data['selectedNodeId'] = selected;
+          // The servers may have changed during the wait.
+          DesktopAutomation.validate(configuration, candidate);
           candidate.data['automation'] = copyCatalog(configuration);
           return {};
         });
@@ -390,6 +392,7 @@ extension _ProxyCommands on DesktopProxy {
           },
         };
       case 'restoreCatalogBackup':
+        if (_automaticWork case final work?) await work;
         if (_operation != null ||
             !{'disconnected', 'prepared', 'failed'}.contains(_state)) {
           throw desktopError('busy');
@@ -832,10 +835,11 @@ extension _ProxyCommands on DesktopProxy {
                 .any((value) => value is! String?))) {
       throw desktopError('policy_invalid');
     }
+    final shown = _catalog!.settings.toMap();
     if (!automatic) {
       _automation.invalidate();
       _interruptTransferCheck();
-      if (_automationBusy) await _operation?.future;
+      if (_automaticWork case final work?) await work;
       if (_automation.intent) _automation.healthAt = _now;
     }
     PlatformException? refreshError;
@@ -1280,7 +1284,16 @@ extension _ProxyCommands on DesktopProxy {
           if (args['customDNS'] case final custom? when custom is! Map) {
             throw desktopError('invalid_settings');
           }
-          final settings = TunnelSettings.fromMap(args);
+          // The settings saved by now, with what this request changes: every
+          // field of a partial one. The window sends them all, as they were
+          // when it asked; another change may have been saved since.
+          final all = shown.keys.every(args.containsKey);
+          final settings = TunnelSettings.fromMap({
+            ...candidate.settings.toMap(),
+            for (final MapEntry(:key, :value) in args.entries)
+              if (!all || jsonEncode(value) != jsonEncode(shown[key]))
+                key: value,
+          });
           final plan = _planSettingsRoutes(settings);
           candidate.data['settings'] = settings
               .copyWith(

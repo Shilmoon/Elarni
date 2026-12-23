@@ -184,11 +184,17 @@ class _ConnectionRevealClipper extends CustomClipper<Rect> {
 /// saves its unsaved edits first, as leaving it does, and edits it cannot
 /// save cancel the quit, with the page open and the reason in the editor.
 final class QuitGate {
-  QuitGate({Future<void> Function()? onConfirming})
-    : _onConfirming = onConfirming;
+  QuitGate({
+    Future<void> Function()? onConfirming,
+    void Function(bool asking)? onAsking,
+  }) : _onConfirming = onConfirming,
+       _onAsking = onAsking;
 
   Future<bool> Function()? _ask;
   final Future<void> Function()? _onConfirming;
+  final void Function(bool asking)? _onAsking;
+  // A quit and an installing update can ask at the same time.
+  int _asking = 0;
 
   /// True while waiting for the user to answer a quit-time confirmation
   /// dialog (such as discarding unsaved routing edits), which must not time
@@ -212,7 +218,14 @@ final class QuitGate {
   }
 
   /// Whether the quit may go on; true while no page answers.
-  Future<bool> allows() async => await _ask?.call() ?? true;
+  Future<bool> allows() async {
+    if (_asking++ == 0) _onAsking?.call(true);
+    try {
+      return await _ask?.call() ?? true;
+    } finally {
+      if (--_asking == 0) _onAsking?.call(false);
+    }
+  }
 }
 
 class ElarniApp extends StatefulWidget {

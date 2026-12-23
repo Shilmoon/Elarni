@@ -426,6 +426,8 @@ final class DesktopProxy {
   ({int port, String reason, int seq})? _listenerLogged;
   Future<CatalogMap>? _disconnecting;
   Future<CatalogMap>? _manualDisconnecting;
+  // Completed while a quit asks: no change waits for the app's own work then.
+  var _quitAsked = Completer<void>();
   Future<Process>? _process, _lease;
   StreamIterator<List<int>>? _leaseOutput;
   Future<int>? _leaseExit;
@@ -1692,6 +1694,18 @@ final class DesktopProxy {
         _maxAutomationDelay.inMilliseconds,
       ),
     );
+  }
+
+  /// Whether a quit now asks the window: a change that waits for the app's own
+  /// work, or comes meanwhile, is refused as busy, so that the quit does not
+  /// wait for that work.
+  void quitAsks(bool asking) {
+    if (asking == _quitAsked.isCompleted) return;
+    if (asking) {
+      _quitAsked.complete();
+    } else {
+      _quitAsked = Completer<void>();
+    }
   }
 
   /// Puts the user's proxy setting back. A quit waits for [dispose] only so

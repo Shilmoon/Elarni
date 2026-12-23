@@ -1,6 +1,37 @@
 part of 'desktop_proxy.dart';
 
 extension _ProxyAutomation on DesktopProxy {
+  // The wait of a user's change for the work the app began itself, null when
+  // none of it holds the controller. The change fails busy only behind another
+  // operation of the user.
+  Future<void>? get _automaticWork =>
+      _disconnecting != null ||
+          _operation != null &&
+              (_automationBusy ||
+                  _followingCore ||
+                  _policyRepairBusy ||
+                  _restoring ||
+                  _wifiBusy)
+      ? _turn()
+      : null;
+
+  // A save can follow the work at once, and a change that waited longer goes
+  // first. So does a Disconnect: the change after it is only saved. A quit ends
+  // the wait, and the change finds the work still there.
+  Future<void> _turn() async {
+    while (!_quitAsked.isCompleted) {
+      final Future<void> work;
+      if (_disconnecting case final stop?) {
+        work = stop.then((_) {}, onError: (Object _) {});
+      } else if (_operation case final operation?) {
+        work = operation.future;
+      } else {
+        return;
+      }
+      await Future.any([work, _quitAsked.future]);
+    }
+  }
+
   Future<void> _refreshDue() async {
     if (_disposed ||
         _automationBusy ||

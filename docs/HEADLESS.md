@@ -187,7 +187,7 @@ your user. Nothing listens on the network.
 | `renameSubscription` | `id`, `name` (null restores its automatic name) |
 | `deleteSubscription` | `id`, optional `expectedRevision`, `policyResolution` / `approvedImpact` |
 | `updateSubscriptionFetchOptions` | `id`, `options` containing `fallbackHosts`, and optional `connectAddress`, `httpHost`, `fragmentLength`, `fragmentInterval` |
-| `updateTunnelSettings` | Full settings object from `tunnelSettings`; use the `settings` shortcut for partial updates. |
+| `updateTunnelSettings` | The fields of `tunnelSettings` to change; the others keep their saved values. The `settings` shortcut does the same. |
 | `updateInboundCredentials` | `username`, `password` |
 | `importRouting` | `content` (routing text) |
 | `createRoutingProfile` | `content` (a routing profile); always adds one more local profile, under a free name when another has its name, and assigns none. Returns the routing snapshot with `createdId`. |

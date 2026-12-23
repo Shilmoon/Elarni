@@ -157,7 +157,10 @@ Future<void> main(List<String> arguments) async {
       await desktop?.dispose(keepBlock: keepBlock);
     }
   }();
-  final quitGate = QuitGate(onConfirming: showWindowForQuit);
+  final quitGate = QuitGate(
+    onConfirming: showWindowForQuit,
+    onAsking: desktop?.quitAsks,
+  );
   if (desktop != null) {
     AppLifecycleListener(
       onExitRequested: () => quitDesktop(

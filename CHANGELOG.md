@@ -94,6 +94,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Windows, Linux, Mac: an `http://` download through the system proxy that breaks off, from a server that did not say its size, now fails in the app instead of looking complete.
 - Mac, iPhone, iPad, Android, Linux: a direct connection, one that does not go through the server, keeps the answer of a site that refuses an upload ("too large", for example). A few in a hundred such uploads ended without it.
 - WireGuard, TUIC on Windows, Linux and Mac: an `http://` download through the system proxy no longer loses its last part when the app pauses for more than a second near the end.
+- Windows and Linux: a server you pick, a setting or another change you make while Elarni itself recovers the connection,
+  refreshes a subscription or saves the server it moved to waits for that instead of being refused with "Another
+  operation is in progress."
+- Mac: when two programs change different settings with `elarni-cli settings` at the same time, both changes are kept. On
+  Windows and Linux they are when both wait for work Elarni began itself.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - iPhone, iPad, Mac: a UDP connection of the core, as of a call, a game or a QUIC server, now and then got no answers at all,
   because the system gave it a port that another app already used.
