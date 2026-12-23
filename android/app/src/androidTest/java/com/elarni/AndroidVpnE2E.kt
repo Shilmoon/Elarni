@@ -394,7 +394,7 @@ class AndroidVpnE2E {
     }
     /** "Only listed apps" leaves Android's resolver out of the VPN too. With a Private DNS provider set, the resolver connects
      *  to it for the listed apps, as itself: the tunnel carries that connection, to the provider alone, and only while it is
-     *  set, also when a refresh took a listed app's server, without which the saved catalog builds no tunnel. */
+     *  set, also when the saved catalog builds no tunnel: a refresh took a listed app's server, or the server cannot start. */
     @Test fun onlyListedAppsReachThePrivateDnsProvider() {
         val provider = "dot.elarni.test"
         val specifier = shell("settings get global private_dns_specifier").trim(); val dnsMode = shell("settings get global private_dns_mode").trim()
@@ -432,6 +432,36 @@ class AndroidVpnE2E {
             awaitWiFiAlone()
             assertTrue(traffic("a", "systemDns", udpPort).contains("198.18.0.81"))
             assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
+            // A saved server that cannot start says Failed and leaves the old core running just so. The tunnel is then built from
+            // what that core runs, or the start is tried again while that builds none either.
+            call("settings", obj("settings" to obj("perAppTargets" to JSONObject(), "onDemandEnabled" to true)))
+            fun settled() = repo.state.value.connection == "connected" && !repo.engine.privateDnsRouteChanged(snapshot().settings)
+            fun outcome() = repo.state.value.run { "$connection $automationStatus $error" }
+            // No command saves a server that the running core does not have without a start of its own.
+            fun field(owner: Any, name: String) = owner.javaClass.getDeclaredField(name).apply { isAccessible = true }
+            fun format(catalog: Catalog, value: String) { catalog.nodes.single { it.getString("id") == catalog.selected }.put("format", value) }
+            val saved = field(repo, "catalog"); var startable: Any? = null
+            try {
+                lateinit var running: Catalog
+                try {
+                    shell("settings put global private_dns_specifier $provider"); shell("settings put global private_dns_mode hostname")
+                    ui.waitUntil(30_000) { connectivity.getLinkProperties(connectivity.activeNetwork)?.privateDnsServerName == provider }
+                    ui.waitUntil(30_000) { settled() }
+                    running = field(repo.engine, "recoveryContext").get(repo.engine)!!.let { field(it, "catalog").get(it) as Catalog }
+                    format(running, "telegram")
+                    startable = saved.get(repo)
+                    saved.set(repo, (startable as Catalog).copy().also { format(it, "telegram") })
+                } finally { restoreGlobal("private_dns_mode", dnsMode); restoreGlobal("private_dns_specifier", specifier) }
+                runCatching { ui.waitUntil(30_000) { outcome() == "failed retrying unsupported_profile" } }
+                assertEquals("failed retrying unsupported_profile", outcome())
+                assertTrue("The old core stopped", repo.engine.running)
+                assertTrue(repo.engine.privateDnsRouteChanged(snapshot().settings))
+                format(running, "xrayProfile")
+                runBlocking { repo.networkChanged() }
+                assertEquals("connected healthy unsupported_profile", outcome())
+                assertTrue("The rules still name the provider", settled())
+                assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
+            } finally { startable?.let { saved.set(repo, it) } }
         } }
     }
 

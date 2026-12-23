@@ -2664,10 +2664,10 @@ class Repository(private val app: ElarniApplication) {
         ready.await(); mutex.withLock {
             observeNetwork()
             // The per-app rules name the Private DNS provider: another one is reached once the tunnel is built again. When the
-            // saved catalog builds none ([keptAfter]), the one the core runs does: its rules would keep the way to a provider
-            // that Android no longer uses open for any socket without an owner.
+            // saved catalog builds none and the old core runs on, whatever the state says of it, the catalog that core runs is
+            // built: its rules would keep the way to a provider that Android no longer uses open for any socket without an owner.
             if (!stopRequested.get() && engine.privateDnsRouteChanged(catalog.settings)) {
-                if (restart(epoch.get()) == RestartOutcome.FAILED && mutable.value.connection == "connected")
+                if (restart(epoch.get()) == RestartOutcome.FAILED && engine.running)
                     engine.runningCatalog()?.let { restart(epoch.get(), value = it) }
                 publish()
             }
