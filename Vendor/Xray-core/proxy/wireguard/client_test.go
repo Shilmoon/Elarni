@@ -20,8 +20,12 @@ import (
 	awg "github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/policy"
+	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/pipe"
 	"golang.zx2c4.com/wireguard/device"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
@@ -457,5 +461,82 @@ func TestBurstOfPathChangesRebindsOnceMore(t *testing.T) {
 	time.Sleep(3 * gap)
 	if n := passes.Load(); n < 1 || n > 2 {
 		t.Fatalf("a burst of %d signals ran %d rebinds, want 1 or 2", signals, n)
+	}
+}
+
+// toldWriter is the reply's end of a pipe that tells when it was written to.
+type toldWriter struct {
+	*pipe.Writer
+	wrote chan struct{}
+}
+
+func (w *toldWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	err := w.Writer.WriteMultiBuffer(mb)
+	w.wrote <- struct{}{}
+	return err
+}
+
+// A reply through the tunnel that the app has not read yet stays to be read when the server resets the
+// connection, and then the error; and when the reply ended and the app's side stays open past the time that
+// is left for it (policy's UplinkOnly), and then its end.
+func TestWireGuardLeavesTheReplyToBeRead(t *testing.T) {
+	f := newTunnelFixture(t, fixtureOptions{})
+	f.handler.policyManager = policy.DefaultManager{}
+	for i, tc := range []struct {
+		name   string
+		unread int // of the upload, when the server closes: a reset
+		end    error
+	}{
+		{"reset", 5, io.ErrClosedPipe},
+		{"ended", 0, io.EOF},
+	} {
+		port := uint16(18181 + i)
+		full, family := convertToFullAddr(netip.AddrPortFrom(netip.MustParseAddr("10.29.0.1"), port))
+		listener, err := gonet.ListenTCP(f.serverStack, full, family)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		replied := make(chan struct{})
+		go func() {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			conn.Write([]byte("reply"))
+			io.ReadFull(conn, make([]byte, len("upload")-tc.unread))
+			<-replied
+			conn.Close()
+		}()
+
+		uplink, upload := pipe.New()
+		reply, w := pipe.New()
+		output := &toldWriter{Writer: w, wrote: make(chan struct{}, 8)}
+		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: xnet.TCPDestination(xnet.ParseAddress("10.29.0.1"), xnet.Port(port))}})
+		ended := make(chan error, 1)
+		go func() { ended <- f.handler.Process(ctx, &transport.Link{Reader: uplink, Writer: output}, nil) }()
+		if err := upload.WriteMultiBuffer(buf.MergeBytes(nil, []byte("upload"))); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-output.wrote:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: the reply did not come", tc.name)
+		}
+		close(replied)
+		select {
+		case err := <-ended:
+			if err == nil {
+				t.Fatalf("%s: the connection ended without an error", tc.name)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: the connection did not end", tc.name)
+		}
+		if got, err := reply.ReadMultiBufferTimeout(5 * time.Second); got.String() != "reply" || err != nil {
+			t.Fatalf("%s: read %q, %v", tc.name, got, err)
+		}
+		if _, err := reply.ReadMultiBufferTimeout(5 * time.Second); err != tc.end {
+			t.Fatalf("%s: then read %v; want %v", tc.name, err, tc.end)
+		}
 	}
 }

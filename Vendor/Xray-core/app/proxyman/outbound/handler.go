@@ -32,6 +32,7 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	"github.com/xtls/xray-core/transport/pipe"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -371,10 +372,10 @@ out:
 		}
 		session.SubmitOutboundErrorToOriginator(ctx, outErr)
 		errors.LogInfo(ctx, outErr.Error())
-		common.Interrupt(link.Writer)
+		pipe.FailReply(ctx, link.Writer) // Elarni: what came before the failure is still read
 	} else {
 		if errC != nil && goerrors.Is(errC, io.ErrClosedPipe) {
-			common.Interrupt(link.Writer)
+			pipe.FailReply(ctx, link.Writer) // Elarni: what came before the failure is still read
 		} else if errC != nil && goerrors.Is(errC, context.Canceled) {
 			if c, ok := link.Writer.(interface{ Cancel() }); ok {
 				c.Cancel()

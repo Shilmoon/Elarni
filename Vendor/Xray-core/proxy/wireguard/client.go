@@ -35,6 +35,7 @@ import (
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/pipe"
 	"golang.zx2c4.com/wireguard/device"
 )
 
@@ -210,6 +211,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	}
 
 	sessionPolicy := h.policyManager.ForLevel(0)
+	connection := ctx // Elarni: ends when the connection is cut; ctx below also when it is idle
 	ctx, cancel := context.WithCancel(ctx)
 	timer := signal.CancelAfterInactivity(ctx, func() {
 		cancel()
@@ -287,7 +289,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	responseDonePost := task.OnSuccess(responseFunc, task.Close(link.Writer))
 	if err := task.Run(ctx, requestFunc, responseDonePost); err != nil {
 		common.Interrupt(link.Reader)
-		common.Interrupt(link.Writer)
+		pipe.FailReply(connection, link.Writer)
 		return errors.New("connection ends").Base(err)
 	}
 

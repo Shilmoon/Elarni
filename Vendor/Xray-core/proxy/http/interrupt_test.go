@@ -1,12 +1,14 @@
 package http
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
 	goerrors "errors"
 	"io"
 	stdnet "net"
+	stdhttp "net/http"
 	"syscall"
 	"testing"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // The tests below follow proxy/socks/interrupt_test.go: an app behind the system proxy opens a CONNECT
@@ -198,5 +201,47 @@ func TestConnectHalfClosedClientGetsTheLaterReply(t *testing.T) {
 	}
 	if !bytes.Equal(got, reply) {
 		t.Fatalf("read %d bytes; want the whole %d-byte reply", len(got), len(reply))
+	}
+}
+
+// plainReply answers a plain HTTP request over a link of pipes, as the core's dispatcher does, and stays open.
+type plainReply struct {
+	routing.Dispatcher
+	reply  string
+	output chan *pipe.Writer
+}
+
+func (d plainReply) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
+	uplink, upload := pipe.New(pipe.WithoutSizeLimit())
+	reply, output := pipe.New(pipe.WithoutSizeLimit())
+	go buf.Copy(uplink, buf.Discard)
+	common.Must(output.WriteMultiBuffer(buf.MergeBytes(nil, []byte(d.reply))))
+	d.output <- output
+	return &transport.Link{Reader: reply, Writer: upload}, nil
+}
+
+// The app keeps its connection to the proxy after a response. What the server sent past that response has no
+// reader left, and the inbound lets go of it then, not when the app closes the connection.
+func TestPlainHTTPLetsGoOfWhatFollowsTheResponse(t *testing.T) {
+	near, far := stdnet.Pipe()
+	defer near.Close()
+	dispatcher := plainReply{reply: "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nreplyMORE", output: make(chan *pipe.Writer, 1)}
+	server := &Server{config: &ServerConfig{}, policyManager: policy.DefaultManager{}}
+	go server.Process(session.ContextWithInbound(context.Background(), &session.Inbound{}), net.Network_TCP, far, dispatcher)
+	near.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := near.Write([]byte("GET http://127.0.0.1/ HTTP/1.1\r\nHost: 127.0.0.1\r\nProxy-Connection: keep-alive\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	response, err := stdhttp.ReadResponse(bufio.NewReader(near), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body, err := io.ReadAll(response.Body); string(body) != "reply" || err != nil || response.Close {
+		t.Fatalf("read %q, %v, close %t", body, err, response.Close)
+	}
+	select {
+	case <-(<-dispatcher.output).Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the inbound still holds the reply's pipe")
 	}
 }

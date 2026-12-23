@@ -36,6 +36,7 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	xTLS "github.com/xtls/xray-core/transport/internet/tls"
+	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type Client struct {
@@ -421,6 +422,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	ob := outbounds[len(outbounds)-1]
 	ob.Name, ob.CanSpliceCopy = "tuic", 3
 	target := ob.Target
+	connection := ctx // ends when the connection is cut; ctx below also when it is idle
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	p := c.policy.ForLevel(0)
@@ -460,7 +462,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		return errors.New("TUIC supports TCP and UDP")
 	}
 	defer closer.Close()
-	stop := context.AfterFunc(ctx, func() { closer.Close(); common.Interrupt(link.Reader); common.Interrupt(link.Writer) })
+	stop := context.AfterFunc(ctx, func() { closer.Close(); common.Interrupt(link.Reader); pipe.FailReply(connection, link.Writer) })
 	defer stop()
 	request := func() error {
 		defer timer.SetTimeout(p.Timeouts.DownlinkOnly)

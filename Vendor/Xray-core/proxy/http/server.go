@@ -270,6 +270,8 @@ func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, wri
 
 	// Plain HTTP request is not a stream. The request always finishes before response. Hense request has to be closed later.
 	defer common.Close(link.Writer)
+	// Elarni: nothing reads what comes after the response, and a connection kept alive would hold it.
+	defer common.Interrupt(link.Reader)
 	var result error = errWaitAnother
 
 	// Elarni: an outbound may end before it took the whole request: a blocked host, a server that refuses an

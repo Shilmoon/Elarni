@@ -2,6 +2,7 @@ package dispatcher
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -1729,5 +1730,50 @@ func TestConcurrentInFlightCompletionNeverLeavesStaleRevocation(t *testing.T) {
 			t.Fatalf("iteration %d: activeBuckets=%d retained=%d hasRevocations=%v, want all zero",
 				i, activeBuckets, retained, hasRev)
 		}
+	}
+}
+
+// failedHandler is an outbound that delivers a reply and then fails, with the app yet to read it.
+type failedHandler struct{ openHandler }
+
+func (h *failedHandler) Dispatch(ctx context.Context, link *transport.Link) {
+	reader, writer := link.Reader, link.Writer
+	common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, []byte("reply"))))
+	h.opened <- openedOutbound{ctx, link}
+	pipe.Fail(writer)
+	common.Interrupt(reader)
+}
+
+// A connection whose outbound failed with a reply still to be read stays on the list until the app has read
+// it, so a cut discards that reply as it does any other.
+func TestACutDiscardsTheReplyThatAFailedOutboundLeft(t *testing.T) {
+	f := newOpenFixture(t, fromPort("elarni-per-app-listed-0", 50001, "elarni-direct"))
+	f.handlers.handlers["elarni-direct"] = &failedHandler{openHandler{tag: "elarni-direct", opened: f.opened}}
+
+	read, _ := f.routeNow(t, context.Background(), 50001)
+	f.trackedSoon(t, 1)
+	if got, err := read.Reader.ReadMultiBuffer(); got.String() != "reply" || err != nil {
+		t.Fatalf("read %q, %v", got, err)
+	}
+	f.trackedSoon(t, 0)
+
+	for _, cut := range []struct {
+		name string
+		do   func()
+	}{
+		{"a rule change", func() {
+			f.rules(t, fromPort("elarni-per-app-listed-0", 50001, "elarni-block"))
+			f.d.CloseMovedPerAppConnections()
+		}},
+		{"a server change", func() { f.d.CloseConnectionsThrough("elarni-direct") }},
+		{"Stop", func() { _ = f.d.Close() }},
+	} {
+		f.rules(t, fromPort("elarni-per-app-listed-0", 50001, "elarni-direct"))
+		app, _ := f.routeNow(t, context.Background(), 50001)
+		cut.do()
+		if got, err := app.Reader.ReadMultiBuffer(); got != nil || err != io.ErrClosedPipe {
+			t.Errorf("%s: read %q, %v after the cut", cut.name, got, err)
+		}
+		f.trackedSoon(t, 0)
 	}
 }
