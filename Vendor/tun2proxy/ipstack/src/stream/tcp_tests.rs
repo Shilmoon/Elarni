@@ -152,24 +152,34 @@ impl Peer {
         self.input.send(packet).unwrap();
     }
 
-    /// Every segment the stack sends until it is silent for `silence`, however long a busy machine takes for them.
+    /// Every segment the stack sends until it is silent for `silence`, however long a busy machine takes for them, or
+    /// for 5 s if it never is.
     async fn collect(&mut self, silence: Duration) -> Vec<(Duration, Segment)> {
         let start = Instant::now();
         let mut segments = Vec::new();
-        while let Ok(Some(packet)) = tokio::time::timeout(silence, self.output.recv()).await {
+        while start.elapsed() < Duration::from_secs(5)
+            && let Ok(Some(packet)) = tokio::time::timeout(silence, self.output.recv()).await
+        {
             segments.extend(parse(&packet).map(|segment| (start.elapsed(), segment)));
         }
         segments
     }
 
-    /// How far the stack sends to a client that never acknowledges, in bytes: until it has sent `full`, however long
-    /// a busy machine takes for that, and what it sends beyond. A retransmission adds nothing.
+    /// The bytes the stack sends to a client that never acknowledges: until it has sent `full`, however long a busy
+    /// machine takes for that, and what it sends beyond. A retransmission adds nothing.
     async fn in_flight(&mut self, full: usize) -> usize {
-        let start = self.server_seq;
-        let end = |s: &Segment| if s.len > 0 { s.seq.wrapping_sub(start) as usize + s.len } else { 0 };
-        let mut segments = self.collect_until(Duration::from_secs(5), |s| end(s) >= full).await;
-        segments.extend(self.collect(Duration::from_millis(150)).await);
-        segments.iter().map(|(_, s)| end(s)).max().unwrap_or(0)
+        let (mut sent, mut bytes) = (std::collections::HashMap::new(), 0);
+        let mut count = |s: &Segment| {
+            let known = sent.entry(s.seq).or_insert(0);
+            bytes += s.len.saturating_sub(*known);
+            *known = s.len.max(*known);
+            bytes >= full
+        };
+        self.collect_until(Duration::from_secs(5), &mut count).await;
+        for (_, segment) in self.collect(Duration::from_millis(150)).await {
+            count(&segment);
+        }
+        bytes
     }
 
     /// The segments the stack sends until one satisfies `done`, for at most `wait`.
