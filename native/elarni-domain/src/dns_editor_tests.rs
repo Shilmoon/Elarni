@@ -335,7 +335,7 @@ fn ffi_error_boundaries_and_extra_validation_cases() {
     assert_eq!(st, ELARNI_STATUS_OK);
     assert_eq!(r["issues"][0]["code"], "tooManyHosts");
 
-    let p: Value = serde_json::from_str(r#"{"original":{"DnsHosts":{"full:*.lan":"192.0.2.1","a..lan.":"192.0.2.2"}},"rows":[{"type":"DoH","url":"https://dns.example/dns-query#frag","ip":"bad"}],"hosts":[{"host":"*.lan","address":"192.0.2.0/24"},{"host":"full:*.lan","address":"192.0.2.1"},{"host":"a..lan.","address":"192.0.2.2"}]}"#).unwrap();
+    let p: Value = serde_json::from_str(r#"{"original":{"DnsHosts":{"full:*.lan":"192.0.2.1"}},"rows":[{"type":"DoH","url":"https://dns.example/dns-query#frag","ip":"bad"}],"hosts":[{"host":"*.lan","address":"192.0.2.0/24"},{"host":"full:*.lan","address":"192.0.2.1"},{"host":"a..lan.","address":"192.0.2.2"}]}"#).unwrap();
     let (st, r) = handle.call("dnsCompose", p);
     assert_eq!(st, ELARNI_STATUS_OK);
     let got = issue_codes(&r);
