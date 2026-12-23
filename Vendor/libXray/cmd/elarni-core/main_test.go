@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -211,43 +210,71 @@ func TestParentEOFDuringStartupDoesNotWaitForStartup(t *testing.T) {
 	<-stopped
 }
 
-// A quit during a start asks for the stop and closes the input without waiting for an answer: the helper
-// hears of the release before it is stopped. An input that just ends releases nothing.
-func TestQuitDuringStartupReleasesTheVPN(t *testing.T) {
-	defer func() { releaseVPN = platformRelease }()
-	for _, quit := range []bool{true, false} {
-		input, parent, _, _ := corePipes(t)
-		started, hung := make(chan struct{}), make(chan struct{})
-		events := make(chan string, 2)
-		releaseVPN = func() { events <- "release" }
-		done := make(chan int, 1)
-		go func() {
-			done <- serve(input, io.Discard, func(string) response {
-				close(started)
-				<-hung
-				return response{}
-			}, func() error { events <- "stop"; return nil }, func() bool { return true }, nil)
-		}()
-		_, _ = io.WriteString(parent, `{"method":"runVPN","payload":{"reuseSession":true}}`+"\n")
-		<-started
-		if quit {
-			_, _ = io.WriteString(parent, `{"method":"stopVPN","payload":{"release":true}}`+"\n")
-		}
-		_ = parent.Close()
-		<-done
-		close(hung)
-		close(events)
-		var got []string
-		for event := range events {
-			got = append(got, event)
-		}
-		want := []string{"stop"}
-		if quit {
-			want = []string{"release", "stop"}
-		}
-		if !slices.Equal(got, want) {
-			t.Fatalf("quit %v: %v, want %v", quit, got, want)
-		}
+// A quit asks for the stop and closes the input without waiting for an answer, also while a start still runs:
+// the helper hears of the release before it is stopped. An input that just ends releases nothing, nor does a
+// stop that dispatch refuses, one that holds or one from before the last start.
+func TestQuitReleasesTheVPNBeforeItsStop(t *testing.T) {
+	defer func(wait time.Duration) { releaseVPN, releaseWait = platformRelease, wait }(releaseWait)
+	start := `{"apiVersion":1,"method":"runVPN","payload":{"reuseSession":true}}`
+	stop := `{"apiVersion":1,"method":"stopVPN","payload":{"release":true}}`
+	for name, test := range map[string]struct {
+		requests []string
+		hangs    int // the request whose answer never comes
+		stuck    bool
+		want     string
+	}{
+		"during a start":                 {[]string{start, stop}, 0, false, "[release stop]"},
+		"already taken by the session":   {[]string{start, stop}, 1, false, "[release stop]"},
+		"to a helper that does not read": {[]string{start, stop}, 0, true, "[release stop]"},
+		"lost app during a start":        {[]string{start}, 0, false, "[stop]"},
+		"lost app after a later start":   {[]string{start, stop, start}, 2, false, "[stop]"},
+		"without a version":              {[]string{start, `{"method":"stopVPN","payload":{"release":true}}`}, 0, false, "[stop]"},
+		"of another version":             {[]string{start, `{"apiVersion":2,"method":"stopVPN","payload":{"release":true}}`}, 0, false, "[stop]"},
+		"held":                           {[]string{start, `{"apiVersion":1,"method":"stopVPN","payload":{"hold":true,"release":true}}`}, 0, false, "[stop]"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			input, parent, _, _ := corePipes(t)
+			hung := make(chan struct{})
+			defer close(hung)
+			events, invoked := make(chan string, 2), make(chan struct{})
+			releaseWait = 8 * time.Second
+			if test.stuck {
+				releaseWait = 10 * time.Millisecond
+			}
+			releaseVPN = func() {
+				events <- "release"
+				if test.stuck {
+					<-hung
+				}
+			}
+			calls, done := 0, make(chan int, 1)
+			go func() {
+				done <- serve(input, io.Discard, func(raw string) response {
+					call := calls
+					calls++
+					invoked <- struct{}{}
+					if call == test.hangs {
+						<-hung
+					}
+					return response{text: `{"success":true}`, session: true, run: strings.Contains(raw, "runVPN")}
+				}, func() error { events <- "stop"; return nil }, func() bool { return true }, func() bool { return true })
+			}()
+			for i, request := range test.requests {
+				_, _ = io.WriteString(parent, request+"\n")
+				if i <= test.hangs {
+					<-invoked
+				}
+			}
+			_ = parent.Close()
+			<-done
+			var got []string
+			for len(events) > 0 {
+				got = append(got, <-events)
+			}
+			if fmt.Sprint(got) != test.want {
+				t.Fatalf("%v, want %s", got, test.want)
+			}
+		})
 	}
 }
 

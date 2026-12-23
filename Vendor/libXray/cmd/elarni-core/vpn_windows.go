@@ -41,6 +41,8 @@ const vpnPipePrefix = `\\.\pipe\Elarni-VPN-`
 
 var vpnBroker struct {
 	sync.Mutex
+	writing sync.Mutex // held for one whole command (writeVPNCommand)
+	quit    bool       // under writing: a quit asked for the release, and no command may follow it
 	pipe    *os.File
 	process windows.Handle
 	closed  bool
@@ -291,6 +293,27 @@ var (
 	vpnPolicyStartWait = 102 * time.Second
 )
 
+// writeVPNCommand sends the child one whole command, the handshake and the geofiles it names: a quit's
+// stop in between would be read as part of a file.
+func writeVPNCommand(pipe io.Writer, handshake vpnHandshake, assets map[string][]byte) error {
+	vpnBroker.writing.Lock()
+	defer vpnBroker.writing.Unlock()
+	if vpnBroker.quit {
+		return errors.New("cancelled")
+	}
+	if err := writeFrame(pipe, handshake); err != nil {
+		return err
+	}
+	for _, name := range []string{"geoip.dat", "geosite.dat"} {
+		if data := assets[name]; data != nil {
+			if _, err := io.Copy(pipe, bytes.NewReader(data)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // sendVPNStart writes a start and the geofiles that follow it, then waits for the child's answer.
 func sendVPNStart(pipe io.Writer, replies <-chan vpnReply, handshake vpnHandshake, assets map[string][]byte) (vpnReply, bool, error) {
 	handshake.Assets = map[string]int{}
@@ -299,21 +322,7 @@ func sendVPNStart(pipe io.Writer, replies <-chan vpnReply, handshake vpnHandshak
 	}
 	deadliner, hasDeadline := pipe.(interface{ SetWriteDeadline(time.Time) error })
 	sent := make(chan error, 1)
-	go func() {
-		if err := writeFrame(pipe, handshake); err != nil {
-			sent <- err
-			return
-		}
-		for _, name := range []string{"geoip.dat", "geosite.dat"} {
-			if data := assets[name]; data != nil {
-				if _, err := io.Copy(pipe, bytes.NewReader(data)); err != nil {
-					sent <- err
-					return
-				}
-			}
-		}
-		sent <- nil
-	}()
+	go func() { sent <- writeVPNCommand(pipe, handshake, assets) }()
 	select {
 	case err := <-sent:
 		if err != nil {
@@ -362,7 +371,7 @@ func reloadVPN(payload json.RawMessage) (any, error) {
 	if pipe == nil || !up || request.AssetRevision != assets {
 		return nil, errors.New(reloadCode(xray.ErrRestartNeeded))
 	}
-	if writeFrame(pipe, request.handshake("reload")) != nil {
+	if writeVPNCommand(pipe, request.handshake("reload"), nil) != nil {
 		return nil, errors.New("vpn_failed")
 	}
 	select {
@@ -401,7 +410,7 @@ func controlVPN(method string, payload json.RawMessage) (any, error) {
 	if pipe == nil || !up {
 		return nil, errors.New("policy_session_changed")
 	}
-	if writeFrame(pipe, vpnHandshake{Version: 1, Action: "control", Method: method, Payload: payload}) != nil {
+	if writeVPNCommand(pipe, vpnHandshake{Version: 1, Action: "control", Method: method, Payload: payload}, nil) != nil {
 		return nil, errors.New("vpn_failed")
 	}
 	wait := 8 * time.Second
@@ -475,7 +484,7 @@ func stopVPN(payload json.RawMessage) (any, error) {
 	if pipe == nil {
 		return nil, errors.New("vpn_failed")
 	}
-	if writeFrame(pipe, vpnHandshake{Version: 1, Action: "stop", Hold: request.Hold, Release: request.Release}) != nil {
+	if writeVPNCommand(pipe, vpnHandshake{Version: 1, Action: "stop", Hold: request.Hold, Release: request.Release}, nil) != nil {
 		return nil, errors.New("vpn_failed")
 	}
 	select {
@@ -696,23 +705,20 @@ func platformRunning() bool {
 }
 
 // platformRelease tells the child, before its pipe ends, that the user wants no VPN: without it the
-// end keeps the kill switch, as a lost app's does.
+// end keeps the kill switch, as a lost app's does. A start behind it would bring that back.
 func platformRelease() {
 	vpnBroker.Lock()
 	pipe := vpnBroker.pipe
 	vpnBroker.Unlock()
-	if pipe == nil || writeFrame(pipe, vpnHandshake{Version: 1, Action: "stop", Release: true}) != nil {
+	if pipe == nil {
 		return
 	}
-	read := make(chan struct{})
-	go func() {
-		// Disconnecting the pipe discards what the child has not read.
+	vpnBroker.writing.Lock()
+	defer vpnBroker.writing.Unlock()
+	vpnBroker.quit = true
+	if writeFrame(pipe, vpnHandshake{Version: 1, Action: "stop", Release: true}) == nil {
+		// Disconnecting the pipe, as a start refused from now on does, discards what the child has not read.
 		_ = windows.FlushFileBuffers(windows.Handle(pipe.Fd()))
-		close(read)
-	}()
-	select {
-	case <-read:
-	case <-time.After(time.Second):
 	}
 }
 
@@ -843,7 +849,7 @@ func vpnChild(name string, brokerPID uint32) int {
 	var released atomic.Bool
 	go readVPNCommands(pipe, commands, closed, &released)
 	var guard childGuard
-	defer guard.settle()
+	defer func() { guard.finish(released.Load()) }()
 	var held heldAssets
 	var heldUntil time.Time
 	ticker := time.NewTicker(time.Second)
@@ -954,6 +960,14 @@ func (g *childGuard) idleStop(hold, release bool) {
 	}
 }
 
+// finish is the child's end. A quit's stop can still be unread behind the closed pipe: released says it came.
+func (g *childGuard) finish(released bool) {
+	if released {
+		g.idleStop(false, true)
+	}
+	g.settle()
+}
+
 func (g *childGuard) claim() error {
 	if g.owner != 0 {
 		return nil
@@ -1025,8 +1039,8 @@ func (held *heldAssets) load(command vpnCommand) error {
 }
 
 // readVPNCommands passes the broker's commands on until its pipe ends, which closes closed. released
-// says the last one asked to lift the kill switch: a quit sends that stop and closes the pipe while a
-// start or a command still runs, which then ends on closed.
+// says the last one asked to lift the kill switch (hold wins): a quit sends that stop and closes the pipe
+// while a start or a command still runs, which then ends on closed.
 func readVPNCommands(pipe io.Reader, commands chan<- vpnCommand, closed chan<- struct{}, released *atomic.Bool) {
 	defer close(closed)
 	for {
@@ -1034,7 +1048,7 @@ func readVPNCommands(pipe io.Reader, commands chan<- vpnCommand, closed chan<- s
 		if err != nil {
 			return
 		}
-		released.Store(command.Action == "stop" && command.Release)
+		released.Store(command.Action == "stop" && command.Release && !command.Hold)
 		select {
 		case commands <- command:
 		default:

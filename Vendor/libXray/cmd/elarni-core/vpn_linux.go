@@ -107,6 +107,8 @@ type linuxChild struct {
 	command    *exec.Cmd     // nil for a service connection
 	connection *net.UnixConn // nil for a process
 	input      io.WriteCloser
+	writing    sync.Mutex // held for one whole command (write)
+	quit       bool       // under writing: a quit asked for the release, and no command may follow it
 	replies    chan linuxReply
 	done       chan struct{}
 	err        error       // published by closing done
@@ -346,13 +348,23 @@ func (child *linuxChild) giveUp() bool {
 	child.gaveUp = !child.forwarding
 	return child.gaveUp
 }
+
+// write sends one whole command: a quit's stop between a start and its geodata would be read as geodata.
+func (child *linuxChild) write(command linuxCommand) error {
+	child.writing.Lock()
+	defer child.writing.Unlock()
+	if child.quit {
+		return errors.New("cancelled")
+	}
+	return linuxWriteCommand(child.input, command)
+}
 func (child *linuxChild) request(command linuxCommand, timeout time.Duration) (linuxReply, error) {
 	// One request at a time: the last one had its reply, or gave up and closed the input.
 	child.mu.Lock()
 	child.forwarding = false
 	child.mu.Unlock()
 	sent := make(chan error, 1)
-	go func() { sent <- linuxWriteCommand(child.input, command) }()
+	go func() { sent <- child.write(command) }()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	expired := timer.C
@@ -724,12 +736,15 @@ func platformTunnelUp() bool {
 }
 
 // platformRelease tells the supervisor, before its input ends, that the user wants no VPN: without it
-// the end keeps the kill switch, as a lost app's does.
+// the end keeps the kill switch, as a lost app's does. A start behind it would bring that back.
 func platformRelease() {
 	linuxBroker.Lock()
 	child := linuxBroker.child
 	linuxBroker.Unlock()
 	if child != nil {
+		child.writing.Lock()
+		defer child.writing.Unlock()
+		child.quit = true
 		_ = linuxWriteCommand(child.input, linuxCommand{Action: "stop", Release: true})
 	}
 }
@@ -845,7 +860,8 @@ func platformMain() (bool, int) {
 }
 
 func linuxCommands(ctx context.Context, input io.Reader) (<-chan linuxCommand, <-chan struct{}) {
-	commands := make(chan linuxCommand)
+	// The end of the input shows also behind a command nobody took yet: a quit's stop during a start.
+	commands := make(chan linuxCommand, 1)
 	closed := make(chan struct{})
 	go func() {
 		defer close(closed)
@@ -1042,6 +1058,14 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 		}
 	}
 	defer func() {
+		// A quit's stop can still be unread behind the closed input, which ended a start or a switch.
+		select {
+		case next := <-commands:
+			if next.Action == "stop" && next.Release && !next.Hold {
+				block = false
+			}
+		default:
+		}
 		if ended() != nil {
 			code = 1
 		}
@@ -1245,13 +1269,6 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 					case <-ctx.Done():
 						return 0
 					case <-closed:
-						return 0
-					case next := <-commands:
-						// Only a quit does not wait for the start's answer.
-						if next.Action != "stop" || !next.Release {
-							return 1
-						}
-						block = false
 						return 0
 					case result := <-started:
 						starting = false
