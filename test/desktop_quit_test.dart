@@ -832,6 +832,36 @@ void main() {
         },
       );
 
+    // The elevated part of an ended helper owns the kill switch until its core
+    // has stopped: until then the check says that nobody left it.
+    for (final ends in [true, false])
+      test(
+        'a quit looks again for the kill switch of an ended helper ${ends ? 'and lifts it' : 'only until its limit'}',
+        () async {
+          final events = <String>[];
+          var stopped = false, looks = 0;
+          final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+            helperExitGrace: const Duration(seconds: 2),
+            staleGuard: () => stopped && ++looks > 2 && ends,
+            onRequest: (method, payload) async {
+              if (method == 'stopVPN') {
+                stopped = true;
+                return {'success': false, 'error': 'vpn_failed'};
+              }
+              if (method == 'clearVPNGuard') events.add(method);
+              return {'success': true, 'data': {}};
+            },
+          );
+          addTearDown(cleanup);
+
+          await proxy.request('connect');
+          await proxy.dispose(keepBlock: false);
+          expect(events, [if (ends) 'clearVPNGuard']);
+          // At once, then every 250 ms of the two seconds.
+          expect(looks, ends ? 3 : inInclusiveRange(2, 9));
+        },
+      );
+
     test(
       'non-kill-switch disconnect during hung runVPN reaps immediately without waiting for helperExitGrace',
       () async {

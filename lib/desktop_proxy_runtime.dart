@@ -629,7 +629,19 @@ extension _ProxyRuntime on DesktopProxy {
     DateTime? deadline,
     bool allowDisposed = false,
   }) async {
-    if (!await _staleGuard()) {
+    var stale = await _staleGuard();
+    // The elevated part of a helper a stop had to end owns the kill switch
+    // until its core has stopped. A quit looks again for as long as it may
+    // take: nobody is left to lift it later.
+    const pause = Duration(milliseconds: 250);
+    while (!stale &&
+        deadline != null &&
+        _inFlightReaped &&
+        _remainingBudget(deadline, pause) == pause) {
+      await Future<void>.delayed(pause);
+      stale = await _staleGuard();
+    }
+    if (!stale) {
       // A helper whose reply to the stop was lost can have lifted it. One that
       // lives, or still ends, holds its own, which is not stale.
       if (_guardKept && _vpnSession == null) {
@@ -653,10 +665,10 @@ extension _ProxyRuntime on DesktopProxy {
     } on PlatformException catch (error) {
       if (error.code == 'cancelled') rethrow;
       // The cause tells a declined prompt from one nobody answered.
-      final stale = desktopError('vpn_guard_stale');
+      final failure = desktopError('vpn_guard_stale');
       throw PlatformException(
-        code: stale.code,
-        message: stale.message,
+        code: failure.code,
+        message: failure.message,
         details: error.code,
       );
     }
