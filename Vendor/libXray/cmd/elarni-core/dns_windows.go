@@ -25,6 +25,7 @@ import (
 
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/xray-core/common/flightrecorder"
+	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
@@ -761,6 +762,22 @@ func clearVPNGuard(payload json.RawMessage) (any, error) {
 	return map[string]any{}, nil
 }
 
+// programAppID returns the identity WFP gives a program's connections, which the caller frees with
+// wfpFree. WFP knows a program by its long path, whichever started it, while
+// FwpmGetAppIdFromFileName0 keeps the short 8.3 names it is given: a permit made from those
+// matches nothing.
+func programAppID(path string) (*wfpBlob, error) {
+	name, err := windows.UTF16PtrFromString(xnet.LongPath(path))
+	if err != nil {
+		return nil, err
+	}
+	var appID *wfpBlob
+	if code, _, _ := wfpAppID.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&appID))); code != 0 {
+		return nil, syscall.Errno(code)
+	}
+	return appID, nil
+}
+
 // The guard outlives a crashed helper, so a crash blocks DNS instead of leaking
 // it until a helper removes it or Windows restarts. Physical DNS settings stay intact.
 // The caller holds claimGuard's owner handle for as long as the guard may exist, and has put
@@ -784,28 +801,24 @@ func protectDNS(luid uint64, others []uint64, protected, named []netip.Prefix) e
 	if err != nil {
 		return failed
 	}
-	path, _ := windows.UTF16PtrFromString(executable)
-	var appID *wfpBlob
-	code, _, _ := wfpAppID.Call(uintptr(unsafe.Pointer(path)), uintptr(unsafe.Pointer(&appID)))
-	if code != 0 {
-		return syscall.Errno(code)
+	appID, err := programAppID(executable)
+	if err != nil {
+		return err
 	}
 	defer wfpFree.Call(uintptr(unsafe.Pointer(&appID)))
 	// The ShadowQUIC client is a program of its own, started from this one's folder. Its
 	// QUIC socket leaves on the physical link, like the sockets of the core's other servers.
 	outside := []*wfpBlob{appID}
 	if client := filepath.Join(filepath.Dir(executable), shadowquicProgram); helperInstalled(filepath.Dir(executable), shadowquicProgram) {
-		clientPath, _ := windows.UTF16PtrFromString(client)
-		var clientID *wfpBlob
-		code, _, _ := wfpAppID.Call(uintptr(unsafe.Pointer(clientPath)), uintptr(unsafe.Pointer(&clientID)))
-		if code != 0 {
-			return syscall.Errno(code)
+		clientID, err := programAppID(client)
+		if err != nil {
+			return err
 		}
 		defer wfpFree.Call(uintptr(unsafe.Pointer(&clientID)))
 		outside = append(outside, clientID)
 	}
 	sublayer := wfpSublayer{Key: guardSublayer, Display: display, Weight: 65535}
-	code, _, _ = wfpBegin.Call(engine, 0)
+	code, _, _ := wfpBegin.Call(engine, 0)
 	if code != 0 {
 		return syscall.Errno(code)
 	}

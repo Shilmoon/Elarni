@@ -48,6 +48,15 @@ func TestServiceRecordingFolderIsTheAccountsAlone(t *testing.T) {
 		if !strings.HasPrefix(dacl, "D:P") {
 			t.Fatalf("%s inherits its DACL: %s", path, sddl)
 		}
+		// Windows writes some accounts by an alias (LA is this computer's built-in Administrator), so
+		// the wanted entries are spelled by Windows as well.
+		for i, entry := range want {
+			wanted, err := windows.SecurityDescriptorFromString("D:" + entry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want[i] = strings.TrimPrefix(wanted.String(), "D:")
+		}
 		// Exactly these entries: no Users or Everyone entry lets another account read the recording.
 		if got := strings.Count(dacl, "("); got != len(want) {
 			t.Fatalf("%s DACL %s, want only %v", path, dacl, want)

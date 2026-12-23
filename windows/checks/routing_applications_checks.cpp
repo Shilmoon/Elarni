@@ -394,6 +394,73 @@ int main() {
     }
     std::puts("PASS Start menu shortcuts list installed apps, without uninstallers or removed files");
 
+    // Windows reports a program under the path that started it; one started through its short 8.3
+    // path is listed by its long one, once.
+    {
+      wchar_t temp[MAX_PATH]{}, long_temp[MAX_PATH]{}, system[MAX_PATH]{};
+      Require(GetTempPathW(MAX_PATH, temp) > 0 && GetLongPathNameW(temp, long_temp, MAX_PATH) > 0 &&
+          GetSystemDirectoryW(system, MAX_PATH) > 0, "no temporary folder");
+      const std::wstring folder = std::wstring(long_temp) + L"elarni short path check " + std::to_wstring(GetCurrentProcessId());
+      const std::wstring program = folder + L"\\a program with a long name.exe";
+      const bool made = CreateDirectoryW(folder.c_str(), nullptr) &&
+          CopyFileW((std::wstring(system) + L"\\cmd.exe").c_str(), program.c_str(), FALSE);
+      wchar_t short_path[MAX_PATH]{};
+      const bool shortened = made && GetShortPathNameW(program.c_str(), short_path, MAX_PATH) > 0;
+      STARTUPINFOW startup{sizeof(startup)};
+      PROCESS_INFORMATION process{};
+      // Suspended: it is listed without running.
+      const bool started = shortened && CreateProcessW(short_path, nullptr, nullptr, nullptr, FALSE,
+          CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
+      const auto running = started ? RunningApplications() : flutter::EncodableList{};
+      if (started) {
+        TerminateProcess(process.hProcess, 0);
+        WaitForSingleObject(process.hProcess, 10000);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+      }
+      // A Run value saved while the app ran under its short path still starts this app, and only it.
+      const std::wstring other = folder + L"\\a program with another name.exe";
+      wchar_t short_other[MAX_PATH]{};
+      // The folder by its long name, the file by its short one; both have a short name that differs.
+      const std::wstring half_short = folder + (shortened ? wcsrchr(short_path, L'\\') : L"");
+      const bool paired = shortened && _wcsicmp(half_short.c_str(), program.c_str()) != 0 && _wcsicmp(half_short.c_str(), short_path) != 0 &&
+          CopyFileW(program.c_str(), other.c_str(), FALSE) &&
+          GetShortPathNameW(other.c_str(), short_other, MAX_PATH) > 0 && _wcsicmp(short_path, short_other) != 0;
+      // A junction, which needs no privilege, leads to the program too, but is not the app's path.
+      const std::wstring link = folder + L" link";
+      const std::wstring linked = link + (shortened ? wcsrchr(short_path, L'\\') : L"");
+      const bool joined = paired && _wsystem((L"mklink /J \"" + link + L"\" \"" + folder + L"\" >nul").c_str()) == 0 &&
+          GetFileAttributesW(linked.c_str()) != INVALID_FILE_ATTRIBUTES;
+      bool flagged = true;
+      const bool recognised = paired && IsLaunchCommand(LaunchCommand(short_path, false), program, &flagged) && !flagged &&
+          IsLaunchCommand(LaunchCommand(short_path, true), program, &flagged) && flagged &&
+          IsLaunchCommand(LaunchCommand(half_short, false), program);
+      const std::wstring quoted = LaunchCommand(short_path, false);
+      const bool foreign = paired && (IsLaunchCommand(LaunchCommand(short_other, false), program) ||
+          IsLaunchCommand(LaunchCommand(short_other, true), program) || IsLaunchCommand(short_path, program) ||
+          IsLaunchCommand(std::wstring(short_path) + L" --hidden", program) || IsLaunchCommand(quoted + L" --minimized", program) ||
+          IsLaunchCommand(quoted + L" --hidden --hidden", program) || IsLaunchCommand(quoted + L" --HIDDEN", program) ||
+          IsLaunchCommand(quoted + L"--hidden", program) || IsLaunchCommand(quoted + L" ", program) ||
+          IsLaunchCommand(L"\"" + std::wstring(short_path), program) || IsLaunchCommand(LaunchCommand(half_short + L"\\", false), program) ||
+          IsLaunchCommand(LaunchCommand(linked, false), program) || IsLaunchCommand(LaunchCommand(linked, true), program));
+      RemoveDirectoryW(link.c_str());
+      DeleteFileW(other.c_str());
+      DeleteFileW(program.c_str());
+      RemoveDirectoryW(folder.c_str());
+      Require(paired, "could not make two programs with short paths that differ from the long ones");
+      Require(joined, "could not reach the program through a junction");
+      Require(recognised, "launch at login does not know its Run value by the app's short path");
+      Require(!foreign, "launch at login takes a short path's Run value that is not its own");
+      Require(started, "could not start a program through its short path");
+      Require(LongPath(program) == program && LongPath(L"C:\\no such folder\\GONE~1.EXE") == L"C:\\no such folder\\GONE~1.EXE",
+          "a path without short names, or one that is gone, changed");
+      Require(std::count_if(running.begin(), running.end(), [&](const EncodableValue& app) {
+        return std::get<std::string>(std::get<flutter::EncodableMap>(app).at(EncodableValue("process"))) == RoutingUTF8(program.c_str());
+      }) == 1, "a program started through its short path was not listed by its long one");
+    }
+    std::puts("PASS a program started through its short 8.3 path is listed by its long one");
+    std::puts("PASS launch at login knows its Run value by the app's short path, and no other program's");
+
     // Installed Store apps are listed by package family; the list runs off the window thread.
     size_t packaged = 0;
     bool families = true;
@@ -677,7 +744,7 @@ int main() {
         !IsHiddenStart({"--minimized"}),
         "a start other than the login entry's hides the window");
     std::puts("PASS launch at login starts hidden in the tray only from its own Run value");
-    std::puts("22 native routing metadata checks passed");
+    std::puts("24 native routing metadata checks passed");
   } catch (const std::exception& error) {
     std::fprintf(stderr, "FAIL %s\n", error.what()); return 1;
   } catch (...) { std::fputs("FAIL native routing metadata check\n", stderr); return 1; }

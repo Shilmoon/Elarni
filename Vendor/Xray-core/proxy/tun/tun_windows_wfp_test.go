@@ -7,6 +7,8 @@ import (
 	go_errors "errors"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"unsafe"
@@ -148,6 +150,41 @@ func TestLeakFiltersAccepted(t *testing.T) {
 		if err := addLeakFilters(engine, loopback, newLeakFilters(leaks, c.route4, c.route6)); err != nil {
 			skipUnlessElevated(err)
 		}
+	}
+}
+
+// WFP knows a program by its long path, whichever started it, so a permit for this process must
+// not be made from the short 8.3 names it may have been started through.
+func TestProgramAppIDOfAShortPathIsTheLongPaths(t *testing.T) {
+	folder, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	program := filepath.Join(folder, "program with a long name.exe")
+	if err := os.WriteFile(program, []byte("MZ"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	name, err := windows.UTF16PtrFromString(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buffer := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetShortPathName(name, &buffer[0], uint32(len(buffer)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := func(path string) string {
+		t.Helper()
+		id, err := programAppID(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { procFwpmFreeMemory0.Call(uintptr(unsafe.Pointer(&id))) }()
+		return string(unsafe.Slice(id.data, id.size))
+	}
+	short := windows.UTF16ToString(buffer[:n])
+	if identity(short) != identity(program) {
+		t.Errorf("the identity of %s is not that of %s", short, program)
 	}
 }
 

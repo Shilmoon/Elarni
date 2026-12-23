@@ -532,7 +532,7 @@ type privilegeSet struct {
 func makeRestrictedNonAdminToken(t *testing.T) windows.Token {
 	t.Helper()
 	var current windows.Token
-	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY|windows.TOKEN_ASSIGN_PRIMARY, &current); err != nil {
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY|windows.TOKEN_ASSIGN_PRIMARY|windows.TOKEN_ADJUST_DEFAULT, &current); err != nil {
 		t.Fatal(err)
 	}
 	defer current.Close()
@@ -556,6 +556,25 @@ func makeRestrictedNonAdminToken(t *testing.T) windows.Token {
 	}
 	runtime.KeepAlive(disable)
 	runtime.KeepAlive(admins)
+	// An elevated token's new objects are open to Administrators and SYSTEM only. A process without
+	// the Administrators group could not open its own and would end at its start with
+	// STATUS_DLL_INIT_FAILED, so its account gets access too.
+	user, err := current.GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := windows.SecurityDescriptorFromString("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;" + user.User.Sid.String() + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := descriptor.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaults := struct{ dacl *windows.ACL }{dacl} // TOKEN_DEFAULT_DACL
+	if err := windows.SetTokenInformation(restricted, windows.TokenDefaultDacl, (*byte)(unsafe.Pointer(&defaults)), uint32(unsafe.Sizeof(defaults))); err != nil {
+		t.Fatal(err)
+	}
 	return restricted
 }
 
@@ -710,9 +729,10 @@ func TestWFPFilterAddAndEnforcementWithALEUserID(t *testing.T) {
 		t.Fatal(err)
 	}
 	exePtr, _ := windows.UTF16PtrFromString(executable)
-	var appID *wfpBlob
-	if code, _, _ := wfpAppID.Call(uintptr(unsafe.Pointer(exePtr)), uintptr(unsafe.Pointer(&appID))); code != 0 {
-		t.Fatalf("FwpmGetAppIdFromFileName0 failed: %v", syscall.Errno(code))
+	// The guard's own identity of a program: this one may run from a short 8.3 path (hosted CI).
+	appID, err := programAppID(executable)
+	if err != nil {
+		t.Fatal(err)
 	}
 	defer wfpFree.Call(uintptr(unsafe.Pointer(&appID)))
 
@@ -828,6 +848,41 @@ func TestWFPFilterAddAndEnforcementWithALEUserID(t *testing.T) {
 	}
 	if exitCode != 2 {
 		t.Fatalf("unelevated restricted copy of the helper was NOT blocked by WFP (exit=%d, want 2)", exitCode)
+	}
+}
+
+// WFP knows a program by its long path, whichever started it, so a permit for a short path must hold
+// the long one's identity, and still no other program's.
+func TestProgramAppIDOfAShortPathIsTheLongPaths(t *testing.T) {
+	folder, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder = filepath.Join(folder, "Folder With A Long Name")
+	if err := os.Mkdir(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	identity := func(path string) string {
+		t.Helper()
+		id, err := programAppID(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wfpFree.Call(uintptr(unsafe.Pointer(&id)))
+		return string(unsafe.Slice(id.Data, id.Size))
+	}
+	// Two programs whose short names differ in the number only.
+	programs := []string{filepath.Join(folder, "program with a long name.exe"), filepath.Join(folder, "program with another name.exe")}
+	for _, program := range programs {
+		if err := os.WriteFile(program, []byte("MZ"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, program := range programs {
+		short := shortPath(t, program)
+		if got := identity(short); got != identity(program) || got == identity(programs[1-i]) {
+			t.Errorf("the identity of %s is not that of %s alone", short, program)
+		}
 	}
 }
 

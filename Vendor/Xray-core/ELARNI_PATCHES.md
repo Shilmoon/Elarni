@@ -214,7 +214,11 @@ and a path that ends with `/` for the whole folder.
   interface index, on any interface. Test: `common/net/find_process{,_sandbox}_darwin_test.go`.
 - `common/net/find_process_windows.go`: TCP lookups match the full pair of addresses, so two
   programs on one local port are told apart, and one keyed question to the kernel (NSI) replaces a
-  read of the whole table where Windows takes it. Test: `common/net/find_process_windows_test.go`.
+  read of the whole table where Windows takes it. Windows reports a program under the path that
+  started it, so a path with short 8.3 names (`~`) on a local fixed drive is replaced by the long one
+  (`ProgramPath`), which rules hold; no other path costs a disk access. Links and other computers'
+  shares are not followed, as an elevated process also asks about other accounts' programs. Test:
+  `common/net/find_process_windows_test.go`, `app/router/process_link_windows_test.go`.
 - `common/net/find_process_linux.go`: the lookup asks netlink for one socket and tries the recent
   socket owners before scanning every process. Test: `common/net/find_process_linux_test.go`.
 - `common/net/{find_process_android,socket_owner,socket_owner_other}.go`: Android names the owner of
@@ -419,6 +423,8 @@ and a path that ends with `/` for the whole folder.
 
 ## TUN on Windows
 
+- `proxy/tun/tun_windows_wfp.go`: the permit for this process is made from its long path, by which WFP
+  knows a program also when a short 8.3 one started it. Test: `proxy/tun/tun_windows_wfp_test.go`.
 - `proxy/tun/tun_windows.go`: the receive mutex is apart from the write lock, which lets writes run
   in parallel, and the adapter advertises a 2 MiB TCP window (window shift 6, earlier wakeups on an
   ACK). These changes raise the throughput of several streams at once. Test:

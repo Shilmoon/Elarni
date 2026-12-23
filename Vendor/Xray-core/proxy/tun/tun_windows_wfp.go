@@ -12,6 +12,7 @@ import (
 	"unsafe"
 
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
@@ -409,6 +410,22 @@ func closeWFPEngine(engine windows.Handle) {
 	procFwpmEngineClose0.Call(uintptr(engine))
 }
 
+// programAppID returns the identity WFP gives a program's connections, which the caller frees with
+// FwpmFreeMemory0. WFP knows a program by its long path, whichever started it, while
+// FwpmGetAppIdFromFileName0 keeps the short 8.3 names it is given: a permit made from those
+// matches nothing.
+func programAppID(path string) (*fwpByteBlob, error) {
+	name, err := windows.UTF16PtrFromString(net.LongPath(path))
+	if err != nil {
+		return nil, err
+	}
+	var appID *fwpByteBlob
+	if err := fwpmResult(procFwpmGetAppIdFromFileName0.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&appID)))); err != nil {
+		return nil, errors.New("FwpmGetAppIdFromFileName0 failed for ", path).Base(err)
+	}
+	return appID, nil
+}
+
 // addLeakFilters adds the filters of blockLeaks in a sublayer of their own.
 // blockLeaks runs it in a transaction, so that they take effect all at once.
 func addLeakFilters(engine windows.Handle, tun winipcfg.LUID, block leakFilters) error {
@@ -416,13 +433,9 @@ func addLeakFilters(engine windows.Handle, tun winipcfg.LUID, block leakFilters)
 	if err != nil {
 		return err
 	}
-	exePath, err := windows.UTF16PtrFromString(exe)
+	appID, err := programAppID(exe)
 	if err != nil {
 		return err
-	}
-	var appID *fwpByteBlob
-	if err := fwpmResult(procFwpmGetAppIdFromFileName0.Call(uintptr(unsafe.Pointer(exePath)), uintptr(unsafe.Pointer(&appID)))); err != nil {
-		return errors.New("FwpmGetAppIdFromFileName0 failed for ", exe).Base(err)
 	}
 	defer func() { procFwpmFreeMemory0.Call(uintptr(unsafe.Pointer(&appID))) }()
 

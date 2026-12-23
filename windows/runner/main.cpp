@@ -41,7 +41,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     wchar_t target[32768]{}, current[32768]{};
     DWORD size = 32768;
     const bool own = process && QueryFullProcessImageNameW(process, 0, target, &size) &&
-        GetModuleFileNameW(nullptr, current, 32768) && _wcsicmp(target, current) == 0;
+        GetModuleFileNameW(nullptr, current, 32768) && _wcsicmp(LongPath(target).c_str(), LongPath(current).c_str()) == 0;
     if (process) CloseHandle(process);
     if (own) {
       // A start at login while Elarni already runs, also headless for elarni-cli, has no window
