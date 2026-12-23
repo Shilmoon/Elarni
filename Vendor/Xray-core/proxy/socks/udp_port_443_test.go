@@ -2,6 +2,7 @@ package socks_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/xtls/xray-core/common/net"
 )
@@ -64,6 +65,16 @@ func TestAPeerBesideOneOnPort443GetsItsOwnDatagrams(t *testing.T) {
 						return // an outbound that fails does not end the association's link when the core replaced its address
 					}
 					cores.cut()
+					// The peer on port 443 first. If the other peers' connection were opened again before the loss of the
+					// first one is seen, it would carry this peer, too, and past the redirect of this test's server.
+					for deadline := time.Now().Add(20 * time.Second); ; {
+						app.send(t, web, "binding request")
+						if _, _, err := app.receiveWithin(t, 100*time.Millisecond); err == nil {
+							break
+						} else if time.Now().After(deadline) {
+							t.Fatalf("no answer from port 443 after the connections were lost: %v", err)
+						}
+					}
 					if back := app.askAgain(t, web, first); back[1] != port {
 						t.Errorf("a peer saw the socket at %s, after the connections were lost at %s", port, back[1])
 					}
