@@ -81,6 +81,9 @@ func TestAnXUDPSessionIsTakenOverAsItStarts(t *testing.T) {
 		}
 		defer func() {
 			XUDPManager.Lock()
+			if x := XUDPManager.Map[id]; x != nil && x.Status == Active {
+				x.Interrupt() // ends the answers of a session that was closed before its worker added it
+			}
 			delete(XUDPManager.Map, id)
 			XUDPManager.Unlock()
 		}()
