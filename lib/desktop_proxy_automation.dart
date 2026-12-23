@@ -418,6 +418,47 @@ extension _ProxyAutomation on DesktopProxy {
       final nextConfigMap = catalogMap(
         jsonDecode(prepared['configUtf8']! as String),
       );
+      // The raw config closes each server the start found no address for. One
+      // the core was given back since (_restoreOnce) stays as it runs: the
+      // core takes no reload that closes it, and a restart would drop it.
+      final started = _coreReady;
+      final running = {
+        for (final outbound in catalogList(
+          catalogMap(jsonDecode(started?.config ?? '{}'))['outbounds'] ??
+              const [],
+        ))
+          if (_coreNodes.containsKey(outbound['tag']) &&
+              outbound['protocol'] != 'blackhole')
+            outbound['tag']: outbound,
+      };
+      final outbounds = catalogList(nextConfigMap['outbounds'] ?? const []);
+      bool returned(CatalogMap outbound) =>
+          outbound['protocol'] == 'blackhole' &&
+          running.containsKey(outbound['tag']);
+      if (outbounds.any(returned)) {
+        // A tunnel's helper answered that it took it. Of a local proxy only the
+        // core knows: after a network change it refuses it, without a word.
+        if (!catalog.settings.xrayTunEnabled) {
+          final status = catalogMap(
+            (await _sendLiveControl('readFailover', {}))['status'] ?? const {},
+          );
+          if (isObsolete()) return;
+          final open = {
+            for (final member in catalogList(status['members'] ?? const []))
+              if (member['state'] != 'missing') member['tag'],
+          };
+          running.removeWhere((tag, _) => !open.contains(tag));
+        }
+        nextConfigMap['outbounds'] = [
+          for (final outbound in outbounds)
+            returned(outbound) ? running[outbound['tag']] : outbound,
+        ];
+      }
+      // What the core was given meanwhile is not in there yet.
+      if (_restoring || _coreReady != started) {
+        repair.nextRetryAt = _now + 1;
+        return;
+      }
       final nextManifest = catalogMap(prepared['policyManifest']);
       final currentRev =
           (_policyGroupsSnapshot?['revision'] as num?)?.toInt() ??
