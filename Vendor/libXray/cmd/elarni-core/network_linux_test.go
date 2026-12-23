@@ -1517,12 +1517,28 @@ func newLinuxPaths(t *testing.T) linuxPaths {
 		if keepOlder {
 			network.older = &linuxOlder{connections: older}
 		}
-		attrs := netlink.NewLinkAttrs()
-		attrs.Name = network.Name
-		if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: attrs, PeerName: "tun0", PeerNamespace: netlink.NsFd(beyond)}); err != nil {
-			t.Fatal(err)
+		// TUN devices, as the core's: the rules that hide its address know it by that.
+		tun := func(name string) *os.File {
+			attrs := netlink.NewLinkAttrs()
+			attrs.Name = name
+			device := &netlink.Tuntap{LinkAttrs: attrs, Mode: netlink.TUNTAP_MODE_TUN, Flags: netlink.TUNTAP_NO_PI, NonPersist: true, Queues: 1}
+			if err := netlink.LinkAdd(device); err != nil {
+				t.Fatal(name, err)
+			}
+			return device.Fds[0]
 		}
+		carry := func(from, to *os.File) {
+			defer from.Close()
+			packet := make([]byte, 65536)
+			for n, err := from.Read(packet); err == nil; n, err = from.Read(packet) {
+				_, _ = to.Write(packet[:n])
+			}
+		}
+		near := tun(network.Name)
 		enter(beyond)
+		beyondEnd := tun("tun0")
+		go carry(near, beyondEnd)
+		go carry(beyondEnd, near)
 		far := address("tun0")
 		route(far, netip.PrefixFrom(tunAddress, 30).Masked().String(), "")
 		route(far, "10.9.0.0/24", tunAddress.String())
@@ -1539,9 +1555,14 @@ func newLinuxPaths(t *testing.T) linuxPaths {
 		if err := network.cleanup(); err != nil {
 			t.Fatal(err)
 		}
-		if err := netlink.LinkDel(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Index: index}}); err != nil {
+		if err := netlink.LinkDel(&netlink.Tuntap{LinkAttrs: netlink.LinkAttrs{Index: index}}); err != nil {
 			t.Fatal(err)
 		}
+		enter(beyond)
+		if err := netlink.LinkDel(&netlink.Tuntap{LinkAttrs: netlink.LinkAttrs{Index: address("tun0")}}); err != nil {
+			t.Fatal(err)
+		}
+		enter(host)
 	}
 	return linuxPaths{client: client, container: container, beyond: beyond, host: host,
 		tunAddress: tunAddress, peerAddress: peerAddress, peer: peer,

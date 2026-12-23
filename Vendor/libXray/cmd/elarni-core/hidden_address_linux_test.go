@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"github.com/xtls/libxray/share"
+	"github.com/xtls/libxray/xray"
 	"golang.org/x/sys/unix"
 )
 
@@ -49,7 +51,9 @@ func TestLinuxHidingTablesPerFamily(t *testing.T) {
 				case "delete table":
 					left = left[:len(left)-1]
 				case "add rule":
-					added = append(added, words[2])
+					if strings.HasSuffix(line, " drop") {
+						added = append(added, words[2])
+					}
 				}
 			}
 			var want []string
@@ -219,12 +223,13 @@ func TestLinuxNeighborCannotAskForTheTunnelAddressInANamespace(t *testing.T) {
 	} else if err != nil {
 		t.Fatal(err)
 	}
+	// The network's interface has a name as the tunnel's.
 	attrs := netlink.NewLinkAttrs()
-	attrs.Name = "wan0"
+	attrs.Name = "rv0"
 	if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: attrs, PeerName: "peer0", PeerNamespace: netlink.NsFd(other)}); err != nil {
 		t.Fatal(err)
 	}
-	wan := configure("wan0", "203.0.113.2/24", "2001:db8:5::2/64")
+	wan := configure("rv0", "203.0.113.2/24", "2001:db8:5::2/64")
 	if err := netlink.RouteAdd(&netlink.Route{LinkIndex: wan.Attrs().Index, Gw: net.ParseIP("203.0.113.1")}); err != nil {
 		t.Fatal(err)
 	}
@@ -261,11 +266,16 @@ func TestLinuxNeighborCannotAskForTheTunnelAddressInANamespace(t *testing.T) {
 	}
 
 	tables := func() string {
-		output, err := exec.Command(linuxTool("nft"), "list", "tables").Output()
-		if err != nil {
-			t.Fatal(err)
+		// nft gives up on a listing that a change of the ruleset interrupts.
+		for attempt := 1; ; attempt++ {
+			output, err := exec.Command(linuxTool("nft"), "list", "tables").CombinedOutput()
+			if err == nil {
+				return string(output)
+			}
+			if t.Logf("nft list tables: %v, %s", err, output); attempt == 5 {
+				t.Fatal("the tables could not be listed")
+			}
 		}
-		return string(output)
 	}
 	connect := func(network linuxNetwork) *linuxChild {
 		command := exec.Command(os.Args[0], "-test.run=^TestLinuxRealWorkerFixture$")
@@ -311,6 +321,16 @@ func TestLinuxNeighborCannotAskForTheTunnelAddressInANamespace(t *testing.T) {
 	quiet("from the start to the stop", watched)
 	gone("the stop")
 
+	// On a kernel without ARP tables, a check finds nothing missing.
+	if err := nft(network.hiding(true, false)); err != nil {
+		t.Fatal(err)
+	}
+	cursor := xray.LastLogSeq()
+	network.hidingKeeper(false)()
+	if strings.Contains(tables(), "arp") || len(xray.ReadLogs(cursor).Entries) != 0 {
+		t.Fatalf("a check without ARP tables put some in:\n%s\n%v", tables(), xray.ReadLogs(cursor).Entries)
+	}
+
 	// The supervisor makes the table again for the next tunnel.
 	again := func() {
 		if err := nft("create table inet " + network.Name + "\n"); err != nil {
@@ -319,15 +339,16 @@ func TestLinuxNeighborCannotAskForTheTunnelAddressInANamespace(t *testing.T) {
 	}
 	again()
 	worker = connect(network)
-	if err := nft("flush ruleset\n"); err != nil {
-		t.Fatal(err)
-	}
-	for deadline := time.Now().Add(10 * time.Second); strings.Count(tables(), network.Name) != 4; time.Sleep(20 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("the tables were not put back:\n", tables())
+	for _, script := range []string{"flush ruleset arp", "flush ruleset ip", "flush ruleset ip6", "flush table ip " + network.Name, "flush ruleset"} {
+		if err := nft(script + "\n"); err != nil {
+			t.Fatal(err)
+		}
+		for deadline := time.Now().Add(10 * time.Second); strings.Count(tables(), network.Name) != 4 || len(neighbor.watch(t)()) != 0; {
+			if time.Now().After(deadline) {
+				t.Fatalf("after %q the neighbor is still answered, with the tables:\n%s", script, tables())
+			}
 		}
 	}
-	quiet("after the ruleset was emptied", neighbor.watch(t))
 	records := t.TempDir()
 	if err := network.record(records); err != nil {
 		t.Fatal(err)
@@ -339,8 +360,20 @@ func TestLinuxNeighborCannotAskForTheTunnelAddressInANamespace(t *testing.T) {
 	if !strings.Contains(tables(), "arp "+network.Name) {
 		t.Fatal("a killed worker's tables went by themselves, so this test shows nothing")
 	}
+	// A device with the dead tunnel's name and addresses, and one of its own.
+	attrs = netlink.NewLinkAttrs()
+	attrs.Name = network.Name
+	if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: attrs}); err != nil {
+		t.Fatal(err)
+	}
+	named := configure(network.Name, share.TunGateway4, share.TunGateway6, "192.0.2.77/32")
 	// The next supervisor takes this process's record for a dead one's: it is no supervisor.
 	reapLinuxNetworks(records, linuxNetwork.cleanup)
+	left, err := netlink.AddrList(named, netlink.FAMILY_ALL)
+	left = slices.DeleteFunc(left, func(address netlink.Addr) bool { return address.IP.IsLinkLocalUnicast() })
+	if err != nil || len(left) != 1 || left[0].IP.String() != "192.0.2.77" {
+		t.Fatalf("the cleanup left the addresses %v, %v; want only the one that is not the tunnel's", left, err)
+	}
 	gone("the cleanup after a killed worker")
 	if left, err := os.ReadDir(records); err != nil || len(left) != 0 {
 		t.Fatal("the record stayed:", left, err)

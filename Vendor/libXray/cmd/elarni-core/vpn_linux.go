@@ -1436,7 +1436,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	xray.SetMemoryLimit(limit)
 	logCursor := xray.LastLogSeq()
 	// Before the core gives the tunnel its addresses.
-	network.hideAddresses()
+	hidesARP := network.hideAddresses()
 	started := make(chan error, 1)
 	go func() {
 		if len(reboundManifest) > 0 {
@@ -1553,6 +1553,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	// A reload keeps the route policy (sameSession), so the firewall it put back is the same.
 	firewall := firewallKeeper{check: network.firewallCheck(command.Request.RoutePolicy),
 		restore: func() error { return network.restoreFirewall(command.Request.RoutePolicy, dns) },
+		whole:   network.hidingKeeper(hidesARP),
 		changes: watchFirewallChanges()}
 	if network.KeepOlder {
 		// A connection opened while the table was missing got no tag, and looks older than the
