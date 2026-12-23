@@ -396,8 +396,9 @@ and a path that ends with `/` for the whole folder.
 - `proxy/tun/udp_owner.go`, `proxy/tun/{udp_fullcone,udp_moves,handler}.go`: on Android, while the
   router has process rules, a UDP port has its owner asked for again before it sends to a new peer,
   goes on after a second's pause or adds a query to a DNS flow, and each second beside its traffic.
-  Another app on the port, or one that is not known, gets flows of its own. Test:
-  `proxy/tun/udp_owner_test.go`.
+  Another app on the port, or one that is not known, gets flows of its own. Datagrams that waited a
+  second for a name or a route have it asked for again, and are dropped when the port changed hands.
+  Test: `proxy/tun/udp_owner_test.go`.
 - `proxy/tun/socket_flows.go`: `SocketFlows` gives app sockets that reach the core through another
   inbound the same treatment. The Apple packet bridge uses it: it opens one SOCKS5 UDP association
   for each app socket. Test: `proxy/tun/socket_flows_test.go`.

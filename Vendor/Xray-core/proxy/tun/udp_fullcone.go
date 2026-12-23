@@ -59,6 +59,7 @@ type udpConnectionHandler struct {
 	// owner starts the lookup of the app that owns a new flow's socket, nil where routing asks itself
 	// (udp_owner.go).
 	owner func(src, dst net.Destination) *net.SocketOwner
+	clock func() time.Time // time.Now unless a test sets it
 	// pending holds datagrams for new peers whose routing decision is currently settling in
 	// checkPeers mode, keyed by (src, dst); guarded by RWMutex. socketPending bounds concurrent
 	// settlements per socket src.

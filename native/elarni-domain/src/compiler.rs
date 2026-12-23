@@ -2344,8 +2344,10 @@ pub(crate) fn apply_per_app_routing_with_registry(
                     "tcp,udp",
                     53,
                     "dns",
+                    // Looked up, not handed on: a rule reads a message's first question alone, and
+                    // this action refuses a message with another one.
                     json!({"rules": [
-                        {"action": "direct", "qType": "1,28", "domain": [format!("full:{host}")]},
+                        {"action": "hijack", "qType": "1,28", "domain": [format!("full:{host}")]},
                         // REFUSED
                         {"action": "return", "rCode": 5}]}),
                 ),

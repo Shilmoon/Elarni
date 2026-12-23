@@ -393,15 +393,21 @@ class AndroidVpnE2E {
         } finally { restoreGlobal("hidden_api_policy", policy) }
     }
     /** "Only listed apps" leaves Android's resolver out of the VPN too. With a Private DNS provider set, the resolver connects
-     *  to it for the listed apps, as itself: the tunnel carries that connection, to the provider alone. */
+     *  to it for the listed apps, as itself: the tunnel carries that connection, to the provider alone, and only while it is
+     *  set, also when a refresh took a listed app's server, without which the saved catalog builds no tunnel. */
     @Test fun onlyListedAppsReachThePrivateDnsProvider() {
         val provider = "dot.elarni.test"
         val specifier = shell("settings get global private_dns_specifier").trim(); val dnsMode = shell("settings get global private_dns_mode").trim()
-        SocksFixture().use { upstream ->
+        SocksFixture().use { upstream -> HTTPFixture().use { feed ->
             val profile = obj("remarks" to "Synthetic SOCKS upstream", "outbounds" to JSONArray(listOf(obj("protocol" to "socks", "settings" to obj("servers" to JSONArray(listOf(obj("address" to "127.0.0.1", "port" to upstream.port))))))))
             call("import", obj("text" to profile.toString()))
             call("select", obj("id" to snapshot().nodes.single().getString("id")))
-            call("settings", obj("settings" to obj("perAppMode" to "proxyOnly", "perAppProcesses" to JSONArray(listOf("com.elarni.traffic.a")))))
+            feed.body = "socks://127.0.0.1:${upstream.port}#App%20server"
+            call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+            val subscription = snapshot().sources.single { it.string("url") == feed.url }.getString("id")
+            val appServer = snapshot().source(subscription).objects("nodes").single().getString("id")
+            call("settings", obj("settings" to obj("perAppMode" to "proxyOnly", "perAppProcesses" to JSONArray(listOf("com.elarni.traffic.a")),
+                "perAppTargets" to obj("com.elarni.traffic.a" to "node:$appServer"))))
             connect()
             fun secured() = upstream.targets.filter { it.endsWith(":853") }.toSet()
             assertEquals("No provider is set yet", emptySet<String>(), secured())
@@ -412,15 +418,21 @@ class AndroidVpnE2E {
                 // The resolver may ask the tunnel's DNS for the provider alone, and so may whatever else has no owner.
                 assertEquals(List(2) { "refused" }, flows("b", "dns", 2, "hint"))
                 assertEquals(List(2) { "answer" }, flows("a", "dns", 2))
+                ui.waitUntil(30_000) { repo.state.value.connection == "connected" }
+                feed.body = "socks://127.0.0.1:1#Another%20server"
+                assertEquals(listOf("com.elarni.traffic.a"), call("refresh", obj("id" to subscription)).strings("perAppTargetsLeft"))
+                assertEquals("connected", repo.state.value.connection)
             } finally { restoreGlobal("private_dns_mode", dnsMode); restoreGlobal("private_dns_specifier", specifier) }
             // Without the provider the tunnel is built again and its DNS answers the listed app.
             val connectivity = ui.activity.getSystemService(android.net.ConnectivityManager::class.java)
             ui.waitUntil(30_000) { connectivity.getLinkProperties(connectivity.activeNetwork)?.privateDnsServerName == null }
             ui.waitUntil(30_000) { repo.state.value.connection == "connected" && !repo.engine.privateDnsRouteChanged(snapshot().settings) }
+            assertEquals("per_app_target_missing", repo.state.value.error)
+            flows("b", "dns", 2, "hint").forEach { assertFalse("A socket without an owner still has its way in: $it", it == "refused" || it == "answer") }
             awaitWiFiAlone()
             assertTrue(traffic("a", "systemDns", udpPort).contains("198.18.0.81"))
             assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
-        }
+        } }
     }
 
     @Test fun vpnUidRoutingRollbackAndLocalProxy() {

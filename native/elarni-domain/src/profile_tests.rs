@@ -3568,7 +3568,7 @@ fn android_only_listed_carries_the_private_dns_provider_and_nothing_else() {
     assert_eq!(
         name["settings"],
         json!({"rules": [
-            {"action": "direct", "qType": "1,28", "domain": ["full:dot.example"]},
+            {"action": "hijack", "qType": "1,28", "domain": ["full:dot.example"]},
             {"action": "return", "rCode": 5}]})
     );
     let reentry = &rules[3]["outboundTag"];

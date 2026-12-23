@@ -439,7 +439,7 @@
         "settings": {
           "rules": [
             {
-              "action": "direct",
+              "action": "hijack",
               "domain": [
                 "full:dot.example"
               ],

@@ -1,9 +1,11 @@
 package tun
 
 import (
+	"context"
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 )
 
@@ -19,10 +21,21 @@ import (
 // wait for the next one.
 const ownerPause = time.Second
 
+var coreStarted = time.Now()
+
+// uptime is what the ages here are measured by: monotonic time, as the device's clock may be set back.
+func (u *udpConnectionHandler) uptime() int64 {
+	now := time.Now
+	if u.clock != nil {
+		now = u.clock
+	}
+	return int64(now().Sub(coreStarted))
+}
+
 // mayHaveNewOwner reports whether the socket whose newest flow c is has paused so long that its owner
 // is asked for again; never where owners are not looked up as flows arrive.
 func (c *udpConn) mayHaveNewOwner() bool {
-	return c.owner != nil && time.Duration(time.Now().UnixNano()-c.heard.Load()) >= ownerPause
+	return c.owner != nil && time.Duration(c.handler.uptime()-c.heard.Load()) >= ownerPause
 }
 
 // asksOwnerLocked reports whether a datagram for the peer of own waits until the owner of the socket,
@@ -39,7 +52,7 @@ func (u *udpConnectionHandler) asksOwnerLocked(head *udpConn, own udpFlowKey) bo
 // stillOwned notes that the socket whose newest flow c is has sent something and still is its owner's.
 func (c *udpConn) stillOwned() {
 	if c.owner != nil {
-		now := time.Now().UnixNano()
+		now := c.handler.uptime()
 		c.heard.Store(now)
 		c.asked.Store(now)
 	}
@@ -51,7 +64,7 @@ func (u *udpConnectionHandler) hear(c *udpConn, src, dst net.Destination) {
 	if c.owner == nil {
 		return
 	}
-	now := time.Now().UnixNano()
+	now := u.uptime()
 	c.heard.Store(now)
 	if asked := c.asked.Load(); time.Duration(now-asked) >= ownerPause && c.asked.CompareAndSwap(asked, now) {
 		go u.endFlowsOfFormerOwner(c.key, src, dst)
@@ -80,7 +93,9 @@ func (u *udpConnectionHandler) joinOwned(key udpFlowKey, src, dst net.Destinatio
 	u.pending[key] = entry
 	u.socketPending[src]++
 	go func() {
-		u.endFlowsOfFormerOwner(key, src, dst)
+		if !u.askSender(key, key, src, dst, entry) {
+			return
+		}
 		u.Lock()
 		defer u.Unlock()
 		if u.closed || u.pending[key] != entry {
@@ -92,6 +107,29 @@ func (u *udpConnectionHandler) joinOwned(key udpFlowKey, src, dst net.Destinatio
 	}()
 }
 
+// askSender has the app asked for that sends what waits in entry from src to dst, and ends the flows of
+// a former owner of its socket; again before what waits is handed on, when the answer is a pause old by
+// then. When it is another app now, what waits may be of either: it is dropped, and askSender is false.
+// An answer that itself took a pause is asked for anew.
+func (u *udpConnectionHandler) askSender(key, own udpFlowKey, src, dst net.Destination, entry *pendingPeer) bool {
+	for entry.asked == 0 || entry.sender != nil && time.Duration(u.uptime()-entry.asked) >= ownerPause {
+		first, asked := entry.asked == 0, u.uptime()
+		sender := u.endFlowsOfFormerOwner(key, src, dst)
+		if !first && sender != nil && !sender.Same(entry.sender) {
+			u.Lock()
+			defer u.Unlock()
+			if !u.closed && u.pending[own] == entry {
+				held := u.takePendingLocked(own, src, entry)
+				errors.LogInfo(context.Background(), "drop ", len(held), " udp to ", dst.NetAddr(), " from ", src.NetAddr(), " > the socket changed hands")
+				buf.ReleaseMulti(held)
+			}
+			return false
+		}
+		entry.sender, entry.asked = sender, asked
+	}
+	return true
+}
+
 // ownerOf starts the lookup of the owner of a flow from src to dst; nil where flows have none.
 func (u *udpConnectionHandler) ownerOf(src, dst net.Destination) *net.SocketOwner {
 	if u.owner == nil {
@@ -101,22 +139,20 @@ func (u *udpConnectionHandler) ownerOf(src, dst net.Destination) *net.SocketOwne
 }
 
 // endFlowsOfFormerOwner ends the flows with key unless the app that sends from src to dst now owns
-// them. It waits for the lookup of that app, so u must not be locked.
-func (u *udpConnectionHandler) endFlowsOfFormerOwner(key udpFlowKey, src, dst net.Destination) {
+// them, and returns that app; nil when no rule matches apps. It waits for the lookup of that app, so u
+// must not be locked.
+func (u *udpConnectionHandler) endFlowsOfFormerOwner(key udpFlowKey, src, dst net.Destination) *net.SocketOwner {
 	u.RLock()
 	newest := u.udpConns[key]
 	u.RUnlock()
-	if newest == nil || newest.owner == nil {
-		return
-	}
 	owner := u.ownerOf(src, dst)
 	if owner == nil {
-		return // no rule matches apps any more
+		return nil
 	}
 	for newest != nil && newest.owner != nil {
 		if owner.Same(newest.owner) {
 			newest.stillOwned()
-			return
+			return owner
 		}
 		u.Lock()
 		if u.udpConns[key] == newest {
@@ -125,6 +161,7 @@ func (u *udpConnectionHandler) endFlowsOfFormerOwner(key udpFlowKey, src, dst ne
 		newest = u.udpConns[key]
 		u.Unlock()
 	}
+	return owner
 }
 
 // endFlowsLocked ends every flow with key; u is locked.

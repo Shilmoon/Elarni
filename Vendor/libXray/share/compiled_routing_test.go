@@ -296,11 +296,40 @@ func TestCompiledAndroidPerAppRulesBlockFlowsWithoutAnOwner(t *testing.T) {
 	rules := config["routing"].(map[string]any)
 	rules["rules"] = append([]any{map[string]any{"type": "field", "inboundTag": []any{"elarni-apps-0"},
 		"domain": []any{"full:dot.example"}, "port": 853, "outboundTag": "provider"}}, rules["rules"].([]any)...)
-	config["dns"].(map[string]any)["hosts"].(map[string]any)["dot.example"] = []any{"192.0.2.77"}
+	// The provider's name has a resolver of its own, which answers the first question of any message.
+	names, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer names.Close()
+	go func() {
+		packet := make([]byte, 2048)
+		for {
+			n, peer, err := names.ReadFrom(packet)
+			if err != nil {
+				return
+			}
+			var message dnsmessage.Message
+			if message.Unpack(packet[:n]) != nil {
+				continue
+			}
+			message.Response, message.Additionals = true, nil
+			message.Answers = []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: message.Questions[0].Name, Class: dnsmessage.ClassINET, TTL: 60},
+				Body: &dnsmessage.AResource{A: [4]byte{192, 0, 2, 77}}}}
+			if reply, err := message.Pack(); err == nil {
+				names.WriteTo(reply, peer)
+			}
+		}
+	}()
+	port := names.LocalAddr().(*net.UDPAddr).Port
+	servers := config["dns"].(map[string]any)
+	servers["servers"] = append(servers["servers"].([]any), map[string]any{"address": "127.0.0.1", "port": port, "domains": []any{"full:dot.example"}})
+	rules["rules"] = append([]any{map[string]any{"type": "field", "ip": []any{"127.0.0.1"}, "port": port, "outboundTag": "elarni-direct"}}, rules["rules"].([]any)...)
 	instance, stop := startTrafficCore(t, config)
 	defer stop()
 
 	// Of the tunnel's DNS such a socket learns the provider's address, while a listed app asks for any.
+	// A name after a space is a second question, which must not reach a resolver behind the first.
 	for _, c := range []struct {
 		uid    int
 		name   string
@@ -309,6 +338,7 @@ func TestCompiledAndroidPerAppRulesBlockFlowsWithoutAnOwner(t *testing.T) {
 		answer string
 	}{
 		{unknown, "dot.example.", dnsmessage.TypeA, dnsmessage.RCodeSuccess, "192.0.2.77"},
+		{unknown, "dot.example. direct-range.test.", dnsmessage.TypeA, dnsmessage.RCodeFormatError, ""},
 		{unknown, "direct-range.test.", dnsmessage.TypeA, dnsmessage.RCodeRefused, ""},
 		{unknown, "sub.dot.example.", dnsmessage.TypeA, dnsmessage.RCodeRefused, ""},
 		{unknown, "dot.example.", dnsmessage.TypeTXT, dnsmessage.RCodeRefused, ""},
@@ -319,8 +349,10 @@ func TestCompiledAndroidPerAppRulesBlockFlowsWithoutAnOwner(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		query := dnsmessage.Message{Header: dnsmessage.Header{ID: 7, RecursionDesired: true},
-			Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName(c.name), Type: c.qType, Class: dnsmessage.ClassINET}}}
+		query := dnsmessage.Message{Header: dnsmessage.Header{ID: 7, RecursionDesired: true}}
+		for _, name := range strings.Fields(c.name) {
+			query.Questions = append(query.Questions, dnsmessage.Question{Name: dnsmessage.MustNewName(name), Type: c.qType, Class: dnsmessage.ClassINET})
+		}
 		packet, err := query.Pack()
 		if err != nil {
 			t.Fatal(err)

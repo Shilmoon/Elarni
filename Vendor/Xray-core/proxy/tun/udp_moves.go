@@ -56,6 +56,10 @@ type pendingPeer struct {
 	held []*buf.Buffer
 	// established says that the socket's flows have this peer and only their owner is asked for (udp_owner.go).
 	established bool
+	// sender is the app the datagrams are from, as asked for at the uptime asked; only the goroutine
+	// that settles the peer uses both (udp_owner.go).
+	sender *net.SocketOwner
+	asked  int64
 }
 
 // full reports whether no more datagrams wait for the peer.
@@ -440,7 +444,9 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 	peer := udpPeer{dst.Address, dst.Port}
 	isDomain := dst.Address != nil && dst.Address.Family().IsDomain()
 	isNamed := isFake || isDomain
-	u.endFlowsOfFormerOwner(key, src, dst)
+	if !u.askSender(key, own, src, dst, entry) {
+		return
+	}
 	ctx, gen := context.Background(), uint64(0)
 	if u.inUse != nil {
 		ctx, gen = u.inUse()
@@ -557,6 +563,9 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 				continue
 			}
 
+			if !u.askSender(key, own, src, dst, entry) {
+				return
+			}
 			u.Lock()
 			if u.closed || u.pending[own] != entry {
 				u.Unlock()
@@ -639,6 +648,9 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 			return
 		}
 
+		if !u.askSender(key, own, src, dst, entry) {
+			return
+		}
 		u.Lock()
 		if u.closed || u.pending[own] != entry {
 			u.Unlock()
@@ -678,6 +690,9 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 		return
 	}
 
+	if !u.askSender(key, own, src, dst, entry) {
+		return
+	}
 	u.Lock()
 	if u.closed || u.pending[own] != entry {
 		u.Unlock()
