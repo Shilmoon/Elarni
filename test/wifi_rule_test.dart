@@ -79,22 +79,33 @@ void main() {
   }
 
   test('joining an untrusted Wi-Fi network connects once per join', () async {
+    var reads = 0;
     WiFiReading network = (name: 'Home', denied: false);
-    final (:proxy, :intents) = await start(() => network);
-    await settle();
+    final (:proxy, :intents) = await start(() {
+      reads++;
+      return network;
+    });
+    // On unchanged addresses the rule reads the name every 12th interval, and a
+    // network it did not read is no join. The second reading comes after the
+    // rule is done with the first.
+    Future<void> joined(String? name) async {
+      network = (name: name, denied: false);
+      final read = reads;
+      await until(() => reads >= read + 2);
+    }
+
+    await joined('Home');
     expect(intents, isNot(contains(true)), reason: 'Home is trusted');
     network = (name: 'Cafe', denied: false);
     await until(() => intents.isNotEmpty && intents.last);
     await proxy.request('disconnect');
     expect(intents.last, isFalse);
-    await settle();
+    await joined('Cafe');
     expect(intents.last, isFalse, reason: 'Stop holds until the next network');
-    network = (name: 'Home', denied: false);
-    await settle();
+    await joined('Home');
     expect(intents.last, isFalse, reason: 'Trusted networks stay as they are');
     // Wired and mobile connections have no Wi-Fi name.
-    network = (name: null, denied: false);
-    await settle();
+    await joined(null);
     expect(intents.last, isFalse);
     network = (name: 'Cafe', denied: false);
     await until(() => intents.last);
