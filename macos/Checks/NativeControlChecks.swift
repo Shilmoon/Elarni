@@ -1448,6 +1448,21 @@ struct NativeControlChecks {
     guard channelSuggested == claude.path + "/",
           channelExact == nil, channelRelative == nil, channelMissingKey == nil
     else { throw Failure(message: "routingApplicationRule channel handler returned unexpected result: \(String(describing: channelSuggested))") }
+    // A copied secret pastes as any text and carries the mark of a confidential one. The pasteboard
+    // is the check's own: the user's keeps what it holds.
+    let secrets = NSPasteboard.withUniqueName()
+    defer { secrets.releaseGlobally() }
+    window.pasteboard = secrets
+    secrets.setString("copied before", forType: .string)
+    let secret = "vless://fixture@server.example:443#Сервер\nsecond line"
+    let secretCopied = try await desktopMessenger.callAny("copySecret", arguments: ["text": secret]) as? Bool
+    guard secretCopied == true, secrets.string(forType: .string) == secret, secrets.pasteboardItems?.count == 1,
+          secrets.types?.contains(NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")) == true
+    else { throw Failure(message: "a secret was copied as \(String(describing: secrets.types))") }
+    let changes = secrets.changeCount
+    guard (try? await desktopMessenger.callAny("copySecret")) == nil, desktopMessenger.lastError?.code == "copy_failed",
+          secrets.changeCount == changes
+    else { throw Failure(message: "a copy without a text was not refused") }
     // Replay the shared canonical fixture against live RoutingApplicationRule (versionFolderRule FFI).
     let relativeFixture = "native/elarni-domain/tests/fixtures/version_folder_cases.json"
     let fixtureURL = manager.fileExists(atPath: relativeFixture)

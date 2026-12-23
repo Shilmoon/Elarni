@@ -459,6 +459,17 @@ void main() {
           () =>
               messenger.setMockMethodCallHandler(SystemChannels.platform, null),
         );
+        // A host that cannot mark a secret: the config is copied as text.
+        messenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          (_) async => null,
+        );
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(
+            DesktopIntegration.channel,
+            null,
+          ),
+        );
 
         final control = _UxTestControl()
           ..routingSnapshot = routingFixture
@@ -1177,6 +1188,21 @@ void main() {
               messenger.setMockMethodCallHandler(SystemChannels.platform, null),
         );
 
+        String? secret;
+        messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
+          call,
+        ) async {
+          if (call.method != 'copySecret') return null;
+          secret = (call.arguments as Map)['text'] as String;
+          return true;
+        });
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(
+            DesktopIntegration.channel,
+            null,
+          ),
+        );
+
         const generatedUser = '0123456789abcdef0123456789abcdef';
         const generatedPass = 'fedcba9876543210fedcba9876543210';
         final control = FakeTunnelControl()
@@ -1197,10 +1223,13 @@ void main() {
         await tester.tap(find.byKey(const Key('proxy-copy-username')));
         await tester.pumpAndSettle();
         expect(copied, generatedUser);
+        expect(secret, isNull);
 
+        // The host marks the password; an ordinary copy would drop the mark.
         await tester.tap(find.byKey(const Key('proxy-copy-password')));
         await tester.pumpAndSettle();
-        expect(copied, generatedPass);
+        expect(secret, generatedPass);
+        expect(copied, generatedUser);
 
         await tester.tap(find.text('Proxy login'));
         await tester.pumpAndSettle();

@@ -41,6 +41,22 @@ final class DesktopIntegration extends ChangeNotifier {
   final DomainRequest? _settingsDomain;
 
   static const channel = MethodChannel('com.elarni/desktop');
+
+  /// Copies [text] that holds a secret, such as a password, a share link or a
+  /// server's configuration. The host marks it, so that clipboard histories
+  /// and cloud clipboards leave it out; where it cannot, this is an ordinary
+  /// copy.
+  static Future<void> copySecret(String text) async {
+    try {
+      if (await channel.invokeMethod<bool>('copySecret', {'text': text}) ==
+          true)
+        return;
+    } on Object {
+      // Copied below, without the mark.
+    }
+    await Clipboard.setData(ClipboardData(text: text));
+  }
+
   /// Shared update check cadence: daily after a successful read, hourly after a failed read or cut download.
   static const updateCheckInterval = Duration(hours: 24);
   static const updateRetryInterval = Duration(hours: 1);

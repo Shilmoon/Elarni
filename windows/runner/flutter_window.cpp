@@ -83,6 +83,38 @@ bool RegistryText(const std::wstring& path, const wchar_t* name, const std::wstr
   return status == ERROR_SUCCESS;
 }
 
+// Copies a secret for the user to paste. By the three registered formats Windows leaves it out of the
+// clipboard history and the cloud clipboard.
+bool CopySecret(HWND window, const std::wstring& text) {
+  bool opened = OpenClipboard(window) != 0;
+  // Another program may hold the clipboard for a moment; an ordinary copy would then lack the marks.
+  for (int attempt = 0; attempt < 9 && !opened; ++attempt) {
+    Sleep(10);
+    opened = OpenClipboard(window) != 0;
+  }
+  if (!opened) return false;
+  const auto put = [](UINT format, const void* data, size_t size) {
+    HGLOBAL memory = format ? GlobalAlloc(GMEM_MOVEABLE, size) : nullptr;
+    void* target = memory ? GlobalLock(memory) : nullptr;
+    if (target) {
+      memcpy(target, data, size);
+      GlobalUnlock(memory);
+      // The clipboard owns the memory it took.
+      if (SetClipboardData(format, memory)) return true;
+    }
+    if (memory) GlobalFree(memory);
+    return false;
+  };
+  const DWORD no = 0;
+  const bool copied = EmptyClipboard() &&
+      put(RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"), &no, sizeof(no)) &&
+      put(RegisterClipboardFormatW(L"CanIncludeInClipboardHistory"), &no, sizeof(no)) &&
+      put(RegisterClipboardFormatW(L"CanUploadToCloudClipboard"), &no, sizeof(no)) &&
+      put(CF_UNICODETEXT, text.c_str(), (text.size() + 1) * sizeof(wchar_t));
+  CloseClipboard();
+  return copied;
+}
+
 constexpr const wchar_t* kSchemes[] = {L"elarni", L"happ", L"incy", L"vless", L"vmess", L"trojan", L"ss", L"socks", L"socks5", L"hy2", L"hysteria2", L"tuic", L"sq", L"shadowquic", L"vpn", L"wireguard"};
 
 // A scheme stays Elarni's only while it keeps the marker and still opens
@@ -312,6 +344,14 @@ bool FlutterWindow::OnCreate() {
           result->Error("preferences_failed", "Desktop preferences could not be saved."); return;
         }
         result->Success(); return;
+      }
+      if (call.method_name() == "copySecret") {
+        const auto entry = args->find(EncodableValue("text"));
+        const auto* text = entry == args->end() ? nullptr : std::get_if<std::string>(&entry->second);
+        if (!text || !CopySecret(GetHandle(), std::wstring(winrt::to_hstring(*text)))) {
+          result->Error("copy_failed", "The text could not be copied."); return;
+        }
+        result->Success(EncodableValue(true)); return;
       }
       if (call.method_name() == "showExpiryReminder") {
         const auto entry = args->find(EncodableValue("count"));

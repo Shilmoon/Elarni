@@ -1350,7 +1350,7 @@ extension _HomeEditors on _ElarniHomeState {
         key: const Key('shared-routing-json'),
         style: elarniMonoStyle.copyWith(fontSize: 12),
       ),
-    ], png: png);
+    ], png: png, secret: false);
   }
 
   /// Saves [bytes] as a file of [kind] where the user chooses. A cancelled
@@ -1370,12 +1370,14 @@ extension _HomeEditors on _ElarniHomeState {
   }
 
   /// The share dialog: [content] above Close, buttons saving [text] and the
-  /// QR code [png] to a file, and a button copying [text].
+  /// QR code [png] to a file, and a button copying [text], as a [secret] unless
+  /// it holds no credentials.
   Future<void> _showShared(
     String title,
     String text,
     List<Widget> content, {
     Uint8List? png,
+    bool secret = true,
   }) {
     String? error;
     return showDialog<void>(
@@ -1431,7 +1433,11 @@ extension _HomeEditors on _ElarniHomeState {
                 onPressed: () async {
                   if (error != null) update(() => error = null);
                   try {
-                    await Clipboard.setData(ClipboardData(text: text));
+                    if (secret) {
+                      await DesktopIntegration.copySecret(text);
+                    } else {
+                      await Clipboard.setData(ClipboardData(text: text));
+                    }
                     if (context.mounted) Navigator.pop(context);
                     if (mounted) _set(() => _message = null);
                   } on Object {
@@ -2033,7 +2039,7 @@ extension _HomeEditors on _ElarniHomeState {
               onPressed: () async {
                 if (error != null) update(() => error = null);
                 try {
-                  await Clipboard.setData(ClipboardData(text: controller.text));
+                  await DesktopIntegration.copySecret(controller.text);
                 } on Object {
                   if (context.mounted) {
                     update(() => error = l10n.copyConfigFailed);

@@ -868,6 +868,30 @@ void tray_action(GtkMenuItem* item, gpointer data) {
     request_quit(host);
   } else gtk_window_present(host->window);
 }
+// Copies a secret for the user to paste, as gtk_clipboard_set_text() would, with the mark that keeps
+// it out of the history of clipboard managers: KDE's Klipper defined it and others follow it.
+bool copy_secret(const char* text) {
+  static constexpr guint kMark = 1;
+  g_autoptr(GtkTargetList) list = gtk_target_list_new(nullptr, 0);
+  gtk_target_list_add_text_targets(list, 0);
+  gtk_target_list_add(list, gdk_atom_intern_static_string("x-kde-passwordManagerHint"), 0, kMark);
+  gint count = 0;
+  GtkTargetEntry* targets = gtk_target_table_new_from_list(list, &count);
+  GtkClipboard* clipboard = gtk_clipboard_get_default(gdk_display_get_default());
+  char* copy = g_strdup(text);
+  const bool copied = gtk_clipboard_set_with_data(clipboard, targets, count,
+      [](GtkClipboard*, GtkSelectionData* selection, guint info, gpointer data) {
+        if (info == kMark) {
+          gtk_selection_data_set(selection, gtk_selection_data_get_target(selection), 8,
+              reinterpret_cast<const guchar*>("secret"), 6);
+        } else gtk_selection_data_set_text(selection, static_cast<const char*>(data), -1);
+      },
+      [](GtkClipboard*, gpointer data) { g_free(data); }, copy);
+  if (copied) gtk_clipboard_set_can_store(clipboard, nullptr, 0);
+  else g_free(copy);
+  gtk_target_table_free(targets, count);
+  return copied;
+}
 void desktop_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   auto* host = static_cast<DesktopHost*>(data);
   const std::string method = fl_method_call_get_name(call);
@@ -894,6 +918,10 @@ void desktop_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     const char* json = text_field(args, "json", 32768);
     if (!json || !write_private(config_path("Elarni/preferences.json"), json, strlen(json))) fail(call, "preferences_failed");
     else success(call);
+  } else if (method == "copySecret") {
+    auto* text = field(args, "text", FL_VALUE_TYPE_STRING);
+    if (!text || !copy_secret(fl_value_get_string(text))) { fail(call, "copy_failed"); return; }
+    g_autoptr(FlValue) value = fl_value_new_bool(true); success(call, value);
   } else if (method == "requestNotifications") {
     g_autoptr(FlValue) value = fl_value_new_bool(true); success(call, value);
   } else if (method == "showWindow") {
