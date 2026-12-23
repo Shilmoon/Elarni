@@ -642,7 +642,10 @@ code does the same, so nothing of them is left to carry over:
   labels, empty records and the timeout. Test:
   `transport/internet/{flow_dns,dialer_strategy}_test.go`.
 - `transport/internet/system_listener.go`: a larger UDP send buffer on Apple systems, whose default
-  rejects valid large datagrams. Test: `transport/internet/system_listener_udp_test.go`.
+  rejects valid large datagrams. A listener on any free port, which is that of a SOCKS UDP
+  association, does not set `SO_REUSEPORT`: Linux may give such a socket the port of another one, and
+  then divides the datagrams between the two. Test:
+  `transport/internet/system_listener_udp_test.go`.
 - `transport/internet/system_dialer.go`: UDP sockets allow path-MTU discovery on Android, which QUIC
   needs there for Hysteria and XHTTP/3.
 - `transport/internet/udp_port_{darwin,other}.go`: on Apple systems a dialed UDP socket takes a port

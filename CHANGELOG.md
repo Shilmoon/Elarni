@@ -114,6 +114,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   lost and made again, also when it sends to a name (FakeDNS). Not with the Xray TUN of the Mac.
 - All platforms: with VLESS, VMess or Mux, when the first UDP packet of an app is too large for the server and dropped, the
   next one reaches the port the app sent it to. It went to the port of the dropped one.
+- Linux, Android: two apps that send UDP through Elarni's local SOCKS proxy could now and then get the same port of it, and
+  one of them lost its datagrams. Each has a port of its own now.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - iPhone, iPad, Mac: a UDP connection of the core, as of a call, a game or a QUIC server, now and then got no answers at all,
   because the system gave it a port that another app already used.
