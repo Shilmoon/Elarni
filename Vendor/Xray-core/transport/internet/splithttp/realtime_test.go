@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -73,12 +75,23 @@ func TestRealtimeFlowSkipsDownloadQueues(t *testing.T) {
 	}
 	p95 := percentile(delays, 0.95)
 	t.Logf("realtime p50 %v p95 %v, %d of %d echoed | downloads %.1f Mbps", percentile(delays, 0.5), p95, len(delays), sent, bulk)
-	if len(delays) < sent || p95 > 200*time.Millisecond {
+	limit := 200 * time.Millisecond
+	if raceBuild() {
+		// The race detector slows every hop, and a busy machine then took 262 ms. The queue is seconds long.
+		limit = 600 * time.Millisecond
+	}
+	if len(delays) < sent || p95 > limit {
 		t.Errorf("the UDP flow queued behind the downloads: p95 %v, %d of %d echoes back", p95, len(delays), sent)
 	}
 	if bulk < 0.9*mbps { // budget: the downloads keep 90% of the line
 		t.Errorf("downloads got %.1f Mbps of %d", bulk, mbps)
 	}
+}
+
+// raceBuild reports whether the test runs with the race detector.
+func raceBuild() bool {
+	info, _ := debug.ReadBuildInfo()
+	return info != nil && slices.Contains(info.Settings, debug.BuildSetting{Key: "-race", Value: "true"})
 }
 
 // realtimeQueues sends a 64-byte message every 10 ms for d on a stream dialed for a
