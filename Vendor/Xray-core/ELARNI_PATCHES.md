@@ -545,8 +545,9 @@ code does the same, so nothing of them is left to carry over:
 - `transport/internet/udp/{dispatcher,moves}.go`: a flow of the UDP dispatcher ends after an idle
   time, by replies alone where every datagram asks for an answer (`KeptByReplies`), so a silent
   relay is left behind. After the tunnel moved to another server, new destinations of an open
-  association follow the rules now in use. Test:
-  `transport/internet/udp/dispatcher_{idle,moves}_test.go`.
+  association follow the rules now in use. A flow whose outbound ended takes no more datagrams, but
+  still hands over the replies it holds; a send in that moment closed it with them. Test:
+  `transport/internet/udp/dispatcher_{idle,moves,ended}_test.go`.
 - `common/net/net.go`: a miss in the cached list of local addresses reads the list again, as a TUN
   adapter or an IPv6 address may have appeared, and per-app routing would be skipped for its
   connections.

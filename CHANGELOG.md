@@ -48,6 +48,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Apps behind the SOCKS proxy, all platforms: the last UDP answer of a session that the server ends is no longer lost when
+  the app sends once more in that moment.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - Windows and Linux: after the connection moves to a backup server, a change of routing rules gives that server its own rules
   and geofiles, not those of the server it replaced.
