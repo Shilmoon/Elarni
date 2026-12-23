@@ -843,10 +843,18 @@ fn ensure_fail_closed_blackhole_tag(config: &mut Value) -> Option<String> {
     Some(tag)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many profiles [compiles_with_version] has compiled on this thread.
+    pub(crate) static COMPILED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether a profile compiles with neutral settings under the trusted `policy_group_import_version`
 /// capability: the app compiled the provider's choice of each group with its own; a restored choice
 /// is checked against that choice here.
 fn compiles_with_version(profile: &Value, policy_group_import_version: u32) -> bool {
+    #[cfg(test)]
+    COMPILED.set(COMPILED.get() + 1);
     let runtime = crate::model::RuntimeOptions {
         policy_group_import_version,
         ..Default::default()
@@ -933,10 +941,10 @@ fn restore_group_overrides(
 
     // Compiling once per replaced group costs too much for a list of many, so the replacements are
     // checked together, and one by one only where that fails. A group taken off a `DIRECT` that dials
-    // through another group could break a circle that the replacement before it made: those are
+    // through another such group could break a circle that the replacement before it made: those are
     // checked one by one too.
     let direct = &previously_non_direct;
-    if !direct_dials_through_another(&config)
+    if !direct_dials_through_replaced(&config, direct)
         && let Ok(replaced) =
             keep_groups_from_direct(config.clone(), &imported_defaults, direct, |_| Ok(true))
         && (replaced == config || candidate_ok(&replaced))
@@ -957,14 +965,31 @@ fn restore_group_overrides(
 /// each of 1024 groups in the largest profile an import takes.
 const MAX_CHECKED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
-/// Whether a direct outbound dials through another one.
-fn direct_dials_through_another(config: &Value) -> bool {
-    let outbounds = config.get("outbounds").and_then(Value::as_array);
-    outbounds.into_iter().flatten().any(|outbound| {
-        let protocol = outbound.get("protocol").and_then(Value::as_str);
-        protocol.is_some_and(|protocol| protocol.eq_ignore_ascii_case("freedom"))
-            && !crate::profile::outbound_dependencies(outbound).is_empty()
-    })
+/// Whether a direct outbound dials through one of `groups` that leads to `DIRECT`, whatever the
+/// groups on the way choose.
+fn direct_dials_through_replaced(config: &Value, groups: &BTreeSet<String>) -> bool {
+    let (mut leads, mut next) = (BTreeMap::new(), Vec::new());
+    for outbound in config["outbounds"].as_array().into_iter().flatten() {
+        let dialers = crate::profile::outbound_dependencies_all(outbound);
+        let protocol = outbound["protocol"].as_str().unwrap_or_default();
+        if protocol.eq_ignore_ascii_case("freedom") {
+            next.extend(&dialers);
+        }
+        leads.insert(outbound["tag"].as_str(), dialers);
+    }
+    for group in config["elarniGroups"].as_array().into_iter().flatten() {
+        let options = group["options"].as_array().into_iter().flatten();
+        let options = options.filter_map(Value::as_str).collect();
+        leads.insert(group["name"].as_str(), options);
+    }
+    let to = Destinations::of(config);
+    while let Some(tag) = next.pop() {
+        if groups.contains(tag) && to.direct(tag) {
+            return true;
+        }
+        next.extend(leads.remove(&Some(tag)).into_iter().flatten());
+    }
+    false
 }
 
 /// Replaces the choice of every `previously_non_direct` select group that leads to `DIRECT`, by

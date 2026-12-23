@@ -15302,6 +15302,55 @@ fn long_provider_lists_do_not_multiply() {
     }
 }
 
+/// A reply holds the copy of a server for each group that chose it, so copies that overfill one are
+/// refused before they are made; but not for what a compiled config leaves out.
+#[test]
+fn copies_that_overfill_a_reply_are_refused_before_they_are_made() {
+    let long = json!("x".repeat(1024 * 1024));
+    let profile = |change: &dyn Fn(&mut Value)| {
+        let mut server = tls_server("a");
+        change(&mut server);
+        let mut outbounds = vec![server];
+        let groups: Vec<Value> = (0..14)
+            .map(|index| {
+                outbounds.push(json!({"tag": format!("g{index}"), "protocol": "blackhole"}));
+                // Every other group chose the group before it.
+                let before = format!("g{}", index - index % 2);
+                let chosen = if index % 2 == 1 { &before } else { "a" };
+                json!({"name": format!("g{index}"), "type": "select", "selected": chosen, "options": [chosen]})
+            })
+            .collect();
+        json!({"outbounds": outbounds, "elarniGroups": groups})
+    };
+    let answers = |profile: &Value, operation| {
+        crate::test_support::ffi(operation, profile_request(profile)).0
+    };
+
+    let too_large = crate::ffi::ELARNI_STATUS_RESPONSE_TOO_LARGE;
+    // One long text, and many short ones, most of whose room is quotes and commas.
+    let short = json!(vec!["h2"; 130_000]);
+    for mut overfull in [
+        profile(&|server| server["settings"]["password"] = long.clone()),
+        profile(&|server| server["streamSettings"]["tlsSettings"]["alpn"] = short.clone()),
+    ] {
+        // A compile finds this section right after it made the copies.
+        overfull["transport"] = json!({"unsupported": true});
+        assert_eq!(answers(&overfull, "compileProfile"), too_large);
+        assert_eq!(answers(&overfull, "directSources"), too_large);
+    }
+    let ok = crate::ffi::ELARNI_STATUS_OK;
+
+    let dropped = profile(&|server| server["sendThrough"] = long.clone());
+    assert_eq!(answers(&dropped, "compileProfile"), ok);
+    let replaced = profile(&|server| {
+        server["streamSettings"]["security"] = json!("reality");
+        server["streamSettings"]["realitySettings"] = json!({
+            "publicKey": "A".repeat(43), "serverName": "a.example", "serverNames": [long]
+        });
+    });
+    assert_eq!(answers(&replaced, "compileProfile"), ok);
+}
+
 /// The largest profiles one could expect: as many servers, groups of all of them and automatic groups as
 /// a config takes, 20,000 rules and 20,000 hosts.
 #[test]

@@ -1712,6 +1712,9 @@ impl CompileProfileRequest {
     fn compile(&mut self) -> Result<CompiledProfile, Refused> {
         let (routes, routes_v2) = (self.routes.as_ref(), self.routes_v2.as_ref());
         check_routes(routes, routes_v2, &self.runtime)?;
+        if crate::profile::copies_overfill_reply(&self.profile) {
+            return Err((ELARNI_STATUS_RESPONSE_TOO_LARGE, Value::Null));
+        }
         let profile = std::mem::take(&mut self.profile);
         self.compile_with(profile, routes, routes_v2, &self.runtime, self.preferred_ip)
             .map_err(|error| compile_refused_for(self.policy_version, error))

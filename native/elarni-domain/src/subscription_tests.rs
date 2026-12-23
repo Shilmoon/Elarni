@@ -406,7 +406,7 @@ fn a_large_feed_merges_quickly() {
 }
 
 /// A provider that switches many groups to DIRECT costs one check of all replacements, not one of
-/// each, and no group follows it.
+/// each, and no group follows it; also beside a direct outbound that dials through something else.
 #[test]
 fn many_groups_that_turn_direct_refresh_quickly() {
     let profile = |selected: &str| {
@@ -416,7 +416,8 @@ fn many_groups_that_turn_direct_refresh_quickly() {
                 "settings": {"address": "a.example", "port": 443, "password": "x"}
             })
         };
-        let mut servers = vec![server("a"), json!({"tag": "D", "protocol": "freedom"})];
+        let direct = |tag: &str, dialer: &str| json!({"tag": tag, "protocol": "freedom", "streamSettings": {"sockopt": {"dialerProxy": dialer}}});
+        let mut servers = vec![server("a"), direct("D", ""), direct("unused", "a")];
         let options: Vec<String> = (0..300).map(|index| format!("o{index}")).collect();
         for tag in &options {
             servers.push(server(tag));
@@ -431,7 +432,7 @@ fn many_groups_that_turn_direct_refresh_quickly() {
             .collect();
         json!({"outbounds": servers, "elarniGroups": groups})
     };
-    let started = WorkClock::start();
+    let before = crate::subscription::COMPILED.get();
     let (status, reply) = call(
         "subscriptionMerge",
         json!({
@@ -441,7 +442,8 @@ fn many_groups_that_turn_direct_refresh_quickly() {
         }),
     );
     assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
-    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    let compiled = crate::subscription::COMPILED.get() - before;
+    assert!((1..10).contains(&compiled), "{compiled} compiled");
     let groups = reply["nodes"][0]["config"]["elarniGroups"]
         .as_array()
         .unwrap();
@@ -493,18 +495,25 @@ fn groups_that_turn_direct_are_checked_one_by_one() {
     groups.extend((1..40).map(|index| (format!("g{index}"), vec!["D", "a"])));
     assert_eq!(refreshed(outbounds, groups), vec![json!("a"); 40]);
 
-    // `via` fails in g0 only as long as g1 leads to the DIRECT that dials through g0.
-    let outbounds = vec![
-        server("a", ""),
-        direct("g0"),
-        json!({"tag": "E", "protocol": "freedom"}),
-        server("via", "g1"),
-    ];
-    let groups = vec![
-        ("g0".to_owned(), vec!["E", "via", "a"]),
-        ("g1".to_owned(), vec!["D", "a"]),
-    ];
-    assert_eq!(refreshed(outbounds, groups), vec![json!("a"); 2]);
+    // `via` fails in g0 only as long as g1 leads to the DIRECT that dials through g0, by itself, in
+    // the old spelling, or through a server and a group.
+    let old = json!({"tag": "D", "protocol": "freedom", "proxySettings": {"tag": "g0"}});
+    for direct in [direct("g0"), old, direct("hop")] {
+        let outbounds = vec![
+            server("a", ""),
+            direct,
+            json!({"tag": "E", "protocol": "freedom"}),
+            server("via", "g1"),
+            server("hop", "g2"),
+        ];
+        let groups = vec![
+            ("g0".to_owned(), vec!["E", "via", "a"]),
+            ("g1".to_owned(), vec!["D", "a"]),
+            ("g2".to_owned(), vec!["g0", "a"]),
+        ];
+        let chosen = [json!("a"), json!("a"), json!("g0")];
+        assert_eq!(refreshed(outbounds, groups), chosen);
+    }
 }
 
 /// The apps write times as Unix seconds with every fraction bit (Apple's Date) and read the

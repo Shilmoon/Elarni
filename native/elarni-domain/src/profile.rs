@@ -4274,6 +4274,44 @@ pub(crate) fn apply_group_selections_with_version(
     })
 }
 
+/// Whether the servers that a profile's select groups stand for overfill a reply, counted before each
+/// group gets its copy, and only what a compiled config keeps of them for sure.
+pub(crate) fn copies_overfill_reply(profile: &Value) -> bool {
+    let list = |key: &str| json_array(&profile[key]).iter().take(1024);
+    let (mut lengths, mut choices) = (BTreeMap::new(), BTreeMap::new());
+    for item in list("outbounds") {
+        if item["protocol"].as_str().is_some_and(is_client_protocol) {
+            let length = kept_len(&item["settings"]) + kept_len(&item["streamSettings"]);
+            lengths.insert(item["tag"].as_str(), length);
+        }
+    }
+    for group in list("elarniGroups") {
+        choices.insert(group["name"].as_str(), group["selected"].as_str());
+    }
+    let copies = choices.values().filter_map(|choice| {
+        // A circle has no end; it is refused later.
+        let end = (0..choices.len()).try_fold(choice, |tag, _| choices.get(tag).ok_or(tag));
+        lengths.get(end.err()?)
+    });
+    copies.sum::<usize>() > crate::ffi::MAX_RESPONSE_BYTES
+}
+
+/// The least that a reply holds for a part of a server: the config is a text in it, so each quote
+/// takes two bytes.
+fn kept_len(value: &Value) -> usize {
+    // A compile may drop or replace these.
+    let replaced = "fingerprint quicParams reverse serverName serverNames sockopt".split(' ');
+    match value {
+        Value::Object(fields) => (fields.iter())
+            .filter(|(key, _)| !replaced.clone().any(|name| name == *key))
+            .map(|(key, value)| key.len() + 5 + kept_len(value))
+            .sum(),
+        Value::Array(items) => items.len() + items.iter().map(kept_len).sum::<usize>(),
+        Value::String(text) => text.len() + 4,
+        _ => 1,
+    }
+}
+
 /// Names in use, by what comes before the dashes at their end: for a number of dashes in use, one from
 /// where on to look for a free one.
 #[derive(Default)]
