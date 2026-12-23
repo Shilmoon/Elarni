@@ -1898,10 +1898,16 @@ fn submit_in_thread(
     })
 }
 
-/// Waits until a submit has found the queue full. On a busy machine its thread can start late.
+/// Waits until a submit sleeps for lack of room. On a busy machine its thread can start late. It holds the
+/// lock from the count until it sleeps, so a count seen under the lock is that of a sleeping submit.
 fn wait_for_waiting_submit(room: &InputRoom) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while room.waiting.load(Ordering::SeqCst) == 0 {
+    loop {
+        let guard = room.lock.lock().unwrap();
+        if room.waiting.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        drop(guard);
         assert!(Instant::now() < deadline, "no submit waits for room");
         thread::sleep(Duration::from_millis(1));
     }
