@@ -282,12 +282,15 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	}
 
 	responseFunc := func() error {
-		defer timer.SetTimeout(sessionPolicy.Timeouts.UplinkOnly)
-		return buf.Copy(reader, link.Writer, buf.UpdateActivity(timer))
+		limit := func() { timer.SetTimeout(sessionPolicy.Timeouts.UplinkOnly) }
+		if err := buf.Copy(reader, link.Writer, buf.UpdateActivity(timer)); err != nil {
+			limit()
+			return err
+		}
+		return pipe.CloseReply(link.Writer, limit)
 	}
 
-	responseDonePost := task.OnSuccess(responseFunc, task.Close(link.Writer))
-	if err := task.Run(ctx, requestFunc, responseDonePost); err != nil {
+	if err := task.Run(ctx, requestFunc, responseFunc); err != nil {
 		common.Interrupt(link.Reader)
 		pipe.FailReply(connection, link.Writer)
 		return errors.New("connection ends").Base(err)

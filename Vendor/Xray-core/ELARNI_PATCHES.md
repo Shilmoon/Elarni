@@ -1037,7 +1037,9 @@ code does the same, so nothing of them is left to carry over:
   `pipe.FailReply`, which interrupts the reply when the connection's own context has ended, by
   `app/proxyman/outbound/handler.go`, `proxy/wireguard/client.go` and `proxy/tuic/client.go`. The last
   two also discarded a reply that had ended, once the app's side was idle for a second; TUIC decides
-  that before `Process` returns, as the dispatcher ends the connection's context after it.
+  that before `Process` returns, as the dispatcher ends the connection's context after it. Both close a
+  whole reply before they start that second (`pipe.CloseReply`), which a policy can set to 0; the close
+  of a reply that still drains to the app (`proxy/tun`) counts into it, as before.
   `proxy/http/server.go` lets go of the reply's pipe after a plain HTTP response, and resets the
   client's connection when a response without a length or chunks was cut short. Test:
   `transport/pipe/fail_test.go`, `app/proxyman/outbound/handler_test.go`,

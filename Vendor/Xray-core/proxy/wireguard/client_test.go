@@ -540,3 +540,93 @@ func TestWireGuardLeavesTheReplyToBeRead(t *testing.T) {
 		}
 	}
 }
+
+// lateClose is a reply's writer whose Close is held up until the outbound gives the reply up, or for a moment;
+// one that drains waits only for that, as the TUN's does while the app reads nothing.
+type lateClose struct {
+	*pipe.Writer
+	drains bool
+	failed chan struct{}
+}
+
+func (w *lateClose) Draining() bool { return w.drains }
+
+func (w *lateClose) Fail() {
+	w.Writer.Fail()
+	close(w.failed)
+}
+
+func (w *lateClose) Close() error {
+	wait := time.After(100 * time.Millisecond)
+	if w.drains {
+		wait = nil
+	}
+	select {
+	case <-w.failed:
+	case <-wait:
+	}
+	return w.Writer.Close()
+}
+
+// uplinkOnly is the policy with that time for the app's side after the reply.
+type uplinkOnly struct {
+	policy.DefaultManager
+	time.Duration
+}
+
+func (p uplinkOnly) ForLevel(level uint32) policy.Session {
+	s := p.DefaultManager.ForLevel(level)
+	s.Timeouts.UplinkOnly = p.Duration
+	return s
+}
+
+// A whole reply ends as one, also when no time is left for the app's side after it. One that still drains is
+// given up after that time.
+func TestWireGuardClosesAWholeReplyBeforeItsConnection(t *testing.T) {
+	f := newTunnelFixture(t, fixtureOptions{})
+	full, family := convertToFullAddr(netip.MustParseAddrPort("10.29.0.1:18191"))
+	listener, err := gonet.ListenTCP(f.serverStack, full, family)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			io.ReadFull(conn, make([]byte, len("upload")))
+			conn.Write([]byte("reply"))
+			conn.Close()
+		}
+	}()
+	for _, drains := range []bool{false, true} {
+		f.handler.policyManager = uplinkOnly{Duration: 0}
+		want := io.EOF
+		if drains {
+			f.handler.policyManager, want = uplinkOnly{Duration: 50 * time.Millisecond}, io.ErrClosedPipe
+		}
+		uplink, upload := pipe.New()
+		reply, output := pipe.New()
+		if err := upload.WriteMultiBuffer(buf.MergeBytes(nil, []byte("upload"))); err != nil {
+			t.Fatal(err)
+		}
+		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: xnet.TCPDestination(xnet.ParseAddress("10.29.0.1"), 18191)}})
+		ended := make(chan error, 1)
+		go func() {
+			ended <- f.handler.Process(ctx, &transport.Link{Reader: uplink, Writer: &lateClose{Writer: output, drains: drains, failed: make(chan struct{})}}, nil)
+		}()
+		select {
+		case <-ended:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("drains %t: the connection did not end", drains)
+		}
+		if got, err := reply.ReadMultiBufferTimeout(5 * time.Second); got.String() != "reply" || err != nil {
+			t.Fatalf("drains %t: read %q, %v", drains, got, err)
+		}
+		if _, err := reply.ReadMultiBufferTimeout(5 * time.Second); err != want {
+			t.Errorf("drains %t: then read %v; want %v", drains, err, want)
+		}
+	}
+}

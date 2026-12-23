@@ -478,10 +478,14 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		return buf.Copy(link.Reader, writer, buf.UpdateActivity(timer))
 	}
 	response := func() error {
-		defer timer.SetTimeout(p.Timeouts.UplinkOnly)
-		return buf.Copy(reader, link.Writer, buf.UpdateActivity(timer))
+		limit := func() { timer.SetTimeout(p.Timeouts.UplinkOnly) }
+		if err := buf.Copy(reader, link.Writer, buf.UpdateActivity(timer)); err != nil {
+			limit()
+			return err
+		}
+		return pipe.CloseReply(link.Writer, limit)
 	}
-	err := task.Run(ctx, request, task.OnSuccess(response, task.Close(link.Writer)))
+	err := task.Run(ctx, request, response)
 	if ctx.Err() != nil {
 		// Here, before the dispatcher lets go of the connection: it ends the connection's context then, and a
 		// reply that has ended would pass for one that was cut.

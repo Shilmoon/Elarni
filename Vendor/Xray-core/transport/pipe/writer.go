@@ -58,6 +58,18 @@ func FailReply(connection context.Context, reply buf.Writer) {
 	Fail(reply)
 }
 
+// CloseReply ends a reply that came whole, then calls limit, which starts the time that is left for the app's
+// side (Elarni). That time can be over at once, and a reply that is not closed by then passes for one that was
+// cut. A writer whose Close waits for the app to read (proxy/tun) is closed within that time.
+func CloseReply(reply buf.Writer, limit func()) error {
+	if w, ok := reply.(interface{ Draining() bool }); ok && w.Draining() {
+		limit()
+		return common.Close(reply)
+	}
+	defer limit()
+	return common.Close(reply)
+}
+
 // Done is closed once the pipe is closed or interrupted, from either end (Elarni: see Reader.Done).
 func (w *Writer) Done() <-chan struct{} {
 	return w.pipe.ended.Wait()
