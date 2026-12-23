@@ -83,6 +83,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   It got no DNS question of its own for up to 18 seconds.
 - Windows and Linux: changing the recovery settings while another change was still being saved, or when the save failed, no
   longer stops the automatic server checks until the next network change.
+- Local HTTP proxy with per-app or provider routing: an upload to a blocked or closed address no longer stays open for good
+  with its memory after the answer.
+- Local HTTP proxy: the answer to an upload that the server or a rule refuses before it was sent whole (such as "too large")
+  is no longer cut short, and a stopped upload no longer keeps its connection open for good.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - iPhone, iPad, Mac: a UDP connection of the core, as of a call, a game or a QUIC server, now and then got no answers at all,
   because the system gave it a port that another app already used.
