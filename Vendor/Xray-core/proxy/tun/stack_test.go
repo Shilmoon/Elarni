@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
@@ -332,7 +333,8 @@ func (p *peer) udp(src, dst netip.AddrPort, payload string) {
 	p.l.in <- udpPacket(src, dst, []byte(payload))
 }
 
-// silent fails if the stack writes something within d
+// silent fails if the stack writes something within d. The tests that measure when the stack writes run on a fake
+// clock (synctest): a connection counts ticks, and a loaded machine wakes the stack and the test late, each by itself
 func (p *peer) silent(d time.Duration) {
 	p.t.Helper()
 	select {
@@ -600,7 +602,9 @@ func TestTCPLargeSegment(t *testing.T) {
 }
 
 // What the system does not acknowledge is sent again: at once when it says what it has past it, or after a while.
-func TestTCPRetransmit(t *testing.T) {
+func TestTCPRetransmit(t *testing.T) { synctest.Test(t, testTCPRetransmit) }
+
+func testTCPRetransmit(t *testing.T) {
 	conns := make(chan accepted, 1)
 	p, l := newPeer(t, "10.0.0.1:1234", "10.0.0.2:80")
 	newTestStack(t, l, accept(conns))
@@ -652,7 +656,9 @@ func TestTCPRetransmit(t *testing.T) {
 }
 
 // No more is sent at once than has arrived before: twice as much when all of it arrives, half of it after a loss.
-func TestTCPCongestion(t *testing.T) {
+func TestTCPCongestion(t *testing.T) { synctest.Test(t, testTCPCongestion) }
+
+func testTCPCongestion(t *testing.T) {
 	conns := make(chan accepted, 1)
 	p, l := newPeer(t, "10.0.0.1:1234", "10.0.0.2:80")
 	newTestStack(t, l, accept(conns))
@@ -695,7 +701,9 @@ func TestTCPCongestion(t *testing.T) {
 // it has. A segment that was sent again is sent once more when the system still asks for it after an answer had the
 // time to come, and the timer waits for that one. When the timer runs out all the same, the way takes no less
 // afterwards than after the loss, and it is not given at once what one acknowledgment then says has arrived.
-func TestTCPLossAgain(t *testing.T) {
+func TestTCPLossAgain(t *testing.T) { synctest.Test(t, testTCPLossAgain) }
+
+func testTCPLossAgain(t *testing.T) {
 	conns := make(chan accepted, 5)
 	// start opens a connection that says what it has if sack is set, with twenty segments sent and not acknowledged
 	start := func(src string, sack bool) (*peer, *tcpConn) {
@@ -863,7 +871,9 @@ func TestTCPLossAgain(t *testing.T) {
 // while the way to the system is away an open connection sends again every two seconds at most, so that it goes on
 // soon after the way is back, while the next segment still waits the doubled time, and it is given up when nothing
 // was acknowledged for long enough
-func TestTCPWayBack(t *testing.T) {
+func TestTCPWayBack(t *testing.T) { synctest.Test(t, testTCPWayBack) }
+
+func testTCPWayBack(t *testing.T) {
 	conns := make(chan accepted, 1)
 	p, l := newPeer(t, "10.0.0.1:1234", "10.0.0.2:80")
 	s := newTestStack(t, l, accept(conns))
@@ -956,7 +966,9 @@ func TestTCPEndOutOfOrder(t *testing.T) {
 
 // The answer to the SYN-ACK tells how far the system is, and a segment is not sent again before
 // its acknowledgment had the time to come from there.
-func TestTCPRoundTrip(t *testing.T) {
+func TestTCPRoundTrip(t *testing.T) { synctest.Test(t, testTCPRoundTrip) }
+
+func testTCPRoundTrip(t *testing.T) {
 	conns := make(chan accepted, 1)
 	p, l := newPeer(t, "10.0.0.1:1234", "10.0.0.2:80")
 	newTestStack(t, l, accept(conns))
@@ -988,7 +1000,9 @@ func TestTCPSmallestSegment(t *testing.T) {
 	}
 }
 
-func TestTCPWindow(t *testing.T) {
+func TestTCPWindow(t *testing.T) { synctest.Test(t, testTCPWindow) }
+
+func testTCPWindow(t *testing.T) {
 	conns := make(chan accepted, 1)
 	p, l := newPeer(t, "10.0.0.1:1234", "10.0.0.2:80")
 	newTestStack(t, l, accept(conns))
@@ -1048,7 +1062,9 @@ func TestTCPWindow(t *testing.T) {
 }
 
 // A keepalive is answered, and not before a segment that was made before it is written.
-func TestTCPKeepalive(t *testing.T) {
+func TestTCPKeepalive(t *testing.T) { synctest.Test(t, testTCPKeepalive) }
+
+func testTCPKeepalive(t *testing.T) {
 	conns := make(chan accepted, 1)
 	p, l := newPeer(t, "10.0.0.1:1234", "10.0.0.2:80")
 	// the write of the segment with what is written below takes until it is let go
@@ -1155,7 +1171,9 @@ func TestTCPReset(t *testing.T) {
 
 // A SYN on a connection that is closed opens it anew when it comes from the system of this machine, which has let the
 // old one go. Through a tunnel it is answered with what is expected, as anyone who knows the addresses could send it.
-func TestTCPSynAfterClose(t *testing.T) {
+func TestTCPSynAfterClose(t *testing.T) { synctest.Test(t, testTCPSynAfterClose) }
+
+func testTCPSynAfterClose(t *testing.T) {
 	for _, tunnel := range []bool{false, true} {
 		conns := make(chan accepted, 2)
 		p, l := newPeer(t, "10.0.0.1:1234", "10.0.0.2:80")
@@ -1652,7 +1670,9 @@ func TestTCPTooLarge(t *testing.T) {
 
 // With the times of RFC 7323 every segment carries the time of this side and the last one of the other side that
 // came where the stream goes on. A segment has room for less then, and what is held is told in one block less.
-func TestTCPStamps(t *testing.T) {
+func TestTCPStamps(t *testing.T) { synctest.Test(t, testTCPStamps) }
+
+func testTCPStamps(t *testing.T) {
 	stamps := func(s segment) (value, echo uint32, rest []byte) {
 		t.Helper()
 		if len(s.options) < tcpStamps || !bytes.Equal(s.options[:4], []byte{1, 1, 8, 10}) {
