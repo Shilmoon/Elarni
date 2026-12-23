@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::compiler::{
     CUSTOM_DNS_FIELDS, doh_url_host, invalid_regexp, is_geodata_site, unreadable_geodata,
-    valid_ip_target, valid_static_host_key,
+    valid_doh_dns_server, valid_ip_target, valid_static_host_key,
 };
 use crate::dns_names::{has_rule_prefix, parse_dns_name, usable_hosts};
 use crate::routing::{
@@ -430,8 +430,7 @@ fn check_resolvers(rows: &[DraftRow], ids: &[String], custom: bool, out: &mut Ve
             }
             Some("DoU") => {}
             Some("DoH") => {
-                let frag = url::Url::parse(&r.url).is_ok_and(|u| u.fragment().is_some());
-                if !ok(DnsType::DoH, &r.url, "") || frag {
+                if valid_doh_dns_server(&r.url).is_none() {
                     add("invalidResolverUrl", Some(i), Some(&r.url));
                 }
                 if !ok(DnsType::DoH, "https://example.invalid/", &r.ip) {

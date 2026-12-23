@@ -388,6 +388,17 @@ fn compiler_invariants_reject_invalid_and_accept_boundaries() {
         let (vst, vr) = h.call("customDns", json!({"customDns": cr["set"]}));
         assert_eq!(vst, ELARNI_STATUS_OK, "customDns rejected: {vr}");
     };
+    // An address the tunnel would refuse is refused where it is typed.
+    for url in [
+        "https://192.0.2.010/dns-query",
+        "https://dns.example/%zz",
+        "https://dns.example:0/dns-query",
+    ] {
+        reject(
+            json!({"original": {}, "rows": [{"type": "DoH", "url": url}]}),
+            "invalidResolverUrl",
+        );
+    }
     let make_domains = |prefix: &str, count: usize| -> Vec<String> {
         (0..count).map(|i| format!("{prefix}{i}.x")).collect()
     };
