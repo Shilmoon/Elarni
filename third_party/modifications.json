@@ -666,6 +666,7 @@
         "Vendor/libXray/cmd/elarni-core/platform_linux_test.go",
         "Vendor/libXray/cmd/elarni-core/platform_other.go",
         "Vendor/libXray/cmd/elarni-core/platform_windows.go",
+        "Vendor/libXray/cmd/elarni-core/probe_caller_linux_test.go",
         "Vendor/libXray/cmd/elarni-core/probe_deadlines.go",
         "Vendor/libXray/cmd/elarni-core/probe_deadlines_test.go",
         "Vendor/libXray/cmd/elarni-core/probe_linux.go",
