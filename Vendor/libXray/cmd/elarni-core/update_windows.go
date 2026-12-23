@@ -63,7 +63,7 @@ func installedHelper() string {
 // runsFrom reports a program that lies in the folder directory, whose path is a long one, also when
 // the program was started through its short 8.3 path.
 func runsFrom(program, directory string) bool {
-	return strings.EqualFold(filepath.Dir(xnet.LongPath(program)), directory)
+	return strings.EqualFold(filepath.Dir(xnet.ProgramPath(program)), directory)
 }
 
 // updateInstall reports an MSI install, and whether its update needs no consent prompt.

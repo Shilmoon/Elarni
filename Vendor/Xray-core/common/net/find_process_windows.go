@@ -384,15 +384,16 @@ func getExecPathFromPID(pid uint32) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return programPath(syscall.UTF16ToString(buf[:size])), nil
+		return ProgramPath(syscall.UTF16ToString(buf[:size])), nil
 	}
 }
 
-// programPath is the path of a running program as rules name it. Windows reports a program under
-// the path that started it, which may hold short 8.3 names (C:\PROGRA~1\...). Only a path on a
-// local fixed drive is looked up, where a rule's own short path is resolved too (router's
-// realRulePath): elsewhere both stay as written, and no lookup waits for a server.
-func programPath(path string) string {
+// ProgramPath is the path of a running program as rules and folders name it. Windows reports a
+// program under the path that started it, which may hold short 8.3 names (C:\PROGRA~1\...). Only a
+// path on a local fixed drive is looked up, where a rule's own short path is resolved too (router's
+// realRulePath): elsewhere it stays as reported. Any account's program may be asked about, also by
+// an elevated process, and one on a share would make that process sign in to its server.
+func ProgramPath(path string) string {
 	if !strings.Contains(path, "~") || len(path) < 3 || path[1] != ':' {
 		return path
 	}
@@ -404,26 +405,34 @@ func programPath(path string) string {
 }
 
 // LongPath returns a path with each short 8.3 name in it replaced by the long name of the same
-// file or folder. Links are not followed, so the result stays in the folders the path names. A
-// path without "~", which the short names that Windows makes have, costs no disk access; one that
-// cannot be resolved is returned as it is.
+// file or folder. A path without "~", which the short names that Windows makes have, costs no disk
+// access. One that cannot be resolved is returned as it is, and so is one through a link: Windows
+// reports a program where the links led, so a link found now took a folder's place since and may
+// lead to another program or another computer. Each name is therefore read in its folder, without
+// opening it, and only then the next one inside it.
 func LongPath(path string) string {
 	if !strings.Contains(path, "~") {
 		return path
 	}
-	name, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return path
-	}
-	buffer := make([]uint16, windows.MAX_PATH)
-	for {
-		n, err := windows.GetLongPathName(name, &buffer[0], uint32(len(buffer)))
-		if err != nil || n == 0 {
+	volume := filepath.VolumeName(path)
+	long := volume
+	for name := range strings.FieldsFuncSeq(path[len(volume):], func(r rune) bool { return r == '\\' || r == '/' }) {
+		at, err := windows.UTF16PtrFromString(long + `\` + name)
+		if err != nil {
 			return path
 		}
-		if n < uint32(len(buffer)) {
-			return windows.UTF16ToString(buffer[:n])
+		var found windows.Win32finddata
+		search, err := windows.FindFirstFile(at, &found)
+		if err != nil {
+			return path
 		}
-		buffer = make([]uint16, n) // the length it needs, with the terminating zero
+		_ = windows.FindClose(search)
+		// The tag of a link names another place; a cloud file's or a compressed file's does not.
+		const nameSurrogate = 0x20000000
+		if found.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 && found.Reserved0&nameSurrogate != 0 {
+			return path
+		}
+		long += `\` + windows.UTF16ToString(found.FileName[:])
 	}
+	return long
 }

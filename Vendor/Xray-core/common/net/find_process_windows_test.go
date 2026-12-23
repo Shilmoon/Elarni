@@ -232,6 +232,47 @@ func TestLongPathKeepsAPathItCannotResolve(t *testing.T) {
 	}
 }
 
+// A program can be moved while it runs, and a link to other folders or another computer put where
+// its folder was. The link is not followed: its target's programs do not pass for this one.
+func TestLongPathDoesNotFollowALink(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder, other := filepath.Join(root, "Folder With A Long Name"), filepath.Join(root, "other")
+	for _, path := range []string{folder, other} {
+		if err := os.Mkdir(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "a program with a long name.exe"), []byte("MZ"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	short := shortPath(t, filepath.Join(folder, "a program with a long name.exe"))
+	if err := os.Rename(folder, filepath.Join(root, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	// A junction needs no privilege, unlike a symbolic link. It takes the folder's short name too.
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", folder, other).CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v %s", err, out)
+	}
+	if _, err := os.Stat(short); err != nil {
+		t.Fatalf("the short path does not lead through the junction: %v", err)
+	}
+	if got := LongPath(short); got != short {
+		t.Errorf("the long path of %s through a junction is %s", short, got)
+	}
+}
+
+// Only a local fixed drive is asked about a program: a share is left alone.
+func TestProgramPathLeavesOtherComputersAlone(t *testing.T) {
+	for _, path := range []string{`\\server.invalid\share\PROGRA~1\app.exe`, `\\?\UNC\server.invalid\share\APPLIC~1.EXE`, `\Device\Mup\server.invalid\APPLIC~1.EXE`, "~1"} {
+		if got := ProgramPath(path); got != path {
+			t.Errorf("the path of the program %q is %q", path, got)
+		}
+	}
+}
+
 func shortPath(t *testing.T, path string) string {
 	t.Helper()
 	name, err := windows.UTF16PtrFromString(path)
