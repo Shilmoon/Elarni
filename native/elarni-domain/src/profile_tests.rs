@@ -14936,15 +14936,17 @@ mod endpoint_ownership_readiness_tests {
 }
 
 /// 1000 servers and a blackhole, with [extra] sections.
+fn tls_server(tag: &str) -> Value {
+    json!({
+        "tag": tag, "protocol": "trojan",
+        "settings": {"address": "a.example", "port": 443, "password": "x"},
+        "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {"serverName": "a.example"}}
+    })
+}
+
 fn many_servers(extra: Value) -> Value {
     let mut outbounds: Vec<Value> = (0..1000)
-        .map(|index| {
-            json!({
-                "tag": format!("a{index}"), "protocol": "trojan",
-                "settings": {"address": "a.example", "port": 443, "password": "x"},
-                "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {"serverName": "a.example"}}
-            })
-        })
+        .map(|index| tls_server(&format!("a{index}")))
         .collect();
     outbounds.push(json!({"tag": "block", "protocol": "blackhole"}));
     let mut profile = extra;
@@ -14990,6 +14992,208 @@ fn long_selector_lists_are_read_once() {
     let (status, reply) = crate::test_support::ffi("directSources", profile_request(&profile));
     assert_eq!(status, crate::ffi::ELARNI_STATUS_OK, "{reply}");
     assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}
+
+/// Compiles [profile] as an app that imports automatic groups does, with a rule to [server].
+fn compile_timed(profile: &Value, server: Option<&Value>) -> (u32, Value, f64) {
+    let mut request = profile_request(profile);
+    request["policyVersion"] = json!(1);
+    request["policyGroupImportVersion"] = json!(1);
+    request["routesV2"] = json!({
+        "version": 2, "dnsServers": ["1.1.1.1"], "fallbackAction": "proxy", "rules": []
+    });
+    if let Some(server) = server {
+        request["routesV2"]["rules"] = json!([{
+            "id": "r0", "origin": {"index": 0, "kind": "custom"}, "domains": ["full:x.test"],
+            "ips": [], "target": {"kind": "server", "slot": 0}
+        }]);
+        request["runtime"] = json!({"policyRouting": {
+            "version": 1, "budgetClass": "desktop", "servers": [{"slot": 0, "server": server}]
+        }});
+    }
+    let started = crate::test_support::WorkClock::start();
+    let (status, reply) = crate::test_support::ffi("compileProfile", request);
+    (status, reply, started.elapsed().as_secs_f64())
+}
+
+/// A group within a group took one pass over all groups when the names were in rising order.
+#[test]
+fn nested_groups_compile_quickly_in_either_order() {
+    const COUNT: usize = 650;
+    let mut replies = Vec::new();
+    for rising in [true, false] {
+        let name = |index: usize| format!("g{:04}", if rising { index } else { 9999 - index });
+        let mut outbounds = vec![tls_server("a")];
+        let mut groups = Vec::new();
+        for index in 0..COUNT {
+            outbounds.push(json!({"tag": name(index), "protocol": "blackhole"}));
+            let mut options = vec![json!("a"); 500];
+            let last = index == COUNT - 1;
+            if !last {
+                options.push(json!(name(index + 1)));
+            }
+            groups.push(if last {
+                json!({"name": name(index), "type": "fallback", "options": ["a"]})
+            } else {
+                json!({"name": name(index), "type": "select", "selected": "a", "options": options})
+            });
+        }
+        let mut profile = json!({"outbounds": outbounds, "elarniGroups": groups});
+        let (status, reply, took) = compile_timed(&profile, None);
+        assert_eq!(status, crate::ffi::ELARNI_STATUS_OK, "{reply}");
+        assert!(took < 5.0, "rising {rising}: {took} s");
+        replies.push(
+            reply["configUtf8"]
+                .as_str()
+                .unwrap()
+                .replace(&name(0), "first"),
+        );
+        // The outermost group still counts as one that reaches the automatic group.
+        profile["routing"] =
+            json!({"rules": [], "balancers": [{"tag": "b", "selector": [name(0)]}]});
+        let (status, ..) = compile_timed(&profile, None);
+        assert_ne!(status, crate::ffi::ELARNI_STATUS_OK);
+    }
+    assert_eq!(replies[0].len(), replies[1].len());
+}
+
+/// Provider lists whose lengths multiplied in the compiler: each entry is read once, or the profile
+/// is refused before it fills the memory.
+#[test]
+fn long_provider_lists_do_not_multiply() {
+    fn each(count: usize, item: impl Fn(usize) -> Value) -> Vec<Value> {
+        (0..count).map(item).collect()
+    }
+    let hosts = |prefix: &str, count: usize| -> Value {
+        let hosts = (0..count).map(|index| (format!("{prefix}{index}.example"), json!("1.1.1.1")));
+        Value::Object(hosts.collect())
+    };
+    let servers = |count| each(count, |index| tls_server(&format!("a{index}")));
+    let placeholders = |count| {
+        each(
+            count,
+            |index| json!({"tag": format!("g{index}"), "protocol": "blackhole"}),
+        )
+    };
+    let catch_all = |inbounds: Value, outbound: String| json!({"network": "tcp,udp", "inboundTag": inbounds, "outboundTag": outbound});
+    let ok = crate::ffi::ELARNI_STATUS_OK;
+    let too_large = crate::ffi::ELARNI_STATUS_RESPONSE_TOO_LARGE;
+
+    let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    let peers = each(
+        5000,
+        |index| json!({"publicKey": key, "endpoint": format!("p{index}.example:1")}),
+    );
+    let mut dialed = each(1000, |index| {
+        let next = (index > 0).then(|| format!("f{}", index - 1));
+        json!({"tag": format!("f{index}"), "protocol": "freedom", "streamSettings": {"sockopt": {"dialerProxy": next}}})
+    });
+    dialed.insert(0, json!({
+        "tag": "w", "protocol": "wireguard", "streamSettings": {"sockopt": {"dialerProxy": "f999"}},
+        "settings": {"secretKey": key, "address": ["10.0.0.2/32"], "peers": peers}
+    }));
+    let mut hop_rules = each(10_000, |_| catch_all(json!(vec!["y"; 100]), "a0".into()));
+    hop_rules.extend(each(1000, |index| {
+        let next = if index > 0 {
+            format!("l{}", index - 1)
+        } else {
+            "a0".into()
+        };
+        catch_all(json!([format!("x{index}")]), next)
+    }));
+    hop_rules.push(json!({"network": "tcp,udp", "outboundTag": "l999"}));
+    let hops = each(
+        1000,
+        |index| json!({"tag": format!("l{index}"), "protocol": "loopback", "settings": {"inboundTag": format!("x{index}")}}),
+    );
+    let listeners: Vec<String> = (0..100_000).map(|index| format!("i{index}")).collect();
+    let listed: Vec<&String> = listeners.iter().rev().collect();
+    let mut long_server = tls_server("a0");
+    long_server["streamSettings"]["tlsSettings"]["alpn"] = json!(vec!["h2"; 100_000]);
+    let member_names = each(64, |index| json!(format!("a{index}")));
+    let mut aliases = json!({"a.example": "n0.example"});
+    for index in 0..20_000 {
+        aliases[format!("n{index}.example")] = json!(format!("n{}.example", index + 1));
+    }
+
+    for (name, status, profile, server) in [
+        (
+            "members and hosts",
+            ok,
+            json!({
+                "outbounds": ([servers(64), placeholders(60)].concat()),
+                "elarniGroups": each(60, |index| json!({"name": format!("g{index}"), "type": "fallback", "options": member_names})),
+                "routing": {"rules": each(60, |index| json!({"domain": [format!("d{index}")], "outboundTag": format!("g{index}")}))},
+                "dns": {"hosts": hosts("h", 5000)}
+            }),
+            None,
+        ),
+        ("peers and dialers", ok, json!({"outbounds": dialed}), None),
+        (
+            "loopbacks and rules",
+            ok,
+            json!({
+                "outbounds": ([servers(1), hops].concat()), "routing": {"rules": hop_rules}
+            }),
+            None,
+        ),
+        (
+            "listeners and tags",
+            ok,
+            json!({
+                "inbounds": listeners.iter().map(|tag| json!({"tag": tag})).collect::<Vec<_>>(),
+                "outbounds": servers(1),
+                "routing": {"rules": [{"inboundTag": listed, "outboundTag": "a0"}]}
+            }),
+            None,
+        ),
+        (
+            "servers and addresses",
+            ok,
+            json!({
+                "outbounds": servers(500), "dns": {"hosts": {"a.example": vec!["1.1.1.1"; 50_000]}}
+            }),
+            None,
+        ),
+        (
+            "servers and aliases",
+            ok,
+            json!({
+                "outbounds": servers(500), "dns": {"hosts": aliases}
+            }),
+            None,
+        ),
+        (
+            "tunnel and own hosts",
+            ok,
+            json!({
+                "outbounds": servers(1), "dns": {"hosts": hosts("h", 10_000)}
+            }),
+            Some(json!({"outbounds": servers(1), "dns": {"hosts": hosts("q", 10_000)}})),
+        ),
+        (
+            "copies of a server",
+            too_large,
+            json!({
+                "outbounds": ([vec![long_server], placeholders(1000)].concat()),
+                "elarniGroups": each(1000, |index| json!({"name": format!("g{index}"), "type": "select", "selected": "a0", "options": ["a0"]}))
+            }),
+            None,
+        ),
+        (
+            "rules of one name",
+            too_large,
+            json!({
+                "outbounds": servers(1),
+                "routing": {"rules": each(20_000, |_| json!({"ruleTag": "elarni-per-app-", "port": 1, "outboundTag": "a0"}))}
+            }),
+            None,
+        ),
+    ] {
+        let (answer, reply, took) = compile_timed(&profile, server.as_ref());
+        assert_eq!(answer, status, "{name}: {reply}");
+        assert!(took < 8.0, "{name}: {took} s");
+    }
 }
 
 /// Each short balancer picks all 1000 servers: 150 KB expand to over 60 MB, which no reply holds.

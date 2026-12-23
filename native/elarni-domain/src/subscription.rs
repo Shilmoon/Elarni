@@ -730,37 +730,85 @@ fn target_resolves_to_direct_with_groups(
 }
 
 fn target_resolves_to_direct(config: &Value, start_tag: &str) -> bool {
-    let groups = group_map(config);
-    target_resolves_to_direct_with_groups(config, &groups, start_tag)
+    Destinations::of(config).direct(start_tag)
 }
 
-fn is_group_name(config: &Value, tag: &str) -> bool {
-    config
-        .get("elarniGroups")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .any(|group| group.get("name").and_then(Value::as_str) == Some(tag))
+/// Where the tags of a profile lead, worked out once for one state of its groups.
+struct Destinations<'a> {
+    /// The first outbound of each tag, by protocol.
+    protocols: BTreeMap<&'a str, &'a str>,
+    /// Whether each group leads to `DIRECT` ([target_resolves_to_direct_with_groups]).
+    groups: BTreeMap<&'a str, bool>,
 }
 
-/// Whether `tag` names a true terminal `blackhole` outbound (and NOT an `elarniGroups` placeholder
-/// outbound whose group selection could alias to `DIRECT` or another group).
-fn outbound_is_terminal_blackhole(config: &Value, tag: &str) -> bool {
-    !is_group_name(config, tag)
-        && config
-            .get("outbounds")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .find(|ob| ob.get("tag").and_then(Value::as_str) == Some(tag))
-            .and_then(|ob| ob.get("protocol").and_then(Value::as_str))
-            .is_some_and(|proto| proto.eq_ignore_ascii_case("blackhole"))
+impl<'a> Destinations<'a> {
+    fn of(config: &'a Value) -> Self {
+        let text = |value: &'a Value, key: &str| value.get(key).and_then(Value::as_str);
+        let list = |key: &str| {
+            config
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        };
+        let mut protocols = BTreeMap::new();
+        for outbound in list("outbounds") {
+            if let Some(tag) = text(outbound, "tag") {
+                let protocol = text(outbound, "protocol").unwrap_or_default();
+                protocols.entry(tag).or_insert(protocol);
+            }
+        }
+        let chosen: BTreeMap<&str, Option<&str>> = list("elarniGroups")
+            .filter_map(|group| {
+                let kind = text(group, "type")?;
+                let selected = text(group, "selected").filter(|_| kind == "select");
+                Some((text(group, "name")?, selected))
+            })
+            .collect();
+        let mut found = Self {
+            protocols,
+            groups: BTreeMap::new(),
+        };
+        for &name in chosen.keys() {
+            let (mut path, mut next) = (BTreeSet::new(), Some(name));
+            // A circle, or a group without a choice, leads nowhere.
+            while let Some(tag) = next.filter(|tag| {
+                chosen.contains_key(tag) && !found.groups.contains_key(tag) && path.insert(*tag)
+            }) {
+                next = chosen[tag];
+            }
+            let direct = next.is_some_and(|tag| !path.contains(tag) && found.direct(tag));
+            found
+                .groups
+                .extend(path.into_iter().map(|tag| (tag, direct)));
+        }
+        found
+    }
+
+    fn direct(&self, tag: &str) -> bool {
+        self.groups.get(tag).copied().unwrap_or_else(|| {
+            self.protocols.get(tag).map_or(tag == "DIRECT", |protocol| {
+                protocol.eq_ignore_ascii_case("freedom")
+            })
+        })
+    }
+
+    /// Whether `tag` names a true terminal `blackhole` outbound (and NOT an `elarniGroups`
+    /// placeholder outbound whose group selection could alias to `DIRECT` or another group).
+    fn blackhole(&self, tag: &str) -> bool {
+        !self.groups.contains_key(tag)
+            && self
+                .protocols
+                .get(tag)
+                .is_some_and(|protocol| protocol.eq_ignore_ascii_case("blackhole"))
+    }
 }
 
 fn ensure_fail_closed_blackhole_tag(config: &mut Value) -> Option<String> {
     let outbounds = config.get("outbounds")?.as_array()?;
+    let to = Destinations::of(config);
     for preferred in ["REJECT", "REJECT-DROP"] {
-        if outbound_is_terminal_blackhole(config, preferred) {
+        if to.blackhole(preferred) {
             return Some(preferred.to_owned());
         }
     }
@@ -768,7 +816,7 @@ fn ensure_fail_closed_blackhole_tag(config: &mut Value) -> Option<String> {
         return outbounds
             .iter()
             .filter_map(|ob| ob.get("tag").and_then(Value::as_str))
-            .find(|tag| outbound_is_terminal_blackhole(config, tag))
+            .find(|tag| to.blackhole(tag))
             .map(str::to_owned);
     }
     let mut existing: BTreeSet<String> = outbounds
@@ -883,6 +931,36 @@ fn restore_group_overrides(
         })
         .collect();
 
+    // Compiling once per replaced group costs too much for a list of many, so the replacements are
+    // checked together, and one by one only where that fails, as often as a refresh can afford.
+    let direct = &previously_non_direct;
+    if let Ok(replaced) =
+        keep_groups_from_direct(config.clone(), &imported_defaults, direct, |_| Ok(true))
+        && (replaced == config || candidate_ok(&replaced))
+    {
+        return Ok(replaced);
+    }
+    let size = serde_json::to_vec(&config).map_or(0, |bytes| bytes.len());
+    let mut checks = MAX_CHECKED_BYTES / size.max(1);
+    keep_groups_from_direct(config, &imported_defaults, direct, |candidate| {
+        checks = checks
+            .checked_sub(1)
+            .ok_or(SubscriptionError::Invalid("elarniGroups"))?;
+        Ok(candidate_ok(candidate))
+    })
+}
+
+/// How much of a profile `restore_group_overrides` compiles to check replacements one by one.
+const MAX_CHECKED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Replaces the choice of every `previously_non_direct` select group that leads to `DIRECT`, by
+/// what `candidate_ok` accepts, or fails when such a group is left.
+fn keep_groups_from_direct(
+    mut config: Value,
+    imported_defaults: &BTreeMap<String, String>,
+    previously_non_direct: &BTreeSet<String>,
+    mut candidate_ok: impl FnMut(&Value) -> Result<bool, SubscriptionError>,
+) -> Result<Value, SubscriptionError> {
     let group_count = config
         .get("elarniGroups")
         .and_then(Value::as_array)
@@ -911,11 +989,10 @@ fn restore_group_overrides(
             })
             .collect();
 
+        let to = Destinations::of(&config);
         let needing_fix: BTreeSet<&str> = select_groups
             .iter()
-            .filter(|(_, name, _, _)| {
-                previously_non_direct.contains(name) && target_resolves_to_direct(&config, name)
-            })
+            .filter(|(_, name, _, _)| previously_non_direct.contains(name) && to.direct(name))
             .map(|(_, name, _, _)| name.as_str())
             .collect();
         if needing_fix.is_empty() {
@@ -934,7 +1011,8 @@ fn restore_group_overrides(
             if has_leaf && needing_fix.contains(current_selected.as_str()) {
                 continue;
             }
-            if !target_resolves_to_direct(&config, name) {
+            let to = Destinations::of(&config);
+            if !to.direct(name) {
                 continue;
             }
 
@@ -944,22 +1022,22 @@ fn restore_group_overrides(
             // outbound and option so traffic never silently leaks to DIRECT.
             let mut non_blackhole_candidates = Vec::new();
             let mut blackhole_candidates = Vec::new();
+            let mut seen = BTreeSet::new();
             if let Some(default_opt) = imported_defaults.get(name)
                 && options.iter().any(|o| o == default_opt)
-                && !target_resolves_to_direct(&config, default_opt)
-                && !outbound_is_terminal_blackhole(&config, default_opt)
+                && !to.direct(default_opt)
+                && !to.blackhole(default_opt)
             {
+                seen.insert(default_opt);
                 non_blackhole_candidates.push(default_opt.as_str());
             }
             for opt in options {
-                if target_resolves_to_direct(&config, opt) {
+                if to.direct(opt) || !seen.insert(opt) {
                     continue;
                 }
-                if outbound_is_terminal_blackhole(&config, opt) {
-                    if !blackhole_candidates.contains(&opt.as_str()) {
-                        blackhole_candidates.push(opt.as_str());
-                    }
-                } else if !non_blackhole_candidates.contains(&opt.as_str()) {
+                if to.blackhole(opt) {
+                    blackhole_candidates.push(opt.as_str());
+                } else {
                     non_blackhole_candidates.push(opt.as_str());
                 }
             }
@@ -968,16 +1046,13 @@ fn restore_group_overrides(
                 .into_iter()
                 .chain(blackhole_candidates)
             {
-                let mut trial = config.clone();
-                if let Some(obj) = trial["elarniGroups"][idx].as_object_mut() {
-                    obj.insert("selected".into(), Value::String(candidate_opt.to_owned()));
-                }
-                if !target_resolves_to_direct(&trial, name) && candidate_ok(&trial) {
-                    config = trial;
+                config["elarniGroups"][idx]["selected"] = json!(candidate_opt);
+                if !target_resolves_to_direct(&config, name) && candidate_ok(&config)? {
                     replaced = true;
                     changed = true;
                     break;
                 }
+                config["elarniGroups"][idx]["selected"] = json!(current_selected);
             }
             if !replaced {
                 let mut trial = config.clone();
@@ -990,7 +1065,7 @@ fn restore_group_overrides(
                     if let Some(obj) = trial["elarniGroups"][idx].as_object_mut() {
                         obj.insert("selected".into(), Value::String(block_tag));
                     }
-                    if !target_resolves_to_direct(&trial, name) && candidate_ok(&trial) {
+                    if !target_resolves_to_direct(&trial, name) && candidate_ok(&trial)? {
                         config = trial;
                         changed = true;
                     }
@@ -1005,13 +1080,14 @@ fn restore_group_overrides(
     // Fail closed if any previously non-Direct group still resolves to DIRECT (e.g., 1,024-option
     // ceiling prevented inserting a terminal blackhole replacement).
     if let Some(groups) = config.get("elarniGroups").and_then(Value::as_array) {
+        let to = Destinations::of(&config);
         for group in groups {
             if group.get("type").and_then(Value::as_str) != Some("select") {
                 continue;
             }
             if let Some(name) = group.get("name").and_then(Value::as_str)
                 && previously_non_direct.contains(name)
-                && target_resolves_to_direct(&config, name)
+                && to.direct(name)
             {
                 return Err(SubscriptionError::Invalid("elarniGroups"));
             }

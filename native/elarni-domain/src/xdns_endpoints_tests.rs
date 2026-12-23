@@ -457,7 +457,10 @@ fn xdns_servers_are_told_apart_by_what_they_carry_and_not_by_their_resolvers() {
     assert_eq!(server, untagged);
     assert_eq!(
         view.exact,
-        BTreeMap::from([("vpn.example.com".to_owned(), vec![json!(["192.0.2.10"])])])
+        BTreeMap::from([(
+            "vpn.example.com".to_owned(),
+            std::sync::Arc::new(vec![json!(["192.0.2.10"])])
+        )])
     );
     assert!(view.patterns.is_empty());
     assert_eq!(

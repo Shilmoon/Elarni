@@ -13,6 +13,7 @@ use crate::compiler::{
     is_client_protocol, normalize_legacy_reality_names,
 };
 use crate::dns_names::{DnsName, canonical_query_name, parse_dns_name};
+use crate::ffi::MAX_RESPONSE_BYTES;
 use crate::model::{
     PacketBackend, PreferredIp, ProfileDnsMode, RouteModel, RouteModelV2, RuntimeOptions,
 };
@@ -235,16 +236,34 @@ impl std::fmt::Debug for CompiledProfileReconciled {
 ///
 /// Pattern rules are held behind an `Arc` built once per `dns.hosts` table via
 /// [`DnsHostViewIndex`] so multiple hostname outbounds and speculative rule-set clones share one
-/// immutable copy instead of cloning the full pattern table per outbound.
+/// immutable copy instead of cloning the full pattern table per outbound. So are the values, and the
+/// entries the patterns lead to (`led`), which `exact` leaves out: a table may hold long lists.
 #[derive(Clone, Default, Eq, PartialEq)]
 pub struct OutboundDnsView {
-    pub exact: BTreeMap<String, Vec<Value>>,
+    pub exact: ExactHosts,
     pub patterns: Arc<BTreeMap<String, Value>>,
+    pub(crate) led: Arc<ExactHosts>,
 }
+
+type ExactHosts = BTreeMap<String, Arc<Vec<Value>>>;
 
 impl OutboundDnsView {
     pub fn is_empty(&self) -> bool {
         self.exact.is_empty() && self.patterns.is_empty()
+    }
+
+    /// The bytes of all its entries as JSON.
+    fn length(&self) -> usize {
+        let length = |value: &Value| {
+            let length = crate::policy_budget::serialized_json_len(value).unwrap_or(0);
+            usize::try_from(length).unwrap_or(usize::MAX)
+        };
+        let exact = self.exact.iter().chain(self.led.iter());
+        let exact =
+            exact.map(|(name, values)| name.len() + values.iter().map(length).sum::<usize>());
+        let patterns = self.patterns.iter();
+        let patterns = patterns.map(|(name, value)| name.len() + length(value));
+        exact.sum::<usize>() + patterns.sum::<usize>()
     }
 }
 
@@ -299,18 +318,20 @@ fn normalize_host_value(value: &Value) -> Value {
     }
 }
 
-fn enqueue_alias_targets(value: &Value, queue: &mut Vec<String>) {
-    if let Value::Array(items) = value {
-        for item in items {
-            if let Some(target) = item.as_str()
-                && !target.is_empty()
+/// The other names a normalized hosts value leads to, each once.
+fn alias_targets(value: &Value) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    json_array(value)
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|target| {
+            !target.is_empty()
                 && !target.starts_with('#')
                 && target.parse::<std::net::IpAddr>().is_err()
-            {
-                queue.push(target.to_owned());
-            }
-        }
-    }
+                && seen.insert(*target)
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 fn canonicalize_dns_host_name(name: String, wildcards: bool) -> String {
@@ -330,8 +351,9 @@ fn canonicalize_dns_host_name(name: String, wildcards: bool) -> String {
 pub(crate) struct DnsHostViewIndex {
     wildcards: bool,
     patterns: Arc<BTreeMap<String, Value>>,
-    pattern_alias_targets: Vec<String>,
-    exact_by_canonical: BTreeMap<String, Vec<Value>>,
+    led: Arc<ExactHosts>,
+    /// The values of each name, and the names they lead to.
+    exact: BTreeMap<String, (Arc<Vec<Value>>, Vec<String>)>,
 }
 
 impl DnsHostViewIndex {
@@ -339,9 +361,9 @@ impl DnsHostViewIndex {
         let Some(map) = dns_hosts.as_object() else {
             return Self {
                 wildcards: false,
-                patterns: Arc::new(BTreeMap::new()),
-                pattern_alias_targets: Vec::new(),
-                exact_by_canonical: BTreeMap::new(),
+                patterns: Arc::default(),
+                led: Arc::default(),
+                exact: BTreeMap::new(),
             };
         };
         // With wildcard hosts, Xray canonicalizes exact names, including alias targets.
@@ -361,7 +383,7 @@ impl DnsHostViewIndex {
                     .or_default()
                     .push(normalized);
             } else {
-                enqueue_alias_targets(&normalized, &mut pattern_alias_targets);
+                pattern_alias_targets.extend(alias_targets(&normalized));
                 // Preserve pattern key casing verbatim (e.g. `regexp:^edge\d` vs `regexp:^edge\D`).
                 patterns.insert(key.clone(), normalized);
             }
@@ -369,44 +391,61 @@ impl DnsHostViewIndex {
         for matched in exact_by_canonical.values_mut() {
             matched.sort_by_cached_key(Value::to_string);
         }
-        Self {
+        let exact = exact_by_canonical
+            .into_iter()
+            .map(|(name, values)| {
+                let targets = values.iter().flat_map(alias_targets).collect();
+                (name, (Arc::new(values), targets))
+            })
+            .collect();
+        let mut index = Self {
             wildcards,
             patterns: Arc::new(patterns),
-            pattern_alias_targets,
-            exact_by_canonical,
+            led: Arc::default(),
+            exact,
+        };
+        let mut led = BTreeMap::new();
+        index.follow(pattern_alias_targets, usize::MAX, &mut led);
+        index.led = Arc::new(led);
+        index
+    }
+
+    /// Adds the entries of the names, and of up to [most] names they lead to.
+    fn follow(&self, mut names: Vec<String>, most: usize, found: &mut ExactHosts) {
+        let mut next = 0;
+        while let Some(name) = names.get_mut(next).map(std::mem::take) {
+            next += 1;
+            let name = canonicalize_dns_host_name(name, self.wildcards);
+            if found.contains_key(&name) || self.led.contains_key(&name) {
+                continue;
+            }
+            if let Some((values, targets)) = self.exact.get(&name) {
+                let left = most.saturating_sub(names.len());
+                names.extend(targets.iter().take(left).cloned());
+                found.insert(name, Arc::clone(values));
+            }
         }
     }
 
     pub(crate) fn view_for(&self, endpoints: &[ProfileEndpoint], index: usize) -> OutboundDnsView {
         let base = format!("/outbounds/{index}/");
-        let mut queue: Vec<String> = endpoints
+        let names: BTreeSet<String> = endpoints
             .iter()
             .filter(|endpoint| endpoint.physical && endpoint.address_path.starts_with(&base))
             .map(|endpoint| endpoint.host.trim_end_matches('.').to_ascii_lowercase())
             .filter(|host| !host.is_empty() && host.parse::<std::net::IpAddr>().is_err())
             .collect();
-        if queue.is_empty() || (self.patterns.is_empty() && self.exact_by_canonical.is_empty()) {
+        if names.is_empty() || (self.patterns.is_empty() && self.exact.is_empty()) {
             return OutboundDnsView::default();
         }
-        queue.extend(self.pattern_alias_targets.iter().cloned());
         let mut exact = BTreeMap::new();
-        let mut visited = BTreeSet::new();
-        while let Some(name) = queue.pop() {
-            let name = canonicalize_dns_host_name(name, self.wildcards);
-            if !visited.insert(name.clone()) {
-                continue;
-            }
-            let Some(matched) = self.exact_by_canonical.get(&name) else {
-                continue;
-            };
-            for value in matched {
-                enqueue_alias_targets(value, &mut queue);
-            }
-            exact.insert(name, matched.clone());
+        for name in names {
+            self.follow(vec![name], MAX_LED_NAMES, &mut exact);
         }
         OutboundDnsView {
             exact,
             patterns: Arc::clone(&self.patterns),
+            led: Arc::clone(&self.led),
         }
     }
 }
@@ -602,6 +641,86 @@ pub(crate) fn host_key(key: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// The hosts by the name each answers. The first matching key wins, as in a linear search.
+fn hosts_by_name<'a>(
+    hosts: impl IntoIterator<Item = (&'a String, &'a Value)>,
+) -> BTreeMap<String, &'a Value> {
+    let mut by_name = BTreeMap::new();
+    for (key, value) in hosts {
+        by_name.entry(host_key(key)).or_insert(value);
+    }
+    by_name
+}
+
+/// How many names a lookup in the hosts follows, and how many addresses it takes.
+const MAX_LED_NAMES: usize = 64;
+const MAX_BOOTSTRAP_ADDRESSES: usize = 64;
+
+/// What a name leads to, in order and each once: addresses, or (as errors) names in lower case; of
+/// both no more than a lookup reads.
+pub(crate) type HostAnswer = Vec<Result<String, String>>;
+
+fn host_answer(value: &Value) -> HostAnswer {
+    let (mut seen, mut addresses, mut names) = (BTreeSet::new(), 0, 0);
+    let values = match value {
+        Value::String(_) => std::slice::from_ref(value),
+        value => json_array(value),
+    };
+    values
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|value| match value.parse::<std::net::IpAddr>() {
+            Ok(address) => Ok(address.to_string()),
+            Err(_) => Err(value.to_ascii_lowercase()),
+        })
+        .filter(|found| {
+            let (count, most) = match found {
+                Ok(_) => (&mut addresses, MAX_BOOTSTRAP_ADDRESSES),
+                Err(_) => (&mut names, MAX_LED_NAMES),
+            };
+            let taken = *count < most && seen.insert(found.clone());
+            *count += usize::from(taken);
+            taken
+        })
+        .collect()
+}
+
+pub(crate) fn host_answers<'a>(
+    hosts: impl IntoIterator<Item = (&'a String, &'a Value)>,
+) -> BTreeMap<String, HostAnswer> {
+    let by_name = hosts_by_name(hosts).into_iter();
+    by_name
+        .map(|(name, value)| (name, host_answer(value)))
+        .collect()
+}
+
+/// Adds the [own] hosts whose name no key of [hosts] answers.
+pub(crate) fn add_missing_hosts(
+    hosts: &mut serde_json::Map<String, Value>,
+    own: impl IntoIterator<Item = (String, Value)>,
+) {
+    let mut named: BTreeSet<String> = hosts.keys().map(|key| host_key(key)).collect();
+    for (name, value) in own {
+        if named.insert(host_key(&name)) {
+            hosts.insert(name, value);
+        }
+    }
+}
+
+/// Puts the [own] hosts in place of every key of [hosts] for the same name; the last of one name
+/// stays.
+pub(crate) fn replace_hosts(
+    hosts: &mut serde_json::Map<String, Value>,
+    own: impl IntoIterator<Item = (String, Value)>,
+) {
+    let own: BTreeMap<String, (String, Value)> = own
+        .into_iter()
+        .map(|(name, value)| (host_key(&name), (name, value)))
+        .collect();
+    hosts.retain(|name, _| !own.contains_key(&host_key(name)));
+    hosts.extend(own.into_values());
+}
+
 /// Whether the tunnel takes a profile's own DNS, its resolvers and its fake DNS pool: not with
 /// the app's resolvers in force, and not under a routing profile's own DNS, which outranks the
 /// provider's, as in Happ.
@@ -708,7 +827,7 @@ pub(crate) fn own_rules(profile: &Value, reads_dns: bool) -> OwnRules {
                 .flatten()
                 .map(|endpoint| endpoint.host.to_ascii_lowercase())
                 .collect(),
-            &hosts,
+            &host_answers(&hosts),
         );
     }
     OwnRules {
@@ -722,30 +841,18 @@ pub(crate) fn own_rules(profile: &Value, reads_dns: bool) -> OwnRules {
 /// The names a server connects to (`next`) and the names the hosts lead those through.
 pub(crate) fn led_names(
     mut next: Vec<String>,
-    hosts: &serde_json::Map<String, Value>,
+    hosts: &BTreeMap<String, HostAnswer>,
 ) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     while let Some(name) = next.pop() {
-        if name.parse::<std::net::IpAddr>().is_ok()
-            || names.len() >= 64
-            || !names.insert(name.clone())
-        {
+        if name.parse::<std::net::IpAddr>().is_ok() || !names.insert(name.clone()) {
             continue;
         }
-        // First matching key wins, as `profile_endpoints` reads the hosts.
-        let Some((_, value)) = hosts.iter().find(|(key, _)| host_key(key) == name) else {
-            continue;
-        };
-        match value {
-            Value::String(value) => next.push(value.to_ascii_lowercase()),
-            Value::Array(values) => next.extend(
-                values
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_ascii_lowercase),
-            ),
-            _ => {}
+        if names.len() >= MAX_LED_NAMES {
+            break;
         }
+        let led = hosts.get(&name).into_iter().flatten();
+        next.extend(led.filter_map(|led| led.clone().err()));
     }
     names
 }
@@ -1690,11 +1797,12 @@ fn compile_tunnel_internal(
                 tunnel_dns_index.view_for(&backup_endpoints, 0)
             } else {
                 let mut merged = tunnel_dns_hosts.clone();
-                for (name, addresses) in &hosts {
-                    if !merged.keys().any(|key| host_key(key) == *name) {
-                        merged.insert(name.clone(), json!(addresses));
-                    }
-                }
+                add_missing_hosts(
+                    &mut merged,
+                    hosts
+                        .iter()
+                        .map(|(name, addresses)| (name.clone(), json!(addresses))),
+                );
                 let merged_value = Value::Object(merged);
                 let backup_endpoints = profile_endpoints(&json!({
                     "outbounds": [&outbound],
@@ -1925,6 +2033,10 @@ fn compile_tunnel_internal(
         .filter_map(|rule| rule.get("ruleTag").and_then(Value::as_str))
         .map(str::to_owned)
         .collect();
+    // The last new name of each tag: rules of one name go on from there, and stop at the reply's
+    // limit, since every further name is a character longer.
+    let mut last_names: BTreeMap<String, String> = BTreeMap::new();
+    let mut name_bytes = 0;
     for rule in &mut provider_rules {
         let rule = rule.as_object_mut().ok_or(CompileError::InvalidRoute)?;
         // Elarni's per-app and policy rules own their names: Xray refuses a config with two rules
@@ -1935,10 +2047,15 @@ fn compile_tunnel_internal(
                 || tag.starts_with(crate::outbound_registry::POLICY_RULE_PREFIX)
                 || (emits_policy && crate::policy_manifest::has_policy_prefix_fold(tag))
         }) {
-            let mut renamed = format!("provider-{tag}");
+            let mut renamed = last_names
+                .get(tag)
+                .map_or_else(|| format!("provider-{tag}"), |last| format!("{last}-"));
+            within(&mut name_bytes, renamed.len(), MAX_RESPONSE_BYTES)?;
             while !rule_tags.insert(renamed.clone()) {
                 renamed.push('-');
+                within(&mut name_bytes, renamed.len(), MAX_RESPONSE_BYTES)?;
             }
+            last_names.insert(tag.to_owned(), renamed.clone());
             rule.insert("ruleTag".into(), json!(renamed));
         }
         // A webhook makes the core POST to any URL or local socket, and only Elarni's own
@@ -1967,15 +2084,12 @@ fn compile_tunnel_internal(
         if let Some(inbound_tags) = rule.get("inboundTag") {
             let inbound_tags = inbound_tags.as_array().ok_or(CompileError::InvalidRoute)?;
             let listener = |tag: &Value| tag.as_str().is_some_and(|tag| old_ingress.contains(tag));
+            let listed: BTreeSet<&str> = inbound_tags.iter().filter_map(Value::as_str).collect();
             if inbound_tags.iter().any(listener) {
                 // Elarni's listeners replace the provider's as a whole: a rule for
                 // every provider listener covers all Elarni traffic, while one for
                 // only some of them has no Elarni counterpart.
-                let every = old_ingress.iter().all(|old| {
-                    inbound_tags
-                        .iter()
-                        .any(|tag| tag.as_str() == Some(old.as_str()))
-                });
+                let every = old_ingress.iter().all(|old| listed.contains(old.as_str()));
                 let mut mapped: Vec<Value> = inbound_tags
                     .iter()
                     .filter(|tag| !listener(tag))
@@ -2021,17 +2135,11 @@ fn compile_tunnel_internal(
             if members.is_empty() {
                 return Err(CompileError::InvalidRoute);
             }
-            expanded_bytes += members
+            let bytes = members
                 .iter()
                 .map(|tag| r#""elarni-exact:""#.len() + tag.len())
                 .sum::<usize>();
-            if expanded_bytes > crate::ffi::MAX_RESPONSE_BYTES {
-                return Err(CompileError::PolicyBudgetExceeded {
-                    dimension: crate::policy_budget::BudgetDimension::FfiResponseBytes,
-                    actual: Some(expanded_bytes as u64),
-                    allowed: crate::ffi::MAX_RESPONSE_BYTES as u64,
-                });
-            }
+            within(&mut expanded_bytes, bytes, MAX_RESPONSE_BYTES)?;
             balancer["selector"] = json!(
                 members
                     .into_iter()
@@ -2507,7 +2615,6 @@ fn compile_tunnel_internal(
                     std::collections::VecDeque::new();
                 let mut visited_obs: BTreeSet<String> = BTreeSet::new();
                 let mut visited_bals: BTreeSet<String> = BTreeSet::new();
-                let mut visited_inbounds: BTreeSet<String> = BTreeSet::new();
 
                 let enqueue_ob = |tag: &str,
                                   queue: &mut std::collections::VecDeque<String>,
@@ -2556,7 +2663,8 @@ fn compile_tunnel_internal(
                 }
 
                 // Expand all reached balancers (selectors AND fallbackTag) and transitive outbound
-                // dependencies (`proxySettings.tag`, `dialerProxy`, and `loopback` re-entry).
+                // dependencies (`proxySettings.tag` and `dialerProxy`). The targets of every rule are
+                // there already, also those a `loopback` leads to.
                 let mut expanded_bals: BTreeSet<String> = BTreeSet::new();
                 loop {
                     let pending_bals: Vec<String> =
@@ -2607,40 +2715,6 @@ fn compile_tunnel_internal(
                             .filter(|s| !s.is_empty())
                         {
                             enqueue_ob(dep, &mut queue, &mut visited_obs);
-                        }
-                        if ob["protocol"].as_str() == Some("loopback")
-                            && let Some(in_tag) = ob
-                                .pointer("/settings/inboundTag")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                            && visited_inbounds.insert(in_tag.to_owned())
-                            && let Some(r_arr) = owned["routing"]["rules"].as_array()
-                        {
-                            for rule in r_arr {
-                                let matches_in = match rule.get("inboundTag") {
-                                    None | Some(Value::Null) => true,
-                                    Some(Value::Array(arr)) => {
-                                        arr.is_empty()
-                                            || arr.iter().any(|t| t.as_str() == Some(in_tag))
-                                    }
-                                    _ => false,
-                                };
-                                if !matches_in {
-                                    continue;
-                                }
-                                if let Some(t) = rule["outboundTag"].as_str()
-                                    && !crate::policy_manifest::has_policy_prefix_fold(t)
-                                {
-                                    enqueue_ob(t, &mut queue, &mut visited_obs);
-                                }
-                                if let Some(b) = rule["balancerTag"].as_str() {
-                                    if let Some(http_tags) = imported_http_balancers.get(b) {
-                                        tags_http.extend(http_tags.iter().cloned());
-                                    } else if !crate::policy_manifest::has_policy_prefix_fold(b) {
-                                        visited_bals.insert(b.to_owned());
-                                    }
-                                }
-                            }
                         }
                     }
                     if !progressed {
@@ -3291,6 +3365,8 @@ pub fn validate_elarni_groups(
         visit(name, &group_options, &mut BTreeSet::new(), &mut done)?;
     }
 
+    // Members read already: one may stand in every group.
+    let mut unchained = BTreeSet::new();
     for &name in &auto_groups {
         if outbound_proto.get(name).map(String::as_str) != Some("blackhole") {
             return Err(CompileError::InvalidOutbound);
@@ -3313,23 +3389,31 @@ pub fn validate_elarni_groups(
             if !is_client_protocol(proto) {
                 return Err(CompileError::InvalidOutbound);
             }
-            if !collect_outbound_dialer_targets(outbound_by_tag[opt])?.is_empty() {
+            if unchained.insert(opt)
+                && !collect_outbound_dialer_targets(outbound_by_tag[opt])?.is_empty()
+            {
                 return Err(CompileError::InvalidOutbound);
             }
         }
     }
 
     if !auto_groups.is_empty() {
-        let mut auto_reaching: BTreeSet<&str> = auto_groups.clone();
-        loop {
-            let before = auto_reaching.len();
-            for (&name, opts) in &group_options {
-                if opts.iter().any(|opt| auto_reaching.contains(opt)) {
-                    auto_reaching.insert(name);
+        // Backwards from the automatic groups: each group is followed once, however deep they nest.
+        let mut named_in: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (&name, options) in &group_options {
+            for &option in options {
+                if group_types.contains_key(option) {
+                    named_in.entry(option).or_default().push(name);
                 }
             }
-            if auto_reaching.len() == before {
-                break;
+        }
+        let mut auto_reaching: BTreeSet<&str> = auto_groups.clone();
+        let mut pending: Vec<&str> = auto_groups.iter().copied().collect();
+        while let Some(name) = pending.pop() {
+            for &outer in named_in.get(name).into_iter().flatten() {
+                if auto_reaching.insert(outer) {
+                    pending.push(outer);
+                }
             }
         }
         for &ob in outbound_by_tag.values() {
@@ -3693,9 +3777,9 @@ fn compile_imported_auto_groups(
         .iter()
         .filter_map(|ob| ob["tag"].as_str().map(|tag| (tag, ob)))
         .collect();
-    let dns_index = DnsHostViewIndex::new(finalized_tunnel_hosts);
-    let mut member_requests: Vec<PlacementRequest> = Vec::new();
-    let mut member_bindings: Vec<(usize, Value, bool)> = Vec::new();
+    // Many groups can hold the same servers: each is read and placed once, under its first owner.
+    let mut owned_options: BTreeMap<&str, Vec<LogicalOwner>> = BTreeMap::new();
+    let mut options: Vec<&str> = Vec::new();
     for (imported_idx, group) in reachable_auto_groups.iter().enumerate() {
         if group.options.len() > MAX_MANIFEST_MEMBERS_PER_GROUP {
             return Err(CompileError::PolicyLimitExceeded {
@@ -3704,43 +3788,54 @@ fn compile_imported_auto_groups(
                 allowed: MAX_MANIFEST_MEMBERS_PER_GROUP,
             });
         }
-        let group_slot = base_group_slot + imported_idx as u32;
         for (opt_idx, opt_tag) in group.options.iter().enumerate() {
-            let src = provider_by_tag
-                .get(opt_tag.as_str())
-                .ok_or(CompileError::InvalidOutbound)?;
-            let mut member_outbound = (*src).clone();
-            let obj = member_outbound
-                .as_object_mut()
-                .ok_or(CompileError::InvalidOutbound)?;
-            obj.remove("tag");
-            let is_http = obj.get("protocol").and_then(Value::as_str) == Some("http");
-            let synthetic = json!({
-                "outbounds": [&member_outbound],
-                "dns": {"hosts": finalized_tunnel_hosts},
+            let owners = owned_options.entry(opt_tag).or_default();
+            if owners.is_empty() {
+                options.push(opt_tag);
+            }
+            owners.push(LogicalOwner::ProviderPolicyGroupMember {
+                group_slot: base_group_slot + imported_idx as u32,
+                member_slot: opt_idx as u32,
+                provider_group_name: group.name.clone(),
             });
-            let eps = profile_endpoints(&synthetic)?;
-            let dns_view = dns_index.view_for(&eps, 0);
-            let placed_eps = placed_endpoints_for_outbound(&eps, 0, None);
-            let effective = EffectiveOutboundConfig::new(
-                member_outbound.clone(),
-                effective_preferred_ip,
-                dns_view,
-                BTreeMap::new(),
-            )
-            .map_err(|_| CompileError::InvalidOutbound)?;
-            member_requests.push(PlacementRequest::new(
-                OwnershipDomain::ProviderPolicyGroup,
-                effective,
-                LogicalOwner::ProviderPolicyGroupMember {
-                    group_slot,
-                    member_slot: opt_idx as u32,
-                    provider_group_name: group.name.clone(),
-                },
-                placed_eps,
-            ));
-            member_bindings.push((imported_idx, member_outbound, is_http));
         }
+    }
+    let mut members: Vec<Value> = Vec::with_capacity(options.len());
+    for opt_tag in &options {
+        let mut member = (*provider_by_tag
+            .get(opt_tag)
+            .ok_or(CompileError::InvalidOutbound)?)
+        .clone();
+        member
+            .as_object_mut()
+            .ok_or(CompileError::InvalidOutbound)?
+            .remove("tag");
+        members.push(member);
+    }
+    let eps = profile_endpoints(&json!({
+        "outbounds": &members,
+        "dns": {"hosts": finalized_tunnel_hosts},
+    }))?;
+    let dns_index = DnsHostViewIndex::new(finalized_tunnel_hosts);
+    let mut member_requests: Vec<PlacementRequest> = Vec::with_capacity(options.len());
+    let mut host_bytes = 0;
+    for (index, (opt_tag, member)) in options.iter().zip(&members).enumerate() {
+        // A member's tag is a digest of its hosts too, and every pattern counts as one of them.
+        let hosts = dns_index.view_for(&eps, index);
+        within(&mut host_bytes, hosts.length(), MAX_MEMBER_HOSTS_BYTES)?;
+        let effective = EffectiveOutboundConfig::new(
+            member.clone(),
+            effective_preferred_ip,
+            hosts,
+            BTreeMap::new(),
+        )
+        .map_err(|_| CompileError::InvalidOutbound)?;
+        member_requests.push(PlacementRequest::new(
+            OwnershipDomain::ProviderPolicyGroup,
+            effective,
+            owned_options[opt_tag][0].clone(),
+            placed_endpoints_for_outbound(&eps, index, None),
+        ));
     }
 
     let assigned_tags = registry
@@ -3751,16 +3846,17 @@ fn compile_imported_auto_groups(
         .iter()
         .filter_map(|ob| ob["tag"].as_str().map(str::to_owned))
         .collect();
-    let mut group_assigned: Vec<Vec<(String, bool)>> =
-        vec![Vec::new(); reachable_auto_groups.len()];
-    for ((imported_idx, mut member_outbound, is_http), tag) in
-        member_bindings.into_iter().zip(assigned_tags)
-    {
-        if materialized_tags.insert(tag.clone()) {
-            member_outbound["tag"] = json!(tag);
-            policy_outbounds.push(member_outbound);
+    let mut placed: BTreeMap<&str, (String, bool)> = BTreeMap::new();
+    for ((opt_tag, mut member), tag) in options.into_iter().zip(members).zip(assigned_tags) {
+        for owner in owned_options.remove(opt_tag).into_iter().flatten().skip(1) {
+            registry.attach_owner(&tag, owner);
         }
-        group_assigned[imported_idx].push((tag, is_http));
+        let is_http = member["protocol"] == "http";
+        if materialized_tags.insert(tag.clone()) {
+            member["tag"] = json!(tag);
+            policy_outbounds.push(member);
+        }
+        placed.insert(opt_tag, (tag, is_http));
     }
 
     let exact_block_selector = format!("{EXACT_SELECTOR_PREFIX}{policy_block_tag}");
@@ -3782,7 +3878,7 @@ fn compile_imported_auto_groups(
         let mut members_manifest: Vec<PolicyMemberManifest> = Vec::new();
         let mut http_member_tags: Vec<String> = Vec::new();
         let mut all_http = true;
-        for (tag, is_http) in &group_assigned[imported_idx] {
+        for (tag, is_http) in group.options.iter().map(|option| &placed[option.as_str()]) {
             if !seen_in_group.insert(tag.clone()) {
                 continue;
             }
@@ -4056,14 +4152,16 @@ pub(crate) fn apply_group_selections_with_version(
             }
         }
     }
+    // A short group can stand for a long server, so the copies can pass any reply.
+    let mut lengths = BTreeMap::new();
+    let mut copied_bytes = 0;
     let mut tag_to_auto_group = BTreeMap::new();
     for name in &auto_names {
         tag_to_auto_group.insert(name.clone(), name.clone());
     }
     for outbound in outbounds {
         let tag = outbound["tag"].as_str().unwrap().to_owned();
-        if choices.contains_key(&tag) {
-            let mut target = tag.as_str();
+        if let Some(mut target) = choices.get(&tag) {
             while let Some(next) = choices.get(target) {
                 target = next;
             }
@@ -4071,6 +4169,11 @@ pub(crate) fn apply_group_selections_with_version(
                 tag_to_auto_group.insert(tag.clone(), target.to_owned());
                 *outbound = json!({"tag": tag, "protocol": "blackhole", "settings": {}});
             } else {
+                let length = lengths.entry(target).or_insert_with(|| {
+                    crate::policy_budget::serialized_json_len(&originals[target]).unwrap_or(0)
+                        as usize
+                });
+                within(&mut copied_bytes, *length, MAX_RESPONSE_BYTES)?;
                 *outbound = originals[target].clone();
                 outbound["tag"] = json!(tag);
             }
@@ -4080,6 +4183,22 @@ pub(crate) fn apply_group_selections_with_version(
         auto_groups,
         tag_to_auto_group,
     })
+}
+
+/// The hosts all members of the automatic groups may read together.
+const MAX_MEMBER_HOSTS_BYTES: usize = 32 * 1024 * 1024;
+
+/// Adds [more] to the [bytes] a short profile expands to and refuses it past [allowed].
+fn within(bytes: &mut usize, more: usize, allowed: usize) -> Result<(), CompileError> {
+    *bytes = bytes.saturating_add(more);
+    if *bytes > allowed {
+        return Err(CompileError::PolicyBudgetExceeded {
+            dimension: crate::policy_budget::BudgetDimension::FfiResponseBytes,
+            actual: Some(*bytes as u64),
+            allowed: allowed as u64,
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn selector_matches(tag: &str, selector: &str) -> bool {
@@ -4477,9 +4596,24 @@ pub(crate) fn outbound_dependencies_all(outbound: &Value) -> Vec<&str> {
     result
 }
 
+/// The domain strategy a chain of freedom outbounds from [tag] gives a server that has none: that
+/// of the first link with one. None when no such chain starts there.
+fn chained_strategy(tag: &str, freedoms: &BTreeMap<&str, &Value>) -> Option<String> {
+    let (mut next, mut seen, mut strategy) = (Some(tag), BTreeSet::new(), None);
+    while let Some(tag) = next.filter(|tag| seen.insert(tag.to_owned()))
+        && let Some(helper) = freedoms.get(tag)
+    {
+        let own = endpoint_strategy(helper, helper.get("streamSettings")).unwrap_or("AsIs");
+        strategy = Some(own.to_owned());
+        next = nonempty_tag(helper.pointer("/streamSettings/sockopt/dialerProxy"))
+            .filter(|_| own.eq_ignore_ascii_case("AsIs"));
+    }
+    strategy
+}
+
 fn is_physical_dependency(
     tag: Option<&str>,
-    outbounds: &[Value],
+    by_tag: &BTreeMap<&str, &Value>,
     visited: &mut BTreeSet<String>,
 ) -> bool {
     let Some(tag) = tag else {
@@ -4488,7 +4622,7 @@ fn is_physical_dependency(
     if !visited.insert(tag.to_owned()) {
         return false;
     }
-    let Some(outbound) = outbounds.iter().find(|outbound| outbound["tag"] == tag) else {
+    let Some(outbound) = by_tag.get(tag) else {
         return false;
     };
     outbound["protocol"] == "freedom"
@@ -4503,7 +4637,7 @@ fn is_physical_dependency(
             })
         && outbound_dependencies(outbound)
             .into_iter()
-            .all(|tag| is_physical_dependency(Some(tag), outbounds, visited))
+            .all(|tag| is_physical_dependency(Some(tag), by_tag, visited))
 }
 
 pub fn profile_endpoints(config: &Value) -> Result<Vec<ProfileEndpoint>, CompileError> {
@@ -4949,10 +5083,18 @@ struct EndpointHosts<'a> {
     sections: Vec<String>,
     /// By the place of the rule set; the tunnel's own under none.
     found: BTreeMap<Option<usize>, FoundHosts>,
+    /// The own answers of a server, by their key in the config and its tag.
+    own: BTreeMap<(&'static str, String), BTreeMap<String, &'a Value>>,
+    /// What was found for a server's tag and host.
+    known: BTreeMap<(String, String), (Vec<String>, Option<usize>)>,
 }
 
-/// Hosts by name, and the place of their section.
-type FoundHosts = (BTreeMap<String, Value>, Option<usize>);
+/// Hosts by name, their names as the core reads them, and the place of their section.
+type FoundHosts = (
+    BTreeMap<String, HostAnswer>,
+    Option<BTreeSet<DnsName>>,
+    Option<usize>,
+);
 
 impl<'a> EndpointHosts<'a> {
     fn new(config: &'a Value) -> Self {
@@ -4960,11 +5102,23 @@ impl<'a> EndpointHosts<'a> {
             config,
             sections: Vec::new(),
             found: BTreeMap::new(),
+            own: BTreeMap::new(),
+            known: BTreeMap::new(),
         }
     }
 
     /// The addresses the hosts give the `host` of the server `tag`, and their place in `sections`.
     fn of(&mut self, tag: &str, host: &str) -> (Vec<String>, Option<usize>) {
+        let asked = (tag.to_owned(), host.to_owned());
+        if let Some(known) = self.known.get(&asked) {
+            return known.clone();
+        }
+        let found = self.find(tag, host);
+        self.known.insert(asked, found.clone());
+        found
+    }
+
+    fn find(&mut self, tag: &str, host: &str) -> (Vec<String>, Option<usize>) {
         let config = self.config;
         let sets = json_array(&config[crate::rule_sets::RULE_SETS_KEY]["sets"]);
         let set = sets.iter().position(|set| {
@@ -4972,24 +5126,28 @@ impl<'a> EndpointHosts<'a> {
                 .iter()
                 .any(|member| member == tag)
         });
-        let own = |key: &str| {
+        let name = host_key(host);
+        let known = &mut self.own;
+        let mut own = |key: &'static str| {
             let own = config[key]
                 .get(tag)
                 .filter(|_| set.is_none())?
                 .as_object()?;
-            let (_, value) = own
-                .iter()
-                .find(|(name, _)| host_key(name) == host_key(host))?;
-            Some(BTreeMap::from([(host_key(host), value)]))
+            let own = known
+                .entry((key, tag.to_owned()))
+                .or_insert_with(|| hosts_by_name(own));
+            Some(BTreeMap::from([(name.clone(), *own.get(&name)?)]))
         };
-        let addresses =
-            |own: &BTreeMap<String, &Value>| bootstrap_addresses(own, host, &mut BTreeSet::new());
+        let addresses = |own: &BTreeMap<String, &Value>| {
+            let own = own.iter().map(|(name, value)| (name, *value));
+            bootstrap_addresses(&host_answers(own), host)
+        };
         if let Some(own) = own(POLICY_HOSTS_KEY) {
             let section = place_section(&mut self.sections, json!({"dns": {"hosts": own}}));
             return (addresses(&own), Some(section));
         }
         let sections = &mut self.sections;
-        let (hosts, section) = self.found.entry(set).or_insert_with(|| {
+        let (hosts, names, section) = self.found.entry(set).or_insert_with(|| {
             let dns = set.map_or(&config["dns"], |set| &sets[set]["dns"]);
             // The core reads "hosts" in any case.
             let named: serde_json::Map<String, Value> = dns
@@ -5001,50 +5159,41 @@ impl<'a> EndpointHosts<'a> {
                 })
                 .map(|(key, hosts)| (key.clone(), hosts.clone()))
                 .collect();
-            // First matching key wins, as in a linear search.
-            let mut by_name = BTreeMap::new();
-            for (key, value) in named
-                .get("hosts")
-                .and_then(Value::as_object)
-                .into_iter()
-                .flatten()
-            {
-                by_name
-                    .entry(host_key(key))
-                    .or_insert_with(|| value.clone());
-            }
+            let hosts = named.get("hosts").and_then(Value::as_object);
+            let by_name = host_answers(hosts.into_iter().flatten());
             let empty = |hosts: &Value| hosts.as_object().is_some_and(|hosts| hosts.is_empty());
             let section = (!named.values().all(empty))
                 .then(|| place_section(sections, json!({"dns": named})));
-            (by_name, section)
+            (by_name, None, section)
         });
-        let name = host_key(host);
         match own(FAILOVER_HOSTS_KEY).filter(|_| !hosts.contains_key(&name)) {
             // The core lets an exact name answer before a wildcard, so this one stands alone.
-            Some(own) if under_wildcard(hosts, host) => {
+            Some(own)
+                if under_wildcard(
+                    names.get_or_insert_with(|| {
+                        hosts.keys().filter_map(|key| parse_dns_name(key)).collect()
+                    }),
+                    host,
+                ) =>
+            {
                 let section = place_section(sections, json!({"dns": {"hosts": own}}));
                 (addresses(&own), Some(section))
             }
             Some(own) => (addresses(&own), *section),
-            None => (
-                bootstrap_addresses(hosts, host, &mut BTreeSet::new()),
-                *section,
-            ),
+            None => (bootstrap_addresses(hosts, host), *section),
         }
     }
 }
 
-/// Whether a "*." name of `hosts` covers `host` and no exact one is it, as the core reads names.
-fn under_wildcard(hosts: &BTreeMap<String, Value>, host: &str) -> bool {
+/// Whether a "*." name of `names` covers `host` and no exact one is it, as the core reads names.
+fn under_wildcard(names: &BTreeSet<DnsName>, host: &str) -> bool {
     let Some(host) = canonical_query_name(host) else {
         return false;
     };
-    let mut covers = hosts
-        .keys()
-        .filter_map(|key| parse_dns_name(key))
-        .filter(|name| name.matches(&host))
-        .peekable();
-    covers.peek().is_some() && covers.all(|name| matches!(name, DnsName::Wildcard(_)))
+    let covers = |(dot, _): (usize, &str)| {
+        dot > 0 && names.contains(&DnsName::Wildcard(host[dot + 1..].to_owned()))
+    };
+    !names.contains(&DnsName::Exact(host.clone())) && host.match_indices('.').any(covers)
 }
 
 fn place_section(sections: &mut Vec<String>, section: Value) -> usize {
@@ -5081,6 +5230,16 @@ fn profile_endpoints_internal(
     let outbounds = config["outbounds"]
         .as_array()
         .ok_or(CompileError::InvalidOutbound)?;
+    // The first outbound of a tag, and the first freedom of it.
+    let (mut by_tag, mut freedoms) = (BTreeMap::new(), BTreeMap::new());
+    for outbound in outbounds {
+        if let Some(tag) = outbound["tag"].as_str() {
+            by_tag.entry(tag).or_insert(outbound);
+            if outbound["protocol"] == "freedom" {
+                freedoms.entry(tag).or_insert(outbound);
+            }
+        }
+    }
     for (index, outbound) in outbounds.iter().enumerate() {
         let redirect = outbound
             .pointer("/settings/redirect")
@@ -5095,7 +5254,7 @@ fn profile_endpoints_internal(
             continue;
         }
         let dependency = nonempty_tag(outbound.pointer("/streamSettings/sockopt/dialerProxy"));
-        let physical = is_physical_dependency(dependency, outbounds, &mut BTreeSet::new());
+        let physical = is_physical_dependency(dependency, &by_tag, &mut BTreeSet::new());
         let base = format!("/outbounds/{index}");
         let stream_path = outbound
             .get("streamSettings")
@@ -5260,10 +5419,11 @@ fn profile_endpoints_internal(
             } else {
                 nonempty_tag(download.pointer("/sockopt/dialerProxy"))
             };
-            let physical = is_physical_dependency(dependency, outbounds, &mut BTreeSet::new());
+            let physical = is_physical_dependency(dependency, &by_tag, &mut BTreeSet::new());
             append_endpoint(&mut endpoints, download, path.clone(), Some(path), physical)?;
         }
     }
+    let mut chained = BTreeMap::new();
     for endpoint in &mut endpoints {
         let index = endpoint
             .address_path
@@ -5329,27 +5489,16 @@ fn profile_endpoints_internal(
             .unwrap_or("AsIs")
             .to_owned();
         // A WireGuard peer has no stream path; its bind socket dials with the outbound's sockopt.
-        let mut dependency = stream
+        let dependency = stream
             .or_else(|| outbound.get("streamSettings"))
             .and_then(|value| nonempty_tag(value.pointer("/sockopt/dialerProxy")));
-        let mut seen = BTreeSet::new();
-        while endpoint.domain_strategy.eq_ignore_ascii_case("AsIs") {
-            let Some(tag) = dependency else {
-                break;
-            };
-            if !seen.insert(tag) {
-                break;
-            }
-            let Some(helper) = outbounds
-                .iter()
-                .find(|item| item["tag"] == tag && item["protocol"] == "freedom")
-            else {
-                break;
-            };
-            endpoint.domain_strategy = endpoint_strategy(helper, helper.get("streamSettings"))
-                .unwrap_or("AsIs")
-                .to_owned();
-            dependency = nonempty_tag(helper.pointer("/streamSettings/sockopt/dialerProxy"));
+        if endpoint.domain_strategy.eq_ignore_ascii_case("AsIs")
+            && let Some(tag) = dependency
+            && let Some(strategy) = chained
+                .entry(tag)
+                .or_insert_with(|| chained_strategy(tag, &freedoms))
+        {
+            endpoint.domain_strategy.clone_from(strategy);
         }
     }
     let lanes = if include_lanes {
@@ -5489,50 +5638,45 @@ fn endpoint_strategy<'a>(outbound: &'a Value, stream: Option<&'a Value>) -> Opti
     }
 }
 
-/// Hints kept per endpoint; each endpoint carries its own copy.
-const MAX_BOOTSTRAP_ADDRESSES: usize = 64;
-
 /// Resolves static bootstrap IP addresses for `host` using `dns_hosts` with the exact same
 /// first-matching-key and alias-chain semantics as [`profile_endpoints`].
-pub(crate) fn resolve_dns_host_addresses(dns_hosts: &Value, host: &str) -> Vec<String> {
-    let mut hosts = BTreeMap::new();
-    for (key, value) in dns_hosts.as_object().into_iter().flatten() {
-        hosts.entry(host_key(key)).or_insert(value);
-    }
-    bootstrap_addresses(&hosts, host, &mut BTreeSet::new())
-}
-
-fn bootstrap_addresses<V: std::borrow::Borrow<Value>>(
-    hosts: &BTreeMap<String, V>,
-    host: &str,
-    seen: &mut BTreeSet<String>,
-) -> Vec<String> {
+pub(crate) fn bootstrap_addresses(hosts: &BTreeMap<String, HostAnswer>, host: &str) -> Vec<String> {
     if let Ok(address) = host.parse::<std::net::IpAddr>() {
         return vec![address.to_string()];
     }
-    let host = host.to_ascii_lowercase();
-    if !seen.insert(host.clone()) || seen.len() > 64 {
-        return Vec::new();
-    }
-    let Some(value) = hosts.get(&host) else {
-        return Vec::new();
-    };
-    let values: Vec<&str> = match value.borrow() {
-        Value::String(value) => vec![value],
-        Value::Array(values) => values.iter().filter_map(Value::as_str).collect(),
-        _ => Vec::new(),
-    };
     let mut addresses = BTreeSet::new();
-    for value in values {
-        addresses.extend(bootstrap_addresses(hosts, value, seen));
+    follow_host(
+        hosts,
+        host.to_ascii_lowercase(),
+        &mut BTreeSet::new(),
+        &mut addresses,
+    );
+    addresses.into_iter().collect()
+}
+
+fn follow_host(
+    hosts: &BTreeMap<String, HostAnswer>,
+    host: String,
+    seen: &mut BTreeSet<String>,
+    addresses: &mut BTreeSet<String>,
+) {
+    if !seen.insert(host.clone()) {
+        return;
+    }
+    for led in hosts.get(&host).into_iter().flatten() {
         if addresses.len() >= MAX_BOOTSTRAP_ADDRESSES {
             break;
         }
+        match led {
+            Ok(address) => {
+                addresses.insert(address.clone());
+            }
+            Err(name) if seen.len() < MAX_LED_NAMES => {
+                follow_host(hosts, name.clone(), seen, addresses);
+            }
+            Err(_) => {}
+        }
     }
-    addresses
-        .into_iter()
-        .take(MAX_BOOTSTRAP_ADDRESSES)
-        .collect()
 }
 
 #[cfg(test)]
@@ -5756,36 +5900,60 @@ fn rule_is_unconditional_catchall(rule: &Value) -> bool {
         && rule_has_only_catchall_keys(obj)
 }
 
+/// The inbounds a rule names; None for a rule of every inbound.
+fn rule_inbounds(rule: &Value) -> Option<Vec<&str>> {
+    match rule.get("inboundTag") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(tags)) if tags.is_empty() => None,
+        // A list with anything but names matches nothing.
+        Some(Value::Array(tags)) => Some(
+            tags.iter()
+                .map(Value::as_str)
+                .collect::<Option<_>>()
+                .unwrap_or_default(),
+        ),
+        Some(Value::String(tags)) => Some(tags.split(',').collect()),
+        Some(_) => Some(Vec::new()),
+    }
+}
+
 fn rule_matches_inbound(rule: &Value, inbound: Option<&str>) -> bool {
-    let Some(val) = rule.get("inboundTag").filter(|v| !v.is_null()) else {
-        return true;
-    };
-    match val {
-        Value::Array(arr) => {
-            if arr.is_empty() {
-                return true;
-            }
-            let Some(ib) = inbound else {
-                return false;
+    rule_inbounds(rule).is_none_or(|tags| inbound.is_some_and(|inbound| tags.contains(&inbound)))
+}
+
+/// The first effective catch-all of each inbound, in Xray's rule order.
+struct CatchAlls<'a> {
+    by_inbound: BTreeMap<&'a str, &'a Value>,
+    /// The one that takes every inbound without an earlier one.
+    others: Option<&'a Value>,
+}
+
+impl<'a> CatchAlls<'a> {
+    fn of(config: &'a Value) -> Self {
+        let mut by_inbound = BTreeMap::new();
+        let mut others = None;
+        for rule in json_array(&config["routing"]["rules"])
+            .iter()
+            .filter(|rule| {
+                rule_is_unconditional_catchall(rule)
+                    || rule_is_unconditional_tcp_provider_policy_catchall(rule)
+            })
+        {
+            let Some(tags) = rule_inbounds(rule) else {
+                others = Some(rule);
+                break;
             };
-            let mut matched = false;
-            for item in arr {
-                let Some(tag) = item.as_str() else {
-                    return false;
-                };
-                if tag == ib {
-                    matched = true;
-                }
+            for tag in tags {
+                by_inbound.entry(tag).or_insert(rule);
             }
-            matched
         }
-        Value::String(s) => {
-            let Some(ib) = inbound else {
-                return false;
-            };
-            s.split(',').any(|tag| tag == ib)
-        }
-        _ => false,
+        Self { by_inbound, others }
+    }
+
+    fn first_for(&self, inbound: Option<&str>) -> Option<&'a Value> {
+        inbound
+            .and_then(|tag| self.by_inbound.get(tag).copied())
+            .or(self.others)
     }
 }
 
@@ -5831,24 +5999,18 @@ fn rule_is_unconditional_tcp_provider_policy_catchall(rule: &Value) -> bool {
 /// Resolves the **first** effective catch-all target in Xray rule precedence order for a single
 /// inbound hop, following live `loopback` re-entries while ignoring scoped rules.
 fn resolve_effective_default_target_for_inbound<'a>(
-    config: &'a Value,
+    catch_alls: &CatchAlls<'a>,
     by_tag: &BTreeMap<&'a str, &'a Value>,
     failed: &BTreeSet<String>,
     initial_inbound: Option<&'a str>,
 ) -> (EffectiveDefaultTarget<'a>, Option<&'a str>) {
-    let rules = json_array(&config["routing"]["rules"]);
     let mut current_inbound = initial_inbound;
     let mut seen_hops: BTreeSet<&'a str> = BTreeSet::new();
     if let Some(ib) = current_inbound {
         seen_hops.insert(ib);
     }
     loop {
-        let matched = rules.iter().find(|rule| {
-            (rule_is_unconditional_catchall(rule)
-                || rule_is_unconditional_tcp_provider_policy_catchall(rule))
-                && rule_matches_inbound(rule, current_inbound)
-        });
-        let Some(rule) = matched else {
+        let Some(rule) = catch_alls.first_for(current_inbound) else {
             return (EffectiveDefaultTarget::FirstOutbound, current_inbound);
         };
         // Match Xray `parseFieldRule` precedence: non-empty `outboundTag` wins over `balancerTag`.
@@ -5952,8 +6114,9 @@ fn has_compiled_per_app_proxy_only_direct_gate(
 fn has_explicit_direct_catchall(config: &Value, failed: &BTreeSet<String>) -> bool {
     let outbounds = json_array(&config["outbounds"]);
     let by_tag = tagged_outbounds(outbounds);
+    let catch_alls = CatchAlls::of(config);
     let all_inbounds_direct = collect_app_inbounds(config).into_iter().all(|ib| {
-        match resolve_effective_default_target_for_inbound(config, &by_tag, failed, ib).0 {
+        match resolve_effective_default_target_for_inbound(&catch_alls, &by_tag, failed, ib).0 {
             EffectiveDefaultTarget::Outbound(tag) => by_tag
                 .get(tag)
                 .is_some_and(|ob| is_live_unchained_direct(ob, failed)),
@@ -6015,12 +6178,13 @@ fn resolve_effective_proxy_service_targets<'a>(
     requires_default_proxy: bool,
 ) -> Vec<EffectiveDefaultTarget<'a>> {
     let first = json_array(&config["outbounds"]).first();
+    let catch_alls = CatchAlls::of(config);
     let ingress_inbounds = collect_app_inbounds(config);
     let mut resolved_hops = Vec::with_capacity(ingress_inbounds.len());
     let mut non_helper_targets = Vec::new();
     for ib in &ingress_inbounds {
         let (target, final_hop) =
-            resolve_effective_default_target_for_inbound(config, by_tag, failed, *ib);
+            resolve_effective_default_target_for_inbound(&catch_alls, by_tag, failed, *ib);
         resolved_hops.push(final_hop);
         if !is_live_non_client_helper(&target, ownership, by_tag, first, failed) {
             non_helper_targets.push(target);
@@ -6036,12 +6200,8 @@ fn resolve_effective_proxy_service_targets<'a>(
     let first_tag = json_array(&config["outbounds"])
         .first()
         .and_then(|ob| nonempty_tag(ob.get("tag")));
-    let mut candidate_inbounds: Vec<Option<&'a str>> = ingress_inbounds;
-    for hop in resolved_hops {
-        if !candidate_inbounds.contains(&hop) {
-            candidate_inbounds.push(hop);
-        }
-    }
+    let mut candidate_inbounds: BTreeSet<Option<&'a str>> =
+        ingress_inbounds.into_iter().chain(resolved_hops).collect();
     let rules = json_array(&config["routing"]["rules"]);
     for rule in rules {
         if rule["ruleTag"]
@@ -6055,9 +6215,8 @@ fn resolve_effective_proxy_service_targets<'a>(
                 .pointer("/settings/inboundTag")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-            && !candidate_inbounds.contains(&Some(reentry))
         {
-            candidate_inbounds.push(Some(reentry));
+            candidate_inbounds.insert(Some(reentry));
         }
     }
 
@@ -6069,10 +6228,11 @@ fn resolve_effective_proxy_service_targets<'a>(
         }) {
             continue;
         }
-        if !candidate_inbounds
-            .iter()
-            .any(|ib| rule_matches_inbound(rule, *ib))
-        {
+        if rule_inbounds(rule).is_some_and(|tags| {
+            !tags
+                .into_iter()
+                .any(|tag| candidate_inbounds.contains(&Some(tag)))
+        }) {
             continue;
         }
         if let Some(out_tag) = nonempty_tag(rule.get("outboundTag")) {
@@ -6086,7 +6246,7 @@ fn resolve_effective_proxy_service_targets<'a>(
                     .filter(|s| !s.is_empty())
             {
                 let (target, _) = resolve_effective_default_target_for_inbound(
-                    config,
+                    &catch_alls,
                     by_tag,
                     failed,
                     Some(reentry),

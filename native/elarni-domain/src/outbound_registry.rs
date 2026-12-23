@@ -751,7 +751,8 @@ impl EffectiveOutboundConfig {
                 .dns_view
                 .exact
                 .iter()
-                .map(|(k, v)| (k.clone(), Value::Array(v.clone())))
+                .chain(self.dns_view.led.iter())
+                .map(|(k, v)| (k.clone(), Value::Array(v.to_vec())))
                 .collect();
             let patterns: Map<String, Value> = self
                 .dns_view
@@ -1381,10 +1382,8 @@ impl OutboundRegistry {
                         if !addrs.is_empty() {
                             bootstrap_hosts.insert(name.clone(), addrs);
                         }
-                        if !merged.keys().any(|key| host_key(key) == host_key(name)) {
-                            merged.insert(name.clone(), val.clone());
-                        }
                     }
+                    crate::profile::add_missing_hosts(&mut merged, own_hosts_obj.clone());
                     entry_dns_view = crate::profile::outbound_dns_view(
                         &all_endpoints,
                         idx,
@@ -1743,20 +1742,21 @@ impl OutboundRegistry {
             }
         }
 
-        let retained_matches_for =
-            |domain: OwnershipDomain, effective: &EffectiveOutboundConfig| -> Vec<usize> {
-                let hash = effective.sanitized_hash(domain);
-                retained_by_bucket
-                    .get(&(domain, hash))
-                    .map(|indices| {
-                        indices
-                            .iter()
-                            .copied()
-                            .filter(|&idx| retained[idx].effective == *effective)
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
+        let retained_matches_for = |domain: OwnershipDomain,
+                                    hash: u64,
+                                    effective: &EffectiveOutboundConfig|
+         -> Vec<usize> {
+            retained_by_bucket
+                .get(&(domain, hash))
+                .map(|indices| {
+                    indices
+                        .iter()
+                        .copied()
+                        .filter(|&idx| retained[idx].effective == *effective)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
 
         // Deduplicate requests into unique `(domain, effective)` candidates within each domain.
         struct UniqueCandidate {
@@ -1817,7 +1817,7 @@ impl OutboundRegistry {
         // Pass 1: preserve unambiguous retained tags whose exact `(domain, effective)` matches
         // and whose tag remains free of provider namespace/wildcard/cross-domain conflicts.
         for cand in &mut unique {
-            let matches = retained_matches_for(cand.domain, &cand.effective);
+            let matches = retained_matches_for(cand.domain, cand.sanitized_hash, &cand.effective);
             if matches.is_empty() {
                 continue;
             }

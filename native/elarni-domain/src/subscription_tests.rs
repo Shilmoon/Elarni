@@ -405,6 +405,49 @@ fn a_large_feed_merges_quickly() {
     assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
 }
 
+/// A provider that switches many groups to DIRECT costs one check of all replacements, not one of
+/// each, and no group follows it.
+#[test]
+fn many_groups_that_turn_direct_refresh_quickly() {
+    let profile = |selected: &str| {
+        let server = |tag: &str| {
+            json!({
+                "tag": tag, "protocol": "trojan",
+                "settings": {"address": "a.example", "port": 443, "password": "x"}
+            })
+        };
+        let mut servers = vec![server("a"), json!({"tag": "D", "protocol": "freedom"})];
+        let options: Vec<String> = (0..300).map(|index| format!("o{index}")).collect();
+        for tag in &options {
+            servers.push(server(tag));
+        }
+        let groups: Vec<Value> = (0..300)
+            .map(|index| {
+                servers.push(json!({"tag": format!("g{index}"), "protocol": "blackhole"}));
+                let mut offered = vec!["D", "a"];
+                offered.extend(options.iter().map(String::as_str));
+                json!({"name": format!("g{index}"), "type": "select", "selected": selected, "options": offered})
+            })
+            .collect();
+        json!({"outbounds": servers, "elarniGroups": groups})
+    };
+    let started = WorkClock::start();
+    let (status, reply) = call(
+        "subscriptionMerge",
+        json!({
+            "previous": [{"id": "s", "format": "xrayProfile", "config": profile("a"), "name": "S"}],
+            "imported": [{"format": "xrayProfile", "config": profile("D"), "name": "S"}],
+            "now": 1.0
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    let groups = reply["nodes"][0]["config"]["elarniGroups"]
+        .as_array()
+        .unwrap();
+    assert!(groups.iter().all(|group| group["selected"] == "a"));
+}
+
 /// The apps write times as Unix seconds with every fraction bit (Apple's Date) and read the
 /// replies exactly. A stored time read one step off comes back as another time, so a refresh due
 /// at that very time waits (seen on macOS: an approval not retried after two hours).

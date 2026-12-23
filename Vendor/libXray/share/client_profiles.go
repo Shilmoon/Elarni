@@ -209,7 +209,11 @@ func noticeOutbounds(outbounds []conf.OutboundDetourConfig) bool {
 		if !ok {
 			continue
 		}
-		hosts := streamHosts(outbound.StreamSetting)
+		hosts := map[netip.Addr]bool{} // the zero address for a name
+		for _, host := range streamHosts(outbound.StreamSetting) {
+			named, _ := netip.ParseAddr(host)
+			hosts[named.Unmap()] = true
+		}
 		for _, server := range servers {
 			if server == nil || !noticeServer(server, hosts) {
 				return false
@@ -220,7 +224,7 @@ func noticeOutbounds(outbounds []conf.OutboundDetourConfig) bool {
 	return found
 }
 
-func noticeServer(server *outboundServer, hosts []string) bool {
+func noticeServer(server *outboundServer, hosts map[netip.Addr]bool) bool {
 	if server.Port == 0 || server.Port == 1 {
 		return true
 	}
@@ -248,12 +252,7 @@ func noticeServer(server *outboundServer, hosts []string) bool {
 		return false
 	}
 	// A host the stream names makes it a server; a name that is the address itself is none.
-	for _, host := range hosts {
-		if named, err := netip.ParseAddr(host); err != nil || named.Unmap() != address {
-			return false
-		}
-	}
-	return true
+	return len(hosts) == 0 || len(hosts) == 1 && hosts[address]
 }
 
 // streamHosts lists the host names a stream sends its server: the TLS or REALITY serverName and
