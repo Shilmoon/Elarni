@@ -12,15 +12,28 @@ import sys
 import tempfile
 
 
+IDENTIFIER = 'com.elarni.control-checks'
+
+
 def run(executable):
+    # One container serves every checkout of this user: a second run waits until the first is done with it.
+    with (pathlib.Path.home() / 'Library/Caches' / (IDENTIFIER + '.lock')).open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print('waiting for the sandbox check of another checkout', flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        check(executable)
+
+
+def check(executable):
     with tempfile.TemporaryDirectory(prefix='rv-sandbox-build-') as build:
         app = pathlib.Path(build) / 'ControlFixture.app'
         binary = app / 'Contents/MacOS/ControlFixture'
         binary.parent.mkdir(parents=True)
         shutil.copy2(executable, binary)
-        identifier = 'com.elarni.control-checks'
         (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({
-            'CFBundleIdentifier': identifier, 'CFBundleExecutable': 'ControlFixture',
+            'CFBundleIdentifier': IDENTIFIER, 'CFBundleExecutable': 'ControlFixture',
             'CFBundlePackageType': 'APPL'}))
         entitlements = pathlib.Path(build) / 'entitlements.plist'
         entitlements.write_bytes(plistlib.dumps({
@@ -28,7 +41,7 @@ def run(executable):
             'com.apple.security.network.client': True,
             'com.apple.security.network.server': True}))
         subprocess.run(['codesign', '--force', '--sign', '-', '--entitlements', str(entitlements), str(app)], check=True)
-        control = pathlib.Path.home() / 'Library/Containers' / identifier / 'Data/check/control.sock'
+        control = pathlib.Path.home() / 'Library/Containers' / IDENTIFIER / 'Data/check/control.sock'
         children = []
 
         def launch():
