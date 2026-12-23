@@ -102,13 +102,32 @@ std::wstring LaunchCommand(const std::wstring& app, bool hidden) {
   return L"\"" + app + L"\"" + (hidden ? kHiddenFlag : L"");
 }
 
-// Whether path names the program app, as it is or through short 8.3 names. Only a path on app's own
-// drive is looked up, so that a foreign command never makes the runner wait for a network share.
+static std::vector<std::wstring> PathParts(const std::wstring& path) {
+  std::vector<std::wstring> parts(1);
+  for (const wchar_t letter : path) {
+    if (letter == L'\\') parts.emplace_back();
+    else parts.back() += letter;
+  }
+  return parts;
+}
+
+// Whether path names the program app, each part by its long or its short 8.3 name. Only app itself is
+// looked up: path is the user's own text, and a link in it can lead to any place.
 static bool SameProgram(const std::wstring& path, const std::wstring& app) {
-  const auto same = [&app](const std::wstring& other) {
-    return other.size() == app.size() && _wcsnicmp(other.c_str(), app.c_str(), app.size()) == 0;
+  const auto same = [](const std::wstring& one, const std::wstring& other) {
+    return one.size() == other.size() && _wcsnicmp(one.c_str(), other.c_str(), one.size()) == 0;
   };
-  return same(path) || (path.size() > 3 && path[1] == L':' && _wcsnicmp(path.c_str(), app.c_str(), 3) == 0 && same(LongPath(path)));
+  if (same(path, app)) return true;
+  std::wstring short_app(32768, L'\0');
+  const DWORD size = GetShortPathNameW(app.c_str(), short_app.data(), static_cast<DWORD>(short_app.size()));
+  if (size == 0 || size >= short_app.size()) return false;
+  short_app.resize(size);
+  const auto parts = PathParts(path), long_parts = PathParts(app), short_parts = PathParts(short_app);
+  if (parts.size() != long_parts.size() || parts.size() != short_parts.size()) return false;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (!same(parts[i], long_parts[i]) && !same(parts[i], short_parts[i])) return false;
+  }
+  return true;
 }
 
 bool IsLaunchCommand(const std::wstring& command, const std::wstring& app, bool* hidden) {

@@ -421,22 +421,34 @@ int main() {
       // A Run value saved while the app ran under its short path still starts this app, and only it.
       const std::wstring other = folder + L"\\a program with another name.exe";
       wchar_t short_other[MAX_PATH]{};
-      const bool paired = shortened && CopyFileW(program.c_str(), other.c_str(), FALSE) &&
+      // The folder by its long name, the file by its short one; both have a short name that differs.
+      const std::wstring half_short = folder + (shortened ? wcsrchr(short_path, L'\\') : L"");
+      const bool paired = shortened && _wcsicmp(half_short.c_str(), program.c_str()) != 0 && _wcsicmp(half_short.c_str(), short_path) != 0 &&
+          CopyFileW(program.c_str(), other.c_str(), FALSE) &&
           GetShortPathNameW(other.c_str(), short_other, MAX_PATH) > 0 && _wcsicmp(short_path, short_other) != 0;
+      // A junction, which needs no privilege, leads to the program too, but is not the app's path.
+      const std::wstring link = folder + L" link";
+      const std::wstring linked = link + (shortened ? wcsrchr(short_path, L'\\') : L"");
+      const bool joined = paired && _wsystem((L"mklink /J \"" + link + L"\" \"" + folder + L"\" >nul").c_str()) == 0 &&
+          GetFileAttributesW(linked.c_str()) != INVALID_FILE_ATTRIBUTES;
       bool flagged = true;
       const bool recognised = paired && IsLaunchCommand(LaunchCommand(short_path, false), program, &flagged) && !flagged &&
-          IsLaunchCommand(LaunchCommand(short_path, true), program, &flagged) && flagged;
+          IsLaunchCommand(LaunchCommand(short_path, true), program, &flagged) && flagged &&
+          IsLaunchCommand(LaunchCommand(half_short, false), program);
       const std::wstring quoted = LaunchCommand(short_path, false);
       const bool foreign = paired && (IsLaunchCommand(LaunchCommand(short_other, false), program) ||
           IsLaunchCommand(LaunchCommand(short_other, true), program) || IsLaunchCommand(short_path, program) ||
           IsLaunchCommand(std::wstring(short_path) + L" --hidden", program) || IsLaunchCommand(quoted + L" --minimized", program) ||
           IsLaunchCommand(quoted + L" --hidden --hidden", program) || IsLaunchCommand(quoted + L" --HIDDEN", program) ||
           IsLaunchCommand(quoted + L"--hidden", program) || IsLaunchCommand(quoted + L" ", program) ||
-          IsLaunchCommand(L"\"" + std::wstring(short_path), program));
+          IsLaunchCommand(L"\"" + std::wstring(short_path), program) || IsLaunchCommand(LaunchCommand(half_short + L"\\", false), program) ||
+          IsLaunchCommand(LaunchCommand(linked, false), program) || IsLaunchCommand(LaunchCommand(linked, true), program));
+      RemoveDirectoryW(link.c_str());
       DeleteFileW(other.c_str());
       DeleteFileW(program.c_str());
       RemoveDirectoryW(folder.c_str());
-      Require(paired, "could not make two programs with short paths");
+      Require(paired, "could not make two programs with short paths that differ from the long ones");
+      Require(joined, "could not reach the program through a junction");
       Require(recognised, "launch at login does not know its Run value by the app's short path");
       Require(!foreign, "launch at login takes a short path's Run value that is not its own");
       Require(started, "could not start a program through its short path");
