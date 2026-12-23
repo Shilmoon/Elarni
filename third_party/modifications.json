@@ -619,6 +619,7 @@
         "Vendor/libXray/cmd/elarni-core/dns_guard_test.go",
         "Vendor/libXray/cmd/elarni-core/dns_windows.go",
         "Vendor/libXray/cmd/elarni-core/dns_windows_test.go",
+        "Vendor/libXray/cmd/elarni-core/dns_zone_linux_test.go",
         "Vendor/libXray/cmd/elarni-core/failover.go",
         "Vendor/libXray/cmd/elarni-core/failover_test.go",
         "Vendor/libXray/cmd/elarni-core/fallback_routes.go",

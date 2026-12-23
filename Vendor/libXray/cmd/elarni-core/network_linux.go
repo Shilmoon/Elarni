@@ -639,7 +639,7 @@ func (network linuxNetwork) install(policy *share.WindowsRoutePolicy, dns linuxD
 		defer older.Unlock()
 		script += network.olderElements(older.connections)
 	}
-	if err := nft(script); err != nil {
+	if _, err := network.applyFirewall(script, dns); err != nil {
 		return err
 	}
 	network.forgetDNSFlowsOrWarn(true, dns)
@@ -888,17 +888,56 @@ func (network linuxNetwork) dnsExemptions(script *strings.Builder, chain string,
 		// place of its resolvers, or its state is not known. Marked bootstrap lookups use its
 		// stub, so its upstream requests stay physical, and ordinary applications are intercepted
 		// before reaching it.
-		if account, err := user.Lookup("systemd-resolve"); err == nil {
-			if uid, err := strconv.ParseUint(account.Uid, 10, 32); err == nil {
-				if chain == "dns" {
-					fmt.Fprintf(script, "add rule inet %s %s meta skuid %d udp dport 53 ct mark set %d return\n", name, chain, uid, linuxExemptDNSFlow)
-				}
-				fmt.Fprintf(script, "add rule inet %s %s meta skuid %d return\n", name, chain, uid)
+		if uid, found := linuxResolvedUID(); found {
+			if chain == "dns" {
+				fmt.Fprintf(script, "add rule inet %s %s meta skuid %d udp dport 53 ct mark set %d return\n", name, chain, uid, linuxExemptDNSFlow)
 			}
+			fmt.Fprintf(script, "add rule inet %s %s meta skuid %d return\n", name, chain, uid)
 		}
 		fmt.Fprintf(script, "add rule inet %s %s ip daddr 127.0.0.0/8 ip daddr != { 127.0.0.53, 127.0.0.54 } return\n", name, chain)
 	}
 	fmt.Fprintf(script, "add rule inet %s %s ip6 daddr ::1 return\n", name, chain)
+}
+
+// linuxResolvedUID is the account systemd-resolved runs as.
+var linuxResolvedUID = func() (uint64, bool) {
+	account, err := user.Lookup("systemd-resolve")
+	if err != nil {
+		return 0, false
+	}
+	uid, err := strconv.ParseUint(account.Uid, 10, 32)
+	return uid, err == nil
+}
+
+// linuxDNSZone is the conntrack zone of the lookups that dnsZone names.
+const linuxDNSZone = 0x5256
+
+// dnsZone keeps the lookups the redirect leaves alone for who sends them, the core's own and
+// systemd-resolved's, apart from every other program's. Conntrack holds a lookup's entry for 30
+// seconds and more, and the entry decides the redirect, so in one zone a source port brings its last
+// lookup's path along: an app that got a port the core had just used was not redirected, and
+// dns_guard dropped its lookup (EPERM), and the core's own from a port an app had used went to the
+// tunnel's DNS. Only the lookup is in the zone. Its answer carries no mark, and is found from the
+// default one, so a host firewall that lets in established flows lets it in.
+func (network linuxNetwork) dnsZone(dns linuxDNS) string {
+	chain := "inet " + network.Name + " dns_zone"
+	// Before conntrack looks the packet up.
+	script := "add chain " + chain + " { type filter hook output priority raw; policy accept; }\n" +
+		fmt.Sprintf("add rule %s meta mark %d udp dport 53 ct original zone set %d\n", chain, network.Mark, linuxDNSZone)
+	if uid, found := linuxResolvedUID(); found && !dns.throughResolved {
+		script += fmt.Sprintf("add rule %s meta skuid %d udp dport 53 ct original zone set %d\n", chain, uid, linuxDNSZone)
+	}
+	return script
+}
+
+// applyFirewall runs a script that makes the whole firewall, with dnsZone, and returns what nft
+// said of a failure. A kernel without conntrack zones (CONFIG_NF_CONNTRACK_ZONES) goes without it.
+func (network linuxNetwork) applyFirewall(script string, dns linuxDNS) (string, error) {
+	detail, err := nftWithOutput(script + network.dnsZone(dns))
+	if err != nil && strings.Contains(detail, "not supported") {
+		return nftWithOutput(script)
+	}
+	return detail, err
 }
 
 // firewallMarkers are the comments of the one rule in each chain of a firewall script that marks
@@ -1025,7 +1064,7 @@ func (network linuxNetwork) restoreFirewall(policy *share.WindowsRoutePolicy, dn
 		defer older.Unlock()
 		script += network.olderElements(older.connections)
 	}
-	detail, err := nftWithOutput(script)
+	detail, err := network.applyFirewall(script, dns)
 	if err == nil {
 		// Lookups sent while the table was missing went to the network's resolver.
 		network.forgetDNSFlowsOrWarn(true, dns)

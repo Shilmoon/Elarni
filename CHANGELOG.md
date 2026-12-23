@@ -48,6 +48,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Linux: with the VPN on, a program's name lookup no longer fails now and then with "Operation not permitted" because it
+  got a port that Elarni had just used for a lookup of its own. Elarni's lookup of a server's address no longer goes into
+  the tunnel for the same reason.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - Windows and Linux: after the connection moves to a backup server, a change of routing rules gives that server its own rules
   and geofiles, not those of the server it replaced.
