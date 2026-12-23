@@ -605,8 +605,9 @@ or owns a tunnel through a privileged copy of itself.
   operating system's resolver. Test: `cmd/elarni-core/linux_resolver_test.go`.
 - `cmd/elarni-core/vpn_linux.go`: a root supervisor starts a worker for each tunnel, so the kill
   switch can stay in place between two tunnels or after a lost one. Before a worker ends because the
-  core no longer runs, it sends the core's pending log lines. Test:
-  `cmd/elarni-core/supervisor_linux_test.go`.
+  core no longer runs, it sends the core's pending log lines. Both take SIGPIPE, so a write to an app
+  that is gone fails and the cleanup still runs. Test:
+  `cmd/elarni-core/{supervisor,supervisor_gone}_linux_test.go`.
 - `cmd/elarni-core/helper_linux.go`: `pkexec` starts only a core that root alone can replace: an
   installed package, or the protected copy of this build with its pinned ShadowQUIC client. Test:
   `cmd/elarni-core/helper_linux_test.go`.

@@ -689,6 +689,7 @@
         "Vendor/libXray/cmd/elarni-core/service_windows_test.go",
         "Vendor/libXray/cmd/elarni-core/socket_path.go",
         "Vendor/libXray/cmd/elarni-core/socket_path_test.go",
+        "Vendor/libXray/cmd/elarni-core/supervisor_gone_linux_test.go",
         "Vendor/libXray/cmd/elarni-core/supervisor_linux_test.go",
         "Vendor/libXray/cmd/elarni-core/switch.go",
         "Vendor/libXray/cmd/elarni-core/switch_test.go",
