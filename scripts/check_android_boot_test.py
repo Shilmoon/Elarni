@@ -356,7 +356,7 @@ class EmulatorStartup(unittest.TestCase):
     def at(self, kind, port, attempt=0):
         return [event[2] for event in self.events(kind) if event[1] == port][attempt]
 
-    def check(self, plan, avds=('Elarni_API_36_16K',) * 3, windows=False, waits='3,0.05,0.05', report=None, **fake):
+    def check(self, plan, avds=('Elarni_API_36_16K',) * 3, windows=False, waits='3,0.05,0.05', report=None, disk='0', **fake):
         """Run check-android on fake emulators; return its exit code, output and run time."""
         report_value = str(self.report_dir if report is None else report)
         env = dict(os.environ, FAKE_STATE=str(self.directory / 'state'), FAKE_EMULATOR=plan, ELARNI_CHECK_REPORT=report_value, **fake)
@@ -371,7 +371,8 @@ class EmulatorStartup(unittest.TestCase):
             self.write(self.directory / 'sdk/platform-tools/adb', FAKE_ADB)
             self.write(self.directory / 'sdk/emulator/emulator', FAKE_EMULATOR)
             env.update(ANDROID_HOME=str(self.directory / 'sdk'), ELARNI_ANDROID_WINDOWS_SDK='')
-        command = [sys.executable, str(self.root / 'scripts/check-android'), '--skip-build', '--case', 'ui', '--test-method', 'slowButton', '--startup-waits', waits]
+        command = [sys.executable, str(self.root / 'scripts/check-android'), '--skip-build', '--case', 'ui', '--test-method', 'slowButton', '--startup-waits', waits,
+                   '--emulator-disk-gb', disk]
         for avd in avds:
             command += ['--avd', avd]
         started = time.monotonic()
@@ -420,6 +421,13 @@ class EmulatorStartup(unittest.TestCase):
         launches = [event[2] for event in self.events('launch')]
         self.assertEqual(len(launches), 3, output)
         self.assertLess(max(launches) - min(launches), 0.9, output)
+
+    def test_a_windows_host_without_room_for_the_emulators_starts_none(self):
+        # Drive C: of the PC filled up under three emulators: adb lost two, and the third's app found its files corrupt.
+        code, output, _ = self.check('', windows=True, disk='1000000')
+        self.assertNotEqual(code, 0, output)
+        self.assertRegex(output, r"The Windows host's drive has [\d.]+ GB free, and 3 emulators need 3000000 GB")
+        self.assertEqual(self.events('launch'), [], output)
 
     def test_a_windows_host_starts_each_emulator_after_the_one_before_it_has_booted(self):
         code, output, _ = self.check('', windows=True)
