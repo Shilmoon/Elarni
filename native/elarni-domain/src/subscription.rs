@@ -656,16 +656,13 @@ fn previous_effective_groups(old: &PreviousNode) -> Groups<'_> {
     for (name, choice) in direct {
         choose(&mut groups, name, choice);
     }
-    for _pass in 0..others.len() {
-        let mut changed = false;
-        for &(name, choice) in &others {
-            if !Destinations::with(&old.config, &groups).direct(choice) {
-                changed |= choose(&mut groups, name, choice);
-            }
-        }
-        if !changed {
-            break;
-        }
+    // None of them leads another group to DIRECT, so each is made once at most.
+    let mut to = Destinations::with(&old.config, &groups);
+    while others
+        .iter()
+        .any(|&(name, choice)| !to.direct(choice) && choose(&mut groups, name, choice))
+    {
+        to = Destinations::with(&old.config, &groups);
     }
     groups
 }
