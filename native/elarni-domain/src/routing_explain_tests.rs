@@ -3,7 +3,7 @@
 //! test/routing_rules_editor_test.dart.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -798,6 +798,95 @@ fn overlaps_of_two_ten_thousand_rule_groups_are_fast() {
     );
     // Generous for an unoptimized build on a loaded machine; the release figure is reported.
     assert!(elapsed.as_secs_f64() < 5.0, "{elapsed:?}");
+}
+
+/// Rules that name the same list, in capitals or not, cost about as much as one of them, and each
+/// is told what the one is. On the processor time of one thread, so a busy machine slows both.
+#[test]
+fn a_list_that_many_rules_name_is_compared_once() {
+    let addresses = (0..20_000u32).map(|index| Ipv4Addr::from(index << 9).to_string());
+    let networks = addresses.map(|address| network(&address, 24)).collect();
+    let lists = Lists::new(vec![(
+        ListKind::Networks,
+        "abcdefgh",
+        GeoEntries::networks(networks),
+    )]);
+    let spelled = |count: usize, prefix: &str| -> Vec<String> {
+        let letter = |index: usize, at: usize, letter: char| match index >> at & 1 {
+            0 => letter,
+            _ => letter.to_ascii_uppercase(),
+        };
+        let name = |index| -> String {
+            let letters = "abcdefgh".chars().enumerate();
+            letters.map(|(at, char)| letter(index, at, char)).collect()
+        };
+        (0..count)
+            .map(|index| format!("{prefix}{}", name(index)))
+            .collect()
+    };
+    let compared = |earlier: Vec<String>, later: Vec<String>| {
+        let group = |action, ips| RuleGroup {
+            action,
+            sites: Vec::new(),
+            ips,
+        };
+        let rules = RoutingRules {
+            groups: vec![group(Direct, earlier), group(Proxy, later)],
+            ..RoutingRules::empty()
+        };
+        let started = WorkClock::start();
+        let found = find_overlaps(&rules, &|kind, code| lists.get(kind, code)).unwrap();
+        (started.elapsed(), found)
+    };
+    let one = vec!["0.0.0.0/1".to_owned()];
+    for prefix in ["geoip:", "geoip:!"] {
+        let (once, single) = compared(spelled(1, prefix), one.clone());
+        let (often, found) = compared(spelled(200, prefix), one.clone());
+        assert_eq!(found, single);
+        assert!(often < once * 20, "{prefix}: {often:?} against {once:?}");
+    }
+    let (once, single) = compared(one.clone(), spelled(1, "geoip:"));
+    let (often, found) = compared(one, spelled(200, "geoip:"));
+    assert_eq!(found.len(), 200);
+    assert!(found.iter().all(|(_, overlap)| *overlap == single[0].1));
+    assert!(often < once * 20, "{often:?} against {once:?}");
+}
+
+/// The same for the rules of a policy, which are compared one after the other.
+#[test]
+fn a_list_that_many_policy_rules_name_is_compared_once() {
+    let directory = TempDir::new("one-list");
+    let addresses = (0..20_000u32).map(|index| Ipv4Addr::from(index << 9).to_string());
+    let networks: Vec<Vec<u8>> = addresses.map(|address| cidr(&address, 24)).collect();
+    let networks = directory.write("geoip.dat", &file(&[ip("a", &networks, false)]));
+    for list in ["geoip:a", "geoip:!a"] {
+        let overview = |count: usize| {
+            let mut rules: Vec<Value> = (0..count)
+                .map(|index| {
+                    let kind = ["block", "direct"][index % 2];
+                    json!({"kind": "custom", "id": format!("r{index}"), "domains": [], "ips": [list], "target": {"kind": kind}})
+                })
+                .collect();
+            rules.extend(
+                ["block", "direct", "proxy"]
+                    .map(|action| json!({"kind": "builtin", "action": action})),
+            );
+            let started = WorkClock::start();
+            let (status, reply) = ffi(
+                "routingOverview",
+                json!({
+                    "policyVersion": 1, "profile": r#"{"RouteOrder":"block-direct-proxy"}"#,
+                    "files": {"networks": networks},
+                    "policy": {"version": 1, "rules": rules}
+                }),
+            );
+            assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+            assert_eq!(reply["overlaps"].as_array().unwrap().len(), count - 1);
+            started.elapsed()
+        };
+        let (few, many) = (overview(3), overview(40));
+        assert!(many < few * 8, "{list}: {many:?} against {few:?}");
+    }
 }
 
 #[test]

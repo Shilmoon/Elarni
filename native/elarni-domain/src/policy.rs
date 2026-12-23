@@ -175,7 +175,7 @@ pub enum PolicyGroupStrategy {
 }
 
 /// Repair reason when a fixed target or manual group choice is unavailable (Plan §3.1, §8).
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(remote = "Self", rename_all = "camelCase")]
 pub enum UnavailableReason {
     Missing,

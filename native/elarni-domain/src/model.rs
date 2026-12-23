@@ -701,7 +701,7 @@ fn is_false(value: &bool) -> bool {
 pub(crate) const ROUTE_MODEL_V2_VERSION: u32 = 2;
 
 /// Typed destination of an effective v2 routing rule (Plan §3.2).
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(
     remote = "Self",
     tag = "kind",

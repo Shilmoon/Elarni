@@ -967,17 +967,26 @@ pub fn find_overlaps(rules: &RoutingRules, entries: Lookup) -> Option<Vec<(RuleH
     let mut hits: Vec<RuleHit> = Vec::new();
     let mut sites = SiteCover::default();
     let mut networks = NetworkCover::default();
+    // What earlier groups take of each list, until one adds more.
+    let mut listed: HashMap<ListKey, Option<Overlap>> = HashMap::new();
     for (index, group) in rules.groups.iter().enumerate() {
         let ip_rule = IpRule::new(&group.ips, entries);
         if index > 0 {
-            networks.prepare();
+            if networks.prepare() {
+                listed.clear();
+            }
             for rule in &group.sites {
                 if let Some(overlap) = site_overlap(rule, &sites, entries, &hits) {
                     record(RuleHit::new(group.action, rule), overlap);
                 }
             }
             for entry in &ip_rule.entries {
-                if let Some(overlap) = network_overlap(entry, &networks, &hits) {
+                let overlap = || network_overlap(entry, &networks, &hits);
+                let overlap = match list_key(&[(0, entry)], entry.inverted) {
+                    Some(list) => listed.entry(list).or_insert_with(overlap).clone(),
+                    None => overlap(),
+                };
+                if let Some(overlap) = overlap {
                     record(RuleHit::new(group.action, &entry.text), overlap);
                 }
             }
@@ -1263,14 +1272,41 @@ struct Segment {
 /// touch.
 #[derive(Default)]
 struct NetworkCover {
+    /// What was added since the runs were painted.
     pieces: [Vec<Segment>; 2],
-    segments: Option<[Vec<Segment>; 2]>,
-    joined: Option<[Vec<(u128, u128)>; 2]>,
+    segments: [Vec<Segment>; 2],
+    joined: [Vec<(u128, u128)>; 2],
+    /// The lists added, kept so that no other list takes the place of one.
+    lists: Vec<Arc<GeoEntries>>,
+    added: HashSet<ListKey>,
+}
+
+/// The lists that one entry, or a set of inverted entries, is made of: whether they are inverted, and
+/// where each is kept.
+type ListKey = (bool, Vec<*const GeoEntries>);
+
+/// None when one of [set] is not a list that is read.
+fn list_key(set: &[(usize, &IpEntry)], inverted: bool) -> Option<ListKey> {
+    let lists = set.iter().map(|(_, entry)| entry.list.as_ref());
+    let mut lists: Vec<_> = lists
+        .map(|list| list.map(Arc::as_ptr))
+        .collect::<Option<_>>()?;
+    lists.sort_unstable();
+    lists.dedup();
+    Some((inverted, lists))
 }
 
 fn inverted_set_ranges(set: &[(usize, &IpEntry)], v6: bool) -> Vec<(u128, u128)> {
+    let mut lists = HashSet::new();
+    let mut first_named = |entry: &IpEntry| {
+        let list = entry.list.as_ref().map(Arc::as_ptr);
+        list.is_none_or(|list| lists.insert(list))
+    };
     let held = merge_ranges(
-        set.iter().flat_map(|(_, entry)| entry.ranges(v6)).collect(),
+        set.iter()
+            .filter(|(_, entry)| first_named(entry))
+            .flat_map(|(_, entry)| entry.ranges(v6))
+            .collect(),
         v6,
     );
     if held.is_empty() {
@@ -1301,6 +1337,9 @@ impl NetworkCover {
             if entry.inverted {
                 continue;
             }
+            if self.has(&[(index, entry)], false) {
+                continue;
+            }
             for v6 in [false, true] {
                 for (first, last) in entry.ranges(v6) {
                     self.pieces[usize::from(v6)].push(Segment {
@@ -1315,7 +1354,8 @@ impl NetworkCover {
         // of; one the check cannot see proves nothing.
         for list in [false, true] {
             let set = rule.set(list, true);
-            if set.is_empty() || !set.iter().all(|(_, entry)| entry.known()) {
+            if set.is_empty() || !set.iter().all(|(_, entry)| entry.known()) || self.has(&set, true)
+            {
                 continue;
             }
             let by = ranks[set[0].0];
@@ -1326,43 +1366,48 @@ impl NetworkCover {
                 }
             }
         }
-        self.segments = None;
-        self.joined = None;
     }
 
-    /// Paints and joins what was added since the last call.
-    fn prepare(&mut self) {
-        if self.segments.is_none() {
-            self.segments = Some([false, true].map(|v6| paint(&self.pieces[usize::from(v6)], v6)));
-            self.joined = None;
+    /// Whether the lists of [set] were added before, and so take nothing more; they count as added
+    /// from here on.
+    fn has(&mut self, set: &[(usize, &IpEntry)], inverted: bool) -> bool {
+        let Some(key) = list_key(set, inverted) else {
+            return false;
+        };
+        let new = self.added.insert(key);
+        if new {
+            (self.lists).extend(set.iter().filter_map(|(_, entry)| entry.list.clone()));
         }
-        if self.joined.is_none() {
-            let segments = self.segments.as_ref().expect("painted above");
-            self.joined = Some([false, true].map(|v6| {
-                merge_ranges(
-                    segments[usize::from(v6)]
-                        .iter()
-                        .map(|segment| (segment.first, segment.last))
-                        .collect(),
-                    v6,
-                )
-            }));
+        !new
+    }
+
+    /// Paints and joins what was added since the last call; whether there was any.
+    fn prepare(&mut self) -> bool {
+        let changed = self.pieces.iter().any(|pieces| !pieces.is_empty());
+        for v6 in [false, true] {
+            let family = usize::from(v6);
+            if self.pieces[family].is_empty() {
+                continue;
+            }
+            // The runs painted before rank lower, and are all that is left of what they come from.
+            let mut pieces = std::mem::take(&mut self.pieces[family]);
+            pieces.append(&mut self.segments[family]);
+            let segments = paint(pieces, v6);
+            let runs = segments.iter().map(|run| (run.first, run.last)).collect();
+            self.joined[family] = merge_ranges(runs, v6);
+            self.segments[family] = segments;
         }
+        changed
     }
 
     fn segments(&self, v6: bool) -> &[Segment] {
-        self.segments
-            .as_ref()
-            .map_or(&[], |segments| &segments[usize::from(v6)])
+        &self.segments[usize::from(v6)]
     }
 
     /// Whether earlier rules take every address from [first] to [last]; and the places of the
     /// runs that take some of them.
     fn find(&self, first: u128, last: u128, v6: bool) -> (bool, usize, usize) {
-        let joined = self
-            .joined
-            .as_ref()
-            .map_or(&[][..], |joined| &joined[usize::from(v6)]);
+        let joined = &self.joined[usize::from(v6)];
         let segments = self.segments(v6);
         // The last joined run that starts at or before first.
         let at = joined.partition_point(|run| run.0 <= first);
@@ -1374,10 +1419,9 @@ impl NetworkCover {
     }
 }
 
-/// [pieces] as runs that do not overlap, each address with the piece of the lowest order that
+/// Pieces as runs that do not overlap, each address with the piece of the lowest order that
 /// holds it, and runs of one piece that touch joined.
-fn paint(pieces: &[Segment], v6: bool) -> Vec<Segment> {
-    let mut sorted = pieces.to_vec();
+fn paint(mut sorted: Vec<Segment>, v6: bool) -> Vec<Segment> {
     sorted.sort_by_key(|piece| piece.first);
     // Pieces by order, the lowest on top.
     let mut open: BinaryHeap<Reverse<(usize, u128)>> = BinaryHeap::new();
@@ -4922,6 +4966,10 @@ fn find_overlaps_v2(
     let mut exact_seen: HashMap<(RuleField, String), usize> = HashMap::new();
     let mut sites = SiteCover::default();
     let mut networks = NetworkCover::default();
+    // What earlier rules take of each list or set of inverted lists, and whether one of them has
+    // another target than the rule, until a rule adds more.
+    let mut listed: HashMap<(ListKey, EffectiveTarget), (Option<RawOverlap>, bool)> =
+        HashMap::new();
 
     for rule in &prepared.route_model.rules {
         for text in rule.domains.iter().chain(&rule.ips) {
@@ -4952,7 +5000,9 @@ fn find_overlaps_v2(
             Some(keys.into())
         };
         if !hits.is_empty() {
-            networks.prepare();
+            if networks.prepare() {
+                listed.clear();
+            }
             let inverted_cidr_overlap = if !inverted_cidr_set.is_empty() && inverted_cidr_known {
                 let mut diff = false;
                 let raw = inverted_set_overlap_raw(&inverted_cidr_set, &networks, |by| {
@@ -4964,14 +5014,18 @@ fn find_overlaps_v2(
             } else {
                 None
             };
-            let inverted_list_overlap = if !inverted_list_set.is_empty() && inverted_list_known {
-                let mut diff = false;
-                let raw = inverted_set_overlap_raw(&inverted_list_set, &networks, |by| {
-                    if hits[by].target != rule.target {
-                        diff = true;
-                    }
-                });
-                Some((raw, diff))
+            let inverted_list_overlap = if !inverted_list_set.is_empty()
+                && let Some(lists) = list_key(&inverted_list_set, true)
+            {
+                let overlap = || {
+                    let mut diff = false;
+                    let raw = inverted_set_overlap_raw(&inverted_list_set, &networks, |by| {
+                        diff |= hits[by].target != rule.target;
+                    });
+                    (raw, diff)
+                };
+                let found = listed.entry((lists, rule.target)).or_insert_with(overlap);
+                Some(found.clone())
             } else {
                 None
             };
@@ -5023,11 +5077,20 @@ fn find_overlaps_v2(
                         (known, keys, None)
                     }
                 } else {
-                    let raw = network_overlap_raw(entry, &networks, |by| {
-                        if hits[by].target != rule.target {
-                            any_different = true;
-                        }
-                    });
+                    let overlap = || {
+                        let mut diff = false;
+                        let raw = network_overlap_raw(entry, &networks, |by| {
+                            diff |= hits[by].target != rule.target;
+                        });
+                        (raw, diff)
+                    };
+                    let (raw, diff) = match list_key(&[(0, entry)], false) {
+                        Some(list) => (listed.entry((list, rule.target)))
+                            .or_insert_with(overlap)
+                            .clone(),
+                        None => overlap(),
+                    };
+                    any_different = diff;
                     (entry.known(), None, raw)
                 };
                 if let Some(view) = build_overlap_view_v2(

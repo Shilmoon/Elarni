@@ -84,6 +84,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Routing on Mac and iPhone: when a provider turns its routing off and later on again, the profile turns on again. It stayed off.
 - Go 1.27.5 and golang.org/x/net 0.64.0 fix six published vulnerabilities in the core (GO-2026-7037, GO-2026-7038, GO-2026-7039, GO-2026-7049, GO-2026-7051, GO-2026-7052).
 - For contributors: Windows and Linux builds use the Go, Rust and Dart now on `PATH`. A build folder made before a toolchain update kept the old ones, and an old Go could download the pinned version again, which failed a build when the download broke off.
+- All platforms: the routing overview no longer fills the memory when many rules name the same large network list, and a site list whose entries each have their own attributes no longer takes seconds to open.
 
 ## 0.7.1 - 2026-12-16
 
