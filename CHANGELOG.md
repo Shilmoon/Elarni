@@ -67,6 +67,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   leaves is lifted by the next Disconnect, and by a quit where that needs no approval.
 - Windows and Linux: a quit while a connection takes long to start lifts the kill switch instead of leaving the computer
   without internet, and a Disconnect then lifts it without a second approval.
+- Linux: a quit while a settings change hangs lifts the kill switch, and with the kill switch off an app that dies leaves
+  no DNS or firewall rules behind. The tunnel's helper ended before its cleanup when it wrote to the closed app.
+- Linux: `elarni-cli daemon` no longer ends without its cleanup when the program that read its log is gone.
 - Windows and Linux: Disconnect or a quit while a settings change turns the kill switch on no longer leaves the block in
   place, and a change that fails goes back to the old tunnel past the kill switch of the new one.
 - Windows and Linux: a server check without a clear result, such as an error page from the check address, is repeated after

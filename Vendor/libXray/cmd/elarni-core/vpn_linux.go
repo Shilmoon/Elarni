@@ -902,6 +902,8 @@ type linuxTunnelHost struct {
 	cleanup func(linuxNetwork) error
 	forget  func(linuxNetwork)
 	worker  func(events func(linuxReply)) (*linuxChild, error)
+	// quitWait bounds the wait for the end of the input after a write that found no reader.
+	quitWait time.Duration
 }
 
 // linuxSupervisor serves one app session for uid, the account that started it, through core, the
@@ -961,8 +963,14 @@ func linuxSupervisor(ctx context.Context, input io.Reader, output io.Writer, uid
 		worker: func(events func(linuxReply)) (*linuxChild, error) {
 			return startLinuxChild(exec.Command(executable, "--linux-worker"), events)
 		},
+		quitWait: time.Second,
 	})
 }
+
+// outliveReader makes a write to an app, or to a supervisor, that is gone return an error. Go otherwise ends a
+// process whose write to file descriptor 1 or 2 finds no reader, by SIGPIPE and without its deferred cleanup: the
+// firewall stayed. The signal is taken, not ignored: the programs started from here would inherit that.
+func outliveReader() { signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE) }
 
 // linuxPauseWait bounds the worker's answer to a pause: a tick that is checking and putting back
 // its firewall takes at most two nft runs of 5 seconds.
@@ -972,7 +980,29 @@ const linuxPauseWait = 10 * time.Second
 // to start or ends by itself is reported and this root process waits for the next
 // connect, which then needs no new consent. It exits on a stop it cannot clean up,
 // on a protocol violation and when its owner goes.
-func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, closed <-chan struct{}, send func(linuxReply) error, owner int, host linuxTunnelHost) (code int) {
+func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, inputEnd <-chan struct{}, write func(linuxReply) error, owner int, host linuxTunnelHost) (code int) {
+	outliveReader()
+	// The owner is gone at the end of its input or with the first write that fails: an event's too, and one while a
+	// start or a switch runs.
+	owned, gone := context.WithCancel(ctx)
+	defer gone()
+	go func() {
+		select {
+		case <-inputEnd:
+			gone()
+		case <-owned.Done():
+		}
+	}()
+	closed := owned.Done()
+	var unheard atomic.Bool
+	send := func(reply linuxReply) error {
+		err := write(reply)
+		if err != nil {
+			unheard.Store(true)
+			gone()
+		}
+		return err
+	}
 	var worker *linuxChild
 	var network linuxNetwork
 	var previous linuxNetwork
@@ -1060,12 +1090,27 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 		}
 	}
 	defer func() {
-		// A quit's stop can still be unread behind the closed input, which ended a start or a switch.
-		select {
-		case next := <-commands:
+		// A quit's stop can still be unread behind the closed input, which ended a start or a switch. A write that
+		// failed can also be ahead of the input's reader, which queues that stop before it shows the end.
+		unread := func(next linuxCommand) {
 			if next.Action == "stop" && next.Release && !next.Hold {
 				block = false
 			}
+		}
+		limit := time.After(host.quitWait)
+		for waiting := unheard.Load(); waiting; {
+			select {
+			case next := <-commands:
+				unread(next)
+			case <-inputEnd:
+				waiting = false
+			case <-limit:
+				waiting = false
+			}
+		}
+		select {
+		case next := <-commands:
+			unread(next)
 		default:
 		}
 		if ended() != nil {
@@ -1399,6 +1444,7 @@ func reloadLinuxTunnel(running *linuxCommand, next linuxCommand) (*xray.PolicyGr
 }
 
 func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code int) {
+	outliveReader()
 	commands, closed := linuxCommands(ctx, input)
 	var command linuxCommand
 	select {

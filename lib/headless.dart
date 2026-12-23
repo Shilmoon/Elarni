@@ -1224,6 +1224,8 @@ Future<void> serveHeadless(
   void Function(String line)? log,
 }) async {
   final void Function(String line) write = log ?? stderr.writeln;
+  // A log nobody reads any more must not end the daemon before its cleanup.
+  if (log == null) unawaited(stderr.done.catchError((Object _) {}));
   Process? sleep;
   HeadlessServer? server;
   final done = Completer<void>();
@@ -1277,6 +1279,18 @@ Future<void> serveHeadless(
     }
     await server?.close();
   }
+}
+
+/// Ends the daemon's process after its last lines: a reply timer left by an
+/// interrupted request must not hold the service for minutes.
+Future<void> exitHeadless(int code) async {
+  // The flush of a log without a reader never completes, or fails if it is the first to find out.
+  void unread(Object _) {}
+  await Future.any([
+    stderr.flush().catchError(unread),
+    stderr.done.catchError(unread),
+  ]);
+  exit(code);
 }
 
 Future<void> runHeadless({

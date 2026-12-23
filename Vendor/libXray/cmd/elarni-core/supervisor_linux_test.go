@@ -206,7 +206,7 @@ func linuxWorkerFixture(mode string) *exec.Cmd {
 
 // linuxSupervisorFixture runs superviseLinuxTunnels on a host that reserves the networks
 // rv000000000001, rv000000000002, ..., starts workers in the given modes and records its calls.
-// A test may replace the host's functions before start.
+// A test may replace the host's functions and send before start.
 type linuxSupervisorFixture struct {
 	t        *testing.T
 	host     linuxTunnelHost
@@ -219,6 +219,7 @@ type linuxSupervisorFixture struct {
 	commands chan linuxCommand
 	closed   chan struct{}
 	replies  chan linuxReply
+	send     func(linuxReply) error // to replies
 	done     chan int
 }
 
@@ -226,9 +227,11 @@ func newLinuxSupervisorFixture(t *testing.T, modes ...string) *linuxSupervisorFi
 	f := &linuxSupervisorFixture{t: t, lock: filepath.Join(t.TempDir(), "vpn.lock"), workers: make(chan *linuxChild, len(modes)),
 		recorded: map[string]bool{}, commands: make(chan linuxCommand), closed: make(chan struct{}),
 		replies: make(chan linuxReply, 4), done: make(chan int, 1)}
+	f.send = func(reply linuxReply) error { f.replies <- reply; return nil }
 	reserved := 0
 	f.host = linuxTunnelHost{
-		lock: func() (*os.File, error) { return acquireLinuxVPNLock(f.lock) },
+		quitWait: time.Minute, // longer than exit waits
+		lock:     func() (*os.File, error) { return acquireLinuxVPNLock(f.lock) },
 		reserve: func() (linuxNetwork, error) {
 			reserved++
 			network := linuxNetwork{Name: fmt.Sprintf("rv%012d", reserved), Table: 12000 + reserved, Priority: 12000 + reserved, Mark: 0x52560000 | uint32(12000+reserved), DNSPort: 5353}
@@ -271,7 +274,7 @@ func (f *linuxSupervisorFixture) start(ctx context.Context) {
 	})
 	go func() {
 		defer close(ended)
-		f.done <- superviseLinuxTunnels(ctx, f.commands, f.closed, func(reply linuxReply) error { f.replies <- reply; return nil }, os.Getuid(), f.host)
+		f.done <- superviseLinuxTunnels(ctx, f.commands, f.closed, f.send, os.Getuid(), f.host)
 	}()
 }
 
