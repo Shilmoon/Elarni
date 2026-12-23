@@ -115,14 +115,15 @@ def check(app, name, daemon, end, quits=True):
         assert window, f'{name}: no window of {app}'
         started = time.monotonic()
         end(terminal, window)
-        # Windows itself gives a program 5 s here.
-        running = kernel.WaitForSingleObject(process, 5000) != 0
+        # Windows itself gives a program 5 s, from its first word on.
+        running = kernel.WaitForSingleObject(process, max(0, int(5000 - 1000 * (time.monotonic() - started)))) != 0
+        took = time.monotonic() - started
         code = wintypes.DWORD()
         kernel.GetExitCodeProcess(process, byref(code))
         if running:
             kernel.TerminateProcess(process, 1)
-        result = 'runs on' if running else f'exit code {code.value:#x} after {time.monotonic() - started:.1f} s'
-        passed = not running and code.value == 0 if quits else running
+        result = 'runs on' if running else f'exit code {code.value:#x} after {took:.1f} s'
+        passed = not running and took <= 5 and code.value == 0 if quits else running
         print(f"{'PASS' if passed else 'FAIL'} {name}: {result}", flush=True)
         terminal.close()
         return passed
