@@ -23,7 +23,8 @@ import (
 // The supervisor as pkexec or the VPN service starts it, for the tests below: a process whose replies go out on
 // file descriptor 1. It writes its host calls to descriptor 3, and each cleanup writes a line to stderr, as a log
 // line would. When ELARNI_LINUX_SUPERVISOR_FIXTURE is "events", it writes one of the tunnel's events between the end
-// of its input and what follows, and one more inside the first cleanup.
+// of its input and what follows, and one more inside the first cleanup. In the mode "late", a stop of the system waits
+// only a moment for the owner's.
 func TestLinuxSupervisorProcess(t *testing.T) {
 	mode := os.Getenv("ELARNI_LINUX_SUPERVISOR_FIXTURE")
 	if mode == "" {
@@ -31,6 +32,9 @@ func TestLinuxSupervisorProcess(t *testing.T) {
 	}
 	calls := os.NewFile(3, "calls")
 	syscall.CloseOnExec(3)
+	if mode == "late" {
+		linuxStopWait = 100 * time.Millisecond
+	}
 	var writes atomic.Int64
 	event := func() {
 		for before := writes.Load(); mode == "events" && writes.Load() == before; {
@@ -183,41 +187,117 @@ func TestLinuxSupervisorCleansUpForAGoneApp(t *testing.T) {
 	}
 }
 
-// Regression: Ctrl+C in the terminal of a daemon, or that terminal's end, ended the helper before the daemon could
-// ask it to lift the kill switch: the machine stayed without a network.
-func TestLinuxSupervisorOutlivesTheTerminal(t *testing.T) {
-	supervisor, input, output, calls, _ := goneApp(t, "TestLinuxSupervisorProcess", "run")
-	request := vpnRequest{Config: linuxConfigFixture, RoutePolicy: &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}, BlockWithoutVPN: true}}
-	ask := func(command linuxCommand) {
-		t.Helper()
-		if err := linuxWriteCommand(input, command); err != nil {
-			t.Fatal(err)
-		}
-		for reply := (linuxReply{}); !reply.Ready; {
-			if err := linuxReadFrame(output, &reply); err != nil {
-				t.Fatal(command.Action, err)
+// Regression: Ctrl+C in the terminal of a daemon, that terminal's end, and the SIGTERM of a service manager, a logout or
+// a shutdown ended the helper before the daemon could ask it to lift the kill switch: the machine stayed without a
+// network. A daemon that never asks is a lost one: the helper ends all the same, and the kill switch stays.
+func TestLinuxSupervisorWaitsForItsDaemonsStop(t *testing.T) {
+	for name, test := range map[string]struct {
+		mode  string // of the fixture
+		sent  []syscall.Signal
+		asks  bool
+		calls string
+	}{
+		"terminal":           {"run", []syscall.Signal{syscall.SIGINT, syscall.SIGHUP}, true, "cleanup rv000000000001 cleanup rv000000000001 forget rv000000000001"},
+		"service or logout":  {"run", []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP}, true, "cleanup rv000000000001 cleanup rv000000000001 forget rv000000000001"},
+		"daemon never comes": {"late", []syscall.Signal{syscall.SIGTERM}, false, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			supervisor, input, output, calls, _ := goneApp(t, "TestLinuxSupervisorProcess", test.mode)
+			request := vpnRequest{Config: linuxConfigFixture, RoutePolicy: &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}, BlockWithoutVPN: true}}
+			ask := func(command linuxCommand) {
+				t.Helper()
+				if err := linuxWriteCommand(input, command); err != nil {
+					t.Fatal(err)
+				}
+				for reply := (linuxReply{}); !reply.Ready; {
+					if err := linuxReadFrame(output, &reply); err != nil {
+						t.Fatal(command.Action, err)
+					}
+				}
 			}
+			ask(linuxCommand{Action: "start", Request: request})
+			for _, sent := range test.sent {
+				if err := syscall.Kill(-supervisor.Process.Pid, sent); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.asks {
+				ask(linuxCommand{Action: "reload", Request: request})
+				if err := linuxWriteCommand(input, linuxCommand{Action: "stop", Release: true}); err != nil {
+					t.Fatal(err)
+				}
+				input.Close()
+			}
+			called, err := io.ReadAll(calls)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _ = supervisor.Wait(); !supervisor.ProcessState.Exited() {
+				t.Errorf("the supervisor ended by %v", supervisor.ProcessState)
+			}
+			if got := strings.Join(strings.Fields(string(called)), " "); got != test.calls {
+				t.Errorf("host calls %q, want %q", got, test.calls)
+			}
+		})
+	}
+}
+
+// The core with a tunnel waits for its daemon's stop as its helper does; one without a tunnel, or whose tunnel is
+// stopped, ends with the signal.
+func TestLinuxCoreOutlivesAStopOnlyWithATunnel(t *testing.T) {
+	if step := os.Getenv("ELARNI_LINUX_STOP_FIXTURE"); step != "" {
+		if step != "no tunnel" {
+			linuxBroker.giveBack = outliveStop(func() { os.Exit(1) })
 		}
-	}
-	ask(linuxCommand{Action: "start", Request: request})
-	for _, sent := range []syscall.Signal{syscall.SIGINT, syscall.SIGHUP} {
-		if err := syscall.Kill(-supervisor.Process.Pid, sent); err != nil {
-			t.Fatal(err)
+		if step == "stopped tunnel" {
+			_ = platformStop()
 		}
+		if step == "late daemon" {
+			linuxStopWait = 100 * time.Millisecond
+		}
+		fmt.Println("up")
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		fmt.Println("input ended")
+		os.Exit(0)
 	}
-	ask(linuxCommand{Action: "reload", Request: request})
-	if err := linuxWriteCommand(input, linuxCommand{Action: "stop", Release: true}); err != nil {
-		t.Fatal(err)
-	}
-	input.Close()
-	called, err := io.ReadAll(calls)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = supervisor.Wait()
-	const cleaned = "cleanup rv000000000001 cleanup rv000000000001 forget rv000000000001"
-	if got := strings.Join(strings.Fields(string(called)), " "); got != cleaned {
-		t.Errorf("host calls %q, want %q", got, cleaned)
+	for step, want := range map[string]string{
+		"no tunnel":      "up, signal: terminated",
+		"stopped tunnel": "up, signal: terminated",
+		"tunnel":         "up input ended, exit status 0",
+		"late daemon":    "up, exit status 1",
+	} {
+		t.Run(step, func(t *testing.T) {
+			core := exec.Command(os.Args[0], "-test.run=^TestLinuxCoreOutlivesAStopOnlyWithATunnel$")
+			core.Env = append(os.Environ(), "ELARNI_LINUX_STOP_FIXTURE="+step)
+			input, err := core.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			output, err := core.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := core.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer core.Process.Kill()
+			lines := bufio.NewScanner(output)
+			lines.Scan()
+			said := lines.Text()
+			if err := core.Process.Signal(syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+			if step == "tunnel" {
+				input.Close()
+			}
+			for lines.Scan() {
+				said += " " + lines.Text()
+			}
+			_ = core.Wait()
+			if got := said + ", " + core.ProcessState.String(); got != want {
+				t.Errorf("%q, want %q", got, want)
+			}
+		})
 	}
 }
 

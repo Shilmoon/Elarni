@@ -800,6 +800,8 @@ func platformMain() (bool, int) {
 		}
 		return true, 0
 	}
+	// At a logoff Windows ends this helper after the app (windows/runner/main.cpp), whose disconnect needs it.
+	_, _, _ = windows.NewLazySystemDLL("kernel32.dll").NewProc("SetProcessShutdownParameters").Call(0x1ff, 0)
 	if len(os.Args) < 2 || os.Args[1] != "--vpn-child" {
 		return false, 0
 	}

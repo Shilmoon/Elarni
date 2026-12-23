@@ -15,6 +15,8 @@ import 'package:elarni/main.dart'
         defaultBeforeQuitTimeout,
         defaultQuitDesktopTimeout,
         quitDesktop,
+        quitOnSignal,
+        runnerEnd,
         showWindowForQuit;
 import 'package:elarni/system_proxy.dart';
 
@@ -90,6 +92,50 @@ void main() {
       expect(response, AppExitResponse.exit);
     },
   );
+
+  test(
+    'a signal quits once: the later ones do not cut the disconnect short',
+    () async {
+      final ctrlC = StreamController<int>(), hangup = StreamController<int>();
+      final closed = Completer<void>();
+      final calls = <String>[];
+      quitOnSignal([ctrlC.stream, hangup.stream], () async {
+        await quitDesktop(() async => calls.add('release'), () {
+          calls.add('close');
+          return closed.future;
+        });
+        calls.add('exit');
+      });
+      await pumpEventQueue();
+      expect(calls, isEmpty);
+      hangup.add(1);
+      await pumpEventQueue();
+      expect(calls, ['release', 'close']);
+      hangup.add(1);
+      ctrlC.add(2);
+      await pumpEventQueue();
+      expect(calls, ['release', 'close']);
+      expect(hangup.hasListener && ctrlC.hasListener, isTrue);
+      closed.complete();
+      await pumpEventQueue();
+      expect(calls, ['release', 'close', 'exit']);
+    },
+  );
+
+  test('the Windows runner ends the app without a question', () async {
+    var quits = 0;
+    quitOnSignal([runnerEnd()], () async => quits++);
+    Future<void> end() => messenger.handlePlatformMessage(
+      'com.elarni/session',
+      const StandardMethodCodec().encodeMethodCall(const MethodCall('end')),
+      (_) {},
+    );
+    // A logoff can follow the closed console.
+    await end();
+    await end();
+    await pumpEventQueue();
+    expect(quits, 1);
+  });
 
   test('a disconnect that fails still lets the app exit', () async {
     final calls = <String>[];

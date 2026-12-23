@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""End the built Windows app as its terminal and a logoff do: it must quit normally, which lifts the kill switch.
+
+Needs no tunnel, network or elevation. Like every start of a build, it takes over the user's profile links.
+"""
+import ctypes
+from ctypes import byref, sizeof, wintypes
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+CTRL_BREAK, WM_QUERYENDSESSION, WM_ENDSESSION, ENDSESSION_LOGOFF = 1, 0x11, 0x16, 0x80000000
+if sys.platform != 'win32':
+    raise SystemExit('Run this check on Windows.')
+import msvcrt  # noqa: E402
+kernel, user = ctypes.WinDLL('kernel32', use_last_error=True), ctypes.WinDLL('user32', use_last_error=True)
+kernel.OpenProcess.restype = user.FindWindowExW.restype = wintypes.HANDLE
+user.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+user.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM, wintypes.UINT,
+                                     wintypes.UINT, ctypes.c_void_p]
+
+
+class StartupInfoEx(ctypes.Structure):
+    _fields_ = [('size', wintypes.DWORD), ('names', wintypes.LPWSTR * 3), ('place', wintypes.DWORD * 7),
+                ('flags', wintypes.DWORD), ('show', wintypes.WORD * 2), ('handles', ctypes.c_void_p * 4),
+                ('attributes', ctypes.c_void_p)]
+
+
+def call(function, *arguments):
+    if not function(*arguments):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def send_break(shell):
+    """Ctrl+Break reaches the programs of the console its sender is attached to."""
+    kernel.FreeConsole()
+    call(kernel.AttachConsole, wintypes.DWORD(shell))
+    ignore = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)(lambda _: True)
+    call(kernel.SetConsoleCtrlHandler, ignore, True)
+    call(kernel.GenerateConsoleCtrlEvent, CTRL_BREAK, 0)
+    time.sleep(.3)
+
+
+class Terminal:
+    """A shell in a pseudoconsole, as in a tab of Windows Terminal, that has started the app."""
+
+    def __init__(self, app, environment):
+        (theirs, self.input), (output, ours) = os.pipe(), os.pipe()
+        self.console = ctypes.c_void_p()
+        columns, rows = 120, 40
+        status = kernel.CreatePseudoConsole(wintypes.DWORD(rows << 16 | columns), wintypes.HANDLE(msvcrt.get_osfhandle(theirs)),
+                                            wintypes.HANDLE(msvcrt.get_osfhandle(ours)), 0, byref(self.console))
+        assert status == 0, f'CreatePseudoConsole failed: {status & 0xffffffff:#x}'
+        self.said = b''
+        threading.Thread(target=self.read, args=(output,), daemon=True).start()
+        size = ctypes.c_size_t()
+        kernel.InitializeProcThreadAttributeList(None, 1, 0, byref(size))
+        attributes = ctypes.create_string_buffer(size.value)
+        call(kernel.InitializeProcThreadAttributeList, attributes, 1, 0, byref(size))
+        pseudoconsole = ctypes.c_size_t(0x20016)
+        call(kernel.UpdateProcThreadAttribute, attributes, 0, pseudoconsole, self.console,
+             ctypes.c_size_t(sizeof(self.console)), None, None)
+        startup = StartupInfoEx(size=sizeof(StartupInfoEx), attributes=ctypes.addressof(attributes))
+        startup.flags = 0x100  # STARTF_USESTDHANDLES with none: the shell must not get this check's own output
+        block = ctypes.create_unicode_buffer(''.join(f'{name}={value}\0' for name, value in environment.items()) + '\0')
+        information = (ctypes.c_uint64 * 3)()  # two handles, then the ids of the process and of its thread
+        extended_startup, unicode_environment = 0x80000, 0x400
+        call(kernel.CreateProcessW, None, ctypes.create_unicode_buffer(f'cmd.exe /q /k "{app}"'), None, None, False,
+             extended_startup | unicode_environment, block, None, byref(startup), byref(information))
+        self.shell = information[2] & 0xffffffff
+
+    def read(self, output):
+        while data := os.read(output, 4096):
+            self.said += data
+
+    def close(self):
+        # It returns only when every program has left the console, and frees it.
+        if self.console:
+            threading.Thread(target=kernel.ClosePseudoConsole, args=(self.console,), daemon=True).start()
+        self.console = None
+
+
+def find_window(app):
+    """The window of this build, not that of an installed Elarni, and its process."""
+    window = None
+    while window := user.FindWindowExW(None, window, 'FLUTTER_RUNNER_WIN32_WINDOW', 'Elarni'):
+        pid, path, size = wintypes.DWORD(), ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
+        user.GetWindowThreadProcessId(wintypes.HWND(window), byref(pid))
+        synchronize_and_query = 0x100000 | 0x1000
+        process = wintypes.HANDLE(kernel.OpenProcess(synchronize_and_query | 1, False, pid))
+        if kernel.QueryFullProcessImageNameW(process, 0, path, byref(size)) and os.path.samefile(path.value, app):
+            return window, process
+        kernel.CloseHandle(process)
+    return None, None
+
+
+def check(app, name, daemon, end, quits=True):
+    with tempfile.TemporaryDirectory(prefix='elarni-console-', ignore_cleanup_errors=True) as folder:
+        control = Path(folder, 'control/endpoint.json')
+        environment = {**os.environ, 'LOCALAPPDATA': folder, 'APPDATA': folder, 'ELARNI_CONTROL_SOCKET': str(control)}
+        environment.pop('ELARNI_HEADLESS', None)
+        if daemon:
+            environment['ELARNI_HEADLESS'] = '1'
+        terminal = Terminal(app, environment)
+        deadline = time.monotonic() + 60
+        while not control.exists():
+            assert time.monotonic() < deadline, f'{name}: the app did not start: {terminal.said!r}'
+            time.sleep(.1)
+        time.sleep(1)
+        window, process = find_window(app)
+        assert window, f'{name}: no window of {app}'
+        started = time.monotonic()
+        end(terminal, window)
+        # Windows itself gives a program 5 s here.
+        running = kernel.WaitForSingleObject(process, 5000) != 0
+        code = wintypes.DWORD()
+        kernel.GetExitCodeProcess(process, byref(code))
+        if running:
+            kernel.TerminateProcess(process, 1)
+        result = 'runs on' if running else f'exit code {code.value:#x} after {time.monotonic() - started:.1f} s'
+        passed = not running and code.value == 0 if quits else running
+        print(f"{'PASS' if passed else 'FAIL'} {name}: {result}", flush=True)
+        terminal.close()
+        return passed
+
+
+def end_session(_, window):
+    answer = ctypes.c_size_t()
+    abort_if_hung = 2
+    for message, ends in ((WM_QUERYENDSESSION, 0), (WM_ENDSESSION, 1)):
+        user.SendMessageTimeoutW(window, message, ends, ENDSESSION_LOGOFF, abort_if_hung, 5000, byref(answer))
+
+
+def main():
+    if sys.argv[1:2] == ['--break']:
+        return send_break(int(sys.argv[2]))
+    from check_report import record_check
+    root = Path(__file__).resolve().parent.parent
+    record_check(root)
+    app = Path(sys.argv[1] if len(sys.argv) > 1 else root / 'build/windows/x64/runner/Release/elarni.exe').resolve()
+
+    def press_break(terminal, _):
+        subprocess.run([sys.executable, __file__, '--break', str(terminal.shell)], check=True, timeout=20)
+
+    results = [
+        check(app, 'daemon, Ctrl+Break', True, press_break),
+        check(app, 'daemon, closed console', True, lambda terminal, _: terminal.close()),
+        check(app, 'daemon, logoff', True, end_session),
+        check(app, 'window, logoff', False, end_session),
+        check(app, 'window, closed console', False, lambda terminal, _: terminal.close(), quits=False),
+    ]
+    return 0 if all(results) else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
