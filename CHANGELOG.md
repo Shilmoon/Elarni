@@ -48,6 +48,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- iPhone, iPad, Mac: with the kill switch Off or Standard, other apps' connections to the VPN server's own address now go
+  through the tunnel instead of beside it.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - Windows and Linux: after the connection moves to a backup server, a change of routing rules gives that server its own rules
   and geofiles, not those of the server it replaced.

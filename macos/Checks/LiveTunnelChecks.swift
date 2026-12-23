@@ -520,21 +520,23 @@ struct LiveTunnelChecks {
                                     inboundCredentials: nil, attempt: attempt)
     }
     var start = try await prepare(["127.0.0.2"])
-    try require(start.failover?.reserve.count == 1 && start.routeExclusions(includeAllNetworks: false) == ["127.0.0.1"],
-                "the group did not start with one exclusion")
+    try require(start.failover?.reserve.count == 1 && start.routeExclusions(includeAllNetworks: false) == [] &&
+                  start.routeExclusions(includeAllNetworks: true) == ["127.0.0.1", "127.0.0.2"],
+                "the group's exclusions at a start: \(start.routeExclusions(includeAllNetworks: false)), "
+                  + "Strict \(start.routeExclusions(includeAllNetworks: true))")
     // Exercise the running configuration cache without starting public connectivity probes.
     start.failover = nil
     try await core.start(start, attempt: attempt)
     do {
       let changed = try await prepare(["127.0.0.2", "127.0.0.3"])
       let routes = changed.routeExclusions(includeAllNetworks: false)
-      try require(routes == ["127.0.0.1"], "a second address of a standby escaped the tunnel: \(routes)")
+      try require(changed.addresses.count == 3 && routes == [], "a server's address escaped the tunnel: \(routes)")
       try await core.stop()
     } catch {
       try? await core.stop()
       throw error
     }
-    print("PASS a standby's extra DNS answer stays inside the tunnel")
+    print("PASS a group's servers and a standby's extra DNS answer stay inside the tunnel")
   }
 
   // A provider group whose reserve the core cannot hold (its Keychain item is gone) runs without it, and is still the

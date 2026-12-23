@@ -2776,7 +2776,7 @@ struct CoreChecks {
       // After sleep, Wi-Fi may still be reconnecting while NWPath holds the pre-sleep signature.
       try expect(ProviderPathCheck.wakeSettle >= .seconds(6), "wake settle shortened to \(ProviderPathCheck.wakeSettle)")
     }
-    try check("a group's standby servers leave no hole in the tunnel's routes unless Strict is on") {
+    try check("no server leaves a hole in the tunnel's routes unless Strict is on") {
       let failover = PreparedFailover(compiled: ["balancer": "elarni-failover", "members": [
           ["tag": "proxy"], ["tag": "elarni-failover-1", "server": 0], ["tag": "elarni-failover-2", "server": 1]]],
         config: ["routing": ["balancers": [["tag": "elarni-failover"]]],
@@ -2789,28 +2789,26 @@ struct CoreChecks {
                      failover: failover, addressesByTag: byTag, standbyTags: standby)
       }
       let entry = "203.0.113.1", primary = "203.0.113.2", reserve = "2001:db8::3", app = "203.0.113.9"
-      // A start: the plan's own server and a per-app target leave the routes as before, the group's others do not.
+      // A start: neither the plan's own server, a per-app target nor the group's others leave the routes, where any
+      // app could reach them outside the tunnel; under Strict the extension reaches only what does.
       let started = prepared(["proxy": [entry], "elarni-failover-1": [primary], "elarni-failover-2": [reserve], "elarni-app-1a": [app]])
-      try expect(started.routeExclusions(includeAllNetworks: false) == [entry, app], "a start's exclusions: \(started.routeExclusions(includeAllNetworks: false))")
+      try expect(started.routeExclusions(includeAllNetworks: false) == [], "a start's exclusions: \(started.routeExclusions(includeAllNetworks: false))")
       try expect(started.routeExclusions(includeAllNetworks: true) == started.addresses, "Strict lost an address it had")
-      // An address the plan's own server shares with a standby one stays the plan's own.
-      let shared = prepared(["proxy": [entry], "elarni-failover-1": [entry], "elarni-failover-2": [reserve]])
-      try expect(shared.routeExclusions(includeAllNetworks: false) == [entry], "a shared address left the exclusions")
       // The old entry address becomes standby-only even though the set of addresses is unchanged.
       let swapped = prepared(["proxy": [primary], "elarni-failover-1": [entry], "elarni-failover-2": [reserve], "elarni-app-1a": [app]])
       try expect(started.addresses == swapped.addresses && !started.sameEndpointAddresses(as: swapped) &&
-        swapped.routeExclusions(includeAllNetworks: false) == [primary, app], "a DNS swap kept the old entry exclusion")
-      // No group: every address, at each level.
+        swapped.routeExclusions(includeAllNetworks: false) == [], "a DNS swap was missed or opened a route")
+      // No group: the same.
       let plain = prepared(["proxy": [entry], "elarni-app-1a": [app]], failover: nil, standby: [])
-      try expect(plain.routeExclusions(includeAllNetworks: false) == plain.addresses && plain.routeExclusions(includeAllNetworks: true) == plain.addresses,
-        "a tunnel without a group lost an exclusion")
-      // A switch: a standby server's new address restarts the core and leaves the routes alone.
+      try expect(plain.routeExclusions(includeAllNetworks: false) == [] && plain.routeExclusions(includeAllNetworks: true) == plain.addresses,
+        "a tunnel without a group: \(plain.routeExclusions(includeAllNetworks: false)), Strict \(plain.routeExclusions(includeAllNetworks: true))")
+      // A switch: a server's new address restarts the core and leaves the routes alone.
       let moved = prepared(["proxy": [entry], "elarni-failover-1": ["203.0.113.22"], "elarni-failover-2": [reserve], "elarni-app-1a": [app]])
       try expect(moved.addresses != started.addresses &&
         moved.routeExclusions(includeAllNetworks: false) == started.routeExclusions(includeAllNetworks: false) &&
         moved.routeExclusions(includeAllNetworks: true) != started.routeExclusions(includeAllNetworks: true), "a standby's new address changed the routes")
-      // A restore: a standby member that has an address again changes no route, and a rollback has none to put back;
-      // the plan's own does, as at a start. The core's request and the next comparison keep what came back.
+      // A restore: a member that has an address again changes no route, and a rollback has none to put back. The core's
+      // request and the next comparison keep what came back.
       let missing = PreparedFailover(compiled: ["balancer": "elarni-failover", "members": [
           ["tag": "proxy"], ["tag": "elarni-failover-1", "server": 0], ["tag": "elarni-failover-2", "server": 1]]],
         config: ["routing": ["balancers": [["tag": "elarni-failover"]]],
@@ -2831,12 +2829,12 @@ struct CoreChecks {
       let partial = prepared(["proxy": [entry], "elarni-failover-1": [oldPeer, entry], "elarni-app-1a": [app]])
       let resolved = prepared(["proxy": [entry], "elarni-failover-1": [primary, newPeer], "elarni-app-1a": [app]])
       let updated = partial.restoring(["elarni-failover-1"], config: "{}", from: resolved)
-      try expect(updated.sameEndpointAddresses(as: resolved) && updated.routeExclusions(includeAllNetworks: false) == [entry, app],
+      try expect(updated.sameEndpointAddresses(as: resolved) && updated.routeExclusions(includeAllNetworks: true) == [entry, app, primary, newPeer].sorted(),
         "a restored peer left its old address excluded or removed a shared address")
       let alsoMoved = prepared(["proxy": [entry], "elarni-failover-1": [reserve], "elarni-failover-2": [primary]])
       try expect(whole.addresses == alsoMoved.addresses && !whole.sameEndpointAddresses(as: alsoMoved),
         "a partial restore hid a change to an existing endpoint")
-      try expect(whole.failover?.missing == [] && whole.routeExclusions(includeAllNetworks: false) == [entry] &&
+      try expect(whole.failover?.missing == [] && whole.routeExclusions(includeAllNetworks: false) == [] &&
         whole.addresses == [entry, primary, reserve].sorted(), "the plan's own server came back: \(whole.routeExclusions(includeAllNetworks: false))")
       // PreparedXray.restoring rebinds policyManifest.configDigest to SHA256(config), drops restored paths
       // from retryableOptionalPaths, updates pathOutcomes/preparationDigest, and samePolicyManifestIgnoringConfigDigest
@@ -2914,12 +2912,12 @@ struct CoreChecks {
       let address = "203.0.113.7"
       let original = PreparedXray(config: "missing", addresses: [], memoryLimitBytes: 0)
       let updated = PreparedXray(config: "restored", addresses: [address], memoryLimitBytes: 0)
-      let candidate = PreparedXray(config: "next", addresses: [address], memoryLimitBytes: 0,
-        addressesByTag: ["standby": [address]], standbyTags: ["standby"])
+      let nextAddress = "203.0.113.8"
+      let candidate = PreparedXray(config: "next", addresses: [nextAddress], memoryLimitBytes: 0)
       let running = Locked(original), routes = Locked<[String]>([])
       let applied = Signal(), finish = Signal()
       let launched = runtime.launchMonitor(generation: generation) {
-        routes.withValue { $0 = updated.routeExclusions(includeAllNetworks: false) }
+        routes.withValue { $0 = updated.routeExclusions(includeAllNetworks: true) }
         await applied.fire()
         // A blocking core operation already under way finishes even when the monitor is cancelled.
         await withTaskCancellationHandler { await finish.wait() } onCancel: { Task { await finish.fire() } }
@@ -2929,10 +2927,11 @@ struct CoreChecks {
       await applied.wait()
       try expect(lifecycle.beginSwitch() == .admitted(generation), "switch admission")
       let rollback = await runtime.pauseMonitor(generation) { running.snapshot }
-      let previous = rollback.routeExclusions(includeAllNetworks: false)
-      let next = candidate.routeExclusions(includeAllNetworks: false)
+      // Strict: the level whose routes follow the core.
+      let previous = rollback.routeExclusions(includeAllNetworks: true)
+      let next = candidate.routeExclusions(includeAllNetworks: true)
       if next != previous { routes.withValue { $0 = next } }
-      try expect(routes.snapshot.isEmpty, "switch left a standby-only address excluded")
+      try expect(routes.snapshot == [nextAddress], "switch left the previous server's address excluded")
       try expect(rollback.config == updated.config && previous == [address], "rollback used the pre-restore core or routes")
     }
     try check("a reserve group's restored members commit only on the path the core was told of") {

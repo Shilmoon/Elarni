@@ -522,19 +522,11 @@ struct PreparedXray: Sendable {
     return standbyTags == other.standbyTags && addressesByTag == other.addressesByTag
   }
 
-  /// The server addresses that leave the tunnel's routes. Under Strict (Include all networks) all of them, as recovery
-  /// always had it. Without it only a provider's reserve group has standby servers, and theirs stay in the routes: a
-  /// feed must not open a way around the tunnel to the addresses it names, and the extension reaches a server it is
-  /// not excluded for by its own sockets, as it does a Direct destination. An address the plan's own server or a
-  /// per-app target is reached by too stays out.
-  func routeExclusions(includeAllNetworks: Bool) -> [String] {
-    guard !includeAllNetworks, !standbyTags.isEmpty else { return addresses }
-    var standby: Set<String> = [], needed: Set<String> = []
-    for (tag, its) in addressesByTag {
-      if standbyTags.contains(tag) { standby.formUnion(its) } else { needed.formUnion(its) }
-    }
-    return addresses.filter { needed.contains($0) || !standby.contains($0) }
-  }
+  /// The server addresses that leave the tunnel's routes: all of them under Strict (Include all networks), where the
+  /// system drops the extension's own connections to any other address, and none otherwise. An excluded route is open
+  /// to every app on every port, and a DNS answer or a subscription chooses the address. The extension needs none: the
+  /// system keeps a tunnel provider's own sockets off its tunnel, to a server as to a Direct destination.
+  func routeExclusions(includeAllNetworks: Bool) -> [String] { includeAllNetworks ? addresses : [] }
 
   /// Compares two v1 `PolicyManifest` JSON blobs while ignoring `"configDigest"`, so `refreshPath`
   /// can take the in-place `restoreMissing` fast path when only missing reserve-group outbounds changed.

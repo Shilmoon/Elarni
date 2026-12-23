@@ -78,6 +78,8 @@ enum TunnelSettingsFactory {
     return (ipv4.sorted(), ipv6.sorted())
   }
 
+  /// `excludedEndpointAddresses`: the servers that leave the tunnel's routes, for every app (PreparedXray.routeExclusions).
+  /// `allowEmptyEndpoints`: the core has a server although none leaves the routes, or needs none.
   /// `resolversOnly`: the core dials only XDNS resolvers, which never become exclusions (any app could then reach
   /// them directly), so a server's own outbound needs none.
   static func make(

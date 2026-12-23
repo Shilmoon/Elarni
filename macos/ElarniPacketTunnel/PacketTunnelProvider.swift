@@ -1346,13 +1346,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   }
 
   /// The tunnel's settings for `core`, which runs `plan`, at this kill switch level.
-  fileprivate static func settings(_ plan: TunnelPlan, _ core: PreparedXray,
-                               includeAllNetworks: Bool) throws -> NEPacketTunnelNetworkSettings {
+  static func settings(_ plan: TunnelPlan, _ core: PreparedXray,
+                       includeAllNetworks: Bool) throws -> NEPacketTunnelNetworkSettings {
     try TunnelSettingsFactory.make(
       plan: plan,
       excludedEndpointAddresses: core.routeExclusions(includeAllNetworks: includeAllNetworks),
       keepDiscovery: includeAllNetworks,
-      allowEmptyEndpoints: core.readiness?.requiresDefaultProxy == false,
+      // Below Strict no address is excluded, so only the core tells whether it has a server to dial.
+      allowEmptyEndpoints: !core.addresses.isEmpty || core.readiness?.requiresDefaultProxy == false,
       resolversOnly: core.resolversOnly
     )
   }
@@ -1468,8 +1469,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   }
 
   /// Gives the running core the members of its reserve group that have an address in `next`, the running plan
-  /// prepared again (PreparedFailover.restoring), with no restart: the addresses that leave the tunnel's routes for
-  /// them (PreparedXray.routeExclusions) do so first, and the core checks each before it moves traffic there. With `onlyMissing`, only when nothing else in `next` changed.
+  /// prepared again (PreparedFailover.restoring), with no restart: under Strict their addresses leave the tunnel's
+  /// routes first (PreparedXray.routeExclusions), and the core checks each before it moves traffic there. With `onlyMissing`, only when nothing else in `next` changed.
   /// `holds`: whether the lookups are still the running core's, on the network it was told of; checked before the
   /// tunnel's settings change and before the core takes the members. False when none came back.
   private func restoreMissing(plan: TunnelPlan, running: PreparedXray, next: PreparedXray, onlyMissing: Bool, token: String,
@@ -2301,8 +2302,15 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
           throw RetryAbort.pathMoved
         }
       }
-      let nextSettings: NEPacketTunnelNetworkSettings? = settingsChanged
-        ? try PacketTunnelProvider.settings(plan, candidate, includeAllNetworks: hooks.includeAllNetworks()) : nil
+      let includeAllNetworks = hooks.includeAllNetworks()
+      let candidateSettings = settingsChanged
+        ? try PacketTunnelProvider.settings(plan, candidate, includeAllNetworks: includeAllNetworks) : nil
+      // As in runSwitch: a new server address changes the routes only under Strict, and applying the same settings
+      // again would reset the tunnel's interface for nothing.
+      let routesChanged = plan.dnsServers != oldPlan.dnsServers ||
+        candidate.routeExclusions(includeAllNetworks: includeAllNetworks).sorted() !=
+          oldCore.routeExclusions(includeAllNetworks: includeAllNetworks).sorted()
+      let nextSettings = routesChanged ? candidateSettings : nil
       await runtime.pauseMonitor(generation)
       monitorPaused = true
       try requireActive(generation)
