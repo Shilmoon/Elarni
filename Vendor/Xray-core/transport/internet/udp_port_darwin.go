@@ -2,8 +2,6 @@ package internet
 
 import (
 	"context"
-	goerrors "errors"
-	"syscall"
 
 	"github.com/xtls/xray-core/common/net"
 )
@@ -16,13 +14,13 @@ import (
 func listenAnyUDPPort(ctx context.Context, lc *net.ListenConfig, address *net.UDPAddr) (net.PacketConn, error) {
 	if address.IP.IsUnspecified() {
 		if holder, err := net.ListenUDP("udp4", nil); err == nil {
-			defer holder.Close()
 			picked := &net.UDPAddr{IP: address.IP, Port: holder.LocalAddr().(*net.UDPAddr).Port}
 			conn, err := lc.ListenPacket(ctx, "udp", picked.String())
-			// Taken for IPv6 alone, or a system without IPv6, where the socket is an IPv4 one.
-			if !goerrors.Is(err, syscall.EADDRINUSE) {
-				return conn, err
+			holder.Close()
+			if err == nil {
+				return conn, nil
 			}
+			// Without IPv6 this socket is an IPv4 one too and cannot share the holder's port.
 		}
 	}
 	return lc.ListenPacket(ctx, "udp", address.String())

@@ -568,6 +568,7 @@
         "Vendor/Xray-core/transport/internet/udp_candidates.go",
         "Vendor/Xray-core/transport/internet/udp_candidates_test.go",
         "Vendor/Xray-core/transport/internet/udp_port_darwin.go",
+        "Vendor/Xray-core/transport/internet/udp_port_darwin_test.go",
         "Vendor/Xray-core/transport/internet/udp_port_other.go",
         "Vendor/Xray-core/transport/internet/udp_port_test.go",
         "Vendor/Xray-core/transport/internet/websocket/connection.go",
