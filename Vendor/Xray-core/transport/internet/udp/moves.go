@@ -411,7 +411,7 @@ func kept(head *connEntry) *connEntry {
 func (v *Dispatcher) findEstablishedLocked(peer net.Destination) (*connEntry, net.Destination, bool) {
 	peerKey := udpPeer{peer.Address, peer.Port}
 	for link := v.conn; link != nil; link = link.former {
-		if !link.closed.Load() && !link.ended && link.has(peer) {
+		if link.open() && link.has(peer) {
 			if real, translated := link.real[peerKey]; translated {
 				return link, net.UDPDestination(real, peer.Port), true
 			}
@@ -539,7 +539,7 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 				return link, peer, err
 			}
 			for link := v.conn; link != nil; link = link.former {
-				if !link.closed.Load() && !link.ended && linkCompatibleWithPeer(link, peer) &&
+				if link.open() && linkCompatibleWithPeer(link, peer) &&
 					familyAllowsMerge(link.addressFamily(), peer.Address.Family(), peer.Address == link.first.Address) {
 					link.touch()
 					v.Unlock()
@@ -585,7 +585,7 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 
 		var candidates []*connEntry
 		for link := v.conn; link != nil; link = link.former {
-			if link.closed.Load() || link.ended || link.route == nil || slices.Contains(checked, link) {
+			if !link.open() || link.route == nil || slices.Contains(checked, link) {
 				continue
 			}
 			if link.peersFull() || (isNamed && link.fakeNamesFull()) {
@@ -686,7 +686,7 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 				v.Unlock()
 				return established, translated, nil
 			}
-			if matched.closed.Load() || matched.ended {
+			if !matched.open() {
 				v.Unlock()
 				continue
 			}

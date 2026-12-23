@@ -77,6 +77,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   the server refuses the new one (a wrong certificate) and another address of its name does not answer. The refusal went
   unnoticed whenever the silent address failed last. Connections opened in the seconds after a refusal, by a wrong
   password too, no longer take the old one either.
+- Apps behind the SOCKS proxy, all platforms: the last UDP answer of a session that the server ends is no longer lost when
+  the app sends once more in that moment.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - iPhone, iPad, Mac: a UDP connection of the core, as of a call, a game or a QUIC server, now and then got no answers at all,
   because the system gave it a port that another app already used.

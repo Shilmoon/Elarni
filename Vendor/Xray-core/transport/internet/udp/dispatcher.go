@@ -40,8 +40,9 @@ type connEntry struct {
 	// FakeDNS address and the authoritative remote reply IP latched when FlowRoute.Resolved() is
 	// nil; the destinations it carries; per-peer FakeDNS/domain forward & reverse translation maps;
 	// literal peers noted on a named-first link; last activity timestamp (for LRU eviction);
-	// whether handleInput already finished; and the association's previous link. Non-atomic fields
-	// are guarded by the dispatcher's lock.
+	// whether handleInput already finished; whether the outbound has taken its last datagram, so the
+	// link only hands over the replies it still has; and the association's previous link. Non-atomic
+	// fields are guarded by the dispatcher's lock.
 	route       *routing_session.FlowRoute
 	move        uint64
 	first       net.Destination
@@ -54,8 +55,12 @@ type connEntry struct {
 	literal     map[udpPeer]struct{}
 	lastUsed    atomic.Int64
 	ended       bool
+	spent       bool
 	former      *connEntry
 }
+
+// open tells whether the link takes datagrams. Under the dispatcher's lock.
+func (c *connEntry) open() bool { return !c.closed.Load() && !c.ended && !c.spent }
 
 func (c *connEntry) touch() { c.lastUsed.Store(time.Now().UnixNano()) }
 
@@ -363,7 +368,11 @@ func (v *Dispatcher) Dispatch(ctx context.Context, destination net.Destination, 
 	}
 	if err := outputStream.WriteMultiBuffer(packets); err != nil {
 		errors.LogInfoInner(ctx, err, "failed to write first UDP payload")
-		conn.Close()
+		// Elarni: the outbound has ended, and its last replies may still wait for handleInput, which ends
+		// the link after them; closing it here dropped them. The idle time ends it if the outbound does not.
+		v.Lock()
+		conn.spent = true
+		v.Unlock()
 		return
 	}
 	conn.touch()
