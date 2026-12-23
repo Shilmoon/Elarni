@@ -147,6 +147,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Linux: connecting the VPN could fail now and then because another program's UDP socket had the port Elarni picked for the tunnel's DNS. It now picks a port that is free for all of the tunnel's DNS listeners.
 - For contributors: `scripts/check-windows-vpn` no longer fails with `vpn_core_failed_10013` when Windows reserves or gives away a port the check uses again in a later case: it takes its ports from outside Windows' dynamic range. If the core still cannot start, it prints what has the port.
 - Hysteria2 with port hopping takes less memory: the ports to hop between stay ranges instead of a list of every port.
+- Windows: a subscription with an empty (`null`) server or rule in a profile no longer closes the connection core on computers with newer processors. That profile is skipped, as on other platforms.
 
 ## 0.7.1 - 2026-12-16
 

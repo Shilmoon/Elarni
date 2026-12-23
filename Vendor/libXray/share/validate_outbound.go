@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/xtls/xray-core/infra/conf"
@@ -61,12 +62,21 @@ func filterBuildableOutbounds(config *conf.Config) (*conf.Config, error) {
 	return config, nil
 }
 
-// Xray's builders dereference servers and rules that provider JSON can leave
-// null; a profile they cannot build is invalid, not a reason to crash the app.
+var errOutboundSettings = errors.New("invalid outbound settings")
+
+// builderPanicked sees what buildOutbound recovers; the tests fail on a runtime error there.
+var builderPanicked = func(any) {}
+
+// buildOutbound reports an outbound that Xray cannot build. A panic of a builder is an invalid
+// profile, not a reason to crash the app, but only the last resort: see hasNullEntry.
 func buildOutbound(outbound *conf.OutboundDetourConfig) (err error) {
+	if hasNullEntry(outbound) {
+		return errOutboundSettings
+	}
 	defer func() {
-		if recover() != nil {
-			err = fmt.Errorf("invalid outbound settings")
+		if recovered := recover(); recovered != nil {
+			err = errOutboundSettings
+			builderPanicked(recovered)
 		}
 	}()
 	// Xray 26.10.29 refuses proxySettings; the profile compiler moves it to sockopt.dialerProxy.
@@ -83,6 +93,31 @@ func buildOutbound(outbound *conf.OutboundDetourConfig) (err error) {
 		return fmt.Errorf("invalid outbound server address or port")
 	}
 	return nil
+}
+
+// hasNullEntry reports a null in a list whose entries Xray's builder dereferences. On Windows with
+// some newer processors a nil dereference ends the process before Go can recover (golang/go#81238).
+func hasNullEntry(outbound *conf.OutboundDetourConfig) bool {
+	if outbound.Settings == nil {
+		return false
+	}
+	var settings struct {
+		Address                                   any
+		Vnext, Servers, Rules, Noises, FinalRules []*struct{}
+	}
+	// A field of another type leaves an error, which is the builder's to report, and the other fields.
+	_ = json.Unmarshal(*outbound.Settings, &settings)
+	switch strings.ToLower(outbound.Protocol) {
+	case "vless", "vmess":
+		return settings.Address == nil && slices.Contains(settings.Vnext, nil) // the flat form replaces the list
+	case "trojan", "shadowsocks", "socks", "http":
+		return settings.Address == nil && slices.Contains(settings.Servers, nil)
+	case "dns":
+		return slices.Contains(settings.Rules, nil)
+	case "freedom", "direct":
+		return slices.Contains(settings.Noises, nil) || slices.Contains(settings.FinalRules, nil)
+	}
+	return false
 }
 
 // Xray builds a client whose server has port 0 or a host name with a space, slash or
