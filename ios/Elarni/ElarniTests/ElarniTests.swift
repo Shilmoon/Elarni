@@ -1028,6 +1028,21 @@ final class ElarniTests: XCTestCase {
     XCTAssertNotEqual(IOSAppError.unsupportedProtection.errorDescription, IOSAppError.invalidSettings.errorDescription)
   }
 
+  // The foreground loop reads the routing repairs every two seconds, and a write redraws the screens that show them even
+  // when it is equal. Such a redraw closed the server configuration while its Discard question opened, with the edit in it.
+  func testReadingUnchangedRepairsRedrawsNothing() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+    await model.start()
+    _ = try await importLocal(model, "socks://127.0.0.1:1081#Tunnel")
+    await model.reconcileForegroundState()
+    let unchanged = expectation(description: "a view that shows the repairs is redrawn"); unchanged.isInverted = true
+    withObservationTracking { _ = (model.policyRepairSummary, model.policyRepairStatus) } onChange: { unchanged.fulfill() }
+    await model.reconcileForegroundState()
+    model.reconcilePolicyDivergence()
+    await fulfillment(of: [unchanged], timeout: 0.05)
+  }
+
   // A Connect to an XDNS server under Strict is refused before it changes anything: disconnected intent with fixed
   // recovery stays so through a retry interval, a failed connection keeps its state, and a concurrent Stop is not reversed.
   func testStrictRefusedConnectKeepsIntentAndRecovery() async throws {

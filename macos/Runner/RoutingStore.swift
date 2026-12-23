@@ -585,7 +585,7 @@ final class RoutingStore {
     Set(catalog.profiles.flatMap { $0.policy?.referencedServers ?? [] } + policyGroupsSnapshot().flatMap { $0.members.map(\.server) })
   }
 
-  struct PolicyRepairSummary {
+  struct PolicyRepairSummary: Equatable {
     let pendingIdentityChanges: Int
     let pendingIdentityChangeDetails: [[String: Any]]
     let unavailableRules: Int
@@ -596,6 +596,12 @@ final class RoutingStore {
       pendingIdentityChanges + unavailableRules + blockedGroups + emptyGroups
     }
     var hasRepairs: Bool { affectedCount > 0 }
+
+    static func == (a: Self, b: Self) -> Bool {
+      a.pendingIdentityChanges == b.pendingIdentityChanges && a.unavailableRules == b.unavailableRules
+        && a.blockedGroups == b.blockedGroups && a.emptyGroups == b.emptyGroups
+        && (a.pendingIdentityChangeDetails as NSArray).isEqual(to: b.pendingIdentityChangeDetails)
+    }
   }
 
   /// Computes current catalog policy repair items across pending identity changes, unavailable rules,

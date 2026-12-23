@@ -45,9 +45,7 @@ struct ContentView: View {
     .toolbarBackground(AppPalette.inset, for: .navigationBar, .tabBar)
     .preferredColorScheme(model.preferences.theme == "system" ? nil : model.preferences.theme == "dark" ? .dark : .light)
     .task { await model.start(); model.setForeground(scenePhase == .active) }
-    // After the update: Strict with something going Direct (IOSAppModel.noteStrictDirect), asked again when the answer
-    // may change.
-    .task(id: model.directSourcesKey()) { await model.noteStrictDirect() }
+    .background { StrictDirectWatch() }
     .onChange(of: scenePhase) { _, phase in model.setForeground(phase == .active) }
     .confirmationDialog("Import this link?", isPresented: Binding(get: { model.incomingText != nil }, set: { if !$0 { model.incomingText = nil } }), titleVisibility: .visible, presenting: model.incomingText) { value in
       Button("Import") { importText(value) }
@@ -116,6 +114,14 @@ struct ContentView: View {
       ToolbarItem(placement: .topBarLeading) { ElarniBrand() }
     }
   }
+}
+
+/// After the update: Strict with something going Direct (IOSAppModel.noteStrictDirect), asked again when the answer may
+/// change. Its own view, because the answer follows the running tunnel, read every two seconds: a ContentView redrawn
+/// while a dialog opens over a sheet makes the sheet anew, which closed the server configuration with the edit in it.
+private struct StrictDirectWatch: View {
+  @Environment(IOSAppModel.self) private var model
+  var body: some View { Color.clear.task(id: model.directSourcesKey()) { await model.noteStrictDirect() } }
 }
 
 /// Enter subscription URL: one link the user types or pastes into the field, added only by Add. A refused link stays

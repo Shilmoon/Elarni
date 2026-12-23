@@ -1418,11 +1418,7 @@ final class IOSAppModel {
               installedPolicyRevision: livePolicy.snapshot?.revision ?? savedPlanPolicyRevision()
             )
           } else {
-            policyRepairStatus.pendingCatalogRevision = store.coordinatedRevision
-            policyRepairStatus.pendingIdentityChanges = repairsAfter.pendingIdentityChanges
-            policyRepairStatus.unavailableRules = repairsAfter.unavailableRules
-            policyRepairStatus.blockedGroups = repairsAfter.blockedGroups
-            policyRepairStatus.emptyGroups = repairsAfter.emptyGroups
+            updateRepairStatus { $0.take(repairsAfter, catalogRevision: store.coordinatedRevision) }
           }
           if let selected, let next, wasConnected {
             notice = String(localized: "\(selected.name) is gone from \(subscriptions.first { $0.id == selected.subscriptionID }?.name ?? String(localized: "its subscription")). Connected to \(next.name).")
@@ -2884,10 +2880,10 @@ final class IOSAppModel {
     negotiatedExtensionGroupImportVersion = 0
     runningPolicyPlanData = nil
     acknowledgedLiveRoutingRevision = nil
-    policyRepairStatus.usingPreviousConfig = false
-    policyRepairStatus.runningSnapshotDiverged = false
-    policyRepairStatus.installedPolicyRevision = nil
-    policyRepairStatus.divergenceReason = nil
+    updateRepairStatus {
+      $0.diverge(nil)
+      $0.installedPolicyRevision = nil
+    }
   }
 
   /// The running groups, those that a profile's rules use when `profileID` names one.
@@ -2911,15 +2907,7 @@ final class IOSAppModel {
       if livePolicy.snapshot != nil || livePolicy.error != nil || policyRepairStatus.usingPreviousConfig || policyRepairStatus.runningSnapshotDiverged {
         clearLivePolicySessionState()
       }
-      if let store {
-        let summary = store.routing.policyRepairSummary()
-        policyRepairSummary = summary
-        policyRepairStatus.pendingCatalogRevision = store.coordinatedRevision
-        policyRepairStatus.pendingIdentityChanges = summary.pendingIdentityChanges
-        policyRepairStatus.unavailableRules = summary.unavailableRules
-        policyRepairStatus.blockedGroups = summary.blockedGroups
-        policyRepairStatus.emptyGroups = summary.emptyGroups
-      }
+      if let store { updateRepairSummary(in: store) }
       return
     }
     if hasActiveLivePolicyContext {
@@ -2928,26 +2916,34 @@ final class IOSAppModel {
     reconcilePolicyDivergence()
   }
 
+  // The foreground loop comes here every two seconds, so both write only what changed: a write redraws the screens that
+  // show it even when it is equal.
+  private func updateRepairStatus(_ change: (inout PolicyRepairStatus) -> Void) {
+    var status = policyRepairStatus
+    change(&status)
+    if status != policyRepairStatus { policyRepairStatus = status }
+  }
+
+  @discardableResult
+  private func updateRepairSummary(in store: SubscriptionStore) -> RoutingStore.PolicyRepairSummary {
+    let summary = store.routing.policyRepairSummary()
+    if summary != policyRepairSummary { policyRepairSummary = summary }
+    updateRepairStatus { $0.take(summary, catalogRevision: store.coordinatedRevision) }
+    return summary
+  }
+
   func reconcilePolicyDivergence() {
     guard let store else { return }
     // Never latch transient mid-switch digest mismatches while a journaled selection/routing publication
     // is between `switchPlan` (which refreshes provider state) and `persist` + `finishPublication`.
     guard !store.publicationInProgress else { return }
-    let summary = store.routing.policyRepairSummary()
-    policyRepairSummary = summary
-    policyRepairStatus.pendingCatalogRevision = store.coordinatedRevision
-    policyRepairStatus.pendingIdentityChanges = summary.pendingIdentityChanges
-    policyRepairStatus.unavailableRules = summary.unavailableRules
-    policyRepairStatus.blockedGroups = summary.blockedGroups
-    policyRepairStatus.emptyGroups = summary.emptyGroups
+    let summary = updateRepairSummary(in: store)
     let installedRev = livePolicy.snapshot?.revision ?? savedPlanPolicyRevision()
-    policyRepairStatus.installedPolicyRevision = installedRev
+    updateRepairStatus { $0.installedPolicyRevision = installedRev }
 
     guard vpn.connected, hasActiveLivePolicyContext else {
       negotiatedExtensionGroupImportVersion = 0
-      policyRepairStatus.usingPreviousConfig = false
-      policyRepairStatus.runningSnapshotDiverged = false
-      policyRepairStatus.divergenceReason = nil
+      updateRepairStatus { $0.diverge(nil) }
       return
     }
     if let caps = vpn.provider["policyCapabilities"] as? [String: Any],
@@ -2986,22 +2982,16 @@ final class IOSAppModel {
     let revDivergedFromSaved = (installedRev != nil && savedRev != nil && installedRev != savedRev)
     let pendingCatalogDiverged = (acknowledgedRoutingRev != nil && store.routing.persistedRoutingRevision > acknowledgedRoutingRev!)
     if summary.hasRepairs && (savedRev != nil || livePolicy.snapshot != nil) {
-      policyRepairStatus.usingPreviousConfig = true
-      policyRepairStatus.runningSnapshotDiverged = true
-      policyRepairStatus.divergenceReason = "policy_repair_required"
+      updateRepairStatus { $0.diverge("policy_repair_required") }
     } else if revDivergedFromSaved || (reportedDigest != nil && !(reportedDigest?.isEmpty ?? true) && !digestMatchesSaved) {
-      policyRepairStatus.usingPreviousConfig = true
-      policyRepairStatus.runningSnapshotDiverged = true
-      policyRepairStatus.divergenceReason = policyRepairStatus.divergenceReason ?? "running_snapshot_diverged"
+      updateRepairStatus { $0.diverge($0.divergenceReason ?? "running_snapshot_diverged") }
     } else if pendingCatalogDiverged {
-      policyRepairStatus.usingPreviousConfig = true
-      policyRepairStatus.runningSnapshotDiverged = true
-      policyRepairStatus.divergenceReason = policyRepairStatus.divergenceReason ?? "pending_catalog_revision"
+      updateRepairStatus { $0.diverge($0.divergenceReason ?? "pending_catalog_revision") }
     } else {
-      policyRepairStatus.usingPreviousConfig = false
-      policyRepairStatus.runningSnapshotDiverged = false
-      policyRepairStatus.runningCatalogRevision = store.coordinatedRevision
-      policyRepairStatus.divergenceReason = nil
+      updateRepairStatus {
+        $0.diverge(nil)
+        $0.runningCatalogRevision = store.coordinatedRevision
+      }
     }
   }
 
@@ -3028,11 +3018,7 @@ final class IOSAppModel {
   func policyRepairState() -> [String: Any] {
     if let store {
       let summary = store.routing.policyRepairSummary()
-      policyRepairStatus.pendingIdentityChanges = summary.pendingIdentityChanges
-      policyRepairStatus.unavailableRules = summary.unavailableRules
-      policyRepairStatus.blockedGroups = summary.blockedGroups
-      policyRepairStatus.emptyGroups = summary.emptyGroups
-      policyRepairStatus.pendingCatalogRevision = store.coordinatedRevision
+      updateRepairStatus { $0.take(summary, catalogRevision: store.coordinatedRevision) }
       return policyRepairStatus.channelMap(pendingIdentityChangeDetails: summary.pendingIdentityChangeDetails)
     }
     return policyRepairStatus.channelMap()
@@ -4653,4 +4639,21 @@ extension IOSAppModel: LivePolicyHost {
   }
 
   func livePolicyAccepted() { reconcilePolicyDivergence() }
+}
+
+private extension PolicyRepairStatus {
+  mutating func take(_ summary: RoutingStore.PolicyRepairSummary, catalogRevision: UInt64) {
+    pendingCatalogRevision = catalogRevision
+    pendingIdentityChanges = summary.pendingIdentityChanges
+    unavailableRules = summary.unavailableRules
+    blockedGroups = summary.blockedGroups
+    emptyGroups = summary.emptyGroups
+  }
+
+  /// Why the running tunnel keeps an older configuration; nil when it runs the current one.
+  mutating func diverge(_ reason: String?) {
+    usingPreviousConfig = reason != nil
+    runningSnapshotDiverged = reason != nil
+    divergenceReason = reason
+  }
 }
