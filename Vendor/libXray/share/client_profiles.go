@@ -640,7 +640,7 @@ func importClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 	} else if hasTopLevelClashProxiesKey(text) {
 		return importClashProfilesWithOptions(text, opts)
 	} else {
-		processed := 0
+		processed, amneziaBudget := 0, maxAmneziaKeys
 		for index, line := range strings.Split(text, "\n") {
 			line = strings.TrimSpace(line)
 			if line == "" || strings.HasPrefix(line, "#") {
@@ -662,7 +662,10 @@ func importClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 				continue
 			}
 			if strings.HasPrefix(line, "vpn://") || strings.HasPrefix(line, "wireguard://") {
-				profile, err := importWireGuardLink(line)
+				profile, err := importWireGuardLink(line, &amneziaBudget)
+				if errors.Is(err, errAmneziaKeysTooLarge) {
+					return nil, err
+				}
 				if err != nil {
 					skipped.addLink(line, fmt.Errorf("invalid WireGuard or AmneziaWG link on line %d: %w", index+1, err))
 					continue

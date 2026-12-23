@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -431,6 +432,38 @@ func TestAmneziaVPNKeysImport(t *testing.T) {
 	}
 }
 
+// A key of 3 KB may hold 1 MiB, so a 3 MB feed of them took 12 GB of allocations and kept one.
+func TestAmneziaVPNKeysShareOneSizeLimit(t *testing.T) {
+	key := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	link := func(allowedIPs int) string {
+		config := "[Interface]\nAddress = 10.8.1.2/32\nPrivateKey = " + key + "\n[Peer]\nPublicKey = " + key +
+			"\nEndpoint = 127.0.0.1:51820\nAllowedIPs = " + strings.TrimSuffix(strings.Repeat("10.0.0.0/8,", allowedIPs), ",") + "\n"
+		return amneziaKey(t, map[string]any{"defaultContainer": "amnezia-awg",
+			"containers": []any{amneziaContainer(t, "amnezia-awg", "awg", config)}}) + "\n"
+	}
+	large := link(90_000)
+	if result, err := ImportClientProfiles(strings.Repeat(large, 15)); err != nil || len(result.Profiles) != 15 {
+		t.Fatalf("15 large keys: %v", err)
+	}
+	// Refused ones count too.
+	refused := "vpn://" + base64.RawURLEncoding.EncodeToString(append([]byte{0, 0, 0, 2}, zlibBytes(t, bytes.Repeat([]byte(" "), 1<<20))...)) + "\n"
+	for name, feed := range map[string]string{"valid": strings.Repeat(large, 200), "refused": link(1) + strings.Repeat(refused, 1000)} {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := ImportClientProfiles(feed)
+		runtime.ReadMemStats(&after)
+		if !errors.Is(err, errAmneziaKeysTooLarge) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 600<<20 {
+			t.Errorf("%s: refusing %d KB allocated %d MiB", name, len(feed)>>10, allocated>>20)
+		}
+	}
+	if result, err := ImportClientProfiles(strings.Repeat(link(1), 1024)); err != nil || len(result.Profiles) != 1024 {
+		t.Fatalf("1024 ordinary keys: %v", err)
+	}
+}
+
 func zlibBytes(t *testing.T, data []byte) []byte {
 	t.Helper()
 	var compressed bytes.Buffer
@@ -543,7 +576,8 @@ func TestWireGuardLinkVariantsFromPanels(t *testing.T) {
 		{link: "wireguard://" + key + "@example.com:51820/x?" + peer, err: "invalid WireGuard credentials or path"},
 		{link: "wireguard://@example.com:51820?" + peer, err: "invalid WireGuard credentials or path"},
 	} {
-		profile, err := importWireGuardLink(test.link)
+		amneziaBudget := maxAmneziaKeys
+		profile, err := importWireGuardLink(test.link, &amneziaBudget)
 		if test.err != "" {
 			if err == nil || !strings.HasPrefix(err.Error(), test.err) {
 				t.Errorf("%s: got %v, want %q", test.link, err, test.err)
@@ -599,7 +633,8 @@ func TestWireGuardLinkVariantsFromPanels(t *testing.T) {
 			t.Errorf("%s: imported %+v, %v", link, imported, err)
 		}
 	}
-	if _, err := importWireGuardLink("wireguard://" + raw + "@example.com:51820/?" + peer + "&privatekey=" + key); err == nil ||
+	amneziaBudget := maxAmneziaKeys
+	if _, err := importWireGuardLink("wireguard://"+raw+"@example.com:51820/?"+peer+"&privatekey="+key, &amneziaBudget); err == nil ||
 		err.Error() != "conflicting WireGuard private keys" {
 		t.Errorf("two keys: %v", err)
 	}
