@@ -541,6 +541,10 @@ or owns a tunnel through a privileged copy of itself.
   VPNs' resolvers. The filters follow the current routes. An unelevated `staleVPNGuard` check lets a
   connect or the app's start clear the guard of a crashed helper. The permits for the core and its
   ShadowQUIC client hold their long paths, by which WFP knows a program however it was started. Test:
+  VPNs' resolvers. The same holds for the encrypted DNS of Windows' DNS Client service, matched by its
+  service SID and let out only while System DNS asks it (`tunnelDNSGuard`, `system_dns_windows.go`).
+  The filters follow the current routes. An unelevated `staleVPNGuard` check lets a
+  connect or the app's start clear the guard of a crashed helper. Test:
   `cmd/elarni-core/{dns_guard,dns_windows}_test.go`.
 - `cmd/elarni-core/vpn_windows.go`: the guard is installed from `tun.SetBeforeStart`, before
   Wintun's routes, the DNS settings and the cache flush take effect. A failure is still reported as

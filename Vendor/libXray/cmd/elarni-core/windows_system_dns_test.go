@@ -158,7 +158,7 @@ func (w *fakeWindowsDNS) systemDNS() *windowsSystemDNS {
 			w.reads++
 			return w.facts
 		},
-		native: func(ctx context.Context, query []byte, index uint32) ([]byte, error) {
+		native: func(ctx context.Context, query []byte, index uint32, _ string) ([]byte, error) {
 			w.nativeAsked.Add(1)
 			if index != 7 {
 				return nil, errors.New("asked off the physical network")

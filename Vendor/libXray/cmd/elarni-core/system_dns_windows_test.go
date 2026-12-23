@@ -194,6 +194,12 @@ func TestWindowsDNSFactsNameTheAdapterThatIsUp(t *testing.T) {
 	if facts.adapter == "" {
 		t.Errorf("the facts of interface %d name no adapter", facts.index)
 	}
+	if luid, err := adapterLUID(facts.index, facts.adapter); err != nil || luid == 0 {
+		t.Errorf("the guard finds LUID %d for the adapter of the facts: %v", luid, err)
+	}
+	if _, err := adapterLUID(facts.index, windows.GUID{Data1: 1}.String()); !errors.Is(err, errSystemDNSChanged) {
+		t.Errorf("the index of another adapter passed: %v", err)
+	}
 	if guid, servers, err := physicalDNSServers(0x7ffffff0); err == nil {
 		t.Errorf("an index no adapter has was read: %v %v", guid, servers)
 	}
@@ -281,6 +287,22 @@ func TestDnsQueryRawAsksWindows(t *testing.T) {
 	}
 	if a, err := parser.AResource(); err != nil || a.A != [4]byte{127, 0, 0, 1} {
 		t.Fatalf("got %v: %v", a.A, err)
+	}
+}
+
+// A question whose time ran out while the guard was opened for it is not put to Windows any more.
+func TestDnsQueryRawIsNotAskedAfterItsTime(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	closed := false
+	guard := &tunnelDNSGuard{placed: true,
+		luid: func(uint32, string) (uint64, error) { return 1, nil },
+		open: func(uint64) (func(), error) { cancel(); return func() { closed = true }, nil }}
+	asked := dnsQueryRawNextID.Load()
+	if _, err := newWindowsSystemDNS(nil, guard).native(ctx, localhostQuery(t), physicalNetwork.defaults()[0], ""); !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v", err)
+	}
+	if dnsQueryRawNextID.Load() != asked || !closed {
+		t.Errorf("Windows was asked %d times, the guard closed again: %v", dnsQueryRawNextID.Load()-asked, closed)
 	}
 }
 

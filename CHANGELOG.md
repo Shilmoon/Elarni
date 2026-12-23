@@ -71,6 +71,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Windows: a program started through a short path (`C:\PROGRA~1\...`), as some shortcuts and older programs start others, is
   recognised by its real path. Before, an app rule saved by that path missed it, and its connections were routed as those of
   an unlisted app. Elarni started that way now also finds its open window, its updates and its start-at-login setting.
+- Windows VPN with the Kill switch off: when Windows is set to encrypt its DNS (DNS over HTTPS or TLS), its lookups no
+  longer go to that DNS server past the VPN. Windows may connect to it only while System DNS asks for a name you listed.
+  On such a network a name that does not exist now takes about 12 seconds to fail, as on any other.
 - A routing rule that asks for QUIC by protocol also matches a QUIC connection that carries on after an idle pause. Before, such a connection was recognised by its name only, so the rule passed it by.
 - Routing on Android: when a provider changes the address of a downloaded list, its rules keep working until the new list arrives. They were dropped at once.
 - Routing on Mac and iPhone: importing a routing profile again leaves it off if you had turned it off.

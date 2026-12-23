@@ -147,7 +147,11 @@ func TestSquattedGuardNameBlocksNothing(t *testing.T) {
 }
 
 func TestGuardFilterConditionsRequireElevatedUserForProgramPermits(t *testing.T) {
-	sd, userBlob, err := guardPermitUserBlob()
+	sd, userBlob, err := guardUserBlob(guardPermitUserSDDL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, serviceBlob, err := guardUserBlob(guardDNSClientSDDL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,24 +166,31 @@ func TestGuardFilterConditionsRequireElevatedUserForProgramPermits(t *testing.T)
 	luid := uint64(42)
 	others := []uint64{99}
 	cases := [][]guardFilter{
-		guardFilters(len(outside), len(others), nil),
+		append(guardFilters(len(outside), len(others), nil), askingFilters()...),
 		guardFilters(len(outside), 0, []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("2001:db8::/32")}),
 	}
-	programFilters := 0
+	programFilters, serviceFilters := 0, 0
 	for _, filters := range cases {
 		for _, filter := range filters {
 			var v4 [2]uint32
 			var v6 wfpV6AddrMask
 			var pin runtime.Pinner
-			conditions := guardFilterConditions(filter, &luid, others, outside, &userBlob, &v4, &v6, &pin)
-			var sawApp, sawUser bool
+			conditions := guardFilterConditions(filter, &luid, others, outside, &userBlob, &serviceBlob, &v4, &v6, &pin)
+			var sawApp, sawUser, sawTCP bool
+			user := &userBlob
+			if filter.service {
+				user = &serviceBlob
+			}
 			for _, cond := range conditions {
 				if cond.Field == wfpCondApplication {
 					sawApp = true
 				}
+				if cond.Field == wfpCondProtocol && cond.Value.Value == windows.IPPROTO_TCP {
+					sawTCP = true
+				}
 				if cond.Field == wfpCondUserID {
 					sawUser = true
-					if cond.Match != fwpMatchEqual || cond.Value.Type != fwpSecurityDescriptorType || cond.Value.Value != uintptr(unsafe.Pointer(&userBlob)) {
+					if cond.Match != fwpMatchEqual || cond.Value.Type != fwpSecurityDescriptorType || cond.Value.Value != uintptr(unsafe.Pointer(user)) {
 						pin.Unpin()
 						t.Fatalf("unexpected ALE_USER_ID condition %+v for filter %+v", cond, filter)
 					}
@@ -191,13 +202,29 @@ func TestGuardFilterConditionsRequireElevatedUserForProgramPermits(t *testing.T)
 				if !sawApp || !sawUser {
 					t.Fatalf("program permit filter %+v missing app (%v) or ALE_USER_ID (%v)", filter, sawApp, sawUser)
 				}
+			} else if filter.service {
+				serviceFilters++
+				if sawApp || !sawUser || !sawTCP {
+					t.Fatalf("DNS Client filter %+v: app %v, ALE_USER_ID %v, TCP %v", filter, sawApp, sawUser, sawTCP)
+				}
 			} else if sawUser {
 				t.Fatalf("non-program filter %+v unexpectedly carried ALE_USER_ID", filter)
 			}
 		}
 	}
-	if programFilters == 0 {
-		t.Fatal("expected at least one program permit filter")
+	if programFilters == 0 || serviceFilters == 0 {
+		t.Fatalf("%d program permit filters and %d DNS Client filters, want some of each", programFilters, serviceFilters)
+	}
+}
+
+// The guard names the DNS Client service by the SID Windows gives it.
+func TestGuardNamesTheDNSClientService(t *testing.T) {
+	sid, _, _, err := windows.LookupSID("", `NT SERVICE\Dnscache`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "D:(A;;CC;;;" + sid.String() + ")"; guardDNSClientSDDL != want {
+		t.Fatalf("the guard names %q, Windows %q", guardDNSClientSDDL, want)
 	}
 }
 
@@ -626,7 +653,7 @@ func accessCheckFWP(t *testing.T, dacl *windows.ACL, primary windows.Token) bool
 }
 
 func TestGuardPermitUserSecurityDescriptorEnforcesElevatedAccess(t *testing.T) {
-	sd, _, err := guardPermitUserBlob()
+	sd, _, err := guardUserBlob(guardPermitUserSDDL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -736,7 +763,7 @@ func TestWFPFilterAddAndEnforcementWithALEUserID(t *testing.T) {
 	}
 	defer wfpFree.Call(uintptr(unsafe.Pointer(&appID)))
 
-	userSD, userBlob, err := guardPermitUserBlob()
+	userSD, userBlob, err := guardUserBlob(guardPermitUserSDDL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -761,7 +788,7 @@ func TestWFPFilterAddAndEnforcementWithALEUserID(t *testing.T) {
 	loopbackPrefix := netip.MustParsePrefix("127.0.0.1/32")
 	var blockV4 [2]uint32
 	var blockV6 wfpV6AddrMask
-	blockConds := guardFilterConditions(guardFilter{remote: loopbackPrefix}, new(uint64), nil, nil, &userBlob, &blockV4, &blockV6, &pin)
+	blockConds := guardFilterConditions(guardFilter{remote: loopbackPrefix}, new(uint64), nil, nil, &userBlob, nil, &blockV4, &blockV6, &pin)
 	blockConds = append(blockConds,
 		wfpCondition{Field: wfpCondRemotePort, Value: wfpValue{Type: 2, Value: uintptr(port)}},
 		wfpCondition{Field: wfpCondProtocol, Value: wfpValue{Type: 1, Value: 6}},
@@ -779,7 +806,7 @@ func TestWFPFilterAddAndEnforcementWithALEUserID(t *testing.T) {
 
 	var permitV4 [2]uint32
 	var permitV6 wfpV6AddrMask
-	permitConds := guardFilterConditions(guardFilter{program: 1, remote: loopbackPrefix}, new(uint64), nil, []*wfpBlob{appID}, &userBlob, &permitV4, &permitV6, &pin)
+	permitConds := guardFilterConditions(guardFilter{program: 1, remote: loopbackPrefix}, new(uint64), nil, []*wfpBlob{appID}, &userBlob, nil, &permitV4, &permitV6, &pin)
 	permitConds = append(permitConds,
 		wfpCondition{Field: wfpCondRemotePort, Value: wfpValue{Type: 2, Value: uintptr(port)}},
 		wfpCondition{Field: wfpCondProtocol, Value: wfpValue{Type: 1, Value: 6}},
