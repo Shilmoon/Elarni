@@ -59,10 +59,6 @@ final class ProviderLifecycleRuntime: @unchecked Sendable {
     }
   }
 
-  func pauseMonitor(_ generation: ProviderLifecycleGeneration) async {
-    await pauseMonitor(generation) {}
-  }
-
   func pauseMonitor<Snapshot>(_ generation: ProviderLifecycleGeneration, then read: () -> Snapshot) async -> Snapshot {
     let task: Task<Void, Never>? = withLock {
       guard self.generation == generation else { return nil }

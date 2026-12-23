@@ -14269,20 +14269,23 @@ final class ElarniTests: XCTestCase {
     }
   }
 
-  /// While an endpoint retry prepares, the monitor can give a standby server back and so change the exclusions Strict
-  /// installs. The retry's candidate must have its servers excluded before it starts, also when they are the ones its
-  /// own snapshot had: under Strict the system drops the core's connections to any other address.
-  @MainActor
-  func testEndpointRetryExcludesItsServersAfterAStandbyCameBackMeanwhile() async throws {
-    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("retry-restore-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmpDir) }
-    let (plan, planDigest) = try makePR30ProviderPlan(tmpDir: tmpDir)
-    let secrets = PR30MockSecretStore(items: [
-      "srv.primary": Data("{\"outbounds\":[]}".utf8),
-      "srv.opt": Data("{\"outbounds\":[]}".utf8),
-    ])
-    let entryIP = "198.51.100.1", sharedIP = "198.51.100.2", returnedIP = "198.51.100.3"
-    func core(_ digest: String, standby: String, _ byTag: [String: Set<String>], optional: [String] = []) throws -> PreparedXray {
+  /// The cores of an endpoint retry during which the monitor gives a standby server back. The missing standby server had
+  /// one of its addresses. It comes back with another, and the optional server that the retry finds is at the first:
+  /// the retry's servers have the addresses of its snapshot, and not those installed.
+  private struct RetryRestoreCores {
+    static let addresses = (entry: "198.51.100.1", shared: "198.51.100.2", returned: "198.51.100.3")
+    let initial, resolved, candidate: PreparedXray
+
+    init() throws {
+      let (entry, shared, returned) = Self.addresses
+      initial = try Self.core("initial", standby: "blackhole", ["proxy": [entry], "elarni-failover-1": [shared]],
+                              optional: ["/outbounds/4/settings/vnext/0/address"])
+      resolved = try Self.core("resolved", standby: "vless", ["proxy": [entry], "elarni-failover-1": [returned]])
+      candidate = try Self.core("candidate", standby: "blackhole", ["proxy": [entry], "elarni-policy-fixed-0": [shared]])
+    }
+
+    private static func core(_ digest: String, standby: String, _ byTag: [String: Set<String>],
+                             optional: [String] = []) throws -> PreparedXray {
       let config: [String: Any] = [
         "routing": ["balancers": [["tag": "elarni-failover"]]],
         "outbounds": [["tag": "proxy", "protocol": "vless"], ["tag": "elarni-failover-1", "protocol": standby],
@@ -14299,12 +14302,23 @@ final class ElarniTests: XCTestCase {
         failover: failover, addressesByTag: byTag, standbyTags: ["elarni-failover-1", "elarni-failover-2"],
         preparationDigest: digest, retryableOptionalPaths: optional)
     }
-    // The missing standby server had one of its addresses. It comes back with another, and the optional server that the
-    // retry finds is at the first: the retry's servers have the addresses of its snapshot, and not those installed.
-    let initial = try core("initial", standby: "blackhole", ["proxy": [entryIP], "elarni-failover-1": [sharedIP]],
-                           optional: ["/outbounds/4/settings/vnext/0/address"])
-    let resolved = try core("resolved", standby: "vless", ["proxy": [entryIP], "elarni-failover-1": [returnedIP]])
-    let candidate = try core("candidate", standby: "blackhole", ["proxy": [entryIP], "elarni-policy-fixed-0": [sharedIP]])
+  }
+
+  /// While an endpoint retry prepares, the monitor can give a standby server back and so change the exclusions Strict
+  /// installs. The retry's candidate must have its servers excluded before it starts, also when they are the ones its
+  /// own snapshot had: under Strict the system drops the core's connections to any other address.
+  @MainActor
+  func testEndpointRetryExcludesItsServersAfterAStandbyCameBackMeanwhile() async throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("retry-restore-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let (plan, planDigest) = try makePR30ProviderPlan(tmpDir: tmpDir)
+    let secrets = PR30MockSecretStore(items: [
+      "srv.primary": Data("{\"outbounds\":[]}".utf8),
+      "srv.opt": Data("{\"outbounds\":[]}".utf8),
+    ])
+    let (entryIP, sharedIP, returnedIP) = RetryRestoreCores.addresses
+    let cores = try RetryRestoreCores()
+    let (initial, resolved, candidate) = (cores.initial, cores.resolved, cores.candidate)
     XCTAssertEqual(initial.failover?.missing, ["elarni-failover-1"])
     XCTAssertEqual(candidate.addresses, initial.addresses)
 
@@ -14362,6 +14376,104 @@ final class ElarniTests: XCTestCase {
       XCTAssertTrue(restored, "strict \(strict): the standby server did not come back")
       XCTAssertEqual(applied, strict ? [[entryIP, returnedIP], [entryIP, sharedIP]] : [],
                      "strict \(strict): exclusions applied before the retry's core started")
+      await harness.stopAndWait()
+    }
+  }
+
+  /// A failed endpoint retry starts the core again that ran when it stopped it. While the retry prepared, or until the
+  /// monitor it pauses ended, the monitor can have given a standby server back: the core of the retry's own snapshot
+  /// lacks that server, while the provider takes it for running and never asks for it again.
+  @MainActor
+  func testFailedEndpointRetryKeepsAStandbyThatCameBackMeanwhile() async throws {
+    enum RetryFault: Error { case startFailed }
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("retry-rollback-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let (plan, planDigest) = try makePR30ProviderPlan(tmpDir: tmpDir)
+    let secrets = PR30MockSecretStore(items: [
+      "srv.primary": Data("{\"outbounds\":[]}".utf8),
+      "srv.opt": Data("{\"outbounds\":[]}".utf8),
+    ])
+    let (entryIP, sharedIP, returnedIP) = RetryRestoreCores.addresses
+    let cores = try RetryRestoreCores()
+
+    for (strict, whilePausing) in [(true, false), (true, true), (false, false), (false, true)] {
+      let label = "strict \(strict), restored while \(whilePausing ? "pausing the monitor" : "preparing")"
+      final class Capture: @unchecked Sendable {
+        let lock = NSLock()
+        var prepares = 0
+        var retryFailed = false
+        var restored: PreparedXray?
+        var applied: [[String]] = []
+        var rollback: (core: PreparedXray, applied: [[String]])?
+        weak var harness: PR30ProviderHarness?
+
+        func commit() {
+          guard let harness, let restored = lock.withLock({ restored }) else { return }
+          harness.lock.withLock {
+            guard let (plan, core) = harness.activeConfiguration, core.failover?.missing.isEmpty == false else { return }
+            harness.activeConfiguration = (plan, restored)
+          }
+        }
+      }
+      let capture = Capture()
+      let rolledBack = PR30AsyncGate(), holdSecondRetry = PR30AsyncGate()
+      let record: @Sendable (NEPacketTunnelNetworkSettings) async throws -> Void = { settings in
+        let hosts = (settings.ipv4Settings?.excludedRoutes ?? [])
+          .filter { $0.destinationSubnetMask == "255.255.255.255" }
+          .map(\.destinationAddress)
+        capture.lock.withLock { capture.applied.append(hosts) }
+      }
+      let monitored = PR30MockXrayCore(onPrepare: { cores.resolved }, onFailover: {
+        ProviderFailoverStatus(active: "ref.a", switches: 0, exhausted: false, members: [], restoreToken: "token")
+      })
+      let mockCore = PR30MockXrayCore(
+        onPrepare: {
+          guard capture.lock.withLock({ capture.prepares += 1; return capture.prepares }) == 2 else { return cores.initial }
+          // The monitor's restore, as the provider runs it. The core takes the server before the provider notes it.
+          _ = try await PacketTunnelProvider.restoreMissing(
+            plan: plan, running: cores.initial, next: cores.resolved, onlyMissing: false, token: "token", xray: monitored,
+            includeAllNetworks: strict, holds: { true }, applySettings: record, isStillRunning: { true },
+            commitRestored: { tags, config, next in
+              capture.lock.withLock { capture.restored = cores.initial.restoring(tags, config: config, from: next) }
+              if !whilePausing { capture.commit() }
+            }
+          )
+          return cores.candidate
+        },
+        onStart: { prepared in
+          if prepared.preparationDigest == "candidate" {
+            capture.lock.withLock { capture.retryFailed = true }
+            throw RetryFault.startFailed
+          }
+          guard capture.lock.withLock({
+            guard capture.retryFailed, capture.rollback == nil else { return false }
+            capture.rollback = (prepared, capture.applied)
+            return true
+          }) else { return }
+          await rolledBack.open()
+        }
+      )
+      let harness = PR30ProviderHarness(
+        secretStore: secrets, xray: mockCore,
+        endpointRetry: EndpointRetryCoordinator(backoffSeconds: [0.002, 0.002]) { _ in
+          if capture.lock.withLock({ capture.retryFailed }) { await holdSecondRetry.wait() }
+          try await Task.sleep(for: .milliseconds(2))
+        },
+        routingContainer: { tmpDir }, includeAllNetworks: strict, applySettings: record,
+        onMonitorPaused: { capture.commit() }
+      )
+      capture.harness = harness
+      harness.simulatePathChange(signature: "wifi-rollback", satisfied: true)
+      try await harness.start(plan: plan, digest: planDigest)
+      await rolledBack.wait()
+      let rollback = try XCTUnwrap(capture.lock.withLock { capture.rollback })
+      let running = try XCTUnwrap(harness.activePrepared)
+      XCTAssertEqual(running.failover?.missing, [], "\(label): the provider did not note the standby server")
+      XCTAssertEqual(rollback.core.config, running.config, "\(label): the core that started is not the one noted")
+      XCTAssertEqual(rollback.core.failover?.missing, [], "\(label): the standby server is missing again")
+      XCTAssertEqual(rollback.applied, strict ? [[entryIP, returnedIP], [entryIP, sharedIP], [entryIP, returnedIP]] : [],
+                     "\(label): exclusions applied before the rollback started")
+      await holdSecondRetry.open()
       await harness.stopAndWait()
     }
   }

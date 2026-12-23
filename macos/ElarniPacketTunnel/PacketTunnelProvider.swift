@@ -2238,9 +2238,17 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
     var monitorPaused = false
     var coreStopped = false
     var settingsAttempted = false
+    var rollbackCore = oldCore
 
     func requirePathCurrent() throws {
       guard hooks.isPathCurrent(generation, expectedPath) else { throw RetryAbort.pathMoved }
+    }
+
+    // The monitor may have given a standby server back since the snapshot, up to its end: a failed retry starts the
+    // core that ran, not the snapshot's.
+    func pauseMonitor() async {
+      rollbackCore = await runtime.pauseMonitor(generation) { hooks.snapshot()?.oldCore ?? oldCore }
+      monitorPaused = true
     }
 
     do {
@@ -2293,8 +2301,7 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
           return "cancelled"
         case .pathMoved(let needsRestartRollback):
           if needsRestartRollback {
-            await runtime.pauseMonitor(generation)
-            monitorPaused = true
+            await pauseMonitor()
             hooks.beginCoreStop(generation)
             hooks.setReasserting(true)
             coreStopped = true
@@ -2309,8 +2316,7 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
       // interface for nothing. Under Strict it is applied: until pauseMonitor returns, the monitor may give a standby
       // server back and change the installed exclusions, so `oldCore` does not tell which they are.
       let nextSettings = includeAllNetworks || plan.dnsServers != oldPlan.dnsServers ? candidateSettings : nil
-      await runtime.pauseMonitor(generation)
-      monitorPaused = true
+      await pauseMonitor()
       try requireActive(generation)
       try requirePathCurrent()
       hooks.beginCoreStop(generation)
@@ -2348,11 +2354,11 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
           try requireActive(generation)
           if settingsAttempted {
             try await hooks.applySettings(NetworkSettingsBox(value: PacketTunnelProvider.settings(
-              oldPlan, oldCore, includeAllNetworks: hooks.includeAllNetworks()
+              oldPlan, rollbackCore, includeAllNetworks: hooks.includeAllNetworks()
             )))
           }
           try requireActive(generation)
-          try await xray.start(oldCore, attempt: attempt)
+          try await xray.start(rollbackCore, attempt: attempt)
           // Note `expectedPath` (not current pathTracker.token()) so a mid-replacement move A -> B
           // keeps `pathTracker.moved == true` and triggers a clean refresh on B.
           hooks.noteCorePath(expectedPath)
