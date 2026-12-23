@@ -61,6 +61,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   longer leaves Elarni connected with no tunnel running; it reports a failure and reconnects after the wake.
 - iPhone and iPad: Connect, Stop and the tunnel no longer wait for the system's notification service. When it did not answer,
   the app froze as it cleared the "Elarni disconnected" alert.
+- Windows and Linux: Disconnect or a quit while a connect checks its local ports no longer starts the tunnel first. After a
+  quit, that tunnel's kill switch could stay in place.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - iPhone, iPad, Mac: a UDP connection of the core, as of a call, a game or a QUIC server, now and then got no answers at all,
   because the system gave it a port that another app already used.

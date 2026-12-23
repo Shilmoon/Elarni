@@ -588,6 +588,54 @@ void main() {
       },
     );
 
+    // The check of the local ports is the last wait before the helper, which
+    // asks for consent and sets the kill switch.
+    for (final quit in [false, true])
+      test(
+        '${quit ? 'a quit' : 'a Disconnect'} while a connect checks its ports starts no tunnel',
+        () async {
+          final events = <String>[];
+          final checking = Completer<void>(), checked = Completer<void>();
+          final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+            onRequest: (method, payload) async {
+              events.add(method);
+              return {'success': true, 'data': {}};
+            },
+          );
+          addTearDown(cleanup);
+          if (!quit) addTearDown(proxy.dispose);
+          await proxy.request('state');
+
+          final connect = expectLater(
+            IOOverrides.runZoned(
+              () => proxy.request('connect'),
+              serverSocketBind:
+                  (address, port, {backlog = 0, v6Only = false, shared = false}) async {
+                    if (!checking.isCompleted) checking.complete();
+                    await checked.future;
+                    return Zone.root.run(() => ServerSocket.bind(address, port));
+                  },
+            ),
+            throwsA(
+              isA<PlatformException>().having(
+                (error) => error.code,
+                'code',
+                'cancelled',
+              ),
+            ),
+          );
+          await checking.future;
+          final ended = quit
+              ? proxy.dispose(keepBlock: false)
+              : proxy.request('disconnect');
+          await pumpEventQueue();
+          checked.complete();
+          await ended;
+          await connect;
+          expect(events, isNot(contains('runVPN')));
+        },
+      );
+
     test(
       'dispose(keepBlock: false) runs fallback clearVPNGuard when in-flight runVPN hangs',
       () async {
