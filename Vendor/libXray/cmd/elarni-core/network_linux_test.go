@@ -1527,6 +1527,7 @@ func newLinuxPaths(t *testing.T) linuxPaths {
 		route(far, netip.PrefixFrom(tunAddress, 30).Masked().String(), "")
 		route(far, "10.9.0.0/24", tunAddress.String())
 		enter(host)
+		network.hideAddresses()
 		index := address(network.Name, share.TunGateway4)
 		rpFilterOff(network.Name)
 		if err := network.install(policy, linuxDNS{}); err != nil {

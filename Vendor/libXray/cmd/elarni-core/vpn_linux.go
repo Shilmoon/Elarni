@@ -1435,6 +1435,8 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	}
 	xray.SetMemoryLimit(limit)
 	logCursor := xray.LastLogSeq()
+	// Before the core gives the tunnel its addresses.
+	network.hideAddresses()
 	started := make(chan error, 1)
 	go func() {
 		if len(reboundManifest) > 0 {

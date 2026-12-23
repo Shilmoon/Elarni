@@ -1014,6 +1014,71 @@ func (network linuxNetwork) keepOlder(connections []xnet.TCPConnection) error {
 	return nft(fmt.Sprintf("flush set inet %s older4\nflush set inet %s older6\n", network.Name, network.Name) + network.olderElements(connections))
 }
 
+// hiding is the script of the tables that keep the tunnel's addresses from the networks around this
+// computer. Linux answers for each of its addresses on every interface: ARP requests for the
+// tunnel's IPv4 address, and packets a neighbor sends to either address by way of this computer. The
+// addresses are the same on every install, so an answer says that Elarni runs. (IPv6 neighbor
+// discovery answers only for the interface's own addresses.)
+//
+// The rules leave alone any tunnel of this name pattern, not only this network's: a kept kill switch
+// has its tables beside the next tunnel. A sysctl (arp_ignore) would outlive a crash with the user's
+// setting lost, covers ARP alone and must be set on every interface that appears; tables go as the
+// firewall does, and one left behind only drops requests for an address nobody has.
+func (network linuxNetwork) hiding(rules, arp bool) string {
+	tables := []struct{ family, hook, match string }{
+		{"arp", "input priority 0", "arp operation request arp daddr ip " + netip.MustParsePrefix(share.TunGateway4).Addr().String()},
+		// Before conntrack and any port forwarding, which would answer from a container.
+		{"ip", "prerouting priority -300", "ip daddr " + netip.MustParsePrefix(share.TunGateway4).Addr().String()},
+		{"ip6", "prerouting priority -300", "ip6 daddr " + netip.MustParsePrefix(share.TunGateway6).Addr().String()},
+	}
+	if network.NoIPv6 {
+		tables = tables[:2]
+	}
+	if !arp {
+		tables = tables[1:]
+	}
+	var script strings.Builder
+	for _, table := range tables {
+		name := table.family + " " + network.Name
+		fmt.Fprintf(&script, "add table %s\ndelete table %s\n", name, name)
+		if rules {
+			fmt.Fprintf(&script, "add table %s\nadd chain %s hidden { type filter hook %s; policy accept; }\n", name, name, table.hook)
+			fmt.Fprintf(&script, "add rule %s hidden iifname != \"lo\" iifname != \"rv*\" %s drop\n", name, table.match)
+		}
+	}
+	return script.String()
+}
+
+// hideAddresses puts the hiding tables in, or back. The tunnel runs without them: a failure, also of
+// the ARP one alone (a kernel without CONFIG_NF_TABLES_ARP), is logged.
+func (network linuxNetwork) hideAddresses() {
+	detail, err := nftWithOutput(network.hiding(true, true))
+	if err == nil {
+		return
+	}
+	hidden := "the VPN's own address could not be hidden from the local network"
+	if nft(network.hiding(true, false)) == nil {
+		hidden = "ARP requests from the local network for the VPN's own address are answered"
+	}
+	log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: "Firewall: " + hidden + ": " + err.Error() + " " + detail})
+}
+
+// showAddresses removes the hiding tables, after the addresses they hide: the tunnel's device may
+// still be up, with its core about to end.
+func (network linuxNetwork) showAddresses() error {
+	if link, err := netlink.LinkByName(network.Name); err == nil {
+		addresses, _ := netlink.AddrList(link, netlink.FAMILY_ALL)
+		for i := range addresses {
+			_ = netlink.AddrDel(link, &addresses[i])
+		}
+	}
+	err := nft(network.hiding(false, true))
+	if err != nil && !errors.Is(err, errLinuxFirewallUnavailable) {
+		err = nft(network.hiding(false, false))
+	}
+	return err
+}
+
 func (network linuxNetwork) restoreFirewall(policy *share.WindowsRoutePolicy, dns linuxDNS) error {
 	protected, err := linuxGuardedRoutes(network, policy)
 	if err != nil {
@@ -1029,6 +1094,8 @@ func (network linuxNetwork) restoreFirewall(policy *share.WindowsRoutePolicy, dn
 	if err == nil {
 		// Lookups sent while the table was missing went to the network's resolver.
 		network.forgetDNSFlowsOrWarn(true, dns)
+		// What removed the table (nft flush ruleset) removed these too.
+		network.hideAddresses()
 	}
 	if err != nil && detail != "" {
 		// nft repeats the rule it rejected, which can hold every guarded route.
@@ -1078,6 +1145,10 @@ func (network linuxNetwork) cleanup() error {
 				failures = append(failures, err)
 			}
 		}
+	}
+	// Last, when nothing routes into the tunnel any more.
+	if err := network.showAddresses(); err != nil && !errors.Is(err, errLinuxFirewallUnavailable) {
+		failures = append(failures, err)
 	}
 	return errors.Join(failures...)
 }
