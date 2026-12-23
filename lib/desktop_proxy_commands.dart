@@ -233,7 +233,14 @@ extension _ProxyCommands on DesktopProxy {
           if (_updateReserved) throw desktopError('busy');
           _automation.intent = true;
           _automation.rearm(_now);
-          await _persistAutomation();
+          try {
+            await _persistAutomation();
+          } on Object {
+            // A Connect refused here must not happen later by itself.
+            if (_catalog?.data['connectionIntent'] != true)
+              _automation.intent = false;
+            rethrow;
+          }
           _scheduleAutomation();
         }
         if (_updateReserved) throw desktopError('busy');

@@ -1741,6 +1741,38 @@ void main() {
     }
   });
 
+  test('a Connect whose save fails leaves the app\'s own work as it was', () async {
+    var full = true;
+    final fixture = await connectedProxy(
+      livenessTargets: const [], transferTargets: const [],
+      onSave: () async {
+        if (full) throw PlatformException(code: 'storage_unavailable');
+      },
+      onCore: (_, _) async => {'success': true, 'data': {}},
+    );
+    final proxy = fixture.proxy;
+    const calm = Duration(seconds: 30);
+    await proxy.request('state');
+    await expectLater(proxy.request('connect'), failsWith('storage_unavailable'));
+    full = false;
+    // A wake looks for work that is due: a wanted connection would be.
+    await proxy.handleSleep(false);
+    expect(proxy.nextAutomationDelay, calm, reason: 'the app must not connect on its own after the refusal');
+    expect(fixture.stored()['connectionIntent'], isNot(true));
+
+    await proxy.request('connect');
+    expect(fixture.stored()['connectionIntent'], isTrue);
+    // The user still wants the connection whose recovery they try to hasten.
+    fixture.runtime()!.kill();
+    for (var i = 0; i < 300 && catalogMap(fixture.stored()['automationEpisode'] ?? {})['interrupted'] != true; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    full = true;
+    await expectLater(proxy.request('connect'), failsWith('storage_unavailable'));
+    await proxy.handleSleep(false);
+    expect(proxy.nextAutomationDelay, lessThan(calm), reason: 'the recovery goes on');
+  });
+
   test('Connect after the tunnel stopped ends a hanging transfer check', () async {
     final hanging = Completer<void>(), killed = Completer<bool>();
     final fixture = await connectedProxy(
