@@ -595,8 +595,7 @@ final class ElarniUITests: XCTestCase {
     search.tap()
     search.typeText("www.example.ru")
     let answer = element("routing.check.answer")
-    XCTAssertTrue(answer.waitForExistence(timeout: 10))
-    XCTAssertTrue(answer.label.contains(words.answer) && answer.label.contains(words.rule), answer.label)
+    waitForAnswer(answer, words.answer, words.rule)
     XCTAssertEqual(app.descendants(matching: .any).matching(identifier: "routing.check.answer").count, 1, "more than one answer")
     for id in ["routing.step.rules.stop", "routing.step.network.dim", "routing.step.other.dim", "routing.lane.block.dim",
                "routing.lane.proxy.dim", "routing.lane.direct", "routing.chip.domain:ru.ring", "routing.chip.geosite:category-ru.dim"] {
@@ -799,9 +798,15 @@ final class ElarniUITests: XCTestCase {
     search.tap()
     search.typeText("www.example.org")
     let answer = element("routing.check.answer")
-    XCTAssertTrue(answer.waitForExistence(timeout: 10))
-    XCTAssertTrue(answer.label.contains(words.answer) && answer.label.contains(words.direct), answer.label)
+    waitForAnswer(answer, words.answer, words.direct)
     XCTAssertTrue(element("routing.chip.domain:example.org.ring").waitForExistence(timeout: 5), "the saved rule is not on the path")
+  }
+
+  /// The page answers while a name is typed, so the first answer can be to half of it: wait for the one to all of it.
+  @MainActor
+  private func waitForAnswer(_ answer: XCUIElement, _ step: String, _ reason: String) {
+    let whole = expectation(for: NSPredicate(format: "exists == true AND label CONTAINS %@ AND label CONTAINS %@", step, reason), evaluatedWith: answer)
+    XCTAssertEqual(XCTWaiter().wait(for: [whole], timeout: 10), .completed, answer.exists ? answer.label : "no answer")
   }
 
   @MainActor
