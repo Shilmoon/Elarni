@@ -700,7 +700,8 @@ void main() {
         }, keepOpen: (r) => const {'runXrayFromJson', 'runVPN', 'stopVPN', 'reserveProbeStart', 'releaseProbeStart'}.contains(r['method']));
       },
     );
-    addTearDown(() async { await proxy.dispose(); await socksServer?.close(); await httpServer?.close(); });
+    // dispose waits for the system proxy's restore only as long as for a helper; the restore still reads its backup.
+    addTearDown(() async { await proxy.dispose(); await proxy.releaseSystemProxy(); await socksServer?.close(); await httpServer?.close(); });
     return (proxy: proxy, stored: () => committed, runtime: () => runtimeProcess, runningNode: () => activeNode);
   }
 
