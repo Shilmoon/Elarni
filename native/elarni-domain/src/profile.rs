@@ -1055,7 +1055,7 @@ fn failover_outbound(
 // Normalizes a DNS server address the way Xray's net.ParseAddress does before
 // app/dns.NewServer parses it as a URL: strips one enclosing `[...]` pair, then
 // trims Unicode boundary whitespace.
-fn normalize_xray_dns_address(address: &str) -> &str {
+pub(crate) fn normalize_xray_dns_address(address: &str) -> &str {
     let stripped = address
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))

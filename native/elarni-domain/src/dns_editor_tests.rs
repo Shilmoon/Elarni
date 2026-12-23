@@ -432,6 +432,13 @@ fn compiler_invariants_reject_invalid_and_accept_boundaries() {
         }),
         "conflictingBootstrapHost",
     );
+    reject(
+        json!({
+            "original": {"DnsHosts": {"full:DNS.example": "192.0.2.1"}},
+            "rows": [{"type": "DoH", "url": "https://dns.example/dns-query", "ip": "192.0.2.2"}]
+        }),
+        "conflictingBootstrapHost",
+    );
     accept_all(json!({
         "original": {},
         "rows": [{"type": "DoH", "url": "https://dns.example/dns-query", "ip": "192.0.2.1"}],

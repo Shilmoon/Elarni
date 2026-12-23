@@ -590,7 +590,14 @@ fn fixed_names_of_older_versions_keep_what_they_did_and_refuse_nothing() {
             .collect();
         assert_eq!(hosts, expected, "{saved}");
     }
+    // The first resolver's own address stands against another spelling of its name.
     let mut profile = lookups_profile(three_resolvers());
+    for saved in ["192.0.2.1", "192.0.2.2"] {
+        profile["DnsHosts"] = json!({"full:Remote.example": saved});
+        let config = compiled(&decoded(&profile).unwrap().1, &RuntimeOptions::default());
+        let own = json!({"remote.example": ["192.0.2.1"]});
+        assert_eq!(config["dns"]["hosts"], own, "{saved}");
+    }
     profile["DnsHosts"] = json!({".a.lan": "192.0.2.1"});
     let below = preview(&profile, "db.a.lan");
     assert_eq!(below.fixed.unwrap().address, "192.0.2.1");

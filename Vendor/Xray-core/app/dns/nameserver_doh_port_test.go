@@ -24,13 +24,14 @@ func (d *dialedDispatcher) Dispatch(_ context.Context, dest net.Destination) (*t
 }
 
 // elarni-domain sends a resolver's own connections through the VPN by host and port, so it must name the
-// port that is dialed here (compiler.rs, ensure_protected_dns_pin_rules).
+// ones that are dialed here (compiler.rs, ensure_protected_dns_pin_rules).
 func TestDoHDialsPort443WhenTheURLNamesNone(t *testing.T) {
-	for address, port := range map[string]net.Port{
-		"https://dns.example/dns-query":    443,
-		"h2c://dns.example/dns-query":      443,
-		"h2c://dns.example:/dns-query":     443,
-		"h2c://dns.example:8080/dns-query": 8080,
+	for address, dials := range map[string]string{
+		"https://dns.example/dns-query":            "tcp:dns.example:443",
+		"h2c://dns.example/dns-query":              "tcp:dns.example:443",
+		"h2c://dns.example:/dns-query":             "tcp:dns.example:443",
+		"h2c://dns.example:8080/dns-query":         "tcp:dns.example:8080",
+		"h2c://dns.M\u00dcnchen.example/dns-query": "tcp:dns.xn--mnchen-3ya.example:443",
 	} {
 		resolver, err := url.Parse(address)
 		if err != nil {
@@ -45,8 +46,8 @@ func TestDoHDialsPort443WhenTheURLNamesNone(t *testing.T) {
 		if err == nil {
 			t.Fatal(address, "was answered")
 		}
-		if got := <-dispatcher.dialed; got != net.TCPDestination(net.DomainAddress("dns.example"), port) {
-			t.Errorf("%s dials %s, want port %d", address, got, port)
+		if got := <-dispatcher.dialed; got.String() != dials {
+			t.Errorf("%s dials %s, want %s", address, got, dials)
 		}
 	}
 }

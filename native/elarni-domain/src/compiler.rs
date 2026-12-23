@@ -1381,6 +1381,9 @@ fn compile_owned_config_internal(
                     {
                         return Err(CompileError::InvalidDns);
                     }
+                    // Beside a wildcard the core refuses one name in two spellings: this one counts.
+                    let name = crate::routing::fixed_name(host);
+                    static_hosts.retain(|key, _| crate::routing::fixed_name(key) != name);
                     static_hosts.insert(host.to_owned(), addresses);
                     let address = resolver.bootstrap_ips[0]
                         .parse::<IpAddr>()
@@ -4423,8 +4426,10 @@ pub(crate) fn dns_server_text(address: &str) -> String {
     doh_dns_server(address).map_or_else(|| address.to_owned(), |(text, _)| text)
 }
 
-fn valid_h2c_dns_server(address: &str) -> Option<url::Url> {
-    parse_strict_url_dns_server(address, "h2c")
+/// The core asks an "h2c://" resolver by the "https://" URL, so its host and port are read from that.
+pub(crate) fn valid_h2c_dns_server(address: &str) -> Option<url::Url> {
+    parse_strict_url_dns_server(address, "h2c")?;
+    valid_doh_dns_server(&format!("https{}", &address["h2c".len()..]))
 }
 
 /// Parses a validated `tcp://<ip>[:port]` plain-IP TCP DNS resolver (Plan §2.5 F6).
@@ -4858,23 +4863,18 @@ fn rule_ip_covers_exact(rule: &Value, req_ip: Option<&str>) -> Option<bool> {
     let Some(target_ip) = req_ip else {
         return Some(false);
     };
-    let parsed_target = target_ip.parse::<IpAddr>().ok();
-    let same = |a: IpAddr, b: IpAddr| a.to_canonical() == b.to_canonical();
+    let canonical = |text: &str| {
+        let ip = crate::profile::normalize_xray_dns_address(text).parse::<IpAddr>();
+        ip.ok().map(|ip| ip.to_canonical())
+    };
+    let target = canonical(target_ip);
+    let single = target.map(|ip| if ip.is_ipv4() { 32 } else { 128 });
     let matched = ips.into_iter().any(|entry| {
-        let parsed = entry.parse().ok();
-        if entry == target_ip || parsed_target.zip(parsed).is_some_and(|(t, e)| same(t, e)) {
-            return true;
-        }
-        if let (Some(target), Some((base, prefix))) = (parsed_target, entry.split_once('/'))
-            && let (Ok(base_ip), Ok(bits)) = (base.parse::<IpAddr>(), prefix.parse::<u8>())
-        {
-            return match (target, base_ip) {
-                (IpAddr::V4(t), IpAddr::V4(b)) => bits == 32 && t == b,
-                (IpAddr::V6(t), IpAddr::V6(b)) => bits == 128 && t == b,
-                _ => false,
-            };
-        }
-        false
+        let (address, prefix) = entry.split_once('/').unwrap_or((entry, ""));
+        entry == target_ip
+            || target.is_some()
+                && canonical(address) == target
+                && (prefix.is_empty() || prefix.parse::<u8>().ok() == single)
     });
     Some(matched)
 }
@@ -5192,7 +5192,6 @@ where
                 return Err(CompileError::InvalidDns);
             };
             let host = raw_host.trim_matches(['[', ']']);
-            // The core dials an h2c URL without a port on 443 as well.
             let port = url.port_or_known_default().unwrap_or(443);
             if host.parse::<IpAddr>().is_ok() {
                 push_transport(server_tag, true, false, port, Some(host), None);

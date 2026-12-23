@@ -245,14 +245,19 @@ class DnsLookupsTest {
         )
         assertTrue("Expected imported hosts accepted, got ${accepted.issues}", accepted.ok)
         val bad = listOf("", "  ", "a.*.lan", "*.", "a..lan.")
-        val rejected = DnsDomain.dnsCompose(
+        fun compose(hosts: List<String>, imported: List<String>) = DnsDomain.dnsCompose(
             original = profile,
             rows = rows,
-            hosts = bad.map { it to "192.0.2.1" },
-            importedHosts = bad.map(String::trim),
+            hosts = hosts.map { it to "192.0.2.1" },
+            importedHosts = imported,
             domesticDomainsAbsent = true,
             managedListIds = emptyList(),
         )
+        // A saved name that never had an effect is left out.
+        val saved = compose(bad.drop(2) + "nas.lan", bad.drop(2) + "nas.lan")
+        assertTrue("Expected useless hosts left out, got ${saved.issues}", saved.ok)
+        assertEquals("""{"nas.lan":"192.0.2.1"}""", saved.set.getJSONObject("DnsHosts").toString())
+        val rejected = compose(bad, emptyList())
         assertFalse(rejected.ok)
         assertEquals(bad.size, rejected.issues.count { it.code == "invalidHostName" })
         val freshBad = DnsDomain.dnsCompose(
