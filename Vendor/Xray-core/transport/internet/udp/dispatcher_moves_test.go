@@ -874,6 +874,28 @@ func TestTheLinksOfAnAssociationHaveTheirOwnNumbers(t *testing.T) {
 		t.Errorf("the second link's peer came back to link %d as %d, it was %d", back.index, back.number, second.number)
 	}
 
+	// A link that closed a moment ago, and that nothing has cleaned up after yet, does not live either.
+	d.Lock()
+	var closing *connEntry
+	for link := d.conn; link != nil; link = link.former {
+		if link.has(other) {
+			closing = link
+		}
+	}
+	closing.Close()
+	reopened, err := d.open(context.Background(), other, false, d.conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened.note(other)
+	d.Unlock()
+	if reopened.number != second.number {
+		t.Errorf("the second link's peer came back as %d while its link closed, it was %d", reopened.number, second.number)
+	}
+	if index := <-pp.ended; index != ask(other).index-1 {
+		t.Fatalf("link %d ended", index)
+	}
+
 	// The association may have maxAssociationLinks at a time: the one used the longest ago makes room.
 	numbers := map[uint64]bool{0: true, second.number: true}
 	for port := net.Port(3000); port < 3000+maxAssociationLinks-1; port++ {
