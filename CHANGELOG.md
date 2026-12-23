@@ -81,6 +81,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   the app sends once more in that moment.
 - XDNS, all platforms: after you leave a server whose DNS resolvers do not answer, the next XDNS server connects at once.
   It got no DNS question of its own for up to 18 seconds.
+- Windows and Linux: changing the recovery settings while another change was still being saved, or when the save failed, no
+  longer stops the automatic server checks until the next network change.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - iPhone, iPad, Mac: a UDP connection of the core, as of a call, a game or a QUIC server, now and then got no answers at all,
   because the system gave it a port that another app already used.
