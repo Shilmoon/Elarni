@@ -356,6 +356,10 @@ class EmulatorStartup(unittest.TestCase):
     def at(self, kind, port, attempt=0):
         return [event[2] for event in self.events(kind) if event[1] == port][attempt]
 
+    def probes(self, port, attempt=0):
+        """How often check-android asked this start whether it is ready."""
+        return int((self.directory / f'state/probes-{port}-{attempt}').read_text())
+
     def check(self, plan, avds=('Elarni_API_36_16K',) * 3, windows=False, waits='3,0.05,0.05', report=None, **fake):
         """Run check-android on fake emulators; return its exit code, output and run time."""
         report_value = str(self.report_dir if report is None else report)
@@ -519,23 +523,23 @@ class EmulatorStartup(unittest.TestCase):
         self.assertIn('retries=0', output)
 
     def test_windows_persistent_anr_fails_fast_and_restarts_once(self):
-        code, output, seconds = self.check('5554=boot', avds=('Elarni_API_36_16K',), windows=True,
-                                           waits='20,0.05,0.05', FAKE_QEMU='1',
-                                           FAKE_READINESS='5554=anr,ready')
+        code, output, _ = self.check('5554=boot', avds=('Elarni_API_36_16K',), windows=True,
+                                     waits='20,0.05,0.05', FAKE_QEMU='1',
+                                     FAKE_READINESS='5554=anr,ready')
         self.assertEqual(code, 0, output)
         self.assertEqual(len(self.events('launch')), 2, output)
-        self.assertLess(seconds, 10, output)
+        self.assertEqual(self.probes(5554), 2, output)  # two ANR answers end a start, not its allowance
         self.assertIn('Application Not Responding: com.android.systemui', output)
         self.assertIn('ANR in com.android.systemui', output)
         self.assertFalse(alive(self.events('qemu')[0][3]), output)
 
     def test_windows_persistent_anr_exhaustion_fails_with_stage_evidence_and_cleanup(self):
-        code, output, seconds = self.check('5554=boot', avds=('Elarni_API_36_16K',), windows=True,
-                                           waits='20,0.05,0.05', FAKE_QEMU='1',
-                                           FAKE_READINESS='5554=anr,anr')
+        code, output, _ = self.check('5554=boot', avds=('Elarni_API_36_16K',), windows=True,
+                                     waits='20,0.05,0.05', FAKE_QEMU='1',
+                                     FAKE_READINESS='5554=anr,anr')
         self.assertNotEqual(code, 0, output)
         self.assertEqual(len(self.events('launch')), 2, output)
-        self.assertLess(seconds, 10, output)
+        self.assertEqual([self.probes(5554), self.probes(5554, 1)], [2, 2], output)
         self.assertIn('after a restart', output)
         self.assertIn('failed_stage=readiness', output)
         diag_dir = self.report_dir / 'android-diagnostics'
@@ -568,11 +572,13 @@ class EmulatorStartup(unittest.TestCase):
         self.assertEqual([event for event in self.events('qemu') if alive(event[3])], [], output)
 
     def test_windows_bounded_readiness_probe_cannot_extend_launch_allowance(self):
-        code, output, seconds = self.check('5554=boot', avds=('Elarni_API_36_16K',), windows=True,
-                                           waits='1.5,0.05,0.05', FAKE_READINESS='5554=hang_probe,ready')
+        # The start boots 1.6 s after its launch, so at most 4.4 s of its allowance are left for a probe that answers
+        # "ready" after 5 s. A probe with more time than that would get the answer, and nothing would be restarted.
+        code, output, _ = self.check('5554=boot', avds=('Elarni_API_36_16K',), windows=True, waits='6,0.05,0.05',
+                                     FAKE_BOOTED_AFTER='1.4', FAKE_READINESS='5554=hang_probe,ready')
         self.assertEqual(code, 0, output)
         self.assertEqual(len(self.events('launch')), 2, output)
-        self.assertLess(seconds, 8, output)
+        self.assertIn('did not become ready in 0.1 minutes (readiness probe timed out); restarting it once', output)
 
     def test_windows_sigterm_during_tests_stops_children_and_owned_qemu(self):
         sdk, system = self.directory / 'windows/sdk', self.directory / 'windows/system32'
