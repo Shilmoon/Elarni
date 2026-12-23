@@ -123,19 +123,27 @@ enum IOSConnectionAlerts {
     schedule(String(localized: "Elarni disconnected"), String(localized: "The VPN stopped unexpectedly. Open Elarni to reconnect."), after: armSeconds)
   }
 
-  // The tunnels the app has started, and whether a removal was left out for one of them.
-  private static let starts = OSAllocatedUnfairLock(initialState: (count: 0, leftOut: false))
+  // Whether the app is starting a tunnel, whether a removal's turn came meanwhile, and how many tunnels came up.
+  private static let tunnels = OSAllocatedUnfairLock(initialState: (starting: false, leftOut: false, up: 0))
 
-  /// For the app, before the tunnel it starts can arm. A removal still queued then is left out: later it would take the
-  /// new tunnel's alert, which replaces the old one anyway.
-  static func tunnelStarts() { starts.withLock { $0.count += 1 } }
+  /// For the app, before the tunnel it starts can arm its alert. That one replaces any older alert, and a removal
+  /// still queued would take it: the removal is left out when the tunnel comes up, and only then.
+  static func tunnelStarts() { tunnels.withLock { $0.starting = true } }
 
-  /// `ifLeftOut`: only when a removal was left out for a tunnel that then did not start.
-  static func disarm(ifLeftOut: Bool = false) {
-    let start = starts.withLock { $0.count }
-    IOSNotifications.removePending([identifier]) { starts.withLock { now in
-      defer { now.leftOut = now.count != start }
-      return now.count == start && (!ifLeftOut || now.leftOut)
+  static func tunnelStarted(_ up: Bool) {
+    let leftOut = tunnels.withLock { now in
+      defer { now = (false, false, now.up + (up ? 1 : 0)) }
+      return now.leftOut && !up
+    }
+    if leftOut { disarm() }
+  }
+
+  static func disarm() {
+    let up = tunnels.withLock { $0.up }
+    IOSNotifications.removePending([identifier]) { tunnels.withLock { now in
+      guard now.up == up else { return false }
+      if now.starting { now.leftOut = true }
+      return !now.starting
     } }
   }
 

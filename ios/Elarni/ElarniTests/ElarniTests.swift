@@ -4280,8 +4280,6 @@ final class ElarniTests: XCTestCase {
     IOSNotifications.service = { silent }
     defer { silent.release(); IOSNotifications.service = service }
     // The simulator cannot start a tunnel, but Connect still clears the alerts of the one before.
-    // A removal still queued as the tunnel starts is left to it, and made up for when that fails.
-    IOSNotifications.setCategories([])
     await model.connect()
     await model.disconnect()
     XCTAssertFalse(silent.gaveUp, "Connect or Stop waited for a notification service that does not answer")
@@ -4292,24 +4290,40 @@ final class ElarniTests: XCTestCase {
     let cleared = ["remove pending elarni.connection.lost", "remove delivered elarni.connection.lost",
                    "remove delivered elarni.ondemand.restart"]
     // The app that hosts the tests may ask about its expiry reminders meanwhile.
-    XCTAssertEqual(silent.asked.filter(cleared.contains), cleared[1...] + cleared[...0] + cleared, "a call was lost or overtook another")
+    XCTAssertEqual(silent.asked.filter(cleared.contains), cleared + cleared, "a call was lost or overtook another")
 
     // The new tunnel's extension arms from a process of its own, ahead of a removal still queued in the app.
     model.vpn.allowSimulatorConnect = true
-    defer { model.vpn.allowSimulatorConnect = false }
+    let preferences = model.preferences
+    var recovering = preferences
+    recovering.automation = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: group.id, nodeIDs: [node.id],
+      targets: [.init(id: "a", url: "https://a.invalid/204", expectedStatus: 204, expectedBody: "")])
+    try model.savePreferences(recovering)
+    model.foreground = true
+    defer { model.vpn.allowSimulatorConnect = false; model.foreground = false; try? model.savePreferences(preferences) }
     let alert = UNNotificationRequest(identifier: IOSConnectionAlerts.identifier, content: UNNotificationContent(), trigger: nil)
-    for starts in [true, false] {
+    for attempt in ["up", "down", "down, its turn during the start", "down, up by recovery"] {
       let late = SilentNotificationService()
       IOSNotifications.service = { late }
       late.add(alert, withCompletionHandler: nil) // the tunnel before
       IOSNotifications.setCategories([]) // holds the app's queue
-      tunnel.session.failStart = !starts
+      tunnel.session.failStart = attempt != "up"
+      tunnel.session.onStart = attempt.contains("turn") ? { late.release(); while !late.asked.contains(cleared[1]) { usleep(1_000) } } : nil
       await model.connect()
-      XCTAssertEqual(model.vpn.connected, starts)
-      if starts { late.add(alert, withCompletionHandler: nil) }
+      XCTAssertEqual(model.vpn.connected, attempt == "up")
+      if attempt.contains("recovery") {
+        tunnel.session.failStart = false
+        let now = ProcessInfo.processInfo.systemUptime
+        _ = model.recovery.pathChanged("late", available: true, now: now)
+        model.recovery.rearm(now: now); _ = model.recovery.scheduleRetry(now: now - 60, jitter: 0)
+        await model.recoverIfNeeded()
+      }
+      let up = attempt.contains("up")
+      XCTAssertEqual(model.vpn.connected, up, attempt)
+      if up { late.add(alert, withCompletionHandler: nil) }
       late.release()
       await withCheckedContinuation { answered in IOSNotifications.afterAnswers(within: 30) { answered.resume() } }
-      XCTAssertEqual(late.pending, starts ? [alert.identifier] : [], "after a start: \(starts)")
+      XCTAssertEqual(late.pending, up ? [alert.identifier] : [], attempt)
       await model.disconnect()
     }
     model.vpn.manager = nil
@@ -15287,6 +15301,7 @@ private final class FixtureSession: NETunnelProviderSession {
   var alwaysSwitchBridgeLost = false
   var failStateQuery = false
   var failStart = false
+  var onStart: (() -> Void)?
   var transferStalled = false
   var transferPassed = false
   var reply = "switched"
@@ -15313,6 +15328,7 @@ private final class FixtureSession: NETunnelProviderSession {
   override var connectedDate: Date? { nil }
   override func startTunnel(options: [String: Any]? = nil) throws {
     startAttempts += 1
+    onStart?()
     if failStart { throw IOSAppError.providerUnavailable }
     starts += 1
     generation += 1

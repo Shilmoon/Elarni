@@ -1266,7 +1266,6 @@ final class IOSAppModel {
           }
           let plan = try await makePlan(nodeID: id)
           attemptedPlan = plan
-          IOSConnectionAlerts.tunnelStarts()
           if recoveringFailed {
             // A core that stopped by itself leaves the provider reasserting behind its routes;
             // live-switch when possible (unless bridgeLost/quarantined/resourceRecoveryRequired),
@@ -1311,7 +1310,6 @@ final class IOSAppModel {
           if let rev = Self.policyRevision(in: plan) { highestActivatedPolicyRevision = max(highestActivatedPolicyRevision, rev) }
           acknowledgedLiveRoutingRevision = store.routing.persistedRoutingRevision
         } catch {
-          if !vpn.active { IOSConnectionAlerts.disarm(ifLeftOut: true) }
           if !startedTunnel {
             policyRevisionHistory = previousRevisionHistory
           } else if let rev = Self.policyRevision(in: attemptedPlan) {
