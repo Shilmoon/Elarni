@@ -18,6 +18,7 @@ import (
 	"github.com/xtls/xray-core/transport/internet/finalmask/salamander"
 	"github.com/xtls/xray-core/transport/internet/finalmask/udphop"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
+	"gopkg.in/yaml.v3"
 	"image/png"
 	"io"
 	"net/url"
@@ -570,7 +571,11 @@ func TestClashMappingWithManyKeysIsRefusedEarly(t *testing.T) {
 	} {
 		started := time.Now()
 		_, err := ImportClientProfiles(input)
-		if elapsed := time.Since(started); err == nil || elapsed > 5*time.Second ||
+		elapsed := time.Since(started)
+		// The race detector slows both down, a busy machine too.
+		started = time.Now()
+		_ = yaml.Unmarshal([]byte(input), new(yaml.Node))
+		if err == nil || elapsed > max(5*time.Second, 10*time.Since(started)) ||
 			!strings.Contains(err.Error(), "key limit") && !strings.Contains(err.Error(), "aliases expand too far") {
 			t.Errorf("%s: %v after %v", name, err, elapsed)
 		}

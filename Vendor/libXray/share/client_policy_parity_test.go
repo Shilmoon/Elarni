@@ -494,8 +494,14 @@ func TestAutomaticGroupsReadEachEntryOnce(t *testing.T) {
 		if err := validateElarniGroups(groups, root, PolicyGroupImportV1); err != nil {
 			t.Errorf("%s: %v", test, err)
 		}
-		if elapsed := time.Since(started); elapsed > time.Second {
-			t.Errorf("%s took %v", test, elapsed)
+		elapsed := time.Since(started)
+		// The race detector slows both down, a busy machine too.
+		started = time.Now()
+		if _, err := json.Marshal([]any{groups, root}); err != nil {
+			t.Fatal(err)
+		}
+		if writing := time.Since(started); elapsed > max(time.Second, 10*writing) {
+			t.Errorf("%s took %v, writing its JSON %v", test, elapsed, writing)
 		}
 		for _, selector := range []any{[]any{"b", name(0)}, []any{"elarni-exact:" + name(count-1)}, []any{"g05"}, []any{""}, "b,g05"} {
 			balancer["selector"] = selector

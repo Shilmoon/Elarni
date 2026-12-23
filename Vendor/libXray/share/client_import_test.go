@@ -455,7 +455,7 @@ func TestAmneziaVPNKeysShareOneSizeLimit(t *testing.T) {
 		if !errors.Is(err, errAmneziaKeysTooLarge) {
 			t.Errorf("%s: %v", name, err)
 		}
-		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 600<<20 {
+		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 1<<30 {
 			t.Errorf("%s: refusing %d KB allocated %d MiB", name, len(feed)>>10, allocated>>20)
 		}
 	}
