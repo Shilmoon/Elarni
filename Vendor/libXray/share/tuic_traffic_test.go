@@ -734,20 +734,22 @@ func (tuicLoopbackHandler) NewPacketConnectionEx(ctx context.Context, conn N.Pac
 	}
 	// A socket for each loopback address: macOS may give one on [::] a port that another process has
 	// on 127.0.0.1, which then gets the answers.
-	v4, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		return
+	sockets := map[bool]net.PacketConn{} // by whether they are IPv4; a machine may have no IPv6
+	for _, ip := range []string{"127.0.0.1", "::1"} {
+		if socket, err := net.ListenPacket("udp", net.JoinHostPort(ip, "0")); err == nil {
+			sockets[ip == "127.0.0.1"] = socket
+		}
 	}
-	defer v4.Close()
-	v6, err := net.ListenPacket("udp6", "[::1]:0")
-	if err != nil {
-		return
+	end := func() {
+		conn.Close()
+		for _, socket := range sockets {
+			socket.Close()
+		}
 	}
-	defer v6.Close()
-	stop := context.AfterFunc(ctx, func() { conn.Close(); v4.Close(); v6.Close() })
+	stop := context.AfterFunc(ctx, end)
 	defer stop()
 	var answers sync.WaitGroup
-	for _, upstream := range []net.PacketConn{v4, v6} {
+	for _, upstream := range sockets {
 		answers.Go(func() {
 			defer conn.Close()
 			data := make([]byte, 65535)
@@ -762,7 +764,7 @@ func (tuicLoopbackHandler) NewPacketConnectionEx(ctx context.Context, conn N.Pac
 			}
 		})
 	}
-	defer func() { v4.Close(); v6.Close(); conn.Close(); answers.Wait() }()
+	defer func() { end(); answers.Wait() }()
 	for {
 		buffer := sbuf.NewSize(65535)
 		target, err := conn.ReadPacket(buffer)
@@ -780,11 +782,10 @@ func (tuicLoopbackHandler) NewPacketConnectionEx(ctx context.Context, conn N.Pac
 		}
 		peer, err := net.ResolveUDPAddr("udp", address)
 		if err == nil {
-			upstream := v6
-			if peer.IP.To4() != nil {
-				upstream = v4
+			err = net.ErrClosed
+			if upstream := sockets[peer.IP.To4() != nil]; upstream != nil {
+				_, err = upstream.WriteTo(buffer.Bytes(), peer)
 			}
-			_, err = upstream.WriteTo(buffer.Bytes(), peer)
 		}
 		buffer.Release()
 		if err != nil {
