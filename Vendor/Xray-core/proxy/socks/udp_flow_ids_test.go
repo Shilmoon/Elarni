@@ -1,0 +1,315 @@
+package socks_test
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	stdnet "net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol/tls/cert"
+	"github.com/xtls/xray-core/core"
+	featuredns "github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/infra/conf/serial"
+	_ "github.com/xtls/xray-core/main/distro/all"
+)
+
+// A server gives a UDP flow that comes with an id it knows the socket it kept for that id, and ends the flow
+// that had it (XUDP): so a flow that lost its connection finds its port again. An app socket can have several
+// flows at a time, behind the Apple packet bridge (proxy/tun/udp_moves.go) and behind an ordinary SOCKS inbound
+// (transport/internet/udp/moves.go), and each needs an id of its own.
+
+// idCores are a client and the server it goes through, both whole cores, with a relay between them that can cut
+// their connections.
+type idCores struct {
+	mux, bridge bool // the client uses Mux, and serves the packet bridge
+	socks       string
+	engine      featuredns.FakeDNSEngine
+
+	sync.Mutex
+	conns  []stdnet.Conn
+	opened int
+}
+
+const idUser = "00000000-0000-4000-8000-000000000001"
+
+// eachIDCore runs test behind the Apple packet bridge and an ordinary SOCKS inbound, through a server of each
+// protocol that sends the ids, without and with Mux.
+func eachIDCore(t *testing.T, test func(t *testing.T, cores *idCores)) {
+	made, _ := cert.MustGenerate(nil, cert.CommonName("localhost"), cert.DNSNames("localhost"))
+	certificate, key := made.ToPEM()
+	pin := sha256.Sum256(made.Certificate)
+	lines := func(pem []byte) string {
+		list, err := json.Marshal(strings.Split(strings.TrimSpace(string(pem)), "\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(list)
+	}
+	const vless = `{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":"` + idUser + `","encryption":"none"`
+	for _, row := range []struct{ name, protocol, server, client string }{
+		{
+			"VLESS", "vless",
+			`"settings":{"clients":[{"id":"` + idUser + `"}],"decryption":"none"}`,
+			`"settings":` + vless + `}]}]}`,
+		},
+		{
+			"VLESS Vision", "vless",
+			`"settings":{"clients":[{"id":"` + idUser + `","flow":"xtls-rprx-vision"}],"decryption":"none"},"streamSettings":{"security":"tls",
+				"tlsSettings":{"certificates":[{"certificate":` + lines(certificate) + `,"key":` + lines(key) + `}]}}`,
+			`"settings":` + vless + `,"flow":"xtls-rprx-vision"}]}]},"streamSettings":{"security":"tls",
+				"tlsSettings":{"serverName":"localhost","pinnedPeerCertSha256":"` + hex.EncodeToString(pin[:]) + `"}}`,
+		},
+		{
+			"VMess", "vmess",
+			`"settings":{"clients":[{"id":"` + idUser + `"}]}`,
+			`"settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":"` + idUser + `","security":"aes-128-gcm"}]}]}`,
+		},
+	} {
+		for _, mux := range []bool{false, true} {
+			for _, bridge := range []bool{false, true} {
+				name := row.name
+				if mux {
+					name += " with Mux"
+				}
+				if bridge {
+					name += " behind the packet bridge"
+				}
+				t.Run(name, func(t *testing.T) {
+					test(t, newIDCores(t, row.protocol, row.server, row.client, mux, bridge))
+				})
+			}
+		}
+	}
+}
+
+func newIDCores(t *testing.T, protocol, server, client string, mux, bridge bool) *idCores {
+	t.Helper()
+	serverPort := lowPort(t)
+	startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"dns":{"hosts":{"first.test":"127.0.0.1","second.test":"127.0.0.1"}},
+		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"%s",%s}],
+		"outbounds":[{"protocol":"freedom","settings":{"domainStrategy":"UseIP","finalRules":[{"action":"allow"}]}}]}`,
+		serverPort, protocol, server))
+	socksPort := lowPort(t) // now that the server holds its own
+	cores := &idCores{mux: mux, bridge: bridge, socks: fmt.Sprintf("127.0.0.1:%d", socksPort)}
+	relay := cores.relay(t, fmt.Sprintf("127.0.0.1:%d", serverPort))
+	instance := startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"fakedns":[{"ipPool":"198.18.0.0/15","poolSize":65535}],
+		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks","settings":{"udp":true,"udpSocketFlows":%t},
+			"sniffing":{"enabled":true,"destOverride":["fakedns","http","tls","quic"],"routeOnly":true}}],
+		"outbounds":[{"protocol":"%s",%s,"mux":{"enabled":%t}}]}`,
+		socksPort, bridge, protocol, fmt.Sprintf(client, relay), mux))
+	cores.engine = instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)
+	return cores
+}
+
+func startIDCore(t *testing.T, config string) *core.Instance {
+	t.Helper()
+	parsed, err := serial.LoadJSONConfig(strings.NewReader(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance, err := core.New(parsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := instance.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { instance.Close() })
+	return instance
+}
+
+// lowPort picks a port below the ephemeral ranges: one that the system handed out could go to another process
+// before the core listens on it.
+func lowPort(t *testing.T) int {
+	t.Helper()
+	for range 64 {
+		port := 20000 + rand.IntN(12000)
+		if listener, err := stdnet.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
+			listener.Close()
+			return port
+		}
+	}
+	t.Fatal("no free port")
+	return 0
+}
+
+func (c *idCores) relay(t *testing.T, server string) int {
+	t.Helper()
+	listener, err := stdnet.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close(); c.cut() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			out, err := stdnet.Dial("tcp4", server)
+			if err != nil {
+				conn.Close()
+				continue
+			}
+			c.Lock()
+			c.conns = append(c.conns, conn)
+			c.opened++
+			c.Unlock()
+			go func() { io.Copy(out, conn); out.Close() }()
+			go func() { io.Copy(conn, out); conn.Close() }()
+		}
+	}()
+	return listener.Addr().(*stdnet.TCPAddr).Port
+}
+
+// cut ends every connection to the server.
+func (c *idCores) cut() {
+	c.Lock()
+	defer c.Unlock()
+	for _, conn := range c.conns {
+		conn.Close()
+	}
+	c.conns = nil
+}
+
+func (c *idCores) connections() int {
+	c.Lock()
+	defer c.Unlock()
+	return c.opened
+}
+
+func (c *idCores) fake(name string, port net.Port) net.Destination {
+	return net.UDPDestination(c.engine.GetFakeIPForDomain(name)[0], port)
+}
+
+// idPeers are pairs of peers that one flow cannot serve.
+var idPeers = []struct {
+	name  string
+	named bool
+	pair  func(t *testing.T, cores *idCores) (first, second net.Destination)
+}{
+	{"two names", true, func(t *testing.T, cores *idCores) (first, second net.Destination) {
+		// the client cannot know that their servers are on one host, so each name has a flow
+		a, _ := reflector(t, "127.0.0.1")
+		b, _ := reflector(t, "127.0.0.1")
+		return cores.fake("first.test", a.Port), cores.fake("second.test", b.Port)
+	}},
+	{"IPv4 and IPv6", false, func(t *testing.T, cores *idCores) (first, second net.Destination) {
+		if probe, err := stdnet.ListenPacket("udp6", "[::1]:0"); err != nil {
+			t.Skipf("no IPv6 loopback: %v", err)
+		} else {
+			probe.Close()
+		}
+		first, _ = reflector(t, "127.0.0.1")
+		second, _ = reflector(t, "::1")
+		return first, second
+	}},
+}
+
+// askBoth sends a datagram to each of the two before it takes an answer, and returns the port each saw the socket at.
+func (s *appSocket) askBoth(t *testing.T, first, second net.Destination) (ports [2]string) {
+	t.Helper()
+	s.send(t, first, "binding request")
+	s.send(t, second, "binding request")
+	for range 2 {
+		from, reported := s.receive(t)
+		notePort(t, &ports, from, reported, first, second)
+	}
+	return ports
+}
+
+// askAgain asks the two until each has answered, first the one named first: a datagram that goes into a flow whose
+// connection is lost is lost with it.
+func (s *appSocket) askAgain(t *testing.T, first, second net.Destination) (ports [2]string) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); ports[0] == "" || ports[1] == ""; {
+		if time.Now().After(deadline) {
+			t.Fatalf("no answer after the connection was lost: %v", ports)
+		}
+		for i, dst := range []net.Destination{first, second} {
+			if ports[i] == "" {
+				s.send(t, dst, "binding request")
+			}
+		}
+		for {
+			from, reported, err := s.receiveWithin(t, 100*time.Millisecond)
+			if err != nil {
+				break
+			}
+			notePort(t, &ports, from, reported, first, second)
+		}
+	}
+	return ports
+}
+
+func notePort(t *testing.T, ports *[2]string, from net.Destination, reported string, first, second net.Destination) {
+	t.Helper()
+	_, port, err := stdnet.SplitHostPort(reported)
+	if err != nil {
+		t.Fatalf("%v answered %q", from, reported)
+	}
+	switch from {
+	case first:
+		ports[0] = port
+	case second:
+		ports[1] = port
+	default:
+		t.Fatalf("an answer from %v, the app sent to %v and %v", from, first, second)
+	}
+}
+
+// A socket that talks to two peers over two flows gets every answer of both, each peer sees one port, and the
+// flows stay as they are: no datagram opens another connection to the server.
+func TestTwoFlowsOfASocketDoNotTakeEachOthersPlaceAtTheServer(t *testing.T) {
+	for _, peers := range idPeers {
+		t.Run(peers.name, func(t *testing.T) {
+			eachIDCore(t, func(t *testing.T, cores *idCores) {
+				first, second := peers.pair(t, cores)
+				app := associate(t, cores.socks)
+				ports := [2]string{app.ask(t, first), app.ask(t, second)}
+				for range 10 {
+					if again := app.askBoth(t, first, second); again != ports {
+						t.Fatalf("the peers saw the socket at %v, then at %v", ports, again)
+					}
+				}
+				if opened := cores.connections(); opened > 2 {
+					t.Errorf("%d connections to the server for two flows", opened)
+				}
+			})
+		})
+	}
+}
+
+// The connection to the server is lost, and with it both flows. The peers find the socket at the ports they
+// know, in whatever order the app sends to them again.
+func TestTheFlowsOfASocketComeBackToTheirOwnPorts(t *testing.T) {
+	for _, peers := range idPeers {
+		t.Run(peers.name, func(t *testing.T) {
+			eachIDCore(t, func(t *testing.T, cores *idCores) {
+				if peers.named && cores.mux {
+					t.Skip("the first frame of a Mux flow whose address the core replaced carries no datagram, and so no id")
+				}
+				if peers.named && !cores.bridge {
+					t.Skip("an outbound that fails does not end the association's link when the core replaced its address")
+				}
+				first, second := peers.pair(t, cores)
+				app := associate(t, cores.socks)
+				ports := [2]string{app.ask(t, first), app.ask(t, second)}
+				for range 3 {
+					cores.cut()
+					if back := app.askAgain(t, second, first); back != [2]string{ports[1], ports[0]} {
+						t.Fatalf("the peers saw the socket at %v, after the connection was lost at %s and %s", ports, back[1], back[0])
+					}
+				}
+			})
+		})
+	}
+}

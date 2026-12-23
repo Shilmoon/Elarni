@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"strconv"
@@ -70,9 +71,14 @@ func GetGlobalID(ctx context.Context) (globalID [8]byte) {
 		(inbound.Name == "dokodemo-door" || inbound.Name == "socks" || inbound.Name == "shadowsocks" || inbound.Name == "tun") {
 		h := blake3.New(8, ensureBaseKey())
 		h.Write([]byte(inbound.Source.String()))
+		// Elarni: of two flows with one id the server ends the first, so each flow of a source has its own.
+		flow := session.UDPFlowFromContext(ctx)
+		if flow != 0 {
+			h.Write(binary.BigEndian.AppendUint64(nil, flow))
+		}
 		copy(globalID[:], h.Sum(nil))
 		if Show.Load() {
-			errors.LogInfo(ctx, fmt.Sprintf("XUDP inbound.Source.String(): %v\tglobalID: %v\n", inbound.Source.String(), globalID))
+			errors.LogInfo(ctx, fmt.Sprintf("XUDP inbound.Source.String(): %v\tflow: %v\tglobalID: %v\n", inbound.Source.String(), flow, globalID))
 		}
 	}
 	return

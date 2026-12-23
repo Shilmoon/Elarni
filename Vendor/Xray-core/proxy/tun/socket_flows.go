@@ -6,6 +6,8 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/common/xudp"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/routing"
@@ -83,6 +85,9 @@ func (f *SocketFlows) Open(ctx context.Context, source net.Destination,
 		if flow.route != nil {
 			flowCtx = routing_session.ContextWithFlowRoute(flowCtx, flow.route)
 		}
+		if flow.number != 0 {
+			flowCtx = session.ContextWithUDPFlow(flowCtx, flow.number)
+		}
 		serve(flowCtx, destination, &transport.Link{
 			// the dispatcher's sniffing reads with a timeout
 			Reader: &buf.TimeoutWrapperReader{Reader: buf.NewReader(conn)},
@@ -94,6 +99,7 @@ func (f *SocketFlows) Open(ctx context.Context, source net.Destination,
 		return nil // a reply the app's side fails to take never ends a flow
 	}
 	udp := newUdpConnectionHandler(handle, write)
+	udp.numbers = new(xudp.FlowNumbers)
 	udp.checkPeers = true
 	udp.fake = func(address net.Address) bool { return fakeDNSAddress(f.fakeDNS.Load(), address) }
 	udp.real = func(ctx context.Context, fake net.Address) (net.Address, error) {

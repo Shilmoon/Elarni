@@ -186,6 +186,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - All platforms: a Hysteria2 server that hops to a port above 65535 is refused also when the port is written as a number. It was imported, and hopped to a wrong port.
 - All platforms: a DNS server that a subscription writes as `udp://1.1.1.1` or `1.1.1.1:53` works. Lookups sent to the first failed, and with the second the connection did not start. A server with a scheme the core does not know, such as `tls://`, is left out like `quic://`.
 - Mac: when an update refuses one saved tunnel setting, such as an app rule written for Windows, only that setting returns to its default, and the saved ones are kept aside. All of them were lost before, the kill switch included.
+- For contributors: behind the packet bridge of iPhone, iPad and Mac, and behind the local proxy, each UDP flow of an app socket has an XUDP id of its own. Since flows are split by rule, the flows of a socket had one id, and a VLESS or VMess server ended one of them when another sent: answers were lost, or each packet opened a new connection. No release had this.
 
 ## 0.7.1 - 2026-12-16
 

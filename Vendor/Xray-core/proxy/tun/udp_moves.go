@@ -761,31 +761,30 @@ func (u *udpConnectionHandler) readHello(own udpFlowKey, src, dst net.Destinatio
 }
 
 func (u *udpConnectionHandler) hasEstablishedLocked(head *udpConn, dst net.Destination, isNamed bool) bool {
-	peer := udpPeer{dst.Address, dst.Port}
 	for flow := head; flow != nil; flow = flow.former.Load() {
-		if flow.over.Load() {
-			continue
-		}
-		if dst == flow.dst {
-			return true
-		}
-		names := flow.names.Load()
-		if names == nil {
-			continue
-		}
-		names.Lock()
-		var owned bool
-		if isNamed {
-			owned = names.alike[peer]
-		} else {
-			_, owned = names.peers[peer]
-		}
-		names.Unlock()
-		if owned {
+		if !flow.over.Load() && hasPeer(flow.dst, flow.names.Load(), dst, isNamed) {
 			return true
 		}
 	}
 	return false
+}
+
+// hasPeer reports whether a flow whose first peer is first and whose others are in names talks to dst.
+func hasPeer(first net.Destination, names *fakeNames, dst net.Destination, isNamed bool) bool {
+	if dst == first {
+		return true
+	}
+	if names == nil {
+		return false
+	}
+	names.Lock()
+	defer names.Unlock()
+	peer := udpPeer{dst.Address, dst.Port}
+	if isNamed {
+		return names.alike[peer]
+	}
+	_, known := names.peers[peer]
+	return known
 }
 
 func (u *udpConnectionHandler) takePendingLocked(own udpFlowKey, src net.Destination, entry *pendingPeer) []*buf.Buffer {
@@ -840,6 +839,9 @@ func (u *udpConnectionHandler) startSocketFlowLocked(key udpFlowKey, src, dst ne
 		conn.evict()
 		u.pruneFlowChainLocked(key)
 		return
+	}
+	if u.numbers != nil {
+		conn.number = u.numbers.Take(dst)
 	}
 	go u.handleConnection(conn, dst)
 }

@@ -31,6 +31,7 @@ const (
 	streamSettingsKey    ctx.SessionKey = 13
 	probeKey             ctx.SessionKey = 14 // Elarni: failover probe marker
 	probeDialObserverKey ctx.SessionKey = 15 // Elarni: probe physical dial observer
+	udpFlowKey           ctx.SessionKey = 16 // Elarni: which flow of its app socket a UDP flow is
 )
 
 func ContextWithInbound(ctx context.Context, inbound *Inbound) context.Context {
@@ -246,4 +247,16 @@ func ContextWithProbeDialObserver(ctx context.Context, obs ProbeDialObserver) co
 func ProbeDialObserverFromContext(ctx context.Context) ProbeDialObserver {
 	obs, _ := ctx.Value(probeDialObserverKey).(ProbeDialObserver)
 	return obs
+}
+
+// ContextWithUDPFlow tells a UDP flow from the others of the same source, which the inbound serves at the same
+// time. The first of a source has the number 0 and needs none.
+func ContextWithUDPFlow(ctx context.Context, number uint64) context.Context {
+	return context.WithValue(ctx, udpFlowKey, number)
+}
+
+// UDPFlowFromContext returns the number given with ContextWithUDPFlow, else 0.
+func UDPFlowFromContext(ctx context.Context) uint64 {
+	number, _ := ctx.Value(udpFlowKey).(uint64)
+	return number
 }
