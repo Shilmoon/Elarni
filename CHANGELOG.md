@@ -194,6 +194,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - iPhone and iPad: when an update refuses one saved tunnel setting, only that setting returns to its default, and the saved ones are kept aside. Elarni did not open before, and a reset lost all of them. A broken note of the last automatic reconnect no longer keeps the app closed either.
 - Android: when an update refuses one saved setting, only that setting returns to its default, and the saved data are kept aside. The saved servers did not open before, and Elarni offered no way out.
 - Android: Reset opens the saved data again when that works by then. Data that can't be read stay under a new name beside the new ones, as on the other systems. Reset deleted them before, together with the downloaded files and the app's other data. Its question says so, in the words of the iPhone app.
+- iPhone, iPad, Mac and the system proxy of Windows and Linux: a download that breaks off in the middle no longer looks complete to the app, with an imported JSON profile whose policy sets `uplinkOnly` to 0.
 
 ## 0.7.1 - 2026-12-16
 
