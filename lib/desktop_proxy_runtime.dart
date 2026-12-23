@@ -629,7 +629,14 @@ extension _ProxyRuntime on DesktopProxy {
     DateTime? deadline,
     bool allowDisposed = false,
   }) async {
-    var stale = await _staleGuard();
+    // One without an answer within a quit's limit counts as nothing left.
+    Future<bool> look() => deadline == null
+        ? _staleGuard()
+        : _staleGuard().timeout(
+            _remainingBudget(deadline, timeout),
+            onTimeout: () => false,
+          );
+    var stale = await look();
     // The elevated part of a helper a stop had to end owns the kill switch
     // until its core has stopped. A quit looks again for as long as it may
     // take: nobody is left to lift it later.
@@ -639,7 +646,7 @@ extension _ProxyRuntime on DesktopProxy {
         _inFlightReaped &&
         _remainingBudget(deadline, pause) == pause) {
       await Future<void>.delayed(pause);
-      stale = await _staleGuard();
+      stale = await look();
     }
     if (!stale) {
       // A helper whose reply to the stop was lost can have lifted it. One that

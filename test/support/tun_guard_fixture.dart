@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -23,7 +24,7 @@ final class TunGuardFixture {
     required Future<Process> Function(String) startProcess,
     bool? blockWithoutVPN,
     bool? disconnectOnSleep,
-    bool Function()? stale,
+    FutureOr<bool> Function()? stale,
     DomainRequest? domainSync,
   }) {
     catalog.putSource({
@@ -95,7 +96,7 @@ final class TunGuardFixture {
           return {'revision': '$revision'};
         }
         if (method == 'staleVPNGuard') {
-          return {'stale': stale?.call() ?? false};
+          return {'stale': await stale?.call() ?? false};
         }
         return {'revision': '$revision'};
       },

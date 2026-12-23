@@ -409,7 +409,7 @@ void main() {
         Map<String, Object?> payload,
       )
       onRequest,
-      bool Function()? staleGuard,
+      FutureOr<bool> Function()? staleGuard,
       bool blockWithoutVPN = true,
       bool? disconnectOnSleep,
       Duration helperExitGrace = const Duration(milliseconds: 120),
@@ -859,6 +859,52 @@ void main() {
           expect(events, [if (ends) 'clearVPNGuard']);
           // At once, then every 250 ms of the two seconds.
           expect(looks, ends ? 3 : inInclusiveRange(2, 9));
+        },
+      );
+
+    // Nothing else ends a look here, so without its own limit the quit hangs.
+    for (final answered in [0, 1])
+      test(
+        'a quit ends within its limit when look ${answered + 1} for a kill switch gets no answer',
+        () async {
+          const limit = Duration(seconds: 2);
+          final silent = Completer<bool>(), waits = <Duration>[];
+          var stopped = false, looks = 0;
+          final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+            helperExitGrace: limit,
+            staleGuard: () =>
+                stopped && ++looks > answered ? silent.future : false,
+            onRequest: (method, payload) async {
+              if (method != 'stopVPN') return {'success': true, 'data': {}};
+              stopped = true;
+              return {'success': false, 'error': 'vpn_failed'};
+            },
+          );
+          addTearDown(cleanup);
+
+          await proxy.request('connect');
+          await runZoned(
+            () => proxy.dispose(keepBlock: false),
+            zoneSpecification: ZoneSpecification(
+              createTimer: (_, parent, zone, wait, done) {
+                if (looks > answered) waits.add(wait);
+                return parent.createTimer(zone, wait, done);
+              },
+            ),
+          );
+          // What is left of the limit, less the 250 ms before a second look.
+          expect(waits, isNotEmpty);
+          expect(
+            waits,
+            everyElement(
+              lessThanOrEqualTo(
+                limit - const Duration(milliseconds: 200) * answered,
+              ),
+            ),
+          );
+          // An answer after the quit reaches nobody.
+          silent.completeError(StateError('late'));
+          await pumpEventQueue();
         },
       );
 
