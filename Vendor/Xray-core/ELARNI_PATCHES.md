@@ -555,17 +555,37 @@ code does the same, so nothing of them is left to carry over:
   the blackhole delay ends with its context, a PROXY header without an inbound is an error, and
   negative fragment and noise sizes no longer panic. Test:
   `proxy/freedom/freedom_regression_test.go`.
-- `proxy/freedom/freedom.go`: a TCP server that refuses an upload answers and closes without reading the
-  rest. The upload fails then, and `Process` returned at once, closed the connection and lost an answer
-  that was not read yet. It now reads on until the answer ends, the connection is cut, or the server has
-  said nothing for a second (`refusedUploadReplyIdle`; not the policy's `downlinkOnly`, which Elarni sets
-  to 0). Linux moves a reply between two sockets inside the kernel (splice) and the timer does not see
-  it, so there the rest has that second in all. A splice that starts after the refusal does not lift
-  this limit: `ActivityTimer.EndWithin` sets it, and `proxy/proxy.go` starts a splice with
-  `ActivityTimer.Relax`, which does nothing from then on (`common/signal/timer.go`). Any other end of
-  the upload, and UDP, are as before. A whole reply is closed before the time for the app's side
-  starts (`pipe.CloseReply`).
-  Test: `proxy/freedom/refused_upload{,_linux}_test.go`.
+- `proxy/refused_upload.go`: a TCP server that refuses an upload answers and closes without reading the
+  rest. The upload fails then, and the outbounds returned at once, closed the connection and lost an answer
+  that was not read yet. `Exchange.Run` runs the upload and the reply of every outbound (Direct, VLESS,
+  VMess, Trojan, Shadowsocks, HTTP, SOCKS, Hysteria, TUIC, ShadowQUIC, WireGuard) and reads on until the
+  answer ends, the connection is cut, or the server has said nothing for a second
+  (`RefusedUploadReplyIdle`; not the policy's `downlinkOnly`, which Elarni sets to 0). The error is the one
+  of the upload. Any other end of the upload, and UDP, are as before. So is a connection that carries Mux:
+  waiting for one flow's reply would hold up the others. Direct tells one by the target it was given, not by
+  where a `redirect` sends it.
+  - It also starts the policy's times for one side alone, and closes a whole reply before the time for the
+    app's side starts (`pipe.CloseReply`): that time can be 0, and the reply would pass for one that was cut.
+  - A server can refuse the upload in its first write already, which holds all that the app sent while the
+    outbound dialed. `buf.CopyOnceTimeout`, `buf.BufferedWriter.SetBuffered` and the outbounds that write it
+    themselves mark its failure as one of writing (`buf.WriteError`), and `buf.IsWriteError` also knows a
+    wrapped one (`common/buf/{copy,writer}.go`). VMess marks the end of the upload that it writes after the
+    app's last byte the same way (`proxy/vmess/outbound/outbound.go`). `proxy/http/client.go` wrote all of it before it read anything; now only the first 8 KB, and
+    the rest while it reads the reply.
+  - A copy takes `io.EOF` for the end of what it reads, also when it comes from the write, and the upload passed
+    for a whole one. gRPC's `Send` returns it once the server has ended the stream, so the write fails with
+    `io.ErrClosedPipe` now (`transport/internet/grpc/encoding/{hunkconn,multiconn}.go`). A WebSocket with early
+    data and the XMC mask shake hands with the first write, and a server that ends the connection meanwhile gave
+    the app an empty reply with a clean end. That is `io.ErrUnexpectedEOF` now
+    (`transport/internet/websocket/dialer.go`, `transport/internet/finalmask/xmc/client.go`).
+  - Linux moves a reply between two sockets inside the kernel (splice) and the timer does not see it, so
+    there the rest has that second in all. A splice that starts after the refusal does not lift this limit:
+    `ActivityTimer.EndWithin` sets it, and `proxy/proxy.go` starts a splice with `ActivityTimer.Relax`,
+    which does nothing from then on (`common/signal/timer.go`).
+
+  Tests: `proxy/refused_upload_test.go`, `proxy/{freedom,tuic,shadowquic,wireguard}/refused_upload_test.go`,
+  `proxy/freedom/refused_upload_linux_test.go`, `transport/internet/grpc/encoding/hunkconn_test.go`;
+  `proxy/internal/refusaltest/refusaltest.go` holds what they share.
 
 ## Sockets and network changes
 

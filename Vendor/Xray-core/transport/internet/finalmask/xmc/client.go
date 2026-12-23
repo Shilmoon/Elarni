@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -237,19 +238,26 @@ func (c *clientConn) handshake() error {
 	return nil
 }
 
+// handshakeError is the error of a read or a write whose handshake failed with err (Elarni). That is io.EOF when the
+// server ended the connection, and a copy would take it for the end of what it reads.
+func handshakeError(err error) error {
+	if errors.Is(err, io.EOF) {
+		return fmt.Errorf("handshake: %v: %w", err, io.ErrUnexpectedEOF)
+	}
+	return fmt.Errorf("handshake: %w", err)
+}
+
 func (c *clientConn) Read(b []byte) (int, error) {
-	err := c.handshake()
-	if err != nil {
-		return 0, fmt.Errorf("handshake: %w", err)
+	if err := c.handshake(); err != nil {
+		return 0, handshakeError(err)
 	}
 
 	return c.reader.Read(b)
 }
 
 func (c *clientConn) Write(b []byte) (int, error) {
-	err := c.handshake()
-	if err != nil {
-		return 0, fmt.Errorf("handshake: %w", err)
+	if err := c.handshake(); err != nil {
+		return 0, handshakeError(err)
 	}
 
 	return c.writer.Write(b)
