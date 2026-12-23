@@ -49,6 +49,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 ### Fixed
 
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
+- iPhone, iPad, Mac: a UDP connection of the core, as of a call, a game or a QUIC server, now and then got no answers at all,
+  because the system gave it a port that another app already used.
 - Windows and Linux: after the connection moves to a backup server, a change of routing rules gives that server its own rules
   and geofiles, not those of the server it replaced.
 - A backup server's own address is no longer replaced by a wildcard entry of the profile's DNS hosts, and on iPhone and Mac

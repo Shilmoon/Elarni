@@ -542,6 +542,10 @@ code does the same, so nothing of them is left to carry over:
   rejects valid large datagrams. Test: `transport/internet/system_listener_udp_test.go`.
 - `transport/internet/system_dialer.go`: UDP sockets allow path-MTU discovery on Android, which QUIC
   needs there for Hysteria and XHTTP/3.
+- `transport/internet/udp_port_{darwin,other}.go`: on Apple systems a dialed UDP socket takes a port
+  that an IPv4 socket picked. The system gives a socket of both families a port without a look at the
+  IPv4 sockets, and on a port one of them holds, in any process, that one gets the IPv4 answers. Test:
+  `transport/internet/udp_port_test.go`.
 - `transport/internet/udp/{dispatcher,moves}.go`: a flow of the UDP dispatcher ends after an idle
   time, by replies alone where every datagram asks for an answer (`KeptByReplies`), so a silent
   relay is left behind. After the tunnel moved to another server, new destinations of an open

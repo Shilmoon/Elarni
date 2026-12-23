@@ -186,7 +186,7 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		var lc net.ListenConfig
 		lc.Control = udpControl(ctx, destAddr, sockopt)
 		generation := pathGeneration.Load()
-		packetConn, err := lc.ListenPacket(ctx, srcAddr.Network(), srcAddr.String())
+		packetConn, err := listenAnyUDPPort(ctx, &lc, srcAddr.(*net.UDPAddr))
 		var bindErr *BindError
 		if err != nil && runtime.GOOS == "windows" && goerrors.As(err, &bindErr) {
 			// Keep dual-stack UDP when possible. If the interface cannot bind both

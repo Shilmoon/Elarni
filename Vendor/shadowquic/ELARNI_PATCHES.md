@@ -35,6 +35,10 @@ client or server works with a stock v0.4.12 peer.
   that `native/elarni-shadowquic/tests/device_bind.rs` can refuse the binding of the socket
   for both families, as Windows does on an adapter with IPv6 switched off, and check that
   the client falls back to a socket of the server's family (`src/utils/socket_opt.rs`).
+- On Apple systems the client's socket for both families takes a port that an IPv4 socket picked
+  (`src/utils/socket_opt.rs`): the system does not look at the IPv4 sockets for it, and one that
+  holds the port would get the server's answers. Test:
+  `native/elarni-shadowquic/tests/device_bind.rs`.
 - `ShadowQuicClientCfg` has two more options (`src/config/shadowquic.rs`).
   `connect-timeout` limits the DNS lookup and the handshake together; unset, it follows the
   transport's idle window (30 s by default). `datagram-receive-buffer-size` bounds the
