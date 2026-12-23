@@ -25,12 +25,12 @@ func TestTheFlowsOfASourceHaveTheirOwnIDs(t *testing.T) {
 	if id := GetGlobalID(ctx); id != ofSource {
 		t.Errorf("the id of the first flow is %x, that of its source %x", id, ofSource)
 	}
-	second, third := session.ContextWithUDPFlow(ctx, 1), session.ContextWithUDPFlow(ctx, 2)
+	second, third := session.ContextWithUDPFlow(ctx, &session.UDPFlow{Number: 1}), session.ContextWithUDPFlow(ctx, &session.UDPFlow{Number: 2})
 	ids := map[[8]byte]bool{ofSource: true, GetGlobalID(second): true, GetGlobalID(third): true}
 	if len(ids) != 3 {
 		t.Errorf("three flows of a source have %d ids", len(ids))
 	}
-	if GetGlobalID(second) != GetGlobalID(session.ContextWithUDPFlow(ctx, 1)) {
+	if GetGlobalID(second) != GetGlobalID(session.ContextWithUDPFlow(ctx, &session.UDPFlow{Number: 1})) {
 		t.Error("the id of a flow changes")
 	}
 }

@@ -456,8 +456,9 @@ func TestSocksUDPWithoutSocketFlowsStillEchoes(t *testing.T) {
 // startRealIPReportingProxy starts a minimal SOCKS5 UDP relay that acts like a remote proxy
 // outbound (Shadowsocks, Trojan, XUDP): when it receives a datagram addressed to a domain name,
 // it resolves it remotely and replies with a real server IP (realServerIP) in the SOCKS5 header,
-// rather than echoing the domain name. For literal IP destinations it echoes the literal IP.
-func startRealIPReportingProxy(t *testing.T, realServerIP stdnet.IP, unsolicited *net.Destination) (port int) {
+// rather than echoing the domain name. For literal IP destinations it echoes the literal IP. ended
+// tells each time the core has closed a flow.
+func startRealIPReportingProxy(t *testing.T, realServerIP stdnet.IP, unsolicited *net.Destination) (port int, ended <-chan struct{}) {
 	t.Helper()
 	tcpLn, err := stdnet.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -470,6 +471,7 @@ func startRealIPReportingProxy(t *testing.T, realServerIP stdnet.IP, unsolicited
 	}
 	t.Cleanup(func() { udpRelay.Close() })
 	relayAddr := udpRelay.LocalAddr().(*stdnet.UDPAddr)
+	closed := make(chan struct{}, 64)
 
 	go func() {
 		for {
@@ -506,6 +508,7 @@ func startRealIPReportingProxy(t *testing.T, realServerIP stdnet.IP, unsolicited
 				rep = binary.BigEndian.AppendUint16(rep, uint16(relayAddr.Port))
 				_, _ = c.Write(rep)
 				_, _ = io.Copy(io.Discard, c)
+				closed <- struct{}{}
 			}(conn)
 		}
 	}()
@@ -558,7 +561,7 @@ func startRealIPReportingProxy(t *testing.T, realServerIP stdnet.IP, unsolicited
 		}
 	}()
 
-	return tcpLn.Addr().(*stdnet.TCPAddr).Port
+	return tcpLn.Addr().(*stdnet.TCPAddr).Port, closed
 }
 
 // A proxy outbound (Shadowsocks, Trojan, XUDP, SOCKS) resolves the socket's first FakeDNS
@@ -569,7 +572,7 @@ func startRealIPReportingProxy(t *testing.T, realServerIP stdnet.IP, unsolicited
 func TestSocksUDPRemoteProxyRealIPReplyMapsBackToFirstFakeDNS(t *testing.T) {
 	realServerIP := stdnet.ParseIP("142.250.1.1")
 	unsolicited := net.UDPDestination(net.ParseAddress("198.51.100.9"), 51234)
-	remotePort := startRealIPReportingProxy(t, realServerIP, &unsolicited)
+	remotePort, _ := startRealIPReportingProxy(t, realServerIP, &unsolicited)
 
 	modes := []struct {
 		name        string
@@ -1030,7 +1033,7 @@ func TestSocksUDPRemoteProxySecondaryPortBeforeFirstReplyDoesNotCaptureFirstIden
 // and share the flow: it must split so follow-up replies for the first name are never stolen.
 func TestSocksUDPRemoteProxyLocalDNSDisagreementAliasSplits(t *testing.T) {
 	realServerIP := stdnet.ParseIP("142.250.1.1")
-	remotePort := startRealIPReportingProxy(t, realServerIP, nil)
+	remotePort, _ := startRealIPReportingProxy(t, realServerIP, nil)
 
 	modes := []struct {
 		name        string

@@ -46,8 +46,6 @@ type udpConnectionHandler struct {
 	// fake reports a FakeDNS address and real looks up the address of its name; both nil without FakeDNS.
 	fake func(net.Address) bool
 	real func(context.Context, net.Address) (net.Address, error)
-	// nameOf is the name FakeDNS gave an address out for, empty without one; nil where numbers is.
-	nameOf func(net.Address) string
 	// realDomain looks up a literal domain destination (e.g. SOCKS5 ATYP domain) in preferredFamily.
 	realDomain func(context.Context, net.Address, net.AddressFamily) (net.Address, error)
 	// alike reports whether the rules send what a socket sends to a peer, by its name when it is a FakeDNS
@@ -160,7 +158,7 @@ func (u *udpConnectionHandler) placeAfter(key udpFlowKey, src, dst net.Destinati
 			}
 			if u.numbers != nil {
 				// a DNS flow, which no peer needs to find at its port again
-				conn.number = xudp.NewFlowNumber()
+				conn.id = xudp.NewFlow()
 			}
 			u.udpConns[key] = conn
 		}
@@ -211,8 +209,15 @@ func (u *udpConnectionHandler) connectionFinished(conn *udpConn) {
 	conn.over.Store(true)
 	if u.numbers != nil && !conn.finished && !conn.key.dst.IsValid() {
 		first, names := conn.dst, conn.names.Load() // all that is kept of the flow
-		u.numbers.End(conn.number, first, func(peer net.Destination) bool {
-			return hasPeer(first, names, peer, false) || hasPeer(first, names, peer, true)
+		u.numbers.End(conn.id, first, func(peer net.Destination) (net.Destination, bool) {
+			if names != nil {
+				names.Lock()
+				if sent, looked := names.fake[udpPeer{peer.Address, peer.Port}]; looked {
+					peer.Address = sent
+				}
+				names.Unlock()
+			}
+			return peer, hasPeer(first, names, peer, false) || hasPeer(first, names, peer, true)
 		})
 	}
 	conn.finished = true
@@ -256,12 +261,10 @@ type udpConn struct {
 	// udp_owner.go).
 	owner        *net.SocketOwner
 	heard, asked atomic.Int64
-	// number tells the flow from the socket's others at the server (xudp.FlowNumbers), and finished that its
-	// outbound has let go of it; the handler's lock guards both, and number is set before the flow is served.
-	number   uint64
+	// id tells the flow from the socket's others at the server (xudp.FlowNumbers), and finished that its
+	// outbound has let go of it; the handler's lock guards both, and id is set before the flow is served.
+	id       *xudp.Flow
 	finished bool
-	// earlier are the ended flows that had the number, whose peers the server's answers can be from.
-	earlier xudp.EarlierFlows
 	// Dispatch context cancellation attached by Handler.serve / SocketFlows.Open so LRU eviction
 	// or handler Close terminates blocked outbounds (e.g. blackhole) promptly.
 	cancelMu sync.Mutex
@@ -679,13 +682,19 @@ func (c *udpConn) appPeer(peer net.Destination) net.Destination {
 				return peer
 			}
 			if remoteFirst {
-				// the server may have given this flow the socket of an earlier one, whose peers answer to it still
-				if _, ok := names.peers[p]; ok || c.earlier.Had(peer) {
+				if _, ok := names.peers[p]; ok {
 					return peer
 				}
 			}
 		}
 		if remoteFirst {
+			atPort := peer.Port == c.dst.Port || names.alike[udpPeer{c.dst.Address, peer.Port}]
+			if atPort && peer.Address != names.remoteFirst {
+				// not the first destination's if it is from another peer of an ended flow
+				if sent, ok := c.id.Sender(peer); ok && sent.Address != c.dst.Address {
+					return sent
+				}
+			}
 			if peer.Port == c.dst.Port {
 				if names.remoteFirst == nil {
 					names.remoteFirst = peer.Address
@@ -789,12 +798,10 @@ func (c *udpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	for i, b := range mb {
 		dst := c.dst
 		if b.UDP != nil {
-			if name := b.UDP.Address; !name.Family().IsDomain() {
+			if !b.UDP.Address.Family().IsDomain() {
 				dst = c.appPeer(*b.UDP)
-			} else if peer, ok := c.earlier.Named(b.UDP.Port, func(address net.Address) bool {
-				return address == name || c.handler.nameOf(address) == name.Domain()
-			}); ok {
-				dst = peer
+			} else if sent, ok := c.id.Sender(*b.UDP); ok {
+				dst = sent
 			} else {
 				errors.LogError(context.Background(), "impossible domain packet ", b.UDP, " reply via original target ", dst)
 			}

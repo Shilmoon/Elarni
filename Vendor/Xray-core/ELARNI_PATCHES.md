@@ -482,11 +482,14 @@ and a path that ends with `/` for the whole folder.
   socket's address, as upstream. Another one adds a number that no other flow of the process had, and
   a flow that starts again takes the number of the ended flow its peer was in last, unless a flow that
   lives has it. With the number it can get the socket the server kept, and what the ended flows' peers
-  still send there. Each such answer keeps its sender: one by a name goes to the app from the address of
-  the ended flow's peer with that name, and one from an address the app sent to in such a flow is not
-  taken for the first answer of the new flow's named peer. Known limit: the peers of the last 8 ended
-  flows are remembered; an answer by the name of an older one has the sender it had before, the new
-  flow's first peer. Test:
+  still send there. Each such answer keeps its sender, the peer as the app knows it: an ended flow
+  knows its first peer by what the outbound called it, its later ones by their addresses, also those
+  that this core looked up for a name. An address is asked for only at a port where it could be taken
+  for the new flow's named peer. `GetGlobalID` notes in the flow that a server has its id, so behind an
+  outbound without ids the ended flows are never asked. Known limits: the peers of the last 8 ended
+  flows are remembered, and an answer by the name of an older one has the sender it had before, the new
+  flow's first peer; an address that the app sent to in an ended flow stays itself when it is also that
+  of the new flow's name. Test:
   `proxy/tun/flow_numbers_test.go`, `transport/internet/udp/dispatcher_moves_test.go`,
   `common/xudp/xudp_test.go`, `proxy/socks/udp_flow_ids_test.go`.
 

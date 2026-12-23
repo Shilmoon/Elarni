@@ -25,6 +25,7 @@ type numberedSocket struct {
 
 type numberedFlow struct {
 	number uint64
+	id     *session.UDPFlow
 	to     net.Destination
 	end    context.CancelFunc
 	over   chan struct{}
@@ -39,7 +40,8 @@ func openNumbered(t *testing.T) *numberedSocket {
 	s.SocketFlow = s.flows.Open(context.Background(), net.UDPDestination(net.LocalHostIP, 40000),
 		func(ctx context.Context, destination net.Destination, link *transport.Link) {
 			ended, end := context.WithCancel(context.Background())
-			flow := &numberedFlow{session.UDPFlowFromContext(ctx), destination, end, make(chan struct{}), link}
+			id := session.UDPFlowFromContext(ctx)
+			flow := &numberedFlow{id.Number, id, destination, end, make(chan struct{}), link}
 			s.started <- flow
 			<-ended.Done()
 			close(flow.over)
@@ -71,7 +73,7 @@ func (s *numberedSocket) join(peer net.Destination) {
 	s.Send(peer, buf.FromBytes([]byte("datagram")))
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
 		s.udp.RLock()
-		joined := s.udp.hasEstablishedLocked(s.udp.udpConns[udpFlowKey{src: s.source}], peer, false)
+		joined := s.udp.hasEstablishedLocked(s.udp.udpConns[udpFlowKey{src: s.source}], peer, s.udp.fake(peer.Address))
 		s.udp.RUnlock()
 		if joined {
 			if len(s.started) != 0 {
@@ -93,7 +95,7 @@ func (s *numberedSocket) lose(flows ...*numberedFlow) {
 			s.udp.RLock()
 			open := false
 			for conn := s.udp.udpConns[udpFlowKey{src: s.source}]; conn != nil; conn = conn.former.Load() {
-				open = open || conn.number == flow.number
+				open = open || conn.id.Number == flow.number
 			}
 			s.udp.RUnlock()
 			if !open {
@@ -242,42 +244,97 @@ func namedPeer(name string, port net.Port) net.Destination {
 	return net.UDPDestination(net.DomainAddress(name), port)
 }
 
-// The server gives a flow the socket it kept of the ended ones that had its number, whose peers send to it still.
-func TestAnswersToAnEarlierFlowKeepTheirSender(t *testing.T) {
-	pool, err := fakedns.NewFakeDNSHolder()
+// flowBy is flowTo with an outbound that sends the flow's id to a server, which calls the flow's first peer called.
+func (s *numberedSocket) flowBy(peer, called net.Destination) *numberedFlow {
+	s.t.Helper()
+	flow := s.flowTo(peer)
+	if flow.number != 0 {
+		s.t.Fatalf("the only flow has the number %d", flow.number)
+	}
+	flow.id.Target.Store(&called)
+	return flow
+}
+
+// withFakeDNS lets the socket's flows know names, and returns what gives them out: it remembers two.
+func (s *numberedSocket) withFakeDNS() func(name string) net.Destination {
+	pool, err := fakedns.NewFakeDNSHolderConfigOnly(&fakedns.FakeDnsPool{IpPool: "198.18.0.0/15", LruSize: 2})
 	if err != nil {
-		t.Fatal(err)
+		s.t.Fatal(err)
+	}
+	if err := pool.Start(); err != nil {
+		s.t.Fatal(err)
 	}
 	var engine featuredns.FakeDNSEngineRev0 = pool
-	s := openNumbered(t)
 	s.flows.fakeDNS.Store(&engine)
-	first := net.UDPDestination(pool.GetFakeIPForDomain("first.test")[0], 1000)
-	second := net.UDPDestination(pool.GetFakeIPForDomain("second.test")[0], 1000)
-	literal := peerOn("192.0.2.1", 1000)
-	s.lose(s.flowTo(first))
-	s.lose(s.flowTo(literal))
-	flow := s.flowTo(second)
-	if flow.number != 0 {
-		t.Fatalf("the flow has the number %d", flow.number)
+	return func(name string) net.Destination {
+		return net.UDPDestination(pool.GetFakeIPForDomain(name)[0], 1000)
 	}
-	// The server names the first peer of the session that opened the socket; the others have their addresses.
-	s.expect(flow, namedPeer("first.test", 1000), first)
-	s.expect(flow, literal, literal)
-	s.expect(flow, peerOn("192.0.2.2", 1000), second) // the first to answer from an address the app does not know
-	s.expect(flow, literal, literal)
+}
+
+// The server gives a flow the socket it kept of the ended ones that had its number, whose peers send to it still.
+func TestAnswersToAnEarlierFlowKeepTheirSender(t *testing.T) {
+	s := openNumbered(t)
+	fake := s.withFakeDNS()
+	firstName, secondName := namedPeer("first.test", 1000), namedPeer("second.test", 1000)
+	literal, relayAt := peerOn("192.0.2.1", 1000), peerOn("192.0.2.3", 1000)
+	s.udp.real = func(context.Context, net.Address) (net.Address, error) { return relayAt.Address, nil }
+
+	first := fake("first.test")
+	flow := s.flowBy(first, firstName)
+	s.expect(flow, first, first) // the outbound gives the name of its target back as the address
+	relay := fake("relay.test")
+	s.join(relay) // a later peer goes to the server by the address that this core looked up
+	s.lose(flow)
+	s.lose(s.flowBy(literal, literal))
+
+	second := fake("second.test")
+	fake("third.test") // FakeDNS has forgotten the first two by now
+	flow = s.flowBy(second, secondName)
+	for range 2 {
+		s.expect(flow, firstName, first)
+		s.expect(flow, literal, literal)
+		s.expect(flow, relayAt, relay)
+		s.expect(flow, peerOn("192.0.2.2", 1000), second) // the first to answer from an address the app does not know
+	}
 	// not a peer that the app has sent to: the flow's own, as ever
 	s.expect(flow, namedPeer("first.test", 2000), second)
 	s.expect(flow, namedPeer("unknown.test", 1000), second)
 	s.lose(flow)
-	s.expect(s.flowTo(literal), namedPeer("second.test", 1000), second)
+	flow = s.flowBy(literal, literal)
+	s.expect(flow, secondName, second)
+	s.lose(flow)
+
+	// The later peer comes back first: its answer is the flow's own now, which can take others from then on.
+	s.expect(s.flowBy(relay, namedPeer("relay.test", 1000)), relayAt, relay)
+	s.join(peerOn("192.0.2.4", 2000))
+}
+
+// Without an id at the server a flow gets the answers of its own peers alone.
+func TestAFlowWithoutAnIDHasNoEarlierPeers(t *testing.T) {
+	peer, name := peerOn("192.0.2.1", 1000), namedPeer("first.test", 1000)
+	for _, ids := range [][2]*net.Destination{{nil, nil}, {nil, &name}, {&peer, nil}} {
+		s := openNumbered(t)
+		named := s.withFakeDNS()("first.test")
+		flow := s.flowTo(peer)
+		flow.id.Target.Store(ids[0])
+		s.lose(flow)
+		flow = s.flowTo(named)
+		flow.id.Target.Store(ids[1])
+		s.expect(flow, peer, named)
+	}
 }
 
 // The core may send a flow to the name it found in the first datagram, which the app does not know its peer by.
 func TestAnAnswerByANameOfNoPeerIsTheFlowsOwn(t *testing.T) {
 	s := openNumbered(t) // without FakeDNS
-	one, two := peerOn("192.0.2.1", 1000), peerOn("192.0.2.2", 1000)
-	flow := s.flowTo(one)
-	s.expect(flow, namedPeer("sniffed.test", 1000), one)
+	one, two, three := peerOn("192.0.2.1", 1000), peerOn("192.0.2.2", 1000), peerOn("192.0.2.3", 1000)
+	sniffed := namedPeer("sniffed.test", 1000)
+	flow := s.flowBy(one, sniffed)
+	s.expect(flow, sniffed, one)
 	s.lose(flow)
-	s.expect(s.flowTo(two), namedPeer("sniffed.test", 1000), two)
+	flow = s.flowBy(two, sniffed)
+	s.expect(flow, sniffed, two)
+	s.expect(flow, namedPeer("unknown.test", 1000), two)
+	s.lose(flow)
+	s.expect(s.flowBy(three, three), sniffed, two)
 }
