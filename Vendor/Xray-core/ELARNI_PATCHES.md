@@ -1026,6 +1026,10 @@ code does the same, so nothing of them is left to carry over:
 - `common/mux/client.go`: a session that the server ends while its output still drains
   (`TCPWriter.Draining`) ends that output on a goroutine of its own, so the reader that all sessions
   share goes on. Test: `common/mux/carrier_end_test.go`.
+- `common/mux/{writer,client}.go`: `MutexWriter`, which the sessions of a carrier share, passes on
+  `Interrupt` and `Close` to the carrier. The server worker's end never reached its downlink, so an
+  inbound asked for `http://v1.mux.cool/` kept the request and its goroutines for good. Test:
+  `common/mux/server_end_test.go`.
 - `common/mux/server.go`: the server passes on what the dispatcher tells of the tunnel's moves,
   because an inbound gets this server as its dispatcher.
 - `common/mux/reader.go`, `common/xudp/xudp.go`: a large UDP frame is read whole, while frames for

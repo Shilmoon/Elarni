@@ -71,6 +71,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   place, and a change that fails goes back to the old tunnel past the kill switch of the new one.
 - Windows and Linux: a server check without a clear result, such as an error page from the check address, is repeated after
   30 seconds instead of every second, and so cancels far fewer of the latency tests you start.
+- Local HTTP proxy: a request for `http://v1.mux.cool`, an address the core keeps for itself, no longer stays open for
+  good with its memory. It ends at once.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - iPhone, iPad, Mac: a UDP connection of the core, as of a call, a game or a QUIC server, now and then got no answers at all,
   because the system gave it a port that another app already used.
