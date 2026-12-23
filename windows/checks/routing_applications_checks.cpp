@@ -418,8 +418,27 @@ int main() {
         CloseHandle(process.hThread);
         CloseHandle(process.hProcess);
       }
+      // A Run value saved while the app ran under its short path still starts this app, and only it.
+      const std::wstring other = folder + L"\\a program with another name.exe";
+      wchar_t short_other[MAX_PATH]{};
+      const bool paired = shortened && CopyFileW(program.c_str(), other.c_str(), FALSE) &&
+          GetShortPathNameW(other.c_str(), short_other, MAX_PATH) > 0 && _wcsicmp(short_path, short_other) != 0;
+      bool flagged = true;
+      const bool recognised = paired && IsLaunchCommand(LaunchCommand(short_path, false), program, &flagged) && !flagged &&
+          IsLaunchCommand(LaunchCommand(short_path, true), program, &flagged) && flagged;
+      const std::wstring quoted = LaunchCommand(short_path, false);
+      const bool foreign = paired && (IsLaunchCommand(LaunchCommand(short_other, false), program) ||
+          IsLaunchCommand(LaunchCommand(short_other, true), program) || IsLaunchCommand(short_path, program) ||
+          IsLaunchCommand(std::wstring(short_path) + L" --hidden", program) || IsLaunchCommand(quoted + L" --minimized", program) ||
+          IsLaunchCommand(quoted + L" --hidden --hidden", program) || IsLaunchCommand(quoted + L" --HIDDEN", program) ||
+          IsLaunchCommand(quoted + L"--hidden", program) || IsLaunchCommand(quoted + L" ", program) ||
+          IsLaunchCommand(L"\"" + std::wstring(short_path), program));
+      DeleteFileW(other.c_str());
       DeleteFileW(program.c_str());
       RemoveDirectoryW(folder.c_str());
+      Require(paired, "could not make two programs with short paths");
+      Require(recognised, "launch at login does not know its Run value by the app's short path");
+      Require(!foreign, "launch at login takes a short path's Run value that is not its own");
       Require(started, "could not start a program through its short path");
       Require(LongPath(program) == program && LongPath(L"C:\\no such folder\\GONE~1.EXE") == L"C:\\no such folder\\GONE~1.EXE",
           "a path without short names, or one that is gone, changed");
@@ -428,6 +447,7 @@ int main() {
       }) == 1, "a program started through its short path was not listed by its long one");
     }
     std::puts("PASS a program started through its short 8.3 path is listed by its long one");
+    std::puts("PASS launch at login knows its Run value by the app's short path, and no other program's");
 
     // Installed Store apps are listed by package family; the list runs off the window thread.
     size_t packaged = 0;
@@ -712,7 +732,7 @@ int main() {
         !IsHiddenStart({"--minimized"}),
         "a start other than the login entry's hides the window");
     std::puts("PASS launch at login starts hidden in the tray only from its own Run value");
-    std::puts("23 native routing metadata checks passed");
+    std::puts("24 native routing metadata checks passed");
   } catch (const std::exception& error) {
     std::fprintf(stderr, "FAIL %s\n", error.what()); return 1;
   } catch (...) { std::fputs("FAIL native routing metadata check\n", stderr); return 1; }

@@ -4,6 +4,7 @@ package net
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"io"
 	"net/netip"
@@ -191,7 +192,15 @@ func TestWindowsNamesAProgramStartedThroughItsShortPathByTheLongOne(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	command := exec.Command(short, "-test.run=^TestWindowsNamesAProgramStartedThroughItsShortPathByTheLongOne$")
+	// A child that never connects, or never ends, fails the test. An antivirus can hold a new program
+	// for half a minute.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	if err := listener.(*TCPListener).SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.CommandContext(ctx, short, "-test.run=^TestWindowsNamesAProgramStartedThroughItsShortPathByTheLongOne$")
 	command.Env = append(os.Environ(), "ELARNI_SHORT_PATH_DIALS="+listener.Addr().String())
 	if err := command.Start(); err != nil {
 		t.Fatal(err)

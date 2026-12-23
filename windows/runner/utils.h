@@ -29,8 +29,9 @@ std::wstring LongPath(const std::wstring& path);
 // starts it hidden in the tray.
 std::wstring LaunchCommand(const std::wstring& app, bool hidden);
 
-// Reports whether a Run-key command launches app in one of LaunchCommand's two forms, the
-// path compared without case, and nothing else; hidden, when given, receives the form.
+// Reports whether a Run-key command launches app, a long path, in one of LaunchCommand's two
+// forms, and nothing else; hidden, when given, receives the form. The path is compared without
+// case and may hold short 8.3 names, as the entry of an app that was started through them does.
 bool IsLaunchCommand(const std::wstring& command, const std::wstring& app, bool* hidden = nullptr);
 
 // Whether the arguments are exactly the hidden login start's: the window then stays

@@ -102,12 +102,21 @@ std::wstring LaunchCommand(const std::wstring& app, bool hidden) {
   return L"\"" + app + L"\"" + (hidden ? kHiddenFlag : L"");
 }
 
+// Whether path names the program app, as it is or through short 8.3 names. Only a path on app's own
+// drive is looked up, so that a foreign command never makes the runner wait for a network share.
+static bool SameProgram(const std::wstring& path, const std::wstring& app) {
+  const auto same = [&app](const std::wstring& other) {
+    return other.size() == app.size() && _wcsnicmp(other.c_str(), app.c_str(), app.size()) == 0;
+  };
+  return same(path) || (path.size() > 3 && path[1] == L':' && _wcsnicmp(path.c_str(), app.c_str(), 3) == 0 && same(LongPath(path)));
+}
+
 bool IsLaunchCommand(const std::wstring& command, const std::wstring& app, bool* hidden) {
-  const auto bare = LaunchCommand(app, false);
-  const std::wstring flag = kHiddenFlag;
+  const auto end = command.empty() || command[0] != L'"' ? std::wstring::npos : command.find(L'"', 1);
+  if (end == std::wstring::npos) return false;
   // The flag is compared as the runner reads it, with its case.
-  const bool flagged = command.size() == bare.size() + flag.size() && command.compare(bare.size(), flag.size(), flag) == 0;
-  if ((!flagged && command.size() != bare.size()) || _wcsnicmp(command.c_str(), bare.c_str(), bare.size()) != 0) return false;
+  const bool flagged = command.compare(end + 1, std::wstring::npos, kHiddenFlag) == 0;
+  if ((!flagged && command.size() != end + 1) || !SameProgram(command.substr(1, end - 1), app)) return false;
   if (hidden) *hidden = flagged;
   return true;
 }
