@@ -577,8 +577,9 @@ or owns a tunnel through a privileged copy of itself.
   Without IPv6 on the server IPv6 is rejected instead of leaking. Test:
   `cmd/elarni-core/network_linux_test.go`.
 - `cmd/elarni-core/network_linux.go`: the lookups the DNS redirect leaves alone for who sends them have
-  a conntrack zone of their own, so a source port does not bring its last lookup's path along. A
-  kernel without zones goes without. Test: `cmd/elarni-core/dns_zone_linux_test.go`.
+  a conntrack zone of their own, so a source port does not bring its last lookup's path along. When
+  nft refuses the zone, the firewall goes in without it and the log says so. Test:
+  `cmd/elarni-core/dns_zone_linux_test.go`.
 - `cmd/elarni-core/{network_linux,vpn_linux,opened}.go`: with a per-app gate and a kernel that lets
   the core reset another program's TCP connection, the tunnel keeps the TCP connections the host
   opened before its firewall on their network (the `older` and `older_in` chains, conntrack tag

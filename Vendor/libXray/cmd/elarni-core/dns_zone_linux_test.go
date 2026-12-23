@@ -87,6 +87,7 @@ func TestLinuxLookupsFromAUsedPortKeepTheirPathInANamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer network.cleanup()
+	network.noZone = new(bool)
 	attrs := netlink.NewLinkAttrs()
 	attrs.Name = "eth9"
 	if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: attrs, PeerName: "peer0", PeerNamespace: netlink.NsFd(other)}); err != nil {
@@ -145,10 +146,18 @@ func TestLinuxLookupsFromAUsedPortKeepTheirPathInANamespace(t *testing.T) {
 		}
 		return string(buffer[:n])
 	}
+	// free is a new port to ask from, never the one the tunnel's DNS listens on.
+	port := uint16(40000)
+	free := func() uint16 {
+		if port++; int(port) == network.DNSPort {
+			port++
+		}
+		return port
+	}
 	resolvers := []netip.AddrPort{netip.MustParseAddrPort("10.98.0.53:53"), netip.MustParseAddrPort("[fd98::53]:53"), netip.MustParseAddrPort("127.0.0.53:53")}
 	// The new link carries a lookup some time after it is up.
 	for _, resolver := range resolvers {
-		for deadline := time.Now().Add(10 * time.Second); ask("app", 39999, resolver) != "resolver"; {
+		for deadline := time.Now().Add(10 * time.Second); ask("app", free(), resolver) != "resolver"; {
 			if time.Now().After(deadline) {
 				t.Fatal("no answer without the firewall from ", resolver)
 			}
@@ -157,6 +166,14 @@ func TestLinuxLookupsFromAUsedPortKeepTheirPathInANamespace(t *testing.T) {
 	if err := network.restoreFirewall(nil, linuxDNS{}); err != nil {
 		t.Fatal(err)
 	}
+	if *network.noZone {
+		// A kernel that takes a plain zone rule must have taken the firewall's.
+		detail, err := nftWithOutput("add table inet zones\nadd chain inet zones out { type filter hook output priority raw; }\nadd rule inet zones out ct original zone set 1\n")
+		if err == nil {
+			t.Fatal("the firewall went in without its zone on a kernel that has zones")
+		}
+		t.Skip("NOT TESTED, nft refuses a conntrack zone here: ", detail)
+	}
 	senders := []string{"core"}
 	_ = unix.Setfsuid(resolvedUID)
 	if previous, _ := unix.SetfsuidRetUid(0); previous == resolvedUID {
@@ -164,11 +181,10 @@ func TestLinuxLookupsFromAUsedPortKeepTheirPathInANamespace(t *testing.T) {
 	} else {
 		t.Log("not tested for systemd-resolved: this user namespace has no other account")
 	}
-	port := uint16(40000)
 	for _, resolver := range resolvers {
 		for _, own := range senders {
 			for _, order := range [][2]string{{own, "app"}, {"app", own}} {
-				port++
+				port := free()
 				for _, sender := range order {
 					want := "resolver"
 					if sender == "app" {
