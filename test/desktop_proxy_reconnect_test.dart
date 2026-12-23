@@ -987,6 +987,68 @@ void main() {
     }
   });
 
+  test('a health check without a verdict is not repeated at every tick', () async {
+    var checks = 0;
+    final fixture = await connectedProxy(
+      transferTargets: const [], livenessInterval: const Duration(seconds: 1),
+      livenessTargets: [{'id': 'l', 'url': 'https://live.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+      onCore: (request, _) async {
+        if (catalogMap(request['payload'] ?? {})['url'] != 'https://health.test/') return {'success': true, 'data': {'delay': 10}};
+        checks++;
+        return {'success': false, 'error': 'ping_failed', 'data': {'diagnostics': {'httpStatus': 500}}};
+      },
+    );
+    await fixture.proxy.request('connect');
+    await fixture.proxy.request('configureAutomation', {
+      'schemaVersion': 1, 'enabled': true, 'policy': 'fixed', 'subscriptionID': 'source', 'nodeIDs': ['node-a'],
+      'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+    });
+    while ((await fixture.proxy.request('automationStatus'))['status'] != 'invalidTarget') {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    expect(checks, 1);
+    // Liveness keeps the ticks coming each second. The next check is due in 30 s.
+    for (final ticks = fixture.proxy.automationTicks; fixture.proxy.automationTicks < ticks + 2;) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    await pumpEventQueue();
+    expect(checks, 1);
+    await fixture.proxy.request('disconnect');
+  });
+
+  test('a health check begun before a sleep does not postpone the one after it', () async {
+    final releasing = Completer<void>(), release = Completer<void>(), again = Completer<void>();
+    var checks = 0;
+    final fixture = await connectedProxy(
+      session: 'core-1', livenessTargets: const [], transferTargets: const [],
+      onCore: (request, _) async {
+        if (request['method'] == 'reserveProbeStart') return {'success': true, 'data': {'permitId': 'permit'}};
+        if (request['method'] == 'releaseProbeStart' && !releasing.isCompleted) {
+          releasing.complete();
+          await release.future;
+        }
+        if (catalogMap(request['payload'] ?? {})['url'] != 'https://health.test/') return {'success': true, 'data': {}};
+        if (++checks == 2) again.complete();
+        return {'success': false, 'error': 'ping_failed', 'data': {'diagnostics': {'httpStatus': 500}}};
+      },
+    );
+    final proxy = fixture.proxy;
+    await proxy.request('connect');
+    await proxy.request('configureAutomation', {
+      'schemaVersion': 1, 'enabled': true, 'policy': 'fixed', 'subscriptionID': 'source', 'nodeIDs': ['node-a'],
+      'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+    });
+    // The first check has its answer and only gives its start back.
+    await releasing.future;
+    expect(checks, 1);
+    await proxy.handleSleep(true);
+    await proxy.handleSleep(false);
+    release.complete();
+    // The wake asked for a check at once, not in the 30 s after an unclear one.
+    await again.future.timeout(const Duration(seconds: 10));
+    await proxy.request('disconnect');
+  });
+
   test('a core move to an XDNS, unknown or retained server leaves it unverified and unobserved, and discards checks begun before the move', () async {
     for (final kind in ['ordinary', 'xdns', 'unknown', 'retained', 'late failure']) {
       final release = Completer<void>();
@@ -1011,7 +1073,7 @@ void main() {
             ],
             'selection': {'action': 'keep', 'candidates': const <Object?>[]}, 'skipped': {'count': 0, 'kinds': const <Object?>[]},
           },
-          _ => subscriptionDomain(operation, payload) ?? {},
+          _ => subscriptionDomain(operation, payload) ?? liveDomain(operation, payload),
         },
         onCore: (request, _) async {
           if (request['method'] == 'fetchSubscription') {
@@ -1056,9 +1118,11 @@ void main() {
         await fixture.proxy.request('refreshSubscription', {'id': 'source'});
         expect(fixture.runtime(), same(failoverRuntime), reason: reason);
       }
+      // The next health check, which would interrupt the manual ones below, then comes in 30 s.
       for (var i = 0; i < 150 && (await fixture.proxy.request('automationStatus'))['status'] != 'invalidTarget'; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 20));
       }
+      expect((await fixture.proxy.request('automationStatus'))['status'], 'invalidTarget', reason: reason);
       await started['https://live.test/']!.future;
       final manualActive = fixture.proxy.request('pingNode', {'nodeId': 'node-a', 'protocol': 'activeProxy', 'timeout': 5, 'url': 'https://manual-a.test/', 'method': 'GET', 'mode': 'default'});
       final manualProxy = fixture.proxy.request('pingNode', {'nodeId': 'node-a', 'protocol': 'proxy', 'timeout': 5, 'url': 'https://manual-p.test/', 'method': 'GET', 'mode': 'default'});
