@@ -9,6 +9,7 @@
 //! prefixes are case-sensitive, as Xray's rule parser (common/geodata/rule_parser.go) and this
 //! crate's own `punycode_site` read them.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fmt;
@@ -1281,6 +1282,12 @@ struct NetworkCover {
     added: HashSet<ListKey>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many networks were compared or painted on this thread.
+    pub(crate) static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The lists that one entry, or a set of inverted entries, is made of: whether they are inverted, and
 /// where each is kept.
 type ListKey = (bool, Vec<*const GeoEntries>);
@@ -1302,13 +1309,14 @@ fn inverted_set_ranges(set: &[(usize, &IpEntry)], v6: bool) -> Vec<(u128, u128)>
         let list = entry.list.as_ref().map(Arc::as_ptr);
         list.is_none_or(|list| lists.insert(list))
     };
-    let held = merge_ranges(
-        set.iter()
-            .filter(|(_, entry)| first_named(entry))
-            .flat_map(|(_, entry)| entry.ranges(v6))
-            .collect(),
-        v6,
-    );
+    let held: Vec<_> = set
+        .iter()
+        .filter(|(_, entry)| first_named(entry))
+        .flat_map(|(_, entry)| entry.ranges(v6))
+        .collect();
+    #[cfg(test)]
+    COMPARED.set(COMPARED.get() + held.len());
+    let held = merge_ranges(held, v6);
     if held.is_empty() {
         return Vec::new();
     }
@@ -1341,13 +1349,7 @@ impl NetworkCover {
                 continue;
             }
             for v6 in [false, true] {
-                for (first, last) in entry.ranges(v6) {
-                    self.pieces[usize::from(v6)].push(Segment {
-                        first,
-                        last,
-                        by: ranks[index],
-                    });
-                }
+                self.queue(entry.ranges(v6), v6, ranks[index]);
             }
         }
         // An inverted set takes what is outside its networks, in each family it holds networks
@@ -1360,10 +1362,16 @@ impl NetworkCover {
             }
             let by = ranks[set[0].0];
             for v6 in [false, true] {
-                let pieces = &mut self.pieces[usize::from(v6)];
-                for (first, last) in inverted_set_ranges(&set, v6) {
-                    pieces.push(Segment { first, last, by });
-                }
+                self.queue(inverted_set_ranges(&set, v6), v6, by);
+            }
+        }
+    }
+
+    /// Queues those of [ranges] to paint that the runs painted before do not hold whole.
+    fn queue(&mut self, ranges: Vec<(u128, u128)>, v6: bool, by: usize) {
+        for (first, last) in ranges {
+            if !self.find(first, last, v6).0 {
+                self.pieces[usize::from(v6)].push(Segment { first, last, by });
             }
         }
     }
@@ -1407,6 +1415,8 @@ impl NetworkCover {
     /// Whether earlier rules take every address from [first] to [last]; and the places of the
     /// runs that take some of them.
     fn find(&self, first: u128, last: u128, v6: bool) -> (bool, usize, usize) {
+        #[cfg(test)]
+        COMPARED.set(COMPARED.get() + 1);
         let joined = &self.joined[usize::from(v6)];
         let segments = self.segments(v6);
         // The last joined run that starts at or before first.
@@ -1422,6 +1432,8 @@ impl NetworkCover {
 /// Pieces as runs that do not overlap, each address with the piece of the lowest order that
 /// holds it, and runs of one piece that touch joined.
 fn paint(mut sorted: Vec<Segment>, v6: bool) -> Vec<Segment> {
+    #[cfg(test)]
+    COMPARED.set(COMPARED.get() + sorted.len());
     sorted.sort_by_key(|piece| piece.first);
     // Pieces by order, the lowest on top.
     let mut open: BinaryHeap<Reverse<(usize, u128)>> = BinaryHeap::new();
@@ -1658,7 +1670,11 @@ pub struct ProfileLists<'a> {
     pub sites_status: GeoFileStatus,
     pub networks_status: GeoFileStatus,
     files: Option<&'a GeodataFiles>,
-    memory: HashMap<(ListKind, String), Arc<GeoEntries>>,
+    /// The lists read so far, each once: [files] reads one again each time when it no longer keeps
+    /// the file.
+    read: RefCell<HashMap<(ListKind, String), Arc<GeoEntries>>>,
+    /// What every code that a file lacks has.
+    empty: Arc<GeoEntries>,
 }
 
 impl<'a> ProfileLists<'a> {
@@ -1673,7 +1689,8 @@ impl<'a> ProfileLists<'a> {
             sites_status,
             networks_status,
             files: Some(files),
-            memory: HashMap::new(),
+            read: RefCell::default(),
+            empty: Arc::new(GeoEntries::empty()),
         }
     }
 
@@ -1708,10 +1725,13 @@ impl<'a> ProfileLists<'a> {
             sites,
             networks,
             files: None,
-            memory: entries
-                .into_iter()
-                .map(|(kind, code, entries)| ((kind, code.to_owned()), Arc::new(entries)))
-                .collect(),
+            read: RefCell::new(
+                entries
+                    .into_iter()
+                    .map(|(kind, code, entries)| ((kind, code.to_owned()), Arc::new(entries)))
+                    .collect(),
+            ),
+            empty: Arc::new(GeoEntries::empty()),
         }
     }
 
@@ -1727,12 +1747,15 @@ impl<'a> ProfileLists<'a> {
     pub fn lookup(&self, kind: ListKind, code: &str) -> Option<Arc<GeoEntries>> {
         let index = self.of(kind)?;
         if index.list(code).is_none() {
-            return Some(Arc::new(GeoEntries::empty()));
+            return Some(self.empty.clone());
         }
-        if let Some(entries) = self.memory.get(&(kind, code.to_lowercase())) {
+        let key = (kind, code.to_lowercase());
+        if let Some(entries) = self.read.borrow().get(&key) {
             return Some(entries.clone());
         }
-        self.files?.entries(index, code)
+        let entries = self.files?.entries(index, code)?;
+        self.read.borrow_mut().insert(key, entries.clone());
+        Some(entries)
     }
 
     /// The list [rule] names ("geosite:youtube@ads", "geoip:ru", "geoip:!ru"): its kind, its
@@ -1776,7 +1799,7 @@ impl<'a> ProfileLists<'a> {
                 hasher.update(ex.as_bytes());
                 hasher.update(&[1]);
             }
-            if let Some(entries) = self.memory.get(&(kind, code.to_owned())) {
+            if let Some(entries) = self.read.borrow().get(&(kind, code.to_owned())) {
                 for site in &entries.sites {
                     hasher.update(&[site.kind as u8]);
                     hasher.update(site.value.as_bytes());

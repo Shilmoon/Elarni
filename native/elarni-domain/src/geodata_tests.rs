@@ -330,6 +330,31 @@ fn a_list_rule_with_attributes_counts_and_shows_only_its_entries() {
     assert_eq!(info("geosite:google@none").count, 0);
 }
 
+/// Two requests that read a new file at once leave one of them with lists of a file no longer kept,
+/// as other files do here.
+#[test]
+fn a_request_reads_each_list_once() {
+    let directory = TempDir::new("read-once");
+    let list = file(&[ip("a", &[cidr("192.0.2.0", 24)], false)]);
+    let files = GeodataFiles::new();
+    let networks = directory.write("geoip.dat", &list);
+    let lists = ProfileLists::open(
+        &files,
+        &GeoFiles {
+            sites: None,
+            networks: Some(networks.clone()),
+        },
+    );
+    for other in 0..4 {
+        let other = directory.write(&format!("{other}.dat"), &list);
+        assert!(files.index(&other, ListKind::Networks).is_some());
+    }
+    assert!(!files.cached_files().contains(&networks));
+    let read = |code| lists.lookup(ListKind::Networks, code).unwrap();
+    assert!(Arc::ptr_eq(&read("a"), &read("A")));
+    assert!(Arc::ptr_eq(&read("none"), &read("other")));
+}
+
 #[test]
 fn a_damaged_file_is_refused() {
     let sites = sites_file();
