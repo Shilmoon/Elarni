@@ -833,6 +833,8 @@ code does the same, so nothing of them is left to carry over:
 - `transport/internet/finalmask/udphop/{config.proto,config.pb.go,conn.go}`, `infra/conf/transport_finalmask.go`:
   the ports to hop between stay ranges (`remote_ports` is a `PortList` in a new field), not a list of
   every port. Test: `transport/internet/finalmask/udphop/ports_test.go`, `infra/conf/udphop_test.go`.
+- `infra/conf/transport_finalmask.go`: `udphop` refuses a port past 65535 written as a number, as it
+  did one in a text, instead of cutting it to 16 bits. Test: `Vendor/libXray/share/client_compatibility_test.go`.
 - `transport/internet/finalmask/fragment/conn.go`,
   `transport/internet/finalmask/header/custom/udp.go`: sizes are checked before use, and a full
   delivery queue drops its oldest datagram instead of blocking the reader, which has to see

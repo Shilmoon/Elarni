@@ -172,6 +172,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - All platforms: a profile or subscription with very many nested groups, chained servers, WireGuard peers, rules or fixed addresses no longer freezes the import, the refresh or the connection for minutes, or fills the memory. A profile whose groups or rules expand past any usable size is refused at once.
 - DNS rules with wide ranges of query types take less memory.
 - All platforms: the routing overview no longer fills the memory when many rules name the same large network list, and a site list whose entries each have their own attributes no longer takes seconds to open.
+- All platforms: a DNS server over QUIC (`quic://`) in a subscription's own DNS is left out, as the core can't ask one through the tunnel. Lookups sent to it failed. When the subscription names no other server, Elarni's own DNS is used.
+- All platforms: a Hysteria2 server that hops to a port above 65535 is refused also when the port is written as a number. It was imported, and hopped to a wrong port.
 
 ## 0.7.1 - 2026-12-16
 

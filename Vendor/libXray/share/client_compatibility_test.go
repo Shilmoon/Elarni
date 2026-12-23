@@ -1746,6 +1746,23 @@ func TestSubscriptionMigrationURLIsStorable(t *testing.T) {
 	}
 }
 
+// A port to hop to past 65535 is refused also when it is a number: the core cut that to 16 bits.
+func TestHysteria2HopPortPastTheLastIsRefused(t *testing.T) {
+	const link = "hysteria2://pw@example.com:443/?sni=example.com&fm="
+	for port, refused := range map[string]bool{`65535`: false, `"65535"`: false, `65536`: true, `70000`: true, `"65536"`: true, `"1-65536"`: true, `"443,65536"`: true} {
+		mask := `{"udp":[{"type":"udphop","settings":{"mode":"intervalRemote","remotePorts":` + port + `}}]}`
+		for name, text := range map[string]string{
+			"a link":               link + url.QueryEscape(mask),
+			"a link with udpHop":   link + url.QueryEscape(`{"quicParams":{"udpHop":{"ports":`+port+`}}}`),
+			"an Xray JSON profile": `{"outbounds":[{"tag":"p","protocol":"hysteria","settings":{"version":2,"address":"example.com","port":443},"streamSettings":{"network":"hysteria","security":"tls","hysteriaSettings":{"version":2,"auth":"pw"},"finalmask":` + mask + `}}]}`,
+		} {
+			if _, err := ImportClientProfiles(text); (err != nil) != refused {
+				t.Errorf("%s to port %s: %v", name, port, err)
+			}
+		}
+	}
+}
+
 // Mihomo reads a bare up/down as Mbps, B as bytes and b as bits with decimal
 // prefixes, ignores other forms, and accepts a hop-interval range, raising its
 // start to 5 s. Passing the strings to Xray's parser rejected a bare up/down,

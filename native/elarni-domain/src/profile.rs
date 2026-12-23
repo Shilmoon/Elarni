@@ -858,7 +858,7 @@ pub(crate) fn own_rules(profile: &Value, reads_dns: bool) -> OwnRules {
         // The rest of its DNS is the tunnel's only where the compile takes it: with resolvers
         // of its own left, and not under the app's or a routing profile's.
         if key == "dns" && value.is_object() {
-            value = without_system_resolver(&value);
+            value = without_unusable_resolvers(&value);
             if !reads_dns
                 || value["servers"]
                     .as_array()
@@ -1156,7 +1156,16 @@ pub(crate) fn is_system_dns_address(address: &str) -> bool {
             .is_some_and(|(scheme, _)| scheme.to_ascii_lowercase().ends_with("+local"))
 }
 
-fn without_system_resolver(dns: &Value) -> Value {
+/// Whether [address] is DNS over QUIC through the tunnel, which the core cannot do: it knows only
+/// "quic+local://", and takes any other for the host name of a UDP resolver.
+fn is_quic_dns_address(address: &str) -> bool {
+    normalize_xray_dns_address(address)
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("quic"))
+}
+
+/// A provider's DNS without the resolvers that the tunnel cannot take over.
+fn without_unusable_resolvers(dns: &Value) -> Value {
     let mut dns = dns.clone();
     // Only the user's own routing profile asks the network's resolver first (System DNS).
     if let Some(dns) = dns.as_object_mut() {
@@ -1167,7 +1176,9 @@ fn without_system_resolver(dns: &Value) -> Value {
             !server
                 .as_str()
                 .or_else(|| server["address"].as_str())
-                .is_some_and(is_system_dns_address)
+                .is_some_and(|address| {
+                    is_system_dns_address(address) || is_quic_dns_address(address)
+                })
         });
     }
     dns
@@ -1715,7 +1726,7 @@ fn compile_tunnel_internal(
         let provider_servers_present = profile
             .get("dns")
             .filter(|value| !value.is_null())
-            .map(without_system_resolver)
+            .map(without_unusable_resolvers)
             .is_some_and(|dns| {
                 dns["servers"]
                     .as_array()
@@ -2013,7 +2024,7 @@ fn compile_tunnel_internal(
     let provider_dns = profile
         .get("dns")
         .filter(|value| !value.is_null())
-        .map(without_system_resolver);
+        .map(without_unusable_resolvers);
     let provider_dns = provider_dns.as_ref();
     // With no server left, Xray falls back to the system resolver too.
     let inherit_dns = inherit_dns_settings

@@ -1304,7 +1304,8 @@ fn provider_dns_inherits_independently_of_app_routing_rules() {
 // resolver over a socket the platform keeps outside the tunnel: the ISP's DNS.
 #[test]
 fn inherited_provider_dns_never_uses_the_system_resolver() {
-    // "+local" schemes dial outside routing too; plain tcp:// is routed.
+    // "+local" schemes dial outside routing too; plain tcp:// is routed, and quic:// is no scheme the
+    // core knows.
     // Xray's net.ParseAddress strips one enclosing `[...]` pair and boundary whitespace,
     // and url.Parse omits an empty trailing `#`, so all normalized spellings must be stripped.
     let profile = json!({"outbounds": [node("server", "server.example.com")],
@@ -1329,6 +1330,8 @@ fn inherited_provider_dns_never_uses_the_system_resolver() {
         "[h2c+local://dns.example/dns-query]",
         "quic+local://dns.example",
         " \tquic+local://dns.example\n ",
+        "quic://dns.example",
+        {"address": "[ QUIC://192.0.2.56:853 ]"},
         "tcp://192.0.2.55"
     ]}});
     assert_eq!(
@@ -1343,6 +1346,7 @@ fn inherited_provider_dns_never_uses_the_system_resolver() {
         json!({"servers": [{"address": "[localhost]"}], "hosts": {"private.provider": "192.0.2.3"}}),
         json!({"servers": ["tcp+local://192.0.2.54"], "hosts": {"private.provider": "192.0.2.3"}}),
         json!({"servers": ["[https+local://dns.example/dns-query]"], "hosts": {"private.provider": "192.0.2.3"}}),
+        json!({"servers": ["quic://dns.example"], "hosts": {"private.provider": "192.0.2.3"}}),
         json!({"servers": [], "hosts": {"private.provider": "192.0.2.3"}}),
         json!({"hosts": {"private.provider": "192.0.2.3"}}),
     ] {
@@ -1361,6 +1365,7 @@ fn inherited_provider_dns_never_uses_the_system_resolver() {
                 let address = server.as_str().or(server["address"].as_str()).unwrap_or("");
                 !address.to_ascii_lowercase().contains("localhost")
                     && !address.to_ascii_lowercase().contains("+local")
+                    && !address.starts_with("quic")
             }),
             "{dns}: {servers:?}"
         );

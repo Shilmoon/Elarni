@@ -1214,6 +1214,12 @@ func (c *UDPHop) Build() (proto.Message, error) {
 		}
 		return nil, errors.New("invalid ip ", ip)
 	}
+	// A port written as a number is not checked before.
+	for _, ports := range c.RemotePorts.Range {
+		if _, err := net.PortFromInt(ports.To); err != nil {
+			return nil, err
+		}
+	}
 	interval := c.Interval
 	if interval.From == 0 && interval.To == 0 {
 		interval.From, interval.To = 30, 30
