@@ -107,7 +107,8 @@ func goneApp(t *testing.T, test, mode string) (command *exec.Cmd, input io.Write
 	diagnostics, stderr := pipe()
 	calls, called := pipe()
 	command = exec.Command(os.Args[0], "-test.run=^"+test+"$")
-	command.Env = append(os.Environ(), "ELARNI_LINUX_SUPERVISOR_FIXTURE="+mode)
+	// Its temporary folder is in this test's: it ends by os.Exit, without its own cleanup.
+	command.Env = append(os.Environ(), "ELARNI_LINUX_SUPERVISOR_FIXTURE="+mode, "GOTMPDIR="+t.TempDir())
 	command.Stdout, command.Stderr, command.ExtraFiles = stdout, stderr, []*os.File{called}
 	input, err := command.StdinPipe()
 	if err != nil {
@@ -172,6 +173,92 @@ func TestLinuxSupervisorCleansUpForAGoneApp(t *testing.T) {
 			if got := strings.Join(strings.Fields(string(called)), " "); got != test.calls {
 				t.Errorf("host calls %q, want %q", got, test.calls)
 			}
+		})
+	}
+}
+
+// Regression: only a failed reply of the supervisor's own ended it. After an event, or the reply to a switch, that
+// found no reader it kept the tunnel and the machine's tunnel lock for as long as its input stayed open.
+func TestLinuxSupervisorEndsWithItsReader(t *testing.T) {
+	for name, test := range map[string]struct {
+		mode   string // of the worker
+		unread func(linuxReply) bool
+		order  []linuxCommand // after the start
+	}{
+		"event":  {"events", func(reply linuxReply) bool { return len(reply.Logs) > 0 }, nil},
+		"switch": {"run", func(reply linuxReply) bool { return reply.Switched }, []linuxCommand{{Action: "switch", Request: vpnRequest{Config: linuxConfigFixture}}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newLinuxSupervisorFixture(t, test.mode)
+			f.host.quitWait = time.Millisecond // The input stays open.
+			answer := f.send
+			f.send = func(reply linuxReply) error {
+				if test.unread(reply) {
+					return syscall.EPIPE
+				}
+				return answer(reply)
+			}
+			f.start(context.Background())
+			f.order("start", linuxCommand{Action: "start", Request: vpnRequest{Config: linuxConfigFixture}})
+			for _, command := range test.order {
+				f.order(command.Action, command)
+			}
+			f.exit()
+			select {
+			case <-(<-f.workers).done:
+			default:
+				t.Error("the worker was left running")
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if len(f.recorded) != 0 || f.locked() {
+				t.Errorf("networks left %v, tunnel lock held %v", f.recorded, f.locked())
+			}
+		})
+	}
+}
+
+// Regression: a quit's stop that the supervisor had not read yet when its reply to the app failed was lost, and the
+// kill switch stayed. Without that stop, the end of the input is an app that died: it stays.
+func TestLinuxSupervisorReadsTheQuitBehindAFailedReply(t *testing.T) {
+	quit, held := linuxCommand{Action: "stop", Release: true}, linuxCommand{Action: "stop", Hold: true, Release: true}
+	lifted := []string{"cleanup rv000000000001", "cleanup rv000000000001", "forget rv000000000001"}
+	for name, test := range map[string]struct {
+		unread []linuxCommand
+		calls  []string
+	}{
+		"quit":                        {[]linuxCommand{quit}, lifted},
+		"quit behind another command": {[]linuxCommand{{Action: "control", Method: "readConnections"}, quit}, lifted},
+		"held":                        {[]linuxCommand{held}, nil},
+		"lost app":                    {nil, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newLinuxSupervisorFixture(t, "run")
+			answer, failed := f.send, make(chan struct{})
+			f.send = func(reply linuxReply) error {
+				if reply.Error == "" {
+					return answer(reply)
+				}
+				close(failed)
+				return syscall.EPIPE
+			}
+			f.start(context.Background())
+			request := vpnRequest{Config: linuxConfigFixture, RoutePolicy: &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}, BlockWithoutVPN: true}}
+			f.step("start", linuxCommand{Action: "start", Request: request}, true, "reserve rv000000000001")
+			request.MemoryLimitMB = 1 // Its reload is refused.
+			f.order("reload", linuxCommand{Action: "reload", Request: request})
+			<-failed
+			select {
+			case <-f.done:
+				t.Fatal("the supervisor ended before its input did")
+			case <-time.After(50 * time.Millisecond): // The input's reader is this much behind.
+			}
+			for _, command := range test.unread {
+				f.order(command.Action, command)
+			}
+			close(f.closed)
+			f.exit()
+			f.want("end", test.calls...)
 		})
 	}
 }
