@@ -1024,17 +1024,21 @@ func TestQuitReleasesTheChildsGuard(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			var pipe bytes.Buffer
+			valid := 0
 			for _, frame := range test.frames {
 				if err := writeFrame(&pipe, frame); err != nil {
 					t.Fatal(err)
+				}
+				if frame.Version == 1 {
+					valid++
 				}
 			}
 			commands, closed := make(chan vpnCommand, 2), make(chan struct{})
 			var released atomic.Bool
 			readVPNCommands(&pipe, commands, closed, &released)
 			<-closed
-			if released.Load() != test.lifts {
-				t.Fatalf("released %v, want %v", released.Load(), test.lifts)
+			if len(commands) != valid || released.Load() != test.lifts {
+				t.Fatalf("%d commands, released %v, want %d and %v", len(commands), released.Load(), valid, test.lifts)
 			}
 			lifted := 0
 			guard := childGuard{installed: true, keep: true, release: func() error { lifted++; return nil }}
