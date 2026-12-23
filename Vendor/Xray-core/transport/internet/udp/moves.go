@@ -426,7 +426,7 @@ func (v *Dispatcher) findEstablishedLocked(peer net.Destination) (*connEntry, ne
 // ClientHello. Datagrams whose rest does not come are dropped: the client sends a ClientHello again whole.
 func (v *Dispatcher) awaitHello(ctx context.Context, peer net.Destination, b *buf.Buffer) buf.MultiBuffer {
 	rules, ok := v.rules.(quicRules)
-	begins := ok && quic.MayBeInitial(b.Bytes())
+	begins := ok && quic.MayBeOpening(b.Bytes())
 	if !begins && v.awaiting.Load() == 0 {
 		return buf.MultiBuffer{b}
 	}

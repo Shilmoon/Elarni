@@ -264,7 +264,7 @@ func (u *udpConnectionHandler) handlePeerPacket(key, own udpFlowKey, src, dst ne
 		u.socketPending = make(map[net.Destination]int)
 	}
 	entry := &pendingPeer{held: []*buf.Buffer{data}}
-	if u.noteQUIC != nil && quic.MayBeInitial(data.Bytes()) {
+	if u.noteQUIC != nil && quic.MayBeOpening(data.Bytes()) {
 		entry.more = make(chan struct{}, 1)
 	}
 	u.pending[own] = entry
@@ -690,7 +690,7 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 
 // readHello waits until the datagrams held for a new peer tell the name of the QUIC connection they begin, or
 // that they tell none. Until then nothing says which flow they belong in, so when the rest of a ClientHello does
-// not come they are dropped and it is false: the client sends a ClientHello again whole.
+// not come they are dropped and it is false: the client sends a ClientHello again whole, and 0-RTT data too.
 func (u *udpConnectionHandler) readHello(own udpFlowKey, src, dst net.Destination, entry *pendingPeer) bool {
 	timeout := time.NewTimer(helloWait)
 	defer timeout.Stop()

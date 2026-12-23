@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"fmt"
 	stdnet "net"
 	"testing"
 	"time"
@@ -73,6 +74,7 @@ type leftDatagram struct {
 // twoWays is a core with an outbound to a Shadowsocks server and a Direct one, and a socket of an app on it.
 type twoWays struct {
 	*fakeNameCore
+	ctx  context.Context // of the socket
 	send func(dst net.Destination, data []byte)
 	left map[string]chan leftDatagram // by outbound: "server", "fallback"
 }
@@ -139,6 +141,7 @@ func newTwoWays(t *testing.T, path string, fakeDNS bool, sniff []string, rules .
 	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "socks", Source: src})
 	request := session.SniffingRequest{Enabled: len(sniff) != 0, RouteOnly: true, OverrideDestinationForProtocol: sniff}
 	ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: request})
+	f.ctx = ctx
 	switch path {
 	case "TUN":
 		f.handler.sniffingRequest = request
@@ -191,12 +194,23 @@ func (f *twoWays) expectNothing(t *testing.T, wait time.Duration, tags ...string
 	}
 }
 
+// closeFlow ends the flow that the socket opened in the TUN to dst.
+func (f *twoWays) closeFlow(dst net.Destination) {
+	f.udp.RLock()
+	flow := f.udp.udpConns[flowKey(session.InboundFromContext(f.ctx).Source, dst)]
+	f.udp.RUnlock()
+	flow.Close()
+}
+
 var (
 	quicSniffing = []string{"fakedns", "http", "tls", "quic"}
 	quicSite     = net.UDPDestination(net.ParseAddress("203.0.113.10"), 443)
 	stunServer   = net.UDPDestination(net.ParseAddress("203.0.113.20"), 3478)
 	shortHeader  = append([]byte{0x40}, bytes.Repeat([]byte{7}, 60)...)
 	stunRequest  = []byte("binding request")
+	// a client sends 0-RTT data after its ClientHello, and only a server sends a Retry
+	earlyData   = append([]byte{0xd3, 0, 0, 0, 1, 4, 1, 2, 3, 4, 0, 0x40, 100}, make([]byte, 100)...)
+	serverRetry = append([]byte{0xf0, 0, 0, 0, 1, 4, 1, 2, 3, 4, 4, 5, 6, 7, 8}, make([]byte, 40)...)
 )
 
 func toOutbound(rule *router.RoutingRule, tag string) *router.RoutingRule {
@@ -214,6 +228,7 @@ func toOutbound(rule *router.RoutingRule, tag string) *router.RoutingRule {
 func TestANewQUICPeerOfASocketIsRoutedByItsName(t *testing.T) {
 	whole := quicHello(t, "video.test", tls.X25519)
 	split := quicHello(t, "video.test", tls.X25519MLKEM768)
+	nameless, splitNameless := quicHello(t, "", tls.X25519), quicHello(t, "", tls.X25519MLKEM768)
 	name := func(tag string) *router.RoutingRule {
 		return toOutbound(&router.RoutingRule{Domain: named(t, "video.test")}, tag)
 	}
@@ -236,6 +251,8 @@ func TestANewQUICPeerOfASocketIsRoutedByItsName(t *testing.T) {
 			{"a blocked name after a server's flow", []*router.RoutingRule{name("block"), rest("server")}, false, whole, "server", "block"},
 			{"a blocked name in two datagrams", []*router.RoutingRule{name("block"), rest("server")}, false, split, "server", "block"},
 			{"QUIC itself to a server", []*router.RoutingRule{quicOnly("server"), rest("fallback")}, false, whole, "fallback", "server"},
+			{"QUIC itself without a name", []*router.RoutingRule{quicOnly("server"), rest("fallback")}, false, nameless, "fallback", "server"},
+			{"QUIC itself without a name in two datagrams", []*router.RoutingRule{quicOnly("server"), rest("fallback")}, false, splitNameless, "fallback", "server"},
 			{"QUIC itself to a server by a FakeDNS address", []*router.RoutingRule{quicOnly("server"), rest("fallback")}, true, whole, "fallback", "server"},
 			{"a FakeDNS address", []*router.RoutingRule{name("server"), rest("fallback")}, true, whole, "fallback", "server"},
 		} {
@@ -288,6 +305,7 @@ func TestAQUICPeerThatGoesTheSameWaySharesTheSocketsPort(t *testing.T) {
 			{"without a name in two datagrams", quicSniffing, "", quicHello(t, "", tls.X25519MLKEM768), false},
 			{"QUIC names not asked for", []string{"fakedns", "http", "tls"}, "video.test", quicHello(t, "video.test", tls.X25519MLKEM768)[:1], true},
 			{"sniffing off", nil, "video.test", quicHello(t, "video.test", tls.X25519MLKEM768)[:1], true},
+			{"a QUIC server's Retry to a client", quicSniffing, "", [][]byte{serverRetry}, true},
 			{"not QUIC", quicSniffing, "", [][]byte{append([]byte{0xc3, 0, 0, 0, 9}, make([]byte, 1200)...)}, true},
 		} {
 			t.Run(path+"/"+c.name, func(t *testing.T) {
@@ -317,13 +335,13 @@ func TestAQUICPeerThatGoesTheSameWaySharesTheSocketsPort(t *testing.T) {
 	}
 }
 
-// A ClientHello whose rest does not come tells no name: what came of it leaves by no outbound, is not kept,
-// and does not stand in the way when the client repeats it whole.
+// A ClientHello whose rest does not come tells no name, and 0-RTT data without one neither: what came leaves by
+// no outbound, is not kept, and does not stand in the way when the client repeats the ClientHello whole.
 func TestANewQUICPeerWithHalfAClientHelloDoesNotLeave(t *testing.T) {
 	split := quicHello(t, "video.test", tls.X25519MLKEM768)
 	for _, path := range socketPaths {
-		for part, half := range split {
-			t.Run(path+"/"+[]string{"first", "second"}[part]+" half", func(t *testing.T) {
+		for part, half := range [][]byte{split[0], split[1], earlyData} {
+			t.Run(path+"/"+[]string{"first half", "second half", "0-RTT data"}[part], func(t *testing.T) {
 				f := newTwoWays(t, path, true, quicSniffing,
 					toOutbound(&router.RoutingRule{Domain: named(t, "video.test")}, "server"), toOutbound(&router.RoutingRule{}, "fallback"))
 				f.send(stunServer, stunRequest)
@@ -343,6 +361,60 @@ func TestANewQUICPeerWithHalfAClientHelloDoesNotLeave(t *testing.T) {
 	}
 }
 
+// A client that lost half of its ClientHello may send 0-RTT data before it repeats it. A flow opened for that data
+// by the address would keep the connection. So would one opened by the name that another connection of the socket
+// had at the address.
+func TestEarlyDataWaitsForTheClientHello(t *testing.T) {
+	split := quicHello(t, "video.test", tls.X25519MLKEM768)
+	former := quicHello(t, "plain.test", tls.X25519)[0]
+	for _, path := range socketPaths {
+		for _, known := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/known by another name %v", path, known), func(t *testing.T) {
+				f := newTwoWays(t, path, true, quicSniffing,
+					toOutbound(&router.RoutingRule{Domain: named(t, "video.test")}, "server"), toOutbound(&router.RoutingRule{}, "fallback"))
+				f.send(stunServer, stunRequest)
+				f.expect(t, "fallback", stunRequest)
+				if known {
+					f.dispatcher.NoteQUICPeer(f.ctx, quicSite, buf.MultiBuffer{buf.FromBytes(former)})
+				}
+				f.send(quicSite, split[0])
+				f.expectNothing(t, 400*time.Millisecond, "server", "fallback")
+				sent := [][]byte{earlyData, split[0], split[1], earlyData}
+				for _, datagram := range sent {
+					f.send(quicSite, datagram)
+					f.expectNothing(t, 10*time.Millisecond, "fallback") // time to decide on this one alone
+				}
+				for _, datagram := range sent {
+					f.expect(t, "server", datagram)
+				}
+				f.expectNothing(t, 50*time.Millisecond, "fallback")
+			})
+		}
+	}
+}
+
+// An app connects from one socket to one address twice, for two sites, and the flow of the first connection has
+// ended. The second one goes by its own name, also when the socket has a flow to another peer.
+func TestASecondSiteAtOneAddressIsRoutedByItsOwnName(t *testing.T) {
+	first, second := quicHello(t, "plain.test", tls.X25519)[0], quicHello(t, "video.test", tls.X25519)[0]
+	for _, busy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("another flow %v", busy), func(t *testing.T) {
+			f := newTwoWays(t, "TUN", false, quicSniffing,
+				toOutbound(&router.RoutingRule{Domain: named(t, "video.test")}, "server"), toOutbound(&router.RoutingRule{}, "fallback"))
+			f.send(quicSite, first)
+			f.expect(t, "fallback", first)
+			f.closeFlow(quicSite)
+			if busy {
+				f.send(stunServer, stunRequest)
+				f.expect(t, "fallback", stunRequest)
+			}
+			f.send(quicSite, second)
+			f.expect(t, "server", second)
+			f.expectNothing(t, 50*time.Millisecond, "fallback")
+		})
+	}
+}
+
 // A QUIC peer joined the socket's flow by its name. When that flow has ended, the connection's next datagram has
 // no name to read, and still must not leave with the flow that the socket has by then.
 func TestAQUICPeerThatJoinedAFlowKeepsItsRouteAfterIt(t *testing.T) {
@@ -358,10 +430,7 @@ func TestAQUICPeerThatJoinedAFlowKeepsItsRouteAfterIt(t *testing.T) {
 	if got := f.expect(t, "server", hello); got != port {
 		t.Errorf("the QUIC peer left from %s, the socket's flow is at %s", got, port)
 	}
-	f.udp.RLock()
-	flow := f.udp.udpConns[flowKey(net.UDPDestination(net.ParseAddress("198.51.100.254"), 40000), relay)]
-	f.udp.RUnlock()
-	flow.Close()
+	f.closeFlow(relay)
 	f.send(stunServer, stunRequest)
 	f.expect(t, "fallback", stunRequest)
 	f.send(quicSite, shortHeader)
@@ -369,22 +438,34 @@ func TestAQUICPeerThatJoinedAFlowKeepsItsRouteAfterIt(t *testing.T) {
 	f.expectNothing(t, 50*time.Millisecond, "fallback")
 }
 
-// A rule for the protocol of a socket's QUIC connection is no rule for the socket's other peers.
+// A rule for the protocol of a socket's QUIC connection, with a server name or without, is no rule for the
+// socket's other peers.
 func TestAPeerOfAQUICSocketIsNotQUICItself(t *testing.T) {
-	hello := quicHello(t, "video.test", tls.X25519)[0]
-	for _, path := range socketPaths {
-		t.Run(path, func(t *testing.T) {
-			f := newTwoWays(t, path, true, quicSniffing,
-				toOutbound(&router.RoutingRule{Protocol: []string{"quic"}}, "fallback"), toOutbound(&router.RoutingRule{}, "server"))
-			f.send(quicSite, hello)
-			port := f.expect(t, "fallback", hello)
-			f.send(stunServer, stunRequest)
-			f.expect(t, "server", stunRequest)
-			other := net.UDPDestination(net.ParseAddress("203.0.113.11"), 443)
-			f.send(other, hello)
-			if got := f.expect(t, "fallback", hello); got != port {
-				t.Errorf("a second QUIC peer saw the socket at %s, the first one at %s", got, port)
-			}
-		})
+	for name, hello := range map[string][][]byte{
+		"a name":                   quicHello(t, "video.test", tls.X25519),
+		"no name":                  quicHello(t, "", tls.X25519),
+		"no name in two datagrams": quicHello(t, "", tls.X25519MLKEM768),
+	} {
+		for _, path := range socketPaths {
+			t.Run(path+"/"+name, func(t *testing.T) {
+				f := newTwoWays(t, path, true, quicSniffing,
+					toOutbound(&router.RoutingRule{Protocol: []string{"quic"}}, "fallback"), toOutbound(&router.RoutingRule{}, "server"))
+				connect := func(to net.Destination) (port string) {
+					for _, datagram := range hello {
+						f.send(to, datagram)
+					}
+					for _, datagram := range hello {
+						port = f.expect(t, "fallback", datagram)
+					}
+					return port
+				}
+				port := connect(quicSite)
+				f.send(stunServer, stunRequest)
+				f.expect(t, "server", stunRequest)
+				if got := connect(net.UDPDestination(net.ParseAddress("203.0.113.11"), 443)); got != port {
+					t.Errorf("a second QUIC peer saw the socket at %s, the first one at %s", got, port)
+				}
+			})
+		}
 	}
 }
