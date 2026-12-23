@@ -14269,6 +14269,103 @@ final class ElarniTests: XCTestCase {
     }
   }
 
+  /// While an endpoint retry prepares, the monitor can give a standby server back and so change the exclusions Strict
+  /// installs. The retry's candidate must have its servers excluded before it starts, also when they are the ones its
+  /// own snapshot had: under Strict the system drops the core's connections to any other address.
+  @MainActor
+  func testEndpointRetryExcludesItsServersAfterAStandbyCameBackMeanwhile() async throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("retry-restore-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let (plan, planDigest) = try makePR30ProviderPlan(tmpDir: tmpDir)
+    let secrets = PR30MockSecretStore(items: [
+      "srv.primary": Data("{\"outbounds\":[]}".utf8),
+      "srv.opt": Data("{\"outbounds\":[]}".utf8),
+    ])
+    let entryIP = "198.51.100.1", sharedIP = "198.51.100.2", returnedIP = "198.51.100.3"
+    func core(_ digest: String, standby: String, _ byTag: [String: Set<String>], optional: [String] = []) throws -> PreparedXray {
+      let config: [String: Any] = [
+        "routing": ["balancers": [["tag": "elarni-failover"]]],
+        "outbounds": [["tag": "proxy", "protocol": "vless"], ["tag": "elarni-failover-1", "protocol": standby],
+                      ["tag": "elarni-failover-2", "protocol": "vless"]],
+      ]
+      let failover = try XCTUnwrap(PreparedFailover(
+        compiled: ["balancer": "elarni-failover", "members": [
+          ["tag": "proxy"], ["tag": "elarni-failover-1", "server": 0], ["tag": "elarni-failover-2", "server": 1]]],
+        config: config, selected: "ref.a", backups: ["ref.b", "ref.r"], order: ["ref.b", "ref.r"],
+        targets: ["https://edited.invalid/"], transfers: [], reserve: ["ref.r"]))
+      return PreparedXray(
+        config: String(decoding: try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys]), as: UTF8.self),
+        addresses: byTag.values.reduce(into: Set()) { $0.formUnion($1) }.sorted(), memoryLimitBytes: 0,
+        failover: failover, addressesByTag: byTag, standbyTags: ["elarni-failover-1", "elarni-failover-2"],
+        preparationDigest: digest, retryableOptionalPaths: optional)
+    }
+    // The missing standby server had one of its addresses. It comes back with another, and the optional server that the
+    // retry finds is at the first: the retry's servers have the addresses of its snapshot, and not those installed.
+    let initial = try core("initial", standby: "blackhole", ["proxy": [entryIP], "elarni-failover-1": [sharedIP]],
+                           optional: ["/outbounds/4/settings/vnext/0/address"])
+    let resolved = try core("resolved", standby: "vless", ["proxy": [entryIP], "elarni-failover-1": [returnedIP]])
+    let candidate = try core("candidate", standby: "blackhole", ["proxy": [entryIP], "elarni-policy-fixed-0": [sharedIP]])
+    XCTAssertEqual(initial.failover?.missing, ["elarni-failover-1"])
+    XCTAssertEqual(candidate.addresses, initial.addresses)
+
+    for strict in [true, false] {
+      final class Capture: @unchecked Sendable {
+        let lock = NSLock()
+        var prepares = 0
+        var restored = false
+        var applied: [[String]] = []
+        var atCandidateStart: [[String]]?
+        weak var harness: PR30ProviderHarness?
+      }
+      let capture = Capture()
+      let started = PR30AsyncGate()
+      let record: @Sendable (NEPacketTunnelNetworkSettings) async throws -> Void = { settings in
+        let hosts = (settings.ipv4Settings?.excludedRoutes ?? [])
+          .filter { $0.destinationSubnetMask == "255.255.255.255" }
+          .map(\.destinationAddress)
+        capture.lock.withLock { capture.applied.append(hosts) }
+      }
+      let monitored = PR30MockXrayCore(onPrepare: { resolved }, onFailover: {
+        ProviderFailoverStatus(active: "ref.a", switches: 0, exhausted: false, members: [], restoreToken: "token")
+      })
+      let mockCore = PR30MockXrayCore(
+        onPrepare: {
+          guard capture.lock.withLock({ capture.prepares += 1; return capture.prepares }) == 2 else { return initial }
+          // The monitor's restore, as the provider runs it.
+          let restored = try await PacketTunnelProvider.restoreMissing(
+            plan: plan, running: initial, next: resolved, onlyMissing: false, token: "token", xray: monitored,
+            includeAllNetworks: strict, holds: { true }, applySettings: record, isStillRunning: { true },
+            commitRestored: { tags, config, next in
+              guard let harness = capture.harness else { return }
+              harness.lock.withLock { harness.activeConfiguration = (plan, initial.restoring(tags, config: config, from: next)) }
+            }
+          )
+          capture.lock.withLock { capture.restored = restored }
+          return candidate
+        },
+        onStart: { prepared in
+          guard prepared.preparationDigest == "candidate" else { return }
+          capture.lock.withLock { capture.atCandidateStart = capture.applied }
+          await started.open()
+        }
+      )
+      let harness = PR30ProviderHarness(
+        secretStore: secrets, xray: mockCore,
+        endpointRetry: EndpointRetryCoordinator(backoffSeconds: [0.002]) { _ in try await Task.sleep(for: .milliseconds(2)) },
+        routingContainer: { tmpDir }, includeAllNetworks: strict, applySettings: record
+      )
+      capture.harness = harness
+      harness.simulatePathChange(signature: "wifi-restore", satisfied: true)
+      try await harness.start(plan: plan, digest: planDigest)
+      await started.wait()
+      let (restored, applied) = capture.lock.withLock { (capture.restored, capture.atCandidateStart) }
+      XCTAssertTrue(restored, "strict \(strict): the standby server did not come back")
+      XCTAssertEqual(applied, strict ? [[entryIP, returnedIP], [entryIP, sharedIP]] : [],
+                     "strict \(strict): exclusions applied before the retry's core started")
+      await harness.stopAndWait()
+    }
+  }
+
   /// Defect 2:
   /// - F3 endpoint retry changes the tunnel's settings, forward and back, only under Strict: below it no server's
   ///   address is in excludedRoutes, so the installed settings stay.

@@ -2305,12 +2305,10 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
       let includeAllNetworks = hooks.includeAllNetworks()
       let candidateSettings = settingsChanged
         ? try PacketTunnelProvider.settings(plan, candidate, includeAllNetworks: includeAllNetworks) : nil
-      // As in runSwitch: a new server address changes the routes only under Strict, and applying the same settings
-      // again would reset the tunnel's interface for nothing.
-      let routesChanged = plan.dnsServers != oldPlan.dnsServers ||
-        candidate.routeExclusions(includeAllNetworks: includeAllNetworks).sorted() !=
-          oldCore.routeExclusions(includeAllNetworks: includeAllNetworks).sorted()
-      let nextSettings = routesChanged ? candidateSettings : nil
+      // Below Strict a server's address changes no route, and applying the same settings again would reset the tunnel's
+      // interface for nothing. Under Strict it is applied: until pauseMonitor returns, the monitor may give a standby
+      // server back and change the installed exclusions, so `oldCore` does not tell which they are.
+      let nextSettings = includeAllNetworks || plan.dnsServers != oldPlan.dnsServers ? candidateSettings : nil
       await runtime.pauseMonitor(generation)
       monitorPaused = true
       try requireActive(generation)
