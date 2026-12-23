@@ -300,6 +300,19 @@ func (h *Handler) preConnWorker(workerCtx context.Context, ch chan *ConnExpire, 
 // Process implements proxy.Outbound.Process().
 func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
+	flow := h.server.User.Account.(*vless.MemoryAccount).Flow
+	vision := flow == vless.XRV || flow == vless.XRV+"-udp443"
+	if vision || !proxy.OnePeerRequest(outbounds[len(outbounds)-1].Target, h.cone) {
+		return h.process(ctx, link, dialer, true)
+	}
+	return proxy.CarryPeers(ctx, link, func(ctx context.Context, link *transport.Link, everyPeer bool) error {
+		return h.process(ctx, link, dialer, everyPeer)
+	})
+}
+
+// process runs one connection. The packets of a UDP one carry their addresses with everyPeer (proxy/one_peer.go).
+func (h *Handler) process(ctx context.Context, link *transport.Link, dialer internet.Dialer, everyPeer bool) error {
+	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() && ob.Target.Address.String() != "v1.rvs.cool" {
 		return errors.New("target not specified")
@@ -471,7 +484,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	clientReader := link.Reader // .(*pipe.Reader)
 	clientWriter := link.Writer // .(*pipe.Writer)
 	trafficState := proxy.NewTrafficState(account.ID.Bytes())
-	if request.Command == protocol.RequestCommandUDP && (requestAddons.Flow == vless.XRV || (h.cone && request.Port != 53 && request.Port != 443)) {
+	if request.Command == protocol.RequestCommandUDP && everyPeer {
 		request.Command = protocol.RequestCommandMux
 		request.Address = net.DomainAddress("v1.mux.cool")
 		request.Port = net.Port(666)

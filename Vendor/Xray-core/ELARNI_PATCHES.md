@@ -938,6 +938,11 @@ code does the same, so nothing of them is left to carry over:
   saves the server a TLS or REALITY handshake for each QUIC attempt of an app. Connections made in
   advance are capped, spaced after failures and closed with the outbound. Test:
   `proxy/vless/outbound/{udp443,preconn}_test.go`.
+- `proxy/one_peer.go`, `proxy/{vless,vmess}/outbound/outbound.go`: a UDP flow whose first peer is on
+  port 443 or 53 has a plain request, whose packets carry no address, so the server sent every datagram
+  of the socket to that peer. Those to other peers now have one connection of their own, with XUDP,
+  opened by the first of them; the flow with one peer is the same on the wire. Test:
+  `proxy/one_peer_test.go`, `proxy/socks/udp_port_443_test.go`.
 - `proxy/vless/encoding/addons.go`: UDP packets above the 8 KiB of a buffer are split for the
   server, as standard servers do, and are read whole.
 - `proxy/vless/encryption/{common,client}.go`: a padding probability of 0 percent means never,

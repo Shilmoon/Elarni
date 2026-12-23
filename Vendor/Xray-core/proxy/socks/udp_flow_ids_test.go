@@ -10,6 +10,7 @@ import (
 	stdnet "net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +33,7 @@ type idCores struct {
 	mux, bridge bool // the client uses Mux, and serves the packet bridge
 	socks       string
 	engine      featuredns.FakeDNSEngine
+	web         *atomic.Int32 // the datagrams that a peer on port 53 or 443 got, which the server has at another port
 
 	sync.Mutex
 	conns  []stdnet.Conn
@@ -93,12 +95,15 @@ func eachIDCore(t *testing.T, test func(t *testing.T, cores *idCores)) {
 func newIDCores(t *testing.T, protocol, server, client string, mux, bridge bool) *idCores {
 	t.Helper()
 	serverPort := lowPort(t)
+	web, got := reflector(t, "127.0.0.1")
 	startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"dns":{"hosts":{"first.test":"127.0.0.1","second.test":"127.0.0.1"}},
 		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"%s",%s}],
-		"outbounds":[{"protocol":"freedom","settings":{"domainStrategy":"UseIP","finalRules":[{"action":"allow"}]}}]}`,
-		serverPort, protocol, server))
+		"routing":{"rules":[{"port":"53,443","outboundTag":"web"}]},
+		"outbounds":[{"protocol":"freedom","settings":{"domainStrategy":"UseIP","finalRules":[{"action":"allow"}]}},
+			{"tag":"web","protocol":"freedom","settings":{"redirect":"%s","finalRules":[{"action":"allow"}]}}]}`,
+		serverPort, protocol, server, web.NetAddr()))
 	socksPort := lowPort(t) // now that the server holds its own
-	cores := &idCores{mux: mux, bridge: bridge, socks: fmt.Sprintf("127.0.0.1:%d", socksPort)}
+	cores := &idCores{mux: mux, bridge: bridge, web: got, socks: fmt.Sprintf("127.0.0.1:%d", socksPort)}
 	relay := cores.relay(t, fmt.Sprintf("127.0.0.1:%d", serverPort))
 	instance := startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"fakedns":[{"ipPool":"198.18.0.0/15","poolSize":65535}],
 		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks","settings":{"udp":true,"udpSocketFlows":%t},
