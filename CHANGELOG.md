@@ -73,6 +73,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   30 seconds instead of every second, and so cancels far fewer of the latency tests you start.
 - Local HTTP proxy: a request for `http://v1.mux.cool`, an address the core keeps for itself, no longer stays open for
   good with its memory. It ends at once.
+- All platforms: Hysteria2 and TUIC no longer go on over the connection from before a network change when one address of
+  the server refuses the new one (a wrong certificate) and another address of its name does not answer. The refusal went
+  unnoticed whenever the silent address failed last. Connections opened in the seconds after a refusal, by a wrong
+  password too, no longer take the old one either.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - iPhone, iPad, Mac: a UDP connection of the core, as of a call, a game or a QUIC server, now and then got no answers at all,
   because the system gave it a port that another app already used.

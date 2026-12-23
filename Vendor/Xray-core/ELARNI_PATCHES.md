@@ -820,6 +820,13 @@ code does the same, so nothing of them is left to carry over:
 - `transport/internet/hysteria/dialer.go`: after a network change a connection that answers keeps
   its streams, a dead one is closed and one without a route waits for the next network. Test:
   `transport/internet/hysteria/{path,gap,unreachable_unix,unreachable_windows}_test.go`.
+- `transport/internet/hysteria/dialer.go`, `proxy/tuic/client.go`: when the dial after a network change
+  fails, new flows go on over the old connection only if no address of the server's name refused it
+  and one was out of reach (`UDPDialFailures` in `transport/internet/udp_candidates.go`). The error of
+  a dial over several addresses wraps only the last failure, which hid a certificate refused at
+  another address. The flows that wait for the next dial after a refusal keep off the old connection
+  too. Test: `transport/internet/hysteria/{next_address,path}_test.go`,
+  `proxy/tuic/{next_address,path,redial}_test.go`.
 - `transport/internet/hysteria/hub.go`, `infra/conf/transport_method.go`: as in official Hysteria,
   the rate that the client reports turns Brutal on, the server's own rate only caps it, and rates
   count in decimal units.
@@ -856,9 +863,10 @@ code does the same, so nothing of them is left to carry over:
 - `proxy/tuic/client.go`: `RedialBackoff` spaces the handshakes, one for each TUIC upstream. Each
   handshake of sing-quic's shared dial is admitted in the socket dialer, a failed lookup counts, and
   one that would start within a step is refused, so its flows get the failure before it. A 0-RTT
-  connection that ended unanswered is settled before its replacement is admitted, and an older
-  result never overrides a newer one. The tests time the steps from the recorded failure and tell
-  dials apart by their first QUIC connection ID. Test: `proxy/tuic/redial_test.go`.
+  connection that ended unanswered is settled before its replacement is admitted, a refusal
+  published just after that still counts, and an older result never overrides a newer one. The tests
+  time the steps from the recorded failure and tell dials apart by their first QUIC connection ID.
+  Test: `proxy/tuic/redial_test.go`.
 - `proxy/tuic/client.go`: after a network change new flows go to a new connection, and the old ones
   are checked: a dead one is closed, one that answers closes after its last flow, one without a
   route waits. Test: `proxy/tuic/{path,gap}_test.go`.

@@ -324,7 +324,7 @@ var probeSource = func(s *pathSocket) (*stdnet.UDPAddr, error) {
 }
 
 // IsNoRoute reports an error indicating the host has no route to the destination.
-func IsNoRoute(err error) bool { return isNoRoute(err) }
+func IsNoRoute(err error) bool { return noRoute(err) }
 
 // sameSource reports whether a probe's source is the socket's.
 func sameSource(probe *stdnet.UDPAddr, local *stdnet.TCPAddr) bool {

@@ -372,11 +372,13 @@ func TestFallbackRefusesUnprovenOrServerRejectedDials(t *testing.T) {
 	}
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel2()
-	if bad, err := c2.dialTCP(ctx2, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80)); err == nil {
-		bad.Close()
-		t.Fatal("a TLS verification failure silently fell back to the retired connection")
-	} else if goerrors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("the handshake ended before the server's certificate was refused: %v", err)
+	for i := range 2 { // the second comes while the next handshake waits
+		if bad, err := c2.dialTCP(ctx2, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80)); err == nil {
+			bad.Close()
+			t.Errorf("flow %d after a TLS verification failure silently fell back to the retired connection", i+1)
+		} else if goerrors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("flow %d ended before the server's certificate was refused: %v", i+1, err)
+		}
 	}
 }
 
