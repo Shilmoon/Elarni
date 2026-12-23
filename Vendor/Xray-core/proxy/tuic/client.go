@@ -213,10 +213,21 @@ func (u *upstream) liveAnswered() bool {
 
 // canFallback reports whether a fresh dial failed because the new path could not reach the server,
 // rather than because the server rejected TLS/auth or the caller gave up.
+// One address of the server's name that answered is enough to refuse, whichever address failed last.
 func canFallback(ctx context.Context, err error) bool {
 	if err == nil || ctx.Err() != nil {
 		return false
 	}
+	for _, err := range internet.UDPDialFailures(err) {
+		if !unreachable(err) {
+			return false
+		}
+	}
+	return true
+}
+
+// unreachable reports whether err, the failure of a dial to one address, says that nothing answered there.
+func unreachable(err error) bool {
 	var te *quicgo.TransportError
 	if goerrors.As(err, &te) && (te.Remote || te.ErrorCode.IsCryptoError()) {
 		return false

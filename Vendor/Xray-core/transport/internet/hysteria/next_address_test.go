@@ -2,7 +2,10 @@ package hysteria
 
 import (
 	"context"
+	gotls "crypto/tls"
 	"net"
+	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -222,5 +225,42 @@ func TestDialNamesEachSilentAddressOfTheServerName(t *testing.T) {
 	}
 	if v6.settled() == 0 || v4.settled() == 0 {
 		t.Fatal("an address was not tried")
+	}
+}
+
+// An address whose certificate the client refused has answered, so new streams must not go on over a retired
+// connection because another address of the name could not be reached, whichever of them failed last.
+func TestARefusedAddressOfTheServerNameAllowsNoFallback(t *testing.T) {
+	server := xnet.DestinationFromAddr(echoServer(t).Addr())
+	c := &client{config: &Config{}, tlsConfig: &gotls.Config{ServerName: "localhost", NextProtos: []string{"h3"}}}
+	type attempt func(context.Context) (*connection, error)
+	fails := func(err error) attempt { return func(context.Context) (*connection, error) { return nil, err } }
+	refused := func(ctx context.Context) (*connection, error) { return c.dialAddress(ctx, server) }
+	timeout, noRoute := fails(context.DeadlineExceeded), fails(&net.OpError{Op: "write", Net: "udp", Err: os.NewSyscallError("sendto", errNetworkUnreachable)})
+	for _, test := range []struct {
+		what     string
+		attempts []attempt
+		fallback bool
+	}{
+		{"refused, then a timeout", []attempt{refused, timeout}, false},
+		{"refused, then no route", []attempt{refused, noRoute}, false},
+		{"a timeout, then refused", []attempt{timeout, refused}, false},
+		{"refused at the only address", []attempt{refused}, false},
+		{"a timeout, then no route", []attempt{timeout, noRoute}, true},
+		{"no route, then a timeout", []attempt{noRoute, timeout}, true},
+	} {
+		t.Run(test.what, func(t *testing.T) {
+			candidates := []xnet.Destination{xnet.UDPDestination(xnet.LocalHostIP, 1), xnet.UDPDestination(xnet.LocalHostIPv6, 1)}[:len(test.attempts)]
+			_, err := internet.DialUDPCandidates(context.Background(), xnet.UDPDestination(xnet.DomainAddress("hysteria-refused.test"), 1), candidates, dialTimeout,
+				func(ctx context.Context, candidate xnet.Destination) (*connection, error) {
+					return test.attempts[slices.Index(candidates, candidate)](ctx)
+				}, (*connection).close, nil)
+			if err == nil {
+				t.Fatal("the dial succeeded")
+			}
+			if got := canFallback(context.Background(), err); got != test.fallback {
+				t.Errorf("fallback %v, want %v, after: %v", got, test.fallback, err)
+			}
+		})
 	}
 }

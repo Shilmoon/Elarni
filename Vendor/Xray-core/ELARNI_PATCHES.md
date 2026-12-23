@@ -781,6 +781,11 @@ code does the same, so nothing of them is left to carry over:
 - `transport/internet/hysteria/dialer.go`: after a network change a connection that answers keeps
   its streams, a dead one is closed and one without a route waits for the next network. Test:
   `transport/internet/hysteria/{path,gap,unreachable_unix,unreachable_windows}_test.go`.
+- `transport/internet/hysteria/dialer.go`, `proxy/tuic/client.go`: when the dial after a network change
+  fails, new flows go on over the old connection only if no address of the server's name answered
+  (`UDPDialFailures` in `transport/internet/udp_candidates.go`). The error of a dial over several
+  addresses wraps only the last failure, which hid a certificate refused at another address. Test:
+  `transport/internet/hysteria/next_address_test.go`, `proxy/tuic/next_address_test.go`.
 - `transport/internet/hysteria/hub.go`, `infra/conf/transport_method.go`: as in official Hysteria,
   the rate that the client reports turns Brutal on, the server's own rate only caps it, and rates
   count in decimal units.
