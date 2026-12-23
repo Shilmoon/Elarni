@@ -4,7 +4,6 @@ import (
 	"context"
 	gotls "crypto/tls"
 	goerrors "errors"
-	stdnet "net"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -456,7 +455,7 @@ func (c *client) untilNextDial(ctx context.Context) (context.Context, context.Ca
 // One address of the server's name that refused the dial is enough to refuse, whichever address failed
 // last. A local failure of another kind decides nothing beside an address that was out of reach.
 func canFallback(ctx context.Context, err error) bool {
-	return err != nil && ctx.Err() == nil && !refused(err) && slices.ContainsFunc(internet.UDPDialFailures(err), unreachable)
+	return err != nil && ctx.Err() == nil && !refused(err) && internet.UDPUnreachable(err)
 }
 
 // refused reports whether an address that the failed dial err tried answered, and the answer failed the
@@ -477,22 +476,6 @@ func refused(err error) bool {
 
 // authRefused is the server's refusal of the password.
 type authRefused struct{ error }
-
-// unreachable reports whether err, the failure of a dial to one address, says that nothing answered there.
-func unreachable(err error) bool {
-	if internet.IsNoRoute(err) {
-		return true
-	}
-	var dnsErr *stdnet.DNSError
-	if goerrors.As(err, &dnsErr) {
-		return true
-	}
-	if goerrors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	var ne stdnet.Error
-	return goerrors.As(err, &ne) && ne.Timeout()
-}
 
 // fallback is a retired connection for new streams while a fresh dial fails: one that answered after the
 // latest network change, else one waiting for a network (in a handoff's gap no dial gets through, and a

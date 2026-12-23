@@ -215,7 +215,7 @@ func (u *upstream) liveAnswered() bool {
 // One address of the server's name that refused the dial is enough to refuse, whichever address failed
 // last. A local failure of another kind decides nothing beside an address that was out of reach.
 func canFallback(ctx context.Context, err error) bool {
-	return err != nil && ctx.Err() == nil && !refused(err) && slices.ContainsFunc(internet.UDPDialFailures(err), unreachable)
+	return err != nil && ctx.Err() == nil && !refused(err) && internet.UDPUnreachable(err)
 }
 
 // refused reports whether an address that the failed dial err tried answered, and the answer failed the
@@ -229,22 +229,6 @@ func refused(err error) bool {
 		return goerrors.As(err, &transport) || goerrors.As(err, &application) && application.Remote ||
 			goerrors.As(err, &version) || goerrors.As(err, &reset)
 	})
-}
-
-// unreachable reports whether err, the failure of a dial to one address, says that nothing answered there.
-func unreachable(err error) bool {
-	if internet.IsNoRoute(err) {
-		return true
-	}
-	var dnsErr *net.DNSError
-	if goerrors.As(err, &dnsErr) {
-		return true
-	}
-	if goerrors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	var ne net.Error
-	return goerrors.As(err, &ne) && ne.Timeout()
 }
 
 // dialTCP opens a TCP flow on the connection new flows take (see open).
