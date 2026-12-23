@@ -196,6 +196,29 @@ func TestHandlerCancelCallsWriterCancelOnContextCanceled(t *testing.T) {
 	}
 }
 
+// A UDP flow whose target the core replaced (FakeDNS, a sniffed name) passes its outbound through more wrappers
+// than any other. When the outbound has ended, refused or done, the inbound must see both ends of the flow
+// ended: the reply it waits for, and the datagrams it still sends, which filled the pipe and held up the sender.
+func TestAnEndedOutboundEndsAUDPFlowWithAReplacedTarget(t *testing.T) {
+	name, fake := net.DomainAddress("video.test"), net.ParseAddress("198.18.0.1")
+	for what, outcome := range map[string]error{"refused": errors.New("rejected"), "canceled": context.Canceled, "done": nil} {
+		t.Run(what, func(t *testing.T) {
+			ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+				OriginalTarget: net.UDPDestination(fake, 443), Target: net.UDPDestination(name, 443),
+			}})
+			uplinkReader, uplinkWriter := pipe.New(pipe.WithSizeLimit(1))
+			downlinkReader, downlinkWriter := pipe.New()
+			(&Handler{proxy: fixedErrProxy{outcome}}).Dispatch(ctx, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter})
+			if _, err := downlinkReader.ReadMultiBufferTimeout(0); err == nil || goerrors.Is(err, buf.ErrReadTimeout) {
+				t.Errorf("the reply is still open: %v", err)
+			}
+			if err := uplinkWriter.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("datagram"))}); err == nil {
+				t.Error("the flow still takes datagrams that nothing reads")
+			}
+		})
+	}
+}
+
 type fixedErrProxy struct{ err error }
 
 func (p fixedErrProxy) Process(context.Context, *transport.Link, internet.Dialer) error { return p.err }

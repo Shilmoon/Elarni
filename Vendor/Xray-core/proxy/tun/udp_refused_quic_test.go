@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/tls"
 	stdnet "net"
-	"strings"
 	"testing"
 	"time"
 
@@ -113,9 +112,6 @@ func TestARefusedQUICConnectionNeverLeavesAnotherWay(t *testing.T) {
 			{"a domain, only this connection", false, domain},
 			{"a domain, with a Direct flow", true, domain},
 		} {
-			if path.name == "SOCKS association" && strings.HasPrefix(c.name, "FakeDNS") {
-				continue // the refused flow stays open there and takes the rest until it is idle
-			}
 			t.Run(path.name+"/"+c.name, func(t *testing.T) {
 				// Direct sends everything here, wherever the app sent it.
 				direct, err := stdnet.ListenPacket("udp4", "127.0.0.1:0")

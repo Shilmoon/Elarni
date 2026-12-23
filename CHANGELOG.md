@@ -48,6 +48,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- All platforms: when a server refuses or ends a UDP flow whose address Elarni had replaced (FakeDNS, a sniffed name), an app
+  behind the SOCKS proxy is told at once. The flow took its packets for up to a minute more and sent them nowhere.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - Windows and Linux: after the connection moves to a backup server, a change of routing rules gives that server its own rules
   and geofiles, not those of the server it replaced.

@@ -1027,6 +1027,10 @@ code does the same, so nothing of them is left to carry over:
   own size, data that comes together with an error is delivered first, and a read with a timeout
   uses a timer instead of a goroutine that slept through the whole time. `PacketSizeLimitReader`
   drops datagrams above a limit. Test: `common/buf/{reader,io}_test.go`.
+- `common/buf/{override,reader}.go`: the readers and writers that replace the address of a datagram or
+  limit its size pass Interrupt and Close on to what they wrap. The embedded interface hid both, so a
+  UDP flow with a replaced target went on after its outbound had refused or ended it. Test:
+  `app/proxyman/outbound/handler_test.go`, `proxy/tun/udp_refused_quic_test.go`.
 - `common/crypto/crypto.go`: `RandBetween` draws a range narrower than 2^63 from crypto/rand without
   big.Int, and a range includes its upper end, as the ranges of a configuration mean it. Test:
   `common/crypto/crypto_test.go`.

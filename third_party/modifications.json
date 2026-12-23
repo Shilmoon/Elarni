@@ -102,6 +102,7 @@
         "Vendor/Xray-core/common/buf/cpu_windows_test.go",
         "Vendor/Xray-core/common/buf/io.go",
         "Vendor/Xray-core/common/buf/io_test.go",
+        "Vendor/Xray-core/common/buf/override.go",
         "Vendor/Xray-core/common/buf/packet_from.go",
         "Vendor/Xray-core/common/buf/packet_from_other.go",
         "Vendor/Xray-core/common/buf/packet_from_test.go",
