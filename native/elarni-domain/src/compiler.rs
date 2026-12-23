@@ -2089,9 +2089,8 @@ pub(crate) fn apply_per_app_routing_with_registry(
 ) -> Result<(), CompileError> {
     use crate::model::PerAppMode;
     use crate::outbound_registry::{
-        EffectiveOutboundConfig, HelperOwnerKind, LogicalOwner, MAX_COLLISION_SUFFIXES,
-        OutboundRegistry, OutboundRegistryError, OwnershipDomain, PlacementRequest,
-        placed_endpoints_for_outbound,
+        EffectiveOutboundConfig, HelperOwnerKind, LogicalOwner, OutboundRegistry,
+        OutboundRegistryError, OwnershipDomain, PlacementRequest, placed_endpoints_for_outbound,
     };
     if runtime.per_app_processes.len() > crate::per_app::MAX_PER_APP_RULES
         || runtime
@@ -2153,15 +2152,9 @@ pub(crate) fn apply_per_app_routing_with_registry(
     };
     // Re-enter the existing policy after matching the originating process. This
     // retains provider balancers, app overrides, DNS capture and local listeners.
-    let reentry = (0..=MAX_COLLISION_SUFFIXES)
-        .map(|index| format!("elarni-apps-{index}"))
-        .find(|tag| {
-            registry.namespace().is_available(tag)
-                && !registry.is_reserved(tag)
-                && registry.entry(tag).is_none()
-        })
+    let reentry = registry
+        .take_free_tag("elarni-apps-")
         .ok_or(CompileError::InvalidRoute)?;
-    registry.namespace_mut().add_occupied(reentry.clone());
     let rules = config["routing"]["rules"]
         .as_array_mut()
         .ok_or(CompileError::InvalidRoute)?;
@@ -2361,15 +2354,8 @@ pub(crate) fn apply_per_app_routing_with_registry(
                         {"action": "return", "rCode": 5}]}),
                 ),
             ] {
-                let tag = (0..=MAX_COLLISION_SUFFIXES)
-                    .map(|index| format!("{prefix}{name}-{index}"))
-                    .find(|tag| {
-                        registry.namespace().is_available(tag)
-                            && !registry.is_reserved(tag)
-                            && registry.entry(tag).is_none()
-                    })
+                let tag = (registry.take_free_tag(&format!("{prefix}{name}-")))
                     .ok_or(CompileError::InvalidRoute)?;
-                registry.namespace_mut().add_occupied(tag.clone());
                 gate.push(
                     json!({"type":"field", "inboundTag":[tun_tag], "network":network, "port":port,
                     "process":["-1"], "outboundTag":tag,

@@ -58,7 +58,7 @@ pub(crate) const POLICY_PROVIDER_GROUP_RULE_PREFIX: &str = "elarni-policy-provid
 /// Maximum accepted length in bytes for an outbound tag (matching `profile.rs`).
 pub(crate) const MAX_TAG_BYTES: usize = 256;
 /// Maximum deterministic numeric suffixes tried for an exact/hash collision (`-1` .. `-4096`).
-pub(crate) const MAX_COLLISION_SUFFIXES: usize = 4_096;
+const MAX_COLLISION_SUFFIXES: usize = 4_096;
 /// Maximum `elarni{n}-` namespace escalations tried when avoiding provider wildcard selectors.
 pub(crate) const MAX_ELARNI_PREFIX_INDEX: usize = 64;
 /// Fallback root prefixes used only when a provider wildcard captures all `elarni*` tags
@@ -1393,12 +1393,21 @@ impl OutboundRegistry {
         Ok(registry)
     }
 
-    pub fn namespace(&self) -> &ProviderNamespace {
-        &self.namespace
-    }
-
     pub fn namespace_mut(&mut self) -> &mut ProviderNamespace {
         &mut self.namespace
+    }
+
+    /// Takes the first free tag of `name` and a number.
+    pub(crate) fn take_free_tag(&mut self, name: &str) -> Option<String> {
+        let tag = (0..=MAX_COLLISION_SUFFIXES)
+            .map(|index| format!("{name}{index}"))
+            .find(|tag| {
+                self.namespace.is_available(tag)
+                    && !self.is_reserved(tag)
+                    && self.entry(tag).is_none()
+            })?;
+        self.namespace.add_occupied(tag.clone());
+        Some(tag)
     }
 
     pub fn is_reserved(&self, tag: &str) -> bool {
