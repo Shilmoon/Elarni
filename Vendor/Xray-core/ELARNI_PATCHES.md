@@ -139,7 +139,7 @@ and a path that ends with `/` for the whole folder.
 - `app/dispatcher/default.go`: a flow that began before a move to another server keeps the rules it
   began with, also when it re-enters the rules. Test: `app/dispatcher/rule_sets_test.go`.
 - `app/dispatcher/stats.go`: `SizeStatWriter` passes on whether the TUN writer it counts for still
-  drains what it queued, for the Mux client.
+  drains what it queued, for the Mux client, and the wait for that, for the dispatcher.
 - `app/dispatcher/{default,flow_route,open_connections}.go`: a connection keeps who owns its route
   (the default proxy, a rule's server or a group), noted at its first decision, and a failover or a
   change of a group's server ends only the connections of that owner. Recent connections name the
@@ -412,6 +412,13 @@ and a path that ends with `/` for the whole folder.
   when it is full, splits large batches and gives up when the context ends or the app's window stays
   at zero. `TCPWriter.Draining` tells the Mux client that a session's output is still being written.
   Test: `proxy/tun/perf_parts_test.go`.
+- `proxy/tun/{handler,tcp_lightweight}.go`, `app/dispatcher/{open_connections,stats}.go`: a reply that
+  came whole stays for a slow app. The outbound is done with it once it is in the pipeline above, gives
+  the connection up after policy `uplinkOnly` and cancels what it did not finish, which took the end of
+  the reply from an app that needed longer. After `Close`, `Cancel` and `Fail` now leave the reply
+  alone. `Close` gives up an app that took nothing for policy `connIdle`, and the dispatcher keeps the
+  connection open until then (`Drained`), so a rule change, a server change and Stop still cut it. A
+  reply that was cut is reset, as before. Test: `proxy/tun/slow_app_test.go`.
 - `proxy/tun/hold.go`, `proxy/tun/{handler,stack,tun_linux,tun_windows}.go`: a switch of the tunnel's
   core keeps the TUN device. While the hold of `HoldDevice` exists, the stopping core's handler gives
   its device to the hold instead of closing it. Its reads end without a close: by a read deadline in
@@ -1038,8 +1045,8 @@ code does the same, so nothing of them is left to carry over:
   `app/proxyman/outbound/handler.go`, `proxy/wireguard/client.go` and `proxy/tuic/client.go`. The last
   two also discarded a reply that had ended, once the app's side was idle for a second; TUIC decides
   that before `Process` returns, as the dispatcher ends the connection's context after it. Both close a
-  whole reply before they start that second (`pipe.CloseReply`), which a policy can set to 0; the close
-  of a reply that still drains to the app (`proxy/tun`) counts into it, as before.
+  whole reply before they start that second (`pipe.CloseReply`), which a policy can set to 0; that
+  second does not wait for a reply that still drains to the app (`proxy/tun`).
   `proxy/http/server.go` lets go of the reply's pipe after a plain HTTP response, and resets the
   client's connection when a response without a length or chunks was cut short. Test:
   `transport/pipe/fail_test.go`, `app/proxyman/outbound/handler_test.go`,

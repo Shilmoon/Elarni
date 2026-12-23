@@ -48,6 +48,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Windows: a slow or paused download no longer ends early when the server closes the connection right after sending it.
 - Local HTTP proxy with per-app or provider routing: an upload to a blocked or closed address no longer stays open for good
   with its memory after the answer.
 - Local HTTP proxy: the answer to an upload that the server or a rule refuses before it was sent whole (such as "too large")

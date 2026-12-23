@@ -39,7 +39,7 @@ func (w *Writer) Fail() {
 // Fail ends the reply that writer carries because its outbound failed (Elarni): the app still reads what
 // came before, then the error, as from a socket that was reset after its last bytes. Interrupt, which
 // discards what was not read, is for a connection that is cut. A writer without Fail keeps nothing itself
-// (proxy.NewReplyWriter, proxy/tun) and is interrupted.
+// (proxy.NewReplyWriter) and is interrupted.
 func Fail(writer buf.Writer) {
 	if w, ok := writer.(interface{ Fail() }); ok {
 		w.Fail()
@@ -60,7 +60,8 @@ func FailReply(connection context.Context, reply buf.Writer) {
 
 // CloseReply ends a reply that came whole, then calls limit, which starts the time that is left for the app's
 // side (Elarni). That time can be over at once, and a reply that is not closed by then passes for one that was
-// cut. A writer whose Close waits for the app to read (proxy/tun) is closed within that time.
+// cut. A writer whose Close waits for the app to read (proxy/tun) does not hold that time up, and keeps the reply
+// for the app after it.
 func CloseReply(reply buf.Writer, limit func()) error {
 	if w, ok := reply.(interface{ Draining() bool }); ok && w.Draining() {
 		limit()

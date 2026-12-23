@@ -1,6 +1,8 @@
 package dispatcher
 
 import (
+	"context"
+
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/features/stats"
@@ -43,4 +45,11 @@ func (w *SizeStatWriter) Cancel() {
 func (w *SizeStatWriter) Draining() bool {
 	d, ok := w.Writer.(interface{ Draining() bool })
 	return ok && d.Draining()
+}
+
+// Drained passes the wait for a slow app on (Elarni: proxy/tun's TCPWriter).
+func (w *SizeStatWriter) Drained(ctx context.Context) {
+	if d, ok := w.Writer.(interface{ Drained(context.Context) }); ok {
+		d.Drained(ctx)
+	}
 }

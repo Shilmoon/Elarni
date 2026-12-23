@@ -1270,6 +1270,13 @@ func (c *tcpConn) Close() error {
 	return nil
 }
 
+// acknowledged tells how far the system has taken what was written (Elarni).
+func (c *tcpConn) acknowledged() uint32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sndUna
+}
+
 // CloseWrite tells the system that nothing more comes, while what it sends is still read (Elarni): an app
 // that reads a response to its end gets the FIN when the response ends, not when the session closes
 func (c *tcpConn) CloseWrite() error {

@@ -347,6 +347,7 @@
         "Vendor/Xray-core/proxy/tun/route_next_hop_test.go",
         "Vendor/Xray-core/proxy/tun/session_limits.go",
         "Vendor/Xray-core/proxy/tun/session_limits_test.go",
+        "Vendor/Xray-core/proxy/tun/slow_app_test.go",
         "Vendor/Xray-core/proxy/tun/socket_flows.go",
         "Vendor/Xray-core/proxy/tun/socket_flows_test.go",
         "Vendor/Xray-core/proxy/tun/stack.go",
