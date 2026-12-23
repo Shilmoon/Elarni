@@ -60,7 +60,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Windows and Linux: with server groups enabled, a sleep while the tunnel restarts for a server whose name resolves again no
   longer leaves Elarni connected with no tunnel running; it reports a failure and reconnects after the wake.
 - iPhone and iPad: Connect, Stop and the tunnel no longer wait for the system's notification service. When it did not answer,
-  the app froze as it cleared the "Elarni disconnected" alert.
+  the app froze as it cleared the "Elarni disconnected" alert. An alert about a VPN that On Demand started, or that failed
+  meanwhile, is no longer cleared with the older ones.
 - Windows and Linux: Disconnect or a quit while a connect checks its local ports no longer starts the tunnel first. After a
   quit, that tunnel's kill switch could stay in place.
 - Windows and Linux: when the tunnel's helper refuses a stop or never answers it, as before a sleep, the kill switch it
