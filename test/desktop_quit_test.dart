@@ -695,6 +695,70 @@ void main() {
         },
       );
 
+    // The settings a restart applies are saved only once its tunnel is up. The
+    // kill switch that tunnel sets, or the one held until it is up, is lifted.
+    for (final (quit, on) in [
+      (false, false),
+      (false, true),
+      (true, false),
+      (true, true),
+    ])
+      test(
+        '${quit ? 'a quit' : 'a Disconnect'} while a restart turns the kill switch ${on ? 'on' : 'off'} lifts it',
+        () async {
+          final events = <String>[];
+          final entered = Completer<void>(), release = Completer<void>();
+          final starts = <Object?>[];
+          final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+            blockWithoutVPN: !on,
+            helperExitGrace: const Duration(seconds: 8),
+            onRequest: (method, payload) async {
+              if (method == 'validateConfig')
+                return {
+                  'success': true,
+                  'data': {'valid': true},
+                };
+              if (method == 'runVPN') {
+                starts.add(catalogMap(payload['routePolicy'])['blockWithoutVPN']);
+                if (starts.length == 2) {
+                  entered.complete();
+                  await release.future;
+                }
+              }
+              if (method == 'stopVPN')
+                events.add(
+                  payload['release'] == true
+                      ? 'stopVPN release'
+                      : 'stopVPN hold ${payload['hold']}',
+                );
+              if (method == 'clearVPNGuard') events.add(method);
+              return {'success': true, 'data': {}};
+            },
+          );
+          addTearDown(cleanup);
+          if (!quit) addTearDown(proxy.dispose);
+
+          await proxy.request('connect');
+          final current = await proxy.control.tunnelSettings();
+          final change = expectLater(
+            proxy.control.updateTunnelSettings(
+              current.copyWith(blockWithoutVPN: on),
+            ),
+            throwsA(isA<PlatformException>()),
+          );
+          await entered.future;
+          final ended = quit
+              ? proxy.dispose(keepBlock: false)
+              : proxy.request('disconnect');
+          await pumpEventQueue();
+          release.complete();
+          await ended;
+          await change;
+          expect(starts, [!on, on]);
+          expect(events, ['stopVPN hold true', 'stopVPN release']);
+        },
+      );
+
     test(
       'non-kill-switch disconnect during hung runVPN reaps immediately without waiting for helperExitGrace',
       () async {

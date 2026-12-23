@@ -3148,6 +3148,44 @@ void main() {
     expect((await group.proxy.request('state'))['state'], 'disconnected');
   }, timeout: const Timeout(Duration(seconds: 15)));
 
+  // The helper keeps the kill switch of the tunnel it stops, which the saved
+  // settings do not have yet: no name can be looked up on the way back.
+  test('a kill switch whose save failed does not stop the old tunnel from starting again', () async {
+    final group = _ReserveGroup(reserve: false);
+    bool blocks(CatalogMap run) =>
+        catalogMap(run['routePolicy'])['blockWithoutVPN'] == true;
+    group.lookup = () async =>
+        group.started.isNotEmpty &&
+            blocks(group.started.last) &&
+            group.stops.last['hold'] == true
+        ? throw const SocketException('blocked')
+        : ['192.0.2.1'];
+    await group.open();
+    await group.proxy.request('connect');
+    group.saving = () async {
+      if (group.started.length != 2) return;
+      group.saving = null;
+      throw desktopError('storage_unavailable');
+    };
+    final settings = await group.proxy.control.tunnelSettings();
+    await expectLater(
+      group.proxy.control.updateTunnelSettings(
+        settings.copyWith(blockWithoutVPN: true),
+      ),
+      throwsA(
+        isA<PlatformException>().having(
+          (error) => error.code,
+          'code',
+          'storage_unavailable',
+        ),
+      ),
+    );
+    expect(group.started.map(blocks), [false, true, false]);
+    // A server without an address cannot be connected to.
+    expect(group.prepared.last['unavailable'], isEmpty);
+    expect((await group.proxy.request('state'))['state'], 'connected');
+  });
+
   // Kill switch off, the tunnel's helper starts the other server's core over
   // the device it holds (switchVPN), so no app traffic leaves past the tunnel
   // (plan 4b). Both servers compile to the same config here: the change of

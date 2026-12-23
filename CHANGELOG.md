@@ -48,6 +48,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Windows and Linux: Disconnect or a quit while a settings change turns the kill switch on no longer leaves the block in
+  place, and a change that fails goes back to the old tunnel past the kill switch of the new one.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - Windows and Linux: after the connection moves to a backup server, a change of routing rules gives that server its own rules
   and geofiles, not those of the server it replaced.

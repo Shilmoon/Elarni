@@ -900,6 +900,13 @@ extension _ProxyRuntime on DesktopProxy {
     _armPolicyRepair(ready);
   }
 
+  // Whether the tunnel that runs, or starts, has the kill switch. The catalog
+  // does not say: a change of settings is saved once its tunnel is up.
+  bool get _coreBlocks => switch (_coreSession?['routePolicy']) {
+    final Map policy => policy['blockWithoutVPN'] == true,
+    _ => false,
+  };
+
   // The session and the outbounds the core that now runs answers to.
   void _coreNamed(CatalogMap data, _Prepared ready) {
     final session = data['session'];
@@ -1917,8 +1924,8 @@ extension _ProxyRuntime on DesktopProxy {
   void _reportUnexpectedStop({required bool session}) {
     _clearPolicyRuntimeState();
     _state = 'failed';
-    if (session && _catalog?.settings.blockWithoutVPN == true)
-      _guardKept = true;
+    final blocked = session && _coreBlocks;
+    if (blocked) _guardKept = true;
     unawaited(_syncSystemProxy());
     // Settings edits reconnect, so the catalog matches the running session.
     final settings = _catalog?.settings;
@@ -1928,7 +1935,7 @@ extension _ProxyRuntime on DesktopProxy {
           ? settings != null && settings.systemProxy && settings.blockWithoutVPN
                 ? 'connection_stopped_proxy_blocked'
                 : 'connection_stopped'
-          : _catalog?.settings.blockWithoutVPN == true
+          : blocked
           ? 'connection_stopped_blocked'
           // A killed helper can leave its DNS guard; Repair VPN setup clears it.
           : 'connection_stopped_repair',
@@ -2072,11 +2079,12 @@ extension _ProxyRuntime on DesktopProxy {
     DateTime? deadline,
   }) => _stopping ??= () async {
     final launch = _process;
+    // The kill switch of the tunnel that ends, or the one a restart holds
+    // until that tunnel is up.
     final blockingSession =
         launch != null &&
         launch == _vpnSession &&
-        _catalog?.settings.xrayTunEnabled == true &&
-        _catalog?.settings.blockWithoutVPN == true;
+        (_coreBlocks || _guardHeld);
     var inFlightTimedOut = false;
     var inFlightElapsed = Duration.zero;
     // A quit that comes during the wait below lifts what this stop holds.
@@ -2106,10 +2114,7 @@ extension _ProxyRuntime on DesktopProxy {
               ? _remainingBudget(deadline, _helperExitGrace)
               : null,
         );
-        _guardKept = _guardHeld =
-            hold &&
-            _catalog?.settings.xrayTunEnabled == true &&
-            _catalog?.settings.blockWithoutVPN == true;
+        _guardKept = _guardHeld = hold && blockingSession;
         // The helper keeps retrying the release; until it works, names may not resolve.
         if (stopped['warning'] == 'vpn_dns_release_failed')
           _listener?.call('vpn_dns_release_failed');
