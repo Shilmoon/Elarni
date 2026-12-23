@@ -4207,7 +4207,7 @@ pub(crate) fn enforce_policy_compile_budget(
     Ok(())
 }
 
-pub(crate) fn parse_strict_decimal_port(port_str: &str) -> Option<u16> {
+fn parse_strict_decimal_port(port_str: &str) -> Option<u16> {
     if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -4234,6 +4234,22 @@ fn has_valid_percent_escapes(raw: &str) -> bool {
     true
 }
 
+/// The host and the port of "HOST[:PORT]", where an IPv6 host stands in brackets.
+pub(crate) fn split_host_port(text: &str) -> Option<(&str, Option<u16>)> {
+    let (host, tail) = if let Some(rest) = text.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        (host, tail)
+    } else {
+        text.split_at(text.find(':').unwrap_or(text.len()))
+    };
+    let port = match tail {
+        "" => None,
+        tail => Some(parse_strict_decimal_port(tail.strip_prefix(':')?)?),
+    };
+    (!host.is_empty()).then_some((host, port))
+}
+
 /// Strictly validates a scheme-with-authority DNS URL (`https://`, `h2c://`) so Rust validation
 /// agrees with Go's RFC 3986 `net/url.Parse` used by Xray (`app/dns/nameserver.go`):
 /// requires an explicit `scheme://` authority with non-empty host, decimal-only non-zero port,
@@ -4254,29 +4270,15 @@ fn parse_strict_url_dns_server(address: &str, expected_scheme: &str) -> Option<u
         .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..auth_end];
-    if authority.is_empty()
-        || authority.chars().any(|c| {
-            matches!(
-                c,
-                '\\' | '@' | '%' | '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`'
-            )
-        })
-    {
+    if authority.chars().any(|c| {
+        matches!(
+            c,
+            '\\' | '@' | '%' | '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`'
+        )
+    }) {
         return None;
     }
-    if let Some(after_open) = authority.strip_prefix('[') {
-        let (ipv6_host, tail) = after_open.split_once(']')?;
-        ipv6_host.parse::<std::net::Ipv6Addr>().ok()?;
-        if !tail.is_empty() {
-            let port_str = tail.strip_prefix(':')?;
-            parse_strict_decimal_port(port_str)?;
-        }
-    } else if let Some((raw_host, port_str)) = authority.split_once(':') {
-        if raw_host.is_empty() || port_str.contains(':') {
-            return None;
-        }
-        parse_strict_decimal_port(port_str)?;
-    }
+    split_host_port(authority)?;
     if !has_valid_percent_escapes(address) {
         return None;
     }
@@ -4352,32 +4354,8 @@ fn valid_h2c_dns_server(address: &str) -> Option<url::Url> {
 /// Parses a validated `tcp://<ip>[:port]` plain-IP TCP DNS resolver (Plan §2.5 F6).
 /// Rejects `tcp+local://`, hostnames, userinfo, paths, queries, fragments, and port 0.
 pub(crate) fn valid_tcp_dns_server(address: &str) -> Option<(IpAddr, u16)> {
-    let rest = address.strip_prefix("tcp://")?;
-    if rest.is_empty()
-        || rest.chars().any(|c| {
-            c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@' | '\\')
-        })
-    {
-        return None;
-    }
-    if let Some(after_open) = rest.strip_prefix('[') {
-        let (host, tail) = after_open.split_once(']')?;
-        let ip = host.parse::<std::net::Ipv6Addr>().ok()?;
-        let port = if tail.is_empty() {
-            53
-        } else {
-            let port_str = tail.strip_prefix(':')?;
-            parse_strict_decimal_port(port_str)?
-        };
-        return Some((IpAddr::V6(ip), port));
-    }
-    if let Ok(ip) = rest.parse::<std::net::Ipv4Addr>() {
-        return Some((IpAddr::V4(ip), 53));
-    }
-    let (host, port_str) = rest.rsplit_once(':')?;
-    let ip = host.parse::<std::net::Ipv4Addr>().ok()?;
-    let port = parse_strict_decimal_port(port_str)?;
-    Some((IpAddr::V4(ip), port))
+    let (host, port) = split_host_port(address.strip_prefix("tcp://")?)?;
+    Some((host.parse().ok()?, port.unwrap_or(53)))
 }
 
 /// Shared strict DNS resolver validator used identically across standalone

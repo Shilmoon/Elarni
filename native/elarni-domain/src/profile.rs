@@ -1167,25 +1167,9 @@ fn plain_dns_server(text: &str) -> Option<(&str, Option<u16>)> {
     if text.parse::<IpAddr>().is_ok() {
         return Some((text, None));
     }
-    let (host, port) = match text.strip_prefix('[') {
-        Some(rest) => {
-            let (host, port) = rest.split_once(']')?;
-            host.parse::<std::net::Ipv6Addr>().ok()?;
-            match port {
-                "" => (host, None),
-                port => (host, Some(port.strip_prefix(':')?)),
-            }
-        }
-        None => text
-            .split_once(':')
-            .map_or((text, None), |(host, port)| (host, Some(port))),
-    };
-    let port = match port {
-        Some(port) => Some(crate::compiler::parse_strict_decimal_port(port)?),
-        None => None,
-    };
-    let stops = |c: char| c.is_whitespace() || c.is_control() || "/?#@\\%:[]".contains(c);
-    (!host.is_empty() && (host.contains(':') || !host.contains(stops))).then_some((host, port))
+    let (host, port) = crate::compiler::split_host_port(text)?;
+    let stops = |c: char| c.is_whitespace() || c.is_control() || "/?#@\\%[]".contains(c);
+    (!host.contains(stops)).then_some((host, port))
 }
 
 /// One of a provider's DNS servers as the tunnel takes it over. The core takes any address without a
