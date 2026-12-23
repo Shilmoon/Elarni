@@ -3,7 +3,7 @@
 //! validates/composes edited drafts back into canonical DNS field patches without touching
 //! unrelated profile keys.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -13,7 +13,7 @@ use crate::compiler::{
     CUSTOM_DNS_FIELDS, doh_url_host, invalid_regexp, is_geodata_site, unreadable_geodata,
     valid_ip_target, valid_static_host_key,
 };
-use crate::dns_names::{has_rule_prefix, parse_dns_name};
+use crate::dns_names::{has_rule_prefix, parse_dns_name, usable_hosts};
 use crate::routing::{
     DNS_LOOKUPS_VERSION, DnsType, MAX_DNS_HOSTS, MAX_DNS_LOOKUPS, MAX_ROUTING_TARGETS,
     MAX_SYSTEM_DNS_NAMES, dns_site, host_key, validate_dns,
@@ -183,13 +183,10 @@ pub fn dns_draft(req: DnsDraftRequest) -> Result<Value, &'static str> {
         }
     }
     let placed = place(&raw, &ids, absent, owner.as_deref());
-    // `serde_json::Map` is backed by `BTreeMap`, so host keys are already sorted.
     let mut hosts = Vec::new();
-    if let Some(m) = p.get("DnsHosts").and_then(Value::as_object) {
-        for (k, v) in m {
-            let (host, address) = (k.clone(), text(Some(v)));
-            hosts.push(DnsHostEntry { host, address });
-        }
+    for (host, address) in saved_hosts(p) {
+        let address = text(Some(&address));
+        hosts.push(DnsHostEntry { host, address });
     }
     let imported: Vec<_> = hosts.iter().map(|h| h.host.as_str()).collect();
     Ok(json!({
@@ -472,19 +469,17 @@ fn check_bootstrap_conflicts(
     out: &mut Vec<DnsIssue>,
 ) {
     let mut seen: HashMap<String, String> = HashMap::new();
-    let fixed = hosts_map.or_else(|| {
-        (!custom)
-            .then(|| orig.get("DnsHosts").and_then(Value::as_object))
-            .flatten()
-    });
-    if let Some(map) = fixed {
-        for (k, v) in map {
-            if let Some(addr) = v.as_str().map(str::trim)
-                && addr.parse::<IpAddr>().is_ok()
-            {
-                seen.entry(host_key(k).to_ascii_lowercase())
-                    .or_insert_with(|| addr.to_owned());
-            }
+    let fixed = match hosts_map {
+        Some(map) => map.clone().into_iter().collect(),
+        None if custom => BTreeMap::new(),
+        None => saved_hosts(orig),
+    };
+    for (k, v) in &fixed {
+        if let Some(addr) = v.as_str().map(str::trim)
+            && addr.parse::<IpAddr>().is_ok()
+        {
+            seen.entry(host_key(k).to_ascii_lowercase())
+                .or_insert_with(|| addr.to_owned());
         }
     }
     for (i, r) in rows.iter().enumerate() {
@@ -642,6 +637,12 @@ fn claimed_lists(rows: &[DraftRow]) -> HashSet<&str> {
         .filter(|r| r.domains.is_some())
         .flat_map(|r| r.lists.iter().map(String::as_str))
         .collect()
+}
+
+/// The fixed addresses of a saved profile, as every reader of it takes them.
+fn saved_hosts(p: &Map<String, Value>) -> BTreeMap<String, Value> {
+    let saved = p.get("DnsHosts").and_then(Value::as_object);
+    usable_hosts(saved.cloned().into_iter().flatten().collect())
 }
 
 fn v1_lookups(p: &Map<String, Value>) -> Option<(&Map<String, Value>, &Vec<Value>)> {

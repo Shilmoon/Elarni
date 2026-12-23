@@ -7,7 +7,10 @@
 //! Profile keys with a rule prefix ("domain:", "full:", "regexp:", "geosite:") keep their own
 //! (Xray's) meaning and are not read here.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
+
+use serde::{Deserialize, Deserializer};
 
 /// A canonical name: lower-case ASCII, punycode, without a final dot.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -117,6 +120,46 @@ fn canonical_name(text: &str) -> Option<String> {
         return None;
     }
     Some(ascii)
+}
+
+/// The fixed addresses [saved] (`DnsHosts`) as the core can use them. Up to 0.7.0 any text was a
+/// name. One that names nothing ("*", "a.*.lan", "a..b") never had an effect, and the core refuses
+/// it beside a wildcard, so it is left out. A leading dot (".a.lan") stood for every name below it,
+/// as "*.a.lan" does. Of two spellings of one name the last counts, but one with a final dot,
+/// which never matched then, gives way.
+pub(crate) fn usable_hosts<T>(saved: BTreeMap<String, T>) -> BTreeMap<String, T> {
+    let mut by_name = BTreeMap::new();
+    for (mut host, value) in saved {
+        let bare = match host.split_once(':') {
+            Some((prefix, name)) if prefix.eq_ignore_ascii_case("full") => name,
+            _ => &host,
+        };
+        let below = bare.strip_prefix('.').map(|suffix| format!("*.{suffix}"));
+        let name = if let Some(name) = parse_dns_name(below.as_deref().unwrap_or(bare)) {
+            name.key()
+        } else if !has_rule_prefix(bare)
+            && (bare.contains('*') || format!(".{bare}.").contains(".."))
+        {
+            continue;
+        } else {
+            bare.to_ascii_lowercase()
+        };
+        let dotted = bare.ends_with('.');
+        if let Some(below) = below {
+            host = below;
+        }
+        if !dotted || !by_name.contains_key(&name) {
+            by_name.insert(name, (host, value));
+        }
+    }
+    by_name.into_values().collect()
+}
+
+/// Reads fixed addresses, of a profile or of a saved route model, as [`usable_hosts`].
+pub(crate) fn deserialize_hosts<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    from: D,
+) -> Result<BTreeMap<String, T>, D::Error> {
+    BTreeMap::deserialize(from).map(usable_hosts)
 }
 
 /// The entry of [entries] that answers [name] (canonical): the exact name, else the wildcard
