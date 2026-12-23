@@ -1171,6 +1171,12 @@ pub(crate) fn host_key(host: &str) -> String {
     host.to_ascii_lowercase()
 }
 
+/// The name a fixed address is for, however it is written.
+pub(crate) fn fixed_name(host: &str) -> String {
+    let host = host.to_ascii_lowercase();
+    host_key(host.strip_prefix("full:").unwrap_or(&host))
+}
+
 /// Xray reads a leading `!` like one before the code (`!geoip:ru` is
 /// `geoip:!ru`), but geofile reducers find codes only after the prefix.
 pub(crate) fn negation_beside_code(target: &str) -> String {

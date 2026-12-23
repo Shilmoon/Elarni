@@ -16,7 +16,7 @@ use crate::compiler::{
 use crate::dns_names::{has_rule_prefix, parse_dns_name, usable_hosts};
 use crate::routing::{
     DNS_LOOKUPS_VERSION, DnsType, MAX_DNS_HOSTS, MAX_DNS_LOOKUPS, MAX_ROUTING_TARGETS,
-    MAX_SYSTEM_DNS_NAMES, dns_site, host_key, validate_dns,
+    MAX_SYSTEM_DNS_NAMES, dns_site, fixed_name, host_key, validate_dns,
 };
 
 const LEGACY_ALIASES: [&str; 4] = ["DomesticDNSIp", "DomesticDns", "RemoteDNSIp", "RemoteDns"];
@@ -481,8 +481,7 @@ fn check_bootstrap_conflicts(
             if let Some(addr) = v.as_str().map(str::trim)
                 && addr.parse::<IpAddr>().is_ok()
             {
-                seen.entry(host_key(k).to_ascii_lowercase())
-                    .or_insert_with(|| addr.to_owned());
+                seen.entry(fixed_name(k)).or_insert_with(|| addr.to_owned());
             }
         }
     }
@@ -499,13 +498,14 @@ fn check_bootstrap_conflicts(
         let Some(host) = doh_url_host(&url) else {
             continue;
         };
-        match seen.get(host) {
+        let name = fixed_name(host);
+        match seen.get(&name) {
             Some(existing) if existing != &r.ip => {
                 push(out, "conflictingBootstrapHost", Some(i), Some(host));
             }
             Some(_) => {}
             None => {
-                seen.insert(host.to_owned(), r.ip.clone());
+                seen.insert(name, r.ip.clone());
             }
         }
     }

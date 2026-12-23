@@ -170,6 +170,9 @@
       "dns": {
         "disableFallbackIfMatch": false,
         "hosts": {
+          "*.lan": [
+            "192.0.2.10"
+          ],
           "dns.example": [
             "192.0.2.53"
           ]
@@ -396,7 +399,14 @@
     "https://192.0.2.1:/dns-query": {
       "dns": {
         "disableFallbackIfMatch": false,
-        "hosts": {},
+        "hosts": {
+          "*.lan": [
+            "192.0.2.10"
+          ],
+          "full:dns.example": [
+            "192.0.2.53"
+          ]
+        },
         "queryStrategy": "UseIPv4",
         "serveExpiredTTL": 3600,
         "serveStale": true,
@@ -613,6 +623,9 @@
       "dns": {
         "disableFallbackIfMatch": false,
         "hosts": {
+          "*.lan": [
+            "192.0.2.10"
+          ],
           "dns.example": [
             "192.0.2.53"
           ]
@@ -839,7 +852,14 @@
     "https://[2001:db8::1]:/dns-query": {
       "dns": {
         "disableFallbackIfMatch": false,
-        "hosts": {},
+        "hosts": {
+          "*.lan": [
+            "192.0.2.10"
+          ],
+          "full:dns.example": [
+            "192.0.2.53"
+          ]
+        },
         "queryStrategy": "UseIPv4",
         "serveExpiredTTL": 3600,
         "serveStale": true,
@@ -1055,7 +1075,14 @@
     "https://[64:ff9b::192.0.2.1]/dns-query": {
       "dns": {
         "disableFallbackIfMatch": false,
-        "hosts": {},
+        "hosts": {
+          "*.lan": [
+            "192.0.2.10"
+          ],
+          "full:dns.example": [
+            "192.0.2.53"
+          ]
+        },
         "queryStrategy": "UseIPv4",
         "serveExpiredTTL": 3600,
         "serveStale": true,
@@ -1271,7 +1298,14 @@
     "https://[::ffff:192.0.2.1]/dns-query": {
       "dns": {
         "disableFallbackIfMatch": false,
-        "hosts": {},
+        "hosts": {
+          "*.lan": [
+            "192.0.2.10"
+          ],
+          "full:dns.example": [
+            "192.0.2.53"
+          ]
+        },
         "queryStrategy": "UseIPv4",
         "serveExpiredTTL": 3600,
         "serveStale": true,
@@ -1488,7 +1522,13 @@
       "dns": {
         "disableFallbackIfMatch": false,
         "hosts": {
+          "*.lan": [
+            "192.0.2.10"
+          ],
           "dns.xn--mnchen-3ya.example": [
+            "192.0.2.53"
+          ],
+          "full:dns.example": [
             "192.0.2.53"
           ]
         },
@@ -1715,7 +1755,13 @@
       "dns": {
         "disableFallbackIfMatch": false,
         "hosts": {
+          "*.lan": [
+            "192.0.2.10"
+          ],
           "dns.xn--mnchen-3ya.example": [
+            "192.0.2.53"
+          ],
+          "full:dns.example": [
             "192.0.2.53"
           ]
         },
@@ -1942,6 +1988,9 @@
       "dns": {
         "disableFallbackIfMatch": false,
         "hosts": {
+          "*.lan": [
+            "192.0.2.10"
+          ],
           "dns.example.": [
             "192.0.2.53"
           ]
@@ -2169,6 +2218,9 @@
       "dns": {
         "disableFallbackIfMatch": false,
         "hosts": {
+          "*.lan": [
+            "192.0.2.10"
+          ],
           "dns.example": [
             "192.0.2.53"
           ]
@@ -2396,6 +2448,9 @@
       "dns": {
         "disableFallbackIfMatch": false,
         "hosts": {
+          "*.lan": [
+            "192.0.2.10"
+          ],
           "dns.example": [
             "192.0.2.53"
           ]
@@ -2623,6 +2678,9 @@
       "dns": {
         "disableFallbackIfMatch": false,
         "hosts": {
+          "*.lan": [
+            "192.0.2.10"
+          ],
           "dns.example": [
             "192.0.2.53"
           ]
@@ -2850,6 +2908,9 @@
       "dns": {
         "disableFallbackIfMatch": false,
         "hosts": {
+          "*.lan": [
+            "192.0.2.10"
+          ],
           "dns.example": [
             "192.0.2.53"
           ]
@@ -3077,6 +3138,9 @@
       "dns": {
         "disableFallbackIfMatch": false,
         "hosts": {
+          "*.lan": [
+            "192.0.2.10"
+          ],
           "dns.example": [
             "192.0.2.53"
           ]

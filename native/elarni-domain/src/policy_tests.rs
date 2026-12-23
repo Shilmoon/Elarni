@@ -9159,9 +9159,16 @@ mod pr09_policy_manifest_tests {
             .unwrap();
             serde_json::from_slice::<Value>(&compiled.config).unwrap()["routing"]["rules"].take()
         };
-        for host in ["192.0.2.53", "dns.example"] {
+        for (host, dialed) in [
+            ("192.0.2.53", "192.0.2.53"),
+            ("dns.example", "dns.example"),
+            (
+                "dns.M\u{dc}nchen.example",
+                "full:dns.xn--mnchen-3ya.example",
+            ),
+        ] {
             let named = rules(&format!("h2c://{host}:443/dns-query"));
-            assert!(named.to_string().contains(host), "{named}");
+            assert!(named.to_string().contains(dialed), "{named}");
             assert_eq!(rules(&format!("h2c://{host}/dns-query")), named, "{host}");
         }
     }
@@ -9860,6 +9867,9 @@ mod pr09_policy_manifest_tests {
             ("2001:db8::53", "2001:db8::53"),
             ("2001:db8::53", "2001:0db8::53"),
             ("192.0.2.53", "::ffff:192.0.2.53"),
+            ("2001:db8::53", "[2001:db8::53]"),
+            ("2001:db8::53", "[2001:db8::53]/128"),
+            ("192.0.2.53", " 192.0.2.53"),
         ] {
             let compiled = compile_profile_v2(
                 json!({
