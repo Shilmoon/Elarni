@@ -3,6 +3,7 @@ package mux
 import (
 	"context"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -57,4 +58,59 @@ func TestAnXUDPSessionStartsWhileTheCleanupReadsIt(t *testing.T) {
 			t.Fatal("the flow did not start in 10 s")
 		}
 	}
+}
+
+// An app's flow comes back on a new connection while the server still starts it on the old one. Under the race detector
+// this fails when the old connection's worker reads the flow's session again after the new one could replace it: it
+// would send the new session's answers into its own connection.
+func TestAnXUDPSessionIsTakenOverAsItStarts(t *testing.T) {
+	peer := net.UDPDestination(net.LocalHostIP, 9)
+	var flows sync.WaitGroup
+	for flow := range byte(64) {
+		id := [8]byte{'t', 'a', 'k', 'e', 'n', flow}
+		var clients []*pipe.Writer
+		for range 20 {
+			up, client := pipe.New(pipe.WithoutSizeLimit())
+			_, down := pipe.New(pipe.WithoutSizeLimit())
+			server, err := NewServerWorker(context.Background(), pipeDispatcher{}, &transport.Link{Reader: up, Writer: down})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer server.Close()
+			clients = append(clients, client)
+		}
+		defer func() {
+			XUDPManager.Lock()
+			delete(XUDPManager.Map, id)
+			XUDPManager.Unlock()
+		}()
+		flows.Go(func() {
+			var last *Session
+			for _, client := range clients {
+				hello := buf.FromBytes([]byte("hello"))
+				hello.UDP = &peer // the frame carries the id only then
+				if err := NewWriter(1, peer, client, protocol.TransferTypePacket, id, nil).WriteMultiBuffer(buf.MultiBuffer{hello}); err != nil {
+					t.Error(err)
+					return
+				}
+				for deadline := time.Now().Add(10 * time.Second); ; runtime.Gosched() {
+					XUDPManager.Lock()
+					x := XUDPManager.Map[id]
+					started := x != nil && x.Status == Active && x.Mux != last
+					if started {
+						last = x.Mux
+					}
+					XUDPManager.Unlock()
+					if started {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Error("a connection did not take the flow over in 10 s")
+						return
+					}
+				}
+			}
+		})
+	}
+	flows.Wait()
 }
