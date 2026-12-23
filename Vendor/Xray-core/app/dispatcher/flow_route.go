@@ -182,7 +182,8 @@ func (d *DefaultDispatcher) EvaluateFlowDecision(ctx context.Context, link *rout
 // the socket of the connection kept in flow also sends to (or that address itself), to the
 // outbound and logical owner that connection ended at. The rules are those ctx is pinned to
 // (InUse/InUseRoute), which need not be the ones the connection was routed by. It waits until
-// that connection is routed, and is false when it ended before. Like a check after a change of
+// that connection is routed, and is false when it ended before, and for an address the socket had
+// a QUIC connection with that was routed by its name. Like a check after a change of
 // the rules it routes nothing: no rule's webhook is told, and the process rules see the program
 // the first decision looked up.
 func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing_session.FlowRoute, original, target net.Destination) bool {
@@ -198,6 +199,13 @@ func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing_se
 		if link.Outbound == nil || link.Outbound.OriginalTarget != original {
 			return false
 		}
+	}
+	// A QUIC connection of the socket whose flow has ended (an outbound refused it, as Vision does, or it
+	// was idle) was routed by its name, which its address does not tell. It never joins a flow here by that
+	// address: it starts one of its own, which resumedQUIC routes by the name again.
+	if original == target && link.Inbound != nil && link.Content != nil &&
+		d.quicNameOf(link.Inbound.Source, link.Content.SniffingRequest, original) != "" {
+		return false
 	}
 	candidate, ok := d.EvaluateFlowDecision(ctx, link, original, target)
 	if !ok || candidate.SelectedTag != ended {

@@ -409,13 +409,19 @@ func sourceOf(ctx context.Context) net.Destination {
 	return net.Destination{}
 }
 
+// quicNameOf is the name sniffed before from the QUIC connection between the two sockets, for a flow whose
+// names are sniffed for routing only.
+func (d *DefaultDispatcher) quicNameOf(source net.Destination, request session.SniffingRequest, destination net.Destination) string {
+	if !request.RouteOnly || !destination.Address.Family().IsIP() || !slices.Contains(request.OverrideDestinationForProtocol, "quic") {
+		return ""
+	}
+	return d.quic.recall(source, destination)
+}
+
 // resumedQUIC gives a UDP flow with no readable first packet the name its two sockets used for a
 // QUIC connection before the flow idled out, for routing only.
 func (d *DefaultDispatcher) resumedQUIC(ctx context.Context, ob *session.Outbound, request session.SniffingRequest, destination net.Destination) net.Destination {
-	if !request.RouteOnly || !destination.Address.Family().IsIP() || !slices.Contains(request.OverrideDestinationForProtocol, "quic") {
-		return destination
-	}
-	domain := d.quic.recall(sourceOf(ctx), destination)
+	domain := d.quicNameOf(sourceOf(ctx), request, destination)
 	if domain == "" {
 		return destination
 	}
