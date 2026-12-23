@@ -626,6 +626,9 @@ or owns a tunnel through a privileged copy of itself.
   that is gone fails and the cleanup still runs. A failed write ends the supervisor as the end of its
   input does, after it has read a quit's stop that was on its way. Test:
   `cmd/elarni-core/{supervisor,supervisor_gone}_linux_test.go`.
+- `cmd/elarni-core/{main,vpn_linux}.go`: the core and its Linux helpers take the Ctrl+C and the
+  hang-up of a daemon's terminal and end with their input, so the daemon's stop can still lift the kill
+  switch. Test: `cmd/elarni-core/{main,supervisor_gone_linux}_test.go`.
 - `cmd/elarni-core/helper_linux.go`: `pkexec` starts only a core that root alone can replace: an
   installed package, or the protected copy of this build with its pinned ShadowQUIC client. Test:
   `cmd/elarni-core/helper_linux_test.go`.

@@ -655,6 +655,61 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
     skip: Platform.isWindows,
   );
 
+  // The end of a terminal or an SSH session signals more than once, and a user may press Ctrl+C again.
+  for (final (name, ignored) in [
+    ('the end of its terminal ends a daemon with its whole cleanup', false),
+    ('a daemon started with nohup outlives its terminal', true),
+  ]) test(name, () async {
+    final temporary = await Directory.systemTemp.createTemp('rv-daemon-');
+    addTearDown(() => temporary.delete(recursive: true));
+    final path = '${temporary.path}/private/control';
+    final process = await Process.start(
+      // A shell cannot take back a hang-up that this test's own runner ignores.
+      'python3',
+      [
+        '-c',
+        'import os, signal, sys\n'
+            'signal.signal(signal.SIGHUP, getattr(signal, sys.argv[1]))\n'
+            'os.execv(sys.argv[2], sys.argv[2:])',
+        ignored ? 'SIG_IGN' : 'SIG_DFL',
+        dartExecutable(),
+        'test/support/headless_daemon.dart',
+        path,
+        liveDomainPath,
+      ],
+      environment: {if (!ignored) 'HOLD_CLEANUP': ''},
+    );
+    addTearDown(() => process.kill(ProcessSignal.sigkill));
+    final output = StreamIterator(
+      process.stdout.transform(utf8.decoder).transform(const LineSplitter()),
+    );
+    Future<void> said(String line) async {
+      expect(await output.moveNext(), isTrue, reason: line);
+      expect(output.current, line);
+    }
+
+    expect(
+      await process.stderr
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .first,
+      'Elarni headless control ready.',
+    );
+    process.kill(ProcessSignal.sighup);
+    if (ignored) {
+      process.stdin.writeln();
+      await said('noticed');
+      await headlessClient(path, {'command': 'shutdown'});
+    } else {
+      await said('cleaning up');
+      process.kill(ProcessSignal.sighup);
+      process.kill(ProcessSignal.sigint);
+      process.stdin.writeln();
+    }
+    await said('cleaned up');
+    expect(await process.exitCode, 0);
+  }, skip: Platform.isWindows);
+
   test(
     'the Linux endpoint needs no HOME for root or a runtime directory',
     () {

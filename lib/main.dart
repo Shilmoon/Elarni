@@ -114,10 +114,7 @@ Future<void> main(List<String> arguments) async {
       }
     }
     final signals = [
-      for (final signal in [
-        ProcessSignal.sigint,
-        if (!Platform.isWindows) ProcessSignal.sigterm,
-      ])
+      for (final signal in daemonSignals())
         signal.watch().listen((_) {
           if (!done.isCompleted) done.complete();
         }),

@@ -12,10 +12,13 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -275,6 +278,59 @@ func TestQuitReleasesTheVPNBeforeItsStop(t *testing.T) {
 				t.Fatalf("%v, want %s", got, test.want)
 			}
 		})
+	}
+}
+
+// The core as the app starts it, for the test below.
+func TestCoreProcess(t *testing.T) {
+	if os.Getenv("ELARNI_CORE_FIXTURE") != "" {
+		main()
+	}
+}
+
+// Ctrl+C and the end of the terminal reach every program of a daemon started in it: the core still takes the
+// daemon's requests, and ends with its input.
+func TestCoreOutlivesItsTerminal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the app starts the core without its console")
+	}
+	command := exec.Command(os.Args[0], "-test.run=^TestCoreProcess$")
+	command.Env = append(os.Environ(), "ELARNI_CORE_FIXTURE=1")
+	input, err := command.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := command.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer command.Process.Kill()
+	replies := bufio.NewScanner(output)
+	ask := func(method, payload, answer string) {
+		t.Helper()
+		if _, err := fmt.Fprintf(input, `{"apiVersion":1,"method":%q,"payload":%s}`+"\n", method, payload); err != nil {
+			t.Fatal(err)
+		}
+		for replies.Scan() {
+			if strings.Contains(replies.Text(), answer) {
+				return
+			}
+		}
+		t.Fatalf("no reply to %s, %v", method, replies.Err())
+	}
+	ask("runXrayFromJson", `{"configJSON":"{\"log\":{\"loglevel\":\"none\"},\"outbounds\":[{\"protocol\":\"freedom\"}]}"}`, `"success":true`)
+	for _, sent := range []os.Signal{os.Interrupt, syscall.SIGHUP} {
+		if err := command.Process.Signal(sent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ask("readFailover", `{}`, `"success"`)
+	input.Close()
+	if err := command.Wait(); err != nil {
+		t.Fatal(err)
 	}
 }
 
