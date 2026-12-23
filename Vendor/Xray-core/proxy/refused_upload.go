@@ -58,12 +58,10 @@ func (e *Exchange) Run(ctx context.Context, reply buf.Writer, upload, download f
 		return err
 	}, func() error {
 		defer close(replied)
-		limit := func() { e.timer.SetTimeout(e.timeouts.UplinkOnly) }
 		if err := download(); err != nil {
-			limit()
-			return err
+			return err // it ends the run by itself: with an UplinkOnly of 0 the limit would hide it behind its cancel
 		}
-		return pipe.CloseReply(reply, limit)
+		return pipe.CloseReply(reply, func() { e.timer.SetTimeout(e.timeouts.UplinkOnly) })
 	})
 	if err != nil {
 		select {
