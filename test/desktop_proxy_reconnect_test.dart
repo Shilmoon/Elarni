@@ -588,6 +588,8 @@ void main() {
     // What the running core names itself; its probe scheduler then grants each
     // check outside it (reserveProbeStart, in [onCore]).
     String? session,
+    // Runs before each save of the catalog, which fails when it does.
+    Future<void> Function()? onSave,
   }) async {
     final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final socksPort = probe.port;
@@ -623,6 +625,7 @@ void main() {
       catalogIO: (method, payload) async {
         if (method == 'loadCatalog') return {'revision': '$revision', 'catalog': {'version': 1, 'committed': copyCatalog(committed)}};
         if (method == 'saveCatalog') {
+          await onSave?.call();
           committed = copyCatalog(catalogMap(catalogMap(payload['catalog'])['committed']));
           return {'revision': '${++revision}'};
         }
@@ -1539,6 +1542,49 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 25));
     }
     expect((checks, (await proxy.request('state'))['liveness']), (3, 'stalled'));
+  });
+
+  test('recovery settings that could not be saved leave a health check due', () async {
+    for (final reason in ['storage_failed', 'busy']) {
+      final again = Completer<void>(), saving = Completer<void>(), release = Completer<void>();
+      var checks = 0;
+      Future<void> Function()? onSave;
+      final fixture = await connectedProxy(
+        livenessTargets: const [], transferTargets: const [],
+        onSave: () async => onSave?.call(),
+        onCore: (request, _) async {
+          if (catalogMap(request['payload'] ?? {})['url'] == 'https://health.test/' && ++checks == 2) again.complete();
+          return {'success': true, 'data': {'delay': 10}};
+        },
+      );
+      final proxy = fixture.proxy;
+      Future<CatalogMap> configure(String policy) => proxy.request('configureAutomation', {
+        'schemaVersion': 1, 'enabled': true, 'policy': policy, 'subscriptionID': 'source', 'nodeIDs': ['node-a'],
+        'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+      });
+      await proxy.request('connect');
+      await configure('fixed');
+      while ((await proxy.request('automationStatus'))['status'] != 'healthy') {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(checks, 1, reason: reason);
+      Future<CatalogMap>? other;
+      if (reason == 'busy') {
+        // Another edit is still being saved.
+        onSave = () async { onSave = null; saving.complete(); await release.future; };
+        other = proxy.request('setNodeFavorite', {'nodeId': 'node-b', 'favorite': true});
+        await saving.future;
+      } else {
+        onSave = () async { onSave = null; throw PlatformException(code: reason); };
+      }
+      await expectLater(configure('orderedFallback'), failsWith(reason));
+      release.complete();
+      await other;
+      expect(catalogMap(fixture.stored()['automation'])['policy'], 'fixed', reason: reason);
+      // The old settings stay in force, and so do their health checks.
+      await again.future.timeout(const Duration(seconds: 10), onTimeout: () => fail('no health check after $reason'));
+      await proxy.request('disconnect');
+    }
   });
 
   test('Connect after the tunnel stopped ends a hanging transfer check', () async {

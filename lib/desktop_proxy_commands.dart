@@ -259,6 +259,8 @@ extension _ProxyCommands on DesktopProxy {
         _automation.invalidate();
         _interruptTransferCheck();
         if (_automationBusy) await _operation?.future;
+        // If the save fails, the old settings stay in force and need their next check.
+        if (_automation.intent) _automation.healthAt = _now;
         await _mutate((candidate) async {
           if (selected != null) candidate.data['selectedNodeId'] = selected;
           candidate.data['automation'] = copyCatalog(configuration);
