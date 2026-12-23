@@ -1084,7 +1084,7 @@ func TestLinuxFirewallIsPutBackAfterAFlush(t *testing.T) {
 	defer network.cleanup()
 	// Every chain the firewall can have: the guard, the inbound chains and those that keep older
 	// connections too.
-	network.KeepOlder = true
+	network.KeepOlder, network.noZone = true, new(bool)
 	policy := &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}, BlockWithoutVPN: true, AnswerInbound: true}
 	protected, err := linuxGuardedRoutes(network, policy)
 	if err != nil {
@@ -1117,8 +1117,13 @@ func TestLinuxFirewallIsPutBackAfterAFlush(t *testing.T) {
 		{"delete chain inet " + network.Name + " older\n", firewallIncomplete},
 		{"flush chain inet " + network.Name + " forward_guard\n", firewallIncomplete},
 		{"delete chain inet " + network.Name + " dns_guard\n", firewallIncomplete},
+		{"flush chain inet " + network.Name + " dns_zone\n", firewallIncomplete},
 		{"flush ruleset\n", firewallMissing},
 	} {
+		if *network.noZone && strings.Contains(removal.script, "dns_zone") {
+			t.Log("NOT TESTED, nft refuses a conntrack zone here:", removal.script)
+			continue
+		}
 		if err := nft(removal.script); err != nil {
 			t.Fatal(removal.script, err)
 		}
@@ -1129,6 +1134,15 @@ func TestLinuxFirewallIsPutBackAfterAFlush(t *testing.T) {
 		if err := keeper.keep(now); err != nil || strings.Count(listing(), redirect) != 1 || check() != firewallWhole {
 			t.Fatalf("restore after %q: %v\n%s", removal.script, err, listing())
 		}
+	}
+	// Without the zone the firewall is whole too, or every check would put it back again.
+	defer func(real func(string) (string, error)) { nftWithOutput = real }(nftWithOutput)
+	nftWithOutput = refuseZone(nftWithOutput)
+	if err := nft("flush ruleset\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := keeper.keep(now.Add(time.Second)); err != nil || strings.Contains(listing(), "dns_zone") || check() != firewallWhole {
+		t.Fatalf("restore without the zone: %v, reported %d\n%s", err, check(), listing())
 	}
 	// A script nft rejects: the worker logs what nft said, on one line, before the tunnel ends.
 	detail, err := nftWithOutput("add rule inet " + network.Name + "x dns return\n")
@@ -1145,6 +1159,54 @@ func TestLinuxFirewallIsPutBackAfterAFlush(t *testing.T) {
 	// A second cleanup finds nothing to delete and reports nothing.
 	if err := network.cleanup(); err != nil {
 		t.Fatal("a second cleanup:", err)
+	}
+}
+
+// refuseZone is an nft that has no memory for a conntrack zone.
+func refuseZone(nft func(string) (string, error)) func(string) (string, error) {
+	return func(script string) (string, error) {
+		if strings.Contains(script, "zone set") {
+			return "Cannot allocate memory", errors.New("vpn_firewall_failed")
+		}
+		return nft(script)
+	}
+}
+
+// Whatever nft says of the zone, the firewall goes in without it, and the log says so once; a
+// firewall that fails without it too fails with what nft said of that.
+func TestLinuxFirewallGoesInWithoutARefusedZone(t *testing.T) {
+	defer func(real func(string) (string, error)) { nftWithOutput = real }(nftWithOutput)
+	network := linuxNetwork{Name: "rv0123456789ab", Mark: 0x52562ee1, DNSPort: 35123, noZone: new(bool)}
+	var ran []string
+	accept := func(script string) (string, error) { ran = append(ran, script); return "", nil }
+	reject := func(string) (string, error) { return "Permission denied", errors.New("vpn_firewall_failed") }
+	cursor := xray.LastLogSeq()
+	for step, test := range []struct {
+		nft            func(string) (string, error)
+		detail         string
+		noZone         bool
+		applied, lines int
+	}{
+		{accept, "", false, 1, 0},
+		{refuseZone(accept), "", true, 1, 1},
+		{refuseZone(accept), "", true, 1, 1},
+		{refuseZone(reject), "Permission denied", true, 0, 1},
+		{accept, "", false, 1, 1},
+	} {
+		nftWithOutput, ran = test.nft, nil
+		detail, err := network.applyFirewall("the firewall\n", linuxDNS{})
+		lines := 0
+		for _, entry := range xray.ReadLogs(cursor).Entries {
+			if strings.Contains(entry.Text, "without its conntrack zone") && strings.Contains(entry.Text, "Cannot allocate memory") {
+				lines++
+			}
+		}
+		if detail != test.detail || (err != nil) != (test.detail != "") || *network.noZone != test.noZone || len(ran) != test.applied || lines != test.lines {
+			t.Fatalf("step %d: %q, %v, noZone %v, applied %q, %d log lines", step, detail, err, *network.noZone, ran, lines)
+		}
+		if test.applied == 1 && strings.Contains(ran[0], "zone set") == test.noZone {
+			t.Fatalf("step %d applied %q", step, ran[0])
+		}
 	}
 }
 

@@ -1495,6 +1495,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 		// Before the firewall goes in: those it keeps from the start.
 		network.older = &linuxOlder{connections: xray.OpenedOutside(tunnelPrefixes())}
 	}
+	network.noZone = new(bool)
 	if err := network.install(command.Request.RoutePolicy, dns); err != nil {
 		return 1
 	}

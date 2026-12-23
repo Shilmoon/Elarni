@@ -52,6 +52,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   could ask it for one, also with Block traffic without VPN on.
 - Linux: with the VPN on, this computer no longer answers other devices on the local network that ask for the tunnel's own
   address (ARP, or a packet sent to it), which is the same on every install.
+- Linux: with the VPN on, a program's name lookup no longer fails now and then with "Operation not permitted" because it
+  got a port that Elarni had just used for a lookup of its own. Elarni's lookup of a server's address no longer goes into
+  the tunnel for the same reason.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - Windows and Linux: after the connection moves to a backup server, a change of routing rules gives that server its own rules
   and geofiles, not those of the server it replaced.

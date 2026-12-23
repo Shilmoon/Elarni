@@ -45,6 +45,8 @@ type linuxNetwork struct {
 	KeepOlder bool `json:"keepOlder,omitempty"`
 	// older is set with KeepOlder: the connections that keep their network.
 	older *linuxOlder
+	// noZone, which the worker sets up, says that the firewall that is in went in without dnsZone.
+	noZone *bool
 }
 
 // linuxOlder holds the connections open before the firewall that keep the network they were
@@ -220,7 +222,7 @@ func nft(script string) error {
 
 // nftWithOutput is nft that also returns, on one line, what nft printed about a script it
 // did not apply.
-func nftWithOutput(script string) (string, error) {
+var nftWithOutput = func(script string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	command := exec.CommandContext(ctx, linuxTool("nft"), "-f", "-")
@@ -639,7 +641,7 @@ func (network linuxNetwork) install(policy *share.WindowsRoutePolicy, dns linuxD
 		defer older.Unlock()
 		script += network.olderElements(older.connections)
 	}
-	if err := nft(script); err != nil {
+	if _, err := network.applyFirewall(script, dns); err != nil {
 		return err
 	}
 	network.forgetDNSFlowsOrWarn(true, dns)
@@ -888,17 +890,68 @@ func (network linuxNetwork) dnsExemptions(script *strings.Builder, chain string,
 		// place of its resolvers, or its state is not known. Marked bootstrap lookups use its
 		// stub, so its upstream requests stay physical, and ordinary applications are intercepted
 		// before reaching it.
-		if account, err := user.Lookup("systemd-resolve"); err == nil {
-			if uid, err := strconv.ParseUint(account.Uid, 10, 32); err == nil {
-				if chain == "dns" {
-					fmt.Fprintf(script, "add rule inet %s %s meta skuid %d udp dport 53 ct mark set %d return\n", name, chain, uid, linuxExemptDNSFlow)
-				}
-				fmt.Fprintf(script, "add rule inet %s %s meta skuid %d return\n", name, chain, uid)
+		if uid, found := linuxResolvedUID(); found {
+			if chain == "dns" {
+				fmt.Fprintf(script, "add rule inet %s %s meta skuid %d udp dport 53 ct mark set %d return\n", name, chain, uid, linuxExemptDNSFlow)
 			}
+			fmt.Fprintf(script, "add rule inet %s %s meta skuid %d return\n", name, chain, uid)
 		}
 		fmt.Fprintf(script, "add rule inet %s %s ip daddr 127.0.0.0/8 ip daddr != { 127.0.0.53, 127.0.0.54 } return\n", name, chain)
 	}
 	fmt.Fprintf(script, "add rule inet %s %s ip6 daddr ::1 return\n", name, chain)
+}
+
+// linuxResolvedUID is the account systemd-resolved runs as.
+var linuxResolvedUID = func() (uint64, bool) {
+	account, err := user.Lookup("systemd-resolve")
+	if err != nil {
+		return 0, false
+	}
+	uid, err := strconv.ParseUint(account.Uid, 10, 32)
+	return uid, err == nil
+}
+
+// linuxDNSZone is the conntrack zone of the lookups that dnsZone names.
+const linuxDNSZone = 0x5256
+
+// dnsZone keeps the lookups the redirect leaves alone for who sends them, the core's own and
+// systemd-resolved's, apart from every other program's. Conntrack holds a lookup's entry for 30
+// seconds and more, and the entry decides the redirect, so in one zone a source port brings its last
+// lookup's path along: an app that got a port the core had just used was not redirected, and
+// dns_guard dropped its lookup (EPERM), and the core's own from a port an app had used went to the
+// tunnel's DNS. Only the lookup is in the zone. Its answer carries no mark, and is found from the
+// default one, so a host firewall that lets in established flows lets it in.
+func (network linuxNetwork) dnsZone(dns linuxDNS) string {
+	chain := "inet " + network.Name + " dns_zone"
+	// Before conntrack looks the packet up.
+	script := "add chain " + chain + " { type filter hook output priority raw; policy accept; }\n" +
+		fmt.Sprintf("add rule %s meta mark %d udp dport 53 ct original zone set %d comment \"elarni dns_zone\"\n", chain, network.Mark, linuxDNSZone)
+	if uid, found := linuxResolvedUID(); found && !dns.throughResolved {
+		script += fmt.Sprintf("add rule %s meta skuid %d udp dport 53 ct original zone set %d\n", chain, uid, linuxDNSZone)
+	}
+	return script
+}
+
+// applyFirewall runs a script that makes the whole firewall, with dnsZone, and returns what nft
+// said of a failure. The zone never keeps the rest out: a kernel without conntrack zones
+// (CONFIG_NF_CONNTRACK_ZONES) refuses it, and one with them can lack the memory for it. So whatever
+// fails with the zone is tried once without it, and the log says when the tunnel goes on like that.
+func (network linuxNetwork) applyFirewall(script string, dns linuxDNS) (string, error) {
+	refusal, err := nftWithOutput(script + network.dnsZone(dns))
+	noZone := err != nil
+	if noZone {
+		if detail, err := nftWithOutput(script); err != nil {
+			return detail, err
+		}
+		if network.noZone == nil || !*network.noZone {
+			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
+				Content: fmt.Sprintf("The VPN firewall runs without its conntrack zone, so a DNS lookup can fail now and then: %.512s", refusal)})
+		}
+	}
+	if network.noZone != nil {
+		*network.noZone = noZone
+	}
+	return "", nil
 }
 
 // firewallMarkers are the comments of the one rule in each chain of a firewall script that marks
@@ -949,7 +1002,7 @@ func listedFirewall(err error, timedOut bool, detail, listing string, markers []
 }
 
 // firewallCheck checks for the firewall install put in for this policy: its table, and in each of
-// its chains the marker rule.
+// its chains the marker rule, dnsZone's too unless the firewall went in without it.
 func (network linuxNetwork) firewallCheck(policy *share.WindowsRoutePolicy) func() firewallState {
 	var markers []string
 	// install built the same firewall, so the guarded routes do not fail here; if they did, the
@@ -957,7 +1010,13 @@ func (network linuxNetwork) firewallCheck(policy *share.WindowsRoutePolicy) func
 	if protected, err := linuxGuardedRoutes(network, policy); err == nil {
 		markers = firewallMarkers(network.firewall(protected, policy != nil && policy.AnswerInbound, linuxDNS{}))
 	}
-	return func() firewallState { return network.firewallState(markers) }
+	zoned := append(markers[:len(markers):len(markers)], firewallMarkers(network.dnsZone(linuxDNS{}))...)
+	return func() firewallState {
+		if network.noZone != nil && *network.noZone {
+			return network.firewallState(markers)
+		}
+		return network.firewallState(zoned)
+	}
 }
 
 // restoredFirewall is the firewall that install put in, as one transaction that replaces
@@ -1144,7 +1203,7 @@ func (network linuxNetwork) restoreFirewall(policy *share.WindowsRoutePolicy, dn
 		defer older.Unlock()
 		script += network.olderElements(older.connections)
 	}
-	detail, err := nftWithOutput(script)
+	detail, err := network.applyFirewall(script, dns)
 	if err == nil {
 		// Lookups sent while the table was missing went to the network's resolver.
 		network.forgetDNSFlowsOrWarn(true, dns)
