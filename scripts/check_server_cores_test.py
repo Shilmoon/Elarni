@@ -1,8 +1,10 @@
 """Verify check-server-cores cache SHA-256 rehashing and credential stripping from child subprocesses."""
+import contextlib
 import hashlib
 import http.server
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -145,6 +148,39 @@ class ServerCoreCacheIntegrity(unittest.TestCase):
             self.assertTrue(record.is_file())
             loaded = mod.load_cached_record(record, temp_cache / 'Xray')
             self.assertEqual(loaded['tag'], 'v9.9.9')
+
+    def test_fetch_tries_again_only_when_the_server_failed(self):
+        mod = load_script()
+        mod.RETRY_WAITS = (0, 0, 0)
+        answers = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                code = answers.pop(0)
+                self.send_response(200 if code == 'cut' else code)
+                self.send_header('Content-Length', '4')
+                self.end_headers()
+                self.wfile.write(b'co' if code == 'cut' else b'core')
+
+            def log_message(self, *_args):
+                pass
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f'http://127.0.0.1:{server.server_address[1]}/'
+        with contextlib.redirect_stderr(io.StringIO()):
+            answers[:] = [500, 'cut', 429, 200]
+            self.assertEqual(mod.fetch(url), b'core')
+            answers[:] = [503, 503, 503, 503, 200]
+            with self.assertRaises(urllib.error.HTTPError) as failed:
+                mod.fetch(url)
+            self.assertEqual((failed.exception.code, answers), (503, [200]))
+            answers[:] = [404, 200]
+            with self.assertRaises(urllib.error.HTTPError) as failed:
+                mod.fetch(url)
+            self.assertEqual((failed.exception.code, answers), (404, [200]))
 
     def test_fetch_strips_authorization_on_cross_origin_redirect_and_keeps_same_origin(self):
         mod = load_script()
