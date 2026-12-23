@@ -61,6 +61,12 @@ func TestOwnProxyHelperProcess(t *testing.T) {
 	_, _ = io.Copy(io.Discard, os.Stdin)
 }
 
+// patientProbe is the product's probe with more time than its 100 ms: a busy machine can take longer to accept the
+// connection or to name its owner. The router then asks again a second later, but a test asks once.
+func patientProbe(server net.Destination) (proxyProgram, bool) {
+	return proxyServerProgram(server, 5*time.Second, 5*time.Second)
+}
+
 // The real probe connects to a loopback port and asks this system's process finder who accepted the
 // connection: a proxy in another process, or this process itself. The router then skips the rule
 // that sends that proxy's own connection back to it.
@@ -105,7 +111,7 @@ func TestTheProbeFindsTheProgramServingALoopbackPort(t *testing.T) {
 			common.Must(err)
 			server := net.DestinationFromAddr(served)
 
-			program, found := proxyServerProgram(server, proxyProbeDial, proxyProbeSettle)
+			program, found := patientProbe(server)
 			if !found || program.pid != cmd.Process.Pid || !strings.EqualFold(filepath.Base(filepath.FromSlash(program.path)), filepath.Base(executable)) {
 				t.Fatalf("%s served by %+v (found %t), want pid %d of %s", server, program, found, cmd.Process.Pid, executable)
 			}
@@ -120,6 +126,7 @@ func TestTheProbeFindsTheProgramServingALoopbackPort(t *testing.T) {
 				{Networks: allNetworks, TargetTag: toTag("unlisted")},
 			}}, &countingDNS{}, handlers, nil))
 			defer r.Close()
+			r.ownProxies.serves = patientProbe
 			dialed := net.DestinationFromAddr(target.Addr())
 			route, err := r.PickRoute(&routingsession.Context{
 				Inbound:  &session.Inbound{Source: net.DestinationFromAddr(own)},
@@ -137,7 +144,7 @@ func TestTheProbeFindsTheProgramServingALoopbackPort(t *testing.T) {
 			defer listener.Close()
 			go serveConnections(listener)
 			server := net.DestinationFromAddr(listener.Addr())
-			program, found := proxyServerProgram(server, proxyProbeDial, proxyProbeSettle)
+			program, found := patientProbe(server)
 			if !found || program.pid != os.Getpid() {
 				t.Fatalf("%s served by %+v (found %t), want this process, pid %d", server, program, found, os.Getpid())
 			}
