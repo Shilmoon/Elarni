@@ -59,6 +59,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   the end of its terminal or SSH session. A daemon started with `nohup` keeps its connection then.
 - Linux: `elarni-cli daemon` run by a user account lifts the kill switch when systemd stops its service, and when the user
   is logged out. The computer had no internet then until the next start of Elarni.
+- Linux: the window app quits as from its menu when its terminal gets Ctrl+C or closes, or when it is told to end: it
+  lifts the kill switch and puts the system proxy back instead of leaving the computer without internet.
 - macOS: `elarni-cli daemon` disconnects when its terminal or SSH session ends, as with Ctrl+C.
 - Windows and Linux: Disconnect or a quit while a settings change turns the kill switch on no longer leaves the block in
   place, and a change that fails goes back to the old tunnel past the kill switch of the new one.

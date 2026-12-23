@@ -246,6 +246,11 @@ def session(args):
         run('/usr/bin/python3','-c',screenshot_code.replace('release.png','relaunched.png'),env=screenshot_env)
         close_release()
         assert imported_catalog(),'Imported profile did not survive relaunch'
+        # A closed terminal, Ctrl+C or a logout ends the app with a signal; it must quit as from its menu.
+        actual=spawn([str(args.app/'elarni')])
+        time.sleep(3)
+        actual.terminate();actual.wait(timeout=10)
+        assert actual.returncode==0,'Release application did not quit normally on a signal'
         print(json.dumps({'display':args.display,'native':result,'releaseLaunchClose':True,
             'releaseImportRelaunch':True,'screenshot':str(output/'release.png')}),flush=True)
     finally:

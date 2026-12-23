@@ -1225,12 +1225,14 @@ List<ProcessSignal> daemonSignals() => [
   // Windows ends a program whose console closes as soon as Dart has noted it.
   if (!Platform.isWindows) ...[
     ProcessSignal.sigterm,
-    if (!_ignoresHangup()) ProcessSignal.sighup,
+    if (!ignoresSignal(ProcessSignal.sighup)) ProcessSignal.sighup,
   ],
 ];
 
-bool _ignoresHangup() => using((arena) {
-  const sighup = 1, sigIgn = 1;
+/// Whether this process was started to ignore [signal], as `nohup` does with a
+/// hangup and a script's `&` with Ctrl+C. Not for Windows.
+bool ignoresSignal(ProcessSignal signal) => using((arena) {
+  const sigIgn = 1;
   // Larger than any struct sigaction, whose first field is the handler.
   final current = arena.allocate<IntPtr>(256);
   final read = DynamicLibrary.process()
@@ -1238,7 +1240,8 @@ bool _ignoresHangup() => using((arena) {
         Int Function(Int, Pointer<Void>, Pointer<IntPtr>),
         int Function(int, Pointer<Void>, Pointer<IntPtr>)
       >('sigaction');
-  return read(sighup, nullptr, current) == 0 && current.value == sigIgn;
+  return read(signal.signalNumber, nullptr, current) == 0 &&
+      current.value == sigIgn;
 });
 
 /// Serves [proxy] on [socketPath] until a shutdown request or [daemonSignals],
