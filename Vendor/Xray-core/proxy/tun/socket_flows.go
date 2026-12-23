@@ -105,6 +105,12 @@ func (f *SocketFlows) Open(ctx context.Context, source net.Destination,
 	udp.real = func(ctx context.Context, fake net.Address) (net.Address, error) {
 		return fakeDNSRealAddress(ctx, f.fakeDNS.Load(), fake)
 	}
+	udp.nameOf = func(address net.Address) string {
+		if engine := f.fakeDNS.Load(); engine != nil {
+			return (*engine).GetDomainFromFakeDNS(address)
+		}
+		return ""
+	}
 	udp.realDomain = domainRealAddress
 	udp.alike = func(ctx context.Context, route *routing_session.FlowRoute, dst net.Destination) bool {
 		return destinationSharesRoute(ctx, f.rules(), f.fakeDNS.Load(), route, dst)

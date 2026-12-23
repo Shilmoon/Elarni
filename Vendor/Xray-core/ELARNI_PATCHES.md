@@ -481,7 +481,12 @@ and a path that ends with `/` for the whole folder.
   two flows with one id a server ends the first. The first flow of a socket has the id made of the
   socket's address, as upstream. Another one adds a number that no other flow of the process had, and
   a flow that starts again takes the number of the ended flow its peer was in last, unless a flow that
-  lives has it. Test:
+  lives has it. With the number it can get the socket the server kept, and what the ended flows' peers
+  still send there. Each such answer keeps its sender: one by a name goes to the app from the address of
+  the ended flow's peer with that name, and one from an address the app sent to in such a flow is not
+  taken for the first answer of the new flow's named peer. Known limit: the peers of the last 8 ended
+  flows are remembered; an answer by the name of an older one has the sender it had before, the new
+  flow's first peer. Test:
   `proxy/tun/flow_numbers_test.go`, `transport/internet/udp/dispatcher_moves_test.go`,
   `common/xudp/xudp_test.go`, `proxy/socks/udp_flow_ids_test.go`.
 
