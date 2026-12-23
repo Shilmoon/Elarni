@@ -854,6 +854,11 @@ code does the same, so nothing of them is left to carry over:
   than the step, else waits within its own deadline. The flows that wait for one step share the one
   dial after it and get its result, even when it fails at once; its timeout starts then. A flow that
   gave up starts no dial. Test: `transport/internet/hysteria/redial_test.go`.
+- `transport/internet/hysteria/dialer.go`: a flow whose dial failed also asks such a connection. It
+  waits for another flow to free a stream there no longer than the step, or than `probeBound` when no
+  step runs, and then gets the dial's error; it waited until its own end. A free stream, and the wait
+  for the connection's check, are as before. Test:
+  `transport/internet/hysteria/failed_dial_test.go`.
 - `transport/internet/hysteria/dialer.go`: after a network change a connection that answers keeps
   its streams, a dead one is closed and one without a route waits for the next network. Test:
   `transport/internet/hysteria/{path,gap,unreachable_unix,unreachable_windows}_test.go`.
