@@ -4817,16 +4817,19 @@ void main() {
     });
 
     // The provider's main server and a rule group's member have no address at the start. The core is given the main one
-    // back first; then a name of the member resolves.
-    for (final (name, :tun, :taken, :half) in [
-      ('a restart for a rule group keeps the server the tunnel was given back', tun: true, taken: true, half: false),
-      ('a restart for a rule group keeps the server the local proxy was given back', tun: false, taken: true, half: false),
+    // back first; then the member's name resolves, or one of the two it has, or the rules are edited.
+    for (final (name, :tun, :taken, :then) in [
+      ('a restart for a rule group keeps the server the tunnel was given back', tun: true, taken: true, then: 'whole'),
+      ('a restart for a rule group keeps the server the local proxy was given back', tun: false, taken: true, then: 'whole'),
       // On another network its address may be another one.
-      ('a restart for a rule group leaves out a server the core refused to take back', tun: false, taken: false, half: false),
-      ('a tunnel with a server it was given back runs on when a rule group gets none', tun: true, taken: true, half: true),
+      ('a restart for a rule group leaves out a server the core refused to take back', tun: false, taken: false, then: 'whole'),
+      ('a restart for a rule group has the address the core took after it refused one', tun: false, taken: false, then: 'again'),
+      ('a tunnel with a server it was given back runs on when a rule group gets none', tun: true, taken: true, then: 'half'),
+      ('an edit of the rules does not restart a tunnel with a server it was given back', tun: true, taken: true, then: 'edit'),
     ]) {
       test(name, () async {
         const otherPath = '/other/address';
+        final half = then == 'half';
         var memberPath = '';
         final ports = await allocPorts();
         final fixture = makeReservePolicyFixture(socksPort: ports.socks, httpPort: ports.http, tun: tun);
@@ -4834,7 +4837,10 @@ void main() {
         final addresses = <String, String>{'127.0.0.1': '127.0.0.1'};
         final starts = <CatalogMap>[], reloads = <({CatalogMap payload, bool taken})>[];
         CatalogMap running = {};
-        var given = 0;
+        var given = 0, takesBack = taken;
+        // The core's answer to the repair's question.
+        final asked = Completer<void>(), answer = Completer<void>();
+        if (then != 'again') answer.complete();
         List<CatalogMap> outbounds(CatalogMap payload) =>
             catalogList(catalogMap(jsonDecode(payload['configJSON']! as String))['outbounds']);
         bool closed(Object? outbound) => (outbound! as Map)['protocol'] == 'blackhole';
@@ -4918,11 +4924,14 @@ void main() {
                   reloads.add((payload: copyCatalog(payload), taken: takes(payload)));
                   if (!reloads.last.taken) throw PlatformException(code: 'vpn_reload_restart');
                   running = {...running, 'configJSON': payload['configJSON']};
-                  if (payload['restoreToken'] != null) given++;
+                  if (payload['restoreToken'] == null) {
+                    return core.reloadPolicy({...payload, 'session': payload['session'] ?? payload['policySession']});
+                  }
+                  given++;
                   return core.snapshot();
                 case 'restoreFailover':
                   final opened = {for (final outbound in catalogList(payload['outbounds'])) outbound['tag']: outbound};
-                  if (taken) {
+                  if (takesBack) {
                     running = {
                       ...running,
                       'configJSON': jsonEncode({
@@ -4933,6 +4942,8 @@ void main() {
                   given++;
                   return null;
                 case 'readFailover':
+                  if (!asked.isCompleted) asked.complete();
+                  await answer.future;
                   return {
                     'running': true,
                     'status': {
@@ -4957,35 +4968,34 @@ void main() {
           }
         }
 
+        // The core asks for its missing server, whose name has [address] now.
+        Future<void> giveBack(int number, String address) async {
+          addresses['edge-a.example'] = address;
+          core.emitEvent('failover', {
+            'seq': number,
+            'active': 'elarni-failover-reserveNode',
+            'switches': 0,
+            'exhausted': false,
+            'resolve': number,
+            'restoreToken': 'tok-$number',
+            'members': [
+              {'tag': 'proxy', 'state': 'missing'},
+              {'tag': 'elarni-failover-reserveNode', 'state': 'active'},
+            ],
+          });
+          // Nothing answers a local proxy's restore: the app has noted it before the core's next word.
+          await until(() => given == number && proxy.runningCoreSnapshot!.config.contains(address), 'restore');
+        }
+
         await proxy.request('connect');
         core.emitEvent('path', {'generation': 0});
-        addresses['edge-a.example'] = '192.0.2.10';
-        core.emitEvent('failover', {
-          'seq': 1,
-          'active': 'elarni-failover-reserveNode',
-          'switches': 0,
-          'exhausted': false,
-          'resolve': 1,
-          'restoreToken': 'tok-1',
-          'members': [
-            {'tag': 'proxy', 'state': 'missing'},
-            {'tag': 'elarni-failover-reserveNode', 'state': 'active'},
-          ],
-        });
-        await until(() => given == 1, 'restore');
+        await giveBack(1, '192.0.2.10');
         if (!taken) {
-          // Nothing answers a restore: the app has noted it when it hears of the other network.
-          await until(() => proxy.runningCoreSnapshot!.config.contains('192.0.2.10'), 'noted restore');
           addresses.remove('edge-a.example');
           core.emitEvent('path', {'generation': 1});
         }
         final restores = reloads.length;
-        addresses['member-b.example'] = '192.0.2.30';
-        await until(() => reloads.length > restores, 'repair');
-        // The core opens a rule group's server only in a new start.
-        expect(reloads.last.taken, half);
-        if (half) {
-          // An edit of the rules does not restart it either.
+        if (then == 'edit') {
           await proxy.request('updateRoutingPolicy', {
             'id': 'route1',
             'policy': {
@@ -5001,8 +5011,21 @@ void main() {
               ],
             },
           });
-          expect(reloads, hasLength(restores + 2));
-          expect(reloads.last.taken, isTrue);
+          expect(reloads, hasLength(restores + 1));
+        } else {
+          addresses['member-b.example'] = '192.0.2.30';
+        }
+        if (then == 'again') {
+          await asked.future.timeout(patience);
+          takesBack = true;
+          await giveBack(2, '192.0.2.20');
+          answer.complete();
+        }
+        await until(() => reloads.length > restores, 'repair');
+        // The core opens a rule group's server only in a new start.
+        expect(reloads.last.taken, then == 'half' || then == 'edit');
+        if (reloads.last.taken) {
+          expect((await proxy.request('state'))['state'], 'connected');
           expect(starts, hasLength(1));
           return;
         }
@@ -5010,8 +5033,20 @@ void main() {
         expect(starts.last['configJSON'], contains('192.0.2.30'));
         final main = outbounds(starts.last).first;
         expect(main['tag'], 'proxy');
-        expect(jsonEncode(main), taken ? contains('192.0.2.10') : contains('blackhole'));
-        expect(catalogMap(starts.last['failover'])['missing'] ?? const [], taken ? isEmpty : ['proxy']);
+        expect(
+          jsonEncode(main),
+          contains(
+            then == 'again'
+                ? '192.0.2.20'
+                : taken
+                ? '192.0.2.10'
+                : 'blackhole',
+          ),
+        );
+        expect(
+          catalogMap(starts.last['failover'])['missing'] ?? const [],
+          taken || then == 'again' ? isEmpty : ['proxy'],
+        );
       });
     }
 
