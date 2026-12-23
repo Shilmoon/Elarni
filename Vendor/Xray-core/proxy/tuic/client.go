@@ -1077,8 +1077,13 @@ func (h *handshakes) release() {
 
 // settleLocked settles p with err, unless it was settled; an older handshake never overrides the
 // result of a newer one. A closed upstream, canceled context or probe tells nothing of the server.
+// quic-go lets sing-quic replace a connection just before it says why that ended: the refusal
+// follows then, as long as no newer handshake was admitted.
 func (h *handshakes) settleLocked(p *handshake, err error) {
 	if p.settled {
+		if p.seq == h.seq && h.err == errEarlyEnded && refused(err) {
+			h.err = err
+		}
 		return
 	}
 	p.settled = true

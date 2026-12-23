@@ -824,9 +824,10 @@ code does the same, so nothing of them is left to carry over:
 - `proxy/tuic/client.go`: `RedialBackoff` spaces the handshakes, one for each TUIC upstream. Each
   handshake of sing-quic's shared dial is admitted in the socket dialer, a failed lookup counts, and
   one that would start within a step is refused, so its flows get the failure before it. A 0-RTT
-  connection that ended unanswered is settled before its replacement is admitted, and an older
-  result never overrides a newer one. The tests time the steps from the recorded failure and tell
-  dials apart by their first QUIC connection ID. Test: `proxy/tuic/redial_test.go`.
+  connection that ended unanswered is settled before its replacement is admitted, a refusal
+  published just after that still counts, and an older result never overrides a newer one. The tests
+  time the steps from the recorded failure and tell dials apart by their first QUIC connection ID.
+  Test: `proxy/tuic/redial_test.go`.
 - `proxy/tuic/client.go`: after a network change new flows go to a new connection, and the old ones
   are checked: a dead one is closed, one that answers closes after its last flow, one without a
   route waits. Test: `proxy/tuic/{path,gap}_test.go`.

@@ -579,6 +579,56 @@ func TestAnEarlyConnectionSettlesBeforeItsReplacement(t *testing.T) {
 	}
 }
 
+// quic-go ends a connection's datagrams, upon which sing-quic replaces it, just before it publishes
+// why the connection ended. A refusal that came that late was dropped, and the flows of the step
+// took the retired connection.
+func TestARefusalPublishedAfterTheReplacementCounts(t *testing.T) {
+	t.Cleanup(internet.SetRedialSteps(5 * time.Second))
+	c := tuicClient(t, newRelay(t, startService(t, echo{})))
+	stream, old := dialFlow(t, c)
+	if err := echoes(stream); err != nil {
+		t.Fatal(err)
+	}
+	signalMove(t, c)
+	for deadline := time.Now().Add(2*probeBound + time.Second); !old.liveAnswered(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("healthy retired connection did not answer")
+		}
+	}
+	u, err := c.initialize(context.Background(), noGateway{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := u.handshakes
+	if err := h.admit(); err != nil {
+		t.Fatal(err)
+	}
+	early := h.open
+	h.settle(nil, make(chan struct{}), context.Background()) // a 0-RTT connection, the server has not answered yet
+	if err := h.admit(); !errors.Is(err, errRedialWait) {
+		t.Fatalf("the replacement of a connection that ended unanswered was admitted: %v", err)
+	}
+	refusal := &quicgo.TransportError{ErrorCode: 0x100 + 42}
+	h.lateResult(early, refusal)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	took := false
+	if err := c.open(ctx, noGateway{}, func(context.Context, *quic.Client) error { took = true; return nil }); err == nil || took {
+		t.Error("a flow after the refusal took the retired connection")
+	}
+
+	// It says nothing about a newer handshake.
+	h.Reset()
+	if err := h.admit(); err != nil {
+		t.Fatal(err)
+	}
+	h.settle(errEarlyEnded, nil, nil)
+	h.lateResult(early, refusal)
+	if refused(h.latest()) {
+		t.Error("an older connection's refusal overrode the newer one's result")
+	}
+}
+
 // lateResult settles p as its goroutine does.
 func (h *handshakes) lateResult(p *handshake, err error) {
 	h.mu.Lock()
