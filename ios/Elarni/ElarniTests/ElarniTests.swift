@@ -7668,20 +7668,22 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(try aside.map { try Data(contentsOf: fixture.dir.appendingPathComponent($0)) }, [cut])
   }
 
-  /// The file holds only how far an automatic reconnect had come.
-  func testABrokenRecoveryFileIsSetAsideAndTheAppOpens() async throws {
+  /// The file holds only how far an automatic reconnect had come, so nothing of it is kept.
+  func testABrokenRecoveryFileIsReplacedByTheNextSave() async throws {
     let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
     let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
     let saved = try Data(contentsOf: fixture.dir.appendingPathComponent("ios-settings.json"))
-    try Data("{bad".utf8).write(to: fixture.dir.appendingPathComponent("ios-recovery.json"))
+    let file = fixture.dir.appendingPathComponent("ios-recovery.json")
+    try Data("{bad".utf8).write(to: file)
     let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
     await model.start()
     XCTAssertTrue(model.loaded)
     XCTAssertNil(model.storageFailure)
-    let aside = asideFiles(in: fixture.dir, stem: "ios-recovery")
-    XCTAssertEqual(try aside.map { try Data(contentsOf: fixture.dir.appendingPathComponent($0)) }, [Data("{bad".utf8)])
     XCTAssertEqual(model.subscriptions.map(\.id), [subID])
     XCTAssertEqual(try Data(contentsOf: fixture.dir.appendingPathComponent("ios-settings.json")), saved)
+    await model.disconnect()
+    XCTAssertNoThrow(try JSONDecoder().decode(AutomationPolicy.Episode.self, from: Data(contentsOf: file)))
+    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-recovery"), [])
   }
 
   func testResetStorageCorruptPreferencesPreserveCatalog() async throws {

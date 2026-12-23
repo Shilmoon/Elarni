@@ -447,8 +447,7 @@ final class IOSAppModel {
         savedEpisode = try read(AutomationPolicy.Episode.self, name: "ios-recovery.json")
           .flatMap { $0.schemaVersion == 1 && (0...6).contains($0.attempts) ? $0 : nil }
       } catch is DecodingError {
-        // It holds only how far an automatic reconnect had come, so the app opens without it.
-        _ = try? CatalogStorage(directory: root, routingDirectory: root).setAside(root.appendingPathComponent("ios-recovery.json"))
+        // It holds only how far an automatic reconnect had come: the app opens without it, and the next save replaces it.
       }
       recovery = AutomationPolicy(savedEpisode: savedEpisode)
       let loginUndecided: Bool
