@@ -1365,6 +1365,8 @@ func TestLongLivedProxyPolicyIPCAndReload(t *testing.T) {
 		t.Fatalf("readFailover failed: %v", res)
 	}
 
+	// The app reads until the core ends. An event that nobody reads would hold the core before the next command.
+	go func() { _, _ = io.Copy(io.Discard, reader) }()
 	// Disallowed command on proxy session terminates cleanly with exit 1.
 	_, _ = io.WriteString(parent, `{"apiVersion":1,"method":"importClientProfiles","payload":{}}`+"\n")
 	select {
