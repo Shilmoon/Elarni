@@ -335,7 +335,7 @@ fn ffi_error_boundaries_and_extra_validation_cases() {
     assert_eq!(st, ELARNI_STATUS_OK);
     assert_eq!(r["issues"][0]["code"], "tooManyHosts");
 
-    let p: Value = serde_json::from_str(r#"{"original":{"DnsHosts":{"full:*.lan":"192.0.2.1","a..lan.":"192.0.2.2"}},"rows":[{"type":"DoH","url":"https://dns.example/dns-query#frag","ip":"bad"}],"hosts":[{"host":"*.lan","address":"192.0.2.0/24"},{"host":"full:*.lan","address":"192.0.2.1"},{"host":"a..lan.","address":"192.0.2.2"}]}"#).unwrap();
+    let p: Value = serde_json::from_str(r#"{"original":{"DnsHosts":{"full:*.lan":"192.0.2.1"}},"rows":[{"type":"DoH","url":"https://dns.example/dns-query#frag","ip":"bad"}],"hosts":[{"host":"*.lan","address":"192.0.2.0/24"},{"host":"full:*.lan","address":"192.0.2.1"},{"host":"a..lan.","address":"192.0.2.2"}]}"#).unwrap();
     let (st, r) = handle.call("dnsCompose", p);
     assert_eq!(st, ELARNI_STATUS_OK);
     let got = issue_codes(&r);
@@ -388,6 +388,17 @@ fn compiler_invariants_reject_invalid_and_accept_boundaries() {
         let (vst, vr) = h.call("customDns", json!({"customDns": cr["set"]}));
         assert_eq!(vst, ELARNI_STATUS_OK, "customDns rejected: {vr}");
     };
+    // An address the tunnel would refuse is refused where it is typed.
+    for url in [
+        "https://192.0.2.010/dns-query",
+        "https://dns.example/%zz",
+        "https://dns.example:0/dns-query",
+    ] {
+        reject(
+            json!({"original": {}, "rows": [{"type": "DoH", "url": url}]}),
+            "invalidResolverUrl",
+        );
+    }
     let make_domains = |prefix: &str, count: usize| -> Vec<String> {
         (0..count).map(|i| format!("{prefix}{i}.x")).collect()
     };

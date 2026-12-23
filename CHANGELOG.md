@@ -192,6 +192,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Mac: when an update refuses one saved tunnel setting, such as an app rule written for Windows, only that setting returns to its default, and the saved ones are kept aside. All of them were lost before, the kill switch included.
 - For contributors: behind the packet bridge of iPhone, iPad and Mac, and behind the local proxy, each UDP flow of an app socket has an XUDP id of its own. Since flows are split by rule, the flows of a socket had one id, and a VLESS or VMess server ended one of them when another sent: answers were lost, or each packet opened a new connection. No release had this.
 - iPhone and iPad: when an update refuses one saved tunnel setting, only that setting returns to its default, and the saved ones are kept aside. Elarni did not open before, and a reset lost all of them. A broken note of the last automatic reconnect no longer keeps the app closed either.
+- All platforms: a DNS server or destination without a name ends that one request instead of the whole core.
+- All platforms: with server groups on, an `h2c://` DNS server of a profile whose address names no port is asked through the VPN, whatever the profile's own rules say. Elarni kept port 80 in the VPN, while the core asks on port 443.
+- All platforms: a routing profile that 0.7.0 or an older version saved with a fixed address for a name such as `*` or `a.*.lan` can be edited, restored and refreshed again, and it connects also when a wildcard such as `*.lan` stands beside that name. Such a name never had an effect and is left out. A name saved as `.a.lan` again gives its address to every name below `a.lan`, and of one name saved in two spellings the last counts.
+- All platforms: the DNS editors refuse a DNS over HTTPS address that the connection can't use, such as `https://192.0.2.010/dns-query`. Such an address could be typed, and the refusal came only later, without naming it.
+- All platforms: with server groups on, a profile's DNS server is asked through the VPN also when a Direct rule of the profile's own writes its IPv6 address in another way, such as `2001:0db8::53` for `2001:db8::53`.
 
 ## 0.7.1 - 2026-12-16
 

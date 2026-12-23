@@ -9113,6 +9113,59 @@ mod pr09_policy_manifest_tests {
         check_no_invented_1111("profile-v2-inherited", &prof_inherit.config);
     }
 
+    /// The core dials an `h2c://` resolver on port 443 when its URL names no port (`app/dns`,
+    /// `TestDoHDialsPort443WhenTheURLNamesNone`), so the rule that keeps it in the VPN names that port.
+    #[test]
+    fn an_h2c_resolver_without_a_port_keeps_its_own_connections_in_the_vpn() {
+        use crate::model::{
+            PacketBackend, ProfileDnsMode, ROUTE_MODEL_V2_VERSION, RouteAction,
+            RouteDomainStrategy, RouteModelV2, RuntimeOptions,
+        };
+        use crate::profile::compile_profile_v2;
+        use serde_json::{Value, json};
+        use std::collections::BTreeMap;
+
+        let routes = RouteModelV2 {
+            version: ROUTE_MODEL_V2_VERSION,
+            rules: vec![],
+            dns_servers: vec!["https://1.1.1.1/dns-query".into()],
+            static_hosts: BTreeMap::new(),
+            fallback_action: Some(RouteAction::Direct),
+            domain_strategy: Some(RouteDomainStrategy::AsIs),
+            fake_dns: false,
+            dns_policy: None,
+        };
+        let rules = |address: &str| -> Value {
+            let compiled = compile_profile_v2(
+                json!({
+                    "outbounds": [{
+                        "tag": "proxy",
+                        "protocol": "vless",
+                        "settings": {"vnext": [{"address": "p.example", "port": 443, "users": [{"id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}]}]},
+                        "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "p.example"}}
+                    }],
+                    "dns": {"servers": [address]}
+                }),
+                &routes,
+                10890,
+                PacketBackend::XrayTun,
+                1500,
+                &RuntimeOptions {
+                    profile_dns_mode: ProfileDnsMode::Inherit,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            serde_json::from_slice::<Value>(&compiled.config).unwrap()["routing"]["rules"].take()
+        };
+        for host in ["192.0.2.53", "dns.example"] {
+            let named = rules(&format!("h2c://{host}:443/dns-query"));
+            assert!(named.to_string().contains(host), "{named}");
+            assert_eq!(rules(&format!("h2c://{host}/dns-query")), named, "{host}");
+        }
+    }
+
     /// Released versions save these spellings; the core gets the plain one beside each. What it asks then:
     /// `TestSavedDoHSpellingsAskTheServerTheyName` in Vendor/libXray/share.
     #[test]
@@ -9761,7 +9814,7 @@ mod pr09_policy_manifest_tests {
         // 1d. Sibling: provider rule targeting a balancer that can select `direct` is NOT protected.
         let compiled_bal = compile_profile_v2(
             json!({
-                "outbounds": [vless, {"tag": "direct", "protocol": "freedom", "settings": {}}],
+                "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
                 "dns": {
                     "tag": "dns-main",
                     "servers": ["192.0.2.53"]
@@ -9801,6 +9854,40 @@ mod pr09_policy_manifest_tests {
                 panic!("missing pin ahead of direct-selecting balancer: {rules_bal:?}")
             });
         assert!(bal_pin < bal_idx);
+
+        // 1e. A Direct rule that writes the resolver's address in another way takes it all the same.
+        for (server, written) in [
+            ("2001:db8::53", "2001:db8::53"),
+            ("2001:db8::53", "2001:0db8::53"),
+            ("192.0.2.53", "::ffff:192.0.2.53"),
+        ] {
+            let compiled = compile_profile_v2(
+                json!({
+                    "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
+                    "dns": {"tag": "dns-main", "servers": [server]},
+                    "routing": {"rules": [
+                        {"type": "field", "ip": [written], "outboundTag": "direct"},
+                        {"type": "field", "inboundTag": ["dns-main"], "outboundTag": "proxy"}
+                    ]}
+                }),
+                &inherit_routes,
+                10890,
+                PacketBackend::XrayTun,
+                1500,
+                &inherit_rt,
+                None,
+            )
+            .unwrap();
+            let config: Value = serde_json::from_slice(&compiled.config).unwrap();
+            let rules = config["routing"]["rules"].as_array().unwrap();
+            let direct = rules
+                .iter()
+                .position(|r| r["ip"] == json!([written]) && r["outboundTag"] == "direct");
+            let pin = rules
+                .iter()
+                .position(|r| r["ip"] == json!([server]) && r["outboundTag"] == "proxy");
+            assert!(pin.is_some() && pin < direct, "{written}: {rules:?}");
+        }
     }
 
     /// Every resolver the core may ask, and the one that queries other than A and AAAA are sent on to under

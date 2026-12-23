@@ -2073,18 +2073,6 @@
               "elarni-dns-client"
             ],
             "ip": [
-              "::ffff:192.0.2.1"
-            ],
-            "network": "tcp,udp",
-            "outboundTag": "elarni-proxy",
-            "port": 53,
-            "type": "field"
-          },
-          {
-            "inboundTag": [
-              "elarni-dns-client"
-            ],
-            "ip": [
               "::ffff:c000:201"
             ],
             "network": "tcp,udp",

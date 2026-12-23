@@ -1382,8 +1382,7 @@ fn resolver<'a>(address: &str, port: Option<u16>, inbound: Option<&'a str>) -> O
     };
     let host = url.host_str().unwrap_or("");
     Some(match url.scheme().to_ascii_lowercase().as_str() {
-        "https" => routed("tcp", host, url.port().unwrap_or(443)),
-        "h2c" => routed("tcp", host, url.port().unwrap_or(80)),
+        "https" | "h2c" => routed("tcp", host, url.port().unwrap_or(443)),
         "tcp" => routed("tcp", host, url.port().unwrap_or(53)),
         _ => Asks::Unknown,
     })
