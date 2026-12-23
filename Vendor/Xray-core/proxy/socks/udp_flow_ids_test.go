@@ -39,7 +39,7 @@ type idCores struct {
 const idUser = "00000000-0000-4000-8000-000000000001"
 
 // eachIDCore runs test through a server of each protocol that sends the ids, without and with Mux.
-func eachIDCore(t *testing.T, test func(t *testing.T, cores *idCores, mux bool)) {
+func eachIDCore(t *testing.T, test func(t *testing.T, cores *idCores)) {
 	made, _ := cert.MustGenerate(nil, cert.CommonName("localhost"), cert.DNSNames("localhost"))
 	certificate, key := made.ToPEM()
 	pin := sha256.Sum256(made.Certificate)
@@ -76,7 +76,7 @@ func eachIDCore(t *testing.T, test func(t *testing.T, cores *idCores, mux bool))
 				name += " with Mux"
 			}
 			t.Run(name, func(t *testing.T) {
-				test(t, newIDCores(t, row.protocol, row.server, row.client, mux), mux)
+				test(t, newIDCores(t, row.protocol, row.server, row.client, mux))
 			})
 		}
 	}
@@ -183,17 +183,16 @@ func (c *idCores) fake(name string, port net.Port) net.Destination {
 
 // idPeers are pairs of peers that one flow cannot serve.
 var idPeers = []struct {
-	name  string
-	named bool
-	pair  func(t *testing.T, cores *idCores) (first, second net.Destination)
+	name string
+	pair func(t *testing.T, cores *idCores) (first, second net.Destination)
 }{
-	{"two names", true, func(t *testing.T, cores *idCores) (first, second net.Destination) {
+	{"two names", func(t *testing.T, cores *idCores) (first, second net.Destination) {
 		// the client cannot know that their servers are on one host, so each name has a flow
 		a, _ := reflector(t, "127.0.0.1")
 		b, _ := reflector(t, "127.0.0.1")
 		return cores.fake("first.test", a.Port), cores.fake("second.test", b.Port)
 	}},
-	{"IPv4 and IPv6", false, func(t *testing.T, cores *idCores) (first, second net.Destination) {
+	{"IPv4 and IPv6", func(t *testing.T, cores *idCores) (first, second net.Destination) {
 		if probe, err := stdnet.ListenPacket("udp6", "[::1]:0"); err != nil {
 			t.Skipf("no IPv6 loopback: %v", err)
 		} else {
@@ -262,7 +261,7 @@ func notePort(t *testing.T, ports *[2]string, from net.Destination, reported str
 func TestTwoFlowsOfASocketDoNotTakeEachOthersPlaceAtTheServer(t *testing.T) {
 	for _, peers := range idPeers {
 		t.Run(peers.name, func(t *testing.T) {
-			eachIDCore(t, func(t *testing.T, cores *idCores, _ bool) {
+			eachIDCore(t, func(t *testing.T, cores *idCores) {
 				first, second := peers.pair(t, cores)
 				app := associate(t, cores.socks)
 				ports := [2]string{app.ask(t, first), app.ask(t, second)}
@@ -284,10 +283,7 @@ func TestTwoFlowsOfASocketDoNotTakeEachOthersPlaceAtTheServer(t *testing.T) {
 func TestTheFlowsOfASocketComeBackToTheirOwnPorts(t *testing.T) {
 	for _, peers := range idPeers {
 		t.Run(peers.name, func(t *testing.T) {
-			eachIDCore(t, func(t *testing.T, cores *idCores, mux bool) {
-				if peers.named && mux {
-					t.Skip("the first frame of a Mux flow whose address the core replaced carries no datagram, and so no id")
-				}
+			eachIDCore(t, func(t *testing.T, cores *idCores) {
 				first, second := peers.pair(t, cores)
 				app := associate(t, cores.socks)
 				ports := [2]string{app.ask(t, first), app.ask(t, second)}

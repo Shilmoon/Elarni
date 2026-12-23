@@ -135,3 +135,64 @@ func TestAUDPFlowKeepsItsPortWhenItsMuxConnectionIsLost(t *testing.T) {
 		}
 	}
 }
+
+// The first datagram of a flow is too large for the server and dropped. The next one, to another port of the same
+// host, opens the flow at the server, and must reach the port the app sent it to.
+func TestADatagramThatOpensAFlowReachesItsOwnPort(t *testing.T) {
+	const user = `"id":"00000000-0000-4000-8000-000000000001"`
+	port := freePort(t)
+	startCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},
+		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"vless","settings":{"clients":[{%s}],"decryption":"none"}}],
+		"outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow"}]}}]}`, port, user))
+	for _, mux := range []bool{false, true} {
+		t.Run(fmt.Sprintf("Mux %t", mux), func(t *testing.T) {
+			client := startCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"outbounds":[{"tag":"out","protocol":"vless",
+				"settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{%s,"encryption":"none"}]}]},
+				"mux":{"enabled":%t}}]}`, port, user, mux))
+			var peers [2]stdnet.PacketConn
+			var datagrams buf.MultiBuffer
+			original := net.ParseAddress("198.18.0.1")
+			for i, size := range []int{9000, 100} {
+				peer, err := stdnet.ListenPacket("udp4", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer peer.Close()
+				peers[i] = peer
+				to := net.UDPDestination(original, net.DestinationFromAddr(peer.LocalAddr()).Port)
+				datagram := buf.FromBytes(make([]byte, size))
+				datagram.UDP = &to
+				datagrams = append(datagrams, datagram)
+			}
+			first := net.DestinationFromAddr(peers[0].LocalAddr())
+			ctx := session.ContextWithOutbounds(context.WithValue(context.Background(), "cone", true), []*session.Outbound{{
+				OriginalTarget: net.UDPDestination(original, first.Port), Target: first,
+			}})
+			uplink, upload := pipe.New(pipe.WithoutSizeLimit())
+			answers, reply := pipe.New()
+			if err := upload.WriteMultiBuffer(datagrams); err != nil {
+				t.Fatal(err)
+			}
+			go client.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("out").Dispatch(ctx, &transport.Link{Reader: uplink, Writer: reply})
+			defer answers.Interrupt()
+			defer upload.Interrupt()
+
+			got := make(chan int, 2)
+			for i, peer := range peers {
+				go func() {
+					if n, _, err := peer.ReadFrom(make([]byte, 10000)); err == nil && n == 100 {
+						got <- i
+					}
+				}()
+			}
+			select {
+			case at := <-got:
+				if at != 1 {
+					t.Error("the datagram reached the port of the one before it")
+				}
+			case <-time.After(10 * time.Second):
+				t.Error("the datagram reached neither port")
+			}
+		})
+	}
+}
