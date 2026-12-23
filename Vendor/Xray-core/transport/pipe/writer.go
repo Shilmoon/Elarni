@@ -1,6 +1,9 @@
 package pipe
 
 import (
+	"context"
+
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 )
 
@@ -28,7 +31,46 @@ func (w *Writer) Interrupt() {
 	w.pipe.Interrupt()
 }
 
+// Fail ends the pipe with an error, after what was written (Elarni).
+func (w *Writer) Fail() {
+	w.pipe.Fail()
+}
+
+// Fail ends the reply that writer carries because its outbound failed (Elarni): the app still reads what
+// came before, then the error, as from a socket that was reset after its last bytes. Interrupt, which
+// discards what was not read, is for a connection that is cut. A writer without Fail keeps nothing itself
+// (proxy.NewReplyWriter, proxy/tun) and is interrupted.
+func Fail(writer buf.Writer) {
+	if w, ok := writer.(interface{ Fail() }); ok {
+		w.Fail()
+		return
+	}
+	common.Interrupt(writer)
+}
+
+// FailReply ends the reply of connection, whose outbound failed or gave it up as idle (Elarni). It takes the
+// context of the connection itself: once that has ended the connection was cut, and its reply is interrupted.
+func FailReply(connection context.Context, reply buf.Writer) {
+	if connection.Err() != nil {
+		common.Interrupt(reply)
+		return
+	}
+	Fail(reply)
+}
+
+// CloseReply ends a reply that came whole, then calls limit, which starts the time that is left for the app's
+// side (Elarni). That time can be over at once, and a reply that is not closed by then passes for one that was
+// cut. A writer whose Close waits for the app to read (proxy/tun) is closed within that time.
+func CloseReply(reply buf.Writer, limit func()) error {
+	if w, ok := reply.(interface{ Draining() bool }); ok && w.Draining() {
+		limit()
+		return common.Close(reply)
+	}
+	defer limit()
+	return common.Close(reply)
+}
+
 // Done is closed once the pipe is closed or interrupted, from either end (Elarni: see Reader.Done).
 func (w *Writer) Done() <-chan struct{} {
-	return w.pipe.done.Wait()
+	return w.pipe.ended.Wait()
 }

@@ -4,12 +4,16 @@ import (
 	"context"
 	"crypto/x509"
 	goerrors "errors"
+	"io"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/app/proxyman"
+	statistics "github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
@@ -260,5 +264,53 @@ func TestHandlerLogicalDestinationHidesErrorAndKeepsCancel(t *testing.T) {
 	(&Handler{proxy: fixedErrProxy{errors.New("connection ends").Base(hostErr)}}).Dispatch(ctx, &transport.Link{Reader: r3, Writer: w3})
 	if logs := takeLogs(); !strings.Contains(logs, "handler-sni.invalid") || !strings.Contains(logs, "handler-cert.invalid") {
 		t.Fatalf("ordinary handler log lost TLS names:\n%s", logs)
+	}
+}
+
+// repliedProxy delivers the reply it was given and then fails.
+type repliedProxy struct{ err error }
+
+func (p repliedProxy) Process(_ context.Context, link *transport.Link, _ internet.Dialer) error {
+	if err := link.Writer.WriteMultiBuffer(buf.MergeBytes(nil, []byte("reply"))); err != nil {
+		return err
+	}
+	return p.err
+}
+
+// An outbound that fails leaves what it delivered to be read, and then the error: a server that answers and
+// closes with the upload unread resets the connection at once, and its answer was lost whenever the app's
+// side had not read it by then. A connection that was cut keeps nothing.
+func TestAFailedOutboundLeavesItsReplyToBeRead(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		err        error
+		cut        bool
+	}{
+		{name: "reset", err: syscall.ECONNRESET, want: "reply"},
+		{name: "closed below", err: io.ErrClosedPipe, want: "reply"},
+		{name: "reset by a cut", err: syscall.ECONNRESET, cut: true},
+		{name: "closed by a cut", err: io.ErrClosedPipe, cut: true},
+	} {
+		for _, counted := range []bool{false, true} {
+			ctx, cancel := context.WithCancel(session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.LocalHostIP, 80)}}))
+			if tc.cut {
+				cancel()
+			}
+			uplink, _ := pipe.New()
+			reply, w := pipe.New()
+			var writer buf.Writer = w
+			if counted {
+				writer = &dispatcher.SizeStatWriter{Counter: new(statistics.Counter), Writer: w}
+			}
+			(&Handler{proxy: repliedProxy{errors.New("connection ends").Base(tc.err)}}).Dispatch(ctx, &transport.Link{Reader: uplink, Writer: writer})
+			cancel()
+			got, err := reply.ReadMultiBufferTimeout(5 * time.Second)
+			if got.String() != tc.want || (err == nil) != (tc.want != "") {
+				t.Errorf("%s, counted %t: read %q, %v; want %q", tc.name, counted, got, err, tc.want)
+			}
+			if _, err := reply.ReadMultiBufferTimeout(5 * time.Second); err != io.ErrClosedPipe {
+				t.Errorf("%s, counted %t: the reply ended with %v; want %v", tc.name, counted, err, io.ErrClosedPipe)
+			}
+		}
 	}
 }

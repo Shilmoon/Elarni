@@ -87,6 +87,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   with its memory after the answer.
 - Local HTTP proxy: the answer to an upload that the server or a rule refuses before it was sent whole (such as "too large")
   is no longer cut short, and a stopped upload no longer keeps its connection open for good.
+- Windows, Linux, Mac: an `http://` request through the system proxy keeps the answer of a server that replies and closes before it has read the whole upload (413, for example). Elarni often gave the app a 503 instead, most of all through a server with Mux.
+- Windows, Linux, Mac: an `http://` download through the system proxy that breaks off, from a server that did not say its size, now fails in the app instead of looking complete.
+- WireGuard, TUIC on Windows, Linux and Mac: an `http://` download through the system proxy no longer loses its last part when the app pauses for more than a second near the end.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - iPhone, iPad, Mac: a UDP connection of the core, as of a call, a game or a QUIC server, now and then got no answers at all,
   because the system gave it a port that another app already used.

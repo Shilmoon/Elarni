@@ -527,7 +527,7 @@ func (m *ClientWorker) handleStatusKeep(meta *FrameMetadata, reader *buf.Buffere
 func (m *ClientWorker) handleStatusEnd(meta *FrameMetadata, reader *buf.BufferedReader) error {
 	if s, found := m.sessionManager.Get(meta.SessionID); found {
 		// Elarni: the server ends a session with its error option when its copy of the reply failed: the
-		// reply was cut, so its output is interrupted (the app gets a reset), not closed as a reply that ended.
+		// reply was cut, so its output fails (the app gets what came, then a reset), not closed as a reply that ended.
 		// An output that still drains ends off this reader, which the carrier's other sessions share.
 		s.endOffReader(meta.Option.Has(OptionError))
 	}

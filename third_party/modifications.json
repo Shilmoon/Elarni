@@ -330,6 +330,7 @@
         "Vendor/Xray-core/proxy/tuic/next_address_test.go",
         "Vendor/Xray-core/proxy/tuic/path_test.go",
         "Vendor/Xray-core/proxy/tuic/redial_test.go",
+        "Vendor/Xray-core/proxy/tuic/reply_test.go",
         "Vendor/Xray-core/proxy/tuic/sockopt_unix_test.go",
         "Vendor/Xray-core/proxy/tuic/sockopt_windows_test.go",
         "Vendor/Xray-core/proxy/tuic/stalled_streams_test.go",
@@ -599,6 +600,9 @@
         "Vendor/Xray-core/transport/internet/websocket/dialer.go",
         "Vendor/Xray-core/transport/internet/websocket/dialer_test.go",
         "Vendor/Xray-core/transport/internet/xdrive/client.go",
+        "Vendor/Xray-core/transport/pipe/fail_test.go",
+        "Vendor/Xray-core/transport/pipe/impl.go",
+        "Vendor/Xray-core/transport/pipe/pipe.go",
         "Vendor/Xray-core/transport/pipe/reader.go",
         "Vendor/Xray-core/transport/pipe/writer.go"
       ],

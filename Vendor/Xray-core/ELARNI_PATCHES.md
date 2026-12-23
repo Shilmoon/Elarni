@@ -1050,8 +1050,8 @@ code does the same, so nothing of them is left to carry over:
 - `common/mux/{client,session}.go`: after a network change workers take no new session and close
   when their last one ends, and a worker's connection goes to the server of the flow it was made
   for. Test: `common/mux/{path_retire,client_pinned}_test.go`.
-- `common/mux/session.go`: when the carrier fails its sessions are interrupted, so an app sees a cut
-  reply and not an end. `Session.end` releases the lock of the `SessionManager` before it closes the
+- `common/mux/session.go`: when the carrier fails its sessions fail too (`pipe.Fail`), so an app sees a
+  cut reply and not an end. `Session.end` releases the lock of the `SessionManager` before it closes the
   output, and still completes the output before the session counts as done. Test:
   `common/mux/carrier_end_test.go`.
 - `common/mux/client.go`: a session that the server ends while its output still drains
@@ -1096,6 +1096,24 @@ code does the same, so nothing of them is left to carry over:
   `common/retry/retry_test.go`.
 - `transport/pipe/{reader,writer}.go`: `Done` is closed once the pipe is closed or interrupted from
   either end, for the dispatcher's list of open connections.
+- `transport/pipe/{impl,pipe,reader,writer}.go`: `Writer.Fail` ends a reply whose outbound failed. What
+  was written is still read, and then the read fails, as from a socket that was reset after its last
+  bytes; `Interrupt`, which discards it, stays for connections that are cut. A server that answers and
+  closes with the upload unread resets the connection at once, and its answer was lost. `Done` waits
+  until what is left has been taken out of the pipe, so a rule change, a server change or Stop still
+  discards what is in it.
+  `pipe.Fail` is used by `common/mux/session.go` and passed on by `app/dispatcher/stats.go`;
+  `pipe.FailReply`, which interrupts the reply when the connection's own context has ended, by
+  `app/proxyman/outbound/handler.go`, `proxy/wireguard/client.go` and `proxy/tuic/client.go`. The last
+  two also discarded a reply that had ended, once the app's side was idle for a second; TUIC decides
+  that before `Process` returns, as the dispatcher ends the connection's context after it. Both close a
+  whole reply before they start that second (`pipe.CloseReply`), which a policy can set to 0; the close
+  of a reply that still drains to the app (`proxy/tun`) counts into it, as before.
+  `proxy/http/server.go` lets go of the reply's pipe after a plain HTTP response, and resets the
+  client's connection when a response without a length or chunks was cut short. Test:
+  `transport/pipe/fail_test.go`, `app/proxyman/outbound/handler_test.go`,
+  `app/dispatcher/open_connections_test.go`, `common/mux/carrier_end_test.go`,
+  `proxy/{wireguard/client,tuic/reply,http/interrupt,http/upload_end}_test.go`.
 
 ## Configuration
 

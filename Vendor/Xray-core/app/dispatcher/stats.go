@@ -4,6 +4,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type SizeStatWriter struct {
@@ -22,6 +23,11 @@ func (w *SizeStatWriter) Close() error {
 
 func (w *SizeStatWriter) Interrupt() {
 	common.Interrupt(w.Writer)
+}
+
+// Fail passes on the end of a reply whose outbound failed (Elarni).
+func (w *SizeStatWriter) Fail() {
+	pipe.Fail(w.Writer)
 }
 
 func (w *SizeStatWriter) Cancel() {
