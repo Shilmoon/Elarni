@@ -1960,7 +1960,9 @@ extension _ProxyAutomation on DesktopProxy {
         'indeterminate',
         'invalid_automation',
       ].contains(error.code)) {
+        // That starts the count of failures over and leaves the time of the next check alone.
         _automation.classifyHealth('otherFailure', _now, healthInterval: 30);
+        _automation.healthAt = _now + 30;
         _automation.status = error.code;
       } else if (_ProxyProbes._isProbeSchedulerNonFailureError(error)) {
         _automation.healthAt = _now + 30;
