@@ -660,7 +660,9 @@ fn previous_effective_groups(old: &PreviousNode) -> Groups<'_> {
     let mut to = Destinations::with(&old.config, &groups);
     while others
         .iter()
-        .any(|&(name, choice)| !to.direct(choice) && choose(&mut groups, name, choice))
+        .filter(|(name, choice)| !to.direct(choice) && choose(&mut groups, name, choice))
+        .count()
+        > 0
     {
         to = Destinations::with(&old.config, &groups);
     }
