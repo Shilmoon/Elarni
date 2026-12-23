@@ -175,9 +175,10 @@ func TestProbeHTTP2DoesNotShareOrResetAppConnections(t *testing.T) {
 	defer appConn.Close()
 
 	// 3. A subsequent probe stalls on CONNECT; it must dial its own connection (not reuse the
-	// cached app H2 connection) and cancel cleanly on expiry without breaking appConn.
+	// cached app H2 connection) and cancel cleanly without breaking appConn. It is cancelled once its
+	// CONNECT is at the server: a time limit could pass during the handshakes on a busy machine.
 	dialsBefore := dialer.dials.Load()
-	probeCtx2, probeCancel2 := context.WithTimeout(session.ContextWithProbe(context.Background()), 150*time.Millisecond)
+	probeCtx2, probeCancel2 := context.WithCancel(session.ContextWithProbe(context.Background()))
 	defer probeCancel2()
 	done := make(chan error, 1)
 	go func() {
@@ -189,6 +190,9 @@ func TestProbeHTTP2DoesNotShareOrResetAppConnections(t *testing.T) {
 	}()
 	select {
 	case <-stallStarted:
+		probeCancel2()
+	case err := <-done:
+		t.Fatalf("stalled probe ended before it reached the H2 server: %v", err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("stalled probe did not reach H2 server")
 	}
@@ -198,7 +202,7 @@ func TestProbeHTTP2DoesNotShareOrResetAppConnections(t *testing.T) {
 			t.Fatal("stalled probe unexpectedly succeeded")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("stalled probe did not cancel after probe context expired")
+		t.Fatal("stalled probe did not cancel after its context was cancelled")
 	}
 	if dialer.dials.Load() <= dialsBefore {
 		t.Fatal("probe reused cachedH2Conns instead of dialing a dedicated connection")

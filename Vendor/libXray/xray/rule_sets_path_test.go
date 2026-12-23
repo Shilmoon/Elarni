@@ -126,13 +126,8 @@ type pathEcho struct {
 	late    chan struct{}
 }
 
-func newPathEcho(t *testing.T, name, address string) *pathEcho {
+func newPathEcho(t *testing.T, name string, socket net.PacketConn) *pathEcho {
 	t.Helper()
-	socket, err := net.ListenPacket("udp4", address)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = socket.Close() })
 	echo := &pathEcho{late: make(chan struct{})}
 	t.Cleanup(echo.release)
 	go func() {
@@ -189,12 +184,17 @@ type pathCore struct {
 
 func newPathCore(t *testing.T) *pathCore {
 	t.Helper()
-	c := &pathCore{failoverCore: failoverCore{t: t, port: freePort(t), a: newFailoverServer(t, "a"), b: newFailoverServer(t, "b"),
-		side: newFailoverServer(t, "side")}}
+	c := &pathCore{failoverCore: failoverCore{t: t, port: freePort(t)}}
+	server := func(name string) (*failoverServer, *pathEcho) {
+		site, socket := newFailoverServerWithUDP(t, name)
+		return site, newPathEcho(t, name, socket)
+	}
+	c.a, c.aEcho = server("a")
+	c.b, c.bEcho = server("b")
+	c.side, c.sideEcho = server("side")
 	c.server, c.site = fmt.Sprintf("b-proxy-%d.test", c.port), fmt.Sprintf("site-%d.test", c.port)
 	c.own = newPathNames(t, "own", map[string]string{c.server: "127.0.0.9", c.site: "192.0.2.10"})
 	c.other = newPathNames(t, "other", map[string]string{c.server: "127.0.0.1", c.site: "198.51.100.10"})
-	c.aEcho, c.bEcho, c.sideEcho = newPathEcho(t, "a", c.a.address), newPathEcho(t, "b", c.b.address), newPathEcho(t, "side", c.side.address)
 	// Two protocols: these servers run in one process, and two VLESS servers there would share what
 	// a server keeps of a client's UDP socket (XUDP), as two machines do not.
 	c.aPort = c.proxyServer(c.a, "vless", map[string]any{"clients": []any{map[string]any{"id": pathUser}}, "decryption": "none"})

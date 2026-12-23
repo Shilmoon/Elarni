@@ -80,10 +80,12 @@ func TestParallelProbesKeepIndependentDNSAndCompleteInOneRound(t *testing.T) {
 	var workers sync.WaitGroup
 	workers.Add(count)
 	replies := make([]invokeResponse, count)
+	ended := make(chan struct{}, count)
 	started := time.Now()
 	for index := range count {
 		go func() {
 			defer workers.Done()
+			defer func() { ended <- struct{}{} }()
 			socks := socksPorts[index]
 			config := fmt.Sprintf(`{"log":{"loglevel":"none"},"dns":{"hosts":{"probe.test":"%s"}},"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks"}],"outbounds":[{"protocol":"freedom","settings":{"domainStrategy":"UseIP"}}]}`, addresses[index%2], socks)
 			operation := fmt.Sprintf("00000000-0000-4000-8000-%012x", index)
@@ -103,21 +105,22 @@ func TestParallelProbesKeepIndependentDNSAndCompleteInOneRound(t *testing.T) {
 			}
 		}()
 	}
-	deadline := time.NewTimer(2 * time.Second)
-	defer deadline.Stop()
+	// Every request waits for the release, so a probe that ends before it failed, at the latest at its own
+	// limit. How long 26 cores take to start is the machine's: a busy one needed more than two seconds.
 	reached := 0
 wait:
 	for reached < count {
 		select {
 		case <-arrived:
 			reached++
-		case <-deadline.C:
+		case <-ended:
 			break wait
 		}
 	}
+	released := time.Now()
 	close(release)
 	workers.Wait()
-	t.Logf("26 parallel proxy probes: %s; %d reached responder together", time.Since(started), reached)
+	t.Logf("26 parallel proxy probes: %s, %s of it before the release; %d reached responder together", time.Since(started), released.Sub(started), reached)
 	if reached != count {
 		t.Errorf("only %d/%d probes reached the responder before release", reached, count)
 	}
@@ -126,7 +129,7 @@ wait:
 			t.Errorf("probe %d failed: %s", index, reply.Err)
 		}
 	}
-	if time.Since(started) >= 3*time.Second {
+	if time.Since(released) >= 3*time.Second {
 		t.Error("probes did not complete in one round")
 	}
 }
