@@ -42,6 +42,7 @@ type line struct {
 	conns    []*lineConn
 	next     int
 	nextFree time.Time
+	stalled  time.Duration // how long the line stood still because the machine did not run schedule
 }
 
 type lineConn struct {
@@ -71,6 +72,7 @@ func (l *line) schedule() {
 	for {
 		l.mu.Lock()
 		var c *lineConn
+		idle := false // nobody had anything to send
 		for c == nil {
 			for i := range l.conns {
 				candidate := l.conns[(l.next+i)%len(l.conns)]
@@ -81,6 +83,7 @@ func (l *line) schedule() {
 				}
 			}
 			if c == nil {
+				idle = true
 				l.cond.Wait()
 			}
 		}
@@ -90,6 +93,9 @@ func (l *line) schedule() {
 		now := time.Now()
 		start := l.nextFree
 		if start.Before(now) {
+			if !idle && !start.IsZero() {
+				l.stalled += now.Sub(start)
+			}
 			start = now
 		}
 		l.nextFree = start.Add(time.Duration(float64(len(data)) / l.rate * float64(time.Second)))
@@ -101,6 +107,13 @@ func (l *line) schedule() {
 			time.Sleep(wait)
 		}
 	}
+}
+
+// standstill returns how long the machine has kept the line from sending so far.
+func (l *line) standstill() time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.stalled
 }
 
 // relay accepts client connections and forwards them to target through the line.

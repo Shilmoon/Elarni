@@ -155,6 +155,31 @@ func lookup(t *testing.T, client dns.Client, name string) string {
 	return ips[0].String()
 }
 
+// waitStored waits until the cache that a lookup with key reads holds name (a zero key: the DNS's own cache). A
+// lookup gets its answer a moment before the cache does, and one that comes in between asks again.
+func waitStored(t *testing.T, client *DNS, key routing.DNSContextKey, name string) {
+	t.Helper()
+	clients := client.clients
+	if key != (routing.DNSContextKey{}) {
+		pool := client.contextPool()
+		pool.mu.Lock()
+		held := pool.active[key]
+		pool.mu.Unlock()
+		if held == nil {
+			t.Fatalf("no DNS context for %+v", key)
+		}
+		clients = held.clients
+	}
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		for _, client := range clients {
+			if server, ok := client.server.(CachedNameserver); ok && server.getCacheController().findRecords(Fqdn(name)) != nil {
+				return
+			}
+		}
+	}
+	t.Fatalf("the answer for %s was not stored", name)
+}
+
 func TestEachRuleSetHasADNSOfItsOwn(t *testing.T) {
 	views := newTwoViews(t)
 	if got := lookup(t, views.own, "site.test"); got != "10.0.0.1" {
@@ -171,6 +196,8 @@ func TestEachRuleSetHasADNSOfItsOwn(t *testing.T) {
 		t.Fatalf("after the lookup of the rule set \"other\" the queries were sent under %v, one goes by its rules", views.flows.sent)
 	}
 	// Each keeps what it was answered.
+	waitStored(t, views.own, routing.DNSContextKey{}, "site.test")
+	waitStored(t, views.other, routing.DNSContextKey{}, "site.test")
 	if own, other := lookup(t, views.own, "site.test"), lookup(t, views.other, "site.test"); own != "10.0.0.1" || other != "192.0.2.1" {
 		t.Fatalf("asked again they gave %s and %s", own, other)
 	}
@@ -772,6 +799,8 @@ func TestF5DNSContextIsolationUDPAndDoH(t *testing.T) {
 			}
 
 			// G2 and default MUST remain cached and untouched (zero evictions, zero extra dials/queries).
+			waitStored(t, activeView, defaultKey, "shared.test")
+			waitStored(t, activeView, g2Key, "shared.test")
 			if got := f5LookupIP(t, activeView, defaultKey, "shared.test", false); got != "10.8.0.1" {
 				t.Fatalf("default after 5 G1 switches = %s", got)
 			}
@@ -920,6 +949,7 @@ func TestF5DNSContextCapFailsClosedWithoutReusingOtherOwners(t *testing.T) {
 	if got := f5LookupIP(t, root, k1Next, "site.test", false); got != "10.10.0.2" {
 		t.Fatalf("g1 switch at cap = %s, want 10.10.0.2", got)
 	}
+	waitStored(t, root, k2, "site.test")
 	if got := f5LookupIP(t, root, k2, "site.test", false); got != "10.20.0.1" {
 		t.Fatalf("g2 after g1 switch at cap = %s, want 10.20.0.1", got)
 	}

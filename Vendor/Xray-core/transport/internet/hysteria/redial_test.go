@@ -104,6 +104,16 @@ func (l *dialLog) dials() []time.Time {
 	return slices.Clone(l.starts)
 }
 
+// unanswered runs flows with the server silent and dials that soon give up. The dials after it, which must
+// succeed, have their full time: a short limit for both ended the second kind too on a loaded machine.
+func (l *dialLog) unanswered(flows func()) {
+	defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
+	dialTimeout = 300 * time.Millisecond // enough for the first packet, which counts the dial
+	l.cut.Store(true)
+	defer l.cut.Store(false)
+	flows()
+}
+
 func (l *dialLog) dest() xnet.Destination {
 	return xnet.UDPDestination(xnet.LocalHostIP, xnet.Port(l.LocalAddr().(*net.UDPAddr).Port))
 }
@@ -161,7 +171,7 @@ func TestRedialsAfterFailedDialsWaitLongerEachTime(t *testing.T) {
 	issued := time.Now()
 	var failed []time.Time
 	for range 5 {
-		if err := flow(log.dest(), settings, 3*time.Second); err == nil || !strings.Contains(err.Error(), "auth failed") {
+		if err := flow(log.dest(), settings, 10*time.Second); err == nil || !strings.Contains(err.Error(), "auth failed") {
 			t.Fatalf("a dial with a wrong password gave %v", err)
 		}
 		failed = append(failed, pooled(t, log.dest(), settings).backoff.LastFailure())
@@ -182,20 +192,18 @@ func TestRedialsAfterFailedDialsWaitLongerEachTime(t *testing.T) {
 }
 
 // A flow that comes while the client waits after a failed dial waits too, and then shares the
-// one dial with every other such flow; the dial's own time starts when it does.
+// one dial with every other such flow.
 func TestFlowsDuringTheRedialWaitShareOneDial(t *testing.T) {
-	defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
-	dialTimeout = 200 * time.Millisecond
-	step := 400 * time.Millisecond // longer than the dial's own time
+	step := 400 * time.Millisecond
 	t.Cleanup(internet.SetRedialSteps(step))
 	log := newDialLog(t, redialServer(t))
 	settings := redialClient(t, "p")
-	log.cut.Store(true)
-	if err := flow(log.dest(), settings, 3*time.Second); err == nil {
-		t.Fatal("dialed a server that never answers")
-	}
+	log.unanswered(func() {
+		if err := flow(log.dest(), settings, 3*time.Second); err == nil {
+			t.Fatal("dialed a server that never answers")
+		}
+	})
 	failed := pooled(t, log.dest(), settings).backoff.LastFailure()
-	log.cut.Store(false) // the server is back
 	results := make(chan error, 3)
 	for range 3 {
 		go func() { results <- flow(log.dest(), settings, 3*time.Second) }()
@@ -284,18 +292,16 @@ func TestFlowsDuringTheRedialWaitTakeTheRetiredConnectionAtOnce(t *testing.T) {
 // On another network the server may answer at once: a socket path change ends the wait, for the
 // next flow and for one already waiting, which shares its dial with the flows after the change.
 func TestPathChangeEndsTheRedialWait(t *testing.T) {
-	defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
-	dialTimeout = 200 * time.Millisecond
 	t.Cleanup(internet.SetRedialSteps(5 * time.Second))
 	log := newDialLog(t, redialServer(t))
 	settings := redialClient(t, "p")
 	fail := func() {
 		t.Helper()
-		log.cut.Store(true)
-		if err := flow(log.dest(), settings, 3*time.Second); err == nil {
-			t.Fatal("dialed a server that never answers")
-		}
-		log.cut.Store(false)
+		log.unanswered(func() {
+			if err := flow(log.dest(), settings, 3*time.Second); err == nil {
+				t.Fatal("dialed a server that never answers")
+			}
+		})
 	}
 	moved := func(c *client) {
 		t.Helper()
@@ -349,31 +355,32 @@ func TestPathChangeEndsTheRedialWait(t *testing.T) {
 
 // A dial that succeeds ends the steps: the next failure waits the first step again.
 func TestSuccessfulDialEndsTheRedialSteps(t *testing.T) {
-	defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
-	dialTimeout = 150 * time.Millisecond
 	steps := []time.Duration{300 * time.Millisecond, 900 * time.Millisecond}
 	t.Cleanup(internet.SetRedialSteps(steps...))
 	log := newDialLog(t, redialServer(t))
 	settings := redialClient(t, "p")
-	log.cut.Store(true)
-	if err := flow(log.dest(), settings, 3*time.Second); err == nil {
-		t.Fatal("dialed a server that never answers")
+	fail := func() time.Time {
+		t.Helper()
+		if err := flow(log.dest(), settings, 3*time.Second); err == nil {
+			t.Fatal("dialed a server that never answers")
+		}
+		return pooled(t, log.dest(), settings).backoff.LastFailure()
 	}
-	log.cut.Store(false)
+	log.unanswered(func() { fail() })
 	if err := flow(log.dest(), settings, 3*time.Second); err != nil {
 		t.Fatal(err)
 	}
 	current, _, _ := pooled(t, log.dest(), settings).state()
 	current.CloseWithError(closeErrCodeOK, "") // the connection ends later on its own
-	log.cut.Store(true)
 	issued := time.Now()
-	if err := flow(log.dest(), settings, 3*time.Second); err == nil {
-		t.Fatal("dialed a server that never answers")
-	}
-	failed := pooled(t, log.dest(), settings).backoff.LastFailure()
-	if err := flow(log.dest(), settings, 3*time.Second); err == nil {
-		t.Fatal("dialed a server that never answers")
-	}
+	var failed time.Time
+	log.unanswered(func() {
+		failed = fail()
+		// the next dial's own time starts when it does, not with the flow that waited for it
+		if took, want := fail().Sub(failed), steps[0]+dialTimeout; took < want {
+			t.Errorf("the dial after the next failure failed %v after it, want the step and its own time, %v", took, want)
+		}
+	})
 	starts := log.dials()
 	if len(starts) != 4 {
 		t.Fatalf("4 flows made %d dials", len(starts))
@@ -403,40 +410,56 @@ func redirect(c *client, dest xnet.Destination, sockopt *internet.SocketConfig) 
 	c.tlsConfig = (&tls.Config{ServerName: "localhost", AllowInsecure: true}).GetTLSConfig(tls.WithDestination(dest))
 }
 
+// firstFlowFails has a flow of c give up on its dial, which nobody answers, and waits until the dial failed,
+// which starts the step.
+func firstFlowFails(t *testing.T, c *client, log *dialLog) {
+	t.Helper()
+	log.unanswered(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		if stream, err := c.tcp(ctx); err == nil {
+			stream.Close()
+			t.Fatal("dialed a server that never answers")
+		}
+		for deadline := time.Now().Add(2 * time.Second); c.backoff.LastFailure().IsZero(); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("the dial did not fail")
+			}
+		}
+	})
+}
+
 // A flow during the wait after a failed dial first asks the connection from before a path
-// change, whose check may wait for its verdict much longer than the step (here its PING cannot
-// go out, and the check gives up after probeBound). It waited for that verdict past its
-// deadline, while the step had ended and the server was back; it now joins the fresh dial when
-// the step ends.
+// change, whose check may wait for its verdict much longer than the step (here none comes while
+// the test runs). It waited for that verdict past its deadline, while the step had ended and the
+// server was back; it now joins the fresh dial when the step ends.
 func TestStepEndInterruptsTheFallbackWait(t *testing.T) {
-	defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
-	dialTimeout = 100 * time.Millisecond
 	t.Cleanup(internet.SetRedialSteps(100 * time.Millisecond))
 	log := newDialLog(t, redialServer(t))
-	r := newRelay(t, echoServer(t).Addr())
-	c := pooledClient(t, r)
-	redirect(c, log.dest(), nil)
-	r.holdSends(t)    // its check's PING cannot go out
-	r.cut.Store(true) // and nothing comes back that could count as an answer
-	old := retired(t, c)
-	log.cut.Store(true)
-	first, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	defer cancel()
-	if stream, err := c.tcp(first); err == nil { // its dial fails and starts the step
-		stream.Close()
-		t.Fatal("dialed a server that never answers")
+	c := pooledClient(t, newRelay(t, echoServer(t).Addr()))
+	held, err := c.tcp(context.Background()) // the old connection stays for it
+	if err != nil {
+		t.Fatal(err)
 	}
-	log.cut.Store(false)
-	// the step ends about 50 ms from now, the check's verdict about 450 ms from now
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer held.Close()
+	redirect(c, log.dest(), nil)
+	current, _, _ := c.state()
+	check := current.carrier()
+	check.Probe = func() bool { <-current.Context().Done(); return false }
+	check.Received = func() uint64 { return 0 }
+	current.watch.Check(check, time.Hour) // it takes over the change below
+	old := retired(t, c)
+	firstFlowFails(t, c, log)
+	// a flow that asks for the verdict to the end does so for probeBound and a second
+	ctx, cancel := context.WithTimeout(context.Background(), probeBound+time.Second)
 	defer cancel()
 	stream, err := c.tcp(ctx)
 	if err != nil {
 		t.Fatalf("a flow during the wait did not take the fresh dial after the step: %v", err)
 	}
 	defer stream.Close()
-	if n := old.streams.Load(); n != 0 {
-		t.Fatalf("the flow went to the old connection (%d streams there)", n)
+	if n := old.streams.Load(); n != 1 {
+		t.Fatalf("the flow went to the old connection (%d streams there, want the held one)", n)
 	}
 	if n := len(log.dials()); n != 2 {
 		t.Errorf("%d dials, want the failed one and the one after the step", n)
@@ -606,8 +629,6 @@ func limitedEchoServer(t *testing.T, maxStreams int64) *quic.Listener {
 // use. Returning it before OpenStreamSync unregistered the waiters, so they stalled on the old
 // connection past the end of the step with nobody left to start the fresh dial.
 func TestFullRetiredConnectionDoesNotTrapWaitersPastTheStep(t *testing.T) {
-	defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
-	dialTimeout = 100 * time.Millisecond
 	t.Cleanup(internet.SetRedialSteps(150 * time.Millisecond))
 	r := newRelay(t, limitedEchoServer(t, 1).Addr())
 	c := pooledClient(t, r)
@@ -627,18 +648,11 @@ func TestFullRetiredConnectionDoesNotTrapWaitersPastTheStep(t *testing.T) {
 			t.Fatal("the retired connection did not answer its probe")
 		}
 	}
-	log.cut.Store(true)
-	first, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	defer cancel()
-	if stream, err := c.tcp(first); err == nil { // its dial fails and starts the step
-		stream.Close()
-		t.Fatal("opened a stream with the fresh server unreachable and the old one full")
-	}
-	log.cut.Store(false) // the fresh server is back; held keeps the old connection full
+	firstFlowFails(t, c, log) // held keeps the old connection full
 	results := make(chan error, 2)
 	for range 2 {
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			stream, err := c.tcp(ctx)
 			if err == nil {

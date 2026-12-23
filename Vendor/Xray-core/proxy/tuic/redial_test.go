@@ -112,9 +112,24 @@ func redialClient(t *testing.T, l *handshakeLog) *Client {
 	return c
 }
 
+// comingClient is redialClient whose server has a name that names can fail to look up, and the context its
+// flows run in. A handshake that must fail does so at once there, and those that must succeed keep their full
+// time: a short limit for both ended the second kind too on a loaded machine.
+func comingClient(t *testing.T, l *handshakeLog) (c *Client, names *switchableNames, base context.Context) {
+	c = redialClient(t, l)
+	c.config.Address = xnet.NewIPOrDomain(xnet.DomainAddress("redial-recover.test"))
+	c.stream.SocketSettings = &internet.SocketConfig{DomainStrategy: internet.DomainStrategy_FORCE_IP}
+	names = &switchableNames{ip: net.IPv4(127, 0, 0, 1)}
+	return c, names, internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) { return names, nil })
+}
+
 // redialFlow opens a TCP flow as Process does, within within, and checks that it echoes.
 func redialFlow(c *Client, within time.Duration) error {
-	ctx, cancel := context.WithTimeout(context.Background(), within)
+	return redialFlowIn(context.Background(), c, within)
+}
+
+func redialFlowIn(base context.Context, c *Client, within time.Duration) error {
+	ctx, cancel := context.WithTimeout(base, within)
 	defer cancel()
 	conn, err := c.dialTCP(ctx, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80))
 	if err != nil {
@@ -178,27 +193,29 @@ func TestHandshakesAfterFailuresWaitLongerEachTime(t *testing.T) {
 		if gap := starts[i].Sub(failed[i-1]); gap < step || gap > step+slack {
 			t.Errorf("handshake %d started %v after the failure before it, step %v", i+1, gap, step)
 		}
+		// its own time starts when it does, not with the flow that waited for it
+		if took := failed[i].Sub(failed[i-1]); took < step+handshakeTimeout {
+			t.Errorf("handshake %d failed %v after the one before it, want the step %v and its own time %v", i+1, took, step, handshakeTimeout)
+		}
 	}
 }
 
 // A flow that comes while the client waits after a failed handshake waits too, and then shares
-// the one handshake with every other such flow; the handshake's own time starts when it does.
+// the one handshake with every other such flow.
 func TestFlowsDuringTheHandshakeWaitShareOneHandshake(t *testing.T) {
-	defer func(d time.Duration) { handshakeTimeout = d }(handshakeTimeout)
-	handshakeTimeout = 150 * time.Millisecond
-	step := 400 * time.Millisecond // longer than the handshake's own time
+	step := 400 * time.Millisecond
 	t.Cleanup(internet.SetRedialSteps(step))
 	log := newHandshakeLog(t, startService(t, echo{}))
-	c := redialClient(t, log)
-	log.cut.Store(true)
-	if err := redialFlow(c, 3*time.Second); err == nil {
-		t.Fatal("connected to a server that never answers")
+	c, names, base := comingClient(t, log)
+	names.fail.Store(true)
+	if err := redialFlowIn(base, c, 3*time.Second); err == nil {
+		t.Fatal("connected to a name that has no address")
 	}
 	failed := c.currentUpstream().lastFailure()
-	log.cut.Store(false) // the server is back
+	names.fail.Store(false) // the server is back
 	results := make(chan error, 3)
 	for range 3 {
-		go func() { results <- redialFlow(c, 3*time.Second) }()
+		go func() { results <- redialFlowIn(base, c, 3*time.Second) }()
 	}
 	for range 3 {
 		if err := <-results; err != nil {
@@ -206,10 +223,10 @@ func TestFlowsDuringTheHandshakeWaitShareOneHandshake(t *testing.T) {
 		}
 	}
 	starts := log.handshakes()
-	if len(starts) != 2 {
-		t.Fatalf("3 flows during the wait made %d handshakes, want 1", len(starts)-1)
+	if len(starts) != 1 {
+		t.Fatalf("3 flows during the wait made %d handshakes, want 1", len(starts))
 	}
-	if gap := starts[1].Sub(failed); gap < step || gap > step+slack {
+	if gap := starts[0].Sub(failed); gap < step || gap > step+slack {
 		t.Errorf("the handshake started %v after the failure, step %v", gap, step)
 	}
 }
@@ -218,19 +235,17 @@ func TestFlowsDuringTheHandshakeWaitShareOneHandshake(t *testing.T) {
 // gave up, no handshake starts at the end of the step: it went to the server with nobody to
 // take it.
 func TestFlowStopsWaitingForTheHandshakeAtItsDeadline(t *testing.T) {
-	defer func(d time.Duration) { handshakeTimeout = d }(handshakeTimeout)
-	handshakeTimeout = 150 * time.Millisecond
 	step := 400 * time.Millisecond
 	t.Cleanup(internet.SetRedialSteps(step))
 	log := newHandshakeLog(t, startService(t, echo{}))
-	c := redialClient(t, log)
-	log.cut.Store(true)
-	if err := redialFlow(c, 3*time.Second); err == nil {
-		t.Fatal("connected to a server that never answers")
+	c, names, base := comingClient(t, log)
+	names.fail.Store(true)
+	if err := redialFlowIn(base, c, 3*time.Second); err == nil {
+		t.Fatal("connected to a name that has no address")
 	}
-	log.cut.Store(false)
+	names.fail.Store(false)
 	started := time.Now()
-	err := redialFlow(c, 100*time.Millisecond)
+	err := redialFlowIn(base, c, 100*time.Millisecond)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("a flow past its deadline gave %v", err)
 	}
@@ -238,14 +253,14 @@ func TestFlowStopsWaitingForTheHandshakeAtItsDeadline(t *testing.T) {
 		t.Errorf("the flow waited %v with a deadline of 100 ms", took)
 	}
 	time.Sleep(step + slack)
-	if n := len(log.handshakes()); n != 1 {
-		t.Fatalf("%d handshakes after the only waiting flow gave up, want the failed one alone", n)
+	if n := len(log.handshakes()); n != 0 {
+		t.Fatalf("%d handshakes after the only waiting flow gave up, want none", n)
 	}
 	issued := time.Now()
-	if err := redialFlow(c, 3*time.Second); err != nil {
+	if err := redialFlowIn(base, c, 3*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	if starts := log.handshakes(); len(starts) != 2 || starts[1].Sub(issued) > slack {
+	if starts := log.handshakes(); len(starts) != 1 || starts[0].Sub(issued) > slack {
 		t.Errorf("the flow after the step did not start its handshake at once: %d handshakes", len(starts))
 	}
 }
@@ -254,8 +269,6 @@ func TestFlowStopsWaitingForTheHandshakeAtItsDeadline(t *testing.T) {
 // from before a socket path change takes it at once. It waited for the step and a handshake
 // that failed again, and one whose deadline ran out meanwhile got nothing.
 func TestFlowsDuringTheHandshakeWaitTakeTheRetiredConnectionAtOnce(t *testing.T) {
-	defer func(d time.Duration) { handshakeTimeout = d }(handshakeTimeout)
-	handshakeTimeout = 300 * time.Millisecond
 	t.Cleanup(internet.SetRedialSteps(5 * time.Second))
 	c := tuicClient(t, newRelay(t, startService(t, echo{})))
 	flow, old := dialFlow(t, c)
@@ -263,6 +276,7 @@ func TestFlowsDuringTheHandshakeWaitTakeTheRetiredConnectionAtOnce(t *testing.T)
 		t.Fatal(err)
 	}
 	newConnectionsGoNowhere(t, c)
+	shortHandshakes(t)
 	signalMove(t, c)
 	first, err := newFlow(c) // the new connection's handshake fails, the old connection takes it
 	if err != nil {
@@ -298,27 +312,25 @@ func TestFlowsDuringTheHandshakeWaitTakeTheRetiredConnectionAtOnce(t *testing.T)
 // next flow and for one already waiting, which shares its handshake with the flows after the
 // change.
 func TestPathChangeEndsTheHandshakeWait(t *testing.T) {
-	defer func(d time.Duration) { handshakeTimeout = d }(handshakeTimeout)
-	handshakeTimeout = 150 * time.Millisecond
 	t.Cleanup(internet.SetRedialSteps(5 * time.Second))
 	log := newHandshakeLog(t, startService(t, echo{}))
-	c := redialClient(t, log)
+	c, names, base := comingClient(t, log)
 	fail := func() {
 		t.Helper()
-		log.cut.Store(true)
-		if err := redialFlow(c, 3*time.Second); err == nil {
-			t.Fatal("connected to a server that never answers")
+		names.fail.Store(true)
+		if err := redialFlowIn(base, c, 3*time.Second); err == nil {
+			t.Fatal("connected to a name that has no address")
 		}
-		log.cut.Store(false)
+		names.fail.Store(false)
 	}
 
 	fail()
 	signalMove(t, c)
 	issued := time.Now()
-	if err := redialFlow(c, 3*time.Second); err != nil {
+	if err := redialFlowIn(base, c, 3*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	if starts := log.handshakes(); len(starts) != 2 || starts[1].Sub(issued) > slack {
+	if starts := log.handshakes(); len(starts) != 1 || starts[0].Sub(issued) > slack {
 		t.Fatalf("the flow after a path change did not start its handshake at once: %d handshakes", len(starts))
 	}
 
@@ -326,15 +338,15 @@ func TestPathChangeEndsTheHandshakeWait(t *testing.T) {
 	signalMove(t, c)       // a fresh upstream
 	fail()
 	waiting := make(chan error, 1)
-	go func() { waiting <- redialFlow(c, 3*time.Second) }()
+	go func() { waiting <- redialFlowIn(base, c, 3*time.Second) }()
 	time.Sleep(100 * time.Millisecond) // the flow waits for the step
-	if n := len(log.handshakes()); n != 3 {
+	if n := len(log.handshakes()); n != 1 {
 		t.Fatalf("a flow after a failed handshake started one at once: %d handshakes", n)
 	}
 	time.Sleep(probeBound)
 	changed := time.Now()
 	movedOff(t, c) // the waiting flow may take a new upstream at once
-	if err := redialFlow(c, 3*time.Second); err != nil {
+	if err := redialFlowIn(base, c, 3*time.Second); err != nil {
 		t.Fatalf("a flow after the path change failed: %v", err)
 	}
 	if err := <-waiting; err != nil {
@@ -343,46 +355,49 @@ func TestPathChangeEndsTheHandshakeWait(t *testing.T) {
 	if took := time.Since(changed); took > 2*time.Second {
 		t.Errorf("the waiting flow went on %v after the path change", took)
 	}
-	if n := len(log.handshakes()); n != 4 {
-		t.Errorf("the waiting flow and the one after the change made %d handshakes, want 1", n-3)
+	if n := len(log.handshakes()); n != 2 {
+		t.Errorf("the waiting flow and the one after the change made %d handshakes, want 1", n-1)
 	}
 }
 
 // A handshake that succeeds ends the steps: the next failure waits the first step again.
 func TestSuccessfulHandshakeEndsTheSteps(t *testing.T) {
-	defer func(d time.Duration) { handshakeTimeout = d }(handshakeTimeout)
-	handshakeTimeout = 150 * time.Millisecond
 	steps := []time.Duration{300 * time.Millisecond, 900 * time.Millisecond}
 	t.Cleanup(internet.SetRedialSteps(steps...))
 	log := newHandshakeLog(t, startService(t, echo{}))
-	c := redialClient(t, log)
-	log.cut.Store(true)
-	if err := redialFlow(c, 3*time.Second); err == nil {
-		t.Fatal("connected to a server that never answers")
+	c, names, base := comingClient(t, log)
+	fail := func() time.Time {
+		t.Helper()
+		names.fail.Store(true)
+		if err := redialFlowIn(base, c, 3*time.Second); err == nil {
+			t.Fatal("connected to a name that has no address")
+		}
+		names.fail.Store(false)
+		return c.currentUpstream().lastFailure()
 	}
-	log.cut.Store(false)
-	if err := redialFlow(c, 3*time.Second); err != nil {
+	fail()
+	if err := redialFlowIn(base, c, 3*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	c.currentUpstream().CloseIdleConnections() // the connection ends later on its own
-	log.cut.Store(true)
+	// The connection ends later on its own; it stays while the flow on it still closes.
+	u := c.currentUpstream()
+	for deadline := time.Now().Add(5 * time.Second); len(u.sockets.open()) > 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the idle connection stayed open")
+		}
+		u.CloseIdleConnections()
+	}
 	issued := time.Now()
-	if err := redialFlow(c, 3*time.Second); err == nil {
-		t.Fatal("connected to a server that never answers")
+	third := fail()
+	fourth := fail()
+	if attempts, n := names.asked.Load(), len(log.handshakes()); attempts != 4 || n != 1 {
+		t.Fatalf("4 flows made %d attempts and %d handshakes, want 4 and 1", attempts, n)
 	}
-	failed := c.currentUpstream().lastFailure()
-	if err := redialFlow(c, 3*time.Second); err == nil {
-		t.Fatal("connected to a server that never answers")
+	if late := third.Sub(issued); late > slack {
+		t.Errorf("the attempt after a lost connection failed %v after its flow", late)
 	}
-	starts := log.handshakes()
-	if len(starts) != 4 {
-		t.Fatalf("4 flows made %d handshakes", len(starts))
-	}
-	if late := starts[2].Sub(issued); late > slack {
-		t.Errorf("the handshake after a lost connection started %v after its flow", late)
-	}
-	if gap := starts[3].Sub(failed); gap < steps[0] || gap > steps[0]+slack {
-		t.Errorf("the handshake after the next failure started %v after it, want the first step %v", gap, steps[0])
+	if gap := fourth.Sub(third); gap < steps[0] || gap > steps[0]+slack {
+		t.Errorf("the attempt after the next failure came %v after it, want the first step %v", gap, steps[0])
 	}
 }
 
@@ -420,34 +435,41 @@ func nameFlowWithin(c *Client, base context.Context, within time.Duration) error
 }
 
 // A flow during the wait after a failed handshake first asks the connection from before a path
-// change, whose check may wait for its verdict longer than the step (here until the old path
-// is found dead). It waited for that verdict past its deadline, while the step had ended and the
+// change, whose check may wait for its verdict longer than the step (here none comes while the
+// test runs). It waited for that verdict past its deadline, while the step had ended and the
 // server was back; it now takes the fresh handshake when the step ends.
 func TestStepEndInterruptsTheFallbackWait(t *testing.T) {
-	defer func(d time.Duration) { handshakeTimeout = d }(handshakeTimeout)
-	handshakeTimeout = 100 * time.Millisecond
 	t.Cleanup(internet.SetRedialSteps(150 * time.Millisecond))
-	r := newRelay(t, startService(t, echo{}))
-	c := tuicClient(t, r)
-	flow, _ := dialFlow(t, c)
+	log := newHandshakeLog(t, startService(t, echo{}))
+	c, names, base := comingClient(t, log)
+	ctx, cancel := context.WithTimeout(base, 3*time.Second)
+	defer cancel()
+	flow, err := c.dialTCP(ctx, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer flow.Close() // the old connection stays for it
 	if err := echoes(flow); err != nil {
 		t.Fatal(err)
 	}
-	log := newHandshakeLog(t, startService(t, echo{}))
-	at := log.LocalAddr().(*net.UDPAddr)
-	c.config.Address, c.config.Port = xnet.NewIPOrDomain(xnet.IPAddress(at.IP)), uint32(at.Port)
-	log.cut.Store(true)
-	r.cut.Store(true) // the old path is dead: its verdict comes after probeBound
-	signalMove(t, c)
-	if err := redialFlow(c, 150*time.Millisecond); err == nil { // its handshake fails and starts the step
-		t.Fatal("connected to a server that never answers")
+	for _, socket := range c.currentUpstream().sockets.open() {
+		check := socket.carrier()
+		check.Probe = func() bool { <-socket.quic.Load().Context().Done(); return false }
+		check.Received = func() uint64 { return 0 }
+		socket.watch.Check(check, time.Hour) // it takes over the change below
 	}
-	log.cut.Store(false)
-	if err := redialFlow(c, 200*time.Millisecond); err != nil {
+	signalMove(t, c)
+	names.fail.Store(true)
+	if err := redialFlowIn(base, c, 50*time.Millisecond); err == nil { // its handshake fails and starts the step
+		t.Fatal("connected to a name that has no address")
+	}
+	names.fail.Store(false)
+	// a flow that asks for the verdict to the end does so for probeBound and a second
+	if err := redialFlowIn(base, c, probeBound+time.Second); err != nil {
 		t.Fatalf("a flow during the wait did not take the fresh handshake after the step: %v", err)
 	}
 	if n := len(log.handshakes()); n != 2 {
-		t.Errorf("%d handshakes, want the failed one and the one after the step", n)
+		t.Errorf("%d handshakes, want the first connection's and the one after the step", n)
 	}
 }
 

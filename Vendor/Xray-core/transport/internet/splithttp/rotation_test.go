@@ -2,13 +2,11 @@ package splithttp_test
 
 import (
 	"context"
-	"encoding/binary"
 	"io"
 	gonet "net"
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,11 +21,10 @@ import (
 
 // A packet-up session whose connection reaches its XMUX request limit moves its
 // uploads to another connection. Its packets must not wait while that connection
-// does its TCP and TLS handshakes (Discord streams lagged every 15-25 s).
+// does its TCP and TLS handshakes (Discord streams lagged every 15-25 s): here a
+// new connection's handshake goes on only once more packets have come through.
 func TestPacketUpRotationDoesNotStallUploads(t *testing.T) {
-	const oneWay = 50 * time.Millisecond
-	var mu sync.Mutex
-	var delays []time.Duration
+	var received atomic.Int64
 	server := &internet.MemoryStreamConfig{
 		ProtocolName:     "splithttp",
 		ProtocolSettings: xhttpSettings(t, `{"path":"/x"}`),
@@ -42,10 +39,7 @@ func TestPacketUpRotationDoesNotStallUploads(t *testing.T) {
 				if _, err := io.ReadFull(conn, b); err != nil {
 					return
 				}
-				delay := time.Since(time.Unix(0, int64(binary.BigEndian.Uint64(b))))
-				mu.Lock()
-				delays = append(delays, delay)
-				mu.Unlock()
+				received.Add(1)
 			}
 		}()
 	})
@@ -53,7 +47,7 @@ func TestPacketUpRotationDoesNotStallUploads(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close() })
-	relay, connections := delayRelay(t, ln.Addr().String(), oneWay)
+	relay, passed := handshakeGate(t, ln.Addr().String(), &received)
 
 	// About 33 POSTs a second (scMinPostsIntervalMs 30), so a new connection every 0.6 s.
 	client := &internet.MemoryStreamConfig{
@@ -69,36 +63,64 @@ func TestPacketUpRotationDoesNotStallUploads(t *testing.T) {
 	}
 	defer conn.Close()
 
-	sent := 0
-	b := make([]byte, 8)
-	for start := time.Now(); time.Since(start) < 3*time.Second; time.Sleep(10 * time.Millisecond) {
-		binary.BigEndian.PutUint64(b, uint64(time.Now().UnixNano()))
-		if _, err := conn.Write(b); err != nil {
+	var sent int64
+	for deadline := time.Now().Add(15 * time.Second); passed.Load() < 3; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the uploads waited for the handshake of connection %d: %d of %d packets came", passed.Load()+2, received.Load(), sent)
+		}
+		if _, err := conn.Write(make([]byte, 8)); err != nil {
 			t.Fatal(err)
 		}
 		sent++
 	}
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		mu.Lock()
-		received := len(delays)
-		mu.Unlock()
-		if received == sent {
-			break
-		}
+	for deadline := time.Now().Add(5 * time.Second); received.Load() != sent; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatalf("received %d of %d packets", received, sent)
+			t.Fatalf("received %d of %d packets", received.Load(), sent)
 		}
 	}
+}
 
-	slices.Sort(delays)
-	median, worst := delays[len(delays)/2], delays[len(delays)-1]
-	t.Logf("%d connections, %d packets, delay median %v, worst %v", connections.Load(), sent, median, worst)
-	if connections.Load() < 3 {
-		t.Fatalf("the session used %d connections, want at least 3", connections.Load())
+// handshakeGate forwards connections to target. One made once packets were received is held, with its
+// handshake, until ten more were; passed counts those let through.
+func handshakeGate(t *testing.T, target string, received *atomic.Int64) (address string, passed *atomic.Int32) {
+	ln, err := gonet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if worst-median > 2*oneWay {
-		t.Fatalf("a connection change held packets %v longer than the median; the RTT is %v", worst-median, 2*oneWay)
+	t.Cleanup(func() { ln.Close() })
+	passed = new(atomic.Int32)
+	serve := func(client gonet.Conn) {
+		defer client.Close()
+		if before := received.Load(); before > 0 {
+			for received.Load() < before+10 {
+				if t.Context().Err() != nil {
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+			passed.Add(1)
+		}
+		server, err := gonet.Dial("tcp", target)
+		if err != nil {
+			return
+		}
+		defer server.Close()
+		go func() {
+			io.Copy(server, client)
+			server.(*gonet.TCPConn).CloseWrite()
+		}()
+		io.Copy(client, server)
 	}
+	go func() {
+		for {
+			client, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go serve(client)
+		}
+	}()
+	return ln.Addr().String(), passed
 }
 
 // delayRelay forwards connections to target and delays both directions by oneWay.
