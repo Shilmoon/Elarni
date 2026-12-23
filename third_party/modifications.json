@@ -548,6 +548,7 @@
         "Vendor/Xray-core/transport/internet/system_listener_udp_test.go",
         "Vendor/Xray-core/transport/internet/tcp/dialer.go",
         "Vendor/Xray-core/transport/internet/tcp/dialer_test.go",
+        "Vendor/Xray-core/transport/internet/tls/bundled_roots_test.go",
         "Vendor/Xray-core/transport/internet/tls/config.go",
         "Vendor/Xray-core/transport/internet/tls/config.pb.go",
         "Vendor/Xray-core/transport/internet/tls/config.proto",

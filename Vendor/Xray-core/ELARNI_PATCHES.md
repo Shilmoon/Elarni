@@ -572,6 +572,10 @@ code does the same, so nothing of them is left to carry over:
   off where a certificate is pinned or checked by another name, because a resumed session would skip
   the check, and other sessions are cached per policy. Test: `infra/conf/client_tls_test.go`,
   `transport/internet/tls/config_security_test.go`.
+- `transport/internet/tls/config.go`: the pool of bundled roots is built by a function of its own
+  (`rootPool`), so that a test can check that it keeps the distrust date of a root. Another test
+  fails when the bundle has no such date for a root that Mozilla trusts only for older
+  certificates. Test: `transport/internet/tls/bundled_roots_test.go`.
 - `transport/internet/tls/config_{other,windows}.go`: a certificate that cannot be added returns an
   empty pool with the error; without a pool Go would trust every CA of the system.
 - `transport/internet/tls/tls.go`: the versions and ciphers of the configuration are checked against
