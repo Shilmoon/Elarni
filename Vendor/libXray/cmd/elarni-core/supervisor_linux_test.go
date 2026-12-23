@@ -705,17 +705,20 @@ func TestLinuxBrokerTellsEventsFromReplies(t *testing.T) {
 // starting used to skip cleanup of the loop-local previous kill-switch network.
 // When the replacement has block==false, both networks must be cleaned up so no old
 // kill switch is stranded; when block==true, only the half-started replacement is
-// cleaned up and previous stays as the sole recorded kill switch.
+// cleaned up and previous stays as the sole recorded kill switch, unless a stop that
+// releases it came first: the user quit while the tunnel started.
 func TestLinuxSupervisorReconcilesPreviousNetworkOnExitDuringRestart(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		nextBlock bool
 		viaCancel bool
+		quit      bool
 	}{
 		{name: "release_ctx_cancel", nextBlock: false, viaCancel: true},
 		{name: "release_broker_eof", nextBlock: false, viaCancel: false},
 		{name: "keep_ctx_cancel", nextBlock: true, viaCancel: true},
 		{name: "keep_broker_eof", nextBlock: true, viaCancel: false},
+		{name: "release_quit", nextBlock: true, quit: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newLinuxSupervisorFixture(t, "run", "hang")
@@ -753,6 +756,8 @@ func TestLinuxSupervisorReconcilesPreviousNetworkOnExitDuringRestart(t *testing.
 
 			if tc.viaCancel {
 				cancel()
+			} else if tc.quit {
+				f.order("quit", linuxCommand{Action: "stop", Release: true})
 			} else {
 				close(f.closed)
 			}
@@ -766,7 +771,7 @@ func TestLinuxSupervisorReconcilesPreviousNetworkOnExitDuringRestart(t *testing.
 				left = append(left, name)
 			}
 			f.mu.Unlock()
-			if tc.nextBlock {
+			if tc.nextBlock && !tc.quit {
 				f.want("exit during restart", "reserve rv000000000002", "cleanup rv000000000002", "forget rv000000000002")
 				if fmt.Sprint(left) != "[rv000000000001]" {
 					t.Fatalf("recorded networks left = %v, want only [rv000000000001]", left)

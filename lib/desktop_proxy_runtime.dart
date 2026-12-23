@@ -629,26 +629,31 @@ extension _ProxyRuntime on DesktopProxy {
     DateTime? deadline,
     bool allowDisposed = false,
   }) async {
-    // One without an answer within a quit's limit counts as nothing left.
-    Future<bool> look() => deadline == null
-        ? _staleGuard()
-        : _staleGuard().timeout(
-            _remainingBudget(deadline, timeout),
-            onTimeout: () => false,
-          );
-    var stale = await look();
     // The elevated part of a helper a stop had to end owns the kill switch
-    // until its core has stopped. A quit looks again for as long as it may
-    // take: nobody is left to lift it later.
+    // until its core has stopped. A quit, after which nobody lifts it, looks
+    // again until then. The core says whether that can help: not without such
+    // an owner, nor where lifting takes an approval.
+    // A look without an answer within the quit's limit counts as nothing left.
+    final quits = deadline != null && _inFlightReaped;
+    Future<CatalogMap> look() {
+      final guard = _storage('staleVPNGuard', {if (quits) 'quit': true});
+      return deadline == null
+          ? guard
+          : guard.timeout(
+              _remainingBudget(deadline, timeout),
+              onTimeout: () => {},
+            );
+    }
+
     const pause = Duration(milliseconds: 250);
-    while (!stale &&
-        deadline != null &&
-        _inFlightReaped &&
+    var guard = await look();
+    while (guard['stale'] != true &&
+        guard['wait'] == true &&
         _remainingBudget(deadline, pause) == pause) {
       await Future<void>.delayed(pause);
-      stale = await look();
+      guard = await look();
     }
-    if (!stale) {
+    if (guard['stale'] != true) {
       // A helper whose reply to the stop was lost can have lifted it. One that
       // lives, or still ends, holds its own, which is not stale.
       if (_guardKept && _vpnSession == null) {
@@ -2167,6 +2172,24 @@ extension _ProxyRuntime on DesktopProxy {
         if (blockingSession) _guardKept = _inFlightReaped = true;
       }
     } else {
+      // The helper is busy with a start or a command. It reads this once its
+      // input ends, and then lifts the kill switch it would keep.
+      if (release && blockingSession && !_storageLost) {
+        unawaited(
+          launch
+              .then(
+                (process) => _writeLine(
+                  process,
+                  jsonEncode({
+                    'apiVersion': 1,
+                    'method': 'stopVPN',
+                    'payload': {'release': true},
+                  }),
+                ),
+              )
+              .catchError((Object _) {}),
+        );
+      }
       Duration? reapGrace;
       if (_disposed) {
         reapGrace = _remainingBudget(

@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -693,6 +694,28 @@ func platformRunning() bool {
 	state, err := windows.WaitForSingleObject(process, 0)
 	return err == nil && state == uint32(windows.WAIT_TIMEOUT)
 }
+
+// platformRelease tells the child, before its pipe ends, that the user wants no VPN: without it the
+// end keeps the kill switch, as a lost app's does.
+func platformRelease() {
+	vpnBroker.Lock()
+	pipe := vpnBroker.pipe
+	vpnBroker.Unlock()
+	if pipe == nil || writeFrame(pipe, vpnHandshake{Version: 1, Action: "stop", Release: true}) != nil {
+		return
+	}
+	read := make(chan struct{})
+	go func() {
+		// Disconnecting the pipe discards what the child has not read.
+		_ = windows.FlushFileBuffers(windows.Handle(pipe.Fd()))
+		close(read)
+	}()
+	select {
+	case <-read:
+	case <-time.After(time.Second):
+	}
+}
+
 func platformStop() error {
 	vpnBroker.Lock()
 	if vpnBroker.closed {
@@ -817,20 +840,8 @@ func vpnChild(name string, brokerPID uint32) int {
 	}
 	commands := make(chan vpnCommand, 1)
 	closed := make(chan struct{})
-	go func() {
-		defer close(closed)
-		for {
-			command, err := readVPNCommand(pipe)
-			if err != nil {
-				return
-			}
-			select {
-			case commands <- command:
-			default:
-				return
-			}
-		}
-	}()
+	var released atomic.Bool
+	go readVPNCommands(pipe, commands, closed, &released)
 	var guard childGuard
 	defer guard.settle()
 	var held heldAssets
@@ -884,7 +895,7 @@ func vpnChild(name string, brokerPID uint32) int {
 				var ready bool
 				code, ready, fatal = runVPNTunnel(pipe, parent, command, commands, closed, &guard, &held)
 				heldUntil = time.Now().Add(childAssetHold)
-				guard.ended(code, command.RoutePolicy != nil && command.RoutePolicy.BlockWithoutVPN)
+				guard.ended(code, command.RoutePolicy != nil && command.RoutePolicy.BlockWithoutVPN && !released.Load())
 				guard.settle()
 				switch {
 				case code == 0: // A requested stop is answered even when this child cannot be reused.
@@ -1011,6 +1022,25 @@ func (held *heldAssets) load(command vpnCommand) error {
 		*held = heldAssets{revision: command.AssetRevision, files: command.assets}
 	}
 	return nil
+}
+
+// readVPNCommands passes the broker's commands on until its pipe ends, which closes closed. released
+// says the last one asked to lift the kill switch: a quit sends that stop and closes the pipe while a
+// start or a command still runs, which then ends on closed.
+func readVPNCommands(pipe io.Reader, commands chan<- vpnCommand, closed chan<- struct{}, released *atomic.Bool) {
+	defer close(closed)
+	for {
+		command, err := readVPNCommand(pipe)
+		if err != nil {
+			return
+		}
+		released.Store(command.Action == "stop" && command.Release)
+		select {
+		case commands <- command:
+		default:
+			return
+		}
+	}
 }
 
 func readVPNCommand(pipe io.Reader) (vpnCommand, error) {

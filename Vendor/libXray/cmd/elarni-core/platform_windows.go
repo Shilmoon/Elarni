@@ -105,6 +105,7 @@ var windowsPlatform = desktopPlatform{
 	otherVPNNames:    otherVPNNames,
 	otherVPNs:        otherVPNs,
 	staleVPNGuard:    staleGuard,
+	guardOwnerEnds:   guardOwnerEnds,
 	clearVPNGuard:    clearVPNGuard,
 	vpnServiceStatus: vpnServiceStatus,
 	setVPNService:    setVPNService,

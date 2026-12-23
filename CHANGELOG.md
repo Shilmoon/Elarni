@@ -50,6 +50,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 - Windows and Linux: when the tunnel's helper refuses a stop or never answers it, as before a sleep, the kill switch it
   leaves is lifted by the next Disconnect, and by a quit where that needs no approval.
+- Windows and Linux: a quit while a connection takes long to start lifts the kill switch instead of leaving the computer
+  without internet, and a Disconnect then lifts it without a second approval.
 - Windows and Linux: Disconnect or a quit while a settings change turns the kill switch on no longer leaves the block in
   place, and a change that fails goes back to the old tunnel past the kill switch of the new one.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.

@@ -662,6 +662,12 @@ func stopVPN(payload json.RawMessage) (any, error) {
 	return map[string]any{}, err
 }
 
+// guardOwnerEnds reports whether a quit may still have a guard to clear: a supervisor that ends
+// owns it, and only root, as the root service, clears it without an approval.
+func guardOwnerEnds() bool {
+	return os.Geteuid() == 0 && linuxSupervisorRunning()
+}
+
 // clearVPNGuard backs Repair and the first connect after a helper crash, and asks
 // for consent only when a guard may remain (unless nonInteractive is requested,
 // as during app quit, which avoids popping a doomed polkit prompt under a quit deadline).
@@ -716,6 +722,18 @@ func platformTunnelUp() bool {
 	defer linuxBroker.Unlock()
 	return !linuxBroker.closed && linuxBroker.child != nil && linuxBroker.child.up.Load()
 }
+
+// platformRelease tells the supervisor, before its input ends, that the user wants no VPN: without it
+// the end keeps the kill switch, as a lost app's does.
+func platformRelease() {
+	linuxBroker.Lock()
+	child := linuxBroker.child
+	linuxBroker.Unlock()
+	if child != nil {
+		_ = linuxWriteCommand(child.input, linuxCommand{Action: "stop", Release: true})
+	}
+}
+
 func platformStop() error {
 	linuxBroker.Lock()
 	child := linuxBroker.child
@@ -1227,6 +1245,13 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 					case <-ctx.Done():
 						return 0
 					case <-closed:
+						return 0
+					case next := <-commands:
+						// Only a quit does not wait for the start's answer.
+						if next.Action != "stop" || !next.Release {
+							return 1
+						}
+						block = false
 						return 0
 					case result := <-started:
 						starting = false

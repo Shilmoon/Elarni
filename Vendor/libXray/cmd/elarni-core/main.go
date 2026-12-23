@@ -265,6 +265,8 @@ func nativeResponse(data any, err error) string {
 	return string(encoded)
 }
 
+// A quit does not wait for a start or a command to end: it asks for the stop and closes the input at once.
+// That stop is still queued when the input ends, and reaches the VPN helper before the helper's input ends.
 func serve(input io.Reader, output io.Writer, invoke func(string) response, stop func() error, running, up func() bool) int {
 	logCursor := xray.LastLogSeq()
 	// EOF detection cannot wait for Invoke: startup can hold the core mutex.
@@ -326,7 +328,17 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 	}()
 	defer func() {
 		done := make(chan struct{})
-		go func() { _ = stop(); close(done) }()
+		go func() {
+			select {
+			case raw := <-requests:
+				if releasesVPN(raw) {
+					releaseVPN()
+				}
+			default:
+			}
+			_ = stop()
+			close(done)
+		}()
 		select {
 		case <-done:
 		case <-time.After(8 * time.Second):
@@ -746,6 +758,19 @@ func serveCatalogLease(requests <-chan string, closed <-chan struct{}, output io
 			}
 		}
 	}
+}
+
+// releaseVPN is platformRelease unless a test replaces it.
+var releaseVPN = platformRelease
+
+func releasesVPN(raw string) bool {
+	var request struct {
+		Method  string `json:"method"`
+		Payload struct {
+			Release bool `json:"release"`
+		} `json:"payload"`
+	}
+	return json.Unmarshal([]byte(raw), &request) == nil && request.Method == "stopVPN" && request.Payload.Release
 }
 
 func main() {

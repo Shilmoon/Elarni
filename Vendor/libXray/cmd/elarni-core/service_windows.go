@@ -734,6 +734,10 @@ func currentAccount() (string, error) {
 }
 
 func vpnServiceStatus() any {
+	return map[string]any{"enabled": vpnServiceEnabled()}
+}
+
+func vpnServiceEnabled() bool {
 	enabled := false
 	if account, err := currentAccount(); err == nil {
 		if service, closeService, err := openVPNService(vpnServiceName, windows.SERVICE_QUERY_CONFIG); err == nil {
@@ -743,7 +747,7 @@ func vpnServiceStatus() any {
 			closeService()
 		}
 	}
-	return map[string]any{"enabled": enabled}
+	return enabled
 }
 
 // setVPNService allows or stops allowing this account behind one consent prompt.

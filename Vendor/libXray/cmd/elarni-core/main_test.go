@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -208,6 +209,46 @@ func TestParentEOFDuringStartupDoesNotWaitForStartup(t *testing.T) {
 		t.Fatal("EOF waited for startup")
 	}
 	<-stopped
+}
+
+// A quit during a start asks for the stop and closes the input without waiting for an answer: the helper
+// hears of the release before it is stopped. An input that just ends releases nothing.
+func TestQuitDuringStartupReleasesTheVPN(t *testing.T) {
+	defer func() { releaseVPN = platformRelease }()
+	for _, quit := range []bool{true, false} {
+		input, parent, _, _ := corePipes(t)
+		started, hung := make(chan struct{}), make(chan struct{})
+		events := make(chan string, 2)
+		releaseVPN = func() { events <- "release" }
+		done := make(chan int, 1)
+		go func() {
+			done <- serve(input, io.Discard, func(string) response {
+				close(started)
+				<-hung
+				return response{}
+			}, func() error { events <- "stop"; return nil }, func() bool { return true }, nil)
+		}()
+		_, _ = io.WriteString(parent, `{"method":"runVPN","payload":{"reuseSession":true}}`+"\n")
+		<-started
+		if quit {
+			_, _ = io.WriteString(parent, `{"method":"stopVPN","payload":{"release":true}}`+"\n")
+		}
+		_ = parent.Close()
+		<-done
+		close(hung)
+		close(events)
+		var got []string
+		for event := range events {
+			got = append(got, event)
+		}
+		want := []string{"stop"}
+		if quit {
+			want = []string{"release", "stop"}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("quit %v: %v, want %v", quit, got, want)
+		}
+	}
 }
 
 func TestParentEOFAfterReadinessStopsCore(t *testing.T) {

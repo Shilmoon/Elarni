@@ -409,7 +409,9 @@ void main() {
         Map<String, Object?> payload,
       )
       onRequest,
+      void Function(Map<String, Object?> request)? onQueuedAtClose,
       FutureOr<bool> Function()? staleGuard,
+      bool ownerEnds = false,
       bool blockWithoutVPN = true,
       bool? disconnectOnSleep,
       Duration helperExitGrace = const Duration(milliseconds: 120),
@@ -422,6 +424,7 @@ void main() {
         blockWithoutVPN: blockWithoutVPN,
         disconnectOnSleep: disconnectOnSleep,
         stale: staleGuard,
+        ownerEnds: ownerEnds,
         domainSync: liveDomain,
         startProcess: (_) async => _FakeQuitSessionProcess(
           (request) async {
@@ -444,6 +447,7 @@ void main() {
             'reloadVPN',
             'stopVPN',
           }.contains(request['method']),
+          onQueuedAtClose: onQueuedAtClose,
         ),
       ).proxy;
       return (
@@ -602,6 +606,49 @@ void main() {
         expect(stale, isFalse);
       },
     );
+
+    // The core reads the stop once its input ends, and lifts the kill switch
+    // without an answer. No clear, which could ask for approval, is left to do.
+    for (final quit in [true, false])
+      test(
+        '${quit ? 'a quit' : 'a Disconnect'} during a long start asks its helper to lift the kill switch',
+        () async {
+          final events = <String>[];
+          final runEntered = Completer<void>();
+          var stale = false;
+          final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+            helperExitGrace: const Duration(milliseconds: 90),
+            staleGuard: () => stale,
+            onRequest: (method, payload) async {
+              if (const {'runVPN', 'clearVPNGuard'}.contains(method))
+                events.add(method);
+              if (method != 'runVPN') return {'success': true, 'data': {}};
+              stale = true;
+              runEntered.complete();
+              return Completer<Map<String, Object?>>().future;
+            },
+            onQueuedAtClose: (request) {
+              events.add('${request['method']} ${request['payload']}');
+              stale = false;
+            },
+          );
+          addTearDown(cleanup);
+          addTearDown(proxy.dispose);
+
+          final connect = expectLater(
+            proxy.request('connect'),
+            throwsA(isA<PlatformException>()),
+          );
+          await runEntered.future;
+
+          await (quit
+              ? proxy.dispose(keepBlock: false)
+              : proxy.request('disconnect'));
+          await connect;
+          expect(events, ['runVPN', 'stopVPN {release: true}']);
+          expect(stale, isFalse);
+        },
+      );
 
     test(
       'dispose(keepBlock: true) during in-flight runVPN preserves kill switch without release or clear',
@@ -833,16 +880,22 @@ void main() {
       );
 
     // The elevated part of an ended helper owns the kill switch until its core
-    // has stopped: until then the check says that nobody left it.
-    for (final ends in [true, false])
+    // has stopped: until then the check says that nobody left it. A quit that
+    // could not lift it then, or finds no owner, does not wait for it.
+    for (final (looksAgain, ends, outcome) in [
+      (true, true, 'and lifts it'),
+      (true, false, 'only until its limit'),
+      (false, false, 'only once when that cannot help'),
+    ])
       test(
-        'a quit looks again for the kill switch of an ended helper ${ends ? 'and lifts it' : 'only until its limit'}',
+        'a quit looks again for the kill switch of an ended helper $outcome',
         () async {
           final events = <String>[];
           var stopped = false, looks = 0;
           final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
             helperExitGrace: const Duration(seconds: 2),
             staleGuard: () => stopped && ++looks > 2 && ends,
+            ownerEnds: looksAgain,
             onRequest: (method, payload) async {
               if (method == 'stopVPN') {
                 stopped = true;
@@ -858,7 +911,11 @@ void main() {
           await proxy.dispose(keepBlock: false);
           expect(events, [if (ends) 'clearVPNGuard']);
           // At once, then every 250 ms of the two seconds.
-          expect(looks, ends ? 3 : inInclusiveRange(2, 9));
+          expect(looks, switch ((looksAgain, ends)) {
+            (true, true) => 3,
+            (true, false) => inInclusiveRange(2, 9),
+            _ => 1,
+          });
         },
       );
 
@@ -874,6 +931,7 @@ void main() {
             helperExitGrace: limit,
             staleGuard: () =>
                 stopped && ++looks > answered ? silent.future : false,
+            ownerEnds: true,
             onRequest: (method, payload) async {
               if (method != 'stopVPN') return {'success': true, 'data': {}};
               stopped = true;
@@ -1242,7 +1300,11 @@ void main() {
 }
 
 class _FakeQuitSessionProcess implements Process {
-  _FakeQuitSessionProcess(this._handle, {required this.keepOpen}) {
+  _FakeQuitSessionProcess(
+    this._handle, {
+    required this.keepOpen,
+    this.onQueuedAtClose,
+  }) {
     final buffer = StringBuffer();
     _stdinController.stream.listen(
       (chunk) {
@@ -1257,10 +1319,16 @@ class _FakeQuitSessionProcess implements Process {
             ..write(text.substring(newline + 1));
           if (line.isEmpty) continue;
           final request = jsonDecode(line) as Map<String, Object?>;
-          unawaited(_dispatch(request));
+          // Like the core: the next command waits for the one before it.
+          _queued = request;
+          _busy = _busy.then((_) {
+            if (_queued == request) _queued = null;
+            return _dispatch(request);
+          });
         }
       },
       onDone: () {
+        if (_queued case final request?) onQueuedAtClose?.call(request);
         if (!_stdoutController.isClosed) _stdoutController.close();
         if (!_stderrController.isClosed) _stderrController.close();
         if (!_exit.isCompleted) _exit.complete(0);
@@ -1281,6 +1349,9 @@ class _FakeQuitSessionProcess implements Process {
 
   final Future<Map<String, Object?>> Function(Map<String, Object?>) _handle;
   final bool Function(Map<String, Object?>) keepOpen;
+  final void Function(Map<String, Object?> request)? onQueuedAtClose;
+  Future<void> _busy = Future.value();
+  Map<String, Object?>? _queued;
   final _stdinController = StreamController<List<int>>();
   final _stdoutController = StreamController<List<int>>();
   final _stderrController = StreamController<List<int>>();

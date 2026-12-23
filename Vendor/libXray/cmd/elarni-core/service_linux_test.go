@@ -613,6 +613,10 @@ func TestLinuxServiceSupervisorKeepsItsNetwork(t *testing.T) {
 	if !linuxSupervisorRunning() {
 		t.Error("no supervisor found while a service supervisor runs")
 	}
+	// A quit waits for that supervisor to end only as root, which can clear the guard without an approval.
+	if got, root := guardOwnerEnds(), os.Geteuid() == 0; got != root {
+		t.Fatalf("guardOwnerEnds() = %v, root %v", got, root)
+	}
 }
 
 // Root processes change the units one at a time: a change or a helper update that starts while

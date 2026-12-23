@@ -1003,6 +1003,30 @@ func TestClosingPipeCancelsPendingFailoverAndReleasesDNSGuard(t *testing.T) {
 	}
 }
 
+// A quit during a start sends a stop that releases and closes the pipe: the start ends on the closed
+// pipe and must not keep its kill switch. A pipe that just closes keeps it.
+func TestQuitDuringStartReleasesTheGuard(t *testing.T) {
+	for _, quit := range []bool{true, false} {
+		var pipe bytes.Buffer
+		frames := []vpnHandshake{{Version: 1}}
+		if quit {
+			frames = append(frames, vpnHandshake{Version: 1, Action: "stop", Release: true})
+		}
+		for _, frame := range frames {
+			if err := writeFrame(&pipe, frame); err != nil {
+				t.Fatal(err)
+			}
+		}
+		commands, closed := make(chan vpnCommand, 2), make(chan struct{})
+		var released atomic.Bool
+		readVPNCommands(&pipe, commands, closed, &released)
+		<-closed
+		if len(commands) != len(frames) || released.Load() != quit {
+			t.Fatalf("quit %v: %d commands, released %v", quit, len(commands), released.Load())
+		}
+	}
+}
+
 func TestWindowsVPNPolicyCommandAndRequestValidation(t *testing.T) {
 	// Valid control command passes readVPNCommand; disallowed method, assets, or config fail closed.
 	var goodBuf bytes.Buffer
