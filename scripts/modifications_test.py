@@ -115,6 +115,15 @@ class ModificationsManifestTest(unittest.TestCase):
             self.assertFalse(uncovered, f'{name}: say in {root}ELARNI_PATCHES.md what changed in these files and '
                                         f'why, with their paths in backticks: {uncovered}')
 
+    def test_the_go_check_runs_every_changed_test(self):
+        # A package missing from the list has tests that no check runs, here or in CI.
+        script = (ROOT / 'scripts' / 'check-tests').read_text(encoding='utf-8')
+        checked = set(re.findall(r' \./(Vendor/\S+)', script[script.index('\n  go)'):script.index('\n  rust)')]))
+        self.assertIn('Vendor/libXray/share', checked)
+        tests = {path.rpartition('/')[0] for component in self.data['components'] for path in component['files']
+                 if path.endswith('_test.go')}
+        self.assertFalse(sorted(tests - checked), 'add these packages to "go" in scripts/check-tests')
+
 
 if __name__ == '__main__':
     unittest.main()
