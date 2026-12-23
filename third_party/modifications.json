@@ -364,6 +364,8 @@
         "Vendor/Xray-core/proxy/tun/tun_linux_gone_test.go",
         "Vendor/Xray-core/proxy/tun/tun_windows.go",
         "Vendor/Xray-core/proxy/tun/tun_windows_test.go",
+        "Vendor/Xray-core/proxy/tun/tun_windows_wfp.go",
+        "Vendor/Xray-core/proxy/tun/tun_windows_wfp_test.go",
         "Vendor/Xray-core/proxy/tun/udp_fake_names_test.go",
         "Vendor/Xray-core/proxy/tun/udp_flows_test.go",
         "Vendor/Xray-core/proxy/tun/udp_fullcone.go",
