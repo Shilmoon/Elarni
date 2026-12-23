@@ -93,6 +93,8 @@ func TestSavedDoHSpellingsAskTheServerTheyName(t *testing.T) {
 		"https://dns.example/a%2Fb/My Phone":             {"dns.example", "/a%2Fb/My%20Phone"},
 		"https://dns.example/a%2Fb/{\u00e9}":             {"dns.example", "/a%2Fb/%7B%C3%A9%7D"},
 		"https://dns.example/dns-query?name=My Phone%2F": {"dns.example", "/dns-query?name=My%20Phone%2F"},
+
+		"https://dns.M\u00dcnchen.example:8443/tenant/%2e%2e/My Phone": {"dns.xn--mnchen-3ya.example:8443", "/tenant/%2e%2e/My%20Phone"},
 	} {
 		t.Run(saved, func(t *testing.T) {
 			section, ok := compiledRoutingFixture(t, "doh-spellings")[saved].(map[string]any)

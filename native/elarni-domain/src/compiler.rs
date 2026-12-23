@@ -4330,7 +4330,7 @@ fn doh_dns_server(address: &str) -> Option<(String, url::Url)> {
     let text = if text.is_ascii() {
         text
     } else {
-        url.to_string()
+        text.replacen(authority.split(':').next()?, url.host_str()?, 1)
     };
     Some((text, url))
 }
