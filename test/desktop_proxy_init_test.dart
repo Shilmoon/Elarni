@@ -3780,6 +3780,21 @@ void main() {
             await until(() => find.text('Save changes?').evaluate().isNotEmpty),
             isTrue,
           );
+          // An installing update asks meanwhile, and the user stays there.
+          bool? update;
+          unawaited(gate.allows().then((value) => update = value));
+          expect(
+            await until(
+              () => find.text('Save changes?').evaluate().length == 2,
+            ),
+            isTrue,
+          );
+          await tester.tap(find.byKey(const Key('per-app-leave-stay')).last);
+          expect(await until(() => update != null), isTrue);
+          expect(update, isFalse);
+          await until(
+            () => find.text('Save changes?').evaluate().length == 1,
+          );
           await tester.tap(find.byKey(const Key('per-app-leave-save')));
           expect(await until(() => answer != null), isTrue);
           expect(answer, isFalse);

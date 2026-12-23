@@ -193,6 +193,8 @@ final class QuitGate {
   Future<bool> Function()? _ask;
   final Future<void> Function()? _onConfirming;
   final void Function(bool asking)? _onAsking;
+  // A quit and an installing update can ask at the same time.
+  int _asking = 0;
 
   /// True while waiting for the user to answer a quit-time confirmation
   /// dialog (such as discarding unsaved routing edits), which must not time
@@ -217,11 +219,11 @@ final class QuitGate {
 
   /// Whether the quit may go on; true while no page answers.
   Future<bool> allows() async {
-    _onAsking?.call(true);
+    if (_asking++ == 0) _onAsking?.call(true);
     try {
       return await _ask?.call() ?? true;
     } finally {
-      _onAsking?.call(false);
+      if (--_asking == 0) _onAsking?.call(false);
     }
   }
 }
