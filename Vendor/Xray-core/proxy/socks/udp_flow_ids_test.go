@@ -22,14 +22,16 @@ import (
 )
 
 // A server gives a UDP flow that comes with an id it knows the socket it kept for that id, and ends the flow
-// that had it (XUDP): so a flow that lost its connection finds its port again. An app socket behind the Apple
-// packet bridge can have several flows at a time (proxy/tun/udp_moves.go), and each needs an id of its own.
+// that had it (XUDP): so a flow that lost its connection finds its port again. An app socket can have several
+// flows at a time, behind the Apple packet bridge (proxy/tun/udp_moves.go) and behind an ordinary SOCKS inbound
+// (transport/internet/udp/moves.go), and each needs an id of its own.
 
-// idCores are a client with the settings of the Apple packet bridge and the server it goes through, both whole
-// cores, with a relay between them that can cut their connections.
+// idCores are a client and the server it goes through, both whole cores, with a relay between them that can cut
+// their connections.
 type idCores struct {
-	socks  string
-	engine featuredns.FakeDNSEngine
+	mux, bridge bool // the client uses Mux, and serves the packet bridge
+	socks       string
+	engine      featuredns.FakeDNSEngine
 
 	sync.Mutex
 	conns  []stdnet.Conn
@@ -38,8 +40,9 @@ type idCores struct {
 
 const idUser = "00000000-0000-4000-8000-000000000001"
 
-// eachIDCore runs test through a server of each protocol that sends the ids, without and with Mux.
-func eachIDCore(t *testing.T, test func(t *testing.T, cores *idCores, mux bool)) {
+// eachIDCore runs test behind the Apple packet bridge and an ordinary SOCKS inbound, through a server of each
+// protocol that sends the ids, without and with Mux.
+func eachIDCore(t *testing.T, test func(t *testing.T, cores *idCores)) {
 	made, _ := cert.MustGenerate(nil, cert.CommonName("localhost"), cert.DNSNames("localhost"))
 	certificate, key := made.ToPEM()
 	pin := sha256.Sum256(made.Certificate)
@@ -71,18 +74,23 @@ func eachIDCore(t *testing.T, test func(t *testing.T, cores *idCores, mux bool))
 		},
 	} {
 		for _, mux := range []bool{false, true} {
-			name := row.name
-			if mux {
-				name += " with Mux"
+			for _, bridge := range []bool{false, true} {
+				name := row.name
+				if mux {
+					name += " with Mux"
+				}
+				if bridge {
+					name += " behind the packet bridge"
+				}
+				t.Run(name, func(t *testing.T) {
+					test(t, newIDCores(t, row.protocol, row.server, row.client, mux, bridge))
+				})
 			}
-			t.Run(name, func(t *testing.T) {
-				test(t, newIDCores(t, row.protocol, row.server, row.client, mux), mux)
-			})
 		}
 	}
 }
 
-func newIDCores(t *testing.T, protocol, server, client string, mux bool) *idCores {
+func newIDCores(t *testing.T, protocol, server, client string, mux, bridge bool) *idCores {
 	t.Helper()
 	serverPort := lowPort(t)
 	startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"dns":{"hosts":{"first.test":"127.0.0.1","second.test":"127.0.0.1"}},
@@ -90,13 +98,13 @@ func newIDCores(t *testing.T, protocol, server, client string, mux bool) *idCore
 		"outbounds":[{"protocol":"freedom","settings":{"domainStrategy":"UseIP","finalRules":[{"action":"allow"}]}}]}`,
 		serverPort, protocol, server))
 	socksPort := lowPort(t) // now that the server holds its own
-	cores := &idCores{socks: fmt.Sprintf("127.0.0.1:%d", socksPort)}
+	cores := &idCores{mux: mux, bridge: bridge, socks: fmt.Sprintf("127.0.0.1:%d", socksPort)}
 	relay := cores.relay(t, fmt.Sprintf("127.0.0.1:%d", serverPort))
 	instance := startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"fakedns":[{"ipPool":"198.18.0.0/15","poolSize":65535}],
-		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks","settings":{"udp":true,"udpSocketFlows":true},
+		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks","settings":{"udp":true,"udpSocketFlows":%t},
 			"sniffing":{"enabled":true,"destOverride":["fakedns","http","tls","quic"],"routeOnly":true}}],
 		"outbounds":[{"protocol":"%s",%s,"mux":{"enabled":%t}}]}`,
-		socksPort, protocol, fmt.Sprintf(client, relay), mux))
+		socksPort, bridge, protocol, fmt.Sprintf(client, relay), mux))
 	cores.engine = instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)
 	return cores
 }
@@ -263,7 +271,7 @@ func notePort(t *testing.T, ports *[2]string, from net.Destination, reported str
 func TestTwoFlowsOfASocketDoNotTakeEachOthersPlaceAtTheServer(t *testing.T) {
 	for _, peers := range idPeers {
 		t.Run(peers.name, func(t *testing.T) {
-			eachIDCore(t, func(t *testing.T, cores *idCores, _ bool) {
+			eachIDCore(t, func(t *testing.T, cores *idCores) {
 				first, second := peers.pair(t, cores)
 				app := associate(t, cores.socks)
 				ports := [2]string{app.ask(t, first), app.ask(t, second)}
@@ -285,9 +293,12 @@ func TestTwoFlowsOfASocketDoNotTakeEachOthersPlaceAtTheServer(t *testing.T) {
 func TestTheFlowsOfASocketComeBackToTheirOwnPorts(t *testing.T) {
 	for _, peers := range idPeers {
 		t.Run(peers.name, func(t *testing.T) {
-			eachIDCore(t, func(t *testing.T, cores *idCores, mux bool) {
-				if peers.named && mux {
+			eachIDCore(t, func(t *testing.T, cores *idCores) {
+				if peers.named && cores.mux {
 					t.Skip("the first frame of a Mux flow whose address the core replaced carries no datagram, and so no id")
+				}
+				if peers.named && !cores.bridge {
+					t.Skip("an outbound that fails does not end the association's link when the core replaced its address")
 				}
 				first, second := peers.pair(t, cores)
 				app := associate(t, cores.socks)

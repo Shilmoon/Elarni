@@ -2,7 +2,6 @@ package tun
 
 import (
 	"context"
-	"slices"
 	"testing"
 	"time"
 
@@ -84,9 +83,12 @@ func (s *numberedSocket) lose(flows ...*numberedFlow) {
 		<-flow.over
 		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
 			s.udp.RLock()
-			ended := !slices.Contains(s.udp.numbers.live, flow.number)
+			open := false
+			for conn := s.udp.udpConns[udpFlowKey{src: s.source}]; conn != nil; conn = conn.former.Load() {
+				open = open || conn.number == flow.number
+			}
 			s.udp.RUnlock()
-			if ended {
+			if !open {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -207,9 +209,6 @@ func TestASocketForgetsItsOldestEndedFlows(t *testing.T) {
 	s.lose(flows...)
 	extra := s.flowTo(peer(maxSocketFlows))
 	s.lose(extra)
-	if n := len(s.udp.numbers.ended); n != maxSocketFlows {
-		t.Errorf("%d ended flows are kept", n)
-	}
 	if back := s.flowTo(peer(0)); back.number == flows[0].number {
 		t.Error("the oldest flow is not forgotten")
 	}

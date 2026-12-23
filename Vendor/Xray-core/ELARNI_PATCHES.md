@@ -416,13 +416,15 @@ and a path that ends with `/` for the whole folder.
   moves only the flows of that group. Test:
   `proxy/tun/{udp_fullcone,udp_moves,udp_fake_names}_test.go`,
   `transport/internet/udp/dispatcher_moves_test.go`.
-- `proxy/tun/{flow_numbers,udp_fullcone,udp_moves,socket_flows}.go`, `common/session/context.go`,
-  `common/xudp/xudp.go`: each flow of an app socket behind `SocketFlows` has an XUDP id of its own. Of
+- `common/xudp/{flow_numbers,xudp}.go`, `common/session/context.go`,
+  `proxy/tun/{udp_fullcone,udp_moves,socket_flows}.go`, `transport/internet/udp/{dispatcher,moves}.go`:
+  each flow of an app socket behind `SocketFlows` or the UDP dispatcher has an XUDP id of its own. Of
   two flows with one id a server ends the first. The first flow of a socket has the id made of the
   socket's address, as upstream. Another one adds a number that no other flow of the process had, and
   a flow that starts again takes the number of the ended flow its peer was in last, unless a flow that
   lives has it. Test:
-  `proxy/tun/flow_numbers_test.go`, `common/xudp/xudp_test.go`, `proxy/socks/udp_flow_ids_test.go`.
+  `proxy/tun/flow_numbers_test.go`, `transport/internet/udp/dispatcher_moves_test.go`,
+  `common/xudp/xudp_test.go`, `proxy/socks/udp_flow_ids_test.go`.
 
 ## TUN on Windows
 

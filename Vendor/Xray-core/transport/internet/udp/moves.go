@@ -342,17 +342,30 @@ func linkCompatibleWithPeer(link *connEntry, peer net.Destination) bool {
 	return familiesCompatible(link.addressFamily(), peer.Address.Family())
 }
 
+// forget frees what a link that is over knows of its peers. Another link may then have its number, to be found by
+// them where they know the association: a closed link gives its outbound nothing more to send. Under the
+// dispatcher's lock.
+func (v *Dispatcher) forget(link *connEntry) {
+	if peers := link.peers; peers != nil {
+		v.numbers.End(link.number, func(peer net.Destination) bool {
+			_, had := peers[peer]
+			return had
+		})
+	}
+	link.peers = nil
+	link.real = nil
+	link.fake = nil
+	link.literal = nil
+	link.remotePorts = nil
+}
+
 // kept prunes closed or finished links from head's chain and evicts the least-recently-used older
 // links when the association exceeds maxAssociationLinks. Under the dispatcher's lock.
-func kept(head *connEntry) *connEntry {
+func (v *Dispatcher) kept(head *connEntry) *connEntry {
 	var live []*connEntry
 	for link := head; link != nil; link = link.former {
 		if link.closed.Load() || link.ended {
-			link.peers = nil
-			link.real = nil
-			link.fake = nil
-			link.literal = nil
-			link.remotePorts = nil
+			v.forget(link)
 			continue
 		}
 		live = append(live, link)
@@ -370,12 +383,8 @@ func kept(head *connEntry) *connEntry {
 		live = append(live[:victimIdx], live[victimIdx+1:]...)
 		victim.ended = true
 		victim.former = nil
-		victim.peers = nil
-		victim.real = nil
-		victim.fake = nil
-		victim.literal = nil
-		victim.remotePorts = nil
 		victim.Close()
+		v.forget(victim)
 	}
 	if len(live) == 0 {
 		return nil
@@ -447,7 +456,7 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 			v.Unlock()
 			return nil, net.Destination{}, errClosed()
 		}
-		v.conn = kept(v.conn)
+		v.conn = v.kept(v.conn)
 
 		// Established peer: stick to its live link without re-evaluation or migration.
 		if established, translated, ok := v.findEstablishedLocked(peer); ok {
@@ -670,7 +679,7 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 	if v.closed {
 		return nil, net.Destination{}, errClosed()
 	}
-	v.conn = kept(v.conn)
+	v.conn = v.kept(v.conn)
 	if established, translated, ok := v.findEstablishedLocked(peer); ok {
 		established.touch()
 		return established, translated, nil

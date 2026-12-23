@@ -11,6 +11,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/xudp"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
@@ -36,9 +37,9 @@ type udpConnectionHandler struct {
 
 	udpConns map[udpFlowKey]*udpConn
 	closed   bool
-	// numbers tells the flows of the one app socket served here apart for the server they go to (flow_numbers.go);
-	// nil for the TUN, whose flows carry no id.
-	numbers *flowNumbers
+	// numbers tells the flows of the one app socket served here apart for the server they go to; nil for the TUN,
+	// whose flows carry no id.
+	numbers *xudp.FlowNumbers
 
 	handleConnection func(conn net.Conn, dest net.Destination)
 	writePacket      func(data []byte, src net.Destination, dst net.Destination) error
@@ -144,7 +145,7 @@ func (u *udpConnectionHandler) placeAfter(key udpFlowKey, src, dst net.Destinati
 			}
 			if u.numbers != nil {
 				// a DNS flow, which no peer needs to find at its port again
-				conn.number = lastFlowNumber.Add(1)
+				conn.number = xudp.NewFlowNumber()
 			}
 			u.udpConns[key] = conn
 		}
@@ -199,7 +200,10 @@ func (u *udpConnectionHandler) connectionFinished(conn *udpConn) {
 	u.Lock()
 	conn.over.Store(true)
 	if u.numbers != nil && !conn.finished && !conn.key.dst.IsValid() {
-		u.numbers.end(conn)
+		first, names := conn.dst, conn.names.Load() // all that is kept of the flow
+		u.numbers.End(conn.number, func(peer net.Destination) bool {
+			return hasPeer(first, names, peer, false) || hasPeer(first, names, peer, true)
+		})
 	}
 	conn.finished = true
 	if conn.route != nil {
@@ -237,7 +241,7 @@ type udpConn struct {
 	confirmed atomic.Uint64
 	former    atomic.Pointer[udpConn]
 	over      atomic.Bool
-	// number tells the flow from the socket's others at the server (flow_numbers.go), and finished that its
+	// number tells the flow from the socket's others at the server (xudp.FlowNumbers), and finished that its
 	// outbound has let go of it; the handler's lock guards both, and number is set before the flow is served.
 	number   uint64
 	finished bool
