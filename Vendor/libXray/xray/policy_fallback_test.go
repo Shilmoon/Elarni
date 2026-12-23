@@ -2143,9 +2143,22 @@ func TestPolicyFallbackStallReapingPreservesHealthyIdleConnections(t *testing.T)
 func TestPolicyFallbackObservableStatusChangesAdvancePolicySequence(t *testing.T) {
 	t.Cleanup(func() { _ = StopXray() })
 
-	policyEvents := &atomic.Int32{}
-	SetPolicyListener(func() { policyEvents.Add(1) })
+	// The listener reads the state when it is told, as a host does. It is told on a goroutine of its own,
+	// so a status can be read here before the listener has heard of it.
+	var heard atomic.Uint64
+	SetPolicyListener(func() {
+		snapshot, err := ReadPolicyGroups()
+		if err != nil {
+			return
+		}
+		for last := heard.Load(); snapshot.PolicySequence > last && !heard.CompareAndSwap(last, snapshot.PolicySequence); last = heard.Load() {
+		}
+	})
 	t.Cleanup(func() { SetPolicyListener(nil) })
+	waitHeard := func(desc string, sequence uint64) {
+		t.Helper()
+		waitCondition(t, 3*time.Second, "policyListener to hear of the "+desc, func() bool { return heard.Load() >= sequence })
+	}
 
 	exitA := newFallbackTestExit(t, "exit-A")
 	exitB := newFallbackTestExit(t, "exit-B")
@@ -2216,7 +2229,6 @@ func TestPolicyFallbackObservableStatusChangesAdvancePolicySequence(t *testing.T
 	waitFallbackGroupParked(t, clock, sched, "parked degraded on B", nil)
 
 	// 2. Active check sample update MUST strictly advance PolicySequence and fire policyListener while keeping Generation unchanged!
-	eventsBeforeActive := policyEvents.Load()
 	clock.Advance(5 * time.Second)
 	mu.Lock()
 	latencies[1] = 27 * time.Millisecond
@@ -2235,13 +2247,10 @@ func TestPolicyFallbackObservableStatusChangesAdvancePolicySequence(t *testing.T
 	if afterActiveCheck.Groups[0].Generation != degradedSnap.Groups[0].Generation {
 		t.Fatalf("active check sample update wrongly bumped Generation: %d -> %d", degradedSnap.Groups[0].Generation, afterActiveCheck.Groups[0].Generation)
 	}
-	if policyEvents.Load() <= eventsBeforeActive {
-		t.Fatal("active check sample update did not notify policyListener")
-	}
+	waitHeard("active check sample", afterActiveCheck.PolicySequence)
 
 	// 3. 1st higher-priority recovery confirmation MUST strictly advance PolicySequence and fire policyListener while keeping Generation unchanged!
 	waitFallbackGroupParked(t, clock, sched, "parked before 1st recovery confirmation", nil)
-	eventsBeforeConf1 := policyEvents.Load()
 	mu.Lock()
 	outcomes[0] = ProbeOutcomeSuccess
 	latencies[0] = 9 * time.Millisecond
@@ -2261,9 +2270,7 @@ func TestPolicyFallbackObservableStatusChangesAdvancePolicySequence(t *testing.T
 	if afterConf1.Groups[0].Generation != afterActiveCheck.Groups[0].Generation {
 		t.Fatalf("1st recovery confirmation wrongly bumped Generation: %d -> %d", afterActiveCheck.Groups[0].Generation, afterConf1.Groups[0].Generation)
 	}
-	if policyEvents.Load() <= eventsBeforeConf1 {
-		t.Fatal("1st recovery confirmation did not notify policyListener")
-	}
+	waitHeard("1st recovery confirmation", afterConf1.PolicySequence)
 }
 
 // 18. Deferred transfer checks and passive-evidence probes that return non-failure / inconclusive
