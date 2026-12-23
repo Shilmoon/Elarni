@@ -84,7 +84,11 @@ func DialKCP(ctx context.Context, dest net.Destination, streamSettings *internet
 	if overDNS {
 		dialedOverDNS.Lock()
 		dialedOverDNS.of[session] = streamSettings
+		released := streamSettings.Released
 		dialedOverDNS.Unlock()
+		if released { // while this dialed
+			session.orphan()
+		}
 	}
 
 	go fetchInput(ctx, conn, reader, session)
@@ -98,7 +102,8 @@ func DialKCP(ctx context.Context, dest net.Destination, streamSettings *internet
 	return iConn, nil
 }
 
-// dialedOverDNS has the stream config of each XDNS connection until it terminates (Elarni).
+// dialedOverDNS has the stream config of each XDNS connection until it terminates, and guards the Released of
+// those configs (Elarni).
 var dialedOverDNS = struct {
 	sync.Mutex
 	of map[*Connection]*internet.MemoryStreamConfig
@@ -110,6 +115,7 @@ var dialedOverDNS = struct {
 func orphanOverDNS(streamSettings *internet.MemoryStreamConfig) {
 	var orphans []*Connection
 	dialedOverDNS.Lock()
+	streamSettings.Released = true
 	for conn, of := range dialedOverDNS.of {
 		if of == streamSettings {
 			orphans = append(orphans, conn)

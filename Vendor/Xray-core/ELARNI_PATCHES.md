@@ -680,9 +680,9 @@ code does the same, so nothing of them is left to carry over:
   question carries. Test: `transport/internet/kcp/xdns_limits_test.go`.
 - `transport/internet/kcp/{output,sending}.go`: a write that FinalMask refuses for want of credit
   (`finalmask.ErrBackpressure`) leaves the segment as not yet sent.
-- `transport/internet/kcp/{dialer,connection}.go`: once an outbound is closed, its closed XDNS
-  connections end at once. Their closing exchange with a server that does not answer held the
-  questions and clients the process may have, and the next server got none. Test:
+- `transport/internet/kcp/{dialer,connection}.go`, `transport/internet/memory_settings.go`: once an
+  outbound is closed, its closed XDNS connections end at once, also one whose dial ended later. Their
+  closing exchange with a server that nobody reaches held the questions that the next one needed. Test:
   `transport/internet/kcp/xdns_orphan_test.go`.
 - `transport/internet/stat/connection.go`: the counting connection tells the health account of each
   server about its writes and when it closes.
