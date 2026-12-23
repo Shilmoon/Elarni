@@ -15275,7 +15275,6 @@ fn long_provider_lists_do_not_multiply() {
             |index| json!({"tag": format!("g{index}"), "protocol": "blackhole"}),
         )
     };
-    let catch_all = |inbounds: Value, outbound: String| json!({"network": "tcp,udp", "inboundTag": inbounds, "outboundTag": outbound});
     let ok = crate::ffi::ELARNI_STATUS_OK;
     let too_large = crate::ffi::ELARNI_STATUS_RESPONSE_TOO_LARGE;
 
@@ -15292,20 +15291,6 @@ fn long_provider_lists_do_not_multiply() {
         "tag": "w", "protocol": "wireguard", "streamSettings": {"sockopt": {"dialerProxy": "f999"}},
         "settings": {"secretKey": key, "address": ["10.0.0.2/32"], "peers": peers}
     }));
-    let mut hop_rules = each(10_000, |_| catch_all(json!(vec!["y"; 100]), "a0".into()));
-    hop_rules.extend(each(1000, |index| {
-        let next = if index > 0 {
-            format!("l{}", index - 1)
-        } else {
-            "a0".into()
-        };
-        catch_all(json!([format!("x{index}")]), next)
-    }));
-    hop_rules.push(json!({"network": "tcp,udp", "outboundTag": "l999"}));
-    let hops = each(
-        1000,
-        |index| json!({"tag": format!("l{index}"), "protocol": "loopback", "settings": {"inboundTag": format!("x{index}")}}),
-    );
     let listeners: Vec<String> = (0..100_000).map(|index| format!("i{index}")).collect();
     let listed: Vec<&String> = listeners.iter().rev().collect();
     let mut long_server = tls_server("a0");
@@ -15382,14 +15367,6 @@ fn long_provider_lists_do_not_multiply() {
         ),
         ("peers and dialers", ok, json!({"outbounds": dialed}), None),
         (
-            "loopbacks and rules",
-            ok,
-            json!({
-                "outbounds": ([servers(1), hops].concat()), "routing": {"rules": hop_rules}
-            }),
-            None,
-        ),
-        (
             "listeners and tags",
             ok,
             json!({
@@ -15446,6 +15423,42 @@ fn long_provider_lists_do_not_multiply() {
         assert_eq!(answer, status, "{name}: {reply}");
         assert!(took < 8.0, "{name}: {took} s");
     }
+}
+
+/// All rules were searched for each inbound that a loopback leads to. A thousand loopbacks to as many
+/// inbounds take no longer than a thousand to one.
+#[test]
+fn rules_are_not_searched_again_for_each_loopback() {
+    let catch_all = |inbounds: Value, outbound: String| json!({"network": "tcp,udp", "inboundTag": inbounds, "outboundTag": outbound});
+    let profile = |inbounds: usize| {
+        let mut outbounds = vec![tls_server("a0")];
+        let mut rules = vec![catch_all(json!(vec!["y"; 100]), "a0".into()); 1000];
+        for index in 0..1000 {
+            let next = match index {
+                0 => "a0".into(),
+                _ => format!("l{}", index - 1),
+            };
+            rules.push(catch_all(json!([format!("x{index}")]), next));
+            outbounds.push(json!({
+                "tag": format!("l{index}"), "protocol": "loopback",
+                "settings": {"inboundTag": format!("x{}", index % inbounds)}
+            }));
+        }
+        rules.push(json!({"network": "tcp,udp", "outboundTag": "l999"}));
+        json!({"outbounds": outbounds, "routing": {"rules": rules}})
+    };
+    let profiles = [profile(1), profile(1000)];
+    // The least of three, as other work on the machine only adds to a time.
+    let mut least = [f64::MAX; 2];
+    for _ in 0..3 {
+        for (profile, least) in profiles.iter().zip(&mut least) {
+            let (status, reply, took) = compile_timed(profile, None);
+            assert_eq!(status, crate::ffi::ELARNI_STATUS_OK, "{reply}");
+            *least = least.min(took);
+        }
+    }
+    let [one, many] = least;
+    assert!(many < one * 1.6, "{many} s against {one} s");
 }
 
 /// A reply holds the copy of a server for each group that chose it, so copies that overfill one are
