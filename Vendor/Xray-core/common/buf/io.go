@@ -77,9 +77,14 @@ func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (M
 }
 
 // Interrupt implements common.Interruptible (Elarni): the embedded interface hides a pipe's, whose writer would
-// wait on it for good. A connection is not closed for it: its other half may still be sending.
+// wait on it for good. A connection is not closed for it: its other half may still be sending. BufferedReader's
+// own Interrupt would close one, so what it reads from is asked instead.
 func (r *TimeoutWrapperReader) Interrupt() {
-	if reader, ok := r.Reader.(common.Interruptible); ok {
+	reader := r.Reader
+	for buffered, ok := reader.(*BufferedReader); ok; buffered, ok = reader.(*BufferedReader) {
+		reader = buffered.Reader
+	}
+	if reader, ok := reader.(common.Interruptible); ok {
 		reader.Interrupt()
 	}
 }

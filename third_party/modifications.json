@@ -260,6 +260,7 @@
         "Vendor/Xray-core/proxy/http/interrupt_test.go",
         "Vendor/Xray-core/proxy/http/mux_interrupt_test.go",
         "Vendor/Xray-core/proxy/http/server.go",
+        "Vendor/Xray-core/proxy/http/upload_end_test.go",
         "Vendor/Xray-core/proxy/hysteria/client.go",
         "Vendor/Xray-core/proxy/hysteria/client_test.go",
         "Vendor/Xray-core/proxy/hysteria/protocol.go",

@@ -149,6 +149,11 @@ and a path that ends with `/` for the whole folder.
   outbound's `Interrupt` on to a pipe that they wrap, not to a connection, which it would close. Behind
   a loopback outbound the inbound's pipe is wrapped so, and an upload to a blocked host waited for room
   in it for good. Test: `app/dispatcher/wrapped_link_test.go`.
+- `proxy/http/server.go`: a plain HTTP request whose outbound ends before it took the whole body (a
+  blocked host, a server that refuses an upload) still delivers the reply. The failed write ended the
+  handler and cut a reply under way, or kept it for as long as the client held back the rest of its
+  body. The rest is now read for at most 30 s once the reply is written, and a connection with an
+  unread rest is not used again. Test: `proxy/http/upload_end_test.go`.
 
 ## Routing and rule sets
 
