@@ -246,14 +246,14 @@ func TestLinuxSupervisorWaitsForItsDaemonsStop(t *testing.T) {
 // stopped, ends with the signal.
 func TestLinuxCoreOutlivesAStopOnlyWithATunnel(t *testing.T) {
 	if step := os.Getenv("ELARNI_LINUX_STOP_FIXTURE"); step != "" {
+		if step == "late daemon" {
+			linuxStopWait = 100 * time.Millisecond
+		}
 		if step != "no tunnel" {
 			linuxBroker.giveBack = outliveStop(func() { os.Exit(1) })
 		}
 		if step == "stopped tunnel" {
 			_ = platformStop()
-		}
-		if step == "late daemon" {
-			linuxStopWait = 100 * time.Millisecond
 		}
 		fmt.Println("up")
 		_, _ = io.Copy(io.Discard, os.Stdin)
