@@ -1304,13 +1304,16 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(upgraded.settings.fragmentInterval, "0-1")
     XCTAssertEqual(upgraded.preferences.probeMode, "proxy")
 
-    // Genuinely invalid >11-byte fragment ranges still fail startup as storage_corrupt.
+    // Genuinely invalid >11-byte fragment ranges are refused, and cost no other setting.
     var badLegacy = IOSTunnelSettings()
     badLegacy.fragmentLength = "00001-999999"
+    badLegacy.socksPort = 20_890
     try JSONEncoder().encode(badLegacy).write(to: fixture.dir.appendingPathComponent("ios-settings.json"))
-    let corruptModel = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
-    await corruptModel.start()
-    XCTAssertEqual(corruptModel.storageFailure?.code, "storage_corrupt")
+    let refusedModel = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await refusedModel.start()
+    XCTAssertNil(refusedModel.storageFailure)
+    XCTAssertEqual(refusedModel.settings.fragmentLength, "100-200")
+    XCTAssertEqual(refusedModel.settings.socksPort, 20_890)
 
     // 2. Fresh iOS install consumes injected Rust settingsPlan defaults while preserving local onDemandEnabled: true.
     let freshFixture = try makeStorageFixture(); defer { freshFixture.cleanup() }
@@ -7750,21 +7753,101 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(reopened.routingProfiles.map(\.name), ["Before"])
   }
 
-  func testResetStorageCorruptIOSSettingsAndPreferencesPreserveCatalog() async throws {
+  /// A saved setting that this version refuses is the only one lost, and the saved file stays until the next save,
+  /// which first keeps a copy.
+  func testARefusedSettingCostsOnlyItselfAndIsKeptAside() async throws {
     let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
     let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
-    var invalid = IOSTunnelSettings(); invalid.socksPort = 0
-    try JSONEncoder().encode(invalid).write(to: fixture.dir.appendingPathComponent("ios-settings.json"))
-    let settingsModel = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
-    await settingsModel.start()
-    XCTAssertEqual(settingsModel.storageFailure?.code, "storage_corrupt")
-    XCTAssertTrue(settingsModel.storageResettable)
-    await settingsModel.resetStorage()
-    XCTAssertTrue(settingsModel.loaded)
-    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-settings").count, 1)
-    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
-    XCTAssertEqual(settingsModel.subscriptions.map(\.id), [subID])
-    XCTAssertEqual(settingsModel.routingProfiles.map(\.name), ["Before"])
+    let file = fixture.dir.appendingPathComponent("ios-settings.json")
+    var valid = try JSONDecoder().decode(IOSTunnelSettings.self, from: Data(contentsOf: file))
+    let reference = try XCTUnwrap(valid.inboundCredentialRef)
+    valid.includeAllNetworks = true
+    valid.protectOnFailure = true
+    valid.inboundAuthEnabled = true
+    valid.allowLAN = true
+    valid.httpInboundEnabled = true
+    // The two ports trade the defaults' places, so each is refused without the other.
+    valid.socksPort = 10_891
+    valid.httpPort = 10_890
+    valid.muxEnabled = true
+    valid.trustedWiFiNetworks = ["Home"]
+    try valid.validate()
+    func open(_ broken: [String: Any], _ expected: IOSTunnelSettings, _ name: String) async throws -> IOSAppModel {
+      for old in asideFiles(in: fixture.dir, stem: "ios-settings") {
+        try FileManager.default.removeItem(at: fixture.dir.appendingPathComponent(old))
+      }
+      let map = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(valid)) as? [String: Any])
+      let saved = try JSONSerialization.data(withJSONObject: map.merging(broken) { $1 })
+      try saved.write(to: file)
+      let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+      await model.start()
+      XCTAssertNil(model.storageFailure, name)
+      XCTAssertEqual(model.settings, expected, name)
+      XCTAssertEqual(model.subscriptions.map(\.id), [subID], name)
+      XCTAssertEqual(try Data(contentsOf: file), saved, "\(name): opening changed the saved file")
+      XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-settings"), [], name)
+      for idle in [600, 601] {
+        var next = model.settings; next.idleTimeoutSeconds = idle
+        try await model.saveSettings(next)
+      }
+      let aside = asideFiles(in: fixture.dir, stem: "ios-settings")
+      XCTAssertEqual(aside.count, 1, name)
+      XCTAssertEqual(try aside.first.map { try Data(contentsOf: fixture.dir.appendingPathComponent($0)) }, saved, name)
+      return model
+    }
+    _ = try await open(["socksPort": 0, "httpPort": 10_891], {
+      var expected = valid; expected.socksPort = 10_890; expected.httpPort = 10_891; return expected
+    }(), "a port out of range")
+    _ = try await open(["tcpMaxConnections": "many"], valid, "a limit of a wrong type")
+    _ = try await open(["tcpMaxConnections": -1, "preferredIP": 7], valid, "two refused settings")
+    _ = try await open(["includeAllNetworks": "strict", "includedRoutes": ["10.0.0.0/8"]], {
+      var expected = valid; expected.includeAllNetworks = false; return expected
+    }(), "a refused kill switch")
+    // The login is asked for as in a new install, although the choice itself could not be read.
+    let login = try await open(["inboundAuthEnabled": "on"], {
+      var expected = valid; expected.allowLAN = false; return expected
+    }(), "a refused login choice")
+    XCTAssertEqual(login.settings.inboundCredentialRef, reference)
+  }
+
+  func testSettingsThatCannotBeReadStillAskForALogin() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    let file = fixture.dir.appendingPathComponent("ios-settings.json")
+    let cut = Data(#"{"socksPort":20890,"inboundAuth"#.utf8)
+    try cut.write(to: file)
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await model.start()
+    XCTAssertNil(model.storageFailure)
+    XCTAssertEqual(model.subscriptions.map(\.id), [subID])
+    XCTAssertTrue(model.settings.inboundAuthEnabled)
+    XCTAssertNotNil(model.settings.inboundCredentialRef)
+    // Saving the new login keeps the file that could not be read.
+    let aside = asideFiles(in: fixture.dir, stem: "ios-settings")
+    XCTAssertEqual(try aside.map { try Data(contentsOf: fixture.dir.appendingPathComponent($0)) }, [cut])
+  }
+
+  /// The file holds only how far an automatic reconnect had come, so nothing of it is kept.
+  func testABrokenRecoveryFileIsReplacedByTheNextSave() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    let saved = try Data(contentsOf: fixture.dir.appendingPathComponent("ios-settings.json"))
+    let file = fixture.dir.appendingPathComponent("ios-recovery.json")
+    try Data("{bad".utf8).write(to: file)
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await model.start()
+    XCTAssertTrue(model.loaded)
+    XCTAssertNil(model.storageFailure)
+    XCTAssertEqual(model.subscriptions.map(\.id), [subID])
+    XCTAssertEqual(try Data(contentsOf: fixture.dir.appendingPathComponent("ios-settings.json")), saved)
+    await model.disconnect()
+    XCTAssertNoThrow(try JSONDecoder().decode(AutomationPolicy.Episode.self, from: Data(contentsOf: file)))
+    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-recovery"), [])
+  }
+
+  func testResetStorageCorruptPreferencesPreserveCatalog() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
     try Data("{bad".utf8).write(to: fixture.dir.appendingPathComponent("ios-preferences.json"))
     let prefsModel = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
     await prefsModel.start()
@@ -7772,16 +7855,9 @@ final class ElarniTests: XCTestCase {
     await prefsModel.resetStorage()
     XCTAssertTrue(prefsModel.loaded)
     XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-preferences").count, 1)
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
     XCTAssertEqual(prefsModel.subscriptions.map(\.id), [subID])
     XCTAssertEqual(prefsModel.routingProfiles.map(\.name), ["Before"])
-    try Data("{bad".utf8).write(to: fixture.dir.appendingPathComponent("ios-recovery.json"))
-    let recoveryModel = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
-    await recoveryModel.start()
-    XCTAssertEqual(recoveryModel.storageFailure?.code, "storage_corrupt")
-    await recoveryModel.resetStorage()
-    XCTAssertTrue(recoveryModel.loaded)
-    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-recovery").count, 1)
-    XCTAssertEqual(recoveryModel.subscriptions.map(\.id), [subID])
   }
 
   func testResetStorageRefusesHealthyAndUnavailableStorage() async throws {
