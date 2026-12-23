@@ -243,14 +243,15 @@ func TestPathChangeClosesAConnectionThatStoppedAnswering(t *testing.T) {
 // up, its dial fails at once, and every new flow failed for those seconds, although the old
 // connection, whose socket follows the route, went on once the network was back.
 func TestNewFlowsUseTheRetiredConnectionWhileANewOneCannotDial(t *testing.T) {
-	defer func(h time.Duration) { handshakeTimeout = h }(handshakeTimeout)
-	handshakeTimeout = 150 * time.Millisecond
+	full := handshakeTimeout // for the connections that must come up
+	defer func() { handshakeTimeout = full }()
 	silent, err := net.ListenPacket("udp", "127.0.0.1:0") // where a new connection goes and gets no answer
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer silent.Close()
 	away := func(c *Client) {
+		handshakeTimeout = 150 * time.Millisecond
 		at := silent.LocalAddr().(*net.UDPAddr)
 		c.config.Address, c.config.Port = xnet.NewIPOrDomain(xnet.IPAddress(at.IP)), uint32(at.Port)
 	}
@@ -286,6 +287,7 @@ func TestNewFlowsUseTheRetiredConnectionWhileANewOneCannotDial(t *testing.T) {
 	// A retired connection whose path died has not answered since the move, so new flows do not
 	// hang on it even before its check closes it; and once closed, its retired dialer refuses new
 	// sockets.
+	handshakeTimeout = full
 	r = newRelay(t, startService(t, echo{}))
 	c = tuicClient(t, r)
 	flow, old = dialFlow(t, c)

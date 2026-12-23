@@ -35,6 +35,8 @@ func newConnectionsGoNowhere(t *testing.T, c *Client) {
 	c.config.Address, c.config.Port = xnet.NewIPOrDomain(xnet.IPAddress(at.IP)), uint32(at.Port)
 }
 
+// shortHandshakes limits the handshakes of the upstreams made from here on, which get no answer: a handshake
+// that must succeed belongs before it.
 func shortHandshakes(t *testing.T) {
 	saved := handshakeTimeout
 	handshakeTimeout = probeBound * 6 / 10
@@ -93,13 +95,13 @@ func TestALaterChangeRechecksACarrierThatAnsweredBefore(t *testing.T) {
 // A new connection can fail early while the old connection's check still runs on a path that is there but
 // dead: new flows were handed to that connection and hung.
 func TestFallbackWaitsForTheVerdictOfACheckingCarrier(t *testing.T) {
-	shortHandshakes(t)
 	r := newRelay(t, startService(t, echo{}))
 	c := tuicClient(t, r)
 	flow, _ := dialFlow(t, c)
 	if err := echoes(flow); err != nil {
 		t.Fatal(err)
 	}
+	shortHandshakes(t)
 	newConnectionsGoNowhere(t, c)
 	r.cut.Store(true)
 	signalMove(t, c)
@@ -116,13 +118,13 @@ func TestFallbackWaitsForTheVerdictOfACheckingCarrier(t *testing.T) {
 // Step 2's benefit, kept: in the gap a new connection cannot be had, and a new flow waits on the old one,
 // which goes on with the next network.
 func TestFallbackUsesAnOfflineCarrier(t *testing.T) {
-	shortHandshakes(t)
 	r := newRelay(t, startService(t, echo{}))
 	c := tuicClient(t, r)
 	flow, old := dialFlow(t, c)
 	if err := echoes(flow); err != nil {
 		t.Fatal(err)
 	}
+	shortHandshakes(t)
 	newConnectionsGoNowhere(t, c)
 	online := offline(t, r)
 	signalMove(t, c)
