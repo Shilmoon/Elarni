@@ -2117,12 +2117,7 @@ fn compile_tunnel_internal(
         .filter_map(|rule| rule.get("ruleTag").and_then(Value::as_str))
         .map(str::to_owned)
         .collect();
-    // Rules of one name get longer and longer ones.
-    let mut free_names = FreeNames::default();
-    for tag in rule_tags.iter().filter(|tag| tag.starts_with("provider-")) {
-        free_names.take(tag);
-    }
-    let mut name_bytes = 0;
+    let mut renames = 0;
     for rule in &mut provider_rules {
         let rule = rule.as_object_mut().ok_or(CompileError::InvalidRoute)?;
         // Elarni's per-app and policy rules own their names: Xray refuses a config with two rules
@@ -2133,9 +2128,11 @@ fn compile_tunnel_internal(
                 || tag.starts_with(crate::outbound_registry::POLICY_RULE_PREFIX)
                 || (emits_policy && crate::policy_manifest::has_policy_prefix_fold(tag))
         }) {
-            let renamed = free_names.take(&format!("provider-{tag}"));
-            within(&mut name_bytes, renamed.len())?;
-            rule_tags.insert(renamed.clone());
+            let mut renamed = format!("provider-{tag}");
+            while !rule_tags.insert(renamed.clone()) {
+                renames += 1;
+                renamed = format!("provider-{tag}-{renames}");
+            }
             rule.insert("ruleTag".into(), json!(renamed));
         }
         // A webhook makes the core POST to any URL or local socket, and only Elarni's own
@@ -4285,27 +4282,6 @@ fn kept_len(value: &Value) -> usize {
         Value::Array(items) => items.len() + items.iter().map(kept_len).sum::<usize>(),
         Value::String(text) => text.len() + 4,
         _ => 1,
-    }
-}
-
-/// Names in use, by what comes before the dashes at their end: for a number of dashes in use, one from
-/// where on to look for a free one.
-#[derive(Default)]
-struct FreeNames(BTreeMap<String, BTreeMap<usize, usize>>);
-
-impl FreeNames {
-    /// The name, with as many dashes added as make it a free one; that is then in use.
-    fn take(&mut self, name: &str) -> String {
-        let stem = name.trim_end_matches('-');
-        let used = self.0.entry(stem.to_owned()).or_default();
-        let (mut dashes, mut passed) = (name.len() - stem.len(), Vec::new());
-        while let Some(next) = used.get(&dashes) {
-            passed.push(dashes);
-            dashes = *next;
-        }
-        passed.push(dashes);
-        used.extend(passed.into_iter().map(|number| (number, dashes + 1)));
-        format!("{stem}{}", "-".repeat(dashes))
     }
 }
 

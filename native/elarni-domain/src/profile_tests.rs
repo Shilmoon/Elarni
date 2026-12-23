@@ -15544,7 +15544,7 @@ fn long_provider_lists_do_not_multiply() {
         ),
         (
             "rules of one name",
-            too_large,
+            ok,
             json!({
                 "outbounds": servers(1),
                 "routing": {"rules": each(20_000, |_| json!({"ruleTag": "elarni-per-app-", "port": 1, "outboundTag": "a0"}))}
@@ -15697,9 +15697,9 @@ fn very_large_profiles_compile() {
     }
 }
 
-/// Each new name of a provider's rule is the first free one with a dash more.
+/// The new name of a provider's rule is a free one.
 #[test]
-fn rules_with_reserved_names_get_the_next_free_name() {
+fn rules_with_reserved_names_get_free_names() {
     let names = [
         "elarni-per-app-",
         "elarni-per-app---",
@@ -15725,12 +15725,12 @@ fn rules_with_reserved_names_get_the_next_free_name() {
         [
             "provider-elarni-per-app-",
             "provider-elarni-per-app---",
-            "provider-elarni-per-app--",
+            "provider-elarni-per-app--1",
             "provider-elarni-per-app----",
-            "provider-elarni-per-app-----",
-            "provider-elarni-per-app------",
+            "provider-elarni-per-app--2",
+            "provider-elarni-per-app--3",
             "provider-elarni-per-app-x",
-            "provider-elarni-per-app-x-",
+            "provider-elarni-per-app-x-4",
         ]
     );
 }
