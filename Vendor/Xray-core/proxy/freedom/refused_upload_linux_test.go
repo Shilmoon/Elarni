@@ -37,6 +37,20 @@ func (w notSpliced) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return nil
 }
 
+// splicesLate takes the first part of the reply and lets the splice of the rest start only once the upload has failed.
+type splicesLate struct {
+	closed  <-chan struct{}
+	inbound *session.Inbound
+}
+
+func (w splicesLate) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	buf.ReleaseMulti(mb)
+	<-w.closed
+	time.Sleep(50 * time.Millisecond) // the upload fails meanwhile and sets its limit
+	w.inbound.CanSpliceCopy = 1
+	return nil
+}
+
 // fullPair returns the two ends of a connection whose server has written more than the sockets take.
 func fullPair(t *testing.T) (client, server *gonet.TCPConn, written int64) {
 	t.Helper()
@@ -65,14 +79,15 @@ func fullPair(t *testing.T) (client, server *gonet.TCPConn, written int64) {
 }
 
 // The kernel moves the reply from the server's socket to the app's (splice). An upload that the server refuses
-// leaves it the time to finish, and an app that takes nothing does not keep the connection.
+// leaves it the time to finish, and an app that takes nothing does not keep the connection, whether the splice
+// starts before or after the upload fails.
 func TestTheRestOfASplicedReplyFollowsARefusedUpload(t *testing.T) {
 	const size = 48 << 10 // no more than the socket to the server holds; the app's take nothing of it
-	for _, reads := range []bool{true, false} {
+	for _, test := range []struct{ reads, late bool }{{reads: true}, {}, {late: true}} {
 		func() {
 			defer func(d time.Duration) { refusedUploadReplyIdle = d }(refusedUploadReplyIdle)
-			refusedUploadReplyIdle = 100 * time.Millisecond
-			if reads {
+			refusedUploadReplyIdle = 300 * time.Millisecond
+			if test.reads {
 				refusedUploadReplyIdle = time.Minute
 			}
 			listener, err := gonet.Listen("tcp4", "127.0.0.1:0")
@@ -96,20 +111,26 @@ func TestTheRestOfASplicedReplyFollowsARefusedUpload(t *testing.T) {
 			app, worker, before := fullPair(t)
 			h := new(Handler)
 			common.Must(h.Init(&Config{}, closesWithApp{}))
-			ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Conn: worker, CanSpliceCopy: 1})
+			inbound := &session.Inbound{Conn: worker, CanSpliceCopy: 1}
+			var writer buf.Writer = notSpliced{t}
+			if test.late {
+				inbound.CanSpliceCopy = 2 // not yet
+				writer = splicesLate{closed, inbound}
+			}
+			ctx := session.ContextWithInbound(context.Background(), inbound)
 			ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: net.DestinationFromAddr(listener.Addr())}})
 			ended := make(chan struct{})
 			go func() {
 				defer close(ended)
-				h.Process(ctx, &transport.Link{Reader: &uploading{closed: closed}, Writer: notSpliced{t}}, &ipv4OnlyDialer{})
+				h.Process(ctx, &transport.Link{Reader: &uploading{closed: closed}, Writer: writer}, &ipv4OnlyDialer{})
 				worker.Close() // as the inbound does
 			}()
 			<-closed
-			if !reads {
+			if !test.reads {
 				select {
 				case <-ended:
 				case <-time.After(5 * time.Second):
-					t.Error("an app that takes nothing keeps the connection")
+					t.Errorf("an app that takes nothing keeps the connection (the splice starts late: %v)", test.late)
 				}
 				return
 			}

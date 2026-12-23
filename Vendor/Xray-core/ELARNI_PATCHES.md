@@ -508,8 +508,11 @@ code does the same, so nothing of them is left to carry over:
   that was not read yet. It now reads on until the answer ends, the connection is cut, or the server has
   said nothing for a second (`refusedUploadReplyIdle`; not the policy's `downlinkOnly`, which Elarni sets
   to 0). Linux moves a reply between two sockets inside the kernel (splice) and the timer does not see
-  it, so there the rest has that second in all. Any other end of the upload, and UDP, are as before. A
-  whole reply is closed before the time for the app's side starts (`pipe.CloseReply`).
+  it, so there the rest has that second in all. A splice that starts after the refusal does not lift
+  this limit: `ActivityTimer.EndWithin` sets it, and `proxy/proxy.go` starts a splice with
+  `ActivityTimer.Relax`, which does nothing from then on (`common/signal/timer.go`). Any other end of
+  the upload, and UDP, are as before. A whole reply is closed before the time for the app's side
+  starts (`pipe.CloseReply`).
   Test: `proxy/freedom/refused_upload{,_linux}_test.go`.
 
 ## Sockets and network changes

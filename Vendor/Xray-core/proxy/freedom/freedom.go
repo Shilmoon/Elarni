@@ -516,10 +516,11 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			// Elarni: a server that refuses an upload (413, for example) answers and closes without reading
 			// the rest, so the upload fails while the answer still waits to be read. Returning now would close
 			// the connection and lose it. The timer counts from the last read of the reply. It does not see
-			// those of a spliced one, whose rest, all that a closed connection still holds, has this time in all.
+			// those of a spliced one, whose rest, all that a closed connection still holds, has this time in all,
+			// also when the splice starts only now.
 			err = errors.New("failed to process request").Base(err)
 			refused <- err
-			timer.SetTimeout(refusedUploadReplyIdle)
+			timer.EndWithin(refusedUploadReplyIdle)
 			select {
 			case <-replied:
 			case <-flowCtx.Done():

@@ -890,7 +890,7 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 			errors.LogDebug(ctx, "CopyRawConn splice")
 			statWriter, _ := writer.(*dispatcher.SizeStatWriter)
 			//runtime.Gosched() // necessary
-			timer.SetTimeout(24 * time.Hour) // prevent leak, just in case
+			timer.Relax(24 * time.Hour) // prevent leak, just in case. Elarni: SetTimeout would lift a refused upload's limit
 			if inTimer != nil {
 				inTimer.SetTimeout(24 * time.Hour)
 			}
