@@ -1164,12 +1164,17 @@ class Repository(private val app: ElarniApplication) {
      *  the failure ended then runs: a VPN the system ended along with its process comes back, as at a process start, and
      *  one at boot or by Always-on connects, unless a Stop came since. The user is there to see it, so that start shows its
      *  failure at once, as a Connect does. */
-    suspend fun retryOpen() {
+    suspend fun retryOpen() = openAgain(reset = false)
+    /** The Reset of a saved catalog that does not open: an empty one takes its place ([EncryptedStore.startOver]). Storage
+     *  that failed for a moment may open it by now, as Retry does; then it stays. */
+    suspend fun reset() = openAgain(reset = true)
+    private suspend fun openAgain(reset: Boolean) {
         ready.await()
         var refresh = false
         var resume = false
         mutex.withLock {
-            if (!catalogUnavailable || !reopen()) return
+            if (if (reset) !loadFailed else !catalogUnavailable) return
+            if (!reopen() && !(reset && startOver())) return
             // A Stop meanwhile holds, although the placeholder could not save it.
             if (!stopRequested.get()) {
                 var restored = false
@@ -1203,15 +1208,10 @@ class Repository(private val app: ElarniApplication) {
         publish()
         return true
     }
-    /** The Reset of a saved catalog that does not open: an empty one takes its place ([EncryptedStore.startOver]). */
-    suspend fun reset() {
-        ready.await()
-        mutex.withLock {
-            if (!loadFailed) return
-            try { store.startOver(PolicyRouting.journalEnvelope(committed = Catalog.empty().data)) } catch (error: AppFailure) { return report(error) }
-            blockedStart = null
-            reopen()
-        }
+    private fun startOver(): Boolean {
+        try { store.startOver(PolicyRouting.journalEnvelope(committed = Catalog.empty().data)) } catch (error: AppFailure) { report(error); return false }
+        blockedStart = null
+        return reopen()
     }
     private fun endedWhileConnected(): Boolean {
         // Without its service the VPN was already down: a failed Connect, a reboot or an earlier start that stayed down.

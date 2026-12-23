@@ -515,6 +515,12 @@ class AndroidE2E {
             runBlocking {
                 failed.awaitReady()
                 assertEquals("storage_corrupt", failed.state.value.error)
+                // A Reset that fails leaves the file in its place, and its error goes with the one that works.
+                val folder = ui.activity.noBackupFilesDir
+                assertTrue(folder.setWritable(false))
+                try { failed.reset() } finally { assertTrue(folder.setWritable(true)) }
+                assertEquals("storage_unavailable", failed.state.value.error)
+                assertTrue(file.readBytes().contentEquals(damaged))
                 failed.reset()
                 assertNull(failed.state.value.error)
                 assertFalse(failed.catalogUnreadable)
@@ -530,6 +536,28 @@ class AndroidE2E {
         } finally {
             failed.scope.cancel()
             store.save(original)
+        }
+    }
+    @Test fun e_resetKeepsACatalogThatOpensByNow() {
+        val file = File(ui.activity.noBackupFilesDir, "catalog.v1.enc")
+        val before = setAside(file).toSet()
+        val saved = file.readBytes()
+        assertTrue(file.setReadable(false))
+        val failed = Repository(ui.activity.application as ElarniApplication)
+        try {
+            runBlocking {
+                failed.awaitReady()
+                assertEquals("storage_unavailable", failed.state.value.error)
+                assertTrue(file.setReadable(true))
+                failed.reset()
+                assertNull(failed.state.value.error)
+                assertFalse(failed.catalogUnavailable)
+            }
+            assertTrue("Reset replaced a catalog that opens", file.readBytes().contentEquals(saved))
+            assertEquals(before, setAside(file).toSet())
+        } finally {
+            file.setReadable(true)
+            failed.scope.cancel()
         }
     }
     @Test fun e_stopAfterFailedLoadKeepsStoredData() {

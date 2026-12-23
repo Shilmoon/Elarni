@@ -59,7 +59,7 @@ class EncryptedStore(private val context: Context, name: String = "catalog") {
     @Synchronized fun startOver(value: JSONObject) {
         val moved = mutableListOf<Pair<File, File>>()
         try {
-            for (part in listOf(file, pendingFile).flatMap { listOf(it.baseFile, File(it.baseFile.path + ".bak")) }.filter(File::exists))
+            for (part in listOf(file.baseFile, File(file.baseFile.path + ".bak")).filter(File::exists))
                 moved += part to Files.move(part.toPath(), aside(part).toPath()).toFile()
             keepsOriginal = false
             try { save(value) } catch (error: AppFailure) {
@@ -107,7 +107,7 @@ class EncryptedStore(private val context: Context, name: String = "catalog") {
         fun existingKey(find: () -> SecretKey?): SecretKey? =
             try { find() ?: find() } catch (error: AppFailure) { throw error } catch (_: Exception) { throw AppFailure("storage_unavailable") }
         /** The code of a saved catalog that failed to open with [error]. Only a file that is damaged, or whose key is gone for
-         *  good, offers the reset, which deletes the subscriptions. A Keystore or provider that fails, which also happens for a
+         *  good, offers the reset, which starts without the subscriptions. A Keystore or provider that fails, which also happens for a
          *  moment (keystore2 busy or restarting), is unavailable: the file is kept and opening it again may work. */
         fun openFailure(error: Exception): String = when (error) {
             is AppFailure -> error.code
