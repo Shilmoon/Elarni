@@ -32,6 +32,7 @@ import (
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	"github.com/xtls/xray-core/transport/pipe"
 )
 
 var (
@@ -40,6 +41,11 @@ var (
 	defaultBlockPrivateRule *FinalRule
 	defaultBlockAllRule     *FinalRule
 )
+
+// refusedUploadReplyIdle is how long a server that took no more of the upload may be silent before its connection
+// is given up (Elarni). It is not the policy's DownlinkOnly, which Elarni sets to 0: that one is for an app that
+// closed its side. A var so tests can change it.
+var refusedUploadReplyIdle = time.Second
 
 func reloadEnvSettings() error {
 	const defaultFlagValue = "NOT_DEFINED_AT_ALL"
@@ -475,9 +481,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		}
 	}, plcy.Timeouts.ConnectionIdle)
 
+	flowCtx := ctx                 // Elarni: ends when the connection is cut; ctx may become newCtx below, which does not
+	refused := make(chan error, 1) // Elarni: how the upload failed, once the server takes no more of it
+	replied := make(chan struct{}) // Elarni: closed when the reply has ended
 	requestDone := func() error {
-		defer timer.SetTimeout(plcy.Timeouts.DownlinkOnly)
-
 		var writer buf.Writer
 		if destination.Network == net.Network_TCP {
 			if h.config.Fragment != nil {
@@ -504,17 +511,32 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			}
 		}
 
-		if err := buf.Copy(input, writer, buf.UpdateActivity(timer)); err != nil {
+		err := buf.Copy(input, writer, buf.UpdateActivity(timer))
+		if err != nil && buf.IsWriteError(err) && destination.Network == net.Network_TCP {
+			// Elarni: a server that refuses an upload (413, for example) answers and closes without reading
+			// the rest, so the upload fails while the answer still waits to be read. Returning now would close
+			// the connection and lose it. The timer counts from the last read of the reply. It does not see
+			// those of a spliced one, whose rest, all that a closed connection still holds, has this time in all,
+			// also when the splice starts only now.
+			err = errors.New("failed to process request").Base(err)
+			refused <- err
+			timer.EndWithin(refusedUploadReplyIdle)
+			select {
+			case <-replied:
+			case <-flowCtx.Done():
+			}
+			return err
+		}
+		timer.SetTimeout(plcy.Timeouts.DownlinkOnly)
+		if err != nil {
 			return errors.New("failed to process request").Base(err)
 		}
-
 		return nil
 	}
 
 	// Elarni: read before ctx may become newCtx, which does not carry the values of Process's.
 	flow := routing_session.FlowRouteFromContext(ctx)
 	responseDone := func() error {
-		defer timer.SetTimeout(plcy.Timeouts.UplinkOnly)
 		if destination.Network == net.Network_TCP && useSplice.Load() && proxy.IsRAWTransportWithoutSecurity(conn) { // it would be tls conn in special use case of MITM, we need to let link handle traffic
 			var writeConn net.Conn
 			var inTimer *signal.ActivityTimer
@@ -547,7 +569,19 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		ctx = newCtx
 	}
 
-	if err := task.Run(ctx, requestDone, task.OnSuccess(responseDone, task.Close(output))); err != nil {
+	if err := task.Run(ctx, requestDone, func() error {
+		defer close(replied)
+		limit := func() { timer.SetTimeout(plcy.Timeouts.UplinkOnly) }
+		if err := responseDone(); err != nil {
+			limit()
+			return err
+		}
+		return pipe.CloseReply(output, limit)
+	}); err != nil {
+		select {
+		case err = <-refused: // Elarni: not the end of the wait, which would pass a cut reply off as a whole one
+		default:
+		}
 		return errors.New("connection ends").Base(err)
 	}
 

@@ -18,6 +18,7 @@ type ActivityTimer struct {
 	generation uint64
 	onTimeout  func()
 	consumed   bool
+	ending     bool // Elarni: set by EndWithin
 }
 
 func (t *ActivityTimer) Update() {
@@ -79,6 +80,29 @@ func (t *ActivityTimer) SetTimeout(timeout time.Duration) {
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.replace(timeout)
+}
+
+// EndWithin is SetTimeout for a flow that is ending: a later Relax does not lift this limit (Elarni).
+func (t *ActivityTimer) EndWithin(timeout time.Duration) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.ending = true
+	t.replace(timeout)
+}
+
+// Relax is SetTimeout for a flow whose activity t no longer sees, a splice. It does nothing once the flow is
+// ending (Elarni).
+func (t *ActivityTimer) Relax(timeout time.Duration) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.ending {
+		t.replace(timeout)
+	}
+}
+
+// replace sets the timeout. The caller holds t.mu.
+func (t *ActivityTimer) replace(timeout time.Duration) {
 	if t.consumed {
 		return
 	}
