@@ -1198,20 +1198,26 @@ fn usable_resolver(server: &Value) -> Option<Value> {
     if is_system_dns_address(address) {
         return None;
     }
+    if uses_fake_dns(&json!({"servers": [address]})) {
+        return Some(server.clone());
+    }
     let text = normalize_xray_dns_address(address);
-    let (host, port) = match plain_dns_server(text) {
-        Some((host, _)) if host == text => return Some(server.clone()),
-        // Before the schemes: "tcp:5353" is a host with a port.
-        Some(plain) => plain,
-        None => {
-            let scheme = text.split_once(':').map_or("", |(scheme, _)| scheme);
-            let known = ["https", "h2c", "tcp"]
-                .iter()
-                .any(|known| scheme.eq_ignore_ascii_case(known));
-            return (known || uses_fake_dns(&json!({"servers": [address]})))
-                .then(|| server.clone());
-        }
+    let scheme = text.split_once(':').map_or("", |(scheme, _)| scheme);
+    let url;
+    // Hosts come before the schemes: "tcp:5353" is a host with a port.
+    let (host, port) = if let Some(plain) = plain_dns_server(text) {
+        plain
+    } else if scheme.eq_ignore_ascii_case("h2c") {
+        return Some(server.clone());
+    } else if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("tcp") {
+        url = crate::compiler::dns_server_text(text);
+        (url.as_str(), None)
+    } else {
+        return None;
     };
+    if host == address {
+        return Some(server.clone());
+    }
     // Without its port, such a name would be the system resolver or FakeDNS.
     if is_system_dns_address(host) || uses_fake_dns(&json!({"servers": [host]})) {
         return None;

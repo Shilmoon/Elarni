@@ -9113,7 +9113,8 @@ mod pr09_policy_manifest_tests {
         check_no_invented_1111("profile-v2-inherited", &prof_inherit.config);
     }
 
-    /// Released versions save these spellings, and the core reads each as the plain one beside it.
+    /// Released versions save these spellings; the core gets the plain one beside each. What it asks then:
+    /// `TestSavedDoHSpellingsAskTheServerTheyName` in Vendor/libXray/share.
     #[test]
     fn https_resolvers_of_released_versions_compile_as_their_plain_spelling() {
         use crate::compiler::compile_xray_outbound_config_v2_with_manifest;
@@ -9202,18 +9203,6 @@ mod pr09_policy_manifest_tests {
             [standalone(&servers), standalone(&policy), inherited]
                 .map(|config| serde_json::from_slice(&config).unwrap())
         };
-        fn renamed(value: Value, from: &str, to: &str) -> Value {
-            match value {
-                Value::String(text) if text == from => json!(to),
-                Value::Array(items) => items.into_iter().map(|v| renamed(v, from, to)).collect(),
-                Value::Object(fields) => fields
-                    .into_iter()
-                    .map(|(key, v)| (key, renamed(v, from, to)))
-                    .collect(),
-                other => other,
-            }
-        }
-
         for (saved, plain) in [
             (
                 " https://dns.example/dns-query\n",
@@ -9239,14 +9228,15 @@ mod pr09_policy_manifest_tests {
                 "https://[2001:db8::1]:/dns-query",
                 "https://[2001:db8::1]/dns-query",
             ),
+            (
+                "https://dns.example/a%2Fb/My Phone",
+                "https://dns.example/a%2Fb/My%20Phone",
+            ),
         ] {
-            for (saved_config, plain_config) in compiled(saved).into_iter().zip(compiled(plain)) {
-                assert!(saved_config.to_string().contains(&json!(saved).to_string()));
-                assert_eq!(
-                    renamed(saved_config, saved, plain),
-                    plain_config,
-                    "{saved:?}"
-                );
+            let configs = compiled(saved);
+            assert_eq!(configs, compiled(plain), "{saved:?}");
+            for config in configs {
+                assert!(config["dns"].to_string().contains(plain), "{config}");
             }
         }
     }
@@ -9286,6 +9276,14 @@ mod pr09_policy_manifest_tests {
             "https://dns.example /dns-query",
             "https://dns.example/dns\nquery",
             "https://dns.example\\foo",
+            // The core takes these for names.
+            "https://192.0.2.010/dns-query",
+            "https://192.0.2.010:/dns-query",
+            "https://0x7f.1/dns-query",
+            "https://192.168.1/dns-query",
+            "https://3221225985/dns-query",
+            "https://192.0.2.1./dns-query",
+            "https://\u{ff11}\u{ff19}\u{ff12}.0.2.1/dns-query",
         ] {
             let routes_servers = RouteModelV2 {
                 version: ROUTE_MODEL_V2_VERSION,
@@ -9379,6 +9377,9 @@ mod pr09_policy_manifest_tests {
             "h2c:dns.example",
             "h2c://dns.example/%ZZ",
             "h2c://dns.example:+80/dns-query",
+            "h2c://dns.example:/dns-query",
+            "h2c://dns.example/My Phone",
+            " h2c://dns.example/dns-query",
         ] {
             let err = compile_profile_v2(
                 json!({"outbounds": [vless.clone()], "dns": {"servers": [bad_provider]}}),
