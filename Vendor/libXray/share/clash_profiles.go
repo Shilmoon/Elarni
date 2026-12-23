@@ -785,7 +785,6 @@ func clashClientOutbound(node yaml.Node) (map[string]any, error) {
 	if node.Decode(&proxy) != nil || node.Decode(&fields) != nil || proxy.Server == "" || proxy.Port == 0 {
 		return nil, fmt.Errorf("invalid Clash proxy")
 	}
-	proxy.Network = strings.ToLower(proxy.Network)
 	known := map[string]bool{"ip-version": true, "pin-sha256": true, "http-upgrade-opts": true, "alterId": true, "packet-encoding": true,
 		"private-key": true, "public-key": true, "pre-shared-key": true, "ip": true, "ipv6": true, "mtu": true, "dns": true, "persistent-keepalive": true, "allowed-ips": true, "reserved": true}
 	typ := reflect.TypeOf(proxy)

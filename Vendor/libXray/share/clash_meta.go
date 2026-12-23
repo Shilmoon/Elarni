@@ -453,8 +453,8 @@ func (proxy ClashProxy) hysteria2Outbound() (*conf.OutboundDetourConfig, error) 
 
 func (proxy ClashProxy) streamSettings(outbound conf.OutboundDetourConfig) (*conf.StreamConfig, error) {
 	streamSettings := &conf.StreamConfig{}
-	network := strings.ToLower(proxy.Network)
-	if network == "" {
+	network := proxy.Network
+	if len(proxy.Network) == 0 {
 		network = "raw"
 	}
 	transportProtocol := conf.TransportProtocol(network)
