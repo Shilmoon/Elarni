@@ -195,6 +195,9 @@ def isolated(core, user, protocol='vless', appimage=None):
             again=owner.request('runVPN',request)
             assert ready['helperPid']==again['helperPid'] and len(accepted)==1,'Reconnect did not reuse the service supervisor'
             traffic()
+            # A soft reboot, which keeps the kill switch, signals this unit at once with the owner's, whose stop lifts it.
+            services[0].terminate();time.sleep(1)
+            assert services[0].poll() is None,'The service did not wait for the stop of its owner'
             owner.close();vpn['wait_clean']()
             try:services[0].wait(timeout=10)
             except subprocess.TimeoutExpired:raise AssertionError('Service supervisor survived its connection')

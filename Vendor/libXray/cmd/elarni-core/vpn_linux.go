@@ -821,7 +821,7 @@ func platformMain() (bool, int) {
 		current := func(users []int) bool { return err == nil && linuxServiceSystem.current(executable, users) }
 		output := os.Stdout
 		os.Stdout = os.Stderr
-		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+		ctx, cancel := linuxHelperContext()
 		defer cancel()
 		return true, linuxServiceBroker(ctx, os.Stdin, output, os.Args[2], trusted, current, linuxSupervisor)
 	}

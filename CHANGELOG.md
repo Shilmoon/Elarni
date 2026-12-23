@@ -73,7 +73,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Linux: Ctrl+C lifts the kill switch of `elarni-cli daemon` instead of leaving the computer without internet, and so does
   the end of its terminal or SSH session. A daemon started with `nohup` keeps its connection then.
 - Linux: `elarni-cli daemon` run by a user account lifts the kill switch when systemd stops its service, and when the user
-  is logged out. The computer had no internet then until the next start of Elarni.
+  is logged out or the system does a soft reboot. The computer had no internet then until the next start of Elarni.
 - Linux: the window app quits as from its menu when its terminal gets Ctrl+C or closes, or when it is told to end: it
   lifts the kill switch and puts the system proxy back instead of leaving the computer without internet.
 - Windows: signing out, or shutting the PC down, disconnects and lifts the kill switch, and so do a closed console window
