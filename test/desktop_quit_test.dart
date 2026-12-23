@@ -21,6 +21,26 @@ import 'package:elarni/system_proxy.dart';
 import 'support/live_domain.dart';
 import 'support/tun_guard_fixture.dart';
 
+/// Adds up the limits that ran out in [during]: how long it waits for what does
+/// not answer, whatever time the machine takes for the rest.
+final class _WaitedOut {
+  Duration total = Duration.zero;
+
+  /// A clock that only those limits move.
+  DateTime now() => DateTime.utc(2026).add(total);
+
+  Future<void> during(Future<void> Function() body) => runZoned(
+    body,
+    zoneSpecification: ZoneSpecification(
+      createTimer: (_, parent, zone, duration, callback) =>
+          parent.createTimer(zone, duration, () {
+            total += duration;
+            callback();
+          }),
+    ),
+  );
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final messenger =
@@ -377,28 +397,32 @@ void main() {
       expect(defaultBeforeQuitTimeout, lessThan(defaultQuitDesktopTimeout));
     });
 
-    test(
+    testWidgets(
       'quitDesktop bounds beforeQuit independently of the close timeout',
-      () async {
+      (tester) async {
         final calls = <String>[];
-        final stopwatch = Stopwatch()..start();
-        final response = await quitDesktop(
-          () async => calls.add('release'),
-          () async {
-            calls.add('close');
-            await Future<void>.delayed(const Duration(milliseconds: 60));
-          },
-          beforeQuit: () {
-            calls.add('ask');
-            return Completer<bool>().future;
-          },
-          beforeQuitTimeout: const Duration(milliseconds: 25),
-          timeout: const Duration(milliseconds: 300),
+        AppExitResponse? response;
+        unawaited(
+          quitDesktop(
+            () async => calls.add('release'),
+            () async {
+              calls.add('close');
+              await Future<void>.delayed(const Duration(milliseconds: 60));
+            },
+            beforeQuit: () {
+              calls.add('ask');
+              return Completer<bool>().future;
+            },
+          ).then((value) => response = value),
         );
-        stopwatch.stop();
-        expect(response, AppExitResponse.exit);
+        const last = Duration(milliseconds: 1);
+        await tester.pump(defaultBeforeQuitTimeout - last);
+        expect(calls, ['ask']);
+        await tester.pump(last);
         expect(calls, ['ask', 'release', 'close']);
-        expect(stopwatch.elapsed, lessThan(const Duration(milliseconds: 250)));
+        expect(response, isNull);
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(response, AppExitResponse.exit);
       },
     );
 
@@ -412,6 +436,7 @@ void main() {
       bool Function()? staleGuard,
       bool blockWithoutVPN = true,
       Duration helperExitGrace = const Duration(milliseconds: 120),
+      DateTime Function()? clock,
     }) async {
       final socksPort = await freeLoopbackPort();
       ServerSocket? socksServer;
@@ -421,6 +446,7 @@ void main() {
         blockWithoutVPN: blockWithoutVPN,
         stale: staleGuard,
         domainSync: liveDomain,
+        clock: clock,
         startProcess: (_) async => _FakeQuitSessionProcess(
           (request) async {
             final method = request['method'] as String;
@@ -723,11 +749,10 @@ void main() {
         );
         await runEntered.future;
 
-        final stopwatch = Stopwatch()..start();
-        await proxy.request('disconnect');
-        stopwatch.stop();
+        final waited = _WaitedOut();
+        await waited.during(() => proxy.request('disconnect'));
         await connect;
-        expect(stopwatch.elapsed, lessThan(const Duration(seconds: 1)));
+        expect(waited.total, Duration.zero);
       },
     );
 
@@ -786,9 +811,11 @@ void main() {
       () async {
         final runEntered = Completer<void>();
         final clearEntered = Completer<void>();
+        final waited = _WaitedOut();
         var stale = false;
         final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
           helperExitGrace: const Duration(milliseconds: 240),
+          clock: waited.now,
           staleGuard: () => stale,
           onRequest: (method, payload) async {
             if (method == 'runVPN') {
@@ -812,12 +839,12 @@ void main() {
         );
         await runEntered.future;
 
-        final stopwatch = Stopwatch()..start();
-        await proxy.dispose(keepBlock: false);
-        stopwatch.stop();
+        await waited.during(() => proxy.dispose(keepBlock: false));
         await connect;
         expect(clearEntered.isCompleted, isTrue);
-        expect(stopwatch.elapsed, lessThan(const Duration(milliseconds: 700)));
+        // The wait for the start takes 60 ms and leaves the clear 180 ms; a
+        // limit of its own would make it 300 ms.
+        expect(waited.total, lessThan(const Duration(milliseconds: 270)));
       },
     );
 
@@ -847,12 +874,11 @@ void main() {
         );
         await runEntered.future;
 
-        final stopwatch = Stopwatch()..start();
-        await proxy.request('disconnect');
-        stopwatch.stop();
+        final waited = _WaitedOut();
+        await waited.during(() => proxy.request('disconnect'));
         await connect;
         // Settle wait is grace/4 (~80ms) and reap uses only remaining grace (~240ms).
-        expect(stopwatch.elapsed, lessThan(const Duration(milliseconds: 500)));
+        expect(waited.total, lessThanOrEqualTo(const Duration(milliseconds: 320)));
       },
     );
   });

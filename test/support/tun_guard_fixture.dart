@@ -25,6 +25,7 @@ final class TunGuardFixture {
     bool? disconnectOnSleep,
     bool Function()? stale,
     DomainRequest? domainSync,
+    DateTime Function()? clock,
   }) {
     catalog.putSource({
       'id': 'source',
@@ -80,6 +81,7 @@ final class TunGuardFixture {
       domainPath: 'unused-domain',
       replyTimeout: const Duration(seconds: 2),
       helperExitGrace: helperExitGrace,
+      clock: clock,
       catalogIO: (method, payload) async {
         if (method == 'loadCatalog') {
           return {

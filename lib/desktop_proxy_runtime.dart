@@ -1982,9 +1982,9 @@ extension _ProxyRuntime on DesktopProxy {
     };
   }
 
-  static Duration _remainingBudget(DateTime? deadline, Duration fallback) {
+  Duration _remainingBudget(DateTime? deadline, Duration fallback) {
     if (deadline == null) return fallback;
-    final left = deadline.difference(DateTime.now());
+    final left = deadline.difference(_refreshClock());
     if (left <= Duration.zero) return Duration.zero;
     return left < fallback ? left : fallback;
   }
@@ -2236,7 +2236,7 @@ extension _ProxyRuntime on DesktopProxy {
     _generation++;
     _state = 'disconnecting';
     _inFlightReaped = false;
-    final deadline = _disposed ? DateTime.now().add(_helperExitGrace) : null;
+    final deadline = _disposed ? _refreshClock().add(_helperExitGrace) : null;
     // A connect clears this mark when it ends, which may be before the stops do.
     final stale = _guardStale;
     _killWorkers();
