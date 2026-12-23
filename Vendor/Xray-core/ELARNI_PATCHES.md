@@ -1206,7 +1206,8 @@ code does the same, so nothing of them is left to carry over:
   closes with the upload unread resets the connection at once, and its answer was lost. `Done` waits
   until what is left has been taken out of the pipe, so a rule change, a server change or Stop still
   discards what is in it.
-  `pipe.Fail` is used by `common/mux/session.go` and passed on by `app/dispatcher/stats.go`;
+  `pipe.Fail` is used by `common/mux/session.go` and passed on by `app/dispatcher/stats.go` and
+  `common/buf/override.go` (a UDP flow with a replaced target);
   `pipe.FailReply`, which interrupts the reply when the connection's own context has ended, by
   `app/proxyman/outbound/handler.go`, `proxy/wireguard/client.go` and `proxy/tuic/client.go`. The last
   two also discarded a reply that had ended, once the app's side was idle for a second; TUIC decides

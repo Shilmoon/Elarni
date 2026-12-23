@@ -337,25 +337,29 @@ func TestAFailedOutboundLeavesItsReplyToBeRead(t *testing.T) {
 		{name: "reset by a cut", err: syscall.ECONNRESET, cut: true},
 		{name: "closed by a cut", err: io.ErrClosedPipe, cut: true},
 	} {
-		for _, counted := range []bool{false, true} {
-			ctx, cancel := context.WithCancel(session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.LocalHostIP, 80)}}))
+		for _, through := range []string{"the pipe", "a counter", "a replaced UDP target"} {
+			ob := &session.Outbound{Target: net.TCPDestination(net.LocalHostIP, 80)}
+			if through == "a replaced UDP target" {
+				ob = &session.Outbound{OriginalTarget: net.UDPDestination(net.ParseAddress("198.18.0.1"), 443), Target: net.UDPDestination(net.LocalHostIP, 443)}
+			}
+			ctx, cancel := context.WithCancel(session.ContextWithOutbounds(context.Background(), []*session.Outbound{ob}))
 			if tc.cut {
 				cancel()
 			}
 			uplink, _ := pipe.New()
 			reply, w := pipe.New()
 			var writer buf.Writer = w
-			if counted {
+			if through == "a counter" {
 				writer = &dispatcher.SizeStatWriter{Counter: new(statistics.Counter), Writer: w}
 			}
 			(&Handler{proxy: repliedProxy{errors.New("connection ends").Base(tc.err)}}).Dispatch(ctx, &transport.Link{Reader: uplink, Writer: writer})
 			cancel()
 			got, err := reply.ReadMultiBufferTimeout(5 * time.Second)
 			if got.String() != tc.want || (err == nil) != (tc.want != "") {
-				t.Errorf("%s, counted %t: read %q, %v; want %q", tc.name, counted, got, err, tc.want)
+				t.Errorf("%s, through %s: read %q, %v; want %q", tc.name, through, got, err, tc.want)
 			}
 			if _, err := reply.ReadMultiBufferTimeout(5 * time.Second); err != io.ErrClosedPipe {
-				t.Errorf("%s, counted %t: the reply ended with %v; want %v", tc.name, counted, err, io.ErrClosedPipe)
+				t.Errorf("%s, through %s: the reply ended with %v; want %v", tc.name, through, err, io.ErrClosedPipe)
 			}
 		}
 	}

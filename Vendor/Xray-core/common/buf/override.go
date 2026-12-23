@@ -73,6 +73,15 @@ func (w *EndpointOverrideWriter) Interrupt() {
 	common.Interrupt(w.Writer)
 }
 
+// Fail passes on pipe.Fail (Elarni): the outbound failed, and what it had delivered is still read.
+func (w *EndpointOverrideWriter) Fail() {
+	if f, ok := w.Writer.(interface{ Fail() }); ok {
+		f.Fail()
+		return
+	}
+	common.Interrupt(w.Writer)
+}
+
 // Close implements common.Closable.
 func (w *EndpointOverrideWriter) Close() error {
 	return common.Close(w.Writer)
