@@ -9814,7 +9814,7 @@ mod pr09_policy_manifest_tests {
         // 1d. Sibling: provider rule targeting a balancer that can select `direct` is NOT protected.
         let compiled_bal = compile_profile_v2(
             json!({
-                "outbounds": [vless, {"tag": "direct", "protocol": "freedom", "settings": {}}],
+                "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
                 "dns": {
                     "tag": "dns-main",
                     "servers": ["192.0.2.53"]
@@ -9854,6 +9854,36 @@ mod pr09_policy_manifest_tests {
                 panic!("missing pin ahead of direct-selecting balancer: {rules_bal:?}")
             });
         assert!(bal_pin < bal_idx);
+
+        // 1e. A Direct rule that writes the resolver's address in another way takes it all the same.
+        for written in ["2001:db8::53", "2001:0db8::53"] {
+            let compiled = compile_profile_v2(
+                json!({
+                    "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
+                    "dns": {"tag": "dns-main", "servers": ["2001:db8::53"]},
+                    "routing": {"rules": [
+                        {"type": "field", "ip": [written], "outboundTag": "direct"},
+                        {"type": "field", "inboundTag": ["dns-main"], "outboundTag": "proxy"}
+                    ]}
+                }),
+                &inherit_routes,
+                10890,
+                PacketBackend::XrayTun,
+                1500,
+                &inherit_rt,
+                None,
+            )
+            .unwrap();
+            let config: Value = serde_json::from_slice(&compiled.config).unwrap();
+            let rules = config["routing"]["rules"].as_array().unwrap();
+            let direct = rules
+                .iter()
+                .position(|r| r["ip"] == json!([written]) && r["outboundTag"] == "direct");
+            let pin = rules
+                .iter()
+                .position(|r| r["ip"] == json!(["2001:db8::53"]) && r["outboundTag"] == "proxy");
+            assert!(pin.is_some() && pin < direct, "{written}: {rules:?}");
+        }
     }
 
     /// Every resolver the core may ask, and the one that queries other than A and AAAA are sent on to under

@@ -4806,7 +4806,7 @@ fn rule_ip_covers_exact(rule: &Value, req_ip: Option<&str>) -> Option<bool> {
     };
     let parsed_target = target_ip.parse::<IpAddr>().ok();
     let matched = ips.into_iter().any(|entry| {
-        if entry == target_ip {
+        if entry == target_ip || parsed_target.is_some_and(|ip| entry.parse() == Ok(ip)) {
             return true;
         }
         if let (Some(target), Some((base, prefix))) = (parsed_target, entry.split_once('/'))
