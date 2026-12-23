@@ -352,14 +352,10 @@ func TestLinuxBurstSharesOneScanPerBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	udpServer, err := net.ListenPacket("udp", listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer udpServer.Close()
+	// Nothing has to listen for UDP there: another process may hold that port.
 	childPID, childTCP, childUDP := socketChild(t, listener.Addr().String())
 	own := loopbackConns(t, 16)
-	ownUDP, err := net.Dial("udp", udpServer.LocalAddr().String())
+	ownUDP, err := net.Dial("udp", listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -209,7 +209,13 @@ func (l *line) serve(client, server gonet.Conn) {
 			for c.queued+n > l.backlog && !c.closed {
 				l.cond.Wait()
 			}
-			c.pending = append(c.pending, b[:n])
+			// A turn on the line is a block, not a read: on Windows small answers come one to a read,
+			// and each would wait behind a block of every other connection.
+			if last := len(c.pending) - 1; last >= 0 && len(c.pending[last])+n <= chunkBytes {
+				c.pending[last] = append(c.pending[last], b[:n]...)
+			} else {
+				c.pending = append(c.pending, b[:n])
+			}
 			c.queued += n
 			l.cond.Broadcast()
 			l.mu.Unlock()

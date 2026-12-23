@@ -575,6 +575,8 @@ code does the same, so nothing of them is left to carry over:
   where a `redirect` sends it.
   - It also starts the policy's times for one side alone, and closes a whole reply before the time for the
     app's side starts (`pipe.CloseReply`): that time can be 0, and the reply would pass for one that was cut.
+    A reply that fails starts no time: its error ends the run, and a time of 0 would cancel the connection
+    first, so the cut reply passed for a whole one behind the SOCKS and HTTP inbounds.
   - A server can refuse the upload in its first write already, which holds all that the app sent while the
     outbound dialed. `buf.CopyOnceTimeout`, `buf.BufferedWriter.SetBuffered` and the outbounds that write it
     themselves mark its failure as one of writing (`buf.WriteError`), and `buf.IsWriteError` also knows a
@@ -592,7 +594,7 @@ code does the same, so nothing of them is left to carry over:
     `ActivityTimer.EndWithin` sets it, and `proxy/proxy.go` starts a splice with `ActivityTimer.Relax`,
     which does nothing from then on (`common/signal/timer.go`).
 
-  Tests: `proxy/refused_upload_test.go`, `proxy/{freedom,tuic,shadowquic,wireguard}/refused_upload_test.go`,
+  Tests: `proxy/{refused_upload,cut_reply}_test.go`, `proxy/{freedom,tuic,shadowquic,wireguard}/refused_upload_test.go`,
   `proxy/freedom/refused_upload_linux_test.go`, `transport/internet/grpc/encoding/hunkconn_test.go`;
   `proxy/internal/refusaltest/refusaltest.go` holds what they share.
 

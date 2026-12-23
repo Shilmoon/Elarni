@@ -6,7 +6,12 @@ import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
 import java.security.KeyStore
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -19,6 +24,7 @@ class EncryptedStore(private val context: Context, name: String = "catalog") {
     private val alias = "${context.packageName}.$name.v1"
     private val aad = alias.toByteArray(Charsets.UTF_8)
     private val pendingAad = "$alias.pending".toByteArray(Charsets.UTF_8)
+    private var keepsOriginal = false
     private fun exists() = file.baseFile.exists() || File(file.baseFile.path + ".bak").exists()
     @Synchronized fun hasPending() = pendingFile.baseFile.exists() || File(pendingFile.baseFile.path + ".bak").exists()
     private fun key(create: Boolean): SecretKey {
@@ -40,8 +46,32 @@ class EncryptedStore(private val context: Context, name: String = "catalog") {
             return JSONObject(String(unseal(bytes, aad) { key(false) }, Charsets.UTF_8))
         } catch (error: Exception) { throw if (error is AppFailure) error else AppFailure(openFailure(error)) }
     }
+    /** The loaded file holds what this version refused: the next save first puts a copy beside it ([aside]), or fails. */
+    @Synchronized fun keepOriginal() { keepsOriginal = true }
     @Synchronized fun save(value: JSONObject) {
+        if (keepsOriginal) {
+            try { Files.copy(file.baseFile.toPath(), aside(file.baseFile).toPath()) } catch (_: IOException) { throw AppFailure("storage_unavailable") }
+            keepsOriginal = false
+        }
         writeAtomic(file, aad, value)
+    }
+    /** Starts over with [value]. The catalog that did not open stays beside it ([aside]), and is back in its place when this fails. */
+    @Synchronized fun startOver(value: JSONObject) {
+        val moved = mutableListOf<Pair<File, File>>()
+        try {
+            for (part in listOf(file.baseFile, File(file.baseFile.path + ".bak")).filter(File::exists))
+                moved += part to Files.move(part.toPath(), aside(part).toPath()).toFile()
+            keepsOriginal = false
+            try { save(value) } catch (error: AppFailure) {
+                // Only a key that Android has ended goes, as it reads nothing any more; any other still reads the file kept aside.
+                if (error.code != "storage_locked") throw error
+                KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(alias)
+                save(value)
+            }
+        } catch (error: Exception) {
+            moved.forEach { (part, kept) -> kept.renameTo(part) }
+            throw if (error is AppFailure) error else AppFailure(saveFailure(error))
+        }
     }
     /** Stages a pending transaction candidate in a separate sibling encrypted file so committed + candidate never share one 12 MiB cap. */
     @Synchronized fun savePending(value: JSONObject) {
@@ -64,13 +94,20 @@ class EncryptedStore(private val context: Context, name: String = "catalog") {
     }
     companion object {
         const val MAX_BYTES = 12 * 1024 * 1024
+        /** A free name beside [file] under which it stays when another takes its place, as on the desktops and Apple systems. */
+        internal fun aside(file: File, now: Instant = Instant.now()): File {
+            val stamp = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC).format(now)
+            return (1..100).map { attempt ->
+                file.resolveSibling("${file.nameWithoutExtension}.unreadable-$stamp${if (attempt > 1) "-$attempt" else ""}.${file.extension}")
+            }.firstOrNull { !it.exists() } ?: throw AppFailure("storage_unavailable")
+        }
         /** The key [find] returns, or null once it is gone for good. Android 11's Keystore reports a key it could not reach as missing
          *  (later versions only one that is not there), so only a second miss, through a fresh connection, counts. A Keystore that
          *  fails is unavailable, not a lost key, so it never offers the reset a lost key does. */
         fun existingKey(find: () -> SecretKey?): SecretKey? =
             try { find() ?: find() } catch (error: AppFailure) { throw error } catch (_: Exception) { throw AppFailure("storage_unavailable") }
         /** The code of a saved catalog that failed to open with [error]. Only a file that is damaged, or whose key is gone for
-         *  good, offers the reset, which deletes the subscriptions. A Keystore or provider that fails, which also happens for a
+         *  good, offers the reset, which starts without the subscriptions. A Keystore or provider that fails, which also happens for a
          *  moment (keystore2 busy or restarting), is unavailable: the file is kept and opening it again may work. */
         fun openFailure(error: Exception): String = when (error) {
             is AppFailure -> error.code

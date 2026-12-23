@@ -254,6 +254,7 @@
         "Vendor/Xray-core/main/distro/all/all.go",
         "Vendor/Xray-core/proxy/blackhole/blackhole.go",
         "Vendor/Xray-core/proxy/blackhole/blackhole_test.go",
+        "Vendor/Xray-core/proxy/cut_reply_test.go",
         "Vendor/Xray-core/proxy/dns/config.pb.go",
         "Vendor/Xray-core/proxy/dns/config.proto",
         "Vendor/Xray-core/proxy/dns/dns.go",
