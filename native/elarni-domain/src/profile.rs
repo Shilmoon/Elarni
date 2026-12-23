@@ -2828,21 +2828,15 @@ fn compile_tunnel_internal(
                     let Some(bal) = bal_by_tag.get(bal_tag.as_str()) else {
                         continue;
                     };
-                    if let Some(sels) = bal["selector"].as_array() {
-                        for s in sels.iter().filter_map(Value::as_str) {
-                            if let Some(exact) =
-                                s.strip_prefix(crate::policy_manifest::EXACT_SELECTOR_PREFIX)
-                            {
-                                enqueue_ob(exact, &mut queue, &mut visited_obs);
-                            } else {
-                                for ob in &obs[..provider_outbound_count] {
-                                    if let Some(tag) = ob["tag"].as_str()
-                                        && tag.starts_with(s)
-                                    {
-                                        enqueue_ob(tag, &mut queue, &mut visited_obs);
-                                    }
-                                }
-                            }
+                    // Every selector is an exact one by now.
+                    for selector in json_array(&bal["selector"])
+                        .iter()
+                        .filter_map(Value::as_str)
+                    {
+                        if let Some(tag) =
+                            selector.strip_prefix(crate::policy_manifest::EXACT_SELECTOR_PREFIX)
+                        {
+                            enqueue_ob(tag, &mut queue, &mut visited_obs);
                         }
                     }
                     if let Some(fb) = bal["fallbackTag"].as_str().filter(|fb| !fb.is_empty()) {
