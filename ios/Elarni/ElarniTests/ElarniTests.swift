@@ -17,6 +17,22 @@ func domainFixture(_ name: String) throws -> [String: Any] {
   return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
 }
 
+@MainActor private final class RootRedraws { var root = 0; var busy = false; var revision = 0 }
+/// Lets SwiftUI fill in the root's state and environment as a part of the view that counts.
+extension ContentView: @retroactive DynamicProperty {}
+/// The root's body as this view's own: what redraws the root redraws this view, and is counted.
+private struct CountedRoot: View {
+  private let root = ContentView()
+  let redraws: RootRedraws
+  init(redraws: RootRedraws) { self.redraws = redraws }
+  var body: some View { let _ = redraws.root += 1; root.body }
+}
+private struct CommandWatch: View {
+  @Environment(IOSAppModel.self) private var model
+  let redraws: RootRedraws
+  var body: some View { let _ = ((redraws.busy, redraws.revision) = (model.busy, model.catalogRevision)); Color.clear.allowsHitTesting(false) }
+}
+
 extension RoutingChanges {
   /// The change list the draft tests read: each rule by its own text.
   static func describe(
@@ -1109,6 +1125,68 @@ final class ElarniTests: XCTestCase {
     await model.reconcileForegroundState()
     model.reconcilePolicyDivergence()
     await fulfillment(of: [unchanged], timeout: 0.05)
+  }
+
+  // A command turns `busy` on and off and reads the catalog again, also the app's own refresh in the background. The root
+  // may show none of it: on iOS 26.4 its redraw while a question opens over a sheet over a sheet closes the upper sheet,
+  // with the edit in it.
+  func testCommandsLeaveTheRootView() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+    model.acceptPrivacyNotice()
+    await model.start()
+    _ = try await importLocal(model, "socks://127.0.0.1:1081#Tunnel")
+    func drawn(_ what: String, _ done: () -> Bool) async throws {
+      let deadline = ProcessInfo.processInfo.systemUptime + 10
+      while !done() && ProcessInfo.processInfo.systemUptime < deadline { try await Task.sleep(for: .milliseconds(10)) }
+      XCTAssertTrue(done(), "\(what) was not drawn")
+    }
+    // The first test after a launch can be ahead of the app's window.
+    func scenes() -> [UIWindowScene] { UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene } }
+    try await drawn("the app's window") { !scenes().isEmpty }
+    let scene = try XCTUnwrap(scenes().first)
+    let previousWindow = scene.windows.first(where: \.isKeyWindow), window = UIWindow(windowScene: scene)
+    let redraws = RootRedraws()
+    // In the background, so that no loop of the root's own runs.
+    window.rootViewController = UIHostingController(rootView: ZStack { CountedRoot(redraws: redraws); CommandWatch(redraws: redraws) }
+      .environment(model).environment(\.scenePhase, .background))
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true; previousWindow?.makeKeyAndVisible() }
+    // The watch is drawn in the same update as the root: once it shows the last write, the root's redraw has happened too.
+    func settled() -> Bool { redraws.root > 0 && !redraws.busy && redraws.revision == model.catalogRevision }
+    try await drawn("the app", settled)
+
+    var before = redraws.root
+    let done = await model.perform(automatic: true, reportError: false) { try await drawn("busy") { redraws.busy } }
+    XCTAssertTrue(done)
+    try await drawn("the end of the command", settled)
+    XCTAssertEqual(redraws.root, before, "the app's own command redrew the root")
+    _ = try await importLocal(model, "socks://127.0.0.1:1082#Other")
+    try await drawn("the import", settled)
+    XCTAssertEqual(redraws.root, before, "an import redrew the root")
+
+    // A refresh that drops one of recovery's servers turns recovery off, in the settings that hold the accent and theme.
+    let feed = try await serveFeed(); defer { feed.stop() }
+    try await model.importInput("http://127.0.0.1:\(feed.port)/shrink")
+    for _ in 0..<2 { if let warning = model.approval { try await model.refresh(warning.subscriptionID, challenge: warning.challenge) } }
+    model.reload()
+    let source = try XCTUnwrap(model.subscriptions.first { !$0.local }), backup = try XCTUnwrap(source.nodes.first), kept = try XCTUnwrap(source.nodes.last)
+    try await model.select(kept)
+    var strict = model.settings; strict.includeAllNetworks = true; try await model.saveSettings(strict)
+    var preferences = model.preferences; preferences.automation = recoveryOver([kept, backup]); try model.savePreferences(preferences)
+    try await drawn("recovery turned on", settled)
+    before = redraws.root
+    feed.fail()
+    let refreshed = await model.perform(automatic: true, reportError: false) { _ = try await XCTUnwrap(model.store).refresh(id: source.id, interactive: false) }
+    XCTAssertTrue(refreshed)
+    XCTAssertFalse(model.preferences.automation.enabled, "the refresh left recovery on")
+    try await drawn("the refresh", settled)
+    XCTAssertEqual(redraws.root, before, "recovery turned off by a refresh redrew the root")
+
+    // What the root does show still redraws it.
+    before = redraws.root
+    model.selectedTab = 2
+    try await drawn("the other tab") { redraws.root > before }
   }
 
   // A Connect to an XDNS server under Strict is refused before it changes anything: disconnected intent with fixed

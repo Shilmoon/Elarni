@@ -30,20 +30,21 @@ struct ContentView: View {
   private var tabView: some View {
     @Bindable var model = model
     return TabView(selection: $model.selectedTab) {
-      NavigationStack { HomeView(importActions: ImportActions(url: { enteringURL = true }, server: { creatingServer = true }, paste: importClipboard, scan: { camera = true }, file: { file = true })).toolbar { refreshAllToolbar; importToolbar; brandToolbar } }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Home", systemImage: "house") }.tag(0)
-      NavigationStack { SubscriptionsView(enterURL: { enteringURL = true }, newServer: { creatingServer = true }).toolbar { importToolbar } }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Subscriptions", systemImage: "tray.full") }.tag(2)
-      NavigationStack { RoutingView().toolbar { importToolbar } }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Routing", systemImage: "arrow.triangle.branch") }.tag(3)
+      NavigationStack { HomeView(importActions: importActions).modifier(toolbar(home: true)) }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Home", systemImage: "house") }.tag(0)
+      NavigationStack { SubscriptionsView(enterURL: { enteringURL = true }, newServer: { creatingServer = true }).modifier(toolbar()) }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Subscriptions", systemImage: "tray.full") }.tag(2)
+      NavigationStack { RoutingView().modifier(toolbar()) }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Routing", systemImage: "arrow.triangle.branch") }.tag(3)
       NavigationStack { SettingsView() }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Settings", systemImage: "gearshape") }.tag(4)
     }
   }
+  private var importActions: ImportActions {
+    ImportActions(url: { enteringURL = true }, server: { creatingServer = true }, paste: importClipboard, scan: { camera = true }, file: { file = true })
+  }
+  private func toolbar(home: Bool = false) -> TabToolbar {
+    TabToolbar(actions: importActions, readingClipboard: readingClipboard, home: home)
+  }
   private var presentedContent: some View {
     tabs
-    .tint(appTint(model.preferences.accent))
-    .accentColor(appTint(model.preferences.accent))
-    .toggleStyle(AppSwitchToggleStyle(color: appFill(model.preferences.accent)))
-    .foregroundStyle(AppPalette.text)
-    .toolbarBackground(AppPalette.inset, for: .navigationBar, .tabBar)
-    .preferredColorScheme(model.preferences.theme == "system" ? nil : model.preferences.theme == "dark" ? .dark : .light)
+    .modifier(AppAppearance())
     .task { await model.start(); model.setForeground(scenePhase == .active) }
     .background { StrictDirectWatch() }
     .onChange(of: scenePhase) { _, phase in model.setForeground(phase == .active) }
@@ -68,28 +69,6 @@ struct ContentView: View {
       do { importText(try IOSImport.readText(result.get())) } catch { model.show(error) }
     }
   }
-  @ToolbarContentBuilder private var importToolbar: some ToolbarContent {
-    ToolbarItem(placement: .topBarTrailing) {
-      Menu {
-        Button("Enter subscription URL", systemImage: "link") { enteringURL = true }
-        Button("New server", systemImage: "plus") { creatingServer = true }
-        Button("Paste from clipboard", systemImage: "doc.on.clipboard", action: importClipboard)
-        Button("Open file", systemImage: "doc") { file = true }
-        Button("Scan QR code", systemImage: "qrcode.viewfinder") { camera = true }
-      } label: { HStack(spacing: 5) { Image(systemName: "square.and.arrow.down"); Text("Import") }.font(.subheadline.weight(.medium)) }
-      .accessibilityIdentifier("import").disabled(!model.loaded || model.busy || readingClipboard)
-    }
-  }
-  // Every subscription with a link, from Home, beside Import; a pull does the same.
-  @ToolbarContentBuilder private var refreshAllToolbar: some ToolbarContent {
-    if model.subscriptions.contains(where: { !$0.local }) {
-      ToolbarItem(placement: .topBarTrailing) {
-        Button("Refresh all subscriptions", systemImage: "arrow.clockwise") { Task { await model.refreshAll() } }
-          .labelStyle(.iconOnly).appToolbarIcon().accessibilityIdentifier("refreshAllSubscriptions")
-          .disabled(!model.loaded || model.busy || model.refreshingAll)
-      }
-    }
-  }
   private func importText(_ text: String) { model.launch { try await model.importInput(text) } }
   private func importClipboard() {
     guard !readingClipboard else { return }
@@ -106,7 +85,60 @@ struct ContentView: View {
       importText(text)
     }
   }
-  @ToolbarContentBuilder private var brandToolbar: some ToolbarContent {
+}
+
+/// The user's accent and theme. A view of its own, as TabToolbar: a command can change the settings beside them, as a
+/// refresh does that removes one of recovery's servers.
+private struct AppAppearance: ViewModifier {
+  @Environment(IOSAppModel.self) private var model
+  func body(content: Content) -> some View {
+    content
+      .tint(appTint(model.preferences.accent))
+      .accentColor(appTint(model.preferences.accent))
+      .toggleStyle(AppSwitchToggleStyle(color: appFill(model.preferences.accent)))
+      .foregroundStyle(AppPalette.text)
+      .toolbarBackground(AppPalette.inset, for: .navigationBar, .tabBar)
+      .preferredColorScheme(model.preferences.theme == "system" ? nil : model.preferences.theme == "dark" ? .dark : .light)
+  }
+}
+
+/// The tabs' Import menu, and Home's refresh and brand. A view of its own, as StrictDirectWatch: every command turns
+/// `busy` on and off and reads the subscriptions again, also the app's own refresh in the background.
+private struct TabToolbar: ViewModifier {
+  @Environment(IOSAppModel.self) private var model
+  let actions: ImportActions
+  let readingClipboard: Bool
+  var home = false
+  func body(content: Content) -> some View {
+    content.toolbar {
+      if home { refreshAll }
+      importMenu
+      if home { brand }
+    }
+  }
+  @ToolbarContentBuilder private var importMenu: some ToolbarContent {
+    ToolbarItem(placement: .topBarTrailing) {
+      Menu {
+        Button("Enter subscription URL", systemImage: "link", action: actions.url)
+        Button("New server", systemImage: "plus", action: actions.server)
+        Button("Paste from clipboard", systemImage: "doc.on.clipboard", action: actions.paste)
+        Button("Open file", systemImage: "doc", action: actions.file)
+        Button("Scan QR code", systemImage: "qrcode.viewfinder", action: actions.scan)
+      } label: { HStack(spacing: 5) { Image(systemName: "square.and.arrow.down"); Text("Import") }.font(.subheadline.weight(.medium)) }
+      .accessibilityIdentifier("import").disabled(!model.loaded || model.busy || readingClipboard)
+    }
+  }
+  // Every subscription with a link, from Home, beside Import; a pull does the same.
+  @ToolbarContentBuilder private var refreshAll: some ToolbarContent {
+    if model.subscriptions.contains(where: { !$0.local }) {
+      ToolbarItem(placement: .topBarTrailing) {
+        Button("Refresh all subscriptions", systemImage: "arrow.clockwise") { Task { await model.refreshAll() } }
+          .labelStyle(.iconOnly).appToolbarIcon().accessibilityIdentifier("refreshAllSubscriptions")
+          .disabled(!model.loaded || model.busy || model.refreshingAll)
+      }
+    }
+  }
+  @ToolbarContentBuilder private var brand: some ToolbarContent {
     if #available(iOS 26.0, *) {
       ToolbarItem(placement: .topBarLeading) { ElarniBrand() }
         .sharedBackgroundVisibility(.hidden)

@@ -126,6 +126,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - iPhone: Disconnect ends the VPN also when Elarni cannot save its own record of the recovery attempts, as on a full
   disk; before, it showed an error and the VPN stayed on. A recovery retry goes on then, too, and Connection recovery no
   longer jumps back to its old setting.
+- iPhone: a server's configuration no longer closes by itself, losing your edits, while Elarni asks whether to discard them.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - iPhone, iPad, Mac: a UDP connection of the core, as of a call, a game or a QUIC server, now and then got no answers at all,
   because the system gave it a port that another app already used.
