@@ -12,7 +12,7 @@ import subprocess
 
 # Below Windows' default dynamic range, above the ports the Dart and Go tests pick; the others only where
 # an own dynamic range takes all of these.
-CANDIDATES = (range(32000, 49152), range(10000, 65536))
+CANDIDATES = (range(32000, 49152), range(1024, 65536))
 _given = set()
 
 

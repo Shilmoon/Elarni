@@ -23,7 +23,8 @@ class WindowsPorts(unittest.TestCase):
             windows_ports.lasting_port([range(1024, 65536)])
 
     def test_looks_further_when_an_own_dynamic_range_takes_the_usual_ports(self):
-        self.assertIn(windows_ports.lasting_port([range(32000, 65536), range(49152, 65536)]), range(10000, 32000))
+        for start in (32000, 10000):
+            self.assertIn(windows_ports.lasting_port([range(start, 65536), range(49152, 65536)]), range(1024, start))
 
     def test_skips_a_port_that_is_taken_for_tcp_or_udp(self):
         for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
