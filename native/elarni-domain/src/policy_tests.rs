@@ -9233,13 +9233,10 @@ mod pr09_policy_manifest_tests {
             dns_policy: None,
         };
         for bad_provider in [
-            "udp://192.0.2.1:+53",
-            "udp://[2001:db8::1]:+53",
             "h2c:///dns-query",
             "h2c:dns.example",
             "h2c://dns.example/%ZZ",
             "h2c://dns.example:+80/dns-query",
-            "quic:dns.example",
         ] {
             let err = compile_profile_v2(
                 json!({"outbounds": [vless.clone()], "dns": {"servers": [bad_provider]}}),
@@ -9261,14 +9258,18 @@ mod pr09_policy_manifest_tests {
             );
         }
 
-        // The core knows no quic:// resolver, so none is taken over, whatever follows the scheme.
-        for quic in [
+        // The core knows no such resolver, so none is taken over, whatever follows the scheme.
+        for unknown in [
             "quic://dns.example",
             "QUIC://192.0.2.1:853",
             "quic://dns.example/%ZZ",
+            "quic:dns.example",
+            "tls://192.0.2.1",
+            "udp://192.0.2.1:+53",
+            "udp://[2001:db8::1]:+53",
         ] {
             for others in [vec![], vec!["192.0.2.53"]] {
-                let servers: Vec<_> = std::iter::once(quic).chain(others.clone()).collect();
+                let servers: Vec<_> = std::iter::once(unknown).chain(others.clone()).collect();
                 let compiled = compile_profile_v2(
                     json!({"outbounds": [vless.clone()], "dns": {"servers": servers}}),
                     &valid_routes,
@@ -9288,7 +9289,7 @@ mod pr09_policy_manifest_tests {
                 } else {
                     others
                 };
-                assert_eq!(config["dns"]["servers"], json!(left), "{quic}");
+                assert_eq!(config["dns"]["servers"], json!(left), "{unknown}");
             }
         }
     }

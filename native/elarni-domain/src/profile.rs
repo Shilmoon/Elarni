@@ -858,7 +858,7 @@ pub(crate) fn own_rules(profile: &Value, reads_dns: bool) -> OwnRules {
         // The rest of its DNS is the tunnel's only where the compile takes it: with resolvers
         // of its own left, and not under the app's or a routing profile's.
         if key == "dns" && value.is_object() {
-            value = without_unusable_resolvers(&value);
+            value = with_usable_resolvers(&value);
             if !reads_dns
                 || value["servers"]
                     .as_array()
@@ -1156,30 +1156,89 @@ pub(crate) fn is_system_dns_address(address: &str) -> bool {
             .is_some_and(|(scheme, _)| scheme.to_ascii_lowercase().ends_with("+local"))
 }
 
-/// Whether [address] is DNS over QUIC through the tunnel, which the core cannot do: it knows only
-/// "quic+local://", and takes any other for the host name of a UDP resolver.
-fn is_quic_dns_address(address: &str) -> bool {
-    normalize_xray_dns_address(address)
-        .split_once("://")
-        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("quic"))
+/// The host and port of a UDP resolver written "udp://HOST[:PORT]" or "HOST[:PORT]".
+fn plain_dns_server(text: &str) -> Option<(&str, Option<u16>)> {
+    let text = match text.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("udp") => {
+            rest.strip_suffix('/').unwrap_or(rest)
+        }
+        _ => text,
+    };
+    if text.parse::<IpAddr>().is_ok() {
+        return Some((text, None));
+    }
+    let (host, port) = match text.strip_prefix('[') {
+        Some(rest) => {
+            let (host, port) = rest.split_once(']')?;
+            host.parse::<std::net::Ipv6Addr>().ok()?;
+            match port {
+                "" => (host, None),
+                port => (host, Some(port.strip_prefix(':')?)),
+            }
+        }
+        None => text
+            .split_once(':')
+            .map_or((text, None), |(host, port)| (host, Some(port))),
+    };
+    let port = match port {
+        Some(port) => Some(crate::compiler::parse_strict_decimal_port(port)?),
+        None => None,
+    };
+    let stops = |c: char| c.is_whitespace() || c.is_control() || "/?#@\\%:[]".contains(c);
+    (!host.is_empty() && (host.contains(':') || !host.contains(stops))).then_some((host, port))
 }
 
-/// A provider's DNS without the resolvers that the tunnel cannot take over.
-fn without_unusable_resolvers(dns: &Value) -> Value {
+/// One of a provider's DNS servers as the tunnel takes it over. The core takes any address without a
+/// scheme it knows for the host name of a UDP resolver, port and scheme included, or does not start with
+/// it: "udp://" and a port in the address are read here, and any other such address is left out.
+fn usable_resolver(server: &Value) -> Option<Value> {
+    let Some(address) = server.as_str().or_else(|| server["address"].as_str()) else {
+        return Some(server.clone());
+    };
+    let text = normalize_xray_dns_address(address);
+    let scheme = text.split_once(':').map_or("", |(scheme, _)| scheme);
+    if is_system_dns_address(address) {
+        return None;
+    }
+    if ["https", "h2c", "tcp"]
+        .iter()
+        .any(|known| scheme.eq_ignore_ascii_case(known))
+        || uses_fake_dns(&json!({"servers": [address]}))
+    {
+        return Some(server.clone());
+    }
+    let (host, port) = plain_dns_server(text)?;
+    if host == text {
+        return Some(server.clone());
+    }
+    // Without its port, such a name would be the system resolver or FakeDNS.
+    if is_system_dns_address(host) || uses_fake_dns(&json!({"servers": [host]})) {
+        return None;
+    }
+    if server.is_string() && port.is_none() {
+        return Some(json!(host));
+    }
+    let mut server = if server.is_string() {
+        json!({})
+    } else {
+        server.clone()
+    };
+    server["address"] = json!(host);
+    if let Some(port) = port {
+        server["port"] = json!(port);
+    }
+    Some(server)
+}
+
+/// A provider's DNS with the resolvers that the tunnel can take over.
+fn with_usable_resolvers(dns: &Value) -> Value {
     let mut dns = dns.clone();
     // Only the user's own routing profile asks the network's resolver first (System DNS).
     if let Some(dns) = dns.as_object_mut() {
         dns.remove("systemLookup");
     }
     if let Some(servers) = dns.get_mut("servers").and_then(Value::as_array_mut) {
-        servers.retain(|server| {
-            !server
-                .as_str()
-                .or_else(|| server["address"].as_str())
-                .is_some_and(|address| {
-                    is_system_dns_address(address) || is_quic_dns_address(address)
-                })
-        });
+        *servers = servers.iter().filter_map(usable_resolver).collect();
     }
     dns
 }
@@ -1726,7 +1785,7 @@ fn compile_tunnel_internal(
         let provider_servers_present = profile
             .get("dns")
             .filter(|value| !value.is_null())
-            .map(without_unusable_resolvers)
+            .map(with_usable_resolvers)
             .is_some_and(|dns| {
                 dns["servers"]
                     .as_array()
@@ -2024,7 +2083,7 @@ fn compile_tunnel_internal(
     let provider_dns = profile
         .get("dns")
         .filter(|value| !value.is_null())
-        .map(without_unusable_resolvers);
+        .map(with_usable_resolvers);
     let provider_dns = provider_dns.as_ref();
     // With no server left, Xray falls back to the system resolver too.
     let inherit_dns = inherit_dns_settings
