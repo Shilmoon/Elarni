@@ -127,6 +127,14 @@ class Core:
             raise AssertionError('Core survived its owner pipe closing')
 
 
+def tunnel_processes(supervisor):
+    """The supervisor and its worker."""
+    children={pid for task in Path(f'/proc/{supervisor}/task').iterdir() for pid in (task/'children').read_text().split()}
+    workers=[int(pid) for pid in children if b'--linux-worker' in Path(f'/proc/{pid}/cmdline').read_bytes()]
+    assert len(workers)==1,'Could not identify owned worker'
+    return [supervisor,*workers]
+
+
 def dns_packet(kind, name='fixture.elarni.test'):
     labels = b''.join(bytes([len(label)]) + label.encode() for label in name.split('.')) + b'\0'
     return struct.pack('!HHHHHH', 4123, 0x100, 1, 0, 0, 0) + labels + struct.pack('!HH', kind, 1)
@@ -522,7 +530,7 @@ def isolated_main(core, selected, protocol='vless'):
             owner = Core(core); owners.append(owner)
             current, routes = copy.deepcopy(config), copy.deepcopy(policy)
             if case == 'include-all': routes['includeAllNetworks'] = True
-            if case.startswith('block-'): routes['blockWithoutVPN'] = True
+            if case.startswith('block-') or case=='service-stop': routes['blockWithoutVPN'] = True
             if case == 'enforcement': routes['enforceRoutes'] = True
             if case == 'exclusions':
                 routes['includedRoutes'] = ['203.0.113.0/24', '2001:db8:77::/64']
@@ -914,11 +922,14 @@ def isolated_main(core, selected, protocol='vless'):
                 probe.close()
             if case == 'supervisor-death': os.kill(ready['helperPid'],signal.SIGKILL)
             elif case in ('worker-death', 'block-worker-death'):
-                children={pid for task in Path(f'/proc/{ready["helperPid"]}/task').iterdir() for pid in (task/'children').read_text().split()}
-                workers=[int(pid) for pid in children if b'--linux-worker' in Path(f'/proc/{pid}/cmdline').read_bytes()]
-                assert len(workers)==1,'Could not identify owned worker'
-                os.kill(workers[0],signal.SIGKILL)
+                os.kill(tunnel_processes(ready['helperPid'])[1],signal.SIGKILL)
             elif case in ('launcher-death', 'block-launcher-death'): owner.process.kill()
+            elif case == 'service-stop':
+                # A service manager signals the daemon, its core and their helpers at once: the daemon's stop, which
+                # lifts the kill switch, must still find them.
+                for pid in tunnel_processes(ready['helperPid'])+[owner.process.pid]: os.kill(pid,signal.SIGTERM)
+                time.sleep(.5)
+                owner.request('stopVPN',{'release':True}); owner.close()
             else: owner.close()
             worker_death = case in ('worker-death', 'block-worker-death')
             if worker_death:
@@ -985,7 +996,7 @@ def isolated_main(core, selected, protocol='vless'):
 if __name__ == '__main__':
     from check_report import record_check
     record_check(ROOT)
-    cases=['graceful','reconnect','dns-kept-socket','startup-cancel','include-all','enforcement','exclusions','per-app-path','per-app-name','per-app-folder','per-app-case','per-app-only-selected','per-app-only-other','per-app-only-kept','per-app-reload','switch','policy-fixed','policy-ipc','session-limits','physical-probes','worker-death','supervisor-death','launcher-death','block-worker-death','block-launcher-death']
+    cases=['graceful','reconnect','dns-kept-socket','startup-cancel','include-all','enforcement','exclusions','per-app-path','per-app-name','per-app-folder','per-app-case','per-app-only-selected','per-app-only-other','per-app-only-kept','per-app-reload','switch','policy-fixed','policy-ipc','session-limits','physical-probes','worker-death','supervisor-death','launcher-death','service-stop','block-worker-death','block-launcher-death']
     # A policy case needs a core built for it (docs/TESTING.md), so it runs only when named.
     ordinary=[case for case in cases if not case.startswith('policy-')]
     parser=argparse.ArgumentParser(description=__doc__)
