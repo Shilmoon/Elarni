@@ -622,22 +622,22 @@ fn apply_group_overrides(config: &mut Value, overrides: &BTreeMap<String, String
     }
 }
 
-fn group_map(config: &Value) -> BTreeMap<String, (String, Option<String>)> {
-    config
-        .get("elarniGroups")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|group| {
-            let name = group.get("name").and_then(Value::as_str)?.to_owned();
-            let kind = group.get("type").and_then(Value::as_str)?.to_owned();
-            let selected = group
-                .get("selected")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            Some((name, (kind, selected)))
-        })
-        .collect()
+/// The groups of a profile by name: their type and their choice.
+type Groups<'a> = BTreeMap<&'a str, (&'a str, Option<&'a str>)>;
+
+fn group_map(config: &Value) -> Groups<'_> {
+    let groups = config.get("elarniGroups").and_then(Value::as_array);
+    let groups = groups.into_iter().flatten().filter_map(|group| {
+        let text = |key: &str| group.get(key).and_then(Value::as_str);
+        Some((text("name")?, (text("type")?, text("selected"))))
+    });
+    groups.collect()
+}
+
+/// Makes `choice` that of the group; an automatic one keeps its own. Whether it had another.
+fn choose<'a>(groups: &mut Groups<'a>, name: &'a str, choice: &'a str) -> bool {
+    let (kind, selected) = groups.entry(name).or_insert(("select", None));
+    *kind == "select" && selected.replace(choice) != Some(choice)
 }
 
 /// Effective previous group state used to determine which groups were previously non-Direct.
@@ -647,45 +647,20 @@ fn group_map(config: &Value) -> BTreeMap<String, (String, Option<String>)> {
 /// destination (closing the loophole where a `DIRECT` default in `old.config` hid a non-Direct
 /// override, while preventing a previously rejected indirect override like `PROXY -> one` after
 /// `one` became `freedom` from fabricating prior consent to `DIRECT` on subsequent refreshes).
-fn previous_effective_groups(old: &PreviousNode) -> BTreeMap<String, (String, Option<String>)> {
+fn previous_effective_groups(old: &PreviousNode) -> Groups<'_> {
     let mut groups = group_map(&old.config);
-    for (name, choice) in &old.group_overrides {
-        if choice != "DIRECT" {
-            continue;
-        }
-        match groups.get_mut(name) {
-            Some((kind, selected)) if kind == "select" => {
-                *selected = Some(choice.clone());
-            }
-            Some(_) => {}
-            None => {
-                groups.insert(name.clone(), ("select".to_owned(), Some(choice.clone())));
-            }
-        }
+    let overrides = old.group_overrides.iter();
+    let (direct, others): (Vec<_>, Vec<_>) = overrides
+        .map(|(name, choice)| (name.as_str(), choice.as_str()))
+        .partition(|(_, choice)| *choice == "DIRECT");
+    for (name, choice) in direct {
+        choose(&mut groups, name, choice);
     }
-    let non_direct_overrides: Vec<(&String, &String)> = old
-        .group_overrides
-        .iter()
-        .filter(|(_, choice)| choice.as_str() != "DIRECT")
-        .collect();
-    for _pass in 0..non_direct_overrides.len() {
+    for _pass in 0..others.len() {
         let mut changed = false;
-        for &(name, choice) in &non_direct_overrides {
-            if target_resolves_to_direct_with_groups(&old.config, &groups, choice) {
-                continue;
-            }
-            match groups.get_mut(name) {
-                Some((kind, selected)) if kind == "select" => {
-                    if selected.as_deref() != Some(choice.as_str()) {
-                        *selected = Some(choice.clone());
-                        changed = true;
-                    }
-                }
-                Some(_) => {}
-                None => {
-                    groups.insert(name.clone(), ("select".to_owned(), Some(choice.clone())));
-                    changed = true;
-                }
+        for &(name, choice) in &others {
+            if !Destinations::with(&old.config, &groups).direct(choice) {
+                changed |= choose(&mut groups, name, choice);
             }
         }
         if !changed {
@@ -693,40 +668,6 @@ fn previous_effective_groups(old: &PreviousNode) -> BTreeMap<String, (String, Op
         }
     }
     groups
-}
-
-/// Whether `start_tag` transitively resolves (through `select` groups in `groups`) to a `freedom`
-/// (`DIRECT`) outbound. Automatic groups never contain `DIRECT`, so they return `false`.
-fn target_resolves_to_direct_with_groups(
-    config: &Value,
-    groups: &BTreeMap<String, (String, Option<String>)>,
-    start_tag: &str,
-) -> bool {
-    let mut current = start_tag;
-    let mut seen = BTreeSet::new();
-    while let Some((kind, selected)) = groups.get(current) {
-        if !seen.insert(current) {
-            return false;
-        }
-        if kind != "select" {
-            return false;
-        }
-        let Some(next) = selected.as_deref() else {
-            return false;
-        };
-        current = next;
-    }
-    if let Some(outbounds) = config.get("outbounds").and_then(Value::as_array)
-        && let Some(ob) = outbounds
-            .iter()
-            .find(|ob| ob.get("tag").and_then(Value::as_str) == Some(current))
-    {
-        return ob
-            .get("protocol")
-            .and_then(Value::as_str)
-            .is_some_and(|proto| proto.eq_ignore_ascii_case("freedom"));
-    }
-    current == "DIRECT"
 }
 
 fn target_resolves_to_direct(config: &Value, start_tag: &str) -> bool {
@@ -737,45 +678,38 @@ fn target_resolves_to_direct(config: &Value, start_tag: &str) -> bool {
 struct Destinations<'a> {
     /// The first outbound of each tag, by protocol.
     protocols: BTreeMap<&'a str, &'a str>,
-    /// Whether each group leads to `DIRECT` ([target_resolves_to_direct_with_groups]).
+    /// Whether each group leads to `DIRECT`. An automatic one never does.
     groups: BTreeMap<&'a str, bool>,
 }
 
 impl<'a> Destinations<'a> {
     fn of(config: &'a Value) -> Self {
-        let text = |value: &'a Value, key: &str| value.get(key).and_then(Value::as_str);
-        let list = |key: &str| {
-            config
-                .get(key)
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-        };
+        Self::with(config, &group_map(config))
+    }
+
+    /// Where they lead with other `groups`.
+    fn with(config: &'a Value, groups: &Groups<'a>) -> Self {
         let mut protocols = BTreeMap::new();
-        for outbound in list("outbounds") {
-            if let Some(tag) = text(outbound, "tag") {
-                let protocol = text(outbound, "protocol").unwrap_or_default();
+        let outbounds = config.get("outbounds").and_then(Value::as_array);
+        for outbound in outbounds.into_iter().flatten() {
+            let text = |key: &str| outbound.get(key).and_then(Value::as_str);
+            if let Some(tag) = text("tag") {
+                let protocol = text("protocol").unwrap_or_default();
                 protocols.entry(tag).or_insert(protocol);
             }
         }
-        let chosen: BTreeMap<&str, Option<&str>> = list("elarniGroups")
-            .filter_map(|group| {
-                let kind = text(group, "type")?;
-                let selected = text(group, "selected").filter(|_| kind == "select");
-                Some((text(group, "name")?, selected))
-            })
-            .collect();
         let mut found = Self {
             protocols,
             groups: BTreeMap::new(),
         };
-        for &name in chosen.keys() {
+        for &name in groups.keys() {
             let (mut path, mut next) = (BTreeSet::new(), Some(name));
             // A circle, or a group without a choice, leads nowhere.
             while let Some(tag) = next.filter(|tag| {
-                chosen.contains_key(tag) && !found.groups.contains_key(tag) && path.insert(*tag)
+                groups.contains_key(tag) && !found.groups.contains_key(tag) && path.insert(*tag)
             }) {
-                next = chosen[tag];
+                let (kind, selected) = groups[tag];
+                next = selected.filter(|_| kind == "select");
             }
             let direct = next.is_some_and(|tag| !path.contains(tag) && found.direct(tag));
             found
@@ -915,13 +849,10 @@ fn restore_group_overrides(
     // taking precedence over stale `old.config` selections). Any group whose prior effective
     // destination was non-Direct must NEVER silently resolve to `DIRECT` after refresh.
     let old_effective = previous_effective_groups(old);
-    let previously_non_direct: BTreeSet<String> = old_effective
-        .iter()
-        .filter_map(|(name, (kind, _))| {
-            let was_direct = kind == "select"
-                && target_resolves_to_direct_with_groups(&old.config, &old_effective, name);
-            (!was_direct).then(|| name.clone())
-        })
+    let old_to = Destinations::with(&old.config, &old_effective);
+    let previously_non_direct: BTreeSet<String> = (old_effective.into_keys())
+        .filter(|name| !old_to.direct(name))
+        .map(str::to_owned)
         .collect();
 
     let imported_defaults: BTreeMap<String, String> = imported
