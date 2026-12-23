@@ -537,7 +537,9 @@ or owns a tunnel through a privileged copy of itself.
   Test: `cmd/elarni-core/vpn_windows_test.go`.
 - `cmd/elarni-core/{dns_guard,dns_windows}.go`: WFP filters stop DNS and the protected routes from
   leaving outside the tunnel, with exemptions for loopback resolvers, the helper itself and other
-  VPNs' resolvers. The filters follow the current routes. An unelevated `staleVPNGuard` check lets a
+  VPNs' resolvers. The same holds for the encrypted DNS of Windows' DNS Client service, matched by its
+  service SID and let out only while System DNS asks it (`tunnelDNSGuard`, `system_dns_windows.go`).
+  The filters follow the current routes. An unelevated `staleVPNGuard` check lets a
   connect or the app's start clear the guard of a crashed helper. Test:
   `cmd/elarni-core/{dns_guard,dns_windows}_test.go`.
 - `cmd/elarni-core/vpn_windows.go`: the guard is installed from `tun.SetBeforeStart`, before

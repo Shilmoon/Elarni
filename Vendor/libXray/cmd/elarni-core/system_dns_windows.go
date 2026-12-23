@@ -30,11 +30,18 @@ import (
 // the physical network's servers and Windows' encrypted DNS settings, and DnsQueryRaw.
 
 // newWindowsSystemDNS is System DNS for a tunnel; protected are the routes the guard blocks every
-// connection to off the tunnel.
-func newWindowsSystemDNS(protected []netip.Prefix) *windowsSystemDNS {
+// connection to off the tunnel. guard lets Windows' own resolver out for each of its questions.
+func newWindowsSystemDNS(protected []netip.Prefix, guard *tunnelDNSGuard) *windowsSystemDNS {
 	return &windowsSystemDNS{
-		read:     func() windowsDNSFacts { return readWindowsDNSFacts(protected) },
-		native:   dnsQueryRaw,
+		read: func() windowsDNSFacts { return readWindowsDNSFacts(protected) },
+		native: func(ctx context.Context, query []byte, index uint32) ([]byte, error) {
+			done, err := guard.ask(index)
+			if err != nil {
+				return nil, err
+			}
+			defer done()
+			return dnsQueryRaw(ctx, query, index)
+		},
 		servers:  physicalServerResolver,
 		register: features_dns.SetSystemResolver,
 		now:      time.Now,

@@ -1291,7 +1291,10 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	}
 	// System DNS asks for the names the profile lists for it on the physical network, as long as
 	// the tunnel runs (windows_system_dns.go).
-	systemDNS := newWindowsSystemDNS(protected)
+	dnsGuard := &tunnelDNSGuard{install: protectDNS, open: openDNSClient}
+	// After the core's stop, before the caller releases the guard or keeps it.
+	defer dnsGuard.end()
+	systemDNS := newWindowsSystemDNS(protected, dnsGuard)
 	defer systemDNS.start()()
 	fallback := fallbackRoutes(tunnelRoutes, request.RoutePolicy != nil && request.RoutePolicy.BlockWithoutVPN)
 	// Taken before the routes are placed, so the app gets a warning about them with the tunnel's first lines.
@@ -1325,7 +1328,7 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	}
 	// Clear after StopXray closes the Wintun adapter so shutdown refreshes still exclude it by LUID.
 	defer setActiveTunnelLUID(0)
-	preStart := &preStartGuard{guard: guard, protected: protected, named: placement.named, protect: protectDNS}
+	preStart := &preStartGuard{guard: guard, protected: protected, named: placement.named, protect: dnsGuard.protect}
 	tun.SetBeforeStart(preStart.beforeStart)
 	// The caller lifts the DNS guard after this returns, so DNS stays blocked until
 	// the tunnel is gone. Clear the pre-start hook only after RunXrayFromJSON exits so
@@ -1397,12 +1400,12 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	var others *otherVPNWatch
 	if len(protected) == 0 {
 		others = newOtherVPNWatch(uint64(iface.InterfaceLUID), func(adapters []uint64) error {
-			return protectDNS(uint64(iface.InterfaceLUID), adapters, nil, placement.named)
+			return dnsGuard.protect(uint64(iface.InterfaceLUID), adapters, nil, placement.named)
 		})
 		others.start(time.Now())
 	}
 	if !guardInstalled {
-		if err := protectDNS(uint64(iface.InterfaceLUID), nil, protected, placement.named); err != nil {
+		if err := dnsGuard.protect(uint64(iface.InterfaceLUID), nil, protected, placement.named); err != nil {
 			return fail("dns", err)
 		}
 		// It also replaced any guard a lost tunnel kept.

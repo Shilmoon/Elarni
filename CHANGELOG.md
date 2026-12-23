@@ -61,6 +61,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Automatic server switching: when every server of a group stops answering, each new attempt also checks one backup that failed a check moments ago, so a recovered backup can take the traffic within the next few attempts.
 - Automatic server switching: when a server first refuses connections and then stops answering, calls and games that were still connecting to it move to the working server after about 3 seconds instead of 16.
 - Windows and Linux VPN with the Kill switch off: changing to another server (your pick, failover, the next server after a failed check, and the way back) keeps the tunnel up and starts the new server inside it, so no app traffic leaves outside the VPN during the change. With the Kill switch on, or when the tunnel cannot take the change, Elarni restarts the tunnel as before.
+- Windows VPN with the Kill switch off: when Windows is set to encrypt its DNS (DNS over HTTPS or TLS), its lookups no
+  longer go to that DNS server past the VPN. Windows may connect to it only while System DNS asks for a name you listed.
+  On such a network a name that does not exist now takes about 12 seconds to fail, as on any other.
 - A routing rule that asks for QUIC by protocol also matches a QUIC connection that carries on after an idle pause. Before, such a connection was recognised by its name only, so the rule passed it by.
 - Routing on Android: when a provider changes the address of a downloaded list, its rules keep working until the new list arrives. They were dropped at once.
 - Routing on Mac and iPhone: importing a routing profile again leaves it off if you had turned it off.

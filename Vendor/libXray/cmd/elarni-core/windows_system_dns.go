@@ -24,11 +24,13 @@ import (
 //     DnsQueryRaw over plaintext times out under the guard).
 //   - Otherwise Windows' own resolver, DnsQueryRaw pinned to P, which applies Windows' DoH and DoT
 //     settings and its name rules (NRPT) in the DNS Client service. A name under a name rule always
-//     goes this way: the rule, not P's servers, decides where Windows sends it.
+//     goes this way: the rule, not P's servers, decides where Windows sends it. The guard keeps the
+//     service's encrypted connections in the tunnel and lets them out only while such a question is
+//     asked (tunnelDNSGuard).
 //   - With protected routes (Block traffic without VPN, Include all networks, Enforce routes) the
 //     guard also blocks the DNS Client service's encrypted connections to them outside the tunnel,
-//     so an encrypted network whose servers all lie in them has no System DNS then; nothing is
-//     permitted through the guard for it.
+//     so an encrypted network whose servers all lie in them has no System DNS then; a question lets
+//     nothing out to them.
 //
 // A name System DNS does not answer goes on to the profile's name servers in the core: no other
 // resolver, and never P's servers in plaintext when Windows would have encrypted.
