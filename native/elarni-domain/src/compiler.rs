@@ -4233,8 +4233,8 @@ fn has_valid_percent_escapes(raw: &str) -> bool {
     true
 }
 
-/// Strictly validates a scheme-with-authority DNS URL (`https://`, `h2c://`, `quic://`) so Rust
-/// validation agrees with Go's RFC 3986 `net/url.Parse` used by Xray (`app/dns/nameserver.go`):
+/// Strictly validates a scheme-with-authority DNS URL (`https://`, `h2c://`) so Rust validation
+/// agrees with Go's RFC 3986 `net/url.Parse` used by Xray (`app/dns/nameserver.go`):
 /// requires an explicit `scheme://` authority with non-empty host, decimal-only non-zero port,
 /// no userinfo/fragment/backslashes, and valid `%HH` percent-escapes across the original string.
 fn parse_strict_url_dns_server(address: &str, expected_scheme: &str) -> Option<url::Url> {
@@ -4334,15 +4334,6 @@ fn valid_udp_dns_server(address: &str) -> Option<(IpAddr, u16)> {
     valid_ip_port_scheme_dns_server(address, "udp://")
 }
 
-fn valid_quic_dns_server(address: &str) -> Option<(String, u16)> {
-    let url = parse_strict_url_dns_server(address, "quic")?;
-    let host = url.host_str()?.trim_matches(['[', ']']);
-    if host.is_empty() {
-        return None;
-    }
-    Some((host.to_owned(), url.port().unwrap_or(853)))
-}
-
 /// Shared strict DNS resolver validator used identically across standalone
 /// compilation and inherited provider DNS validation (Plan §2.5 F6, PR 21).
 pub(crate) fn validate_dns_resolver_address(
@@ -4368,7 +4359,7 @@ pub(crate) fn validate_dns_resolver_address(
         if valid_h2c_dns_server(address).is_some() {
             return Ok(DnsServerTransport::TcpCapable);
         }
-        if valid_udp_dns_server(address).is_some() || valid_quic_dns_server(address).is_some() {
+        if valid_udp_dns_server(address).is_some() {
             return Ok(DnsServerTransport::UdpOnly);
         }
     }
@@ -5140,22 +5131,6 @@ where
                 push_transport(server_tag, true, false, port, None, Some(host));
                 for ip in dns_hosts_ips_for(host) {
                     push_transport(server_tag, true, false, port, Some(ip), None);
-                }
-            }
-        } else if let Some((host, quic_port)) = valid_quic_dns_server(addr) {
-            if host.parse::<IpAddr>().is_ok() {
-                push_transport(
-                    server_tag,
-                    !primary_is_http,
-                    true,
-                    quic_port,
-                    Some(&host),
-                    None,
-                );
-            } else {
-                push_transport(server_tag, false, true, quic_port, None, Some(&host));
-                for ip in dns_hosts_ips_for(&host) {
-                    push_transport(server_tag, false, true, quic_port, Some(ip), None);
                 }
             }
         } else {

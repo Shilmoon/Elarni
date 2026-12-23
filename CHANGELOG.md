@@ -93,6 +93,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - For contributors: `prepareConfig` and saving a routing policy no longer answer "internal panic contained" when a field has the wrong JSON type.
 - All platforms: a profile or subscription with very many nested groups, chained servers, WireGuard peers, rules or fixed addresses no longer freezes the import, the refresh or the connection for minutes, or fills the memory. A profile whose groups or rules expand past any usable size is refused at once.
 - DNS rules with wide ranges of query types take less memory.
+- All platforms: a DNS server over QUIC (`quic://`) in a subscription's own DNS is left out, as the core can't ask one through the tunnel. Lookups sent to it failed. When the subscription names no other server, Elarni's own DNS is used.
 
 ## 0.7.1 - 2026-12-16
 

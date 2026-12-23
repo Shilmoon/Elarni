@@ -9239,10 +9239,7 @@ mod pr09_policy_manifest_tests {
             "h2c:dns.example",
             "h2c://dns.example/%ZZ",
             "h2c://dns.example:+80/dns-query",
-            "quic:///dns-query",
             "quic:dns.example",
-            "quic://dns.example/%ZZ",
-            "quic://dns.example:+853",
         ] {
             let err = compile_profile_v2(
                 json!({"outbounds": [vless.clone()], "dns": {"servers": [bad_provider]}}),
@@ -9262,6 +9259,37 @@ mod pr09_policy_manifest_tests {
                 matches!(err, CompileError::InvalidDns),
                 "inherited provider DNS must reject {bad_provider} with InvalidDns, got {err:?}"
             );
+        }
+
+        // The core knows no quic:// resolver, so none is taken over, whatever follows the scheme.
+        for quic in [
+            "quic://dns.example",
+            "QUIC://192.0.2.1:853",
+            "quic://dns.example/%ZZ",
+        ] {
+            for others in [vec![], vec!["192.0.2.53"]] {
+                let servers: Vec<_> = std::iter::once(quic).chain(others.clone()).collect();
+                let compiled = compile_profile_v2(
+                    json!({"outbounds": [vless.clone()], "dns": {"servers": servers}}),
+                    &valid_routes,
+                    10890,
+                    PacketBackend::XrayTun,
+                    1500,
+                    &RuntimeOptions {
+                        profile_dns_mode: ProfileDnsMode::Inherit,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+                let config: serde_json::Value = serde_json::from_slice(&compiled.config).unwrap();
+                let left = if others.is_empty() {
+                    vec!["https://1.1.1.1/dns-query"]
+                } else {
+                    others
+                };
+                assert_eq!(config["dns"]["servers"], json!(left), "{quic}");
+            }
         }
     }
 
