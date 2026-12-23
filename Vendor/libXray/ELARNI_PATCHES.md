@@ -98,9 +98,12 @@ and a path that ends with `/` for the whole folder.
   exactly or are refused, and the bounded VLESS form of an XDNS server converts to a profile and
   back. Test: `share/link_finalmask_test.go`, `share/xdns_link_test.go`.
 - `share/validate_outbound.go`: servers and rules that provider JSON leaves null make a profile
-  invalid instead of crashing Xray's builders. A VLESS or Trojan server without encryption at a
-  public address, which Xray refuses, has an error of its own (`ErrUnencryptedServer`) so the app
-  can name the cause. Test: `cmd/elarni-core/main_test.go`, `invoke_test.go`.
+  invalid before Xray's builders read them (`hasNullEntry`): Go cannot always recover from a nil
+  dereference on Windows (golang/go#81238), so the recover is only the last resort. Test:
+  `share/client_compatibility_test.go`, `share/fuzz_test.go`. A VLESS or Trojan server without
+  encryption at a public address, which Xray refuses, has an error of its own
+  (`ErrUnencryptedServer`) so the app can name the cause. Test: `cmd/elarni-core/main_test.go`,
+  `invoke_test.go`.
 - `share/compose_server.go`: New server composes the share link of one server typed field by field,
   so it is stored and edited like an imported one. Advanced text is accepted only when importing it
   adds exactly one server with no subscription, routing directive or skipped line. The request is

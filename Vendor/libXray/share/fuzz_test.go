@@ -10,6 +10,7 @@ import (
 	"go/token"
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -21,6 +22,16 @@ import (
 
 // Provider-controlled text reaches these parsers. `go test` replays the seeds and
 // testdata/fuzz; `go test -run=^$ -fuzz=FuzzImportClientProfiles ./share/` mutates them.
+
+// A runtime error that buildOutbound recovers would crash the core on some Windows machines
+// (hasNullEntry), so every test and seed of this package fails on one.
+func init() {
+	builderPanicked = func(recovered any) {
+		if err, ok := recovered.(runtime.Error); ok {
+			panic(err)
+		}
+	}
+}
 
 // fixtureStrings collects the string literals in this package's tests that keep accepts,
 // so every corpus starts from the fixtures the unit tests use.

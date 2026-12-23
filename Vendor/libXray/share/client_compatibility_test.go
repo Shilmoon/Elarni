@@ -421,6 +421,50 @@ func TestOutboundsWithMissingServersAreRejectedWithoutPanicking(t *testing.T) {
 	}
 }
 
+// Every list of objects that an outbound's settings have in Xray, with a null in it. The panic hook in
+// fuzz_test.go fails a builder that dereferences one.
+func TestNullEntriesAreRefusedBeforeXrayBuildsThem(t *testing.T) {
+	lists := 0
+	for protocol, settings := range map[string]any{
+		"direct": conf.FreedomConfig{}, "freedom": conf.FreedomConfig{}, "blackhole": conf.BlackholeConfig{}, "loopback": conf.LoopbackConfig{},
+		"http": conf.HTTPClientConfig{}, "shadowsocks": conf.ShadowsocksClientConfig{}, "socks": conf.SocksClientConfig{},
+		"vless": conf.VLessOutboundConfig{}, "vmess": conf.VMessOutboundConfig{}, "trojan": conf.TrojanClientConfig{},
+		"hysteria": conf.HysteriaClientConfig{}, "tuic": conf.TUICClientConfig{}, "shadowquic": conf.ShadowQUICClientConfig{},
+		"dns": conf.DNSOutboundConfig{}, "wireguard": conf.WireGuardConfig{}, "amneziawg": conf.WireGuardConfig{},
+	} {
+		for _, field := range reflect.VisibleFields(reflect.TypeOf(settings)) {
+			if field.Type.Kind() != reflect.Slice || field.Type.Elem().Kind() != reflect.Pointer {
+				continue
+			}
+			lists++
+			name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+			// Alone, in capitals, and between lists of another type, which stop only their own decoding.
+			for _, fields := range []string{`"` + name + `":[null]`, `"` + strings.ToUpper(name) + `":[null]`,
+				`"unused":0,"` + name + `":[null]`, `"tag":[],"` + name + `":[null],"address":null`} {
+				if _, err := ImportClientProfiles(`{"protocol":"` + protocol + `","settings":{` + fields + `}}`); err == nil {
+					t.Errorf("%s: %s accepted", protocol, fields)
+				}
+			}
+		}
+	}
+	if lists < 13 {
+		t.Fatalf("found %d lists", lists)
+	}
+	for _, settings := range []string{`{"protocol":"vless","settings":{"servers":0,"rules":"","vnext":[null]}}`,
+		`{"protocol":"trojan","settings":{"servers":[null],"vnext":{},"noises":true}}`} {
+		if _, err := ImportClientProfiles(settings); err == nil {
+			t.Errorf("%s accepted", settings)
+		}
+	}
+	// A null that no builder reads stays harmless.
+	const server = `"address":"127.0.0.1","port":443,"id":"00000000-0000-4000-8000-000000000001","encryption":"none"`
+	for _, settings := range []string{`{` + server + `,"vnext":[null]}`, `{` + server + `,"rules":[null]}`} {
+		if _, err := ImportClientProfiles(`{"protocol":"vless","settings":` + settings + `}`); err != nil {
+			t.Errorf("%s: %v", settings, err)
+		}
+	}
+}
+
 func TestHTTPAndSOCKSCredentialsAndTLS(t *testing.T) {
 	for _, input := range []string{"socks://user:p%2Ba%3Ass@127.0.0.1:1080", "socks://" + base64.RawURLEncoding.EncodeToString([]byte("user:p+a:ss")) + "@127.0.0.1:1080",
 		"http://user:p%2Ba%3Ass@127.0.0.1:8080", "https://user:p%2Ba%3Ass@127.0.0.1:8443"} {
