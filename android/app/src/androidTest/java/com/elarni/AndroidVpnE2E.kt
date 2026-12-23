@@ -1515,6 +1515,7 @@ class AndroidVpnE2E {
                 runCatching { wifiOn() }
                 shell("pm enable --user 0 $google")
                 rule(false, emptyList())
+                awaitWiFiAlone()
                 WiFiRule.reports = setOf("process", "service")
                 // ActivityScenario tracks lifecycle by its MAIN/LAUNCHER launch Intent.
                 shell("am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n ${context.packageName}/com.elarni.MainActivity")
@@ -1582,6 +1583,7 @@ class AndroidVpnE2E {
                 // Later tests need Wi-Fi joined; the test's own failure, if any, stays the one reported.
                 runCatching { wifiOn() }
                 rule(false, emptyList())
+                awaitWiFiAlone()
             }
         }
     }
@@ -1735,6 +1737,7 @@ class AndroidVpnE2E {
             } finally {
                 shell("cmd statusbar collapse")
                 shell("cmd statusbar remove-tile $tile")
+                awaitWiFiAlone()
             }
         }
     }
