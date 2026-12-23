@@ -5132,14 +5132,12 @@ where
             push_transport(server_tag, !primary_is_http, true, port, Some(addr), None);
         } else if let Some(url) = valid_doh_dns_server(addr).or_else(|| valid_h2c_dns_server(addr))
         {
-            let scheme = url.scheme();
             let Some(raw_host) = url.host_str() else {
                 return Err(CompileError::InvalidDns);
             };
             let host = raw_host.trim_matches(['[', ']']);
-            let port =
-                url.port_or_known_default()
-                    .unwrap_or(if scheme == "https" { 443 } else { 80 });
+            // The core dials an h2c URL without a port on 443 as well.
+            let port = url.port_or_known_default().unwrap_or(443);
             if host.parse::<IpAddr>().is_ok() {
                 push_transport(server_tag, true, false, port, Some(host), None);
                 // IP-literal DoH also serves port-53 non-A/AAAA forwarding when selected.

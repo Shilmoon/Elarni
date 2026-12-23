@@ -98,6 +98,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - All platforms: a DNS server that a subscription writes as `udp://1.1.1.1` or `1.1.1.1:53` works. Lookups sent to the first failed, and with the second the connection did not start. A server with a scheme the core does not know, such as `tls://`, is left out like `quic://`.
 - Mac: when an update refuses one saved tunnel setting, such as an app rule written for Windows, only that setting returns to its default, and the saved ones are kept aside. All of them were lost before, the kill switch included.
 - All platforms: a DNS server or destination without a name ends that one request instead of the whole core.
+- All platforms: with server groups on, an `h2c://` DNS server of a profile whose address names no port is asked through the VPN, whatever the profile's own rules say. Elarni kept port 80 in the VPN, while the core asks on port 443.
 
 ## 0.7.1 - 2026-12-16
 
