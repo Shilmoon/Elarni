@@ -22,7 +22,7 @@ use crate::policy_manifest::{
     MAX_MANIFEST_GROUPS, MAX_MANIFEST_OWNERS, PRIMARY_FAILOVER_BALANCER, PolicyGroupLiveChoice,
     PolicyManifest, fold_key, folded_entry, has_duplicate_folded_keys, has_policy_prefix_fold,
 };
-use crate::profile::{outbound_dependencies_all, selector_matches};
+use crate::profile::{outbound_dependencies_all, selected_tags};
 use crate::routing_explain::{
     Lookup, ProfileLists, Target, check_target, network_rules_take, site_matches,
 };
@@ -1873,16 +1873,16 @@ fn resolve_target<'a>(
                 }
             };
             let fallback = balancer["fallbackTag"].as_str();
-            let mut picks: Vec<&str> = outbounds
-                .keys()
-                .copied()
-                .filter(|tag| {
-                    fallback == Some(*tag)
-                        || selectors
-                            .iter()
-                            .any(|selector| selector_matches(tag, selector))
-                })
-                .collect();
+            let mut picked = selected_tags(
+                |from| outbounds.range::<str, _>(from).map(|(tag, _)| *tag),
+                selectors,
+            );
+            picked.extend(
+                fallback
+                    .and_then(|tag| outbounds.get_key_value(tag))
+                    .map(|(tag, _)| *tag),
+            );
+            let mut picks: Vec<&str> = picked.into_iter().collect();
             // Without a fallback, a balancer that picks nothing leaves it to the first outbound
             // (app/router balancing.go, app/dispatcher default.go): one that selects none, one
             // that picks by observations, which there may not be (strategy_leastping.go,
@@ -2615,14 +2615,14 @@ fn base_routing_has_live_member(
     };
     let selectors = strings(&fb["selector"]).unwrap_or_default();
     let fallback = fb["fallbackTag"].as_str();
-    outbounds.keys().copied().any(|tag| {
-        !set_members.contains(tag)
-            && is_live_outbound_tag(outbounds, failed, tag)
-            && (fallback == Some(tag)
-                || selectors
-                    .iter()
-                    .any(|selector| selector_matches(tag, selector)))
-    })
+    let picked = selected_tags(
+        |from| outbounds.range::<str, _>(from).map(|(tag, _)| *tag),
+        selectors,
+    );
+    picked
+        .into_iter()
+        .chain(fallback)
+        .any(|tag| !set_members.contains(tag) && is_live_outbound_tag(outbounds, failed, tag))
 }
 
 /// The views of [config]: its routing and each live failover rule set's (rule_sets.rs), honoring

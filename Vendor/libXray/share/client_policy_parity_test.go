@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Embedded because check-android runs the test binary on a device, away from testdata/.
@@ -440,4 +441,17 @@ func TestExecutionBoundaryRejectsPostCompilationMutations(t *testing.T) {
 			})
 		}
 	})
+}
+
+// A 1 MB profile took 40 seconds to refuse when each selector was compared with each outbound.
+func TestLongObservatorySelectorListIsReadOnce(t *testing.T) {
+	const entries = 125_000
+	list := func(item string) string { return strings.TrimSuffix(strings.Repeat(item+",", entries), ",") }
+	for _, section := range []string{"observatory", "burstObservatory"} {
+		started := time.Now()
+		_, err := ImportClientProfiles(`{"outbounds":[` + list("{}") + `],"` + section + `":{"subjectSelector":[` + list(`"x"`) + `]}}`)
+		if elapsed := time.Since(started); err == nil || elapsed > 10*time.Second {
+			t.Errorf("%s: %v after %v", section, err, elapsed)
+		}
+	}
 }

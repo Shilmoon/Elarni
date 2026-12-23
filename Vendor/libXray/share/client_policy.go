@@ -866,15 +866,25 @@ func validateObservatorySection(section map[string]any, isBurst bool, outbounds 
 		proto, _ := foldedString(ob, "protocol")
 		refs = append(refs, outboundRef{tag: tag, protocol: strings.ToLower(proto)})
 	}
+	// Each different selector looks its outbounds up in tag order, so a long provider list costs no
+	// more than its own length and the tags' instead of one comparison per selector and outbound.
+	slices.SortFunc(refs, func(a, b outboundRef) int { return strings.Compare(a.tag, b.tag) })
 	matchedClient := false
+	seen := map[string]bool{}
 	for _, item := range selectors {
 		sel, ok := item.(string)
 		if !ok {
 			return fmt.Errorf("invalid observatory subjectSelector entry")
 		}
-		for _, ref := range refs {
+		if seen[sel] {
+			continue
+		}
+		seen[sel] = true
+		start, _ := slices.BinarySearchFunc(refs, strings.TrimPrefix(sel, "elarni-exact:"),
+			func(ref outboundRef, tag string) int { return strings.Compare(ref.tag, tag) })
+		for _, ref := range refs[start:] {
 			if !observatorySelectorMatches(ref.tag, sel) {
-				continue
+				break
 			}
 			if !clientProxyProtocols[ref.protocol] {
 				if strictWildcard || sel != "" {

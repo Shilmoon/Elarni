@@ -1,6 +1,7 @@
 //! Provider configurations retain their routing graph; Elarni owns local resources.
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::ops::Bound;
 use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
@@ -2004,6 +2005,8 @@ fn compile_tunnel_internal(
         .get_mut("balancers")
         .filter(|value| !value.is_null())
     {
+        // A short balancer may pick every server, so a small profile can expand past any reply.
+        let mut expanded_bytes = 0;
         for balancer in balancers.as_array_mut().ok_or(CompileError::InvalidRoute)? {
             let selectors = balancer["selector"]
                 .as_array()
@@ -2011,18 +2014,23 @@ fn compile_tunnel_internal(
             if emits_policy && selectors.iter().any(|selector| !selector.is_string()) {
                 return Err(CompileError::InvalidRoute);
             }
-            let members: Vec<&String> = tags
-                .iter()
-                .filter(|tag| {
-                    selectors.iter().any(|selector| {
-                        selector
-                            .as_str()
-                            .is_some_and(|selector| selector_matches(tag, selector))
-                    })
-                })
-                .collect();
+            let members = selected_tags(
+                |from| tags.range::<str, _>(from).map(String::as_str),
+                selectors.iter().filter_map(Value::as_str),
+            );
             if members.is_empty() {
                 return Err(CompileError::InvalidRoute);
+            }
+            expanded_bytes += members
+                .iter()
+                .map(|tag| r#""elarni-exact:""#.len() + tag.len())
+                .sum::<usize>();
+            if expanded_bytes > crate::ffi::MAX_RESPONSE_BYTES {
+                return Err(CompileError::PolicyBudgetExceeded {
+                    dimension: crate::policy_budget::BudgetDimension::FfiResponseBytes,
+                    actual: Some(expanded_bytes as u64),
+                    allowed: crate::ffi::MAX_RESPONSE_BYTES as u64,
+                });
             }
             balancer["selector"] = json!(
                 members
@@ -2281,13 +2289,13 @@ fn compile_tunnel_internal(
                     let fb_direct = bal["fallbackTag"]
                         .as_str()
                         .is_some_and(|fb| direct_tags.contains(fb));
-                    let sel_direct = bal["selector"].as_array().is_some_and(|sels| {
-                        sels.iter().filter_map(Value::as_str).any(|sel| {
-                            direct_tags
-                                .iter()
-                                .any(|direct_tag| selector_matches(direct_tag, sel))
-                        })
-                    });
+                    let sel_direct = !selected_tags(
+                        |from| direct_tags.range::<str, _>(from).map(String::as_str),
+                        json_array(&bal["selector"])
+                            .iter()
+                            .filter_map(Value::as_str),
+                    )
+                    .is_empty();
                     if fb_direct || sel_direct {
                         direct_balancers.insert(bal_tag.to_owned());
                     }
@@ -3055,12 +3063,12 @@ fn collect_outbound_dialer_targets(
 }
 
 fn selector_matches_any_tag(raw_selector: &Value, targets: &BTreeSet<&str>) -> bool {
-    let matches_str = |sel: &str| targets.iter().any(|tag| selector_matches(tag, sel));
-    match raw_selector {
-        Value::String(text) => text.split(',').any(matches_str),
-        Value::Array(items) => items.iter().filter_map(Value::as_str).any(matches_str),
-        _ => false,
-    }
+    let selectors: Vec<&str> = match raw_selector {
+        Value::String(text) => text.split(',').collect(),
+        Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+        _ => return false,
+    };
+    !selected_tags(|from| targets.range::<str, _>(from).copied(), selectors).is_empty()
 }
 
 /// Validates and gates provider-local `elarniGroups` DTOs in a decoded profile under the trusted
@@ -3559,13 +3567,14 @@ fn provider_default_target_uses_proxy(
                     bal["fallbackTag"]
                         .as_str()
                         .is_some_and(&outbound_uses_client)
-                        || bal["selector"].as_array().is_some_and(|sels| {
-                            sels.iter().filter_map(Value::as_str).any(|sel| {
-                                by_tag.keys().any(|tag| {
-                                    selector_matches(tag, sel) && outbound_uses_client(tag)
-                                })
-                            })
-                        })
+                        || selected_tags(
+                            |from| by_tag.range::<str, _>(from).map(|(tag, _)| *tag),
+                            json_array(&bal["selector"])
+                                .iter()
+                                .filter_map(Value::as_str),
+                        )
+                        .into_iter()
+                        .any(&outbound_uses_client)
                 });
         }
         return false;
@@ -4079,6 +4088,25 @@ pub(crate) fn selector_matches(tag: &str, selector: &str) -> bool {
         .map_or_else(|| tag.starts_with(selector), |exact| tag == exact)
 }
 
+/// The tags [selectors] pick ([selector_matches]); [from] gives the tags from one on, in order.
+/// Each different selector looks its tags up by range, so a long provider list costs no more than
+/// its own length and the tags' instead of one comparison per selector and tag.
+pub(crate) fn selected_tags<'t, 's, Tags: Iterator<Item = &'t str>>(
+    from: impl Fn((Bound<&'s str>, Bound<&'s str>)) -> Tags,
+    selectors: impl IntoIterator<Item = &'s str>,
+) -> BTreeSet<&'t str> {
+    let selectors: BTreeSet<&str> = selectors.into_iter().collect();
+    let mut picked = BTreeSet::new();
+    for selector in selectors {
+        let first = selector.strip_prefix("elarni-exact:").unwrap_or(selector);
+        picked.extend(
+            from((Bound::Included(first), Bound::Unbounded))
+                .take_while(|tag| selector_matches(tag, selector)),
+        );
+    }
+    picked
+}
+
 fn rename_owned_refs(value: &mut Value, prefix: &str) {
     match value {
         Value::Object(object) => {
@@ -4232,24 +4260,11 @@ pub(crate) fn provider_graph_has_client(
                 stack.push(fallback);
             }
             if let Some(selectors) = bal.get("selector").and_then(Value::as_array) {
-                for sel in selectors.iter().filter_map(Value::as_str) {
-                    if let Some(exact) = sel.strip_prefix("elarni-exact:") {
-                        if let Some((&tag, _)) = by_tag.get_key_value(exact)
-                            && visited.insert(tag)
-                        {
-                            stack.push(tag);
-                        }
-                    } else {
-                        for (&tag, _) in by_tag.range(sel..) {
-                            if !tag.starts_with(sel) {
-                                break;
-                            }
-                            if visited.insert(tag) {
-                                stack.push(tag);
-                            }
-                        }
-                    }
-                }
+                let picked = selected_tags(
+                    |from| by_tag.range::<str, _>(from).map(|(tag, _)| *tag),
+                    selectors.iter().filter_map(Value::as_str),
+                );
+                stack.extend(picked.into_iter().filter(|tag| visited.insert(tag)));
             }
         }
     }
@@ -7447,6 +7462,27 @@ fn parse_go_duration_ns(input: &str) -> Option<i64> {
     i64::try_from(total).ok()
 }
 
+/// The client outbounds an observatory's [selectors] pick from [outbounds] (a tag, and whether it
+/// is a client's), or none when a selector other than the empty one picks something else.
+fn observed_clients<'t>(
+    selectors: &[&str],
+    outbounds: impl Iterator<Item = (&'t str, bool)>,
+) -> Option<BTreeSet<&'t str>> {
+    let (mut clients, mut others) = (BTreeSet::new(), BTreeSet::new());
+    for (tag, client) in outbounds {
+        if client { &mut clients } else { &mut others }.insert(tag);
+    }
+    let named = selectors.iter().copied().filter(|s| !s.is_empty());
+    selected_tags(|from| others.range::<str, _>(from).copied(), named)
+        .is_empty()
+        .then(|| {
+            selected_tags(
+                |from| clients.range::<str, _>(from).copied(),
+                selectors.iter().copied(),
+            )
+        })
+}
+
 pub(crate) fn validate_and_rewrite_observatory(
     owned: &mut Value,
     tags: &BTreeSet<String>,
@@ -7547,23 +7583,19 @@ pub(crate) fn validate_and_rewrite_observatory(
             }
         }
         if let Some(selectors) = obj.get("subjectSelector").filter(|v| !v.is_null()) {
-            let selectors = selectors.as_array().ok_or(CompileError::InvalidRoute)?;
-            let mut matched = BTreeSet::new();
-            for selector in selectors {
-                let selector = selector.as_str().ok_or(CompileError::InvalidRoute)?;
-                for (tag, protocol) in &protocol_by_tag {
-                    if !selector_matches(tag, selector) {
-                        continue;
-                    }
-                    if !is_client_protocol(protocol) {
-                        if !selector.is_empty() {
-                            return Err(CompileError::InvalidRoute);
-                        }
-                        continue;
-                    }
-                    matched.insert(tag.clone());
-                }
-            }
+            let selectors = selectors
+                .as_array()
+                .ok_or(CompileError::InvalidRoute)?
+                .iter()
+                .map(|selector| selector.as_str().ok_or(CompileError::InvalidRoute))
+                .collect::<Result<Vec<_>, _>>()?;
+            let matched = observed_clients(
+                &selectors,
+                protocol_by_tag
+                    .iter()
+                    .map(|(tag, protocol)| (tag.as_str(), is_client_protocol(protocol))),
+            )
+            .ok_or(CompileError::InvalidRoute)?;
             if !selectors.is_empty() && matched.is_empty() {
                 return Err(CompileError::InvalidRoute);
             }
@@ -7669,7 +7701,12 @@ fn validate_observatory_as_go(
     let Some(selectors) = get(section, "subjectselector") else {
         return Ok(());
     };
-    let selectors = selectors.as_array().ok_or(INVALID)?;
+    let selectors = selectors
+        .as_array()
+        .ok_or(INVALID)?
+        .iter()
+        .map(|selector| selector.as_str().ok_or(INVALID))
+        .collect::<Result<Vec<_>, _>>()?;
     let refs: Vec<(&str, String)> = (outbounds.into_iter().flatten())
         .filter_map(Value::as_object)
         .map(|outbound| {
@@ -7679,23 +7716,11 @@ fn validate_observatory_as_go(
             )
         })
         .collect();
-    let mut matched = false;
-    for selector in selectors {
-        let selector = selector.as_str().ok_or(INVALID)?;
-        for (tag, protocol) in &refs {
-            if !selector_matches(tag, selector) {
-                continue;
-            }
-            if !is_client_protocol(protocol) {
-                if !selector.is_empty() {
-                    return Err(INVALID);
-                }
-                continue;
-            }
-            matched = true;
-        }
-    }
-    if !selectors.is_empty() && !refs.is_empty() && !matched {
+    let clients = refs
+        .iter()
+        .map(|(tag, protocol)| (*tag, is_client_protocol(protocol)));
+    let matched = observed_clients(&selectors, clients).ok_or(INVALID)?;
+    if !selectors.is_empty() && !refs.is_empty() && matched.is_empty() {
         return Err(INVALID);
     }
     Ok(())
@@ -7782,6 +7807,13 @@ fn effective_dns_proxy_with_imported(
         let fallback = balancer["fallbackTag"]
             .as_str()
             .filter(|tag| !tag.is_empty());
+        let tags: BTreeSet<&str> = (outbounds.iter())
+            .filter_map(|outbound| outbound["tag"].as_str())
+            .collect();
+        let picked = selected_tags(
+            |from| tags.range::<str, _>(from).copied(),
+            selectors.iter().filter_map(Value::as_str),
+        );
         let mut has_client = false;
         let mut has_non_http = false;
         for outbound in outbounds {
@@ -7794,12 +7826,7 @@ fn effective_dns_proxy_with_imported(
             if !is_client_protocol(protocol) {
                 continue;
             }
-            let selected = fallback == Some(tag)
-                || selectors
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|sel| selector_matches(tag, sel));
-            if selected {
+            if fallback == Some(tag) || picked.contains(tag) {
                 has_client = true;
                 if protocol != "http" {
                     has_non_http = true;

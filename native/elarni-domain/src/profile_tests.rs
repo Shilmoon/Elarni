@@ -14898,3 +14898,88 @@ mod endpoint_ownership_readiness_tests {
         }
     }
 }
+
+/// 1000 servers and a blackhole, with [extra] sections.
+fn many_servers(extra: Value) -> Value {
+    let mut outbounds: Vec<Value> = (0..1000)
+        .map(|index| {
+            json!({
+                "tag": format!("a{index}"), "protocol": "trojan",
+                "settings": {"address": "a.example", "port": 443, "password": "x"},
+                "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {"serverName": "a.example"}}
+            })
+        })
+        .collect();
+    outbounds.push(json!({"tag": "block", "protocol": "blackhole"}));
+    let mut profile = extra;
+    profile["outbounds"] = json!(outbounds);
+    profile
+}
+
+fn profile_request(profile: &Value) -> Value {
+    json!({"profile": profile, "socksPort": 10890, "packetBackend": "xrayTun", "tunMtu": 1500, "runtime": {}})
+}
+
+/// A 300 KB list of selectors took seconds, and one as long as an import may be took minutes, when
+/// each selector was compared with each server.
+#[test]
+fn long_selector_lists_are_read_once() {
+    let selectors = |last: &str| {
+        let mut list = vec!["x"; 200_000];
+        list.push(last);
+        json!(list)
+    };
+    let profile = many_servers(json!({
+        "observatory": {"subjectSelector": selectors("a")},
+        "routing": {
+            "rules": [{"network": "tcp,udp", "balancerTag": "b"}],
+            "balancers": [{"tag": "b", "selector": selectors("elarni-exact:a7")}]
+        }
+    }));
+    let started = crate::test_support::WorkClock::start();
+    let (status, reply) = crate::test_support::ffi("compileProfile", profile_request(&profile));
+    assert_eq!(status, crate::ffi::ELARNI_STATUS_OK, "{reply}");
+    let config: Value = serde_json::from_str(reply["configUtf8"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        config["observatory"]["subjectSelector"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1000
+    );
+    assert_eq!(
+        config["routing"]["balancers"][0]["selector"],
+        json!(["elarni-exact:a7"])
+    );
+    let (status, reply) = crate::test_support::ffi("directSources", profile_request(&profile));
+    assert_eq!(status, crate::ffi::ELARNI_STATUS_OK, "{reply}");
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}
+
+/// Each short balancer picks all 1000 servers: 150 KB expand to over 60 MB, which no reply holds.
+#[test]
+fn balancers_that_expand_past_a_reply_are_refused_early() {
+    let balancers: Vec<Value> = (0..4000)
+        .map(|index| json!({"tag": format!("b{index}"), "selector": ["a"]}))
+        .collect();
+    let profile = many_servers(json!({
+        "routing": {"rules": [{"network": "tcp,udp", "balancerTag": "b0"}], "balancers": balancers}
+    }));
+    let allowed = crate::ffi::MAX_RESPONSE_BYTES as u64;
+    let refused = compile_with(profile.clone(), None, &RuntimeOptions::default()).err();
+    assert!(
+        matches!(
+            refused,
+            Some(CompileError::PolicyBudgetExceeded {
+                dimension: crate::policy_budget::BudgetDimension::FfiResponseBytes,
+                actual: Some(actual),
+                allowed: limit,
+            }) if limit == allowed && actual > allowed && actual < allowed + 100_000
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        crate::test_support::ffi("compileProfile", profile_request(&profile)),
+        (crate::ffi::ELARNI_STATUS_RESPONSE_TOO_LARGE, Value::Null)
+    );
+}

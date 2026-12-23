@@ -62,6 +62,13 @@ fn invalid_routing(error: impl std::fmt::Display) -> Refused {
 /// A compile failure: a chained per-app target has its own status, so the apps can say what to
 /// change.
 fn compile_refused(error: CompileError) -> Refused {
+    if let CompileError::PolicyBudgetExceeded {
+        dimension: crate::policy_budget::BudgetDimension::FfiResponseBytes,
+        ..
+    } = error
+    {
+        return (ELARNI_STATUS_RESPONSE_TOO_LARGE, Value::Null);
+    }
     let status = if error == CompileError::PerAppTargetChained {
         ELARNI_STATUS_PER_APP_TARGET_CHAINED
     } else {
