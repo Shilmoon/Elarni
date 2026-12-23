@@ -89,6 +89,15 @@ std::string Utf8FromUtf16(const wchar_t* utf16_string) {
 
 static constexpr wchar_t kHiddenFlag[] = L" --hidden";
 
+std::wstring LongPath(const std::wstring& path) {
+  if (path.find(L'~') == std::wstring::npos) return path;
+  std::wstring longer(32768, L'\0');
+  const DWORD size = GetLongPathNameW(path.c_str(), longer.data(), static_cast<DWORD>(longer.size()));
+  if (size == 0 || size >= longer.size()) return path;
+  longer.resize(size);
+  return longer;
+}
+
 std::wstring LaunchCommand(const std::wstring& app, bool hidden) {
   return L"\"" + app + L"\"" + (hidden ? kHiddenFlag : L"");
 }

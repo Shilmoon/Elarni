@@ -20,6 +20,11 @@ std::vector<std::string> GetCommandLineArguments();
 // write leaves the previous file whole. Returns false on failure.
 bool SaveReplacing(const std::wstring& target, const std::string& content);
 
+// A program's path with each short 8.3 name in it (C:\PROGRA~1\...) replaced by the long one:
+// Windows names a program by the path that started it. A path without "~", or one that cannot be
+// resolved, is returned as it is.
+std::wstring LongPath(const std::wstring& path);
+
 // The Run-key command that starts app at login: "<app>", or "<app>" --hidden, which
 // starts it hidden in the tray.
 std::wstring LaunchCommand(const std::wstring& app, bool hidden);

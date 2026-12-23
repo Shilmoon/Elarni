@@ -61,6 +61,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Automatic server switching: when every server of a group stops answering, each new attempt also checks one backup that failed a check moments ago, so a recovered backup can take the traffic within the next few attempts.
 - Automatic server switching: when a server first refuses connections and then stops answering, calls and games that were still connecting to it move to the working server after about 3 seconds instead of 16.
 - Windows and Linux VPN with the Kill switch off: changing to another server (your pick, failover, the next server after a failed check, and the way back) keeps the tunnel up and starts the new server inside it, so no app traffic leaves outside the VPN during the change. With the Kill switch on, or when the tunnel cannot take the change, Elarni restarts the tunnel as before.
+- Windows: a program started through a short path (`C:\PROGRA~1\...`), as some shortcuts and older programs start others, is
+  recognised by its real path. Before, an app rule saved by that path missed it, and its connections were routed as those of
+  an unlisted app. Elarni started that way now also finds its open window, its updates and its start-at-login setting.
 - A routing rule that asks for QUIC by protocol also matches a QUIC connection that carries on after an idle pause. Before, such a connection was recognised by its name only, so the rule passed it by.
 - Routing on Android: when a provider changes the address of a downloaded list, its rules keep working until the new list arrives. They were dropped at once.
 - Routing on Mac and iPhone: importing a routing profile again leaves it off if you had turned it off.

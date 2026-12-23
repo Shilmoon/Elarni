@@ -8,8 +8,14 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // A VPN adapter or IPv6 address can appear while the previous snapshot is fresh.
@@ -156,4 +162,90 @@ func TestNSIFindsTheOwnerOfATCPConnection(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Windows reports a program under the path that started it, and its short 8.3 path (PROGRA~1)
+// starts it as well as the long one. Rules hold the long path, so a program is named by that.
+func TestWindowsNamesAProgramStartedThroughItsShortPathByTheLongOne(t *testing.T) {
+	if address := os.Getenv("ELARNI_SHORT_PATH_DIALS"); address != "" {
+		conn, err := Dial("tcp", address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		_, _ = io.Copy(io.Discard, conn) // until the test closes its end
+		return
+	}
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if program, err = filepath.EvalSymlinks(program); err != nil { // its long path
+		t.Fatal(err)
+	}
+	short := shortPath(t, program)
+	if LongPath(short) != program {
+		t.Fatalf("the long path of %s is %s, want %s", short, LongPath(short), program)
+	}
+	listener, err := Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command(short, "-test.run=^TestWindowsNamesAProgramStartedThroughItsShortPathByTheLongOne$")
+	command.Env = append(os.Environ(), "ELARNI_SHORT_PATH_DIALS="+listener.Addr().String())
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = command.Wait() }()
+	defer listener.Close() // ends every connection that was not accepted
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	want := filepath.ToSlash(program)
+	wantName := strings.TrimSuffix(filepath.Base(program), ".exe")
+	source, target := conn.RemoteAddr().(*TCPAddr), conn.LocalAddr().(*TCPAddr)
+	// Its process ID is not compared: an antivirus may start a new program a second time, to inspect
+	// it, and that one connects first.
+	_, name, path, err := FindProcess("tcp", source.IP.String(), uint16(source.Port), target.IP.String(), uint16(target.Port))
+	if err != nil || path != want || name != wantName {
+		t.Errorf("the connection's program is %q %q, %v; want %q", name, path, err, want)
+	}
+	processes, err := ListProcesses()
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := slices.IndexFunc(processes, func(process Process) bool { return process.PID == command.Process.Pid })
+	if index < 0 || processes[index].Path != want {
+		t.Errorf("the running program is not listed as %q", want)
+	}
+}
+
+// A path without a short name, or one that is gone, is returned as it is.
+func TestLongPathKeepsAPathItCannotResolve(t *testing.T) {
+	for _, path := range []string{`C:\Windows\explorer.exe`, `C:\no such folder\GONE~1.EXE`, ":System", ""} {
+		if got := LongPath(path); got != path {
+			t.Errorf("the long path of %q is %q", path, got)
+		}
+	}
+}
+
+func shortPath(t *testing.T, path string) string {
+	t.Helper()
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buffer := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetShortPathName(name, &buffer[0], uint32(len(buffer)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	short := windows.UTF16ToString(buffer[:n])
+	if !strings.Contains(short, "~") {
+		t.Skipf("this volume makes no short names: %s", short)
+	}
+	return short
 }

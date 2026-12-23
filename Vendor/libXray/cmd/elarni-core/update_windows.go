@@ -16,6 +16,7 @@ import (
 
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/update"
+	xnet "github.com/xtls/xray-core/common/net"
 	"golang.org/x/sys/windows"
 )
 
@@ -59,6 +60,12 @@ func installedHelper() string {
 	return filepath.Join(directory, "elarni-core.exe")
 }
 
+// runsFrom reports a program that lies in the folder directory, whose path is a long one, also when
+// the program was started through its short 8.3 path.
+func runsFrom(program, directory string) bool {
+	return strings.EqualFold(filepath.Dir(xnet.LongPath(program)), directory)
+}
+
 // updateInstall reports an MSI install, and whether its update needs no consent prompt.
 // A portable folder is its user's to replace.
 func updateInstall() (update.Kind, bool) {
@@ -67,7 +74,7 @@ func updateInstall() (update.Kind, bool) {
 		return "", false
 	}
 	directory, err := windowsInstallDirectory()
-	if err != nil || !strings.EqualFold(filepath.Dir(executable), directory) || installedHelper() == "" {
+	if err != nil || !runsFrom(executable, directory) || installedHelper() == "" {
 		return "", false
 	}
 	enabled, _ := vpnServiceStatus().(map[string]any)["enabled"].(bool)

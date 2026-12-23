@@ -157,3 +157,34 @@ func TestInstallStagedUpdateRejectsZeroCaller(t *testing.T) {
 		t.Fatalf("installStagedUpdate with caller=0 returned %v, want update_invalid", err)
 	}
 }
+
+// An app started through its short 8.3 path (C:\PROGRA~1\Elarni) is still the installed one, and
+// a copy anywhere else is not.
+func TestRunsFromKnowsAProgramByItsShortPath(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	install, other := filepath.Join(base, "Elarni Install Folder"), filepath.Join(base, "Elarni Install Copy")
+	for _, folder := range []string{install, other} {
+		if err := os.Mkdir(folder, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(folder, "elarni-core.exe"), []byte("MZ"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, test := range []struct {
+		program string
+		want    bool
+	}{
+		{filepath.Join(install, "elarni-core.exe"), true},
+		{shortPath(t, filepath.Join(install, "elarni-core.exe")), true},
+		{filepath.Join(other, "elarni-core.exe"), false},
+		{shortPath(t, filepath.Join(other, "elarni-core.exe")), false},
+	} {
+		if got := runsFrom(test.program, install); got != test.want {
+			t.Errorf("%s runs from %s: %v, want %v", test.program, install, got, test.want)
+		}
+	}
+}

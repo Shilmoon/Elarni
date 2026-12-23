@@ -71,7 +71,7 @@ std::wstring AppPath() {
   const DWORD size = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
   if (size == 0 || size >= path.size()) return {};
   path.resize(size);
-  return path;
+  return LongPath(path);
 }
 
 bool RegistryText(const std::wstring& path, const wchar_t* name, const std::wstring& value) {

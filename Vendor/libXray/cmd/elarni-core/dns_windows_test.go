@@ -710,9 +710,10 @@ func TestWFPFilterAddAndEnforcementWithALEUserID(t *testing.T) {
 		t.Fatal(err)
 	}
 	exePtr, _ := windows.UTF16PtrFromString(executable)
-	var appID *wfpBlob
-	if code, _, _ := wfpAppID.Call(uintptr(unsafe.Pointer(exePtr)), uintptr(unsafe.Pointer(&appID))); code != 0 {
-		t.Fatalf("FwpmGetAppIdFromFileName0 failed: %v", syscall.Errno(code))
+	// The guard's own identity of a program: this one may run from a short 8.3 path (hosted CI).
+	appID, err := programAppID(executable)
+	if err != nil {
+		t.Fatal(err)
 	}
 	defer wfpFree.Call(uintptr(unsafe.Pointer(&appID)))
 
@@ -828,6 +829,41 @@ func TestWFPFilterAddAndEnforcementWithALEUserID(t *testing.T) {
 	}
 	if exitCode != 2 {
 		t.Fatalf("unelevated restricted copy of the helper was NOT blocked by WFP (exit=%d, want 2)", exitCode)
+	}
+}
+
+// WFP knows a program by its long path, whichever started it, so a permit for a short path must hold
+// the long one's identity, and still no other program's.
+func TestProgramAppIDOfAShortPathIsTheLongPaths(t *testing.T) {
+	folder, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder = filepath.Join(folder, "Folder With A Long Name")
+	if err := os.Mkdir(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	identity := func(path string) string {
+		t.Helper()
+		id, err := programAppID(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wfpFree.Call(uintptr(unsafe.Pointer(&id)))
+		return string(unsafe.Slice(id.Data, id.Size))
+	}
+	// Two programs whose short names differ in the number only.
+	programs := []string{filepath.Join(folder, "program with a long name.exe"), filepath.Join(folder, "program with another name.exe")}
+	for _, program := range programs {
+		if err := os.WriteFile(program, []byte("MZ"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, program := range programs {
+		short := shortPath(t, program)
+		if got := identity(short); got != identity(program) || got == identity(programs[1-i]) {
+			t.Errorf("the identity of %s is not that of %s alone", short, program)
+		}
 	}
 }
 

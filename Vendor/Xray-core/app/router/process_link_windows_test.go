@@ -5,6 +5,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 // Scoop installs each app in a version's folder and links apps\<app>\current to it with a
@@ -69,6 +71,54 @@ func TestRulesThroughAJunctionMatchTheProgramItLeadsTo(t *testing.T) {
 	}
 	if real := RuleLinkTarget(filepath.Join(dangling, "bin", "git.exe")); real != "" {
 		t.Errorf("a junction to nothing leads to %q", real)
+	}
+}
+
+// Rules saved by a program's short 8.3 path, as Windows reports one that was started through it, and
+// by its long path match the program, which the core names by its long path. A program whose short
+// name differs in the number only is another one.
+func TestRulesByAShortPathMatchTheProgram(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder := filepath.Join(root, "Folder With A Long Name")
+	if err := os.Mkdir(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	program, other := filepath.Join(folder, "program with a long name.exe"), filepath.Join(folder, "program with another name.exe")
+	for _, path := range []string{program, other} {
+		if err := os.WriteFile(path, []byte("MZ"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	short := func(path string) string {
+		t.Helper()
+		name, err := windows.UTF16PtrFromString(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buffer := make([]uint16, windows.MAX_LONG_PATH)
+		n, err := windows.GetShortPathName(name, &buffer[0], uint32(len(buffer)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return windows.UTF16ToString(buffer[:n])
+	}
+	reported := filepath.ToSlash(program)
+	for rule, want := range map[string]bool{
+		program:                        true,
+		short(program):                 true,
+		"exact:" + short(program):      true,
+		"children:" + short(program):   true,
+		short(folder) + `\`:            true,
+		"exact:" + short(folder) + `\`: true,
+		short(other):                   false,
+		"exact:" + short(other):        false,
+	} {
+		if got := NewProcessNameMatcher([]string{rule}).MatchesProcess(77, "program with a long name", reported); got != want {
+			t.Errorf("rule %q matched %q: %v, want %v", rule, reported, got, want)
+		}
 	}
 }
 

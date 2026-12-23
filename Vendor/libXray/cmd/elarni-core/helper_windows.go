@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"unsafe"
 
+	xnet "github.com/xtls/xray-core/common/net"
 	"golang.org/x/sys/windows"
 )
 
@@ -266,7 +267,7 @@ func uninstallWindowsHelper() error {
 	}
 	// The app goes first: it would answer its helper's end with a reconnect.
 	if executable, err := currentProcessImagePath(0); err == nil {
-		stopApp(filepath.Dir(executable))
+		stopApp(filepath.Dir(xnet.LongPath(executable)))
 	}
 	// The service runs from root; deleted first, it no longer holds the folder.
 	return errors.Join(removeVPNService(), uninstallHelper(root, func() error { return clearStaleGuard(releaseGuard) }))
@@ -302,7 +303,8 @@ func stopApp(directory string) {
 	})
 }
 
-// stopProcesses ends every other process whose image path matches.
+// stopProcesses ends every other process whose image path matches. match gets the long path, also
+// of a program started through its short 8.3 one (C:\PROGRA~1\...), as Windows then reports it.
 func stopProcesses(match func(image string) bool) {
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
@@ -321,7 +323,7 @@ func stopProcesses(match func(image string) bool) {
 		}
 		length := uint32(len(image))
 		if windows.QueryFullProcessImageName(process, 0, &image[0], &length) == nil {
-			if match(windows.UTF16ToString(image[:length])) {
+			if match(xnet.LongPath(windows.UTF16ToString(image[:length]))) {
 				windows.TerminateProcess(process, 1)
 				windows.WaitForSingleObject(process, 5000)
 			}

@@ -528,6 +528,7 @@ or owns a tunnel through a privileged copy of itself.
   administrators and SYSTEM may change its folder. Test: `cmd/elarni-core/helper_windows_test.go`.
 - `cmd/elarni-core/{vpn_windows,helper_windows}.go`: `--uninstall-helper`, which the MSI runs on
   uninstall, stops running helper copies, clears a stale DNS guard and deletes the helper folder.
+  Copies and apps started through a short 8.3 path are found by their long one.
   Test: `cmd/elarni-core/helper_windows_test.go`.
 - `cmd/elarni-core/vpn_windows.go`: the elevated process that owns the tunnel checks each request
   again. The adapter's name and GUID are fixed for each Windows session: Windows keeps a network
@@ -538,7 +539,8 @@ or owns a tunnel through a privileged copy of itself.
 - `cmd/elarni-core/{dns_guard,dns_windows}.go`: WFP filters stop DNS and the protected routes from
   leaving outside the tunnel, with exemptions for loopback resolvers, the helper itself and other
   VPNs' resolvers. The filters follow the current routes. An unelevated `staleVPNGuard` check lets a
-  connect or the app's start clear the guard of a crashed helper. Test:
+  connect or the app's start clear the guard of a crashed helper. The permits for the core and its
+  ShadowQUIC client hold their long paths, by which WFP knows a program however it was started. Test:
   `cmd/elarni-core/{dns_guard,dns_windows}_test.go`.
 - `cmd/elarni-core/vpn_windows.go`: the guard is installed from `tun.SetBeforeStart`, before
   Wintun's routes, the DNS settings and the cache flush take effect. A failure is still reported as

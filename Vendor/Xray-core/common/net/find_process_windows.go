@@ -384,6 +384,46 @@ func getExecPathFromPID(pid uint32) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return syscall.UTF16ToString(buf[:size]), nil
+		return programPath(syscall.UTF16ToString(buf[:size])), nil
+	}
+}
+
+// programPath is the path of a running program as rules name it. Windows reports a program under
+// the path that started it, which may hold short 8.3 names (C:\PROGRA~1\...). Only a path on a
+// local fixed drive is looked up, where a rule's own short path is resolved too (router's
+// realRulePath): elsewhere both stay as written, and no lookup waits for a server.
+func programPath(path string) string {
+	if !strings.Contains(path, "~") || len(path) < 3 || path[1] != ':' {
+		return path
+	}
+	root, err := windows.UTF16PtrFromString(path[:2] + `\`)
+	if err != nil || windows.GetDriveType(root) != windows.DRIVE_FIXED {
+		return path
+	}
+	return LongPath(path)
+}
+
+// LongPath returns a path with each short 8.3 name in it replaced by the long name of the same
+// file or folder. Links are not followed, so the result stays in the folders the path names. A
+// path without "~", which the short names that Windows makes have, costs no disk access; one that
+// cannot be resolved is returned as it is.
+func LongPath(path string) string {
+	if !strings.Contains(path, "~") {
+		return path
+	}
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return path
+	}
+	buffer := make([]uint16, windows.MAX_PATH)
+	for {
+		n, err := windows.GetLongPathName(name, &buffer[0], uint32(len(buffer)))
+		if err != nil || n == 0 {
+			return path
+		}
+		if n < uint32(len(buffer)) {
+			return windows.UTF16ToString(buffer[:n])
+		}
+		buffer = make([]uint16, n) // the length it needs, with the terminating zero
 	}
 }
