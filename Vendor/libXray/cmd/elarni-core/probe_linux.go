@@ -129,11 +129,17 @@ func callLinuxProbe(method string, payload json.RawMessage, assets map[string][]
 	defer conn.Close()
 	socket, _, _ := linuxProbeDeadlines(payload)
 	_ = conn.SetDeadline(time.Now().Add(socket))
-	if writeLinuxProbe(conn, linuxProbeRequest{Method: method, Payload: payload, assets: assets}) != nil {
-		return nil, errors.New("ping_failed"), true
-	}
+	// A service that denies the probe answers without reading it, so the write can fail then.
+	sent := writeLinuxProbe(conn, linuxProbeRequest{Method: method, Payload: payload, assets: assets})
 	var reply linuxProbeReply
 	if linuxReadFrame(conn, &reply) != nil {
+		return nil, errors.New("ping_failed"), true
+	}
+	if reply.Error == linuxProbeDenied {
+		// Another app's tunnel: this one's probes take the way its traffic takes.
+		return nil, nil, false
+	}
+	if sent != nil {
 		return nil, errors.New("ping_failed"), true
 	}
 	var data any
@@ -213,6 +219,47 @@ func linuxICMP(payload json.RawMessage) (any, error) {
 	return map[string]any{"milliseconds": int64(delay + 0.5)}, nil
 }
 
+// linuxProbeDenied is the probe service's answer to a program it does not serve.
+const linuxProbeDenied = "probe_denied"
+
+// linuxProbeApp is the app a supervisor serves, known by the core that started the supervisor: that
+// core's parent process, and its program. The app starts a core of its own for each probe.
+type linuxProbeApp struct {
+	process int
+	core    string
+}
+
+// linuxProbeAppOf reads the app of a running core; without one, the app serves no process.
+func linuxProbeAppOf(core int) linuxProbeApp {
+	directory := "/proc/" + strconv.Itoa(core)
+	program, err := os.Readlink(directory + "/exe")
+	if err != nil {
+		return linuxProbeApp{}
+	}
+	status, err := os.ReadFile(directory + "/status")
+	if err != nil {
+		return linuxProbeApp{}
+	}
+	for line := range strings.Lines(string(status)) {
+		if parent, found := strings.CutPrefix(line, "PPid:"); found {
+			process, err := strconv.Atoi(strings.TrimSpace(parent))
+			if err != nil {
+				return linuxProbeApp{}
+			}
+			// An update replaces the program of a running core at the same path.
+			return linuxProbeApp{process: process, core: strings.TrimSuffix(program, " (deleted)")}
+		}
+	}
+	return linuxProbeApp{}
+}
+
+// serves reports whether process is one of the app's cores. A program of the same account that is
+// not gets no probe: a probe leaves past the tunnel and its kill switch, to an address, and for a
+// ping through a server, that its caller names.
+func (app linuxProbeApp) serves(process int) bool {
+	return app.core != "" && linuxProbeAppOf(process) == app
+}
+
 func rootProbeDirectory(uid int) (string, error) {
 	parent := filepath.Dir(filepath.Dir(linuxProbePath(uid)))
 	directory := filepath.Dir(linuxProbePath(uid))
@@ -236,7 +283,9 @@ func rootProbeDirectory(uid int) (string, error) {
 	}
 	return directory, nil
 }
-func startLinuxProbeServer(parent context.Context, uid int, executable string, mark func() uint32) (func(), error) {
+
+// startLinuxProbeServer serves the probes of one account's app until the returned function is called.
+func startLinuxProbeServer(parent context.Context, uid int, app linuxProbeApp, executable string, mark func() uint32) (func(), error) {
 	directory, err := rootProbeDirectory(uid)
 	if err != nil {
 		return nil, err
@@ -291,6 +340,12 @@ func startLinuxProbeServer(parent context.Context, uid int, executable string, m
 				err = raw.Control(func(fd uintptr) { peer, _ = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) })
 			}
 			if err != nil || peer == nil || int(peer.Uid) != uid {
+				conn.Close()
+				continue
+			}
+			if !app.serves(int(peer.Pid)) {
+				_ = conn.SetDeadline(time.Now().Add(time.Second))
+				_ = linuxWriteFrame(conn, linuxProbeReply{Error: linuxProbeDenied})
 				conn.Close()
 				continue
 			}

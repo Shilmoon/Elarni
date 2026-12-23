@@ -307,7 +307,7 @@ func changeLinuxVPNService(change string) error {
 // linuxServiceBroker is the root process systemd starts for one connection (input, and output to
 // the same socket). It serves the connection's account when the unit lists it, as the supervisor
 // pkexec would start for it; any other account gets one refusal and nothing it sent is read.
-func linuxServiceBroker(ctx context.Context, input *os.File, output io.Writer, list string, trusted bool, current func(users []int) bool, supervise func(context.Context, io.Reader, io.Writer, int) int) int {
+func linuxServiceBroker(ctx context.Context, input *os.File, output io.Writer, list string, trusted bool, current func(users []int) bool, supervise func(ctx context.Context, input io.Reader, output io.Writer, uid, core int) int) int {
 	raw, err := input.SyscallConn()
 	var peer *unix.Ucred
 	peerErr := errors.New("vpn_service_denied")
@@ -327,7 +327,7 @@ func linuxServiceBroker(ctx context.Context, input *os.File, output io.Writer, l
 	if linuxWriteFrame(output, linuxReply{Service: "ready"}) != nil {
 		return 1
 	}
-	return supervise(ctx, input, output, int(peer.Uid))
+	return supervise(ctx, input, output, int(peer.Uid), int(peer.Pid))
 }
 
 // keepLinuxServiceSocket stops the processes this root process starts from inheriting the copy of

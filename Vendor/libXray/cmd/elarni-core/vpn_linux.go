@@ -823,7 +823,8 @@ func platformMain() (bool, int) {
 		}
 		owner = parsed
 	}
-	return true, linuxSupervisor(ctx, os.Stdin, output, owner)
+	// pkexec becomes the supervisor, so the core that ran it is this process's parent.
+	return true, linuxSupervisor(ctx, os.Stdin, output, owner, os.Getppid())
 }
 
 func linuxCommands(ctx context.Context, input io.Reader) (<-chan linuxCommand, <-chan struct{}) {
@@ -869,8 +870,9 @@ type linuxTunnelHost struct {
 	worker  func(events func(linuxReply)) (*linuxChild, error)
 }
 
-// linuxSupervisor serves one app session for uid, the account that started it.
-func linuxSupervisor(ctx context.Context, input io.Reader, output io.Writer, uid int) int {
+// linuxSupervisor serves one app session for uid, the account that started it, through core, the
+// app's process that did.
+func linuxSupervisor(ctx context.Context, input io.Reader, output io.Writer, uid, core int) int {
 	commands, closed := linuxCommands(ctx, input)
 	var stableMark atomic.Uint32
 	var writer sync.Mutex
@@ -884,7 +886,7 @@ func linuxSupervisor(ctx context.Context, input io.Reader, output io.Writer, uid
 		return 1
 	}
 	defer self.Close()
-	probeServer, err := startLinuxProbeServer(ctx, uid, executable, func() uint32 { return stableMark.Load() })
+	probeServer, err := startLinuxProbeServer(ctx, uid, linuxProbeAppOf(core), executable, func() uint32 { return stableMark.Load() })
 	if err != nil {
 		return 1
 	}
