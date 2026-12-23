@@ -471,6 +471,7 @@
         "Vendor/Xray-core/transport/internet/hysteria/conn_test.go",
         "Vendor/Xray-core/transport/internet/hysteria/dialer.go",
         "Vendor/Xray-core/transport/internet/hysteria/dialer_test.go",
+        "Vendor/Xray-core/transport/internet/hysteria/failed_dial_test.go",
         "Vendor/Xray-core/transport/internet/hysteria/gap_test.go",
         "Vendor/Xray-core/transport/internet/hysteria/hub.go",
         "Vendor/Xray-core/transport/internet/hysteria/next_address_test.go",

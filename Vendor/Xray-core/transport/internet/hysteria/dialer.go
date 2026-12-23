@@ -420,7 +420,10 @@ func (c *client) await(ctx context.Context, d *dialing, open func(*connection, c
 		if d.err != nil {
 			if canFallback(ctx, d.err) {
 				if conn := c.fallback(ctx); conn != nil {
-					if flow, err := open(conn, ctx); err == nil {
+					asking, stop := c.untilNextDial(ctx)
+					flow, err := open(conn, asking)
+					stop()
+					if err == nil {
 						return flow, nil
 					}
 				}
@@ -431,6 +434,17 @@ func (c *client) await(ctx context.Context, d *dialing, open func(*connection, c
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// untilNextDial is ctx for opening a flow on a retired connection after a dial failed. A free stream comes at
+// once; one that another flow has to close first is waited for no longer than the step, or than probeBound when
+// none runs (the path changed during the dial, or the step ended while fallback waited for a check). Without
+// this end the flow stayed on a full connection, while the server was back for the next dial.
+func (c *client) untilNextDial(ctx context.Context) (context.Context, context.CancelFunc) {
+	if over, running := c.backoff.Step(); running {
+		return internet.ContextUntil(ctx, over)
+	}
+	return context.WithTimeout(ctx, probeBound)
 }
 
 // canFallback reports whether a fresh dial failed because the new path could not reach the server,

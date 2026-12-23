@@ -65,6 +65,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Routing on Android: when a provider changes the address of a downloaded list, its rules keep working until the new list arrives. They were dropped at once.
 - Routing on Mac and iPhone: importing a routing profile again leaves it off if you had turned it off.
 - Android: testing many servers while disconnected no longer shows working servers as failed when the routing uses geofiles. Every test read the geofiles again, one test after another, while the time limit of the waiting tests was running. A batch now reads them once.
+- Hysteria2: after a network change, an app's connection no longer hangs when the new connection to the server fails and the old one already carries as many streams as the server allows. It ends within a few seconds, so the app can try again.
 - Hysteria2 with obfuscation and other masked QUIC servers: a fast download over a long distance no longer stands still for a round trip at a time or loses packets in a full socket buffer. At 100 ms one stream reaches about 470 Mbit/s instead of 250.
 - Desktop discards connection, server and exit checks that finish after the active server changes.
 - All platforms: an error from a core that could not load, start or reload its configuration no longer carries the server names, addresses or keys of that configuration into the app's messages and records; they are redacted as in the logs.
