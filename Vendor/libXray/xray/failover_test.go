@@ -91,15 +91,52 @@ func (s *failoverServer) arrived() []time.Time {
 
 func newFailoverServer(t *testing.T, name string) *failoverServer {
 	t.Helper()
-	server := &failoverServer{name: name}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	server.address = listener.Addr().String()
+	return serveFailover(t, name, listener)
+}
+
+func serveFailover(t *testing.T, name string, listener net.Listener) *failoverServer {
+	server := &failoverServer{name: name, address: listener.Addr().String()}
 	server.serve(listener)
 	t.Cleanup(server.stop)
 	return server
+}
+
+// newFailoverServerWithUDP is newFailoverServer and a UDP socket at its address. The system picks a port for one
+// protocol without a look at the other: any process may hold it there, and Windows, which hands ports out one after
+// the other, reserves them for UDP in blocks of 100. So the two take turns to pick the port.
+func newFailoverServerWithUDP(t *testing.T, name string) (*failoverServer, net.PacketConn) {
+	t.Helper()
+	const free = "127.0.0.1:0"
+	var err error
+	for try := range 64 {
+		var listener net.Listener
+		var socket net.PacketConn
+		if try%2 == 0 {
+			if listener, err = net.Listen("tcp", free); err != nil {
+				t.Fatal(err)
+			}
+			if socket, err = net.ListenPacket("udp4", listener.Addr().String()); err != nil {
+				_ = listener.Close()
+				continue
+			}
+		} else {
+			if socket, err = net.ListenPacket("udp4", free); err != nil {
+				t.Fatal(err)
+			}
+			if listener, err = net.Listen("tcp", socket.LocalAddr().String()); err != nil {
+				_ = socket.Close()
+				continue
+			}
+		}
+		t.Cleanup(func() { _ = socket.Close() })
+		return serveFailover(t, name, listener), socket
+	}
+	t.Fatalf("no port is free for both TCP and UDP: %v", err)
+	return nil, nil
 }
 
 func (s *failoverServer) serve(listener net.Listener) {

@@ -95,17 +95,7 @@ func startRealityFailoverCore(t *testing.T) (*failoverCore, *core.Instance) {
 	t.Helper()
 	c := &failoverCore{t: t, port: freePort(t), a: newFailoverServer(t, "a"), side: newFailoverServer(t, "side")}
 	var echo net.PacketConn
-	for range 10 {
-		c.b = newFailoverServer(t, "b")
-		if listener, err := net.ListenPacket("udp", c.b.address); err == nil {
-			echo = listener
-			break
-		}
-	}
-	if echo == nil {
-		t.Fatal("no address takes both TCP and UDP")
-	}
-	t.Cleanup(func() { _ = echo.Close() })
+	c.b, echo = newFailoverServerWithUDP(t, "b")
 	go func() {
 		buffer := make([]byte, 1500)
 		for {
