@@ -217,10 +217,13 @@ and a path that ends with `/` for the whole folder.
   read of the whole table where Windows takes it. Test: `common/net/find_process_windows_test.go`.
 - `common/net/find_process_linux.go`: the lookup asks netlink for one socket and tries the recent
   socket owners before scanning every process. Test: `common/net/find_process_linux_test.go`.
-- `common/net/{find_process_android,socket_owner,socket_owner_other}.go`: Android names the owner of
-  a socket only while the socket exists, and routing asks after sniffing, so the TUN asks for it
-  when the flow begins, but only while the router has process rules. Test:
-  `common/net/socket_owner_test.go`.
+- `common/net/{find_process_android,socket_owner,socket_owner_other}.go`, `common/session/session.go`,
+  `app/dispatcher/open_connections.go`, `app/router/condition.go`, `proxy/dns/{dns,ipv6_check}.go`:
+  Android names the owner of a socket only while the socket exists, and routing asks after sniffing,
+  so the TUN asks for it when the flow begins, but only while the router has process rules. The
+  answer goes with the flow (`Inbound.Owner`) and is never another flow's from the same port. An owner
+  that was not found is asked for once more when a rule needs it. Test:
+  `common/net/socket_owner_test.go`, `app/router/process_lookup_test.go`.
 - `common/net/process_table.go`: lookups that wait at the same time share the next read of the
   system's table, while each later caller sees a fresh one. Test:
   `common/net/{process_table,find_process,find_process_bench}_test.go`.
@@ -390,6 +393,11 @@ and a path that ends with `/` for the whole folder.
 - `proxy/tun/udp_moves.go`: after the tunnel moved to another server the peers a socket already
   talks to keep their flow. The first new peer is routed by the rules now in use and starts a new
   flow when they send it another way. Test: `proxy/tun/udp_moves_test.go`.
+- `proxy/tun/udp_owner.go`, `proxy/tun/{udp_fullcone,udp_moves,handler}.go`: on Android, while the
+  router has process rules, a UDP port has its owner asked for again before it sends to a new peer,
+  goes on after a second's pause or adds a query to a DNS flow, and each second beside its traffic.
+  Another app on the port, or one that is not known, gets flows of its own. Test:
+  `proxy/tun/udp_owner_test.go`.
 - `proxy/tun/socket_flows.go`: `SocketFlows` gives app sockets that reach the core through another
   inbound the same treatment. The Apple packet bridge uses it: it opens one SOCKS5 UDP association
   for each app socket. Test: `proxy/tun/socket_flows_test.go`.

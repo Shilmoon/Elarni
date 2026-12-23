@@ -1,5 +1,6 @@
 package com.elarni
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -72,6 +73,20 @@ class AndroidDnsTest {
 
     // A DNS change (servers, Private DNS) of the network the running core's resolver follows re-applies the resolver at once,
     // without the repository's lock: the core must not keep sending plain-text lookups to the old servers meanwhile.
+    // Only "Only listed apps" leaves Android's resolver out of the VPN, so only its rules name the provider.
+    @Test fun onlyListedAppsRouteTheStrictPrivateDnsProvider() {
+        val strict = ResolverLink(listOf(address(1)), privateDnsActive = true, privateDnsServer = "dot.test")
+        fun route(mode: String, vpn: Boolean = true, link: ResolverLink? = strict) =
+            privateDnsRoute(JSONObject().put("xrayTunEnabled", vpn).put("perAppMode", mode)) { link }
+        assertEquals("dot.test", route("proxyOnly"))
+        assertEquals("", route("bypass"))
+        assertEquals("", route("off"))
+        assertEquals("Proxy mode has no tunnel", "", route("proxyOnly", vpn = false))
+        assertEquals("Automatic", "", route("proxyOnly", link = strict.copy(privateDnsServer = null)))
+        assertEquals("Off", "", route("proxyOnly", link = strict.copy(privateDnsActive = false, privateDnsServer = null)))
+        assertNull("Without a network nothing tells the provider", route("proxyOnly", link = null))
+    }
+
     @Test fun aDnsChangeReappliesTheResolverOnlyForTheNetworkItFollows() {
         assertTrue(resolverFollows(installed = true, followed = 7, changed = 7))
         assertFalse("Another network", resolverFollows(installed = true, followed = 7, changed = 8))

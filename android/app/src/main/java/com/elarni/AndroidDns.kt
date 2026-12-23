@@ -1,5 +1,9 @@
 package com.elarni
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import org.json.JSONObject
 import java.net.Inet6Address
 import java.net.InetAddress
 
@@ -47,6 +51,21 @@ internal fun <N> resolverFollows(installed: Boolean, followed: N?, changed: N) =
 /** What a physical network's link tells the core's resolver: its [dnsServers], whether [privateDnsActive] (strict or
  *  opportunistic), and the strict [privateDnsServer] provider name, if any. */
 internal data class ResolverLink(val dnsServers: List<InetAddress>, val privateDnsActive: Boolean, val privateDnsServer: String?)
+
+/** The Private DNS provider the per-app rules of [settings] let Android's resolver reach, empty for none. "Only listed apps"
+ *  leaves the resolver out of the VPN, and with a provider set it is the resolver that connects to it for every app. Null
+ *  when nothing tells the provider: [link] reads the default network's, and there is none without a network. */
+internal fun privateDnsRoute(settings: JSONObject, link: () -> ResolverLink?): String? {
+    if (!settings.optBoolean("xrayTunEnabled") || settings.optString("perAppMode") != "proxyOnly") return ""
+    return link()?.let { link -> link.privateDnsServer?.takeIf { link.privateDnsActive }.orEmpty() }
+}
+
+/** The DNS settings of this app's default network, null without one. */
+internal fun defaultLink(context: Context): ResolverLink? {
+    val connectivity = context.getSystemService(ConnectivityManager::class.java)
+    return connectivity.activeNetwork?.let(connectivity::getLinkProperties)?.resolverLink()
+}
+internal fun LinkProperties.resolverLink() = ResolverLink(dnsServers, isPrivateDnsActive, privateDnsServerName)
 
 /** Serializes the core's resolver installation, fast-path updates on network and link changes, and removal ([reset]),
  *  generic over the network [N] so JVM tests need no Android. Guarded by its own short-lived lock — never

@@ -2803,7 +2803,7 @@ fn compile_tunnel_internal(
         &mut owned,
         runtime,
         &prefix,
-        cfg!(windows),
+        crate::compiler::PerAppSystem::THIS,
         Some(&mut registry),
         retained,
         Some(&mut restart_reasons),
@@ -4593,6 +4593,7 @@ fn is_elarni_helper_name(tag: &str) -> bool {
         || rest.starts_with("fragment-")
         || rest.starts_with("apps-")
         || rest.starts_with("policy-block-")
+        || rest.starts_with("private-dns-")
         || rest.starts_with(crate::outbound_registry::RULE_SET_HELPER_ROLE_SEGMENT)
         || rest.starts_with(crate::outbound_registry::POLICY_HELPER_ROLE_SEGMENT)
 }

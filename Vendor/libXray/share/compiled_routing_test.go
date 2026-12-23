@@ -224,6 +224,145 @@ func TestCompiledPerAppRoutingWithSeveralTargetsStarts(t *testing.T) {
 	stop()
 }
 
+// Android names no owner for a socket of an app it keeps out of the VPN, which can still bind to the
+// tunnel's interface: such a flow must reach nothing by the compiled rules, while every flow whose
+// owner is known, and the resolver's own connections to a Private DNS provider, go their way.
+func TestCompiledAndroidPerAppRulesBlockFlowsWithoutAnOwner(t *testing.T) {
+	const listed, other, unknown = 10123, 10200, -1
+	owned := func(uid int, destination xnet.Destination) *session.Inbound {
+		return &session.Inbound{Tag: "elarni-tun", Source: xnet.Destination{Network: destination.Network, Address: xnet.ParseAddress("198.51.100.253"), Port: 40000},
+			Owner: xnet.NewSocketOwner(func() (int, string, string, error) { return uid, strconv.Itoa(uid), "", nil })}
+	}
+	peer, resolver := xnet.ParseAddress("203.0.113.10"), xnet.ParseAddress("198.51.100.254")
+	for name, wants := range map[string][]struct {
+		uid         int
+		destination xnet.Destination
+		want        string
+	}{
+		"android-bypass": {
+			{unknown, xnet.TCPDestination(peer, 443), "elarni-block"},
+			{unknown, xnet.UDPDestination(peer, 3478), "elarni-block"},
+			{unknown, xnet.UDPDestination(resolver, 53), "elarni-block"},
+			{unknown, xnet.TCPDestination(peer, 853), "elarni-block"},
+			{other, xnet.UDPDestination(resolver, 53), "elarni-apps-0"},
+			{other, xnet.TCPDestination(peer, 443), "elarni-apps-0"},
+			{other, xnet.TCPDestination(peer, 853), "elarni-apps-0"},
+			{listed, xnet.TCPDestination(peer, 443), "elarni-direct"},
+		},
+		"android-only-listed": {
+			{unknown, xnet.TCPDestination(peer, 443), "elarni-block"},
+			{unknown, xnet.UDPDestination(peer, 3478), "elarni-block"},
+			{unknown, xnet.UDPDestination(peer, 853), "elarni-block"},
+			{unknown, xnet.UDPDestination(resolver, 53), "elarni-private-dns-name-0"},
+			{unknown, xnet.TCPDestination(resolver, 53), "elarni-private-dns-name-0"},
+			{unknown, xnet.TCPDestination(peer, 853), "elarni-private-dns-0"},
+			{listed, xnet.UDPDestination(resolver, 53), "elarni-apps-0"},
+			{listed, xnet.TCPDestination(peer, 443), "elarni-apps-0"},
+			{listed, xnet.TCPDestination(peer, 853), "elarni-apps-0"},
+			{other, xnet.TCPDestination(peer, 443), "elarni-direct"},
+		},
+	} {
+		instance, stop := startTrafficCore(t, compiledRoutingFixture(t, name))
+		router := instance.GetFeature(routing.RouterType()).(routing.Router)
+		for _, c := range wants {
+			route, err := router.PickRoute(&routingsession.Context{Inbound: owned(c.uid, c.destination),
+				Outbound: &session.Outbound{Target: c.destination}, Content: &session.Content{}})
+			if err != nil {
+				t.Fatalf("%s: %d to %s: %v", name, c.uid, c.destination, err)
+			}
+			if got := route.GetOutboundTag(); got != c.want {
+				t.Errorf("%s: %d to %s went to %s, want %s", name, c.uid, c.destination, got, c.want)
+			}
+		}
+		stop()
+	}
+
+	// The connection to the provider goes to its name by the tunnel's own rules, whatever address
+	// the socket asked for: here a rule takes that name, and the server refuses everything else.
+	echo, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		if conn, err := echo.Accept(); err == nil {
+			io.Copy(conn, conn)
+			conn.Close()
+		}
+	}()
+	config := compiledRoutingFixture(t, "android-only-listed")
+	config["outbounds"] = append(config["outbounds"].([]any), map[string]any{"tag": "provider", "protocol": "freedom",
+		"settings": map[string]any{"redirect": echo.Addr().String()}})
+	rules := config["routing"].(map[string]any)
+	rules["rules"] = append([]any{map[string]any{"type": "field", "inboundTag": []any{"elarni-apps-0"},
+		"domain": []any{"full:dot.example"}, "port": 853, "outboundTag": "provider"}}, rules["rules"].([]any)...)
+	config["dns"].(map[string]any)["hosts"].(map[string]any)["dot.example"] = []any{"192.0.2.77"}
+	instance, stop := startTrafficCore(t, config)
+	defer stop()
+
+	// Of the tunnel's DNS such a socket learns the provider's address, while a listed app asks for any.
+	for _, c := range []struct {
+		uid    int
+		name   string
+		qType  dnsmessage.Type
+		rCode  dnsmessage.RCode
+		answer string
+	}{
+		{unknown, "dot.example.", dnsmessage.TypeA, dnsmessage.RCodeSuccess, "192.0.2.77"},
+		{unknown, "direct-range.test.", dnsmessage.TypeA, dnsmessage.RCodeRefused, ""},
+		{unknown, "sub.dot.example.", dnsmessage.TypeA, dnsmessage.RCodeRefused, ""},
+		{unknown, "dot.example.", dnsmessage.TypeTXT, dnsmessage.RCodeRefused, ""},
+		{listed, "direct-range.test.", dnsmessage.TypeA, dnsmessage.RCodeSuccess, "198.51.100.7"},
+	} {
+		target := xnet.UDPDestination(resolver, 53)
+		conn, err := core.Dial(session.ContextWithInbound(context.Background(), owned(c.uid, target)), instance, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		query := dnsmessage.Message{Header: dnsmessage.Header{ID: 7, RecursionDesired: true},
+			Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName(c.name), Type: c.qType, Class: dnsmessage.ClassINET}}}
+		packet, err := query.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write(packet); err != nil {
+			t.Fatal(err)
+		}
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		buffer := make([]byte, 2048)
+		n, err := conn.Read(buffer)
+		conn.Close()
+		var reply dnsmessage.Message
+		if err != nil || reply.Unpack(buffer[:n]) != nil {
+			t.Fatalf("%d got no reply for %s: %v", c.uid, c.name, err)
+		}
+		answer := ""
+		for _, resource := range reply.Answers {
+			if a, ok := resource.Body.(*dnsmessage.AResource); ok {
+				answer = net.IP(a.A[:]).String()
+			}
+		}
+		if reply.RCode != c.rCode || answer != c.answer {
+			t.Errorf("%d got %v %q for %s %v, want %v %q", c.uid, reply.RCode, answer, c.name, c.qType, c.rCode, c.answer)
+		}
+	}
+	target := xnet.TCPDestination(peer, 853)
+	conn, err := core.Dial(session.ContextWithInbound(context.Background(), owned(unknown, target)), instance, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	payload := []byte("client hello")
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	received := make([]byte, len(payload))
+	if _, err := io.ReadFull(conn, received); err != nil || !bytes.Equal(received, payload) {
+		t.Fatalf("the provider got nothing: %q %v", received, err)
+	}
+}
+
 // Per-app routing sends a listed app's TUN traffic through a loopback back into
 // the profile's rules (compiler.rs apply_per_app_routing). A provider rule that
 // matches the sniffed protocol must still match on that second pass.

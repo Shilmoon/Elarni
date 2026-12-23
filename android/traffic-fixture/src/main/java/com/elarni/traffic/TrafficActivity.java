@@ -2,6 +2,9 @@ package com.elarni.traffic;
 
 import android.app.Activity;
 import android.os.Bundle;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructTimeval;
 import android.widget.TextView;
 import org.json.JSONObject;
 import java.io.*;
@@ -35,7 +38,9 @@ public final class TrafficActivity extends Activity {
                 android.net.NetworkCapabilities capabilities = connectivity.getNetworkCapabilities(active);
                 result.put("network", active == null ? "none" : active.toString());
                 result.put("vpn", capabilities != null && capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN));
-                if ("systemDns".equals(mode)) {
+                if ("flows".equals(mode)) {
+                    result.put("flows", flows(target, port));
+                } else if ("systemDns".equals(mode)) {
                     if (capabilities == null || !capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) throw new IOException("Resolver fixture requires active VPN");
                     StringBuilder answers = new StringBuilder();
                     for (InetAddress answer : InetAddress.getAllByName(token.substring(0,24) + ".elarni.test")) answers.append(answer.getHostAddress()).append("\n");
@@ -105,6 +110,38 @@ public final class TrafficActivity extends Activity {
             catch (Exception ignored) { }
             runOnUiThread(this::finish);
         }, "Synthetic traffic").start();
+    }
+
+    /** Opens the flows the extras describe, one after another, each from a socket of its own, and says what answered each. */
+    private org.json.JSONArray flows(InetAddress target, int port) throws Exception {
+        String kind = getIntent().getStringExtra("kind"), bind = getIntent().getStringExtra("bind"), via = getIntent().getStringExtra("via");
+        int count = getIntent().getIntExtra("count", 1), index = getIntent().getIntExtra("index", 0), source = getIntent().getIntExtra("source", 0);
+        boolean tcp = "tcp".equals(kind), dns = "dns".equals(kind);
+        InetSocketAddress to = dns ? new InetSocketAddress(InetAddress.getByName("198.51.100.254"), 53) : new InetSocketAddress(target, port);
+        byte[] payload = dns ? new byte[]{0x12,0x34,1,0,0,1,0,0,0,0,0,0,7,'f','i','x','t','u','r','e',4,'t','e','s','t',0,0,1,0,1}
+            : (tcp ? "GET /fixture HTTP/1.1\r\nHost: fixture.elarni.test\r\nConnection: close\r\n\r\n" : "elarni-udp-fixture").getBytes(StandardCharsets.US_ASCII);
+        org.json.JSONArray results = new org.json.JSONArray();
+        for (int i = 0; i < count; i++) {
+            FileDescriptor socket = Os.socket(OsConstants.AF_INET, tcp ? OsConstants.SOCK_STREAM : OsConstants.SOCK_DGRAM, 0);
+            try {
+                // SO_BINDTODEVICE (25) and IP_UNICAST_IF (50, the index in network order), as asm-generic/socket.h and linux/in.h number them.
+                if ("device".equals(bind)) Os.class.getMethod("setsockoptIfreq", FileDescriptor.class, int.class, int.class, String.class).invoke(null, socket, OsConstants.SOL_SOCKET, 25, via);
+                if ("hint".equals(bind)) Os.setsockoptInt(socket, OsConstants.IPPROTO_IP, 50, Integer.reverseBytes(index));
+                if (source != 0) Os.bind(socket, InetAddress.getByName("0.0.0.0"), source);
+                Os.setsockoptTimeval(socket, OsConstants.SOL_SOCKET, OsConstants.SO_RCVTIMEO, StructTimeval.fromMillis("none".equals(bind) ? 4000 : 1500));
+                if (tcp) { Os.setsockoptTimeval(socket, OsConstants.SOL_SOCKET, OsConstants.SO_SNDTIMEO, StructTimeval.fromMillis(4000)); Os.connect(socket, to.getAddress(), to.getPort()); Os.write(socket, payload, 0, payload.length); }
+                else Os.sendto(socket, payload, 0, payload.length, 0, to.getAddress(), to.getPort());
+                StringBuilder reply = new StringBuilder(); byte[] bytes = new byte[2048];
+                do {
+                    int size = Os.read(socket, bytes, 0, bytes.length);
+                    if (size <= 0) break;
+                    reply.append(new String(bytes, 0, size, StandardCharsets.ISO_8859_1));
+                } while (tcp);
+                results.put(dns ? (reply.length() <= 12 ? "none" : (reply.charAt(3) & 15) == 0 ? "answer" : "refused") : reply.indexOf("proxy:") >= 0 ? "proxy" : reply.indexOf("direct:") >= 0 ? "direct" : "none");
+            } catch (Exception error) { results.put(String.valueOf(error instanceof java.lang.reflect.InvocationTargetException ? error.getCause() : error)); }
+            finally { Os.close(socket); }
+        }
+        return results;
     }
 
     /** The emulator's name for its host, or the host's private address, which scripts/check-android passes where the

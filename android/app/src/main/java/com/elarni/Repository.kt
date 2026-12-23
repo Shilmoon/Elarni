@@ -2660,7 +2660,13 @@ class Repository(private val app: ElarniApplication) {
         }))
     }
     private fun wantsRecovery(value: Catalog = catalog) = automation.intent && (value.settings.optBoolean("onDemandEnabled") || value.data.mapObject("automation").optBoolean("enabled"))
-    suspend fun networkChanged() { ready.await(); mutex.withLock { observeNetwork() } }
+    suspend fun networkChanged() {
+        ready.await(); mutex.withLock {
+            observeNetwork()
+            // The per-app rules name the Private DNS provider: another one is reached once the tunnel is built again.
+            if (!stopRequested.get() && engine.privateDnsRouteChanged(catalog.settings)) { restart(epoch.get()); publish() }
+        }
+    }
     /** Reads the network path now, under the lock: for a network callback, and for a catalog that opened later, whose
      *  automation knows no network yet. */
     private fun observeNetwork() {

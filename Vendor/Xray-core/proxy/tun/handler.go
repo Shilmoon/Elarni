@@ -91,6 +91,7 @@ type routeFlowRules interface {
 func (t *Handler) attach(u *udpConnectionHandler) {
 	u.fake, u.real, u.realDomain, u.alike = t.fakeAddress, t.realAddress, domainRealAddress, t.sharesRoute
 	u.checkPeers = true
+	u.owner = net.PrefetchSocketOwner
 	// Without a dispatcher that tells of moves the names are looked up by this core's DNS, as they were.
 	u.inUse = func() (context.Context, uint64) { return t.ctx, 0 }
 	if rules, ok := t.dispatcher.(routeFlowRules); ok {
@@ -837,11 +838,19 @@ func (t *Handler) serve(conn net.Conn, destination net.Destination, admitted *ad
 
 	source := net.DestinationFromAddr(conn.RemoteAddr())
 
+	// Elarni: Android names a socket's owner only while it exists; routing asks after sniffing.
+	var owner *net.SocketOwner
+	if flow != nil && flow.owner != nil {
+		owner = flow.owner
+	} else {
+		owner = net.PrefetchSocketOwner(source, destination)
+	}
 	inbound := session.Inbound{
 		Name:          "tun",
 		Tag:           t.tag,
 		CanSpliceCopy: 3,
 		Source:        source,
+		Owner:         owner,
 		User: &protocol.MemoryUser{
 			Level: t.config.UserLevel,
 		},
@@ -860,10 +869,6 @@ func (t *Handler) serve(conn net.Conn, destination net.Destination, admitted *ad
 		Reason: "",
 	})
 	errors.LogInfo(ctx, "processing from ", source, " to ", destination)
-	// Elarni: Android names a socket's owner only while it exists; routing asks after sniffing.
-	if source.Address.Family().IsIP() && destination.Address.Family().IsIP() {
-		net.PrefetchSocketOwner(destination.Network.SystemString(), source.Address.IP().String(), uint16(source.Port), destination.Address.IP().String(), uint16(destination.Port))
-	}
 
 	// both kinds of connection are buf.Reader and buf.Writer, what they carry is counted on the way
 	reader := &buf.TimeoutWrapperReader{Reader: buf.NewReader(conn), Counter: t.uplinkCounter}

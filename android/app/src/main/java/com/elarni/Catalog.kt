@@ -1065,6 +1065,7 @@ class Catalog(
             .put("perAppProcesses", JSONArray(setting.strings("perAppProcesses").map(::process)))
         // Validating every server leaves targets out: one deleted server must fail its app's connect, not every catalog change.
         if (perApp) runtime.put("perAppTargets", perAppTargets(setting, ::process))
+        context?.let { privateDnsRoute(setting) { defaultLink(it) } }?.takeIf(String::isNotEmpty)?.let { runtime.put("privateDnsHost", it) }
         if (setting.optString("profileDNSMode") == "custom") setting.optJSONObject("customDNS")?.let {
             PolicyRouting.stripNullFields(it)?.let { clean -> runtime.put("customDns", clean) }
         }

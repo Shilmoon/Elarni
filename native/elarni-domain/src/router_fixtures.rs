@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
-use crate::compiler::compile_xray_outbound_config_with_options;
+use crate::compiler::{
+    PerAppSystem, apply_per_app_routing_on, compile_xray_outbound_config_with_options,
+};
 use crate::model::{PacketBackend, PerAppMode, PreferredIp, RouteModel, RuntimeOptions};
 use crate::profile::{
     compile_profile, prepare_config, prepare_config_with_failover, profile_endpoints,
@@ -228,6 +230,18 @@ fn compiled_fixtures() -> Value {
             ]),
         ),
     ];
+    // Per-app rules as Android gets them, whichever system this runs on.
+    let android = |mode: &str| {
+        let mut config = tun(&RuntimeOptions::default());
+        let own_subnets = config["routing"]["rules"].as_array_mut().unwrap().remove(0);
+        let runtime = serde_json::from_value(json!({"perAppMode": mode,
+            "perAppProcesses": ["10123"], "privateDnsHost": "dot.example"}))
+        .unwrap();
+        apply_per_app_routing_on(&mut config, &runtime, "elarni-", PerAppSystem::Android).unwrap();
+        let rules = config["routing"]["rules"].as_array_mut().unwrap();
+        rules.insert(0, own_subnets);
+        config
+    };
     let mut fixtures = json!({
         "rule-sets": rule_sets_fixture(),
         "reserve-missing-anchor": reserve_missing_anchor_fixture(),
@@ -238,6 +252,8 @@ fn compiled_fixtures() -> Value {
             per_app_processes: vec!["com.example.listed".into()],
             ..RuntimeOptions::default()
         }),
+        "android-bypass": android("bypass"),
+        "android-only-listed": android("proxyOnly"),
         "tun-profile": serde_json::from_slice::<Value>(&tun_profile.config).unwrap(),
         "outbound": serde_json::from_slice::<Value>(&outbound).unwrap(),
         "profile": serde_json::from_slice::<Value>(&profile.config).unwrap(),
