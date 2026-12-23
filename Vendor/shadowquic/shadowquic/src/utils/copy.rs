@@ -42,6 +42,7 @@ where
         activity: &activity,
         refused: &refused,
         stopped: false,
+        dropped: false,
     };
     let mut b = Tracked {
         inner: b,
@@ -49,6 +50,7 @@ where
         activity: &activity,
         refused: &refused,
         stopped: false,
+        dropped: false,
     };
     let copy = tokio::io::copy_bidirectional_with_sizes(&mut a, &mut b, a_buffer, b_buffer);
     tokio::pin!(copy);
@@ -67,10 +69,7 @@ where
                     .reset(tokio::time::Instant::now() + REFUSED_IDLE);
                 refusing = true;
             }
-            // An app that uploads without a pause uses up the task's budget in every copy, and the timer would never
-            // be looked at within it.
-            let mut idle = tokio::task::unconstrained(timer.as_mut());
-            if result.is_ready() || Pin::new(&mut idle).poll(cx).is_ready() {
+            if result.is_ready() || timer.as_mut().poll(cx).is_ready() {
                 return Poll::Ready(Err(io::Error::new(*kind, message.clone())));
             }
             return Poll::Pending;
@@ -104,6 +103,8 @@ struct Tracked<'a, T: ?Sized> {
     refused: &'a OnceLock<(io::ErrorKind, String)>,
     /// This stream takes no more.
     stopped: bool,
+    /// Bytes for it were dropped in this poll.
+    dropped: bool,
 }
 
 impl<T: AsyncRead + Unpin + ?Sized> AsyncRead for Tracked<'_, T> {
@@ -136,7 +137,14 @@ impl<T: AsyncWrite + Unpin + ?Sized> AsyncWrite for Tracked<'_, T> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if self.stopped {
-            return Poll::Ready(Ok(buf.len()));
+            // One buffer in each poll. An app that uploads without a pause would use up the task's budget here, and
+            // leave none to read the answer or to see the timer.
+            self.dropped = !self.dropped;
+            if self.dropped {
+                return Poll::Ready(Ok(buf.len()));
+            }
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
         }
         let result = Pin::new(&mut *self.inner).poll_write(cx, buf);
         match &result {
@@ -521,6 +529,42 @@ mod tests {
                 task.await.unwrap().unwrap_err().kind(),
                 io::ErrorKind::BrokenPipe
             );
+        }
+    }
+
+    /// Nor does it keep the answer that waits: the other direction has its turn in every poll.
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_without_a_pause_leaves_the_answer_its_turn() {
+        for reverse in [false, true] {
+            let (mut app, a) = duplex(64);
+            let (b, mut server) = duplex(64);
+            let mut a = tokio::io::join(tokio::io::repeat(1), a);
+            let mut b = Refuses(b);
+            server.write_all(&[2; 48]).await.unwrap();
+            server.shutdown().await.unwrap();
+            let task = tokio::spawn(async move {
+                if reverse {
+                    copy_bidirectional(&mut b, &mut a, 16, 16, 0).await
+                } else {
+                    copy_bidirectional(&mut a, &mut b, 16, 16, 0).await
+                }
+            });
+            for _ in 0..1000 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!task.is_finished());
+            advance(1000).await;
+            for _ in 0..1000 {
+                tokio::task::yield_now().await;
+            }
+            assert!(task.is_finished(), "the upload keeps the copy");
+            assert_eq!(
+                task.await.unwrap().unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+            let mut answer = Vec::new();
+            app.read_to_end(&mut answer).await.unwrap();
+            assert_eq!(answer, [2; 48]);
         }
     }
 }
