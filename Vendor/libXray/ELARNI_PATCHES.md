@@ -615,8 +615,10 @@ or owns a tunnel through a privileged copy of itself.
 - `cmd/elarni-core/service_linux.go`: a systemd socket service starts the supervisor without a
   prompt for the accounts an administrator listed. Test: `cmd/elarni-core/service_linux_test.go`.
 - `cmd/elarni-core/{probe_linux,probe_deadlines}.go`: a root service runs the probes that must
-  bypass the tunnel, with limits on their number and memory. Its deadlines grow with the samples of
-  a probe. Test: `cmd/elarni-core/{probe_linux,probe_deadlines}_test.go`.
+  bypass the tunnel, with limits on their number and memory. It serves only the cores of the app that
+  started the supervisor, known by their parent process, its start time and their program; any other
+  program is denied and probes by itself. Its deadlines grow with the samples of a probe. Test:
+  `cmd/elarni-core/{probe_linux,probe_caller_linux,probe_deadlines}_test.go`.
 - `cmd/elarni-core/platform_linux.go`: the encrypted catalog on Linux, recording directories and the
   lookup of system tools in fixed root-owned places, never through PATH. Test:
   `cmd/elarni-core/platform_linux_test.go`.
