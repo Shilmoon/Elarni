@@ -240,6 +240,49 @@ func nftWithOutput(script string) (string, error) {
 	return "", nil
 }
 
+// linuxDNSPort picks the port of the tunnel's DNS listeners (buildLinuxTunnelConfig): free for TCP and
+// UDP, on 127.0.0.1 and, unless noIPv6, on ::1. A program's UDP socket can have a port that is free for
+// TCP, and the worker's start would fail on it.
+func linuxDNSPort(noIPv6 bool) (int, error) {
+	for range 32 {
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			return 0, err
+		}
+		// Kept until a port is found, so that the kernel does not offer a refused one again.
+		defer listener.Close()
+		port := listener.Addr().(*net.TCPAddr).Port
+		if !linuxPortTaken(port, noIPv6) {
+			return port, nil
+		}
+	}
+	return 0, unix.EADDRINUSE
+}
+
+// linuxPortTaken reports whether a socket has port on a loopback address the DNS listeners use, besides
+// TCP on 127.0.0.1. Any other failure to listen is left to the worker, which names it.
+func linuxPortTaken(port int, noIPv6 bool) bool {
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	if err == nil {
+		udp.Close()
+	}
+	if noIPv6 || errors.Is(err, unix.EADDRINUSE) {
+		return errors.Is(err, unix.EADDRINUSE)
+	}
+	udp, err = net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback, Port: port})
+	if err == nil {
+		udp.Close()
+	}
+	if errors.Is(err, unix.EADDRINUSE) {
+		return true
+	}
+	tcp, err := net.ListenTCP("tcp6", &net.TCPAddr{IP: net.IPv6loopback, Port: port})
+	if err == nil {
+		tcp.Close()
+	}
+	return errors.Is(err, unix.EADDRINUSE)
+}
+
 // The supervisor reserves an empty private firewall table before starting a
 // worker. Both processes know the exact resources to reap after either dies.
 func reserveLinuxNetwork() (linuxNetwork, error) {
@@ -275,12 +318,11 @@ func reserveLinuxNetwork() (linuxNetwork, error) {
 		if occupied {
 			continue
 		}
-		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		port, err := linuxDNSPort(network.NoIPv6)
 		if err != nil {
 			return linuxNetwork{}, errors.New("vpn_dns_failed")
 		}
-		network.DNSPort = listener.Addr().(*net.TCPAddr).Port
-		listener.Close()
+		network.DNSPort = port
 		if err := nft("create table inet " + network.Name + "\n"); err != nil {
 			if errors.Is(err, errLinuxFirewallUnavailable) {
 				return linuxNetwork{}, err
