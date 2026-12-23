@@ -599,7 +599,7 @@ pub struct RouteRule {
 pub struct RouteModel {
     pub rules: Vec<RouteRule>,
     pub dns_servers: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::dns_names::deserialize_hosts")]
     pub static_hosts: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub fallback_action: Option<RouteAction>,

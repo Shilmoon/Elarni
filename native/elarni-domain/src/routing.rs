@@ -483,7 +483,11 @@ pub struct HappRoutingProfile {
     pub geosite_url: String,
     #[serde(rename = "LastUpdated", default)]
     pub last_updated: Option<LastUpdated>,
-    #[serde(rename = "DnsHosts", default)]
+    #[serde(
+        rename = "DnsHosts",
+        default,
+        deserialize_with = "crate::dns_names::deserialize_hosts"
+    )]
     pub dns_hosts: BTreeMap<String, String>,
     #[serde(rename = "DirectSites", default)]
     pub direct_sites: Vec<String>,
@@ -1017,31 +1021,11 @@ impl HappRoutingProfile {
         if self.dns_hosts.len() > MAX_DNS_HOSTS {
             return Err(RoutingError::InvalidField("DnsHosts"));
         }
-        let mut seen = BTreeMap::new();
-        for (host, address) in &self.dns_hosts {
-            let bare = match host.split_once(':') {
-                Some((prefix, name)) if prefix.eq_ignore_ascii_case("full") => name,
-                _ => host.as_str(),
-            };
-            let name = crate::dns_names::parse_dns_name(bare);
-            let legacy = crate::dns_names::has_rule_prefix(bare)
-                || (host.is_ascii()
-                    && !host.contains('*')
-                    && !bare.starts_with('.')
-                    && !bare.ends_with('.')
-                    && !bare.contains(".."));
-            if address.parse::<IpAddr>().is_err()
-                || (legacy && (host.is_empty() || host.len() > 253 || !host.is_ascii()))
-                || (!legacy && name.is_none())
-            {
-                return Err(RoutingError::InvalidField("DnsHosts"));
-            }
-            let key = name.map_or_else(|| host_key(host), |name| name.key());
-            if let Some(previous) = seen.insert(key, address)
-                && (!legacy || previous != address)
-            {
-                return Err(RoutingError::InvalidField("DnsHosts"));
-            }
+        if self.dns_hosts.iter().any(|(host, address)| {
+            address.parse::<IpAddr>().is_err()
+                || !crate::compiler::valid_static_host_key(&host_key(host))
+        }) {
+            return Err(RoutingError::InvalidField("DnsHosts"));
         }
         let lists = [
             &self.direct_sites,
@@ -1185,6 +1169,12 @@ pub(crate) fn host_key(host: &str) -> String {
         return name.key();
     }
     host.to_ascii_lowercase()
+}
+
+/// The name a fixed address is for, however it is written.
+pub(crate) fn fixed_name(host: &str) -> String {
+    let host = host.to_ascii_lowercase();
+    host_key(host.strip_prefix("full:").unwrap_or(&host))
 }
 
 /// Xray reads a leading `!` like one before the code (`!geoip:ru` is

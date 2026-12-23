@@ -1376,14 +1376,14 @@ fn resolver<'a>(address: &str, port: Option<u16>, inbound: Option<&'a str>) -> O
     if plain.parse::<std::net::IpAddr>().is_ok() {
         return Some(routed("udp", plain, port.unwrap_or(53)));
     }
-    let Ok(url) = url::Url::parse(address) else {
+    let h2c = crate::compiler::valid_h2c_dns_server(address);
+    let Ok(url) = h2c.map_or_else(|| url::Url::parse(address), Ok) else {
         // A name: classic DNS over UDP.
         return Some(routed("udp", address, port.unwrap_or(53)));
     };
     let host = url.host_str().unwrap_or("");
     Some(match url.scheme().to_ascii_lowercase().as_str() {
-        "https" => routed("tcp", host, url.port().unwrap_or(443)),
-        "h2c" => routed("tcp", host, url.port().unwrap_or(80)),
+        "https" | "h2c" => routed("tcp", host, url.port().unwrap_or(443)),
         "tcp" => routed("tcp", host, url.port().unwrap_or(53)),
         _ => Asks::Unknown,
     })

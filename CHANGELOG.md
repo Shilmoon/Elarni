@@ -195,6 +195,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Android: when an update refuses one saved setting, only that setting returns to its default, and the saved data are kept aside. The saved servers did not open before, and Elarni offered no way out.
 - Android: Reset opens the saved data again when that works by then. Data that can't be read stay under a new name beside the new ones, as on the other systems. Reset deleted them before, together with the downloaded files and the app's other data. Its question says so, in the words of the iPhone app.
 - iPhone, iPad, Mac and the system proxy of Windows and Linux: a download that breaks off in the middle no longer looks complete to the app, with an imported JSON profile whose policy sets `uplinkOnly` to 0.
+- All platforms: a DNS server or destination without a name ends that one request instead of the whole core.
+- All platforms: with server groups on, an `h2c://` DNS server of a profile whose address names no port is asked through the VPN, whatever the profile's own rules say. Elarni kept port 80 in the VPN, while the core asks on port 443. The same holds for such a server with an international name, which the core asks by its ASCII form.
+- All platforms: a routing profile that 0.7.0 or an older version saved with a fixed address for a name such as `*` or `a.*.lan` can be edited, restored and refreshed again, and it connects also when a wildcard such as `*.lan` stands beside that name. Such a name never had an effect and is left out. A name saved as `.a.lan` again gives its address to every name below `a.lan`, and of one name saved in two spellings the last counts. For a DNS server's own name, also one saved in another spelling such as `full:dns.example`, the address set with that server counts; beside a wildcard the connection did not start.
+- All platforms: the DNS editors refuse a DNS over HTTPS address that the connection can't use, such as `https://192.0.2.010/dns-query`. Such an address could be typed, and the refusal came only later, without naming it.
+- All platforms: with server groups on, a profile's DNS server is asked through the VPN also when a Direct rule of the profile's own writes its IPv6 address in another way, such as `2001:0db8::53` or `[2001:db8::53]` for `2001:db8::53`.
 
 ## 0.7.1 - 2026-12-16
 

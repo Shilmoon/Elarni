@@ -581,6 +581,18 @@ fn rule_fields_are_read_as_the_core_reads_them() {
         sees(&config, "dns:certain profileOwn:certain");
     }
 
+    // The core dials an h2c resolver on port 443 too when its URL names none.
+    for address in [
+        "https://dns.example/dns-query",
+        "h2c://dns.example/dns-query",
+        "h2c://dns.M\u{dc}nchen.example/dns-query",
+    ] {
+        let names = ["full:dns.example", "full:dns.xn--mnchen-3ya.example"];
+        let rules = json!([{"domain": names, "port": "443", "outboundTag": "direct"}]);
+        let config = hand(outbounds.clone(), rules, json!([address]));
+        sees(&config, "dns:certain profileOwn:certain");
+    }
+
     // The core keeps a site's spaces, so " dns.example" takes no name; not read alike, it may.
     let rules = json!([{"domain": [" dns.example"], "outboundTag": "proxy"}]);
     let config = hand(first_direct.clone(), rules, doh);

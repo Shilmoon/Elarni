@@ -330,6 +330,11 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		}
 	}
 
+	// Elarni: Go takes an empty name for this machine and gives it no IP, which the packet writer would read.
+	if destination.Address.Family().IsDomain() && destination.Address.Domain() == "" {
+		return errors.New("target has an empty name")
+	}
+
 	input := link.Reader
 	output := link.Writer
 

@@ -710,6 +710,9 @@ fn doh_spellings_fixture() -> Value {
         DnsLookup, DnsPolicy, DnsResolver, ROUTE_MODEL_V2_VERSION, RouteAction, RouteModelV2,
     };
 
+    // A saved address of the server itself in another spelling, beside a wildcard.
+    let saved_hosts = [("*.lan", "192.0.2.10"), ("full:dns.example", "192.0.2.53")]
+        .map(|(name, address)| (name.to_owned(), vec![address.to_owned()]));
     let compile_case = |address: &str| -> Value {
         let named = !address.contains("://192.") && !address.contains("://[");
         let resolver = DnsResolver {
@@ -720,7 +723,7 @@ fn doh_spellings_fixture() -> Value {
             version: ROUTE_MODEL_V2_VERSION,
             rules: vec![],
             dns_servers: vec![],
-            static_hosts: BTreeMap::new(),
+            static_hosts: BTreeMap::from(saved_hosts.clone()),
             fallback_action: Some(RouteAction::Direct),
             domain_strategy: None,
             fake_dns: false,

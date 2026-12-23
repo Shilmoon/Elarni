@@ -41,6 +41,7 @@
         "Vendor/Xray-core/app/dns/nameserver.go",
         "Vendor/Xray-core/app/dns/nameserver_cached.go",
         "Vendor/Xray-core/app/dns/nameserver_doh.go",
+        "Vendor/Xray-core/app/dns/nameserver_doh_port_test.go",
         "Vendor/Xray-core/app/dns/nameserver_quic.go",
         "Vendor/Xray-core/app/dns/nameserver_retired_test.go",
         "Vendor/Xray-core/app/dns/nameserver_tcp.go",

@@ -1381,6 +1381,9 @@ fn compile_owned_config_internal(
                     {
                         return Err(CompileError::InvalidDns);
                     }
+                    // Beside a wildcard the core refuses one name in two spellings: this one counts.
+                    let name = crate::routing::fixed_name(host);
+                    static_hosts.retain(|key, _| crate::routing::fixed_name(key) != name);
                     static_hosts.insert(host.to_owned(), addresses);
                     let address = resolver.bootstrap_ips[0]
                         .parse::<IpAddr>()
@@ -4320,7 +4323,7 @@ pub(crate) fn enforce_policy_compile_budget(
     Ok(())
 }
 
-pub(crate) fn parse_strict_decimal_port(port_str: &str) -> Option<u16> {
+fn parse_strict_decimal_port(port_str: &str) -> Option<u16> {
     if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -4347,6 +4350,22 @@ fn has_valid_percent_escapes(raw: &str) -> bool {
     true
 }
 
+/// The host and the port of "HOST[:PORT]", where an IPv6 host stands in brackets.
+pub(crate) fn split_host_port(text: &str) -> Option<(&str, Option<u16>)> {
+    let (host, tail) = if let Some(rest) = text.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        (host, tail)
+    } else {
+        text.split_at(text.find(':').unwrap_or(text.len()))
+    };
+    let port = match tail {
+        "" => None,
+        tail => Some(parse_strict_decimal_port(tail.strip_prefix(':')?)?),
+    };
+    (!host.is_empty()).then_some((host, port))
+}
+
 /// Strictly validates a scheme-with-authority DNS URL (`https://`, `h2c://`) so Rust validation
 /// agrees with Go's RFC 3986 `net/url.Parse` used by Xray (`app/dns/nameserver.go`):
 /// requires an explicit `scheme://` authority with non-empty host, decimal-only non-zero port,
@@ -4367,29 +4386,15 @@ fn parse_strict_url_dns_server(address: &str, expected_scheme: &str) -> Option<u
         .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..auth_end];
-    if authority.is_empty()
-        || authority.chars().any(|c| {
-            matches!(
-                c,
-                '\\' | '@' | '%' | '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`'
-            )
-        })
-    {
+    if authority.chars().any(|c| {
+        matches!(
+            c,
+            '\\' | '@' | '%' | '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`'
+        )
+    }) {
         return None;
     }
-    if let Some(after_open) = authority.strip_prefix('[') {
-        let (ipv6_host, tail) = after_open.split_once(']')?;
-        ipv6_host.parse::<std::net::Ipv6Addr>().ok()?;
-        if !tail.is_empty() {
-            let port_str = tail.strip_prefix(':')?;
-            parse_strict_decimal_port(port_str)?;
-        }
-    } else if let Some((raw_host, port_str)) = authority.split_once(':') {
-        if raw_host.is_empty() || port_str.contains(':') {
-            return None;
-        }
-        parse_strict_decimal_port(port_str)?;
-    }
+    split_host_port(authority)?;
     if !has_valid_percent_escapes(address) {
         return None;
     }
@@ -4458,39 +4463,17 @@ pub(crate) fn dns_server_text(address: &str) -> String {
     doh_dns_server(address).map_or_else(|| address.to_owned(), |(text, _)| text)
 }
 
-fn valid_h2c_dns_server(address: &str) -> Option<url::Url> {
-    parse_strict_url_dns_server(address, "h2c")
+/// The core asks an "h2c://" resolver by the "https://" URL, so its host and port are read from that.
+pub(crate) fn valid_h2c_dns_server(address: &str) -> Option<url::Url> {
+    parse_strict_url_dns_server(address, "h2c")?;
+    valid_doh_dns_server(&format!("https{}", &address["h2c".len()..]))
 }
 
 /// Parses a validated `tcp://<ip>[:port]` plain-IP TCP DNS resolver (Plan §2.5 F6).
 /// Rejects `tcp+local://`, hostnames, userinfo, paths, queries, fragments, and port 0.
 pub(crate) fn valid_tcp_dns_server(address: &str) -> Option<(IpAddr, u16)> {
-    let rest = address.strip_prefix("tcp://")?;
-    if rest.is_empty()
-        || rest.chars().any(|c| {
-            c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@' | '\\')
-        })
-    {
-        return None;
-    }
-    if let Some(after_open) = rest.strip_prefix('[') {
-        let (host, tail) = after_open.split_once(']')?;
-        let ip = host.parse::<std::net::Ipv6Addr>().ok()?;
-        let port = if tail.is_empty() {
-            53
-        } else {
-            let port_str = tail.strip_prefix(':')?;
-            parse_strict_decimal_port(port_str)?
-        };
-        return Some((IpAddr::V6(ip), port));
-    }
-    if let Ok(ip) = rest.parse::<std::net::Ipv4Addr>() {
-        return Some((IpAddr::V4(ip), 53));
-    }
-    let (host, port_str) = rest.rsplit_once(':')?;
-    let ip = host.parse::<std::net::Ipv4Addr>().ok()?;
-    let port = parse_strict_decimal_port(port_str)?;
-    Some((IpAddr::V4(ip), port))
+    let (host, port) = split_host_port(address.strip_prefix("tcp://")?)?;
+    Some((host.parse().ok()?, port.unwrap_or(53)))
 }
 
 /// Shared strict DNS resolver validator used identically across standalone
@@ -4917,21 +4900,18 @@ fn rule_ip_covers_exact(rule: &Value, req_ip: Option<&str>) -> Option<bool> {
     let Some(target_ip) = req_ip else {
         return Some(false);
     };
-    let parsed_target = target_ip.parse::<IpAddr>().ok();
+    let canonical = |text: &str| {
+        let ip = crate::profile::normalize_xray_dns_address(text).parse::<IpAddr>();
+        ip.ok().map(|ip| ip.to_canonical())
+    };
+    let target = canonical(target_ip);
+    let single = target.map(|ip| if ip.is_ipv4() { 32 } else { 128 });
     let matched = ips.into_iter().any(|entry| {
-        if entry == target_ip {
-            return true;
-        }
-        if let (Some(target), Some((base, prefix))) = (parsed_target, entry.split_once('/'))
-            && let (Ok(base_ip), Ok(bits)) = (base.parse::<IpAddr>(), prefix.parse::<u8>())
-        {
-            return match (target, base_ip) {
-                (IpAddr::V4(t), IpAddr::V4(b)) => bits == 32 && t == b,
-                (IpAddr::V6(t), IpAddr::V6(b)) => bits == 128 && t == b,
-                _ => false,
-            };
-        }
-        false
+        let (address, prefix) = entry.split_once('/').unwrap_or((entry, ""));
+        entry == target_ip
+            || target.is_some()
+                && canonical(address) == target
+                && (prefix.is_empty() || prefix.parse::<u8>().ok() == single)
     });
     Some(matched)
 }
@@ -5245,14 +5225,11 @@ where
             push_transport(server_tag, !primary_is_http, true, port, Some(addr), None);
         } else if let Some(url) = valid_doh_dns_server(addr).or_else(|| valid_h2c_dns_server(addr))
         {
-            let scheme = url.scheme();
             let Some(raw_host) = url.host_str() else {
                 return Err(CompileError::InvalidDns);
             };
             let host = raw_host.trim_matches(['[', ']']);
-            let port =
-                url.port_or_known_default()
-                    .unwrap_or(if scheme == "https" { 443 } else { 80 });
+            let port = url.port_or_known_default().unwrap_or(443);
             if host.parse::<IpAddr>().is_ok() {
                 push_transport(server_tag, true, false, port, Some(host), None);
                 // IP-literal DoH also serves port-53 non-A/AAAA forwarding when selected.
