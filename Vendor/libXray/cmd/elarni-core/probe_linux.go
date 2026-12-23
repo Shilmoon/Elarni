@@ -131,6 +131,11 @@ func callLinuxProbe(method string, payload json.RawMessage, assets map[string][]
 	_ = conn.SetDeadline(time.Now().Add(socket))
 	// A service that denies the probe answers without reading it, so the write can fail then.
 	sent := writeLinuxProbe(conn, linuxProbeRequest{Method: method, Payload: payload, assets: assets})
+	var socketError *net.OpError
+	if sent != nil && !errors.As(sent, &socketError) {
+		// Too large for a frame: nothing went out, so no answer comes.
+		return nil, errors.New("ping_failed"), true
+	}
 	var reply linuxProbeReply
 	if linuxReadFrame(conn, &reply) != nil {
 		return nil, errors.New("ping_failed"), true
