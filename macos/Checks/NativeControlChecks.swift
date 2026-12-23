@@ -414,7 +414,9 @@ struct NativeControlChecks {
       bogusMapped.includedRoutes = [":::::192.0.2.1/128"]
       legacyDefaults.set(try JSONEncoder().encode(bogusMapped), forKey: "ElarniTunnelSettingsV1")
       let bogusStore = TunnelSettingsStore(defaults: legacyDefaults)
-      guard bogusStore.current == AppTunnelSettings.resolvedDefaults() else {
+      var withoutBogus = AppTunnelSettings.resolvedDefaults()
+      withoutBogus.includeAllNetworks = true
+      guard bogusStore.current == withoutBogus else {
         throw Failure(message: "malformed :::::192.0.2.1/128 unexpectedly bypassed persisted-settings validation")
       }
 
@@ -432,6 +434,60 @@ struct NativeControlChecks {
       try zeroStore.current.validate()
       print("PASS macOS legacy mapped IPv6 and leading-zero persisted routes preserve protection settings")
     }
+    // A saved setting that this version refuses is the only one lost, and the saved text stays until the next
+    // save, which keeps it under another key.
+    do {
+      let suite = "elarni.settings-refused.\(UUID().uuidString)"
+      let refusedDefaults = UserDefaults(suiteName: suite)!
+      defer { refusedDefaults.removePersistentDomain(forName: suite) }
+      let key = "ElarniTunnelSettingsV1"
+      let dns = #"{"DomesticDNSIP":"203.0.113.54","DomesticDNSType":"DoU","RemoteDNSDomain":"https://dns.example/%zz","RemoteDNSType":"DoH"}"#
+      var valid = AppTunnelSettings.resolvedDefaults()
+      valid.includeAllNetworks = true
+      valid.protectOnFailure = true
+      valid.allowLAN = true
+      valid.inboundAuthEnabled = true
+      valid.inboundCredentialRef = "inbound.saved"
+      valid.muxEnabled = true
+      valid.socksPort = 20_890
+      valid.excludedRoutes = ["10.0.0.0/8"]
+      valid.trustedWiFiNetworks = ["Home"]
+      let cases: [(String, [String: Any])] = [
+        ("an app rule of another system", ["perAppMode": "include", "perAppProcesses": ["C:\\a.exe", "/Applications/A.app"],
+                                           "perAppTargets": ["/Applications/A.app": "direct"]]),
+        ("an unused Custom DNS draft", ["customDNS": dns]),
+        ("a limit of a wrong type", ["tcpMaxConnections": "many"]),
+        ("two refused settings", ["tcpMaxConnections": -1, "preferredIP": 7]),
+      ]
+      for (name, broken) in cases {
+        let saved = try JSONSerialization.data(withJSONObject: valid.planMap.merging(broken) { $1 })
+        guard (try? AppTunnelSettings(arguments: valid.planMap.merging(broken) { $1 })) == nil else {
+          throw Failure(message: "\(name): the fixture is not refused")
+        }
+        refusedDefaults.removePersistentDomain(forName: suite)
+        refusedDefaults.set(true, forKey: "ElarniSessionLimitsMigrated")
+        refusedDefaults.set(saved, forKey: key)
+        let store = TunnelSettingsStore(defaults: refusedDefaults)
+        guard store.current == valid else {
+          throw Failure(message: "\(name) took other settings with it: \(store.current)")
+        }
+        guard refusedDefaults.data(forKey: key) == saved else {
+          throw Failure(message: "\(name): opening the settings changed the saved ones")
+        }
+        for port in [20_891, 20_892] {
+          try store.save(try AppTunnelSettings(arguments: ["socksPort": port], base: store.current))
+        }
+        guard refusedDefaults.data(forKey: key + ".unreadable") == saved,
+              TunnelSettingsStore(defaults: refusedDefaults).current == store.current else {
+          throw Failure(message: "\(name): the next save did not keep the saved settings aside")
+        }
+      }
+      refusedDefaults.set(Data("{\"socksPort\"".utf8), forKey: key)
+      guard TunnelSettingsStore(defaults: refusedDefaults).current == AppTunnelSettings.resolvedDefaults() else {
+        throw Failure(message: "settings cut short did not open as the defaults")
+      }
+    }
+    print("PASS a refused saved setting takes no other setting with it and is kept aside")
     try routePlanContractChecks()
     do {
       _ = try await messenger.call("importClientProfiles", arguments: ["content": "happ://routing/off"])

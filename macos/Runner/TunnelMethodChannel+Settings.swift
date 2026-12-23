@@ -760,19 +760,26 @@ struct AppTunnelSettings: Codable, Equatable {
 }
 final class TunnelSettingsStore {
   private static let key = "ElarniTunnelSettingsV1"
+  private static let refusedKey = "ElarniTunnelSettingsV1.unreadable"
   private static let sessionLimitsKey = "ElarniSessionLimitsMigrated"
   private let defaults: UserDefaults
   private(set) var current: AppTunnelSettings
+  /// The saved settings as they were read, while they hold one that this version refuses.
+  private var refused: Data?
   /// No settings were ever saved: a fresh install.
   let isFresh: Bool
 
   init(defaults: UserDefaults = .standard) {
     self.defaults = defaults
     isFresh = defaults.data(forKey: Self.key) == nil
-    if let data = defaults.data(forKey: Self.key),
-       let arguments = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-       let saved = try? AppTunnelSettings(arguments: arguments) {
-      current = saved
+    if let data = defaults.data(forKey: Self.key) {
+      let arguments = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+      if let arguments, let saved = try? AppTunnelSettings(arguments: arguments) {
+        current = saved
+      } else {
+        current = Self.acceptedPart(of: arguments ?? [:])
+        refused = data
+      }
     } else {
       current = AppTunnelSettings.resolvedDefaults()
     }
@@ -790,8 +797,34 @@ final class TunnelSettingsStore {
 
   func save(_ value: AppTunnelSettings) throws {
     try value.validate()
-    defaults.set(try JSONEncoder().encode(value), forKey: Self.key)
+    let data = try JSONEncoder().encode(value)
+    if let refused {
+      defaults.set(refused, forKey: Self.refusedKey)
+      self.refused = nil
+    }
+    defaults.set(data, forKey: Self.key)
     current = value
+  }
+
+  /// The defaults with every saved setting that is accepted, so that a refused one takes no other with it,
+  /// such as the kill switch. The per-app fields stay together: a mode without its apps means another thing.
+  private static func acceptedPart(of saved: [String: Any]) -> AppTunnelSettings {
+    let perApp = saved.filter { $0.key.hasPrefix("perApp") }
+    var left = [perApp] + saved.keys.sorted().filter { perApp[$0] == nil }.map { [$0: saved[$0]!] }
+    var kept: [String: Any] = [:]
+    var settings = AppTunnelSettings.resolvedDefaults()
+    var found = true
+    // One setting can need another, such as the inbound's password its reference: go on until none is added.
+    while found {
+      found = false
+      left.removeAll { part in
+        let more = kept.merging(part) { $1 }
+        guard let accepted = try? AppTunnelSettings(arguments: more) else { return false }
+        (kept, settings, found) = (more, accepted, true)
+        return true
+      }
+    }
+    return settings
   }
 
   /// Restores original per-app server targets saved in a deletion journal on rollback or recovery.
