@@ -503,6 +503,7 @@
         "Vendor/Xray-core/transport/internet/kcp/sending.go",
         "Vendor/Xray-core/transport/internet/kcp/xdns_counters_test.go",
         "Vendor/Xray-core/transport/internet/kcp/xdns_limits_test.go",
+        "Vendor/Xray-core/transport/internet/kcp/xdns_orphan_test.go",
         "Vendor/Xray-core/transport/internet/masque/dialer.go",
         "Vendor/Xray-core/transport/internet/memory_settings.go",
         "Vendor/Xray-core/transport/internet/packet_sockets.go",

@@ -202,6 +202,9 @@ type Connection struct {
 
 	dataUpdater *Updater
 	pingUpdater *Updater
+
+	// orphaned tells that the outbound of the connection is closed (Elarni).
+	orphaned atomic.Bool
 }
 
 func (config *Config) dialMTU(writer io.Writer) (uint32, error) {
@@ -496,10 +499,21 @@ func (c *Connection) Close() error {
 	case StatePeerTerminating:
 		c.SetState(StateTerminated)
 	}
+	if c.orphaned.Load() {
+		c.orphan()
+	}
 
 	errors.LogInfo(context.Background(), "#", c.meta.Conversation, " closing connection to ", c.meta.RemoteAddr)
 
 	return nil
+}
+
+// orphan has the connection end without the closing exchange with its server, now or once it is closed (Elarni).
+func (c *Connection) orphan() {
+	c.orphaned.Store(true)
+	if c.State().Is(StateReadyToClose, StateTerminating) {
+		c.SetState(StateTerminated)
+	}
 }
 
 // LocalAddr returns the local network address. The Addr returned is shared by all invocations of LocalAddr, so do not modify it.
@@ -562,6 +576,10 @@ func (c *Connection) Terminate() {
 	c.closer.Close()
 	c.sendingWorker.Release()
 	c.receivingWorker.Release()
+
+	dialedOverDNS.Lock()
+	delete(dialedOverDNS.of, c)
+	dialedOverDNS.Unlock()
 }
 
 func (c *Connection) HandleOption(opt SegmentOption) {
