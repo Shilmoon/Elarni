@@ -908,6 +908,16 @@ extension _ProxyRuntime on DesktopProxy {
     _coreNeutralOutboundTag = ready.neutralTag;
   }
 
+  // The failover plan of a reload, whose helper takes only the plan it was
+  // started with. That names the servers that had no address then as missing;
+  // what the core was given back since shows in the configuration alone.
+  CatalogMap? _runningFailover(CatalogMap? next) {
+    final started = _coreSession?['failover'];
+    if (started is! Map || next == null) return next;
+    String others(Map plan) => jsonEncode({...plan}..remove('missing'));
+    return others(started) == others(next) ? catalogMap(started) : next;
+  }
+
   // What a core is started with. [failover] names the servers it changes
   // between by itself; a tunnel takes a reload only with the one it has, and
   // with the geofiles it holds ([running]).
@@ -923,7 +933,7 @@ extension _ProxyRuntime on DesktopProxy {
     bool running = false,
   }) => {
     'configJSON': config,
-    'failover': ?failover,
+    'failover': ?(running ? _runningFailover(failover) : failover),
     if (policyManifest != null) 'policyManifest': policyManifest,
     if (policyFallback != null) 'policyFallback': policyFallback,
     if (policyLatency != null) 'policyLatency': policyLatency,

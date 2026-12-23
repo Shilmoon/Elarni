@@ -418,6 +418,40 @@ extension _ProxyAutomation on DesktopProxy {
       final nextConfigMap = catalogMap(
         jsonDecode(prepared['configUtf8']! as String),
       );
+      // The raw config closes each server the start found no address for. One
+      // the core was given back since (_restoreOnce) stays as it runs: the
+      // core takes no reload that closes it, and a restart would drop it.
+      final running = {
+        for (final outbound in catalogList(
+          catalogMap(jsonDecode(_coreReady?.config ?? '{}'))['outbounds'] ??
+              const [],
+        ))
+          if (_coreNodes.containsKey(outbound['tag']) &&
+              outbound['protocol'] != 'blackhole')
+            outbound['tag']: outbound,
+      };
+      final outbounds = catalogList(nextConfigMap['outbounds'] ?? const []);
+      bool returned(CatalogMap outbound) =>
+          outbound['protocol'] == 'blackhole' &&
+          running.containsKey(outbound['tag']);
+      if (outbounds.any(returned)) {
+        // Only the core knows whether it took what it was given: after a
+        // network change it refuses that, without an answer.
+        final status = catalogMap(
+          (await _sendLiveControl('readFailover', {}))['status'] ?? const {},
+        );
+        if (isObsolete()) return;
+        final open = {
+          for (final member in catalogList(status['members'] ?? const []))
+            if (member['state'] != 'missing') member['tag'],
+        };
+        nextConfigMap['outbounds'] = [
+          for (final outbound in outbounds)
+            returned(outbound) && open.contains(outbound['tag'])
+                ? running[outbound['tag']]
+                : outbound,
+        ];
+      }
       final nextManifest = catalogMap(prepared['policyManifest']);
       final currentRev =
           (_policyGroupsSnapshot?['revision'] as num?)?.toInt() ??

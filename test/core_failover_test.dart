@@ -4816,6 +4816,205 @@ void main() {
       expect(restartFailover['targets'], isNotEmpty);
     });
 
+    // The provider's main server and a rule group's member have no address at the start. The core is given the main one
+    // back first; then a name of the member resolves.
+    for (final (name, :tun, :taken, :half) in [
+      ('a restart for a rule group keeps the server the tunnel was given back', tun: true, taken: true, half: false),
+      ('a restart for a rule group keeps the server the local proxy was given back', tun: false, taken: true, half: false),
+      // On another network its address may be another one.
+      ('a restart for a rule group leaves out a server the core refused to take back', tun: false, taken: false, half: false),
+      ('a tunnel with a server it was given back runs on when a rule group gets none', tun: true, taken: true, half: true),
+    ]) {
+      test(name, () async {
+        const otherPath = '/other/address';
+        var memberPath = '';
+        final ports = await allocPorts();
+        final fixture = makeReservePolicyFixture(socksPort: ports.socks, httpPort: ports.http, tun: tun);
+        CatalogMap stored = {'version': 1, 'committed': copyCatalog(fixture.catalog)};
+        final addresses = <String, String>{'127.0.0.1': '127.0.0.1'};
+        final starts = <CatalogMap>[], reloads = <({CatalogMap payload, bool taken})>[];
+        CatalogMap running = {};
+        var given = 0;
+        List<CatalogMap> outbounds(CatalogMap payload) =>
+            catalogList(catalogMap(jsonDecode(payload['configJSON']! as String))['outbounds']);
+        bool closed(Object? outbound) => (outbound! as Map)['protocol'] == 'blackhole';
+        // As the tunnel's helper compares the session and the core its outbounds: a closed one opens only for a restore.
+        bool takes(CatalogMap next) {
+          String session(CatalogMap payload) => jsonEncode({
+            for (final key in payload.keys.toList()..sort())
+              if (!const {
+                'configJSON', 'reuseSession', 'restoreToken', 'policyManifest', 'policySession', 'expectedRevision',
+              }.contains(key))
+                key: payload[key],
+          });
+          final now = {for (final outbound in outbounds(running)) outbound['tag']: outbound};
+          return (!tun || session(next) == session(running)) &&
+              outbounds(next).every(
+                (outbound) =>
+                    jsonEncode(outbound) == jsonEncode(now[outbound['tag']]) ||
+                    closed(now[outbound['tag']]) && !closed(outbound) && next['restoreToken'] != null,
+              );
+        }
+
+        late _RuntimeFakeCore core;
+        final proxy = DesktopProxy(
+          corePath: '/fake/core',
+          domainPath: '/fake/domain',
+          coreFailover: true,
+          policyGroupsEnabled: true,
+          policyRepairBackoff: const Duration(milliseconds: 25),
+          livenessTargets: const [
+            {'id': 'check', 'url': 'https://check.test/generate_204', 'expectedStatus': 204, 'expectedBody': ''},
+          ],
+          livenessInterval: const Duration(hours: 1),
+          transferTargets: const [],
+          hostLookup: (host) async => [
+            InternetAddress(addresses[host] ?? (throw const SocketException('no answer'))),
+          ],
+          catalogIO: (method, payload) async {
+            if (method == 'loadCatalog') return {'revision': '1', 'catalog': copyCatalog(stored)};
+            if (method == 'saveCatalog') stored = copyCatalog(catalogMap(payload['catalog']));
+            return {'revision': '1', 'stale': false};
+          },
+          domainIO: (op, payload) async {
+            // A member with two names, as an XHTTP server with its own download server: closed until both resolve.
+            if (half && op == 'prepareConfig') {
+              final unavailable = [...payload['unavailable'] as List? ?? const []];
+              if (unavailable.contains(otherPath)) unavailable.add(memberPath);
+              payload = {...payload, 'unavailable': unavailable};
+            }
+            final reply = await fixture.domainIO(op, payload);
+            if (half && op == 'profileEndpoints') {
+              final endpoints = catalogList(reply['endpoints']);
+              final member = endpoints.singleWhere((endpoint) => endpoint['host'] == 'member-b.example');
+              memberPath = member['addressPath']! as String;
+              return {
+                ...reply,
+                'endpoints': [...endpoints, {...member, 'host': 'other.example', 'addressPath': otherPath}],
+              };
+            }
+            return reply;
+          },
+          domainSync: fakeDomainSync,
+          startProcess: (_) async {
+            late final _RuntimeFakeCore process;
+            return process = _RuntimeFakeCore((method, payload) async {
+              switch (method) {
+                case 'policyCapabilities':
+                  return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+                case 'validateConfig':
+                  return {'valid': true};
+                case 'lookupHost':
+                  return {
+                    'addresses': [addresses[payload['host']] ?? (throw PlatformException(code: 'no_answer'))],
+                  };
+                case 'runVPN' || 'runXrayFromJson':
+                  core = process;
+                  await core.listen(ports.socks);
+                  starts.add(running = copyCatalog(payload));
+                  core.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-${starts.length}');
+                  return {'session': core.sessionId, 'policy': core.snapshot()};
+                case 'reloadVPN' || 'reloadRoutingWithPolicy':
+                  reloads.add((payload: copyCatalog(payload), taken: takes(payload)));
+                  if (!reloads.last.taken) throw PlatformException(code: 'vpn_reload_restart');
+                  running = {...running, 'configJSON': payload['configJSON']};
+                  if (payload['restoreToken'] != null) given++;
+                  return core.snapshot();
+                case 'restoreFailover':
+                  final opened = {for (final outbound in catalogList(payload['outbounds'])) outbound['tag']: outbound};
+                  if (taken) {
+                    running = {
+                      ...running,
+                      'configJSON': jsonEncode({
+                        'outbounds': [for (final outbound in outbounds(running)) opened[outbound['tag']] ?? outbound],
+                      }),
+                    };
+                  }
+                  given++;
+                  return null;
+                case 'readFailover':
+                  return {
+                    'running': true,
+                    'status': {
+                      'members': [
+                        for (final outbound in outbounds(running))
+                          {'tag': outbound['tag'], 'state': closed(outbound) ? 'missing' : 'standby'},
+                      ],
+                    },
+                  };
+                case 'stopVPN':
+                  await core.freePort();
+              }
+              return {};
+            }, keepAliveOn: const {'runVPN', 'runXrayFromJson'});
+          },
+        );
+        addTearDown(proxy.dispose);
+        Future<void> until(bool Function() done, String what) async {
+          for (final waited = Stopwatch()..start(); !done();) {
+            if (waited.elapsed > patience) fail('no $what');
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+        }
+
+        await proxy.request('connect');
+        core.emitEvent('path', {'generation': 0});
+        addresses['edge-a.example'] = '192.0.2.10';
+        core.emitEvent('failover', {
+          'seq': 1,
+          'active': 'elarni-failover-reserveNode',
+          'switches': 0,
+          'exhausted': false,
+          'resolve': 1,
+          'restoreToken': 'tok-1',
+          'members': [
+            {'tag': 'proxy', 'state': 'missing'},
+            {'tag': 'elarni-failover-reserveNode', 'state': 'active'},
+          ],
+        });
+        await until(() => given == 1, 'restore');
+        if (!taken) {
+          // Nothing answers a restore: the app has noted it when it hears of the other network.
+          await until(() => proxy.runningCoreSnapshot!.config.contains('192.0.2.10'), 'noted restore');
+          addresses.remove('edge-a.example');
+          core.emitEvent('path', {'generation': 1});
+        }
+        final restores = reloads.length;
+        addresses['member-b.example'] = '192.0.2.30';
+        await until(() => reloads.length > restores, 'repair');
+        // The core opens a rule group's server only in a new start.
+        expect(reloads.last.taken, half);
+        if (half) {
+          // An edit of the rules does not restart it either.
+          await proxy.request('updateRoutingPolicy', {
+            'id': 'route1',
+            'policy': {
+              'version': 1,
+              'rules': [
+                for (final action in ['direct', 'block', 'proxy']) {'kind': 'builtin', 'action': action},
+                {
+                  'kind': 'custom',
+                  'id': 'r0',
+                  'domains': ['full:policy.example'],
+                  'target': {'kind': 'group', 'groupId': 'g1'},
+                },
+              ],
+            },
+          });
+          expect(reloads, hasLength(restores + 2));
+          expect(reloads.last.taken, isTrue);
+          expect(starts, hasLength(1));
+          return;
+        }
+        await until(() => starts.length == 2, 'restart');
+        expect(starts.last['configJSON'], contains('192.0.2.30'));
+        final main = outbounds(starts.last).first;
+        expect(main['tag'], 'proxy');
+        expect(jsonEncode(main), taken ? contains('192.0.2.10') : contains('blackhole'));
+        expect(catalogMap(starts.last['failover'])['missing'] ?? const [], taken ? isEmpty : ['proxy']);
+      });
+    }
+
     test('Defect #6: refreshSubscription and importClientProfiles still filter refused servers when semantics records a policy error', () async {
       final ports = await allocPorts();
       final catalog = buildPolicyCatalog(
