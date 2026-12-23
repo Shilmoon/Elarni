@@ -1228,7 +1228,7 @@ func (c *UDPHop) Build() (proto.Message, error) {
 		IntervalMin: int64(interval.From),
 		IntervalMax: int64(interval.To),
 		RemoteIPs:   remoteIPs,
-		RemotePorts: c.RemotePorts.Build().Ports(),
+		RemotePorts: c.RemotePorts.Build(),
 	}, nil
 }
 

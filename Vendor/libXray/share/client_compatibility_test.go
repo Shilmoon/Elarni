@@ -1341,7 +1341,7 @@ func TestHysteria2PortHoppingBuildsTheUDPHopMask(t *testing.T) {
 	}
 	config, ok := hop.(*udphop.Config)
 	if !ok || !config.Local || !config.Remote || config.RemoteOnce || config.IntervalMin != 15 || config.IntervalMax != 15 ||
-		!slices.Equal(config.RemotePorts, []uint32{20000, 20001, 20002, 20003, 20004, 20005, 20006, 20007, 20008, 20009}) {
+		!slices.Equal(config.RemotePorts.Ports(), []uint32{20000, 20001, 20002, 20003, 20004, 20005, 20006, 20007, 20008, 20009}) {
 		t.Fatalf("second mask %T %v", hop, hop)
 	}
 	if obfs, err := masks[0].GetInstance(); err != nil || reflect.TypeOf(obfs) != reflect.TypeOf(&salamander.Config{}) {
@@ -1444,7 +1444,7 @@ func TestHysteria2LinkParametersMergeWithItsFinalMask(t *testing.T) {
 				}
 				masks = append(masks, "gecko")
 			case *udphop.Config:
-				if !instance.Local || !instance.Remote || instance.IntervalMin != test.interval || instance.IntervalMax != test.interval || !slices.Equal(instance.RemotePorts, hops) {
+				if !instance.Local || !instance.Remote || instance.IntervalMin != test.interval || instance.IntervalMax != test.interval || !slices.Equal(instance.RemotePorts.Ports(), hops) {
 					t.Errorf("%s: udphop %v", test.name, instance)
 				}
 				masks = append(masks, "udphop")
