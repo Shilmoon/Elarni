@@ -919,6 +919,18 @@ void main() {
     // How long a test waits for something the proxy does by itself: a loaded machine needs most of it.
     const patience = Duration(seconds: 20);
 
+    // The groups of the second core, once [proxy] runs on it: a core has its start before the proxy has the answer, and
+    // until then no session takes a command.
+    Future<CatalogMap> restarted(DesktopProxy proxy, int Function() starts) async {
+      final deadline = DateTime.now().add(patience);
+      for (;;) {
+        final groups = await proxy.request('readPolicyGroups');
+        if (starts() == 2 && groups['active'] == true) return groups;
+        expect(DateTime.now().isBefore(deadline), isTrue, reason: '${starts()} starts, $groups');
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+      }
+    }
+
     // Below the range systems hand out for port 0 (Linux starts at 32768), so no other test can be given a port between
     // this look and the listener's bind.
     Future<int> freePort() async {
@@ -1939,12 +1951,7 @@ void main() {
       // Now member A's DNS recovers on the stable network -> reload refuses with
       // vpn_reload_restart -> F3 performs protected replacement startup.
       memberAResolved = true;
-      final deadline = DateTime.now().add(patience);
-      while (DateTime.now().isBefore(deadline) && coreStarts < 2) {
-        await Future<void>.delayed(const Duration(milliseconds: 40));
-      }
-      expect(coreStarts, 2);
-      final afterRestart = await proxy.request('readPolicyGroups');
+      final afterRestart = await restarted(proxy, () => coreStarts);
       final gAfter = catalogList(afterRestart['groups']).single;
       expect(gAfter['activeMemberId'], 'mB', reason: 'F3 restart must preserve saved live selection B');
       expect(catalogList(gAfter['members'])[0]['state'], 'available', reason: 'Recovered member A must become eligible');
@@ -2333,11 +2340,7 @@ void main() {
       expect(startPayloads[0]['policyLatency'], spec);
 
       memberBResolved = true;
-      final deadline = DateTime.now().add(patience);
-      while (DateTime.now().isBefore(deadline) && coreStarts < 2) {
-        await Future<void>.delayed(const Duration(milliseconds: 40));
-      }
-      expect(coreStarts, 2);
+      await restarted(proxy, () => coreStarts);
       expect(startPayloads[1]['policyFallback'], spec, reason: 'F3 restart must preserve policyFallback spec');
       expect(startPayloads[1]['policyLatency'], spec, reason: 'F3 restart must preserve policyLatency spec');
       await proxy.request('checkPolicyGroup', {'id': 'g1'});
