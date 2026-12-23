@@ -995,6 +995,8 @@ code does the same, so nothing of them is left to carry over:
   share goes on. Test: `common/mux/carrier_end_test.go`.
 - `common/mux/server.go`: the server passes on what the dispatcher tells of the tunnel's moves,
   because an inbound gets this server as its dispatcher.
+- `common/mux/server.go`: the server sets the status of an XUDP session under the lock with which the cleanup of
+  the ended ones reads it. Test: `common/mux/xudp_status_test.go` (it fails only with the race detector).
 - `common/mux/reader.go`, `common/xudp/xudp.go`: a large UDP frame is read whole, while frames for
   the server stay within the 8 KiB that standard servers accept. Test: `common/mux/reader_test.go`.
 - `common/mux/client.go`: connections of different owners and checks never share a carrier. Test:

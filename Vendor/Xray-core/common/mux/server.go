@@ -315,6 +315,7 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 			}
 			errors.LogInfoInner(ctx, err, "XUDP new ", meta.GlobalID)
 		}
+		XUDPManager.Lock() // Elarni: the cleanup of the ended ones reads the status meanwhile
 		x.Mux = &Session{
 			input:        x.Mux.input,
 			output:       x.Mux.output,
@@ -324,6 +325,7 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 			XUDP:         x,
 		}
 		x.Status = Active
+		XUDPManager.Unlock()
 		if !w.sessionManager.Add(x.Mux) {
 			x.Mux.Close(false)
 			return errors.New("failed to add new session")
