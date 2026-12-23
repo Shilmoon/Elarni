@@ -26,6 +26,19 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
     UNUserNotificationCenter.current().add(request, withCompletionHandler: completion)
   }
 
+  /// Test hook: a check copies to a pasteboard of its own, not to the user's.
+  var pasteboard = NSPasteboard.general
+
+  /// Copies a secret for the user to paste. It stays on this Mac, out of Universal Clipboard, and
+  /// carries the mark by which clipboard managers know a confidential text (nspasteboard.org).
+  static func copySecret(_ text: String, to pasteboard: NSPasteboard) -> Bool {
+    let item = NSPasteboardItem()
+    guard item.setString(text, forType: .string),
+          item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")) else { return false }
+    pasteboard.prepareForNewContents(with: .currentHostOnly)
+    return pasteboard.writeObjects([item])
+  }
+
   /// Accepts a non-empty Flutter-localized string within `maxBytes` UTF-8 bytes and free of control characters.
   static func validLocalizedText(_ value: Any?, maxBytes: Int) -> String? {
     guard let text = value as? String, !text.isEmpty, text.utf8.count <= maxBytes,
@@ -209,6 +222,11 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
         }
         UserDefaults.standard.set(json, forKey: "desktopPreferencesV1")
         result(nil)
+      case "copySecret":
+        guard let text = arguments["text"] as? String, Self.copySecret(text, to: self.pasteboard) else {
+          return result(FlutterError(code: "copy_failed", message: "The text could not be copied.", details: nil))
+        }
+        result(true)
       case "setStatus":
         guard let state = arguments["state"] as? String, !state.isEmpty, state.utf8.count <= 32,
               state.allSatisfy({ $0.isASCII && ($0.isLowercase || $0 == " " || $0 == ",") }),

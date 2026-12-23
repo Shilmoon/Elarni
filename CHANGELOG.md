@@ -89,6 +89,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - The list of certificate authorities inside the core, used for TLS servers on every platform, is Mozilla's current one.
   Certificates of emSign Root CA - G1 that are valid from after 2026-11-16 are now refused; two other authorities have such
   a date and six retired ones are gone.
+- Windows, Linux, Mac: a copied password, share link, server configuration or device ID is marked as a secret. Windows keeps
+  it out of the clipboard history and the cloud clipboard, a Mac does not pass it to your other devices, and clipboard
+  managers that know the mark skip or hide it. Pasting works as before.
 - For contributors: Windows and Linux builds use the Go, Rust and Dart now on `PATH`. A build folder made before a toolchain update kept the old ones, and an old Go could download the pinned version again, which failed a build when the download broke off.
 
 ## 0.7.1 - 2026-12-16

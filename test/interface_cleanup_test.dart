@@ -533,6 +533,17 @@ void main() {
           () =>
               messenger.setMockMethodCallHandler(SystemChannels.platform, null),
         );
+        // The export holds no credentials, so it is no secret to mark.
+        messenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          (call) async => call.method == 'copySecret' ? true : null,
+        );
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(
+            DesktopIntegration.channel,
+            null,
+          ),
+        );
         final control = FakeTunnelControl()..routingSnapshot = routingFixture;
         await mount(tester, control);
         await openRoutingOverview(tester);

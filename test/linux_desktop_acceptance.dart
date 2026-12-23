@@ -82,6 +82,14 @@ Future<void> exercise() async {
     check(error.code == 'preferences_failed', 'Preference error contract');
   }
   passed.add('preferences');
+  // A copy marked for clipboard managers still pastes as text.
+  const secret = 'vless://fixture@server.example:443#Сервер\nsecond line';
+  check(
+    await desktop.invokeMethod<bool>('copySecret', {'text': secret}) == true &&
+        (await Clipboard.getData(Clipboard.kTextPlain))?.text == secret,
+    'Copied secret round trip',
+  );
+  passed.add('secret-clipboard');
   final apps = await desktop.invokeMethod<List<Object?>>('routingApplications');
   check(
     apps != null &&
