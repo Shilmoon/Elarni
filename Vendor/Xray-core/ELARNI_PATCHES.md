@@ -426,8 +426,12 @@ and a path that ends with `/` for the whole folder.
   socket, so an app that asks STUN servers for its address and then talks to a peer shows them all
   the same port. A DNS datagram's flow also depends on its server, and a FakeDNS name that the rules
   send another way gets a flow of its own. FakeDNS addresses are mapped to real ones and replies
-  come from the address the app used. A flow hands its whole backlog to the outbound in one read.
-  Test: `proxy/tun/udp_{fullcone,flows,fake_names}_test.go`.
+  come from the address the app used. A server that looked up the first name of a flow gives every
+  answer from that host the name; when this core finds a later name at the same address, the answers
+  from its port are that name's. At one port the two names cannot be told apart, and an address that
+  the app uses for the host has its answers under the first name. A flow hands its whole backlog to
+  the outbound in one read. Test: `proxy/tun/udp_{fullcone,flows,fake_names}_test.go`,
+  `proxy/socks/udp_flow_ids_test.go`.
 - `proxy/tun/udp_moves.go`: after the tunnel moved to another server the peers a socket already
   talks to keep their flow. The first new peer is routed by the rules now in use and starts a new
   flow when they send it another way. Test: `proxy/tun/udp_moves_test.go`.
