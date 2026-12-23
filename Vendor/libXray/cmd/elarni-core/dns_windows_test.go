@@ -532,7 +532,7 @@ type privilegeSet struct {
 func makeRestrictedNonAdminToken(t *testing.T) windows.Token {
 	t.Helper()
 	var current windows.Token
-	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY|windows.TOKEN_ASSIGN_PRIMARY, &current); err != nil {
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY|windows.TOKEN_ASSIGN_PRIMARY|windows.TOKEN_ADJUST_DEFAULT, &current); err != nil {
 		t.Fatal(err)
 	}
 	defer current.Close()
@@ -556,6 +556,25 @@ func makeRestrictedNonAdminToken(t *testing.T) windows.Token {
 	}
 	runtime.KeepAlive(disable)
 	runtime.KeepAlive(admins)
+	// An elevated token's new objects are open to Administrators and SYSTEM only. A process without
+	// the Administrators group could not open its own and would end at its start with
+	// STATUS_DLL_INIT_FAILED, so its account gets access too.
+	user, err := current.GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := windows.SecurityDescriptorFromString("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;" + user.User.Sid.String() + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := descriptor.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaults := struct{ dacl *windows.ACL }{dacl} // TOKEN_DEFAULT_DACL
+	if err := windows.SetTokenInformation(restricted, windows.TokenDefaultDacl, (*byte)(unsafe.Pointer(&defaults)), uint32(unsafe.Sizeof(defaults))); err != nil {
+		t.Fatal(err)
+	}
 	return restricted
 }
 
