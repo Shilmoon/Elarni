@@ -50,6 +50,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 - Linux: the VPN's helper runs connection tests outside the VPN only for the app that started it. Any program of the same user
   could ask it for one, also with Block traffic without VPN on.
+- Linux: with the VPN on, this computer no longer answers other devices on the local network that ask for the tunnel's own
+  address (ARP, or a packet sent to it), which is the same on every install.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - Windows and Linux: after the connection moves to a backup server, a change of routing rules gives that server its own rules
   and geofiles, not those of the server it replaced.

@@ -578,6 +578,10 @@ or owns a tunnel through a privileged copy of itself.
   capture, the DNS redirect, the guard, and the replies of connections that arrived from outside.
   Without IPv6 on the server IPv6 is rejected instead of leaking. Test:
   `cmd/elarni-core/network_linux_test.go`.
+- `cmd/elarni-core/{network_linux,vpn_linux,firewall_keeper}.go`: tables of the `arp`, `ip` and `ip6`
+  families keep the computer from answering other interfaces for the tunnel's addresses, from before
+  the core has them until they are gone; the firewall keeper puts them back when they alone are
+  removed. No sysctl changes. Test: `cmd/elarni-core/{hidden_address_linux,firewall_keeper}_test.go`.
 - `cmd/elarni-core/{network_linux,vpn_linux,opened}.go`: with a per-app gate and a kernel that lets
   the core reset another program's TCP connection, the tunnel keeps the TCP connections the host
   opened before its firewall on their network (the `older` and `older_in` chains, conntrack tag

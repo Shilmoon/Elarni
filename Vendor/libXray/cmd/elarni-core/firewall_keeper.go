@@ -38,6 +38,9 @@ type firewallKeeper struct {
 	// afterRestore, when set, runs after each restore that worked: the Linux worker starts a mover
 	// pass there, for the connections opened while the table was missing.
 	afterRestore func()
+	// whole, when set, runs after each check that found the firewall whole: the Linux worker looks
+	// there after the tables that hide its addresses, which the tunnel can run without.
+	whole func()
 	// changes, when set, counts the ruleset notifications of a subscription and says whether it is still up.
 	// While it is up the firewall is listed only after a notification or when the last listing is
 	// firewallRecheck old; without one it is listed at every call.
@@ -67,6 +70,9 @@ func (keeper *firewallKeeper) keep(now time.Time) error {
 	state := keeper.check()
 	if state != firewallUnknown {
 		keeper.seen, keeper.checked = count, now
+	}
+	if state == firewallWhole && keeper.whole != nil {
+		keeper.whole()
 	}
 	if state != firewallMissing && state != firewallIncomplete {
 		return nil

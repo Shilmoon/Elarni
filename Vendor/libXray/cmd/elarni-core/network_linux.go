@@ -1014,6 +1014,125 @@ func (network linuxNetwork) keepOlder(connections []xnet.TCPConnection) error {
 	return nft(fmt.Sprintf("flush set inet %s older4\nflush set inet %s older6\n", network.Name, network.Name) + network.olderElements(connections))
 }
 
+// hiding is the script of the tables that keep the tunnel's addresses from the networks around this
+// computer. Linux answers for each of its addresses on every interface: ARP requests for the
+// tunnel's IPv4 address, and packets a neighbor sends to either address by way of this computer. The
+// addresses are the same on every install, so an answer says that Elarni runs. (IPv6 neighbor
+// discovery answers only for the interface's own addresses.)
+//
+// The rules leave alone any tunnel that can be Elarni's, by its name and its kind of link, not only
+// this network's: a kept kill switch has its tables beside the next tunnel. A sysctl (arp_ignore)
+// would outlive a crash with the user's setting lost, covers ARP alone and must be set on every
+// interface that appears; tables go as the firewall does, and one left behind only drops requests
+// for an address nobody has.
+func (network linuxNetwork) hiding(rules, arp bool) string {
+	tables := []struct{ family, hook, match string }{
+		{"arp", "input priority 0", "arp operation request arp daddr ip " + netip.MustParsePrefix(share.TunGateway4).Addr().String()},
+		// Before conntrack and any port forwarding, which would answer from a container.
+		{"ip", "prerouting priority -300", "ip daddr " + netip.MustParsePrefix(share.TunGateway4).Addr().String()},
+		{"ip6", "prerouting priority -300", "ip6 daddr " + netip.MustParsePrefix(share.TunGateway6).Addr().String()},
+	}
+	if network.NoIPv6 {
+		tables = tables[:2]
+	}
+	if !arp {
+		tables = tables[1:]
+	}
+	var script strings.Builder
+	for _, table := range tables {
+		name := table.family + " " + network.Name
+		fmt.Fprintf(&script, "add table %s\ndelete table %s\n", name, name)
+		if !rules {
+			continue
+		}
+		fmt.Fprintf(&script, "add table %s\nadd chain %s hidden { type filter hook %s; policy accept; }\n", name, name, table.hook)
+		if table.family != "arp" { // A TUN device has no ARP.
+			fmt.Fprintf(&script, "add rule %s hidden iifname \"lo\" accept\n", name)
+			fmt.Fprintf(&script, "add rule %s hidden iifname \"rv*\" iiftype %d accept\n", name, unix.ARPHRD_NONE)
+		}
+		fmt.Fprintf(&script, "add rule %s hidden %s drop\n", name, table.match)
+	}
+	return script.String()
+}
+
+// hideAddresses puts the hiding tables in, or back. The tunnel runs without them: a failure, also of
+// the ARP one alone, is logged. It returns whether this kernel can have the ARP one, which needs
+// CONFIG_NF_TABLES_ARP.
+func (network linuxNetwork) hideAddresses() bool {
+	detail, err := nftWithOutput(network.hiding(true, true))
+	if err == nil {
+		return true
+	}
+	hidden := "the VPN's own address could not be hidden from the local network"
+	if nft(network.hiding(true, false)) == nil {
+		hidden = "ARP requests from the local network for the VPN's own address are answered"
+	}
+	log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: "Firewall: " + hidden + ": " + err.Error() + " " + detail})
+	return !strings.Contains(detail, "not supported")
+}
+
+// hiddenRules counts the rules of this network's hiding table of a family, none without the table.
+func (network linuxNetwork) hiddenRules(family uint8) (int, error) {
+	request := nl.NewNetlinkRequest(unix.NFNL_SUBSYS_NFTABLES<<8|unix.NFT_MSG_GETRULE, unix.NLM_F_DUMP)
+	request.AddData(&nl.Nfgenmsg{NfgenFamily: family, Version: nl.NFNETLINK_V0})
+	request.AddData(nl.NewRtAttr(unix.NFTA_RULE_TABLE, nl.ZeroTerminated(network.Name)))
+	request.AddData(nl.NewRtAttr(unix.NFTA_RULE_CHAIN, nl.ZeroTerminated("hidden")))
+	rules, err := request.Execute(unix.NETLINK_NETFILTER, 0)
+	return len(rules), err
+}
+
+// hidingKeeper returns what the firewall keeper runs when the firewall is whole: another program can
+// remove the hiding tables alone (nft flush ruleset arp). It puts back only them; a failure is logged
+// once until they are back, and the tunnel runs on. Without arp the kernel has no ARP table to miss; a
+// start whose nft timed out could not tell, so the first attempt that is refused does. apply is
+// nftWithOutput.
+func (network linuxNetwork) hidingKeeper(arp bool, apply func(script string) (string, error)) func() {
+	script, failed := network.hiding(true, arp), false
+	return func() {
+		missing := false
+		for family, number := range map[string]uint8{"arp": unix.NFPROTO_ARP, "ip": unix.NFPROTO_IPV4, "ip6": unix.NFPROTO_IPV6} {
+			// A count that failed tells nothing.
+			rules, err := network.hiddenRules(number)
+			missing = missing || err == nil && rules < strings.Count(script, "add rule "+family+" ")
+		}
+		if !missing {
+			failed = false
+			return
+		}
+		detail, err := apply(script)
+		if err != nil && strings.Contains(detail, "not supported") {
+			script = network.hiding(true, false)
+			detail, err = apply(script)
+		}
+		if err != nil && failed {
+			return
+		}
+		failed = err != nil
+		line := "The firewall rules that hide the VPN's own address from the local network were missing; they were put back"
+		if failed {
+			line = "The firewall rules that hide the VPN's own address from the local network are missing and could not be put back: " + err.Error() + " " + detail
+		}
+		log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: line})
+	}
+}
+
+// showAddresses removes the hiding tables, after the addresses they hide: the tunnel's device may
+// still be up, with its core about to end. Any other address of the device stays.
+func (network linuxNetwork) showAddresses() error {
+	if link, err := netlink.LinkByName(network.Name); err == nil {
+		for _, gateway := range []string{share.TunGateway4, share.TunGateway6} {
+			if address, err := netlink.ParseAddr(gateway); err == nil {
+				_ = netlink.AddrDel(link, address)
+			}
+		}
+	}
+	err := nft(network.hiding(false, true))
+	if err != nil && !errors.Is(err, errLinuxFirewallUnavailable) {
+		err = nft(network.hiding(false, false))
+	}
+	return err
+}
+
 func (network linuxNetwork) restoreFirewall(policy *share.WindowsRoutePolicy, dns linuxDNS) error {
 	protected, err := linuxGuardedRoutes(network, policy)
 	if err != nil {
@@ -1029,6 +1148,8 @@ func (network linuxNetwork) restoreFirewall(policy *share.WindowsRoutePolicy, dn
 	if err == nil {
 		// Lookups sent while the table was missing went to the network's resolver.
 		network.forgetDNSFlowsOrWarn(true, dns)
+		// What removed the table (nft flush ruleset) removed these too.
+		network.hideAddresses()
 	}
 	if err != nil && detail != "" {
 		// nft repeats the rule it rejected, which can hold every guarded route.
@@ -1078,6 +1199,10 @@ func (network linuxNetwork) cleanup() error {
 				failures = append(failures, err)
 			}
 		}
+	}
+	// Last, when nothing routes into the tunnel any more.
+	if err := network.showAddresses(); err != nil && !errors.Is(err, errLinuxFirewallUnavailable) {
+		failures = append(failures, err)
 	}
 	return errors.Join(failures...)
 }
