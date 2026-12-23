@@ -36,6 +36,9 @@ type udpConnectionHandler struct {
 
 	udpConns map[udpFlowKey]*udpConn
 	closed   bool
+	// numbers tells the flows of the one app socket served here apart for the server they go to (flow_numbers.go);
+	// nil for the TUN, whose flows carry no id.
+	numbers *flowNumbers
 
 	handleConnection func(conn net.Conn, dest net.Destination)
 	writePacket      func(data []byte, src net.Destination, dst net.Destination) error
@@ -139,6 +142,10 @@ func (u *udpConnectionHandler) placeAfter(key udpFlowKey, src, dst net.Destinati
 			if former != nil && former.key == key {
 				conn.follow(former)
 			}
+			if u.numbers != nil {
+				// a DNS flow, which no peer needs to find at its port again
+				conn.number = lastFlowNumber.Add(1)
+			}
 			u.udpConns[key] = conn
 		}
 		// queue the packet for the reader of the connection, or discard it
@@ -191,6 +198,10 @@ func (u *udpConnectionHandler) Close() {
 func (u *udpConnectionHandler) connectionFinished(conn *udpConn) {
 	u.Lock()
 	conn.over.Store(true)
+	if u.numbers != nil && !conn.finished && !conn.key.dst.IsValid() {
+		u.numbers.end(conn)
+	}
+	conn.finished = true
 	if conn.route != nil {
 		conn.route.End()
 	}
@@ -226,6 +237,10 @@ type udpConn struct {
 	confirmed atomic.Uint64
 	former    atomic.Pointer[udpConn]
 	over      atomic.Bool
+	// number tells the flow from the socket's others at the server (flow_numbers.go), and finished that its
+	// outbound has let go of it; the handler's lock guards both, and number is set before the flow is served.
+	number   uint64
+	finished bool
 	// Dispatch context cancellation attached by Handler.serve / SocketFlows.Open so LRU eviction
 	// or handler Close terminates blocked outbounds (e.g. blackhole) promptly.
 	cancelMu sync.Mutex

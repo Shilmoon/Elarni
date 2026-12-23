@@ -254,11 +254,21 @@ func (s *appSocket) send(t *testing.T, dst net.Destination, payload string) {
 // receive returns the next datagram the association hands the socket and the sender its header names.
 func (s *appSocket) receive(t *testing.T) (from net.Destination, payload string) {
 	t.Helper()
-	data := make([]byte, 2048)
-	s.udp.SetReadDeadline(time.Now().Add(5 * time.Second))
-	n, _, err := s.udp.ReadFrom(data)
+	from, payload, err := s.receiveWithin(t, 5*time.Second)
 	if err != nil {
 		t.Fatalf("no answer: %v", err)
+	}
+	return from, payload
+}
+
+// receiveWithin is receive for a datagram that may not come.
+func (s *appSocket) receiveWithin(t *testing.T, wait time.Duration) (from net.Destination, payload string, err error) {
+	t.Helper()
+	data := make([]byte, 2048)
+	s.udp.SetReadDeadline(time.Now().Add(wait))
+	n, _, err := s.udp.ReadFrom(data)
+	if err != nil {
+		return from, "", err
 	}
 	data = data[:n]
 	if len(data) < 4 || data[0] != 0 || data[1] != 0 || data[2] != 0 {
@@ -276,7 +286,7 @@ func (s *appSocket) receive(t *testing.T) (from net.Destination, payload string)
 	default:
 		t.Fatalf("bad SOCKS address type in %v", data)
 	}
-	return net.UDPDestination(address, net.Port(binary.BigEndian.Uint16(rest))), string(rest[2:])
+	return net.UDPDestination(address, net.Port(binary.BigEndian.Uint16(rest))), string(rest[2:]), nil
 }
 
 // exchange sends a datagram to dst and returns the sender its answer names and the port the server
