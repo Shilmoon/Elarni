@@ -85,6 +85,9 @@ func (f *peerFlow) read(next func() (buf.MultiBuffer, error)) (buf.MultiBuffer, 
 		if own := b.UDP == nil || b.UDP.Address == f.target.Address && b.UDP.Port == f.target.Port; own && !f.left {
 			toTarget = append(toTarget, b)
 			continue
+		} else if b.IsEmpty() { // never sent, so the connection is not for its peer
+			b.Release()
+			continue
 		} else if own {
 			target := f.target
 			b.UDP = &target
@@ -116,19 +119,27 @@ func (f *peerFlow) openOthers(peer net.Destination) {
 	outbound.OriginalTarget, outbound.Target, outbound.RouteTarget = peer, peer, net.Destination{}
 	ctx := session.ContextWithOutbounds(f.ctx, append(f.outbounds[:last:last], &outbound))
 	go func() {
-		err := f.connect(ctx, &transport.Link{Reader: uplink, Writer: othersWriter{f, peer, uplink}}, true)
-		uplink.Interrupt()
+		err := f.connect(ctx, &transport.Link{Reader: uplink, Writer: othersWriter{f, peer, uplink, others}}, true)
 		if err != nil {
 			errors.LogInfoInner(ctx, err, "the connection of a socket's other peers ended")
 		}
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		f.others = nil
-		if f.left {
-			f.err = err
-			close(f.over)
-		}
+		f.endOthers(others, err)
+		uplink.Interrupt()
 	}()
+}
+
+// endOthers retires the connection that others feeds, unless it has been, and another may have taken its place.
+func (f *peerFlow) endOthers(others *pipe.Writer, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.others != others {
+		return
+	}
+	f.others = nil
+	if f.left {
+		f.err = err
+		close(f.over)
+	}
 }
 
 // leaveTarget notes that the first peer's connection has ended, and reports whether the flow is over with it.
@@ -202,11 +213,13 @@ func (w targetWriter) Close() error {
 	return nil
 }
 
-// othersWriter takes the answers of the other peers, from the connection opened for peer, which uplink feeds.
+// othersWriter takes the answers of the other peers, from the connection opened for peer, whose datagrams go from
+// others to uplink.
 type othersWriter struct {
 	flow   *peerFlow
 	peer   net.Destination
 	uplink *pipe.Reader
+	others *pipe.Writer
 }
 
 func (w othersWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -219,8 +232,9 @@ func (w othersWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return w.flow.write(mb)
 }
 
-// Close comes once the server has ended the flow. The connection may stay open, and would take more datagrams.
+// Close comes once the server has ended the flow. The connection may stay for a while, and would take more datagrams.
 func (w othersWriter) Close() error {
+	w.flow.endOthers(w.others, nil)
 	w.uplink.Interrupt()
 	return nil
 }

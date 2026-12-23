@@ -24,6 +24,7 @@ type carried struct {
 	uplink  *pipe.Writer
 	replies *pipe.Reader
 	conns   []*carrier
+	hang    bool // a connection stays when its reading has ended, as one does that is held up in a write
 	result  error
 	over    bool
 }
@@ -83,6 +84,9 @@ func carry(t *testing.T) *carried {
 			case err := <-c.fail:
 				return err
 			case err := <-read:
+				if f.hang {
+					return <-c.fail
+				}
 				if err == io.EOF {
 					return nil
 				}
@@ -214,6 +218,73 @@ func TestAnEndedFlowOfTheOtherPeersIsOpenedAgain(t *testing.T) {
 			carrier{target: *at("192.0.2.2", 5000), everyPeer: true, got: []string{"c 192.0.2.2:5000"}})
 		f.uplink.Close()
 		synctest.Wait()
+	})
+}
+
+// An empty datagram is never sent. The other peers' connection is that of the first one which is.
+func TestAnEmptyDatagramOpensNoConnection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := carry(t)
+		f.send(nil, "a")
+		empty, c := buf.New(), buf.FromBytes([]byte("c"))
+		empty.UDP, c.UDP = at("192.0.2.2", 5000), at("192.0.2.3", 5000)
+		if err := f.uplink.WriteMultiBuffer(buf.MultiBuffer{empty, c}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		f.expect("an empty one came first", carrier{target: web, got: []string{"a -"}},
+			carrier{target: *at("192.0.2.3", 5000), everyPeer: true, got: []string{"c 192.0.2.3:5000"}})
+		if err := f.conns[1].link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("1"))}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := f.replies.ReadMultiBuffer(); err != nil || got[0].UDP == nil || *got[0].UDP != *at("192.0.2.3", 5000) {
+			t.Errorf("the answer is %v, %v", got, err)
+		}
+		f.uplink.Close()
+		synctest.Wait()
+	})
+}
+
+// Once the server has ended the other peers' flow, its connection gets no more datagrams, however long it stays.
+func TestAnEndedConnectionOfTheOtherPeersIsLeftAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f, broken := carry(t), errors.New("broken")
+		f.hang = true
+		f.send(nil, "a")
+		f.send(at("192.0.2.2", 5000), "b")
+		if err := common.Close(f.conns[1].link.Writer); err != nil {
+			t.Fatal(err)
+		}
+		f.send(at("192.0.2.2", 5000), "c")
+		f.conns[1].fail <- broken // its end is not that of the new one
+		synctest.Wait()
+		f.send(at("192.0.2.2", 5000), "d")
+		f.expect("the second was ended", carrier{target: web, got: []string{"a -"}},
+			carrier{target: *at("192.0.2.2", 5000), everyPeer: true, got: []string{"b 192.0.2.2:5000"}, ended: true},
+			carrier{target: *at("192.0.2.2", 5000), everyPeer: true, got: []string{"c 192.0.2.2:5000", "d 192.0.2.2:5000"}})
+
+		f.conns[0].fail <- nil
+		synctest.Wait()
+		if f.over {
+			t.Fatal("the flow ended with its first peer's connection")
+		}
+		if err := common.Close(f.conns[2].link.Writer); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if !f.over || f.result != nil {
+			t.Errorf("the server has ended both, the flow is over: %v, %v", f.over, f.result)
+		}
+		late := buf.FromBytes([]byte("e"))
+		late.UDP = at("192.0.2.2", 5000)
+		if err := f.uplink.WriteMultiBuffer(buf.MultiBuffer{late}); err == nil { // else its sender opens no new flow
+			t.Error("the flow that is over took a datagram")
+		}
+		f.conns[2].fail <- broken
+		synctest.Wait()
+		if len(f.conns) != 3 || f.result != nil {
+			t.Errorf("%d connections, %v", len(f.conns), f.result)
+		}
 	})
 }
 

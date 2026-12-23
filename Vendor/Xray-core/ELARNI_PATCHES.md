@@ -941,7 +941,8 @@ code does the same, so nothing of them is left to carry over:
 - `proxy/one_peer.go`, `proxy/{vless,vmess}/outbound/outbound.go`: a UDP flow whose first peer is on
   port 443 or 53 has a plain request, whose packets carry no address, so the server sent every datagram
   of the socket to that peer. Those to other peers now have one connection of their own, with XUDP,
-  opened by the first of them; the flow with one peer is the same on the wire. The frame that opens a
+  opened by the first of them that is not empty, and again once the server has ended it; the flow with
+  one peer is the same on the wire. The frame that opens a
   flow at the server names the target of its own datagram (`common/xudp/xudp.go`): the one before it may
   have been dropped, as empty or too large. Test:
   `proxy/one_peer_test.go`, `proxy/socks/udp_port_443_test.go`, `common/xudp/xudp_test.go`.
