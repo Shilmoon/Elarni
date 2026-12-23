@@ -759,7 +759,7 @@ extension _ProxyRuntime on DesktopProxy {
     // The core's first status can come with its reply.
     _coreRuns(catalog, ready);
     try {
-      await _startCore(catalog, ready);
+      await _startCore(catalog, ready, generation);
       // The new tunnel's kill switch replaced any kept one.
       if (tunnel) _guardKept = _guardHeld = false;
     } on Object catch (error) {
@@ -858,7 +858,11 @@ extension _ProxyRuntime on DesktopProxy {
   // A provider group's start waits in the core for a server that qualifies,
   // the ordinary ones first and then the reserve (xray failoverVerdictBudget,
   // 75 s): its reply may come that much later.
-  Future<void> _startCore(DesktopCatalog catalog, _Prepared ready) async {
+  Future<void> _startCore(
+    DesktopCatalog catalog,
+    _Prepared ready,
+    int generation,
+  ) async {
     if (ready.policyManifest != null) {
       final caps = await _queryPolicyCapabilities();
       final manifestGroups = ready.policyManifest!['groups'];
@@ -878,6 +882,8 @@ extension _ProxyRuntime on DesktopProxy {
       policyFallback: ready.policyFallback,
       policyLatency: ready.policyLatency,
     );
+    // A Disconnect or a quit during the checks above found no core to stop.
+    _checkGeneration(generation);
     _coreSession = payload;
     final data = await _native(
       catalog.settings.xrayTunEnabled ? 'runVPN' : 'runXrayFromJson',
