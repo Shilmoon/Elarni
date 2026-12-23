@@ -18,6 +18,7 @@ import (
 	"github.com/xtls/xray-core/transport/internet/finalmask/salamander"
 	"github.com/xtls/xray-core/transport/internet/finalmask/udphop"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
+	"gopkg.in/yaml.v3"
 	"image/png"
 	"io"
 	"net/url"
@@ -594,6 +595,92 @@ func TestClashSelfReferencingAliasIsRejectedInBoundedMemory(t *testing.T) {
 	}
 }
 
+// yaml.v3 compares every two keys of a mapping each time it decodes it: 800 KB of keys took ten
+// seconds, and an import of the largest size minutes.
+func TestClashMappingWithManyKeysIsRefusedEarly(t *testing.T) {
+	const head = "proxies:\n - {name: p0, type: trojan, server: 127.0.0.1, port: 443, password: x}\n"
+	keys := func(count int, name string) string {
+		var text strings.Builder
+		for i := range count {
+			fmt.Fprintf(&text, "%s%d: 1, ", name, i)
+		}
+		return "{" + text.String() + "}"
+	}
+	for name, input := range map[string]string{
+		"one mapping":  head + "dns: " + keys(120_000, "k"),
+		"proxy fields": "proxies:\n - " + keys(120_000, "k") + "\n",
+		"many":         "proxies: [" + strings.Repeat(keys(8000, "k")+", ", 32) + "]\n",
+		"long keys":    head + "dns: " + keys(9000, strings.Repeat("k", 400)),
+		"aliases":      "proxies: [&a " + keys(5000, "k") + strings.Repeat(", *a", 90) + "]\n",
+	} {
+		started := time.Now()
+		_, err := ImportClientProfiles(input)
+		elapsed := time.Since(started)
+		// The race detector slows both down, a busy machine too.
+		started = time.Now()
+		_ = yaml.Unmarshal([]byte(input), new(yaml.Node))
+		if err == nil || elapsed > max(5*time.Second, 10*time.Since(started)) ||
+			!strings.Contains(err.Error(), "key limit") && !strings.Contains(err.Error(), "aliases expand too far") {
+			t.Errorf("%s: %v after %v", name, err, elapsed)
+		}
+	}
+	if _, err := ImportClientProfiles(head + "dns: {enable: false, hosts: " + keys(20_000, "a-long-host-name.subdomain.example-") + "}\n"); err != nil {
+		t.Errorf("20000 host names: %v", err)
+	}
+}
+
+// Groups that empty one another took one pass over all groups per link of the chain, copying every
+// option each time: gigabytes for one import.
+func TestClashGroupChainIsPrunedOnce(t *testing.T) {
+	const count = 1000
+	groups := make([]clashGroup, count)
+	names := map[string]bool{}
+	for i := range groups {
+		next := fmt.Sprintf("g%d", i+1)
+		if i == count-1 {
+			next = "gone"
+		}
+		groups[i] = clashGroup{Name: fmt.Sprintf("g%d", i), Type: "select", Options: slices.Repeat([]string{next}, 500)}
+		names[groups[i].Name] = true
+	}
+	kept := clashGroup{Name: "kept", Type: "select", Options: []string{"g0", "p", "gone"}, Selected: "g0"}
+	names["kept"], names["p"] = true, true
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	pruned := pruneClashGroups(append(groups, kept), map[string]bool{"gone": true}, names)
+	runtime.ReadMemStats(&after)
+	if want := []clashGroup{{Name: "kept", Type: "select", Options: []string{"p"}}}; !reflect.DeepEqual(pruned, want) || len(names) != 2 {
+		t.Fatalf("pruned to %+v with names %v", pruned, names)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 200<<20 {
+		t.Fatalf("pruning %d groups allocated %d MiB", count, allocated>>20)
+	}
+}
+
+// yaml.v3 panics on a mapping that merges another ("<<") and has a list or mapping as a key.
+func TestClashMappingKeyThatIsNotTextIsRefused(t *testing.T) {
+	const proxy = "proxies:\n  - {name: p0, type: trojan, server: 127.0.0.1, port: 443, password: x}\n"
+	for _, input := range []string{
+		"proXY-groups:\n  - &g {}\n  - {<<,*g}",
+		"proxies:\n  - {<<: {type: trojan}, {}: 1}\n",
+		"proxies:\n  - {<<: {[a]: 1}, name: p0}\n",
+		proxy + "proxy-groups:\n  - {<<: {type: select}, {a: b}: 1, name: g, proxies: [p0]}\n",
+		proxy + "dns: {<<: {enable: false}, ? [a] : 1}\n",
+		proxy + "proxy-groups:\n  - &g {name: g, type: url-test, proxies: [p0]}\n  - {<<: {}, *g : 1}\n",
+	} {
+		if _, err := ImportClientProfiles(input); err == nil {
+			t.Errorf("%q imported", input)
+		}
+		if _, err := ConvertShareLinksToXrayJson(input); err == nil {
+			t.Errorf("%q converted", input)
+		}
+	}
+	merged := "proxies:\n  - &p {name: p0, type: trojan, server: 127.0.0.1, port: 443, password: x}\n  - {<<: *p, name: p1}\n"
+	if result, err := ImportClientProfiles(merged); err != nil {
+		t.Errorf("a merge with text keys: %v, %+v", err, result)
+	}
+}
+
 func TestClashHTTPUpgradeMovesHostAndPreservesHeaders(t *testing.T) {
 	for _, hostKey := range []string{"Host", "host", "HOST"} {
 		input := "proxies:\n - {name: fixture, type: vmess, server: 127.0.0.1, port: 443, uuid: 00000000-0000-4000-8000-000000000001, network: httpupgrade, http-upgrade-opts: {path: /fixture, headers: {" + hostKey + ": front.example, X-Fixture: retained}}}"
@@ -852,6 +939,41 @@ func TestShareLinkParametersKeepABareSemicolon(t *testing.T) {
 		}
 		if got := config.Outbounds[0].Stream.WS.Path; got != path {
 			t.Fatalf("%s: path %q, want %q", link, got, path)
+		}
+	}
+}
+
+// The core reads a transport name in any letter case, so an import that knew only lower case kept
+// the transport and lost its path, host or service name.
+func TestTransportNamesAreReadInAnyLetterCase(t *testing.T) {
+	const id = "00000000-0000-4000-8000-000000000001"
+	qr := func(network, header string) string {
+		return "vmess://" + base64.StdEncoding.EncodeToString([]byte(`{"v":"2","ps":"q","add":"127.0.0.1","port":"443","id":"`+id+`","aid":"0","net":"`+network+
+			`","type":"`+header+`","host":"cdn.example","path":"/p","tls":"tls","sni":"cdn.example"}`))
+	}
+	clash := func(network, options string) string {
+		return "proxies:\n - {name: c, type: vless, server: 127.0.0.1, port: 443, uuid: " + id + ", tls: true, network: " + network + ", " + options + "}\n"
+	}
+	for _, test := range []struct{ name, plain, other string }{
+		{"ws link", "vless://" + id + "@127.0.0.1:443?type=ws&host=cdn.example&path=%2Fp", "vless://" + id + "@127.0.0.1:443?type=WS&host=cdn.example&path=%2Fp"},
+		{"grpc link", "trojan://fixture@127.0.0.1:443?type=grpc&security=tls&serviceName=svc", "trojan://fixture@127.0.0.1:443?type=gRPC&security=tls&serviceName=svc"},
+		{"xhttp link", "vless://" + id + "@127.0.0.1:443?type=xhttp&host=cdn.example&path=%2Fp&mode=packet-up", "vless://" + id + "@127.0.0.1:443?type=XHTTP&host=cdn.example&path=%2Fp&mode=packet-up"},
+		{"raw link", "vless://" + id + "@127.0.0.1:80?type=tcp&headerType=http&host=cdn.example", "vless://" + id + "@127.0.0.1:80?type=TCP&headerType=HTTP&host=cdn.example"},
+		{"ws code", qr("ws", "none"), qr("WS", "none")},
+		{"grpc code", qr("grpc", "multi"), qr("gRPC", "multi")},
+		{"xhttp code", qr("xhttp", "packet-up"), qr("XHTTP", "packet-up")},
+		{"ws clash", clash("ws", "ws-opts: {path: /p}"), clash("WS", "ws-opts: {path: /p}")},
+		{"grpc clash", clash("grpc", "grpc-opts: {grpc-service-name: svc}"), clash("gRPC", "grpc-opts: {grpc-service-name: svc}")},
+	} {
+		plain, err := ImportClientProfiles(test.plain)
+		if err != nil {
+			t.Fatalf("%s: %v", test.name, err)
+		}
+		other, err := ImportClientProfiles(test.other)
+		if err != nil {
+			t.Errorf("%s in another letter case: %v", test.name, err)
+		} else if want, got := plain.Profiles[0].Config, other.Profiles[0].Config; !bytes.Equal(got, want) {
+			t.Errorf("%s in another letter case:\n got %s\nwant %s", test.name, got, want)
 		}
 	}
 }

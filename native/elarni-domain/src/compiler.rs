@@ -2016,8 +2016,15 @@ pub(crate) const PER_APP_RULE_PREFIX: &str = "elarni-per-app-";
 
 /// 64-bit FNV-1a, which names a per-app target's outbound after its settings.
 pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    fnv1a_64_from(0xcbf2_9ce4_8422_2325, bytes)
+}
+
+pub(crate) const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+/// Goes on with a 64-bit FNV-1a hash from `state`.
+pub(crate) fn fnv1a_64_from(state: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(state, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
     })
 }
 
@@ -3415,11 +3422,11 @@ fn extract_policy_server_target(
     // Build target-scoped DNS hosts: explicit PolicyServerTarget.dns_hosts wins over the target
     // profile's dns.hosts; unrelated host entries never enter scoped_hosts or tunnel dns.hosts.
     let mut target_own_hosts = profile_dns_hosts;
-    for (domain, addrs) in &target.dns_hosts {
-        let needle = crate::profile::host_key(domain);
-        target_own_hosts.retain(|existing, _| crate::profile::host_key(existing) != needle);
-        target_own_hosts.insert(domain.clone(), json!(addrs));
-    }
+    let named = target.dns_hosts.iter();
+    crate::profile::replace_hosts(
+        &mut target_own_hosts,
+        named.map(|(domain, addrs)| (domain.clone(), json!(addrs))),
+    );
     let target_exact_keys: BTreeSet<String> = target_own_hosts
         .keys()
         .filter_map(|key| crate::profile::exact_host_key(key))
@@ -3431,14 +3438,15 @@ fn extract_policy_server_target(
     // -> 192.0.2.42) and explicit blocked target overrides (#3 / []) without falling back to
     // primary's dns.hosts.
     let mut effective_dns_hosts = tunnel_dns_hosts.as_object().cloned().unwrap_or_default();
-    for (name, val) in &target_own_hosts {
-        if crate::profile::exact_host_key(name).is_some() {
-            let needle = crate::profile::host_key(name);
-            effective_dns_hosts.retain(|existing, _| crate::profile::host_key(existing) != needle);
-            effective_dns_hosts.insert(name.clone(), val.clone());
-        }
-    }
-    let effective_dns_val = Value::Object(effective_dns_hosts.clone());
+    let exact = target_own_hosts
+        .iter()
+        .filter(|(name, _)| crate::profile::exact_host_key(name).is_some());
+    crate::profile::replace_hosts(
+        &mut effective_dns_hosts,
+        exact.map(|(name, val)| (name.clone(), val.clone())),
+    );
+    let effective_dns_val = Value::Object(effective_dns_hosts);
+    let by_name = crate::profile::host_answers(effective_dns_val.as_object().into_iter().flatten());
     let effective_eps = crate::profile::profile_endpoints(&json!({
         "outbounds": [&outbound],
         "dns": {"hosts": &effective_dns_val},
@@ -3454,7 +3462,7 @@ fn extract_policy_server_target(
                 continue;
             }
             let h_key = ep.host.to_ascii_lowercase();
-            let chain = crate::profile::led_names(vec![h_key.clone()], &effective_dns_hosts);
+            let chain = crate::profile::led_names(vec![h_key.clone()], &by_name);
             if chain.iter().any(|name| target_exact_keys.contains(name)) {
                 scoped_hosts.insert(h_key, ep.addresses.clone());
             }

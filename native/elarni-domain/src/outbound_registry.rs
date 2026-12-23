@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
-use crate::compiler::{PER_APP_NAME_PLACEHOLDER, fnv1a_64};
+use crate::compiler::{PER_APP_NAME_PLACEHOLDER, fnv1a_64, fnv1a_64_from};
 use crate::model::PreferredIp;
 use crate::policy_budget::{
     BudgetDimension, BudgetError, COMMON_MAX_OUTBOUNDS, FinalConfigMeasurement, PolicyBudgetLimits,
@@ -736,38 +736,23 @@ impl EffectiveOutboundConfig {
         if !include_env {
             return fnv1a_64(sanitized.to_string().as_bytes());
         }
-        let mut envelope = Map::new();
-        envelope.insert("outbound".to_owned(), sanitized);
-        if self.preferred_ip != PreferredIp::Automatic {
-            let ip_str = match self.preferred_ip {
-                PreferredIp::Automatic => "automatic",
-                PreferredIp::Ipv4 => "ipv4",
-                PreferredIp::Ipv6 => "ipv6",
-            };
-            envelope.insert("preferredIp".to_owned(), json!(ip_str));
+        // The keys of one JSON object, in their order.
+        let mut hash = fnv1a_64(b"{");
+        if !self.bootstrap_hosts.is_empty() {
+            let hosts = format!(r#""bootstrapHosts":{},"#, json!(self.bootstrap_hosts));
+            hash = fnv1a_64_from(hash, hosts.as_bytes());
         }
         if !self.dns_view.is_empty() {
-            let exact: Map<String, Value> = self
-                .dns_view
-                .exact
-                .iter()
-                .map(|(k, v)| (k.clone(), Value::Array(v.clone())))
-                .collect();
-            let patterns: Map<String, Value> = self
-                .dns_view
-                .patterns
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            envelope.insert(
-                "dnsView".to_owned(),
-                json!({"exact": exact, "patterns": patterns}),
-            );
+            hash = self.dns_view.hash(fnv1a_64_from(hash, br#""dnsView":"#));
+            hash = fnv1a_64_from(hash, b",");
         }
-        if !self.bootstrap_hosts.is_empty() {
-            envelope.insert("bootstrapHosts".to_owned(), json!(self.bootstrap_hosts));
-        }
-        fnv1a_64(Value::Object(envelope).to_string().as_bytes())
+        let preferred_ip = match self.preferred_ip {
+            PreferredIp::Automatic => "",
+            PreferredIp::Ipv4 => r#","preferredIp":"ipv4""#,
+            PreferredIp::Ipv6 => r#","preferredIp":"ipv6""#,
+        };
+        let rest = format!(r#""outbound":{sanitized}{preferred_ip}}}"#);
+        fnv1a_64_from(hash, rest.as_bytes())
     }
 }
 
@@ -1381,10 +1366,8 @@ impl OutboundRegistry {
                         if !addrs.is_empty() {
                             bootstrap_hosts.insert(name.clone(), addrs);
                         }
-                        if !merged.keys().any(|key| host_key(key) == host_key(name)) {
-                            merged.insert(name.clone(), val.clone());
-                        }
                     }
+                    crate::profile::add_missing_hosts(&mut merged, own_hosts_obj.clone());
                     entry_dns_view = crate::profile::outbound_dns_view(
                         &all_endpoints,
                         idx,
@@ -1743,20 +1726,21 @@ impl OutboundRegistry {
             }
         }
 
-        let retained_matches_for =
-            |domain: OwnershipDomain, effective: &EffectiveOutboundConfig| -> Vec<usize> {
-                let hash = effective.sanitized_hash(domain);
-                retained_by_bucket
-                    .get(&(domain, hash))
-                    .map(|indices| {
-                        indices
-                            .iter()
-                            .copied()
-                            .filter(|&idx| retained[idx].effective == *effective)
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
+        let retained_matches_for = |domain: OwnershipDomain,
+                                    hash: u64,
+                                    effective: &EffectiveOutboundConfig|
+         -> Vec<usize> {
+            retained_by_bucket
+                .get(&(domain, hash))
+                .map(|indices| {
+                    indices
+                        .iter()
+                        .copied()
+                        .filter(|&idx| retained[idx].effective == *effective)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
 
         // Deduplicate requests into unique `(domain, effective)` candidates within each domain.
         struct UniqueCandidate {
@@ -1817,7 +1801,7 @@ impl OutboundRegistry {
         // Pass 1: preserve unambiguous retained tags whose exact `(domain, effective)` matches
         // and whose tag remains free of provider namespace/wildcard/cross-domain conflicts.
         for cand in &mut unique {
-            let matches = retained_matches_for(cand.domain, &cand.effective);
+            let matches = retained_matches_for(cand.domain, cand.sanitized_hash, &cand.effective);
             if matches.is_empty() {
                 continue;
             }

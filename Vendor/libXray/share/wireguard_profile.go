@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -219,8 +220,15 @@ func wireGuardText(text string) bool {
 	return false
 }
 
-// maxAmneziaKey caps what an AmneziaVPN key may inflate to.
-const maxAmneziaKey = 1 << 20
+const (
+	// maxAmneziaKey caps what an AmneziaVPN key may inflate to.
+	maxAmneziaKey = 1 << 20
+	// maxAmneziaKeys caps what all keys of one import may inflate to: a key of 3 KB may hold 1 MiB, so
+	// a feed of them took a gigabyte. That is 32 KiB for each of 1024 keys, whose real ones hold a few.
+	maxAmneziaKeys = 32 << 20
+)
+
+var errAmneziaKeysTooLarge = errors.New("AmneziaVPN keys are too large together")
 
 // amneziaContainers maps AmneziaVPN's WireGuard and AmneziaWG container names to the key their
 // settings are kept under (client/core/utils/containers/containerUtils.cpp).
@@ -229,8 +237,8 @@ var amneziaContainers = map[string]string{"amnezia-awg": "awg", "amnezia-awg2": 
 // amneziaKeyConfig reads an AmneziaVPN key as its client exports one: Qt's qCompress of the server
 // JSON, a 4-byte big-endian length before a zlib stream. It returns the wg-quick text of the default
 // container (else of the first WireGuard or AmneziaWG one), whether that container is AmneziaWG, and
-// the key's description.
-func amneziaKeyConfig(data []byte) (string, bool, string, error) {
+// the key's description. What the key inflates to comes off budget.
+func amneziaKeyConfig(data []byte, budget *int) (string, bool, string, error) {
 	invalid := fmt.Errorf("invalid AmneziaVPN key")
 	if len(data) < 4 {
 		return "", false, "", invalid
@@ -240,8 +248,13 @@ func amneziaKeyConfig(data []byte) (string, bool, string, error) {
 		return "", false, "", invalid
 	}
 	defer reader.Close()
-	inflated, err := io.ReadAll(io.LimitReader(reader, maxAmneziaKey+1))
-	if err != nil || len(inflated) > maxAmneziaKey {
+	limit := min(maxAmneziaKey, *budget)
+	inflated, err := io.ReadAll(io.LimitReader(reader, int64(limit)+1))
+	*budget -= min(limit, len(inflated))
+	if len(inflated) > limit && limit < maxAmneziaKey {
+		return "", false, "", errAmneziaKeysTooLarge
+	}
+	if err != nil || len(inflated) > limit {
 		return "", false, "", invalid
 	}
 	var key struct {
@@ -297,7 +310,9 @@ func amneziaKeyConfig(data []byte) (string, bool, string, error) {
 	return config, amneziaContainers[chosenName] == "awg", key.Description, nil
 }
 
-func importWireGuardLink(text string) (ClientProfile, error) {
+// importWireGuardLink reads a wireguard:// or vpn:// link. amneziaBudget is what the AmneziaVPN keys of
+// this import may still inflate to.
+func importWireGuardLink(text string, amneziaBudget *int) (ClientProfile, error) {
 	u, err := url.Parse(text)
 	if err != nil {
 		return ClientProfile{}, fmt.Errorf("invalid WireGuard link")
@@ -309,7 +324,7 @@ func importWireGuardLink(text string) (ClientProfile, error) {
 			return ClientProfile{}, fmt.Errorf("invalid AmneziaWG link encoding")
 		}
 		if !wireGuardText(decoded) {
-			config, amnezia, name, err := amneziaKeyConfig([]byte(decoded))
+			config, amnezia, name, err := amneziaKeyConfig([]byte(decoded), amneziaBudget)
 			if err != nil {
 				return ClientProfile{}, err
 			}

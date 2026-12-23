@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Embedded because check-android runs the test binary on a device, away from testdata/.
@@ -440,4 +441,84 @@ func TestExecutionBoundaryRejectsPostCompilationMutations(t *testing.T) {
 			})
 		}
 	})
+}
+
+// A 1 MB profile took 40 seconds to refuse when each selector was compared with each outbound.
+func TestLongObservatorySelectorListIsReadOnce(t *testing.T) {
+	const entries = 125_000
+	list := func(item string) string { return strings.TrimSuffix(strings.Repeat(item+",", entries), ",") }
+	for _, section := range []string{"observatory", "burstObservatory"} {
+		started := time.Now()
+		_, err := ImportClientProfiles(`{"outbounds":[` + list("{}") + `],"` + section + `":{"subjectSelector":[` + list(`"x"`) + `]}}`)
+		if elapsed := time.Since(started); err == nil || elapsed > 10*time.Second {
+			t.Errorf("%s: %v after %v", section, err, elapsed)
+		}
+	}
+}
+
+// Seconds went by when every automatic group read each selector, option or shared member again.
+func TestAutomaticGroupsReadEachEntryOnce(t *testing.T) {
+	const count = 1000
+	name := func(i int) string { return fmt.Sprintf("g%04d", i) + strings.Repeat("x", 200) }
+	repeat := func(item any, n int) []any { return slices.Repeat([]any{item}, n) }
+	automatic := func(int) map[string]any { return map[string]any{"type": "fallback", "options": []any{"a"}} }
+	nested := func(step int) func(int) map[string]any {
+		return func(i int) map[string]any {
+			if i+step < 0 || i+step == count {
+				return automatic(i)
+			}
+			return map[string]any{"type": "select", "selected": "a", "options": append(repeat("a", 1000), name(i+step))}
+		}
+	}
+	for test, input := range map[string]struct {
+		group     func(int) map[string]any
+		selectors []any
+		alpn      []any
+	}{
+		"selectors":       {automatic, repeat("b", 1_000_000), nil},
+		"nested upwards":  {nested(1), []any{"b"}, nil},
+		"nested downward": {nested(-1), []any{"b"}, nil},
+		"shared member":   {automatic, []any{"b"}, repeat("h2", 3_000_000)},
+	} {
+		groups := make([]any, count)
+		outbounds := []any{map[string]any{"tag": "a", "protocol": "vless", "streamSettings": map[string]any{"alpn": input.alpn}}}
+		for i := range groups {
+			group := input.group(i)
+			group["name"] = name(i)
+			groups[i] = group
+			outbounds = append(outbounds, map[string]any{"tag": name(i), "protocol": "blackhole"})
+		}
+		balancer := map[string]any{"tag": "b", "selector": input.selectors}
+		root := map[string]any{"outbounds": outbounds, "routing": map[string]any{"balancers": []any{balancer}}}
+		started := time.Now()
+		if err := validateElarniGroups(groups, root, PolicyGroupImportV1); err != nil {
+			t.Errorf("%s: %v", test, err)
+		}
+		elapsed := time.Since(started)
+		// The race detector slows both down, a busy machine too.
+		started = time.Now()
+		if _, err := json.Marshal([]any{groups, root}); err != nil {
+			t.Fatal(err)
+		}
+		if writing := time.Since(started); elapsed > max(time.Second, 10*writing) {
+			t.Errorf("%s took %v, writing its JSON %v", test, elapsed, writing)
+		}
+		for _, selector := range []any{[]any{"b", name(0)}, []any{"elarni-exact:" + name(count-1)}, []any{"g05"}, []any{""}, "b,g05"} {
+			balancer["selector"] = selector
+			if validateElarniGroups(groups, root, PolicyGroupImportV1) == nil {
+				t.Errorf("%s: %v picks an automatic group", test, selector)
+			}
+		}
+	}
+}
+
+func TestLongProviderMessageIsReadOnce(t *testing.T) {
+	list := func(item string, n int) string { return strings.TrimSuffix(strings.Repeat(item+",", n), ",") }
+	started := time.Now()
+	_, _ = ImportClientProfiles(`{"outbounds":[{"tag":"a","protocol":"vless","settings":{"vnext":[` +
+		list(`{"address":"1.1.1.1","port":443}`, 20_000) + `]},"streamSettings":{"network":"tcp","tcpSettings":{"header":` +
+		`{"type":"http","request":{"headers":{"Host":[` + list(`"1.1.1.1"`, 100_000) + `]}}}}}}]}`)
+	if elapsed := time.Since(started); elapsed > 10*time.Second {
+		t.Errorf("took %v", elapsed)
+	}
 }

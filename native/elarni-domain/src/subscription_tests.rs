@@ -405,6 +405,117 @@ fn a_large_feed_merges_quickly() {
     assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
 }
 
+/// A provider that switches many groups to DIRECT costs one check of all replacements, not one of
+/// each, and no group follows it; also beside a direct outbound that dials through something else.
+#[test]
+fn many_groups_that_turn_direct_refresh_quickly() {
+    let profile = |selected: &str| {
+        let server = |tag: &str| {
+            json!({
+                "tag": tag, "protocol": "trojan",
+                "settings": {"address": "a.example", "port": 443, "password": "x"}
+            })
+        };
+        let direct = |tag: &str, dialer: &str| json!({"tag": tag, "protocol": "freedom", "streamSettings": {"sockopt": {"dialerProxy": dialer}}});
+        let mut servers = vec![server("a"), direct("D", ""), direct("unused", "a")];
+        let options: Vec<String> = (0..300).map(|index| format!("o{index}")).collect();
+        for tag in &options {
+            servers.push(server(tag));
+        }
+        let groups: Vec<Value> = (0..300)
+            .map(|index| {
+                servers.push(json!({"tag": format!("g{index}"), "protocol": "blackhole"}));
+                let mut offered = vec!["D", "a"];
+                offered.extend(options.iter().map(String::as_str));
+                json!({"name": format!("g{index}"), "type": "select", "selected": selected, "options": offered})
+            })
+            .collect();
+        json!({"outbounds": servers, "elarniGroups": groups})
+    };
+    let before = crate::subscription::COMPILED.get();
+    let (status, reply) = call(
+        "subscriptionMerge",
+        json!({
+            "previous": [{"id": "s", "format": "xrayProfile", "config": profile("a"), "name": "S"}],
+            "imported": [{"format": "xrayProfile", "config": profile("D"), "name": "S"}],
+            "now": 1.0
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+    let compiled = crate::subscription::COMPILED.get() - before;
+    assert!((1..10).contains(&compiled), "{compiled} compiled");
+    let groups = reply["nodes"][0]["config"]["elarniGroups"]
+        .as_array()
+        .unwrap();
+    assert!(groups.iter().all(|group| group["selected"] == "a"));
+}
+
+/// Where the replacements do not work together, each is checked by itself, also in a large profile;
+/// and a group keeps the replacement that worked before those after it were made.
+#[test]
+fn groups_that_turn_direct_are_checked_one_by_one() {
+    let server = |tag: &str, dialer: &str| {
+        json!({
+            "tag": tag, "protocol": "trojan",
+            "settings": {"address": "a.example", "port": 443, "password": "x"},
+            "streamSettings": {"sockopt": {"dialerProxy": dialer}}
+        })
+    };
+    let direct = |dialer: &str| json!({"tag": "D", "protocol": "freedom", "streamSettings": {"sockopt": {"dialerProxy": dialer}}});
+    let refreshed = |outbounds: Vec<Value>, groups: Vec<(String, Vec<&str>)>| -> Vec<Value> {
+        let profile = |selected: usize| {
+            let mut outbounds = outbounds.clone();
+            let mut listed = Vec::new();
+            for (name, options) in &groups {
+                outbounds.push(json!({"tag": name, "protocol": "blackhole"}));
+                let selected = options[selected.min(1) * (options.len() - 1)];
+                listed.push(json!({"name": name, "type": "select", "selected": selected, "options": options}));
+            }
+            json!({"outbounds": outbounds, "elarniGroups": listed, "remarks": "x".repeat(3_500_000)})
+        };
+        let started = WorkClock::start();
+        let (status, reply) = call(
+            "subscriptionMerge",
+            json!({
+                "previous": [{"id": "s", "format": "xrayProfile", "config": profile(1), "name": "S"}],
+                "imported": [{"format": "xrayProfile", "config": profile(0), "name": "S"}],
+                "now": 1.0
+            }),
+        );
+        assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+        let groups = reply["nodes"][0]["config"]["elarniGroups"].as_array();
+        let groups = groups.unwrap().iter();
+        groups.map(|group| group["selected"].clone()).collect()
+    };
+
+    // The first server g0 offers dials through g0.
+    let outbounds = vec![server("a", ""), direct(""), server("via", "g0")];
+    let mut groups = vec![("g0".to_owned(), vec!["D", "via", "a"])];
+    groups.extend((1..40).map(|index| (format!("g{index}"), vec!["D", "a"])));
+    assert_eq!(refreshed(outbounds, groups), vec![json!("a"); 40]);
+
+    // `via` fails in g0 only as long as g1 leads to the DIRECT that dials through g0, by itself, in
+    // the old spelling, or through a server and a group.
+    let old = json!({"tag": "D", "protocol": "freedom", "proxySettings": {"tag": "g0"}});
+    for direct in [direct("g0"), old, direct("hop")] {
+        let outbounds = vec![
+            server("a", ""),
+            direct,
+            json!({"tag": "E", "protocol": "freedom"}),
+            server("via", "g1"),
+            server("hop", "g2"),
+        ];
+        let groups = vec![
+            ("g0".to_owned(), vec!["E", "via", "a"]),
+            ("g1".to_owned(), vec!["D", "a"]),
+            ("g2".to_owned(), vec!["g0", "a"]),
+        ];
+        let chosen = [json!("a"), json!("a"), json!("g0")];
+        assert_eq!(refreshed(outbounds, groups), chosen);
+    }
+}
+
 /// The apps write times as Unix seconds with every fraction bit (Apple's Date) and read the
 /// replies exactly. A stored time read one step off comes back as another time, so a refresh due
 /// at that very time waits (seen on macOS: an approval not retried after two hours).

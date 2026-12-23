@@ -160,6 +160,15 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - For contributors: `scripts/check-windows-vpn` no longer fails with `vpn_core_failed_10013` when Windows reserves or gives away a port the check uses again in a later case: it takes its ports from outside Windows' dynamic range. If the core still cannot start, it prints what has the port.
 - Hysteria2 with port hopping takes less memory: the ports to hop between stay ranges instead of a list of every port.
 - Windows: a subscription with an empty (`null`) server or rule in a profile no longer closes the connection core on computers with newer processors. That profile is skipped, as on other platforms.
+- All platforms: a server profile or subscription with very long selector lists in its observatory or balancers no longer freezes the import or the connection, and balancers that would expand past any usable size are refused at once instead of filling memory.
+- All platforms: a Clash file with very many keys in one section, or a long chain of groups that name skipped servers, no longer freezes the import. Such a section is refused, and groups are cleaned up in one pass.
+- All platforms: a Clash file that merges a mapping (`<<`) beside a key that is a list or a mapping is refused as an unreadable profile instead of failing with an internal error.
+- All platforms: a subscription of AmneziaVPN keys may unpack to 32 MiB in total. One of 3 MB could take a gigabyte of memory before.
+- All platforms: a profile with hundreds of nested server groups no longer takes seconds each time the app works out which traffic goes direct.
+- All platforms: a server link, QR code or Clash file that writes its transport in capital letters (`type=WS`, `gRPC`) keeps its path, host and service name. The server was imported without them and could not connect.
+- For contributors: `prepareConfig` and saving a routing policy no longer answer "internal panic contained" when a field has the wrong JSON type.
+- All platforms: a profile or subscription with very many nested groups, chained servers, WireGuard peers, rules or fixed addresses no longer freezes the import, the refresh or the connection for minutes, or fills the memory. A profile whose groups or rules expand past any usable size is refused at once.
+- DNS rules with wide ranges of query types take less memory.
 
 ## 0.7.1 - 2026-12-16
 

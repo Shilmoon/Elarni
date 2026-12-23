@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::compiler::{PER_APP_NAME_PLACEHOLDER, fnv1a_64, per_app_name_settings};
 use crate::model::{DeviceClass, PreferredIp};
@@ -15,8 +15,8 @@ use crate::outbound_registry::{
 };
 use crate::policy_budget::{BudgetDimension, BudgetError, PolicyBudgetLimits};
 use crate::profile::{
-    OutboundDnsView, lead_to_balancer, lead_to_balancer_scoped, outbound_dns_view,
-    profile_endpoints,
+    DnsHostViewIndex, OutboundDnsView, lead_to_balancer, lead_to_balancer_scoped,
+    outbound_dns_view, profile_endpoints,
 };
 
 /// The compiler places every outbound through `reconcile_retained_step`; these are its requests.
@@ -1832,8 +1832,8 @@ fn from_compiled_config_preserves_freedom_chained_physical_endpoints() {
         freedom_chained
             .effective
             .dns_view
-            .exact
-            .contains_key("chained.example.com")
+            .exact()
+            .any(|(name, _)| name == "chained.example.com")
     );
 
     let proxy_chained = reg.entry("via-proxy").expect("via-proxy entry");
@@ -1843,6 +1843,78 @@ fn from_compiled_config_preserves_freedom_chained_physical_endpoints() {
         "client dialing through another proxy outbound must remain non-physical"
     );
     assert!(proxy_chained.effective.dns_view.is_empty());
+}
+
+/// A view holds each entry its server's name and the patterns lead to, however many, and counts in the
+/// server's digest as its whole JSON, in whatever order the servers of a table are hashed.
+#[test]
+fn dns_views_hold_all_names_they_lead_to_and_are_hashed_as_json() {
+    let name = |index: usize| format!("n{index:03}.example");
+    let mut hosts = json!({
+        "domain:p.example": [name(140), "192.0.2.7"], "keyword:q": "#3", "full:N140.example": name(141),
+    });
+    for index in 0..140 {
+        hosts[name(index)] = json!(format!("192.0.2.{index}"));
+    }
+    hosts["n010.example"] = json!((20..130).map(name).collect::<Vec<_>>());
+    hosts["n011.example"] = json!([name(12), name(10), "x\"y"]);
+    hosts["n141.example"] = json!([]);
+    let outbounds: Vec<Value> = [10, 11, 12, 300]
+        .map(|index| {
+            json!({
+                "tag": format!("s{index}"), "protocol": "trojan",
+                "settings": {"address": name(index), "port": 443, "password": "x"}
+            })
+        })
+        .to_vec();
+    let config = json!({"outbounds": outbounds, "dns": {"hosts": hosts}});
+    let endpoints = profile_endpoints(&config).unwrap();
+    let digests = |order: [usize; 4]| -> BTreeMap<usize, u64> {
+        let index = DnsHostViewIndex::new(&config["dns"]["hosts"]);
+        let digest = |at: usize| {
+            let effective = EffectiveOutboundConfig::new(
+                outbounds[at].clone(),
+                PreferredIp::Ipv6,
+                index.view_for(&endpoints, at),
+                BTreeMap::from([("b.example".to_owned(), vec!["192.0.2.9".to_owned()])]),
+            )
+            .unwrap();
+            (at, effective.sanitized_hash(OwnershipDomain::PolicyFixed))
+        };
+        order.map(digest).into()
+    };
+    let known = digests([0, 1, 2, 3]);
+    assert_eq!(known, digests([3, 2, 1, 0]));
+    let led = |extra: &[usize]| -> Vec<usize> { [extra, &[140, 141]].concat() };
+    let list: Vec<usize> = std::iter::once(10).chain(20..130).collect();
+    for (at, names) in [
+        (0, led(&list)),
+        (1, led(&[&list[..], &[11, 12]].concat())),
+        (2, led(&[12])),
+        (3, led(&[])),
+    ] {
+        let value = |index: usize| match &hosts[name(index)] {
+            Value::Null => json!([[name(141)]]),
+            Value::Array(values) => json!([values]),
+            value => json!([[value]]),
+        };
+        let exact: Map<String, Value> = names
+            .iter()
+            .map(|&index| (name(index), value(index)))
+            .collect();
+        let mut settings = outbounds[at].clone();
+        settings.as_object_mut().unwrap().remove("tag");
+        let json = json!({
+            "outbound": sanitized_outbound_name_settings(&settings), "preferredIp": "ipv6",
+            "bootstrapHosts": {"b.example": ["192.0.2.9"]},
+            "dnsView": {"exact": exact, "patterns": {"domain:p.example": [name(140), "192.0.2.7"], "keyword:q": ["#3"]}},
+        });
+        assert_eq!(
+            known[&at],
+            fnv1a_64(json.to_string().as_bytes()),
+            "server {at}"
+        );
+    }
 }
 
 #[test]
@@ -1887,7 +1959,7 @@ fn dns_views_share_arc_pattern_storage_across_128_outbounds_and_512_patterns() {
     .unwrap();
     let v0 = &reg.entry("node-000").unwrap().effective.dns_view;
     assert_eq!(v0.patterns.len(), 512);
-    assert!(v0.exact.contains_key("node-000.edge.example"));
+    assert!(v0.exact().any(|(name, _)| name == "node-000.edge.example"));
     for idx in 1..128usize {
         let vi = &reg
             .entry(&format!("node-{idx:03}"))

@@ -379,6 +379,9 @@ and a path that ends with `/` for the whole folder.
   asker's when no loopback re-entered it (the Windows and Linux TUN).
 - `proxy/dns/rule_sets.go`: each rule set has its own settings of the DNS outbound, and every query
   on a connection uses the ones in use when it comes. Test: `proxy/dns/rule_sets_test.go`.
+- `infra/conf/dns_proxy.go`, `proxy/dns/{config.proto,config.pb.go,dns.go,rule_sets.go}`: a range in a
+  rule's `qType` stays a range (`q_type_ranges`), not a list of every type in it. Test:
+  `infra/conf/dns_nil_test.go`, `proxy/dns/rule_sets_test.go`.
 - `common/protocol/dns/io.go`: a TCP message and its length go out together, as several goroutines
   answer on one connection. Test: `common/protocol/dns/io_test.go`.
 - `app/dns/{views,dns,nameserver,cache_controller}.go`, `features/dns/flow.go`: names of a flow that

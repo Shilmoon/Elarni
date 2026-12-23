@@ -221,7 +221,8 @@ func FuzzClientLink(f *testing.F) {
 		if outbound, err := parseVMessQrCode(line); (outbound == nil) == (err == nil) {
 			t.Fatalf("VMess QR returned %v and error %v", outbound, err)
 		}
-		if profile, err := importWireGuardLink(line); (err == nil) != (profile.Format == "xrayProfile") || err == nil && !json.Valid(profile.Config) {
+		amneziaBudget := maxAmneziaKeys
+		if profile, err := importWireGuardLink(line, &amneziaBudget); (err == nil) != (profile.Format == "xrayProfile") || err == nil && !json.Valid(profile.Config) {
 			t.Fatalf("WireGuard link returned %+v and error %v", profile, err)
 		}
 		if target, ok := TelegramProxyURL(line); ok {

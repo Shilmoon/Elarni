@@ -7,6 +7,7 @@ option java_package = "com.xray.proxy.dns";
 option java_multiple_files = true;
 
 import "common/net/destination.proto";
+import "common/net/port.proto";
 import "common/geodata/geodat.proto";
 
 enum RuleAction {
@@ -21,6 +22,8 @@ message DNSRuleConfig {
   repeated int32 q_type = 2;
   repeated xray.common.geodata.DomainRule domain = 3;
   uint32 r_code = 4;
+  // Elarni: the ranges of query types, next to the single ones in q_type.
+  xray.common.net.PortList q_type_ranges = 5;
 }
 
 message Config {
