@@ -2136,7 +2136,7 @@ extension _ProxyRuntime on DesktopProxy {
               : null,
         );
         if (_vpnSession == launch) _vpnSession = null;
-        if ((release || hold) && blockingSession) _guardKept = true;
+        if (blockingSession) _guardKept = _inFlightReaped = true;
       }
     } else {
       Duration? reapGrace;
@@ -2165,7 +2165,7 @@ extension _ProxyRuntime on DesktopProxy {
             : null,
       );
       if (_vpnSession == launch) _vpnSession = null;
-      if ((release || hold) && blockingSession) {
+      if (blockingSession) {
         _guardKept = true;
         if (inFlightTimedOut) _inFlightReaped = true;
       }
@@ -2199,8 +2199,9 @@ extension _ProxyRuntime on DesktopProxy {
         _vpnPendingReplies.isEmpty &&
         (!_disposed || release) &&
         !_storageLost;
-    if (!release || reachable) _guardKept = _guardHeld = false;
+    _guardHeld = false;
     if (!reachable) return;
+    _guardKept = false;
     try {
       await _native(
         'stopVPN',
@@ -2226,7 +2227,7 @@ extension _ProxyRuntime on DesktopProxy {
       );
       if (_vpnSession == session) _vpnSession = null;
       // The helper went with the kill switch in place.
-      if (release) _guardKept = true;
+      _guardKept = _inFlightReaped = true;
     }
   }
 

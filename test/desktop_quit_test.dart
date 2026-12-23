@@ -411,6 +411,7 @@ void main() {
       onRequest,
       bool Function()? staleGuard,
       bool blockWithoutVPN = true,
+      bool? disconnectOnSleep,
       Duration helperExitGrace = const Duration(milliseconds: 120),
     }) async {
       final socksPort = await freeLoopbackPort();
@@ -419,6 +420,7 @@ void main() {
         socksPort: socksPort,
         helperExitGrace: helperExitGrace,
         blockWithoutVPN: blockWithoutVPN,
+        disconnectOnSleep: disconnectOnSleep,
         stale: staleGuard,
         domainSync: liveDomain,
         startProcess: (_) async => _FakeQuitSessionProcess(
@@ -756,6 +758,65 @@ void main() {
           await change;
           expect(starts, [!on, on]);
           expect(events, ['stopVPN hold true', 'stopVPN release']);
+        },
+      );
+
+    // A helper that refuses its stop ends with the kill switch in place, which
+    // the Disconnect after a sleep, or the quit itself, then clears.
+    for (final stop in ['a sleep', 'a sleep during a restart', 'a quit'])
+      test(
+        'the kill switch a helper kept when it refused the stop of $stop is lifted',
+        () async {
+          final events = <String>[];
+          final restarting = Completer<void>();
+          var stale = false;
+          final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+            helperExitGrace: const Duration(seconds: 2),
+            disconnectOnSleep: true,
+            staleGuard: () => stale,
+            onRequest: (method, payload) async {
+              if (method == 'validateConfig') {
+                restarting.complete();
+                return Completer<Map<String, Object?>>().future;
+              }
+              if (method == 'stopVPN') {
+                events.add('stopVPN');
+                if (payload['hold'] != true) {
+                  stale = true;
+                  return {'success': false, 'error': 'vpn_failed'};
+                }
+              }
+              if (method == 'clearVPNGuard') {
+                events.add(method);
+                stale = false;
+              }
+              return {'success': true, 'data': {}};
+            },
+          );
+          addTearDown(cleanup);
+
+          await proxy.request('connect');
+          if (stop == 'a quit') {
+            await proxy.dispose(keepBlock: false);
+          } else {
+            addTearDown(proxy.dispose);
+            Future<void>? restart;
+            if (stop != 'a sleep') {
+              final current = await proxy.control.tunnelSettings();
+              restart = expectLater(
+                proxy.control.updateTunnelSettings(
+                  current.copyWith(resolveServer: !current.resolveServer),
+                ),
+                throwsA(isA<PlatformException>()),
+              );
+              await restarting.future;
+            }
+            await proxy.handleSleep(true);
+            await restart;
+            await proxy.request('disconnect');
+          }
+          expect(events.last, 'clearVPNGuard');
+          expect(stale, isFalse);
         },
       );
 
