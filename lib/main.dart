@@ -267,11 +267,22 @@ Future<AppExitResponse> quitDesktop(
 }
 
 /// How the system ends the app from outside, but for the signals it was started
-/// to ignore, as with `nohup`.
+/// to ignore, as with `nohup`. Windows' runner sends what Dart cannot watch: a
+/// logoff or a shutdown, and for the daemon a closed console or Ctrl+Break.
 List<Stream<Object>> endSignals() => [
   for (final signal in daemonSignals())
     if (Platform.isWindows || !ignoresSignal(signal)) signal.watch(),
+  if (Platform.isWindows) runnerEnd(),
 ];
+
+/// The Windows runner's word to end the app.
+Stream<Object> runnerEnd() {
+  final ends = StreamController<Object>();
+  const MethodChannel(
+    'com.elarni/session',
+  ).setMethodCallHandler((call) async => ends.add(call.method));
+  return ends.stream;
+}
 
 /// Calls [quit] at the first of [signals]. It must ask nothing, as nobody may be
 /// left to answer. The later ones are taken, too, until the exit: a terminal

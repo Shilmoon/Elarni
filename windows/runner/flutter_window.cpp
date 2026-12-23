@@ -24,6 +24,36 @@ namespace {
 const UINT kTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 constexpr UINT kTrayMessage = WM_APP + 17;
 constexpr UINT_PTR kTrayBusyTimer = 1;
+constexpr UINT kEndMessage = WM_APP + 18;
+// Windows waits 5 s for a program at a logoff or shutdown before it asks the user what to do with it.
+constexpr ULONGLONG kEndTime = 4500;
+
+HWND g_console_window = nullptr;
+
+BOOL WINAPI OnConsoleEvent(DWORD event) {
+  if (event != CTRL_BREAK_EVENT && event != CTRL_CLOSE_EVENT) return FALSE;
+  PostMessageW(g_console_window, kEndMessage, 0, 0);
+  // A closed console ends the process as soon as this returns, or after 5 s. Dart exits before that.
+  if (event == CTRL_CLOSE_EVENT) Sleep(INFINITE);
+  return TRUE;
+}
+
+// Handles this thread's messages, which Dart runs on, until Dart exits the process or the time is up.
+void WaitForExit() {
+  const auto end = GetTickCount64() + kEndTime;
+  for (auto now = GetTickCount64(); now < end; now = GetTickCount64()) {
+    MsgWaitForMultipleObjects(0, nullptr, FALSE, static_cast<DWORD>(end - now), QS_ALLINPUT);
+    MSG message;
+    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+      if (message.message == WM_QUIT) {
+        PostQuitMessage(static_cast<int>(message.wParam));
+        return;
+      }
+      TranslateMessage(&message);
+      DispatchMessageW(&message);
+    }
+  }
+}
 // The tray icon for a look Dart chose, 0 for an unknown one; busy starts on the off icon.
 int TrayIcon(const std::string& look) {
   return look == "on" ? IDI_APP_ICON : look == "off" || look == "busy" ? IDI_TRAY_OFF
@@ -386,6 +416,9 @@ bool FlutterWindow::OnCreate() {
   wcscpy_s(tray_.szTip, L"Elarni");
   AddTray();
 
+  session_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+      flutter_controller_->engine()->messenger(), "com.elarni/session",
+      &flutter::StandardMethodCodec::GetInstance());
   platform_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       flutter_controller_->engine()->messenger(), "com.elarni/windows",
       &flutter::StandardMethodCodec::GetInstance());
@@ -568,6 +601,7 @@ void FlutterWindow::OnDestroy() {
   if (tray_added_) Shell_NotifyIconW(NIM_DELETE, &tray_);
   tray_added_ = false;
   desktop_channel_ = nullptr;
+  session_channel_ = nullptr;
   platform_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -587,6 +621,11 @@ void ShowAppWindow(HWND window) {
   ShowWindow(window, SW_SHOW);
   if (IsIconic(window)) ShowWindow(window, SW_RESTORE);
   SetForegroundWindow(window);
+}
+
+void EndWithConsole(HWND window) {
+  g_console_window = window;
+  SetConsoleCtrlHandler(OnConsoleEvent, TRUE);
 }
 
 LRESULT
@@ -631,6 +670,16 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case kEndMessage:
+      if (session_channel_) session_channel_->InvokeMethod("end", nullptr);
+      return 0;
+    case WM_ENDSESSION:
+      // The user logs off or shuts down; Windows ends the process once this returns.
+      if (wparam && session_channel_) {
+        session_channel_->InvokeMethod("end", nullptr);
+        WaitForExit();
+      }
+      return 0;
     case WM_POWERBROADCAST:
       if (platform_channel_ && (wparam == PBT_APMSUSPEND || wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND)) {
         platform_channel_->InvokeMethod("sleepChanged", std::make_unique<flutter::EncodableValue>(wparam == PBT_APMSUSPEND));

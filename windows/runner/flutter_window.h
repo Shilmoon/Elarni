@@ -36,6 +36,8 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> platform_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> desktop_channel_;
+  // Tells Dart to disconnect and exit, without a question.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> session_channel_;
   NOTIFYICONDATAW tray_{};
   bool tray_added_ = false, can_connect_ = false, can_disconnect_ = false;
   // The tray icon's look Dart chose; busy alternates the off and connected icons.
@@ -63,5 +65,9 @@ bool UnregisterProfileLinks();
 // Brings Elarni's window to the front as the user left it, also when a close
 // hid it to the tray; another instance calls it with the running window.
 void ShowAppWindow(HWND window);
+
+// Lets the daemon behind [window] disconnect when its console closes or gets
+// Ctrl+Break, which would otherwise end it at once. Dart watches Ctrl+C itself.
+void EndWithConsole(HWND window);
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

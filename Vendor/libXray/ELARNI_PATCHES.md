@@ -614,6 +614,8 @@ or owns a tunnel through a privileged copy of itself.
   switch. While they own a tunnel they take SIGTERM as well, which a service manager and a logout send to
   all of them at once, and end by themselves only when no stop came for 20 s. Test:
   `cmd/elarni-core/{main,supervisor_gone_linux}_test.go`, `scripts/check-linux-vpn --case service-stop`.
+- `cmd/elarni-core/vpn_windows.go`: at a logoff Windows ends the core and its helper after the app, whose
+  stop needs them.
 - `cmd/elarni-core/helper_linux.go`: `pkexec` starts only a core that root alone can replace: an
   installed package, or the protected copy of this build with its pinned ShadowQUIC client. Test:
   `cmd/elarni-core/helper_linux_test.go`.
