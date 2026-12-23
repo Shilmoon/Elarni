@@ -9856,11 +9856,15 @@ mod pr09_policy_manifest_tests {
         assert!(bal_pin < bal_idx);
 
         // 1e. A Direct rule that writes the resolver's address in another way takes it all the same.
-        for written in ["2001:db8::53", "2001:0db8::53"] {
+        for (server, written) in [
+            ("2001:db8::53", "2001:db8::53"),
+            ("2001:db8::53", "2001:0db8::53"),
+            ("192.0.2.53", "::ffff:192.0.2.53"),
+        ] {
             let compiled = compile_profile_v2(
                 json!({
                     "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
-                    "dns": {"tag": "dns-main", "servers": ["2001:db8::53"]},
+                    "dns": {"tag": "dns-main", "servers": [server]},
                     "routing": {"rules": [
                         {"type": "field", "ip": [written], "outboundTag": "direct"},
                         {"type": "field", "inboundTag": ["dns-main"], "outboundTag": "proxy"}
@@ -9881,7 +9885,7 @@ mod pr09_policy_manifest_tests {
                 .position(|r| r["ip"] == json!([written]) && r["outboundTag"] == "direct");
             let pin = rules
                 .iter()
-                .position(|r| r["ip"] == json!(["2001:db8::53"]) && r["outboundTag"] == "proxy");
+                .position(|r| r["ip"] == json!([server]) && r["outboundTag"] == "proxy");
             assert!(pin.is_some() && pin < direct, "{written}: {rules:?}");
         }
     }

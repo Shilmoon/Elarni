@@ -4805,8 +4805,10 @@ fn rule_ip_covers_exact(rule: &Value, req_ip: Option<&str>) -> Option<bool> {
         return Some(false);
     };
     let parsed_target = target_ip.parse::<IpAddr>().ok();
+    let same = |a: IpAddr, b: IpAddr| a.to_canonical() == b.to_canonical();
     let matched = ips.into_iter().any(|entry| {
-        if entry == target_ip || parsed_target.is_some_and(|ip| entry.parse() == Ok(ip)) {
+        let parsed = entry.parse().ok();
+        if entry == target_ip || parsed_target.zip(parsed).is_some_and(|(t, e)| same(t, e)) {
             return true;
         }
         if let (Some(target), Some((base, prefix))) = (parsed_target, entry.split_once('/'))
