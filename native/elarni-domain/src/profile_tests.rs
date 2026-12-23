@@ -2411,6 +2411,42 @@ fn unavailable_balancer_members_close_their_routes_without_disabling_healthy_mem
 }
 
 #[test]
+fn a_config_with_routing_of_the_wrong_shape_is_answered_without_a_panic() {
+    let prepare = |routing: Value| {
+        let config = json!({"routing": routing,
+            "outbounds": [node("good", "good.example.com"), node("bad", "bad.example.com")]});
+        crate::test_support::ffi(
+            "prepareConfig",
+            json!({"config": config, "resolved": {"good.example.com": "192.0.2.2"}, "unavailable": ["bad.example.com"]}),
+        )
+        .0
+    };
+    for routing in [
+        json!({"balancers": [], "rules": []}),
+        json!(-1),
+        json!("x"),
+        json!(true),
+        json!([]),
+    ] {
+        assert_eq!(
+            prepare(routing.clone()),
+            crate::ffi::ELARNI_STATUS_OK,
+            "{routing}"
+        );
+    }
+    let refused = prepare(json!({"balancers": [{"tag": "pool"}]}));
+    assert_ne!(refused, crate::ffi::ELARNI_STATUS_OK);
+    assert_ne!(refused, crate::ffi::ELARNI_STATUS_PANIC);
+    for balancer in [json!([]), json!("x"), json!(1), json!(false)] {
+        assert_eq!(
+            prepare(json!({"balancers": [balancer]})),
+            refused,
+            "{balancer}"
+        );
+    }
+}
+
+#[test]
 fn a_failover_balancer_outlives_its_first_server_without_an_address() {
     // A provider's reserve group starts while its first server's name has no address: the core's
     // selector moves to another member, so its balancer stays, and the tunnel is usable through

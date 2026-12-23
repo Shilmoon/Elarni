@@ -6678,8 +6678,9 @@ pub(crate) fn evaluate_prepare_config_with_reserve(
                 // The selector picks the failover balancer's server itself.
                 let reserve_selected =
                     preserve_failover_members.is_some_and(|(tag, _)| balancer_tag == tag);
-                let selectors = balancer["selector"]
-                    .as_array_mut()
+                let selectors = balancer
+                    .get_mut("selector")
+                    .and_then(Value::as_array_mut)
                     .ok_or(CompileError::InvalidRoute)?;
                 let closed = selectors.clone();
                 let removed = selectors
@@ -6727,7 +6728,10 @@ pub(crate) fn evaluate_prepare_config_with_reserve(
                     .is_some_and(|tag| empty_pools.contains_key(tag))
             });
         }
-        if let Some(rules) = config["routing"]["rules"].as_array_mut() {
+        if let Some(rules) = config["routing"]
+            .get_mut("rules")
+            .and_then(Value::as_array_mut)
+        {
             for rule in rules {
                 if let Some(target) = rule["balancerTag"]
                     .as_str()
