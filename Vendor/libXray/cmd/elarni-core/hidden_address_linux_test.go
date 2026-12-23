@@ -326,28 +326,30 @@ func TestLinuxNeighborCannotAskForTheTunnelAddressInANamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	cursor := xray.LastLogSeq()
-	network.hidingKeeper(false, nftWithOutput)()
+	network.hidingKeeper(false)()
 	if strings.Contains(tables(), "arp") || len(xray.ReadLogs(cursor).Entries) != 0 {
 		t.Fatalf("a check without ARP tables put some in:\n%s\n%v", tables(), xray.ReadLogs(cursor).Entries)
 	}
 
 	// The same kernel after a start that could not tell: the first check with something to put back does.
-	attempts := 0
-	check := network.hidingKeeper(true, func(script string) (string, error) {
+	if err := nft("flush ruleset ip\n"); err != nil {
+		t.Fatal(err)
+	}
+	attempts, check, real := 0, network.hidingKeeper(true), nftWithOutput
+	defer func() { nftWithOutput = real }()
+	nftWithOutput = func(script string) (string, error) {
 		attempts++
 		if strings.Contains(script, "table arp") {
 			return "Error: Could not process rule: Operation not supported", errors.New("vpn_firewall_failed")
 		}
-		return nftWithOutput(script)
-	})
-	if err := nft("flush ruleset ip\n"); err != nil {
-		t.Fatal(err)
+		return real(script)
 	}
 	for range 2 {
 		if check(); attempts != 2 || !strings.Contains(tables(), "table ip "+network.Name) {
 			t.Fatalf("after %d attempts without ARP tables:\n%s", attempts, tables())
 		}
 	}
+	nftWithOutput = real
 
 	// The supervisor makes the table again for the next tunnel.
 	again := func() {
