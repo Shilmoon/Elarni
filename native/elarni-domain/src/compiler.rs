@@ -4238,11 +4238,11 @@ fn has_valid_percent_escapes(raw: &str) -> bool {
 /// agrees with Go's RFC 3986 `net/url.Parse` used by Xray (`app/dns/nameserver.go`):
 /// requires an explicit `scheme://` authority with non-empty host, decimal-only non-zero port,
 /// no userinfo/fragment/backslashes, and valid `%HH` percent-escapes across the original string.
+/// Spaces around the address or in its path and an empty port stay valid: Xray reads such an address as
+/// meant, and saved settings hold it.
 fn parse_strict_url_dns_server(address: &str, expected_scheme: &str) -> Option<url::Url> {
-    if address.is_empty()
-        || address.trim() != address
-        || address.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
+    let address = address.trim();
+    if address.chars().any(char::is_control) {
         return None;
     }
     let prefix = address.get(..expected_scheme.len())?;
@@ -4256,10 +4256,11 @@ fn parse_strict_url_dns_server(address: &str, expected_scheme: &str) -> Option<u
     let authority = &after_scheme[..auth_end];
     if authority.is_empty()
         || authority.chars().any(|c| {
-            matches!(
-                c,
-                '\\' | '@' | '%' | '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`'
-            )
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\\' | '@' | '%' | '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`'
+                )
         })
     {
         return None;
@@ -4267,7 +4268,7 @@ fn parse_strict_url_dns_server(address: &str, expected_scheme: &str) -> Option<u
     if let Some(after_open) = authority.strip_prefix('[') {
         let (ipv6_host, tail) = after_open.split_once(']')?;
         ipv6_host.parse::<std::net::Ipv6Addr>().ok()?;
-        if !tail.is_empty() {
+        if !matches!(tail, "" | ":") {
             let port_str = tail.strip_prefix(':')?;
             parse_strict_decimal_port(port_str)?;
         }
@@ -4275,7 +4276,9 @@ fn parse_strict_url_dns_server(address: &str, expected_scheme: &str) -> Option<u
         if raw_host.is_empty() || port_str.contains(':') {
             return None;
         }
-        parse_strict_decimal_port(port_str)?;
+        if !port_str.is_empty() {
+            parse_strict_decimal_port(port_str)?;
+        }
     }
     if !has_valid_percent_escapes(address) {
         return None;
@@ -4341,12 +4344,6 @@ pub(crate) fn validate_dns_resolver_address(
 ) -> Result<DnsServerTransport, CompileError> {
     if allow_provider_schemes && crate::profile::uses_fake_dns(&json!({"servers": [address]})) {
         return Ok(DnsServerTransport::FakeDns);
-    }
-    if address.is_empty()
-        || address.trim() != address
-        || address.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err(CompileError::InvalidDns);
     }
     if address.parse::<IpAddr>().is_ok() {
         return Ok(DnsServerTransport::UdpOnly);
