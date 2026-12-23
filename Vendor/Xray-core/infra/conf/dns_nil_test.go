@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/xtls/xray-core/infra/conf"
+	"google.golang.org/protobuf/proto"
 )
 
 // Subscription profiles are untrusted: a null DNS entry must fail the build, not crash the core.
@@ -25,5 +26,20 @@ func TestNullDNSEntriesFailTheBuild(t *testing.T) {
 				t.Fatal("built a config with a null DNS entry")
 			}
 		})
+	}
+}
+
+// A subscription's rule may name every query type in a few bytes.
+func TestDNSOutboundKeepsQueryTypeRanges(t *testing.T) {
+	var outbound conf.DNSOutboundConfig
+	if err := json.Unmarshal([]byte(`{"rules":[{"action":"drop","qType":"1,64-65535"}]}`), &outbound); err != nil {
+		t.Fatal(err)
+	}
+	built, err := outbound.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if size := proto.Size(built); size > 64 {
+		t.Errorf("one type and one range take %d bytes", size)
 	}
 }
