@@ -58,17 +58,39 @@ void test(Object description, dynamic Function() body, {Timeout? timeout, Object
     flutter_test.test(description, body, timeout: timeout, skip: skip);
   }
 }
-final _ports = [for (var i = 0; i < 1000; i++) 12000 + _shard * 1000 + i]
-  ..shuffle();
+/// The ports 12000-19999 in blocks of 200, which the processes on this machine share out: a block is
+/// this one's while it listens on the block's first port, so the system ends the claim with the process.
+const _firstPort = 12000, _blockSize = 200, _blocks = 40;
+final _claims = <ServerSocket>[];
+final _ports = <int>[];
+
+/// Claims a block for [_ports] that no other shard holds, of this run or of another one beside it.
+Future<bool> _claimPorts() async {
+  for (var i = 0; i < _blocks; i++) {
+    final first = _firstPort + (_shard * 5 + i) % _blocks * _blockSize;
+    if (_claims.any((claim) => claim.port == first)) continue;
+    try {
+      _claims.add(await ServerSocket.bind(InternetAddress.loopbackIPv4, first));
+    } on SocketException {
+      continue;
+    }
+    _ports
+      ..addAll([for (var n = 1; n < _blockSize; n++) first + n])
+      ..shuffle();
+    return true;
+  }
+  return false;
+}
 
 /// A loopback port, free for TCP and UDP, that no test of this run was given. It is not one the
 /// system hands out by itself (Linux from 32768, macOS and Windows from 49152): such a port, freed
 /// here, could go to another suite's outgoing connection before the core binds it, which then
 /// fails with listener_unavailable "taken" (seen under load, 6 of 119 runs). Nor is it one another
-/// process of the run picks: the Go traffic tests beside this suite take 20000-31999, and each
-/// shard has its own thousand of 12000-19999 (one shared range still failed 1 of 102 runs).
+/// process picks: the Go traffic tests beside this suite take 20000-31999, and each shard claims
+/// blocks of its own (with one range for all, 1 of 102 runs still failed; with one for each shard
+/// number, two runs on one machine shared it).
 Future<int> freePort() async {
-  while (_ports.isNotEmpty) {
+  while (_ports.isNotEmpty || await _claimPorts()) {
     final port = _ports.removeLast();
     try {
       final tcp = await ServerSocket.bind(InternetAddress.loopbackIPv4, port);
@@ -85,10 +107,10 @@ Future<int> freePort() async {
       // Taken, or reserved (Windows excludes port ranges for Hyper-V): try another.
     }
   }
-  // All of them taken or reserved: fall back to a system-assigned port, verifying both TCP and
+  // Every block claimed or used up: fall back to a system-assigned port, verifying both TCP and
   // UDP, and log the exhaustion so any intermittent port-collision flake is diagnosable.
   stderr.writeln(
-    'warning: shard $_shard port range (${12000 + _shard * 1000}..${12999 + _shard * 1000}) exhausted; falling back to ephemeral port',
+    'warning: shard $_shard found no block of ports left; falling back to ephemeral port',
   );
   for (var attempt = 0; attempt < 32; attempt++) {
     final tcp = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
@@ -787,10 +809,7 @@ void main() {
   const bindInbounds = '''
         for inbound in config['inbounds']:
             if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)''';
+                listeners.append(socket.create_server(('127.0.0.1', inbound['port']), backlog=32))''';
 
   // A core whose DNS guard clear is declined at the consent prompt. It fails
   // every other command and logs each method to the returned file.
@@ -2709,7 +2728,7 @@ for line in sys.stdin:
     if method == 'runVPN':
         for inbound in json.loads(request['payload']['configJSON'])['inbounds']:
             if inbound['protocol'] in ('socks', 'http'):
-                s = socket.socket(); s.bind(('127.0.0.1', inbound['port'])); s.listen(32); listeners.append(s)
+                listeners.append(socket.create_server(('127.0.0.1', inbound['port']), backlog=32))
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method in ('reloadVPN', 'stopVPN'):
         if method == 'stopVPN':
@@ -4056,28 +4075,30 @@ rules:
 
   // Holds [port] in another program until the returned function, or the
   // test's end, releases it. Within this process the Dart VM refuses a second
-  // bind itself, without the OS error a user would get.
+  // bind itself, without the OS error a user would get. create_server, here and in
+  // the stubs, also binds a port that a finished run left in TIME_WAIT, as the core
+  // and [freePort] do.
   Future<Future<void> Function()> holdPort(int port) async {
     final holder = await Process.start(python, [
       '-c',
-      "import socket, sys; s = socket.socket(); s.bind(('127.0.0.1', $port)); "
-          "s.listen(); print('ready', flush=True); sys.stdin.read()",
+      "import socket, sys; s = socket.create_server(('127.0.0.1', $port)); "
+          "print('ready', flush=True); sys.stdin.read()",
     ]);
-    unawaited(holder.stderr.drain<void>());
+    final errors = holder.stderr.transform(utf8.decoder).join();
     Future<void> release() async {
       holder.kill();
       await holder.exitCode;
     }
 
     addTearDown(release);
-    expect(
-      await holder.stdout
-          .transform(utf8.decoder)
-          .transform(const LineSplitter())
-          .first
-          .timeout(const Duration(seconds: 10)),
-      'ready',
-    );
+    final said = await holder.stdout
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .firstWhere((_) => true, orElse: () => 'nothing')
+        .timeout(const Duration(seconds: 10));
+    if (said != 'ready') {
+      fail('The helper ended without holding port $port: ${await errors}');
+    }
     return release;
   }
 
@@ -4442,10 +4463,7 @@ for line in sys.stdin:
         print(json.dumps(request['payload']['routePolicy']), file=policies)
     for inbound in json.loads(request['payload']['configJSON'])['inbounds']:
         if inbound['protocol'] in ('socks', 'http'):
-            listener = socket.socket()
-            listener.bind(('127.0.0.1', inbound['port']))
-            listener.listen(32)
-            listeners.append(listener)
+            listeners.append(socket.create_server(('127.0.0.1', inbound['port']), backlog=32))
     print(json.dumps({'success': True, 'data': {}}), flush=True)
 ''');
     final settings = await backend.control.tunnelSettings();
@@ -4516,10 +4534,7 @@ for line in sys.stdin:
     if method == 'runVPN':
         for inbound in json.loads(request['payload']['configJSON'])['inbounds']:
             if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+                listeners.append(socket.create_server(('127.0.0.1', inbound['port']), backlog=32))
         threading.Thread(target=lose, daemon=True).start()
     elif method == 'stopVPN':
         for listener in listeners: listener.close()
@@ -4611,10 +4626,7 @@ for line in sys.stdin:
         tunnel = True
         for inbound in json.loads(payload['configJSON'])['inbounds']:
             if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+                listeners.append(socket.create_server(('127.0.0.1', inbound['port']), backlog=32))
     elif method == 'stopVPN':
         for listener in listeners: listener.close()
         listeners.clear()
@@ -11521,10 +11533,7 @@ for line in sys.stdin:
     if method == 'runVPN':
         for inbound in json.loads(request['payload']['configJSON'])['inbounds']:
             if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+                listeners.append(socket.create_server(('127.0.0.1', inbound['port']), backlog=32))
             if inbound['protocol'] == 'socks':
                 account = inbound['settings']['accounts'][0]
                 with open(${jsonEncode(log.path)}, 'a') as out: print('socks5://%s:%s@127.0.0.1:%d' % (account['user'], account['pass'], inbound['port']), file=out)
