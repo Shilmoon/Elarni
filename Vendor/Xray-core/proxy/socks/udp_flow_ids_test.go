@@ -84,11 +84,12 @@ func eachIDCore(t *testing.T, test func(t *testing.T, cores *idCores, mux bool))
 
 func newIDCores(t *testing.T, protocol, server, client string, mux bool) *idCores {
 	t.Helper()
-	serverPort, socksPort := lowPort(t), lowPort(t)
+	serverPort := lowPort(t)
 	startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"dns":{"hosts":{"first.test":"127.0.0.1","second.test":"127.0.0.1"}},
 		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"%s",%s}],
 		"outbounds":[{"protocol":"freedom","settings":{"domainStrategy":"UseIP","finalRules":[{"action":"allow"}]}}]}`,
 		serverPort, protocol, server))
+	socksPort := lowPort(t) // now that the server holds its own
 	cores := &idCores{socks: fmt.Sprintf("127.0.0.1:%d", socksPort)}
 	relay := cores.relay(t, fmt.Sprintf("127.0.0.1:%d", serverPort))
 	instance := startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"fakedns":[{"ipPool":"198.18.0.0/15","poolSize":65535}],

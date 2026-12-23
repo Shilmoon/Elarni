@@ -16,12 +16,14 @@ import (
 // where the socket's peers tell which: a new number costs the flow no more than its port, one that belongs to
 // another flow would cost that one its answers. The handler's lock guards it.
 type flowNumbers struct {
-	// ended are the socket's flows that are over, the last one last, whose numbers no flow has taken since:
-	// at most maxSocketFlows of them, and for as long as the socket is open.
+	// live are the numbers of the flows whose outbound has not let go of them.
+	live []uint64
+	// ended are the socket's last flows that are over, the newest last: at most maxSocketFlows of them, and for as
+	// long as the socket is open. A flow stays here when another takes its number, for its other peers.
 	ended []endedFlow
-	// begun says that the socket has had its first flow, whose number is 0: the id is then made of the socket's
-	// address alone. split says that it has had one with another number.
-	begun, split bool
+	// split says that the socket has had a flow with another number than 0. Before that every peer was in a flow
+	// with the number 0: the id is then made of the socket's address alone.
+	split bool
 }
 
 type endedFlow struct {
@@ -36,31 +38,27 @@ var lastFlowNumber atomic.Uint64
 
 // take returns the number of a new flow to dst.
 func (n *flowNumbers) take(dst net.Destination, isNamed bool) uint64 {
-	if !n.begun {
-		n.begun = true
-		return 0
-	}
-	at := -1
-	for i, flow := range slices.Backward(n.ended) { // a peer knows the port of the last flow it was in
+	number, known := uint64(0), !n.split
+	for _, flow := range slices.Backward(n.ended) { // a peer knows the port of the last flow it was in
 		if hasPeer(flow.first, flow.names, dst, isNamed) {
-			at = i
+			number, known = flow.number, true
 			break
 		}
 	}
-	if at < 0 && !n.split && len(n.ended) == 1 {
-		at = 0 // the only flow the socket has had, which every peer has joined so far
-	}
-	if at < 0 {
+	if !known || slices.Contains(n.live, number) {
 		n.split = true
-		return lastFlowNumber.Add(1)
+		number = lastFlowNumber.Add(1)
 	}
-	number := n.ended[at].number
-	n.ended = slices.Delete(n.ended, at, at+1)
+	n.live = append(n.live, number)
 	return number
 }
 
-// end keeps the number of a flow that its outbound has let go of, for one of its peers to come back.
+// end notes that the outbound of a flow has let go of it: another may take its number, for one of its peers to
+// come back.
 func (n *flowNumbers) end(flow *udpConn) {
+	if at := slices.Index(n.live, flow.number); at >= 0 {
+		n.live = slices.Delete(n.live, at, at+1)
+	}
 	if len(n.ended) >= maxSocketFlows {
 		n.ended = slices.Delete(n.ended, 0, 1)
 	}
