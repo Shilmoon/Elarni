@@ -1199,6 +1199,15 @@ func TestFailoverAsksTheBackupsInTurnWhileNoServerAnswers(t *testing.T) {
 	timings := testFailoverTimings()
 	timings.idle, timings.spacing, timings.cooldown, timings.revisit = 100*time.Millisecond, 50*time.Millisecond, time.Hour, time.Hour
 	timings.retries = []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond}
+	// The selector's own starts show the spacing: on a busy machine a server can take one connection late,
+	// right before the next.
+	var mu sync.Mutex
+	var starts []time.Time
+	timings.onDialStart = func(_ string, at time.Time, _ time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		starts = append(starts, at)
+	}
 	servers := map[string]*failoverServer{}
 	var group []*failoverServer
 	for _, name := range []string{"a", "b", "c", "d"} {
@@ -1229,12 +1238,20 @@ func TestFailoverAsksTheBackupsInTurnWhileNoServerAnswers(t *testing.T) {
 		}
 	}
 	slices.SortFunc(timeline, func(x, y arrival) int { return x.at.Compare(y.at) })
+	mu.Lock()
+	defer mu.Unlock()
+	if len(timeline) > len(starts) {
+		t.Fatalf("%d connections came, the selector started %d", len(timeline), len(starts))
+	}
+	slices.SortFunc(starts, time.Time.Compare)
+	for i := 1; i < len(starts); i++ {
+		if gap := starts[i].Sub(starts[i-1]); gap < timings.spacing/2 {
+			t.Fatalf("connections %d and %d started %v apart: %v", i, i+1, gap, starts)
+		}
+	}
 	first := servers["d"].arrived()[0]
 	backups, retries, since := "", 0, 1
 	for i, arrival := range timeline {
-		if i > 0 && arrival.at.Sub(timeline[i-1].at) < timings.spacing/2 {
-			t.Fatalf("connections %d and %d came %v apart: %v", i, i+1, arrival.at.Sub(timeline[i-1].at), timeline)
-		}
 		if !arrival.at.After(first) {
 			continue
 		}
