@@ -14,6 +14,7 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.request
 from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -157,6 +158,9 @@ class ServerCoreCacheIntegrity(unittest.TestCase):
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 code = answers.pop(0)
+                if code == 'status':
+                    self.wfile.write(b'HTTP/1.1 50')
+                    return
                 self.send_response(200 if code == 'cut' else code)
                 self.send_header('Content-Length', '4')
                 self.end_headers()
@@ -171,7 +175,9 @@ class ServerCoreCacheIntegrity(unittest.TestCase):
         self.addCleanup(server.shutdown)
         url = f'http://127.0.0.1:{server.server_address[1]}/'
         with contextlib.redirect_stderr(io.StringIO()):
-            answers[:] = [500, 'cut', 429, 200]
+            answers[:] = [500, 'cut', 'status', 200]
+            self.assertEqual(mod.fetch(url), b'core')
+            answers[:] = [429, 200]
             self.assertEqual(mod.fetch(url), b'core')
             answers[:] = [503, 503, 503, 503, 200]
             with self.assertRaises(urllib.error.HTTPError) as failed:
@@ -181,6 +187,28 @@ class ServerCoreCacheIntegrity(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as failed:
                 mod.fetch(url)
             self.assertEqual((failed.exception.code, answers), (404, [200]))
+
+    def test_every_try_through_a_proxy_stays_https(self):
+        mod = load_script()
+        mod.RETRY_WAITS = (0, 0)
+        sent = []
+
+        class Refused(urllib.request.HTTPSHandler):
+            def https_open(self, request):
+                sent.append(('https', request.host, request._tunnel_host))
+                raise urllib.error.HTTPError(request.full_url, 503, 'busy', {}, None)
+
+        class Plain(urllib.request.HTTPHandler):
+            def http_open(self, request):
+                sent.append(('http', request.host, None))
+                raise urllib.error.HTTPError(request.full_url, 503, 'busy', {}, None)
+
+        proxy = urllib.request.ProxyHandler({'https': 'http://127.0.0.1:9'})
+        mod._OPENER = urllib.request.build_opener(proxy, Refused, Plain)
+        with contextlib.redirect_stderr(io.StringIO()), mock.patch.dict(os.environ, {'no_proxy': ''}), \
+                self.assertRaises(urllib.error.HTTPError):
+            mod.fetch('https://api.example.test/core', {'Authorization': 'Bearer secret'})
+        self.assertEqual(sent, [('https', '127.0.0.1:9', 'api.example.test')] * 3)
 
     def test_fetch_strips_authorization_on_cross_origin_redirect_and_keeps_same_origin(self):
         mod = load_script()
