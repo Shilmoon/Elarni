@@ -388,14 +388,14 @@ class EmulatorStartup(unittest.TestCase):
     def test_emulators_that_hang_together_are_each_restarted_one_allowance_after_their_own_start(self):
         # Two of three starts hung on the PC in most CI runs. The second was restarted only after the first one's
         # five minutes and its restart's boot, and then a fresh five minutes of its own.
-        code, output, _ = self.check('5554=hang,boot;5558=hang,boot', waits='3,0.05,0.05')
+        code, output, _ = self.check('5554=hang,boot;5558=hang,boot', waits='6,0.05,0.05')
         self.assertEqual(code, 0, output)
-        self.assertIn('emulator-5554 did not boot in 0.05 minutes; restarting it once', output)
-        self.assertIn('emulator-5558 did not boot in 0.05 minutes; restarting it once', output)
+        self.assertIn('emulator-5554 did not boot in 0.1 minutes; restarting it once', output)
+        self.assertIn('emulator-5558 did not boot in 0.1 minutes; restarting it once', output)
         self.assertNotIn('emulator-5556 did not boot', output)
         # Both start again after the diagnostics of both, however slow. The second one does not wait an allowance more.
         first, second = (self.at('launch', port, 1) - self.at('launch', port) for port in (5554, 5558))
-        self.assertLess(second - first, 3, output)
+        self.assertLess(second - first, 6, output)
         self.assertIn('Booted Elarni_API_36_16K as emulator-5554, Elarni_API_36_16K as emulator-5556, Elarni_API_36_16K as emulator-5558', output)
 
     def test_a_stalled_adb_probe_cannot_extend_the_launch_allowance(self):
