@@ -410,16 +410,16 @@ func closeWFPEngine(engine windows.Handle) {
 	procFwpmEngineClose0.Call(uintptr(engine))
 }
 
-// programAppID returns the identity WFP gives a program's connections, which the caller frees with
-// FwpmFreeMemory0. WFP knows a program by its long path, whichever started it, while
+// ProgramAppID returns the identity WFP gives a program's connections, an FWP_BYTE_BLOB
+// that the caller frees with FwpmFreeMemory0. WFP knows a program by its long path, whichever started it, while
 // FwpmGetAppIdFromFileName0 keeps the short 8.3 names it is given: a permit made from those
 // matches nothing.
-func programAppID(path string) (*fwpByteBlob, error) {
+func ProgramAppID(path string) (unsafe.Pointer, error) {
 	name, err := windows.UTF16PtrFromString(net.LongPath(path))
 	if err != nil {
 		return nil, err
 	}
-	var appID *fwpByteBlob
+	var appID unsafe.Pointer
 	if err := fwpmResult(procFwpmGetAppIdFromFileName0.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&appID)))); err != nil {
 		return nil, errors.New("FwpmGetAppIdFromFileName0 failed for ", path).Base(err)
 	}
@@ -433,7 +433,7 @@ func addLeakFilters(engine windows.Handle, tun winipcfg.LUID, block leakFilters)
 	if err != nil {
 		return err
 	}
-	appID, err := programAppID(exe)
+	appID, err := ProgramAppID(exe)
 	if err != nil {
 		return err
 	}
@@ -466,7 +466,7 @@ func addLeakFilters(engine windows.Handle, tun winipcfg.LUID, block leakFilters)
 	// it, only a callout's veto does. Xray's own connections out get such a
 	// hard permit. Connections from outside to Xray get an ordinary one, so
 	// that firewalls keep guarding its inbounds.
-	self := condition(&fwpmConditionALEAppID, fwpByteBlobType, uintptr(unsafe.Pointer(appID)))
+	self := condition(&fwpmConditionALEAppID, fwpByteBlobType, uintptr(appID))
 	// A connection goes through the TUN when its local address is the TUN's,
 	// and it also leaves, or arrives, through the TUN. The local address alone
 	// decides by default, but with weak host sending or receiving enabled,

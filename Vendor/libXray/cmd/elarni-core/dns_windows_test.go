@@ -19,6 +19,7 @@ import (
 
 	"github.com/xtls/libxray/share"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/proxy/tun"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/sys/windows"
@@ -757,7 +758,7 @@ func TestWFPFilterAddAndEnforcementWithALEUserID(t *testing.T) {
 	}
 	exePtr, _ := windows.UTF16PtrFromString(executable)
 	// The guard's own identity of a program: this one may run from a short 8.3 path (hosted CI).
-	appID, err := programAppID(executable)
+	appID, err := tun.ProgramAppID(executable)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -806,7 +807,7 @@ func TestWFPFilterAddAndEnforcementWithALEUserID(t *testing.T) {
 
 	var permitV4 [2]uint32
 	var permitV6 wfpV6AddrMask
-	permitConds := guardFilterConditions(guardFilter{program: 1, remote: loopbackPrefix}, new(uint64), nil, []*wfpBlob{appID}, &userBlob, nil, &permitV4, &permitV6, &pin)
+	permitConds := guardFilterConditions(guardFilter{program: 1, remote: loopbackPrefix}, new(uint64), nil, []*wfpBlob{(*wfpBlob)(appID)}, &userBlob, nil, &permitV4, &permitV6, &pin)
 	permitConds = append(permitConds,
 		wfpCondition{Field: wfpCondRemotePort, Value: wfpValue{Type: 2, Value: uintptr(port)}},
 		wfpCondition{Field: wfpCondProtocol, Value: wfpValue{Type: 1, Value: 6}},
@@ -891,12 +892,13 @@ func TestProgramAppIDOfAShortPathIsTheLongPaths(t *testing.T) {
 	}
 	identity := func(path string) string {
 		t.Helper()
-		id, err := programAppID(path)
+		id, err := tun.ProgramAppID(path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer wfpFree.Call(uintptr(unsafe.Pointer(&id)))
-		return string(unsafe.Slice(id.Data, id.Size))
+		blob := (*wfpBlob)(id)
+		return string(unsafe.Slice(blob.Data, blob.Size))
 	}
 	// Two programs whose short names differ in the number only.
 	programs := []string{filepath.Join(folder, "program with a long name.exe"), filepath.Join(folder, "program with another name.exe")}
