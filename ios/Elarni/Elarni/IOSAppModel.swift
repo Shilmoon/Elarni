@@ -627,7 +627,7 @@ final class IOSAppModel {
         }
         self.recovery.stop()
         self.recoveryStatus = String(localized: "Off")
-        try self.saveEpisode()
+        self.saveEpisode()
         self.errorMessage = nil
         didReset = true
         await self.initialize()
@@ -894,7 +894,7 @@ final class IOSAppModel {
     commands.invalidateAutomatic()
     recoveryStatus = String(localized: "Off — allowed servers changed")
     notice = String(localized: "Automatic recovery was turned off because an allowed server was removed. Review the servers in Settings.")
-    do { try write(preferences, name: "ios-preferences.json"); try saveEpisode() }
+    do { try write(preferences, name: "ios-preferences.json"); saveEpisode() }
     catch { show(error) }
   }
 
@@ -1012,7 +1012,7 @@ final class IOSAppModel {
           if removesSelection {
             stopped = true
             try await self.vpn.disconnect(); try await self.vpn.clearSavedPlan()
-            try self.commands.persist(.disconnected); self.recovery.stop(); try self.saveEpisode()
+            try self.commands.persist(.disconnected); self.recovery.stop(); self.saveEpisode()
             return
           }
           // Its servers leave a tunnel whose core may move to them too: deleting a keychain entry does not
@@ -1040,11 +1040,11 @@ final class IOSAppModel {
           do {
             try commands.persist(intent)
             if wasConnected {
-              recovery.rearm(now: ProcessInfo.processInfo.systemUptime); try saveEpisode()
+              recovery.rearm(now: ProcessInfo.processInfo.systemUptime); saveEpisode()
               try await vpn.connect(previous, settings: settings)
             } else if waiting { try await vpn.persist(previous, settings: settings, allowOnDemand: intent == .connected) }
           } catch {
-            try? commands.persist(.disconnected); recovery.stop(); try? saveEpisode()
+            try? commands.persist(.disconnected); recovery.stop(); saveEpisode()
           }
         }
         reload()
@@ -1233,7 +1233,7 @@ final class IOSAppModel {
         recovery.rearm(now: ProcessInfo.processInfo.systemUptime)
         healthPassedNode = nil
         healthFailureUnverified = []
-        try saveEpisode()
+        saveEpisode()
         if preferences.automation.enabled, preferences.automation.policy == .lowestLatency, !vpn.active {
           id = try await chooseBeforeConnecting(current: id)
           try Task.checkCancellation()
@@ -1334,7 +1334,7 @@ final class IOSAppModel {
       self.rolledBackPlanDigests.removeAll()
       self.clearLivePolicySessionState()
       self.recovery.stop(); self.recoveryStatus = String(localized: "Stopped")
-      try self.saveEpisode()
+      self.saveEpisode()
       try await self.vpn.disconnect()
       // A switch this Stop interrupted may have posted a "connection lost" alert.
       IOSConnectionAlerts.clear()
@@ -1375,7 +1375,7 @@ final class IOSAppModel {
         // later selection connects by itself. A running tunnel stops in synchronize().
         if removed, next == nil, !vpn.connected, commands.intent == .connected {
           try commands.persist(.disconnected); endedIntent = true
-          recovery.stop(); try saveEpisode()
+          recovery.stop(); saveEpisode()
         }
         if wasConnected, (!removed || next != nil), keepProtectedForPolicyRepair {
           // Protected repair publication: keep the live tunnel running safely on its previous configuration,
@@ -1521,7 +1521,7 @@ final class IOSAppModel {
         throw AutomationFailure.unsupportedPolicy
       }
       onMutated()
-      try await vpn.disconnect(); try await vpn.clearSavedPlan(); try commands.persist(.disconnected); recovery.stop(); try saveEpisode()
+      try await vpn.disconnect(); try await vpn.clearSavedPlan(); try commands.persist(.disconnected); recovery.stop(); saveEpisode()
     } else if vpn.active {
       throw IOSAppError.busy
     } else if onDemandWaiting, let node = store.selectedNodeID() {
@@ -2193,7 +2193,7 @@ final class IOSAppModel {
       recovery.invalidate(configuration: true)
       if !next.automation.enabled { recovery.stop() }
       recoveryStatus = next.automation.enabled ? String(localized: "Ready while app is open") : String(localized: "Off")
-      try saveEpisode()
+      saveEpisode()
     }
     preferences = next
   }
@@ -2308,7 +2308,7 @@ final class IOSAppModel {
       _ = try await store.beginBackupRestore(payload)
       try await vpn.clearSavedPlan()
       var next = preferences; next.automation = AutomationConfiguration(); try savePreferences(next)
-      try commands.persist(.disconnected); recovery.stop(); try saveEpisode()
+      try commands.persist(.disconnected); recovery.stop(); saveEpisode()
       try store.finishBackupRestore()
       reload()
     } catch { try store.rollbackPublication(); throw error }
@@ -3259,7 +3259,7 @@ final class IOSAppModel {
     rolledBackPlanDigests.removeAll()
     try await vpn.removePlan()
     try commands.persist(.disconnected)
-    recovery.stop(); try saveEpisode()
+    recovery.stop(); saveEpisode()
     if let store, store.runtimeReconciliationRequired { try store.finishRuntimeReconciliation() }
     if !loaded { await start() }
     notice = String(localized: "VPN configuration removed. Connect to create it again.")
@@ -3759,7 +3759,9 @@ final class IOSAppModel {
     return AutomationConfiguration.transferVerdict(verdicts)
   }
 
-  private func saveEpisode() throws { try write(recovery.episode, name: "ios-recovery.json") }
+  /// Best effort: the record only carries recovery's attempts over a restart of the app, and the next save replaces it.
+  /// One that cannot be written, as on a full disk, must not keep a command from its end: a Stop, a retry, a saved setting.
+  private func saveEpisode() { try? write(recovery.episode, name: "ios-recovery.json") }
 
   private func requireRecoveryPolicy(_ node: ServerNode) throws {
     try requireRecoveryPolicy(nodeID: node.id, subscriptionID: node.subscriptionID)
@@ -4139,7 +4141,7 @@ final class IOSAppModel {
           if preferences.automation.enabled {
             recovery.invalidate()
             _ = recovery.scheduleRetry(now: ProcessInfo.processInfo.systemUptime, jitter: 0)
-            try? saveEpisode()
+            saveEpisode()
             recoveryStatus = String(localized: "Waiting to retry")
           }
         }
@@ -4273,7 +4275,7 @@ final class IOSAppModel {
         if vpn.connected && hasActiveLivePolicyContext { await readLivePolicy() }
         // The retries that waited were the old server's (AutomationPolicy.followed).
         _ = recovery.followed(now: ProcessInfo.processInfo.systemUptime, intent: commands.intent == .connected)
-        try? saveEpisode()
+        saveEpisode()
         recoveryStatus = String(localized: "Recovered")
       }
     }
@@ -4306,7 +4308,7 @@ final class IOSAppModel {
     let now = probeNow()
     guard recovery.online else { recoveryStatus = String(localized: "Waiting for network"); return }
     // A spent episode starts over by itself after a wait, as on the other platforms.
-    if recovery.episode.exhausted && recovery.rearmUnattended(now: now, intent: true) { try? saveEpisode() }
+    if recovery.episode.exhausted && recovery.rearmUnattended(now: now, intent: true) { saveEpisode() }
     guard !recovery.episode.exhausted else { recoveryStatus = String(localized: "Retry limit reached. Tap Connect to retry."); return }
     // A failed provider reports reasserting until it is restarted; treat it as down.
     // Unconfirmed cleanup quarantine requires user action; a lost bridge uses its own bounded
@@ -4314,7 +4316,7 @@ final class IOSAppModel {
     guard vpn.provider["state"] as? String != "quarantinedFailClosed", !vpn.bridgeLost else { return }
     let failed = vpn.failed
     guard failed || ![.connecting, .disconnecting, .reasserting].contains(vpn.status) else { return }
-    if (!vpn.connected || failed) && recovery.retryAt == nil { _ = recovery.scheduleRetry(now: now, jitter: Double.random(in: -1...1)); try? saveEpisode() }
+    if (!vpn.connected || failed) && recovery.retryAt == nil { _ = recovery.scheduleRetry(now: now, jitter: Double.random(in: -1...1)); saveEpisode() }
     let retry = recovery.retryAt.map { now >= $0 } ?? false
     let health = vpn.connected && !failed && recovery.retryAt == nil && now >= (recovery.healthAt ?? now)
     guard retry || health else { return }
@@ -4331,7 +4333,7 @@ final class IOSAppModel {
       let stalled = self.vpn.connected && !failed && self.vpn.provider["transferStalled"] as? Bool == true
       if retry {
         guard self.recovery.beginRetry(now: now) else { return }
-        try self.saveEpisode()
+        self.saveEpisode()
         self.recoveryStatus = String(localized: "Recovery attempt \(self.recovery.episode.attempts) of 6")
       }
       do {
@@ -4388,12 +4390,12 @@ final class IOSAppModel {
           guard self.vpn.providerReady else { throw AutomationFailure.providerFailure }
           self.recovery.healthy(now: ProcessInfo.processInfo.systemUptime, jitter: 0)
           self.recoveryStatus = String(localized: "Connected; traffic check unavailable with these routes")
-          try self.saveEpisode()
+          self.saveEpisode()
           return
         }
         try await self.activeHealth(node)
         self.recovery.healthy(now: ProcessInfo.processInfo.systemUptime, jitter: Double.random(in: -1...1))
-        self.recoveryStatus = String(localized: "Healthy"); self.lastCheck = Date(); try self.saveEpisode()
+        self.recoveryStatus = String(localized: "Healthy"); self.lastCheck = Date(); self.saveEpisode()
       } catch is CancellationError { throw CancellationError() }
       catch {
         let failure = error as? AutomationFailure ?? .indeterminate
@@ -4437,7 +4439,7 @@ final class IOSAppModel {
                   break
                 }
                 self.recovery.healthy(now: self.probeNow(), jitter: 0)
-                self.recoveryStatus = String(localized: "Recovered"); try self.saveEpisode(); return
+                self.recoveryStatus = String(localized: "Recovered"); self.saveEpisode(); return
               } catch is CancellationError { throw CancellationError() }
               catch AutomationFailure.deadline {
                 guard self.recovery.acceptCompletion(
@@ -4449,7 +4451,7 @@ final class IOSAppModel {
                 break
               }
               catch {
-                if self.store?.runtimeReconciliationRequired == true { self.recovery.expireEpisode(); try self.saveEpisode(); self.recoveryStatus = String(localized: "Recovery stopped. Disconnect to reconcile the previous connection."); return }
+                if self.store?.runtimeReconciliationRequired == true { self.recovery.expireEpisode(); self.saveEpisode(); self.recoveryStatus = String(localized: "Recovery stopped. Disconnect to reconcile the previous connection."); return }
                 let completion = self.recovery.acceptCompletion(
                   epoch: tickEpoch,
                   now: self.probeNow(),
@@ -4462,7 +4464,7 @@ final class IOSAppModel {
             }
           }
           _ = self.recovery.scheduleRetry(now: ProcessInfo.processInfo.systemUptime, jitter: Double.random(in: -1...1))
-          try self.saveEpisode()
+          self.saveEpisode()
           self.recoveryStatus = self.recovery.episode.exhausted ? String(localized: "Retry limit reached. Tap Connect to retry.") : String(localized: "Waiting to retry")
         } else {
           self.recovery.scheduleHealth(now: now, jitter: 0)
@@ -4471,7 +4473,7 @@ final class IOSAppModel {
       }
     }
     if ProcessInfo.processInfo.systemUptime >= deadline, commands.intent == .connected {
-      recovery.expireEpisode(); try? saveEpisode()
+      recovery.expireEpisode(); saveEpisode()
       recoveryStatus = String(localized: "Recovery time limit reached. Disconnect, then tap Connect to retry.")
     }
   }

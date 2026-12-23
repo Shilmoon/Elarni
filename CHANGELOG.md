@@ -48,6 +48,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- iPhone: Disconnect ends the VPN also when Elarni cannot save its own record of the recovery attempts, as on a full
+  disk; before, it showed an error and the VPN stayed on. A recovery retry goes on then, too, and Connection recovery no
+  longer jumps back to its old setting.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - Windows and Linux: after the connection moves to a backup server, a change of routing rules gives that server its own rules
   and geofiles, not those of the server it replaced.

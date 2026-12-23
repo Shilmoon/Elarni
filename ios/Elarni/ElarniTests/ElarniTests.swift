@@ -1028,6 +1028,74 @@ final class ElarniTests: XCTestCase {
     XCTAssertNotEqual(IOSAppError.unsupportedProtection.errorDescription, IOSAppError.invalidSettings.errorDescription)
   }
 
+  // The settings are on the disk before the recovery episode is written. When only that one cannot be, the app shows and
+  // uses what its next launch reads: turned off, recovery stops, and another setting's save does not bring it back.
+  func testSettingsStaySavedWhenTheRecoveryEpisodeCannotBe() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+    await model.start()
+    let group = try await importLocal(model, "socks://127.0.0.1:1081#Tunnel"), node = try XCTUnwrap(group.nodes.first)
+    try await model.select(node)
+    var on = model.preferences
+    on.automation = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: group.id, nodeIDs: [node.id],
+      targets: [.init(id: "a", url: "https://a.invalid/204", expectedStatus: 204, expectedBody: "")])
+    let off = model.preferences, file = fixture.dir.appendingPathComponent("ios-recovery.json")
+    for (name, before, change) in [("on", off, on), ("off", on, off)] {
+      try? FileManager.default.removeItem(at: file)
+      try model.savePreferences(before)
+      // A folder of its name: the episode cannot be written.
+      try? FileManager.default.removeItem(at: file)
+      try FileManager.default.createDirectory(at: file.appendingPathComponent("taken"), withIntermediateDirectories: true)
+      try model.savePreferences(change)
+      XCTAssertEqual(model.preferences, change, "turned \(name): not shown")
+      var other = model.preferences; other.favoritesFirst = !(other.favoritesFirst ?? false)
+      try model.savePreferences(other)
+      // What the next launch finds is the record from before.
+      try FileManager.default.removeItem(at: file)
+      try JSONEncoder().encode(AutomationPolicy.Episode(attempts: 6, exhausted: true)).write(to: file)
+      let next = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+      await next.start()
+      XCTAssertTrue(next.loaded, "turned \(name)")
+      XCTAssertEqual(next.preferences.automation, change.automation, "turned \(name): another setting's save undid it")
+    }
+  }
+
+  // Recovery's record is best effort for the commands, too: without it a retry still brings the tunnel back, and a Stop
+  // still ends the VPN.
+  func testARetryAndAStopNeedNoRecoveryRecord() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+    await model.start()
+    let group = try await importLocal(model, "socks://127.0.0.1:1081#Tunnel"), node = try XCTUnwrap(group.nodes.first)
+    try await model.select(node)
+    let tunnel = try await fixtureTunnel(model, on: node)
+    var preferences = model.preferences
+    preferences.automation = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: group.id, nodeIDs: [node.id],
+      targets: [.init(id: "a", url: "https://a.invalid/204", expectedStatus: 204, expectedBody: "")])
+    try model.savePreferences(preferences)
+    model.foreground = true; defer { model.foreground = false }
+    let now = ProcessInfo.processInfo.systemUptime
+    _ = model.recovery.pathChanged("fixture", available: true, now: now)
+    let file = fixture.dir.appendingPathComponent("ios-recovery.json")
+    try? FileManager.default.removeItem(at: file)
+    try FileManager.default.createDirectory(at: file.appendingPathComponent("taken"), withIntermediateDirectories: true)
+
+    tunnel.session.fixtureStatus = .reasserting; tunnel.session.providerState = "protectedFailure"
+    try await model.vpn.refreshProvider()
+    _ = model.recovery.scheduleRetry(now: now - 60, jitter: 0)
+    let switches = tunnel.session.switches
+    await model.recoverIfNeeded()
+    XCTAssertEqual(tunnel.session.switches, switches + 1, "the retry did nothing")
+
+    tunnel.session.fixtureStatus = .connected; tunnel.session.providerState = "connected"
+    try await model.vpn.refreshProvider()
+    model.errorMessage = nil
+    await model.disconnect()
+    XCTAssertEqual(tunnel.session.stops, 1, "the VPN was not told to stop")
+    XCTAssertFalse(model.vpn.active)
+    XCTAssertNil(model.errorMessage)
+  }
+
   // A Connect to an XDNS server under Strict is refused before it changes anything: disconnected intent with fixed
   // recovery stays so through a retry interval, a failed connection keeps its state, and a concurrent Stop is not reversed.
   func testStrictRefusedConnectKeepsIntentAndRecovery() async throws {
