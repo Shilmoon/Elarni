@@ -4280,6 +4280,8 @@ final class ElarniTests: XCTestCase {
     IOSNotifications.service = { silent }
     defer { silent.release(); IOSNotifications.service = service }
     // The simulator cannot start a tunnel, but Connect still clears the alerts of the one before.
+    // A removal still queued as the tunnel starts is left to it, and made up for when that fails.
+    IOSNotifications.setCategories([])
     await model.connect()
     await model.disconnect()
     XCTAssertFalse(silent.gaveUp, "Connect or Stop waited for a notification service that does not answer")
@@ -4290,7 +4292,26 @@ final class ElarniTests: XCTestCase {
     let cleared = ["remove pending elarni.connection.lost", "remove delivered elarni.connection.lost",
                    "remove delivered elarni.ondemand.restart"]
     // The app that hosts the tests may ask about its expiry reminders meanwhile.
-    XCTAssertEqual(silent.asked.filter(cleared.contains), cleared + cleared, "a call was lost or overtook another")
+    XCTAssertEqual(silent.asked.filter(cleared.contains), cleared[1...] + cleared[...0] + cleared, "a call was lost or overtook another")
+
+    // The new tunnel's extension arms from a process of its own, ahead of a removal still queued in the app.
+    model.vpn.allowSimulatorConnect = true
+    defer { model.vpn.allowSimulatorConnect = false }
+    let alert = UNNotificationRequest(identifier: IOSConnectionAlerts.identifier, content: UNNotificationContent(), trigger: nil)
+    for starts in [true, false] {
+      let late = SilentNotificationService()
+      IOSNotifications.service = { late }
+      late.add(alert, withCompletionHandler: nil) // the tunnel before
+      IOSNotifications.setCategories([]) // holds the app's queue
+      tunnel.session.failStart = !starts
+      await model.connect()
+      XCTAssertEqual(model.vpn.connected, starts)
+      if starts { late.add(alert, withCompletionHandler: nil) }
+      late.release()
+      await withCheckedContinuation { answered in IOSNotifications.afterAnswers(within: 30) { answered.resume() } }
+      XCTAssertEqual(late.pending, starts ? [alert.identifier] : [], "after a start: \(starts)")
+      await model.disconnect()
+    }
     model.vpn.manager = nil
     try await model.delete(group)
   }
@@ -4329,6 +4350,45 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(restarted, lost, "an earlier removal took the new tunnel's alert")
     let ended = await alert { IOSConnectionAlerts.disarm(); IOSConnectionAlerts.stopped("fixture") }
     XCTAssertEqual(ended, lost, "a stop by iOS was not reported")
+  }
+
+  func testTheNewTunnelsAlertIsOutBeforeItsStartIsReported() async throws {
+    let silent = SilentNotificationService(), service = IOSNotifications.service, lifecycle = ProviderLifecycleCoordinator()
+    IOSNotifications.service = { silent }
+    defer { silent.release(); IOSNotifications.service = service }
+    let alerts = ProviderAlertPublisher(lifecycle: lifecycle, actions: .init(
+      connected: { IOSConnectionAlerts.connected() }, arm: {}, disarm: {}, failed: {}, stopped: { _ in }))
+    let generation = try XCTUnwrap(lifecycle.beginStart())
+    XCTAssertTrue(lifecycle.markRunning(generation))
+    let pending = await withCheckedContinuation { reported in
+      alerts.reportStart(generation) { reported.resume(returning: silent.pending) }
+    }
+    XCTAssertEqual(pending, [IOSConnectionAlerts.identifier], "a tunnel that dies now would not be reported")
+  }
+
+  // Stop ends the wait, not the reminder on its way: turning reminders off still has to remove it.
+  func testRemindersCutShortByAStopCanBeTurnedOff() async throws {
+    let feed = try await serveFeed(), model = IOSAppModel(), silent = SilentNotificationService(), service = IOSNotifications.service
+    defer { feed.stop(); silent.release(); IOSNotifications.service = service; model.approval = nil }
+    await model.start()
+    let existing = Set(model.subscriptions.map(\.id))
+    try await model.importInput("http://127.0.0.1:\(feed.port)/expiring")
+    if let warning = model.approval { try await model.refresh(warning.subscriptionID, challenge: warning.challenge) }
+    model.reload()
+    try await model.setReminders(false)
+    IOSNotifications.service = { silent }
+    var enabled = model.preferences; enabled.expiryReminders = true
+    try model.savePreferences(enabled)
+    let turningOn = Task { await model.perform { await model.refreshReminders(force: true) } }
+    for _ in 0..<500 where silent.asked.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+    await model.disconnect()
+    _ = await turningOn.value
+    silent.release()
+    try await model.setReminders(false)
+    await withCheckedContinuation { answered in IOSNotifications.afterAnswers(within: 30) { answered.resume() } }
+    XCTAssertTrue(silent.asked.contains { $0.hasPrefix("add elarni.expiry.") })
+    XCTAssertEqual(silent.pending, [], "a reminder stayed after reminders were turned off")
+    for source in model.subscriptions where !existing.contains(source.id) { try await model.delete(source) }
   }
 
   // Stop cancels the commands ahead of it, so one that waits for the service's answer has to let go.
@@ -6476,6 +6536,7 @@ final class ElarniTests: XCTestCase {
           connections.hwids[String(path)] = hwid.dropFirst("x-hwid:".count).trimmingCharacters(in: .whitespaces)
         }
         var headers = "Connection: close\r\n", body = "socks://127.0.0.1:1080#Feed%20Fixture\n"
+        if request.contains("/expiring") { headers += "Subscription-Userinfo: expire=4102444800\r\n" }
         if request.contains("/flaky") && connections.failing {
           peer.send(content: Data("HTTP/1.1 503 Service Unavailable\r\n\(headers)Content-Length: 0\r\n\r\n".utf8),
             completion: .contentProcessed { _ in peer.cancel() })
@@ -15167,8 +15228,9 @@ private final class SilentNotificationService: NotificationService, @unchecked S
   }
 
   func add(_ request: UNNotificationRequest, withCompletionHandler completionHandler: (@Sendable (Error?) -> Void)?) {
-    take("add \(request.identifier)") { $0.insert(request.identifier) }
-    completionHandler?(nil)
+    // As the system's own: handed over at once, answered later.
+    lock.withLock { state.asked.append("add \(request.identifier)"); _ = state.pending.insert(request.identifier) }
+    answers.notify(queue: .global()) { completionHandler?(nil) }
   }
   func removePendingNotificationRequests(withIdentifiers identifiers: [String]) {
     take("remove pending \(identifiers.joined(separator: " "))") { $0.subtract(identifiers) }
@@ -15178,7 +15240,7 @@ private final class SilentNotificationService: NotificationService, @unchecked S
   }
   func setNotificationCategories(_ categories: Set<UNNotificationCategory>) { take("categories") }
   func getPendingNotificationRequests(completionHandler: @escaping @Sendable ([UNNotificationRequest]) -> Void) {
-    completionHandler([])
+    completionHandler(pending.map { UNNotificationRequest(identifier: $0, content: UNNotificationContent(), trigger: nil) })
   }
 }
 

@@ -1266,6 +1266,7 @@ final class IOSAppModel {
           }
           let plan = try await makePlan(nodeID: id)
           attemptedPlan = plan
+          IOSConnectionAlerts.tunnelStarts()
           if recoveringFailed {
             // A core that stopped by itself leaves the provider reasserting behind its routes;
             // live-switch when possible (unless bridgeLost/quarantined/resourceRecoveryRequired),
@@ -1310,6 +1311,7 @@ final class IOSAppModel {
           if let rev = Self.policyRevision(in: plan) { highestActivatedPolicyRevision = max(highestActivatedPolicyRevision, rev) }
           acknowledgedLiveRoutingRevision = store.routing.persistedRoutingRevision
         } catch {
+          if !vpn.active { IOSConnectionAlerts.disarm(ifLeftOut: true) }
           if !startedTunnel {
             policyRevisionHistory = previousRevisionHistory
           } else if let rev = Self.policyRevision(in: attemptedPlan) {
@@ -2236,7 +2238,7 @@ final class IOSAppModel {
     await refreshReminders(force: true)
   }
 
-  private func refreshReminders(force: Bool = false) async {
+  func refreshReminders(force: Bool = false) async {
     let now = Date()
     let signature = "\(preferences.expiryReminders)|\(Calendar.current.startOfDay(for: now))|" + subscriptions.map { "\($0.id):\($0.expireSeconds ?? 0)" }.sorted().joined(separator: "|")
     guard signature != reminderSnapshot else { return }
@@ -2274,6 +2276,7 @@ final class IOSAppModel {
       reminderRetryAfter = nil
       reminderBackoff = 0
     } catch {
+      reminderSnapshot = nil // Some may be on their way, others gone.
       if let recorded, recorded != saved {
         try? write(recorded, name: "ios-reminders.json")
       }

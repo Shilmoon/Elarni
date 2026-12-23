@@ -968,12 +968,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       updateEndpointRetry(generation: generation, plan: plan, prepared: prepared)
 #if os(iOS)
       ConnectionWidgetStatus.publish(state: .connected)
-      alerts.connected(generation, now: ProcessInfo.processInfo.systemUptime)
-      // On Demand has undone a stop from the iOS VPN switch; only the app can turn it off.
-      if IOSOnDemandRestart.restarted() { IOSOnDemandRestart.notify() }
-#endif
+      alerts.reportStart(generation) { completionHandler(nil) }
+#else
       completionHandler(nil)
-#if os(macOS)
       // Listed apps that were running keep their open connections outside the tunnel.
       scheduleMoveOpenedConnections(generation: generation)
 #endif
@@ -2391,3 +2388,15 @@ enum ProviderError: Error {
   case startCancelled
   case atomicReloadPathMoved
 }
+
+#if os(iOS)
+extension ProviderAlertPublisher {
+  /// iOS may end the extension any time after this report: the alert that would tell of it is with the service by then.
+  func reportStart(_ generation: ProviderLifecycleGeneration, _ report: @escaping () -> Void) {
+    connected(generation, now: ProcessInfo.processInfo.systemUptime)
+    // On Demand has undone a stop from the iOS VPN switch; only the app can turn it off.
+    if IOSOnDemandRestart.restarted() { IOSOnDemandRestart.notify() }
+    IOSNotifications.afterAnswers(sent: true, report)
+  }
+}
+#endif

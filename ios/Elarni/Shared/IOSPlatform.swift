@@ -1,6 +1,7 @@
 import Foundation
 import Security
 import UserNotifications
+import os
 
 enum IOSPlatform {
   static var appGroup: String {
@@ -35,13 +36,18 @@ extension UNUserNotificationCenter: NotificationService {}
 /// own, and neither the app's main thread nor the tunnel waits for them.
 enum IOSNotifications {
   // Settable so unit tests can put a service in its place that does not answer.
-  static var service: @Sendable () -> any NotificationService = { UNUserNotificationCenter.current() }
+  static var service: @Sendable () -> any NotificationService {
+    get { current.withLock { $0 } }
+    set { current.withLock { $0 = newValue } }
+  }
+  private static let current = OSAllocatedUnfairLock<@Sendable () -> any NotificationService>(initialState: { UNUserNotificationCenter.current() })
   private static let queue = DispatchQueue(label: "com.elarni.notifications", qos: .userInitiated)
   private static let unanswered = DispatchGroup()
+  private static let unsent = DispatchGroup()
 
   static func add(_ request: UNNotificationRequest, answered: (@Sendable (Error?) -> Void)? = nil) {
     unanswered.enter()
-    queue.async {
+    queue.async(group: unsent) {
       service().add(request) { error in
         unanswered.leave()
         answered?(error)
@@ -49,8 +55,9 @@ enum IOSNotifications {
     }
   }
 
-  static func removePending(_ identifiers: [String]) {
-    queue.async(group: unanswered) { service().removePendingNotificationRequests(withIdentifiers: identifiers) }
+  /// `wanted` is asked when the removal's turn comes.
+  static func removePending(_ identifiers: [String], if wanted: @escaping @Sendable () -> Bool = { true }) {
+    queue.async(group: unanswered) { if wanted() { service().removePendingNotificationRequests(withIdentifiers: identifiers) } }
   }
 
   static func removeDelivered(_ identifiers: [String]) {
@@ -88,14 +95,15 @@ enum IOSNotifications {
 
   /// Runs `done` once the service has answered every call so far, or after `limit` seconds. For the extension,
   /// which iOS may end or suspend as soon as it reports a stop or a sleep: a call still queued then would be lost.
-  static func afterAnswers(within limit: TimeInterval = 2, _ done: @escaping () -> Void) {
+  /// `sent`: once every alert so far is handed to the service, answered or not.
+  static func afterAnswers(sent: Bool = false, within limit: TimeInterval = 2, _ done: @escaping () -> Void) {
     let lock = NSLock()
     var waiting: (() -> Void)? = done
     let finish = {
       let done = lock.withLock { defer { waiting = nil }; return waiting }
       done?()
     }
-    unanswered.notify(queue: .global(qos: .userInitiated), execute: finish)
+    (sent ? unsent : unanswered).notify(queue: .global(qos: .userInitiated), execute: finish)
     DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + limit, execute: finish)
   }
 }
@@ -115,15 +123,27 @@ enum IOSConnectionAlerts {
     schedule(String(localized: "Elarni disconnected"), String(localized: "The VPN stopped unexpectedly. Open Elarni to reconnect."), after: armSeconds)
   }
 
-  static func disarm() {
-    IOSNotifications.removePending([identifier])
+  // The tunnels the app has started, and whether a removal was left out for one of them.
+  private static let starts = OSAllocatedUnfairLock(initialState: (count: 0, leftOut: false))
+
+  /// For the app, before the tunnel it starts can arm. A removal still queued then is left out: later it would take the
+  /// new tunnel's alert, which replaces the old one anyway.
+  static func tunnelStarts() { starts.withLock { $0.count += 1 } }
+
+  /// `ifLeftOut`: only when a removal was left out for a tunnel that then did not start.
+  static func disarm(ifLeftOut: Bool = false) {
+    let start = starts.withLock { $0.count }
+    IOSNotifications.removePending([identifier]) { starts.withLock { now in
+      defer { now.leftOut = now.count != start }
+      return now.count == start && (!ifLeftOut || now.leftOut)
+    } }
   }
 
-  /// A new tunnel retires shown alerts; arming replaces any pending one.
+  /// A new tunnel's alert replaces any pending one, and goes first: nothing may hold it up. Then shown alerts go.
   static func connected() {
     forgetUserStop()
-    IOSNotifications.removeDelivered([identifier])
     arm()
+    IOSNotifications.removeDelivered([identifier])
   }
 
   /// For the app, before it starts a tunnel the user asked for.
