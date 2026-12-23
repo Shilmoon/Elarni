@@ -564,9 +564,9 @@ func TestClashMappingWithManyKeysIsRefusedEarly(t *testing.T) {
 	for name, input := range map[string]string{
 		"one mapping":  head + "dns: " + keys(120_000, "k"),
 		"proxy fields": "proxies:\n - " + keys(120_000, "k") + "\n",
-		"many":         "proxies: [" + strings.Repeat(keys(8000, "k")+", ", 20) + "]\n",
-		"long keys":    head + "dns: " + keys(8000, strings.Repeat("k", 400)),
-		"aliases":      "proxies: [&a " + keys(5000, "k") + strings.Repeat(", *a", 40) + "]\n",
+		"many":         "proxies: [" + strings.Repeat(keys(8000, "k")+", ", 32) + "]\n",
+		"long keys":    head + "dns: " + keys(9000, strings.Repeat("k", 400)),
+		"aliases":      "proxies: [&a " + keys(5000, "k") + strings.Repeat(", *a", 90) + "]\n",
 	} {
 		started := time.Now()
 		_, err := ImportClientProfiles(input)
@@ -575,8 +575,8 @@ func TestClashMappingWithManyKeysIsRefusedEarly(t *testing.T) {
 			t.Errorf("%s: %v after %v", name, err, elapsed)
 		}
 	}
-	if _, err := ImportClientProfiles(head + "dns: {enable: false, hosts: " + keys(9000, "host") + "}\n"); err != nil {
-		t.Errorf("9000 host names: %v", err)
+	if _, err := ImportClientProfiles(head + "dns: {enable: false, hosts: " + keys(20_000, "a-long-host-name.subdomain.example-") + "}\n"); err != nil {
+		t.Errorf("20000 host names: %v", err)
 	}
 }
 

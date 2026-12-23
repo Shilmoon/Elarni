@@ -85,9 +85,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Go 1.27.5 and golang.org/x/net 0.64.0 fix six published vulnerabilities in the core (GO-2026-7037, GO-2026-7038, GO-2026-7039, GO-2026-7049, GO-2026-7051, GO-2026-7052).
 - For contributors: Windows and Linux builds use the Go, Rust and Dart now on `PATH`. A build folder made before a toolchain update kept the old ones, and an old Go could download the pinned version again, which failed a build when the download broke off.
 - All platforms: a server profile or subscription with very long selector lists in its observatory or balancers no longer freezes the import or the connection, and balancers that would expand past any usable size are refused at once instead of filling memory.
-- All platforms: a Clash file with tens of thousands of keys in one section, or a long chain of groups that name skipped servers, no longer freezes the import. Such a section is refused, and groups are cleaned up in one pass.
+- All platforms: a Clash file with more than 40,000 keys in one section, or a long chain of groups that name skipped servers, no longer freezes the import. Such a section is refused, and groups are cleaned up in one pass.
 - All platforms: a Clash file that merges a mapping (`<<`) beside a key that is a list or a mapping is refused as an unreadable profile instead of failing with an internal error.
-- All platforms: a subscription of AmneziaVPN keys may unpack to 16 MiB in total. One of 3 MB could take a gigabyte of memory before.
+- All platforms: a subscription of AmneziaVPN keys may unpack to 32 MiB in total. One of 3 MB could take a gigabyte of memory before.
 - All platforms: a profile with hundreds of nested server groups no longer takes seconds each time the app works out which traffic goes direct.
 - All platforms: a server link, QR code or Clash file that writes its transport in capital letters (`type=WS`, `gRPC`) keeps its path, host and service name. The server was imported without them and could not connect.
 - For contributors: `prepareConfig` and saving a routing policy no longer answer "internal panic contained" when a field has the wrong JSON type.

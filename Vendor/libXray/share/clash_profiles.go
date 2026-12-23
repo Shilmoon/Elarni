@@ -661,9 +661,9 @@ const (
 	// Maximum YAML AST nesting depth (including across alias expansions).
 	maxClashYAMLDepth = 128
 	// Key comparison cap: yaml.v3 compares every two keys of a mapping it decodes, so one mapping of
-	// 300 KB took a second and one as long as an import may be took minutes. Covers 10,000 short keys
-	// in one mapping; the settings an import reads have a few dozen.
-	maxClashKeyComparisons = 50_000_000
+	// 300 KB took a second and one as long as an import may be took minutes. Covers the DNS section of a
+	// file with 20,000 host names of 60 letters; the settings an import reads have a few dozen keys.
+	maxClashKeyComparisons = 1_000_000_000
 )
 
 // clashKeyComparisons is about how many comparisons yaml.v3 makes between the keys of node, a long

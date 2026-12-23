@@ -2016,8 +2016,15 @@ pub(crate) const PER_APP_RULE_PREFIX: &str = "elarni-per-app-";
 
 /// 64-bit FNV-1a, which names a per-app target's outbound after its settings.
 pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    fnv1a_64_from(0xcbf2_9ce4_8422_2325, bytes)
+}
+
+pub(crate) const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+/// Goes on with a 64-bit FNV-1a hash from `state`.
+pub(crate) fn fnv1a_64_from(state: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(state, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
     })
 }
 

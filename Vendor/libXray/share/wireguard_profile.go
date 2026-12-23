@@ -224,8 +224,8 @@ const (
 	// maxAmneziaKey caps what an AmneziaVPN key may inflate to.
 	maxAmneziaKey = 1 << 20
 	// maxAmneziaKeys caps what all keys of one import may inflate to: a key of 3 KB may hold 1 MiB, so
-	// a feed of them took a gigabyte.
-	maxAmneziaKeys = 16 << 20
+	// a feed of them took a gigabyte. That is 32 KiB for each of 1024 keys, whose real ones hold a few.
+	maxAmneziaKeys = 32 << 20
 )
 
 var errAmneziaKeysTooLarge = errors.New("AmneziaVPN keys are too large together")

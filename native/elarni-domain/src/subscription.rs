@@ -932,16 +932,19 @@ fn restore_group_overrides(
         .collect();
 
     // Compiling once per replaced group costs too much for a list of many, so the replacements are
-    // checked together, and one by one only where that fails, as often as a refresh can afford.
+    // checked together, and one by one only where that fails. A group taken off a `DIRECT` that dials
+    // through another group could break a circle that the replacement before it made: those are
+    // checked one by one too.
     let direct = &previously_non_direct;
-    if let Ok(replaced) =
-        keep_groups_from_direct(config.clone(), &imported_defaults, direct, |_| Ok(true))
+    if !direct_dials_through_another(&config)
+        && let Ok(replaced) =
+            keep_groups_from_direct(config.clone(), &imported_defaults, direct, |_| Ok(true))
         && (replaced == config || candidate_ok(&replaced))
     {
         return Ok(replaced);
     }
     let size = serde_json::to_vec(&config).map_or(0, |bytes| bytes.len());
-    let mut checks = MAX_CHECKED_BYTES / size.max(1);
+    let mut checks = MAX_CHECKED_BYTES / (size as u64).max(1);
     keep_groups_from_direct(config, &imported_defaults, direct, |candidate| {
         checks = checks
             .checked_sub(1)
@@ -950,8 +953,19 @@ fn restore_group_overrides(
     })
 }
 
-/// How much of a profile `restore_group_overrides` compiles to check replacements one by one.
-const MAX_CHECKED_BYTES: usize = 64 * 1024 * 1024;
+/// How much of a profile `restore_group_overrides` compiles to check replacements one by one: two for
+/// each of 1024 groups in the largest profile an import takes.
+const MAX_CHECKED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Whether a direct outbound dials through another one.
+fn direct_dials_through_another(config: &Value) -> bool {
+    let outbounds = config.get("outbounds").and_then(Value::as_array);
+    outbounds.into_iter().flatten().any(|outbound| {
+        let protocol = outbound.get("protocol").and_then(Value::as_str);
+        protocol.is_some_and(|protocol| protocol.eq_ignore_ascii_case("freedom"))
+            && !crate::profile::outbound_dependencies(outbound).is_empty()
+    })
+}
 
 /// Replaces the choice of every `previously_non_direct` select group that leads to `DIRECT`, by
 /// what `candidate_ok` accepts, or fails when such a group is left.

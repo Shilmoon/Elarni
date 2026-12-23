@@ -459,8 +459,10 @@ func TestAmneziaVPNKeysShareOneSizeLimit(t *testing.T) {
 			t.Errorf("%s: refusing %d KB allocated %d MiB", name, len(feed)>>10, allocated>>20)
 		}
 	}
-	if result, err := ImportClientProfiles(strings.Repeat(link(1), 1024)); err != nil || len(result.Profiles) != 1024 {
-		t.Fatalf("1024 ordinary keys: %v", err)
+	for name, key := range map[string]string{"ordinary": link(1), "large": link(2500)} {
+		if result, err := ImportClientProfiles(strings.Repeat(key, 1024)); err != nil || len(result.Profiles) != 1024 {
+			t.Fatalf("1024 %s keys: %v", name, err)
+		}
 	}
 }
 
