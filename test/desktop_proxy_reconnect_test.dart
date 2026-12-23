@@ -909,6 +909,63 @@ void main() {
     await restored;
   });
 
+  test('recovery settings refused after a refresh removed their server leave a health check due', () async {
+    var due = false, checks = 0;
+    final fetching = Completer<void>(), fetched = Completer<void>(), again = Completer<void>();
+    final fixture = await connectedProxy(
+      livenessTargets: const [], transferTargets: const [],
+      sourceURL: 'https://provider.test/sub', refreshInterval: const Duration(milliseconds: 20),
+      domainSync: (operation, payload) => switch (operation) {
+        'profileEndpoints' => {'endpoints': const <Object?>[], 'probeLanes': const <Object?>[]},
+        'subscriptionSchedule' when payload['op'] == 'due' => {'due': due},
+        // The feed has node-a as it was, and node-b no more.
+        'subscriptionMerge' => {
+          'nodes': [{'position': 0, 'previousId': 'node-a', 'unchanged': true}],
+          'selection': {'action': 'keep', 'candidates': const <Object?>[]}, 'skipped': {'count': 0, 'kinds': const <Object?>[]},
+        },
+        _ => subscriptionDomain(operation, payload) ?? {},
+      },
+      onCore: (request, _) async {
+        // A latency sample is no health check.
+        final payload = catalogMap(request['payload'] ?? {});
+        if (payload['url'] == 'https://health.test/' && payload['samples'] == null && ++checks == 2) again.complete();
+        return switch (request['method']) {
+          'fetchSubscription' => await () async {
+            due = false;
+            fetching.complete();
+            await fetched.future;
+            return {'success': true, 'data': {'url': 'https://provider.test/sub', 'body': 'feed', 'approvedChain': const <String>[]}};
+          }(),
+          'importClientProfiles' => {'success': true, 'data': {'profiles': [
+            {'name': 'node-a', 'format': 'xrayProfile', 'config': {'id': 'node-a', 'outbounds': [{'protocol': 'vless'}]}},
+          ]}},
+          _ => {'success': true, 'data': {'delay': 10}},
+        };
+      },
+    );
+    final proxy = fixture.proxy;
+    Future<CatalogMap> configure(List<String> servers) => proxy.request('configureAutomation', {
+      'schemaVersion': 1, 'enabled': true, 'policy': 'orderedFallback', 'subscriptionID': 'source', 'nodeIDs': servers,
+      'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+    });
+    await proxy.request('connect');
+    await configure(['node-a']);
+    while ((await proxy.request('automationStatus'))['status'] != 'healthy') {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    expect(checks, 1);
+    due = true;
+    await fetching.future;
+    final refused = expectLater(configure(['node-a', 'node-b']), failsWith('invalid_automation'));
+    await pumpEventQueue();
+    fetched.complete();
+    await refused;
+    expect(catalogList(catalogList(fixture.stored()['subscriptions']).single['nodes']).map((node) => node['id']), ['node-a']);
+    expect(catalogMap(fixture.stored()['automation'])['nodeIDs'], ['node-a']);
+    // The settings in force keep checking the connected server.
+    await again.future.timeout(const Duration(seconds: 10), onTimeout: () => fail('no further health check'));
+  });
+
   test('a scheduled refresh that gives the verified server another config leaves it unverified', () async {
     var due = false;
     final sampled = <String>[];

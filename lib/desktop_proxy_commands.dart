@@ -259,6 +259,8 @@ extension _ProxyCommands on DesktopProxy {
         _automation.invalidate();
         _interruptTransferCheck();
         if (_automaticWork case final work?) await work;
+        // If the save fails, the old settings stay in force and need their next check.
+        if (_automation.intent) _automation.healthAt = _now;
         await _mutate((candidate) async {
           if (selected != null) candidate.data['selectedNodeId'] = selected;
           // The servers may have changed during the wait.
