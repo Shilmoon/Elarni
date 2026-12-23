@@ -31,6 +31,7 @@ const (
 type refuser struct {
 	routing.Dispatcher
 	reply []byte
+	sent  chan struct{} // nil, or it ends only after this
 }
 
 func (d refuser) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
@@ -39,6 +40,9 @@ func (d refuser) Dispatch(context.Context, net.Destination) (*transport.Link, er
 	blocked := make(chan struct{})
 	go func() {
 		<-blocked
+		if d.sent != nil {
+			<-d.sent
+		}
 		common.Must(reply.WriteMultiBuffer(buf.MergeBytes(nil, d.reply)))
 		uplink.Interrupt()
 		reply.Close()
@@ -133,8 +137,10 @@ func TestTheReplyOfAnOutboundThatEndedDuringAnUploadArrivesWhole(t *testing.T) {
 func TestABodyHeldBackAfterTheOutboundEndedDoesNotKeepTheHandler(t *testing.T) {
 	defer func(d time.Duration) { bodyRest = d }(bodyRest)
 	bodyRest = 50 * time.Millisecond
-	client, served := proxied(t, refuser{reply: refusal(5)})
-	startUpload(t, client, uploadSize/2)
+	sent := make(chan struct{})
+	client, served := proxied(t, refuser{reply: refusal(5), sent: sent})
+	startUpload(t, client, 2*pipeSize) // more than the outbound takes; the sockets hold the rest
+	close(sent)
 	readRefusal(t, bufio.NewReader(client), 5)
 	waitServed(t, served)
 }
