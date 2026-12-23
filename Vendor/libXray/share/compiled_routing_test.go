@@ -733,7 +733,8 @@ func TestCompiledPolicyInheritedDualStackFakeDNSSwitch(t *testing.T) {
 
 // PR 21 (Round 2 Finding 1): Exercises ACTUAL Rust-compiled inherited-provider configs through
 // Xray's real Router.PickRoute for per-server custom DNS tag, domain-matched skipFallback:true
-// resolver, and array-valued network:["tcp"] provider rule ahead of MATCH,DIRECT.
+// resolver, array-valued network:["tcp"] provider rule ahead of MATCH,DIRECT, the resolver that
+// other queries than A and AAAA are sent on to, and a first resolver with skipFallback:true.
 func TestCompiledPolicyInheritedDNSPinVariants(t *testing.T) {
 	var all map[string]map[string]any
 	if err := json.Unmarshal(compiledRoutingJSON, &all); err != nil {
@@ -747,18 +748,22 @@ func TestCompiledPolicyInheritedDNSPinVariants(t *testing.T) {
 		name       string
 		inboundTag string
 		resolverIP string
+		port       xnet.Port
 	}{
-		{"custom-tag", "dns-sec", "192.0.2.54"},
-		{"skip-fallback-domain", "dns-main", "192.0.2.55"},
-		{"network-array-tcp", "dns-main", "192.0.2.53"},
-		{"network-array-comma", "dns-main", "192.0.2.53"},
-		{"domains-plural-restrict", "dns-main", "192.0.2.53"},
-		{"direct-comma-ip", "dns-main", "192.0.2.53"},
-		{"direct-local-os", "dns-main", "192.0.2.53"},
-		{"protected-empty-local-os", "dns-main", "192.0.2.53"},
+		{"custom-tag", "dns-sec", "192.0.2.54", 53},
+		{"skip-fallback-domain", "dns-main", "192.0.2.55", 53},
+		{"network-array-tcp", "dns-main", "192.0.2.53", 53},
+		{"network-array-comma", "dns-main", "192.0.2.53", 53},
+		{"domains-plural-restrict", "dns-main", "192.0.2.53", 53},
+		{"direct-comma-ip", "dns-main", "192.0.2.53", 53},
+		{"direct-local-os", "dns-main", "192.0.2.53", 53},
+		{"protected-empty-local-os", "dns-main", "192.0.2.53", 53},
+		{"forward-port", "dns-sec", "192.0.2.53", 5353},
+		{"forward-port", "dns-main", "192.0.2.53", 5353},
+		{"skip-fallback-first", "dns-main", "192.0.2.53", 53},
 	}
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.name+"/"+tc.inboundTag, func(t *testing.T) {
 			cfg := variants[tc.name].(map[string]any)
 			cfg["inbounds"] = []any{}
 			instance, stop := startTrafficCore(t, cfg)
@@ -766,14 +771,14 @@ func TestCompiledPolicyInheritedDNSPinVariants(t *testing.T) {
 			r := instance.GetFeature(routing.RouterType()).(routing.Router)
 			route, err := r.PickRoute(&routingsession.Context{
 				Inbound:  &session.Inbound{Tag: tc.inboundTag},
-				Outbound: &session.Outbound{Target: xnet.UDPDestination(xnet.ParseAddress(tc.resolverIP), 53)},
+				Outbound: &session.Outbound{Target: xnet.UDPDestination(xnet.ParseAddress(tc.resolverIP), tc.port)},
 				Content:  &session.Content{},
 			})
 			if err != nil {
-				t.Fatalf("PickRoute(%s -> %s:53/udp): %v", tc.inboundTag, tc.resolverIP, err)
+				t.Fatalf("PickRoute(%s -> %s:%d/udp): %v", tc.inboundTag, tc.resolverIP, tc.port, err)
 			}
 			if got := route.GetOutboundTag(); got != "proxy" {
-				t.Fatalf("%s: UDP/53 resolver route = %q, want %q (must never escape to direct)", tc.name, got, "proxy")
+				t.Fatalf("%s: UDP resolver route = %q, want %q (must never escape to direct)", tc.name, got, "proxy")
 			}
 		})
 	}

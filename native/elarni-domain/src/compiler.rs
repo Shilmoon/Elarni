@@ -1041,7 +1041,8 @@ pub(crate) fn dns_forward_settings_v2(
 }
 
 // A server's IP address, or the IP host of a DoH or DoQ URL on port 53, where the public
-// resolvers that serve those by IP also answer. One that skips fallback serves only its domains.
+// resolvers that serve those by IP also answer. One that skips fallback serves only its domains; the
+// core asks the first of them for any name when it has no other, but forwards nothing there.
 pub(crate) fn dns_forward_target(server: &Value) -> Option<(String, u16, &'static str)> {
     if server["skipFallback"] == true {
         return None;
@@ -4319,7 +4320,7 @@ pub(crate) fn enforce_policy_compile_budget(
     Ok(())
 }
 
-fn parse_strict_decimal_port(port_str: &str) -> Option<u16> {
+pub(crate) fn parse_strict_decimal_port(port_str: &str) -> Option<u16> {
     if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -4414,8 +4415,10 @@ fn valid_h2c_dns_server(address: &str) -> Option<url::Url> {
     parse_strict_url_dns_server(address, "h2c")
 }
 
-fn valid_ip_port_scheme_dns_server(address: &str, prefix: &str) -> Option<(IpAddr, u16)> {
-    let rest = address.strip_prefix(prefix)?;
+/// Parses a validated `tcp://<ip>[:port]` plain-IP TCP DNS resolver (Plan §2.5 F6).
+/// Rejects `tcp+local://`, hostnames, userinfo, paths, queries, fragments, and port 0.
+pub(crate) fn valid_tcp_dns_server(address: &str) -> Option<(IpAddr, u16)> {
+    let rest = address.strip_prefix("tcp://")?;
     if rest.is_empty()
         || rest.chars().any(|c| {
             c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@' | '\\')
@@ -4443,10 +4446,6 @@ fn valid_ip_port_scheme_dns_server(address: &str, prefix: &str) -> Option<(IpAdd
     Some((IpAddr::V4(ip), port))
 }
 
-fn valid_udp_dns_server(address: &str) -> Option<(IpAddr, u16)> {
-    valid_ip_port_scheme_dns_server(address, "udp://")
-}
-
 /// Shared strict DNS resolver validator used identically across standalone
 /// compilation and inherited provider DNS validation (Plan §2.5 F6, PR 21).
 pub(crate) fn validate_dns_resolver_address(
@@ -4465,16 +4464,11 @@ pub(crate) fn validate_dns_resolver_address(
     if address.parse::<IpAddr>().is_ok() {
         return Ok(DnsServerTransport::UdpOnly);
     }
-    if valid_tcp_dns_server(address).is_some() || valid_doh_dns_server(address).is_some() {
+    if valid_tcp_dns_server(address).is_some()
+        || valid_doh_dns_server(address).is_some()
+        || allow_provider_schemes && valid_h2c_dns_server(address).is_some()
+    {
         return Ok(DnsServerTransport::TcpCapable);
-    }
-    if allow_provider_schemes {
-        if valid_h2c_dns_server(address).is_some() {
-            return Ok(DnsServerTransport::TcpCapable);
-        }
-        if valid_udp_dns_server(address).is_some() {
-            return Ok(DnsServerTransport::UdpOnly);
-        }
     }
     Err(CompileError::InvalidDns)
 }
@@ -4504,12 +4498,6 @@ pub(crate) fn validate_dns_server_entry(
         }
     }
     validate_dns_resolver_address(addr, allow_provider_schemes)
-}
-
-/// Parses a validated `tcp://<ip>[:port]` plain-IP TCP DNS resolver (Plan §2.5 F6).
-/// Rejects `tcp+local://`, hostnames, userinfo, paths, queries, fragments, and port 0.
-pub(crate) fn valid_tcp_dns_server(address: &str) -> Option<(IpAddr, u16)> {
-    valid_ip_port_scheme_dns_server(address, "tcp://")
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -5021,11 +5009,13 @@ fn dns_transport_covered_protected(
 }
 
 /// Ensures **every** reachable remote resolver in `dns["servers"]` (including per-server custom
-/// `tag`s and domain-matched `skipFallback: true` resolvers, which Xray queries before fallback
-/// filtering) has explicit `inboundTag: [effective_server_tag]` pin rule(s) covering its actual
-/// network/port/target transports so `fallback_action: Direct`, secondary resolver fallbacks, or
-/// partial provider DNS rules ahead of `MATCH,DIRECT` cannot divert protected or preliminary
-/// lookups (Plan §2.5 F6, PR 21). Rejects configurations where coverage cannot be established.
+/// `tag`s, domain-matched `skipFallback: true` resolvers, which Xray queries before fallback
+/// filtering, and the first resolver, its last resort) has explicit `inboundTag:
+/// [effective_server_tag]` pin rule(s) covering its actual network/port/target transports, and the
+/// resolver that other record types are forwarded to has them under [dns_tag], so
+/// `fallback_action: Direct`, secondary resolver fallbacks, or partial provider DNS rules ahead of
+/// `MATCH,DIRECT` cannot divert protected or preliminary lookups (Plan §2.5 F6, PR 21). Rejects
+/// configurations where coverage cannot be established.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ensure_protected_dns_pin_rules<F>(
     dns: &Value,
@@ -5156,7 +5146,7 @@ where
         out
     };
 
-    for server in servers {
+    for (index, server) in servers.iter().enumerate() {
         let skip_fallback = json_field_ci(server, "skipfallback")
             .and_then(Value::as_bool)
             .unwrap_or(false);
@@ -5167,9 +5157,10 @@ where
                 _ => None,
             })
             .unwrap_or(false);
-        // Xray queries domain-matched servers BEFORE skipFallback filtering; only a server
+        // Xray queries domain-matched servers BEFORE skipFallback filtering, and the first server,
+        // whatever its fields, when no other is left (app/dns dns.go sortClients). Only a later one
         // with skipFallback: true AND no domains is unreachable.
-        if skip_fallback && !has_domains {
+        if index > 0 && skip_fallback && !has_domains {
             continue;
         }
         let Some(addr) = server
@@ -5211,21 +5202,6 @@ where
         } else if addr.parse::<IpAddr>().is_ok() {
             let port = explicit_port.unwrap_or(53);
             push_transport(server_tag, !primary_is_http, true, port, Some(addr), None);
-        } else if let Some((ip, udp_port)) = valid_udp_dns_server(addr) {
-            let ip_s = ip.to_string();
-            push_transport(
-                server_tag,
-                !primary_is_http,
-                true,
-                udp_port,
-                Some(&ip_s),
-                None,
-            );
-            if let Some(ep) = explicit_port
-                && ep != udp_port
-            {
-                push_transport(server_tag, !primary_is_http, true, ep, Some(&ip_s), None);
-            }
         } else if let Some(url) = valid_doh_dns_server(addr).or_else(|| valid_h2c_dns_server(addr))
         {
             let scheme = url.scheme();
@@ -5251,6 +5227,10 @@ where
                 "DNS resolver cannot be pinned to a protected route",
             ));
         }
+    }
+    // The forward loopback enters under the tag of the whole DNS block, not the server's own.
+    if let Some((ip, port, network)) = servers.iter().find_map(dns_forward_target) {
+        push_transport(dns_tag, true, network.is_empty(), port, Some(&ip), None);
     }
     if pins.is_empty() {
         return Ok(());

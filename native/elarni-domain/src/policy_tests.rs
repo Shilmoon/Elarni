@@ -9233,13 +9233,10 @@ mod pr09_policy_manifest_tests {
             dns_policy: None,
         };
         for bad_provider in [
-            "udp://192.0.2.1:+53",
-            "udp://[2001:db8::1]:+53",
             "h2c:///dns-query",
             "h2c:dns.example",
             "h2c://dns.example/%ZZ",
             "h2c://dns.example:+80/dns-query",
-            "quic:dns.example",
         ] {
             let err = compile_profile_v2(
                 json!({"outbounds": [vless.clone()], "dns": {"servers": [bad_provider]}}),
@@ -9261,14 +9258,18 @@ mod pr09_policy_manifest_tests {
             );
         }
 
-        // The core knows no quic:// resolver, so none is taken over, whatever follows the scheme.
-        for quic in [
+        // The core knows no such resolver, so none is taken over, whatever follows the scheme.
+        for unknown in [
             "quic://dns.example",
             "QUIC://192.0.2.1:853",
             "quic://dns.example/%ZZ",
+            "quic:dns.example",
+            "tls://192.0.2.1",
+            "udp://192.0.2.1:+53",
+            "udp://[2001:db8::1]:+53",
         ] {
             for others in [vec![], vec!["192.0.2.53"]] {
-                let servers: Vec<_> = std::iter::once(quic).chain(others.clone()).collect();
+                let servers: Vec<_> = std::iter::once(unknown).chain(others.clone()).collect();
                 let compiled = compile_profile_v2(
                     json!({"outbounds": [vless.clone()], "dns": {"servers": servers}}),
                     &valid_routes,
@@ -9288,7 +9289,7 @@ mod pr09_policy_manifest_tests {
                 } else {
                     others
                 };
-                assert_eq!(config["dns"]["servers"], json!(left), "{quic}");
+                assert_eq!(config["dns"]["servers"], json!(left), "{unknown}");
             }
         }
     }
@@ -9657,6 +9658,108 @@ mod pr09_policy_manifest_tests {
                 panic!("missing pin ahead of direct-selecting balancer: {rules_bal:?}")
             });
         assert!(bal_pin < bal_idx);
+    }
+
+    /// Every resolver the core may ask, and the one that queries other than A and AAAA are sent on to under
+    /// the tag of the whole DNS block, keeps its own route ahead of a provider's last rule to Direct.
+    #[test]
+    fn inherited_resolvers_never_follow_the_providers_direct_rule() {
+        use crate::model::{
+            PacketBackend, ProfileDnsMode, ROUTE_MODEL_V2_VERSION, RouteModelV2, RuntimeOptions,
+        };
+        use crate::profile::compile_profile_v2;
+        use serde_json::json;
+
+        let routes = RouteModelV2 {
+            version: ROUTE_MODEL_V2_VERSION,
+            rules: vec![],
+            dns_servers: vec!["1.1.1.1".into()],
+            static_hosts: Default::default(),
+            fallback_action: None,
+            domain_strategy: None,
+            fake_dns: false,
+            dns_policy: None,
+        };
+        let runtime = RuntimeOptions {
+            profile_dns_mode: ProfileDnsMode::Inherit,
+            ..Default::default()
+        };
+        for (servers, queries) in [
+            (
+                json!([{"address": "udp://192.0.2.53:5353", "tag": "dns-sec"}]),
+                vec![
+                    ("dns-sec", "192.0.2.53", 5353, "udp"),
+                    ("dns-main", "192.0.2.53", 5353, "udp"),
+                    ("dns-main", "192.0.2.53", 5353, "tcp"),
+                ],
+            ),
+            (
+                json!([{"address": "tcp://192.0.2.53:5353", "tag": "dns-sec"}]),
+                vec![("dns-main", "192.0.2.53", 5353, "tcp")],
+            ),
+            (
+                json!([{"address": "https://192.0.2.53/dns-query", "tag": "dns-sec"}]),
+                vec![
+                    ("dns-sec", "192.0.2.53", 443, "tcp"),
+                    ("dns-main", "192.0.2.53", 53, "udp"),
+                    ("dns-main", "192.0.2.53", 53, "tcp"),
+                ],
+            ),
+            // The core asks the first server when no other is left, also one that skips the fallback.
+            (
+                json!(["tls://192.0.2.54", {"address": "192.0.2.53", "skipFallback": true}]),
+                vec![("dns-main", "192.0.2.53", 53, "udp")],
+            ),
+            (
+                json!([{"address": "udp://192.0.2.53:5353", "skipFallback": true, "tag": "dns-sec"}]),
+                vec![("dns-sec", "192.0.2.53", 5353, "udp")],
+            ),
+        ] {
+            let compiled = compile_profile_v2(
+                json!({
+                    "outbounds": [
+                        {"tag": "proxy", "protocol": "vless",
+                            "settings": {"address": "primary.example", "port": 443,
+                                "id": "00000000-0000-4000-8000-000000000001", "encryption": "none"},
+                            "streamSettings": {"network": "raw", "security": "tls",
+                                "tlsSettings": {"serverName": "primary.example"}}},
+                        {"tag": "direct", "protocol": "freedom", "settings": {}}
+                    ],
+                    "dns": {"tag": "dns-main", "servers": servers},
+                    "routing": {"rules": [
+                        {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+                    ]}
+                }),
+                &routes,
+                10890,
+                PacketBackend::XrayTun,
+                1500,
+                &runtime,
+                None,
+            )
+            .unwrap();
+            let config: Value = serde_json::from_slice(&compiled.config).unwrap();
+            let rules = config["routing"]["rules"].as_array().unwrap();
+            for (tag, ip, port, network) in queries {
+                let own = rules.iter().position(|rule| {
+                    rule["inboundTag"] == json!([tag])
+                        && rule["ip"] == json!([ip])
+                        && rule["port"] == port
+                        && rule["network"].as_str().unwrap().contains(network)
+                        && rule["outboundTag"] == "proxy"
+                });
+                let direct = rules
+                    .iter()
+                    .position(|rule| {
+                        rule["outboundTag"] == "direct" && rule.get("inboundTag").is_none()
+                    })
+                    .unwrap();
+                assert!(
+                    own.is_some_and(|own| own < direct),
+                    "{servers}: {tag} {ip}:{port}/{network}: {rules:?}"
+                );
+            }
+        }
     }
 
     #[test]

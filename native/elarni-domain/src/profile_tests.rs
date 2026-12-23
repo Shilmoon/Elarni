@@ -1300,6 +1300,101 @@ fn provider_dns_inherits_independently_of_app_routing_rules() {
     }
 }
 
+/// The core takes a resolver with a scheme it does not know for a host name, port and scheme included,
+/// and does not start with "192.0.2.53:53".
+#[test]
+fn provider_resolvers_reach_the_core_in_a_form_it_reads() {
+    let servers = |servers: Value| {
+        let profile = json!({"outbounds": [node("server", "server.example.com")], "dns": {"servers": servers}});
+        compile(profile, None)["dns"]["servers"].clone()
+    };
+    let with_port = |host: &str, port: u16| json!({"address": host, "port": port});
+    for (written, read) in [
+        (json!("udp://192.0.2.53"), json!("192.0.2.53")),
+        (
+            json!("udp://192.0.2.53:5353"),
+            with_port("192.0.2.53", 5353),
+        ),
+        (json!("UDP://192.0.2.53:53/"), with_port("192.0.2.53", 53)),
+        (json!("[ udp://192.0.2.53 ]"), json!("192.0.2.53")),
+        (
+            json!("udp://[2001:db8::53]:5353"),
+            with_port("2001:db8::53", 5353),
+        ),
+        (json!("udp://[2001:db8::53]"), json!("2001:db8::53")),
+        (
+            json!("udp://dns.example:5353"),
+            with_port("dns.example", 5353),
+        ),
+        (json!("192.0.2.53:53"), with_port("192.0.2.53", 53)),
+        (json!("[2001:db8::53]:53"), with_port("2001:db8::53", 53)),
+        (json!("dns.example:53"), with_port("dns.example", 53)),
+        // Hosts named like a scheme.
+        (json!("tcp:5353"), with_port("tcp", 5353)),
+        (json!("https:5353"), with_port("https", 5353)),
+        (json!("h2c:5353"), with_port("h2c", 5353)),
+        (
+            json!({"address": "udp://192.0.2.53", "port": 5353, "domains": ["domain:a.example"]}),
+            json!({"address": "192.0.2.53", "port": 5353, "domains": ["domain:a.example"]}),
+        ),
+        (
+            json!({"address": "udp://192.0.2.53:54", "port": 5353, "skipFallback": true}),
+            json!({"address": "192.0.2.53", "port": 54, "skipFallback": true}),
+        ),
+    ] {
+        assert_eq!(
+            servers(json!([written, "192.0.2.1"])),
+            json!([read, "192.0.2.1"]),
+            "{written}"
+        );
+    }
+    for kept in [
+        json!("192.0.2.53"),
+        json!("[2001:db8::53]"),
+        json!("dns.example"),
+        json!("tcp://dns.example:53"),
+        json!("HTTPS://dns.example/dns-query"),
+        json!("h2c://192.0.2.53/dns-query"),
+        with_port("192.0.2.53", 5353),
+    ] {
+        assert_eq!(servers(json!([kept])), json!([kept]));
+    }
+    let own = servers(json!([]));
+    assert_eq!(own.as_array().unwrap().len(), 1);
+    for unknown in [
+        "",
+        "tls://192.0.2.53",
+        "tls://192.0.2.53:853",
+        "doq://dns.example",
+        "h3://dns.example/dns-query",
+        "http://192.0.2.53/dns-query",
+        "dhcp://auto",
+        "sdns://AgcAAAAAAAAA",
+        "udp://",
+        "udp://192.0.2.53:0",
+        "udp://192.0.2.53:65536",
+        "udp://192.0.2.53/dns-query",
+        "udp:192.0.2.53",
+        "192.0.2.53#53",
+        "192.0.2.53/dns-query",
+        "::1:65535:1:2:3:4:5:6:7",
+        // Without the port the core would ask the system resolver, outside the tunnel, or FakeDNS.
+        "localhost:53",
+        "udp://localhost",
+        "udp://LocalHost:53",
+        "udp://fakedns",
+    ] {
+        for unknown in [json!(unknown), json!({"address": unknown})] {
+            assert_eq!(
+                servers(json!([unknown, "192.0.2.1"])),
+                json!(["192.0.2.1"]),
+                "{unknown}"
+            );
+            assert_eq!(servers(json!([unknown])), own, "{unknown}");
+        }
+    }
+}
+
 // Xray's "localhost" server, and a DNS block with no servers at all, ask the system
 // resolver over a socket the platform keeps outside the tunnel: the ISP's DNS.
 #[test]
