@@ -163,8 +163,10 @@ final class IOSVPNController {
   }
 
   func updateStatus() {
-    let wasActive = active, wasStatus = status
+    let wasActive = active, wasConnected = connected, wasStatus = status
     status = manager?.connection.status ?? .disconnected
+    // Its alerts are its own, also when On Demand started it: a removal still queued is from before.
+    if connected && !wasConnected { IOSConnectionAlerts.tunnelStarted(true) }
     connectedAt = manager?.connection.connectedDate
     if status == .connected { bridgeRestartFailed = false }
     if !active { provider = [:]; stateReceived = stateRequest }
@@ -237,9 +239,9 @@ final class IOSVPNController {
 #if targetEnvironment(simulator)
     guard allowSimulatorConnect, manager != nil else { throw IOSAppError.unavailableSimulator }
 #endif
-    // On Demand may start it as soon as the plan is saved, and later when it stays on after a failure.
+    // On Demand may start it as soon as the plan is saved.
     IOSConnectionAlerts.tunnelStarts()
-    defer { IOSConnectionAlerts.tunnelStarted(active || manager?.isOnDemandEnabled == true) }
+    defer { IOSConnectionAlerts.tunnelStarted(connected) }
     do {
     try await persist(data, settings: settings, allowOnDemand: true)
     guard let session = manager?.connection as? NETunnelProviderSession else { throw IOSAppError.providerUnavailable }

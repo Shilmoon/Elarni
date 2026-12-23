@@ -4302,15 +4302,15 @@ final class ElarniTests: XCTestCase {
     model.foreground = true
     defer { model.vpn.allowSimulatorConnect = false; model.foreground = false; try? model.savePreferences(preferences) }
     let alert = UNNotificationRequest(identifier: IOSConnectionAlerts.identifier, content: UNNotificationContent(), trigger: nil)
-    for attempt in ["up", "down", "down, its turn during the start", "down, up by recovery"] {
+    for attempt in ["up", "down", "down, its turn during the start", "down, up by recovery", "down, up by On Demand", "up, then lost"] {
       let late = SilentNotificationService()
       IOSNotifications.service = { late }
       late.add(alert, withCompletionHandler: nil) // the tunnel before
       IOSNotifications.setCategories([]) // holds the app's queue
-      tunnel.session.failStart = attempt != "up"
+      tunnel.session.failStart = attempt.hasPrefix("down")
       tunnel.session.onStart = attempt.contains("turn") ? { late.release(); while !late.asked.contains(cleared[1]) { usleep(1_000) } } : nil
       await model.connect()
-      XCTAssertEqual(model.vpn.connected, attempt == "up")
+      XCTAssertEqual(model.vpn.connected, attempt.hasPrefix("up"))
       if attempt.contains("recovery") {
         tunnel.session.failStart = false
         let now = ProcessInfo.processInfo.systemUptime
@@ -4318,12 +4318,15 @@ final class ElarniTests: XCTestCase {
         model.recovery.rearm(now: now); _ = model.recovery.scheduleRetry(now: now - 60, jitter: 0)
         await model.recoverIfNeeded()
       }
-      let up = attempt.contains("up")
+      if attempt.contains("On Demand") { tunnel.session.fixtureStatus = .connected; model.vpn.updateStatus() }
+      let up = attempt.contains("up"), lost = attempt.contains("lost")
       XCTAssertEqual(model.vpn.connected, up, attempt)
       if up { late.add(alert, withCompletionHandler: nil) }
+      if lost { late.deliver() }
       late.release()
       await withCheckedContinuation { answered in IOSNotifications.afterAnswers(within: 30) { answered.resume() } }
-      XCTAssertEqual(late.pending, up ? [alert.identifier] : [], attempt)
+      XCTAssertEqual(late.pending, up && !lost ? [alert.identifier] : [], attempt)
+      XCTAssertEqual(late.delivered, lost ? [alert.identifier] : [], attempt)
       await model.disconnect()
     }
     model.vpn.manager = nil
@@ -15221,10 +15224,13 @@ private final class ProbeConnections: @unchecked Sendable {
 private final class SilentNotificationService: NotificationService, @unchecked Sendable {
   private let lock = NSLock()
   private let answers = DispatchGroup()
-  private var state = (asked: [String](), pending: Set<String>(), released: false, gaveUp: false)
+  private var state = (asked: [String](), pending: Set<String>(), delivered: Set<String>(), released: false, gaveUp: false)
   init() { answers.enter() }
   var asked: [String] { lock.withLock { state.asked } }
   var pending: Set<String> { lock.withLock { state.pending } }
+  var delivered: Set<String> { lock.withLock { state.delivered } }
+  /// The pending alerts' time has come: the user sees them.
+  func deliver() { lock.withLock { state.delivered.formUnion(state.pending); state.pending = [] } }
   /// Whether a caller was held until the time ran out.
   var gaveUp: Bool { lock.withLock { state.gaveUp } }
 
@@ -15250,6 +15256,7 @@ private final class SilentNotificationService: NotificationService, @unchecked S
     take("remove pending \(identifiers.joined(separator: " "))") { $0.subtract(identifiers) }
   }
   func removeDeliveredNotifications(withIdentifiers identifiers: [String]) {
+    lock.withLock { state.delivered.subtract(identifiers) }
     take("remove delivered \(identifiers.joined(separator: " "))")
   }
   func setNotificationCategories(_ categories: Set<UNNotificationCategory>) { take("categories") }

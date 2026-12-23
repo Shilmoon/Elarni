@@ -60,8 +60,8 @@ enum IOSNotifications {
     queue.async(group: unanswered) { if wanted() { service().removePendingNotificationRequests(withIdentifiers: identifiers) } }
   }
 
-  static func removeDelivered(_ identifiers: [String]) {
-    queue.async(group: unanswered) { service().removeDeliveredNotifications(withIdentifiers: identifiers) }
+  static func removeDelivered(_ identifiers: [String], if wanted: @escaping @Sendable () -> Bool = { true }) {
+    queue.async(group: unanswered) { if wanted() { service().removeDeliveredNotifications(withIdentifiers: identifiers) } }
   }
 
   static func setCategories(_ categories: Set<UNNotificationCategory>) {
@@ -158,7 +158,9 @@ enum IOSConnectionAlerts {
   static func clear() {
     disarm()
     forgetUserStop()
-    IOSNotifications.removeDelivered([identifier])
+    // What a tunnel that came up since has shown stays.
+    let up = tunnels.withLock { $0.up }
+    IOSNotifications.removeDelivered([identifier]) { tunnels.withLock { $0.up == up } }
     IOSOnDemandRestart.forget()
   }
 
