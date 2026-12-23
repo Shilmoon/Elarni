@@ -4,13 +4,15 @@ It closes a port and opens it again in every case, for minutes. Meanwhile Window
 dynamic range (its NAT for Hyper-V and Docker takes blocks of 100; GitHub's machines have some) or give it
 to another program, and the core's start then fails with vpn_core_failed_10013. Neither reaches the ports below.
 """
+import json
 import random
 import re
 import socket
 import subprocess
 
-# Below Windows' default dynamic range, above the ports the Dart and Go tests pick.
-CANDIDATES = range(32000, 49152)
+# Below Windows' default dynamic range, above the ports the Dart and Go tests pick; the others only where
+# an own dynamic range takes all of these.
+CANDIDATES = (range(32000, 49152), range(10000, 65536))
 _given = set()
 
 
@@ -33,16 +35,17 @@ def bind_error(kind, port):
     return None
 
 
-def lasting_port(dynamic=None, candidates=CANDIDATES):
+def lasting_port(dynamic=None, *candidates):
     """A port free for TCP and UDP that Windows does not hand out or reserve by itself; another one each time."""
     if dynamic is None:
         dynamic = [dynamic_range(netsh('dynamicport', protocol)) for protocol in ('tcp', 'udp')]
-    ports = [port for port in candidates if port not in _given and not any(port in ports for ports in dynamic)]
-    random.shuffle(ports)
-    for port in ports:
-        if not bind_error(socket.SOCK_STREAM, port) and not bind_error(socket.SOCK_DGRAM, port):
-            _given.add(port)
-            return port
+    for ports in candidates or CANDIDATES:
+        ports = [port for port in ports if port not in _given and not any(port in taken for taken in dynamic)]
+        random.shuffle(ports)
+        for port in ports:
+            if not bind_error(socket.SOCK_STREAM, port) and not bind_error(socket.SOCK_DGRAM, port):
+                _given.add(port)
+                return port
     raise RuntimeError(f'No free port outside the dynamic ranges {dynamic}')
 
 
@@ -52,3 +55,10 @@ def port_report(port):
     return '\n'.join([f'port {port}: TCP bind {bind_error(socket.SOCK_STREAM, port) or "works"}',
                       *(line.strip() for line in sockets.splitlines() if re.search(rf':{port}\s', line)),
                       netsh('dynamicport', 'tcp').strip(), netsh('excludedportrange', 'protocol=tcp').strip()])
+
+
+def start_report(error, config):
+    """What keeps the ports of a core that could not start; empty for any other failure. A failed switch names no number."""
+    if not error.startswith('vpn_core_failed'):
+        return ''
+    return '\n'.join(port_report(inbound['port']) for inbound in json.loads(config)['inbounds'] if inbound.get('port'))

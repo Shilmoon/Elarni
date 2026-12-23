@@ -1,6 +1,7 @@
 """The Windows VPN acceptance check's ports stay its own between two cases."""
 import socket
 import unittest
+import unittest.mock
 
 import windows_ports
 
@@ -21,6 +22,9 @@ class WindowsPorts(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             windows_ports.lasting_port([range(1024, 65536)])
 
+    def test_looks_further_when_an_own_dynamic_range_takes_the_usual_ports(self):
+        self.assertIn(windows_ports.lasting_port([range(32000, 65536), range(49152, 65536)]), range(10000, 32000))
+
     def test_skips_a_port_that_is_taken_for_tcp_or_udp(self):
         for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
             with socket.socket(socket.AF_INET, kind) as holder:
@@ -33,6 +37,13 @@ class WindowsPorts(unittest.TestCase):
         port = windows_ports.lasting_port([])
         with self.assertRaises(RuntimeError):
             windows_ports.lasting_port([], [port])
+
+    def test_reports_the_ports_of_a_core_that_did_not_start_or_switch(self):
+        config = '{"inbounds": [{"protocol": "tun"}, {"protocol": "socks", "port": 40000}]}'
+        with unittest.mock.patch.object(windows_ports, 'port_report', 'port {}'.format):
+            for error in ('vpn_core_failed_10013', 'vpn_core_failed'):
+                self.assertEqual(windows_ports.start_report(error, config), 'port 40000')
+            self.assertEqual(windows_ports.start_report('vpn_reload_restart', config), '')
 
 
 if __name__ == '__main__':

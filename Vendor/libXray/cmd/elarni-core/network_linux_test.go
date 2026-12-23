@@ -694,6 +694,10 @@ func TestLinuxDNSPortIsFreeForEveryListener(t *testing.T) {
 		network, address string
 		ipv6             bool
 	}{{"udp4", "127.0.0.1", false}, {"udp4", "0.0.0.0", false}, {"udp6", "[::1]", true}, {"tcp6", "[::1]", true}} {
+		if holder.ipv6 && !linuxIPv6() {
+			t.Log("NOT TESTED without IPv6:", holder.network)
+			continue
+		}
 		for taken := 40000; taken <= 40001; taken++ {
 			address := fmt.Sprintf("%s:%d", holder.address, taken)
 			var held io.Closer

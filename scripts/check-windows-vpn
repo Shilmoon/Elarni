@@ -40,7 +40,7 @@ if len(sys.argv) == 3 and sys.argv[1] == '--owner':
 from check_report import record_check
 from shadowquic_fixture import shadowquic_outbound, shadowquic_peer
 from tuic_fixture import android_tuic_peer
-from windows_ports import lasting_port, port_report
+from windows_ports import lasting_port, start_report
 record_check(Path(__file__).resolve().parent.parent)
 modes = ('graceful', 'reconnect', 'startup-cancel', 'helper-death', 'broker-death', 'block-broker-death', 'app-owner-death', 'route-enforcement', 'session-limits', 'adapter-loss', 'per-app-reload', 'switch', 'policy-fixed', 'policy-ipc', 'per-app')
 # A policy case needs a core built for it (docs/TESTING.md), so it runs only when named.
@@ -104,10 +104,8 @@ def request(process, method, payload):
     thread.join(120 if deny_elevation else 45)
     if thread.is_alive() or failure or not reply.get('success'):
         error = str(reply.get('error', 'no readiness response'))
-        if error.startswith('vpn_core_failed_'):
-            for inbound in json.loads(payload['configJSON'])['inbounds']:
-                if inbound.get('port'):
-                    print(port_report(inbound['port']), flush=True)
+        if report := start_report(error, payload.get('configJSON')):
+            print(report, flush=True)
         raise RuntimeError('Native startup failed: ' + error)
     return reply.get('data') or {}
 
