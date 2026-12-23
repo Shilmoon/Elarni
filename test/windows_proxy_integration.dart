@@ -2513,10 +2513,13 @@ $passOnLast
     'a per-app server that does not resolve is reported, and the tunnel starts',
     () async {
       await prepare();
+      // A label over 63 characters is no DNS name, so its lookup fails also on
+      // a network whose resolver answers every name.
+      final unresolvable = '${'u' * 64}.invalid';
       final named =
           (await backend.control.importClientProfiles(
                 content: profile
-                    .replaceFirst('127.0.0.1', 'server.invalid')
+                    .replaceFirst('127.0.0.1', unresolvable)
                     .replaceFirst('#Fixture', '#Named'),
               )).snapshot.subscriptions
               .expand((source) => source.nodes)
