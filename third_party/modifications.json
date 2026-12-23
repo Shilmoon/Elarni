@@ -635,6 +635,7 @@
         "Vendor/libXray/cmd/elarni-core/helper_test.go",
         "Vendor/libXray/cmd/elarni-core/helper_windows.go",
         "Vendor/libXray/cmd/elarni-core/helper_windows_test.go",
+        "Vendor/libXray/cmd/elarni-core/hidden_address_linux_test.go",
         "Vendor/libXray/cmd/elarni-core/linux_resolver.go",
         "Vendor/libXray/cmd/elarni-core/linux_resolver_test.go",
         "Vendor/libXray/cmd/elarni-core/linux_tun_config.go",
