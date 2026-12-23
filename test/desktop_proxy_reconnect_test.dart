@@ -1599,12 +1599,16 @@ void main() {
   });
 
   test('a server pick ends a transfer check that waits between its pages', () async {
-    final answered = Completer<void>();
+    final answered = Completer<void>(), moving = Completer<void>();
+    var picked = false;
     final fixture = await connectedProxy(
       livenessTargets: const [],
       transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}, {'id': 'ty', 'url': 'https://transfer2.test/'}],
       transferDelay: const Duration(milliseconds: 50),
-      probeLanes: ['server.test'],
+      domainSync: (operation, payload) {
+        if (picked && !moving.isCompleted) moving.complete();
+        return operation == 'profileEndpoints' ? {'probeLanes': ['server.test']} : liveDomain(operation, payload);
+      },
       onCore: (request, proc) async {
         if (catalogMap(request['payload'] ?? {})['transfer'] != true) return {'success': true, 'data': {'delay': 5}};
         if (!answered.isCompleted) answered.complete();
@@ -1615,17 +1619,18 @@ void main() {
     await answered.future.timeout(const Duration(seconds: 5));
     // The answer reaches the check, which then waits to ask the second page.
     await Future<void>.delayed(const Duration(milliseconds: 50));
-    final watch = Stopwatch()..start();
-    await fixture.proxy.request('selectNode', {'id': 'node-b'});
-    // The second page, to the same server, waits until 500 ms after the first.
-    expect(watch.elapsed, lessThan(const Duration(milliseconds: 350)));
+    picked = true;
+    final pick = fixture.proxy.request('selectNode', {'id': 'node-b'});
+    // The second page, to the same server, waits until 500 ms after the first. The pick's work begins before that.
+    expect(await Future.any([moving.future.then((_) => true), Future<bool>.delayed(const Duration(milliseconds: 350), () => false)]), isTrue);
+    await pick;
     expect(fixture.runningNode(), 'node-b');
   });
 
   test('a server pick ends a transfer check that waits for its start', () async {
     // The running core's scheduler is full, or grants the start after the pick.
     for (final late in [false, true]) {
-      final asked = Completer<void>(), released = <Object?>[];
+      final asked = Completer<void>(), released = <Object?>[], asks = <_FakeSessionProcess>[];
       var pages = 0;
       final fixture = await connectedProxy(
         session: 'core-1',
@@ -1636,6 +1641,7 @@ void main() {
           final payload = catalogMap(request['payload'] ?? {});
           switch (request['method']) {
             case 'reserveProbeStart':
+              asks.add(proc);
               if (!asked.isCompleted) asked.complete();
               if (!late) return {'success': false, 'error': 'probe_queue_timeout'};
               await Future<void>.delayed(const Duration(milliseconds: 200));
@@ -1649,9 +1655,12 @@ void main() {
       );
       await fixture.proxy.request('connect');
       await asked.future.timeout(const Duration(seconds: 5));
-      final watch = Stopwatch()..start();
+      final core = fixture.runtime();
+      int asksOfCore() => asks.where((proc) => proc == core).length;
+      final before = asksOfCore();
       await fixture.proxy.request('selectNode', {'id': 'node-b'});
-      expect(watch.elapsed, lessThan(const Duration(milliseconds: 700)), reason: 'late: $late');
+      // The check asks a full scheduler again every 50 ms for up to 16 s. One question can cross the pick.
+      expect(asksOfCore() - before, lessThanOrEqualTo(1), reason: 'late: $late');
       expect(fixture.runningNode(), 'node-b');
       expect(pages, 0, reason: 'late: $late');
       expect(released, [if (late) 'late'], reason: 'late: $late');

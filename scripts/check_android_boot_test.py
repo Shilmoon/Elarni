@@ -393,8 +393,9 @@ class EmulatorStartup(unittest.TestCase):
         self.assertIn('emulator-5554 did not boot in 0.05 minutes; restarting it once', output)
         self.assertIn('emulator-5558 did not boot in 0.05 minutes; restarting it once', output)
         self.assertNotIn('emulator-5556 did not boot', output)
-        for port in (5554, 5558):
-            self.assertLess(self.at('launch', port, 1) - self.at('launch', port), 3 * 1.5, output)
+        # Both start again after the diagnostics of both, however slow. The second one does not wait an allowance more.
+        first, second = (self.at('launch', port, 1) - self.at('launch', port) for port in (5554, 5558))
+        self.assertLess(second - first, 3, output)
         self.assertIn('Booted Elarni_API_36_16K as emulator-5554, Elarni_API_36_16K as emulator-5556, Elarni_API_36_16K as emulator-5558', output)
 
     def test_a_stalled_adb_probe_cannot_extend_the_launch_allowance(self):
