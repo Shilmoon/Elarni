@@ -747,6 +747,12 @@ func liveGuardWith(elevated bool) bool {
 	return hint != "" && openLiveGuardEvent(hint)
 }
 
+// guardOwnerEnds reports whether a quit may still have a guard to clear: a helper that ends owns
+// it, and only the VPN service clears it without an approval.
+func guardOwnerEnds() bool {
+	return liveGuard() && vpnServiceEnabled()
+}
+
 // clearVPNGuard backs Repair and the first connect after a helper crash, and asks
 // for consent only when a guard may remain (unless nonInteractive is requested,
 // as during app quit, where only the non-interactive VPN service clears it).

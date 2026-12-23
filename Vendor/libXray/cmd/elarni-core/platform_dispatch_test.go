@@ -61,6 +61,10 @@ func makeMockDesktopPlatform(t *testing.T, withICMP bool) (desktopPlatform, *[]s
 			record("staleVPNGuard")
 			return true
 		},
+		guardOwnerEnds: func() bool {
+			record("guardOwnerEnds")
+			return true
+		},
 		clearVPNGuard: func(payload json.RawMessage) (any, error) {
 			record("clearVPNGuard:" + string(payload))
 			return map[string]any{"cleared": true}, nil
@@ -116,6 +120,7 @@ func TestDispatchDesktopRequestAllSharedMethodsAndAvailability(t *testing.T) {
 		{"otherVPNNames", `{}`, map[string]any{"names": []string{"Tailscale", "WireGuard"}}},
 		{"otherVPNs", `{}`, map[string]any{"vpns": []otherVPN{{Name: "Tailscale", Full: true}, {Name: "Corp", Full: false}}}},
 		{"staleVPNGuard", `{}`, map[string]any{"stale": true}},
+		{"staleVPNGuard", `{"quit":true}`, map[string]any{"wait": true, "stale": true}},
 		{"clearVPNGuard", `{"force":true}`, map[string]any{"cleared": true}},
 		{"vpnServiceStatus", `{}`, map[string]any{"installed": true, "running": false}},
 		{"setVPNService", `{"enabled":true}`, map[string]any{"enabled": true}},

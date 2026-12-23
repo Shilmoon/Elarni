@@ -1003,6 +1003,106 @@ func TestClosingPipeCancelsPendingFailoverAndReleasesDNSGuard(t *testing.T) {
 	}
 }
 
+// A quit sends a stop that releases and closes the pipe without waiting, so the child can end on the closed pipe
+// with that stop unread: it lifts the kill switch it kept. A pipe that just closes keeps it, and so do a stop that
+// holds, one of another version and one from before the last start.
+func TestQuitReleasesTheChildsGuard(t *testing.T) {
+	start, stop := vpnHandshake{Version: 1}, vpnHandshake{Version: 1, Action: "stop", Release: true}
+	held, other := stop, stop
+	held.Hold, other.Version = true, 2
+	for name, test := range map[string]struct {
+		frames []vpnHandshake
+		lifts  bool
+	}{
+		"during a start":        {[]vpnHandshake{start, stop}, true},
+		"between two tunnels":   {[]vpnHandshake{stop}, true},
+		"lost app":              {nil, false},
+		"lost app, start":       {[]vpnHandshake{start}, false},
+		"lost app, later start": {[]vpnHandshake{stop, start}, false},
+		"held":                  {[]vpnHandshake{held}, false},
+		"of another version":    {[]vpnHandshake{other}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var pipe bytes.Buffer
+			valid := 0
+			for _, frame := range test.frames {
+				if err := writeFrame(&pipe, frame); err != nil {
+					t.Fatal(err)
+				}
+				if frame.Version == 1 {
+					valid++
+				}
+			}
+			commands, closed := make(chan vpnCommand, 2), make(chan struct{})
+			var released atomic.Bool
+			readVPNCommands(&pipe, commands, closed, &released)
+			<-closed
+			if len(commands) != valid || released.Load() != test.lifts {
+				t.Fatalf("%d commands, released %v, want %d and %v", len(commands), released.Load(), valid, test.lifts)
+			}
+			lifted := 0
+			guard := childGuard{installed: true, keep: true, release: func() error { lifted++; return nil }}
+			guard.finish(released.Load())
+			if guard.installed == test.lifts || (lifted == 1) != test.lifts {
+				t.Fatalf("lifted %d times, still installed %v, want lifted %v", lifted, guard.installed, test.lifts)
+			}
+		})
+	}
+}
+
+// A quit's stop does not land between a start and its geofiles, where the child would read it as part of a file.
+func TestQuitLeavesAStartWhole(t *testing.T) {
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vpnBroker.Lock()
+	vpnBroker.pipe = write
+	vpnBroker.Unlock()
+	t.Cleanup(func() {
+		vpnBroker.Lock()
+		vpnBroker.pipe, vpnBroker.quit = nil, false
+		vpnBroker.Unlock()
+		write.Close()
+		read.Close()
+	})
+	received := make(chan vpnCommand, 2)
+	go func() {
+		defer close(received)
+		for range 2 {
+			command, err := readVPNCommand(read)
+			if err != nil {
+				return
+			}
+			received <- command
+		}
+	}()
+	assets := map[string][]byte{"geoip.dat": bytes.Repeat([]byte{7}, 4096), "geosite.dat": {8, 9}}
+	replies := make(chan vpnReply, 1)
+	replies <- vpnReply{vpnReplyBase: vpnReplyBase{Ready: true}}
+	input, answered := newPausedWriter(write), make(chan error, 1)
+	go func() {
+		_, _, err := sendVPNStart(input, replies, vpnHandshake{Version: 1}, assets)
+		answered <- err
+	}()
+	released := input.quitBetween()
+	if err := <-answered; err != nil {
+		t.Fatal(err)
+	}
+	if start := <-received; start.Action != "" || !bytes.Equal(start.assets["geoip.dat"], assets["geoip.dat"]) || !bytes.Equal(start.assets["geosite.dat"], assets["geosite.dat"]) {
+		t.Fatalf("the start came as %q with other geofiles", start.Action)
+	}
+	if quit := <-received; quit.Action != "stop" || !quit.Release {
+		t.Fatalf("the quit came as %+v", quit.vpnHandshake)
+	}
+	<-released
+	// Nor does a start follow it: the end of the pipe would keep that one's kill switch.
+	replies <- vpnReply{vpnReplyBase: vpnReplyBase{Ready: true}}
+	if _, _, err := sendVPNStart(write, replies, vpnHandshake{Version: 1}, nil); err == nil || err.Error() != "cancelled" {
+		t.Fatalf("a start after the quit: %v", err)
+	}
+}
+
 func TestWindowsVPNPolicyCommandAndRequestValidation(t *testing.T) {
 	// Valid control command passes readVPNCommand; disallowed method, assets, or config fail closed.
 	var goodBuf bytes.Buffer

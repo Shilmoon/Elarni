@@ -25,6 +25,7 @@ final class TunGuardFixture {
     bool? blockWithoutVPN,
     bool? disconnectOnSleep,
     FutureOr<bool> Function()? stale,
+    bool ownerEnds = false,
     DomainRequest? domainSync,
     DateTime Function()? clock,
   }) {
@@ -98,7 +99,10 @@ final class TunGuardFixture {
           return {'revision': '$revision'};
         }
         if (method == 'staleVPNGuard') {
-          return {'stale': await stale?.call() ?? false};
+          return {
+            'stale': await stale?.call() ?? false,
+            if (payload['quit'] == true) 'wait': ownerEnds,
+          };
         }
         return {'revision': '$revision'};
       },
