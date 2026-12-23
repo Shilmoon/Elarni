@@ -1083,8 +1083,10 @@ func (network linuxNetwork) hiddenRules(family uint8) (int, error) {
 
 // hidingKeeper returns what the firewall keeper runs when the firewall is whole: another program can
 // remove the hiding tables alone (nft flush ruleset arp). It puts back only them; a failure is logged
-// once until they are back, and the tunnel runs on. Without arp the kernel has no ARP table to miss.
-func (network linuxNetwork) hidingKeeper(arp bool) func() {
+// once until they are back, and the tunnel runs on. Without arp the kernel has no ARP table to miss; a
+// start whose nft timed out could not tell, so the first attempt that is refused does. apply is
+// nftWithOutput.
+func (network linuxNetwork) hidingKeeper(arp bool, apply func(script string) (string, error)) func() {
 	script, failed := network.hiding(true, arp), false
 	return func() {
 		missing := false
@@ -1097,7 +1099,11 @@ func (network linuxNetwork) hidingKeeper(arp bool) func() {
 			failed = false
 			return
 		}
-		detail, err := nftWithOutput(script)
+		detail, err := apply(script)
+		if err != nil && strings.Contains(detail, "not supported") {
+			script = network.hiding(true, false)
+			detail, err = apply(script)
+		}
 		if err != nil && failed {
 			return
 		}
