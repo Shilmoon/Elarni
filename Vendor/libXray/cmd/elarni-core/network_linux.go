@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/netip"
@@ -264,25 +265,20 @@ func linuxDNSPort(noIPv6 bool) (int, error) {
 // linuxPortTaken reports whether a socket has port on a loopback address the DNS listeners use, besides
 // TCP on 127.0.0.1. Any other failure to listen is left to the worker, which names it.
 func linuxPortTaken(port int, noIPv6 bool) bool {
-	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
-	if err == nil {
-		udp.Close()
-	}
-	if noIPv6 || errors.Is(err, unix.EADDRINUSE) {
+	listen := func(network, host string) bool {
+		var socket io.Closer
+		var err error
+		if address := net.JoinHostPort(host, strconv.Itoa(port)); network == "tcp" {
+			socket, err = net.Listen(network, address)
+		} else {
+			socket, err = net.ListenPacket(network, address)
+		}
+		if err == nil {
+			socket.Close()
+		}
 		return errors.Is(err, unix.EADDRINUSE)
 	}
-	udp, err = net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback, Port: port})
-	if err == nil {
-		udp.Close()
-	}
-	if errors.Is(err, unix.EADDRINUSE) {
-		return true
-	}
-	tcp, err := net.ListenTCP("tcp6", &net.TCPAddr{IP: net.IPv6loopback, Port: port})
-	if err == nil {
-		tcp.Close()
-	}
-	return errors.Is(err, unix.EADDRINUSE)
+	return listen("udp", "127.0.0.1") || !noIPv6 && (listen("udp", "::1") || listen("tcp", "::1"))
 }
 
 // The supervisor reserves an empty private firewall table before starting a
@@ -1185,9 +1181,8 @@ func (network linuxNetwork) hiddenRules(family uint8) (int, error) {
 // hidingKeeper returns what the firewall keeper runs when the firewall is whole: another program can
 // remove the hiding tables alone (nft flush ruleset arp). It puts back only them; a failure is logged
 // once until they are back, and the tunnel runs on. Without arp the kernel has no ARP table to miss; a
-// start whose nft timed out could not tell, so the first attempt that is refused does. apply is
-// nftWithOutput.
-func (network linuxNetwork) hidingKeeper(arp bool, apply func(script string) (string, error)) func() {
+// start whose nft timed out could not tell, so the first attempt that is refused does.
+func (network linuxNetwork) hidingKeeper(arp bool) func() {
 	script, failed := network.hiding(true, arp), false
 	return func() {
 		missing := false
@@ -1200,10 +1195,10 @@ func (network linuxNetwork) hidingKeeper(arp bool, apply func(script string) (st
 			failed = false
 			return
 		}
-		detail, err := apply(script)
+		detail, err := nftWithOutput(script)
 		if err != nil && strings.Contains(detail, "not supported") {
 			script = network.hiding(true, false)
-			detail, err = apply(script)
+			detail, err = nftWithOutput(script)
 		}
 		if err != nil && failed {
 			return

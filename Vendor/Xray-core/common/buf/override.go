@@ -43,11 +43,6 @@ func (r *EndpointOverrideReader) Interrupt() {
 	common.Interrupt(r.Reader)
 }
 
-// Close implements common.Closable.
-func (r *EndpointOverrideReader) Close() error {
-	return common.Close(r.Reader)
-}
-
 type timeoutEndpointOverrideReader struct {
 	*EndpointOverrideReader
 	timeout TimeoutReader

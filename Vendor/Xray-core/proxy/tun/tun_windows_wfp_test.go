@@ -175,12 +175,13 @@ func TestProgramAppIDOfAShortPathIsTheLongPaths(t *testing.T) {
 	}
 	identity := func(path string) string {
 		t.Helper()
-		id, err := programAppID(path)
+		id, err := ProgramAppID(path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer func() { procFwpmFreeMemory0.Call(uintptr(unsafe.Pointer(&id))) }()
-		return string(unsafe.Slice(id.data, id.size))
+		blob := (*fwpByteBlob)(id)
+		return string(unsafe.Slice(blob.data, blob.size))
 	}
 	short := windows.UTF16ToString(buffer[:n])
 	if identity(short) != identity(program) {

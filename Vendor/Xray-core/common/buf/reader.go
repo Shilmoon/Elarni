@@ -213,11 +213,6 @@ func (r *PacketSizeLimitReader) Interrupt() {
 	common.Interrupt(r.Reader)
 }
 
-// Close implements common.Closable.
-func (r *PacketSizeLimitReader) Close() error {
-	return common.Close(r.Reader)
-}
-
 type timeoutPacketSizeLimitReader struct {
 	*PacketSizeLimitReader
 	timeout TimeoutReader

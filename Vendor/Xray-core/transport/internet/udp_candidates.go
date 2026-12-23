@@ -402,3 +402,13 @@ func UDPDialFailures(err error) []error {
 	}
 	return []error{err}
 }
+
+// UDPUnreachable reports whether nothing answered at one of those addresses.
+func UDPUnreachable(err error) bool {
+	return slices.ContainsFunc(UDPDialFailures(err), func(err error) bool {
+		var lookup *gonet.DNSError
+		var timed gonet.Error
+		return noRoute(err) || goerrors.As(err, &lookup) || goerrors.Is(err, context.DeadlineExceeded) ||
+			goerrors.As(err, &timed) && timed.Timeout()
+	})
+}
