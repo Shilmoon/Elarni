@@ -97,6 +97,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - All platforms: a Hysteria2 server that hops to a port above 65535 is refused also when the port is written as a number. It was imported, and hopped to a wrong port.
 - All platforms: a DNS server that a subscription writes as `udp://1.1.1.1` or `1.1.1.1:53` works. Lookups sent to the first failed, and with the second the connection did not start. A server with a scheme the core does not know, such as `tls://`, is left out like `quic://`.
 - Mac: when an update refuses one saved tunnel setting, such as an app rule written for Windows, only that setting returns to its default, and the saved ones are kept aside. All of them were lost before, the kill switch included.
+- Android: when an update refuses one saved setting, only that setting returns to its default, and the saved data are kept aside. The saved servers did not open before, and Elarni offered no way out.
+- Android: Reset keeps the data that can't be read, under a new name beside the new ones, as on the other systems. It deleted them, together with the downloaded files and the app's other data.
 
 ## 0.7.1 - 2026-12-16
 

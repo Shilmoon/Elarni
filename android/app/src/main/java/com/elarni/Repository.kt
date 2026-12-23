@@ -1134,6 +1134,7 @@ class Repository(private val app: ElarniApplication) {
                 // Before validation, which derives the DNS flag from the mode and so hides the old pair.
                 val dnsMigrated = catalog.migrateDNS()
                 val feedMigrated = catalog.migrateUpdateFeed()
+                if (catalog.dropRefusedSettings()) store.keepOriginal()
                 catalog.validate()
                 // A catalog that allowed external control before keys existed gets one, which Settings shows.
                 if (dnsMigrated or feedMigrated or catalog.migrateSessionLimits() or catalog.ensureControlKey() or hadInlinePending) persist(catalog)
@@ -1168,18 +1169,7 @@ class Repository(private val app: ElarniApplication) {
         var refresh = false
         var resume = false
         mutex.withLock {
-            if (!catalogUnavailable) return
-            val failure = storageFailure
-            // The placeholder is gone once the saved catalog opens; a migration it needs saves again.
-            loadFailed = false; storageFailure = null; catalog = Catalog.empty()
-            open()
-            if (loadFailed) return
-            // Publishing copies the catalog only when the edits counter moved.
-            edits++
-            mutable.update { it.copy(error = it.error.takeUnless { error -> error == failure }) }
-            // The opened catalog's automation is new and knows no network; no callback comes until the network changes.
-            observeNetwork()
-            publish()
+            if (!catalogUnavailable || !reopen()) return
             // A Stop meanwhile holds, although the placeholder could not save it.
             if (!stopRequested.get()) {
                 var restored = false
@@ -1197,6 +1187,31 @@ class Repository(private val app: ElarniApplication) {
         app.scheduleRefresh(refresh)
         // Outside the lock, which it takes.
         if (resume) runConnectReporting({ requestConnect(false) }, ::report, ignoreCancelledFailure = false)
+    }
+    /** Opens the stored catalog in place of the one that failed to open, under the lock; false when it fails again. */
+    private fun reopen(): Boolean {
+        val failure = storageFailure
+        // The placeholder is gone once the saved catalog opens; a migration it needs saves again.
+        loadFailed = false; storageFailure = null; catalog = Catalog.empty()
+        open()
+        if (loadFailed) return false
+        // Publishing copies the catalog only when the edits counter moved.
+        edits++
+        mutable.update { it.copy(error = it.error.takeUnless { error -> error == failure }) }
+        // The opened catalog's automation is new and knows no network; no callback comes until the network changes.
+        observeNetwork()
+        publish()
+        return true
+    }
+    /** The Reset of a saved catalog that does not open: an empty one takes its place ([EncryptedStore.startOver]). */
+    suspend fun reset() {
+        ready.await()
+        mutex.withLock {
+            if (!loadFailed) return
+            try { store.startOver(PolicyRouting.journalEnvelope(committed = Catalog.empty().data)) } catch (error: AppFailure) { return report(error) }
+            blockedStart = null
+            reopen()
+        }
     }
     private fun endedWhileConnected(): Boolean {
         // Without its service the VPN was already down: a failed Connect, a reboot or an earlier start that stayed down.

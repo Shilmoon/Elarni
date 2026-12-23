@@ -169,6 +169,24 @@ class Catalog(
         data.put("settings", Settings.normalize(settings, data.optJSONObject("inboundCredentials")))
         PolicyRouting.validateCatalogV2(this)
     }
+    /** Leaves out the saved settings that this version refuses, and only them ([acceptedPart]); false when it refuses none.
+     *  Before [validate]. */
+    fun dropRefusedSettings(): Boolean {
+        val credentials = data.optJSONObject("inboundCredentials")
+        fun accepted(part: JSONObject) = runCatching { Settings.normalize(part, credentials) }.isSuccess
+        val saved = data.mapObject("settings")
+        if (accepted(saved)) return false
+        val kept = acceptedPart(saved, ::accepted)
+        // The defaults alone fail too: that is no setting's fault.
+        if (!accepted(kept)) return false
+        // A new install asks for a login too, so other apps never get the proxy without one because this was refused.
+        if (saved.has("inboundAuthEnabled") && !kept.has("inboundAuthEnabled")) {
+            kept.put("inboundAuthEnabled", true)
+            if (credentials == null) data.put("inboundCredentials", generatedLogin())
+        }
+        data.put("settings", kept)
+        return true
+    }
     /** Raises the old 256 TCP / 128 UDP defaults once; they refuse new TUN flows under daily load. Later choices are kept. */
     fun migrateSessionLimits(): Boolean {
         if (data.optBoolean("sessionLimitsMigrated")) return false

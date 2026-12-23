@@ -48,6 +48,32 @@ object DnsChoice {
 }
 
 /**
+ * The most of the [saved] settings that [accepts] takes over the defaults, so that a refused one takes no other with it. Some
+ * settings need each other, such as two ports that trade places: when none is taken alone, two are tried together. The per-app
+ * fields stay together: a mode without its apps means another thing. Kept apart from [Settings], whose titles need the
+ * application, so unit tests can call it.
+ */
+internal fun acceptedPart(saved: JSONObject, accepts: (JSONObject) -> Boolean): JSONObject {
+    val (perApp, others) = saved.keys().asSequence().toList().sorted().partition { it.startsWith("perApp") }
+    var left = listOf(perApp) + others.map(::listOf)
+    var kept = JSONObject()
+    fun take(vararg parts: List<String>): Boolean {
+        val more = JSONObject().merge(kept)
+        parts.forEach { keys -> keys.forEach { more.put(it, saved.get(it)) } }
+        if (!accepts(more)) return false
+        kept = more
+        left = left - parts.toSet()
+        return true
+    }
+    while (left.any { take(it) } || left.indices.any { first -> left.drop(first + 1).any { take(left[first], it) } }) Unit
+    // The route lists count only without it, and might send less through the VPN than the defaults do.
+    if (saved.has("includeAllNetworks") && !kept.has("includeAllNetworks")) {
+        kept.remove("includedRoutes"); kept.remove("excludedRoutes")
+    }
+    return kept
+}
+
+/**
  * The per-app settings' rules: the package list, the apps' targets and what saving refuses. [Settings.normalize] and the
  * per-app editor's "Use package list" and "Load into draft" share the package names and the limit, so the editor never
  * takes a list that saving would refuse for them. Elarni itself is where they differ: [refusal], which saving, an import
