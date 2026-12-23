@@ -272,7 +272,10 @@ func TestARefusedAddressOfTheServerNameAllowsNoFallback(t *testing.T) {
 	refused := func(ctx context.Context) (*quicgo.Conn, error) {
 		return quicgo.DialAddr(ctx, server, &tls.Config{ServerName: "localhost", NextProtos: []string{"h3"}}, nil)
 	}
-	timeout := func(context.Context) (*quicgo.Conn, error) { return nil, context.DeadlineExceeded }
+	fails := func(err error) attempt { return func(context.Context) (*quicgo.Conn, error) { return nil, err } }
+	timeout, unavailable := fails(context.DeadlineExceeded), fails(&net.OpError{Op: "dial", Net: "udp", Err: internet.ErrRouteUnavailable})
+	local := fails(&net.AddrError{Err: "non-IPv4 address", Addr: "::1"})
+	closed := fails(&quicgo.ApplicationError{Remote: true})
 	for _, test := range []struct {
 		what     string
 		attempts []attempt
@@ -282,6 +285,13 @@ func TestARefusedAddressOfTheServerNameAllowsNoFallback(t *testing.T) {
 		{"a timeout, then refused", []attempt{timeout, refused}, false},
 		{"refused at the only address", []attempt{refused}, false},
 		{"a timeout at both", []attempt{timeout, timeout}, true},
+		{"a timeout, then no route for the socket binder", []attempt{timeout, unavailable}, true},
+		{"no route for the socket binder at the only address", []attempt{unavailable}, true},
+		{"another local failure, then a timeout", []attempt{local, timeout}, true},
+		{"a timeout, then another local failure", []attempt{timeout, local}, true},
+		{"another local failure at the only address", []attempt{local}, false},
+		{"refused, then another local failure", []attempt{refused, local}, false},
+		{"closed by the server, then a timeout", []attempt{closed, timeout}, false},
 	} {
 		t.Run(test.what, func(t *testing.T) {
 			candidates := []xnet.Destination{xnet.UDPDestination(xnet.LocalHostIP, 1), xnet.UDPDestination(xnet.LocalHostIPv6, 1)}[:len(test.attempts)]

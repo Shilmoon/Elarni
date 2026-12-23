@@ -341,21 +341,31 @@ func TestFallbackRefusesUnprovenOrAuthRejectedDials(t *testing.T) {
 	}
 	old.close()
 
-	// Case 2: old connection answered, but fresh dial fails TLS verification against the server.
-	r2 := newRelay(t, echoServer(t).Addr())
-	c2 := pooledClient(t, r2)
-	c2.dest = xnet.DestinationFromAddr(r2.LocalAddr())
-	c2.config = &Config{}
-	c2.tlsConfig = &gotls.Config{ServerName: "localhost", NextProtos: []string{"h3"}}
-	old2 := retired(t, c2)
-	for deadline := time.Now().Add(2*probeBound + time.Second); !old2.watch.Proven(); time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("healthy retired connection did not answer")
+	// Case 2: old connection answered, but the server refuses the fresh dial, for the flow that dialed and for
+	// the next one, which comes while the next dial waits.
+	for _, refused := range []struct {
+		what      string
+		server    net.Addr
+		config    *Config
+		tlsConfig *gotls.Config
+	}{
+		{"certificate", echoServer(t).Addr(), &Config{}, &gotls.Config{ServerName: "localhost", NextProtos: []string{"h3"}}},
+		{"password", redialServer(t), &Config{Auth: "wrong"}, &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}}},
+	} {
+		c := pooledClient(t, newRelay(t, echoServer(t).Addr()))
+		c.dest, c.config, c.tlsConfig = xnet.DestinationFromAddr(refused.server), refused.config, refused.tlsConfig
+		old := retired(t, c)
+		for deadline := time.Now().Add(2*probeBound + time.Second); !old.watch.Proven(); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("healthy retired connection did not answer")
+			}
 		}
-	}
-	if bad, err := c2.tcp(context.Background()); err == nil {
-		bad.Close()
-		t.Fatal("a server TLS verification failure silently fell back to the retired connection")
+		for i := range 2 {
+			if bad, err := c.tcp(context.Background()); err == nil {
+				bad.Close()
+				t.Errorf("flow %d after a refused %s fell back to the retired connection", i+1, refused.what)
+			}
+		}
 	}
 }
 

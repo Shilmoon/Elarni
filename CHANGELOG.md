@@ -50,7 +50,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 - All platforms: Hysteria2 and TUIC no longer go on over the connection from before a network change when one address of
   the server refuses the new one (a wrong certificate) and another address of its name does not answer. The refusal went
-  unnoticed whenever the silent address failed last.
+  unnoticed whenever the silent address failed last. Connections opened in the seconds after a refusal, by a wrong
+  password too, no longer take the old one either.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - Windows and Linux: after the connection moves to a backup server, a change of routing rules gives that server its own rules
   and geofiles, not those of the server it replaced.

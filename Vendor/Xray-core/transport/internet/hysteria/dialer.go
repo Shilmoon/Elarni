@@ -3,7 +3,6 @@ package hysteria
 import (
 	"context"
 	gotls "crypto/tls"
-	"crypto/x509"
 	goerrors "errors"
 	stdnet "net"
 	"net/http"
@@ -47,6 +46,7 @@ type client struct {
 	retired []*connection // from before a socket path change, kept for their streams
 	moves   int           // socket path changes so far
 	backoff internet.RedialBackoff
+	refused bool // the server refused the dial that the latest step follows
 }
 
 // connection is one QUIC connection of a client.
@@ -272,7 +272,7 @@ func (c *client) dialAddress(ctx context.Context, dest net.Destination) (*connec
 		_ = conn.CloseWithError(closeErrCodeProtocolError, "")
 		_ = pktConn.Close()
 		_ = tr.Close()
-		return nil, internet.UDPServerAnswered(errors.New("auth failed code ", resp.StatusCode))
+		return nil, internet.UDPServerAnswered(authRefused{errors.New("auth failed code ", resp.StatusCode)})
 	}
 
 	// udp, _ := strconv.ParseBool(resp.Header.Get(ResponseHeaderUDPEnabled))
@@ -359,22 +359,26 @@ func (c *client) open(ctx context.Context, open func(*connection, context.Contex
 }
 
 // waitForStep waits, with c locked, for d, the dial after the step that runs. Meanwhile the
-// caller tries to open on a retired connection at once if one is usable (see fallback), staying
-// registered for d until a stream or session opens, and no longer than the step: then it joins
+// caller tries to open on a retired connection at once if one is usable (see fallback) and the
+// server did not refuse the dial before the step, staying registered for d until a stream or
+// session opens, and no longer than the step: then it joins
 // the dial. The first caller still waiting when the step ends starts d, which gets its whole
 // budget from then, and every caller of d gets d's result, also one that came back from asking a
 // retired connection after d had failed. A step whose callers all gave up ends without a dial.
 func (c *client) waitForStep(ctx context.Context, d *dialing, over <-chan struct{}, open func(*connection, context.Context) (stat.Connection, error)) (stat.Connection, error) {
 	d.waiters++
+	afterRefusal := c.refused
 	c.unlock()
-	asking, stop := internet.ContextUntil(ctx, over)
 	var flow stat.Connection
-	if conn := c.fallback(asking); conn != nil {
-		if got, err := open(conn, asking); err == nil {
-			flow = got
+	if !afterRefusal {
+		asking, stop := internet.ContextUntil(ctx, over)
+		if conn := c.fallback(asking); conn != nil {
+			if got, err := open(conn, asking); err == nil {
+				flow = got
+			}
 		}
+		stop()
 	}
-	stop()
 	if flow == nil {
 		select {
 		case <-over:
@@ -435,39 +439,33 @@ func (c *client) await(ctx context.Context, d *dialing, open func(*connection, c
 
 // canFallback reports whether a fresh dial failed because the new path could not reach the server,
 // rather than because the server answered with a TLS/auth rejection or the caller gave up.
-// One address of the server's name that answered is enough to refuse, whichever address failed last.
+// One address of the server's name that refused the dial is enough to refuse, whichever address failed
+// last. A local failure of another kind decides nothing beside an address that was out of reach.
 func canFallback(ctx context.Context, err error) bool {
-	if err == nil || ctx.Err() != nil {
-		return false
-	}
-	for _, err := range internet.UDPDialFailures(err) {
-		if !unreachable(err) {
-			return false
-		}
-	}
-	return true
+	return err != nil && ctx.Err() == nil && !refused(err) && slices.ContainsFunc(internet.UDPDialFailures(err), unreachable)
 }
+
+// refused reports whether an address that the failed dial err tried answered, and the answer failed the
+// dial. A refused certificate is any TransportError, the client's own internal one with uTLS; a socket that
+// cannot send fails with its own error instead.
+func refused(err error) bool {
+	return slices.ContainsFunc(internet.UDPDialFailures(err), func(err error) bool {
+		var auth authRefused
+		var transport *quic.TransportError
+		var application *quic.ApplicationError
+		var version *quic.VersionNegotiationError
+		var reset *quic.StatelessResetError
+		var h3 *http3.Error // a request that ran out of time ends as cancelled here
+		return goerrors.As(err, &auth) || goerrors.As(err, &transport) || goerrors.As(err, &application) && application.Remote ||
+			goerrors.As(err, &version) || goerrors.As(err, &reset) || goerrors.As(err, &h3) && (h3.Remote || h3.ErrorCode != http3.ErrCodeRequestCanceled)
+	})
+}
+
+// authRefused is the server's refusal of the password.
+type authRefused struct{ error }
 
 // unreachable reports whether err, the failure of a dial to one address, says that nothing answered there.
 func unreachable(err error) bool {
-	var te *quic.TransportError
-	if goerrors.As(err, &te) && (te.Remote || te.ErrorCode.IsCryptoError()) {
-		return false
-	}
-	var ae *quic.ApplicationError
-	if goerrors.As(err, &ae) {
-		return false
-	}
-	var alert gotls.AlertError
-	if goerrors.As(err, &alert) {
-		return false
-	}
-	var certInvalid x509.CertificateInvalidError
-	var unknownAuth x509.UnknownAuthorityError
-	var hostErr x509.HostnameError
-	if goerrors.As(err, &certInvalid) || goerrors.As(err, &unknownAuth) || goerrors.As(err, &hostErr) {
-		return false
-	}
 	if internet.IsNoRoute(err) {
 		return true
 	}
@@ -527,6 +525,7 @@ func (c *client) complete(ctx context.Context, d *dialing, budget time.Duration)
 	var discard *connection
 	c.lock <- struct{}{}
 	if d.moves == c.moves && !c.forced { // a dial from before a path change tells nothing of the new path
+		c.refused = refused(err)
 		if err != nil {
 			c.backoff.Failed()
 		} else {

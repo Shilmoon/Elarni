@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apernet/quic-go/http3"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/features/dns"
@@ -237,6 +238,9 @@ func TestARefusedAddressOfTheServerNameAllowsNoFallback(t *testing.T) {
 	fails := func(err error) attempt { return func(context.Context) (*connection, error) { return nil, err } }
 	refused := func(ctx context.Context) (*connection, error) { return c.dialAddress(ctx, server) }
 	timeout, noRoute := fails(context.DeadlineExceeded), fails(&net.OpError{Op: "write", Net: "udp", Err: os.NewSyscallError("sendto", errNetworkUnreachable)})
+	unavailable := fails(&net.OpError{Op: "dial", Net: "udp", Err: internet.ErrRouteUnavailable})
+	local := fails(&net.AddrError{Err: "non-IPv4 address", Addr: "::1"})
+	closed := fails(&http3.Error{Remote: true, ErrorCode: http3.ErrCodeNoError})
 	for _, test := range []struct {
 		what     string
 		attempts []attempt
@@ -248,6 +252,13 @@ func TestARefusedAddressOfTheServerNameAllowsNoFallback(t *testing.T) {
 		{"refused at the only address", []attempt{refused}, false},
 		{"a timeout, then no route", []attempt{timeout, noRoute}, true},
 		{"no route, then a timeout", []attempt{noRoute, timeout}, true},
+		{"a timeout, then no route for the socket binder", []attempt{timeout, unavailable}, true},
+		{"no route for the socket binder at the only address", []attempt{unavailable}, true},
+		{"another local failure, then a timeout", []attempt{local, timeout}, true},
+		{"a timeout, then another local failure", []attempt{timeout, local}, true},
+		{"another local failure at the only address", []attempt{local}, false},
+		{"refused, then another local failure", []attempt{refused, local}, false},
+		{"closed by the server, then a timeout", []attempt{closed, timeout}, false},
 	} {
 		t.Run(test.what, func(t *testing.T) {
 			candidates := []xnet.Destination{xnet.UDPDestination(xnet.LocalHostIP, 1), xnet.UDPDestination(xnet.LocalHostIPv6, 1)}[:len(test.attempts)]

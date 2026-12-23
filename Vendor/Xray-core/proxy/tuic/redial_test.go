@@ -518,12 +518,13 @@ func TestAnEarlyConnectionSettlesBeforeItsReplacement(t *testing.T) {
 	if err := h.admit(); err != nil {
 		t.Fatal(err)
 	}
-	answered, ended := make(chan struct{}), make(chan struct{})
-	h.settle(nil, answered, ended) // a 0-RTT connection, the server has not answered yet
+	answered := make(chan struct{})
+	early, cancel := context.WithCancel(context.Background())
+	h.settle(nil, answered, early) // a 0-RTT connection, the server has not answered yet
 	if _, running := h.Step(); running {
 		t.Fatal("a 0-RTT connection still in its handshake started a step")
 	}
-	close(ended) // it ends unanswered; its replacement comes before the goroutine runs
+	cancel() // it ends unanswered; its replacement comes before the goroutine runs
 	if err := h.admit(); !errors.Is(err, errRedialWait) {
 		t.Fatalf("the replacement of a connection that ended unanswered was admitted: %v", err)
 	}
@@ -537,7 +538,7 @@ func TestAnEarlyConnectionSettlesBeforeItsReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	replaced := g.open
-	g.settle(nil, make(chan struct{}), make(chan struct{}))
+	g.settle(nil, make(chan struct{}), context.Background())
 	if err := g.admit(); !errors.Is(err, errRedialWait) { // sing-quic gave it up unanswered
 		t.Fatalf("the replacement of an unanswered connection was admitted: %v", err)
 	}
@@ -553,7 +554,7 @@ func TestAnEarlyConnectionSettlesBeforeItsReplacement(t *testing.T) {
 	}
 	older := k.open
 	answered = make(chan struct{})
-	k.settle(nil, answered, make(chan struct{}))
+	k.settle(nil, answered, context.Background())
 	close(answered) // it answered: its replacement may come once it ends
 	if err := k.admit(); err != nil {
 		t.Fatalf("the replacement of a connection that answered was refused: %v", err)
@@ -563,6 +564,18 @@ func TestAnEarlyConnectionSettlesBeforeItsReplacement(t *testing.T) {
 	k.lateResult(older, nil)
 	if _, running := k.Step(); !running || !strings.Contains(k.latest().Error(), "refused") {
 		t.Fatal("an older connection's result overrode the newer one's")
+	}
+
+	// One that the server's certificate ended was refused: the flows that wait take no retired connection.
+	var r handshakes
+	if err := r.admit(); err != nil {
+		t.Fatal(err)
+	}
+	conn, end := context.WithCancelCause(context.Background())
+	r.settle(nil, make(chan struct{}), conn)
+	end(&quicgo.TransportError{ErrorCode: 0x100 + 42})
+	if err := r.admit(); !errors.Is(err, errRedialWait) || !refused(r.latest()) {
+		t.Fatalf("the replacement of a refused connection got %v, after %v", err, r.latest())
 	}
 }
 
