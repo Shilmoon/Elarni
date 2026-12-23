@@ -51,6 +51,9 @@ type udpConnectionHandler struct {
 	// checkPeers asks alike for literal IP and domain peers too, not only FakeDNS names and stale
 	// flows after a move (TUN and SocketFlows on Apple SOCKS5 UDP associations).
 	checkPeers bool
+	// noteQUIC reads the QUIC connection that packets, all that src has sent to its new peer dst, begin, for alike
+	// to know its name; true asks for the rest of its ClientHello. nil when nothing reads names.
+	noteQUIC func(src, dst net.Destination, packets buf.MultiBuffer) bool
 	// moves is the router's F5 routeGeneration (or legacy Moves), and inUse a context for one
 	// decision by what is in use now, the server, its rules, policy selections and DNS, with that
 	// generation (udp_moves.go); nil when the tunnel never moves.

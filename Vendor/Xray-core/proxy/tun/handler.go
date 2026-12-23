@@ -87,6 +87,11 @@ type routeFlowRules interface {
 	InUseRoute(ctx context.Context) (context.Context, uint64)
 }
 
+// quicRules reads the QUIC connections of a UDP socket's new peers (app/dispatcher/quic_peers.go).
+type quicRules interface {
+	NoteQUICPeer(ctx context.Context, destination net.Destination, packets buf.MultiBuffer) bool
+}
+
 // attach gives the UDP flows of a stack what this handler knows of FakeDNS, the rules and the tunnel's moves.
 func (t *Handler) attach(u *udpConnectionHandler) {
 	u.fake, u.real, u.realDomain, u.alike = t.fakeAddress, t.realAddress, domainRealAddress, t.sharesRoute
@@ -99,6 +104,13 @@ func (t *Handler) attach(u *udpConnectionHandler) {
 	} else if rules, ok := t.dispatcher.(flowRules); ok {
 		u.moves = rules.Moves
 		u.inUse = func() (context.Context, uint64) { return rules.InUse(t.ctx) }
+	}
+	if rules, ok := t.dispatcher.(quicRules); ok {
+		u.noteQUIC = func(src, dst net.Destination, packets buf.MultiBuffer) bool {
+			ctx := session.ContextWithInbound(t.ctx, &session.Inbound{Tag: t.tag, Source: src})
+			ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: t.sniffingRequest})
+			return rules.NoteQUICPeer(ctx, dst, packets)
+		}
 	}
 }
 

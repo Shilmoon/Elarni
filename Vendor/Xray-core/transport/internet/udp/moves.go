@@ -3,9 +3,12 @@ package udp
 import (
 	"context"
 	"slices"
+	"time"
 
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol/quic"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/transport/internet"
 )
@@ -33,6 +36,17 @@ type routeRules interface {
 	InUseRoute(ctx context.Context) (context.Context, uint64)
 }
 
+// quicRules reads the QUIC connections of an association's new peers (app/dispatcher/quic_peers.go).
+type quicRules interface {
+	NoteQUICPeer(ctx context.Context, destination net.Destination, packets buf.MultiBuffer) bool
+}
+
+// quicHello holds the datagrams of a new peer that begin a ClientHello whose rest has not come.
+type quicHello struct {
+	held    buf.MultiBuffer
+	timeout *time.Timer
+}
+
 type udpPeer struct {
 	address net.Address
 	port    net.Port
@@ -44,6 +58,11 @@ const (
 	peerLimit = 1024
 	// fakeNameLimit bounds secondary FakeDNS/domain reverse mappings kept by a single link.
 	fakeNameLimit = 256
+	// helloWait, helloBacklog and helloLimit bound the time, the datagrams of a peer and the peers that wait
+	// for the rest of a ClientHello, as in the TUN (proxy/tun/udp_moves.go).
+	helloWait    = 200 * time.Millisecond
+	helloBacklog = 32
+	helloLimit   = 256
 	// maxAssociationLinks bounds the total concurrent split/former links kept by one association.
 	maxAssociationLinks = 8
 )
@@ -400,6 +419,60 @@ func (v *Dispatcher) findEstablishedLocked(peer net.Destination) (*connEntry, ne
 		}
 	}
 	return nil, net.Destination{}, false
+}
+
+// awaitHello returns the datagrams to send to peer now that b has come, in order: b alone, or none while b belongs
+// to a ClientHello whose rest has not come, as nothing tells yet which link they belong on, or all of that
+// ClientHello. Datagrams whose rest does not come are dropped: the client sends a ClientHello again whole.
+func (v *Dispatcher) awaitHello(ctx context.Context, peer net.Destination, b *buf.Buffer) buf.MultiBuffer {
+	rules, ok := v.rules.(quicRules)
+	begins := ok && quic.MayBeOpening(b.Bytes())
+	if !begins && v.awaiting.Load() == 0 {
+		return buf.MultiBuffer{b}
+	}
+	v.Lock()
+	defer v.Unlock()
+	hello := v.hellos[peer]
+	if hello == nil {
+		_, _, established := v.findEstablishedLocked(peer)
+		if !begins || established || v.conn == nil || v.closed || !rules.NoteQUICPeer(ctx, peer, buf.MultiBuffer{b}) {
+			return buf.MultiBuffer{b}
+		}
+		if len(v.hellos) >= helloLimit {
+			b.Release()
+			return nil
+		}
+		if v.hellos == nil {
+			v.hellos = make(map[net.Destination]*quicHello)
+		}
+		hello = &quicHello{held: buf.MultiBuffer{b}}
+		hello.timeout = time.AfterFunc(helloWait, func() {
+			v.Lock()
+			defer v.Unlock()
+			if v.hellos[peer] == hello {
+				buf.ReleaseMulti(v.takeHelloLocked(peer, hello))
+			}
+		})
+		v.hellos[peer] = hello
+		v.awaiting.Add(1)
+		return nil
+	}
+	if len(hello.held) >= helloBacklog {
+		b.Release()
+		return nil
+	}
+	hello.held = append(hello.held, b)
+	if rules.NoteQUICPeer(ctx, peer, hello.held) {
+		return nil
+	}
+	return v.takeHelloLocked(peer, hello)
+}
+
+func (v *Dispatcher) takeHelloLocked(peer net.Destination, hello *quicHello) buf.MultiBuffer {
+	hello.timeout.Stop()
+	delete(v.hellos, peer)
+	v.awaiting.Add(-1)
+	return hello.held
 }
 
 // resolveLink returns the link that carries datagrams to peer and the (possibly translated)

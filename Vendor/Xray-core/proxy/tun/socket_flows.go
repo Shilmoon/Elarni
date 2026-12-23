@@ -111,6 +111,12 @@ func (f *SocketFlows) Open(ctx context.Context, source net.Destination,
 		udp.moves = rules.Moves
 		udp.inUse = func() (context.Context, uint64) { return rules.InUse(f.ctx) }
 	}
+	if rules, ok := f.rules().(quicRules); ok {
+		// ctx has the socket's address and what its inbound sniffs, as serve gives them to each flow
+		udp.noteQUIC = func(_, dst net.Destination, packets buf.MultiBuffer) bool {
+			return rules.NoteQUICPeer(ctx, dst, packets)
+		}
+	}
 	return &SocketFlow{udp: udp, source: source, stop: context.AfterFunc(ctx, udp.Close)}
 }
 

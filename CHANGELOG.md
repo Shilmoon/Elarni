@@ -62,6 +62,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   another server with the same name keeps its own address.
 - Mac: an encrypted backup that does not open, as with a wrong password, says so instead of "operation failed".
 - The command in `docs/RELEASING.md` that checks the signature of `SHA256SUMS` refused every real release: it named the repository in lower case. The publish stage now runs the same command on the signature it has just made.
+- All platforms: a QUIC connection that a VLESS server with Vision refuses is refused until the app falls back to TCP. Its
+  next packets could leave Direct when the same app socket also had a Direct connection, or when a rule asks for QUIC by
+  protocol. A QUIC connection that carries on after an idle pause keeps its route in the same cases.
+- All platforms: when an app's UDP socket already has a connection, a QUIC connection that it opens to another server
+  follows the rule for that server's name, and other traffic does not follow a rule for QUIC. Both went the way of the
+  first connection. A rule for QUIC also matches a QUIC connection that names no server.
 - ShadowQUIC: UDP and DNS work again through a server that sends its traffic on through a SOCKS5 server. Since 0.7.0
   only TCP passed there, on every platform.
 - Windows and Linux: picking another server, Connect or a settings change no longer waits up to 16 s for the background check that the server can carry downloads; the check stops and runs again shortly after.

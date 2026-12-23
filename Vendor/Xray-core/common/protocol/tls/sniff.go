@@ -23,6 +23,9 @@ func (h *SniffHeader) Domain() string {
 var (
 	errNotTLS         = errors.New("not TLS header")
 	errNotClientHello = errors.New("not client hello")
+
+	// ErrNoServerName tells of a ClientHello that came whole and names no server (Elarni).
+	ErrNoServerName = errors.New("no server name in client hello")
 )
 
 func IsValidTLSVersion(major, minor byte) bool {
@@ -129,7 +132,7 @@ func ReadClientHello(data []byte, h *SniffHeader) error {
 		data = data[length:]
 	}
 
-	return errNotTLS
+	return ErrNoServerName
 }
 
 const (

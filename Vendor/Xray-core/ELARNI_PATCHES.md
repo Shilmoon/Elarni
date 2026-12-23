@@ -118,6 +118,28 @@ and a path that ends with `/` for the whole folder.
 - `app/dispatcher/{quic_names,default}.go`: `DefaultDispatcher.TakeQUICNames` copies these names from
   the core that a switch replaces, after the new one started. A resumed QUIC flow also carries the
   protocol `quic`, for the rules that ask for it. Test: `app/dispatcher/quic_switch_test.go`.
+- `app/dispatcher/{flow_route,default,quic_names}.go`: a QUIC connection whose flow has ended, as when
+  Vision refuses it, joins another flow of its socket only when the rules send its remembered name and
+  the protocol `quic` there. A FakeDNS address and a SOCKS domain keep their name and get the protocol
+  back. A full table drops the quietest. Upstream (XTLS/Xray-core#7467) keeps the refused flow open
+  for 30 to 90 s to swallow the rest; here the socket's other peers for that server would join it and
+  be swallowed too. Test: `proxy/tun/udp_refused_quic_test.go`.
+- `app/dispatcher/{quic_peers,flow_route}.go`, `common/protocol/{quic,tls}/sniff.go`, `common/mux/server.go`,
+  `proxy/tun/{udp_moves,udp_fullcone,handler,socket_flows}.go`,
+  `transport/internet/udp/{moves,dispatcher}.go`: a QUIC connection to a new peer of a socket that has
+  a flow already is compared with that flow by the name and the protocol in its first datagrams, not by
+  its address alone. It still shares the flow, and its port, when the rules send it there. A new peer
+  that speaks no QUIC is not compared as QUIC because the socket's first one was. Another protocol, such
+  as BitTorrent, is still taken from the first peer: that app has one socket for all its peers and the
+  later ones are not sniffed, so without it they would miss the rule and the port they share. Only a
+  datagram that can be a QUIC Initial or 0-RTT data is read. Datagrams that begin a ClientHello are held
+  until its rest has come, at most 32 of them and 200 ms, and are dropped after that: the client sends it
+  again whole. 0-RTT data that comes before the ClientHello is held with it in the same way, also at an
+  address that the socket knows by an earlier connection's name. A Retry or Handshake packet is not held:
+  a QUIC server behind the tunnel may send one first. A ClientHello without a server name, as peer-to-peer
+  apps send, is QUIC for the rules, and is no longer waited on for the 200 ms, here and at the start of a
+  flow. Tests: `proxy/tun/udp_new_quic_peer_test.go`,
+  `transport/internet/udp/dispatcher_hello_test.go`, `common/protocol/quic/sniff_test.go`.
 - `app/dispatcher/open_connections.go`, `app/dispatcher/default.go`: the dispatcher keeps every open
   connection the router routed, by a copy of its first decision, until both ends of its link close
   or its session ends; an outbound such as Mux.Cool returns before that. It then cancels the context

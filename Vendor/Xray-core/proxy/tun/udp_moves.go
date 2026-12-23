@@ -4,10 +4,12 @@ import (
 	"context"
 	goerrors "errors"
 	"slices"
+	"time"
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol/quic"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/routing"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
@@ -50,10 +52,15 @@ const (
 	// maxPendingPerSocket bounds distinct peers concurrently settling on one socket so peer
 	// scanning cannot grow pending maps or goroutines without bound.
 	maxPendingPerSocket = fakeNameLimit
+	// helloWait bounds how long a new peer waits for the rest of its ClientHello: as long as the
+	// dispatcher's sniffer does for the first datagrams of a flow.
+	helloWait = 200 * time.Millisecond
 )
 
 type pendingPeer struct {
 	held []*buf.Buffer
+	// more tells of another held datagram; nil for a peer whose first one begins no QUIC connection.
+	more chan struct{}
 }
 
 func (u *udpConnectionHandler) currentGen() uint64 {
@@ -235,6 +242,10 @@ func (u *udpConnectionHandler) handlePeerPacket(key, own udpFlowKey, src, dst ne
 			return
 		}
 		entry.held = append(entry.held, data)
+		select {
+		case entry.more <- struct{}{}:
+		default:
+		}
 		return
 	}
 	if head == nil {
@@ -253,6 +264,9 @@ func (u *udpConnectionHandler) handlePeerPacket(key, own udpFlowKey, src, dst ne
 		u.socketPending = make(map[net.Destination]int)
 	}
 	entry := &pendingPeer{held: []*buf.Buffer{data}}
+	if u.noteQUIC != nil && quic.MayBeOpening(data.Bytes()) {
+		entry.more = make(chan struct{}, 1)
+	}
 	u.pending[own] = entry
 	u.socketPending[src]++
 	go u.settlePeer(key, own, src, dst, isFake, entry)
@@ -425,6 +439,9 @@ func (u *udpConnectionHandler) deliverEstablishedLocked(key udpFlowKey, dst net.
 // address family, peer capacity, and unambiguous reverse mapping, the peer joins it; otherwise
 // it starts a new bounded flow on the socket.
 func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Destination, isFake bool, entry *pendingPeer) {
+	if entry.more != nil && !u.readHello(own, src, dst, entry) {
+		return
+	}
 	peer := udpPeer{dst.Address, dst.Port}
 	isDomain := dst.Address != nil && dst.Address.Family().IsDomain()
 	isNamed := isFake || isDomain
@@ -669,6 +686,38 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 	held := u.takePendingLocked(own, src, entry)
 	u.startSocketFlowLocked(key, src, dst, gen, held)
 	u.Unlock()
+}
+
+// readHello waits until the datagrams held for a new peer tell the name of the QUIC connection they begin, or
+// that they tell none. Until then nothing says which flow they belong in, so when the rest of a ClientHello does
+// not come they are dropped and it is false: the client sends a ClientHello again whole, and 0-RTT data too.
+func (u *udpConnectionHandler) readHello(own udpFlowKey, src, dst net.Destination, entry *pendingPeer) bool {
+	timeout := time.NewTimer(helloWait)
+	defer timeout.Stop()
+	for late := false; ; {
+		u.RLock() // Close releases what is held
+		more := !u.closed && u.noteQUIC(src, dst, entry.held)
+		u.RUnlock()
+		if !more {
+			return true
+		}
+		if late {
+			break
+		}
+		select {
+		case <-entry.more:
+		case <-timeout.C:
+			late = true
+		}
+	}
+	u.Lock()
+	defer u.Unlock()
+	if !u.closed {
+		held := u.takePendingLocked(own, src, entry)
+		errors.LogInfo(context.Background(), "drop ", len(held), " udp to ", dst.NetAddr(), " from ", src.NetAddr(), " > half a ClientHello")
+		buf.ReleaseMulti(held)
+	}
+	return false
 }
 
 func (u *udpConnectionHandler) hasEstablishedLocked(head *udpConn, dst net.Destination, isNamed bool) bool {
