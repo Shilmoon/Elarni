@@ -61,6 +61,20 @@ type pendingPeer struct {
 	held []*buf.Buffer
 	// more tells of another held datagram; nil for a peer whose first one begins no QUIC connection.
 	more chan struct{}
+	// established says that the socket's flows have this peer and only their owner is asked for (udp_owner.go).
+	established bool
+	// sender is the app the datagrams are from, as asked for at the uptime asked; only the goroutine
+	// that settles the peer uses both (udp_owner.go).
+	sender *net.SocketOwner
+	asked  int64
+}
+
+// full reports whether no more datagrams wait for the peer.
+func (p *pendingPeer) full() bool {
+	if p.established {
+		return len(p.held) >= udpQueueLimit
+	}
+	return len(p.held) >= fakeNameBacklog
 }
 
 func (u *udpConnectionHandler) currentGen() uint64 {
@@ -201,8 +215,9 @@ func (u *udpConnectionHandler) handlePeerPacket(key, own udpFlowKey, src, dst ne
 		data.Release()
 		return
 	}
-	if head := u.udpConns[key]; head != nil {
+	if head := u.udpConns[key]; head != nil && !u.asksOwnerLocked(head, own) {
 		if handled, queued, retired := head.takeEstablishedChain(dst, isNamed, data); handled && !retired {
+			u.hear(head, src, dst)
 			if !queued {
 				errors.LogDebug(context.Background(), "drop udp with size ", data.Len(), " to ", dst.NetAddr(), " > queue full")
 				data.Release()
@@ -221,12 +236,13 @@ func (u *udpConnectionHandler) handlePeerPacket(key, own udpFlowKey, src, dst ne
 		return
 	}
 	head := u.udpConns[key]
-	if head != nil {
+	if head != nil && !u.asksOwnerLocked(head, own) {
 		if handled, queued, retired := head.takeEstablishedChain(dst, isNamed, data); handled {
 			if retired {
 				u.pruneFlowChainLocked(key)
 				head = u.udpConns[key]
 			} else {
+				u.hear(head, src, dst)
 				if !queued {
 					errors.LogDebug(context.Background(), "drop udp with size ", data.Len(), " to ", dst.NetAddr(), " > queue full 2")
 					data.Release()
@@ -236,7 +252,7 @@ func (u *udpConnectionHandler) handlePeerPacket(key, own udpFlowKey, src, dst ne
 		}
 	}
 	if entry := u.pending[own]; entry != nil {
-		if len(entry.held) >= fakeNameBacklog {
+		if entry.full() {
 			errors.LogDebug(context.Background(), "drop udp with size ", data.Len(), " to ", dst.NetAddr(), " > pending backlog full")
 			data.Release()
 			return
@@ -263,8 +279,8 @@ func (u *udpConnectionHandler) handlePeerPacket(key, own udpFlowKey, src, dst ne
 	if u.socketPending == nil {
 		u.socketPending = make(map[net.Destination]int)
 	}
-	entry := &pendingPeer{held: []*buf.Buffer{data}}
-	if u.noteQUIC != nil && quic.MayBeOpening(data.Bytes()) {
+	entry := &pendingPeer{held: []*buf.Buffer{data}, established: u.hasEstablishedLocked(head, dst, isNamed)}
+	if !entry.established && u.noteQUIC != nil && quic.MayBeOpening(data.Bytes()) {
 		entry.more = make(chan struct{}, 1)
 	}
 	u.pending[own] = entry
@@ -445,9 +461,24 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 	peer := udpPeer{dst.Address, dst.Port}
 	isDomain := dst.Address != nil && dst.Address.Family().IsDomain()
 	isNamed := isFake || isDomain
+	if !u.askSender(key, own, src, dst, entry) {
+		return
+	}
 	ctx, gen := context.Background(), uint64(0)
 	if u.inUse != nil {
 		ctx, gen = u.inUse()
+	}
+	if entry.established {
+		u.Lock()
+		defer u.Unlock()
+		if u.closed || u.pending[own] != entry {
+			return
+		}
+		held := u.takePendingLocked(own, src, entry)
+		if !u.deliverEstablishedLocked(key, dst, isNamed, held) {
+			u.startSocketFlowLocked(key, src, dst, gen, held)
+		}
+		return
 	}
 	var checked []*udpConn
 	var resolvedFake net.Address
@@ -549,6 +580,9 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 				continue
 			}
 
+			if !u.askSender(key, own, src, dst, entry) {
+				return
+			}
 			u.Lock()
 			if u.closed || u.pending[own] != entry {
 				u.Unlock()
@@ -631,6 +665,9 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 			return
 		}
 
+		if !u.askSender(key, own, src, dst, entry) {
+			return
+		}
 		u.Lock()
 		if u.closed || u.pending[own] != entry {
 			u.Unlock()
@@ -670,6 +707,9 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 		return
 	}
 
+	if !u.askSender(key, own, src, dst, entry) {
+		return
+	}
 	u.Lock()
 	if u.closed || u.pending[own] != entry {
 		u.Unlock()
@@ -779,8 +819,13 @@ func (u *udpConnectionHandler) startSocketFlowLocked(key udpFlowKey, src, dst ne
 	}
 	conn.confirmed.Store(gen)
 	if prev := u.udpConns[key]; prev != nil {
+		conn.owner = prev.owner // asked for before the peer came here (udp_owner.go)
 		conn.followBounded(prev, maxSocketFlows)
 	}
+	if conn.owner == nil {
+		conn.owner = u.ownerOf(src, dst)
+	}
+	conn.stillOwned()
 	u.udpConns[key] = conn
 	queuedAny := false
 	for _, b := range held {

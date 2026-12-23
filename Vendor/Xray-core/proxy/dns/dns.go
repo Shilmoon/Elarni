@@ -264,7 +264,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		if origin == "" {
 			origin = inbound.Tag
 		}
-		asker = dnsAsker{tag: origin, source: inbound.Source, network: srcNetwork, server: server}
+		asker = dnsAsker{tag: origin, source: inbound.Source, network: srcNetwork, server: server, owner: inbound.Owner}
 	}
 
 	// Elarni: the flow as it came, for what each query is handled by (rule_sets.go); ctx may

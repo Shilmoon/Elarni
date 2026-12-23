@@ -1837,7 +1837,7 @@ fn compile_owned_config_internal(
             &mut config,
             runtime,
             "elarni-",
-            cfg!(windows),
+            PerAppSystem::THIS,
             Some(&mut registry),
             &[],
             Some(&mut restart_reasons),
@@ -2027,25 +2027,43 @@ pub(crate) const PER_APP_NAME_PLACEHOLDER: &str = "elarni-secret";
 #[cfg(test)]
 pub use crate::outbound_registry::sanitized_outbound_name_settings as per_app_name_settings;
 
+/// The system that matches the per-app rules.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum PerAppSystem {
+    Android,
+    Windows,
+    Other,
+}
+
+impl PerAppSystem {
+    /// The app compiles in its own process on the device that matches the rules (Dart FFI on the
+    /// desktop, JNI on Android, Swift on the Mac and iPhone), so this build's system is theirs.
+    pub(crate) const THIS: Self = if cfg!(windows) {
+        Self::Windows
+    } else if cfg!(target_os = "android") {
+        Self::Android
+    } else {
+        Self::Other
+    };
+}
+
 /// `prefix` names this config's own direct and block outbounds.
 pub(crate) fn apply_per_app_routing(
     config: &mut Value,
     runtime: &RuntimeOptions,
     prefix: &str,
 ) -> Result<(), CompileError> {
-    // The app compiles in its own process on the device that matches the rules (Dart FFI on the
-    // desktop, JNI on Android, Swift on the Mac and iPhone), so this build's system is theirs.
-    apply_per_app_routing_on(config, runtime, prefix, cfg!(windows))
+    apply_per_app_routing_on(config, runtime, prefix, PerAppSystem::THIS)
 }
 
-/// apply_per_app_routing for rules that Windows matches (`windows`) or another system does.
+/// apply_per_app_routing for rules that `system` matches.
 pub(crate) fn apply_per_app_routing_on(
     config: &mut Value,
     runtime: &RuntimeOptions,
     prefix: &str,
-    windows: bool,
+    system: PerAppSystem,
 ) -> Result<(), CompileError> {
-    apply_per_app_routing_with_registry(config, runtime, prefix, windows, None, &[], None)
+    apply_per_app_routing_with_registry(config, runtime, prefix, system, None, &[], None)
 }
 
 /// Applies per-app process gating and places per-app server/local-proxy outbounds through the
@@ -2056,7 +2074,7 @@ pub(crate) fn apply_per_app_routing_with_registry(
     config: &mut Value,
     runtime: &RuntimeOptions,
     prefix: &str,
-    windows: bool,
+    system: PerAppSystem,
     registry: Option<&mut crate::outbound_registry::OutboundRegistry>,
     retained: &[crate::outbound_registry::RetainedOutbound],
     restart_reasons: Option<&mut Vec<crate::outbound_registry::RestartReason>>,
@@ -2075,6 +2093,10 @@ pub(crate) fn apply_per_app_routing_with_registry(
     {
         return Err(CompileError::InvalidRoute);
     }
+    let (windows, android) = (
+        system == PerAppSystem::Windows,
+        system == PerAppSystem::Android,
+    );
     let mut targeted = BTreeSet::new();
     for item in &runtime.per_app_targets {
         let payload = match item.target.as_str() {
@@ -2261,7 +2283,9 @@ pub(crate) fn apply_per_app_routing_with_registry(
     }
     // "-1" names the owner of a flow the lookup could not find, on every platform; a listed
     // app's flow must not leave the tunnel for that. Listing "-1" gives it a target instead.
-    if runtime.per_app_mode == PerAppMode::ProxyOnly
+    // Android blocks such a flow (below).
+    if !android
+        && runtime.per_app_mode == PerAppMode::ProxyOnly
         && !runtime.per_app_processes.iter().any(|name| name == "-1")
     {
         let position = runtime.per_app_processes.len();
@@ -2279,7 +2303,7 @@ pub(crate) fn apply_per_app_routing_with_registry(
     let outbounds = config["outbounds"]
         .as_array()
         .ok_or(CompileError::InvalidOutbound)?;
-    if listed.iter().any(|(tag, _)| *tag == block_tag)
+    if (android || listed.iter().any(|(tag, _)| *tag == block_tag))
         && outbounds
             .iter()
             .all(|outbound| outbound["tag"] != block_tag.as_str())
@@ -2288,10 +2312,73 @@ pub(crate) fn apply_per_app_routing_with_registry(
     }
     // Rule tags let the connections view tell a per-app decision from normal routing. Xray
     // refuses two rules with one tag, so each listed rule is numbered.
-    let mut gate = vec![
-        json!({"type":"field", "inboundTag":[tun_tag], "network":"tcp,udp",
-        "port":53, "outboundTag":reentry, "ruleTag":format!("{PER_APP_RULE_PREFIX}dns")}),
-    ];
+    let dns = json!({"type":"field", "inboundTag":[tun_tag], "network":"tcp,udp",
+        "port":53, "outboundTag":reentry, "ruleTag":format!("{PER_APP_RULE_PREFIX}dns")});
+    let mut private_dns = Vec::new();
+    let mut gate = Vec::new();
+    if android {
+        // An app that Android keeps out of the VPN can still bind a socket to the tunnel's
+        // interface, and Android names no owner for a socket of such an app. It names that of
+        // every app in the VPN as long as the socket exists, which the core asks for as the flow
+        // arrives, so a flow without an owner is an outsider's or what is left of a closed socket.
+        // Neither may use the tunnel, its DNS included.
+        //
+        // "Only listed" keeps Android's resolver out as well. It asks the tunnel's DNS as the app
+        // that wants the name, except with a Private DNS provider: then it asks for the provider's
+        // address as itself, and connects to the provider for every app. That question and those
+        // connections go on: no other name is answered, and the connections reach the provider
+        // whatever address they are for.
+        if let Some(host) = private_dns_provider(runtime)
+            && runtime.per_app_mode == PerAppMode::ProxyOnly
+        {
+            for (name, network, port, protocol, settings) in [
+                (
+                    "private-dns",
+                    "tcp",
+                    853,
+                    "freedom",
+                    json!({"redirect": format!("{host}:853")}),
+                ),
+                (
+                    "private-dns-name",
+                    "tcp,udp",
+                    53,
+                    "dns",
+                    // Looked up, not handed on: a rule reads a message's first question alone, and
+                    // this action refuses a message with another one.
+                    json!({"rules": [
+                        {"action": "hijack", "qType": "1,28", "domain": [format!("full:{host}")]},
+                        // REFUSED
+                        {"action": "return", "rCode": 5}]}),
+                ),
+            ] {
+                let tag = (0..=MAX_COLLISION_SUFFIXES)
+                    .map(|index| format!("{prefix}{name}-{index}"))
+                    .find(|tag| {
+                        registry.namespace().is_available(tag)
+                            && !registry.is_reserved(tag)
+                            && registry.entry(tag).is_none()
+                    })
+                    .ok_or(CompileError::InvalidRoute)?;
+                registry.namespace_mut().add_occupied(tag.clone());
+                gate.push(
+                    json!({"type":"field", "inboundTag":[tun_tag], "network":network, "port":port,
+                    "process":["-1"], "outboundTag":tag,
+                    "ruleTag":format!("{PER_APP_RULE_PREFIX}{name}")}),
+                );
+                private_dns.push(
+                    json!({"tag": tag, "protocol": protocol, "settings": settings,
+                    "streamSettings": {"sockopt": {"dialerProxy": reentry}}}),
+                );
+            }
+        }
+        gate.push(
+            json!({"type":"field", "inboundTag":[tun_tag], "network":"tcp,udp",
+            "process":["-1"], "outboundTag":block_tag,
+            "ruleTag":format!("{PER_APP_RULE_PREFIX}unknown")}),
+        );
+    }
+    gate.push(dns);
     gate.extend(listed.iter().enumerate().map(|(index, (tag, processes))| {
         json!({"type":"field", "inboundTag":[tun_tag],
         "network":"tcp,udp", "process":processes, "outboundTag":tag,
@@ -2330,10 +2417,36 @@ pub(crate) fn apply_per_app_routing_with_registry(
         )
         .map_err(|_| CompileError::InvalidOutbound)?;
     outbounds.push(reentry_outbound);
+    for outbound in private_dns {
+        let effective = EffectiveOutboundConfig::from_outbound(outbound.clone())
+            .map_err(|_| CompileError::InvalidOutbound)?;
+        let tag = outbound["tag"].as_str().unwrap_or_default().to_owned();
+        registry
+            .register_helper_with_tag(tag, effective, HelperOwnerKind::Other, Vec::new())
+            .map_err(|_| CompileError::InvalidOutbound)?;
+        outbounds.push(outbound);
+    }
     if outbounds.len() > crate::policy_budget::COMMON_MAX_OUTBOUNDS {
         return Err(CompileError::InvalidOutbound);
     }
     Ok(())
+}
+
+/// The Private DNS provider that Android's resolver asks for every app; None without one, and for
+/// text that is no host name.
+fn private_dns_provider(runtime: &RuntimeOptions) -> Option<&str> {
+    runtime.private_dns_host.as_deref().filter(|host| {
+        host.len() <= 253
+            && host.parse::<std::net::IpAddr>().is_err()
+            && host.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            })
+    })
 }
 
 /// How specific a listed per-app rule is, the most specific first, judged without "children:":

@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"testing"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -115,6 +116,29 @@ func BenchmarkProcessRulesOfAFailedLookup(b *testing.B) {
 		}
 		for _, m := range matchers {
 			m.Apply(ctx)
+		}
+	}
+}
+
+// Android's TUN asks for a flow's owner as the flow arrives: process rules go by that answer, also for a
+// flow whose owner it did not find, and never by a lookup of their own, which would be another socket's.
+func TestProcessRulesTakeTheOwnerThatCameWithTheFlow(t *testing.T) {
+	previous := lookupProcess
+	lookupProcess = func(string, string, uint16, string, uint16) (int, string, string, error) {
+		t.Error("the flow's owner was looked up again")
+		return 0, "", "", nil
+	}
+	t.Cleanup(func() { lookupProcess = previous })
+	for uid, rule := range map[int]string{10123: "10123", -1: "-1"} {
+		ctx := &routingsession.Context{
+			Inbound: &session.Inbound{Source: net.UDPDestination(net.LocalHostIP, 50000),
+				Owner: net.NewSocketOwner(func() (int, string, string, error) { return uid, strconv.Itoa(uid), "", nil })},
+			Outbound: &session.Outbound{Target: net.UDPDestination(net.ParseAddress("1.2.3.10"), 443)},
+		}
+		for _, name := range []string{"10123", "-1"} {
+			if got := NewProcessNameMatcher([]string{name}).Apply(ctx); got != (name == rule) {
+				t.Errorf("rule %s matched the flow of %d: %v", name, uid, got)
+			}
 		}
 	}
 }

@@ -381,6 +381,8 @@
         "Vendor/Xray-core/proxy/tun/udp_moves.go",
         "Vendor/Xray-core/proxy/tun/udp_moves_test.go",
         "Vendor/Xray-core/proxy/tun/udp_new_quic_peer_test.go",
+        "Vendor/Xray-core/proxy/tun/udp_owner.go",
+        "Vendor/Xray-core/proxy/tun/udp_owner_test.go",
         "Vendor/Xray-core/proxy/tun/udp_refused_quic_test.go",
         "Vendor/Xray-core/proxy/vision_regression_test.go",
         "Vendor/Xray-core/proxy/vless/encoding/addons.go",

@@ -260,7 +260,7 @@ func firstDecision(link *routing_session.Context) *routing_session.Context {
 	kept := &routing_session.Context{Pinned: link.Pinned}
 	if inbound := link.Inbound; inbound != nil {
 		kept.Inbound = &session.Inbound{Source: inbound.Source, Local: inbound.Local, Gateway: inbound.Gateway,
-			Tag: inbound.Tag, Name: inbound.Name, User: inbound.User, VlessRoute: inbound.VlessRoute}
+			Tag: inbound.Tag, Owner: inbound.Owner, Name: inbound.Name, User: inbound.User, VlessRoute: inbound.VlessRoute}
 	}
 	if ob := link.Outbound; ob != nil {
 		kept.Outbound = &session.Outbound{OriginalTarget: ob.OriginalTarget, Target: ob.Target, RouteTarget: ob.RouteTarget}

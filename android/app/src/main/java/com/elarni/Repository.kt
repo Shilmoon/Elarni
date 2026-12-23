@@ -2660,7 +2660,19 @@ class Repository(private val app: ElarniApplication) {
         }))
     }
     private fun wantsRecovery(value: Catalog = catalog) = automation.intent && (value.settings.optBoolean("onDemandEnabled") || value.data.mapObject("automation").optBoolean("enabled"))
-    suspend fun networkChanged() { ready.await(); mutex.withLock { observeNetwork() } }
+    suspend fun networkChanged() {
+        ready.await(); mutex.withLock {
+            observeNetwork()
+            // The per-app rules name the Private DNS provider: another one is reached once the tunnel is built again. When the
+            // saved catalog builds none and the old core runs on, whatever the state says of it, the catalog that core runs is
+            // built: its rules would keep the way to a provider that Android no longer uses open for any socket without an owner.
+            if (!stopRequested.get() && engine.privateDnsRouteChanged(catalog.settings)) {
+                if (restart(epoch.get()) == RestartOutcome.FAILED && engine.running)
+                    engine.runningCatalog()?.let { restart(epoch.get(), value = it) }
+                publish()
+            }
+        }
+    }
     /** Reads the network path now, under the lock: for a network callback, and for a catalog that opened later, whose
      *  automation knows no network yet. */
     private fun observeNetwork() {
@@ -2818,12 +2830,12 @@ class Repository(private val app: ElarniApplication) {
      *  failures are reported. A per-app server target that a refresh took fails the start before it stops the old core,
      *  which then carries traffic as before: the state stays Connected and says why, as after a change that fails so
      *  ([apply]), and no retry can succeed until the target changes ([keptAfter]). [decision]: as for [start]; a restart it
-     *  drops is no failure either and leaves the running core's state and checks intact. */
-    private fun restart(generation: Long, decision: PathDecision? = null): RestartOutcome {
+     *  drops is no failure either and leaves the running core's state and checks intact. [value]: the catalog to build from. */
+    private fun restart(generation: Long, decision: PathDecision? = null, value: Catalog = catalog): RestartOutcome {
         val editsBefore = edits
         try {
             if (decision == null) state("connecting")
-            start(catalog, generation, decision = decision, beforeStop = { if (decision != null) state("connecting") })
+            start(value, generation, decision = decision, beforeStop = { if (decision != null) state("connecting") })
             wakeResuming = false
             commitStartCatalog(editsBefore)
             automation.healthy(Automation.clock()); state("connected"); return RestartOutcome.RESTARTED

@@ -182,6 +182,9 @@ pub struct RuntimeOptions {
     /// Listed apps with their own target; the others take the mode's.
     #[serde(default)]
     pub per_app_targets: Vec<PerAppTarget>,
+    /// The Private DNS provider set in Android, which its resolver asks for every app.
+    #[serde(default)]
+    pub private_dns_host: Option<String>,
     #[serde(default)]
     pub fragmentation_enabled: bool,
     #[serde(default = "default_fragment_packets")]
@@ -255,6 +258,7 @@ impl Default for RuntimeOptions {
             per_app_mode: PerAppMode::Off,
             per_app_processes: Vec::new(),
             per_app_targets: Vec::new(),
+            private_dns_host: None,
             fragmentation_enabled: false,
             fragment_packets: default_fragment_packets(),
             fragment_length: default_fragment_length(),

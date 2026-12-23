@@ -1,4 +1,4 @@
-use crate::compiler::{CompileError, compile_xray_outbound_config_with_options};
+use crate::compiler::{CompileError, PerAppSystem, compile_xray_outbound_config_with_options};
 use crate::model::{PacketBackend, PreferredIp, RouteModel, RuntimeOptions};
 use crate::profile::{CompiledProfile, compile_profile};
 use crate::test_support::outbound;
@@ -3450,16 +3450,162 @@ fn listed_per_app_rules_on(
     processes: &[&str],
     targets: Value,
 ) -> Vec<(Value, String)> {
-    let runtime: RuntimeOptions = serde_json::from_value(json!({
-        "perAppMode": mode, "perAppProcesses": processes, "perAppTargets": targets}))
-    .unwrap();
+    let system = if windows {
+        PerAppSystem::Windows
+    } else {
+        PerAppSystem::Other
+    };
+    let config = per_app_config_on(
+        system,
+        json!({"perAppMode": mode, "perAppProcesses": processes, "perAppTargets": targets}),
+    );
+    listed_rules(config["routing"]["rules"].as_array().unwrap())
+}
+
+/// A tunnel with the per-app rules of `runtime` as `system` gets them.
+fn per_app_config_on(system: PerAppSystem, runtime: Value) -> Value {
+    let runtime: RuntimeOptions = serde_json::from_value(runtime).unwrap();
     let mut config = json!({"inbounds": [{"tag": "elarni-tun", "protocol": "tun"}],
         "outbounds": [{"tag": "elarni-proxy", "protocol": "freedom"},
             {"tag": "elarni-direct", "protocol": "freedom"},
             {"tag": "elarni-block", "protocol": "blackhole"}],
         "routing": {"rules": []}});
-    crate::compiler::apply_per_app_routing_on(&mut config, &runtime, "elarni-", windows).unwrap();
-    listed_rules(config["routing"]["rules"].as_array().unwrap())
+    crate::compiler::apply_per_app_routing_on(&mut config, &runtime, "elarni-", system).unwrap();
+    config
+}
+
+// Android names no owner for a socket of an app the VPN leaves out, which can still send into the
+// tunnel by binding to its interface: such a flow must reach nothing, DNS included, in either mode.
+// An app in the VPN has its owner found while its socket exists, so only what is left of a closed
+// one is lost.
+#[test]
+fn android_blocks_flows_without_an_owner_before_every_other_per_app_rule() {
+    for mode in ["bypass", "proxyOnly"] {
+        // "Bypass listed" has Android's resolver in the VPN, so it needs no way of its own there.
+        let host = (mode == "bypass").then_some("dot.example");
+        let config = per_app_config_on(
+            PerAppSystem::Android,
+            json!({"perAppMode": mode, "perAppProcesses": ["10123", "10200"],
+                "perAppTargets": [{"process": "10200", "target": "block"}], "privateDnsHost": host}),
+        );
+        let rules = config["routing"]["rules"].as_array().unwrap();
+        assert_eq!(
+            rules[0],
+            json!({"type": "field", "inboundTag": ["elarni-tun"], "network": "tcp,udp",
+                "process": ["-1"], "outboundTag": "elarni-block",
+                "ruleTag": "elarni-per-app-unknown"}),
+            "{mode}"
+        );
+        // No other rule names the unknown owner.
+        assert_eq!(
+            listed_rules(&rules[1..])
+                .into_iter()
+                .map(|(processes, _)| processes)
+                .collect::<Vec<_>>(),
+            [json!(["10123"]), json!(["10200"])],
+            "{mode}"
+        );
+        assert_eq!(config["outbounds"].as_array().unwrap().len(), 4, "{mode}");
+    }
+}
+
+// With a Private DNS provider set, Android's resolver asks it for every app and for itself, by
+// sockets of its own. "Only listed" leaves the resolver out of the VPN, so Android names no owner for
+// them: the questions about the provider's name and the connections to it must go on, and only to it.
+#[test]
+fn android_only_listed_carries_the_private_dns_provider_and_nothing_else() {
+    let config = per_app_config_on(
+        PerAppSystem::Android,
+        json!({"perAppMode": "proxyOnly", "perAppProcesses": ["10123"], "privateDnsHost": "dot.example"}),
+    );
+    let rules = config["routing"]["rules"].as_array().unwrap();
+    let order: Vec<&str> = rules
+        .iter()
+        .map(|rule| rule["ruleTag"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "elarni-per-app-private-dns",
+            "elarni-per-app-private-dns-name",
+            "elarni-per-app-unknown",
+            "elarni-per-app-dns",
+            "elarni-per-app-listed-0",
+            "elarni-per-app-other"
+        ]
+    );
+    for (rule, network, port) in [(&rules[0], "tcp", 853), (&rules[1], "tcp,udp", 53)] {
+        assert_eq!(
+            (&rule["process"], &rule["network"], &rule["port"]),
+            (&json!(["-1"]), &json!(network), &json!(port))
+        );
+    }
+    // Whatever address such a socket asks for, the connection goes to the provider, through the
+    // tunnel's own rules.
+    let provider = outbound(&config, rules[0]["outboundTag"].as_str().unwrap());
+    assert_eq!(provider["protocol"], "freedom");
+    assert_eq!(provider["settings"], json!({"redirect": "dot.example:853"}));
+    // The device itself never looks the provider up or connects to it.
+    let endpoints = crate::profile::profile_endpoints(&config).unwrap();
+    assert_eq!(
+        endpoints
+            .iter()
+            .map(|endpoint| (
+                endpoint.host.as_str(),
+                endpoint.physical,
+                endpoint.owner_kind
+            ))
+            .collect::<Vec<_>>(),
+        [(
+            "dot.example",
+            false,
+            crate::profile::EndpointOwnerKind::Helper
+        )]
+    );
+    // Of the tunnel's DNS such a socket learns that provider's address and nothing else.
+    let name = outbound(&config, rules[1]["outboundTag"].as_str().unwrap());
+    assert_eq!(name["protocol"], "dns");
+    assert_eq!(
+        name["settings"],
+        json!({"rules": [
+            {"action": "hijack", "qType": "1,28", "domain": ["full:dot.example"]},
+            {"action": "return", "rCode": 5}]})
+    );
+    let reentry = &rules[3]["outboundTag"];
+    for helper in [provider, name] {
+        assert_eq!(helper["streamSettings"]["sockopt"]["dialerProxy"], *reentry);
+    }
+    assert_eq!(rules[2]["outboundTag"], "elarni-block");
+    // A name Android could not have accepted opens nothing.
+    for host in [
+        "",
+        "dot example",
+        "dot.example:853",
+        "-dot.example",
+        "192.0.2.53",
+    ] {
+        let config = per_app_config_on(
+            PerAppSystem::Android,
+            json!({"perAppMode": "proxyOnly", "perAppProcesses": ["10123"], "privateDnsHost": host}),
+        );
+        assert_eq!(
+            config["routing"]["rules"][0]["ruleTag"], "elarni-per-app-unknown",
+            "{host}"
+        );
+    }
+    // Elsewhere the owner is often unknown for good reasons, and no provider is asked for.
+    for system in [PerAppSystem::Windows, PerAppSystem::Other] {
+        let config = per_app_config_on(
+            system,
+            json!({"perAppMode": "proxyOnly", "perAppProcesses": ["curl"], "privateDnsHost": "dot.example"}),
+        );
+        let rules = config["routing"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0]["ruleTag"], "elarni-per-app-dns");
+        assert_eq!(
+            listed_rules(rules),
+            per_app_rules(&[(json!(["curl", "-1"]), "routing")])
+        );
+    }
 }
 
 /// The listed rules of per-app rules that start with the DNS rule.

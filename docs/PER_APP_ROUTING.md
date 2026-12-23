@@ -431,7 +431,12 @@ processes, WSL's `bash.exe` in Windows' system folder or a distribution's launch
 `ubuntu.exe` or `debian.exe`) do not catch it. The editor says so on such a rule, after what
 it finds about the rule's path (a path that is gone is still reported), and **Unidentified
 traffic** is the way to route it.
-On Android only listed apps enter the VPN in **Only listed**, so there is nothing to choose.
+On Android there is nothing to choose: Android names the app of every open connection of the apps in
+the VPN, so while per-app routing is on, traffic without an app is blocked, its DNS queries included.
+It comes from a socket that an app outside the VPN bound to the VPN's interface, or from one that
+closed right after it sent. In **Only listed**, Android's own resolver is outside the VPN too. When a
+Private DNS provider is set in Android, it may ask the VPN's DNS for that provider's address, and
+for no other name, and connect to that provider alone.
 
 ## Sharing
 

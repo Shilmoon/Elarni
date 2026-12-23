@@ -130,6 +130,8 @@ type dnsAsker struct {
 	// address the query was sent to: together they find the program that owns that socket
 	source, server net.Destination
 	network        net.Network
+	// owner is that program, where the TUN asked for it as the query arrived; nil elsewhere
+	owner *net.SocketOwner
 }
 
 // known reports whether routing can be asked for the asker's own route
@@ -313,7 +315,13 @@ func ownRouteThrough(router routing.Router, handlers outbound.Manager, find func
 		if from.server.IsValid() && from.server.Address.Family().IsIP() {
 			serverIP, serverPort = from.server.Address.IP().String(), uint16(from.server.Port)
 		}
-		pid, name, path, err := find(network, from.source.Address.IP().String(), uint16(from.source.Port), serverIP, serverPort)
+		lookUp := func() (int, string, string, error) {
+			return find(network, from.source.Address.IP().String(), uint16(from.source.Port), serverIP, serverPort)
+		}
+		if from.owner != nil {
+			lookUp = from.owner.Find
+		}
+		pid, name, path, err := lookUp()
 		// an asker whose program is not found is answered as one that is not known
 		if err != nil {
 			return noOwnRoute

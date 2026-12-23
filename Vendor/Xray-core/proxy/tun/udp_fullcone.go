@@ -59,6 +59,10 @@ type udpConnectionHandler struct {
 	// generation (udp_moves.go); nil when the tunnel never moves.
 	moves func() uint64
 	inUse func() (context.Context, uint64)
+	// owner starts the lookup of the app that owns a new flow's socket, nil where routing asks itself
+	// (udp_owner.go).
+	owner func(src, dst net.Destination) *net.SocketOwner
+	clock func() time.Time // time.Now unless a test sets it
 	// pending holds datagrams for new peers whose routing decision is currently settling in
 	// checkPeers mode, keyed by (src, dst); guarded by RWMutex. socketPending bounds concurrent
 	// settlements per socket src.
@@ -95,6 +99,12 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
 		key = own // this destination has a flow of its own
 	}
 	if conn, found := u.udpConns[key]; found {
+		if conn.owner != nil {
+			// The next DNS query may be another app's (Elarni: udp_owner.go).
+			u.RUnlock()
+			u.joinOwned(key, src, dst, data)
+			return
+		}
 		queued, retired, apart := conn.take(dst, data)
 		if !retired && !apart {
 			if !queued {
@@ -129,7 +139,7 @@ func (u *udpConnectionHandler) placeAfter(key udpFlowKey, src, dst net.Destinati
 	for {
 		conn, found := u.udpConns[key]
 		if !found {
-			conn = &udpConn{handler: u, queue: newPacketQueue(udpQueueLimit), key: key, src: src, dst: dst}
+			conn = &udpConn{handler: u, queue: newPacketQueue(udpQueueLimit), key: key, src: src, dst: dst, owner: u.ownerOf(src, dst)}
 			if dst.Port == 53 {
 				conn.done, conn.retire = conn.answered, conn.retireAnswered
 			}
@@ -174,14 +184,9 @@ func (u *udpConnectionHandler) Close() {
 	u.Lock()
 	defer u.Unlock()
 	u.closed = true
-	for key, conn := range u.udpConns {
-		delete(u.udpConns, key)
+	for key := range u.udpConns {
 		// with the socket's former flows, which still have their peers (udp_moves.go)
-		for conn != nil {
-			next := conn.former.Load()
-			conn.evict()
-			conn = next
-		}
+		u.endFlowsLocked(key)
 	}
 	for key, entry := range u.pending {
 		delete(u.pending, key)
@@ -229,6 +234,11 @@ type udpConn struct {
 	confirmed atomic.Uint64
 	former    atomic.Pointer[udpConn]
 	over      atomic.Bool
+	// The app the socket belonged to as the flow began, nil where routing asks itself, and when the
+	// socket last sent something and was last asked for its owner, kept by its newest flow (Elarni:
+	// udp_owner.go).
+	owner        *net.SocketOwner
+	heard, asked atomic.Int64
 	// Dispatch context cancellation attached by Handler.serve / SocketFlows.Open so LRU eviction
 	// or handler Close terminates blocked outbounds (e.g. blackhole) promptly.
 	cancelMu sync.Mutex
