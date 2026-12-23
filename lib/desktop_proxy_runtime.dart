@@ -2158,39 +2158,16 @@ extension _ProxyRuntime on DesktopProxy {
         launch == _vpnSession &&
         _vpnPendingReplies.isEmpty &&
         !_storageLost) {
-      try {
-        final stopped = await _native(
-          'stopVPN',
-          {if (hold) 'hold': true else if (release) 'release': true},
-          // Quitting waits for it no longer than half of what is left until its
-          // shared release deadline: the rest is for a fallback clear.
-          timeout: _disposed
-              ? _remainingBudget(deadline, _helperExitGrace) ~/ 2
-              : null,
-        );
+      final stopped = await _askHelperToStop(launch, {
+        if (hold) 'hold': true else if (release) 'release': true,
+      }, deadline);
+      if (stopped != null) {
         _guardKept = _guardHeld = hold && blockingSession;
         // The helper keeps retrying the release; until it works, names may not resolve.
         if (stopped['warning'] == 'vpn_dns_release_failed')
           _listener?.call('vpn_dns_release_failed');
-      } on Object {
-        // The helper's routes and guards end with its broker. A failed stop
-        // must not leave Stop, intent and reconnect stuck behind it.
-        await _reap(
-          launch,
-          grace: _disposed
-              ? _remainingBudget(
-                  deadline,
-                  Duration(
-                    milliseconds: max(1, _helperExitGrace.inMilliseconds ~/ 4),
-                  ),
-                )
-              : null,
-          killWait: _disposed
-              ? _remainingBudget(deadline, const Duration(seconds: 1))
-              : null,
-        );
-        if (_vpnSession == launch) _vpnSession = null;
-        if (blockingSession) _guardKept = _inFlightReaped = true;
+      } else if (blockingSession) {
+        _guardKept = _inFlightReaped = true;
       }
     } else {
       // The helper is busy with a start or a command. It reads this once its
@@ -2274,17 +2251,34 @@ extension _ProxyRuntime on DesktopProxy {
     _guardHeld = false;
     if (!reachable) return;
     _guardKept = false;
+    final stopped = await _askHelperToStop(session, {
+      if (release) 'release': true,
+    }, deadline);
+    // The helper went with the kill switch in place.
+    if (stopped == null) _guardKept = _inFlightReaped = true;
+  }
+
+  // The helper's reply to a stop, or null after ending one that failed it: its
+  // routes and guards end with its broker, and a failed stop must not leave
+  // Stop, intent and reconnect stuck behind it.
+  Future<CatalogMap?> _askHelperToStop(
+    Future<Process> launch,
+    CatalogMap payload,
+    DateTime? deadline,
+  ) async {
     try {
-      await _native(
+      return await _native(
         'stopVPN',
-        {if (release) 'release': true},
+        payload,
+        // Quitting waits for it no longer than half of what is left until its
+        // shared release deadline: the rest is for a fallback clear.
         timeout: _disposed
             ? _remainingBudget(deadline, _helperExitGrace) ~/ 2
             : null,
       );
     } on Object {
       await _reap(
-        session,
+        launch,
         grace: _disposed
             ? _remainingBudget(
                 deadline,
@@ -2297,9 +2291,8 @@ extension _ProxyRuntime on DesktopProxy {
             ? _remainingBudget(deadline, const Duration(seconds: 1))
             : null,
       );
-      if (_vpnSession == session) _vpnSession = null;
-      // The helper went with the kill switch in place.
-      _guardKept = _inFlightReaped = true;
+      if (_vpnSession == launch) _vpnSession = null;
+      return null;
     }
   }
 
