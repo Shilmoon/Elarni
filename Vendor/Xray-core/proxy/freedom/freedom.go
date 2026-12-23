@@ -474,7 +474,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		}
 	}, plcy.Timeouts.ConnectionIdle)
 
-	exchange := proxy.NewExchange(ctx, timer, plcy.Timeouts, destination) // Elarni
+	exchange := proxy.NewExchange(ctx, timer, plcy.Timeouts, ob.Target) // Elarni: not where a redirect sends it
 	requestDone := func() error {
 		var writer buf.Writer
 		if destination.Network == net.Network_TCP {

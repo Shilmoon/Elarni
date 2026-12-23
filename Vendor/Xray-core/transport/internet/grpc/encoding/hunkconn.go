@@ -105,9 +105,18 @@ func (h *HunkReaderWriter) Write(buf []byte) (int, error) {
 
 	err := h.hc.Send(&Hunk{Data: buf[:]})
 	if err != nil {
-		return 0, errors.New("failed to send data over gRPC tunnel").Base(err)
+		return 0, sendError(err)
 	}
 	return len(buf), nil
+}
+
+// sendError is the write error for a Send that failed with err (Elarni). That is io.EOF once the server has ended
+// the stream, and a copy would take it for the end of what it reads.
+func sendError(err error) error {
+	if err == io.EOF {
+		err = io.ErrClosedPipe
+	}
+	return errors.New("failed to send data over gRPC tunnel").Base(err)
 }
 
 func (h *HunkReaderWriter) Close() error {

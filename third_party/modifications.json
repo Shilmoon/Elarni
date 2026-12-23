@@ -467,6 +467,7 @@
         "Vendor/Xray-core/transport/internet/finalmask/xdns/server.go",
         "Vendor/Xray-core/transport/internet/finalmask/xicmp/client.go",
         "Vendor/Xray-core/transport/internet/finalmask/xicmp/client_test.go",
+        "Vendor/Xray-core/transport/internet/finalmask/xmc/client.go",
         "Vendor/Xray-core/transport/internet/flow_dns_test.go",
         "Vendor/Xray-core/transport/internet/grpc/dial.go",
         "Vendor/Xray-core/transport/internet/grpc/dial_test.go",

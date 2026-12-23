@@ -15,6 +15,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/proxy"
@@ -117,12 +118,15 @@ type refusedUpload struct {
 
 // startRefused begins an upload to a server that refuses it, or takes it.
 func startRefused(ctx context.Context, p closesWithApp, network net.Network, takes bool) *refusedUpload {
+	return startRefusedTo(ctx, p, &Config{}, net.Destination{Network: network, Address: net.ParseAddress("192.0.2.1"), Port: 80}, takes)
+}
+
+func startRefusedTo(ctx context.Context, p closesWithApp, config *Config, target net.Destination, takes bool) *refusedUpload {
 	h := new(Handler)
-	common.Must(h.Init(&Config{}, p))
+	common.Must(h.Init(config, p))
 	uplink, upload := pipe.New(pipe.WithoutSizeLimit())
 	downlink, output := pipe.New(pipe.WithoutSizeLimit())
 	common.Must(upload.WriteMultiBuffer(buf.MergeBytes(nil, []byte("upload"))))
-	target := net.Destination{Network: network, Address: net.ParseAddress("192.0.2.1"), Port: 80}
 	ctx, cancel := context.WithCancel(session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: target}}))
 	r := &refusedUpload{
 		server: &refusingConn{takes: takes, reply: make(chan []byte), end: io.EOF, closed: make(chan struct{})},
@@ -200,6 +204,21 @@ func TestASilentServerEndsARefusedUpload(t *testing.T) {
 		}
 		if took := time.Since(began); took != proxy.RefusedUploadReplyIdle {
 			t.Errorf("the connection stayed for %v; want %v", took, proxy.RefusedUploadReplyIdle)
+		}
+	})
+}
+
+// A connection that carries the flows of many apps does not wait, also when it goes to another address than its own.
+func TestARedirectedMuxConnectionDoesNotWaitForTheReply(t *testing.T) {
+	inVirtualTime(t, func(t *testing.T) {
+		config := &Config{DestinationOverride: &DestinationOverride{Server: &protocol.ServerEndpoint{
+			Address: net.NewIPOrDomain(net.ParseAddress("192.0.2.1")), Port: 80,
+		}}}
+		began := time.Now()
+		r := startRefusedTo(t.Context(), closesWithApp{}, config, net.TCPDestination(net.DomainAddress("v1.mux.cool"), 9527), false)
+		<-r.ended
+		if took := time.Since(began); took != 0 {
+			t.Errorf("the connection stayed for %v", took)
 		}
 	})
 }

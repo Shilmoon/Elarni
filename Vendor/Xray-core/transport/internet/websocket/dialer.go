@@ -294,6 +294,9 @@ func (d *delayDialConn) Write(b []byte) (int, error) {
 				return 0, os.ErrDeadlineExceeded
 			}
 			_ = d.Close()
+			if errors.Cause(err) == io.EOF { // Elarni: the TLS handshake's; a copy would take it for the end of what it reads
+				err = errors.New(err).Base(io.ErrUnexpectedEOF)
+			}
 			return 0, errors.New("failed to dial WebSocket").Base(err)
 		}
 		d.mu.Lock()
