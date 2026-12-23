@@ -85,6 +85,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Go 1.27.5 and golang.org/x/net 0.64.0 fix six published vulnerabilities in the core (GO-2026-7037, GO-2026-7038, GO-2026-7039, GO-2026-7049, GO-2026-7051, GO-2026-7052).
 - For contributors: Windows and Linux builds use the Go, Rust and Dart now on `PATH`. A build folder made before a toolchain update kept the old ones, and an old Go could download the pinned version again, which failed a build when the download broke off.
 - Linux: connecting the VPN could fail now and then because another program's UDP socket had the port Elarni picked for the tunnel's DNS. It now picks a port that is free for all of the tunnel's DNS listeners.
+- For contributors: `scripts/check-windows-vpn` no longer fails with `vpn_core_failed_10013` when Windows reserves or gives away a port the check uses again in a later case: it takes its ports from outside Windows' dynamic range. If the core still cannot start, it prints what has the port.
 
 ## 0.7.1 - 2026-12-16
 
