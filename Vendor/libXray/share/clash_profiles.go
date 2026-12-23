@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"reflect"
 	"slices"
@@ -583,24 +584,43 @@ func resolveClashSelectDirectTargets(groups []clashGroup, byName map[string]clas
 // pruneClashGroups takes skipped proxies out of the groups, and a group they leave empty out of the
 // groups that name it, until none empties. A selection of a dropped member falls back to the first.
 func pruneClashGroups(groups []clashGroup, dropped, names map[string]bool) []clashGroup {
-	for emptied := len(dropped) > 0; emptied; {
-		emptied = false
-		kept := groups[:0:0]
-		for _, group := range groups {
-			group.Options = slices.DeleteFunc(slices.Clone(group.Options), func(option string) bool { return dropped[option] })
-			if len(group.Options) == 0 {
-				dropped[group.Name], emptied = true, true
-				delete(names, group.Name)
-				continue
-			}
-			if group.Type == "select" && dropped[group.Selected] {
-				group.Selected = ""
-			}
-			kept = append(kept, group)
-		}
-		groups = kept
+	if len(dropped) == 0 {
+		return groups
 	}
-	return groups
+	// Each dropped name is taken out once: a chain of groups that empty one another costs no more
+	// than its options, not one pass over all groups per link.
+	left := make([]int, len(groups))  // options of a group not dropped yet
+	namedIn := make(map[string][]int) // the groups that name an option, once per mention
+	for i, group := range groups {
+		left[i] = len(group.Options)
+		for _, option := range group.Options {
+			namedIn[option] = append(namedIn[option], i)
+		}
+	}
+	pending := slices.Collect(maps.Keys(dropped))
+	for len(pending) > 0 {
+		name := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		for _, i := range namedIn[name] {
+			if left[i]--; left[i] == 0 {
+				dropped[groups[i].Name] = true
+				delete(names, groups[i].Name)
+				pending = append(pending, groups[i].Name)
+			}
+		}
+	}
+	kept := groups[:0:0]
+	for i, group := range groups {
+		if left[i] == 0 {
+			continue
+		}
+		group.Options = slices.DeleteFunc(slices.Clone(group.Options), func(option string) bool { return dropped[option] })
+		if group.Type == "select" && dropped[group.Selected] {
+			group.Selected = ""
+		}
+		kept = append(kept, group)
+	}
+	return kept
 }
 
 func validateClashGroupCycles(groups map[string][]string) error {
@@ -640,19 +660,37 @@ const (
 	maxClashTotalNodes = 2_000_000
 	// Maximum YAML AST nesting depth (including across alias expansions).
 	maxClashYAMLDepth = 128
+	// Key comparison cap: yaml.v3 compares every two keys of a mapping it decodes, so one mapping of
+	// 300 KB took a second and one as long as an import may be took minutes. Covers 10,000 short keys
+	// in one mapping; the settings an import reads have a few dozen.
+	maxClashKeyComparisons = 50_000_000
 )
+
+// clashKeyComparisons is about how many comparisons yaml.v3 makes between the keys of node, a long
+// key counting for more than one.
+func clashKeyComparisons(node *yaml.Node) int {
+	if node.Kind != yaml.MappingNode {
+		return 0
+	}
+	keys, weight := len(node.Content)/2, 0
+	for i := 0; i < len(node.Content); i += 2 {
+		weight += 1 + len(node.Content[i].Value)/16
+	}
+	return keys * weight / 2
+}
 
 type clashYAMLFrame struct {
 	node  *yaml.Node
 	depth int
 }
 
-// validateClashYAMLTree bounds YAML AST depth, total nodes, and alias-expanded nodes separately
+// validateClashYAMLTree bounds YAML AST depth, key comparisons, total nodes, and alias-expanded nodes separately
 // so large alias-free Clash profiles are accepted while deeply nested YAML or alias bombs are
 // rejected in bounded memory.
 func validateClashYAMLTree(root *yaml.Node) error {
 	totalBudget := maxClashTotalNodes
 	aliasBudget := maxClashExpandedNodes
+	keyBudget := maxClashKeyComparisons
 	pending := []clashYAMLFrame{{node: root, depth: 0}}
 	for len(pending) > 0 {
 		frame := pending[len(pending)-1]
@@ -664,8 +702,11 @@ func validateClashYAMLTree(root *yaml.Node) error {
 			return fmt.Errorf("invalid Clash profile: YAML exceeds node limit")
 		}
 		node := frame.node
+		if keyBudget -= clashKeyComparisons(node); keyBudget < 0 {
+			return fmt.Errorf("invalid Clash profile: YAML exceeds key limit")
+		}
 		if node.Kind == yaml.AliasNode && node.Alias != nil {
-			if err := clashAliasNodesWithin(node.Alias, frame.depth+1, &aliasBudget, &totalBudget); err != nil {
+			if err := clashAliasNodesWithin(node.Alias, frame.depth+1, &aliasBudget, &totalBudget, &keyBudget); err != nil {
 				return err
 			}
 		}
@@ -684,7 +725,7 @@ func validateClashYAMLTree(root *yaml.Node) error {
 	return nil
 }
 
-func clashAliasNodesWithin(start *yaml.Node, startDepth int, aliasBudget, totalBudget *int) error {
+func clashAliasNodesWithin(start *yaml.Node, startDepth int, aliasBudget, totalBudget, keyBudget *int) error {
 	pending := []clashYAMLFrame{{node: start, depth: startDepth}}
 	for len(pending) > 0 {
 		frame := pending[len(pending)-1]
@@ -699,6 +740,9 @@ func clashAliasNodesWithin(start *yaml.Node, startDepth int, aliasBudget, totalB
 			return fmt.Errorf("invalid Clash profile: YAML exceeds node limit")
 		}
 		node := frame.node
+		if *keyBudget -= clashKeyComparisons(node); *keyBudget < 0 {
+			return fmt.Errorf("invalid Clash profile: aliases expand too far")
+		}
 		if node.Kind == yaml.AliasNode && node.Alias != nil {
 			if frame.depth+1 > maxClashYAMLDepth {
 				return fmt.Errorf("invalid Clash profile: aliases expand too far")

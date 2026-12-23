@@ -550,6 +550,64 @@ func TestClashSelfReferencingAliasIsRejectedInBoundedMemory(t *testing.T) {
 	}
 }
 
+// yaml.v3 compares every two keys of a mapping each time it decodes it: 800 KB of keys took ten
+// seconds, and an import of the largest size minutes.
+func TestClashMappingWithManyKeysIsRefusedEarly(t *testing.T) {
+	const head = "proxies:\n - {name: p0, type: trojan, server: 127.0.0.1, port: 443, password: x}\n"
+	keys := func(count int, name string) string {
+		var text strings.Builder
+		for i := range count {
+			fmt.Fprintf(&text, "%s%d: 1, ", name, i)
+		}
+		return "{" + text.String() + "}"
+	}
+	for name, input := range map[string]string{
+		"one mapping":  head + "dns: " + keys(120_000, "k"),
+		"proxy fields": "proxies:\n - " + keys(120_000, "k") + "\n",
+		"many":         "proxies: [" + strings.Repeat(keys(8000, "k")+", ", 20) + "]\n",
+		"long keys":    head + "dns: " + keys(8000, strings.Repeat("k", 400)),
+		"aliases":      "proxies: [&a " + keys(5000, "k") + strings.Repeat(", *a", 40) + "]\n",
+	} {
+		started := time.Now()
+		_, err := ImportClientProfiles(input)
+		if elapsed := time.Since(started); err == nil || elapsed > 5*time.Second ||
+			!strings.Contains(err.Error(), "key limit") && !strings.Contains(err.Error(), "aliases expand too far") {
+			t.Errorf("%s: %v after %v", name, err, elapsed)
+		}
+	}
+	if _, err := ImportClientProfiles(head + "dns: {enable: false, hosts: " + keys(9000, "host") + "}\n"); err != nil {
+		t.Errorf("9000 host names: %v", err)
+	}
+}
+
+// Groups that empty one another took one pass over all groups per link of the chain, copying every
+// option each time: gigabytes for one import.
+func TestClashGroupChainIsPrunedOnce(t *testing.T) {
+	const count = 1000
+	groups := make([]clashGroup, count)
+	names := map[string]bool{}
+	for i := range groups {
+		next := fmt.Sprintf("g%d", i+1)
+		if i == count-1 {
+			next = "gone"
+		}
+		groups[i] = clashGroup{Name: fmt.Sprintf("g%d", i), Type: "select", Options: slices.Repeat([]string{next}, 500)}
+		names[groups[i].Name] = true
+	}
+	kept := clashGroup{Name: "kept", Type: "select", Options: []string{"g0", "p", "gone"}, Selected: "g0"}
+	names["kept"], names["p"] = true, true
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	pruned := pruneClashGroups(append(groups, kept), map[string]bool{"gone": true}, names)
+	runtime.ReadMemStats(&after)
+	if want := []clashGroup{{Name: "kept", Type: "select", Options: []string{"p"}}}; !reflect.DeepEqual(pruned, want) || len(names) != 2 {
+		t.Fatalf("pruned to %+v with names %v", pruned, names)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 200<<20 {
+		t.Fatalf("pruning %d groups allocated %d MiB", count, allocated>>20)
+	}
+}
+
 func TestClashHTTPUpgradeMovesHostAndPreservesHeaders(t *testing.T) {
 	for _, hostKey := range []string{"Host", "host", "HOST"} {
 		input := "proxies:\n - {name: fixture, type: vmess, server: 127.0.0.1, port: 443, uuid: 00000000-0000-4000-8000-000000000001, network: httpupgrade, http-upgrade-opts: {path: /fixture, headers: {" + hostKey + ": front.example, X-Fixture: retained}}}"

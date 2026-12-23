@@ -85,6 +85,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Go 1.27.5 and golang.org/x/net 0.64.0 fix six published vulnerabilities in the core (GO-2026-7037, GO-2026-7038, GO-2026-7039, GO-2026-7049, GO-2026-7051, GO-2026-7052).
 - For contributors: Windows and Linux builds use the Go, Rust and Dart now on `PATH`. A build folder made before a toolchain update kept the old ones, and an old Go could download the pinned version again, which failed a build when the download broke off.
 - All platforms: a server profile or subscription with very long selector lists in its observatory or balancers no longer freezes the import or the connection, and balancers that would expand past any usable size are refused at once instead of filling memory.
+- All platforms: a Clash file with tens of thousands of keys in one section, or a long chain of groups that name skipped servers, no longer freezes the import. Such a section is refused, and groups are cleaned up in one pass.
 
 ## 0.7.1 - 2026-12-16
 
