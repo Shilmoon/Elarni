@@ -698,11 +698,11 @@ final class HeadlessControl {
       case 'settings':
         if (input['settings'] == null) return call('tunnelSettings');
         if (input['settings'] is! Map) throw desktopError('invalid_request');
-        final settings = {
-          ...await call('tunnelSettings'),
-          ...catalogMap(input['settings']),
-        };
-        final result = await call('updateTunnelSettings', settings);
+        // The controller puts them over the settings saved by their turn.
+        final result = await call(
+          'updateTunnelSettings',
+          catalogMap(input['settings']),
+        );
         return {...result, ...approval(result)};
       case 'failover':
         final primary = await node(text('primary'));

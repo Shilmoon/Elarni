@@ -833,6 +833,7 @@ extension _ProxyCommands on DesktopProxy {
                 .any((value) => value is! String?))) {
       throw desktopError('policy_invalid');
     }
+    final shown = _catalog!.settings.toMap();
     if (!automatic) {
       _automation.invalidate();
       _interruptTransferCheck();
@@ -1281,7 +1282,16 @@ extension _ProxyCommands on DesktopProxy {
           if (args['customDNS'] case final custom? when custom is! Map) {
             throw desktopError('invalid_settings');
           }
-          final settings = TunnelSettings.fromMap(args);
+          // The settings saved by now, with what this request changes: every
+          // field of a partial one. The window sends them all, as they were
+          // when it asked; another change may have been saved since.
+          final all = shown.keys.every(args.containsKey);
+          final settings = TunnelSettings.fromMap({
+            ...candidate.settings.toMap(),
+            for (final MapEntry(:key, :value) in args.entries)
+              if (!all || jsonEncode(value) != jsonEncode(shown[key]))
+                key: value,
+          });
           final plan = _planSettingsRoutes(settings);
           candidate.data['settings'] = settings
               .copyWith(

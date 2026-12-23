@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
+import 'package:elarni/headless.dart';
 import 'package:elarni/system_proxy.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:elarni/wifi_network.dart';
@@ -3622,6 +3623,46 @@ void main() {
         expect(servers().keys, ['node-a', 'node-b']);
         expect(servers()['node-a']!['favorite'], isTrue);
         expect(servers()['node-b']!['manualName'], 'Renamed');
+      });
+
+      Future<void> command(CatalogMap settings) => HeadlessControl(
+        group.proxy.request,
+      ).request({'command': 'settings', 'settings': settings});
+      TunnelSettings settings() =>
+          TunnelSettings.fromMap(catalogMap(group.committed['settings']! as Map));
+
+      test('two partial settings changes keep each other', () async {
+        final changes = [
+          command({'disconnectOnSleep': true, 'monitoringEnabled': true}),
+          command({'connectOnUntrustedWiFi': true}),
+          // Set back before it was saved: the later command counts.
+          command({'monitoringEnabled': false}),
+        ];
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        saved.complete();
+        await Future.wait(changes);
+        expect(settings().disconnectOnSleep, isTrue);
+        expect(settings().connectOnUntrustedWiFi, isTrue);
+        expect(settings().monitoringEnabled, isFalse);
+      });
+
+      // Settings and the log level on the Logs page.
+      test('the window\'s settings keep a change they wait behind', () async {
+        final window = group.proxy.control;
+        final shown = await window.tunnelSettings();
+        final changes = [
+          command({'disconnectOnSleep': true}),
+          window.updateTunnelSettings(
+            shown.copyWith(connectOnUntrustedWiFi: true),
+          ),
+          window.updateTunnelSettings(shown.copyWith(monitoringEnabled: true)),
+        ];
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        saved.complete();
+        await Future.wait(changes);
+        expect(settings().disconnectOnSleep, isTrue);
+        expect(settings().connectOnUntrustedWiFi, isTrue);
+        expect(settings().monitoringEnabled, isTrue);
       });
 
       test('a change follows it also when it fails', () async {
