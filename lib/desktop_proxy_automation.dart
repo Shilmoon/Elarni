@@ -1722,10 +1722,11 @@ extension _ProxyAutomation on DesktopProxy {
         healthy = true;
         _automation.healthy(_now);
       } on PlatformException catch (error) {
-        if (error.code != 'endpointFailure') rethrow;
-        // A failure measured on a path the core has since left neither counts
-        // nor restarts anything; the path change asked for a new check.
+        // A failure measured on a path the core has since left, or before a
+        // sleep, neither counts nor restarts anything, and does not postpone
+        // the new check that change asked for.
         _checkAutomation(epoch, failover: false);
+        if (error.code != 'endpointFailure') rethrow;
         // The core has seen the same traffic fail and is moving, or has found
         // the server alive by its own probe: this check only reports, for as
         // long as DesktopAutomation.leftToCore says. After that it fails over

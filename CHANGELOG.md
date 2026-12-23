@@ -49,7 +49,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 ### Fixed
 
 - Windows and Linux: a server check without a clear result, such as an error page from the check address, is repeated after
-  30 seconds instead of every second, and no longer cancels the latency tests you start.
+  30 seconds instead of every second, and so cancels far fewer of the latency tests you start.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - Windows and Linux: after the connection moves to a backup server, a change of routing rules gives that server its own rules
   and geofiles, not those of the server it replaced.

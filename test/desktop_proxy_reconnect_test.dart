@@ -1015,6 +1015,39 @@ void main() {
     await fixture.proxy.request('disconnect');
   });
 
+  test('a health check begun before a sleep does not postpone the one after it', () async {
+    final releasing = Completer<void>(), release = Completer<void>(), again = Completer<void>();
+    var checks = 0;
+    final fixture = await connectedProxy(
+      session: 'core-1', livenessTargets: const [], transferTargets: const [],
+      onCore: (request, _) async {
+        if (request['method'] == 'reserveProbeStart') return {'success': true, 'data': {'permitId': 'permit'}};
+        if (request['method'] == 'releaseProbeStart' && !releasing.isCompleted) {
+          releasing.complete();
+          await release.future;
+        }
+        if (catalogMap(request['payload'] ?? {})['url'] != 'https://health.test/') return {'success': true, 'data': {}};
+        if (++checks == 2) again.complete();
+        return {'success': false, 'error': 'ping_failed', 'data': {'diagnostics': {'httpStatus': 500}}};
+      },
+    );
+    final proxy = fixture.proxy;
+    await proxy.request('connect');
+    await proxy.request('configureAutomation', {
+      'schemaVersion': 1, 'enabled': true, 'policy': 'fixed', 'subscriptionID': 'source', 'nodeIDs': ['node-a'],
+      'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+    });
+    // The first check has its answer and only gives its start back.
+    await releasing.future;
+    expect(checks, 1);
+    await proxy.handleSleep(true);
+    await proxy.handleSleep(false);
+    release.complete();
+    // The wake asked for a check at once, not in the 30 s after an unclear one.
+    await again.future.timeout(const Duration(seconds: 10));
+    await proxy.request('disconnect');
+  });
+
   test('a core move to an XDNS, unknown or retained server leaves it unverified and unobserved, and discards checks begun before the move', () async {
     for (final kind in ['ordinary', 'xdns', 'unknown', 'retained', 'late failure']) {
       final release = Completer<void>();
