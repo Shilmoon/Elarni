@@ -22,7 +22,8 @@ func TestRealtimeFlowSkipsDownloadQueues(t *testing.T) {
 	l := newLineWith(mbps*1e6/8, 25*time.Millisecond, 4<<20)
 	tr := xhttpTransport(t, l, "xhttp packet-up, default xmux", `{"path":"/x","mode":"packet-up"}`)
 
-	// Three downloads first: every connection the default xmux (maxConnections 3) would give them gets one.
+	// Three downloads first, each once the one before keeps its connection busy: a dial prefers a quiet
+	// one. So every connection the default xmux (maxConnections 3) gives them has a download.
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	defer func() { cancel(); wg.Wait() }()
@@ -38,22 +39,38 @@ func TestRealtimeFlowSkipsDownloadQueues(t *testing.T) {
 		if _, err := conn.Write(req); err != nil {
 			t.Fatal(err)
 		}
+		busy := make(chan struct{})
 		wg.Go(func() {
 			b := make([]byte, 64<<10)
-			for {
+			for own := 0; ; {
 				n, err := conn.Read(b)
 				received.Add(int64(n))
 				if err != nil {
 					return
 				}
+				if own < 256<<10 && own+n >= 256<<10 {
+					close(busy)
+				}
+				own += n
 			}
 		})
+		select {
+		case <-busy:
+		case <-time.After(30 * time.Second):
+			t.Fatal("a download got less than 256 KB in 30 s")
+		}
 	}
 	time.Sleep(time.Second) // the server-side queues fill
 
 	before, began := received.Load(), time.Now()
-	delays, sent := realtimeDelays(t, tr, 3*time.Second)
+	// The delay is how long the line takes for what the downloads got meanwhile: the queue the flow
+	// waited behind. A pause of the machine holds the line up as well and does not count.
+	queues, sent := realtimeQueues(t, tr, 3*time.Second, &received)
 	bulk := float64(received.Load()-before) * 8 / 1e6 / time.Since(began).Seconds()
+	delays := make([]time.Duration, len(queues))
+	for i, queue := range queues {
+		delays[i] = time.Duration(float64(queue) * 8 / (mbps * 1e6) * float64(time.Second))
+	}
 	p95 := percentile(delays, 0.95)
 	t.Logf("realtime p50 %v p95 %v, %d of %d echoed | downloads %.1f Mbps", percentile(delays, 0.5), p95, len(delays), sent, bulk)
 	if len(delays) < sent || p95 > 200*time.Millisecond {
@@ -64,9 +81,9 @@ func TestRealtimeFlowSkipsDownloadQueues(t *testing.T) {
 	}
 }
 
-// realtimeDelays sends a timestamped 64-byte message every 10 ms for d on a
-// stream dialed for a UDP flow and returns each echo's round trip.
-func realtimeDelays(t *testing.T, tr transport, d time.Duration) (delays []time.Duration, sent int) {
+// realtimeQueues sends a 64-byte message every 10 ms for d on a stream dialed for a
+// UDP flow and returns, for each echo, how much downloaded grew during its round trip.
+func realtimeQueues(t *testing.T, tr transport, d time.Duration, downloaded *atomic.Int64) (queues []int64, sent int) {
 	udp := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.1"), 50000)}})
 	conn, err := tr.dial(udp)
 	if err != nil {
@@ -78,7 +95,7 @@ func realtimeDelays(t *testing.T, tr transport, d time.Duration) (delays []time.
 	if _, err := conn.Write(req); err != nil {
 		t.Fatal(err)
 	}
-	echoes := make(chan time.Duration, 1024)
+	echoes := make(chan int64, 1024)
 	go func() {
 		defer close(echoes)
 		msg := make([]byte, 64)
@@ -86,20 +103,20 @@ func realtimeDelays(t *testing.T, tr transport, d time.Duration) (delays []time.
 			if _, err := io.ReadFull(conn, msg); err != nil {
 				return
 			}
-			echoes <- time.Since(time.Unix(0, int64(binary.BigEndian.Uint64(msg))))
+			echoes <- downloaded.Load() - int64(binary.BigEndian.Uint64(msg))
 		}
 	}()
 	for end := time.Now().Add(d); time.Now().Before(end); sent++ {
 		msg := make([]byte, 64)
-		binary.BigEndian.PutUint64(msg, uint64(time.Now().UnixNano()))
+		binary.BigEndian.PutUint64(msg, uint64(downloaded.Load()))
 		if _, err := conn.Write(msg); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	time.AfterFunc(500*time.Millisecond, func() { conn.Close() })
-	for delay := range echoes {
-		delays = append(delays, delay)
+	for queue := range echoes {
+		queues = append(queues, queue)
 	}
-	return delays, sent
+	return queues, sent
 }
