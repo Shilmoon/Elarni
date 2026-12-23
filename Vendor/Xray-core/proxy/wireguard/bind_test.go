@@ -203,11 +203,21 @@ func TestBindReusesTheEndpointOfAnUnchangedPeer(t *testing.T) {
 			if other == again || other.(*conn.StdNetEndpoint).Port() != peers[1].LocalAddr().(*net.UDPAddr).AddrPort().Port() {
 				t.Errorf("a datagram from another peer got endpoint %v", other)
 			}
-			samePeer := testing.AllocsPerRun(100, func() { receive(peers[0]) })
-			next := 0
-			alternating := testing.AllocsPerRun(100, func() { next ^= 1; receive(peers[next]) })
-			if samePeer >= alternating {
-				t.Errorf("%v allocations per datagram from one peer, %v from alternating peers", samePeer, alternating)
+			// Many datagrams, as with the race detector a sync.Pool drops what it is given at random, and the
+			// allocations of the packet I/O that uses one vary with it.
+			const datagrams = 4000
+			allocations := func(from func(i int) *net.UDPConn) float64 {
+				return testing.AllocsPerRun(1, func() {
+					for i := range datagrams {
+						receive(from(i))
+					}
+				})
+			}
+			samePeer := allocations(func(int) *net.UDPConn { return peers[0] })
+			alternating := allocations(func(i int) *net.UDPConn { return peers[i%2] })
+			// each change of the peer costs its endpoint
+			if alternating-samePeer < datagrams/2 {
+				t.Errorf("%v allocations for %d datagrams from one peer, %v from alternating peers", samePeer, datagrams, alternating)
 			}
 		})
 	}
