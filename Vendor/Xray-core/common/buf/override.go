@@ -1,6 +1,8 @@
 package buf
 
 import (
+	"time"
+
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/net"
 )
@@ -11,8 +13,21 @@ type EndpointOverrideReader struct {
 	OriginalDest net.Address
 }
 
+// NewEndpointOverrideReader keeps the TimeoutReader capability of reader (Elarni): an outbound that waits for a
+// flow's first datagram sends it with the flow's header.
+func NewEndpointOverrideReader(reader Reader, dest, originalDest net.Address) Reader {
+	override := &EndpointOverrideReader{Reader: reader, Dest: dest, OriginalDest: originalDest}
+	if timeout, ok := reader.(TimeoutReader); ok {
+		return &timeoutEndpointOverrideReader{EndpointOverrideReader: override, timeout: timeout}
+	}
+	return override
+}
+
 func (r *EndpointOverrideReader) ReadMultiBuffer() (MultiBuffer, error) {
-	mb, err := r.Reader.ReadMultiBuffer()
+	return r.override(r.Reader.ReadMultiBuffer())
+}
+
+func (r *EndpointOverrideReader) override(mb MultiBuffer, err error) (MultiBuffer, error) {
 	if err == nil {
 		for _, b := range mb {
 			if b.UDP != nil && b.UDP.Address == r.OriginalDest {
@@ -31,6 +46,16 @@ func (r *EndpointOverrideReader) Interrupt() {
 // Close implements common.Closable.
 func (r *EndpointOverrideReader) Close() error {
 	return common.Close(r.Reader)
+}
+
+type timeoutEndpointOverrideReader struct {
+	*EndpointOverrideReader
+	timeout TimeoutReader
+}
+
+// ReadMultiBufferTimeout implements TimeoutReader.
+func (r *timeoutEndpointOverrideReader) ReadMultiBufferTimeout(d time.Duration) (MultiBuffer, error) {
+	return r.override(r.timeout.ReadMultiBufferTimeout(d))
 }
 
 type EndpointOverrideWriter struct {

@@ -301,7 +301,7 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 		}
 	}
 	if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil && ob.OriginalTarget.Address != ob.Target.Address {
-		link.Reader = &buf.EndpointOverrideReader{Reader: link.Reader, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address}
+		link.Reader = buf.NewEndpointOverrideReader(link.Reader, ob.Target.Address, ob.OriginalTarget.Address)
 		// Elarni: an inbound that notes its flow's route also maps replies back itself. Replies keep
 		// their real address so that it can give each one the address the app sent to at its port: a
 		// relabel by address alone would hide which port's service on that host answered.

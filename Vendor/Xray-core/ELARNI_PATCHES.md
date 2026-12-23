@@ -1031,6 +1031,12 @@ code does the same, so nothing of them is left to carry over:
   limit its size pass Interrupt and Close on to what they wrap. The embedded interface hid both, so a
   UDP flow with a replaced target went on after its outbound had refused or ended it. Test:
   `app/proxyman/outbound/handler_test.go`, `proxy/tun/udp_refused_quic_test.go`.
+- `common/buf/override.go`: `NewEndpointOverrideReader` keeps the timeout of the reader it wraps, for the
+  outbound handler, the reverse portal (`app/reverse/portal.go`) and the VLESS reverse outbound
+  (`proxy/vless/inbound/inbound.go`). Without it an outbound could not wait for the first datagram of a UDP
+  flow with a replaced target and sent the flow's header alone. With Mux that first frame then had no XUDP
+  id, so the server gave the flow a new port when its Mux connection was lost. Test:
+  `common/buf/reader_test.go`, `app/proxyman/outbound/{handler,mux_rejoin}_test.go`.
 - `common/crypto/crypto.go`: `RandBetween` draws a range narrower than 2^63 from crypto/rand without
   big.Int, and a range includes its upper end, as the ranges of a configuration mean it. Test:
   `common/crypto/crypto_test.go`.
