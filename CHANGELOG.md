@@ -57,6 +57,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   the tunnel for the same reason.
 - All platforms: when a server refuses or ends a UDP flow whose address Elarni had replaced (FakeDNS, a sniffed name), an app
   behind the SOCKS proxy is told at once. The flow took its packets for up to a minute more and sent them nowhere.
+- Windows and Linux: with server groups enabled, a sleep while the tunnel restarts for a server whose name resolves again no
+  longer leaves Elarni connected with no tunnel running; it reports a failure and reconnects after the wake.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - iPhone, iPad, Mac: a UDP connection of the core, as of a call, a game or a QUIC server, now and then got no answers at all,
   because the system gave it a port that another app already used.

@@ -513,8 +513,8 @@ extension _ProxyAutomation on DesktopProxy {
           if (validation['valid'] != true || isObsolete()) return;
           final hold = catalog.settings.xrayTunEnabled;
           await _stopProcess(hold: hold);
-          if (_disposed || _generation != generation) return;
           try {
+            _checkGeneration(generation);
             await _start(catalog, generation, prepared: readyForRepair);
             if (remainingUnresolved.isNotEmpty && _coreSessionId != null) {
               _policyRepair = _PolicyRepairState(
@@ -544,12 +544,19 @@ extension _ProxyAutomation on DesktopProxy {
             applied = true;
           } on Object {
             await _stopProcess(hold: hold);
-            if (!_disposed && _generation == generation) {
-              try {
-                await _start(catalog, generation);
-              } on Object {
+            try {
+              _checkGeneration(generation);
+              await _start(catalog, generation);
+            } on Object {
+              await _stopProcess(hold: hold);
+              // A sleep cancels the restart but leaves the connection on: no
+              // core runs for it now. A Disconnect sets its own state.
+              if (generation == _generation ||
+                  {'connecting', 'connected'}.contains(_state)) {
                 _state = 'failed';
               }
+              await _syncSystemProxy();
+              if (!_disposed) _stateListener?.call();
             }
           }
         }
