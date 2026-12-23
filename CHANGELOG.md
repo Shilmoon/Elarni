@@ -192,6 +192,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Mac: when an update refuses one saved tunnel setting, such as an app rule written for Windows, only that setting returns to its default, and the saved ones are kept aside. All of them were lost before, the kill switch included.
 - For contributors: behind the packet bridge of iPhone, iPad and Mac, and behind the local proxy, each UDP flow of an app socket has an XUDP id of its own. Since flows are split by rule, the flows of a socket had one id, and a VLESS or VMess server ended one of them when another sent: answers were lost, or each packet opened a new connection. No release had this.
 - iPhone and iPad: when an update refuses one saved tunnel setting, only that setting returns to its default, and the saved ones are kept aside. Elarni did not open before, and a reset lost all of them. A broken note of the last automatic reconnect no longer keeps the app closed either.
+- Android: when an update refuses one saved setting, only that setting returns to its default, and the saved data are kept aside. The saved servers did not open before, and Elarni offered no way out.
+- Android: Reset opens the saved data again when that works by then. Data that can't be read stay under a new name beside the new ones, as on the other systems. Reset deleted them before, together with the downloaded files and the app's other data. Its question says so, in the words of the iPhone app.
 
 ## 0.7.1 - 2026-12-16
 
