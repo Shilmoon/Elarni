@@ -744,6 +744,7 @@ fn doh_spellings_fixture() -> Value {
         "https://DNS.Example:8443/dns-query",
         "https://dns.example./dns-query",
         "https://dns.M\u{dc}nchen.example/dns-query",
+        "https://dns.M\u{dc}nchen.example:8443/tenant/%2e%2e/My Phone",
         "https://dns.example/a%2Fb/My Phone",
         "https://dns.example/a%2Fb/{\u{e9}}",
         "https://dns.example/dns-query?name=My Phone%2F",
