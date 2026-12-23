@@ -56,6 +56,9 @@ func TestAPeerBesideOneOnPort443GetsItsOwnDatagrams(t *testing.T) {
 					if opened := cores.connections(); opened != 2 {
 						t.Errorf("%d connections for all peers", opened)
 					}
+					redirected := associate(t, cores.socks) // the server does not say who answers what it sends elsewhere
+					redirected.ask(t, web)
+					redirected.ask(t, net.UDPDestination(net.ParseAddress("127.0.0.2"), 443))
 
 					if name != "" {
 						return // an outbound that fails does not end the association's link when the core replaced its address

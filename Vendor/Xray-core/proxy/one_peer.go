@@ -116,7 +116,7 @@ func (f *peerFlow) openOthers(peer net.Destination) {
 	outbound.OriginalTarget, outbound.Target, outbound.RouteTarget = peer, peer, net.Destination{}
 	ctx := session.ContextWithOutbounds(f.ctx, append(f.outbounds[:last:last], &outbound))
 	go func() {
-		err := f.connect(ctx, &transport.Link{Reader: uplink, Writer: othersWriter{f}}, true)
+		err := f.connect(ctx, &transport.Link{Reader: uplink, Writer: othersWriter{f, peer, uplink}}, true)
 		uplink.Interrupt()
 		if err != nil {
 			errors.LogInfoInner(ctx, err, "the connection of a socket's other peers ended")
@@ -202,7 +202,25 @@ func (w targetWriter) Close() error {
 	return nil
 }
 
-// othersWriter takes the answers of the other peers.
-type othersWriter struct{ flow *peerFlow }
+// othersWriter takes the answers of the other peers, from the connection opened for peer, which uplink feeds.
+type othersWriter struct {
+	flow   *peerFlow
+	peer   net.Destination
+	uplink *pipe.Reader
+}
 
-func (w othersWriter) WriteMultiBuffer(mb buf.MultiBuffer) error { return w.flow.write(mb) }
+func (w othersWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	for _, b := range mb {
+		if b.UDP == nil { // the app would take it for the first peer's
+			peer := w.peer
+			b.UDP = &peer
+		}
+	}
+	return w.flow.write(mb)
+}
+
+// Close comes once the server has ended the flow. The connection may stay open, and would take more datagrams.
+func (w othersWriter) Close() error {
+	w.uplink.Interrupt()
+	return nil
+}

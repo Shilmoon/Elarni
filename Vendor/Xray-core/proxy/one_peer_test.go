@@ -8,6 +8,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
@@ -132,8 +133,11 @@ func TestAPlainRequestCarriesOnlyItsPeer(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		// A server may leave out who an answer is from: then it is the peer that the connection was opened for.
 		if got, err := f.replies.ReadMultiBuffer(); got.String() != "01" || err != nil {
 			t.Errorf("the app read %q, %v", got, err)
+		} else if got[0].UDP != nil || got[1].UDP == nil || *got[1].UDP != *at("192.0.2.1", 3478) {
+			t.Errorf("the answers are from %v and %v", got[0].UDP, got[1].UDP)
 		}
 		f.uplink.Close()
 		synctest.Wait()
@@ -190,6 +194,26 @@ func TestTheOtherPeersOutliveAPlainRequest(t *testing.T) {
 		if !f.over || f.result != broken {
 			t.Errorf("over: %v, %v", f.over, f.result)
 		}
+	})
+}
+
+// A server can end the flow of the other peers and keep the connection. Their next datagram opens another.
+func TestAnEndedFlowOfTheOtherPeersIsOpenedAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := carry(t)
+		f.send(nil, "a")
+		f.send(at("192.0.2.2", 5000), "b")
+		if err := common.Close(f.conns[1].link.Writer); err != nil { // as an outbound does then
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		f.send(at("192.0.2.2", 5000), "c")
+		f.send(nil, "d")
+		f.expect("the second was ended", carrier{target: web, got: []string{"a -", "d -"}},
+			carrier{target: *at("192.0.2.2", 5000), everyPeer: true, got: []string{"b 192.0.2.2:5000"}, ended: true},
+			carrier{target: *at("192.0.2.2", 5000), everyPeer: true, got: []string{"c 192.0.2.2:5000"}})
+		f.uplink.Close()
+		synctest.Wait()
 	})
 }
 
