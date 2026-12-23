@@ -494,9 +494,9 @@ code does the same, so nothing of them is left to carry over:
   refused dial fails at once. Test: `proxy/freedom/freedom_test.go`.
 - `proxy/freedom/freedom.go`: `AsIs` looks a name up in the core's static hosts first, which the
   system resolver cannot see. The final rules also check an address from the hosts before the dial,
-  the blackhole delay ends with its context, a PROXY header without an inbound is an error, and
-  negative fragment and noise sizes no longer panic. Test:
-  `proxy/freedom/freedom_regression_test.go`.
+  the blackhole delay ends with its context, a PROXY header without an inbound is an error, a target
+  with an empty name is refused before the dial, and negative fragment and noise sizes no longer
+  panic. Test: `proxy/freedom/freedom_regression_test.go`.
 
 ## Sockets and network changes
 
