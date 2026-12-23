@@ -20,6 +20,40 @@ import 'support/live_domain.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  String dartExecutable() {
+    final packageFile = File('.dart_tool/package_config.json').absolute;
+    final packages =
+        jsonDecode(packageFile.readAsStringSync())['packages'] as List;
+    final flutter = packages.singleWhere((p) => p['name'] == 'flutter');
+    return Directory.fromUri(
+          packageFile.uri.resolve(flutter['rootUri'] as String),
+        ).parent.parent.uri
+        .resolve(
+          'bin/cache/dart-sdk/bin/dart${Platform.isWindows ? '.exe' : ''}',
+        )
+        .toFilePath();
+  }
+
+  // The command line client, compiled once: from source, each call compiles it
+  // again, which on a busy machine takes longer than a test may.
+  Directory? cliDirectory;
+  late final compiledCLI = () async {
+    final directory = cliDirectory = await Directory.systemTemp.createTemp(
+      'elarni-cli-',
+    );
+    final path = '${directory.path}/elarni.dill';
+    final compiled = await Process.run(dartExecutable(), [
+      'compile',
+      'kernel',
+      'bin/elarni.dart',
+      '-o',
+      path,
+    ]);
+    expect(compiled.exitCode, 0, reason: '${compiled.stderr}');
+    return path;
+  }();
+  tearDownAll(() async => cliDirectory?.delete(recursive: true));
+
   // A daemon whose catalog or keyring was damaged printed only
   // operation_failed, and a socket it could not bind read as "no daemon".
   test('a failed command or daemon start prints its own code', () {
@@ -780,7 +814,9 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
     group(tcp ? 'authenticated loopback' : 'private Unix socket', () {
       late Directory temporary;
       late String path;
+      late final String cli;
       HeadlessServer? server;
+      setUpAll(() async => cli = await compiledCLI);
       setUp(() async {
         temporary = await Directory.systemTemp.createTemp('rv-control-');
         path = '${temporary.path}/private/control';
@@ -879,20 +915,9 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
               throw PlatformException(code: 'busy', message: 'secret');
             return input;
           }, tcp: tcp);
-          final packageFile = File('.dart_tool/package_config.json').absolute;
-          final packages =
-              jsonDecode(await packageFile.readAsString())['packages'] as List;
-          final flutter = packages.singleWhere((p) => p['name'] == 'flutter');
-          final dart =
-              Directory.fromUri(
-                    packageFile.uri.resolve(flutter['rootUri'] as String),
-                  ).parent.parent.uri
-                  .resolve(
-                    'bin/cache/dart-sdk/bin/dart${Platform.isWindows ? '.exe' : ''}',
-                  )
-                  .toFilePath();
+          final dart = dartExecutable();
           final process = await Process.start(dart, [
-            'bin/elarni.dart',
+            cli,
             '--socket',
             path,
             'call',
@@ -909,7 +934,7 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
             'favorite': true,
           });
           final failure = await Process.run(dart, [
-            'bin/elarni.dart',
+            cli,
             '--socket',
             path,
             'call',
@@ -1331,20 +1356,6 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
   );
 
   group('PR 35E headless policy routing parity', () {
-    String dartExecutable() {
-      final packageFile = File('.dart_tool/package_config.json').absolute;
-      final packages =
-          jsonDecode(packageFile.readAsStringSync())['packages'] as List;
-      final flutter = packages.singleWhere((p) => p['name'] == 'flutter');
-      return Directory.fromUri(
-            packageFile.uri.resolve(flutter['rootUri'] as String),
-          ).parent.parent.uri
-          .resolve(
-            'bin/cache/dart-sdk/bin/dart${Platform.isWindows ? '.exe' : ''}',
-          )
-          .toFilePath();
-    }
-
     test(
       'logHeadlessNotices reports startup and edge transitions for diverged snapshots and pending repairs',
       () async {
@@ -1904,20 +1915,8 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
           );
         }
 
-        // Compiled once: from source, each of the many calls compiles it again.
-        late final Directory cli;
-        setUpAll(() async {
-          cli = await Directory.systemTemp.createTemp('elarni-cli-');
-          final compiled = await Process.run(dartExecutable(), [
-            'compile',
-            'kernel',
-            'bin/elarni.dart',
-            '-o',
-            '${cli.path}/elarni.dill',
-          ]);
-          expect(compiled.exitCode, 0, reason: '${compiled.stderr}');
-        });
-        tearDownAll(() => cli.delete(recursive: true));
+        late final String cli;
+        setUpAll(() async => cli = await compiledCLI);
 
         Future<({int code, CatalogMap body})> runCli(
           String dart,
@@ -1926,7 +1925,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
           String? stdinJson,
         }) async {
           final process = await Process.start(dart, [
-            '${cli.path}/elarni.dill',
+            cli,
             '--socket',
             socketPath,
             ...args,

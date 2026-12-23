@@ -362,8 +362,9 @@ int main() {
     // Start menu shortcuts list installed apps by their executables and the shortcuts' names;
     // uninstallers and shortcuts whose file is gone are left out, as are rules already listed.
     {
-      wchar_t temp[MAX_PATH]{};
-      Require(GetTempPathW(MAX_PATH, temp) > 0, "no temporary folder");
+      // Windows may name this folder by its short 8.3 path; a shortcut answers with the long one.
+      wchar_t short_temp[MAX_PATH]{}, temp[MAX_PATH]{};
+      Require(GetTempPathW(MAX_PATH, short_temp) > 0 && GetLongPathNameW(short_temp, temp, MAX_PATH) > 0, "no temporary folder");
       const std::wstring root = std::wstring(temp) + L"elarni-shortcuts-" + std::to_wstring(GetCurrentProcessId());
       const std::wstring programs = root + L"\\Programs", menu = programs + L"\\Example", install = root + L"\\Example";
       wchar_t self[MAX_PATH]{};

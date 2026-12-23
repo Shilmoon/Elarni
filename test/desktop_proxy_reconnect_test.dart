@@ -700,7 +700,8 @@ void main() {
         }, keepOpen: (r) => const {'runXrayFromJson', 'runVPN', 'stopVPN', 'reserveProbeStart', 'releaseProbeStart'}.contains(r['method']));
       },
     );
-    addTearDown(() async { await proxy.dispose(); await socksServer?.close(); await httpServer?.close(); });
+    // dispose waits for the system proxy's restore only as long as for a helper; the restore still reads its backup.
+    addTearDown(() async { await proxy.dispose(); await proxy.releaseSystemProxy(); await socksServer?.close(); await httpServer?.close(); });
     return (proxy: proxy, stored: () => committed, runtime: () => runtimeProcess, runningNode: () => activeNode);
   }
 
@@ -1474,14 +1475,18 @@ void main() {
   });
 
   // A page that hangs until its worker is killed, or for 2 s as a frozen
-  // path does for 8 s.
-  Future<Map<String, Object?>> hang(_FakeSessionProcess proc) async {
-    await Future.any([proc.exitCode, Future<void>.delayed(const Duration(seconds: 2))]);
+  // path does for 8 s. [killed] tells which.
+  Future<Map<String, Object?>> hang(_FakeSessionProcess proc, [Completer<bool>? killed]) async {
+    final ended = await Future.any([
+      proc.exitCode.then((_) => true),
+      Future<bool>.delayed(const Duration(seconds: 2), () => false),
+    ]);
+    if (killed?.isCompleted == false) killed!.complete(ended);
     return {'success': false, 'error': 'timeout'};
   }
 
   test('a server pick ends a hanging transfer check instead of waiting for it', () async {
-    final hanging = Completer<void>(), pages = <Object?>[];
+    final hanging = Completer<void>(), killed = Completer<bool>(), pages = <Object?>[];
     final fixture = await connectedProxy(
       livenessTargets: const [],
       transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}, {'id': 'ty', 'url': 'https://transfer2.test/'}],
@@ -1491,21 +1496,20 @@ void main() {
         if (payload['transfer'] != true) return {'success': true, 'data': {'delay': 5}};
         pages.add(payload['url']);
         if (!hanging.isCompleted) hanging.complete();
-        return hang(proc);
+        return hang(proc, killed);
       },
     );
     await fixture.proxy.request('connect');
     await hanging.future.timeout(const Duration(seconds: 5));
-    final watch = Stopwatch()..start();
     await fixture.proxy.request('selectNode', {'id': 'node-b'});
-    expect(watch.elapsed, lessThan(const Duration(milliseconds: 500)));
+    expect(await killed.future, isTrue);
     expect(fixture.runningNode(), 'node-b');
     // The ended check started no second page.
     expect(pages, ['https://transfer.test/']);
   });
 
   test('configureAutomation ends a hanging transfer check, which counts no stall and runs again', () async {
-    final hanging = Completer<void>();
+    final hanging = Completer<void>(), killed = Completer<bool>();
     var checks = 0;
     final fixture = await connectedProxy(
       // A pass speaks only for a server known to name no resolver.
@@ -1519,7 +1523,7 @@ void main() {
         // The first check stalls, the second hangs, the third stalls again.
         if (++checks == 2) {
           hanging.complete();
-          return hang(proc);
+          return hang(proc, killed);
         }
         return {'success': true, 'data': {'delay': 5, 'verdict': 'stalled'}};
       },
@@ -1527,11 +1531,10 @@ void main() {
     final proxy = fixture.proxy;
     await proxy.request('connect');
     await hanging.future.timeout(const Duration(seconds: 10));
-    final watch = Stopwatch()..start();
     await proxy.request('configureAutomation', {
       'schemaVersion': 1, 'enabled': false, 'policy': 'fixed', 'subscriptionID': '', 'nodeIDs': <String>[], 'targets': <Object>[],
     });
-    expect(watch.elapsed, lessThan(const Duration(milliseconds: 500)));
+    expect(await killed.future, isTrue);
     // One stall: the ended check added none.
     expect(await proxy.request('state'), {'state': 'connected', 'liveness': 'ok'});
     // Nor did it end the run, or wait 15 min: the next check confirms the stall.
@@ -1542,7 +1545,7 @@ void main() {
   });
 
   test('Connect after the tunnel stopped ends a hanging transfer check', () async {
-    final hanging = Completer<void>();
+    final hanging = Completer<void>(), killed = Completer<bool>();
     final fixture = await connectedProxy(
       livenessTargets: const [],
       transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}],
@@ -1550,7 +1553,7 @@ void main() {
       onCore: (request, proc) async {
         if (catalogMap(request['payload'] ?? {})['transfer'] != true) return {'success': true, 'data': {'delay': 5}};
         if (!hanging.isCompleted) hanging.complete();
-        return hang(proc);
+        return hang(proc, killed);
       },
     );
     final proxy = fixture.proxy;
@@ -1561,9 +1564,8 @@ void main() {
     for (var i = 0; i < 100 && (await proxy.request('state'))['state'] != 'failed'; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
-    final watch = Stopwatch()..start();
     expect(await proxy.request('connect'), {'state': 'connected'});
-    expect(watch.elapsed, lessThan(const Duration(milliseconds: 500)));
+    expect(await killed.future, isTrue);
   });
 
   test('a transfer check ends with the tunnel it checks', () async {
@@ -1597,12 +1599,16 @@ void main() {
   });
 
   test('a server pick ends a transfer check that waits between its pages', () async {
-    final answered = Completer<void>();
+    final answered = Completer<void>(), moving = Completer<void>();
+    var picked = false;
     final fixture = await connectedProxy(
       livenessTargets: const [],
       transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}, {'id': 'ty', 'url': 'https://transfer2.test/'}],
       transferDelay: const Duration(milliseconds: 50),
-      probeLanes: ['server.test'],
+      domainSync: (operation, payload) {
+        if (picked && !moving.isCompleted) moving.complete();
+        return operation == 'profileEndpoints' ? {'probeLanes': ['server.test']} : liveDomain(operation, payload);
+      },
       onCore: (request, proc) async {
         if (catalogMap(request['payload'] ?? {})['transfer'] != true) return {'success': true, 'data': {'delay': 5}};
         if (!answered.isCompleted) answered.complete();
@@ -1613,18 +1619,24 @@ void main() {
     await answered.future.timeout(const Duration(seconds: 5));
     // The answer reaches the check, which then waits to ask the second page.
     await Future<void>.delayed(const Duration(milliseconds: 50));
-    final watch = Stopwatch()..start();
-    await fixture.proxy.request('selectNode', {'id': 'node-b'});
-    // The second page, to the same server, waits until 500 ms after the first.
-    expect(watch.elapsed, lessThan(const Duration(milliseconds: 350)));
+    picked = true;
+    final pick = fixture.proxy.request('selectNode', {'id': 'node-b'});
+    // The second page, to the same server, waits until 500 ms after the first. The pick's work begins before that.
+    expect(await Future.any([moving.future.then((_) => true), Future<bool>.delayed(const Duration(milliseconds: 350), () => false)]), isTrue);
+    await pick;
     expect(fixture.runningNode(), 'node-b');
   });
 
   test('a server pick ends a transfer check that waits for its start', () async {
     // The running core's scheduler is full, or grants the start after the pick.
     for (final late in [false, true]) {
-      final asked = Completer<void>(), released = <Object?>[];
-      var pages = 0;
+      final asked = Completer<void>(), released = <Object?>[], asks = <_FakeSessionProcess>[];
+      var pages = 0, waited = Duration.zero;
+      // Notes the longest wait that ran out, the check's own waits too, as it starts from a timer of this zone.
+      final waits = ZoneSpecification(createTimer: (_, parent, zone, wait, done) => parent.createTimer(zone, wait, () {
+        if (wait > waited) waited = wait;
+        done();
+      }));
       final fixture = await connectedProxy(
         session: 'core-1',
         livenessTargets: const [],
@@ -1634,6 +1646,7 @@ void main() {
           final payload = catalogMap(request['payload'] ?? {});
           switch (request['method']) {
             case 'reserveProbeStart':
+              asks.add(proc);
               if (!asked.isCompleted) asked.complete();
               if (!late) return {'success': false, 'error': 'probe_queue_timeout'};
               await Future<void>.delayed(const Duration(milliseconds: 200));
@@ -1645,11 +1658,16 @@ void main() {
           return {'success': true, 'data': {'delay': 5}};
         },
       );
-      await fixture.proxy.request('connect');
+      await runZoned(() => fixture.proxy.request('connect'), zoneSpecification: waits);
       await asked.future.timeout(const Duration(seconds: 5));
-      final watch = Stopwatch()..start();
-      await fixture.proxy.request('selectNode', {'id': 'node-b'});
-      expect(watch.elapsed, lessThan(const Duration(milliseconds: 700)), reason: 'late: $late');
+      final core = fixture.runtime();
+      int asksOfCore() => asks.where((proc) => proc == core).length;
+      final before = asksOfCore();
+      waited = Duration.zero;
+      await runZoned(() => fixture.proxy.request('selectNode', {'id': 'node-b'}), zoneSpecification: waits);
+      // The check asks a full scheduler again every 50 ms for up to 16 s. One question can cross the pick.
+      expect(asksOfCore() - before, lessThanOrEqualTo(1), reason: 'late: $late');
+      expect(waited, lessThan(const Duration(seconds: 2)), reason: 'late: $late');
       expect(fixture.runningNode(), 'node-b');
       expect(pages, 0, reason: 'late: $late');
       expect(released, [if (late) 'late'], reason: 'late: $late');
