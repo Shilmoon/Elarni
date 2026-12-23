@@ -665,6 +665,24 @@ fn policy_dns_pin_variants_fixture() -> Value {
                 ]
             }
         })),
+        // Queries other than A and AAAA enter as "dns-main".
+        "forward-port": compile_case(json!({
+            "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
+            "dns": {"tag": "dns-main", "servers": [{"address": "udp://192.0.2.53:5353", "tag": "dns-sec"}]},
+            "routing": {
+                "rules": [
+                    {"type": "field", "inboundTag": ["dns-main"], "network": "tcp,udp", "port": 53, "outboundTag": "proxy"},
+                    {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+                ]
+            }
+        })),
+        "skip-fallback-first": compile_case(json!({
+            "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
+            "dns": {"tag": "dns-main", "servers": ["tls://192.0.2.54", {"address": "192.0.2.53", "skipFallback": true}]},
+            "routing": {
+                "rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "direct"}]
+            }
+        })),
     })
 }
 

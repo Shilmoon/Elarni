@@ -1041,7 +1041,8 @@ pub(crate) fn dns_forward_settings_v2(
 }
 
 // A server's IP address, or the IP host of a DoH or DoQ URL on port 53, where the public
-// resolvers that serve those by IP also answer. One that skips fallback serves only its domains.
+// resolvers that serve those by IP also answer. One that skips fallback serves only its domains; the
+// core asks the first of them for any name when it has no other, but forwards nothing there.
 pub(crate) fn dns_forward_target(server: &Value) -> Option<(String, u16, &'static str)> {
     if server["skipFallback"] == true {
         return None;
@@ -4895,11 +4896,13 @@ fn dns_transport_covered_protected(
 }
 
 /// Ensures **every** reachable remote resolver in `dns["servers"]` (including per-server custom
-/// `tag`s and domain-matched `skipFallback: true` resolvers, which Xray queries before fallback
-/// filtering) has explicit `inboundTag: [effective_server_tag]` pin rule(s) covering its actual
-/// network/port/target transports so `fallback_action: Direct`, secondary resolver fallbacks, or
-/// partial provider DNS rules ahead of `MATCH,DIRECT` cannot divert protected or preliminary
-/// lookups (Plan §2.5 F6, PR 21). Rejects configurations where coverage cannot be established.
+/// `tag`s, domain-matched `skipFallback: true` resolvers, which Xray queries before fallback
+/// filtering, and the first resolver, its last resort) has explicit `inboundTag:
+/// [effective_server_tag]` pin rule(s) covering its actual network/port/target transports, and the
+/// resolver that other record types are forwarded to has them under [dns_tag], so
+/// `fallback_action: Direct`, secondary resolver fallbacks, or partial provider DNS rules ahead of
+/// `MATCH,DIRECT` cannot divert protected or preliminary lookups (Plan §2.5 F6, PR 21). Rejects
+/// configurations where coverage cannot be established.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ensure_protected_dns_pin_rules<F>(
     dns: &Value,
@@ -5030,7 +5033,7 @@ where
         out
     };
 
-    for server in servers {
+    for (index, server) in servers.iter().enumerate() {
         let skip_fallback = json_field_ci(server, "skipfallback")
             .and_then(Value::as_bool)
             .unwrap_or(false);
@@ -5041,9 +5044,10 @@ where
                 _ => None,
             })
             .unwrap_or(false);
-        // Xray queries domain-matched servers BEFORE skipFallback filtering; only a server
+        // Xray queries domain-matched servers BEFORE skipFallback filtering, and the first server,
+        // whatever its fields, when no other is left (app/dns dns.go sortClients). Only a later one
         // with skipFallback: true AND no domains is unreachable.
-        if skip_fallback && !has_domains {
+        if index > 0 && skip_fallback && !has_domains {
             continue;
         }
         let Some(addr) = server
@@ -5110,6 +5114,10 @@ where
                 "DNS resolver cannot be pinned to a protected route",
             ));
         }
+    }
+    // The forward loopback enters under the tag of the whole DNS block, not the server's own.
+    if let Some((ip, port, network)) = servers.iter().find_map(dns_forward_target) {
+        push_transport(dns_tag, true, network.is_empty(), port, Some(&ip), None);
     }
     if pins.is_empty() {
         return Ok(());

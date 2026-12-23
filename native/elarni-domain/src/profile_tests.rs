@@ -1329,6 +1329,10 @@ fn provider_resolvers_reach_the_core_in_a_form_it_reads() {
         (json!("192.0.2.53:53"), with_port("192.0.2.53", 53)),
         (json!("[2001:db8::53]:53"), with_port("2001:db8::53", 53)),
         (json!("dns.example:53"), with_port("dns.example", 53)),
+        // Hosts named like a scheme.
+        (json!("tcp:5353"), with_port("tcp", 5353)),
+        (json!("https:5353"), with_port("https", 5353)),
+        (json!("h2c:5353"), with_port("h2c", 5353)),
         (
             json!({"address": "udp://192.0.2.53", "port": 5353, "domains": ["domain:a.example"]}),
             json!({"address": "192.0.2.53", "port": 5353, "domains": ["domain:a.example"]}),
