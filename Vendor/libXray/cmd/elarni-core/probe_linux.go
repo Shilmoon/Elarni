@@ -228,34 +228,27 @@ func linuxICMP(payload json.RawMessage) (any, error) {
 const linuxProbeDenied = "probe_denied"
 
 // linuxProbeApp is the app a supervisor serves, known by the core that started the supervisor: that
-// core's parent process, and its program. The app starts a core of its own for each probe.
+// core's parent process, with its start time as a program can wait for a dead app's process ID, and
+// the core's program. The app starts a core of its own for each probe.
 type linuxProbeApp struct {
 	process int
+	started uint64
 	core    string
 }
 
-// linuxProbeAppOf reads the app of a running core; without one, the app serves no process.
+// linuxProbeAppOf reads the app of a running core; without one, the app serves no process. An app that
+// ended before leaves its core to a reaper, which is then taken for the app.
 func linuxProbeAppOf(core int) linuxProbeApp {
-	directory := "/proc/" + strconv.Itoa(core)
-	program, err := os.Readlink(directory + "/exe")
+	program, err := os.Readlink("/proc/" + strconv.Itoa(core) + "/exe")
 	if err != nil {
 		return linuxProbeApp{}
 	}
-	status, err := os.ReadFile(directory + "/status")
-	if err != nil {
+	process, started, ok := xnet.ParentStart(core)
+	if !ok {
 		return linuxProbeApp{}
 	}
-	for line := range strings.Lines(string(status)) {
-		if parent, found := strings.CutPrefix(line, "PPid:"); found {
-			process, err := strconv.Atoi(strings.TrimSpace(parent))
-			if err != nil {
-				return linuxProbeApp{}
-			}
-			// An update replaces the program of a running core at the same path.
-			return linuxProbeApp{process: process, core: strings.TrimSuffix(program, " (deleted)")}
-		}
-	}
-	return linuxProbeApp{}
+	// An update replaces the program of a running core at the same path.
+	return linuxProbeApp{process: process, started: started, core: strings.TrimSuffix(program, " (deleted)")}
 }
 
 // serves reports whether process is one of the app's cores. A program of the same account that is
