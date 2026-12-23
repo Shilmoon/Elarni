@@ -86,6 +86,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   It got no DNS question of its own for up to 18 seconds.
 - Windows and Linux: changing the recovery settings while another change was still being saved, or when the save failed, no
   longer stops the automatic server checks until the next network change.
+- Windows: a slow or paused download no longer ends early when the server closes the connection right after sending it.
 - Local HTTP proxy with per-app or provider routing: an upload to a blocked or closed address no longer stays open for good
   with its memory after the answer.
 - Local HTTP proxy: the answer to an upload that the server or a rule refuses before it was sent whole (such as "too large")

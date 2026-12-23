@@ -202,6 +202,10 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 		finishInFlight()
 	}
 	handler.Dispatch(ctx, link)
+	// A slow app may still be reading the end of a reply that the outbound is done with (proxy/tun's TCPWriter).
+	if w, ok := writer.(interface{ Drained(context.Context) }); ok {
+		w.Drained(ctx)
+	}
 	// An outbound that handed the connection on returned before its end: it is kept until both
 	// ends of its link are closed, or its inbound's context ends.
 	uplink, downlink := linkEnd(reader), linkEnd(writer)
