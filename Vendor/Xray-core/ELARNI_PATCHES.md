@@ -118,9 +118,10 @@ and a path that ends with `/` for the whole folder.
 - `app/dispatcher/{quic_names,default}.go`: `DefaultDispatcher.TakeQUICNames` copies these names from
   the core that a switch replaces, after the new one started. A resumed QUIC flow also carries the
   protocol `quic`, for the rules that ask for it. Test: `app/dispatcher/quic_switch_test.go`.
-- `app/dispatcher/{flow_route,default}.go`: a QUIC connection whose flow has ended, as when Vision
-  refuses it, does not join another flow of its socket by its address: it starts a flow of its own,
-  which is routed by the remembered name. Upstream (XTLS/Xray-core#7467) keeps the refused flow open
+- `app/dispatcher/{flow_route,default,quic_names}.go`: a QUIC connection whose flow has ended, as when
+  Vision refuses it, joins another flow of its socket only when the rules send its remembered name and
+  the protocol `quic` there. A FakeDNS address and a SOCKS domain keep their name and get the protocol
+  back. A full table drops the quietest. Upstream (XTLS/Xray-core#7467) keeps the refused flow open
   for 30 to 90 s to swallow the rest; here the socket's other peers for that server would join it and
   be swallowed too. Test: `proxy/tun/udp_refused_quic_test.go`.
 - `app/dispatcher/open_connections.go`, `app/dispatcher/default.go`: the dispatcher keeps every open

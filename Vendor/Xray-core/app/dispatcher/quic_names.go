@@ -41,16 +41,17 @@ func (q *quicNames) remember(source, target net.Destination, domain string) {
 		q.names = make(map[quicNameKey]quicName)
 	}
 	if len(q.names) >= quicNameLimit {
+		var quietest quicNameKey
+		var expires time.Time
 		for key, name := range q.names {
 			if now.After(name.expires) {
 				delete(q.names, key)
+			} else if expires.IsZero() || name.expires.Before(expires) {
+				quietest, expires = key, name.expires
 			}
 		}
-		for key := range q.names {
-			if len(q.names) < quicNameLimit {
-				break
-			}
-			delete(q.names, key)
+		if len(q.names) >= quicNameLimit {
+			delete(q.names, quietest)
 		}
 	}
 	q.names[quicNameKey{source, target}] = quicName{domain, now.Add(quicNameLifetime)}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	stdnet "net"
+	"strings"
 	"testing"
 	"time"
 
@@ -49,7 +50,8 @@ func quicInitial(t *testing.T, name string) []byte {
 }
 
 // Vision refuses QUIC, which ends the flow, and the app goes on sending until it falls back to TCP. The rules
-// send the connection to the Vision server by the name in its first datagram and everything else Direct. Its
+// send the connection to the Vision server by its name and as QUIC, which its first datagram tells, or its
+// address (FakeDNS, a SOCKS domain) and that datagram together, and everything else Direct. Its
 // next datagrams, most of them without a readable name, must be refused as well, also when the app's socket has
 // a Direct flow to another peer by then: by its address alone the connection would belong in that flow. Through
 // a whole core, for the TUN, the sockets of the Apple packet bridge and the association of a SOCKS inbound.
@@ -62,6 +64,9 @@ func TestARefusedQUICConnectionNeverLeavesAnotherWay(t *testing.T) {
 	unreadable := bytes.Clone(initial)
 	unreadable[len(unreadable)-1] ^= 1
 
+	address := func(*fakeNameCore) net.Destination { return site }
+	fake := func(f *fakeNameCore) net.Destination { return f.fake("video.test", 443) }
+	domain := func(*fakeNameCore) net.Destination { return net.UDPDestination(net.DomainAddress("video.test"), 443) }
 	type sender func(dst net.Destination, b *buf.Buffer)
 	// what an inbound tells the dispatcher of the app's socket
 	inbound := func(f *fakeNameCore) context.Context {
@@ -96,12 +101,22 @@ func TestARefusedQUICConnectionNeverLeavesAnotherWay(t *testing.T) {
 			}
 		}},
 	} {
-		for _, busy := range []bool{false, true} {
-			name := path.name + "/only this connection"
-			if busy {
-				name = path.name + "/with a Direct flow"
+		for _, c := range []struct {
+			name string
+			busy bool
+			site func(f *fakeNameCore) net.Destination
+		}{
+			{"only this connection", false, address},
+			{"with a Direct flow", true, address},
+			{"FakeDNS, only this connection", false, fake},
+			{"FakeDNS, with a Direct flow", true, fake},
+			{"a domain, only this connection", false, domain},
+			{"a domain, with a Direct flow", true, domain},
+		} {
+			if path.name == "SOCKS association" && strings.HasPrefix(c.name, "FakeDNS") {
+				continue // the refused flow stays open there and takes the rest until it is idle
 			}
-			t.Run(name, func(t *testing.T) {
+			t.Run(path.name+"/"+c.name, func(t *testing.T) {
 				// Direct sends everything here, wherever the app sent it.
 				direct, err := stdnet.ListenPacket("udp4", "127.0.0.1:0")
 				if err != nil {
@@ -120,7 +135,7 @@ func TestARefusedQUICConnectionNeverLeavesAnotherWay(t *testing.T) {
 					}
 				}()
 				f := newFakeNameCore(t, nil,
-					&router.RoutingRule{TargetTag: &router.RoutingRule_Tag{Tag: "vision"}, Domain: named(t, "video.test")},
+					&router.RoutingRule{TargetTag: &router.RoutingRule_Tag{Tag: "vision"}, Domain: named(t, "video.test"), Protocol: []string{"quic"}},
 					&router.RoutingRule{TargetTag: &router.RoutingRule_Tag{Tag: "fallback"}, Networks: []net.Network{net.Network_UDP}})
 				at := net.DestinationFromAddr(direct.LocalAddr())
 				for tag, settings := range map[string]*serial.TypedMessage{
@@ -136,7 +151,7 @@ func TestARefusedQUICConnectionNeverLeavesAnotherWay(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				send := path.open(t, f)
+				send, site, busy := path.open(t, f), c.site(f), c.busy
 				flows := func(outbound string) (n int) {
 					_, _, entries := f.dispatcher.RecentConnections(0)
 					for _, entry := range entries {
@@ -190,5 +205,28 @@ func TestARefusedQUICConnectionNeverLeavesAnotherWay(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A QUIC connection whose flow ended goes on in the flow its socket has to another peer by then, when the rules
+// send its name there too: both servers see the socket at one port.
+func TestAResumedQUICConnectionSharesTheFlowOfItsRoute(t *testing.T) {
+	first, _ := reflector(t, "127.0.0.1")
+	second, _ := reflector(t, "127.0.0.1")
+	f := newFakeNameCore(t, nil)
+	src := net.UDPDestination(net.ParseAddress("198.51.100.254"), 40000)
+	f.udp.HandlePacket(src, first, buf.FromBytes(quicInitial(t, "video.test")))
+	select {
+	case <-f.replies:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no answer to the first datagram")
+	}
+	f.udp.RLock()
+	flow := f.udp.udpConns[flowKey(src, first)]
+	f.udp.RUnlock()
+	flow.Close()
+	port := f.ask(t, src, second)
+	if resumed := f.ask(t, src, first); resumed != port {
+		t.Errorf("the connection went on from port %s, the socket's flow is at %s", resumed, port)
 	}
 }

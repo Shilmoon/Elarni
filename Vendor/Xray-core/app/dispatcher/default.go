@@ -409,27 +409,36 @@ func sourceOf(ctx context.Context) net.Destination {
 	return net.Destination{}
 }
 
-// quicNameOf is the name sniffed before from the QUIC connection between the two sockets, for a flow whose
-// names are sniffed for routing only.
-func (d *DefaultDispatcher) quicNameOf(source net.Destination, request session.SniffingRequest, destination net.Destination) string {
-	if !request.RouteOnly || !destination.Address.Family().IsIP() || !slices.Contains(request.OverrideDestinationForProtocol, "quic") {
-		return ""
-	}
-	return d.quic.recall(source, destination)
-}
-
-// resumedQUIC gives a UDP flow with no readable first packet the name its two sockets used for a
-// QUIC connection before the flow idled out, for routing only.
-func (d *DefaultDispatcher) resumedQUIC(ctx context.Context, ob *session.Outbound, request session.SniffingRequest, destination net.Destination) net.Destination {
-	domain := d.quicNameOf(sourceOf(ctx), request, destination)
-	if domain == "" {
+// followQUIC remembers the name a flow is routed by whose first packet is QUIC: the sniffed one, or its target's
+// own (FakeDNS, a SOCKS domain). A flow whose first packet tells nothing is routed as the QUIC connection that
+// its two sockets had before.
+func (d *DefaultDispatcher) followQUIC(ctx context.Context, ob *session.Outbound, content *session.Content, result SniffResult, err error, destination net.Destination) net.Destination {
+	if err == nil && result.Protocol() == "quic" {
+		d.quic.remember(sourceOf(ctx), ob.OriginalTarget, destination.Address.String())
 		return destination
 	}
-	errors.LogInfo(ctx, "resumed QUIC connection of ", domain)
-	destination.Address = net.ParseAddress(domain)
+	if err == nil && result.Protocol() != "fakedns" {
+		return destination
+	}
+	return d.resumedQUIC(ctx, sourceOf(ctx), ob, content, destination)
+}
+
+// resumedQUIC gives a UDP flow with no readable first packet the protocol, and for routing only the name, that
+// its two sockets used for a QUIC connection before its flow ended. A target that has a name keeps it.
+func (d *DefaultDispatcher) resumedQUIC(ctx context.Context, source net.Destination, ob *session.Outbound, content *session.Content, destination net.Destination) net.Destination {
+	name := d.quic.recall(source, ob.OriginalTarget)
+	if name == "" {
+		return destination
+	}
+	// Elarni: a rule may ask for the protocol with the name
+	content.Protocol = "quic"
+	request := content.SniffingRequest
+	if !request.RouteOnly || !destination.Address.Family().IsIP() || !slices.Contains(request.OverrideDestinationForProtocol, "quic") {
+		return destination
+	}
+	errors.LogInfo(ctx, "resumed QUIC connection of ", name)
+	destination.Address = net.ParseAddress(name)
 	ob.RouteTarget = destination
-	// Elarni: and its protocol, which a rule may ask for with the name
-	session.ContentFromContext(ctx).Protocol = "quic"
 	return destination
 }
 
@@ -495,15 +504,11 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 				}
 				if sniffingRequest.RouteOnly && protocol != "fakedns" && protocol != "fakedns+others" && !isFakeIP {
 					ob.RouteTarget = destination
-					if protocol == "quic" {
-						d.quic.remember(sourceOf(ctx), ob.Target, domain)
-					}
 				} else {
 					ob.Target = destination
 				}
-			} else if err != nil {
-				destination = d.resumedQUIC(ctx, ob, sniffingRequest, destination)
 			}
+			destination = d.followQUIC(ctx, ob, content, result, err, destination)
 			d.routedDispatchAt(ctx, outbound, destination, generation, reapSeq, finishInFlight)
 		}()
 	}
@@ -560,15 +565,11 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			}
 			if sniffingRequest.RouteOnly && protocol != "fakedns" && protocol != "fakedns+others" && !isFakeIP {
 				ob.RouteTarget = destination
-				if protocol == "quic" {
-					d.quic.remember(sourceOf(ctx), ob.Target, domain)
-				}
 			} else {
 				ob.Target = destination
 			}
-		} else if err != nil {
-			destination = d.resumedQUIC(ctx, ob, sniffingRequest, destination)
 		}
+		destination = d.followQUIC(ctx, ob, content, result, err, destination)
 		d.routedDispatchAt(ctx, outbound, destination, generation, reapSeq, finishInFlight)
 	}
 
