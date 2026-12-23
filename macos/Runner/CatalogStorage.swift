@@ -101,8 +101,8 @@ struct CatalogStorage {
   }
 
   /// Renames `file` to `<stem>.unreadable-<UTC time>[-N].<extension>` in its folder, as the desktop core
-  /// names a catalog it sets aside, and returns the new name.
-  func setAside(_ file: URL) throws -> String {
+  /// names a catalog it sets aside, and returns the new name. With `copy` the file stays, and a copy takes that name.
+  func setAside(_ file: URL, copy: Bool = false) throws -> String {
     let format = DateFormatter()
     format.locale = Locale(identifier: "en_US_POSIX")
     format.timeZone = TimeZone(identifier: "UTC")
@@ -111,9 +111,10 @@ struct CatalogStorage {
     let stem = file.deletingPathExtension().lastPathComponent
     for attempt in 1...100 {
       let name = "\(stem).unreadable-\(stamp)\(attempt > 1 ? "-\(attempt)" : "").\(file.pathExtension)"
-      // RENAME_EXCL fails on a name that exists, so no earlier file is ever replaced.
-      if renamex_np(file.path, file.deletingLastPathComponent().appendingPathComponent(name).path,
-                    UInt32(RENAME_EXCL)) == 0 {
+      let target = file.deletingLastPathComponent().appendingPathComponent(name).path
+      // Both fail on a name that exists, so no earlier file is ever replaced.
+      if (copy ? copyfile(file.path, target, nil, copyfile_flags_t(COPYFILE_ALL | COPYFILE_EXCL))
+            : renamex_np(file.path, target, UInt32(RENAME_EXCL))) == 0 {
         return name
       }
       guard errno == EEXIST else { break }

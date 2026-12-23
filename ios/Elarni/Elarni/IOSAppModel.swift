@@ -76,6 +76,8 @@ final class IOSAppModel {
   @ObservationIgnored private let storageDirectory: URL?
   @ObservationIgnored private let secretAccess: SubscriptionSecretAccess
   @ObservationIgnored private(set) var directory: URL?
+  /// The saved settings hold one that this version refuses, and no copy of them was put aside yet.
+  @ObservationIgnored private var refusedSettings = false
   @ObservationIgnored private var pathMonitorStarted = false
   @ObservationIgnored private var commands: TunnelCommandCoordinator
   @ObservationIgnored private let defaults: UserDefaults
@@ -394,21 +396,37 @@ final class IOSAppModel {
 #endif
   }
 
-  private func loadValidatedSettings() throws -> IOSTunnelSettings? {
-    var saved = try read(IOSTunnelSettings.self, name: "ios-settings.json")
-    saved?.normalizeLegacyPersistedRoutes()
-    var candidate = saved ?? IOSTunnelSettings.resolvedDefaults()
-    if saved != nil { candidate.canonicalizeLegacyFragmentRanges() }
-    // A saved list without an effective route or with legacy mapped IPv6 routes still opens;
-    // Save and connect refuse it until corrected.
-    do { try candidate.validate(requireEffectiveRoutes: false, allowLegacyRoutes: saved != nil) }
-    catch {
-      if saved != nil, error is IOSAppError || error is TunnelPlanError || error is DecodingError {
-        throw StorageFailure(code: StorageFailure.corrupt)
-      }
-      throw error
+  /// The saved tunnel settings, and whether nothing says that other apps need a login: a fresh install, or a saved
+  /// choice that this version refuses. A refused setting costs only itself, and `writeSettings` keeps the original.
+  private func loadSettings() throws -> (settings: IOSTunnelSettings, loginUndecided: Bool) {
+    refusedSettings = false
+    let defaults = IOSTunnelSettings.resolvedDefaults()
+    guard let data = try readData(name: "ios-settings.json") else {
+      try defaults.validate(requireEffectiveRoutes: false)
+      return (defaults, true)
     }
-    return saved == nil ? nil : candidate
+    func opened(_ data: Data) throws -> IOSTunnelSettings {
+      var value = try JSONDecoder().decode(IOSTunnelSettings.self, from: data)
+      value.normalizeLegacyPersistedRoutes()
+      value.canonicalizeLegacyFragmentRanges()
+      // A saved list without an effective route or with legacy mapped IPv6 routes still opens;
+      // Save and connect refuse it until corrected.
+      try value.validate(requireEffectiveRoutes: false, allowLegacyRoutes: true)
+      return value
+    }
+    if let settings = try? opened(data) { return (settings, false) }
+    let saved = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    let base = try JSONSerialization.jsonObject(with: JSONEncoder().encode(defaults)) as? [String: Any] ?? [:]
+    func settings(_ part: [String: Any]) -> IOSTunnelSettings? {
+      try? opened(JSONSerialization.data(withJSONObject: base.merging(part) { $1 }))
+    }
+    let kept = SettingsPlanDomain.acceptedPart(of: saved ?? [:]) { settings($0) != nil }
+    // The defaults alone fail too: that is no setting's fault.
+    guard var recovered = settings(kept) else { throw StorageFailure(code: StorageFailure.corrupt) }
+    refusedSettings = true
+    let loginUndecided = SettingsPlanDomain.loginUndecided(saved: saved, kept: kept)
+    if loginUndecided, recovered.inboundCredentialRef != nil { recovered.inboundAuthEnabled = true }
+    return (recovered, loginUndecided)
   }
 
   private func initialize() async {
@@ -424,18 +442,24 @@ final class IOSAppModel {
       }
       preferences = try read(IOSPreferences.self, name: "ios-preferences.json") ?? IOSPreferences()
       preferences.probeMode = IOSTunnelSettings.migrateProbeMode(preferences.probeMode)
-      let savedEpisode = try read(AutomationPolicy.Episode.self, name: "ios-recovery.json")
-        .flatMap { $0.schemaVersion == 1 && (0...6).contains($0.attempts) ? $0 : nil }
+      var savedEpisode: AutomationPolicy.Episode?
+      do {
+        savedEpisode = try read(AutomationPolicy.Episode.self, name: "ios-recovery.json")
+          .flatMap { $0.schemaVersion == 1 && (0...6).contains($0.attempts) ? $0 : nil }
+      } catch is DecodingError {
+        // It holds only how far an automatic reconnect had come, so the app opens without it.
+        _ = try? CatalogStorage(directory: root, routingDirectory: root).setAside(root.appendingPathComponent("ios-recovery.json"))
+      }
       recovery = AutomationPolicy(savedEpisode: savedEpisode)
-      let savedSettings = try loadValidatedSettings()
-      settings = savedSettings ?? IOSTunnelSettings.resolvedDefaults()
+      let loginUndecided: Bool
+      (settings, loginUndecided) = try loadSettings()
       // The old 256 TCP / 128 UDP defaults refuse new flows, DNS queries first, under daily load.
       // Raise them once; a value the user picks afterwards is kept.
       if !defaults.bool(forKey: "ElarniSessionLimitsMigrated") {
         var raised = settings
         if raised.tcpMaxConnections == 256 { raised.tcpMaxConnections = 2_048 }
         if raised.udpMaxConnections == 128 { raised.udpMaxConnections = 1_024 }
-        if raised != settings { try write(raised, name: "ios-settings.json"); settings = raised }
+        if raised != settings { try writeSettings(raised); settings = raised }
         defaults.set(true, forKey: "ElarniSessionLimitsMigrated")
       }
       let routing = try RoutingStore(directory: root.appendingPathComponent("Routing", isDirectory: true))
@@ -449,11 +473,12 @@ final class IOSAppModel {
       store = catalog
       storageOpened = true
       storageFailure = nil
-      // As on macOS: other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457).
+      // As on macOS: other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457), nor
+      // those of an install whose saved choice was refused.
       // Also recover devices restored from backup without ThisDeviceOnly Keychain items, while leaving temporary
       // Keychain lock errors untouched.
       let needsInboundCredentials: Bool
-      if savedSettings == nil, settings.inboundCredentialRef == nil {
+      if loginUndecided, settings.inboundCredentialRef == nil {
         needsInboundCredentials = true
       } else if let ref = settings.inboundCredentialRef,
                 (try? catalog.inboundCredentialsMissing(ref: ref)) == true {
@@ -465,8 +490,8 @@ final class IOSAppModel {
         let token = { (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined() }
         if let reference = try? catalog.storeInboundCredentials(username: token(), password: token()) {
           var next = settings; next.inboundCredentialRef = reference
-          if savedSettings == nil { next.inboundAuthEnabled = true }
-          do { try write(next, name: "ios-settings.json"); settings = next } catch { catalog.removeInboundCredentials(ref: reference) }
+          if loginUndecided { next.inboundAuthEnabled = true }
+          do { try writeSettings(next); settings = next } catch { catalog.removeInboundCredentials(ref: reference) }
         }
       }
       catalog.activeSnapshotSecretRefs = { [weak self] in self?.activePlanSecretRefs() ?? [] }
@@ -560,8 +585,7 @@ final class IOSAppModel {
       try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
       directory = root
       _ = try read(IOSPreferences.self, name: "ios-preferences.json")
-      _ = try read(AutomationPolicy.Episode.self, name: "ios-recovery.json")
-      _ = try loadValidatedSettings()
+      _ = try loadSettings()
       let routing = try RoutingStore(directory: root.appendingPathComponent("Routing", isDirectory: true))
       _ = try SubscriptionStore(directory: root, routing: routing, secretAccess: secretAccess)
       return nil
@@ -606,8 +630,7 @@ final class IOSAppModel {
         let storage = CatalogStorage(directory: root, routingDirectory: root.appendingPathComponent("Routing", isDirectory: true))
         let checks: [(String, () throws -> Void)] = [
           ("ios-preferences.json", { _ = try self.read(IOSPreferences.self, name: "ios-preferences.json") }),
-          ("ios-recovery.json", { _ = try self.read(AutomationPolicy.Episode.self, name: "ios-recovery.json") }),
-          ("ios-settings.json", { _ = try self.loadValidatedSettings() }),
+          ("ios-settings.json", { _ = try self.loadSettings() }),
         ]
         for (name, check) in checks {
           do { try check() }
@@ -2106,7 +2129,7 @@ final class IOSAppModel {
               try await vpn.clearSavedPlan()
             }
           }
-          try write(next, name: "ios-settings.json")
+          try writeSettings(next)
         } catch {
           settings = previous
           try Task.checkCancellation()
@@ -2146,7 +2169,7 @@ final class IOSAppModel {
         else if onDemandWaiting, let nextPlan {
           try await vpn.persist(nextPlan, settings: next, allowOnDemand: commands.intent == .connected)
         } else { try await vpn.clearSavedPlan() }
-        try write(next, name: "ios-settings.json")
+        try writeSettings(next)
         recovery.invalidate(configuration: true)
       } catch {
         if let nextPlan, isConnected { noteRolledBackPlan(nextPlan, restored: currentPlan) }
@@ -4634,10 +4657,21 @@ final class IOSAppModel {
     }
   }
 
-  private func read<T: Decodable>(_ type: T.Type, name: String) throws -> T? {
+  private func readData(name: String) throws -> Data? {
     guard let url = directory?.appendingPathComponent(name) else { throw IOSPlatformError.signingRequired }
     guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-    return try JSONDecoder().decode(type, from: Data(contentsOf: url))
+    return try Data(contentsOf: url)
+  }
+  private func read<T: Decodable>(_ type: T.Type, name: String) throws -> T? {
+    try readData(name: name).map { try JSONDecoder().decode(type, from: $0) }
+  }
+  private func writeSettings(_ value: IOSTunnelSettings) throws {
+    if refusedSettings, let directory {
+      _ = try CatalogStorage(directory: directory, routingDirectory: directory)
+        .setAside(directory.appendingPathComponent("ios-settings.json"), copy: true)
+      refusedSettings = false
+    }
+    try write(value, name: "ios-settings.json")
   }
   private func write<T: Encodable>(_ value: T, name: String) throws {
     guard let url = directory?.appendingPathComponent(name) else { throw IOSPlatformError.signingRequired }
