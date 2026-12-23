@@ -51,6 +51,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Windows and Linux: a server you pick, a setting or another change you make while Elarni itself recovers the connection,
   refreshes a subscription or saves the server it moved to waits for that instead of being refused with "Another
   operation is in progress."
+- Windows and Linux: when Connect fails because Elarni cannot save that you want to be connected, as on a full disk, it no
+  longer connects by itself later.
 - Mac: when two programs change different settings with `elarni-cli settings` at the same time, both changes are kept. On
   Windows and Linux they are when both wait for work Elarni began itself.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
