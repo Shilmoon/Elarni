@@ -208,6 +208,16 @@ func (r *PacketSizeLimitReader) ReadMultiBuffer() (MultiBuffer, error) {
 	}
 }
 
+// Interrupt implements common.Interruptible: the embedded interface hides it, and the flow would go on.
+func (r *PacketSizeLimitReader) Interrupt() {
+	common.Interrupt(r.Reader)
+}
+
+// Close implements common.Closable.
+func (r *PacketSizeLimitReader) Close() error {
+	return common.Close(r.Reader)
+}
+
 type timeoutPacketSizeLimitReader struct {
 	*PacketSizeLimitReader
 	timeout TimeoutReader

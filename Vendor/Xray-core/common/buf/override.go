@@ -1,6 +1,7 @@
 package buf
 
 import (
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/net"
 )
 
@@ -22,6 +23,16 @@ func (r *EndpointOverrideReader) ReadMultiBuffer() (MultiBuffer, error) {
 	return mb, err
 }
 
+// Interrupt implements common.Interruptible (Elarni): the embedded interface hides it, and the flow would go on.
+func (r *EndpointOverrideReader) Interrupt() {
+	common.Interrupt(r.Reader)
+}
+
+// Close implements common.Closable.
+func (r *EndpointOverrideReader) Close() error {
+	return common.Close(r.Reader)
+}
+
 type EndpointOverrideWriter struct {
 	Writer
 	Dest         net.Address
@@ -35,4 +46,14 @@ func (w *EndpointOverrideWriter) WriteMultiBuffer(mb MultiBuffer) error {
 		}
 	}
 	return w.Writer.WriteMultiBuffer(mb)
+}
+
+// Interrupt implements common.Interruptible (Elarni): the embedded interface hides it, and the flow would go on.
+func (w *EndpointOverrideWriter) Interrupt() {
+	common.Interrupt(w.Writer)
+}
+
+// Close implements common.Closable.
+func (w *EndpointOverrideWriter) Close() error {
+	return common.Close(w.Writer)
 }
