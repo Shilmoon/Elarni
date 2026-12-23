@@ -73,7 +73,7 @@ func TestPacketUpRotationDoesNotStallUploads(t *testing.T) {
 		}
 		sent++
 	}
-	for deadline := time.Now().Add(5 * time.Second); received.Load() < sent; time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(5 * time.Second); received.Load() != sent; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("received %d of %d packets", received.Load(), sent)
 		}

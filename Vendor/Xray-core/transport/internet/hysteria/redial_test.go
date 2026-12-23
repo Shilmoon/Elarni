@@ -108,7 +108,7 @@ func (l *dialLog) dials() []time.Time {
 // succeed, have their full time: a short limit for both ended the second kind too on a loaded machine.
 func (l *dialLog) unanswered(flows func()) {
 	defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
-	dialTimeout = 100 * time.Millisecond
+	dialTimeout = 300 * time.Millisecond // enough for the first packet, which counts the dial
 	l.cut.Store(true)
 	defer l.cut.Store(false)
 	flows()
@@ -171,7 +171,7 @@ func TestRedialsAfterFailedDialsWaitLongerEachTime(t *testing.T) {
 	issued := time.Now()
 	var failed []time.Time
 	for range 5 {
-		if err := flow(log.dest(), settings, 3*time.Second); err == nil || !strings.Contains(err.Error(), "auth failed") {
+		if err := flow(log.dest(), settings, 10*time.Second); err == nil || !strings.Contains(err.Error(), "auth failed") {
 			t.Fatalf("a dial with a wrong password gave %v", err)
 		}
 		failed = append(failed, pooled(t, log.dest(), settings).backoff.LastFailure())

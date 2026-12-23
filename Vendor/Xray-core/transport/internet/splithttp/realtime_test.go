@@ -62,11 +62,11 @@ func TestRealtimeFlowSkipsDownloadQueues(t *testing.T) {
 	}
 	time.Sleep(time.Second) // the server-side queues fill
 
-	before, began := received.Load(), time.Now()
+	before, began, stood := received.Load(), time.Now(), l.standstill()
 	// The delay is how long the line takes for what the downloads got meanwhile: the queue the flow
 	// waited behind. A pause of the machine holds the line up as well and does not count.
 	queues, sent := realtimeQueues(t, tr, 3*time.Second, &received)
-	bulk := float64(received.Load()-before) * 8 / 1e6 / time.Since(began).Seconds()
+	bulk := float64(received.Load()-before) * 8 / 1e6 / (time.Since(began) - (l.standstill() - stood)).Seconds()
 	delays := make([]time.Duration, len(queues))
 	for i, queue := range queues {
 		delays[i] = time.Duration(float64(queue) * 8 / (mbps * 1e6) * float64(time.Second))
