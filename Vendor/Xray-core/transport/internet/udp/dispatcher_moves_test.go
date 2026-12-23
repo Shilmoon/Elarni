@@ -14,6 +14,7 @@ import (
 	"github.com/xtls/xray-core/common/protocol/udp"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
+	"github.com/xtls/xray-core/common/xudp"
 	"github.com/xtls/xray-core/features/routing"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/transport"
@@ -641,6 +642,7 @@ func TestAssociationReverseSourceAddressesAndBatchSafety(t *testing.T) {
 		link:   &transport.Link{Reader: downR, Writer: upW},
 		cancel: cancel,
 		route:  route,
+		id:     xudp.NewFlow(),
 		first:  fakeDst,
 		peers:  map[net.Destination]struct{}{fakeDst: {}},
 	}
@@ -1278,6 +1280,7 @@ func TestAssociationRemotelyResolvedFakeDNSRepliesIPv4AndIPv6(t *testing.T) {
 				link:      &transport.Link{Reader: downR, Writer: upW},
 				cancel:    cancel,
 				route:     routing_session.NewFlowRoute(), // Resolved() remains nil (remote proxy)
+				id:        xudp.NewFlow(),
 				first:     tc.fakeDst,
 				firstFake: true,
 				peers:     map[net.Destination]struct{}{tc.fakeDst: {}, literalPeer: {}},

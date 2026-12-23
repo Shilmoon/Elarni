@@ -187,6 +187,27 @@ func TestAPeerComesBackToItsLastFlow(t *testing.T) {
 	}
 }
 
+// A name and the address it stands for are two peers in two flows, though the server gets one address for both: the
+// flow of the name ended last, and the address still comes back to its own.
+func TestAnAddressDoesNotComeBackToTheFlowOfItsName(t *testing.T) {
+	s := openNumbered(t)
+	name, address := s.withFakeDNS()("relay.test"), peerOn("192.0.2.3", 1000)
+	s.udp.real = func(context.Context, net.Address) (net.Address, error) { return address.Address, nil }
+	named := s.flowTo(peerOn("192.0.2.1", 1000))
+	s.join(name)
+	literal := s.flowTo(address)
+	if named.number != 0 || literal.number == 0 {
+		t.Fatalf("numbers: %d and %d", named.number, literal.number)
+	}
+	s.lose(literal, named)
+	if back := s.flowTo(address); back.number != literal.number {
+		t.Errorf("the address came back as %d, it was %d", back.number, literal.number)
+	}
+	if back := s.flowTo(name); back.number != named.number {
+		t.Errorf("the name came back as %d, it was %d", back.number, named.number)
+	}
+}
+
 // Two peers of one ended flow, which the rules send different ways by the time they come back: the first has the
 // flow's number, and the other must not get it while that flow lives.
 func TestLiveFlowsNeverShareANumber(t *testing.T) {

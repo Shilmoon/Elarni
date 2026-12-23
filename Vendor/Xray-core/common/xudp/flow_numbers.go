@@ -80,7 +80,7 @@ func NewFlow() *Flow {
 func (n *FlowNumbers) Take(peer net.Destination) *Flow {
 	number, known := uint64(0), !n.split
 	for _, flow := range slices.Backward(n.ended) { // a peer knows the port of the last flow it was in
-		if _, had := flow.peer(peer); had {
+		if sent, had := flow.peer(peer); had && sent == peer { // a name that has this address is another peer
 			number, known = flow.number, true
 			break
 		}
