@@ -15,7 +15,7 @@ use crate::geodata::{
     geodata_list, in_network, index_geodata, sha256_hex,
 };
 use crate::routing_explain::{GeoFiles, ProfileLists};
-use crate::test_support::{assert_golden, ffi, fixture_text};
+use crate::test_support::{WorkClock, assert_golden, ffi, fixture_text};
 
 // Protobuf wire format, as geofiles write it.
 pub(crate) fn varint(mut value: u64) -> Vec<u8> {
@@ -175,6 +175,32 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Entries that each have their own attributes cost about as much to read as entries that share
+/// them. On the processor time of one thread, so a busy machine slows both.
+#[test]
+fn entries_with_many_attribute_sets_are_grouped_in_one_pass() {
+    let read = |sets: usize| {
+        let entries: Vec<Vec<u8>> = (0..20_000)
+            .map(|index| {
+                domain(
+                    SiteMatch::Domain,
+                    "a.example",
+                    &[&format!("set{}", index % sets)],
+                )
+            })
+            .collect();
+        let file = file(&[site("x", &entries)]);
+        let started = WorkClock::start();
+        assert_eq!(
+            index_geodata(&file, ListKind::Sites).unwrap()[0].1.count,
+            20_000
+        );
+        started.elapsed()
+    };
+    let (shared, own) = (read(1), read(20_000));
+    assert!(own < shared * 15, "{own:?} against {shared:?}");
 }
 
 #[test]
