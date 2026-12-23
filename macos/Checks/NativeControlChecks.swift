@@ -448,13 +448,18 @@ struct NativeControlChecks {
       valid.allowLAN = true
       valid.inboundAuthEnabled = true
       valid.inboundCredentialRef = "inbound.saved"
+      valid.xrayTunEnabled = true
       valid.muxEnabled = true
-      valid.socksPort = 20_890
+      valid.httpInboundEnabled = true
+      valid.socksPort = 10_891
+      valid.httpPort = 10_890
       valid.excludedRoutes = ["10.0.0.0/8"]
       valid.trustedWiFiNetworks = ["Home"]
+      let appRules: [String: Any] = ["perAppMode": "bypass", "perAppProcesses": ["/Applications/A.app"],
+                                     "perAppTargets": ["/Applications/A.app": "direct"]]
+      _ = try AppTunnelSettings(arguments: valid.planMap.merging(appRules) { $1 })
       let cases: [(String, [String: Any])] = [
-        ("an app rule of another system", ["perAppMode": "include", "perAppProcesses": ["C:\\a.exe", "/Applications/A.app"],
-                                           "perAppTargets": ["/Applications/A.app": "direct"]]),
+        ("an app rule of another system", appRules.merging(["perAppProcesses": ["C:\\a.exe", "/Applications/A.app"]]) { $1 }),
         ("an unused Custom DNS draft", ["customDNS": dns]),
         ("a limit of a wrong type", ["tcpMaxConnections": "many"]),
         ("two refused settings", ["tcpMaxConnections": -1, "preferredIP": 7]),
@@ -481,6 +486,20 @@ struct NativeControlChecks {
               TunnelSettingsStore(defaults: refusedDefaults).current == store.current else {
           throw Failure(message: "\(name): the next save did not keep the saved settings aside")
         }
+      }
+      refusedDefaults.set(try JSONSerialization.data(withJSONObject: valid.planMap.merging(["inboundAuthEnabled": "on"]) { $1 }), forKey: key)
+      var closed = valid
+      closed.allowLAN = false
+      guard TunnelSettingsStore(defaults: refusedDefaults).current == closed else {
+        throw Failure(message: "a refused login choice left the saved login unused")
+      }
+      let unsure = valid.planMap.merging(["includeAllNetworks": "strict", "includedRoutes": ["10.0.0.0/8"], "excludedRoutes": []]) { $1 }
+      refusedDefaults.set(try JSONSerialization.data(withJSONObject: unsure), forKey: key)
+      var allRoutes = valid
+      allRoutes.includeAllNetworks = false
+      allRoutes.excludedRoutes = []
+      guard TunnelSettingsStore(defaults: refusedDefaults).current == allRoutes else {
+        throw Failure(message: "a refused Include all networks left a route list that it had overridden")
       }
       refusedDefaults.set(Data("{\"socksPort\"".utf8), forKey: key)
       guard TunnelSettingsStore(defaults: refusedDefaults).current == AppTunnelSettings.resolvedDefaults() else {
@@ -3034,28 +3053,34 @@ struct NativeControlChecks {
       values[key(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
     }, delete: { query in values.removeValue(forKey: key(query)); return errSecSuccess },
       accessGroup: { "TEST.com.elarni.login-checks" })
-    for upgraded in [false, true] {
+    // The saved settings of an install, and whether its listeners ask for a login once it has opened.
+    let installs: [(String, String?, Bool)] = [
+      ("a fresh install", nil, true),
+      ("an upgraded install", #"{"xrayTunEnabled":false}"#, false),
+      ("an install that turned the login off", #"{"inboundAuthEnabled":false,"tcpMaxConnections":"many"}"#, false),
+      ("an install whose choice is refused", #"{"inboundAuthEnabled":"on","socksPort":20891}"#, true),
+      ("an install whose settings are cut short", #"{"inboundAuthEnabled":fal"#, true),
+    ]
+    for (name, text, expected) in installs {
       let suite = "com.elarni.login-checks.\(UUID())"
       let defaults = UserDefaults(suiteName: suite)!
       defer { defaults.removePersistentDomain(forName: suite) }
       let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-login-control-\(UUID())")
       defer { try? FileManager.default.removeItem(at: directory) }
-      if upgraded {
-        defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false]), forKey: "ElarniTunnelSettingsV1")
-      }
+      if let text { defaults.set(Data(text.utf8), forKey: "ElarniTunnelSettingsV1") }
       let store = try SubscriptionStore(directory: directory,
         routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets)
       let (messenger, controller) = channel(defaults, store)
       defer { withExtendedLifetime(controller) {} }
       let settings = try await messenger.call("tunnelSettings")
       let required = settings["inboundAuthEnabled"] as? Bool == true && settings["inboundCredentialsConfigured"] as? Bool == true
-      guard required != upgraded else {
-        throw Failure(message: upgraded ? "an upgraded install's listeners changed" : "a fresh install's listeners take no login")
+      guard required == expected else {
+        throw Failure(message: "the listeners of \(name) \(expected ? "take no login" : "changed")")
       }
-      if !upgraded {
+      if expected {
         let login = try store.inboundCredentials(ref: try requiredRef(controller.settingsStore.current.inboundCredentialRef))
         guard [login["username"], login["password"]].allSatisfy({ $0?.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil }) else {
-          throw Failure(message: "a fresh install's generated login")
+          throw Failure(message: "the generated login of \(name)")
         }
       }
       // Settings shows the saved login so apps can be set up with it.
@@ -3065,7 +3090,7 @@ struct NativeControlChecks {
         throw Failure(message: "the app shows a login other than the saved one")
       }
     }
-    print("PASS a fresh install's listeners require a generated login; an upgraded install's stay as they were")
+    print("PASS listeners require a generated login on a fresh install and where that choice was refused; others stay as they were")
   }
 
   private static func requiredRef(_ value: String?) throws -> String {
