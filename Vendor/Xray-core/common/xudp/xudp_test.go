@@ -4,8 +4,10 @@ import (
 	"context"
 	"testing"
 
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/transport/pipe"
 	"lukechampine.com/blake3"
 )
 
@@ -30,5 +32,31 @@ func TestTheFlowsOfASourceHaveTheirOwnIDs(t *testing.T) {
 	}
 	if GetGlobalID(second) != GetGlobalID(session.ContextWithUDPFlow(ctx, 1)) {
 		t.Error("the id of a flow changes")
+	}
+}
+
+// A server takes no empty datagram and none that is too large. The next one opens the flow there instead, and goes
+// to its own peer.
+func TestTheFrameThatOpensAFlowNamesThePeerOfItsDatagram(t *testing.T) {
+	dropped, peer := net.UDPDestination(net.LocalHostIP, 1000), net.UDPDestination(net.ParseAddress("192.0.2.1"), 2000)
+	for name, size := range map[string]int{"empty": 0, "too large": buf.Size} {
+		t.Run(name, func(t *testing.T) {
+			frames, out := pipe.New(pipe.WithoutSizeLimit())
+			first, second := buf.New(), buf.FromBytes([]byte("payload"))
+			first.Extend(int32(size))
+			first.UDP, second.UDP = &dropped, &peer
+			if err := NewPacketWriter(out, dropped, [8]byte{1}).WriteMultiBuffer(buf.MultiBuffer{first, second}); err != nil {
+				t.Fatal(err)
+			}
+			mb, err := frames.ReadMultiBuffer()
+			if err != nil || len(mb) != 1 {
+				t.Fatalf("%d frames, %v", len(mb), err)
+			}
+			mb[0].Advance(7) // the lengths, New, its options and UDP
+			address, port, err := AddrParser.ReadAddressPort(nil, mb[0])
+			if err != nil || net.UDPDestination(address, port) != peer {
+				t.Errorf("the frame names %v:%v, %v", address, port, err)
+			}
+		})
 	}
 }
