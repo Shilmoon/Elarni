@@ -72,13 +72,20 @@ func GetGlobalID(ctx context.Context) (globalID [8]byte) {
 		h := blake3.New(8, ensureBaseKey())
 		h.Write([]byte(inbound.Source.String()))
 		// Elarni: of two flows with one id the server ends the first, so each flow of a source has its own.
-		flow := session.UDPFlowFromContext(ctx)
-		if flow != 0 {
-			h.Write(binary.BigEndian.AppendUint64(nil, flow))
+		number := uint64(0)
+		if flow := session.UDPFlowFromContext(ctx); flow != nil {
+			number = flow.Number
+			if outbounds := session.OutboundsFromContext(ctx); len(outbounds) > 0 {
+				target := outbounds[len(outbounds)-1].Target
+				flow.Target.Store(&target)
+			}
+		}
+		if number != 0 {
+			h.Write(binary.BigEndian.AppendUint64(nil, number))
 		}
 		copy(globalID[:], h.Sum(nil))
 		if Show.Load() {
-			errors.LogInfo(ctx, fmt.Sprintf("XUDP inbound.Source.String(): %v\tflow: %v\tglobalID: %v\n", inbound.Source.String(), flow, globalID))
+			errors.LogInfo(ctx, fmt.Sprintf("XUDP inbound.Source.String(): %v\tflow: %v\tglobalID: %v\n", inbound.Source.String(), number, globalID))
 		}
 	}
 	return

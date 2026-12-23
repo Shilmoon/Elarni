@@ -93,7 +93,7 @@ func eachIDCore(t *testing.T, test func(t *testing.T, cores *idCores)) {
 func newIDCores(t *testing.T, protocol, server, client string, mux, bridge bool) *idCores {
 	t.Helper()
 	serverPort := lowPort(t)
-	startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"dns":{"hosts":{"first.test":"127.0.0.1","second.test":"127.0.0.1","third.test":"127.0.0.1"}},
+	startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"dns":{"hosts":{"first.test":"127.0.0.1","second.test":"127.0.0.1","third.test":"127.0.0.1","far.test":"127.0.0.2"}},
 		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"%s",%s}],
 		"outbounds":[{"protocol":"freedom","settings":{"domainStrategy":"UseIP","finalRules":[{"action":"allow"}]}}]}`,
 		serverPort, protocol, server))
@@ -103,7 +103,7 @@ func newIDCores(t *testing.T, protocol, server, client string, mux, bridge bool)
 	cores := &idCores{mux: mux, bridge: bridge, socks: fmt.Sprintf("127.0.0.1:%d", socksPort)}
 	relay := cores.relay(t, fmt.Sprintf("127.0.0.1:%d", serverPort))
 	instance := startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"fakedns":[{"ipPool":"198.18.0.0/15","poolSize":65535}],
-		"dns":{"hosts":{"first.test":"#3","second.test":"#3","third.test":"127.0.0.1"}},
+		"dns":{"hosts":{"first.test":"#3","second.test":"#3","third.test":"127.0.0.1","far.test":"127.0.0.2"}},
 		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks","settings":{"udp":true,"udpSocketFlows":%t},
 			"sniffing":{"enabled":true,"destOverride":["fakedns","http","tls","quic"],"routeOnly":true}}],
 		"outbounds":[{"protocol":"%s",%s,"mux":{"enabled":%t}}]}`,
@@ -415,6 +415,69 @@ func TestAPeerOfALostFlowIsNotTakenForTheNewOne(t *testing.T) {
 				first.reach(t, app, first.hear(t, app))
 				first.reach(t, app, old)
 			})
+		})
+	}
+}
+
+// Two names on two hosts, as of a STUN and a TURN server, share the flow that is lost: the second goes to the server by
+// the address that the client looked up, and the server says no name with its answers. Both share the next flow again.
+func TestTwoNamesOfALostFlowKeepTheirAnswers(t *testing.T) {
+	eachIDCore(t, func(t *testing.T, cores *idCores) {
+		if cores.mux {
+			t.Skip("the first frame of a Mux flow whose address the core replaced carries no datagram, and so no id")
+		} else if !cores.bridge {
+			t.Skip("an outbound that fails does not end the association's link when the core replaced its address")
+		}
+		first := quietPeerAt(t, "127.0.0.1:0")
+		second := quietPeerAt(t, fmt.Sprintf("127.0.0.2:%d", first.at.Port))
+		first.at, second.at = cores.fake("third.test", first.at.Port), cores.fake("far.test", second.at.Port)
+		app := associate(t, cores.socks)
+		at := first.hear(t, app)
+		ask := func(peer *quietPeer) {
+			t.Helper()
+			if now := peer.hear(t, app); now.(*stdnet.UDPAddr).Port != at.(*stdnet.UDPAddr).Port {
+				t.Fatalf("the socket was at %v and is at %v", at, now)
+			}
+			peer.reach(t, app, at) // a flow takes a second name once the first has answered
+		}
+		ask(first)
+		ask(second)
+		for _, peers := range [][2]*quietPeer{{first, second}, {second, first}} {
+			cores.cut()
+			if now := peers[0].hear(t, app); now.(*stdnet.UDPAddr).Port != at.(*stdnet.UDPAddr).Port {
+				t.Fatalf("the socket was at %v and is at %v", at, now)
+			}
+			peers[1].reach(t, app, at)
+			ask(peers[0])
+			ask(peers[1])
+		}
+	})
+}
+
+// A SOCKS server gets no ids: the app sent to an address in a flow that is over, and what comes from there now is the
+// answer of the name it sent to since.
+func TestAnAddressOfAnEndedFlowIsTheNamesBehindASOCKSOutbound(t *testing.T) {
+	for _, bridge := range []bool{false, true} {
+		t.Run(fmt.Sprintf("packet bridge %t", bridge), func(t *testing.T) {
+			address := net.UDPDestination(net.ParseAddress("192.0.2.1"), 3478)
+			proxy, ended := startRealIPReportingProxy(t, address.Address.IP(), nil)
+			socksPort := lowPort(t)
+			instance := startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"fakedns":[{"ipPool":"198.18.0.0/15","poolSize":65535}],
+				"policy":{"levels":{"0":{"connIdle":1}}},
+				"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks","settings":{"udp":true,"udpSocketFlows":%t,"userLevel":1},
+					"sniffing":{"enabled":true,"destOverride":["fakedns"],"routeOnly":true}}],
+				"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":%d}]}}]}`, socksPort, bridge, proxy))
+			cores := &idCores{engine: instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)}
+			app := associate(t, fmt.Sprintf("127.0.0.1:%d", socksPort))
+			for i, peer := range []net.Destination{address, cores.fake("first.test", address.Port)} {
+				if i > 0 {
+					<-ended
+				}
+				app.send(t, peer, "binding request")
+				if from, _ := app.receive(t); from != peer {
+					t.Errorf("the answer to a datagram for %v reached the app from %v", peer, from)
+				}
+			}
 		})
 	}
 }

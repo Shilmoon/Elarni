@@ -747,7 +747,7 @@ func (u *udpConnectionHandler) startSocketFlowLocked(key udpFlowKey, src, dst ne
 		return
 	}
 	if u.numbers != nil {
-		conn.number, conn.earlier = u.numbers.Take(dst)
+		conn.id = u.numbers.Take(dst)
 	}
 	go u.handleConnection(conn, dst)
 }

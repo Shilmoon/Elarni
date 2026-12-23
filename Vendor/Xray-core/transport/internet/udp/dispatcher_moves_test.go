@@ -406,7 +406,7 @@ func (p *policyPeer) Dispatch(ctx context.Context, dest net.Destination) (*trans
 		first:    dest,
 		decision: dec,
 		route:    routing_session.FlowRouteFromContext(ctx),
-		number:   session.UDPFlowFromContext(ctx),
+		number:   session.UDPFlowFromContext(ctx).Number,
 		end:      func() { downWriter.Close() },
 	}
 	p.links = append(p.links, pl)
@@ -889,8 +889,8 @@ func TestTheLinksOfAnAssociationHaveTheirOwnNumbers(t *testing.T) {
 	}
 	reopened.note(other)
 	d.Unlock()
-	if reopened.number != second.number {
-		t.Errorf("the second link's peer came back as %d while its link closed, it was %d", reopened.number, second.number)
+	if reopened.id.Number != second.number {
+		t.Errorf("the second link's peer came back as %d while its link closed, it was %d", reopened.id.Number, second.number)
 	}
 	if index := <-pp.ended; index != ask(other).index-1 {
 		t.Fatalf("link %d ended", index)
@@ -911,45 +911,75 @@ func TestTheLinksOfAnAssociationHaveTheirOwnNumbers(t *testing.T) {
 	}
 }
 
+// linkTo is the association's next link, after the ones before it have ended. The server calls its first peer called;
+// nil when the outbound sends no id.
+func linkTo(t *testing.T, d *Dispatcher, peer net.Destination, called *net.Destination) *connEntry {
+	t.Helper()
+	link := &connEntry{first: peer, firstFake: called != nil && called.Address != peer.Address}
+	if link.id = d.numbers.Take(peer); link.id.Number != 0 {
+		t.Fatalf("the only link has the number %d", link.id.Number)
+	}
+	link.id.Target.Store(called)
+	link.note(peer)
+	return link
+}
+
+func expectSender(t *testing.T, d *Dispatcher, link *connEntry, from, sender net.Destination) {
+	t.Helper()
+	if got := d.replySource(link, link.first, from); got != sender {
+		t.Errorf("the app gets an answer of %v from %v, want %v", from, got, sender)
+	}
+}
+
 // The server gives a link the socket it kept of the ended ones that had its number, whose peers send to it still.
 func TestAnswersToAnEarlierLinkKeepTheirSender(t *testing.T) {
 	at := func(address string, port net.Port) net.Destination {
 		return net.UDPDestination(net.ParseAddress(address), port)
 	}
-	first, literal, second := at("198.18.0.1", 1000), at("192.0.2.1", 1000), at("198.18.0.2", 1000)
-	d := &Dispatcher{fakeDomainFn: func(_ context.Context, address net.Address) (string, bool) {
-		switch address {
-		case first.Address:
-			return "first.test", true
-		case second.Address:
-			return "second.test", true
-		}
-		return "", false
-	}}
-	var link *connEntry
-	for _, peer := range []net.Destination{first, literal, second} {
-		if link != nil {
-			d.forget(link)
-		}
-		link = &connEntry{first: peer, firstFake: peer != literal}
-		if link.number, link.earlier = d.numbers.Take(peer); link.number != 0 {
-			t.Fatalf("the only link has the number %d", link.number)
-		}
-		link.note(peer)
+	first, relay, second := at("198.18.0.1", 1000), at("198.18.0.2", 1000), at("198.18.0.3", 1000)
+	firstName, secondName := at("first.test", 1000), at("second.test", 1000)
+	literal, relayAt := at("192.0.2.1", 1000), at("192.0.2.3", 1000)
+	d := new(Dispatcher)
+
+	link := linkTo(t, d, first, &firstName)
+	link.note(relay) // a later peer goes to the server by the address that this core looked up
+	link.fake = map[udpPeer]net.Address{{relayAt.Address, relayAt.Port}: relay.Address}
+	d.forget(link)
+	d.forget(linkTo(t, d, literal, &literal))
+
+	link = linkTo(t, d, second, &secondName)
+	for range 2 {
+		expectSender(t, d, link, firstName, first)
+		expectSender(t, d, link, literal, literal)
+		expectSender(t, d, link, relayAt, relay)
+		// the first to answer from an address the app does not know
+		expectSender(t, d, link, at("192.0.2.2", 1000), second)
 	}
-	for _, answer := range []struct{ from, sender net.Destination }{
-		// The server names the first peer of the session that opened the socket; the others have their addresses.
-		{at("first.test", 1000), first},
-		{literal, literal},
-		{at("192.0.2.2", 1000), second}, // the first to answer from an address the app does not know
-		{literal, literal},
-		// not a peer that the app has sent to
-		{at("first.test", 2000), at("first.test", 2000)},
-		{at("unknown.test", 1000), at("unknown.test", 1000)},
-	} {
-		if sender := d.replySource(context.Background(), link, second, answer.from); sender != answer.sender {
-			t.Errorf("the app gets an answer of %v from %v, want %v", answer.from, sender, answer.sender)
-		}
+	// not a peer that the app has sent to
+	for _, stranger := range []net.Destination{at("first.test", 2000), at("unknown.test", 1000)} {
+		expectSender(t, d, link, stranger, stranger)
+	}
+	d.forget(link)
+
+	// The later peer comes back first: its answer is the link's own now, which can take others from then on.
+	relayName := at("relay.test", 1000)
+	link = linkTo(t, d, relay, &relayName)
+	expectSender(t, d, link, relayAt, relay)
+	if link.remoteFirst != relayAt.Address {
+		t.Errorf("the link's first peer is at %v, want %v", link.remoteFirst, relayAt.Address)
+	}
+}
+
+// Without an id at the server a link gets the answers of its own peers alone.
+func TestALinkWithoutAnIDHasNoEarlierPeers(t *testing.T) {
+	peer := net.UDPDestination(net.ParseAddress("192.0.2.1"), 1000)
+	named, name := net.UDPDestination(net.ParseAddress("198.18.0.1"), 1000), net.UDPDestination(net.DomainAddress("first.test"), 1000)
+	for _, ids := range [][2]*net.Destination{{nil, nil}, {nil, &name}, {&peer, nil}} {
+		d := new(Dispatcher)
+		d.forget(linkTo(t, d, peer, ids[0]))
+		link := linkTo(t, d, named, ids[1])
+		link.firstFake = true
+		expectSender(t, d, link, peer, named)
 	}
 }
 

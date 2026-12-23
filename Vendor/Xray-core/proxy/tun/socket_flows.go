@@ -85,9 +85,7 @@ func (f *SocketFlows) Open(ctx context.Context, source net.Destination,
 		if flow.route != nil {
 			flowCtx = routing_session.ContextWithFlowRoute(flowCtx, flow.route)
 		}
-		if flow.number != 0 {
-			flowCtx = session.ContextWithUDPFlow(flowCtx, flow.number)
-		}
+		flowCtx = session.ContextWithUDPFlow(flowCtx, &flow.id.UDPFlow)
 		serve(flowCtx, destination, &transport.Link{
 			// the dispatcher's sniffing reads with a timeout
 			Reader: &buf.TimeoutWrapperReader{Reader: buf.NewReader(conn)},
@@ -104,12 +102,6 @@ func (f *SocketFlows) Open(ctx context.Context, source net.Destination,
 	udp.fake = func(address net.Address) bool { return fakeDNSAddress(f.fakeDNS.Load(), address) }
 	udp.real = func(ctx context.Context, fake net.Address) (net.Address, error) {
 		return fakeDNSRealAddress(ctx, f.fakeDNS.Load(), fake)
-	}
-	udp.nameOf = func(address net.Address) string {
-		if engine := f.fakeDNS.Load(); engine != nil {
-			return (*engine).GetDomainFromFakeDNS(address)
-		}
-		return ""
 	}
 	udp.realDomain = domainRealAddress
 	udp.alike = func(ctx context.Context, route *routing_session.FlowRoute, dst net.Destination) bool {

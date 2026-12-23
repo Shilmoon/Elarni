@@ -56,10 +56,8 @@ type connEntry struct {
 	lastUsed    atomic.Int64
 	ended       bool
 	former      *connEntry
-	// Elarni: tells the link from the association's others at the server, which may give it the socket and so the
-	// answers of the earlier links that had the number.
-	number  uint64
-	earlier xudp.EarlierFlows
+	// Elarni: tells the link from the association's others at the server.
+	id *xudp.Flow
 }
 
 func (c *connEntry) touch() { c.lastUsed.Store(time.Now().UnixNano()) }
@@ -177,8 +175,8 @@ func (v *Dispatcher) open(ctx context.Context, dest net.Destination, firstFake b
 	// The link that had dest can have closed since the caller looked: its number is free now.
 	entry := &connEntry{first: dest, firstFake: firstFake, former: v.kept(former)}
 	entry.touch()
-	entry.number, entry.earlier = v.numbers.Take(dest)
-	ctx = session.ContextWithUDPFlow(isolateLinkContext(ctx), entry.number)
+	entry.id = v.numbers.Take(dest)
+	ctx = session.ContextWithUDPFlow(isolateLinkContext(ctx), &entry.id.UDPFlow)
 	if v.rules != nil {
 		// Read before the link is routed: a route change in between keeps the link conservative.
 		entry.move = v.routeGeneration()
@@ -193,7 +191,7 @@ func (v *Dispatcher) open(ctx context.Context, dest net.Destination, firstFake b
 		if entry.route != nil {
 			entry.route.End()
 		}
-		v.numbers.End(entry.number, dest, func(peer net.Destination) bool { return peer == dest })
+		v.numbers.End(entry.id, dest, func(peer net.Destination) (net.Destination, bool) { return peer, peer == dest })
 		return nil, errors.New("failed to dispatch request to ", dest).Base(err)
 	}
 	entry.link, entry.cancel = link, cancel
@@ -219,18 +217,13 @@ func (v *Dispatcher) linkFinished(ended *connEntry) {
 	}
 }
 
-func (v *Dispatcher) replySource(ctx context.Context, conn *connEntry, dest, peer net.Destination) net.Destination {
+func (v *Dispatcher) replySource(conn *connEntry, dest, peer net.Destination) net.Destination {
 	if peer.Address == nil {
 		return peer
 	}
 	if peer.Address.Family().IsDomain() {
-		if first, ok := conn.earlier.Named(peer.Port, func(address net.Address) bool {
-			name, _ := v.lookupFakeDNS(ctx, address)
-			return name == peer.Address.Domain()
-		}); ok {
-			return first
-		}
-		return peer
+		sender, _ := conn.id.Sender(peer)
+		return sender
 	}
 	var first net.Address
 	if conn.route != nil {
@@ -256,12 +249,20 @@ func (v *Dispatcher) replySource(ctx context.Context, conn *connEntry, dest, pee
 			v.RUnlock()
 			return peer
 		}
-		if conn.has(peer) || (remoteFirst && conn.earlier.Had(peer)) {
+		if conn.has(peer) {
 			v.RUnlock()
 			return peer
 		}
 	}
 	if remoteFirst {
+		atPort := peer.Port == dest.Port || conn.has(net.UDPDestination(dest.Address, peer.Port))
+		if atPort && peer.Address != conn.remoteFirst {
+			// not the first destination's if it is from another peer of an ended link
+			if sent, ok := conn.id.Sender(peer); ok && sent.Address != dest.Address {
+				v.RUnlock()
+				return sent
+			}
+		}
 		if peer.Port == dest.Port {
 			if conn.remoteFirst != nil {
 				match := peer.Address == conn.remoteFirst
@@ -407,7 +408,7 @@ func handleInput(ctx context.Context, v *Dispatcher, conn *connEntry, dest net.D
 		for _, b := range mb {
 			src := dest
 			if b.UDP != nil {
-				src = v.replySource(ctx, conn, dest, *b.UDP)
+				src = v.replySource(conn, dest, *b.UDP)
 				if src != *b.UDP {
 					b.UDP = &src
 				}

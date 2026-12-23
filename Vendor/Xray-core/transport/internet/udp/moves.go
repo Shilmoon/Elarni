@@ -346,10 +346,13 @@ func linkCompatibleWithPeer(link *connEntry, peer net.Destination) bool {
 // them where they know the association: a closed link gives its outbound nothing more to send. Under the
 // dispatcher's lock.
 func (v *Dispatcher) forget(link *connEntry) {
-	if peers := link.peers; peers != nil {
-		v.numbers.End(link.number, link.first, func(peer net.Destination) bool {
+	if peers, fake := link.peers, link.fake; peers != nil {
+		v.numbers.End(link.id, link.first, func(peer net.Destination) (net.Destination, bool) {
+			if sent, looked := fake[udpPeer{peer.Address, peer.Port}]; looked {
+				peer.Address = sent
+			}
 			_, had := peers[peer]
-			return had
+			return peer, had
 		})
 	}
 	link.peers = nil
