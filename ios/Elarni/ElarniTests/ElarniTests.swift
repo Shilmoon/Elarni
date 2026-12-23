@@ -10178,13 +10178,13 @@ final class ElarniTests: XCTestCase {
       let blockNextRetry = PR30AsyncGate()
 
       let retryCoord = EndpointRetryCoordinator(backoffSeconds: [0.002, 0.002]) { _ in
-        let hold = state.lock.withLock { state.stopCalls > 0 }
-        if hold { await blockNextRetry.wait() }
         try await Task.sleep(for: .milliseconds(2))
       }
       let mockCore = PR30MockXrayCore(
         onPrepare: {
           let call = state.lock.withLock { state.prepareCalls += 1; return state.prepareCalls }
+          // The move wakes the retry on B at once, without its delay. Hold it: what it applies is not stale.
+          if call >= 3 { await blockNextRetry.wait() }
           return call == 1 ? oldPrepared : candidateOnA
         },
         onStart: { prepared in
