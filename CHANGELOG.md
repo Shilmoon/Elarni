@@ -123,6 +123,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   next one reaches the port the app sent it to. It went to the port of the dropped one.
 - Linux, Android: two apps that send UDP through Elarni's local SOCKS proxy could now and then get the same port of it, and
   one of them lost its datagrams. Each has a port of its own now.
+- iPhone: Disconnect ends the VPN also when Elarni cannot save its own record of the recovery attempts, as on a full
+  disk; before, it showed an error and the VPN stayed on. A recovery retry goes on then, too, and Connection recovery no
+  longer jumps back to its old setting.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - iPhone, iPad, Mac: a UDP connection of the core, as of a call, a game or a QUIC server, now and then got no answers at all,
   because the system gave it a port that another app already used.
