@@ -136,7 +136,8 @@ class Target(http.server.BaseHTTPRequestHandler):
         pass
 
 
-with tempfile.TemporaryDirectory(prefix='elarni diagnostics ') as temporary:
+# A virus scanner may still hold a file for a moment; one that stays behind in Temp must not fail the check.
+with tempfile.TemporaryDirectory(prefix='elarni diagnostics ', ignore_cleanup_errors=True) as temporary:
     root = Path(temporary)
     core = root / 'elarni-core.exe'
     shutil.copy2(args.core, core)

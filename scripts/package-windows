@@ -65,7 +65,8 @@ def main():
         parser.error('Diagnostic build detected (' + ', '.join(markers) + '); package it with --unsigned --diagnostics')
     prepare_output(args.output)
     name = 'Elarni-' + version().replace('+', '-') + '-windows-x64' + ('-DIAGNOSTICS' if args.diagnostics else '') + ('-UNSIGNED' if args.unsigned else '')
-    with tempfile.TemporaryDirectory(prefix='elarni-package-') as temporary:
+    # A virus scanner may still hold a file for a moment; one that stays behind in Temp must not fail the package.
+    with tempfile.TemporaryDirectory(prefix='elarni-package-', ignore_cleanup_errors=True) as temporary:
         staged = Path(temporary) / name
         shutil.copytree(args.bundle, staged)
         if not args.unsigned:
