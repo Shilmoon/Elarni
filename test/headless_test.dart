@@ -630,11 +630,14 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
     addTearDown(() => temporary.delete(recursive: true));
     final path = '${temporary.path}/private/control';
     final process = await Process.start(
-      '/bin/sh',
+      // A shell cannot take back a hang-up that this test's own runner ignores.
+      'python3',
       [
         '-c',
-        '${ignored ? "trap '' HUP; " : ''}exec "\$@"',
-        'sh',
+        'import os, signal, sys\n'
+            'signal.signal(signal.SIGHUP, getattr(signal, sys.argv[1]))\n'
+            'os.execv(sys.argv[2], sys.argv[2:])',
+        ignored ? 'SIG_IGN' : 'SIG_DFL',
         dartExecutable(),
         'test/support/headless_daemon.dart',
         path,
