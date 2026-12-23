@@ -2,15 +2,18 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
+import 'package:elarni/elarni_app.dart';
 import 'package:elarni/headless.dart';
 import 'package:elarni/system_proxy.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:elarni/wifi_network.dart';
 
+import 'elarni_app_test.dart' show openNetworkRoutes, reveal;
 import 'support/live_domain.dart';
 import 'support/subscription_domain.dart';
 
@@ -3565,6 +3568,10 @@ void main() {
       setUp(() async {
         saved = Completer<void>();
         group = await connected(third: true, setup: failover(() => false));
+        // Before the controller's dispose, which waits for the save.
+        addTearDown(() {
+          if (!saved.isCompleted) saved.complete();
+        });
         final entered = Completer<void>();
         group.saving = () async {
           if (entered.isCompleted) return;
@@ -3691,6 +3698,100 @@ void main() {
           expect(group.started, hasLength(1));
           expect(group.switches, isEmpty);
         });
+
+      test('changes are refused as busy while a quit asks, and wait again after it', () async {
+        final waiting = [
+          change('selectNode', {'id': 'node-c'}),
+          change('renameNode', {'nodeId': 'node-b', 'name': 'Renamed'}),
+          change(
+            'configureAutomation',
+            catalogMap(group.committed['automation']! as Map),
+          ),
+        ];
+        await Future<void>.delayed(Duration.zero);
+        group.proxy.quitAsks(true);
+        expect(await Future.wait(waiting), everyElement('busy'));
+        expect(
+          await change('renameNode', {'nodeId': 'node-b', 'name': 'Renamed'}),
+          'busy',
+        );
+        // The quit was refused.
+        group.proxy.quitAsks(false);
+        final after = change('renameNode', {'nodeId': 'node-b', 'name': 'Kept'});
+        await Future<void>.delayed(Duration.zero);
+        saved.complete();
+        expect(await after, 'done');
+        expect(servers()['node-b']!['manualName'], 'Kept');
+        expect(group.committed['selectedNodeId'], 'node-b');
+      }, timeout: const Timeout(Duration(seconds: 10)));
+
+      testWidgets('the window answers a quit at once while its save waits', (
+        tester,
+      ) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 1100));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final gate = QuitGate(onAsking: group.proxy.quitAsks);
+        await tester.pumpWidget(
+          ElarniApp(
+            // Without the pings the window starts, whose timers outlast it.
+            tunnelControl: NativeTunnelControl(
+              invoke: (method, arguments) async => method == 'pingNode'
+                  ? throw PlatformException(code: 'ping_failed')
+                  : await group.proxy.request(method, arguments ?? {}),
+              macOS: false,
+            ),
+            windows: true,
+            quitGate: gate,
+          ),
+        );
+        // The controller works in real time, the window in the test's.
+        Future<bool> until(bool Function() done, {int tries = 100}) async {
+          for (var i = 0; i < tries && !done(); i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 10)),
+            );
+            await tester.pump(const Duration(milliseconds: 10));
+          }
+          return done();
+        }
+
+        final before = settings().includeAllNetworks;
+        await until(() => false);
+        await openNetworkRoutes(tester);
+        await reveal(tester, find.text('Include all networks'));
+        await tester.tap(find.text('Include all networks'));
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('per-app-save')));
+        // The save now waits for the work.
+        await until(() => false, tries: 20);
+
+        bool? answer;
+        try {
+          unawaited(gate.allows().then((value) => answer = value));
+          expect(await until(() => answer != null), isTrue);
+          // Refused, as a save refused before the quit asks.
+          expect(answer, isFalse);
+          expect(find.textContaining('Another operation'), findsOneWidget);
+
+          // The next quit asks about the switch; its Save does not wait either.
+          answer = null;
+          unawaited(gate.allows().then((value) => answer = value));
+          expect(
+            await until(() => find.text('Save changes?').evaluate().isNotEmpty),
+            isTrue,
+          );
+          await tester.tap(find.byKey(const Key('per-app-leave-save')));
+          expect(await until(() => answer != null), isTrue);
+          expect(answer, isFalse);
+          expect(saved.isCompleted, isFalse);
+          expect(settings().includeAllNetworks, before);
+        } finally {
+          // A save that still waits ends only while the window is pumped.
+          saved.complete();
+          await until(() => answer != null);
+          await tester.pumpWidget(const SizedBox());
+        }
+      });
 
       test('a quit ends the wait of a pick', () async {
         String? ended;

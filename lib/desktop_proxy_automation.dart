@@ -16,16 +16,19 @@ extension _ProxyAutomation on DesktopProxy {
       : null;
 
   // A save can follow the work at once, and a change that waited longer goes
-  // first. So does a Disconnect: the change after it is only saved.
+  // first. So does a Disconnect: the change after it is only saved. A quit ends
+  // the wait, and the change finds the work still there.
   Future<void> _turn() async {
-    while (true) {
+    while (!_quitAsked.isCompleted) {
+      final Future<void> work;
       if (_disconnecting case final stop?) {
-        await stop.then((_) {}, onError: (Object _) {});
+        work = stop.then((_) {}, onError: (Object _) {});
       } else if (_operation case final operation?) {
-        await operation.future;
+        work = operation.future;
       } else {
         return;
       }
+      await Future.any([work, _quitAsked.future]);
     }
   }
 
