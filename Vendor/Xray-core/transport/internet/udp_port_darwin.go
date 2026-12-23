@@ -2,6 +2,8 @@ package internet
 
 import (
 	"context"
+	goerrors "errors"
+	"syscall"
 
 	"github.com/xtls/xray-core/common/net"
 )
@@ -17,10 +19,11 @@ func listenAnyUDPPort(ctx context.Context, lc *net.ListenConfig, address *net.UD
 			picked := &net.UDPAddr{IP: address.IP, Port: holder.LocalAddr().(*net.UDPAddr).Port}
 			conn, err := lc.ListenPacket(ctx, "udp", picked.String())
 			holder.Close()
-			if err == nil {
-				return conn, nil
+			// Without IPv6 this socket is an IPv4 one too and cannot share the holder's port; and the holder
+			// can have had the last descriptor. Any other failure is the dial's own.
+			if !goerrors.Is(err, syscall.EADDRINUSE) && !goerrors.Is(err, syscall.EMFILE) && !goerrors.Is(err, syscall.ENFILE) {
+				return conn, err
 			}
-			// Without IPv6 this socket is an IPv4 one too and cannot share the holder's port.
 		}
 	}
 	return lc.ListenPacket(ctx, "udp", address.String())
