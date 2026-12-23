@@ -4308,7 +4308,10 @@ final class ElarniTests: XCTestCase {
       late.add(alert, withCompletionHandler: nil) // the tunnel before
       IOSNotifications.setCategories([]) // holds the app's queue
       tunnel.session.failStart = attempt != "up"
-      tunnel.session.onStart = attempt.contains("turn") ? { late.release(); while !late.asked.contains(cleared[1]) { usleep(1_000) } } : nil
+      tunnel.session.onStart = attempt.contains("turn") ? {
+        let turn = DispatchSemaphore(value: 0)
+        late.release(); IOSNotifications.afterAnswers(within: 10) { turn.signal() }; turn.wait()
+      } : nil
       await model.connect()
       XCTAssertEqual(model.vpn.connected, attempt == "up")
       if attempt.contains("recovery") {
