@@ -5187,8 +5187,6 @@ struct EndpointHosts<'a> {
     found: BTreeMap<Option<usize>, FoundHosts>,
     /// The own answers of a server, by their key in the config and its tag.
     own: BTreeMap<(&'static str, String), BTreeMap<String, &'a Value>>,
-    /// What was found for a server's tag and host.
-    known: BTreeMap<(String, String), (Vec<String>, Option<usize>)>,
 }
 
 /// Hosts by name, their names as the core reads them, and the place of their section.
@@ -5205,22 +5203,11 @@ impl<'a> EndpointHosts<'a> {
             sections: Vec::new(),
             found: BTreeMap::new(),
             own: BTreeMap::new(),
-            known: BTreeMap::new(),
         }
     }
 
     /// The addresses the hosts give the `host` of the server `tag`, and their place in `sections`.
     fn of(&mut self, tag: &str, host: &str) -> (Vec<String>, Option<usize>) {
-        let asked = (tag.to_owned(), host.to_owned());
-        if let Some(known) = self.known.get(&asked) {
-            return known.clone();
-        }
-        let found = self.find(tag, host);
-        self.known.insert(asked, found.clone());
-        found
-    }
-
-    fn find(&mut self, tag: &str, host: &str) -> (Vec<String>, Option<usize>) {
         let config = self.config;
         let sets = json_array(&config[crate::rule_sets::RULE_SETS_KEY]["sets"]);
         let set = sets.iter().position(|set| {
