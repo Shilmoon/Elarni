@@ -409,7 +409,7 @@ final class ElarniUITests: XCTestCase {
     XCTAssertTrue(create.waitForNonExistence(timeout: 10), "the new profile did not replace New profile")
     // The choice now offers it and still says the subscription uses none.
     let choice = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Routing profile'")).firstMatch
-    XCTAssertTrue(choice.isEnabled)
+    waitUntilEnabled(choice)
     XCTAssertTrue(choice.label.contains("App default"), choice.label)
   }
 
@@ -555,7 +555,7 @@ final class ElarniUITests: XCTestCase {
     XCTAssertTrue(picker.label.contains("Path rules"), picker.label)
     let viewing = element("routing.viewing")
     XCTAssertTrue(viewing.waitForExistence(timeout: 5), "the strip does not say the subscription runs another profile")
-    app.buttons["routing.use"].tap()
+    tapWhenEnabled(app.buttons["routing.use"])
     XCTAssertTrue(viewing.waitForNonExistence(timeout: 10))
     // The bar's icons draw in Import's color, not the accent.
     let refresh = app.buttons["routing.refresh"]
@@ -688,7 +688,7 @@ final class ElarniUITests: XCTestCase {
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
     importClipboard(app, text: Self.pathProfile, importLabel: importLabel)
     XCTAssertTrue(app.buttons["routing.use"].waitForExistence(timeout: 15))
-    app.buttons["routing.use"].tap()
+    tapWhenEnabled(app.buttons["routing.use"])
     XCTAssertTrue(element("routing.chip.domain:ru").waitForExistence(timeout: 10))
 
     // The Rules card opens the editor on its Rules tab.
@@ -808,7 +808,7 @@ final class ElarniUITests: XCTestCase {
   private func routingAction(_ app: XCUIApplication, _ action: String) {
     let menu = app.buttons["routing.actions"]
     XCTAssertTrue(menu.waitForExistence(timeout: 10))
-    menu.tap()
+    tapWhenEnabled(menu)
     XCTAssertTrue(app.buttons[action].waitForExistence(timeout: 5), action)
     app.buttons[action].tap()
   }
@@ -1162,7 +1162,7 @@ final class ElarniSettingsUITests: XCTestCase {
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
     importClipboard(app, text: #"{"Name":"Direct rules","DirectSites":["domain:example.com"],"RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#)
     XCTAssertTrue(app.buttons["routing.use"].waitForExistence(timeout: 15))
-    app.buttons["routing.use"].tap()
+    tapWhenEnabled(app.buttons["routing.use"])
     XCTAssertTrue(element("routing.viewing").waitForNonExistence(timeout: 10))
     XCTAssertFalse(element("routing.strictWarning").exists)
     app.tabBars.buttons["Settings"].tap()
@@ -1179,7 +1179,7 @@ final class ElarniSettingsUITests: XCTestCase {
     let home = element("home.strictDirectWarning")
     XCTAssertTrue(home.waitForExistence(timeout: 10))
     let image = XCTAttachment(screenshot: app.screenshot()); image.name = "Home - Strict with Direct"; image.lifetime = .keepAlways; add(image)
-    app.buttons["home.switchToStandard"].tap()
+    tapWhenEnabled(app.buttons["home.switchToStandard"])
     XCTAssertTrue(home.waitForNonExistence(timeout: 10))
     app.tabBars.buttons["Routing"].tap()
     XCTAssertTrue(element("routing.strictWarning").waitForNonExistence(timeout: 10))
@@ -1201,7 +1201,7 @@ final class ElarniSettingsUITests: XCTestCase {
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
     importClipboard(app, text: #"{"Name":"Direct rules","DirectSites":["domain:example.com"],"RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#)
     XCTAssertTrue(app.buttons["routing.use"].waitForExistence(timeout: 15))
-    app.buttons["routing.use"].tap()
+    tapWhenEnabled(app.buttons["routing.use"])
     XCTAssertTrue(element("routing.chip.domain:example.com").waitForExistence(timeout: 10))
 
     // Enable Standard kill switch in Settings › Apps & routes -> Routing shows Standard Direct warning.
@@ -1496,6 +1496,19 @@ final class ElarniSettingsUITests: XCTestCase {
 
 // Helpers both UI test classes use.
 private extension XCTestCase {
+  /// For a control that is off while the app works: what a command changed is on the screen before the command ends.
+  @MainActor
+  func waitUntilEnabled(_ control: XCUIElement) {
+    wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: control)], timeout: 10)
+  }
+
+  /// A tap on a control that is still off does nothing.
+  @MainActor
+  func tapWhenEnabled(_ control: XCUIElement) {
+    waitUntilEnabled(control)
+    control.tap()
+  }
+
   @MainActor
   func settingsCategory(_ app: XCUIApplication, _ category: String) {
     if !app.navigationBars["Settings"].exists {
@@ -1544,7 +1557,7 @@ private extension XCTestCase {
     }
     defer { removeUIInterruptionMonitor(monitor) }
     UIPasteboard.general.string = text
-    app.buttons["import"].tap()
+    tapWhenEnabled(app.buttons["import"])
     // Empty Home also shows "Paste from clipboard" in GettingStarted; match the menu item so the query is unique.
     let item = app.buttons.matching(NSPredicate(format: "identifier == 'doc.on.clipboard' AND label == %@", importLabel)).firstMatch
     XCTAssertTrue(item.waitForExistence(timeout: 5))
