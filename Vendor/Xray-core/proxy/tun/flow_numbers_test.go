@@ -2,7 +2,6 @@ package tun
 
 import (
 	"context"
-	"slices"
 	"testing"
 	"time"
 
@@ -84,9 +83,12 @@ func (s *numberedSocket) lose(flows ...*numberedFlow) {
 		<-flow.over
 		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
 			s.udp.RLock()
-			ended := slices.ContainsFunc(s.udp.numbers.ended, func(e endedFlow) bool { return e.number == flow.number })
+			open := false
+			for conn := s.udp.udpConns[udpFlowKey{src: s.source}]; conn != nil; conn = conn.former.Load() {
+				open = open || conn.number == flow.number
+			}
 			s.udp.RUnlock()
-			if ended {
+			if !open {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -138,22 +140,40 @@ func TestAFlowTakesTheNumberOfTheOneItsPeerWasIn(t *testing.T) {
 	}
 	s.lose(back)
 
-	// v4 is in no ended flow since more started the first one again: nothing tells whose number it could have.
-	stranger := s.flowTo(v4)
+	// more took the first flow's number again without v4, whose own time with it still counts.
+	third := s.flowTo(v4)
+	if third.number != 0 {
+		t.Errorf("the peer that started the first flow came back as %d", third.number)
+	}
+	s.lose(third)
+
+	// Nothing tells which of its flows a peer of none belongs to.
+	stranger := s.flowTo(peerOn("192.0.2.3", 1000))
 	if stranger.number == 0 || stranger.number == second.number || stranger.number == dns.number {
 		t.Errorf("a peer of no ended flow took the number %d", stranger.number)
 	}
+}
 
-	// Both the first flow, which it has joined again, and its own had v4 as a peer: the last one counts.
-	s.lose(stranger)
-	joined := s.flowTo(more)
-	if joined.number != 0 {
-		t.Fatalf("the first flow's peer came back as %d", joined.number)
+// A peer that was in two flows, one after the other, knows the port of the last.
+func TestAPeerComesBackToItsLastFlow(t *testing.T) {
+	s := openNumbered(t)
+	routed := func(alike bool) {
+		s.udp.Lock()
+		defer s.udp.Unlock()
+		s.udp.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return alike }
 	}
-	s.join(v4)
-	s.lose(joined)
-	if last := s.flowTo(v4); last.number != 0 {
-		t.Errorf("a peer of two ended flows took the number %d, not that of the last", last.number)
+	one, two := peerOn("192.0.2.1", 1000), peerOn("192.0.2.2", 1000)
+	both := s.flowTo(one)
+	s.join(two)
+	s.lose(both)
+	routed(false)
+	first, second := s.flowTo(two), s.flowTo(one)
+	if first.number != 0 || second.number == 0 {
+		t.Fatalf("numbers: %d and %d", first.number, second.number)
+	}
+	s.lose(second, first)
+	if back := s.flowTo(one); back.number != second.number {
+		t.Errorf("came back as %d, the last flow was %d", back.number, second.number)
 	}
 }
 
@@ -189,9 +209,6 @@ func TestASocketForgetsItsOldestEndedFlows(t *testing.T) {
 	s.lose(flows...)
 	extra := s.flowTo(peer(maxSocketFlows))
 	s.lose(extra)
-	if n := len(s.udp.numbers.ended); n != maxSocketFlows {
-		t.Errorf("%d ended flows are kept", n)
-	}
 	if back := s.flowTo(peer(0)); back.number == flows[0].number {
 		t.Error("the oldest flow is not forgotten")
 	}

@@ -18,6 +18,7 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/signal/done"
+	"github.com/xtls/xray-core/common/xudp"
 	"github.com/xtls/xray-core/features/routing"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/transport"
@@ -55,6 +56,8 @@ type connEntry struct {
 	lastUsed    atomic.Int64
 	ended       bool
 	former      *connEntry
+	// Elarni: tells the link from the association's others at the server.
+	number uint64
 }
 
 func (c *connEntry) touch() { c.lastUsed.Store(time.Now().UnixNano()) }
@@ -92,6 +95,8 @@ type Dispatcher struct {
 	repliesOnly bool
 	// Elarni: the tunnel's moves, where the dispatcher tells of them (moves.go).
 	rules movingRules
+	// Elarni: the numbers of the association's links, under the lock.
+	numbers xudp.FlowNumbers
 	// Elarni: per-peer in-flight settlement serialization and optional FakeDNS/DNS hooks (moves.go).
 	settling     map[net.Destination]chan struct{}
 	hellos       map[net.Destination]*quicHello
@@ -136,6 +141,7 @@ func (v *Dispatcher) RemoveRay() {
 		link = next
 	}
 	v.conn = nil
+	v.numbers = xudp.FlowNumbers{}
 	for peer, hello := range v.hellos {
 		buf.ReleaseMulti(v.takeHelloLocked(peer, hello))
 	}
@@ -173,7 +179,8 @@ func (v *Dispatcher) open(ctx context.Context, dest net.Destination, firstFake b
 
 	entry := &connEntry{first: dest, firstFake: firstFake, former: former}
 	entry.touch()
-	ctx = isolateLinkContext(ctx)
+	entry.number = v.numbers.Take(dest)
+	ctx = session.ContextWithUDPFlow(isolateLinkContext(ctx), entry.number)
 	if v.rules != nil {
 		// Read before the link is routed: a route change in between keeps the link conservative.
 		entry.move = v.routeGeneration()
@@ -188,12 +195,13 @@ func (v *Dispatcher) open(ctx context.Context, dest net.Destination, firstFake b
 		if entry.route != nil {
 			entry.route.End()
 		}
+		v.numbers.End(entry.number, func(peer net.Destination) bool { return peer == dest })
 		return nil, errors.New("failed to dispatch request to ", dest).Base(err)
 	}
 	entry.link, entry.cancel = link, cancel
 
 	entry.timer = signal.CancelAfterInactivity(ctx, entry.terminate, idleTimeout)
-	v.conn = kept(entry)
+	v.conn = v.kept(entry)
 	go handleInput(ctx, v, entry, dest, v.callback)
 	return entry, nil
 }
@@ -203,11 +211,8 @@ func (v *Dispatcher) open(ctx context.Context, dest net.Destination, firstFake b
 func (v *Dispatcher) linkFinished(ended *connEntry) {
 	v.Lock()
 	ended.ended = true
-	ended.peers = nil
-	ended.real = nil
-	ended.fake = nil
-	ended.literal = nil
-	v.conn = kept(v.conn)
+	v.forget(ended)
+	v.conn = v.kept(v.conn)
 	others := v.conn != nil
 	callClose := v.callClose
 	v.Unlock()

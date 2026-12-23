@@ -7,6 +7,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/common/xudp"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/routing"
@@ -98,7 +99,7 @@ func (f *SocketFlows) Open(ctx context.Context, source net.Destination,
 		return nil // a reply the app's side fails to take never ends a flow
 	}
 	udp := newUdpConnectionHandler(handle, write)
-	udp.numbers = new(flowNumbers)
+	udp.numbers = new(xudp.FlowNumbers)
 	udp.checkPeers = true
 	udp.fake = func(address net.Address) bool { return fakeDNSAddress(f.fakeDNS.Load(), address) }
 	udp.real = func(ctx context.Context, fake net.Address) (net.Address, error) {

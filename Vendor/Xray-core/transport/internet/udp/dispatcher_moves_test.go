@@ -12,6 +12,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/udp"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/features/routing"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
@@ -313,6 +314,7 @@ type policyLink struct {
 	first    net.Destination
 	decision policyRouteDecision
 	route    *routing_session.FlowRoute
+	number   uint64
 	end      func()
 }
 
@@ -404,6 +406,7 @@ func (p *policyPeer) Dispatch(ctx context.Context, dest net.Destination) (*trans
 		first:    dest,
 		decision: dec,
 		route:    routing_session.FlowRouteFromContext(ctx),
+		number:   session.UDPFlowFromContext(ctx),
 		end:      func() { downWriter.Close() },
 	}
 	p.links = append(p.links, pl)
@@ -791,6 +794,99 @@ func TestAssociationBoundedSplitLinksLRUEvictionAndExpiryCleanup(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("expired links remained attached to association after idleTimeout")
+}
+
+// The links of an association go to one server, which tells them by their numbers: each has its own, the only one 0.
+// A peer whose link was lost, or made room for another, comes back with the number that link had.
+func TestTheLinksOfAnAssociationHaveTheirOwnNumbers(t *testing.T) {
+	pp := newPolicyPeer(func(_ uint64, dst net.Destination) policyRouteDecision {
+		return policyRouteDecision{owner: fmt.Sprintf("owner-%d", dst.Port), exit: "exit-a"}
+	})
+	replies := make(chan string, 64)
+	d := NewDispatcher(pp, func(_ context.Context, packet *udp.Packet) {
+		replies <- packet.Payload.String()
+		packet.Payload.Release()
+	})
+	t.Cleanup(d.RemoveRay)
+	// ask returns the link that carries the peer's datagram
+	ask := func(peer net.Destination) *policyLink {
+		t.Helper()
+		p := buf.New()
+		p.WriteString("x")
+		p.UDP = &peer
+		d.Dispatch(context.Background(), peer, p)
+		select {
+		case reply := <-replies:
+			var index int
+			if _, err := fmt.Sscanf(reply, "exit-a:%d", &index); err != nil {
+				t.Fatal(err)
+			}
+			pp.mu.Lock()
+			defer pp.mu.Unlock()
+			return pp.links[index]
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no reply from %v", peer)
+			return nil
+		}
+	}
+	lose := func(link *policyLink) {
+		t.Helper()
+		link.end()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+			select {
+			case index := <-pp.ended:
+				if index != link.index {
+					t.Fatalf("link %d ended, want link %d", index, link.index)
+				}
+			default:
+				if time.Now().After(deadline) {
+					t.Fatalf("link %d does not end", link.index)
+				}
+				continue
+			}
+			return
+		}
+	}
+
+	one, two, other := peerAt(1, 1000), peerAt(1, 1000), peerAt(3, 2000) // one and two share a link
+	two.Address = peerAt(2, 1000).Address
+	for range 3 { // whatever peer opens the only link
+		if first := ask(one); first.number != 0 {
+			t.Fatalf("the only link has the number %d", first.number)
+		} else {
+			lose(first)
+		}
+	}
+	first := ask(one)
+	if shared := ask(two); shared != first {
+		t.Fatalf("a peer routed as the first has link %d", shared.index)
+	}
+	second := ask(other)
+	if first.number != 0 || second.number == 0 {
+		t.Fatalf("two links have the numbers %d and %d", first.number, second.number)
+	}
+	lose(first)
+	if back := ask(two); back == first || back.number != 0 {
+		t.Errorf("the first link's peer came back to link %d as %d", back.index, back.number)
+	}
+	lose(second)
+	if back := ask(other); back == second || back.number != second.number {
+		t.Errorf("the second link's peer came back to link %d as %d, it was %d", back.index, back.number, second.number)
+	}
+
+	// The association may have maxAssociationLinks at a time: the one used the longest ago makes room.
+	numbers := map[uint64]bool{0: true, second.number: true}
+	for port := net.Port(3000); port < 3000+maxAssociationLinks-1; port++ {
+		time.Sleep(time.Millisecond) // lastUsed tells them apart
+		link := ask(peerAt(4, port))
+		if numbers[link.number] {
+			t.Errorf("link %d has the number %d of another", link.index, link.number)
+		}
+		numbers[link.number] = true
+	}
+	if back := ask(one); back.number != 0 {
+		t.Errorf("the peer of the link that made room came back as %d", back.number)
+	}
 }
 
 // Concurrent first packets for the same peer across a generation switch must serialize settlement
