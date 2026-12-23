@@ -2020,15 +2020,8 @@ pub(crate) const PER_APP_RULE_PREFIX: &str = "elarni-per-app-";
 
 /// 64-bit FNV-1a, which names a per-app target's outbound after its settings.
 pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
-    fnv1a_64_from(0xcbf2_9ce4_8422_2325, bytes)
-}
-
-pub(crate) const FNV_PRIME: u64 = 0x0100_0000_01b3;
-
-/// Goes on with a 64-bit FNV-1a hash from `state`.
-pub(crate) fn fnv1a_64_from(state: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(state, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
     })
 }
 
@@ -2092,9 +2085,8 @@ pub(crate) fn apply_per_app_routing_with_registry(
 ) -> Result<(), CompileError> {
     use crate::model::PerAppMode;
     use crate::outbound_registry::{
-        EffectiveOutboundConfig, HelperOwnerKind, LogicalOwner, MAX_COLLISION_SUFFIXES,
-        OutboundRegistry, OutboundRegistryError, OwnershipDomain, PlacementRequest,
-        placed_endpoints_for_outbound,
+        EffectiveOutboundConfig, HelperOwnerKind, LogicalOwner, OutboundRegistry,
+        OutboundRegistryError, OwnershipDomain, PlacementRequest, placed_endpoints_for_outbound,
     };
     if runtime.per_app_processes.len() > crate::per_app::MAX_PER_APP_RULES
         || runtime
@@ -2156,15 +2148,9 @@ pub(crate) fn apply_per_app_routing_with_registry(
     };
     // Re-enter the existing policy after matching the originating process. This
     // retains provider balancers, app overrides, DNS capture and local listeners.
-    let reentry = (0..=MAX_COLLISION_SUFFIXES)
-        .map(|index| format!("elarni-apps-{index}"))
-        .find(|tag| {
-            registry.namespace().is_available(tag)
-                && !registry.is_reserved(tag)
-                && registry.entry(tag).is_none()
-        })
+    let reentry = registry
+        .take_free_tag("elarni-apps-")
         .ok_or(CompileError::InvalidRoute)?;
-    registry.namespace_mut().add_occupied(reentry.clone());
     let rules = config["routing"]["rules"]
         .as_array_mut()
         .ok_or(CompileError::InvalidRoute)?;
@@ -2339,7 +2325,8 @@ pub(crate) fn apply_per_app_routing_with_registry(
         // address as itself, and connects to the provider for every app. That question and those
         // connections go on: no other name is answered, and the connections reach the provider
         // whatever address they are for.
-        if let Some(host) = private_dns_provider(runtime)
+        let host = runtime.private_dns_host.as_deref();
+        if let Some(host) = host.and_then(crate::dns_names::canonical_query_name)
             && runtime.per_app_mode == PerAppMode::ProxyOnly
         {
             for (name, network, port, protocol, settings) in [
@@ -2363,15 +2350,8 @@ pub(crate) fn apply_per_app_routing_with_registry(
                         {"action": "return", "rCode": 5}]}),
                 ),
             ] {
-                let tag = (0..=MAX_COLLISION_SUFFIXES)
-                    .map(|index| format!("{prefix}{name}-{index}"))
-                    .find(|tag| {
-                        registry.namespace().is_available(tag)
-                            && !registry.is_reserved(tag)
-                            && registry.entry(tag).is_none()
-                    })
+                let tag = (registry.take_free_tag(&format!("{prefix}{name}-")))
                     .ok_or(CompileError::InvalidRoute)?;
-                registry.namespace_mut().add_occupied(tag.clone());
                 gate.push(
                     json!({"type":"field", "inboundTag":[tun_tag], "network":network, "port":port,
                     "process":["-1"], "outboundTag":tag,
@@ -2441,23 +2421,6 @@ pub(crate) fn apply_per_app_routing_with_registry(
         return Err(CompileError::InvalidOutbound);
     }
     Ok(())
-}
-
-/// The Private DNS provider that Android's resolver asks for every app; None without one, and for
-/// text that is no host name.
-fn private_dns_provider(runtime: &RuntimeOptions) -> Option<&str> {
-    runtime.private_dns_host.as_deref().filter(|host| {
-        host.len() <= 253
-            && host.parse::<std::net::IpAddr>().is_err()
-            && host.split('.').all(|label| {
-                (1..=63).contains(&label.len())
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-            })
-    })
 }
 
 /// How specific a listed per-app rule is, the most specific first, judged without "children:":

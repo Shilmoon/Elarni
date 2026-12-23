@@ -183,7 +183,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - All platforms: a profile with hundreds of nested server groups no longer takes seconds each time the app works out which traffic goes direct.
 - All platforms: a server link, QR code or Clash file that writes its transport in capital letters (`type=WS`, `gRPC`) keeps its path, host and service name. The server was imported without them and could not connect.
 - For contributors: `prepareConfig` and saving a routing policy no longer answer "internal panic contained" when a field has the wrong JSON type.
-- All platforms: a profile or subscription with very many nested groups, chained servers, WireGuard peers, rules or fixed addresses no longer freezes the import, the refresh or the connection for minutes, or fills the memory. A profile whose groups or rules expand past any usable size is refused at once.
+- All platforms: a profile or subscription with very many nested groups, chained servers, WireGuard peers, rules or fixed addresses no longer freezes the import, the refresh or the connection for minutes, or fills the memory. A profile whose groups expand past any usable size is refused at once.
 - DNS rules with wide ranges of query types take less memory.
 - All platforms: the routing overview no longer fills the memory when many rules name the same large network list, and a site list whose entries each have their own attributes no longer takes seconds to open.
 - All platforms: a DNS server over QUIC (`quic://`) in a subscription's own DNS is left out, as the core can't ask one through the tunnel. Lookups sent to it failed. When the subscription names no other server, Elarni's own DNS is used.
