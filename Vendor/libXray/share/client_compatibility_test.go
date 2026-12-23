@@ -608,6 +608,30 @@ func TestClashGroupChainIsPrunedOnce(t *testing.T) {
 	}
 }
 
+// yaml.v3 panics on a mapping that merges another ("<<") and has a list or mapping as a key.
+func TestClashMappingKeyThatIsNotTextIsRefused(t *testing.T) {
+	const proxy = "proxies:\n  - {name: p0, type: trojan, server: 127.0.0.1, port: 443, password: x}\n"
+	for _, input := range []string{
+		"proXY-groups:\n  - &g {}\n  - {<<,*g}",
+		"proxies:\n  - {<<: {type: trojan}, {}: 1}\n",
+		"proxies:\n  - {<<: {[a]: 1}, name: p0}\n",
+		proxy + "proxy-groups:\n  - {<<: {type: select}, {a: b}: 1, name: g, proxies: [p0]}\n",
+		proxy + "dns: {<<: {enable: false}, ? [a] : 1}\n",
+		proxy + "proxy-groups:\n  - &g {name: g, type: url-test, proxies: [p0]}\n  - {<<: {}, *g : 1}\n",
+	} {
+		if _, err := ImportClientProfiles(input); err == nil {
+			t.Errorf("%q imported", input)
+		}
+		if _, err := ConvertShareLinksToXrayJson(input); err == nil {
+			t.Errorf("%q converted", input)
+		}
+	}
+	merged := "proxies:\n  - &p {name: p0, type: trojan, server: 127.0.0.1, port: 443, password: x}\n  - {<<: *p, name: p1}\n"
+	if result, err := ImportClientProfiles(merged); err != nil {
+		t.Errorf("a merge with text keys: %v, %+v", err, result)
+	}
+}
+
 func TestClashHTTPUpgradeMovesHostAndPreservesHeaders(t *testing.T) {
 	for _, hostKey := range []string{"Host", "host", "HOST"} {
 		input := "proxies:\n - {name: fixture, type: vmess, server: 127.0.0.1, port: 443, uuid: 00000000-0000-4000-8000-000000000001, network: httpupgrade, http-upgrade-opts: {path: /fixture, headers: {" + hostKey + ": front.example, X-Fixture: retained}}}"

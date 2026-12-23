@@ -86,6 +86,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - For contributors: Windows and Linux builds use the Go, Rust and Dart now on `PATH`. A build folder made before a toolchain update kept the old ones, and an old Go could download the pinned version again, which failed a build when the download broke off.
 - All platforms: a server profile or subscription with very long selector lists in its observatory or balancers no longer freezes the import or the connection, and balancers that would expand past any usable size are refused at once instead of filling memory.
 - All platforms: a Clash file with tens of thousands of keys in one section, or a long chain of groups that name skipped servers, no longer freezes the import. Such a section is refused, and groups are cleaned up in one pass.
+- All platforms: a Clash file that merges a mapping (`<<`) beside a key that is a list or a mapping is refused as an unreadable profile instead of failing with an internal error.
 
 ## 0.7.1 - 2026-12-16
 

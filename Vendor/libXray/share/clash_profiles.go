@@ -717,7 +717,13 @@ func validateClashYAMLTree(root *yaml.Node) error {
 			if len(pending)+len(node.Content) > totalBudget {
 				return fmt.Errorf("invalid Clash profile: YAML exceeds node limit")
 			}
-			for _, child := range node.Content {
+			for i, child := range node.Content {
+				// No Clash key is a list or a mapping, and yaml.v3 panics on one beside a "<<" merge.
+				if node.Kind == yaml.MappingNode && i%2 == 0 {
+					if key := derefClashYAMLNode(child); key == nil || key.Kind != yaml.ScalarNode {
+						return fmt.Errorf("invalid Clash profile: a key is not text")
+					}
+				}
 				pending = append(pending, clashYAMLFrame{node: child, depth: frame.depth + 1})
 			}
 		}
