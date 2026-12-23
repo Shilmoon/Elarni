@@ -1,6 +1,7 @@
 import Foundation
 import Security
 import UserNotifications
+import os
 
 enum IOSPlatform {
   static var appGroup: String {
@@ -20,6 +21,93 @@ enum IOSPlatform {
   }
 }
 
+/// The system's notification service, or a stand-in in unit tests.
+protocol NotificationService {
+  func add(_ request: UNNotificationRequest, withCompletionHandler completionHandler: (@Sendable (Error?) -> Void)?)
+  func removePendingNotificationRequests(withIdentifiers identifiers: [String])
+  func removeDeliveredNotifications(withIdentifiers identifiers: [String])
+  func setNotificationCategories(_ categories: Set<UNNotificationCategory>)
+  func getPendingNotificationRequests(completionHandler: @escaping @Sendable ([UNNotificationRequest]) -> Void)
+}
+extension UNUserNotificationCenter: NotificationService {}
+
+/// Every call to the notification service goes through here. A removal holds its thread until the service
+/// answers, which a busy system does late or not at all. So the calls run in their order on a queue of their
+/// own, and neither the app's main thread nor the tunnel waits for them.
+enum IOSNotifications {
+  // Settable so unit tests can put a service in its place that does not answer.
+  static var service: @Sendable () -> any NotificationService {
+    get { current.withLock { $0 } }
+    set { current.withLock { $0 = newValue } }
+  }
+  private static let current = OSAllocatedUnfairLock<@Sendable () -> any NotificationService>(initialState: { UNUserNotificationCenter.current() })
+  private static let queue = DispatchQueue(label: "com.elarni.notifications", qos: .userInitiated)
+  private static let unanswered = DispatchGroup()
+  private static let unsent = DispatchGroup()
+
+  static func add(_ request: UNNotificationRequest, answered: (@Sendable (Error?) -> Void)? = nil) {
+    unanswered.enter()
+    queue.async(group: unsent) {
+      service().add(request) { error in
+        unanswered.leave()
+        answered?(error)
+      }
+    }
+  }
+
+  /// `wanted` is asked when the removal's turn comes.
+  static func removePending(_ identifiers: [String], if wanted: @escaping @Sendable () -> Bool = { true }) {
+    queue.async(group: unanswered) { if wanted() { service().removePendingNotificationRequests(withIdentifiers: identifiers) } }
+  }
+
+  static func removeDelivered(_ identifiers: [String]) {
+    queue.async(group: unanswered) { service().removeDeliveredNotifications(withIdentifiers: identifiers) }
+  }
+
+  static func setCategories(_ categories: Set<UNNotificationCategory>) {
+    queue.async(group: unanswered) { service().setNotificationCategories(categories) }
+  }
+
+  static func pendingIdentifiers() async throws -> [String] {
+    try await answer { found in
+      queue.async { service().getPendingNotificationRequests { found(.success($0.map(\.identifier))) } }
+    }
+  }
+
+  /// For the calls the app alone makes, about its permission.
+  static func ask(_ question: @escaping @Sendable (UNUserNotificationCenter) -> Void) {
+    queue.async { question(.current()) }
+  }
+
+  /// Waits for what `question` hands on. Cancelling ends the wait: Stop cancels the commands ahead of it.
+  static func answer<Value: Sendable>(
+    to question: @escaping (@escaping @Sendable (Result<Value, Error>) -> Void) -> Void
+  ) async throws -> Value {
+    let answers = AsyncThrowingStream<Value, Error> { waiting in
+      question { answer in
+        waiting.yield(with: answer)
+        waiting.finish()
+      }
+    }
+    for try await value in answers { return value }
+    throw CancellationError()
+  }
+
+  /// Runs `done` once the service has answered every call so far, or after `limit` seconds. For the extension,
+  /// which iOS may end or suspend as soon as it reports a stop or a sleep: a call still queued then would be lost.
+  /// `sent`: once every alert so far is handed to the service, answered or not.
+  static func afterAnswers(sent: Bool = false, within limit: TimeInterval = 2, _ done: @escaping () -> Void) {
+    let lock = NSLock()
+    var waiting: (() -> Void)? = done
+    let finish = {
+      let done = lock.withLock { defer { waiting = nil }; return waiting }
+      done?()
+    }
+    (sent ? unsent : unanswered).notify(queue: .global(qos: .userInitiated), execute: finish)
+    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + limit, execute: finish)
+  }
+}
+
 /// Tells the user when the VPN stops without their action. While the tunnel runs, the
 /// extension keeps a delayed alert pending and pushes it back, so an extension that iOS
 /// ends (memory limit, crash, update) still alerts unless a restarted tunnel clears it.
@@ -35,22 +123,42 @@ enum IOSConnectionAlerts {
     schedule(String(localized: "Elarni disconnected"), String(localized: "The VPN stopped unexpectedly. Open Elarni to reconnect."), after: armSeconds)
   }
 
-  static func disarm() {
-    UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [identifier])
+  // Whether the app is starting a tunnel, whether a removal's turn came meanwhile, and how many tunnels came up.
+  private static let tunnels = OSAllocatedUnfairLock(initialState: (starting: false, leftOut: false, up: 0))
+
+  /// For the app, before the tunnel it starts can arm its alert. That one replaces any older alert, and a removal
+  /// still queued would take it: the removal is left out when the tunnel comes up, and only then.
+  static func tunnelStarts() { tunnels.withLock { $0.starting = true } }
+
+  static func tunnelStarted(_ up: Bool) {
+    let leftOut = tunnels.withLock { now in
+      defer { now = (false, false, now.up + (up ? 1 : 0)) }
+      return now.leftOut && !up
+    }
+    if leftOut { disarm() }
   }
 
-  /// A new tunnel retires shown alerts; arming replaces any pending one.
+  static func disarm() {
+    let up = tunnels.withLock { $0.up }
+    IOSNotifications.removePending([identifier]) { tunnels.withLock { now in
+      guard now.up == up else { return false }
+      if now.starting { now.leftOut = true }
+      return !now.starting
+    } }
+  }
+
+  /// A new tunnel's alert replaces any pending one, and goes first: nothing may hold it up. Then shown alerts go.
   static func connected() {
     forgetUserStop()
-    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [identifier])
     arm()
+    IOSNotifications.removeDelivered([identifier])
   }
 
   /// For the app, before it starts a tunnel the user asked for.
   static func clear() {
     disarm()
     forgetUserStop()
-    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [identifier])
+    IOSNotifications.removeDelivered([identifier])
     IOSOnDemandRestart.forget()
   }
 
@@ -88,7 +196,7 @@ enum IOSConnectionAlerts {
     content.body = body
     content.sound = .default
     let trigger = UNTimeIntervalNotificationTrigger(timeInterval: seconds, repeats: false)
-    UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)) { _ in }
+    IOSNotifications.add(UNNotificationRequest(identifier: identifier, content: content, trigger: trigger))
   }
 }
 
@@ -132,14 +240,14 @@ enum IOSOnDemandRestart {
   /// For the app, before it starts a tunnel the user asked for and after its own stop.
   static func forget(in directory: URL? = IOSOnDemandRestart.directory) {
     if let file = directory?.appendingPathComponent("on-demand-user-stop") { try? FileManager.default.removeItem(at: file) }
-    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [identifier])
+    IOSNotifications.removeDelivered([identifier])
   }
 
   /// The app handles Turn Off; the extension registers it too, for an app not opened since its update.
   static func registerActions() {
     // Not from a locked iPhone: whoever holds it could otherwise take the VPN down.
     let action = UNNotificationAction(identifier: turnOff, title: String(localized: "Turn Off"), options: [.authenticationRequired])
-    UNUserNotificationCenter.current().setNotificationCategories([
+    IOSNotifications.setCategories([
       UNNotificationCategory(identifier: category, actions: [action], intentIdentifiers: [])])
   }
 
@@ -150,7 +258,7 @@ enum IOSOnDemandRestart {
     content.body = String(localized: "iOS’s VPN switch cannot stop Elarni while On Demand is on. Touch and hold this notification and tap Turn Off, or stop the VPN in Elarni.")
     content.sound = .default
     content.categoryIdentifier = category
-    UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil)) { _ in }
+    IOSNotifications.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
   }
 }
 

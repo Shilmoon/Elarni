@@ -237,6 +237,9 @@ final class IOSVPNController {
 #if targetEnvironment(simulator)
     guard allowSimulatorConnect, manager != nil else { throw IOSAppError.unavailableSimulator }
 #endif
+    // On Demand may start it as soon as the plan is saved, and later when it stays on after a failure.
+    IOSConnectionAlerts.tunnelStarts()
+    defer { IOSConnectionAlerts.tunnelStarted(active || manager?.isOnDemandEnabled == true) }
     do {
     try await persist(data, settings: settings, allowOnDemand: true)
     guard let session = manager?.connection as? NETunnelProviderSession else { throw IOSAppError.providerUnavailable }
@@ -464,6 +467,7 @@ final class IOSVPNController {
   func switchPlan(_ data: Data, running: Data? = nil) async throws {
     let digest = Data(SHA256.hash(data: data))
     _ = try TunnelPlanEnvelope(payload: data, digest: digest).validatedPlan()
+    IOSConnectionAlerts.tunnelStarted(true) // The running extension arms again, whatever comes of the switch.
     let id = UUID().uuidString
     let request = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "operation": "switch", "operationID": id,
       "envelope": ["payload": data.base64EncodedString(), "digest": digest.base64EncodedString()]])
