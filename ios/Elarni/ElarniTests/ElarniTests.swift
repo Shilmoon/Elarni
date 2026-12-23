@@ -7903,6 +7903,10 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub()), "identical inputs stay stable")
   }
 
+  // Off the main thread, as the app reads it: UIKit can hold a read there while its "clipboard changed" notice waits for
+  // the main thread, and then neither ends.
+  private func clipboardText() async -> String? { await Task.detached { UIPasteboard.general.string }.value }
+
   func testSubscriptionDetailDeviceIDRefreshesWhenAccountPageLearnsActiveFormatHost() async throws {
     let queue = DispatchQueue(label: "ios-device-id-account-fixture"), params = NWParameters.tcp
     params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
@@ -7951,13 +7955,13 @@ final class ElarniTests: XCTestCase {
       window.makeKeyAndVisible()
       let tA = ProcessInfo.processInfo.systemUptime
       while (observedID != idA || !entered) && ProcessInfo.processInfo.systemUptime - tA < 5 { try await Task.sleep(for: .milliseconds(20)) }
-      XCTAssertEqual(observedID, idA); copyLatest?(); XCTAssertEqual(UIPasteboard.general.string, idA)
+      XCTAssertEqual(observedID, idA); copyLatest?(); let copiedA = await clipboardText(); XCTAssertEqual(copiedA, idA)
       release?.resume()
       let tB = ProcessInfo.processInfo.systemUptime
       while observedID == idA && ProcessInfo.processInfo.systemUptime - tB < 5 { try await Task.sleep(for: .milliseconds(20)) }
       let after = try XCTUnwrap(model.subscriptions.first(where: { $0.id == id })), idB = try model.deviceID(subscriptionID: id)
       XCTAssertEqual(after.lastRefresh, refreshBefore); XCTAssertEqual(after.raw["publishedRevision"] as? String, revisionBefore)
-      XCTAssertNotEqual(idA, idB); XCTAssertEqual(observedID, idB); copyLatest?(); XCTAssertEqual(UIPasteboard.general.string, idB)
+      XCTAssertNotEqual(idA, idB); XCTAssertEqual(observedID, idB); copyLatest?(); let copiedB = await clipboardText(); XCTAssertEqual(copiedB, idB)
       if let s = model.subscriptions.first(where: { $0.id == id }) { try await model.delete(s) }
     } catch { if let s = model.subscriptions.first(where: { $0.id == id }) { try? await model.delete(s) }; throw error }
   }
