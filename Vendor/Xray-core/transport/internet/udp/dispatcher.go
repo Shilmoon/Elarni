@@ -177,7 +177,8 @@ func isolateLinkContext(ctx context.Context) context.Context {
 func (v *Dispatcher) open(ctx context.Context, dest net.Destination, firstFake bool, former *connEntry) (*connEntry, error) {
 	errors.LogInfo(ctx, "establishing new connection for ", dest)
 
-	entry := &connEntry{first: dest, firstFake: firstFake, former: former}
+	// The link that had dest can have closed since the caller looked: its number is free now.
+	entry := &connEntry{first: dest, firstFake: firstFake, former: v.kept(former)}
 	entry.touch()
 	entry.number = v.numbers.Take(dest)
 	ctx = session.ContextWithUDPFlow(isolateLinkContext(ctx), entry.number)
