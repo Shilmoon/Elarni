@@ -523,6 +523,7 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 			if splitCandidate {
 				continue
 			}
+			beside := real != nil && matched.besideFirst(flowLookupContext(ctx, matched), dst.Port, real)
 
 			peerFamily := dst.Address.Family()
 			if real != nil && real.Family().IsIP() {
@@ -588,6 +589,9 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 				if !sameFirstAddr && real != nil {
 					names.real[peer] = real
 					names.fake[udpPeer{real, dst.Port}] = dst.Address
+					if beside {
+						names.fake[udpPeer{matched.dst.Address, dst.Port}] = dst.Address
+					}
 					for _, b := range held {
 						if queued, _ := matched.enqueueFor(names, dst, b); !queued {
 							b.Release()
@@ -669,6 +673,20 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 	held := u.takePendingLocked(own, src, entry)
 	u.startSocketFlowLocked(key, src, dst, gen, held)
 	u.Unlock()
+}
+
+// besideFirst reports whether what the server sends as the first destination's from port is from real: a server that
+// looked the first name up gives every answer from its host that name, whatever name the app sent to there.
+func (c *udpConn) besideFirst(ctx context.Context, port net.Port, real net.Address) bool {
+	names := c.loadNames()
+	names.Lock()
+	byName := names.remoteFirst == c.dst.Address && port != c.dst.Port && !names.alike[udpPeer{c.dst.Address, port}]
+	names.Unlock()
+	if !byName {
+		return false
+	}
+	first, err := c.handler.real(ctx, c.dst.Address)
+	return err == nil && first == real
 }
 
 func (u *udpConnectionHandler) hasEstablishedLocked(head *udpConn, dst net.Destination, isNamed bool) bool {

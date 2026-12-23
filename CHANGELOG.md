@@ -85,6 +85,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Go 1.27.5 and golang.org/x/net 0.64.0 fix six published vulnerabilities in the core (GO-2026-7037, GO-2026-7038, GO-2026-7039, GO-2026-7049, GO-2026-7051, GO-2026-7052).
 - For contributors: Windows and Linux builds use the Go, Rust and Dart now on `PATH`. A build folder made before a toolchain update kept the old ones, and an old Go could download the pinned version again, which failed a build when the download broke off.
 - iPhone, iPad, Mac: after the connection to a VLESS or VMess server was lost, an app that uses one UDP socket for several peers, as calls and games do, could get what one peer sent as if it came from another. Each packet keeps its sender now, also behind the local SOCKS proxy on every platform.
+- An app that uses one UDP socket for two servers with different names on one machine got what the second sent as if the first had sent it. Each packet has its own sender now.
 - For contributors: behind the packet bridge of iPhone, iPad and Mac, and behind the local proxy, each UDP flow of an app socket has an XUDP id of its own. Since flows are split by rule, the flows of a socket had one id, and a VLESS or VMess server ended one of them when another sent: answers were lost, or each packet opened a new connection. No release had this.
 
 ## 0.7.1 - 2026-12-16

@@ -93,7 +93,7 @@ func eachIDCore(t *testing.T, test func(t *testing.T, cores *idCores)) {
 func newIDCores(t *testing.T, protocol, server, client string, mux, bridge bool) *idCores {
 	t.Helper()
 	serverPort := lowPort(t)
-	startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"dns":{"hosts":{"first.test":"127.0.0.1","second.test":"127.0.0.1","third.test":"127.0.0.1","far.test":"127.0.0.2"}},
+	startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"dns":{"hosts":{"first.test":"127.0.0.1","second.test":"127.0.0.1","third.test":"127.0.0.1","fourth.test":"127.0.0.1","far.test":"127.0.0.2"}},
 		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"%s",%s}],
 		"outbounds":[{"protocol":"freedom","settings":{"domainStrategy":"UseIP","finalRules":[{"action":"allow"}]}}]}`,
 		serverPort, protocol, server))
@@ -103,7 +103,7 @@ func newIDCores(t *testing.T, protocol, server, client string, mux, bridge bool)
 	cores := &idCores{mux: mux, bridge: bridge, socks: fmt.Sprintf("127.0.0.1:%d", socksPort)}
 	relay := cores.relay(t, fmt.Sprintf("127.0.0.1:%d", serverPort))
 	instance := startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"fakedns":[{"ipPool":"198.18.0.0/15","poolSize":65535}],
-		"dns":{"hosts":{"first.test":"#3","second.test":"#3","third.test":"127.0.0.1","far.test":"127.0.0.2"}},
+		"dns":{"hosts":{"first.test":"#3","second.test":"#3","third.test":"127.0.0.1","fourth.test":"127.0.0.1","far.test":"127.0.0.2"}},
 		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks","settings":{"udp":true,"udpSocketFlows":%t},
 			"sniffing":{"enabled":true,"destOverride":["fakedns","http","tls","quic"],"routeOnly":true}}],
 		"outbounds":[{"protocol":"%s",%s,"mux":{"enabled":%t}}]}`,
@@ -452,6 +452,36 @@ func TestTwoNamesOfALostFlowKeepTheirAnswers(t *testing.T) {
 			ask(peers[1])
 		}
 	})
+}
+
+// Two names on one host share a flow, and a server that looked the first up gives every answer from the host its name.
+// The second name's are its own all the same, while a port of the host that no other name stands for is the first's.
+func TestASecondNameOnTheHostGetsItsAnswers(t *testing.T) {
+	for _, row := range []struct{ name, second, host string }{
+		{name: "on the host", second: "fourth.test", host: "127.0.0.1"},
+		{name: "elsewhere", second: "far.test", host: "127.0.0.2"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			eachIDCore(t, func(t *testing.T, cores *idCores) {
+				first, second := quietPeerAt(t, "127.0.0.1:0"), quietPeerAt(t, row.host+":0")
+				first.at, second.at = cores.fake("third.test", first.at.Port), cores.fake(row.second, second.at.Port)
+				app := associate(t, cores.socks)
+				at := first.hear(t, app)
+				first.reach(t, app, at) // a flow takes a second name once the first has answered
+				now := second.hear(t, app)
+				if cores.bridge && now.(*stdnet.UDPAddr).Port != at.(*stdnet.UDPAddr).Port {
+					t.Fatalf("the socket was at %v and is at %v", at, now)
+				}
+				second.reach(t, app, now)
+				first.reach(t, app, at)
+				if row.host != "127.0.0.1" {
+					other := quietPeerAt(t, fmt.Sprintf("127.0.0.1:%d", second.at.Port))
+					other.at = net.UDPDestination(first.at.Address, second.at.Port)
+					other.reach(t, app, at)
+				}
+			})
+		})
+	}
 }
 
 // A SOCKS server gets no ids: the app sent to an address in a flow that is over, and what comes from there now is the
