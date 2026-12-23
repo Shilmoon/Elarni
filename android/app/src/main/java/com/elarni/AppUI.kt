@@ -461,7 +461,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
     var reselect by remember { mutableIntStateOf(0) }
     val screenStates = rememberSaveableStateHolder()
     var confirmation by remember { mutableStateOf<Confirmation?>(null) }
-    fun confirmReset() { confirmation = Confirmation(tr(R.string.reset_elarni_2), tr(R.string.this_deletes_every_subscription_server_and), activity::resetApp, tr(R.string.reset)) }
+    fun confirmReset() { confirmation = Confirmation(tr(R.string.reset_elarni_2), tr(R.string.reset_elarni_body), activity::resetApp, tr(R.string.reset)) }
     val snackbar = remember { SnackbarHostState() }
     fun navigate(destination: String, target: String = "") {
         if (destination.isEmpty()) history = emptyList()
@@ -2190,7 +2190,7 @@ fun pingScope(result: JSONObject) = tr(pingScopeRes(result.string("protocol")))
                 error?.let { SettingsTile(it, titleColor = MaterialTheme.colorScheme.error) }
                 // The reset stays while the catalog cannot be read, whatever error came since.
                 if (activity.repository.catalogUnreadable) SettingsTile(tr(R.string.reset_elarni), enabled = !state.busy, titleColor = MaterialTheme.colorScheme.error, onClick = reset)
-                // Storage that was unavailable may open now, whatever error came since; a reset would delete what it holds,
+                // Storage that was unavailable may open now, whatever error came since; a reset would set aside what it holds,
                 // so it comes second, for a Keystore fault that never clears (a key Android's update or reset broke).
                 else if (activity.repository.catalogUnavailable) {
                     SettingsTile(tr(R.string.retry), enabled = !state.busy) { activity.repository.scope.launch { activity.repository.retryOpen() } }

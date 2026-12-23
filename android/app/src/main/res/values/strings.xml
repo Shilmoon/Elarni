@@ -891,7 +891,7 @@
     <string name="reset_elarni">Reset Elarni</string>
     <string name="retry">Retry</string>
     <string name="reset_elarni_2">Reset Elarni?</string>
-    <string name="this_deletes_every_subscription_server_and">This deletes every subscription, server and setting on this device. It cannot be undone.</string>
+    <string name="reset_elarni_body">Elarni’s saved data on this device can no longer be read. Reset keeps the unreadable file and starts empty: subscriptions, servers and settings must be restored from a backup or added again. Providers that count devices may see this device as a new device.</string>
     <string name="a_chosen_server_has_no_share">A chosen server has no share link that keeps all its settings. Share it from its own page.</string>
     <string name="russian_sites_direct">Russian sites direct</string>
     <string name="russian_sites_preset_help">.ru, .рф, .su and these services\' other domains</string>
