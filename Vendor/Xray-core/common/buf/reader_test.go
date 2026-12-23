@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // A datagram larger than buf.Size stays one buffer of its exact length.
@@ -77,6 +79,39 @@ func TestPacketSizeLimitReaderDropsOversizedDatagrams(t *testing.T) {
 	}
 	if mb, _ := timed.ReadMultiBufferTimeout(time.Second); mb.Len() != 3 {
 		t.Fatalf("next datagram lost: %d bytes", mb.Len())
+	}
+}
+
+// An outbound waits for a flow's first datagram only if the reader can time out, so a replaced target must not hide
+// that, nor claim it for a reader that cannot.
+func TestEndpointOverrideReaderTimesOutLikeItsReader(t *testing.T) {
+	name, fake := net.DomainAddress("video.test"), net.ParseAddress("198.18.0.1")
+	datagram := func() buf.MultiBuffer {
+		b, to := buf.FromBytes([]byte("x")), net.UDPDestination(fake, 443)
+		b.UDP = &to
+		return buf.MultiBuffer{b}
+	}
+	if _, ok := buf.NewEndpointOverrideReader(&datagrams{}, name, fake).(buf.TimeoutReader); ok {
+		t.Error("a reader without a timeout claims one")
+	}
+	reader, writer := pipe.New()
+	timed, ok := buf.NewEndpointOverrideReader(reader, name, fake).(buf.TimeoutReader)
+	if !ok {
+		t.Fatal("timeout capability lost")
+	}
+	if mb, err := timed.ReadMultiBufferTimeout(0); !mb.IsEmpty() || err != buf.ErrReadTimeout {
+		t.Errorf("without a datagram: %d buffers, %v", len(mb), err)
+	}
+	for what, read := range map[string]func() (buf.MultiBuffer, error){
+		"with a timeout":    func() (buf.MultiBuffer, error) { return timed.ReadMultiBufferTimeout(time.Second) },
+		"without a timeout": timed.ReadMultiBuffer,
+	} {
+		if err := writer.WriteMultiBuffer(datagram()); err != nil {
+			t.Fatal(err)
+		}
+		if mb, err := read(); err != nil || mb[0].UDP.Address != name {
+			t.Errorf("read %s: %v, %v; want a datagram for %v", what, mb, err, name)
+		}
 	}
 }
 

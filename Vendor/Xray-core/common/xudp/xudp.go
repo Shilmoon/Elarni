@@ -111,12 +111,15 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		eb := buf.New()
 		eb.Write([]byte{0, 0, 0, 0}) // Meta data length; Mux Session ID
 		if w.Dest.Network == net.Network_UDP {
-			eb.WriteByte(1) // New
-			eb.WriteByte(1) // Opt
-			eb.WriteByte(2) // UDP
-			AddrParser.WriteAddressPort(eb, w.Dest.Address, w.Dest.Port)
+			eb.WriteByte(1)   // New
+			eb.WriteByte(1)   // Opt
+			eb.WriteByte(2)   // UDP
 			if b.UDP != nil { // make sure it's user's proxy request
+				// Elarni: its own target, as the datagram the flow was opened for may have been dropped above
+				AddrParser.WriteAddressPort(eb, b.UDP.Address, b.UDP.Port)
 				eb.Write(w.GlobalID[:]) // no need to check whether it's empty
+			} else {
+				AddrParser.WriteAddressPort(eb, w.Dest.Address, w.Dest.Port)
 			}
 			w.Dest.Network = net.Network_Unknown
 		} else {

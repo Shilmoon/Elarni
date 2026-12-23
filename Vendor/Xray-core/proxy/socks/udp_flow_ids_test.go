@@ -29,9 +29,8 @@ import (
 // idCores are a client and the server it goes through, both whole cores, with a relay between them that can cut
 // their connections.
 type idCores struct {
-	mux, bridge bool // the client uses Mux, and serves the packet bridge
-	socks       string
-	engine      featuredns.FakeDNSEngine
+	socks  string
+	engine featuredns.FakeDNSEngine
 
 	sync.Mutex
 	conns  []stdnet.Conn
@@ -98,7 +97,7 @@ func newIDCores(t *testing.T, protocol, server, client string, mux, bridge bool)
 		"outbounds":[{"protocol":"freedom","settings":{"domainStrategy":"UseIP","finalRules":[{"action":"allow"}]}}]}`,
 		serverPort, protocol, server))
 	socksPort := lowPort(t) // now that the server holds its own
-	cores := &idCores{mux: mux, bridge: bridge, socks: fmt.Sprintf("127.0.0.1:%d", socksPort)}
+	cores := &idCores{socks: fmt.Sprintf("127.0.0.1:%d", socksPort)}
 	relay := cores.relay(t, fmt.Sprintf("127.0.0.1:%d", serverPort))
 	instance := startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"fakedns":[{"ipPool":"198.18.0.0/15","poolSize":65535}],
 		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks","settings":{"udp":true,"udpSocketFlows":%t},
@@ -192,17 +191,16 @@ func (c *idCores) fake(name string, port net.Port) net.Destination {
 
 // idPeers are pairs of peers that one flow cannot serve.
 var idPeers = []struct {
-	name  string
-	named bool
-	pair  func(t *testing.T, cores *idCores) (first, second net.Destination)
+	name string
+	pair func(t *testing.T, cores *idCores) (first, second net.Destination)
 }{
-	{"two names", true, func(t *testing.T, cores *idCores) (first, second net.Destination) {
+	{"two names", func(t *testing.T, cores *idCores) (first, second net.Destination) {
 		// the client cannot know that their servers are on one host, so each name has a flow
 		a, _ := reflector(t, "127.0.0.1")
 		b, _ := reflector(t, "127.0.0.1")
 		return cores.fake("first.test", a.Port), cores.fake("second.test", b.Port)
 	}},
-	{"IPv4 and IPv6", false, func(t *testing.T, cores *idCores) (first, second net.Destination) {
+	{"IPv4 and IPv6", func(t *testing.T, cores *idCores) (first, second net.Destination) {
 		if probe, err := stdnet.ListenPacket("udp6", "[::1]:0"); err != nil {
 			t.Skipf("no IPv6 loopback: %v", err)
 		} else {
@@ -294,12 +292,6 @@ func TestTheFlowsOfASocketComeBackToTheirOwnPorts(t *testing.T) {
 	for _, peers := range idPeers {
 		t.Run(peers.name, func(t *testing.T) {
 			eachIDCore(t, func(t *testing.T, cores *idCores) {
-				if peers.named && cores.mux {
-					t.Skip("the first frame of a Mux flow whose address the core replaced carries no datagram, and so no id")
-				}
-				if peers.named && !cores.bridge {
-					t.Skip("an outbound that fails does not end the association's link when the core replaced its address")
-				}
 				first, second := peers.pair(t, cores)
 				app := associate(t, cores.socks)
 				ports := [2]string{app.ask(t, first), app.ask(t, second)}

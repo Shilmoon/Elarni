@@ -109,6 +109,11 @@ func writeMetaWithFrame(writer buf.Writer, meta FrameMetadata, data buf.MultiBuf
 func (w *Writer) writeData(mb buf.MultiBuffer) error {
 	meta := w.getNextFrameMeta()
 	meta.Option.Set(OptionData)
+	// Elarni: the server sends the datagram of a New frame to the frame's target. It is not always the one the
+	// flow was opened for, which is dropped when it is too large.
+	if meta.SessionStatus == SessionStatusNew && w.transferType == protocol.TransferTypePacket && mb[0].UDP != nil {
+		meta.Target.Address, meta.Target.Port = mb[0].UDP.Address, mb[0].UDP.Port
+	}
 
 	return writeMetaWithFrame(w.writer, meta, mb)
 }

@@ -110,6 +110,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Windows and Linux: a change of the routing rules no longer restarts a tunnel only because such a server came back.
 - Mac: when two programs change different settings with `elarni-cli settings` at the same time, both changes are kept. On
   Windows and Linux they are when both wait for work Elarni began itself.
+- iPhone, iPad, Mac: with Mux on, a call or game over UDP keeps its port at the server when the connection to the server is
+  lost and made again, also when it sends to a name (FakeDNS). Not with the Xray TUN of the Mac.
+- All platforms: with VLESS, VMess or Mux, when the first UDP packet of an app is too large for the server and dropped, the
+  next one reaches the port the app sent it to. It went to the port of the dropped one.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - iPhone, iPad, Mac: a UDP connection of the core, as of a call, a game or a QUIC server, now and then got no answers at all,
   because the system gave it a port that another app already used.

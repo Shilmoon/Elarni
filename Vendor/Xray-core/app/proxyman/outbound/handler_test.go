@@ -17,10 +17,12 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
+	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/common/xudp"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
@@ -218,6 +220,50 @@ func TestAnEndedOutboundEndsAUDPFlowWithAReplacedTarget(t *testing.T) {
 			}
 			if err := uplinkWriter.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("datagram"))}); err == nil {
 				t.Error("the flow still takes datagrams that nothing reads")
+			}
+		})
+	}
+}
+
+// firstFrame is the server's side of a Mux connection: it hands over the first bytes that come.
+type firstFrame chan buf.MultiBuffer
+
+func (f firstFrame) Process(_ context.Context, link *transport.Link, _ internet.Dialer) error {
+	mb, err := link.Reader.ReadMultiBuffer()
+	f <- mb
+	return err
+}
+
+// The server joins a UDP flow to the socket it had by the id in the flow's first Mux frame, which holds an id only
+// if it also holds data. A flow whose target the core replaced had none: its reader did not say that it can wait
+// for the first datagram, so the frame went out before that.
+func TestTheFirstMuxFrameOfAUDPFlowWithAReplacedTargetHasItsDataAndID(t *testing.T) {
+	for what, original := range map[string]net.Address{"kept": net.DomainAddress("video.test"), "replaced": net.ParseAddress("198.18.0.1")} {
+		t.Run(what, func(t *testing.T) {
+			target := net.UDPDestination(net.DomainAddress("video.test"), 443)
+			ctx := session.ContextWithOutbounds(context.WithValue(context.Background(), "cone", true), []*session.Outbound{{
+				OriginalTarget: net.UDPDestination(original, 443), Target: target,
+			}})
+			ctx = session.ContextWithInbound(ctx, &session.Inbound{Name: "tun", Source: net.UDPDestination(net.LocalHostIP, 1234)})
+			uplinkReader, uplinkWriter := pipe.New()
+			_, downlinkWriter := pipe.New()
+			defer uplinkWriter.Close()
+			datagram, to := buf.FromBytes([]byte("datagram")), net.UDPDestination(original, 443)
+			datagram.UDP = &to
+			if err := uplinkWriter.WriteMultiBuffer(buf.MultiBuffer{datagram}); err != nil {
+				t.Fatal(err)
+			}
+			frame := make(firstFrame, 1)
+			(&Handler{mux: &mux.ClientManager{}, xudp: &mux.ClientManager{Enabled: true, Picker: &mux.IncrementalWorkerPicker{
+				Factory: &mux.DialingWorkerFactory{Proxy: frame, Strategy: mux.ClientStrategy{MaxConcurrency: 8}},
+			}}}).Dispatch(ctx, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter})
+			reader := &buf.BufferedReader{Buffer: <-frame}
+			var meta mux.FrameMetadata
+			if err := meta.Unmarshal(reader, false); err != nil {
+				t.Fatal(err)
+			}
+			if id := xudp.GetGlobalID(ctx); meta.Target != target || !meta.Option.Has(mux.OptionData) || meta.GlobalID != id {
+				t.Errorf("the first frame is for %v with data %t and the id %x; want %v, data and %x", meta.Target, meta.Option.Has(mux.OptionData), meta.GlobalID, target, id)
 			}
 		})
 	}

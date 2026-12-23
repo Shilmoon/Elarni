@@ -1147,6 +1147,18 @@ code does the same, so nothing of them is left to carry over:
   limit its size pass Interrupt and Close on to what they wrap. The embedded interface hid both, so a
   UDP flow with a replaced target went on after its outbound had refused or ended it. Test:
   `app/proxyman/outbound/handler_test.go`, `proxy/tun/udp_refused_quic_test.go`.
+- `common/buf/override.go`: `NewEndpointOverrideReader` keeps the timeout of the reader it wraps, for the
+  outbound handler, the reverse portal (`app/reverse/portal.go`) and the VLESS reverse outbound
+  (`proxy/vless/inbound/inbound.go`). Without it an outbound could not wait for the first datagram of a UDP
+  flow with a replaced target and sent the flow's header alone. With Mux that first frame then had no XUDP
+  id, so the server gave the flow a new port when its Mux connection was lost. Only flows of an inbound
+  whose context says "cone" have an id: SOCKS, which the Apple packet bridge uses, not the TUN. Test:
+  `common/buf/reader_test.go`, `app/proxyman/outbound/{handler,mux_rejoin}_test.go`,
+  `proxy/socks/udp_flow_ids_test.go`.
+- `common/mux/writer.go`, `common/xudp/xudp.go`: a frame that opens a UDP flow and carries a datagram names
+  the target of that datagram, as the frames after it do, not the one the flow was opened for: the datagram
+  the flow was opened for may have been too large and dropped. Test:
+  `app/proxyman/outbound/mux_rejoin_test.go`.
 - `common/crypto/crypto.go`: `RandBetween` draws a range narrower than 2^63 from crypto/rand without
   big.Int, and a range includes its upper end, as the ranges of a configuration mean it. Test:
   `common/crypto/crypto_test.go`.
