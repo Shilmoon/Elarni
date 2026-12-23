@@ -22,6 +22,13 @@ func (w *MutexWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return w.Writer.WriteMultiBuffer(mb)
 }
 
+// Interrupt and Close pass the end of the carrier on to the writer below (Elarni), which the embedded
+// interface hides. They take no lock: a write that waits for room holds it, and this is what ends it.
+func (w *MutexWriter) Interrupt() { common.Interrupt(w.Writer) }
+
+// Close implements common.Closable.
+func (w *MutexWriter) Close() error { return common.Close(w.Writer) }
+
 type Writer struct {
 	dest         net.Destination
 	writer       buf.Writer
