@@ -124,6 +124,17 @@ and a path that ends with `/` for the whole folder.
   back. A full table drops the quietest. Upstream (XTLS/Xray-core#7467) keeps the refused flow open
   for 30 to 90 s to swallow the rest; here the socket's other peers for that server would join it and
   be swallowed too. Test: `proxy/tun/udp_refused_quic_test.go`.
+- `app/dispatcher/{quic_peers,flow_route}.go`, `common/protocol/quic/sniff.go`, `common/mux/server.go`,
+  `proxy/tun/{udp_moves,udp_fullcone,handler,socket_flows}.go`,
+  `transport/internet/udp/{moves,dispatcher}.go`: a QUIC connection to a new peer of a socket that has
+  a flow already is compared with that flow by the name and the protocol in its first datagrams, not by
+  its address alone. It still shares the flow, and its port, when the rules send it there. A new peer
+  that speaks no QUIC is not compared as QUIC because the socket's first one was. Only a
+  datagram that can be a QUIC Initial is read. Datagrams that begin a ClientHello are held until its
+  rest has come, at most 32 of them and 200 ms, and are dropped after that: the client sends it again
+  whole. A ClientHello without a server name, as peer-to-peer apps send, is no longer waited on for the
+  200 ms, here and at the start of a flow. Tests: `proxy/tun/udp_new_quic_peer_test.go`,
+  `transport/internet/udp/dispatcher_hello_test.go`, `common/protocol/quic/sniff_test.go`.
 - `app/dispatcher/open_connections.go`, `app/dispatcher/default.go`: the dispatcher keeps every open
   connection the router routed, by a copy of its first decision, until both ends of its link close
   or its session ends; an outbound such as Mux.Cool returns before that. It then cancels the context

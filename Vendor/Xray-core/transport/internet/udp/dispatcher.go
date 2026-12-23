@@ -94,6 +94,8 @@ type Dispatcher struct {
 	rules movingRules
 	// Elarni: per-peer in-flight settlement serialization and optional FakeDNS/DNS hooks (moves.go).
 	settling     map[net.Destination]chan struct{}
+	hellos       map[net.Destination]*quicHello
+	awaiting     atomic.Int32 // len(hellos), for the datagrams that need not look
 	fakeDomainFn func(ctx context.Context, addr net.Address) (domain string, inPool bool)
 	resolveIPFn  func(ctx context.Context, domain string, strategy internet.DomainStrategy) (net.Address, error)
 }
@@ -134,6 +136,9 @@ func (v *Dispatcher) RemoveRay() {
 		link = next
 	}
 	v.conn = nil
+	for peer, hello := range v.hellos {
+		buf.ReleaseMulti(v.takeHelloLocked(peer, hello))
+	}
 }
 
 // getInboundRay is the link the datagram to peer goes by; dest is what its caller routes a new
@@ -330,26 +335,33 @@ func (v *Dispatcher) Dispatch(ctx context.Context, destination net.Destination, 
 	if payload.UDP != nil {
 		peer = *payload.UDP
 	}
+	packets := v.awaitHello(ctx, peer, payload)
+	if packets == nil {
+		return
+	}
 	conn, translated, err := v.getInboundRay(ctx, destination, peer)
 	if err != nil {
 		errors.LogInfoInner(ctx, err, "failed to get inbound")
-		payload.Release()
+		buf.ReleaseMulti(packets)
 		return
 	}
-	if translated.IsValid() {
-		// Always give the buffer its own Destination copy so downstream EndpointOverrideReader
-		// mutations cannot race with callers (e.g. SOCKS/Shadowsocks) reading their saved *dest.
-		payload.UDP = &translated
-	} else if payload.UDP != nil {
-		dstCopy := *payload.UDP
-		payload.UDP = &dstCopy
+	for _, payload := range packets {
+		if translated.IsValid() {
+			// Always give the buffer its own Destination copy so downstream EndpointOverrideReader
+			// mutations cannot race with callers (e.g. SOCKS/Shadowsocks) reading their saved *dest.
+			own := translated
+			payload.UDP = &own
+		} else if payload.UDP != nil {
+			dstCopy := *payload.UDP
+			payload.UDP = &dstCopy
+		}
 	}
 	outputStream := conn.link.Writer
 	if outputStream == nil {
-		payload.Release()
+		buf.ReleaseMulti(packets)
 		return
 	}
-	if err := outputStream.WriteMultiBuffer(buf.MultiBuffer{payload}); err != nil {
+	if err := outputStream.WriteMultiBuffer(packets); err != nil {
 		errors.LogInfoInner(ctx, err, "failed to write first UDP payload")
 		conn.Close()
 		return

@@ -66,6 +66,16 @@ var (
 	}
 )
 
+// MayBeInitial reports whether a datagram can begin a QUIC connection, by its first five bytes: it starts with
+// an Initial packet of a version that SniffQUIC reads (Elarni).
+func MayBeInitial(b []byte) bool {
+	if len(b) < 5 || b[0]&0xc0 != 0xc0 {
+		return false
+	}
+	version, known := quicVersionSpecMap[binary.BigEndian.Uint32(b[1:5])]
+	return known && b[0]&0x30>>4 == version.typeInitial
+}
+
 func SniffQUIC(b []byte) (*SniffHeader, error) {
 	if len(b) == 0 {
 		return nil, common.ErrNoClue
@@ -277,6 +287,9 @@ func SniffQUIC(b []byte) (*SniffHeader, error) {
 
 		tlsHdr := &ptls.SniffHeader{}
 		err = ptls.ReadClientHello(cryptoDataBuf.BytesRange(0, cryptoLen), tlsHdr)
+		if err == ptls.ErrNoServerName {
+			return nil, err // Elarni: no later packet has a name, which peer-to-peer apps leave out
+		}
 		if err != nil {
 			// The crypto data may have not been fully recovered in current packets,
 			// So we continue to sniff rest packets.

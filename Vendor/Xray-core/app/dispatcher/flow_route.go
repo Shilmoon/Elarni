@@ -154,8 +154,12 @@ func (d *DefaultDispatcher) EvaluateFlowDecision(ctx context.Context, link *rout
 	if link.Content != nil {
 		content = *link.Content
 	}
-	// A QUIC connection of the socket whose flow has ended (an outbound refused it, as Vision does, or it was
-	// idle) goes where a flow of its own would: by its name and protocol, which its address does not tell.
+	if content.Protocol == "quic" && (link.Outbound == nil || original != link.Outbound.OriginalTarget) {
+		content.Protocol = "" // the first peer's; what this one speaks is noted by its own address
+	}
+	// A QUIC connection of the socket whose first datagrams NoteQUICPeer has read, or whose flow has ended (an
+	// outbound refused it, as Vision does, or it was idle), goes where a flow of its own would: by its name and
+	// protocol, which its address does not tell.
 	d.resumedQUIC(ctx, inbound.Source, ob, &content, target)
 	// a loopback that leads back to itself is dropped by no rule, so the hops are counted
 	for range 8 {

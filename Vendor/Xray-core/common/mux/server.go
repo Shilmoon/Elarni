@@ -91,6 +91,10 @@ type routeRules interface {
 	InUseRoute(ctx context.Context) (context.Context, uint64)
 }
 
+type quicRules interface {
+	NoteQUICPeer(ctx context.Context, destination net.Destination, packets buf.MultiBuffer) bool
+}
+
 type fakeDNSRules interface {
 	FakeDNSDomain(ctx context.Context, address net.Address) (string, bool)
 }
@@ -135,6 +139,12 @@ func (s *Server) SharesOutbound(ctx context.Context, flow *routing_session.FlowR
 		return rules.SharesOutbound(ctx, flow, original, target)
 	}
 	return true
+}
+
+// NoteQUICPeer forwards the first datagrams of a new peer to a dispatcher that reads their QUIC connection.
+func (s *Server) NoteQUICPeer(ctx context.Context, destination net.Destination, packets buf.MultiBuffer) bool {
+	rules, ok := s.dispatcher.(quicRules)
+	return ok && rules.NoteQUICPeer(ctx, destination, packets)
 }
 
 // FakeDNSDomain forwards FakeDNS pool lookup to the underlying dispatcher when supported.

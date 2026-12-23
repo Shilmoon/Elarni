@@ -79,6 +79,7 @@ type fakeNameReply struct {
 // traffic through routing again as the inbound "again") and the TUN's UDP flows on it.
 type fakeNameCore struct {
 	udp        *udpConnectionHandler
+	handler    *Handler
 	engine     featuredns.FakeDNSEngine
 	dispatcher *dispatcher.DefaultDispatcher
 	replies    chan fakeNameReply
@@ -103,6 +104,10 @@ func newFakeNameCoreWithStrategy(t *testing.T, strategy internet.DomainStrategy,
 }
 
 func newFakeNameCoreConfig(t *testing.T, strategy internet.DomainStrategy, hosts map[string]string, rules *router.Config) *fakeNameCore {
+	return startFakeNameCore(t, strategy, hosts, rules, true)
+}
+
+func startFakeNameCore(t *testing.T, strategy internet.DomainStrategy, hosts map[string]string, rules *router.Config, fakeDNS bool) *fakeNameCore {
 	var records []*dnsapp.Config_HostMapping
 	for name, address := range hosts {
 		rule, err := geodata.ParseDomainRule(name, geodata.Domain_Full)
@@ -118,20 +123,23 @@ func newFakeNameCoreConfig(t *testing.T, strategy internet.DomainStrategy, hosts
 			ProxySettings:  serial.ToTypedMessage(&freedom.Config{DomainStrategy: strategy}),
 		}
 	}
-	instance, err := core.New(&core.Config{
+	config := &core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&applog.Config{}), // no logs, as in the app
 			serial.ToTypedMessage(&dispatcher.Config{}),
 			serial.ToTypedMessage(&proxyman.InboundConfig{}),
 			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
 			serial.ToTypedMessage(&dnsapp.Config{StaticHosts: records}),
-			serial.ToTypedMessage(&fakedns.FakeDnsPoolMulti{Pools: []*fakedns.FakeDnsPool{{IpPool: "198.18.0.0/15", LruSize: 65535}}}),
 			serial.ToTypedMessage(rules),
 		},
 		Outbound: []*core.OutboundHandlerConfig{direct("direct"), direct("other"),
 			{Tag: "block", ProxySettings: serial.ToTypedMessage(&blackhole.Config{})},
 			{Tag: "again", ProxySettings: serial.ToTypedMessage(&loopback.Config{InboundTag: "again"})}},
-	})
+	}
+	if fakeDNS {
+		config.App = append(config.App, serial.ToTypedMessage(&fakedns.FakeDnsPoolMulti{Pools: []*fakedns.FakeDnsPool{{IpPool: "198.18.0.0/15", LruSize: 65535}}}))
+	}
+	instance, err := core.New(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +155,7 @@ func newFakeNameCoreConfig(t *testing.T, strategy internet.DomainStrategy, hosts
 	t.Cleanup(func() { handler.cancel() })
 	handler.sniffingRequest = session.SniffingRequest{Enabled: true, RouteOnly: true, OverrideDestinationForProtocol: []string{"fakedns", "http", "tls", "quic"}}
 
-	f := &fakeNameCore{replies: make(chan fakeNameReply, 8), started: make(chan net.Destination, 8), instance: instance}
+	f := &fakeNameCore{replies: make(chan fakeNameReply, 8), started: make(chan net.Destination, 8), instance: instance, handler: handler}
 	f.dispatcher = instance.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
 	f.udp = newUdpConnectionHandler(func(conn net.Conn, dst net.Destination) {
 		f.started <- dst
@@ -158,7 +166,7 @@ func newFakeNameCoreConfig(t *testing.T, strategy internet.DomainStrategy, hosts
 	})
 	handler.attach(f.udp)
 	t.Cleanup(f.udp.Close)
-	f.engine = instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)
+	f.engine, _ = instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)
 	return f
 }
 
