@@ -1767,7 +1767,7 @@ extension _ProxyRuntime on DesktopProxy {
       if (manualProbe != null) _manualProbeCancels.remove(cancelProbe);
       running = false;
       if (!retained) {
-        if (timeout != null && !runtime && !lease) process.kill();
+        if (timeout != null && !runtime && !lease) _killCore(process);
         await _reap(launch);
         if (_process == launch) _process = null;
         if (_lease == launch) _lease = null;
@@ -1831,7 +1831,7 @@ extension _ProxyRuntime on DesktopProxy {
         _failPendingReplies(_proxyPendingReplies);
         _proxyReplyProcess = null;
       }
-      process.kill();
+      _killCore(process);
     }
 
     process.stdout.listen(
@@ -1974,6 +1974,11 @@ extension _ProxyRuntime on DesktopProxy {
     );
   }
 
+  // At once: a Linux core with a tunnel takes SIGTERM for the end of the whole
+  // service, and waits for the stop of the daemon that ends with it.
+  static void _killCore(Process process) =>
+      process.kill(ProcessSignal.sigkill);
+
   Future<void> _reap(
     Future<Process>? launch, {
     Duration? grace,
@@ -1996,7 +2001,7 @@ extension _ProxyRuntime on DesktopProxy {
       // The VPN broker waits for its elevated child and owned network cleanup.
       await process.exitCode.timeout(grace ?? _helperExitGrace);
     } on TimeoutException {
-      process.kill();
+      _killCore(process);
       final waitAfterKill = killWait ?? const Duration(seconds: 3);
       if (waitAfterKill <= Duration.zero) return;
       try {

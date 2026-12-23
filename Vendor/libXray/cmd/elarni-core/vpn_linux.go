@@ -125,6 +125,8 @@ var linuxBroker struct {
 	closed  bool
 	metrics *xray.RuntimeMetrics
 	path    *uint64 // the worker's path generation, once its running tunnel reported it
+	// Set with child: this process then ends with its input and not with SIGTERM (outliveStop), until platformStop.
+	giveBack func()
 }
 
 func linuxReadFrame(reader io.Reader, target any) error {
@@ -493,6 +495,9 @@ func startVPN(payload json.RawMessage) (any, error) {
 		// Another start won the race: its supervisor serves this one too.
 		service.Close()
 	}
+	if linuxBroker.giveBack == nil {
+		linuxBroker.giveBack = outliveStop(func() { os.Exit(1) })
+	}
 	linuxBroker.metrics = nil
 	linuxBroker.path = nil
 	linuxBroker.Unlock()
@@ -752,11 +757,15 @@ func platformRelease() {
 func platformStop() error {
 	linuxBroker.Lock()
 	child := linuxBroker.child
-	linuxBroker.child = nil
+	giveBack := linuxBroker.giveBack
+	linuxBroker.child, linuxBroker.giveBack = nil, nil
 	linuxBroker.closed = true
 	linuxBroker.metrics = nil
 	linuxBroker.path = nil
 	linuxBroker.Unlock()
+	if giveBack != nil {
+		giveBack()
+	}
 	relayFailover(nil)
 	relayPolicy(nil)
 	if child != nil {
@@ -859,10 +868,41 @@ func platformMain() (bool, int) {
 	return true, linuxSupervisor(ctx, os.Stdin, output, owner)
 }
 
-// linuxHelperContext ends with the system's stop. The terminal of the daemon that started the helper does not end it.
+// linuxStopWait is how long SIGTERM leaves a tunnel's processes for the stop their owner sends. It is below the 30 s
+// elarni.service has to end, after which systemd kills what is left.
+var linuxStopWait = 20 * time.Second
+
+// outliveStop puts off the end that SIGTERM asks for. A service manager, a logout and a shutdown signal the daemon, its
+// core and their helpers at once, and the daemon's stop, which lifts the kill switch, must still find them: they end
+// with their input. late runs when none came within linuxStopWait. The returned function gives the signal back.
+func outliveStop(late func()) func() {
+	taken, over := make(chan os.Signal, 1), make(chan struct{})
+	signal.Notify(taken, syscall.SIGTERM)
+	go func() {
+		select {
+		case <-taken:
+		case <-over:
+			return
+		}
+		select {
+		case <-time.After(linuxStopWait):
+			late()
+		case <-over:
+		}
+	}()
+	return sync.OnceFunc(func() {
+		signal.Stop(taken)
+		close(over)
+	})
+}
+
+// linuxHelperContext ends when a stop of the system finds no owner that ends the helper (outliveStop). The terminal of
+// the daemon that started it does not end it.
 func linuxHelperContext() (context.Context, context.CancelFunc) {
 	outliveTerminal()
-	return signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	ctx, cancel := context.WithCancel(context.Background())
+	giveBack := outliveStop(cancel)
+	return ctx, func() { giveBack(); cancel() }
 }
 
 func linuxCommands(ctx context.Context, input io.Reader) (<-chan linuxCommand, <-chan struct{}) {
