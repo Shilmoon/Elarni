@@ -2344,6 +2344,95 @@ void main() {
       expect(checkedGroups, contains(0));
     });
 
+    // Nothing runs between F3's two cores: a sleep that cancels the restart
+    // there must leave a failed connection, which the wake starts again.
+    for (final stage in ['the old core stops', 'the new core starts'])
+      test('a sleep while $stage in an F3 restart does not keep a connection without a core', () async {
+        final ports = await allocPorts();
+        var memberBResolved = false, coreStarts = 0;
+        final slept = Completer<void>();
+        var storedEnvelope = <String, Object?>{
+          'version': 1,
+          'committed': buildPolicyCatalog(
+            socksPort: ports.socks,
+            httpPort: ports.http,
+            tun: false,
+            disconnectOnSleep: false,
+          ),
+        };
+        late final DesktopProxy proxy;
+        Future<void> sleep() async {
+          await proxy.handleSleep(true);
+          slept.complete();
+        }
+
+        proxy = DesktopProxy(
+          corePath: '/fake/core',
+          domainPath: '/fake/domain',
+          coreFailover: false,
+          policyGroupsEnabled: true,
+          policyRepairBackoff: const Duration(milliseconds: 40),
+          automationRetrySeconds: 1,
+          livenessTargets: const [],
+          hostLookup: (host) async {
+            if (host == 'member-b.example' && !memberBResolved)
+              throw const SocketException('NXDOMAIN');
+            return [InternetAddress('192.0.2.44')];
+          },
+          catalogIO: (method, payload) async {
+            if (method == 'saveCatalog')
+              storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
+            return {'revision': '1', if (method == 'loadCatalog') 'catalog': copyCatalog(storedEnvelope)};
+          },
+          domainIO: makeFakeDomain(),
+          domainSync: fakeDomainSync,
+          startProcess: (_) async {
+            late _RuntimeFakeCore proc;
+            proc = _RuntimeFakeCore((method, payload) async {
+              switch (method) {
+                case 'policyCapabilities':
+                  return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+                case 'validateConfig':
+                  return {'valid': true};
+                case 'runXrayFromJson':
+                  final start = ++coreStarts;
+                  await proc.listen(ports.socks);
+                  proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-$start');
+                  if (start == 1 && stage == 'the old core stops') {
+                    unawaited(proc.exitCode.then((_) => sleep()));
+                  } else if (start == 2 && stage == 'the new core starts') {
+                    await sleep();
+                  }
+                  return {'session': proc.sessionId, 'policy': proc.snapshot()};
+                case 'readPolicyGroups':
+                  return proc.snapshot();
+                case 'reloadRoutingWithPolicy':
+                  throw PlatformException(code: 'vpn_reload_restart');
+                default:
+                  return {};
+              }
+            }, keepAliveOn: const {'runXrayFromJson'});
+            return proc;
+          },
+        );
+        addTearDown(proxy.dispose);
+        Future<Object?> state() async => (await proxy.request('state'))['state'];
+        Future<void> reaches(String wanted) async {
+          final deadline = DateTime.now().add(patience);
+          while (DateTime.now().isBefore(deadline) && await state() != wanted) {
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
+          expect(await state(), wanted);
+        }
+
+        await proxy.request('connect');
+        memberBResolved = true;
+        await slept.future.timeout(patience);
+        await reaches('failed');
+        await proxy.handleSleep(false);
+        await reaches('connected');
+      });
+
     // Finding 5: Sleep/wake with disconnectOnSleep == false cancels pre-sleep
     // in-flight DNS lookup and rearms F3 repair on the retained session.
     test('sleep/wake with disconnectOnSleep disabled invalidates pre-sleep F3 lookup and recovers member B after wake', () async {
