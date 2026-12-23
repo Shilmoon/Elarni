@@ -165,8 +165,9 @@ func nameRuleCovers(rules []string, domain string) bool {
 // first, one for Windows' own resolver when they are older than ttl, and a change registers a new
 // resolver, so the core drops what the replaced one still answers.
 type windowsSystemDNS struct {
-	read   func() windowsDNSFacts
-	native func(ctx context.Context, query []byte, index uint32) ([]byte, error)
+	read func() windowsDNSFacts
+	// native asks Windows' own resolver on the interface index, the adapter with that GUID.
+	native func(ctx context.Context, query []byte, index uint32, adapter string) ([]byte, error)
 	// servers asks P's servers over sockets bound to P; check is asked before each socket is used.
 	servers  func(index uint32, servers []netip.Addr, check func() error) (resolver features_dns.SystemResolver, closeResolver func(), err error)
 	register func(features_dns.SystemResolver) (remove func())
@@ -307,7 +308,7 @@ func (c *windowsDNSConfig) Exchange(ctx context.Context, query []byte) ([]byte, 
 		}
 		return c.servers.Exchange(ctx, query)
 	case routeNative:
-		return s.native(ctx, query, c.facts.index)
+		return s.native(ctx, query, c.facts.index, c.facts.adapter)
 	}
 	return nil, errSystemDNSUnavailable
 }

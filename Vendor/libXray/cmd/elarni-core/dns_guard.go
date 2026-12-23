@@ -91,14 +91,17 @@ func askingFilters() []guardFilter {
 type tunnelDNSGuard struct {
 	// install puts the guard in place of the one before, or fails and leaves that (protectDNS).
 	install func(luid uint64, others []uint64, protected, named []netip.Prefix) error
-	// open adds askingFilters for the interface index to the guard in place, until close is called
-	// or this process ends (openDNSClient).
-	open func(index uint32) (close func(), err error)
+	// luid is the lasting identity of the interface index, as long as it is still the one of the
+	// adapter with that GUID (adapterLUID).
+	luid func(index uint32, adapter string) (uint64, error)
+	// open adds askingFilters for the interface to the guard in place, until close is called or
+	// this process ends (openDNSClient).
+	open func(luid uint64) (close func(), err error)
 
 	mu       sync.Mutex
 	placed   bool                   // install has succeeded
 	ended    bool                   // the guard is no longer this tunnel's to change
-	openings map[uint32]*dnsOpening // by the interface index asked
+	openings map[uint64]*dnsOpening // by the LUID asked: Windows gives an index to another adapter
 }
 
 // dnsOpening is shared by the questions asked on one interface at the same time.
@@ -127,42 +130,47 @@ func (g *tunnelDNSGuard) protect(luid uint64, others []uint64, protected, named 
 	}
 	err := g.install(luid, others, protected, named)
 	g.placed = g.placed || err == nil
-	for index, opening := range g.openings {
+	for luid, opening := range g.openings {
 		if g.placed {
 			// Without it the question fails; System DNS goes on to the profile's name servers then.
-			opening.close, _ = g.open(index)
+			opening.close, _ = g.open(luid)
 		}
 	}
 	return err
 }
 
-// ask lets the service's encrypted connections out on the interface index until done is called.
-func (g *tunnelDNSGuard) ask(index uint32) (done func(), err error) {
+// ask lets the service's encrypted connections out on the interface index, the adapter with that
+// GUID, until done is called.
+func (g *tunnelDNSGuard) ask(index uint32, adapter string) (done func(), err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.ended {
 		return nil, errGuardEnded
 	}
-	opening := g.openings[index]
+	luid, err := g.luid(index, adapter)
+	if err != nil {
+		return nil, err
+	}
+	opening := g.openings[luid]
 	if opening == nil {
 		opening = &dnsOpening{}
 	}
 	if g.placed && opening.close == nil {
-		if opening.close, err = g.open(index); err != nil {
+		if opening.close, err = g.open(luid); err != nil {
 			return nil, err
 		}
 	}
 	opening.asking++
 	if g.openings == nil {
-		g.openings = map[uint32]*dnsOpening{}
+		g.openings = map[uint64]*dnsOpening{}
 	}
-	g.openings[index] = opening
+	g.openings[luid] = opening
 	return sync.OnceFunc(func() {
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		if opening.asking--; opening.asking == 0 {
 			opening.shut()
-			delete(g.openings, index)
+			delete(g.openings, luid)
 		}
 	}), nil
 }

@@ -851,14 +851,27 @@ func protectDNS(luid uint64, others []uint64, protected, named []netip.Prefix) e
 	return nil
 }
 
+// adapterLUID is the LUID of the interface index, unless Windows gave the index to another adapter
+// than the one with that GUID.
+func adapterLUID(index uint32, adapter string) (uint64, error) {
+	luid, err := winipcfg.LUIDFromIndex(index)
+	if err != nil {
+		return 0, err
+	}
+	guid, err := luid.GUID()
+	if err != nil {
+		return 0, err
+	}
+	if guid.String() != adapter {
+		return 0, errSystemDNSChanged
+	}
+	return uint64(luid), nil
+}
+
 // openDNSClient lets the DNS Client service's connections out on one interface past its block in the
 // guard in place, until close is called. The filters belong to a dynamic session: Windows removes
 // them with it, also when this process is killed.
-func openDNSClient(index uint32) (close func(), err error) {
-	luid, err := winipcfg.LUIDFromIndex(index)
-	if err != nil {
-		return nil, err
-	}
+func openDNSClient(luid uint64) (close func(), err error) {
 	engine, err := openWFPSession(fwpmSessionFlagDynamic)
 	if err != nil {
 		return nil, err
@@ -867,7 +880,7 @@ func openDNSClient(index uint32) (close func(), err error) {
 	code, _, _ := wfpBegin.Call(engine, 0)
 	if code == 0 {
 		// Without keys of their own: Windows makes them up.
-		if err = addGuardFilters(engine, func(uint32) windows.GUID { return windows.GUID{} }, askingFilters(), 0, []uint64{uint64(luid)}, nil); err == nil {
+		if err = addGuardFilters(engine, func(uint32) windows.GUID { return windows.GUID{} }, askingFilters(), 0, []uint64{luid}, nil); err == nil {
 			code, _, _ = wfpCommit.Call(engine)
 		}
 	}

@@ -233,6 +233,7 @@ type guardChanges struct {
 	calls  []string
 	err    error
 	opened int
+	reused map[uint32]uint64 // the indexes that name another adapter now; else the LUID is the index
 }
 
 func (r *guardChanges) guard() *tunnelDNSGuard {
@@ -244,15 +245,21 @@ func (r *guardChanges) guard() *tunnelDNSGuard {
 			}
 			return r.err
 		},
-		open: func(index uint32) (func(), error) {
-			r.calls = append(r.calls, fmt.Sprintf("open %d", index))
+		luid: func(index uint32, _ string) (uint64, error) {
+			if luid, ok := r.reused[index]; ok {
+				return luid, nil
+			}
+			return uint64(index), nil
+		},
+		open: func(luid uint64) (func(), error) {
+			r.calls = append(r.calls, fmt.Sprintf("open %d", luid))
 			if r.err != nil {
 				return nil, r.err
 			}
 			r.opened++
 			return func() {
 				r.opened--
-				r.calls = append(r.calls, fmt.Sprintf("close %d", index))
+				r.calls = append(r.calls, fmt.Sprintf("close %d", luid))
 			}, nil
 		},
 	}
@@ -270,7 +277,7 @@ func TestTunnelDNSGuardLetsWindowsOutOnlyWhileSystemDNSAsks(t *testing.T) {
 	routes, named := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/1")}
 	ask := func(t *testing.T, guard *tunnelDNSGuard, index uint32) func() {
 		t.Helper()
-		done, err := guard.ask(index)
+		done, err := guard.ask(index, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -311,6 +318,19 @@ func TestTunnelDNSGuardLetsWindowsOutOnlyWhileSystemDNSAsks(t *testing.T) {
 		done()
 		changes.want(t, "the answer", "open 3", "close 3", "install 7 [9] [] [0.0.0.0/1]", "open 3", "close 3")
 	})
+	t.Run("Windows gives the index to another adapter meanwhile", func(t *testing.T) {
+		guard, changes := placed(t)
+		done := ask(t, guard, 3)
+		changes.reused = map[uint32]uint64{3: 8}
+		if err := guard.protect(7, []uint64{9}, nil, named); err != nil {
+			t.Fatal(err)
+		}
+		changes.want(t, "the new guard", "open 3", "close 3", "install 7 [9] [] [0.0.0.0/1]", "open 3")
+		second := ask(t, guard, 3)
+		done()
+		second()
+		changes.want(t, "a question on the new adapter", "open 8", "close 3", "close 8")
+	})
 	t.Run("before the guard", func(t *testing.T) {
 		changes := &guardChanges{}
 		guard := changes.guard()
@@ -325,7 +345,7 @@ func TestTunnelDNSGuardLetsWindowsOutOnlyWhileSystemDNSAsks(t *testing.T) {
 	t.Run("a change that fails", func(t *testing.T) {
 		guard, changes := placed(t)
 		changes.err = errors.New("busy")
-		if _, err := guard.ask(3); err == nil {
+		if _, err := guard.ask(3, ""); err == nil {
 			t.Fatal("a question was asked through a guard that blocks it")
 		}
 		changes.want(t, "the refused question", "open 3")
@@ -349,7 +369,7 @@ func TestTunnelDNSGuardLetsWindowsOutOnlyWhileSystemDNSAsks(t *testing.T) {
 		changes.want(t, "the end", "open 3", "close 3")
 		// The guard is released or another tunnel's now.
 		done()
-		if _, err := guard.ask(3); err == nil {
+		if _, err := guard.ask(3, ""); err == nil {
 			t.Error("a question was asked after the tunnel's end")
 		}
 		if err := guard.protect(7, nil, nil, nil); err == nil {

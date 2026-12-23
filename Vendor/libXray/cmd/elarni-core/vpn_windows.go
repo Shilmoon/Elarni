@@ -1291,7 +1291,7 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	}
 	// System DNS asks for the names the profile lists for it on the physical network, as long as
 	// the tunnel runs (windows_system_dns.go).
-	dnsGuard := &tunnelDNSGuard{install: protectDNS, open: openDNSClient}
+	dnsGuard := &tunnelDNSGuard{install: protectDNS, luid: adapterLUID, open: openDNSClient}
 	// After the core's stop, before the caller releases the guard or keeps it.
 	defer dnsGuard.end()
 	systemDNS := newWindowsSystemDNS(protected, dnsGuard)

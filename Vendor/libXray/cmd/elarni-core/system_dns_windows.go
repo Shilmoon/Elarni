@@ -34,12 +34,15 @@ import (
 func newWindowsSystemDNS(protected []netip.Prefix, guard *tunnelDNSGuard) *windowsSystemDNS {
 	return &windowsSystemDNS{
 		read: func() windowsDNSFacts { return readWindowsDNSFacts(protected) },
-		native: func(ctx context.Context, query []byte, index uint32) ([]byte, error) {
-			done, err := guard.ask(index)
+		native: func(ctx context.Context, query []byte, index uint32, adapter string) ([]byte, error) {
+			done, err := guard.ask(index, adapter)
 			if err != nil {
 				return nil, err
 			}
 			defer done()
+			if err := ctx.Err(); err != nil { // Windows can take longer over the guard than a question may.
+				return nil, err
+			}
 			return dnsQueryRaw(ctx, query, index)
 		},
 		servers:  physicalServerResolver,
