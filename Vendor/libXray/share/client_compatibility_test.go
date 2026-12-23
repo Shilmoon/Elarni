@@ -894,6 +894,41 @@ func TestShareLinkParametersKeepABareSemicolon(t *testing.T) {
 	}
 }
 
+// The core reads a transport name in any letter case, so an import that knew only lower case kept
+// the transport and lost its path, host or service name.
+func TestTransportNamesAreReadInAnyLetterCase(t *testing.T) {
+	const id = "00000000-0000-4000-8000-000000000001"
+	qr := func(network, header string) string {
+		return "vmess://" + base64.StdEncoding.EncodeToString([]byte(`{"v":"2","ps":"q","add":"127.0.0.1","port":"443","id":"`+id+`","aid":"0","net":"`+network+
+			`","type":"`+header+`","host":"cdn.example","path":"/p","tls":"tls","sni":"cdn.example"}`))
+	}
+	clash := func(network, options string) string {
+		return "proxies:\n - {name: c, type: vless, server: 127.0.0.1, port: 443, uuid: " + id + ", tls: true, network: " + network + ", " + options + "}\n"
+	}
+	for _, test := range []struct{ name, plain, other string }{
+		{"ws link", "vless://" + id + "@127.0.0.1:443?type=ws&host=cdn.example&path=%2Fp", "vless://" + id + "@127.0.0.1:443?type=WS&host=cdn.example&path=%2Fp"},
+		{"grpc link", "trojan://fixture@127.0.0.1:443?type=grpc&security=tls&serviceName=svc", "trojan://fixture@127.0.0.1:443?type=gRPC&security=tls&serviceName=svc"},
+		{"xhttp link", "vless://" + id + "@127.0.0.1:443?type=xhttp&host=cdn.example&path=%2Fp&mode=packet-up", "vless://" + id + "@127.0.0.1:443?type=XHTTP&host=cdn.example&path=%2Fp&mode=packet-up"},
+		{"raw link", "vless://" + id + "@127.0.0.1:80?type=tcp&headerType=http&host=cdn.example", "vless://" + id + "@127.0.0.1:80?type=TCP&headerType=HTTP&host=cdn.example"},
+		{"ws code", qr("ws", "none"), qr("WS", "none")},
+		{"grpc code", qr("grpc", "multi"), qr("gRPC", "multi")},
+		{"xhttp code", qr("xhttp", "packet-up"), qr("XHTTP", "packet-up")},
+		{"ws clash", clash("ws", "ws-opts: {path: /p}"), clash("WS", "ws-opts: {path: /p}")},
+		{"grpc clash", clash("grpc", "grpc-opts: {grpc-service-name: svc}"), clash("gRPC", "grpc-opts: {grpc-service-name: svc}")},
+	} {
+		plain, err := ImportClientProfiles(test.plain)
+		if err != nil {
+			t.Fatalf("%s: %v", test.name, err)
+		}
+		other, err := ImportClientProfiles(test.other)
+		if err != nil {
+			t.Errorf("%s in another letter case: %v", test.name, err)
+		} else if want, got := plain.Profiles[0].Config, other.Profiles[0].Config; !bytes.Equal(got, want) {
+			t.Errorf("%s in another letter case:\n got %s\nwant %s", test.name, got, want)
+		}
+	}
+}
+
 func TestTelegramLinksAreExplicitHandoffs(t *testing.T) {
 	input := "https://t.me/proxy?server=proxy.example.com&port=443&secret=000102030405060708090a0b0c0d0e0f"
 	result, err := ImportClientProfiles(input)

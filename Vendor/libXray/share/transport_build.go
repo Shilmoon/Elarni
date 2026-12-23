@@ -28,7 +28,7 @@ type shareTransportFields struct {
 }
 
 func transportFieldsFromURLQuery(q url.Values) shareTransportFields {
-	network := q.Get("type")
+	network := strings.ToLower(q.Get("type")) // the core reads the name in any letter case
 	if network == "" {
 		network = "raw"
 	}
@@ -49,7 +49,7 @@ func transportFieldsFromURLQuery(q url.Values) shareTransportFields {
 }
 
 func transportFieldsFromVmessQR(p vmessQrCode) shareTransportFields {
-	network := p.Net
+	network := strings.ToLower(p.Net)
 	if network == "" {
 		network = "raw"
 	}
@@ -84,7 +84,7 @@ func buildStreamFromTransportFields(t shareTransportFields) (*conf.StreamConfig,
 
 	switch network {
 	case "raw", "tcp":
-		if t.HeaderType == "http" {
+		if strings.EqualFold(t.HeaderType, "http") {
 			var request XrayRawSettingsHeaderRequest
 			if t.Path != "" {
 				request.Path = strings.Split(t.Path, ",")
@@ -92,7 +92,7 @@ func buildStreamFromTransportFields(t shareTransportFields) (*conf.StreamConfig,
 			if t.Host != "" {
 				request.Headers = &XrayRawSettingsHeaderRequestHeaders{Host: strings.Split(t.Host, ",")}
 			}
-			header := XrayRawSettingsHeader{Type: t.HeaderType, Request: &request}
+			header := XrayRawSettingsHeader{Type: "http", Request: &request}
 			rawSettings := &conf.TCPConfig{}
 			headerRawMessage, err := convertJsonToRawMessage(header)
 			if err != nil {
