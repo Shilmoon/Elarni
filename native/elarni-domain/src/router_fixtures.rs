@@ -687,8 +687,8 @@ fn policy_dns_pin_variants_fixture() -> Value {
     })
 }
 
-/// By the address as the user saved it: the DNS and the way out of a tunnel whose own rules send
-/// everything Direct, so that only the resolver's rule leads to the server.
+/// By the address as the user saved it: a tunnel whose own rules send everything Direct, so that only
+/// the resolver's rule leads to the server.
 fn doh_spellings_fixture() -> Value {
     use crate::model::{
         DnsLookup, DnsPolicy, DnsResolver, ROUTE_MODEL_V2_VERSION, RouteAction, RouteModelV2,
@@ -731,12 +731,7 @@ fn doh_spellings_fixture() -> Value {
             &RuntimeOptions::default(),
         )
         .unwrap_or_else(|error| panic!("{address:?}: {error:?}"));
-        let mut config: Value = serde_json::from_slice(&compiled.config).unwrap();
-        json!({
-            "dns": config["dns"].take(),
-            "outbounds": config["outbounds"].take(),
-            "routing": config["routing"].take(),
-        })
+        serde_json::from_slice(&compiled.config).unwrap()
     };
     [
         "https://dns.example/dns-query",
