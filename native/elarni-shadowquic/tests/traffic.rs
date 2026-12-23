@@ -221,6 +221,33 @@ fn a_wrong_password_carries_nothing() {
     );
 }
 
+/// A server answers and closes with the rest of the upload unread. Its reset drops an answer that waits in the
+/// kernel on macOS and Windows, so there the test would depend on who is faster.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_answer_to_a_refused_upload_arrives() {
+    let server = Server::start();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let target = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            stream.read_exact(&mut [0; 100]).unwrap();
+            stream.write_all(b"too large").unwrap();
+        }
+    });
+    let client = elarni_shadowquic::start(&config(server.port, |_| {})).unwrap();
+    for _ in 0..20 {
+        let (mut stream, _) = socks(client.port(), ("local", "secret"), 1, target).unwrap();
+        let mut upload = stream.try_clone().unwrap();
+        let uploads = std::thread::spawn(move || while upload.write_all(&[1; 4096]).is_ok() {});
+        let mut answer = [0u8; 9];
+        stream.read_exact(&mut answer).unwrap();
+        assert_eq!(&answer, b"too large");
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        uploads.join().unwrap();
+    }
+}
+
 #[test]
 fn two_clients_run_side_by_side_and_stop_independently() {
     let server = Server::start();

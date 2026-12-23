@@ -98,6 +98,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Windows, Linux, Mac: an `http://` download through the system proxy that breaks off, from a server that did not say its size, now fails in the app instead of looking complete.
 - Mac, iPhone, iPad, Android, Linux: a direct connection, one that does not go through the server, keeps the answer of a site that refuses an upload ("too large", for example). A few in a hundred such uploads ended without it.
 - A connection through a server, too, now reads the answer of a site that refuses an upload to its end, and keeps the end of a download when the imported profile gives a finished connection no time (`uplinkOnly` 0). How often such an answer was lost depended on the protocol: most often with Shadowsocks 2022, TUIC and Hysteria2. A server that drops the answer itself still can. When a server ends a WebSocket connection with early data, or one with the XMC mask, before it is set up, the app now gets an error instead of an empty answer.
+- ShadowQUIC: the built-in client no longer drops such an answer. Most of them were lost, and are until the server has the same fix.
 - WireGuard, TUIC on Windows, Linux and Mac: an `http://` download through the system proxy no longer loses its last part when the app pauses for more than a second near the end.
 - Windows and Linux: a server you pick, a setting or another change you make while Elarni itself recovers the connection,
   refreshes a subscription or saves the server it moved to waits for that instead of being refused with "Another

@@ -1123,6 +1123,7 @@
         "Vendor/shadowquic/shadowquic/src/sunnyquic/inbound.rs",
         "Vendor/shadowquic/shadowquic/src/sunnyquic/noq_wrapper/wrapper.rs",
         "Vendor/shadowquic/shadowquic/src/sunnyquic/outbound.rs",
+        "Vendor/shadowquic/shadowquic/src/utils/copy.rs",
         "Vendor/shadowquic/shadowquic/src/utils/dual_socket.rs",
         "Vendor/shadowquic/shadowquic/src/utils/log.rs",
         "Vendor/shadowquic/shadowquic/src/utils/mod.rs",
