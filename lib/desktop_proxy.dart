@@ -403,7 +403,9 @@ final class DesktopProxy {
   // tunnels. _guardKept: one is in place, so no lookup is answered.
   // _guardHeld: a restart's stop kept it, and a plain stop lifts it.
   // _guardStale: this connect left a crashed helper's in place.
-  // _inFlightReaped: this disconnect reaped a hung in-flight blocking session.
+  // _inFlightReaped: a helper that hung or refused its stop was ended, so its
+  // kill switch may be left. Until the next tunnel, Disconnect or quitting
+  // looks for it.
   var _guardKept = false,
       _guardHeld = false,
       _guardStale = false,

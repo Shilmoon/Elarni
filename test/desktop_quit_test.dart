@@ -435,8 +435,9 @@ void main() {
         Map<String, Object?> payload,
       )
       onRequest,
-      bool Function()? staleGuard,
+      FutureOr<bool> Function()? staleGuard,
       bool blockWithoutVPN = true,
+      bool? disconnectOnSleep,
       Duration helperExitGrace = const Duration(milliseconds: 120),
       DateTime Function()? clock,
     }) async {
@@ -446,6 +447,7 @@ void main() {
         socksPort: socksPort,
         helperExitGrace: helperExitGrace,
         blockWithoutVPN: blockWithoutVPN,
+        disconnectOnSleep: disconnectOnSleep,
         stale: staleGuard,
         domainSync: liveDomain,
         clock: clock,
@@ -770,6 +772,217 @@ void main() {
           await restart;
           expect(events, ['runVPN', 'clearVPNGuard']);
           expect(stale, isFalse);
+        },
+      );
+
+    // The settings a restart applies are saved only once its tunnel is up. The
+    // kill switch that tunnel sets, or the one held until it is up, is lifted.
+    for (final (quit, on) in [
+      (false, false),
+      (false, true),
+      (true, false),
+      (true, true),
+    ])
+      test(
+        '${quit ? 'a quit' : 'a Disconnect'} while a restart turns the kill switch ${on ? 'on' : 'off'} lifts it',
+        () async {
+          final events = <String>[];
+          final entered = Completer<void>(), release = Completer<void>();
+          final starts = <Object?>[];
+          final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+            blockWithoutVPN: !on,
+            helperExitGrace: const Duration(seconds: 8),
+            onRequest: (method, payload) async {
+              if (method == 'validateConfig')
+                return {
+                  'success': true,
+                  'data': {'valid': true},
+                };
+              if (method == 'runVPN') {
+                starts.add(catalogMap(payload['routePolicy'])['blockWithoutVPN']);
+                if (starts.length == 2) {
+                  entered.complete();
+                  await release.future;
+                }
+              }
+              if (method == 'stopVPN')
+                events.add(
+                  payload['release'] == true
+                      ? 'stopVPN release'
+                      : 'stopVPN hold ${payload['hold']}',
+                );
+              if (method == 'clearVPNGuard') events.add(method);
+              return {'success': true, 'data': {}};
+            },
+          );
+          addTearDown(cleanup);
+          if (!quit) addTearDown(proxy.dispose);
+
+          await proxy.request('connect');
+          final current = await proxy.control.tunnelSettings();
+          final change = expectLater(
+            proxy.control.updateTunnelSettings(
+              current.copyWith(blockWithoutVPN: on),
+            ),
+            throwsA(isA<PlatformException>()),
+          );
+          await entered.future;
+          final ended = quit
+              ? proxy.dispose(keepBlock: false)
+              : proxy.request('disconnect');
+          await pumpEventQueue();
+          release.complete();
+          await ended;
+          await change;
+          expect(starts, [!on, on]);
+          expect(events, ['stopVPN hold true', 'stopVPN release']);
+        },
+      );
+
+    // A helper that refuses its stop, or never answers it, ends with the kill
+    // switch in place, which the Disconnect or the quit after a sleep, or the
+    // quit itself, then clears.
+    for (final (stop, end, refused) in [
+      ('a sleep', 'a Disconnect', true),
+      ('a sleep', 'a quit', true),
+      ('a sleep during a restart', 'a Disconnect', true),
+      ('a sleep during a restart', 'a quit', true),
+      ('a quit', 'the quit', true),
+      ('a quit', 'the quit', false),
+    ])
+      test(
+        'the kill switch a helper kept when it ${refused ? 'refused' : 'did not answer'} the stop of $stop is lifted by $end',
+        () async {
+          final events = <String>[];
+          final restarting = Completer<void>();
+          var stale = false;
+          final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+            helperExitGrace: const Duration(seconds: 2),
+            disconnectOnSleep: true,
+            staleGuard: () => stale,
+            onRequest: (method, payload) async {
+              if (method == 'validateConfig') {
+                restarting.complete();
+                return Completer<Map<String, Object?>>().future;
+              }
+              if (method == 'stopVPN') {
+                events.add('stopVPN');
+                if (payload['hold'] != true) {
+                  stale = true;
+                  if (!refused)
+                    return Completer<Map<String, Object?>>().future;
+                  return {'success': false, 'error': 'vpn_failed'};
+                }
+              }
+              if (method == 'clearVPNGuard') {
+                events.add(method);
+                stale = false;
+              }
+              return {'success': true, 'data': {}};
+            },
+          );
+          addTearDown(cleanup);
+
+          await proxy.request('connect');
+          if (stop == 'a quit') {
+            await proxy.dispose(keepBlock: false);
+          } else {
+            addTearDown(proxy.dispose);
+            Future<void>? restart;
+            if (stop != 'a sleep') {
+              final current = await proxy.control.tunnelSettings();
+              restart = expectLater(
+                proxy.control.updateTunnelSettings(
+                  current.copyWith(resolveServer: !current.resolveServer),
+                ),
+                throwsA(isA<PlatformException>()),
+              );
+              await restarting.future;
+            }
+            await proxy.handleSleep(true);
+            await restart;
+            await (end == 'a quit'
+                ? proxy.dispose(keepBlock: false)
+                : proxy.request('disconnect'));
+          }
+          expect(events.last, 'clearVPNGuard');
+          expect(stale, isFalse);
+        },
+      );
+
+    // The elevated part of an ended helper owns the kill switch until its core
+    // has stopped: until then the check says that nobody left it.
+    for (final ends in [true, false])
+      test(
+        'a quit looks again for the kill switch of an ended helper ${ends ? 'and lifts it' : 'only until its limit'}',
+        () async {
+          final events = <String>[];
+          var stopped = false, looks = 0;
+          final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+            helperExitGrace: const Duration(seconds: 2),
+            staleGuard: () => stopped && ++looks > 2 && ends,
+            onRequest: (method, payload) async {
+              if (method == 'stopVPN') {
+                stopped = true;
+                return {'success': false, 'error': 'vpn_failed'};
+              }
+              if (method == 'clearVPNGuard') events.add(method);
+              return {'success': true, 'data': {}};
+            },
+          );
+          addTearDown(cleanup);
+
+          await proxy.request('connect');
+          await proxy.dispose(keepBlock: false);
+          expect(events, [if (ends) 'clearVPNGuard']);
+          // At once, then every 250 ms of the two seconds.
+          expect(looks, ends ? 3 : inInclusiveRange(2, 9));
+        },
+      );
+
+    // Nothing else ends a look here, so without its own limit the quit hangs.
+    for (final answered in [0, 1])
+      test(
+        'a quit ends within its limit when look ${answered + 1} for a kill switch gets no answer',
+        () async {
+          const limit = Duration(seconds: 2);
+          final silent = Completer<bool>(), waits = <Duration>[];
+          var stopped = false, looks = 0;
+          final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+            helperExitGrace: limit,
+            staleGuard: () =>
+                stopped && ++looks > answered ? silent.future : false,
+            onRequest: (method, payload) async {
+              if (method != 'stopVPN') return {'success': true, 'data': {}};
+              stopped = true;
+              return {'success': false, 'error': 'vpn_failed'};
+            },
+          );
+          addTearDown(cleanup);
+
+          await proxy.request('connect');
+          await runZoned(
+            () => proxy.dispose(keepBlock: false),
+            zoneSpecification: ZoneSpecification(
+              createTimer: (_, parent, zone, wait, done) {
+                if (looks > answered) waits.add(wait);
+                return parent.createTimer(zone, wait, done);
+              },
+            ),
+          );
+          // What is left of the limit, less the 250 ms before a second look.
+          expect(waits, isNotEmpty);
+          expect(
+            waits,
+            everyElement(
+              lessThanOrEqualTo(
+                limit - const Duration(milliseconds: 200) * answered,
+              ),
+            ),
+          );
+          // An answer after the quit reaches nobody.
+          silent.completeError(StateError('late'));
+          await pumpEventQueue();
         },
       );
 

@@ -629,7 +629,34 @@ extension _ProxyRuntime on DesktopProxy {
     DateTime? deadline,
     bool allowDisposed = false,
   }) async {
-    if (!await _staleGuard()) return;
+    // One without an answer within a quit's limit counts as nothing left.
+    Future<bool> look() => deadline == null
+        ? _staleGuard()
+        : _staleGuard().timeout(
+            _remainingBudget(deadline, timeout),
+            onTimeout: () => false,
+          );
+    var stale = await look();
+    // The elevated part of a helper a stop had to end owns the kill switch
+    // until its core has stopped. A quit looks again for as long as it may
+    // take: nobody is left to lift it later.
+    const pause = Duration(milliseconds: 250);
+    while (!stale &&
+        deadline != null &&
+        _inFlightReaped &&
+        _remainingBudget(deadline, pause) == pause) {
+      await Future<void>.delayed(pause);
+      stale = await look();
+    }
+    if (!stale) {
+      // A helper whose reply to the stop was lost can have lifted it. One that
+      // lives, or still ends, holds its own, which is not stale.
+      if (_guardKept && _vpnSession == null) {
+        _guardKept = _guardHeld = false;
+        _inFlightReaped = true;
+      }
+      return;
+    }
     final limit = deadline == null
         ? timeout
         : _remainingBudget(deadline, timeout);
@@ -645,10 +672,10 @@ extension _ProxyRuntime on DesktopProxy {
     } on PlatformException catch (error) {
       if (error.code == 'cancelled') rethrow;
       // The cause tells a declined prompt from one nobody answered.
-      final stale = desktopError('vpn_guard_stale');
+      final failure = desktopError('vpn_guard_stale');
       throw PlatformException(
-        code: stale.code,
-        message: stale.message,
+        code: failure.code,
+        message: failure.message,
         details: error.code,
       );
     }
@@ -761,7 +788,7 @@ extension _ProxyRuntime on DesktopProxy {
     try {
       await _startCore(catalog, ready, generation);
       // The new tunnel's kill switch replaced any kept one.
-      if (tunnel) _guardKept = _guardHeld = false;
+      if (tunnel) _guardKept = _guardHeld = _inFlightReaped = false;
     } on Object catch (error) {
       _coreRuns(catalog, null);
       // A start that fails after touching the machine's guard leaves the kill
@@ -905,6 +932,13 @@ extension _ProxyRuntime on DesktopProxy {
     _capturePolicyRevisionLabels(catalog, ready, _runningPolicyRevision);
     _armPolicyRepair(ready);
   }
+
+  // Whether the tunnel that runs, or starts, has the kill switch. The catalog
+  // does not say: a change of settings is saved once its tunnel is up.
+  bool get _coreBlocks => switch (_coreSession?['routePolicy']) {
+    final Map policy => policy['blockWithoutVPN'] == true,
+    _ => false,
+  };
 
   // The session and the outbounds the core that now runs answers to.
   void _coreNamed(CatalogMap data, _Prepared ready) {
@@ -1923,8 +1957,8 @@ extension _ProxyRuntime on DesktopProxy {
   void _reportUnexpectedStop({required bool session}) {
     _clearPolicyRuntimeState();
     _state = 'failed';
-    if (session && _catalog?.settings.blockWithoutVPN == true)
-      _guardKept = true;
+    final blocked = session && _coreBlocks;
+    if (blocked) _guardKept = true;
     unawaited(_syncSystemProxy());
     // Settings edits reconnect, so the catalog matches the running session.
     final settings = _catalog?.settings;
@@ -1934,7 +1968,7 @@ extension _ProxyRuntime on DesktopProxy {
           ? settings != null && settings.systemProxy && settings.blockWithoutVPN
                 ? 'connection_stopped_proxy_blocked'
                 : 'connection_stopped'
-          : _catalog?.settings.blockWithoutVPN == true
+          : blocked
           ? 'connection_stopped_blocked'
           // A killed helper can leave its DNS guard; Repair VPN setup clears it.
           : 'connection_stopped_repair',
@@ -2078,11 +2112,12 @@ extension _ProxyRuntime on DesktopProxy {
     DateTime? deadline,
   }) => _stopping ??= () async {
     final launch = _process;
+    // The kill switch of the tunnel that ends, or the one a restart holds
+    // until that tunnel is up.
     final blockingSession =
         launch != null &&
         launch == _vpnSession &&
-        _catalog?.settings.xrayTunEnabled == true &&
-        _catalog?.settings.blockWithoutVPN == true;
+        (_coreBlocks || _guardHeld);
     var inFlightTimedOut = false;
     var inFlightElapsed = Duration.zero;
     // A quit that comes during the wait below lifts what this stop holds.
@@ -2107,15 +2142,13 @@ extension _ProxyRuntime on DesktopProxy {
         final stopped = await _native(
           'stopVPN',
           {if (hold) 'hold': true else if (release) 'release': true},
-          // Quitting waits for it no longer than its shared release deadline.
+          // Quitting waits for it no longer than half of what is left until its
+          // shared release deadline: the rest is for a fallback clear.
           timeout: _disposed
-              ? _remainingBudget(deadline, _helperExitGrace)
+              ? _remainingBudget(deadline, _helperExitGrace) ~/ 2
               : null,
         );
-        _guardKept = _guardHeld =
-            hold &&
-            _catalog?.settings.xrayTunEnabled == true &&
-            _catalog?.settings.blockWithoutVPN == true;
+        _guardKept = _guardHeld = hold && blockingSession;
         // The helper keeps retrying the release; until it works, names may not resolve.
         if (stopped['warning'] == 'vpn_dns_release_failed')
           _listener?.call('vpn_dns_release_failed');
@@ -2137,7 +2170,7 @@ extension _ProxyRuntime on DesktopProxy {
               : null,
         );
         if (_vpnSession == launch) _vpnSession = null;
-        if ((release || hold) && blockingSession) _guardKept = true;
+        if (blockingSession) _guardKept = _inFlightReaped = true;
       }
     } else {
       Duration? reapGrace;
@@ -2166,7 +2199,7 @@ extension _ProxyRuntime on DesktopProxy {
             : null,
       );
       if (_vpnSession == launch) _vpnSession = null;
-      if ((release || hold) && blockingSession) {
+      if (blockingSession) {
         _guardKept = true;
         if (inFlightTimedOut) _inFlightReaped = true;
       }
@@ -2200,14 +2233,15 @@ extension _ProxyRuntime on DesktopProxy {
         _vpnPendingReplies.isEmpty &&
         (!_disposed || release) &&
         !_storageLost;
-    if (!release || reachable) _guardKept = _guardHeld = false;
+    _guardHeld = false;
     if (!reachable) return;
+    _guardKept = false;
     try {
       await _native(
         'stopVPN',
         {if (release) 'release': true},
         timeout: _disposed
-            ? _remainingBudget(deadline, _helperExitGrace)
+            ? _remainingBudget(deadline, _helperExitGrace) ~/ 2
             : null,
       );
     } on Object {
@@ -2227,7 +2261,7 @@ extension _ProxyRuntime on DesktopProxy {
       );
       if (_vpnSession == session) _vpnSession = null;
       // The helper went with the kill switch in place.
-      if (release) _guardKept = true;
+      _guardKept = _inFlightReaped = true;
     }
   }
 
@@ -2241,7 +2275,6 @@ extension _ProxyRuntime on DesktopProxy {
     _linkStopGeneration++;
     _generation++;
     _state = 'disconnecting';
-    _inFlightReaped = false;
     final deadline = _disposed ? _refreshClock().add(_helperExitGrace) : null;
     // A connect clears this mark when it ends, which may be before the stops do.
     final stale = _guardStale;
@@ -2254,20 +2287,21 @@ extension _ProxyRuntime on DesktopProxy {
     // No helper took the stop: one that crashed or was reaped leaves its kill
     // switch until a helper clears it. Disconnect still ends when that fails,
     // and the notice points at Repair VPN setup. Quitting asks for no consent
-    // unless this stop had to reap a hung in-flight blocking session, in which
-    // case a fallback clear runs within the shared quit release deadline.
+    // unless a stop since the last tunnel had to end a helper with a blocking
+    // session, in which case a fallback clear runs within the shared quit
+    // release deadline.
     if (release &&
         (!_disposed || _inFlightReaped) &&
         !_storageLost &&
         _vpnSession == null &&
-        (_guardKept || stale)) {
+        (_guardKept || stale || _inFlightReaped)) {
       try {
         await _clearStaleGuard(
           timeout: _disposed ? _helperExitGrace : const Duration(seconds: 90),
           deadline: deadline,
           allowDisposed: _disposed,
         );
-        _guardKept = _guardHeld = false;
+        _guardKept = _guardHeld = _inFlightReaped = false;
       } on Object catch (error) {
         if (!_disposed &&
             (error is! PlatformException || error.code != 'cancelled'))
