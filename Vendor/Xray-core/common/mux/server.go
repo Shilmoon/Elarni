@@ -315,8 +315,7 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 			}
 			errors.LogInfoInner(ctx, err, "XUDP new ", meta.GlobalID)
 		}
-		XUDPManager.Lock() // Elarni: the cleanup of the ended ones reads the status meanwhile
-		x.Mux = &Session{
+		s := &Session{
 			input:        x.Mux.input,
 			output:       x.Mux.output,
 			parent:       w.sessionManager,
@@ -324,13 +323,16 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 			transferType: protocol.TransferTypePacket,
 			XUDP:         x,
 		}
-		x.Status = Active
+		// Elarni: the cleanup of the ended ones reads the status meanwhile, and once it is active another
+		// connection can put its own session into x.Mux.
+		XUDPManager.Lock()
+		x.Mux, x.Status = s, Active
 		XUDPManager.Unlock()
-		if !w.sessionManager.Add(x.Mux) {
-			x.Mux.Close(false)
+		if !w.sessionManager.Add(s) {
+			s.Close(false)
 			return errors.New("failed to add new session")
 		}
-		go handle(ctx, x.Mux, w.link.Writer)
+		go handle(ctx, s, w.link.Writer)
 		return nil
 	}
 
