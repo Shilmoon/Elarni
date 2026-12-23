@@ -46,6 +46,8 @@ type udpConnectionHandler struct {
 	// fake reports a FakeDNS address and real looks up the address of its name; both nil without FakeDNS.
 	fake func(net.Address) bool
 	real func(context.Context, net.Address) (net.Address, error)
+	// nameOf is the name FakeDNS gave an address out for, empty without one; nil where numbers is.
+	nameOf func(net.Address) string
 	// realDomain looks up a literal domain destination (e.g. SOCKS5 ATYP domain) in preferredFamily.
 	realDomain func(context.Context, net.Address, net.AddressFamily) (net.Address, error)
 	// alike reports whether the rules send what a socket sends to a peer, by its name when it is a FakeDNS
@@ -201,7 +203,7 @@ func (u *udpConnectionHandler) connectionFinished(conn *udpConn) {
 	conn.over.Store(true)
 	if u.numbers != nil && !conn.finished && !conn.key.dst.IsValid() {
 		first, names := conn.dst, conn.names.Load() // all that is kept of the flow
-		u.numbers.End(conn.number, func(peer net.Destination) bool {
+		u.numbers.End(conn.number, first, func(peer net.Destination) bool {
 			return hasPeer(first, names, peer, false) || hasPeer(first, names, peer, true)
 		})
 	}
@@ -245,6 +247,8 @@ type udpConn struct {
 	// outbound has let go of it; the handler's lock guards both, and number is set before the flow is served.
 	number   uint64
 	finished bool
+	// earlier are the ended flows that had the number, whose peers the server's answers can be from.
+	earlier xudp.EarlierFlows
 	// Dispatch context cancellation attached by Handler.serve / SocketFlows.Open so LRU eviction
 	// or handler Close terminates blocked outbounds (e.g. blackhole) promptly.
 	cancelMu sync.Mutex
@@ -662,7 +666,8 @@ func (c *udpConn) appPeer(peer net.Destination) net.Destination {
 				return peer
 			}
 			if remoteFirst {
-				if _, ok := names.peers[p]; ok {
+				// the server may have given this flow the socket of an earlier one, whose peers answer to it still
+				if _, ok := names.peers[p]; ok || c.earlier.Had(peer) {
 					return peer
 				}
 			}
@@ -771,10 +776,14 @@ func (c *udpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	for i, b := range mb {
 		dst := c.dst
 		if b.UDP != nil {
-			if b.UDP.Address.Family().IsDomain() {
-				errors.LogError(context.Background(), "impossible domain packet ", b.UDP, " reply via original target ", dst)
-			} else {
+			if name := b.UDP.Address; !name.Family().IsDomain() {
 				dst = c.appPeer(*b.UDP)
+			} else if peer, ok := c.earlier.Named(b.UDP.Port, func(address net.Address) bool {
+				return address == name || c.handler.nameOf(address) == name.Domain()
+			}); ok {
+				dst = peer
+			} else {
+				errors.LogError(context.Background(), "impossible domain packet ", b.UDP, " reply via original target ", dst)
 			}
 		}
 		err := c.handler.writePacket(b.Bytes(), dst, c.src)

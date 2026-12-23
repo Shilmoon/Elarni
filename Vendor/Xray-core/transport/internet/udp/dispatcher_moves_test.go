@@ -911,6 +911,48 @@ func TestTheLinksOfAnAssociationHaveTheirOwnNumbers(t *testing.T) {
 	}
 }
 
+// The server gives a link the socket it kept of the ended ones that had its number, whose peers send to it still.
+func TestAnswersToAnEarlierLinkKeepTheirSender(t *testing.T) {
+	at := func(address string, port net.Port) net.Destination {
+		return net.UDPDestination(net.ParseAddress(address), port)
+	}
+	first, literal, second := at("198.18.0.1", 1000), at("192.0.2.1", 1000), at("198.18.0.2", 1000)
+	d := &Dispatcher{fakeDomainFn: func(_ context.Context, address net.Address) (string, bool) {
+		switch address {
+		case first.Address:
+			return "first.test", true
+		case second.Address:
+			return "second.test", true
+		}
+		return "", false
+	}}
+	var link *connEntry
+	for _, peer := range []net.Destination{first, literal, second} {
+		if link != nil {
+			d.forget(link)
+		}
+		link = &connEntry{first: peer, firstFake: peer != literal}
+		if link.number, link.earlier = d.numbers.Take(peer); link.number != 0 {
+			t.Fatalf("the only link has the number %d", link.number)
+		}
+		link.note(peer)
+	}
+	for _, answer := range []struct{ from, sender net.Destination }{
+		// The server names the first peer of the session that opened the socket; the others have their addresses.
+		{at("first.test", 1000), first},
+		{literal, literal},
+		{at("192.0.2.2", 1000), second}, // the first to answer from an address the app does not know
+		{literal, literal},
+		// not a peer that the app has sent to
+		{at("first.test", 2000), at("first.test", 2000)},
+		{at("unknown.test", 1000), at("unknown.test", 1000)},
+	} {
+		if sender := d.replySource(context.Background(), link, second, answer.from); sender != answer.sender {
+			t.Errorf("the app gets an answer of %v from %v, want %v", answer.from, sender, answer.sender)
+		}
+	}
+}
+
 // Concurrent first packets for the same peer across a generation switch must serialize settlement
 // and recheck established ownership under v.Lock() so the peer is never established on two exits.
 func TestAssociationConcurrentFirstPacketsAcrossSwitchNeverSplitOwner(t *testing.T) {

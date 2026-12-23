@@ -93,14 +93,17 @@ func eachIDCore(t *testing.T, test func(t *testing.T, cores *idCores)) {
 func newIDCores(t *testing.T, protocol, server, client string, mux, bridge bool) *idCores {
 	t.Helper()
 	serverPort := lowPort(t)
-	startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"dns":{"hosts":{"first.test":"127.0.0.1","second.test":"127.0.0.1"}},
+	startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"dns":{"hosts":{"first.test":"127.0.0.1","second.test":"127.0.0.1","third.test":"127.0.0.1"}},
 		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"%s",%s}],
 		"outbounds":[{"protocol":"freedom","settings":{"domainStrategy":"UseIP","finalRules":[{"action":"allow"}]}}]}`,
 		serverPort, protocol, server))
+	// A name that a flow's later datagrams go to is looked up by the client's DNS, also in the server: it is the one
+	// that the process made last. It has no address for two of the names, whatever the DNS of the machine says.
 	socksPort := lowPort(t) // now that the server holds its own
 	cores := &idCores{mux: mux, bridge: bridge, socks: fmt.Sprintf("127.0.0.1:%d", socksPort)}
 	relay := cores.relay(t, fmt.Sprintf("127.0.0.1:%d", serverPort))
 	instance := startIDCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"fakedns":[{"ipPool":"198.18.0.0/15","poolSize":65535}],
+		"dns":{"hosts":{"first.test":"#3","second.test":"#3","third.test":"127.0.0.1"}},
 		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks","settings":{"udp":true,"udpSocketFlows":%t},
 			"sniffing":{"enabled":true,"destOverride":["fakedns","http","tls","quic"],"routeOnly":true}}],
 		"outbounds":[{"protocol":"%s",%s,"mux":{"enabled":%t}}]}`,
@@ -309,6 +312,108 @@ func TestTheFlowsOfASocketComeBackToTheirOwnPorts(t *testing.T) {
 						t.Fatalf("the peers saw the socket at %v, after the connection was lost at %s and %s", ports, back[1], back[0])
 					}
 				}
+			})
+		})
+	}
+}
+
+// quietPeer answers only when the test says so.
+type quietPeer struct {
+	stdnet.PacketConn
+	at net.Destination // as the app knows it
+}
+
+func quietPeerAt(t *testing.T, address string) *quietPeer {
+	t.Helper()
+	conn, err := stdnet.ListenPacket("udp4", address)
+	if err != nil {
+		t.Skipf("no peer at %s: %v", address, err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return &quietPeer{conn, net.DestinationFromAddr(conn.LocalAddr())}
+}
+
+// hear sends the peer datagrams of the app until it gets one, and returns where from.
+func (p *quietPeer) hear(t *testing.T, app *appSocket) stdnet.Addr {
+	t.Helper()
+	for deadline, data := time.Now().Add(20*time.Second), make([]byte, 2048); time.Now().Before(deadline); {
+		app.send(t, p.at, "datagram")
+		p.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		if _, from, err := p.ReadFrom(data); err == nil {
+			return from
+		}
+	}
+	t.Fatalf("%v gets nothing", p.at)
+	return nil
+}
+
+// reach sends datagrams to where the peer saw the app until the app gets one of them: a server that gives its socket
+// to another flow can lose one. Each that the app gets must be from the peer that sent it.
+func (p *quietPeer) reach(t *testing.T, app *appSocket, to stdnet.Addr) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); {
+		if _, err := p.WriteTo([]byte(p.at.String()), to); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			from, sender, err := app.receiveWithin(t, 100*time.Millisecond)
+			if err != nil {
+				break
+			}
+			if from.String() != sender {
+				t.Fatalf("the app gets a datagram of %v from %v", sender, from)
+			}
+			if from == p.at {
+				return
+			}
+		}
+	}
+	t.Fatalf("the app gets nothing from %v", p.at)
+}
+
+// The connection to the server is lost while a peer goes on sending, and the app sends to another peer first: the
+// server gives the new flow the socket it kept, and with it what the peer of the lost flow sends.
+func TestAPeerOfALostFlowIsNotTakenForTheNewOne(t *testing.T) {
+	for _, row := range []struct {
+		name          string
+		first, second string // the FakeDNS name the app knows the peer by, or none
+	}{
+		{name: "both by address"},
+		{name: "a name, then an address", first: "first.test"},
+		{name: "two names", first: "first.test", second: "third.test"},
+		{name: "an address, then a name", second: "third.test"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			eachIDCore(t, func(t *testing.T, cores *idCores) {
+				if named := row.first != "" || row.second != ""; named && cores.mux {
+					t.Skip("the first frame of a Mux flow whose address the core replaced carries no datagram, and so no id")
+				} else if named && !cores.bridge {
+					t.Skip("an outbound that fails does not end the association's link when the core replaced its address")
+				}
+				second, at := quietPeerAt(t, "127.0.0.1:0"), "127.0.0.1:0"
+				if row.first == "" && row.second != "" {
+					// at the same port, where an answer from an address could be the name's
+					at = fmt.Sprintf("127.0.0.2:%d", second.at.Port)
+				}
+				first := quietPeerAt(t, at)
+				if row.first != "" {
+					first.at = cores.fake(row.first, first.at.Port)
+				}
+				if row.second != "" {
+					second.at = cores.fake(row.second, second.at.Port)
+				}
+				app := associate(t, cores.socks)
+				old := first.hear(t, app)
+				first.reach(t, app, old)
+				cores.cut()
+				now := second.hear(t, app)
+				if now.(*stdnet.UDPAddr).Port != old.(*stdnet.UDPAddr).Port {
+					t.Fatalf("the socket was at %v and is at %v", old, now)
+				}
+				first.reach(t, app, old)
+				second.reach(t, app, now)
+				first.reach(t, app, first.hear(t, app))
+				first.reach(t, app, old)
 			})
 		})
 	}

@@ -5,9 +5,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/fakedns"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
+	featuredns "github.com/xtls/xray-core/features/dns"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/transport"
 )
@@ -16,7 +18,9 @@ import (
 type numberedSocket struct {
 	*SocketFlow
 	t       *testing.T
+	flows   *SocketFlows
 	started chan *numberedFlow
+	answers chan net.Destination // the senders the app gets
 }
 
 type numberedFlow struct {
@@ -24,18 +28,22 @@ type numberedFlow struct {
 	to     net.Destination
 	end    context.CancelFunc
 	over   chan struct{}
+	link   *transport.Link
 }
 
 func openNumbered(t *testing.T) *numberedSocket {
-	s := &numberedSocket{t: t, started: make(chan *numberedFlow, 16)}
-	s.SocketFlow = (&SocketFlows{ctx: context.Background()}).Open(context.Background(), net.UDPDestination(net.LocalHostIP, 40000),
-		func(ctx context.Context, destination net.Destination, _ *transport.Link) {
+	s := &numberedSocket{
+		t: t, flows: &SocketFlows{ctx: context.Background()},
+		started: make(chan *numberedFlow, 16), answers: make(chan net.Destination, 16),
+	}
+	s.SocketFlow = s.flows.Open(context.Background(), net.UDPDestination(net.LocalHostIP, 40000),
+		func(ctx context.Context, destination net.Destination, link *transport.Link) {
 			ended, end := context.WithCancel(context.Background())
-			flow := &numberedFlow{session.UDPFlowFromContext(ctx), destination, end, make(chan struct{})}
+			flow := &numberedFlow{session.UDPFlowFromContext(ctx), destination, end, make(chan struct{}), link}
 			s.started <- flow
 			<-ended.Done()
 			close(flow.over)
-		}, func([]byte, net.Destination) {})
+		}, func(_ []byte, sender net.Destination) { s.answers <- sender })
 	t.Cleanup(s.Close)
 	return s
 }
@@ -215,4 +223,61 @@ func TestASocketForgetsItsOldestEndedFlows(t *testing.T) {
 	if back := s.flowTo(peer(1)); back.number != flows[1].number {
 		t.Errorf("a remembered peer came back as %d, it was %d", back.number, flows[1].number)
 	}
+}
+
+// expect passes the flow an answer that the server gives as from, and checks who the app gets it from.
+func (s *numberedSocket) expect(flow *numberedFlow, from, sender net.Destination) {
+	s.t.Helper()
+	answer := buf.FromBytes([]byte("answer"))
+	answer.UDP = &from
+	if err := flow.link.Writer.WriteMultiBuffer(buf.MultiBuffer{answer}); err != nil {
+		s.t.Fatal(err)
+	}
+	if got := <-s.answers; got != sender {
+		s.t.Errorf("the app gets an answer of %v from %v, want %v", from, got, sender)
+	}
+}
+
+func namedPeer(name string, port net.Port) net.Destination {
+	return net.UDPDestination(net.DomainAddress(name), port)
+}
+
+// The server gives a flow the socket it kept of the ended ones that had its number, whose peers send to it still.
+func TestAnswersToAnEarlierFlowKeepTheirSender(t *testing.T) {
+	pool, err := fakedns.NewFakeDNSHolder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var engine featuredns.FakeDNSEngineRev0 = pool
+	s := openNumbered(t)
+	s.flows.fakeDNS.Store(&engine)
+	first := net.UDPDestination(pool.GetFakeIPForDomain("first.test")[0], 1000)
+	second := net.UDPDestination(pool.GetFakeIPForDomain("second.test")[0], 1000)
+	literal := peerOn("192.0.2.1", 1000)
+	s.lose(s.flowTo(first))
+	s.lose(s.flowTo(literal))
+	flow := s.flowTo(second)
+	if flow.number != 0 {
+		t.Fatalf("the flow has the number %d", flow.number)
+	}
+	// The server names the first peer of the session that opened the socket; the others have their addresses.
+	s.expect(flow, namedPeer("first.test", 1000), first)
+	s.expect(flow, literal, literal)
+	s.expect(flow, peerOn("192.0.2.2", 1000), second) // the first to answer from an address the app does not know
+	s.expect(flow, literal, literal)
+	// not a peer that the app has sent to: the flow's own, as ever
+	s.expect(flow, namedPeer("first.test", 2000), second)
+	s.expect(flow, namedPeer("unknown.test", 1000), second)
+	s.lose(flow)
+	s.expect(s.flowTo(literal), namedPeer("second.test", 1000), second)
+}
+
+// The core may send a flow to the name it found in the first datagram, which the app does not know its peer by.
+func TestAnAnswerByANameOfNoPeerIsTheFlowsOwn(t *testing.T) {
+	s := openNumbered(t) // without FakeDNS
+	one, two := peerOn("192.0.2.1", 1000), peerOn("192.0.2.2", 1000)
+	flow := s.flowTo(one)
+	s.expect(flow, namedPeer("sniffed.test", 1000), one)
+	s.lose(flow)
+	s.expect(s.flowTo(two), namedPeer("sniffed.test", 1000), two)
 }

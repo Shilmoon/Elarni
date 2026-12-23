@@ -347,7 +347,7 @@ func linkCompatibleWithPeer(link *connEntry, peer net.Destination) bool {
 // dispatcher's lock.
 func (v *Dispatcher) forget(link *connEntry) {
 	if peers := link.peers; peers != nil {
-		v.numbers.End(link.number, func(peer net.Destination) bool {
+		v.numbers.End(link.number, link.first, func(peer net.Destination) bool {
 			_, had := peers[peer]
 			return had
 		})

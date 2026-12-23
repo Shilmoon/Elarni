@@ -31,7 +31,28 @@ const maxEndedFlows = 8
 
 type endedFlow struct {
 	number uint64
+	first  net.Destination
 	had    func(peer net.Destination) bool
+}
+
+// EarlierFlows are the ended flows whose number another flow has taken. A server that kept their socket gives it to
+// that flow, which then gets what their peers still send. They do not change and need no lock of the FlowNumbers.
+type EarlierFlows []endedFlow
+
+// Had reports whether one of the flows had peer.
+func (e EarlierFlows) Had(peer net.Destination) bool {
+	return slices.ContainsFunc(e, func(flow endedFlow) bool { return flow.had(peer) })
+}
+
+// Named returns the peer that sent an answer a server gives by a name and port, where the source sent to it: only the
+// first peer of a flow goes to the server by its name. isNamed tells whether an address stands for the name.
+func (e EarlierFlows) Named(port net.Port, isNamed func(net.Address) bool) (net.Destination, bool) {
+	for _, flow := range slices.Backward(e) {
+		if peer := net.UDPDestination(flow.first.Address, port); isNamed(peer.Address) && e.Had(peer) {
+			return peer, true
+		}
+	}
+	return net.Destination{}, false
 }
 
 var lastFlowNumber atomic.Uint64
@@ -40,8 +61,8 @@ var lastFlowNumber atomic.Uint64
 // the address of a closed socket to another.
 func NewFlowNumber() uint64 { return lastFlowNumber.Add(1) }
 
-// Take returns the number of a new flow to peer.
-func (n *FlowNumbers) Take(peer net.Destination) uint64 {
+// Take returns the number of a new flow to peer, and the flows that had it.
+func (n *FlowNumbers) Take(peer net.Destination) (uint64, EarlierFlows) {
 	number, known := uint64(0), !n.split
 	for _, flow := range slices.Backward(n.ended) { // a peer knows the port of the last flow it was in
 		if flow.had(peer) {
@@ -54,17 +75,23 @@ func (n *FlowNumbers) Take(peer net.Destination) uint64 {
 		number = NewFlowNumber()
 	}
 	n.live = append(n.live, number)
-	return number
+	var earlier EarlierFlows
+	for _, flow := range n.ended {
+		if flow.number == number {
+			earlier = append(earlier, flow)
+		}
+	}
+	return number, earlier
 }
 
 // End notes that a flow is over, and nothing more leaves by it: another may take its number, for one of its peers
-// to come back. had tells its peers for as long as the flow is remembered.
-func (n *FlowNumbers) End(number uint64, had func(peer net.Destination) bool) {
+// to come back. first is its first peer, and had tells all of them for as long as the flow is remembered.
+func (n *FlowNumbers) End(number uint64, first net.Destination, had func(peer net.Destination) bool) {
 	if at := slices.Index(n.live, number); at >= 0 {
 		n.live = slices.Delete(n.live, at, at+1)
 	}
 	if len(n.ended) >= maxEndedFlows {
 		n.ended = slices.Delete(n.ended, 0, 1)
 	}
-	n.ended = append(n.ended, endedFlow{number, had})
+	n.ended = append(n.ended, endedFlow{number, first, had})
 }
