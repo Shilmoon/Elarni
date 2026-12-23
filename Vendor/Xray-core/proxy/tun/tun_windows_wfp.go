@@ -421,7 +421,7 @@ func ProgramAppID(path string) (unsafe.Pointer, error) {
 	}
 	var appID unsafe.Pointer
 	if err := fwpmResult(procFwpmGetAppIdFromFileName0.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&appID)))); err != nil {
-		return nil, errors.New("FwpmGetAppIdFromFileName0 failed for ", path).Base(err)
+		return nil, errors.New("FwpmGetAppIdFromFileName0 failed").Base(err)
 	}
 	return appID, nil
 }
