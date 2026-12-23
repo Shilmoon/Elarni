@@ -23,9 +23,9 @@ import (
 // program that serves the rule's loopback proxy, so the rules after it route that connection.
 
 const (
-	// How long the program found serving a proxy's port stands, and how long "nobody" does; an
-	// older answer is still used while a new probe runs. The user is told once per
-	// proxyOwnerFresh per proxy.
+	// How long the program found serving a proxy's port stands, and how long "nobody" does, or a
+	// program whose repeat probe found nobody once; an older answer is still used while a new
+	// probe runs. The user is told once per proxyOwnerFresh per proxy.
 	proxyOwnerFresh   = 15 * time.Second
 	proxyNoOwnerFresh = time.Second
 	// The probe's connection to the proxy, and how long it asks who accepted that connection.
@@ -88,6 +88,8 @@ type proxyAnswer struct {
 	program proxyProgram
 	found   bool
 	at      time.Time
+	// missed tells that the last probe found nobody and program is from the one before it
+	missed bool
 	// refreshing tells that a probe for a newer answer runs
 	refreshing bool
 }
@@ -203,7 +205,7 @@ func (g *proxyGuard) server(server net.Destination) (proxyProgram, bool) {
 	}
 	program, found := answer.program, answer.found
 	fresh := proxyNoOwnerFresh
-	if found {
+	if found && !answer.missed {
 		fresh = proxyOwnerFresh
 	}
 	if !answer.refreshing && g.now().Sub(answer.at) >= fresh {
@@ -215,12 +217,18 @@ func (g *proxyGuard) server(server net.Destination) (proxyProgram, bool) {
 	return program, found
 }
 
-// refresh probes server again for answer, which decisions use meanwhile.
+// refresh probes server again for answer, which decisions use meanwhile. A busy machine can take
+// longer than the probe to name the program, so one miss keeps the known one; a second in a row
+// means nobody.
 func (g *proxyGuard) refresh(server net.Destination, answer *proxyAnswer) {
 	defer g.refreshes.Done()
 	program, found := g.serves(server)
 	g.mu.Lock()
-	answer.program, answer.found, answer.at, answer.refreshing = program, found, g.now(), false
+	answer.missed = !found && answer.found && !answer.missed
+	if !answer.missed {
+		answer.program, answer.found = program, found
+	}
+	answer.at, answer.refreshing = g.now(), false
 	g.mu.Unlock()
 }
 

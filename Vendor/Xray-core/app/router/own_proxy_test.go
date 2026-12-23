@@ -504,8 +504,8 @@ func (w *warningsTap) count(part string) int {
 	return n
 }
 
-// Who serves a proxy stands for 15 seconds, "nobody" for 1 second; an older answer is used once
-// more while it is asked again. The user is told once per 15 seconds per proxy.
+// Who serves a proxy stands for 15 seconds, "nobody" and a program missed once for 1 second; an
+// older answer is used once more while it is asked again. The user is told once per 15 seconds per proxy.
 func TestTheProgramServingAProxyIsAskedAgainWhenItsAnswerAges(t *testing.T) {
 	ownersByPort(t)
 	warnings := tapWarnings(t)
@@ -533,18 +533,54 @@ func TestTheProgramServingAProxyIsAskedAgainWhenItsAnswerAges(t *testing.T) {
 	servers.set(localProxy, nil)
 	step("still kept when the proxy stops", 14*time.Second, "unlisted", 2, 2)
 	step("used once more while asked again", time.Second, "unlisted", 3, 3)
-	step("nobody serves it", 0, "local-proxy", 3, 3)
-	step("nobody is kept for a second", 900*time.Millisecond, "local-proxy", 3, 3)
-	step("and asked again after it", 100*time.Millisecond, "local-proxy", 4, 3)
+	step("one miss is asked again a second later", time.Second, "unlisted", 4, 3)
+	step("nobody serves it", 0, "local-proxy", 4, 3)
+	step("nobody is kept for a second", 900*time.Millisecond, "local-proxy", 4, 3)
+	step("and asked again after it", 100*time.Millisecond, "local-proxy", 5, 3)
 	servers.set(localProxy, &proxyServing)
-	step("the proxy is back, nobody is used once more", time.Second, "local-proxy", 5, 3)
-	step("the proxy's answer is in", 0, "unlisted", 5, 3)
-	step("not told again within 15 s", 12*time.Second, "unlisted", 5, 3)
-	step("told again 15 s after the last time", time.Second, "unlisted", 5, 4)
+	step("the proxy is back, nobody is used once more", time.Second, "local-proxy", 6, 3)
+	step("the proxy's answer is in", 0, "unlisted", 6, 3)
+	step("not told again within 15 s", 11*time.Second, "unlisted", 6, 3)
+	step("told again 15 s after the last time", time.Second, "unlisted", 6, 4)
 	warnings.mu.Lock()
 	defer warnings.mu.Unlock()
 	if len(warnings.messages) == 0 || !strings.Contains(warnings.messages[0], "/opt/proxy/proxy") || !strings.Contains(warnings.messages[0], localProxy.NetAddr()) {
 		t.Errorf("the warning does not name the program and the proxy: %q", warnings.messages)
+	}
+}
+
+// On a busy machine a probe can run out of time. One miss leaves a known proxy its program, or the
+// proxy's connections would go back to it until the next answer; a second miss in a row does not.
+func TestOneMissedProbeKeepsTheKnownProgram(t *testing.T) {
+	ownersByPort(t)
+	clock := &testClock{now: time.Unix(1_700_000_000, 0)}
+	servers := newTestServers()
+	r := ownProxyRouter(t, perAppRules(toTag("local-proxy")), nil, servers.serves, clock)
+	for _, step := range []struct {
+		name    string
+		advance time.Duration
+		serving *proxyProgram // what a probe finds, nil for a miss
+		tag     string
+		probes  int
+	}{
+		{"the first connection asks", 0, &proxyServing, "unlisted", 1},
+		{"a repeat probe misses", proxyOwnerFresh, nil, "unlisted", 2},
+		{"the program is kept", proxyNoOwnerFresh - 1, &proxyServing, "unlisted", 2},
+		{"and asked again a second after the miss", 1, &proxyServing, "unlisted", 3},
+		{"found, it stands for 15 s again", proxyOwnerFresh - 1, nil, "unlisted", 3},
+		{"a later miss is a first one", 1, nil, "unlisted", 4},
+		{"the second miss in a row", proxyNoOwnerFresh, nil, "unlisted", 5},
+		{"means nobody", 0, nil, "local-proxy", 5},
+	} {
+		clock.advance(step.advance)
+		servers.set(localProxy, step.serving)
+		if tag := routeTag(t, r, connectionFrom(fromProxy, nil)); tag != step.tag {
+			t.Errorf("%s: routed to %s, want %s", step.name, tag, step.tag)
+		}
+		r.ownProxies.refreshes.Wait()
+		if probes := servers.asked(localProxy); probes != step.probes {
+			t.Errorf("%s: %d probes, want %d", step.name, probes, step.probes)
+		}
 	}
 }
 
@@ -638,7 +674,7 @@ func TestAnAgedAnswerIsUsedWhileItIsAskedAgain(t *testing.T) {
 		t.Fatalf("the proxy's own connection routed to %s, want unlisted", tag)
 	}
 	clock.advance(proxyOwnerFresh)
-	servers.set(localProxy, nil)
+	servers.set(localProxy, &proxyProgram{pid: 777, name: "other", path: "/opt/other/other"})
 
 	const decisions = 16
 	tags := make(chan string, decisions)
@@ -678,7 +714,7 @@ func TestAnAgedAnswerIsUsedWhileItIsAskedAgain(t *testing.T) {
 		t.Errorf("%d probes, want 2: one more for all decisions with the aged answer", n)
 	}
 	if tag := routeTag(t, r, connectionFrom(fromProxy, nil)); tag != "local-proxy" {
-		t.Errorf("after the probe routed to %s, want local-proxy: nobody serves the proxy now", tag)
+		t.Errorf("after the probe routed to %s, want local-proxy: another program serves the proxy now", tag)
 	}
 }
 

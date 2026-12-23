@@ -215,6 +215,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - All platforms: a routing profile that 0.7.0 or an older version saved with a fixed address for a name such as `*` or `a.*.lan` can be edited, restored and refreshed again, and it connects also when a wildcard such as `*.lan` stands beside that name. Such a name never had an effect and is left out. A name saved as `.a.lan` again gives its address to every name below `a.lan`, and of one name saved in two spellings the last counts. For a DNS server's own name, also one saved in another spelling such as `full:dns.example`, the address set with that server counts; beside a wildcard the connection did not start.
 - All platforms: the DNS editors refuse a DNS over HTTPS address that the connection can't use, such as `https://192.0.2.010/dns-query`. Such an address could be typed, and the refusal came only later, without naming it.
 - All platforms: with server groups on, a profile's DNS server is asked through the VPN also when a Direct rule of the profile's own writes its IPv6 address in another way, such as `2001:0db8::53` or `[2001:db8::53]` for `2001:db8::53`.
+- Per-app routing: on a busy device, the connections of a local proxy listed with its own port as its target could now and then be sent back to it for about a second. They no longer are when Elarni once fails to see in time which app runs the proxy.
 
 ## 0.7.1 - 2026-12-16
 
