@@ -17,6 +17,20 @@ import 'package:elarni/tunnel_channel.dart'
 import 'package:elarni/windows_private_directory.dart';
 import 'support/live_domain.dart';
 
+String dartExecutable() {
+  final packageFile = File('.dart_tool/package_config.json').absolute;
+  final packages =
+      jsonDecode(packageFile.readAsStringSync())['packages'] as List;
+  final flutter = packages.singleWhere((p) => p['name'] == 'flutter');
+  return Directory.fromUri(
+        packageFile.uri.resolve(flutter['rootUri'] as String),
+      ).parent.parent.uri
+      .resolve(
+        'bin/cache/dart-sdk/bin/dart${Platform.isWindows ? '.exe' : ''}',
+      )
+      .toFilePath();
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -561,6 +575,44 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
       expect(await FileSystemEntity.type(path), FileSystemEntityType.notFound);
     });
   });
+
+  // The Linux daemon is a program of its own: a failed write of its log ended it before it cleaned up.
+  test(
+    'a daemon whose log has no reader still ends with its cleanup',
+    () async {
+      final temporary = await Directory.systemTemp.createTemp('rv-daemon-');
+      addTearDown(() => temporary.delete(recursive: true));
+      final path = '${temporary.path}/private/control';
+      final process = await Process.start(dartExecutable(), [
+        'test/support/headless_daemon.dart',
+        path,
+        liveDomainPath,
+      ]);
+      addTearDown(() => process.kill(ProcessSignal.sigkill));
+      final output = StreamIterator(
+        process.stdout.transform(utf8.decoder).transform(const LineSplitter()),
+      );
+      // The first line only, then this end of the log is closed.
+      expect(
+        await process.stderr
+            .transform(utf8.decoder)
+            .transform(const LineSplitter())
+            .first,
+        'Elarni headless control ready.',
+      );
+      process.stdin.writeln();
+      expect(await output.moveNext(), isTrue);
+      expect(output.current, 'noticed');
+      expect((await headlessClient(path, {'command': 'shutdown'}))['data'], {
+        'stopping': true,
+      });
+      expect(await output.moveNext(), isTrue);
+      expect(output.current, 'cleaned up');
+      expect(await process.exitCode, 0);
+    },
+    // The app is the daemon there.
+    skip: Platform.isWindows,
+  );
 
   test(
     'the Linux endpoint needs no HOME for root or a runtime directory',
@@ -1331,20 +1383,6 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
   );
 
   group('PR 35E headless policy routing parity', () {
-    String dartExecutable() {
-      final packageFile = File('.dart_tool/package_config.json').absolute;
-      final packages =
-          jsonDecode(packageFile.readAsStringSync())['packages'] as List;
-      final flutter = packages.singleWhere((p) => p['name'] == 'flutter');
-      return Directory.fromUri(
-            packageFile.uri.resolve(flutter['rootUri'] as String),
-          ).parent.parent.uri
-          .resolve(
-            'bin/cache/dart-sdk/bin/dart${Platform.isWindows ? '.exe' : ''}',
-          )
-          .toFilePath();
-    }
-
     test(
       'logHeadlessNotices reports startup and edge transitions for diverged snapshots and pending repairs',
       () async {
