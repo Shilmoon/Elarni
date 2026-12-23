@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
-	"runtime/debug"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -65,9 +63,10 @@ func TestRealtimeFlowSkipsDownloadQueues(t *testing.T) {
 	time.Sleep(time.Second) // the server-side queues fill
 
 	before, began, stood := received.Load(), time.Now(), l.standstill()
-	// The delay is how long the line takes for what the downloads got meanwhile: the queue the flow
-	// waited behind. A pause of the machine holds the line up as well and does not count.
-	queues, sent := realtimeQueues(t, tr, 3*time.Second, &received)
+	// The delay is how long the line takes for what it sent meanwhile: the queue the flow waited behind.
+	// A pause of the machine holds the line up as well and does not count. What the downloads read is too
+	// coarse for this: it grows by 128 KB at a time, 52 ms of the line.
+	queues, sent := realtimeQueues(t, tr, 3*time.Second, l.sent)
 	bulk := float64(received.Load()-before) * 8 / 1e6 / (time.Since(began) - (l.standstill() - stood)).Seconds()
 	delays := make([]time.Duration, len(queues))
 	for i, queue := range queues {
@@ -75,12 +74,7 @@ func TestRealtimeFlowSkipsDownloadQueues(t *testing.T) {
 	}
 	p95 := percentile(delays, 0.95)
 	t.Logf("realtime p50 %v p95 %v, %d of %d echoed | downloads %.1f Mbps", percentile(delays, 0.5), p95, len(delays), sent, bulk)
-	limit := 200 * time.Millisecond
-	if raceBuild() {
-		// The race detector slows every hop, and a busy machine then took 262 ms. The queue is seconds long.
-		limit = 600 * time.Millisecond
-	}
-	if len(delays) < sent || p95 > limit {
+	if len(delays) < sent || p95 > 200*time.Millisecond {
 		t.Errorf("the UDP flow queued behind the downloads: p95 %v, %d of %d echoes back", p95, len(delays), sent)
 	}
 	if bulk < 0.9*mbps { // budget: the downloads keep 90% of the line
@@ -88,15 +82,9 @@ func TestRealtimeFlowSkipsDownloadQueues(t *testing.T) {
 	}
 }
 
-// raceBuild reports whether the test runs with the race detector.
-func raceBuild() bool {
-	info, _ := debug.ReadBuildInfo()
-	return info != nil && slices.Contains(info.Settings, debug.BuildSetting{Key: "-race", Value: "true"})
-}
-
 // realtimeQueues sends a 64-byte message every 10 ms for d on a stream dialed for a
-// UDP flow and returns, for each echo, how much downloaded grew during its round trip.
-func realtimeQueues(t *testing.T, tr transport, d time.Duration, downloaded *atomic.Int64) (queues []int64, sent int) {
+// UDP flow and returns, for each echo, how much carried grew during its round trip.
+func realtimeQueues(t *testing.T, tr transport, d time.Duration, carried func() int64) (queues []int64, sent int) {
 	udp := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.1"), 50000)}})
 	conn, err := tr.dial(udp)
 	if err != nil {
@@ -116,12 +104,12 @@ func realtimeQueues(t *testing.T, tr transport, d time.Duration, downloaded *ato
 			if _, err := io.ReadFull(conn, msg); err != nil {
 				return
 			}
-			echoes <- downloaded.Load() - int64(binary.BigEndian.Uint64(msg))
+			echoes <- carried() - int64(binary.BigEndian.Uint64(msg))
 		}
 	}()
 	for end := time.Now().Add(d); time.Now().Before(end); sent++ {
 		msg := make([]byte, 64)
-		binary.BigEndian.PutUint64(msg, uint64(downloaded.Load()))
+		binary.BigEndian.PutUint64(msg, uint64(carried()))
 		if _, err := conn.Write(msg); err != nil {
 			t.Fatal(err)
 		}
