@@ -207,6 +207,8 @@ and a path that ends with `/` for the whole folder.
   settled when rules load and when the router starts. A probe connection and the process finder find
   the process, which counts while the owner's path matches it, or a child of it with the same
   executable. The answer stands 15 s and is then refreshed in the background while decisions use it.
+  A refresh that finds nobody keeps the known process and asks again after 1 s; a second one in a
+  row means nobody.
   Test: `app/router/own_proxy{,_probe}_test.go`.
 - `common/net/find_process_darwin.{go,s}`: the owner of a socket is found through the kernel's
   socket table, which the App Sandbox allows, with libproc as the second way. Scoped IPv6 addresses
