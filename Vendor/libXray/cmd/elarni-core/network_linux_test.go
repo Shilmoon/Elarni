@@ -676,6 +676,55 @@ func TestLinuxLookupsThroughAnotherVPNAreNotRedirected(t *testing.T) {
 	}
 }
 
+// The tunnel's DNS listeners take TCP and UDP on 127.0.0.1 and ::1. A port was picked by TCP on 127.0.0.1
+// alone, so a program's socket on one of the others failed the start of the VPN.
+func TestLinuxDNSPortIsFreeForEveryListener(t *testing.T) {
+	runtime.LockOSThread()
+	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+		t.Skip("a private network namespace needs root:", err)
+	}
+	if lo, err := netlink.LinkByName("lo"); err != nil || netlink.LinkSetUp(lo) != nil {
+		t.Fatal("loopback:", err)
+	}
+	// The kernel then has two ports to pick from.
+	if err := os.WriteFile("/proc/sys/net/ipv4/ip_local_port_range", []byte("40000 40001"), 0); err != nil {
+		t.Skip("the port range is read-only:", err)
+	}
+	for _, holder := range []struct {
+		network, address string
+		ipv6             bool
+	}{{"udp4", "127.0.0.1", false}, {"udp4", "0.0.0.0", false}, {"udp6", "[::1]", true}, {"tcp6", "[::1]", true}} {
+		if holder.ipv6 && !linuxIPv6() {
+			t.Log("NOT TESTED without IPv6:", holder.network)
+			continue
+		}
+		for taken := 40000; taken <= 40001; taken++ {
+			address := fmt.Sprintf("%s:%d", holder.address, taken)
+			var held io.Closer
+			var err error
+			if strings.HasPrefix(holder.network, "udp") {
+				held, err = net.ListenPacket(holder.network, address)
+			} else {
+				held, err = net.Listen(holder.network, address)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 20 {
+				if port, err := linuxDNSPort(false); err != nil || port != 80001-taken {
+					t.Errorf("%s %s is taken: port %d, %v", holder.network, address, port, err)
+					break
+				}
+			}
+			// Without IPv6 nothing listens on ::1.
+			if port, err := linuxDNSPort(true); err != nil || !holder.ipv6 && port == taken {
+				t.Errorf("%s %s is taken, no IPv6: port %d, %v", holder.network, address, port, err)
+			}
+			held.Close()
+		}
+	}
+}
+
 func TestLinuxLookupsThroughAnotherVPNInANamespace(t *testing.T) {
 	runtime.LockOSThread()
 	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
