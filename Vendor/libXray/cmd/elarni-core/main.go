@@ -13,11 +13,13 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/signal"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	libxray "github.com/xtls/libxray"
@@ -787,6 +789,18 @@ func releasesVPN(raw string) bool {
 		request.Payload.Release && !request.Payload.Hold
 }
 
+// outliveTerminal keeps a process of the core running when the terminal the daemon was started in sends Ctrl+C or
+// closes. A terminal signals every program started from it at once, and the daemon's stop, which lifts the kill
+// switch, must still find the core and its helpers: they end with their input. The signals are taken, not ignored:
+// the programs started from here would inherit that. They do inherit what nohup ignored.
+func outliveTerminal() {
+	taken := make(chan os.Signal, 1)
+	signal.Notify(taken, os.Interrupt)
+	if !signal.Ignored(syscall.SIGHUP) {
+		signal.Notify(taken, syscall.SIGHUP)
+	}
+}
+
 func main() {
 	if handled, code := diagnosticsMain(); handled {
 		os.Exit(code)
@@ -795,6 +809,7 @@ func main() {
 		diagnosticsFlush()
 		os.Exit(code)
 	}
+	outliveTerminal()
 	protocol := os.Stdout
 	os.Stdout = os.Stderr // Reserve the original stdout for protocol responses.
 	code := serve(os.Stdin, protocol, dispatch, func() error { platformStop(); return xray.StopXray() },

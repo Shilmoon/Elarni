@@ -839,7 +839,7 @@ func platformMain() (bool, int) {
 	}
 	output := os.Stdout
 	os.Stdout = os.Stderr
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	ctx, cancel := linuxHelperContext()
 	defer cancel()
 	if mode == "--linux-probe" {
 		return true, linuxProbeChild(ctx, os.Stdin, output)
@@ -857,6 +857,12 @@ func platformMain() (bool, int) {
 		owner = parsed
 	}
 	return true, linuxSupervisor(ctx, os.Stdin, output, owner)
+}
+
+// linuxHelperContext ends with the system's stop. The terminal of the daemon that started the helper does not end it.
+func linuxHelperContext() (context.Context, context.CancelFunc) {
+	outliveTerminal()
+	return signal.NotifyContext(context.Background(), syscall.SIGTERM)
 }
 
 func linuxCommands(ctx context.Context, input io.Reader) (<-chan linuxCommand, <-chan struct{}) {

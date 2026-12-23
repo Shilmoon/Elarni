@@ -16,8 +16,9 @@ elarni-cli disconnect
 ```
 
 Without the app, `elarni-cli daemon` runs it without a window; stop it with
-`elarni-cli shutdown` or Ctrl+C. On macOS and Windows, `--app <path>` picks the
-app bundle. A Linux daemon needs no desktop session; see
+`elarni-cli shutdown` or Ctrl+C. On Linux and macOS it also stops when its terminal
+or SSH session ends, unless it was started with `nohup`. On macOS and Windows,
+`--app <path>` picks the app bundle. A Linux daemon needs no desktop session; see
 [linux/HEADLESS.md](../linux/HEADLESS.md) for its keyring and boot service.
 Linux and Windows daemons reconnect on the next start unless you ran `disconnect`.
 They write what the window would show to stderr, one line each: `notice: <code>`

@@ -50,10 +50,12 @@ func TestLinuxSupervisorProcess(t *testing.T) {
 		return startLinuxChild(exec.Command(os.Args[0], "-test.run=^TestLinuxGoneWorker$"), events)
 	}
 	var writer sync.Mutex
-	commands, ended := linuxCommands(context.Background(), os.Stdin)
+	ctx, cancel := linuxHelperContext()
+	defer cancel()
+	commands, ended := linuxCommands(ctx, os.Stdin)
 	closed := make(chan struct{})
 	go func() { <-ended; event(); close(closed) }()
-	os.Exit(superviseLinuxTunnels(context.Background(), commands, closed, func(reply linuxReply) error {
+	os.Exit(superviseLinuxTunnels(ctx, commands, closed, func(reply linuxReply) error {
 		writer.Lock()
 		defer writer.Unlock()
 		defer writes.Add(1)
@@ -67,6 +69,9 @@ func TestLinuxGoneWorker(t *testing.T) {
 	if mode == "" {
 		return
 	}
+	ctx, cancel := linuxHelperContext()
+	defer cancel()
+	context.AfterFunc(ctx, func() { os.Exit(1) })
 	var writer sync.Mutex
 	send := func(reply linuxReply) {
 		writer.Lock()
@@ -110,6 +115,7 @@ func goneApp(t *testing.T, test, mode string) (command *exec.Cmd, input io.Write
 	// Its temporary folder is in this test's: it ends by os.Exit, without its own cleanup.
 	command.Env = append(os.Environ(), "ELARNI_LINUX_SUPERVISOR_FIXTURE="+mode, "GOTMPDIR="+t.TempDir())
 	command.Stdout, command.Stderr, command.ExtraFiles = stdout, stderr, []*os.File{called}
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // For the test that signals it with its worker.
 	input, err := command.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -174,6 +180,44 @@ func TestLinuxSupervisorCleansUpForAGoneApp(t *testing.T) {
 				t.Errorf("host calls %q, want %q", got, test.calls)
 			}
 		})
+	}
+}
+
+// Regression: Ctrl+C in the terminal of a daemon, or that terminal's end, ended the helper before the daemon could
+// ask it to lift the kill switch: the machine stayed without a network.
+func TestLinuxSupervisorOutlivesTheTerminal(t *testing.T) {
+	supervisor, input, output, calls, _ := goneApp(t, "TestLinuxSupervisorProcess", "run")
+	request := vpnRequest{Config: linuxConfigFixture, RoutePolicy: &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}, BlockWithoutVPN: true}}
+	ask := func(command linuxCommand) {
+		t.Helper()
+		if err := linuxWriteCommand(input, command); err != nil {
+			t.Fatal(err)
+		}
+		for reply := (linuxReply{}); !reply.Ready; {
+			if err := linuxReadFrame(output, &reply); err != nil {
+				t.Fatal(command.Action, err)
+			}
+		}
+	}
+	ask(linuxCommand{Action: "start", Request: request})
+	for _, sent := range []syscall.Signal{syscall.SIGINT, syscall.SIGHUP} {
+		if err := syscall.Kill(-supervisor.Process.Pid, sent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ask(linuxCommand{Action: "reload", Request: request})
+	if err := linuxWriteCommand(input, linuxCommand{Action: "stop", Release: true}); err != nil {
+		t.Fatal(err)
+	}
+	input.Close()
+	called, err := io.ReadAll(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = supervisor.Wait()
+	const cleaned = "cleanup rv000000000001 cleanup rv000000000001 forget rv000000000001"
+	if got := strings.Join(strings.Fields(string(called)), " "); got != cleaned {
+		t.Errorf("host calls %q, want %q", got, cleaned)
 	}
 }
 
