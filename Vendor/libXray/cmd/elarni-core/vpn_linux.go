@@ -962,6 +962,11 @@ func linuxSupervisor(ctx context.Context, input io.Reader, output io.Writer, uid
 	})
 }
 
+// outliveReader makes a write to an app, or to a supervisor, that is gone return an error. Go otherwise ends a
+// process whose write to file descriptor 1 or 2 finds no reader, by SIGPIPE and without its deferred cleanup: the
+// firewall stayed. The signal is taken, not ignored: the programs started from here would inherit that.
+func outliveReader() { signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE) }
+
 // linuxPauseWait bounds the worker's answer to a pause: a tick that is checking and putting back
 // its firewall takes at most two nft runs of 5 seconds.
 const linuxPauseWait = 10 * time.Second
@@ -971,6 +976,7 @@ const linuxPauseWait = 10 * time.Second
 // connect, which then needs no new consent. It exits on a stop it cannot clean up,
 // on a protocol violation and when its owner goes.
 func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, closed <-chan struct{}, send func(linuxReply) error, owner int, host linuxTunnelHost) (code int) {
+	outliveReader()
 	var worker *linuxChild
 	var network linuxNetwork
 	var previous linuxNetwork
@@ -1397,6 +1403,7 @@ func reloadLinuxTunnel(running *linuxCommand, next linuxCommand) (*xray.PolicyGr
 }
 
 func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code int) {
+	outliveReader()
 	commands, closed := linuxCommands(ctx, input)
 	var command linuxCommand
 	select {
