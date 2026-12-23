@@ -677,10 +677,10 @@ extension _ProxyRuntime on DesktopProxy {
     } on PlatformException catch (error) {
       if (error.code == 'cancelled') rethrow;
       // The cause tells a declined prompt from one nobody answered.
-      final failure = desktopError('vpn_guard_stale');
+      final stale = desktopError('vpn_guard_stale');
       throw PlatformException(
-        code: failure.code,
-        message: failure.message,
+        code: stale.code,
+        message: stale.message,
         details: error.code,
       );
     }
