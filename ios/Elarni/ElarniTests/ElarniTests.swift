@@ -796,8 +796,9 @@ final class ElarniTests: XCTestCase {
   }
 
   /// An excluded route is open to every app on every port, and a DNS answer or a subscription chooses a server's
-  /// address: below Strict no server may be one, and a core without a server is still refused.
-  func testServerAddressesStayInTheTunnelsRoutesBelowStrict() throws {
+  /// address: no server may be one but under Strict and with Enforce tunnel routes, where the core reaches no server
+  /// otherwise. A core without a server is still refused.
+  func testServerAddressesLeaveTheTunnelsRoutesOnlyWhereTheCoreNeedsIt() throws {
     func plan(_ format: OutboundFormat) throws -> TunnelPlan {
       TunnelPlan(schemaVersion: 1, secretRef: "fixture", socksPort: 10890, mtu: 1500,
         dnsServers: ["198.18.0.1", "2001:2::1"], controlledRoutes: [], staticHosts: [:], outboundFormat: format,
@@ -810,16 +811,19 @@ final class ElarniTests: XCTestCase {
     }
     let core = PreparedXray(config: "{}", addresses: ["2001:db8:1::7", "203.0.113.7"], memoryLimitBytes: 0)
     for format in [OutboundFormat.xrayOutbound, .xrayProfile] {
-      let open = try PacketTunnelProvider.settings(plan(format), core, includeAllNetworks: false)
+      let open = try PacketTunnelProvider.settings(plan(format), core, includeAllNetworks: false, enforceRoutes: false)
       XCTAssertEqual(open.ipv4Settings?.includedRoutes?.map(\.destinationAddress), ["0.0.0.0"])
       XCTAssertEqual(excluded(open), ["224.0.0.0/240.0.0.0", "255.255.255.255/255.255.255.255", "ff00::/8"],
                      "\(format): only device discovery leaves the tunnel")
-      let strict = try PacketTunnelProvider.settings(plan(format), core, includeAllNetworks: true)
+      let strict = try PacketTunnelProvider.settings(plan(format), core, includeAllNetworks: true, enforceRoutes: false)
       XCTAssertEqual(excluded(strict), ["203.0.113.7/255.255.255.255", "2001:db8:1::7/128"], "\(format): Strict")
+      let enforced = try PacketTunnelProvider.settings(plan(format), core, includeAllNetworks: false, enforceRoutes: true)
+      XCTAssertEqual(excluded(enforced), ["203.0.113.7/255.255.255.255", "224.0.0.0/240.0.0.0", "255.255.255.255/255.255.255.255",
+                                          "2001:db8:1::7/128", "ff00::/8"], "\(format): Enforce tunnel routes")
     }
     let none = PreparedXray(config: "{}", addresses: [], memoryLimitBytes: 0)
-    for strict in [false, true] {
-      XCTAssertThrowsError(try PacketTunnelProvider.settings(plan(.xrayOutbound), none, includeAllNetworks: strict)) {
+    for (strict, enforced) in [(false, false), (true, false), (false, true)] {
+      XCTAssertThrowsError(try PacketTunnelProvider.settings(plan(.xrayOutbound), none, includeAllNetworks: strict, enforceRoutes: enforced)) {
         XCTAssertEqual($0 as? SettingsError, .missingEndpointExclusion)
       }
     }
@@ -10244,13 +10248,14 @@ final class ElarniTests: XCTestCase {
     var engine: ProviderEndpointRetryEngine!
     let onMonitorPaused: (@Sendable () -> Void)?
 
-    /// `includeAllNetworks`: Strict, the only level at which a server's address changes the tunnel's settings.
+    /// `includeAllNetworks` (Strict) or `enforceRoutes`: a server's address changes the tunnel's settings only with one of them.
     init(
       secretStore: KeychainSecretStore,
       xray: XrayCore,
       endpointRetry: EndpointRetryCoordinator,
       routingContainer: @escaping () -> URL?,
       includeAllNetworks: Bool = false,
+      enforceRoutes: Bool = false,
       applySettings: @escaping @Sendable (NEPacketTunnelNetworkSettings) async throws -> Void,
       onMonitorPaused: (@Sendable () -> Void)? = nil
     ) {
@@ -10355,6 +10360,7 @@ final class ElarniTests: XCTestCase {
             self?.lock.withLock { self?.pathCheckScheduledCount += 1 }
           },
           includeAllNetworks: { includeAllNetworks },
+          enforceRoutes: { enforceRoutes },
           setReasserting: { _ in },
           applySettings: { try await applySettings($0.value) },
           launchMonitor: { [weak self] generation, _ in
@@ -14725,7 +14731,7 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(initial.failover?.missing, ["elarni-failover-1"])
     XCTAssertEqual(candidate.addresses, initial.addresses)
 
-    for strict in [true, false] {
+    for (strict, enforced) in [(true, false), (false, true), (false, false)] {
       final class Capture: @unchecked Sendable {
         let lock = NSLock()
         var prepares = 0
@@ -14751,7 +14757,7 @@ final class ElarniTests: XCTestCase {
           // The monitor's restore, as the provider runs it.
           let restored = try await PacketTunnelProvider.restoreMissing(
             plan: plan, running: initial, next: resolved, onlyMissing: false, token: "token", xray: monitored,
-            includeAllNetworks: strict, holds: { true }, applySettings: record, isStillRunning: { true },
+            includeAllNetworks: strict, enforceRoutes: enforced, holds: { true }, applySettings: record, isStillRunning: { true },
             commitRestored: { tags, config, next in
               guard let harness = capture.harness else { return }
               harness.lock.withLock { harness.activeConfiguration = (plan, initial.restoring(tags, config: config, from: next)) }
@@ -14769,16 +14775,16 @@ final class ElarniTests: XCTestCase {
       let harness = PR30ProviderHarness(
         secretStore: secrets, xray: mockCore,
         endpointRetry: EndpointRetryCoordinator(backoffSeconds: [0.002]) { _ in try await Task.sleep(for: .milliseconds(2)) },
-        routingContainer: { tmpDir }, includeAllNetworks: strict, applySettings: record
+        routingContainer: { tmpDir }, includeAllNetworks: strict, enforceRoutes: enforced, applySettings: record
       )
       capture.harness = harness
       harness.simulatePathChange(signature: "wifi-restore", satisfied: true)
       try await harness.start(plan: plan, digest: planDigest)
       await started.wait()
       let (restored, applied) = capture.lock.withLock { (capture.restored, capture.atCandidateStart) }
-      XCTAssertTrue(restored, "strict \(strict): the standby server did not come back")
-      XCTAssertEqual(applied, strict ? [[entryIP, returnedIP], [entryIP, sharedIP]] : [],
-                     "strict \(strict): exclusions applied before the retry's core started")
+      XCTAssertTrue(restored, "strict \(strict), enforced \(enforced): the standby server did not come back")
+      XCTAssertEqual(applied, strict || enforced ? [[entryIP, returnedIP], [entryIP, sharedIP]] : [],
+                     "strict \(strict), enforced \(enforced): exclusions applied before the retry's core started")
       await harness.stopAndWait()
     }
   }
@@ -14799,8 +14805,9 @@ final class ElarniTests: XCTestCase {
     let (entryIP, sharedIP, returnedIP) = RetryRestoreCores.addresses
     let cores = try RetryRestoreCores()
 
-    for (strict, whilePausing) in [(true, false), (true, true), (false, false), (false, true)] {
-      let label = "strict \(strict), restored while \(whilePausing ? "pausing the monitor" : "preparing")"
+    for (strict, enforced, whilePausing) in [(true, false, false), (true, false, true), (false, true, false), (false, true, true),
+                                             (false, false, false), (false, false, true)] {
+      let label = "strict \(strict), enforced \(enforced), restored while \(whilePausing ? "pausing the monitor" : "preparing")"
       final class Capture: @unchecked Sendable {
         let lock = NSLock()
         var prepares = 0
@@ -14835,7 +14842,7 @@ final class ElarniTests: XCTestCase {
           // The monitor's restore, as the provider runs it. The core takes the server before the provider notes it.
           _ = try await PacketTunnelProvider.restoreMissing(
             plan: plan, running: cores.initial, next: cores.resolved, onlyMissing: false, token: "token", xray: monitored,
-            includeAllNetworks: strict, holds: { true }, applySettings: record, isStillRunning: { true },
+            includeAllNetworks: strict, enforceRoutes: enforced, holds: { true }, applySettings: record, isStillRunning: { true },
             commitRestored: { tags, config, next in
               capture.lock.withLock { capture.restored = cores.initial.restoring(tags, config: config, from: next) }
               if !whilePausing { capture.commit() }
@@ -14862,7 +14869,7 @@ final class ElarniTests: XCTestCase {
           if capture.lock.withLock({ capture.retryFailed }) { await holdSecondRetry.wait() }
           try await Task.sleep(for: .milliseconds(2))
         },
-        routingContainer: { tmpDir }, includeAllNetworks: strict, applySettings: record,
+        routingContainer: { tmpDir }, includeAllNetworks: strict, enforceRoutes: enforced, applySettings: record,
         onMonitorPaused: { capture.commit() }
       )
       capture.harness = harness
@@ -14874,7 +14881,7 @@ final class ElarniTests: XCTestCase {
       XCTAssertEqual(running.failover?.missing, [], "\(label): the provider did not note the standby server")
       XCTAssertEqual(rollback.core.config, running.config, "\(label): the core that started is not the one noted")
       XCTAssertEqual(rollback.core.failover?.missing, [], "\(label): the standby server is missing again")
-      XCTAssertEqual(rollback.applied, strict ? [[entryIP, returnedIP], [entryIP, sharedIP], [entryIP, returnedIP]] : [],
+      XCTAssertEqual(rollback.applied, strict || enforced ? [[entryIP, returnedIP], [entryIP, sharedIP], [entryIP, returnedIP]] : [],
                      "\(label): exclusions applied before the rollback started")
       await holdSecondRetry.open()
       await harness.stopAndWait()
@@ -14882,8 +14889,8 @@ final class ElarniTests: XCTestCase {
   }
 
   /// Defect 2:
-  /// - F3 endpoint retry changes the tunnel's settings, forward and back, only under Strict: below it no server's
-  ///   address is in excludedRoutes, so the installed settings stay.
+  /// - F3 endpoint retry changes the tunnel's settings, forward and back, only under Strict or with Enforce tunnel
+  ///   routes: otherwise no server's address is in excludedRoutes, so the installed settings stay.
   /// - F3 endpoint retry detects an entry/standby address swap via `sameEndpointAddresses`.
   /// - Reserve-group `missing` members are NOT placed in `retryableOptionalPaths`, while genuine optional policy
   ///   endpoints still are.
@@ -14900,9 +14907,9 @@ final class ElarniTests: XCTestCase {
     let entryIP = "198.51.100.1", standbyIP = "198.51.100.2", reserveIP = "198.51.100.3", policyIP = "198.51.100.9"
     let standbyTags: Set<String> = ["elarni-failover-1", "elarni-failover-2"]
 
-    // 1) Below Strict a new server address restarts the core behind the installed settings; under Strict the forward
-    //    and the rollback settings each exclude that core's own servers.
-    for strict in [false, true] {
+    // 1) A new server address restarts the core behind the installed settings; under Strict or with Enforce tunnel
+    //    routes the forward and the rollback settings each exclude that core's own servers.
+    for (strict, enforced) in [(false, false), (true, false), (false, true)] {
       let initialCore = PreparedXray(
         config: "initial",
         addresses: [entryIP, standbyIP, reserveIP].sorted(),
@@ -14963,6 +14970,7 @@ final class ElarniTests: XCTestCase {
         endpointRetry: retryCoord,
         routingContainer: { tmpDir },
         includeAllNetworks: strict,
+        enforceRoutes: enforced,
         applySettings: { settings in
           let hosts = (settings.ipv4Settings?.excludedRoutes ?? [])
             .filter { $0.destinationSubnetMask == "255.255.255.255" }
@@ -14974,8 +14982,8 @@ final class ElarniTests: XCTestCase {
       try await harness.start(plan: plan, digest: planDigest)
       await rollbackDone.wait()
       let recorded = capture.lock.withLock { capture.appliedExclusions }
-      XCTAssertEqual(recorded.map { $0.sorted() }, strict ? [candidateCore.addresses, initialCore.addresses] : [],
-                     "strict \(strict): forward and rollback settings")
+      XCTAssertEqual(recorded.map { $0.sorted() }, strict || enforced ? [candidateCore.addresses, initialCore.addresses] : [],
+                     "strict \(strict), enforced \(enforced): forward and rollback settings")
       await holdSecondRetry.open()
       await harness.stopAndWait()
     }
@@ -15332,8 +15340,9 @@ final class ElarniTests: XCTestCase {
       }
     )
 
-    // Strict first: its settings follow the restored server. Below it no server is in the routes, so none change.
-    for strict in [true, false] {
+    // The settings follow the restored server under Strict and with Enforce tunnel routes. Otherwise no server is in
+    // the routes, so none change.
+    for (strict, enforced) in [(true, false), (false, true), (false, false)] {
       tracker.lock.withLock {
         tracker.restoreCalls = 0; tracker.restoredOutboundCount = 0; tracker.appliedHosts = []; tracker.committedCore = nil
       }
@@ -15345,6 +15354,7 @@ final class ElarniTests: XCTestCase {
         token: "tok-d3",
         xray: mockCore,
         includeAllNetworks: strict,
+        enforceRoutes: enforced,
         holds: { true },
         applySettings: { settings in
           let hosts = (settings.ipv4Settings?.excludedRoutes ?? [])
@@ -15365,7 +15375,8 @@ final class ElarniTests: XCTestCase {
       XCTAssertEqual(tracker.lock.withLock { tracker.startCalls }, 0, "restoreMissing fast path must not restart Xray")
       XCTAssertEqual(tracker.lock.withLock { tracker.stopCalls }, 0, "restoreMissing fast path must not stop Xray")
       XCTAssertEqual(tracker.lock.withLock { tracker.appliedHosts }.map { $0.sorted() },
-                     strict ? [["203.0.113.10", "203.0.113.11", "203.0.113.12", "203.0.113.20"]] : [], "strict \(strict)")
+                     strict || enforced ? [["203.0.113.10", "203.0.113.11", "203.0.113.12", "203.0.113.20"]] : [],
+                     "strict \(strict), enforced \(enforced)")
     }
 
     let restoredCore = try XCTUnwrap(tracker.lock.withLock { tracker.committedCore })
@@ -15441,6 +15452,7 @@ final class ElarniTests: XCTestCase {
       token: "tok-d3",
       xray: mockCore,
       includeAllNetworks: false,
+      enforceRoutes: false,
       holds: { true },
       applySettings: { _ in },
       isStillRunning: { true },

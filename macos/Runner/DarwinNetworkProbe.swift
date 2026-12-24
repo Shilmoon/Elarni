@@ -3,7 +3,7 @@ import Foundation
 import Network
 
 /// Shared Darwin TCP, datagram ICMP, and ephemeral port probes used by both macOS and iOS.
-/// Interface policy (`prohibitedInterfaceTypes`) and return floor (`minimumMilliseconds`) stay explicit at call sites.
+/// Interface policy (`prohibitedInterfaceTypes`, `requiredInterface`) and return floor (`minimumMilliseconds`) stay explicit at call sites.
 enum DarwinNetworkProbe {
   enum Failure: Error, Equatable { case invalidPort, unavailable, timedOut, socketFailed }
 
@@ -43,10 +43,12 @@ enum DarwinNetworkProbe {
   }
 
   static func tcp(host: String, port: UInt16, timeout: Int, preference: String,
-                  prohibitedInterfaceTypes: [NWInterface.InterfaceType] = [], minimumMilliseconds: Int = 0) async throws -> Int {
+                  prohibitedInterfaceTypes: [NWInterface.InterfaceType] = [], requiredInterface: NWInterface? = nil,
+                  minimumMilliseconds: Int = 0) async throws -> Int {
     guard port > 0, let endpointPort = NWEndpoint.Port(rawValue: port) else { throw Failure.invalidPort }
     let parameters = NWParameters.tcp
     parameters.prohibitedInterfaceTypes = prohibitedInterfaceTypes
+    parameters.requiredInterface = requiredInterface
     if let ip = parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
       if preference == "ipv4" { ip.version = .v4 }
       if preference == "ipv6" { ip.version = .v6 }

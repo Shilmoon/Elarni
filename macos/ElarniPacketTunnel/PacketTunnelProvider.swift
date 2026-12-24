@@ -192,6 +192,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         includeAllNetworks: { [weak self] in
           self?.protocolConfiguration.includeAllNetworks ?? false
         },
+        enforceRoutes: { [weak self] in
+          self?.protocolConfiguration.enforceRoutes ?? false
+        },
         setReasserting: { [weak self] value in
           self?.reasserting = value
         },
@@ -1096,6 +1099,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
            token: token,
            xray: xray,
            includeAllNetworks: protocolConfiguration.includeAllNetworks,
+           enforceRoutes: protocolConfiguration.enforceRoutes,
            holds: {
              self.lifecycle.isActive(generation) && !Task.isCancelled &&
                toldPath.map { told in self.backendLock.withLock { self.pathTracker.holds(told) } } == true
@@ -1341,25 +1345,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
   }
 
-  /// The addresses `core` takes out of the tunnel's routes at this tunnel's kill switch level.
+  /// The addresses `core` takes out of the tunnel's routes with this tunnel's protection.
   private func routeExclusions(_ core: PreparedXray) -> [String] {
-    core.routeExclusions(includeAllNetworks: protocolConfiguration.includeAllNetworks)
+    core.routeExclusions(includeAllNetworks: protocolConfiguration.includeAllNetworks,
+                         enforceRoutes: protocolConfiguration.enforceRoutes)
   }
 
-  /// The tunnel's settings for `core`, which runs `plan`, at this kill switch level.
+  /// The tunnel's settings for `core`, which runs `plan`, with this protection.
   static func settings(_ plan: TunnelPlan, _ core: PreparedXray,
-                       includeAllNetworks: Bool) throws -> NEPacketTunnelNetworkSettings {
+                       includeAllNetworks: Bool, enforceRoutes: Bool) throws -> NEPacketTunnelNetworkSettings {
     try TunnelSettingsFactory.make(
       plan: plan,
-      excludedEndpointAddresses: core.routeExclusions(includeAllNetworks: includeAllNetworks),
+      excludedEndpointAddresses: core.routeExclusions(includeAllNetworks: includeAllNetworks, enforceRoutes: enforceRoutes),
       keepDiscovery: includeAllNetworks,
-      // Below Strict no address is excluded, so only the core tells whether it has a server to dial.
+      // Where no address is excluded, only the core tells whether it has a server to dial.
       allowEmptyEndpoints: !core.addresses.isEmpty || core.readiness?.requiresDefaultProxy == false,
       resolversOnly: core.resolversOnly
     )
   }
   private func settings(_ plan: TunnelPlan, _ core: PreparedXray) throws -> NEPacketTunnelNetworkSettings {
-    try Self.settings(plan, core, includeAllNetworks: protocolConfiguration.includeAllNetworks)
+    try Self.settings(plan, core, includeAllNetworks: protocolConfiguration.includeAllNetworks,
+                      enforceRoutes: protocolConfiguration.enforceRoutes)
   }
 
   /// `plan` prepared again for the core that runs it: its secrets read and its servers' addresses looked up now.
@@ -1399,6 +1405,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     token: String,
     xray: XrayCore,
     includeAllNetworks: Bool,
+    enforceRoutes: Bool,
     holds: () -> Bool,
     applySettings: (NEPacketTunnelNetworkSettings) async throws -> Void,
     isStillRunning: () -> Bool,
@@ -1417,6 +1424,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       token: token,
       xray: xray,
       includeAllNetworks: includeAllNetworks,
+      enforceRoutes: enforceRoutes,
       holds: holds,
       applySettings: applySettings,
       isStillRunning: isStillRunning,
@@ -1432,6 +1440,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     token: String,
     xray: XrayCore,
     includeAllNetworks: Bool,
+    enforceRoutes: Bool,
     holds: () -> Bool,
     applySettings: (NEPacketTunnelNetworkSettings) async throws -> Void,
     isStillRunning: () -> Bool,
@@ -1448,19 +1457,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     let config = String(decoding: try JSONSerialization.data(withJSONObject: back.config, options: [.sortedKeys]), as: UTF8.self)
     let restored = running.restoring(back.tags, config: config, from: next)
     if onlyMissing && !restored.sameEndpointAddresses(as: next) { return false }
-    let excluded = restored.routeExclusions(includeAllNetworks: includeAllNetworks)
-    let changed = excluded != running.routeExclusions(includeAllNetworks: includeAllNetworks).sorted()
+    let excluded = restored.routeExclusions(includeAllNetworks: includeAllNetworks, enforceRoutes: enforceRoutes)
+    let changed = excluded != running.routeExclusions(includeAllNetworks: includeAllNetworks, enforceRoutes: enforceRoutes).sorted()
     let outbounds = try back.outbounds.map { try JSONSerialization.data(withJSONObject: $0) }
     do {
       guard holds() else { throw CancellationError() }
       if changed {
-        try await applySettings(settings(plan, restored, includeAllNetworks: includeAllNetworks))
+        try await applySettings(settings(plan, restored, includeAllNetworks: includeAllNetworks, enforceRoutes: enforceRoutes))
         guard holds() else { throw CancellationError() }
       }
       try await xray.restoreFailover(outbounds, token: token)
     } catch {
       if changed, isStillRunning() {
-        try await applySettings(settings(plan, running, includeAllNetworks: includeAllNetworks))
+        try await applySettings(settings(plan, running, includeAllNetworks: includeAllNetworks, enforceRoutes: enforceRoutes))
       }
       throw error
     }
@@ -1470,8 +1479,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   }
 
   /// Gives the running core the members of its reserve group that have an address in `next`, the running plan
-  /// prepared again (PreparedFailover.restoring), with no restart: under Strict their addresses leave the tunnel's
-  /// routes first (PreparedXray.routeExclusions), and the core checks each before it moves traffic there. With `onlyMissing`, only when nothing else in `next` changed.
+  /// prepared again (PreparedFailover.restoring), with no restart: the addresses that leave the tunnel's routes
+  /// for them (PreparedXray.routeExclusions) do so first, and the core checks each before it moves traffic there. With `onlyMissing`, only when nothing else in `next` changed.
   /// `holds`: whether the lookups are still the running core's, on the network it was told of; checked before the
   /// tunnel's settings change and before the core takes the members. False when none came back.
   private func restoreMissing(plan: TunnelPlan, running: PreparedXray, next: PreparedXray, onlyMissing: Bool, token: String,
@@ -1484,6 +1493,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       token: token,
       xray: xray,
       includeAllNetworks: protocolConfiguration.includeAllNetworks,
+      enforceRoutes: protocolConfiguration.enforceRoutes,
       holds: holds,
       applySettings: { try await self.apply($0) },
       isStillRunning: { self.backendLock.withLock { self.activeConfiguration?.1.config == running.config } },
@@ -2064,6 +2074,7 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
     let noteCorePath: @Sendable (ProviderPathTracker.Token) -> Void
     let schedulePathCheck: @Sendable (Duration) -> Void
     let includeAllNetworks: @Sendable () -> Bool
+    let enforceRoutes: @Sendable () -> Bool
     let setReasserting: @Sendable (Bool) -> Void
     let applySettings: @Sendable (NetworkSettingsBox) async throws -> Void
     let launchMonitor: @Sendable (ProviderLifecycleGeneration, ProviderBoundaryAttempt) -> Void
@@ -2310,13 +2321,13 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
           throw RetryAbort.pathMoved
         }
       }
-      let includeAllNetworks = hooks.includeAllNetworks()
+      let includeAllNetworks = hooks.includeAllNetworks(), enforceRoutes = hooks.enforceRoutes()
       let candidateSettings = settingsChanged
-        ? try PacketTunnelProvider.settings(plan, candidate, includeAllNetworks: includeAllNetworks) : nil
-      // Below Strict a server's address changes no route, and applying the same settings again would reset the tunnel's
-      // interface for nothing. Under Strict it is applied: until pauseMonitor returns, the monitor may give a standby
-      // server back and change the installed exclusions, so `oldCore` does not tell which they are.
-      let nextSettings = includeAllNetworks || plan.dnsServers != oldPlan.dnsServers ? candidateSettings : nil
+        ? try PacketTunnelProvider.settings(plan, candidate, includeAllNetworks: includeAllNetworks, enforceRoutes: enforceRoutes) : nil
+      // Where no server leaves the tunnel's routes, its address changes none, and applying the same settings again would
+      // reset the tunnel's interface for nothing. Elsewhere it is applied: until pauseMonitor returns, the monitor may
+      // give a standby server back and change the installed exclusions, so `oldCore` does not tell which they are.
+      let nextSettings = includeAllNetworks || enforceRoutes || plan.dnsServers != oldPlan.dnsServers ? candidateSettings : nil
       await pauseMonitor()
       try requireActive(generation)
       try requirePathCurrent()
@@ -2355,7 +2366,7 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
           try requireActive(generation)
           if settingsAttempted {
             try await hooks.applySettings(NetworkSettingsBox(value: PacketTunnelProvider.settings(
-              oldPlan, rollbackCore, includeAllNetworks: hooks.includeAllNetworks()
+              oldPlan, rollbackCore, includeAllNetworks: hooks.includeAllNetworks(), enforceRoutes: hooks.enforceRoutes()
             )))
           }
           try requireActive(generation)

@@ -522,11 +522,14 @@ struct PreparedXray: Sendable {
     return standbyTags == other.standbyTags && addressesByTag == other.addressesByTag
   }
 
-  /// The server addresses that leave the tunnel's routes: all of them under Strict (Include all networks), where the
-  /// system drops the extension's own connections to any other address, and none otherwise. An excluded route is open
-  /// to every app on every port, and a DNS answer or a subscription chooses the address. The extension needs none: the
-  /// system keeps a tunnel provider's own sockets off its tunnel, to a server as to a Direct destination.
-  func routeExclusions(includeAllNetworks: Bool) -> [String] { includeAllNetworks ? addresses : [] }
+  /// The server addresses that leave the tunnel's routes: all of them under Strict (Include all networks) and with
+  /// Enforce tunnel routes, where the extension's own connections reach no other address (macOS 27.3: connected, no
+  /// traffic), and none otherwise. An excluded route is open to every app on every port, and a DNS answer or a
+  /// subscription chooses the address. Elsewhere the extension needs none: the system keeps a tunnel provider's own
+  /// sockets off its tunnel, to a server as to a Direct destination.
+  func routeExclusions(includeAllNetworks: Bool, enforceRoutes: Bool = false) -> [String] {
+    includeAllNetworks || enforceRoutes ? addresses : []
+  }
 
   /// Compares two v1 `PolicyManifest` JSON blobs while ignoring `"configDigest"`, so `refreshPath`
   /// can take the in-place `restoreMissing` fast path when only missing reserve-group outbounds changed.

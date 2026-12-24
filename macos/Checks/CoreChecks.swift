@@ -2790,10 +2790,12 @@ struct CoreChecks {
       }
       let entry = "203.0.113.1", primary = "203.0.113.2", reserve = "2001:db8::3", app = "203.0.113.9"
       // A start: neither the plan's own server, a per-app target nor the group's others leave the routes, where any
-      // app could reach them outside the tunnel; under Strict the extension reaches only what does.
+      // app could reach them outside the tunnel; under Strict and with Enforce tunnel routes the extension reaches only what does.
       let started = prepared(["proxy": [entry], "elarni-failover-1": [primary], "elarni-failover-2": [reserve], "elarni-app-1a": [app]])
       try expect(started.routeExclusions(includeAllNetworks: false) == [], "a start's exclusions: \(started.routeExclusions(includeAllNetworks: false))")
       try expect(started.routeExclusions(includeAllNetworks: true) == started.addresses, "Strict lost an address it had")
+      try expect(started.routeExclusions(includeAllNetworks: false, enforceRoutes: true) == started.addresses,
+        "Enforce tunnel routes left the extension without a way to a server")
       // The old entry address becomes standby-only even though the set of addresses is unchanged.
       let swapped = prepared(["proxy": [primary], "elarni-failover-1": [entry], "elarni-failover-2": [reserve], "elarni-app-1a": [app]])
       try expect(started.addresses == swapped.addresses && !started.sameEndpointAddresses(as: swapped) &&
