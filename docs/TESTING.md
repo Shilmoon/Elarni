@@ -11,7 +11,8 @@ without an ID) and prints each job's result and the end of every failed job's lo
 with exit code 3 when a job stays queued for a self-hosted runner that is offline (it looks
 every 5 minutes; listing runners needs admin rights on the repository).
 The Go, Rust and Flutter checks run a test that failed once more, alone (`scripts/go-test-retry`,
-`scripts/cargo-test-retry`, `scripts/flutter-test-retry`): one that then passes prints a `FLAKY` line and does not fail the check, one that fails twice does.
+`scripts/cargo-test-retry`, `scripts/flutter-test-retry`; the desktop flow too): one that then passes prints a `FLAKY`
+line and does not fail the check, one that fails twice does.
 `python scripts/flaky-report --ci 40` ranks the tests that failed and then passed, from
 the local check results and those of the last 40 CI runs; a failure on a revision whose
 check never passed is listed apart.

@@ -22,7 +22,8 @@ from script_loader import load_script
 SCRIPT = Path(__file__).with_name('check-changed').resolve()
 DESKTOP = sys.platform != 'darwin'
 MAC = sys.platform == 'darwin'
-MANY_CPUS = (os.cpu_count() or 1) >= load_script('check-changed').MANY_CPUS
+CHECKS = load_script('check-changed')
+MANY_CPUS = not CHECKS.one_at_a_time(None)
 # CI's static checks run on Linux, so a Go or Rust change selects them there.
 LINT = ['lint'] if sys.platform.startswith('linux') else []
 
@@ -134,6 +135,8 @@ class CheckChangedSelection(unittest.TestCase):
     def test_a_script_that_is_a_check_runs_it_and_the_script_tests(self):
         for path, expected in (('scripts/check-tests', ['flutter', 'go', 'rust', 'scripts'] + (['swift'] if MAC else LINT)),
                                ('scripts/check-windows', ['scripts', 'windows'] if DESKTOP else ['scripts']),
+                               ('scripts/go-test-retry', ['go', 'scripts'] + LINT), ('scripts/cargo-test-retry', ['rust', 'scripts'] + LINT),
+                               ('scripts/flutter-test-retry', ['flutter', 'scripts'] + (['windows'] if DESKTOP else [])),
                                ('scripts/check-live-tunnel', ['scripts', 'swift'] if MAC else ['scripts']),
                                ('scripts/check-ios', ['ios', 'scripts'] if MAC else ['scripts'])):
             with self.subTest(path=path):
@@ -539,7 +542,7 @@ class CheckChangedSelection(unittest.TestCase):
                 (self.root / 'ran').unlink()
 
     @unittest.skipUnless(DESKTOP, 'the desktop flow is not a check on macOS')
-    @unittest.skipUnless(MANY_CPUS or sys.platform.startswith('linux'), 'this machine runs one check at a time')
+    @unittest.skipUnless(MANY_CPUS, 'this machine runs one check at a time')
     def test_with_room_or_no_cap_the_desktop_flow_runs_beside_the_other_checks(self):
         for cap in (str(17 << 30), 'max'):
             with self.subTest(cap=cap):
@@ -547,11 +550,12 @@ class CheckChangedSelection(unittest.TestCase):
 
     @unittest.skipIf(fcntl is None, 'Windows has no check slots')
     def test_one_slot_covers_every_check_of_a_run_and_a_held_slot_makes_it_wait(self):
-        # With one slot the checks of one run still run side by side: they use the run's slot.
+        # With one slot the checks of one run still run side by side, where the machine has room: they use the run's slot.
+        beside = 1 if CHECKS.one_at_a_time(CHECKS.memory_cap()) else 2
         (self.root / 'scripts/check-tests').write_text(
             '#!/bin/sh\necho "$ELARNI_CHECK_SLOT" > "$1.slot"\nn=0\n'
-            'while [ $n -lt 50 ] && [ $(ls *.slot | wc -l) -lt 2 ]; do n=$((n+1)); sleep 0.1; done\n'
-            '[ $(ls *.slot | wc -l) -ge 2 ]\n')
+            f'while [ $n -lt 50 ] && [ $(ls *.slot | wc -l) -lt {beside} ]; do n=$((n+1)); sleep 0.1; done\n'
+            f'[ $(ls *.slot | wc -l) -ge {beside} ]\n')
         (self.root / 'scripts/check-ios').write_text('#!/bin/sh\necho "$ELARNI_CHECK_SLOT" > ios.slot\n')
         (self.root / 'scripts/check-windows').write_text('raise SystemExit(0)\n')
         # The Android JVM tests, which a domain change selects too.
@@ -668,8 +672,7 @@ class CIChecks(unittest.TestCase):
                 self.assertEqual(self.checks(path), {**self.SCRIPTS, **expected})
 
     def test_every_script_with_a_rule_of_its_own_exists(self):
-        module = load_script('check-changed')
-        self.assertEqual([path for path in module.SCRIPT_CHECKS if not (SCRIPT.parents[1] / path).is_file()], [])
+        self.assertEqual([path for path in CHECKS.SCRIPT_CHECKS if not (SCRIPT.parents[1] / path).is_file()], [])
 
     def test_changes_add_up(self):
         self.assertEqual(self.checks('android/app/build.gradle.kts', 'ios/Elarni/Elarni/Info.plist', 'CHANGELOG.md'),

@@ -55,6 +55,8 @@ shards = max(4, min(8, (os.cpu_count() or 8) // 2))
 if limit := os.environ.get('ELARNI_WINDOWS_SHARDS'):
     shards = min(shards, max(1, int(limit)))
 print(f'--- test shards: {shards}', flush=True)
+# A test that failed runs once more, alone in its shard, and is named FLAKY when it then passes.
+flutter_test = [sys.executable, str(root / 'scripts' / 'flutter-test-retry'), '--no-test-assets']
 # Flutter names build/test_cache after the dart-defines; shards sharing one file race to copy it.
 runs = []
 for index in range(shards):
@@ -64,8 +66,7 @@ for index in range(shards):
     if index:
         time.sleep(5)
     log = tempfile.TemporaryFile()
-    runs.append((subprocess.Popen([str(flutter), 'test', '--no-pub', '--no-test-assets', '--reporter', os.environ.get('ELARNI_FLUTTER_REPORTER', 'expanded'),
-                                   f'--dart-define=ELARNI_TEST_SHARDS={shards}', f'--dart-define=ELARNI_TEST_SHARD={index}',
+    runs.append((subprocess.Popen([*flutter_test, f'--dart-define=ELARNI_TEST_SHARDS={shards}', f'--dart-define=ELARNI_TEST_SHARD={index}',
                                    'test/windows_proxy_integration.dart'],
                                   env=environment, stdout=log, stderr=subprocess.STDOUT), log))
 failed = 0
@@ -79,8 +80,8 @@ for index, (process, log) in enumerate(runs):
 # The recording test again as a recording build. It runs after the shards: one more
 # process beside them makes their free ports collide and their short timeouts expire.
 print('--- recording build', flush=True)
-code = subprocess.run([str(flutter), 'test', '--no-pub', '--no-test-assets', '--reporter', os.environ.get('ELARNI_FLUTTER_REPORTER', 'expanded'),
-                       '--dart-define=ELARNI_RECORDING=true', '--plain-name', 'connection recording', 'test/windows_proxy_integration.dart'],
+code = subprocess.run([*flutter_test, '--dart-define=ELARNI_RECORDING=true', '--plain-name=connection recording',
+                       'test/windows_proxy_integration.dart'],
                       env=dict(environment, ELARNI_TEST_CORE=str(recording_core))).returncode
 print(f'--- recording build exited {code}', flush=True)
 failed += code != 0

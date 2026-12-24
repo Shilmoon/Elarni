@@ -92,6 +92,10 @@ def memory_cap():
     return int(text) if text.isdigit() else None
 
 
+def one_at_a_time(cap):
+    return not sys.platform.startswith('linux') and (cap is not None and cap < ROOMY or (os.cpu_count() or 1) < MANY_CPUS)
+
+
 def changed(base):
     def git(*args):
         output = subprocess.run(['git', '-C', str(root), *args], check=True, capture_output=True).stdout
@@ -190,6 +194,12 @@ def select(paths, platform=sys.platform):
             hits |= {'go', 'rust', 'flutter', 'swift'}
         elif path == 'scripts/check-windows':
             hits.add('windows')
+        elif path == 'scripts/go-test-retry':
+            hits.add('go')
+        elif path == 'scripts/cargo-test-retry':
+            hits.add('rust')
+        elif path == 'scripts/flutter-test-retry':
+            hits |= {'flutter', 'windows'}
         elif path == 'design/url_schemes.json':
             hits.add('flutter')
         elif path in SWIFT_SUITES:
@@ -407,12 +417,12 @@ def run(selected, unmapped):
     environment.pop('ELARNI_CHECK_REPORT', None)
     started = time.monotonic()
     cap = memory_cap()
-    tight, after = cap is not None and cap < ROOMY, {}
-    if sys.platform.startswith('linux'):
-        after = AFTER if tight else {}
-    elif tight or (os.cpu_count() or 1) < MANY_CPUS:
+    after = {}
+    if one_at_a_time(cap):
         order = sorted(selected, key=lambda name: name != ALONE_FIRST)
         after = {name: order[:index] for index, name in enumerate(order)}
+    elif cap is not None and cap < ROOMY:
+        after = AFTER
     waiting, pending = list(selected), {}
     failed = []
     interrupted_signal = None

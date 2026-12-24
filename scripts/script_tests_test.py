@@ -61,7 +61,7 @@ class ScriptTests(unittest.TestCase):
         ''')
         code, output = self.run_script()
         self.assertEqual(code, 1, output)
-        self.assertIn('FAIL: test_wrong (bad_test.Bad.test_wrong)\n', output)
+        self.assertRegex(output, r'FAIL: test_wrong \(bad_test\.Bad(\.test_wrong)?\)\n')  # Python 3.10 names only the class
         self.assertIn('AssertionError: 1 != 2', output)
         self.assertIn('a clue', output)
         self.assertNotIn('chatter', output)
