@@ -10248,6 +10248,13 @@ final class ElarniTests: XCTestCase {
     var engine: ProviderEndpointRetryEngine!
     let onMonitorPaused: (@Sendable () -> Void)?
 
+    /// The IPv4 hosts `settings` takes out of the tunnel's routes, without the limited broadcast of device discovery.
+    static func excludedServers(_ settings: NEPacketTunnelNetworkSettings) -> [String] {
+      (settings.ipv4Settings?.excludedRoutes ?? [])
+        .filter { $0.destinationSubnetMask == "255.255.255.255" && $0.destinationAddress != "255.255.255.255" }
+        .map(\.destinationAddress)
+    }
+
     /// `includeAllNetworks` (Strict) or `enforceRoutes`: a server's address changes the tunnel's settings only with one of them.
     init(
       secretStore: KeychainSecretStore,
@@ -14743,9 +14750,7 @@ final class ElarniTests: XCTestCase {
       let capture = Capture()
       let started = PR30AsyncGate()
       let record: @Sendable (NEPacketTunnelNetworkSettings) async throws -> Void = { settings in
-        let hosts = (settings.ipv4Settings?.excludedRoutes ?? [])
-          .filter { $0.destinationSubnetMask == "255.255.255.255" }
-          .map(\.destinationAddress)
+        let hosts = PR30ProviderHarness.excludedServers(settings)
         capture.lock.withLock { capture.applied.append(hosts) }
       }
       let monitored = PR30MockXrayCore(onPrepare: { resolved }, onFailover: {
@@ -14828,9 +14833,7 @@ final class ElarniTests: XCTestCase {
       let capture = Capture()
       let rolledBack = PR30AsyncGate(), holdSecondRetry = PR30AsyncGate()
       let record: @Sendable (NEPacketTunnelNetworkSettings) async throws -> Void = { settings in
-        let hosts = (settings.ipv4Settings?.excludedRoutes ?? [])
-          .filter { $0.destinationSubnetMask == "255.255.255.255" }
-          .map(\.destinationAddress)
+        let hosts = PR30ProviderHarness.excludedServers(settings)
         capture.lock.withLock { capture.applied.append(hosts) }
       }
       let monitored = PR30MockXrayCore(onPrepare: { cores.resolved }, onFailover: {
@@ -14972,9 +14975,7 @@ final class ElarniTests: XCTestCase {
         includeAllNetworks: strict,
         enforceRoutes: enforced,
         applySettings: { settings in
-          let hosts = (settings.ipv4Settings?.excludedRoutes ?? [])
-            .filter { $0.destinationSubnetMask == "255.255.255.255" }
-            .map(\.destinationAddress)
+          let hosts = PR30ProviderHarness.excludedServers(settings)
           capture.lock.withLock { capture.appliedExclusions.append(hosts) }
         }
       )
@@ -15039,9 +15040,7 @@ final class ElarniTests: XCTestCase {
         endpointRetry: retryCoord,
         routingContainer: { tmpDir },
         applySettings: { settings in
-          let hosts = (settings.ipv4Settings?.excludedRoutes ?? [])
-            .filter { $0.destinationSubnetMask == "255.255.255.255" }
-            .map(\.destinationAddress)
+          let hosts = PR30ProviderHarness.excludedServers(settings)
           capture.lock.withLock { capture.appliedExclusions.append(hosts) }
         }
       )
@@ -15357,9 +15356,7 @@ final class ElarniTests: XCTestCase {
         enforceRoutes: enforced,
         holds: { true },
         applySettings: { settings in
-          let hosts = (settings.ipv4Settings?.excludedRoutes ?? [])
-            .filter { $0.destinationSubnetMask == "255.255.255.255" }
-            .map(\.destinationAddress)
+          let hosts = PR30ProviderHarness.excludedServers(settings)
           tracker.lock.withLock { tracker.appliedHosts.append(hosts) }
         },
         isStillRunning: { true },
