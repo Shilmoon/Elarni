@@ -13,12 +13,10 @@ use serde_json::Value;
 
 use crate::client_input::{ClientInputKind, normalize_client_input};
 use crate::dns_names::canonical_query_name;
-use crate::model::{PacketBackend, RuntimeOptions};
-use crate::profile::{
-    POLICY_GROUP_IMPORT_V1, compile_profile, copies_overfill_reply, host_key, profile_endpoints,
-};
+use crate::profile::{POLICY_GROUP_IMPORT_V1, copies_overfill_reply, host_key, profile_endpoints};
 use crate::routing::{RoutingImport, decode_routing};
 use crate::shown_host::{ShownHost, shown_host, shown_origin};
+use crate::subscription::compiles_with_version;
 
 /// How many addresses a question about several servers names; the rest are a number.
 const LISTED: usize = 3;
@@ -148,7 +146,12 @@ fn servers(profiles: &[ImportedProfile], directives: &[String]) -> Option<Import
         detail = Some(described(profile));
         let answers = OwnHosts::of(&profile.config);
         led.extend(own.iter().flat_map(|host| answers.lead(host)));
-        hosts.extend(own);
+        // An "address:port" is read as a URL, which writes other alphabets in percent signs. The
+        // core asks for that spelling; the question tells the name.
+        hosts.extend(
+            own.iter()
+                .map(|host| percent_decode_str(host).decode_utf8_lossy().into_owned()),
+        );
     }
     // What is no name and no address is never told, as it can be a link with its keys. A server's
     // own is counted, since the compiler takes it; no lookup finds one that a profile leads to.
@@ -180,22 +183,9 @@ fn servers(profiles: &[ImportedProfile], directives: &[String]) -> Option<Import
 /// Whether the import adds the profile: whether the compiler takes it, as the apps ask it then.
 /// Automatic groups count as known; an app without them says so when it imports.
 fn usable(profile: &ImportedProfile) -> bool {
-    let runtime = RuntimeOptions {
-        policy_group_import_version: POLICY_GROUP_IMPORT_V1,
-        ..RuntimeOptions::default()
-    };
     !profile.url.is_empty()
         || !copies_overfill_reply(&profile.config)
-            && compile_profile(
-                profile.config.clone(),
-                None,
-                1080,
-                PacketBackend::default(),
-                1500,
-                &runtime,
-                None,
-            )
-            .is_ok()
+            && compiles_with_version(&profile.config, POLICY_GROUP_IMPORT_V1)
 }
 
 /// Every host the profile's servers are reached at.
@@ -214,16 +204,7 @@ fn server_hosts(profile: &ImportedProfile) -> Vec<String> {
     profile_endpoints(&profile.config)
         .unwrap_or_default()
         .into_iter()
-        .map(|endpoint| {
-            // An "address:port" is read as a URL, which writes other alphabets in percent signs.
-            if endpoint.endpoint_string {
-                percent_decode_str(&endpoint.host)
-                    .decode_utf8_lossy()
-                    .into_owned()
-            } else {
-                endpoint.host
-            }
-        })
+        .map(|endpoint| endpoint.host)
         .collect()
 }
 
