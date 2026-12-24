@@ -2124,40 +2124,6 @@ void main() {
     expect(await group.proxy.request('state'), isNot(contains('serverUse')));
   });
 
-  test('a choice that leaves the tunnel as it is can explain it', () async {
-    final group = _ReserveGroup(reserve: false)
-      ..mapping = {
-        'addresses': ['192.0.2.10'],
-      }
-      ..serverUse = 'unused';
-    await group.open();
-    final node =
-        ((group.committed['subscriptions'] as List).first as Map)['nodes'][0]
-            as Map;
-    node['config'] = {
-      ...node['config'] as Map,
-      'elarniGroups': [
-        {
-          'name': 'PROXY',
-          'type': 'select',
-          'options': ['proxy', 'DIRECT'],
-          'selected': 'DIRECT',
-        },
-      ],
-    };
-    await group.proxy.request('connect');
-    expect((await group.proxy.request('state'))['serverUse'], 'unused');
-    // The provider's default, now the user's own.
-    group.serverUse = 'chosen';
-    await group.proxy.request('selectProfileGroup', {
-      'nodeId': 'node-a',
-      'group': 'PROXY',
-      'choice': 'DIRECT',
-    });
-    expect((await group.proxy.request('state'))['serverUse'], 'chosen');
-    expect(group.started, hasLength(1));
-  });
-
   // The core's status of a provider group that found no member working.
   CatalogMap exhausted(int seq) => {
     'seq': seq,

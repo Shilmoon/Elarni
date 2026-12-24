@@ -203,9 +203,6 @@ final class DesktopProxy {
   // last ask to look up its missing servers' names again: the one being
   // answered, and a newer one that waits for it.
   _Prepared? _coreReady;
-  // What the compiler says of the running tunnel's use of its server
-  // (_Prepared.serverUse), by the user's choices of now.
-  String? _serverUse;
   CatalogMap? _coreSession;
   // The running core was switched to (_switchTunnel): its tunnel is live
   // while a change that failed after it tries the next server.

@@ -1904,9 +1904,6 @@ class Repository(private val app: ElarniApplication) {
         )
         // A subscription's review refreshes the catalog as it is when approved, so a change does not expire it (D-2).
         catalog = candidate; revision++; if (approval?.command?.isEmpty() != true) approval = null
-        // The tunnel runs on as it is, but the user can have made its Direct their own choice, as the provider's default they picked.
-        if (wasRunning && !runtimeChanged && !preserveLive && engine.serverUnused)
-            runCatching { candidate.compileTunnelWithPolicy(candidate.selected, emptyList(), app).serverUnused }.onSuccess { engine.serverUnused = it }
         val routingChanged = canonicalRouting(before) != canonicalRouting(candidate)
         if (before.providerGroup() != null && candidate.providerGroup() == null) {
             val obsolete = setOfNotNull(before.selected, coreActive?.second)

@@ -988,7 +988,6 @@ extension _ProxyCatalog on DesktopProxy {
               await _coreInputsChanged(before, candidate) ||
               coreLeft ||
               heldChanged);
-      final sameTunnel = wasConnected && !restart;
       // A server an app is routed through can leave with a refresh. That fails
       // the next Connect, which names the app's rule; it must not fail the
       // refresh, so the running tunnel then stays as it is, as on Android.
@@ -1250,8 +1249,6 @@ extension _ProxyCatalog on DesktopProxy {
       // TUN helper leaves its fail-closed DNS guard.
       if (!wasConnected && !runtimeChanged && previousState != 'failed')
         _state = candidate.selected == null ? 'disconnected' : 'prepared';
-      if (sameTunnel && !_runningSnapshotDiverged)
-        await _followServerUse(candidate);
       // A changed mode or kill switch moves the OS proxy now, not a tick later.
       await _syncSystemProxy();
       // With the tunnel down, a refresh that took an app's server would only
@@ -1437,19 +1434,6 @@ extension _ProxyCatalog on DesktopProxy {
       return entries.isEmpty;
     });
     return nodes;
-  }
-
-  // The tunnel runs on as it is, but the user can have made its Direct their
-  // own choice, as the provider's default they picked themselves.
-  Future<void> _followServerUse(DesktopCatalog catalog) async {
-    final ready = _coreReady, selected = catalog.selected;
-    if (_serverUse == null || selected == null) return;
-    try {
-      final compiled = await _compileFull(catalog, catalog.node(selected));
-      if (_coreReady == ready) _serverUse = compiled.serverUse;
-    } on Object {
-      // Not known: what the tunnel started with stays.
-    }
   }
 
   // Whether the selected server now compiles to another config. A digest

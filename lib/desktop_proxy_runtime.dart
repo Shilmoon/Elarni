@@ -851,7 +851,6 @@ extension _ProxyRuntime on DesktopProxy {
   void _coreRuns(DesktopCatalog catalog, _Prepared? ready) {
     final failover = ready?.failover;
     _coreReady = ready;
-    _serverUse = ready?.serverUse;
     // A reload keeps the session the tunnel was started in.
     if (ready == null) {
       _coreSession = null;

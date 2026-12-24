@@ -869,7 +869,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     /** The Private DNS provider the running tunnel's per-app rules let Android's resolver reach ([privateDnsRoute]). */
     private var routedPrivateDns = ""
     /** The running tunnel sends every app's traffic Direct, and not by the user's choice ([Catalog.CompiledTunnel.serverUnused]). */
-    @Volatile var serverUnused = false
+    @Volatile var serverUnused = false; private set
     /** Whether another provider was set in Android, or none any more, since the running tunnel started. */
     fun privateDnsRouteChanged(settings: JSONObject) = running && privateDnsRoute(settings) { defaultLink(app) }?.let { it != routedPrivateDns } == true
     private val dnsPools = DnsPools()
