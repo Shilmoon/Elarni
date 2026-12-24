@@ -10,6 +10,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   November 2026 and dropped about half of our jobs after 15 minutes. The macOS checks queue on the owner's Mac, and the newest server cores run
   on macOS in `supply-chain.yml`, daily and on every `main` commit.
 
+### Fixed
+
+- Windows: a ping or a connect no longer fails now and then because Elarni's core ended by itself while it started. On a busy computer that
+  happened to about one start in 2,000.
+
 ## 0.8.0 - 2026-12-24
 
 ### Changed
