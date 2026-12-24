@@ -22,13 +22,14 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   November 2026 and dropped about half of our jobs after 15 minutes. The macOS checks queue on the owner's Mac, and the newest server cores run
   on macOS in `supply-chain.yml`, daily and on every `main` commit.
 - For contributors: the checks are faster. A pull request runs only the checks its files can affect, and `main` does not repeat
-  those that passed on the same files in the pull request. The script tests run in several processes (`scripts/check-tests scripts`,
-  under a minute instead of four), and `scripts/check-tests swift` builds the native libraries once and runs its four suites side by
-  side (76 s instead of 285 s on an M-series Mac). The Flutter tests run one file per CPU, the slowest first (84 s instead of 148 s
-  on 16 CPUs). A Rust or Flutter test that failed runs once more, alone, and is reported as `FLAKY` when it then passes, as in Go. The iPhone UI tests run in six even classes, on three simulator clones when the Mac has 10 GB of memory
-  available (10 minutes instead of 14). `scripts/check-android` starts an emulator's tests as soon as it is ready, lets emulators of
-  the same name share the suites from a queue, and names the slowest tests (12 minutes instead of 18 for three API 30 emulators on
-  the Linux server). `scripts/native-build` waits for a build already running instead of failing.
+  those that passed on the same files in the pull request. `scripts/check-tests` runs its suites over several processes: Go in
+  94 s instead of 113 s, race in 110 s instead of 265 s, Flutter in 84 s instead of 148 s (16 CPUs), Swift in 76 s instead of 285 s
+  (M-series Mac), and the script tests (`scripts/check-tests scripts`) in under a minute instead of four. A Rust, Flutter or
+  desktop-flow test that failed runs once more, alone, and is reported as `FLAKY` when it then passes, as in Go. The iPhone UI
+  tests run in six even classes, on three simulator clones when the Mac has 10 GB of memory available (10 minutes instead of 14).
+  `scripts/check-android` starts an emulator's tests as soon as it is ready, lets emulators of the same name share the suites from
+  a queue, and names the slowest tests (12 minutes instead of 18 for three API 30 emulators on the Linux server).
+  `scripts/native-build` waits for a build already running instead of failing.
 - Windows, Linux, macOS, Android: a change that has to wait for the app's own work, such as a search for a working server, says "Waiting…"
   at the bottom of the screen after a second. Before, the tap seemed to have done nothing until that work ended.
 - iPhone, macOS, Android: when a new version cannot take a saved setting and resets it, Home names the setting until you set

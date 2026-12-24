@@ -44,7 +44,6 @@ subprocess.run(['cargo', 'build', '-p', 'elarni-domain', '--locked', '--target-d
 subprocess.run(['go', 'build', '-ldflags', go_ldflags, '-o', str(core), './Vendor/libXray/cmd/elarni-core'], check=True)
 # A build made with the connection recording option, for its own test below.
 subprocess.run(['go', 'build', '-tags=elarni_recording', '-ldflags', go_ldflags, '-o', str(recording_core), './Vendor/libXray/cmd/elarni-core'], check=True)
-subprocess.run([sys.executable, str(root / 'scripts' / 'go-test-retry'), './Vendor/libXray/cmd/elarni-core'], check=True)
 subprocess.run([str(flutter), 'pub', 'get', '--offline'], check=True)
 subprocess.run([str(flutter), 'gen-l10n'], check=True)  # pub get skips a localization file added since its last run here
 environment = dict(os.environ, ELARNI_TEST_CORE=str(core), ELARNI_TEST_DOMAIN=str(output / 'rust' / 'debug' / library), ELARNI_TEST_PYTHON=sys.executable)

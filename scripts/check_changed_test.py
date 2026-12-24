@@ -97,6 +97,23 @@ class CheckChangedSelection(unittest.TestCase):
         self.write('pubspec.yaml')
         self.assertEqual(self.selection()[0], sorted(['flutter', 'go', 'scripts', 'windows'] + LINT) if DESKTOP else ['flutter', 'go', 'scripts'])
 
+    def test_every_file_of_another_folder_that_a_go_test_reads_runs_the_go_tests(self):
+        repository = SCRIPT.parents[1]
+        fixtures = {path.name: path for path in (repository / 'native/elarni-domain/tests/fixtures').iterdir()}
+        found = set()
+        for test in (repository / 'Vendor/libXray').rglob('*_test.go'):
+            text = test.read_text(encoding='utf-8')
+            found.update(path for name, path in fixtures.items() if f'"{name}"' in text)
+            # os.ReadFile(filepath.Join("..", "..", "lib", "app.dart")) or os.ReadFile("../../lib/app.dart")
+            for written in re.findall(r'"\.\.(?:/|", ")[^\n)]*"', text):
+                path = Path(os.path.normpath(test.parent / '/'.join(re.findall(r'[^",/ ]+', written))))
+                if path.is_file():
+                    found.add(path)
+        self.assertGreater(len(found), 8)
+        for path in sorted(path.relative_to(repository).as_posix() for path in found):
+            with self.subTest(path=path):
+                self.assertIn('go', CHECKS.select([path], 'linux')[0])
+
     def test_documentation_only_runs_nothing(self):
         self.write('README.md', 'changed\n')
         self.write('docs/guide.md')

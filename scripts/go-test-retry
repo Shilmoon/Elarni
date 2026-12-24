@@ -9,28 +9,68 @@ test or a test panicked or never ended (a panic in TestMain, a timeout). A build
 died or left a package without a result, or more than MOST_RERUNS failures, is not run again: that is a breakage, not a
 timing slip. Each test that passes on its rerun prints `FLAKY <test>: ...`, which CI turns into a warning and
 scripts/flaky-report ranks; a test that fails or skips on its rerun fails the run, and both results stay in the log.
+
+The packages in SPLIT (with -race, also SPLIT_RACE) take longest, and their tests mostly wait. Each is built once and
+its tests are dealt over several processes beside the go test of the other packages: tests of one package share its
+globals, so one process cannot run them in parallel. Unlike go test's, their results are never cached.
 """
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import json
 import os
+from pathlib import Path
+import queue
+import re
 import subprocess
 import sys
+import tempfile
+import time
 
 MOST_RERUNS = 10
+# The end of a package's folder -> its number of processes. The first ones start first: put the longest there.
+# More processes for xray fail more of its tests: they close a port and expect it to stay free, and another process
+# can listen there (3 of 26 runs with 8).
+SPLIT = {
+    'libXray/xray': 6,
+    'libXray/share': 4,
+    'transport/internet/hysteria': 3,
+    'transport/internet/splithttp': 4,
+}
+# These too are slow under the race detector. Without it they would only take the others' processors.
+SPLIT_RACE = {
+    'cmd/elarni-core': 3,
+    'Vendor/libXray': 3,
+    'proxy/tun': 3,
+    'proxy/tuic': 3,
+    'proxy/shadowquic': 3,
+    'proxy/wireguard': 2,
+    'proxy/socks': 2,
+    'transport/internet': 2,
+}
+# With any other flag (-run, -skip, -v) nothing is split. GOFLAGS counts too.
+SPLIT_FLAGS = {'race', 'tags', 'trimpath', 'count', 'timeout'}
 _exit = [0]
 
 
+def go_command():
+    return os.environ.get('ELARNI_GO', 'go')
+
+
+def json_events(command, **options):
+    """The JSON lines the command prints, as dictionaries; its other lines as text. Returns its exit status."""
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, encoding='utf-8', errors='replace', **options) as process:
+        for line in process.stdout:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                event = None
+            yield event if isinstance(event, dict) else line
+    return process.returncode
+
+
 def go_test(arguments):
-    """The events of `go test -json`, as dictionaries; lines that are not JSON (go's own errors) as text."""
-    go = os.environ.get('ELARNI_GO', 'go')
-    process = subprocess.Popen([go, 'test', '-json', *arguments], stdout=subprocess.PIPE, text=True,
-                               encoding='utf-8', errors='replace')
-    for line in process.stdout:
-        try:
-            event = json.loads(line)
-        except ValueError:
-            event = None
-        yield event if isinstance(event, dict) else line
-    _exit[0] = process.wait()
+    """The events of `go test -json`; lines that are not JSON are go's own errors."""
+    _exit[0] = yield from json_events([go_command(), 'test', '-json', *arguments])
 
 
 def last_exit():
@@ -42,13 +82,144 @@ def emit(text):
     sys.stdout.flush()
 
 
-def run(arguments):
-    """Run once; return each top-level test's result, the failed tests per package, the packages to rerun whole
+def flag_name(flag):
+    return flag.lstrip('-').split('=', 1)[0]
+
+
+def packages_to_split(flags, packages):
+    """The packages to split, as {import path: (folder, number of processes)}, and the arguments that name the others."""
+    # With 4 CPUs or fewer (a GitHub-hosted runner) the processes would take the time the timing tests need.
+    if (os.cpu_count() or 1) <= 4 or not {*map(flag_name, os.environ.get('GOFLAGS', '').split() + flags)} <= SPLIT_FLAGS:
+        return {}, packages
+    table = {**SPLIT, **(SPLIT_RACE if '-race' in flags else {})}
+    counts = {package: count for end, count in table.items() for package in packages if package.endswith('/' + end)}
+    split = {}
+    for package, count in counts.items():
+        listed = subprocess.run([go_command(), 'list', '-f', '{{.ImportPath}}\t{{.Dir}}', package], text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding='utf-8', errors='replace')
+        if listed.returncode:
+            return {}, packages  # go test names what is wrong with it.
+        name, folder = listed.stdout.rstrip('\n').split('\t')
+        split[name] = folder, count
+    return split, [package for package in packages if package not in counts]
+
+
+def at_home(folder):
+    """How go test starts a test binary: in the package's folder, with PWD naming it."""
+    return {'cwd': folder, 'env': {**os.environ, 'PWD': folder}}
+
+
+def list_tests(binary, folder):
+    """The names of the tests in a binary, and what it printed when it did not list any."""
+    if not binary.is_file():
+        return [], ''
+    listed = subprocess.run([binary, '-test.list=.'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            encoding='utf-8', errors='replace', **at_home(folder))
+    # Benchmarks are listed too, but go test does not run them. An example without output is not even listed.
+    tests = [*dict.fromkeys(re.findall(r'^(?:Test|Example|Fuzz)\w*$', listed.stdout, re.M))]
+    return ([], f'{listed.stdout}\n') if listed.returncode or not tests else (tests, '')
+
+
+def test_in_processes(package, folder, binary, count, tests, listing, settings, pool, put):
+    """Run one package's test binary in `count` processes and pass on their events as those of one go test."""
+    def result(action, line, **reason):
+        put({'Action': 'output', 'Package': package, 'Output': f'{line}\n'})
+        put({'Action': action, 'Package': package, **reason})
+
+    put({'Action': 'start', 'Package': package})
+    if not binary.is_file():
+        return result('fail', f'FAIL\t{package} [build failed]', FailedBuild=package)
+    if not tests:
+        return result('fail', f'{listing}FAIL\t{package}', NoResult='the list of its tests')
+
+    def group(names):
+        """Run these tests in one process; return its result and the tests that reported none."""
+        last, silent = {}, {*names}
+        for event in json_events([go_command(), 'tool', 'test2json', '-t', '-p', package, binary, '-test.v=test2json',
+                                  '-test.paniconexit0', *settings, f"-test.run=^({'|'.join(names)})$"], **at_home(folder)):
+            if isinstance(event, str):
+                put(event)
+                continue
+            # The package starts and ends once, not with each process.
+            if last and last['Action'] != 'start' and last.get('Output') != 'PASS\n':
+                put(last)
+            if last and last.get('Test') and last['Action'] in ('pass', 'skip', 'fail'):
+                silent.discard(last['Test'])
+            last = event
+        # The last event is the end of the process, though test2json gives it the name of a test that was running.
+        return last.get('Action'), silent
+
+    started = time.monotonic()
+    count = min(count, len(tests))
+    ends = [*pool.map(group, [tests[index::count] for index in range(count)])]
+    line = f'{package}\t{time.monotonic() - started:.3f}s\t({count} processes)'
+    if any(ended not in ('pass', 'skip', 'fail') for ended, _ in ends):
+        return  # A process was killed. The package has no result either, which fails the run.
+    # A process that failed can leave tests without a result (a panic, a timeout): the rerun sees to those.
+    silent = sorted(name for ended, names in ends if ended != 'fail' for name in names)
+    if silent:
+        result('fail', f'FAIL\t{line}', NoResult=' '.join(silent))
+    elif any(ended == 'fail' for ended, _ in ends):
+        result('fail', f'FAIL\t{line}')
+    else:
+        result('pass', f'ok  \t{line}')
+
+
+def side_by_side(*sources):
+    """The events the sources pass to the function they are given, as they come; an error in a source is raised here."""
+    events, ended = queue.SimpleQueue(), object()
+
+    def feed(source):
+        try:
+            source(events.put)
+        finally:
+            events.put(ended)
+
+    with ThreadPoolExecutor(len(sources)) as pool:
+        feeds = [pool.submit(feed, source) for source in sources]
+        for _ in feeds:
+            yield from iter(events.get, ended)
+        for source in feeds:
+            source.result()
+
+
+def go_test_and_split(flags, packages, split):
+    """The events of `go test -json` of the packages and of the split ones, which run at the same time."""
+    settings = {'count': '1', 'timeout': '10m'}  # go test's own
+    for flag in os.environ.get('GOFLAGS', '').split() + flags:
+        if flag_name(flag) in settings:
+            settings[flag_name(flag)] = flag.split('=', 1)[1]
+    settings = [f'-test.{name}={value}' for name, value in settings.items()]
+    build = [flag for flag in flags if flag_name(flag) in ('race', 'tags', 'trimpath')]
+    folders = [folder for folder, _ in split.values()]
+
+    def others(put):
+        for event in go_test([*flags, *packages]):
+            put(event)
+
+    # A process a test left behind can hold its binary open on Windows.
+    with tempfile.TemporaryDirectory(prefix='go-test-retry-', ignore_cleanup_errors=True) as binaries, \
+            ThreadPoolExecutor(max(2, os.cpu_count() - 2)) as pool:
+        # One command for all, before the other packages start: go then compiles what they share once, and two go
+        # commands do not link race tests at the same time, which takes gigabytes.
+        built = subprocess.run([go_command(), 'test', '-c', '-o', binaries + os.sep, *build, *split],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace')
+        yield built.stdout
+        files = [Path(binaries, package.rsplit('/', 1)[-1] + ('.test.exe' if os.name == 'nt' else '.test')) for package in split]
+        # The tests of all are listed first: the packages then take their processes in the order of the table.
+        runs = [partial(test_in_processes, package, folder, binary, count, tests, listing, settings, pool)
+                for (package, (folder, count)), binary, (tests, listing)
+                in zip(split.items(), files, pool.map(list_tests, files, folders))]
+        yield from side_by_side(*runs, *([others] if packages else []))
+
+
+def run(events):
+    """Read one run's events; return each top-level test's result, the failed tests per package, the packages to rerun whole
     (failed outside a test, or with a test that panicked or never ended), and why a rerun would hide a breakage:
     a build failure, a data race, a package that never reported."""
     held = {}  # (package, top-level test) -> its output, printed only if it fails
     outcomes, failed, whole, broken, running, seen = {}, {}, set(), [], set(), False
-    for event in go_test(arguments):
+    for event in events:
         if isinstance(event, str):
             emit(event)
             continue
@@ -90,6 +261,8 @@ def run(arguments):
                 emit(''.join(held.pop(key)))
             if event.get('FailedBuild'):
                 broken.append(f'a build failure in {package}')
+            elif event.get('NoResult'):
+                broken.append(f"no result from {package} for {event['NoResult']}")
             elif package not in failed or any(key[0] == package for key in running):
                 whole.add(package)
     for lines in held.values():
@@ -103,7 +276,8 @@ def run(arguments):
 
 def main(argv):
     flags = [argument for argument in argv if argument.startswith('-')]
-    _, failed, whole, broken, seen = run(argv)
+    split, others = packages_to_split(flags, [argument for argument in argv if not argument.startswith('-')])
+    _, failed, whole, broken, seen = run(go_test_and_split(flags, others, split) if split else go_test(argv))
     if broken:
         emit(f"not rerun: {', '.join(broken)}\n")
         return last_exit() or 1
@@ -119,7 +293,7 @@ def main(argv):
         # -count=1: go caches a passing -run, and would replay it instead of running the test again.
         selection = [] if package in whole else [f"-run=^({'|'.join(tests)})$"]
         emit(f"--- rerunning {'the whole package' if package in whole else ' '.join(tests)} in {package}\n")
-        outcomes, _, _, broken, again_seen = run([*flags, '-count=1', *selection, package])
+        outcomes, _, _, broken, again_seen = run(go_test([*flags, '-count=1', *selection, package]))
         clean = not (broken or again_seen or last_exit()) and outcomes.get((package, None)) == 'pass'
         passed = [test for test in tests if outcomes.get((package, test)) == 'pass']
         if not clean or len(passed) < len(tests):

@@ -62,7 +62,7 @@ def is_quiet(path):
     return (path.endswith(QUIET) or path.startswith('docs/')
             or path.startswith('.') and not path.startswith('.github/'))
 # Go's timing tests (TestRealtimeFlowSkipsDownloadQueues) miss their bounds while other suites load the CPU,
-# so go (about 30 s) runs alone before the rest start.
+# so go runs alone before the rest start.
 ALONE_FIRST = 'go'
 # Under a memory cap these do not fit together: the Flutter tests' processes (about 2 GB), the Go race tests with their
 # linker (about 2 GB) and the desktop flow's shards as they start (six alive, about 0.8 GB each) filled the Linux
@@ -132,6 +132,8 @@ def select(paths, platform=sys.platform):
                 'native/elarni-domain/tests/fixtures/route_plans.json',
                 'native/elarni-domain/tests/fixtures/subscription_fetch_options.json',
                 'native/elarni-domain/tests/fixtures/catalog_backup.json',
+                'native/elarni-domain/tests/fixtures/geodata_requirements.json',
+                'native/elarni-domain/tests/fixtures/policy_backup.json',
             ):
                 hits |= {'go', 'flutter', 'android'}
             if path.startswith('native/elarni-domain/tests/fixtures/') and path != 'native/elarni-domain/tests/fixtures/version_folder_cases.json':
@@ -149,6 +151,9 @@ def select(paths, platform=sys.platform):
             # The core's tests and the packaging tests read the version from it.
             if path == 'pubspec.yaml':
                 hits |= {'go', 'scripts'}
+            # The core's tests read the app's storage methods from it.
+            if path == 'lib/desktop_proxy_runtime.dart':
+                hits.add('go')
         if path == 'test/fixtures/desktop_snapshot_contract.json':
             hits |= {'flutter', 'windows', 'swift'}
         elif path.startswith('test/'):

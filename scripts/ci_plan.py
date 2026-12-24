@@ -106,8 +106,8 @@ def windows_runners(event, runners, queue):
     vm_pool = standing(runners, 'elarni-windows', 'elarni-windows-pr')
     if (event == 'pull_request' and standing(runners, 'elarni-windows-pc', 'elarni-windows-pr') in ('idle', 'busy')
             and vm_pool and not emulators_on_pc):
-        # check-tests go and check-windows both run elarni-core's admin-only Windows tests.
-        # Keep those on the VM, or a hosted Windows worker if the VM is offline.
+        # check-tests go runs elarni-core's admin-only Windows tests, and the desktop flow has only run with these rights.
+        # Keep both on the VM, or a hosted Windows worker if the VM is offline.
         pool = ['self-hosted', 'elarni-windows-pr']
         waiting = queue is None or any(status == 'planning' or status == 'queued' and {*pool[1:], 'elarni-windows-pc'} & set(wanted)
                                        for status, wanted in queue)
