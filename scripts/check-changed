@@ -69,9 +69,11 @@ ALONE_FIRST = 'go'
 # container's 8 GB, and the kernel killed a race test ("signal: killed"). The Rust tests and clippy, which start with
 # them, can outlast both (rustc and its linker after a Cargo.lock or toolchain change), and the shards would start
 # beside their builds. There the desktop flow starts once the other four have ended; with ROOMY or more, or no cap,
-# they all run together. A Windows or macOS machine with less (CI's Windows VM has 8 GB) runs one check at a time.
+# they all run together. A Windows or macOS machine with less (CI's Windows VM has 8 GB), or with fewer than MANY_CPUS
+# (GitHub's have 3 or 4, where the desktop flow beside the others missed its 5 s bounds), runs one check at a time.
 AFTER = {'windows': ('flutter', 'race', 'rust', 'lint')}
 ROOMY = 12 << 30
+MANY_CPUS = 8
 
 
 def memory_cap():
@@ -405,10 +407,12 @@ def run(selected, unmapped):
     environment.pop('ELARNI_CHECK_REPORT', None)
     started = time.monotonic()
     cap = memory_cap()
-    after = {}
-    if cap is not None and cap < ROOMY:
+    tight, after = cap is not None and cap < ROOMY, {}
+    if sys.platform.startswith('linux'):
+        after = AFTER if tight else {}
+    elif tight or (os.cpu_count() or 1) < MANY_CPUS:
         order = sorted(selected, key=lambda name: name != ALONE_FIRST)
-        after = AFTER if sys.platform.startswith('linux') else {name: order[:index] for index, name in enumerate(order)}
+        after = {name: order[:index] for index, name in enumerate(order)}
     waiting, pending = list(selected), {}
     failed = []
     interrupted_signal = None

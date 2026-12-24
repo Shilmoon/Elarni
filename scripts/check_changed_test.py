@@ -22,6 +22,7 @@ from script_loader import load_script
 SCRIPT = Path(__file__).with_name('check-changed').resolve()
 DESKTOP = sys.platform != 'darwin'
 MAC = sys.platform == 'darwin'
+MANY_CPUS = (os.cpu_count() or 1) >= load_script('check-changed').MANY_CPUS
 # CI's static checks run on Linux, so a Go or Rust change selects them there.
 LINT = ['lint'] if sys.platform.startswith('linux') else []
 
@@ -520,11 +521,13 @@ class CheckChangedSelection(unittest.TestCase):
                 self.assertEqual(self.checks_ended_when_the_desktop_flow_started(str(8 << 30), last), (self.HEAVY, self.HEAVY))
 
     @unittest.skipIf(sys.platform.startswith('linux'), 'Linux runs what fits side by side')
-    def test_a_windows_or_macos_machine_with_little_memory_runs_one_check_at_a_time(self):
+    def test_a_windows_or_macos_machine_with_little_memory_or_few_cpus_runs_one_check_at_a_time(self):
+        # Each stand-in waits a second for another to run beside it.
         (self.root / 'scripts/check-tests').write_text(
-            '#!/bin/sh\n[ ! -e running ] || touch overlapped\ntouch running\nsleep 0.3\nrm running\necho "$1" >> ran\n')
-        (self.root / 'memory.max').write_text(str(8 << 30))
-        for cap, overlapped in ((8 << 30, False), (17 << 30, True)):
+            '#!/bin/sh\ntouch "$1.running"\nn=0\nwhile [ $n -lt 10 ] && [ ! -e overlapped ]; do\n'
+            '  set -- "$1" *.running; [ $# -lt 3 ] || touch overlapped; n=$((n+1)); sleep 0.1\ndone\n'
+            'rm "$1.running"\necho "$1" >> ran\n')
+        for cap, overlapped in ((8 << 30, False), (17 << 30, MANY_CPUS)):
             with self.subTest(cap=cap):
                 (self.root / 'memory.max').write_text(str(cap))
                 result = subprocess.run([sys.executable, str(self.root / 'scripts/check-changed'), '--only', 'flutter,go,rust,scripts'],
@@ -536,6 +539,7 @@ class CheckChangedSelection(unittest.TestCase):
                 (self.root / 'ran').unlink()
 
     @unittest.skipUnless(DESKTOP, 'the desktop flow is not a check on macOS')
+    @unittest.skipUnless(MANY_CPUS or sys.platform.startswith('linux'), 'this machine runs one check at a time')
     def test_with_room_or_no_cap_the_desktop_flow_runs_beside_the_other_checks(self):
         for cap in (str(17 << 30), 'max'):
             with self.subTest(cap=cap):
