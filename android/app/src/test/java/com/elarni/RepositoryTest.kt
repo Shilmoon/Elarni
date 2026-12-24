@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -56,33 +57,62 @@ class RepositoryTest {
         for (command in listOf("read", "share", "backup", "diagnostics", "readConnections", "routingPolicyImpact", "ping", "refresh"))
             assertFalse(command, Repository.saysItWaits(command))
     }
+    /** What the strip showed, and when. */
+    private class Shown { val all = MutableStateFlow(emptyList<WaitStrip>()); val times = mutableListOf<Long>() }
+    private fun CoroutineScope.shows(waiting: Flow<Boolean>, runs: Flow<Boolean>, after: Long, hold: Long) = Shown().let { shown ->
+        shown to launch { waitStrip(waiting, runs, after, hold).collect { shown.times += System.nanoTime(); shown.all.value += it } }
+    }
+    private suspend fun Shown.reach(vararg strips: WaitStrip) { withTimeout(5000) { all.first { it == strips.toList() } } }
     @Test fun aWaitShowsAfterAWhileAndThenLongEnoughToRead() = runBlocking {
-        val times = mutableListOf<Long>()
-        fun CoroutineScope.shown(waiting: MutableStateFlow<Boolean>, after: Long, hold: Long, into: MutableStateFlow<List<Boolean>>) =
-            launch { shownWaits(waiting, after, hold).collect { times += System.nanoTime(); into.value += it } }
+        val runs = MutableStateFlow(false)
         // Shorter than the while: nothing shows, however often it happens.
-        val short = MutableStateFlow(false); val nothing = MutableStateFlow(emptyList<Boolean>())
-        val quiet = shown(short, after = 200, hold = 1, into = nothing)
+        val short = MutableStateFlow(false)
+        val (nothing, quiet) = shows(short, runs, after = 200, hold = 1)
         repeat(3) { yield(); short.value = true; yield(); yield(); short.value = false; yield(); yield() }
         delay(300)
-        assertEquals(emptyList<Boolean>(), nothing.value)
+        nothing.reach()
         quiet.cancelAndJoin()
         // Shown, it stays for the hold although the wait ends at once, and through a wait that starts meanwhile.
-        val waiting = MutableStateFlow(true); val seen = MutableStateFlow(emptyList<Boolean>())
-        val strip = shown(waiting, after = 1, hold = 100, into = seen)
-        withTimeout(5000) { seen.first { it == listOf(true) } }
+        val waiting = MutableStateFlow(true)
+        val (seen, strip) = shows(waiting, runs, after = 1, hold = 100)
+        seen.reach(WaitStrip.WORDS)
         waiting.value = false; yield()
         waiting.value = true
         delay(200)
-        assertEquals("It does not blink", listOf(true), seen.value)
+        assertEquals("It does not blink", listOf(WaitStrip.WORDS), seen.all.value)
         waiting.value = false
-        withTimeout(5000) { seen.first { it == listOf(true, false) } }
+        seen.reach(WaitStrip.WORDS, WaitStrip.NONE)
         waiting.value = true
-        withTimeout(5000) { seen.first { it == listOf(true, false, true) } }
+        seen.reach(WaitStrip.WORDS, WaitStrip.NONE, WaitStrip.WORDS)
         waiting.value = false
-        withTimeout(5000) { seen.first { it == listOf(true, false, true, false) } }
-        assertTrue("It left before its time", times[3] - times[2] >= 95_000_000)
+        seen.reach(WaitStrip.WORDS, WaitStrip.NONE, WaitStrip.WORDS, WaitStrip.NONE)
+        assertTrue("It left before its time", seen.times[3] - seen.times[2] >= 95_000_000)
         strip.cancelAndJoin()
+    }
+    // A change that got its turn just after the words came up ran for a moment, and then the words were back.
+    @Test fun theWordsDoNotComeBackAfterTheChangeRan() = runBlocking {
+        val waiting = MutableStateFlow(true); val runs = MutableStateFlow(false)
+        val (seen, strip) = shows(waiting, runs, after = 1, hold = 100)
+        seen.reach(WaitStrip.WORDS)
+        waiting.value = false; runs.value = true
+        seen.reach(WaitStrip.WORDS, WaitStrip.LINE)
+        runs.value = false
+        seen.reach(WaitStrip.WORDS, WaitStrip.LINE, WaitStrip.NONE)
+        assertTrue("The strip left before its time", seen.times[2] - seen.times[0] >= 95_000_000)
+        // Another change that waits still then has its words again.
+        waiting.value = true
+        seen.reach(WaitStrip.WORDS, WaitStrip.LINE, WaitStrip.NONE, WaitStrip.WORDS)
+        waiting.value = false; runs.value = true; yield(); yield()
+        runs.value = false; waiting.value = true
+        seen.reach(WaitStrip.WORDS, WaitStrip.LINE, WaitStrip.NONE, WaitStrip.WORDS, WaitStrip.LINE, WaitStrip.WORDS)
+        assertTrue(seen.times[5] - seen.times[3] >= 95_000_000)
+        strip.cancelAndJoin()
+    }
+    @Test fun aRunningCommandShowsItselfAndNoWait() {
+        val state = AppState(catalog = JSONObject(), waitingChanges = 1)
+        assertTrue(state.waiting)
+        assertFalse(state.copy(working = true).waiting)
+        assertFalse(state.copy(waitingChanges = 0).waiting)
     }
     // The monitor ticked every 2 s for as long as the VPN service existed, which was about half of the app's idle processor
     // time with the screen off. It waits 30 s while nothing is in progress, and whatever must be seen sooner wakes it.

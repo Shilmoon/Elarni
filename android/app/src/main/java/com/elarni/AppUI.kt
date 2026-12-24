@@ -444,7 +444,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable fun ElarniUI(activity: MainActivity) {
     val state by activity.repository.state.collectAsStateWithLifecycle()
-    val waits by remember { shownWaits(activity.repository.state.map { it.waiting }) }.collectAsState(false)
+    val waits by remember { activity.repository.state.let { all -> waitStrip(all.map { it.waiting }, all.map { it.working }) } }.collectAsState(WaitStrip.NONE)
     val catalog = remember(state.catalog) { Catalog(state.catalog, snapshot = true) }
     var page by rememberSaveable { mutableStateOf("home") }
     var detail by rememberSaveable { mutableStateOf("") }
@@ -760,10 +760,12 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                             // that waits for the app's own work has nothing to cancel, so the strip only says that it waits.
                             val updateLine = detail.isEmpty() && catalog.sources.any { it.has("url") } && (page == "sources" || page == "home" && catalog.nodes.isNotEmpty())
                             val runs = state.busy && !(state.refreshing && updateLine)
-                            if (runs || waits) Surface(Modifier.align(Alignment.BottomCenter).fillMaxWidth().testTag("busy-strip"), color = MaterialTheme.colorScheme.surfaceContainer) {
-                                if (runs) Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    LinearProgressIndicator(Modifier.weight(1f)); TextButton({ activity.repository.cancelUpdate() }) { Text(tr(R.string.cancel)) }
-                                } else WaitingLine()
+                            if (runs || waits != WaitStrip.NONE) Surface(Modifier.align(Alignment.BottomCenter).fillMaxWidth().testTag("busy-strip"), color = MaterialTheme.colorScheme.surfaceContainer) {
+                                if (!runs && waits == WaitStrip.WORDS) WaitingLine()
+                                else Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    LinearProgressIndicator(Modifier.weight(1f))
+                                    if (runs) TextButton({ activity.repository.cancelUpdate() }) { Text(tr(R.string.cancel)) }
+                                }
                             }
                         }
                     }

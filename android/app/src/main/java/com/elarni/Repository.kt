@@ -14,6 +14,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -21,6 +22,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
@@ -129,7 +131,8 @@ data class AppState(
     /** A subscription update is running, between its commands too. */
     val refreshing get() = updates > 0
     val busy get() = working || refreshing
-    val waiting get() = waitingChanges > 0
+    /** A change waits, and no command runs, whose own strip shows then. */
+    val waiting get() = waitingChanges > 0 && !working
 }
 
 /** Runs [block] with the lock, and tells [waits] when it has to wait for it and when that wait ended. */
@@ -138,14 +141,21 @@ internal suspend inline fun <T> Mutex.inTurn(waits: (Boolean) -> Unit, block: ()
     try { return block() } finally { unlock() }
 }
 
-/** When the strip shows that a change waits: from [after] milliseconds of [waiting] on, and then for [hold] at least. */
-internal fun shownWaits(waiting: Flow<Boolean>, after: Long = 1000, hold: Long = 1000): Flow<Boolean> = flow {
+/** What a change that waits brings to the strip: nothing, its words, or the line alone. */
+internal enum class WaitStrip { NONE, WORDS, LINE }
+
+/** The strip comes up after [after] milliseconds of [waiting] and stays for [hold] at least. A command that [runs] meanwhile
+ *  shows itself there, and the words do not come back after it for the rest of that time. */
+internal fun waitStrip(waiting: Flow<Boolean>, runs: Flow<Boolean>, after: Long = 1000, hold: Long = 1000): Flow<WaitStrip> = flow {
     while (true) {
         waiting.first { it }
         if (withTimeoutOrNull(after) { waiting.first { !it } } != null) continue
-        emit(true); delay(hold); waiting.first { !it }; emit(false)
+        emit(WaitStrip.WORDS)
+        withTimeoutOrNull(hold) { runs.first { it }; emit(WaitStrip.LINE); awaitCancellation() }
+        if (waiting.first()) { emit(WaitStrip.WORDS); waiting.first { !it } }
+        emit(WaitStrip.NONE)
     }
-}
+}.distinctUntilChanged()
 
 // Up to two probes share an SNI, so a part takes at most four probe timeouts.
 private const val CONNECTED_TEST_BATCH = 8
