@@ -6144,11 +6144,14 @@ fn is_live_unchained_direct(outbound: &Value, failed: &BTreeSet<String>) -> bool
 /// Returns `true` only for a genuine compiler-emitted `PerAppMode::ProxyOnly` TUN gate
 /// (`elarni-apps-<N>` loopback + `elarni-per-app-dns` + `elarni-per-app-listed-*` process gate +
 /// `elarni-per-app-other` as the first unconditional catch-all on `tun` routing to live unchained
-/// Direct). A standalone TUN-only Direct rule merely tagged `elarni-per-app-other` does NOT match.
-fn has_compiled_per_app_proxy_only_direct_gate(
-    config: &Value,
-    by_tag: &BTreeMap<&str, &Value>,
+/// Direct) whose listed apps all do without the default server: one that follows the routing rules
+/// needs it, as every app does without the gate. A standalone TUN-only Direct rule merely tagged
+/// `elarni-per-app-other` does NOT match.
+fn has_compiled_per_app_proxy_only_direct_gate<'a>(
+    config: &'a Value,
+    by_tag: &BTreeMap<&'a str, &'a Value>,
     failed: &BTreeSet<String>,
+    goes_direct: impl Fn(Option<&'a str>) -> bool,
 ) -> bool {
     let Some(tun_tag) = json_array(&config["inbounds"])
         .iter()
@@ -6193,36 +6196,49 @@ fn has_compiled_per_app_proxy_only_direct_gate(
             && ob.pointer("/settings/inboundTag").and_then(Value::as_str) == Some(tag))
         .then_some(tag)
     });
-    let Some(_) = dns_reentry else {
+    let Some(reentry) = dns_reentry else {
         return false;
     };
-    rules.iter().any(|rule| {
-        rule["ruleTag"]
-            .as_str()
-            .is_some_and(|rt| rt.starts_with("elarni-per-app-listed-"))
-            && rule_matches_inbound(rule, Some(tun_tag))
-            && rule
-                .get("process")
-                .is_some_and(|p| !value_is_empty_condition(p))
-    })
+    let mut listed = rules
+        .iter()
+        .filter(|rule| {
+            rule["ruleTag"]
+                .as_str()
+                .is_some_and(|rt| rt.starts_with("elarni-per-app-listed-"))
+                && rule_matches_inbound(rule, Some(tun_tag))
+                && rule.get("process").is_some_and(|p| {
+                    // The compiler's own rule for traffic of no known program is no listed app.
+                    !value_is_empty_condition(p) && *p != json!(["-1"])
+                })
+        })
+        .peekable();
+    listed.peek().is_some()
+        && listed
+            .all(|rule| rule["outboundTag"].as_str() != Some(reentry) || goes_direct(Some(reentry)))
 }
 
 fn has_explicit_direct_catchall(config: &Value, failed: &BTreeSet<String>) -> bool {
     let outbounds = json_array(&config["outbounds"]);
     let by_tag = tagged_outbounds(outbounds);
     let catch_alls = CatchAlls::of(config);
-    let all_inbounds_direct = collect_app_inbounds(config).into_iter().all(|ib| {
-        match resolve_effective_default_target_for_inbound(&catch_alls, &by_tag, failed, ib).0 {
-            EffectiveDefaultTarget::Outbound(tag) => by_tag
-                .get(tag)
-                .is_some_and(|ob| is_live_unchained_direct(ob, failed)),
-            EffectiveDefaultTarget::FirstOutbound => outbounds
-                .first()
-                .is_some_and(|ob| is_live_unchained_direct(ob, failed)),
-            EffectiveDefaultTarget::Balancer(_) => false,
-        }
-    });
-    all_inbounds_direct || has_compiled_per_app_proxy_only_direct_gate(config, &by_tag, failed)
+    let goes_direct = |inbound| match resolve_effective_default_target_for_inbound(
+        &catch_alls,
+        &by_tag,
+        failed,
+        inbound,
+    )
+    .0
+    {
+        EffectiveDefaultTarget::Outbound(tag) => by_tag
+            .get(tag)
+            .is_some_and(|ob| is_live_unchained_direct(ob, failed)),
+        EffectiveDefaultTarget::FirstOutbound => outbounds
+            .first()
+            .is_some_and(|ob| is_live_unchained_direct(ob, failed)),
+        EffectiveDefaultTarget::Balancer(_) => false,
+    };
+    collect_app_inbounds(config).into_iter().all(goes_direct)
+        || has_compiled_per_app_proxy_only_direct_gate(config, &by_tag, failed, goes_direct)
 }
 
 fn is_default_responsibility_owner(kind: EndpointOwnerKind) -> bool {

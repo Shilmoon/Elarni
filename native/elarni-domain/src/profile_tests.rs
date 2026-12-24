@@ -2920,8 +2920,8 @@ fn narrow_direct_rules_do_not_keep_a_tunnel_whose_proxy_cannot_resolve() {
     assert!(prepare(private, PerAppMode::Off).is_err());
     let proxy = json!({"outbounds":[node("proxy", "missing.example.com")]});
     assert!(prepare(proxy.clone(), PerAppMode::Bypass).is_err());
-    // Only the listed apps used the proxy; every other app still connects.
-    assert!(prepare(proxy, PerAppMode::ProxyOnly).is_ok());
+    // The listed apps follow the rules to that proxy; the others need no tunnel to connect.
+    assert!(prepare(proxy, PerAppMode::ProxyOnly).is_err());
 }
 
 #[test]
@@ -15782,4 +15782,48 @@ fn balancers_that_expand_past_a_reply_are_refused_early() {
         crate::test_support::ffi("compileProfile", profile_request(&profile)),
         (crate::ffi::ELARNI_STATUS_RESPONSE_TOO_LARGE, Value::Null)
     );
+}
+
+// Regression: with "Only listed" a tunnel started, and showed as connected, without the server its listed apps
+// use. In the other modes that start failed, and failover moved on.
+#[test]
+fn only_listed_needs_the_server_its_apps_follow_the_rules_to() {
+    use std::collections::{BTreeMap, BTreeSet};
+    let started = |targets: Value, routes: Option<&RouteModel>, up: bool| {
+        let runtime: RuntimeOptions = serde_json::from_value(json!({
+            "perAppMode": "proxyOnly", "perAppProcesses": ["telegram", "game"], "perAppTargets": targets}))
+        .unwrap();
+        let compiled = compile_profile(
+            json!({"outbounds": [node("proxy", "edge.example.com"),
+                {"tag": "direct", "protocol": "freedom", "settings": {}}]}),
+            routes,
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &runtime,
+            None,
+        )
+        .unwrap();
+        let edge = "edge.example.com".to_owned();
+        crate::profile::prepare_config(
+            serde_json::from_slice(&compiled.config).unwrap(),
+            &BTreeMap::from_iter(up.then(|| (edge.clone(), "198.51.100.1".to_owned()))),
+            &BTreeSet::from_iter((!up).then_some(edge)),
+            true,
+            &BTreeSet::new(),
+        )
+        .is_ok()
+    };
+    let one = json!([{"process": "game", "target": "direct"}]);
+    let all = json!([{"process": "game", "target": "direct"}, {"process": "telegram", "target": "block"}]);
+    for targets in [json!([]), one] {
+        assert!(started(targets.clone(), None, true), "{targets}");
+        assert!(!started(targets.clone(), None, false), "{targets}");
+    }
+    // Nothing in the tunnel uses the server.
+    assert!(started(all, None, false));
+    let direct: RouteModel = serde_json::from_value(json!({
+        "rules": [], "dnsServers": ["1.1.1.1"], "fallbackAction": "direct"}))
+    .unwrap();
+    assert!(started(json!([]), Some(&direct), false));
 }
