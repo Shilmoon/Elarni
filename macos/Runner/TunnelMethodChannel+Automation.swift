@@ -15,7 +15,7 @@ extension TunnelMethodChannel {
     "selectNode", "refreshSubscription", "deleteSubscription", "deleteNode", "importClientProfiles", "selectProfileGroup", "setNodeIPPreference",
     "updateTunnelSettings", "updateInboundCredentials", "updateRoutingProfile",
     "assignRoutingProfile", "setRoutingProfileEnabled", "resetRoutingProfile", "deleteRoutingProfile",
-    "refreshRoutingGeofiles", "importRouting", "configureAutomation", "updateNodeConfig", "refreshManagedLists",
+    "refreshRoutingGeofiles", "importRouting", "configureAutomation", "updateNodeConfig", "turnTrojanMuxOff", "refreshManagedLists",
   ]
 
   @MainActor
@@ -47,6 +47,18 @@ extension TunnelMethodChannel {
         if let reason = member["reason"] as? String { entry["reason"] = reason }
         return entry
       }]
+  }
+
+  /// The Trojan server with Mux on that the connection uses. A tunnel kept from before a change of its server names a
+  /// secret that no server has any more, so what the app stores now is not blamed for it.
+  @MainActor
+  func trojanMux() -> TrojanMuxServer? {
+    guard !policyRepairStatus.usingPreviousConfig, let store = subscriptions,
+          let saved = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data,
+          let plan = try? JSONSerialization.jsonObject(with: saved) as? [String: Any],
+          let running = coreFailover?["active"] as? String ?? plan["secretRef"] as? String,
+          let node = try? store.nodeID(secretRef: running) else { return nil }
+    return store.trojanMux(nodeID: node)
   }
 
   @MainActor

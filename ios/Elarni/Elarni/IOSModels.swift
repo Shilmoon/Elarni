@@ -489,9 +489,14 @@ struct IOSTunnelSettings: Codable, Equatable {
     fragmentInterval = canonical(fragmentInterval, min: 0, max: 1_000)
   }
 
+  /// The settings as `ios-settings.json` holds them.
+  func savedMap() throws -> [String: Any] {
+    try JSONSerialization.jsonObject(with: JSONEncoder().encode(self)) as? [String: Any] ?? [:]
+  }
+
   /// Portable settings payload with credentials and OS-only fields stripped locally.
   func portableSettingsPayload(allowInvalidCustomDNS: Bool = false) throws -> [String: Any] {
-    var encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(self)) as? [String: Any] ?? [:]
+    var encoded = try savedMap()
     encoded["schemaVersion"] = version
     return SettingsPlanDomain.portable(encoded, customDNS: customDNS, allowInvalidCustomDNS: allowInvalidCustomDNS)
   }

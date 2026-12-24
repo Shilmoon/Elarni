@@ -3188,6 +3188,51 @@ enum SettingsPlanDomain {
     return map
   }
 }
+
+/// The settings that this or an earlier version left out of the saved ones, which Home names until the user hides
+/// that or sets them again. Only names are kept, never a value: a DNS address can hold a personal key.
+struct ResetSettings: Equatable {
+  static let key = "ElarniResetSettings"
+  /// Nil when none was left out; empty when the saved settings could not be read, so nobody knows which.
+  private(set) var names: [String]?
+
+  init(names: [String]? = nil) { self.names = names }
+  init(defaults: UserDefaults) { self.init(names: defaults.stringArray(forKey: Self.key)) }
+
+  func save(to defaults: UserDefaults) {
+    if let names { defaults.set(names, forKey: Self.key) } else { defaults.removeObject(forKey: Self.key) }
+  }
+
+  /// Adds what the settings now in force lack of [saved], after `SettingsPlanDomain.acceptedPart` took [kept] of it.
+  mutating func leaveOut(saved: [String: Any]?, kept: [String: Any], current: [String: Any]) {
+    guard let saved, names != [] else { return names = [] }
+    let lost = saved.filter { kept[$0.key] == nil && !($0.value as AnyObject).isEqual(current[$0.key]) }
+    let left = Set(lost.keys.compactMap(Self.setting)).union(names ?? [])
+    names = left.isEmpty ? nil : left.sorted()
+  }
+
+  /// Forgets each setting that the user changed from [previous] to [current].
+  mutating func userSet(from previous: [String: Any], to current: [String: Any]) {
+    guard let names, !names.isEmpty else { return }
+    let changed = Set(previous.keys).union(current.keys).filter {
+      !((previous[$0] ?? NSNull()) as AnyObject).isEqual(current[$0] ?? NSNull())
+    }
+    let left = names.filter { !Set(changed.compactMap(Self.setting)).contains($0) }
+    self.names = left.isEmpty ? nil : left
+  }
+
+  /// The setting that [key] is a part of on the screens, by its main key; nil for what is no setting.
+  private static func setting(_ key: String) -> String? {
+    if key.hasPrefix("perApp") { return "perAppMode" }
+    if key.hasPrefix("fragment") { return "fragmentationEnabled" }
+    return switch key {
+    case "schemaVersion", "version": nil
+    case "profileDNSMode", "useDNSFromJSON": "customDNS"
+    case "protectOnFailure": "includeAllNetworks"
+    default: key
+    }
+  }
+}
 private struct RoutingCatalog: Codable {
   var schemaVersion: Int
   var revision: UInt64?

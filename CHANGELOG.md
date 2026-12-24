@@ -17,6 +17,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   on macOS in `supply-chain.yml`, daily and on every `main` commit.
 - Windows, Linux, macOS, Android: a change that has to wait for the app's own work, such as a search for a working server, says "Waiting…"
   at the bottom of the screen after a second. Before, the tap seemed to have done nothing until that work ended.
+- iPhone, macOS, Android: when a new version cannot take a saved setting and resets it, Home names the setting until you set
+  it again or hide the notice.
+- When a Trojan server with Mux on passes no traffic, Home says that Mux may be the cause and offers to turn it off: Xray
+  servers from 26.12.22 refuse such connections.
 
 ### Fixed
 

@@ -734,7 +734,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                                     }
                                 }
                                 else -> CompositionLocalProvider(LocalReselect provides reselect) { when (page) {
-                                    "home" -> HomeScreen(catalog, state, splitHome, activity, ::navigate)
+                                    "home" -> HomeScreen(catalog, state, splitHome, activity, ::navigate, openSettings = { tab("settings") })
                                     "sources" -> SourcesScreen(catalog, state.busy, state.refreshing, state.dnsTunnels, activity, ::navigate)
                                     "routing" -> RoutingScreen(
                                         catalog,
@@ -803,7 +803,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
 }
 
 // Compact, so the server list starts on the first screen; Troubleshooting and recovery live in Settings.
-@Composable private fun ConnectionPanel(catalog: Catalog, state: AppState, activity: MainActivity, scrollServers: () -> Unit, navigate: (String, String) -> Unit = { _, _ -> }, freshness: @Composable () -> Unit = {}) {
+@Composable private fun ConnectionPanel(catalog: Catalog, state: AppState, activity: MainActivity, scrollServers: () -> Unit, navigate: (String, String) -> Unit = { _, _ -> }, openSettings: () -> Unit = {}, freshness: @Composable () -> Unit = {}) {
     val active = state.controlConnection in listOf("connected", "connecting", "paused", "disconnecting")
     val selected = catalog.nodes.firstOrNull { it.string("id") == catalog.selected }
     val policyHealth = remember(catalog) { PolicyRouting.summarizePolicyHealth(catalog) }
@@ -869,11 +869,23 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                     tr(R.string.install) to { application.repository.scope.launch { UpdateCheck.installNow(application) } }, later)
             }
         }
+        ResetSettings.names(catalog.data).takeIf(List<String>::isNotEmpty)?.let { names ->
+            val settings = names.mapNotNull(Settings::named)
+            val list = settings.joinToString(", ") { it.first }
+            val title = when (settings.size) { 0 -> tr(R.string.settings_reset); 1 -> tr(R.string.setting_reset_named, list); else -> tr(R.string.settings_reset_named, list) }
+            HomeNotice(title, null,
+                tr(R.string.private_dns_open_settings) to { settings.singleOrNull()?.second?.let { (page, id) -> navigate(page, id) } ?: openSettings() },
+                tr(R.string.hide_2) to { activity.run("hideResetSettings") })
+        }
         val noTraffic = state.connection == "connected" && state.trafficState == "noTraffic"
         // Small probes pass, but the server's network cuts longer transfers off.
         val stalled = state.connection == "connected" && state.trafficState == "stalled"
         val serverUnused = state.connection == "connected" && state.trafficState == "serverUnused"
         val warned = serverUnused || noTraffic || stalled
+        remember(catalog, state.activeNode, noTraffic, state.usingPreviousConfig) { state.trojanMux(catalog) }?.let { running ->
+            if (catalog.configRefusal(running) == "sharing_disabled") HomeNotice(tr(R.string.mux_may_be_the_cause_provider), null)
+            else HomeNotice(tr(R.string.mux_may_be_the_cause), null, tr(R.string.turn_mux_off) to { activity.run("turnTrojanMuxOff", obj("id" to running)) })
+        }
         val warning = Palette.warning.current
         ConnectionArtwork(state.connection == "connected", state.connection == "failed", if (warned) warning else null)
         Text(when (state.connection) { "connected" -> if (serverUnused) tr(R.string.connected_server_not_used) else if (noTraffic) tr(R.string.connected_no_traffic) else if (stalled) tr(R.string.connected_transfers_cut_off) else tr(R.string.connected); "connecting" -> tr(R.string.connecting); "paused" -> tr(R.string.paused); "failed" -> tr(R.string.connection_failed); "disconnecting" -> tr(R.string.disconnecting); else -> tr(R.string.disconnected) }, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
@@ -907,13 +919,14 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
 }
 
 // An amber notice above the connection control, as on desktop Home.
-@Composable private fun HomeNotice(title: String, body: String, vararg actions: Pair<String, () -> Unit>) {
+@Composable private fun HomeNotice(title: String, body: String?, vararg actions: Pair<String, () -> Unit>) {
     val ink = Palette.warning.current
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Palette.warningBackground.current)
-        .semantics { liveRegion = LiveRegionMode.Polite }.padding(start = 16.dp, end = 8.dp, top = 12.dp)) {
+        .semantics { liveRegion = LiveRegionMode.Polite }.padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = if (actions.isEmpty()) 12.dp else 0.dp)) {
         Text(title, Modifier.padding(end = 8.dp), style = MaterialTheme.typography.titleSmall, color = ink)
-        Text(body, Modifier.padding(end = 8.dp), style = MaterialTheme.typography.bodyMedium, color = ink)
-        Row(Modifier.align(Alignment.End)) { actions.forEach { (label, action) -> TextButton(action, colors = ButtonDefaults.textButtonColors(contentColor = ink)) { Text(label) } } }
+        if (body != null) Text(body, Modifier.padding(end = 8.dp), style = MaterialTheme.typography.bodyMedium, color = ink)
+        // Large text puts the second button on its own line.
+        FlowRow(Modifier.align(Alignment.End), horizontalArrangement = Arrangement.End) { actions.forEach { (label, action) -> TextButton(action, colors = ButtonDefaults.textButtonColors(contentColor = ink)) { Text(label) } } }
     }
 }
 
@@ -985,7 +998,7 @@ fun updatedAgo(seconds: Double): String = when {
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun HomeScreen(catalog: Catalog, state: AppState, expanded: Boolean, activity: MainActivity, navigate: (String, String) -> Unit, sourceId: String = "") {
+@Composable private fun HomeScreen(catalog: Catalog, state: AppState, expanded: Boolean, activity: MainActivity, navigate: (String, String) -> Unit, sourceId: String = "", openSettings: () -> Unit = {}) {
     val tick by rememberClock()
     // A newly completed measurement must not be compared with the previous
     // 30-second timer tick (which would label it as a future/outdated result).
@@ -1037,9 +1050,9 @@ fun updatedAgo(seconds: Double): String = when {
                 FreshnessLine(fetched, failed, clock, refreshing, hint = !pulled, enabled = !state.busy, modifier = modifier, cancel = if (sourceId.isEmpty()) {{ activity.repository.cancelUpdate() }} else null, refresh = refresh)
             }
         }
-        if (expanded) Box(Modifier.widthIn(max = 360.dp).weight(0.38f).verticalScroll(rememberScrollState())) { ConnectionPanel(catalog, state, activity, scrollServers, navigate) { freshness(Modifier) } }
+        if (expanded) Box(Modifier.widthIn(max = 360.dp).weight(0.38f).verticalScroll(rememberScrollState())) { ConnectionPanel(catalog, state, activity, scrollServers, navigate, openSettings) { freshness(Modifier) } }
         LazyColumn(Modifier.weight(if (expanded) 0.62f else 1f), state = listState, contentPadding = PaddingValues(bottom = 24.dp)) {
-            if (!expanded && sourceId.isEmpty()) item { ConnectionPanel(catalog, state, activity, scrollServers, navigate) { freshness(Modifier) } }
+            if (!expanded && sourceId.isEmpty()) item { ConnectionPanel(catalog, state, activity, scrollServers, navigate, openSettings) { freshness(Modifier) } }
             if (sourceId.isNotEmpty()) item { TextButton({ navigate("sourcePing", sourceId) }, Modifier.padding(horizontal = 24.dp), enabled = !state.busy) { Text(tr(R.string.test_subscription_servers)) } }
             // Elarni ships no servers, so a new install starts with where one comes from.
             if (catalog.nodes.isEmpty()) item {

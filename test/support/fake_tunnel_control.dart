@@ -157,6 +157,18 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   String? liveness;
   @override
   String? serverUse;
+  @override
+  ({String nodeId, bool hidden})? trojanMux;
+  final trojanMuxTurnedOff = <String>[];
+  Object? trojanMuxError;
+  @override
+  Future<SubscriptionSnapshot> turnTrojanMuxOff(String nodeId) async {
+    trojanMuxTurnedOff.add(nodeId);
+    if (trojanMuxError case final error?) throw error;
+    trojanMux = null;
+    return snapshot;
+  }
+
   int connectCalls = 0;
   int disconnectCalls = 0;
   int settingsReads = 0;
@@ -785,6 +797,13 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   @override
   Future<TunnelSettings> updateTunnelSettings(TunnelSettings value) =>
       onUpdate?.call(value) ?? Future.value(settings = value);
+
+  int resetSettingsHides = 0;
+  @override
+  Future<TunnelSettings> hideResetSettings() async {
+    resetSettingsHides++;
+    return settings = TunnelSettings.fromMap(settings.toMap());
+  }
 
   Map<String, String> inboundLogin = {};
   @override

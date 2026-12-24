@@ -458,13 +458,15 @@ struct NativeControlChecks {
       let appRules: [String: Any] = ["perAppMode": "bypass", "perAppProcesses": ["/Applications/A.app"],
                                      "perAppTargets": ["/Applications/A.app": "direct"]]
       _ = try AppTunnelSettings(arguments: valid.planMap.merging(appRules) { $1 })
-      let cases: [(String, [String: Any])] = [
-        ("an app rule of another system", appRules.merging(["perAppProcesses": ["C:\\a.exe", "/Applications/A.app"]]) { $1 }),
-        ("an unused Custom DNS draft", ["customDNS": dns]),
-        ("a limit of a wrong type", ["tcpMaxConnections": "many"]),
-        ("two refused settings", ["tcpMaxConnections": -1, "preferredIP": 7]),
+      let cases: [(String, [String: Any], [String])] = [
+        ("an app rule of another system", appRules.merging(["perAppProcesses": ["C:\\a.exe", "/Applications/A.app"]]) { $1 }, ["perAppMode"]),
+        ("an unused Custom DNS draft", ["customDNS": dns], ["customDNS"]),
+        ("Custom DNS in use", ["customDNS": dns, "profileDNSMode": "custom"], ["customDNS"]),
+        ("a limit of a wrong type", ["tcpMaxConnections": "many"], ["tcpMaxConnections"]),
+        ("two refused settings", ["tcpMaxConnections": -1, "preferredIP": 7], ["preferredIP", "tcpMaxConnections"]),
+        ("a refused setting and an unknown format", ["schemaVersion": "next", "preferredIP": 7], ["preferredIP"]),
       ]
-      for (name, broken) in cases {
+      for (name, broken, names) in cases {
         let saved = try JSONSerialization.data(withJSONObject: valid.planMap.merging(broken) { $1 })
         guard (try? AppTunnelSettings(arguments: valid.planMap.merging(broken) { $1 })) == nil else {
           throw Failure(message: "\(name): the fixture is not refused")
@@ -473,18 +475,66 @@ struct NativeControlChecks {
         refusedDefaults.set(true, forKey: "ElarniSessionLimitsMigrated")
         refusedDefaults.set(saved, forKey: key)
         let store = TunnelSettingsStore(defaults: refusedDefaults)
-        guard store.current == valid else {
+        // The choice of Custom DNS stays without its resolvers; the app's default one stands in for them.
+        var expected = valid
+        if let mode = broken["profileDNSMode"] as? String { expected.profileDNSMode = mode }
+        guard store.current == expected else {
           throw Failure(message: "\(name) took other settings with it: \(store.current)")
         }
         guard refusedDefaults.data(forKey: key) == saved else {
           throw Failure(message: "\(name): opening the settings changed the saved ones")
         }
+        // Home names what was left out: by setting, never with its value, and after a restart too.
+        guard store.reset.names == names, TunnelSettingsStore(defaults: refusedDefaults).reset.names == names else {
+          throw Failure(message: "\(name): the settings left out are named \(store.reset.names ?? [])")
+        }
         for port in [20_891, 20_892] {
+          let before = store.current
           try store.save(try AppTunnelSettings(arguments: ["socksPort": port], base: store.current))
+          store.userSet(since: before)
         }
         guard refusedDefaults.data(forKey: key + ".unreadable") == saved,
               TunnelSettingsStore(defaults: refusedDefaults).current == store.current else {
           throw Failure(message: "\(name): the next save did not keep the saved settings aside")
+        }
+        guard TunnelSettingsStore(defaults: refusedDefaults).reset.names == names,
+              refusedDefaults.stringArray(forKey: ResetSettings.key) == names else {
+          throw Failure(message: "\(name): another setting's save lost the names")
+        }
+        try TunnelSettingsStore(defaults: refusedDefaults).hideReset()
+        guard TunnelSettingsStore(defaults: refusedDefaults).reset.names == nil,
+              TunnelSettingsStore(defaults: refusedDefaults).current == store.current else {
+          throw Failure(message: "\(name): the hidden notice came back or took a setting with it")
+        }
+      }
+      // Hidden before any save: the refused text goes aside, or the next launch would name it again.
+      let two = try JSONSerialization.data(withJSONObject: valid.planMap.merging(["tcpMaxConnections": -1, "customDNS": dns]) { $1 })
+      refusedDefaults.removePersistentDomain(forName: suite)
+      refusedDefaults.set(true, forKey: "ElarniSessionLimitsMigrated")
+      refusedDefaults.set(two, forKey: key)
+      try TunnelSettingsStore(defaults: refusedDefaults).hideReset()
+      guard TunnelSettingsStore(defaults: refusedDefaults).reset.names == nil,
+            TunnelSettingsStore(defaults: refusedDefaults).current == valid,
+            refusedDefaults.data(forKey: key + ".unreadable") == two else {
+        throw Failure(message: "a notice hidden before any save came back or lost the saved settings")
+      }
+      // Without a login for the refused choice, hiding writes nothing: the next launch still asks for one.
+      let unlocked = valid.planMap.merging(["inboundAuthEnabled": "on", "inboundCredentialRef": NSNull()]) { $1 }
+      refusedDefaults.set(try JSONSerialization.data(withJSONObject: unlocked), forKey: key)
+      let withoutLogin = TunnelSettingsStore(defaults: refusedDefaults)
+      try withoutLogin.hideReset()
+      guard withoutLogin.loginUndecided, withoutLogin.reset.names == nil,
+            TunnelSettingsStore(defaults: refusedDefaults).loginUndecided else {
+        throw Failure(message: "hiding the notice saved a login that was never made as turned off")
+      }
+      // A setting that is set again is no longer named; the other one still is.
+      refusedDefaults.set(two, forKey: key)
+      for (change, left) in [(["tcpMaxConnections": 512], ["customDNS"]), (["profileDNSMode": "default"], nil)] as [([String: Any], [String]?)] {
+        let store = TunnelSettingsStore(defaults: refusedDefaults), before = store.current
+        try store.save(try AppTunnelSettings(arguments: change, base: before))
+        store.userSet(since: before)
+        guard store.reset.names == left, TunnelSettingsStore(defaults: refusedDefaults).reset.names == left else {
+          throw Failure(message: "after \(change) the settings left out are named \(store.reset.names ?? [])")
         }
       }
       refusedDefaults.set(try JSONSerialization.data(withJSONObject: valid.planMap.merging(["inboundAuthEnabled": "on"]) { $1 }), forKey: key)
@@ -505,8 +555,45 @@ struct NativeControlChecks {
       guard TunnelSettingsStore(defaults: refusedDefaults).current == AppTunnelSettings.resolvedDefaults() else {
         throw Failure(message: "settings cut short did not open as the defaults")
       }
+      guard TunnelSettingsStore(defaults: refusedDefaults).reset.names == [] else {
+        throw Failure(message: "settings cut short are not said to be reset")
+      }
     }
-    print("PASS a refused saved setting takes no other setting with it and is kept aside")
+    // The interface gets the names with the settings, and hides them for good.
+    do {
+      let suite = "elarni-reset-names-\(UUID().uuidString)"
+      let resetDefaults = UserDefaults(suiteName: suite)!
+      let resetDir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+      defer { resetDefaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: resetDir) }
+      resetDefaults.set(true, forKey: "ElarniSessionLimitsMigrated")
+      let broken: [String: Any] = ["tcpMaxConnections": "many", "preferredIP": 7, "muxEnabled": true,
+                                   "perAppMode": "bypass", "perAppProcesses": ["C:\\a.exe"], "xrayTunEnabled": true]
+      // As the interface sends them: every setting, with the defaults where nothing is chosen.
+      let unchosen: [String: Any] = ["muxEnabled": false, "perAppMode": "off", "perAppProcesses": [String](),
+                                     "perAppTargets": [String: String](), "tlsFingerprint": "server"]
+      resetDefaults.set(try JSONSerialization.data(withJSONObject: AppTunnelSettings.defaults.planMap.merging(broken) { $1 }),
+                        forKey: "ElarniTunnelSettingsV1")
+      let (resetStore, _, _) = try await twoSubscriptions(resetDir)
+      let resetManager = SwitchManager(plan: Data("{}".utf8))
+      resetManager.fixtureSession.fixtureStatus = .disconnected
+      try TunnelCommandCoordinator(defaults: resetDefaults).persist(.disconnected)
+      let (resetMessenger, resetController) = channel(resetDefaults, resetStore, resetManager)
+      defer { withExtendedLifetime(resetController) {} }
+      let steps: [(String, [String: Any], [String]?)] = [
+        ("tunnelSettings", [:], ["perAppMode", "preferredIP", "tcpMaxConnections"]),
+        ("updateTunnelSettings", unchosen, ["perAppMode", "preferredIP", "tcpMaxConnections"]),
+        ("updateTunnelSettings", ["preferredIP": "ipv6"], ["perAppMode", "tcpMaxConnections"]),
+        ("hideResetSettings", [:], nil),
+        ("tunnelSettings", [:], nil),
+      ]
+      for (method, arguments, names) in steps {
+        let reply = try await resetMessenger.call(method, arguments: arguments)
+        guard reply["resetSettings"] as? [String] == names, reply["tcpMaxConnections"] as? Int == 2_048 else {
+          throw Failure(message: "\(method) \(arguments) names \(reply["resetSettings"] ?? "nothing") as reset")
+        }
+      }
+    }
+    print("PASS a refused saved setting takes no other setting with it, is named and is kept aside")
     try routePlanContractChecks()
     do {
       _ = try await messenger.call("importClientProfiles", arguments: ["content": "happ://routing/off"])
@@ -782,6 +869,7 @@ struct NativeControlChecks {
     await record("headlessPolicyChannelParityCheck") { try await headlessPolicyChannelParityCheck(defaults: defaults) }
     await record("coreLogCheck") { try await coreLogCheck(defaults: defaults) }
     await record("nodeConfigCheck") { try await nodeConfigCheck(defaults: defaults) }
+    await record("trojanMuxCheck") { try await trojanMuxCheck(defaults: defaults) }
     await record("mixedFeedCheck") { try await mixedFeedCheck(defaults: defaults) }
     await record("shareLinksCheck") { try await shareLinksCheck(defaults: defaults) }
     await record("versionsFolderCheck") { try await versionsFolderCheck() }
@@ -4870,6 +4958,92 @@ struct NativeControlChecks {
       }
     }
     print("PASS a feed with a routing link imports its servers, and an unreadable link alone is a routing error")
+  }
+
+  // A Trojan server with Mux on is named only while it is in use and nothing passes. Turning its Mux off changes
+  // that one field and reaches the running tunnel; a provider that hides the configuration keeps it.
+  static func trojanMuxCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-trojan-mux-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.trojan-mux-checks")
+    let config: [String: Any] = ["outbounds": [["tag": "proxy", "protocol": "trojan",
+      "settings": ["servers": [["address": "127.0.0.1", "port": 1080, "password": "fixture"]]],
+      "streamSettings": ["network": "tcp", "security": "tls", "tlsSettings": ["serverName": "fixture.example"]],
+      "mux": ["enabled": true, "concurrency": 8, "xudpConcurrency": 16]]]]
+    let id = try await store.registerProfiles(String(decoding: JSONSerialization.data(withJSONObject: config), as: UTF8.self))
+    _ = try await store.refresh(id: id)
+    let node = ((store.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]])[0]["id"] as! String
+    try store.commitSelection(nodeID: node)
+    let restoreSettings = settingsRestorer(defaults)
+    defer { restoreSettings() }
+    defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    defaults.removeObject(forKey: "ElarniTunnelSettingsV1")
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let ref = try store.outboundRef(nodeID: node)
+    func plan(_ secretRef: String) throws -> Data { try JSONSerialization.data(withJSONObject: ["secretRef": secretRef]) }
+    let manager = SwitchManager(plan: try plan(ref)), session = manager.fixtureSession
+    session.providerState = "connected"
+    let (messenger, controller) = channel(defaults, store, manager)
+    defer { withExtendedLifetime(controller) {} }
+    controller.validateRefresh = { _ in }
+    _ = try await messenger.call("subscriptions")
+    func named(_ messenger: ControlMessenger) async throws -> NSDictionary? {
+      try await messenger.call("state")["trojanMux"] as? NSDictionary
+    }
+    for liveness in ["ok", "stalled", nil] {
+      session.liveness = liveness
+      guard try await named(messenger) == nil else { throw Failure(message: "Mux was blamed while the state is \(liveness ?? "unchecked")") }
+    }
+    session.liveness = "noTraffic"
+    guard try await named(messenger) == ["nodeId": node, "hidden": false] else { throw Failure(message: "a Trojan server with Mux was not named") }
+    session.fixtureStatus = .disconnected
+    guard try await named(messenger) == nil else { throw Failure(message: "Mux was blamed while disconnected") }
+    session.fixtureStatus = .connected
+    // Not while the tunnel runs a configuration from before a change, or a server that the app no longer has.
+    controller.policyRepairStatus.usingPreviousConfig = true
+    guard try await named(messenger) == nil else { throw Failure(message: "Mux was blamed for a configuration that the tunnel does not run") }
+    controller.policyRepairStatus.usingPreviousConfig = false
+    session.failover = ["active": "retired", "switches": 1, "exhausted": false]
+    guard try await named(messenger) == nil else { throw Failure(message: "the selected server was blamed for one that the app no longer has") }
+    session.failover = nil
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": try plan("retired")]
+    guard try await named(messenger) == nil else { throw Failure(message: "Mux was blamed for a tunnel kept from before a change of its server") }
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": try plan(ref)]
+    guard try await named(messenger) != nil else { throw Failure(message: "the server in use was not named again") }
+    var expected = try store.nodeConfig(nodeID: node)
+    var outbounds = expected["outbounds"] as! [[String: Any]], mux = outbounds[0]["mux"] as! [String: Any]
+    mux["enabled"] = false; outbounds[0]["mux"] = mux; expected["outbounds"] = outbounds
+    let catalogURL = directory.appendingPathComponent("subscriptions-v1.json"), before = try Data(contentsOf: catalogURL)
+    let kept = keychain.values
+    _ = try await messenger.call("turnTrojanMuxOff", arguments: ["nodeId": node])
+    guard try store.nodeConfig(nodeID: node) as NSDictionary == expected as NSDictionary else {
+      throw Failure(message: "turning Mux off changed something else: \(try store.nodeConfig(nodeID: node))")
+    }
+    guard session.switches == 1, try await named(messenger) == nil else {
+      throw Failure(message: "the running tunnel kept Mux: \(session.switches) switches")
+    }
+    // The same server as a provider that hides it gives it.
+    var hidden = try JSONSerialization.jsonObject(with: before) as! [String: Any]
+    var groups = hidden["subscriptions"] as! [[String: Any]]
+    groups[0]["metadata"] = (groups[0]["metadata"] as? [String: Any] ?? [:]).merging(["hideURL": true]) { $1 }
+    hidden["subscriptions"] = groups
+    let hiddenDirectory = directory.appendingPathComponent("hidden")
+    try FileManager.default.createDirectory(at: hiddenDirectory, withIntermediateDirectories: true)
+    try JSONSerialization.data(withJSONObject: hidden).write(to: hiddenDirectory.appendingPathComponent("subscriptions-v1.json"))
+    // The edit's cleanup may have removed the secret that the saved copy names.
+    keychain.values.merge(kept) { current, _ in current }
+    let (hiddenStore, _) = try keychainStore(hiddenDirectory, group: "TEST.com.elarni.trojan-mux-checks", keychain: keychain)
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": try plan(ref)]
+    let (hiddenMessenger, hiddenController) = channel(defaults, hiddenStore, manager)
+    defer { withExtendedLifetime(hiddenController) {} }
+    _ = try await hiddenMessenger.call("subscriptions")
+    guard try await named(hiddenMessenger) == ["nodeId": node, "hidden": true] else { throw Failure(message: "a hidden Trojan server with Mux was not named as hidden") }
+    do {
+      _ = try await hiddenMessenger.call("turnTrojanMuxOff", arguments: ["nodeId": node])
+      throw Failure(message: "Mux was turned off in a hidden configuration")
+    } catch let failure as Failure where failure.message == "turnTrojanMuxOff: sharing_disabled" {}
+    try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
+    print("PASS a Trojan server with Mux is named while nothing passes, and only its Mux is turned off")
   }
 
   // A server's Xray JSON shows and takes a hand edit under the rules sharing follows, with the
@@ -10813,6 +10987,7 @@ final class SwitchSession: NETunnelProviderSession {
   var onStop: (() -> Void)?
   var transferStalled = false
   var transferPassed = false
+  var liveness: String?
   var configurationDigest: String?
   // Where the core's own selector stands, in the state answer (ProviderFailoverStatus.map); nil for a core without one.
   var failover: [String: Any]?
@@ -10872,6 +11047,7 @@ final class SwitchSession: NETunnelProviderSession {
       state["serverUse"] = serverUse
       if transferStalled { state["transferStalled"] = true }
       if transferPassed { state["transferPassed"] = true }
+      state["liveness"] = liveness
       state["failover"] = failover
       if let runningPlan { state["configurationDigest"] = Data(SHA256.hash(data: runningPlan)).base64EncodedString() }
       else if let configurationDigest { state["configurationDigest"] = configurationDigest }

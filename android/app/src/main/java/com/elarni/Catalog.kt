@@ -180,11 +180,13 @@ class Catalog(
         // The defaults alone fail too: that is no setting's fault.
         if (!accepted(kept)) return false
         // A new install asks for a login too, so other apps never get the proxy without one because this was refused.
+        val opened = kept.copy()
         if (saved.has("inboundAuthEnabled") && !kept.has("inboundAuthEnabled")) {
-            kept.put("inboundAuthEnabled", true)
+            opened.put("inboundAuthEnabled", true)
             if (credentials == null) data.put("inboundCredentials", generatedLogin())
         }
-        data.put("settings", kept)
+        data.put("settings", opened)
+        ResetSettings.leaveOut(data, saved, kept, settings)
         return true
     }
     /** Raises the old 256 TCP / 128 UDP defaults once; they refuse new TUN flows under daily load. Later choices are kept. */
@@ -1376,6 +1378,17 @@ class Catalog(
         val profile = importProfiles(text, null, null).objects("profiles").singleOrNull()
         val config = profile?.takeIf { it.string("format") == "xrayProfile" }?.optJSONObject("config") ?: throw AppFailure("unsupported_profile")
         if (canonical(config) != canonical(node.getJSONObject("config"))) node.put("config", config).put("configurationRevision", newId())
+    }
+    /** The outbound of server [id] that is Trojan with Mux on, which newer Xray servers refuse (profileEndpoints `trojanMux`); null
+     *  when it has none. */
+    fun trojanMux(id: String): Int? = runCatching { domain("profileEndpoints", obj("config" to node(id).getJSONObject("config"))) }
+        .getOrNull()?.takeIf { it.has("trojanMux") }?.getInt("trojanMux")
+    /** Turns Mux off there, as an edit of the configuration that changes nothing else. */
+    fun turnTrojanMuxOff(id: String, replace: (String) -> Unit) {
+        val index = trojanMux(id) ?: return
+        val config = node(id).getJSONObject("config").copy()
+        config.getJSONArray("outbounds").getJSONObject(index).getJSONObject("mux").put("enabled", false)
+        replace(config.toString())
     }
     /** IDs among [nodes] that have a share link, evaluated in one batched domain call. */
     fun linkableIds(nodes: List<JSONObject>, domain: (String, JSONObject) -> JSONObject = this.domain): Set<String> {

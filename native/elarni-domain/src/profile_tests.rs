@@ -15834,3 +15834,125 @@ fn only_listed_needs_the_server_its_apps_follow_the_rules_to() {
     }
     assert!(!start(json!(["-1"]), json!([]), None, false));
 }
+
+/// The one place that says "this server is Trojan with Mux on", for every platform's notice.
+#[test]
+fn trojan_with_mux_is_named_only_for_the_server_in_use() {
+    let server = |tag: &str, protocol: &str, mux: Value, via: Option<&str>| {
+        let mut outbound = node(tag, &format!("{tag}.example.com"));
+        if protocol == "trojan" {
+            outbound["protocol"] = json!("trojan");
+            outbound["settings"] = json!({"servers": [{"address": format!("{tag}.example.com"), "port": 443, "password": "p"}]});
+        }
+        if !mux.is_null() {
+            outbound["mux"] = mux;
+        }
+        if let Some(via) = via {
+            outbound["streamSettings"]["sockopt"] = json!({"dialerProxy": via});
+        }
+        outbound
+    };
+    let on = json!({"enabled": true, "concurrency": 8});
+    let direct = json!({"tag": "direct", "protocol": "freedom"});
+    let fragment = json!({"tag": "fragment", "protocol": "freedom",
+        "streamSettings": {"sockopt": {"dialerProxy": "hop"}}});
+    let into_proxy = json!({"tag": "out", "protocol": "freedom",
+        "streamSettings": {"sockopt": {"dialerProxy": "proxy"}}});
+    let trojan = |mux: &Value| server("proxy", "trojan", mux.clone(), None);
+    let cases = [
+        ("Mux on", vec![trojan(&on)], Some(0)),
+        (
+            "Mux on by its defaults",
+            vec![trojan(&json!({"enabled": true}))],
+            Some(0),
+        ),
+        (
+            "Mux off",
+            vec![trojan(&json!({"enabled": false, "concurrency": 8}))],
+            None,
+        ),
+        ("no Mux", vec![trojan(&Value::Null)], None),
+        // A negative number leaves TCP outside Mux.
+        (
+            "Mux for UDP only",
+            vec![trojan(&json!({"enabled": true, "concurrency": -1}))],
+            None,
+        ),
+        (
+            "VLESS with Mux",
+            vec![server("proxy", "vless", on.clone(), None)],
+            None,
+        ),
+        (
+            "helpers around it",
+            vec![direct.clone(), trojan(&on), direct.clone()],
+            Some(1),
+        ),
+        (
+            "the exit of a chain",
+            vec![
+                server("proxy", "trojan", on.clone(), Some("hop")),
+                server("hop", "vless", Value::Null, None),
+            ],
+            Some(0),
+        ),
+        (
+            "the hop of a chain",
+            vec![
+                server("hop", "trojan", on.clone(), None),
+                server("proxy", "vless", on.clone(), Some("hop")),
+            ],
+            Some(0),
+        ),
+        (
+            "a hop behind a helper",
+            vec![
+                server("proxy", "vless", Value::Null, Some("fragment")),
+                fragment,
+                server("hop", "trojan", on.clone(), None),
+            ],
+            Some(2),
+        ),
+        (
+            "a server that a helper dials",
+            vec![into_proxy.clone(), trojan(&on)],
+            Some(1),
+        ),
+        (
+            "a chain that a helper dials",
+            vec![
+                into_proxy,
+                server("proxy", "vless", Value::Null, Some("hop")),
+                server("hop", "trojan", on.clone(), None),
+            ],
+            Some(2),
+        ),
+        // Nothing here says which of the servers carries the traffic.
+        (
+            "a group",
+            vec![trojan(&on), server("other", "trojan", on.clone(), None)],
+            None,
+        ),
+        (
+            "two servers through one hop",
+            vec![
+                server("proxy", "trojan", on.clone(), Some("hop")),
+                server("other", "vless", Value::Null, Some("hop")),
+                server("hop", "vless", Value::Null, None),
+            ],
+            None,
+        ),
+    ];
+    for (name, outbounds, expected) in cases {
+        let (status, reply) = crate::test_support::ffi(
+            "profileEndpoints",
+            json!({"config": {"outbounds": outbounds}}),
+        );
+        assert_eq!(status, crate::ffi::ELARNI_STATUS_OK, "{name}: {reply}");
+        assert_eq!(
+            reply.get("trojanMux"),
+            expected.map(|index| json!(index)).as_ref(),
+            "{name}"
+        );
+    }
+}

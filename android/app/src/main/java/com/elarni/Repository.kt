@@ -131,6 +131,11 @@ data class AppState(
     val currentServerName get() = Catalog(catalog).let { source ->
         activeNode?.let { source.nodeOrNull(it)?.string("name") } ?: source.selectedName
     }
+    /** The server in use, when nothing passes through it and it is Trojan with Mux on ([Catalog.trojanMux]); null while the
+     *  tunnel runs an older configuration than [source] has. A provider group's core may use another of its servers than the
+     *  selected entry. */
+    fun trojanMux(source: Catalog) = (activeNode ?: source.selected).takeIf {
+        connection == "connected" && trafficState == "noTraffic" && !usingPreviousConfig && source.trojanMux(it) != null }
     /** A subscription update is running, between its commands too. */
     val refreshing get() = updates > 0
     val busy get() = working || refreshing
@@ -345,6 +350,9 @@ class Repository(private val app: ElarniApplication) {
             if (hadSeparatePending) runCatching { clearPending() }
             return recovered to hadInlinePending
         }
+        /** Home's notice of reset settings goes from [catalog], and nothing else changes: [save] gets the copy without it. */
+        internal fun hideResetSettings(catalog: Catalog, save: (Catalog) -> Unit) =
+            save(catalog.copy().apply { ResetSettings.hide(data) })
         /** Production catalog persistence helper used directly by [Repository.persist]: stages candidates into sibling encrypted file. */
         internal fun persistCatalog(
             saveCommitted: (JSONObject) -> Unit,
@@ -2100,6 +2108,7 @@ class Repository(private val app: ElarniApplication) {
                 if (value.command == "prepareConnection") result.put("reconnectAfterReview", true)
                 return result
             }
+            "hideResetSettings" -> { hideResetSettings(catalog, ::note); return obj("saved" to true) }
             "share" -> return catalog.share(id, args.optBoolean("subscription"))
             "deviceID" -> return obj("deviceId" to catalog.deviceID(id))
             "shareLinks" -> return catalog.shareLinks(args.strings("ids"))
@@ -2403,6 +2412,9 @@ class Repository(private val app: ElarniApplication) {
                 source.put("fallbackHosts", JSONArray(validated.fallbackHosts))
             }
             "updateNodeConfig" -> candidate.replaceNodeConfig(id, args.getString("text"), policyGroupImportVersion = PolicyRouting.negotiatedGroupImportCapability())
+            "turnTrojanMuxOff" -> candidate.turnTrojanMuxOff(id) { text ->
+                candidate.replaceNodeConfig(id, text, policyGroupImportVersion = PolicyRouting.negotiatedGroupImportCapability())
+            }
             "group" -> candidate.selectGroup(id, args.getString("group"), args.getString("choice"))
             "nodeIP" -> {
                 if (args.getString("value") !in listOf("inherit", "automatic", "ipv4", "ipv6")) throw AppFailure("invalid_settings")
@@ -2418,6 +2430,7 @@ class Repository(private val app: ElarniApplication) {
                 Catalog.newDanglingTargets(saved, candidate.settings, candidate.targetServers).takeIf { it.isNotEmpty() }?.let { throw AppFailure("per_app_target_missing", apps = it) }
                 Catalog.newChainedTargets(saved, candidate.settings, candidate.nodes, uid = { name -> runCatching { app.packageManager.getApplicationInfo(name, 0).uid }.getOrNull() })
                     .takeIf { it.isNotEmpty() }?.let { throw AppFailure("per_app_target_chained", apps = it) }
+                ResetSettings.userSet(candidate.data, args.getJSONObject("settings").keys().asSequence().asIterable())
                 candidate.ensureControlKey()
             }
             // Apps that hold the old key stop working until they get this one.
@@ -2435,6 +2448,7 @@ class Repository(private val app: ElarniApplication) {
                 val value = Settings.perAppProfile(args.getString("text"), candidate.settings)
                 // As the editor's save: an active mode with System VPN off is refused (per_app_needs_vpn), not turned on.
                 candidate.data.put("settings", Settings.normalize(candidate.settings.put("perAppMode", value.getString("mode")).put("perAppProcesses", value.getJSONArray("processes")).put("perAppTargets", value.optJSONObject("targets") ?: JSONObject()), candidate.data.optJSONObject("inboundCredentials")))
+                ResetSettings.userSet(candidate.data, listOf("perAppMode"))
             }
             // The editor's "New profile" starts every draft under one name, so a new profile never replaces another.
             "saveRouting" -> { createdRoute = saveRoutingWithPolicy(candidate, id, args.getString("text"), args.optJSONObject("policy")).takeIf { id.isEmpty() } }
@@ -3397,14 +3411,17 @@ class Repository(private val app: ElarniApplication) {
             if (storageFailure != null) return@withLock
             val learned = catalog.copy()
             if (!learned.learnAccount(id, request.getString("url"), answer)) return@withLock
-            try {
-                persist(learned)
-                // As [apply] does: a route's review built on the catalog before would undo this.
-                catalog = learned; revision++; if (approval?.command?.isEmpty() != true) approval = null
-                publish()
-            } catch (error: Exception) { report(error) }
+            try { note(learned) } catch (error: Exception) { report(error) }
         }
         answer
+    }
+    /** Saves [changed], a copy of the catalog with a change that no server, setting or tunnel depends on: unlike [apply] it
+     *  checks, compiles and restarts nothing. */
+    private fun note(changed: Catalog) {
+        persist(changed)
+        // As [apply] does: a route's review built on the catalog before would undo this.
+        catalog = changed; revision++; if (approval?.command?.isEmpty() != true) approval = null
+        publish()
     }
     /** The refresh job [wait]s for the lock; a pass the 2 s tick or an action holds back would be its only run. */
     suspend fun maintenance(time: Double = now(), wait: Boolean = false) {

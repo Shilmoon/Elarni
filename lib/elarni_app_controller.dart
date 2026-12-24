@@ -1556,6 +1556,25 @@ extension _HomeController on _ElarniHomeState {
     _routesNotice = null;
   }
 
+  /// Opens the page [place] is on, or Settings without one.
+  Future<void> _openSetting(SettingPlace? place) async {
+    if (place?.routingTab case final tab?) return _openRoutingTab(tab);
+    if (place?.category case final category?) _selectSettingsCategory(category);
+    await _navigate(DesktopPage.settings);
+  }
+
+  Future<void> _hideResetSettings() async {
+    _set(() => _busy = true);
+    try {
+      final settings = await widget.tunnelControl.hideResetSettings();
+      if (mounted) _set(() => _settings = settings);
+    } on Object {
+      if (mounted) _set(() => _message = l10n.settingNotAppliedCheck);
+    } finally {
+      if (mounted) _set(() => _busy = false);
+    }
+  }
+
   /// Opens a view of the Routing page, see [_routingTab]; per-app edits not
   /// saved are asked about first.
   Future<void> _openRoutingTab(int? index) async {
@@ -2507,18 +2526,21 @@ extension _HomeController on _ElarniHomeState {
       final serverUse = state == TunnelState.connected
           ? widget.tunnelControl.serverUse
           : null;
+      final trojanMux = widget.tunnelControl.trojanMux;
       final available = supportStates.contains(value) && value != 'unavailable';
       // The poll runs every second; an unchanged unavailable state must not repaint.
       if (_state != state ||
           _stateAvailable != available ||
           _liveness != liveness ||
-          _serverUse != serverUse) {
+          _serverUse != serverUse ||
+          _trojanMux != trojanMux) {
         final previousState = _state;
         _set(() {
           if (liveness == 'noTraffic' && _liveness != 'noTraffic')
             _noTrafficAt = DateTime.now();
           _liveness = liveness;
           _serverUse = serverUse;
+          _trojanMux = trojanMux;
           if (state == TunnelState.connected) _connectFailed = false;
           if (const {
                 TunnelState.connecting,

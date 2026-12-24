@@ -488,6 +488,7 @@ struct HomeView: View {
   @State private var list = ServerListCache()
   @State private var confirmingReset = false
   @State private var repairSnapshot: PolicyEditingSnapshot?
+  @State private var settingsPage: SettingsView.Category?
   @Environment(\.verticalSizeClass) private var verticalSizeClass
   // Compact, so servers show on the first screen; Troubleshooting and recovery live in Settings.
   var body: some View {
@@ -506,6 +507,7 @@ struct HomeView: View {
         }
       }.navigationTitle("").navigationBarTitleDisplayMode(.inline)
         .refreshable { await model.refreshAll() }
+        .navigationDestination(item: $settingsPage) { SettingsCategoryPage(category: $0) }
         .sheet(item: $details) { node in NavigationStack { ServerDetailView(nodeID: node.id) } }
         .sheet(item: $share) { ShareView(item: $0) }
         .sheet(isPresented: Binding(get: { repairSnapshot != nil }, set: { if !$0 { repairSnapshot = nil } })) {
@@ -578,6 +580,33 @@ struct HomeView: View {
               .accessibilityIdentifier("home.subscriptionMoved")
               AppActionRow("Dismiss", systemImage: "xmark.circle") { model.launch { try model.hideMove(source) } }
                 .accessibilityIdentifier("home.subscriptionMoved.dismiss")
+            }
+          }
+        }
+        if let reset = ResetSettingsNotice(model.resetSettings) {
+          Section {
+            Label { Text(reset.title).font(.headline) } icon: { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppPalette.warning) }
+              .accessibilityIdentifier("home.resetSettings")
+            AppActionRow("Open settings", systemImage: "gearshape") {
+              if let page = reset.page { settingsPage = page } else { model.selectedTab = 4 }
+            }
+            .accessibilityIdentifier("home.openResetSettings")
+            AppActionRow("Dismiss", systemImage: "xmark.circle") { model.launch { try model.hideResetSettings() } }
+              .disabled(model.busy).accessibilityIdentifier("home.hideResetSettings")
+          }
+        }
+        if let server = model.trojanMux {
+          Section {
+            Label {
+              Text(server.hidden ? String(localized: "Mux may be the cause. Only the provider can turn it off.") : String(localized: "Mux may be the cause"))
+                .font(.headline)
+            } icon: { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppPalette.warning) }
+              .accessibilityIdentifier("home.trojanMux")
+            if !server.hidden {
+              AppActionRow("Turn Mux off", systemImage: "wrench.and.screwdriver") {
+                model.launch { try await model.turnTrojanMuxOff(server) }
+              }
+              .disabled(model.busy).accessibilityIdentifier("home.turnMuxOff")
             }
           }
         }

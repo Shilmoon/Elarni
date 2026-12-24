@@ -4697,6 +4697,47 @@ pub(crate) fn outbound_dependencies_all(outbound: &Value) -> Vec<&str> {
     result
 }
 
+/// The outbound of a saved server that is Trojan with Mux on, as an index into [config]'s outbounds:
+/// Xray servers from 26.12.22 refuse such a connection. A chain's exit comes before its hops. None
+/// when the config holds several servers, as nothing here says which of them is in use.
+pub(crate) fn trojan_mux(config: &Value) -> Option<usize> {
+    let outbounds = json_array(&config["outbounds"]);
+    let by_tag: BTreeMap<&str, usize> = (outbounds.iter().enumerate())
+        .filter_map(|(index, outbound)| Some((nonempty_tag(outbound.get("tag"))?, index)))
+        .collect();
+    let chain = |exit: usize| {
+        let (mut chain, mut next) = (vec![exit], 0);
+        while next < chain.len() {
+            for tag in outbound_dependencies_all(&outbounds[chain[next]]) {
+                if let Some(&hop) = by_tag.get(tag).filter(|hop| !chain.contains(hop)) {
+                    chain.push(hop);
+                }
+            }
+            next += 1;
+        }
+        chain
+    };
+    let clients: Vec<usize> = (0..outbounds.len())
+        .filter(|&index| {
+            let protocol = outbounds[index]["protocol"].as_str();
+            protocol.is_some_and(crate::compiler::is_client_protocol)
+        })
+        .collect();
+    // The server in use is the one whose chain holds all the others, whatever helper dials it.
+    let mut chains = (clients.iter().map(|&exit| chain(exit)))
+        .filter(|chain| clients.iter().all(|index| chain.contains(index)));
+    let (Some(chain), None) = (chains.next(), chains.next()) else {
+        return None;
+    };
+    // A negative number of connections leaves TCP outside Mux.
+    chain.into_iter().find(|&index| {
+        let (outbound, mux) = (&outbounds[index], &outbounds[index]["mux"]);
+        outbound["protocol"] == "trojan"
+            && mux["enabled"] == true
+            && mux["concurrency"].as_i64().is_none_or(|number| number >= 0)
+    })
+}
+
 /// The domain strategy a chain of freedom outbounds from [tag] gives a server that has none: that
 /// of the first link with one. None when no such chain starts there.
 fn chained_strategy(tag: &str, freedoms: &BTreeMap<&str, &Value>) -> Option<String> {

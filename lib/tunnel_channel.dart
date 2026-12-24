@@ -167,6 +167,9 @@ abstract interface class TunnelControl implements RoutingExplain {
   Future<Map<String, Object?>> automationStatus();
   Future<TunnelSettings> tunnelSettings();
   Future<TunnelSettings> updateTunnelSettings(TunnelSettings settings);
+
+  /// Hides [TunnelSettings.resetSettings] for good. Only macOS has them.
+  Future<TunnelSettings> hideResetSettings();
   Future<TunnelSettings> updateInboundCredentials(
     String username,
     String password,
@@ -254,6 +257,10 @@ abstract interface class TunnelControl implements RoutingExplain {
 
   /// The edit must still parse as one Xray server.
   Future<SubscriptionSnapshot> updateNodeConfig(String nodeId, String content);
+
+  /// Turns Mux off in the configuration of [trojanMux]'s server, and changes
+  /// nothing else there.
+  Future<SubscriptionSnapshot> turnTrojanMuxOff(String nodeId);
   Future<SubscriptionOperationResult> importClientProfiles({
     String source = 'text',
     String? content,
@@ -325,6 +332,11 @@ abstract interface class TunnelControl implements RoutingExplain {
   /// of the last [state]: unused when it does, chosen when the user chose
   /// that, or null when some traffic goes to a server.
   String? get serverUse;
+
+  /// The server in use as of the last [state], when nothing passes through it
+  /// and it is Trojan with Mux on, which newer Xray servers refuse; `hidden`
+  /// when its provider hides the configuration, so the app may not change it.
+  ({String nodeId, bool hidden})? get trojanMux;
   Future<PingResult> pingNode(
     String nodeId, {
     required String protocol,
@@ -874,6 +886,12 @@ final class NativeTunnelControl
   );
 
   @override
+  Future<SubscriptionSnapshot> turnTrojanMuxOff(String nodeId) async =>
+      SubscriptionSnapshot.fromMap(
+        await _mapResult('turnTrojanMuxOff', {'nodeId': nodeId}),
+      );
+
+  @override
   Future<SubscriptionOperationResult> importClientProfiles({
     String source = 'text',
     String? content,
@@ -1288,6 +1306,10 @@ final class NativeTunnelControl
       );
 
   @override
+  Future<TunnelSettings> hideResetSettings() async =>
+      TunnelSettings.fromMap(await _mapResult('hideResetSettings'));
+
+  @override
   Future<String> connect() => _stateResult('connect');
 
   @override
@@ -1298,6 +1320,13 @@ final class NativeTunnelControl
     final value = await _mapResult('state');
     _liveness = value['liveness'] as String?;
     _serverUse = value['serverUse'] as String?;
+    _trojanMux = switch (value['trojanMux']) {
+      {'nodeId': final String nodeId, 'hidden': final bool hidden} => (
+        nodeId: nodeId,
+        hidden: hidden,
+      ),
+      _ => null,
+    };
     return value['state'] as String? ?? 'failed';
   }
 
@@ -1308,6 +1337,10 @@ final class NativeTunnelControl
   String? _serverUse;
   @override
   String? get serverUse => _serverUse;
+
+  ({String nodeId, bool hidden})? _trojanMux;
+  @override
+  ({String nodeId, bool hidden})? get trojanMux => _trojanMux;
 
   @override
   Future<PingResult> pingNode(
@@ -2480,6 +2513,7 @@ final class TunnelSettings {
     this.answerInbound = false,
     this.includedRoutes = const <String>['0.0.0.0/0', '::/0'],
     this.excludedRoutes = const <String>[],
+    this.resetSettings,
   });
 
   factory TunnelSettings.fromMap(Map<String, Object?> value) => TunnelSettings(
@@ -2547,6 +2581,7 @@ final class TunnelSettings {
     excludedRoutes: List<String>.from(
       value['excludedRoutes'] as List? ?? const <String>[],
     ),
+    resetSettings: (value['resetSettings'] as List?)?.cast<String>(),
   );
 
   final int schemaVersion;
@@ -2803,6 +2838,11 @@ final class TunnelSettings {
   final List<String> includedRoutes;
   final List<String> excludedRoutes;
 
+  /// The settings that macOS had to leave out of the saved ones, until the
+  /// notice about it is hidden or they are set again: their names, none when
+  /// the saved settings could not be read, or null. Not part of [toMap].
+  final List<String>? resetSettings;
+
   // Every VPN core refuses to enforce default routes, which the defaults include.
   /// What route enforcement conflicts with, as a code the interface words
   /// (includeAllNetworks, blockWithoutVPN, defaultRoutes), or null.
@@ -2992,6 +3032,7 @@ final class TunnelSettings {
     answerInbound: answerInbound ?? this.answerInbound,
     includedRoutes: includedRoutes ?? this.includedRoutes,
     excludedRoutes: excludedRoutes ?? this.excludedRoutes,
+    resetSettings: resetSettings,
   );
 }
 
