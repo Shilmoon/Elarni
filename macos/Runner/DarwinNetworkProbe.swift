@@ -3,9 +3,9 @@ import Foundation
 import Network
 
 /// Shared Darwin TCP, datagram ICMP, and ephemeral port probes used by both macOS and iOS.
-/// Interface policy (`prohibitedInterfaceTypes`) and return floor (`minimumMilliseconds`) stay explicit at call sites.
+/// Interface policy (`prohibitedInterfaceTypes`, `fallbackInterface`) and return floor (`minimumMilliseconds`) stay explicit at call sites.
 enum DarwinNetworkProbe {
-  enum Failure: Error, Equatable { case invalidPort, unavailable, timedOut, socketFailed }
+  enum Failure: Error, Equatable { case invalidPort, unavailable, timedOut, socketFailed, noRoute }
 
   struct ProbeAddress: Sendable {
     let family: Int32
@@ -42,8 +42,11 @@ enum DarwinNetworkProbe {
     return port
   }
 
+  /// `fallbackInterface`: tried when the routes give the connection none it may use, as beside a VPN. Not first: a local
+  /// server may be behind another interface.
   static func tcp(host: String, port: UInt16, timeout: Int, preference: String,
-                  prohibitedInterfaceTypes: [NWInterface.InterfaceType] = [], minimumMilliseconds: Int = 0) async throws -> Int {
+                  prohibitedInterfaceTypes: [NWInterface.InterfaceType] = [], fallbackInterface: NWInterface? = nil,
+                  minimumMilliseconds: Int = 0) async throws -> Int {
     guard port > 0, let endpointPort = NWEndpoint.Port(rawValue: port) else { throw Failure.invalidPort }
     let parameters = NWParameters.tcp
     parameters.prohibitedInterfaceTypes = prohibitedInterfaceTypes
@@ -51,11 +54,19 @@ enum DarwinNetworkProbe {
       if preference == "ipv4" { ip.version = .v4 }
       if preference == "ipv6" { ip.version = .v6 }
     }
-    let connection = NWConnection(host: .init(host), port: endpointPort, using: parameters)
-    return try await runTCP(connection: connection, timeout: .seconds(timeout), minimumMilliseconds: minimumMilliseconds)
+    func run(endsWithoutRoute: Bool) async throws -> Int {
+      try await runTCP(connection: NWConnection(host: .init(host), port: endpointPort, using: parameters), timeout: .seconds(timeout),
+                       minimumMilliseconds: minimumMilliseconds, endsWithoutRoute: endsWithoutRoute)
+    }
+    guard let fallbackInterface else { return try await run(endsWithoutRoute: false) }
+    do { return try await run(endsWithoutRoute: true) } catch Failure.noRoute {
+      parameters.requiredInterface = fallbackInterface
+      return try await run(endsWithoutRoute: false)
+    }
   }
 
-  static func runTCP(connection: NWConnection, timeout: DispatchTimeInterval, minimumMilliseconds: Int = 0) async throws -> Int {
+  static func runTCP(connection: NWConnection, timeout: DispatchTimeInterval, minimumMilliseconds: Int = 0,
+                     endsWithoutRoute: Bool = false) async throws -> Int {
     let result = ProbeReply()
     let queue = DispatchQueue(label: "elarni.darwin.tcp-probe")
     let start = ProcessInfo.processInfo.systemUptime
@@ -77,6 +88,8 @@ enum DarwinNetworkProbe {
             // Refused loopback/target ports stay in .waiting(ECONNREFUSED) on Darwin; other waiting states can recover until timeout.
             if case .posix(.ECONNREFUSED) = error {
               timeoutWork.cancel(); result.finish(.failure(Failure.unavailable))
+            } else if endsWithoutRoute, connection.currentPath?.status == .unsatisfied {
+              timeoutWork.cancel(); result.finish(.failure(Failure.noRoute))
             }
           case .failed(let error):
             timeoutWork.cancel()

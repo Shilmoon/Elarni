@@ -228,10 +228,12 @@ extension TunnelMethodChannel {
       let endpoint = try Self.outboundEndpoint(outbound, requireTCP: true)
       try await spaceProbe(nodeID, outbound: outbound)
       do {
-        // Direct means outside the VPN, as on Windows and Linux: a tunnel's interface type is .other.
+        // Direct means outside the VPN, as on Windows and Linux: a tunnel's interface type is .other. The routes of a VPN
+        // leave such a connection none to most servers, so it then names the network's own interface.
         delay = try await DarwinNetworkProbe.tcp(
           host: endpoint.host, port: endpoint.port, timeout: timeout,
-          preference: endpointPreference, prohibitedInterfaceTypes: [.other]
+          preference: endpointPreference, prohibitedInterfaceTypes: [.other],
+          fallbackInterface: networkInterface
         )
       } catch is CancellationError { throw CancellationError() }
       catch { throw RunnerTunnelError.pingFailure }
@@ -258,6 +260,10 @@ extension TunnelMethodChannel {
     if let probePath { result["path"] = probePath }
     if let exit { result["exit"] = exit }
     return result
+  }
+  /// The interface of the network the Mac is on, Ethernet before Wi-Fi as macOS prefers them.
+  private var networkInterface: NWInterface? {
+    pathMonitors.reversed().map(\.currentPath).first { $0.status == .satisfied }?.availableInterfaces.first
   }
   nonisolated private static func outboundEndpoint(_ outbound: [String: Any], requireTCP: Bool = false) throws -> (host: String, port: UInt16) {
     switch directProbeTarget(outbound: outbound, tcp: requireTCP) {

@@ -130,6 +130,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - iPhone, iPad, Mac: a UDP connection of the core, as of a call, a game or a QUIC server, now and then got no answers at all,
   because the system gave it a port that another app already used.
+- iPhone, iPad, Mac: with the kill switch Off or Standard, other apps' connections to the VPN server's own address now go
+  through the tunnel instead of beside it. With Enforce tunnel routes on, the address keeps its own route: the tunnel
+  reaches the server no other way.
+- Mac: the TCP latency test now also reaches servers other than the connected one while the VPN is on.
+- iPhone, iPad and the macOS extension: a backup server that came back while the tunnel looked for another server's address
+  stays in use when the restart for that address fails, instead of being left out until the next restart.
 - Windows and Linux: after the connection moves to a backup server, a change of routing rules gives that server its own rules
   and geofiles, not those of the server it replaced.
 - A backup server's own address is no longer replaced by a wildcard entry of the profile's DNS hosts, and on iPhone and Mac
