@@ -10,6 +10,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   November 2026 and dropped about half of our jobs after 15 minutes. The macOS checks queue on the owner's Mac, and the newest server cores run
   on macOS in `supply-chain.yml`, daily and on every `main` commit.
 
+### Fixed
+
+- A subscription address in other letters, such as Cyrillic ones, is looked up in DNS under the same network name (xn--) the download
+  then uses.
+
 ## 0.8.0 - 2026-12-24
 
 ### Changed
