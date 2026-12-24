@@ -58,6 +58,32 @@ fn a_question_holds_no_key_of_the_link() {
     );
 }
 
+/// The importer refuses such an address before it gets here.
+#[test]
+fn a_link_in_place_of_an_address_is_not_told() {
+    let server = |address: &str| {
+        json!({"protocol": "vless", "settings": {"vnext": [{"address": address, "port": 443,
+            "users": [{"id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}]}]}})
+    };
+    let ask = |outbounds: Value| {
+        let profiles = json!([{"name": "DE", "config": {"outbounds": outbounds}}]);
+        ffi(
+            "importQuestion",
+            json!({"text": "socks://a:1", "profiles": profiles}),
+        )
+    };
+    let keys = "https://user:pass@example.org/path?key=hidden";
+    let (status, reply) = ask(json!([server(keys)]));
+    assert_eq!(
+        (status, &reply["code"]),
+        (ELARNI_STATUS_PARSE_ERROR, &json!("invalidClientInput"))
+    );
+    let (status, reply) = ask(json!([server("de1.bovpn.example"), server(keys)]));
+    assert_eq!(status, ELARNI_STATUS_OK);
+    assert_eq!(reply["addresses"], json!([{"text": "de1.bovpn.example"}]));
+    assert_eq!(reply["more"], 1);
+}
+
 #[test]
 fn a_request_with_other_fields_is_refused() {
     for payload in [
@@ -85,6 +111,8 @@ fn alphabets() {
         "דוגמה.קום",
         "ตัวอย่าง.ไทย",
         "みんなの漢字カナー.みんな",
+        "漢字.中国",
+        "漢字.한국",
         "한국漢字.한국",
         "203.0.113.7",
     ] {
@@ -95,6 +123,7 @@ fn alphabets() {
         "сбер.example",               // a Cyrillic label beside a Latin one
         "подписка.pф",                // a Latin p in a Cyrillic label
         "пοдписка.рф",                // a Greek o
+        "подписка.ελ",                // a Greek label beside a Cyrillic one
         "bovpn.example⁄feed.рф",      // a fraction slash
         "bovpn\u{200d}.example",      // a joiner nobody sees
         "bovpn.exampleノfeed.みんな", // a Japanese letter like a slash

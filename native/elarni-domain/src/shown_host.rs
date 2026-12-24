@@ -117,9 +117,9 @@ fn is_name(network: &str) -> bool {
         })
 }
 
-/// Whether [name] is written in more than one alphabet: within one label, or with a Latin label
-/// beside one that is not. A sign that belongs to no alphabet counts as another one, since it
-/// can pass for a dot or a slash. Japanese and Korean write with several scripts at once.
+/// Whether [name] is written in more than one alphabet, in one label or in several. A sign that
+/// belongs to no alphabet counts as another one, since it can pass for a dot or a slash. Japanese
+/// and Korean write with several scripts at once.
 pub(crate) fn mixes_alphabets(name: &str) -> bool {
     static PATTERNS: OnceLock<[Regex; 3]> = OnceLock::new();
     let [latin, other, one_alphabet] = PATTERNS.get_or_init(|| {
@@ -163,6 +163,5 @@ pub(crate) fn mixes_alphabets(name: &str) -> bool {
         ]
         .map(|pattern| Regex::new(&pattern).expect("an alphabet pattern"))
     });
-    latin.is_match(name) && other.is_match(name)
-        || !name.split('.').all(|label| one_alphabet.is_match(label))
+    latin.is_match(name) && other.is_match(name) || !one_alphabet.is_match(&name.replace('.', ""))
 }
