@@ -15,8 +15,11 @@ TAGS=darwin,elarni_shadowquic_static
 case "${1:-}" in
   --dev) DEV_MODE=1 ;;
   --diagnostics) DEV_MODE=1; BUILD="$BUILD-diagnostics"; TAGS="$TAGS,elarni_diagnostics" ;;
+  # scripts/check-live-tunnel checks policy groups. Its folder is apart from the one the app and the other checks
+  # link, so that they can run beside it.
+  --live-checks) DEV_MODE=1; BUILD="$BUILD-live-checks"; ELARNI_POLICY_RELEASE=groups ;;
   "") ;;
-  *) printf '%s\n' "usage: $0 [--dev|--diagnostics]" >&2; exit 2 ;;
+  *) printf '%s\n' "usage: $0 [--dev|--diagnostics|--live-checks]" >&2; exit 2 ;;
 esac
 [ "$#" -le 1 ] || exit 2
 # A build made with the connection recording option (ELARNI_RECORDING=1) compiles the recorder.

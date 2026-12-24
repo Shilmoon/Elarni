@@ -1,7 +1,11 @@
-"""Which environment variables let scripts/native-build reuse its last outputs."""
+"""When scripts/native-build reuses its last outputs, and how builds started together share its lock."""
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import io
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -85,6 +89,59 @@ class EnvironmentReuse(unittest.TestCase):
             after = native_build.fingerprint(root, 'rust', 'test-id')
             self.assertIsNotNone(before)
             self.assertNotEqual(before, after)
+
+
+@unittest.skipIf(native_build is None, 'native-build runs on macOS and Linux')
+class BuildsStartedTogether(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='elarni-native-lock-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        for rel in (*native_build.FILES['go'], 'scripts/native-build'):
+            path = self.root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('v1\n')
+
+    def build(self, script, output='library', **options):
+        return native_build.guarded_build(self.root, 'go', 'test-id', [self.root / output], ['sh', '-c', script], **options)
+
+    def until(self, condition):
+        deadline = time.monotonic() + 20
+        while not condition():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+
+    def test_a_second_build_waits_for_the_first_and_reuses_it(self):
+        script = 'echo run >> runs; while [ ! -e finish ]; do sleep .01; done; echo built > library'
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), ThreadPoolExecutor(2) as pool:
+            try:
+                first = pool.submit(self.build, script)
+                self.until((self.root / 'runs').exists)
+                second = pool.submit(self.build, script)
+                self.until(lambda: 'waiting for it' in said.getvalue())
+            finally:
+                (self.root / 'finish').touch()
+            self.assertFalse(first.result(timeout=20))
+            self.assertTrue(second.result(timeout=20))
+        self.assertEqual(said.getvalue().count('waiting for it'), 1)
+        self.assertEqual((self.root / 'runs').read_text(), 'run\n')
+
+    def test_a_build_that_never_ends_is_not_waited_for_past_the_limit(self):
+        cache = self.root / '.build/native-inputs'
+        cache.mkdir(parents=True)
+        with (cache / 'go.lock').open('a') as lock:
+            native_build.fcntl.flock(lock, native_build.fcntl.LOCK_EX)
+            with self.assertRaisesRegex(RuntimeError, 'already running; retry when it finishes'):
+                self.build('echo built > library', lock_seconds=0)
+        self.assertFalse((self.root / 'library').exists())
+
+    def test_a_variant_keeps_the_plain_build_current(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.build('echo plain > library'))
+            self.assertFalse(self.build('echo variant > other', output='other', variant='-live-checks'))
+            self.assertTrue(self.build('echo plain > library'))
+            self.assertTrue(self.build('echo variant > other', output='other', variant='-live-checks'))
 
 
 class BuildAndroidNativeGoToolchain(unittest.TestCase):
