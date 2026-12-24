@@ -26,7 +26,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   under a minute instead of four), and `scripts/check-tests swift` builds the native libraries once and runs its four suites side by
   side (76 s instead of 285 s on an M-series Mac). A Rust test that failed runs once more, alone, and is reported as `FLAKY` when it
   then passes, as in Go. The iPhone UI tests run in six even classes, on three simulator clones when the Mac has 10 GB of memory
-  available (10 minutes instead of 14). `scripts/native-build` waits for a build already running instead of failing.
+  available (10 minutes instead of 14). `scripts/check-android` starts an emulator's tests as soon as it is ready, lets emulators of
+  the same name share the suites from a queue, and names the slowest tests (12 minutes instead of 18 for three API 30 emulators on
+  the Linux server). `scripts/native-build` waits for a build already running instead of failing.
 - Windows, Linux, macOS, Android: a change that has to wait for the app's own work, such as a search for a working server, says "Waiting…"
   at the bottom of the screen after a second. Before, the tap seemed to have done nothing until that work ended.
 - iPhone, macOS, Android: when a new version cannot take a saved setting and resets it, Home names the setting until you set

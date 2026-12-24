@@ -43,10 +43,12 @@ python3 scripts/check-android --avd Elarni_API_36_16K --avd Elarni_API_30
 ```
 
 - `--serial <id>` uses an emulator that is already running.
-- Naming an AVD twice boots two instances that split its suites.
+- Naming an AVD twice boots two instances that take pieces of its suites from one queue, so the
+  one with slow tests takes fewer. An emulator starts on it as soon as it is ready.
 - `--case native|catalog|ui|vpn` and `--test-method <name>` narrow the run.
-- A failed test is rerun once alone and reported as `FLAKY` or `FAILED`. A `FLAKY` test does
-  not fail the run; `scripts/flaky-report` ranks them.
+- A failed test is rerun once alone and reported as `FLAKY` or `FAILED`. Both fail the run, so that a
+  failure that depends on the order of the tests is not hidden; `scripts/flaky-report` ranks them.
+- Each emulator's log ends with its slowest tests.
 
 The VPN suite needs the TUIC test server described in
 [docs/TESTING.md](../docs/TESTING.md). On x86_64 Linux with KVM,
@@ -70,12 +72,9 @@ dispatch; an unhealthy guest is restarted at most once in total across all start
 Vulkan with Guest ANGLE (`-gpu host -feature VulkanNativeSwapchain -feature GuestAngle`) without editing the AVDs'
 `config.ini` and fall back automatically to `-gpu swiftshader_indirect` on the retry (or directly when
 `ELARNI_ANDROID_WINDOWS_GPU=software` is set). Multi-instance Windows runs keep fresh `-no-snapshot` cold launches
-because restoring multiple read-only clones from one snapshot shares `netsim` Wi-Fi state across guests. With three
-same-name Windows guests, `scripts/check-android` balances the test critical path by swapping `AndroidE2E` and
-`AndroidUIE2E` shards `1` and `2` across workers `1` and `2` and running the intact five-pair `AndroidProcessDeathE2E`
-chain on worker `1`, while keeping native tests and the ordered catalog restart/journal/large-geofile chain intact on
-worker `0`. Bounded,
-sanitized boot, focus, SystemUI, and crash diagnostics are preserved per serial and attempt under
+because restoring multiple read-only clones from one snapshot shares `netsim` Wi-Fi state across guests. The five pairs
+of `AndroidProcessDeathE2E` and the catalog restart, journal and large-geofile chain are each one piece of the queue, so
+one emulator runs a whole chain in order. Bounded, sanitized boot, focus, SystemUI, and crash diagnostics are preserved per serial and attempt under
 `<check-report>/android-diagnostics/` alongside monotonic stage timings and the observed renderer.
 
 CI runs the acceptance on `main` and on a manually started "Development checks" run, not on a
