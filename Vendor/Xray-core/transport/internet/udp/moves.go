@@ -3,9 +3,12 @@ package udp
 import (
 	"context"
 	"slices"
+	"time"
 
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol/quic"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/transport/internet"
 )
@@ -33,6 +36,17 @@ type routeRules interface {
 	InUseRoute(ctx context.Context) (context.Context, uint64)
 }
 
+// quicRules reads the QUIC connections of an association's new peers (app/dispatcher/quic_peers.go).
+type quicRules interface {
+	NoteQUICPeer(ctx context.Context, destination net.Destination, packets buf.MultiBuffer) bool
+}
+
+// quicHello holds the datagrams of a new peer that begin a ClientHello whose rest has not come.
+type quicHello struct {
+	held    buf.MultiBuffer
+	timeout *time.Timer
+}
+
 type udpPeer struct {
 	address net.Address
 	port    net.Port
@@ -44,6 +58,11 @@ const (
 	peerLimit = 1024
 	// fakeNameLimit bounds secondary FakeDNS/domain reverse mappings kept by a single link.
 	fakeNameLimit = 256
+	// helloWait, helloBacklog and helloLimit bound the time, the datagrams of a peer and the peers that wait
+	// for the rest of a ClientHello, as in the TUN (proxy/tun/udp_moves.go).
+	helloWait    = 200 * time.Millisecond
+	helloBacklog = 32
+	helloLimit   = 256
 	// maxAssociationLinks bounds the total concurrent split/former links kept by one association.
 	maxAssociationLinks = 8
 )
@@ -342,17 +361,33 @@ func linkCompatibleWithPeer(link *connEntry, peer net.Destination) bool {
 	return familiesCompatible(link.addressFamily(), peer.Address.Family())
 }
 
+// forget frees what a link that is over knows of its peers. Another link may then have its number, to be found by
+// them where they know the association: a closed link gives its outbound nothing more to send. Under the
+// dispatcher's lock.
+func (v *Dispatcher) forget(link *connEntry) {
+	if peers, fake := link.peers, link.fake; peers != nil {
+		v.numbers.End(link.id, link.first, func(peer net.Destination) (net.Destination, bool) {
+			if sent, looked := fake[udpPeer{peer.Address, peer.Port}]; looked {
+				peer.Address = sent
+			}
+			_, had := peers[peer]
+			return peer, had
+		})
+	}
+	link.peers = nil
+	link.real = nil
+	link.fake = nil
+	link.literal = nil
+	link.remotePorts = nil
+}
+
 // kept prunes closed or finished links from head's chain and evicts the least-recently-used older
 // links when the association exceeds maxAssociationLinks. Under the dispatcher's lock.
-func kept(head *connEntry) *connEntry {
+func (v *Dispatcher) kept(head *connEntry) *connEntry {
 	var live []*connEntry
 	for link := head; link != nil; link = link.former {
 		if link.closed.Load() || link.ended {
-			link.peers = nil
-			link.real = nil
-			link.fake = nil
-			link.literal = nil
-			link.remotePorts = nil
+			v.forget(link)
 			continue
 		}
 		live = append(live, link)
@@ -370,12 +405,8 @@ func kept(head *connEntry) *connEntry {
 		live = append(live[:victimIdx], live[victimIdx+1:]...)
 		victim.ended = true
 		victim.former = nil
-		victim.peers = nil
-		victim.real = nil
-		victim.fake = nil
-		victim.literal = nil
-		victim.remotePorts = nil
 		victim.Close()
+		v.forget(victim)
 	}
 	if len(live) == 0 {
 		return nil
@@ -392,7 +423,7 @@ func kept(head *connEntry) *connEntry {
 func (v *Dispatcher) findEstablishedLocked(peer net.Destination) (*connEntry, net.Destination, bool) {
 	peerKey := udpPeer{peer.Address, peer.Port}
 	for link := v.conn; link != nil; link = link.former {
-		if !link.closed.Load() && !link.ended && link.has(peer) {
+		if link.open() && link.has(peer) {
 			if real, translated := link.real[peerKey]; translated {
 				return link, net.UDPDestination(real, peer.Port), true
 			}
@@ -400,6 +431,60 @@ func (v *Dispatcher) findEstablishedLocked(peer net.Destination) (*connEntry, ne
 		}
 	}
 	return nil, net.Destination{}, false
+}
+
+// awaitHello returns the datagrams to send to peer now that b has come, in order: b alone, or none while b belongs
+// to a ClientHello whose rest has not come, as nothing tells yet which link they belong on, or all of that
+// ClientHello. Datagrams whose rest does not come are dropped: the client sends a ClientHello again whole.
+func (v *Dispatcher) awaitHello(ctx context.Context, peer net.Destination, b *buf.Buffer) buf.MultiBuffer {
+	rules, ok := v.rules.(quicRules)
+	begins := ok && quic.MayBeOpening(b.Bytes())
+	if !begins && v.awaiting.Load() == 0 {
+		return buf.MultiBuffer{b}
+	}
+	v.Lock()
+	defer v.Unlock()
+	hello := v.hellos[peer]
+	if hello == nil {
+		_, _, established := v.findEstablishedLocked(peer)
+		if !begins || established || v.conn == nil || v.closed || !rules.NoteQUICPeer(ctx, peer, buf.MultiBuffer{b}) {
+			return buf.MultiBuffer{b}
+		}
+		if len(v.hellos) >= helloLimit {
+			b.Release()
+			return nil
+		}
+		if v.hellos == nil {
+			v.hellos = make(map[net.Destination]*quicHello)
+		}
+		hello = &quicHello{held: buf.MultiBuffer{b}}
+		hello.timeout = time.AfterFunc(helloWait, func() {
+			v.Lock()
+			defer v.Unlock()
+			if v.hellos[peer] == hello {
+				buf.ReleaseMulti(v.takeHelloLocked(peer, hello))
+			}
+		})
+		v.hellos[peer] = hello
+		v.awaiting.Add(1)
+		return nil
+	}
+	if len(hello.held) >= helloBacklog {
+		b.Release()
+		return nil
+	}
+	hello.held = append(hello.held, b)
+	if rules.NoteQUICPeer(ctx, peer, hello.held) {
+		return nil
+	}
+	return v.takeHelloLocked(peer, hello)
+}
+
+func (v *Dispatcher) takeHelloLocked(peer net.Destination, hello *quicHello) buf.MultiBuffer {
+	hello.timeout.Stop()
+	delete(v.hellos, peer)
+	v.awaiting.Add(-1)
+	return hello.held
 }
 
 // resolveLink returns the link that carries datagrams to peer and the (possibly translated)
@@ -447,7 +532,7 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 			v.Unlock()
 			return nil, net.Destination{}, errClosed()
 		}
-		v.conn = kept(v.conn)
+		v.conn = v.kept(v.conn)
 
 		// Established peer: stick to its live link without re-evaluation or migration.
 		if established, translated, ok := v.findEstablishedLocked(peer); ok {
@@ -466,7 +551,7 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 				return link, peer, err
 			}
 			for link := v.conn; link != nil; link = link.former {
-				if !link.closed.Load() && !link.ended && linkCompatibleWithPeer(link, peer) &&
+				if link.open() && linkCompatibleWithPeer(link, peer) &&
 					familyAllowsMerge(link.addressFamily(), peer.Address.Family(), peer.Address == link.first.Address) {
 					link.touch()
 					v.Unlock()
@@ -512,7 +597,7 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 
 		var candidates []*connEntry
 		for link := v.conn; link != nil; link = link.former {
-			if link.closed.Load() || link.ended || link.route == nil || slices.Contains(checked, link) {
+			if !link.open() || link.route == nil || slices.Contains(checked, link) {
 				continue
 			}
 			if link.peersFull() || (isNamed && link.fakeNamesFull()) {
@@ -613,7 +698,7 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 				v.Unlock()
 				return established, translated, nil
 			}
-			if matched.closed.Load() || matched.ended {
+			if !matched.open() {
 				v.Unlock()
 				continue
 			}
@@ -670,7 +755,7 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 	if v.closed {
 		return nil, net.Destination{}, errClosed()
 	}
-	v.conn = kept(v.conn)
+	v.conn = v.kept(v.conn)
 	if established, translated, ok := v.findEstablishedLocked(peer); ok {
 		established.touch()
 		return established, translated, nil

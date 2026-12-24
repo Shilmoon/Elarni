@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/netip"
@@ -45,6 +46,8 @@ type linuxNetwork struct {
 	KeepOlder bool `json:"keepOlder,omitempty"`
 	// older is set with KeepOlder: the connections that keep their network.
 	older *linuxOlder
+	// noZone, which the worker sets up, says that the firewall that is in went in without dnsZone.
+	noZone *bool
 }
 
 // linuxOlder holds the connections open before the firewall that keep the network they were
@@ -220,7 +223,7 @@ func nft(script string) error {
 
 // nftWithOutput is nft that also returns, on one line, what nft printed about a script it
 // did not apply.
-func nftWithOutput(script string) (string, error) {
+var nftWithOutput = func(script string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	command := exec.CommandContext(ctx, linuxTool("nft"), "-f", "-")
@@ -238,6 +241,44 @@ func nftWithOutput(script string) (string, error) {
 		return strings.Join(strings.Fields(stderr.String()), " "), errors.New("vpn_firewall_failed")
 	}
 	return "", nil
+}
+
+// linuxDNSPort picks the port of the tunnel's DNS listeners (buildLinuxTunnelConfig): free for TCP and
+// UDP, on 127.0.0.1 and, unless noIPv6, on ::1. A program's UDP socket can have a port that is free for
+// TCP, and the worker's start would fail on it.
+func linuxDNSPort(noIPv6 bool) (int, error) {
+	for range 32 {
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			return 0, err
+		}
+		// Kept until a port is found, so that the kernel does not offer a refused one again.
+		defer listener.Close()
+		port := listener.Addr().(*net.TCPAddr).Port
+		if !linuxPortTaken(port, noIPv6) {
+			return port, nil
+		}
+	}
+	return 0, unix.EADDRINUSE
+}
+
+// linuxPortTaken reports whether a socket has port on a loopback address the DNS listeners use, besides
+// TCP on 127.0.0.1. Any other failure to listen is left to the worker, which names it.
+func linuxPortTaken(port int, noIPv6 bool) bool {
+	listen := func(network, host string) bool {
+		var socket io.Closer
+		var err error
+		if address := net.JoinHostPort(host, strconv.Itoa(port)); network == "tcp" {
+			socket, err = net.Listen(network, address)
+		} else {
+			socket, err = net.ListenPacket(network, address)
+		}
+		if err == nil {
+			socket.Close()
+		}
+		return errors.Is(err, unix.EADDRINUSE)
+	}
+	return listen("udp", "127.0.0.1") || !noIPv6 && (listen("udp", "::1") || listen("tcp", "::1"))
 }
 
 // The supervisor reserves an empty private firewall table before starting a
@@ -275,12 +316,11 @@ func reserveLinuxNetwork() (linuxNetwork, error) {
 		if occupied {
 			continue
 		}
-		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		port, err := linuxDNSPort(network.NoIPv6)
 		if err != nil {
 			return linuxNetwork{}, errors.New("vpn_dns_failed")
 		}
-		network.DNSPort = listener.Addr().(*net.TCPAddr).Port
-		listener.Close()
+		network.DNSPort = port
 		if err := nft("create table inet " + network.Name + "\n"); err != nil {
 			if errors.Is(err, errLinuxFirewallUnavailable) {
 				return linuxNetwork{}, err
@@ -639,7 +679,7 @@ func (network linuxNetwork) install(policy *share.WindowsRoutePolicy, dns linuxD
 		defer older.Unlock()
 		script += network.olderElements(older.connections)
 	}
-	if err := nft(script); err != nil {
+	if _, err := network.applyFirewall(script, dns); err != nil {
 		return err
 	}
 	network.forgetDNSFlowsOrWarn(true, dns)
@@ -888,17 +928,68 @@ func (network linuxNetwork) dnsExemptions(script *strings.Builder, chain string,
 		// place of its resolvers, or its state is not known. Marked bootstrap lookups use its
 		// stub, so its upstream requests stay physical, and ordinary applications are intercepted
 		// before reaching it.
-		if account, err := user.Lookup("systemd-resolve"); err == nil {
-			if uid, err := strconv.ParseUint(account.Uid, 10, 32); err == nil {
-				if chain == "dns" {
-					fmt.Fprintf(script, "add rule inet %s %s meta skuid %d udp dport 53 ct mark set %d return\n", name, chain, uid, linuxExemptDNSFlow)
-				}
-				fmt.Fprintf(script, "add rule inet %s %s meta skuid %d return\n", name, chain, uid)
+		if uid, found := linuxResolvedUID(); found {
+			if chain == "dns" {
+				fmt.Fprintf(script, "add rule inet %s %s meta skuid %d udp dport 53 ct mark set %d return\n", name, chain, uid, linuxExemptDNSFlow)
 			}
+			fmt.Fprintf(script, "add rule inet %s %s meta skuid %d return\n", name, chain, uid)
 		}
 		fmt.Fprintf(script, "add rule inet %s %s ip daddr 127.0.0.0/8 ip daddr != { 127.0.0.53, 127.0.0.54 } return\n", name, chain)
 	}
 	fmt.Fprintf(script, "add rule inet %s %s ip6 daddr ::1 return\n", name, chain)
+}
+
+// linuxResolvedUID is the account systemd-resolved runs as.
+var linuxResolvedUID = func() (uint64, bool) {
+	account, err := user.Lookup("systemd-resolve")
+	if err != nil {
+		return 0, false
+	}
+	uid, err := strconv.ParseUint(account.Uid, 10, 32)
+	return uid, err == nil
+}
+
+// linuxDNSZone is the conntrack zone of the lookups that dnsZone names.
+const linuxDNSZone = 0x5256
+
+// dnsZone keeps the lookups the redirect leaves alone for who sends them, the core's own and
+// systemd-resolved's, apart from every other program's. Conntrack holds a lookup's entry for 30
+// seconds and more, and the entry decides the redirect, so in one zone a source port brings its last
+// lookup's path along: an app that got a port the core had just used was not redirected, and
+// dns_guard dropped its lookup (EPERM), and the core's own from a port an app had used went to the
+// tunnel's DNS. Only the lookup is in the zone. Its answer carries no mark, and is found from the
+// default one, so a host firewall that lets in established flows lets it in.
+func (network linuxNetwork) dnsZone(dns linuxDNS) string {
+	chain := "inet " + network.Name + " dns_zone"
+	// Before conntrack looks the packet up.
+	script := "add chain " + chain + " { type filter hook output priority raw; policy accept; }\n" +
+		fmt.Sprintf("add rule %s meta mark %d udp dport 53 ct original zone set %d comment \"elarni dns_zone\"\n", chain, network.Mark, linuxDNSZone)
+	if uid, found := linuxResolvedUID(); found && !dns.throughResolved {
+		script += fmt.Sprintf("add rule %s meta skuid %d udp dport 53 ct original zone set %d\n", chain, uid, linuxDNSZone)
+	}
+	return script
+}
+
+// applyFirewall runs a script that makes the whole firewall, with dnsZone, and returns what nft
+// said of a failure. The zone never keeps the rest out: a kernel without conntrack zones
+// (CONFIG_NF_CONNTRACK_ZONES) refuses it, and one with them can lack the memory for it. So whatever
+// fails with the zone is tried once without it, and the log says when the tunnel goes on like that.
+func (network linuxNetwork) applyFirewall(script string, dns linuxDNS) (string, error) {
+	refusal, err := nftWithOutput(script + network.dnsZone(dns))
+	noZone := err != nil
+	if noZone {
+		if detail, err := nftWithOutput(script); err != nil {
+			return detail, err
+		}
+		if network.noZone == nil || !*network.noZone {
+			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
+				Content: fmt.Sprintf("The VPN firewall runs without its conntrack zone, so a DNS lookup can fail now and then: %.512s", refusal)})
+		}
+	}
+	if network.noZone != nil {
+		*network.noZone = noZone
+	}
+	return "", nil
 }
 
 // firewallMarkers are the comments of the one rule in each chain of a firewall script that marks
@@ -949,7 +1040,7 @@ func listedFirewall(err error, timedOut bool, detail, listing string, markers []
 }
 
 // firewallCheck checks for the firewall install put in for this policy: its table, and in each of
-// its chains the marker rule.
+// its chains the marker rule, dnsZone's too unless the firewall went in without it.
 func (network linuxNetwork) firewallCheck(policy *share.WindowsRoutePolicy) func() firewallState {
 	var markers []string
 	// install built the same firewall, so the guarded routes do not fail here; if they did, the
@@ -957,7 +1048,13 @@ func (network linuxNetwork) firewallCheck(policy *share.WindowsRoutePolicy) func
 	if protected, err := linuxGuardedRoutes(network, policy); err == nil {
 		markers = firewallMarkers(network.firewall(protected, policy != nil && policy.AnswerInbound, linuxDNS{}))
 	}
-	return func() firewallState { return network.firewallState(markers) }
+	zoned := append(markers[:len(markers):len(markers)], firewallMarkers(network.dnsZone(linuxDNS{}))...)
+	return func() firewallState {
+		if network.noZone != nil && *network.noZone {
+			return network.firewallState(markers)
+		}
+		return network.firewallState(zoned)
+	}
 }
 
 // restoredFirewall is the firewall that install put in, as one transaction that replaces
@@ -1014,6 +1111,124 @@ func (network linuxNetwork) keepOlder(connections []xnet.TCPConnection) error {
 	return nft(fmt.Sprintf("flush set inet %s older4\nflush set inet %s older6\n", network.Name, network.Name) + network.olderElements(connections))
 }
 
+// hiding is the script of the tables that keep the tunnel's addresses from the networks around this
+// computer. Linux answers for each of its addresses on every interface: ARP requests for the
+// tunnel's IPv4 address, and packets a neighbor sends to either address by way of this computer. The
+// addresses are the same on every install, so an answer says that Elarni runs. (IPv6 neighbor
+// discovery answers only for the interface's own addresses.)
+//
+// The rules leave alone any tunnel that can be Elarni's, by its name and its kind of link, not only
+// this network's: a kept kill switch has its tables beside the next tunnel. A sysctl (arp_ignore)
+// would outlive a crash with the user's setting lost, covers ARP alone and must be set on every
+// interface that appears; tables go as the firewall does, and one left behind only drops requests
+// for an address nobody has.
+func (network linuxNetwork) hiding(rules, arp bool) string {
+	tables := []struct{ family, hook, match string }{
+		{"arp", "input priority 0", "arp operation request arp daddr ip " + netip.MustParsePrefix(share.TunGateway4).Addr().String()},
+		// Before conntrack and any port forwarding, which would answer from a container.
+		{"ip", "prerouting priority -300", "ip daddr " + netip.MustParsePrefix(share.TunGateway4).Addr().String()},
+		{"ip6", "prerouting priority -300", "ip6 daddr " + netip.MustParsePrefix(share.TunGateway6).Addr().String()},
+	}
+	if network.NoIPv6 {
+		tables = tables[:2]
+	}
+	if !arp {
+		tables = tables[1:]
+	}
+	var script strings.Builder
+	for _, table := range tables {
+		name := table.family + " " + network.Name
+		fmt.Fprintf(&script, "add table %s\ndelete table %s\n", name, name)
+		if !rules {
+			continue
+		}
+		fmt.Fprintf(&script, "add table %s\nadd chain %s hidden { type filter hook %s; policy accept; }\n", name, name, table.hook)
+		if table.family != "arp" { // A TUN device has no ARP.
+			fmt.Fprintf(&script, "add rule %s hidden iifname \"lo\" accept\n", name)
+			fmt.Fprintf(&script, "add rule %s hidden iifname \"rv*\" iiftype %d accept\n", name, unix.ARPHRD_NONE)
+		}
+		fmt.Fprintf(&script, "add rule %s hidden %s drop\n", name, table.match)
+	}
+	return script.String()
+}
+
+// hideAddresses puts the hiding tables in, or back. The tunnel runs without them: a failure, also of
+// the ARP one alone, is logged. It returns whether this kernel can have the ARP one, which needs
+// CONFIG_NF_TABLES_ARP.
+func (network linuxNetwork) hideAddresses() bool {
+	detail, err := nftWithOutput(network.hiding(true, true))
+	if err == nil {
+		return true
+	}
+	hidden := "the VPN's own address could not be hidden from the local network"
+	if nft(network.hiding(true, false)) == nil {
+		hidden = "ARP requests from the local network for the VPN's own address are answered"
+	}
+	log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: "Firewall: " + hidden + ": " + err.Error() + " " + detail})
+	return !strings.Contains(detail, "not supported")
+}
+
+// hiddenRules counts the rules of this network's hiding table of a family, none without the table.
+func (network linuxNetwork) hiddenRules(family uint8) (int, error) {
+	request := nl.NewNetlinkRequest(unix.NFNL_SUBSYS_NFTABLES<<8|unix.NFT_MSG_GETRULE, unix.NLM_F_DUMP)
+	request.AddData(&nl.Nfgenmsg{NfgenFamily: family, Version: nl.NFNETLINK_V0})
+	request.AddData(nl.NewRtAttr(unix.NFTA_RULE_TABLE, nl.ZeroTerminated(network.Name)))
+	request.AddData(nl.NewRtAttr(unix.NFTA_RULE_CHAIN, nl.ZeroTerminated("hidden")))
+	rules, err := request.Execute(unix.NETLINK_NETFILTER, 0)
+	return len(rules), err
+}
+
+// hidingKeeper returns what the firewall keeper runs when the firewall is whole: another program can
+// remove the hiding tables alone (nft flush ruleset arp). It puts back only them; a failure is logged
+// once until they are back, and the tunnel runs on. Without arp the kernel has no ARP table to miss; a
+// start whose nft timed out could not tell, so the first attempt that is refused does.
+func (network linuxNetwork) hidingKeeper(arp bool) func() {
+	script, failed := network.hiding(true, arp), false
+	return func() {
+		missing := false
+		for family, number := range map[string]uint8{"arp": unix.NFPROTO_ARP, "ip": unix.NFPROTO_IPV4, "ip6": unix.NFPROTO_IPV6} {
+			// A count that failed tells nothing.
+			rules, err := network.hiddenRules(number)
+			missing = missing || err == nil && rules < strings.Count(script, "add rule "+family+" ")
+		}
+		if !missing {
+			failed = false
+			return
+		}
+		detail, err := nftWithOutput(script)
+		if err != nil && strings.Contains(detail, "not supported") {
+			script = network.hiding(true, false)
+			detail, err = nftWithOutput(script)
+		}
+		if err != nil && failed {
+			return
+		}
+		failed = err != nil
+		line := "The firewall rules that hide the VPN's own address from the local network were missing; they were put back"
+		if failed {
+			line = "The firewall rules that hide the VPN's own address from the local network are missing and could not be put back: " + err.Error() + " " + detail
+		}
+		log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: line})
+	}
+}
+
+// showAddresses removes the hiding tables, after the addresses they hide: the tunnel's device may
+// still be up, with its core about to end. Any other address of the device stays.
+func (network linuxNetwork) showAddresses() error {
+	if link, err := netlink.LinkByName(network.Name); err == nil {
+		for _, gateway := range []string{share.TunGateway4, share.TunGateway6} {
+			if address, err := netlink.ParseAddr(gateway); err == nil {
+				_ = netlink.AddrDel(link, address)
+			}
+		}
+	}
+	err := nft(network.hiding(false, true))
+	if err != nil && !errors.Is(err, errLinuxFirewallUnavailable) {
+		err = nft(network.hiding(false, false))
+	}
+	return err
+}
+
 func (network linuxNetwork) restoreFirewall(policy *share.WindowsRoutePolicy, dns linuxDNS) error {
 	protected, err := linuxGuardedRoutes(network, policy)
 	if err != nil {
@@ -1025,10 +1240,12 @@ func (network linuxNetwork) restoreFirewall(policy *share.WindowsRoutePolicy, dn
 		defer older.Unlock()
 		script += network.olderElements(older.connections)
 	}
-	detail, err := nftWithOutput(script)
+	detail, err := network.applyFirewall(script, dns)
 	if err == nil {
 		// Lookups sent while the table was missing went to the network's resolver.
 		network.forgetDNSFlowsOrWarn(true, dns)
+		// What removed the table (nft flush ruleset) removed these too.
+		network.hideAddresses()
 	}
 	if err != nil && detail != "" {
 		// nft repeats the rule it rejected, which can hold every guarded route.
@@ -1078,6 +1295,10 @@ func (network linuxNetwork) cleanup() error {
 				failures = append(failures, err)
 			}
 		}
+	}
+	// Last, when nothing routes into the tunnel any more.
+	if err := network.showAddresses(); err != nil && !errors.Is(err, errLinuxFirewallUnavailable) {
+		failures = append(failures, err)
 	}
 	return errors.Join(failures...)
 }

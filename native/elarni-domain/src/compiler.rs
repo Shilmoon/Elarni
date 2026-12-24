@@ -1041,12 +1041,13 @@ pub(crate) fn dns_forward_settings_v2(
 }
 
 // A server's IP address, or the IP host of a DoH or DoQ URL on port 53, where the public
-// resolvers that serve those by IP also answer. One that skips fallback serves only its domains.
+// resolvers that serve those by IP also answer. One that skips fallback serves only its domains; the
+// core asks the first of them for any name when it has no other, but forwards nothing there.
 pub(crate) fn dns_forward_target(server: &Value) -> Option<(String, u16, &'static str)> {
     if server["skipFallback"] == true {
         return None;
     }
-    let address = server.as_str().or_else(|| server["address"].as_str())?;
+    let address = (server.as_str().or_else(|| server["address"].as_str())?).trim();
     if let Ok(ip) = address.parse::<IpAddr>() {
         let port = server["port"]
             .as_u64()
@@ -1276,7 +1277,7 @@ fn compile_owned_config_internal(
         .iter()
         .map(|server| {
             validate_dns_resolver_address(server, false)?;
-            Ok(json!(server))
+            Ok(json!(dns_server_text(server)))
         })
         .collect::<Result<Vec<_>, CompileError>>()?;
     if dns_servers.is_empty() || dns_servers.len() > 4 {
@@ -1340,7 +1341,7 @@ fn compile_owned_config_internal(
         }
         for (index, lookup) in lookups.iter().enumerate() {
             let resolver = &crate::model::DnsResolver {
-                address: lookup.address.clone(),
+                address: dns_server_text(&lookup.address),
                 bootstrap_ips: lookup.bootstrap_ips.clone(),
             };
             let url = valid_doh_dns_server(&resolver.address);
@@ -1380,6 +1381,9 @@ fn compile_owned_config_internal(
                     {
                         return Err(CompileError::InvalidDns);
                     }
+                    // Beside a wildcard the core refuses one name in two spellings: this one counts.
+                    let name = crate::routing::fixed_name(host);
+                    static_hosts.retain(|key, _| crate::routing::fixed_name(key) != name);
                     static_hosts.insert(host.to_owned(), addresses);
                     let address = resolver.bootstrap_ips[0]
                         .parse::<IpAddr>()
@@ -1837,7 +1841,7 @@ fn compile_owned_config_internal(
             &mut config,
             runtime,
             "elarni-",
-            cfg!(windows),
+            PerAppSystem::THIS,
             Some(&mut registry),
             &[],
             Some(&mut restart_reasons),
@@ -2027,25 +2031,43 @@ pub(crate) const PER_APP_NAME_PLACEHOLDER: &str = "elarni-secret";
 #[cfg(test)]
 pub use crate::outbound_registry::sanitized_outbound_name_settings as per_app_name_settings;
 
+/// The system that matches the per-app rules.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum PerAppSystem {
+    Android,
+    Windows,
+    Other,
+}
+
+impl PerAppSystem {
+    /// The app compiles in its own process on the device that matches the rules (Dart FFI on the
+    /// desktop, JNI on Android, Swift on the Mac and iPhone), so this build's system is theirs.
+    pub(crate) const THIS: Self = if cfg!(windows) {
+        Self::Windows
+    } else if cfg!(target_os = "android") {
+        Self::Android
+    } else {
+        Self::Other
+    };
+}
+
 /// `prefix` names this config's own direct and block outbounds.
 pub(crate) fn apply_per_app_routing(
     config: &mut Value,
     runtime: &RuntimeOptions,
     prefix: &str,
 ) -> Result<(), CompileError> {
-    // The app compiles in its own process on the device that matches the rules (Dart FFI on the
-    // desktop, JNI on Android, Swift on the Mac and iPhone), so this build's system is theirs.
-    apply_per_app_routing_on(config, runtime, prefix, cfg!(windows))
+    apply_per_app_routing_on(config, runtime, prefix, PerAppSystem::THIS)
 }
 
-/// apply_per_app_routing for rules that Windows matches (`windows`) or another system does.
+/// apply_per_app_routing for rules that `system` matches.
 pub(crate) fn apply_per_app_routing_on(
     config: &mut Value,
     runtime: &RuntimeOptions,
     prefix: &str,
-    windows: bool,
+    system: PerAppSystem,
 ) -> Result<(), CompileError> {
-    apply_per_app_routing_with_registry(config, runtime, prefix, windows, None, &[], None)
+    apply_per_app_routing_with_registry(config, runtime, prefix, system, None, &[], None)
 }
 
 /// Applies per-app process gating and places per-app server/local-proxy outbounds through the
@@ -2056,16 +2078,15 @@ pub(crate) fn apply_per_app_routing_with_registry(
     config: &mut Value,
     runtime: &RuntimeOptions,
     prefix: &str,
-    windows: bool,
+    system: PerAppSystem,
     registry: Option<&mut crate::outbound_registry::OutboundRegistry>,
     retained: &[crate::outbound_registry::RetainedOutbound],
     restart_reasons: Option<&mut Vec<crate::outbound_registry::RestartReason>>,
 ) -> Result<(), CompileError> {
     use crate::model::PerAppMode;
     use crate::outbound_registry::{
-        EffectiveOutboundConfig, HelperOwnerKind, LogicalOwner, MAX_COLLISION_SUFFIXES,
-        OutboundRegistry, OutboundRegistryError, OwnershipDomain, PlacementRequest,
-        placed_endpoints_for_outbound,
+        EffectiveOutboundConfig, HelperOwnerKind, LogicalOwner, OutboundRegistry,
+        OutboundRegistryError, OwnershipDomain, PlacementRequest, placed_endpoints_for_outbound,
     };
     if runtime.per_app_processes.len() > crate::per_app::MAX_PER_APP_RULES
         || runtime
@@ -2075,6 +2096,10 @@ pub(crate) fn apply_per_app_routing_with_registry(
     {
         return Err(CompileError::InvalidRoute);
     }
+    let (windows, android) = (
+        system == PerAppSystem::Windows,
+        system == PerAppSystem::Android,
+    );
     let mut targeted = BTreeSet::new();
     for item in &runtime.per_app_targets {
         let payload = match item.target.as_str() {
@@ -2123,15 +2148,9 @@ pub(crate) fn apply_per_app_routing_with_registry(
     };
     // Re-enter the existing policy after matching the originating process. This
     // retains provider balancers, app overrides, DNS capture and local listeners.
-    let reentry = (0..=MAX_COLLISION_SUFFIXES)
-        .map(|index| format!("elarni-apps-{index}"))
-        .find(|tag| {
-            registry.namespace().is_available(tag)
-                && !registry.is_reserved(tag)
-                && registry.entry(tag).is_none()
-        })
+    let reentry = registry
+        .take_free_tag("elarni-apps-")
         .ok_or(CompileError::InvalidRoute)?;
-    registry.namespace_mut().add_occupied(reentry.clone());
     let rules = config["routing"]["rules"]
         .as_array_mut()
         .ok_or(CompileError::InvalidRoute)?;
@@ -2261,7 +2280,9 @@ pub(crate) fn apply_per_app_routing_with_registry(
     }
     // "-1" names the owner of a flow the lookup could not find, on every platform; a listed
     // app's flow must not leave the tunnel for that. Listing "-1" gives it a target instead.
-    if runtime.per_app_mode == PerAppMode::ProxyOnly
+    // Android blocks such a flow (below).
+    if !android
+        && runtime.per_app_mode == PerAppMode::ProxyOnly
         && !runtime.per_app_processes.iter().any(|name| name == "-1")
     {
         let position = runtime.per_app_processes.len();
@@ -2279,7 +2300,7 @@ pub(crate) fn apply_per_app_routing_with_registry(
     let outbounds = config["outbounds"]
         .as_array()
         .ok_or(CompileError::InvalidOutbound)?;
-    if listed.iter().any(|(tag, _)| *tag == block_tag)
+    if (android || listed.iter().any(|(tag, _)| *tag == block_tag))
         && outbounds
             .iter()
             .all(|outbound| outbound["tag"] != block_tag.as_str())
@@ -2288,10 +2309,67 @@ pub(crate) fn apply_per_app_routing_with_registry(
     }
     // Rule tags let the connections view tell a per-app decision from normal routing. Xray
     // refuses two rules with one tag, so each listed rule is numbered.
-    let mut gate = vec![
-        json!({"type":"field", "inboundTag":[tun_tag], "network":"tcp,udp",
-        "port":53, "outboundTag":reentry, "ruleTag":format!("{PER_APP_RULE_PREFIX}dns")}),
-    ];
+    let dns = json!({"type":"field", "inboundTag":[tun_tag], "network":"tcp,udp",
+        "port":53, "outboundTag":reentry, "ruleTag":format!("{PER_APP_RULE_PREFIX}dns")});
+    let mut private_dns = Vec::new();
+    let mut gate = Vec::new();
+    if android {
+        // An app that Android keeps out of the VPN can still bind a socket to the tunnel's
+        // interface, and Android names no owner for a socket of such an app. It names that of
+        // every app in the VPN as long as the socket exists, which the core asks for as the flow
+        // arrives, so a flow without an owner is an outsider's or what is left of a closed socket.
+        // Neither may use the tunnel, its DNS included.
+        //
+        // "Only listed" keeps Android's resolver out as well. It asks the tunnel's DNS as the app
+        // that wants the name, except with a Private DNS provider: then it asks for the provider's
+        // address as itself, and connects to the provider for every app. That question and those
+        // connections go on: no other name is answered, and the connections reach the provider
+        // whatever address they are for.
+        let host = runtime.private_dns_host.as_deref();
+        if let Some(host) = host.and_then(crate::dns_names::canonical_query_name)
+            && runtime.per_app_mode == PerAppMode::ProxyOnly
+        {
+            for (name, network, port, protocol, settings) in [
+                (
+                    "private-dns",
+                    "tcp",
+                    853,
+                    "freedom",
+                    json!({"redirect": format!("{host}:853")}),
+                ),
+                (
+                    "private-dns-name",
+                    "tcp,udp",
+                    53,
+                    "dns",
+                    // Looked up, not handed on: a rule reads a message's first question alone, and
+                    // this action refuses a message with another one.
+                    json!({"rules": [
+                        {"action": "hijack", "qType": "1,28", "domain": [format!("full:{host}")]},
+                        // REFUSED
+                        {"action": "return", "rCode": 5}]}),
+                ),
+            ] {
+                let tag = (registry.take_free_tag(&format!("{prefix}{name}-")))
+                    .ok_or(CompileError::InvalidRoute)?;
+                gate.push(
+                    json!({"type":"field", "inboundTag":[tun_tag], "network":network, "port":port,
+                    "process":["-1"], "outboundTag":tag,
+                    "ruleTag":format!("{PER_APP_RULE_PREFIX}{name}")}),
+                );
+                private_dns.push(
+                    json!({"tag": tag, "protocol": protocol, "settings": settings,
+                    "streamSettings": {"sockopt": {"dialerProxy": reentry}}}),
+                );
+            }
+        }
+        gate.push(
+            json!({"type":"field", "inboundTag":[tun_tag], "network":"tcp,udp",
+            "process":["-1"], "outboundTag":block_tag,
+            "ruleTag":format!("{PER_APP_RULE_PREFIX}unknown")}),
+        );
+    }
+    gate.push(dns);
     gate.extend(listed.iter().enumerate().map(|(index, (tag, processes))| {
         json!({"type":"field", "inboundTag":[tun_tag],
         "network":"tcp,udp", "process":processes, "outboundTag":tag,
@@ -2330,6 +2408,15 @@ pub(crate) fn apply_per_app_routing_with_registry(
         )
         .map_err(|_| CompileError::InvalidOutbound)?;
     outbounds.push(reentry_outbound);
+    for outbound in private_dns {
+        let effective = EffectiveOutboundConfig::from_outbound(outbound.clone())
+            .map_err(|_| CompileError::InvalidOutbound)?;
+        let tag = outbound["tag"].as_str().unwrap_or_default().to_owned();
+        registry
+            .register_helper_with_tag(tag, effective, HelperOwnerKind::Other, Vec::new())
+            .map_err(|_| CompileError::InvalidOutbound)?;
+        outbounds.push(outbound);
+    }
     if outbounds.len() > crate::policy_budget::COMMON_MAX_OUTBOUNDS {
         return Err(CompileError::InvalidOutbound);
     }
@@ -3302,11 +3389,11 @@ fn extract_policy_server_target(
     // Build target-scoped DNS hosts: explicit PolicyServerTarget.dns_hosts wins over the target
     // profile's dns.hosts; unrelated host entries never enter scoped_hosts or tunnel dns.hosts.
     let mut target_own_hosts = profile_dns_hosts;
-    for (domain, addrs) in &target.dns_hosts {
-        let needle = crate::profile::host_key(domain);
-        target_own_hosts.retain(|existing, _| crate::profile::host_key(existing) != needle);
-        target_own_hosts.insert(domain.clone(), json!(addrs));
-    }
+    let named = target.dns_hosts.iter();
+    crate::profile::replace_hosts(
+        &mut target_own_hosts,
+        named.map(|(domain, addrs)| (domain.clone(), json!(addrs))),
+    );
     let target_exact_keys: BTreeSet<String> = target_own_hosts
         .keys()
         .filter_map(|key| crate::profile::exact_host_key(key))
@@ -3318,14 +3405,15 @@ fn extract_policy_server_target(
     // -> 192.0.2.42) and explicit blocked target overrides (#3 / []) without falling back to
     // primary's dns.hosts.
     let mut effective_dns_hosts = tunnel_dns_hosts.as_object().cloned().unwrap_or_default();
-    for (name, val) in &target_own_hosts {
-        if crate::profile::exact_host_key(name).is_some() {
-            let needle = crate::profile::host_key(name);
-            effective_dns_hosts.retain(|existing, _| crate::profile::host_key(existing) != needle);
-            effective_dns_hosts.insert(name.clone(), val.clone());
-        }
-    }
-    let effective_dns_val = Value::Object(effective_dns_hosts.clone());
+    let exact = target_own_hosts
+        .iter()
+        .filter(|(name, _)| crate::profile::exact_host_key(name).is_some());
+    crate::profile::replace_hosts(
+        &mut effective_dns_hosts,
+        exact.map(|(name, val)| (name.clone(), val.clone())),
+    );
+    let effective_dns_val = Value::Object(effective_dns_hosts);
+    let by_name = crate::profile::host_answers(effective_dns_val.as_object().into_iter().flatten());
     let effective_eps = crate::profile::profile_endpoints(&json!({
         "outbounds": [&outbound],
         "dns": {"hosts": &effective_dns_val},
@@ -3341,7 +3429,7 @@ fn extract_policy_server_target(
                 continue;
             }
             let h_key = ep.host.to_ascii_lowercase();
-            let chain = crate::profile::led_names(vec![h_key.clone()], &effective_dns_hosts);
+            let chain = crate::profile::led_names(vec![h_key.clone()], &by_name);
             if chain.iter().any(|name| target_exact_keys.contains(name)) {
                 scoped_hosts.insert(h_key, ep.addresses.clone());
             }
@@ -4225,8 +4313,24 @@ fn has_valid_percent_escapes(raw: &str) -> bool {
     true
 }
 
-/// Strictly validates a scheme-with-authority DNS URL (`https://`, `h2c://`, `quic://`) so Rust
-/// validation agrees with Go's RFC 3986 `net/url.Parse` used by Xray (`app/dns/nameserver.go`):
+/// The host and the port of "HOST[:PORT]", where an IPv6 host stands in brackets.
+pub(crate) fn split_host_port(text: &str) -> Option<(&str, Option<u16>)> {
+    let (host, tail) = if let Some(rest) = text.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        (host, tail)
+    } else {
+        text.split_at(text.find(':').unwrap_or(text.len()))
+    };
+    let port = match tail {
+        "" => None,
+        tail => Some(parse_strict_decimal_port(tail.strip_prefix(':')?)?),
+    };
+    (!host.is_empty()).then_some((host, port))
+}
+
+/// Strictly validates a scheme-with-authority DNS URL (`https://`, `h2c://`) so Rust validation
+/// agrees with Go's RFC 3986 `net/url.Parse` used by Xray (`app/dns/nameserver.go`):
 /// requires an explicit `scheme://` authority with non-empty host, decimal-only non-zero port,
 /// no userinfo/fragment/backslashes, and valid `%HH` percent-escapes across the original string.
 fn parse_strict_url_dns_server(address: &str, expected_scheme: &str) -> Option<url::Url> {
@@ -4245,29 +4349,15 @@ fn parse_strict_url_dns_server(address: &str, expected_scheme: &str) -> Option<u
         .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..auth_end];
-    if authority.is_empty()
-        || authority.chars().any(|c| {
-            matches!(
-                c,
-                '\\' | '@' | '%' | '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`'
-            )
-        })
-    {
+    if authority.chars().any(|c| {
+        matches!(
+            c,
+            '\\' | '@' | '%' | '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`'
+        )
+    }) {
         return None;
     }
-    if let Some(after_open) = authority.strip_prefix('[') {
-        let (ipv6_host, tail) = after_open.split_once(']')?;
-        ipv6_host.parse::<std::net::Ipv6Addr>().ok()?;
-        if !tail.is_empty() {
-            let port_str = tail.strip_prefix(':')?;
-            parse_strict_decimal_port(port_str)?;
-        }
-    } else if let Some((raw_host, port_str)) = authority.split_once(':') {
-        if raw_host.is_empty() || port_str.contains(':') {
-            return None;
-        }
-        parse_strict_decimal_port(port_str)?;
-    }
+    split_host_port(authority)?;
     if !has_valid_percent_escapes(address) {
         return None;
     }
@@ -4284,55 +4374,69 @@ fn parse_strict_url_dns_server(address: &str, expected_scheme: &str) -> Option<u
     Some(url)
 }
 
-/// Parses a validated `https://` DoH DNS resolver (Plan §2.5 F6).
-pub(crate) fn valid_doh_dns_server(address: &str) -> Option<url::Url> {
-    parse_strict_url_dns_server(address, "https")
-}
+/// What Xray escapes itself in the path of a resolver's URL. It then builds the whole path anew, and
+/// an escaped slash in it becomes a plain one.
+const DOH_ESCAPED: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'<')
+    .add(b'>')
+    .add(b'\\')
+    .add(b'^')
+    .add(b'`')
+    .add(b'{')
+    .add(b'|')
+    .add(b'}');
 
-fn valid_h2c_dns_server(address: &str) -> Option<url::Url> {
-    parse_strict_url_dns_server(address, "h2c")
-}
-
-fn valid_ip_port_scheme_dns_server(address: &str, prefix: &str) -> Option<(IpAddr, u16)> {
-    let rest = address.strip_prefix(prefix)?;
-    if rest.is_empty()
-        || rest.chars().any(|c| {
-            c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@' | '\\')
-        })
+/// The resolver that a DNS over HTTPS address names, and the address in the one form that the config
+/// carries. Saved settings hold spaces around an address and in its path, and an empty port.
+fn doh_dns_server(address: &str) -> Option<(String, url::Url)> {
+    let address = address.trim();
+    if address.chars().any(char::is_control) {
+        return None;
+    }
+    let (scheme, rest) = address.split_once("://")?;
+    let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let authority = authority.strip_suffix(':').unwrap_or(authority);
+    let path = percent_encoding::utf8_percent_encode(path, DOH_ESCAPED);
+    let text = format!("{scheme}://{authority}{path}");
+    let url = parse_strict_url_dns_server(&text, "https")?;
+    // Xray takes "192.0.2.010" and "0x7f.1" for names, so no rule for the address would hold them.
+    if let Some(url::Host::Ipv4(ip)) = url.host()
+        && authority.split(':').next()?.parse() != Ok(ip)
     {
         return None;
     }
-    if let Some(after_open) = rest.strip_prefix('[') {
-        let (host, tail) = after_open.split_once(']')?;
-        let ip = host.parse::<std::net::Ipv6Addr>().ok()?;
-        let port = if tail.is_empty() {
-            53
-        } else {
-            let port_str = tail.strip_prefix(':')?;
-            parse_strict_decimal_port(port_str)?
-        };
-        return Some((IpAddr::V6(ip), port));
-    }
-    if let Ok(ip) = rest.parse::<std::net::Ipv4Addr>() {
-        return Some((IpAddr::V4(ip), 53));
-    }
-    let (host, port_str) = rest.rsplit_once(':')?;
-    let ip = host.parse::<std::net::Ipv4Addr>().ok()?;
-    let port = parse_strict_decimal_port(port_str)?;
-    Some((IpAddr::V4(ip), port))
+    // Xray checks the certificate of an international name only under its ASCII form.
+    let text = if text.is_ascii() {
+        text
+    } else {
+        text.replacen(authority.split(':').next()?, url.host_str()?, 1)
+    };
+    Some((text, url))
 }
 
-fn valid_udp_dns_server(address: &str) -> Option<(IpAddr, u16)> {
-    valid_ip_port_scheme_dns_server(address, "udp://")
+/// Parses a validated `https://` DoH DNS resolver (Plan §2.5 F6).
+pub(crate) fn valid_doh_dns_server(address: &str) -> Option<url::Url> {
+    doh_dns_server(address).map(|(_, url)| url)
 }
 
-fn valid_quic_dns_server(address: &str) -> Option<(String, u16)> {
-    let url = parse_strict_url_dns_server(address, "quic")?;
-    let host = url.host_str()?.trim_matches(['[', ']']);
-    if host.is_empty() {
-        return None;
-    }
-    Some((host.to_owned(), url.port().unwrap_or(853)))
+/// A resolver's address as the config carries it: what the checks, rules and redirects read.
+pub(crate) fn dns_server_text(address: &str) -> String {
+    doh_dns_server(address).map_or_else(|| address.to_owned(), |(text, _)| text)
+}
+
+/// The core asks an "h2c://" resolver by the "https://" URL, so its host and port are read from that.
+pub(crate) fn valid_h2c_dns_server(address: &str) -> Option<url::Url> {
+    parse_strict_url_dns_server(address, "h2c")?;
+    valid_doh_dns_server(&format!("https{}", &address["h2c".len()..]))
+}
+
+/// Parses a validated `tcp://<ip>[:port]` plain-IP TCP DNS resolver (Plan §2.5 F6).
+/// Rejects `tcp+local://`, hostnames, userinfo, paths, queries, fragments, and port 0.
+pub(crate) fn valid_tcp_dns_server(address: &str) -> Option<(IpAddr, u16)> {
+    let (host, port) = split_host_port(address.strip_prefix("tcp://")?)?;
+    Some((host.parse().ok()?, port.unwrap_or(53)))
 }
 
 /// Shared strict DNS resolver validator used identically across standalone
@@ -4344,25 +4448,14 @@ pub(crate) fn validate_dns_resolver_address(
     if allow_provider_schemes && crate::profile::uses_fake_dns(&json!({"servers": [address]})) {
         return Ok(DnsServerTransport::FakeDns);
     }
-    if address.is_empty()
-        || address.trim() != address
-        || address.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err(CompileError::InvalidDns);
-    }
     if address.parse::<IpAddr>().is_ok() {
         return Ok(DnsServerTransport::UdpOnly);
     }
-    if valid_tcp_dns_server(address).is_some() || valid_doh_dns_server(address).is_some() {
+    if valid_tcp_dns_server(address).is_some()
+        || valid_doh_dns_server(address).is_some()
+        || allow_provider_schemes && valid_h2c_dns_server(address).is_some()
+    {
         return Ok(DnsServerTransport::TcpCapable);
-    }
-    if allow_provider_schemes {
-        if valid_h2c_dns_server(address).is_some() {
-            return Ok(DnsServerTransport::TcpCapable);
-        }
-        if valid_udp_dns_server(address).is_some() || valid_quic_dns_server(address).is_some() {
-            return Ok(DnsServerTransport::UdpOnly);
-        }
     }
     Err(CompileError::InvalidDns)
 }
@@ -4392,12 +4485,6 @@ pub(crate) fn validate_dns_server_entry(
         }
     }
     validate_dns_resolver_address(addr, allow_provider_schemes)
-}
-
-/// Parses a validated `tcp://<ip>[:port]` plain-IP TCP DNS resolver (Plan §2.5 F6).
-/// Rejects `tcp+local://`, hostnames, userinfo, paths, queries, fragments, and port 0.
-pub(crate) fn valid_tcp_dns_server(address: &str) -> Option<(IpAddr, u16)> {
-    valid_ip_port_scheme_dns_server(address, "tcp://")
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -4776,21 +4863,18 @@ fn rule_ip_covers_exact(rule: &Value, req_ip: Option<&str>) -> Option<bool> {
     let Some(target_ip) = req_ip else {
         return Some(false);
     };
-    let parsed_target = target_ip.parse::<IpAddr>().ok();
+    let canonical = |text: &str| {
+        let ip = crate::profile::normalize_xray_dns_address(text).parse::<IpAddr>();
+        ip.ok().map(|ip| ip.to_canonical())
+    };
+    let target = canonical(target_ip);
+    let single = target.map(|ip| if ip.is_ipv4() { 32 } else { 128 });
     let matched = ips.into_iter().any(|entry| {
-        if entry == target_ip {
-            return true;
-        }
-        if let (Some(target), Some((base, prefix))) = (parsed_target, entry.split_once('/'))
-            && let (Ok(base_ip), Ok(bits)) = (base.parse::<IpAddr>(), prefix.parse::<u8>())
-        {
-            return match (target, base_ip) {
-                (IpAddr::V4(t), IpAddr::V4(b)) => bits == 32 && t == b,
-                (IpAddr::V6(t), IpAddr::V6(b)) => bits == 128 && t == b,
-                _ => false,
-            };
-        }
-        false
+        let (address, prefix) = entry.split_once('/').unwrap_or((entry, ""));
+        entry == target_ip
+            || target.is_some()
+                && canonical(address) == target
+                && (prefix.is_empty() || prefix.parse::<u8>().ok() == single)
     });
     Some(matched)
 }
@@ -4909,11 +4993,13 @@ fn dns_transport_covered_protected(
 }
 
 /// Ensures **every** reachable remote resolver in `dns["servers"]` (including per-server custom
-/// `tag`s and domain-matched `skipFallback: true` resolvers, which Xray queries before fallback
-/// filtering) has explicit `inboundTag: [effective_server_tag]` pin rule(s) covering its actual
-/// network/port/target transports so `fallback_action: Direct`, secondary resolver fallbacks, or
-/// partial provider DNS rules ahead of `MATCH,DIRECT` cannot divert protected or preliminary
-/// lookups (Plan §2.5 F6, PR 21). Rejects configurations where coverage cannot be established.
+/// `tag`s, domain-matched `skipFallback: true` resolvers, which Xray queries before fallback
+/// filtering, and the first resolver, its last resort) has explicit `inboundTag:
+/// [effective_server_tag]` pin rule(s) covering its actual network/port/target transports, and the
+/// resolver that other record types are forwarded to has them under [dns_tag], so
+/// `fallback_action: Direct`, secondary resolver fallbacks, or partial provider DNS rules ahead of
+/// `MATCH,DIRECT` cannot divert protected or preliminary lookups (Plan §2.5 F6, PR 21). Rejects
+/// configurations where coverage cannot be established.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ensure_protected_dns_pin_rules<F>(
     dns: &Value,
@@ -5044,7 +5130,7 @@ where
         out
     };
 
-    for server in servers {
+    for (index, server) in servers.iter().enumerate() {
         let skip_fallback = json_field_ci(server, "skipfallback")
             .and_then(Value::as_bool)
             .unwrap_or(false);
@@ -5055,9 +5141,10 @@ where
                 _ => None,
             })
             .unwrap_or(false);
-        // Xray queries domain-matched servers BEFORE skipFallback filtering; only a server
+        // Xray queries domain-matched servers BEFORE skipFallback filtering, and the first server,
+        // whatever its fields, when no other is left (app/dns dns.go sortClients). Only a later one
         // with skipFallback: true AND no domains is unreachable.
-        if skip_fallback && !has_domains {
+        if index > 0 && skip_fallback && !has_domains {
             continue;
         }
         let Some(addr) = server
@@ -5099,31 +5186,13 @@ where
         } else if addr.parse::<IpAddr>().is_ok() {
             let port = explicit_port.unwrap_or(53);
             push_transport(server_tag, !primary_is_http, true, port, Some(addr), None);
-        } else if let Some((ip, udp_port)) = valid_udp_dns_server(addr) {
-            let ip_s = ip.to_string();
-            push_transport(
-                server_tag,
-                !primary_is_http,
-                true,
-                udp_port,
-                Some(&ip_s),
-                None,
-            );
-            if let Some(ep) = explicit_port
-                && ep != udp_port
-            {
-                push_transport(server_tag, !primary_is_http, true, ep, Some(&ip_s), None);
-            }
         } else if let Some(url) = valid_doh_dns_server(addr).or_else(|| valid_h2c_dns_server(addr))
         {
-            let scheme = url.scheme();
             let Some(raw_host) = url.host_str() else {
                 return Err(CompileError::InvalidDns);
             };
             let host = raw_host.trim_matches(['[', ']']);
-            let port =
-                url.port_or_known_default()
-                    .unwrap_or(if scheme == "https" { 443 } else { 80 });
+            let port = url.port_or_known_default().unwrap_or(443);
             if host.parse::<IpAddr>().is_ok() {
                 push_transport(server_tag, true, false, port, Some(host), None);
                 // IP-literal DoH also serves port-53 non-A/AAAA forwarding when selected.
@@ -5134,27 +5203,15 @@ where
                     push_transport(server_tag, true, false, port, Some(ip), None);
                 }
             }
-        } else if let Some((host, quic_port)) = valid_quic_dns_server(addr) {
-            if host.parse::<IpAddr>().is_ok() {
-                push_transport(
-                    server_tag,
-                    !primary_is_http,
-                    true,
-                    quic_port,
-                    Some(&host),
-                    None,
-                );
-            } else {
-                push_transport(server_tag, false, true, quic_port, None, Some(&host));
-                for ip in dns_hosts_ips_for(&host) {
-                    push_transport(server_tag, false, true, quic_port, Some(ip), None);
-                }
-            }
         } else {
             return Err(CompileError::PolicyDnsConflict(
                 "DNS resolver cannot be pinned to a protected route",
             ));
         }
+    }
+    // The forward loopback enters under the tag of the whole DNS block, not the server's own.
+    if let Some((ip, port, network)) = servers.iter().find_map(dns_forward_target) {
+        push_transport(dns_tag, true, network.is_empty(), port, Some(&ip), None);
     }
     if pins.is_empty() {
         return Ok(());

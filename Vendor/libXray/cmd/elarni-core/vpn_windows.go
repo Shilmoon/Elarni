@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -40,6 +41,8 @@ const vpnPipePrefix = `\\.\pipe\Elarni-VPN-`
 
 var vpnBroker struct {
 	sync.Mutex
+	writing sync.Mutex // held for one whole command (writeVPNCommand)
+	quit    bool       // under writing: a quit asked for the release, and no command may follow it
 	pipe    *os.File
 	process windows.Handle
 	closed  bool
@@ -290,6 +293,27 @@ var (
 	vpnPolicyStartWait = 102 * time.Second
 )
 
+// writeVPNCommand sends the child one whole command, the handshake and the geofiles it names: a quit's
+// stop in between would be read as part of a file.
+func writeVPNCommand(pipe io.Writer, handshake vpnHandshake, assets map[string][]byte) error {
+	vpnBroker.writing.Lock()
+	defer vpnBroker.writing.Unlock()
+	if vpnBroker.quit {
+		return errors.New("cancelled")
+	}
+	if err := writeFrame(pipe, handshake); err != nil {
+		return err
+	}
+	for _, name := range []string{"geoip.dat", "geosite.dat"} {
+		if data := assets[name]; data != nil {
+			if _, err := io.Copy(pipe, bytes.NewReader(data)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // sendVPNStart writes a start and the geofiles that follow it, then waits for the child's answer.
 func sendVPNStart(pipe io.Writer, replies <-chan vpnReply, handshake vpnHandshake, assets map[string][]byte) (vpnReply, bool, error) {
 	handshake.Assets = map[string]int{}
@@ -298,21 +322,7 @@ func sendVPNStart(pipe io.Writer, replies <-chan vpnReply, handshake vpnHandshak
 	}
 	deadliner, hasDeadline := pipe.(interface{ SetWriteDeadline(time.Time) error })
 	sent := make(chan error, 1)
-	go func() {
-		if err := writeFrame(pipe, handshake); err != nil {
-			sent <- err
-			return
-		}
-		for _, name := range []string{"geoip.dat", "geosite.dat"} {
-			if data := assets[name]; data != nil {
-				if _, err := io.Copy(pipe, bytes.NewReader(data)); err != nil {
-					sent <- err
-					return
-				}
-			}
-		}
-		sent <- nil
-	}()
+	go func() { sent <- writeVPNCommand(pipe, handshake, assets) }()
 	select {
 	case err := <-sent:
 		if err != nil {
@@ -361,7 +371,7 @@ func reloadVPN(payload json.RawMessage) (any, error) {
 	if pipe == nil || !up || request.AssetRevision != assets {
 		return nil, errors.New(reloadCode(xray.ErrRestartNeeded))
 	}
-	if writeFrame(pipe, request.handshake("reload")) != nil {
+	if writeVPNCommand(pipe, request.handshake("reload"), nil) != nil {
 		return nil, errors.New("vpn_failed")
 	}
 	select {
@@ -400,7 +410,7 @@ func controlVPN(method string, payload json.RawMessage) (any, error) {
 	if pipe == nil || !up {
 		return nil, errors.New("policy_session_changed")
 	}
-	if writeFrame(pipe, vpnHandshake{Version: 1, Action: "control", Method: method, Payload: payload}) != nil {
+	if writeVPNCommand(pipe, vpnHandshake{Version: 1, Action: "control", Method: method, Payload: payload}, nil) != nil {
 		return nil, errors.New("vpn_failed")
 	}
 	wait := 8 * time.Second
@@ -474,7 +484,7 @@ func stopVPN(payload json.RawMessage) (any, error) {
 	if pipe == nil {
 		return nil, errors.New("vpn_failed")
 	}
-	if writeFrame(pipe, vpnHandshake{Version: 1, Action: "stop", Hold: request.Hold, Release: request.Release}) != nil {
+	if writeVPNCommand(pipe, vpnHandshake{Version: 1, Action: "stop", Hold: request.Hold, Release: request.Release}, nil) != nil {
 		return nil, errors.New("vpn_failed")
 	}
 	select {
@@ -693,6 +703,25 @@ func platformRunning() bool {
 	state, err := windows.WaitForSingleObject(process, 0)
 	return err == nil && state == uint32(windows.WAIT_TIMEOUT)
 }
+
+// platformRelease tells the child, before its pipe ends, that the user wants no VPN: without it the
+// end keeps the kill switch, as a lost app's does. A start behind it would bring that back.
+func platformRelease() {
+	vpnBroker.Lock()
+	pipe := vpnBroker.pipe
+	vpnBroker.Unlock()
+	if pipe == nil {
+		return
+	}
+	vpnBroker.writing.Lock()
+	defer vpnBroker.writing.Unlock()
+	vpnBroker.quit = true
+	if writeFrame(pipe, vpnHandshake{Version: 1, Action: "stop", Release: true}) == nil {
+		// Disconnecting the pipe, as a start refused from now on does, discards what the child has not read.
+		_ = windows.FlushFileBuffers(windows.Handle(pipe.Fd()))
+	}
+}
+
 func platformStop() error {
 	vpnBroker.Lock()
 	if vpnBroker.closed {
@@ -771,6 +800,8 @@ func platformMain() (bool, int) {
 		}
 		return true, 0
 	}
+	// At a logoff Windows ends this helper after the app (windows/runner/main.cpp), whose disconnect needs it.
+	_, _, _ = windows.NewLazySystemDLL("kernel32.dll").NewProc("SetProcessShutdownParameters").Call(0x1ff, 0)
 	if len(os.Args) < 2 || os.Args[1] != "--vpn-child" {
 		return false, 0
 	}
@@ -817,22 +848,10 @@ func vpnChild(name string, brokerPID uint32) int {
 	}
 	commands := make(chan vpnCommand, 1)
 	closed := make(chan struct{})
-	go func() {
-		defer close(closed)
-		for {
-			command, err := readVPNCommand(pipe)
-			if err != nil {
-				return
-			}
-			select {
-			case commands <- command:
-			default:
-				return
-			}
-		}
-	}()
+	var released atomic.Bool
+	go readVPNCommands(pipe, commands, closed, &released)
 	var guard childGuard
-	defer guard.settle()
+	defer func() { guard.finish(released.Load()) }()
 	var held heldAssets
 	var heldUntil time.Time
 	ticker := time.NewTicker(time.Second)
@@ -884,7 +903,7 @@ func vpnChild(name string, brokerPID uint32) int {
 				var ready bool
 				code, ready, fatal = runVPNTunnel(pipe, parent, command, commands, closed, &guard, &held)
 				heldUntil = time.Now().Add(childAssetHold)
-				guard.ended(code, command.RoutePolicy != nil && command.RoutePolicy.BlockWithoutVPN)
+				guard.ended(code, command.RoutePolicy != nil && command.RoutePolicy.BlockWithoutVPN && !released.Load())
 				guard.settle()
 				switch {
 				case code == 0: // A requested stop is answered even when this child cannot be reused.
@@ -941,6 +960,14 @@ func (g *childGuard) idleStop(hold, release bool) {
 	if !hold && (g.held || release) {
 		g.keep, g.held = false, false
 	}
+}
+
+// finish is the child's end. A quit's stop can still be unread behind the closed pipe: released says it came.
+func (g *childGuard) finish(released bool) {
+	if released {
+		g.idleStop(false, true)
+	}
+	g.settle()
 }
 
 func (g *childGuard) claim() error {
@@ -1011,6 +1038,25 @@ func (held *heldAssets) load(command vpnCommand) error {
 		*held = heldAssets{revision: command.AssetRevision, files: command.assets}
 	}
 	return nil
+}
+
+// readVPNCommands passes the broker's commands on until its pipe ends, which closes closed. released
+// says the last one asked to lift the kill switch (hold wins): a quit sends that stop and closes the pipe
+// while a start or a command still runs, which then ends on closed.
+func readVPNCommands(pipe io.Reader, commands chan<- vpnCommand, closed chan<- struct{}, released *atomic.Bool) {
+	defer close(closed)
+	for {
+		command, err := readVPNCommand(pipe)
+		if err != nil {
+			return
+		}
+		released.Store(command.Action == "stop" && command.Release && !command.Hold)
+		select {
+		case commands <- command:
+		default:
+			return
+		}
+	}
 }
 
 func readVPNCommand(pipe io.Reader) (vpnCommand, error) {
@@ -1291,7 +1337,10 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	}
 	// System DNS asks for the names the profile lists for it on the physical network, as long as
 	// the tunnel runs (windows_system_dns.go).
-	systemDNS := newWindowsSystemDNS(protected)
+	dnsGuard := &tunnelDNSGuard{install: protectDNS, luid: adapterLUID, open: openDNSClient}
+	// After the core's stop, before the caller releases the guard or keeps it.
+	defer dnsGuard.end()
+	systemDNS := newWindowsSystemDNS(protected, dnsGuard)
 	defer systemDNS.start()()
 	fallback := fallbackRoutes(tunnelRoutes, request.RoutePolicy != nil && request.RoutePolicy.BlockWithoutVPN)
 	// Taken before the routes are placed, so the app gets a warning about them with the tunnel's first lines.
@@ -1325,7 +1374,7 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	}
 	// Clear after StopXray closes the Wintun adapter so shutdown refreshes still exclude it by LUID.
 	defer setActiveTunnelLUID(0)
-	preStart := &preStartGuard{guard: guard, protected: protected, named: placement.named, protect: protectDNS}
+	preStart := &preStartGuard{guard: guard, protected: protected, named: placement.named, protect: dnsGuard.protect}
 	tun.SetBeforeStart(preStart.beforeStart)
 	// The caller lifts the DNS guard after this returns, so DNS stays blocked until
 	// the tunnel is gone. Clear the pre-start hook only after RunXrayFromJSON exits so
@@ -1397,12 +1446,12 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	var others *otherVPNWatch
 	if len(protected) == 0 {
 		others = newOtherVPNWatch(uint64(iface.InterfaceLUID), func(adapters []uint64) error {
-			return protectDNS(uint64(iface.InterfaceLUID), adapters, nil, placement.named)
+			return dnsGuard.protect(uint64(iface.InterfaceLUID), adapters, nil, placement.named)
 		})
 		others.start(time.Now())
 	}
 	if !guardInstalled {
-		if err := protectDNS(uint64(iface.InterfaceLUID), nil, protected, placement.named); err != nil {
+		if err := dnsGuard.protect(uint64(iface.InterfaceLUID), nil, protected, placement.named); err != nil {
 			return fail("dns", err)
 		}
 		// It also replaced any guard a lost tunnel kept.

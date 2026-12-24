@@ -4,19 +4,25 @@ import (
 	"context"
 	"crypto/x509"
 	goerrors "errors"
+	"io"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/app/proxyman"
+	statistics "github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
+	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/common/xudp"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
@@ -196,6 +202,73 @@ func TestHandlerCancelCallsWriterCancelOnContextCanceled(t *testing.T) {
 	}
 }
 
+// A UDP flow whose target the core replaced (FakeDNS, a sniffed name) passes its outbound through more wrappers
+// than any other. When the outbound has ended, refused or done, the inbound must see both ends of the flow
+// ended: the reply it waits for, and the datagrams it still sends, which filled the pipe and held up the sender.
+func TestAnEndedOutboundEndsAUDPFlowWithAReplacedTarget(t *testing.T) {
+	name, fake := net.DomainAddress("video.test"), net.ParseAddress("198.18.0.1")
+	for what, outcome := range map[string]error{"refused": errors.New("rejected"), "canceled": context.Canceled, "done": nil} {
+		t.Run(what, func(t *testing.T) {
+			ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+				OriginalTarget: net.UDPDestination(fake, 443), Target: net.UDPDestination(name, 443),
+			}})
+			uplinkReader, uplinkWriter := pipe.New(pipe.WithSizeLimit(1))
+			downlinkReader, downlinkWriter := pipe.New()
+			(&Handler{proxy: fixedErrProxy{outcome}}).Dispatch(ctx, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter})
+			if _, err := downlinkReader.ReadMultiBufferTimeout(0); err == nil || goerrors.Is(err, buf.ErrReadTimeout) {
+				t.Errorf("the reply is still open: %v", err)
+			}
+			if err := uplinkWriter.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("datagram"))}); err == nil {
+				t.Error("the flow still takes datagrams that nothing reads")
+			}
+		})
+	}
+}
+
+// firstFrame is the server's side of a Mux connection: it hands over the first bytes that come.
+type firstFrame chan buf.MultiBuffer
+
+func (f firstFrame) Process(_ context.Context, link *transport.Link, _ internet.Dialer) error {
+	mb, err := link.Reader.ReadMultiBuffer()
+	f <- mb
+	return err
+}
+
+// The server joins a UDP flow to the socket it had by the id in the flow's first Mux frame, which holds an id only
+// if it also holds data. A flow whose target the core replaced had none: its reader did not say that it can wait
+// for the first datagram, so the frame went out before that.
+func TestTheFirstMuxFrameOfAUDPFlowWithAReplacedTargetHasItsDataAndID(t *testing.T) {
+	for what, original := range map[string]net.Address{"kept": net.DomainAddress("video.test"), "replaced": net.ParseAddress("198.18.0.1")} {
+		t.Run(what, func(t *testing.T) {
+			target := net.UDPDestination(net.DomainAddress("video.test"), 443)
+			ctx := session.ContextWithOutbounds(context.WithValue(context.Background(), "cone", true), []*session.Outbound{{
+				OriginalTarget: net.UDPDestination(original, 443), Target: target,
+			}})
+			ctx = session.ContextWithInbound(ctx, &session.Inbound{Name: "tun", Source: net.UDPDestination(net.LocalHostIP, 1234)})
+			uplinkReader, uplinkWriter := pipe.New()
+			_, downlinkWriter := pipe.New()
+			defer uplinkWriter.Close()
+			datagram, to := buf.FromBytes([]byte("datagram")), net.UDPDestination(original, 443)
+			datagram.UDP = &to
+			if err := uplinkWriter.WriteMultiBuffer(buf.MultiBuffer{datagram}); err != nil {
+				t.Fatal(err)
+			}
+			frame := make(firstFrame, 1)
+			(&Handler{mux: &mux.ClientManager{}, xudp: &mux.ClientManager{Enabled: true, Picker: &mux.IncrementalWorkerPicker{
+				Factory: &mux.DialingWorkerFactory{Proxy: frame, Strategy: mux.ClientStrategy{MaxConcurrency: 8}},
+			}}}).Dispatch(ctx, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter})
+			reader := &buf.BufferedReader{Buffer: <-frame}
+			var meta mux.FrameMetadata
+			if err := meta.Unmarshal(reader, false); err != nil {
+				t.Fatal(err)
+			}
+			if id := xudp.GetGlobalID(ctx); meta.Target != target || !meta.Option.Has(mux.OptionData) || meta.GlobalID != id {
+				t.Errorf("the first frame is for %v with data %t and the id %x; want %v, data and %x", meta.Target, meta.Option.Has(mux.OptionData), meta.GlobalID, target, id)
+			}
+		})
+	}
+}
+
 type fixedErrProxy struct{ err error }
 
 func (p fixedErrProxy) Process(context.Context, *transport.Link, internet.Dialer) error { return p.err }
@@ -237,5 +310,57 @@ func TestHandlerLogicalDestinationHidesErrorAndKeepsCancel(t *testing.T) {
 	(&Handler{proxy: fixedErrProxy{errors.New("connection ends").Base(hostErr)}}).Dispatch(ctx, &transport.Link{Reader: r3, Writer: w3})
 	if logs := takeLogs(); !strings.Contains(logs, "handler-sni.invalid") || !strings.Contains(logs, "handler-cert.invalid") {
 		t.Fatalf("ordinary handler log lost TLS names:\n%s", logs)
+	}
+}
+
+// repliedProxy delivers the reply it was given and then fails.
+type repliedProxy struct{ err error }
+
+func (p repliedProxy) Process(_ context.Context, link *transport.Link, _ internet.Dialer) error {
+	if err := link.Writer.WriteMultiBuffer(buf.MergeBytes(nil, []byte("reply"))); err != nil {
+		return err
+	}
+	return p.err
+}
+
+// An outbound that fails leaves what it delivered to be read, and then the error: a server that answers and
+// closes with the upload unread resets the connection at once, and its answer was lost whenever the app's
+// side had not read it by then. A connection that was cut keeps nothing.
+func TestAFailedOutboundLeavesItsReplyToBeRead(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		err        error
+		cut        bool
+	}{
+		{name: "reset", err: syscall.ECONNRESET, want: "reply"},
+		{name: "closed below", err: io.ErrClosedPipe, want: "reply"},
+		{name: "reset by a cut", err: syscall.ECONNRESET, cut: true},
+		{name: "closed by a cut", err: io.ErrClosedPipe, cut: true},
+	} {
+		for _, through := range []string{"the pipe", "a counter", "a replaced UDP target"} {
+			ob := &session.Outbound{Target: net.TCPDestination(net.LocalHostIP, 80)}
+			if through == "a replaced UDP target" {
+				ob = &session.Outbound{OriginalTarget: net.UDPDestination(net.ParseAddress("198.18.0.1"), 443), Target: net.UDPDestination(net.LocalHostIP, 443)}
+			}
+			ctx, cancel := context.WithCancel(session.ContextWithOutbounds(context.Background(), []*session.Outbound{ob}))
+			if tc.cut {
+				cancel()
+			}
+			uplink, _ := pipe.New()
+			reply, w := pipe.New()
+			var writer buf.Writer = w
+			if through == "a counter" {
+				writer = &dispatcher.SizeStatWriter{Counter: new(statistics.Counter), Writer: w}
+			}
+			(&Handler{proxy: repliedProxy{errors.New("connection ends").Base(tc.err)}}).Dispatch(ctx, &transport.Link{Reader: uplink, Writer: writer})
+			cancel()
+			got, err := reply.ReadMultiBufferTimeout(5 * time.Second)
+			if got.String() != tc.want || (err == nil) != (tc.want != "") {
+				t.Errorf("%s, through %s: read %q, %v; want %q", tc.name, through, got, err, tc.want)
+			}
+			if _, err := reply.ReadMultiBufferTimeout(5 * time.Second); err != io.ErrClosedPipe {
+				t.Errorf("%s, through %s: the reply ended with %v; want %v", tc.name, through, err, io.ErrClosedPipe)
+			}
+		}
 	}
 }

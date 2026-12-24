@@ -1898,6 +1898,21 @@ fn submit_in_thread(
     })
 }
 
+/// Waits until a submit sleeps for lack of room. On a busy machine its thread can start late. It holds the
+/// lock from the count until it sleeps, so a count seen under the lock is that of a sleeping submit.
+fn wait_for_waiting_submit(room: &InputRoom) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let guard = room.lock.lock().unwrap();
+        if room.waiting.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        drop(guard);
+        assert!(Instant::now() < deadline, "no submit waits for room");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 // A full input queue dropped the packet, so a burst of uploads or new connections cost the client a
 // retransmission (one second for a connection request); the submit now waits for the stack to take one.
 #[test]
@@ -1906,7 +1921,7 @@ fn a_full_input_queue_waits_for_room_instead_of_dropping() {
     let room = Arc::new(InputRoom::default());
     let output = Arc::new(Mutex::new(FrameAssembler::new(1280, 1)));
     let mut device = PacketDevice::new(receiver, room.clone(), output, Arc::default());
-    let bridge = held_bridge(input, room, Duration::from_secs(10));
+    let bridge = held_bridge(input, room.clone(), Duration::from_secs(10));
     let bytes = packet(6, 8);
     unsafe {
         assert_eq!(
@@ -1915,7 +1930,9 @@ fn a_full_input_queue_waits_for_room_instead_of_dropping() {
         );
     }
     let waiting = submit_in_thread(bridge, bytes.clone());
+    wait_for_waiting_submit(&room);
     thread::sleep(Duration::from_millis(50));
+    assert!(!waiting.is_finished(), "the submit did not wait for room");
     let mut storage = [0; 64];
     let mut buffer = ReadBuf::new(&mut storage);
     let mut context = Context::from_waker(Waker::noop());
@@ -1930,10 +1947,7 @@ fn a_full_input_queue_waits_for_room_instead_of_dropping() {
         ElarniPacketStatus::Ok,
         "the full queue dropped the packet"
     );
-    assert!(
-        waited >= Duration::from_millis(40) && waited < Duration::from_secs(5),
-        "waited {waited:?}"
-    );
+    assert!(waited < Duration::from_secs(5), "waited {waited:?}");
     let mut counters = ElarniPacketCounters::default();
     unsafe {
         elarni_packet_bridge_counters(bridge, &mut counters);
@@ -1945,7 +1959,8 @@ fn a_full_input_queue_waits_for_room_instead_of_dropping() {
 #[test]
 fn stop_ends_a_submit_waiting_for_room() {
     let (input, _receiver) = mpsc::channel(1);
-    let bridge = held_bridge(input, Arc::default(), Duration::from_secs(10));
+    let room = Arc::new(InputRoom::default());
+    let bridge = held_bridge(input, room.clone(), Duration::from_secs(10));
     let bytes = packet(6, 8);
     unsafe {
         assert_eq!(
@@ -1954,7 +1969,7 @@ fn stop_ends_a_submit_waiting_for_room() {
         );
     }
     let waiting = submit_in_thread(bridge, bytes);
-    thread::sleep(Duration::from_millis(50));
+    wait_for_waiting_submit(&room);
     unsafe {
         assert_eq!(elarni_packet_bridge_stop(bridge), ElarniPacketStatus::Ok);
     }

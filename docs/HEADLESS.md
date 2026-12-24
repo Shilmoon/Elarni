@@ -16,8 +16,9 @@ elarni-cli disconnect
 ```
 
 Without the app, `elarni-cli daemon` runs it without a window; stop it with
-`elarni-cli shutdown` or Ctrl+C. On macOS and Windows, `--app <path>` picks the
-app bundle. A Linux daemon needs no desktop session; see
+`elarni-cli shutdown` or Ctrl+C. It also stops when its terminal closes, on Linux and
+macOS also with its SSH session, unless it was started there with `nohup`. On macOS and Windows,
+`--app <path>` picks the app bundle. A Linux daemon needs no desktop session; see
 [linux/HEADLESS.md](../linux/HEADLESS.md) for its keyring and boot service.
 Linux and Windows daemons reconnect on the next start unless you ran `disconnect`.
 They write what the window would show to stderr, one line each: `notice: <code>`
@@ -187,7 +188,7 @@ your user. Nothing listens on the network.
 | `renameSubscription` | `id`, `name` (null restores its automatic name) |
 | `deleteSubscription` | `id`, optional `expectedRevision`, `policyResolution` / `approvedImpact` |
 | `updateSubscriptionFetchOptions` | `id`, `options` containing `fallbackHosts`, and optional `connectAddress`, `httpHost`, `fragmentLength`, `fragmentInterval` |
-| `updateTunnelSettings` | Full settings object from `tunnelSettings`; use the `settings` shortcut for partial updates. |
+| `updateTunnelSettings` | The fields of `tunnelSettings` to change; the others keep their saved values. The `settings` shortcut does the same. |
 | `updateInboundCredentials` | `username`, `password` |
 | `importRouting` | `content` (routing text) |
 | `createRoutingProfile` | `content` (a routing profile); always adds one more local profile, under a free name when another has its name, and assigns none. Returns the routing snapshot with `createdId`. |

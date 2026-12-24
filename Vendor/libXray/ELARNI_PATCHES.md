@@ -98,9 +98,12 @@ and a path that ends with `/` for the whole folder.
   exactly or are refused, and the bounded VLESS form of an XDNS server converts to a profile and
   back. Test: `share/link_finalmask_test.go`, `share/xdns_link_test.go`.
 - `share/validate_outbound.go`: servers and rules that provider JSON leaves null make a profile
-  invalid instead of crashing Xray's builders. A VLESS or Trojan server without encryption at a
-  public address, which Xray refuses, has an error of its own (`ErrUnencryptedServer`) so the app
-  can name the cause. Test: `cmd/elarni-core/main_test.go`, `invoke_test.go`.
+  invalid before Xray's builders read them (`hasNullEntry`): Go cannot always recover from a nil
+  dereference on Windows (golang/go#81238), so the recover is only the last resort. Test:
+  `share/client_compatibility_test.go`, `share/fuzz_test.go`. A VLESS or Trojan server without
+  encryption at a public address, which Xray refuses, has an error of its own
+  (`ErrUnencryptedServer`) so the app can name the cause. Test: `cmd/elarni-core/main_test.go`,
+  `invoke_test.go`.
 - `share/compose_server.go`: New server composes the share link of one server typed field by field,
   so it is stored and edited like an imported one. Advanced text is accepted only when importing it
   adds exactly one server with no subscription, routing directive or skipped line. The request is
@@ -528,6 +531,7 @@ or owns a tunnel through a privileged copy of itself.
   administrators and SYSTEM may change its folder. Test: `cmd/elarni-core/helper_windows_test.go`.
 - `cmd/elarni-core/{vpn_windows,helper_windows}.go`: `--uninstall-helper`, which the MSI runs on
   uninstall, stops running helper copies, clears a stale DNS guard and deletes the helper folder.
+  Copies and apps started through a short 8.3 path are found by their long one.
   Test: `cmd/elarni-core/helper_windows_test.go`.
 - `cmd/elarni-core/vpn_windows.go`: the elevated process that owns the tunnel checks each request
   again. The adapter's name and GUID are fixed for each Windows session: Windows keeps a network
@@ -538,6 +542,11 @@ or owns a tunnel through a privileged copy of itself.
 - `cmd/elarni-core/{dns_guard,dns_windows}.go`: WFP filters stop DNS and the protected routes from
   leaving outside the tunnel, with exemptions for loopback resolvers, the helper itself and other
   VPNs' resolvers. The filters follow the current routes. An unelevated `staleVPNGuard` check lets a
+  connect or the app's start clear the guard of a crashed helper. The permits for the core and its
+  ShadowQUIC client hold their long paths, by which WFP knows a program however it was started. Test:
+  VPNs' resolvers. The same holds for the encrypted DNS of Windows' DNS Client service, matched by its
+  service SID and let out only while System DNS asks it (`tunnelDNSGuard`, `system_dns_windows.go`).
+  The filters follow the current routes. An unelevated `staleVPNGuard` check lets a
   connect or the app's start clear the guard of a crashed helper. Test:
   `cmd/elarni-core/{dns_guard,dns_windows}_test.go`.
 - `cmd/elarni-core/vpn_windows.go`: the guard is installed from `tun.SetBeforeStart`, before
@@ -576,6 +585,14 @@ or owns a tunnel through a privileged copy of itself.
   capture, the DNS redirect, the guard, and the replies of connections that arrived from outside.
   Without IPv6 on the server IPv6 is rejected instead of leaking. Test:
   `cmd/elarni-core/network_linux_test.go`.
+- `cmd/elarni-core/{network_linux,vpn_linux,firewall_keeper}.go`: tables of the `arp`, `ip` and `ip6`
+  families keep the computer from answering other interfaces for the tunnel's addresses, from before
+  the core has them until they are gone; the firewall keeper puts them back when they alone are
+  removed. No sysctl changes. Test: `cmd/elarni-core/{hidden_address_linux,firewall_keeper}_test.go`.
+- `cmd/elarni-core/network_linux.go`: the lookups the DNS redirect leaves alone for who sends them have
+  a conntrack zone of their own, so a source port does not bring its last lookup's path along. When
+  nft refuses the zone, the firewall goes in without it and the log says so. Test:
+  `cmd/elarni-core/dns_zone_linux_test.go`.
 - `cmd/elarni-core/{network_linux,vpn_linux,opened}.go`: with a per-app gate and a kernel that lets
   the core reset another program's TCP connection, the tunnel keeps the TCP connections the host
   opened before its firewall on their network (the `older` and `older_in` chains, conntrack tag
@@ -605,16 +622,28 @@ or owns a tunnel through a privileged copy of itself.
   operating system's resolver. Test: `cmd/elarni-core/linux_resolver_test.go`.
 - `cmd/elarni-core/vpn_linux.go`: a root supervisor starts a worker for each tunnel, so the kill
   switch can stay in place between two tunnels or after a lost one. Before a worker ends because the
-  core no longer runs, it sends the core's pending log lines. Test:
-  `cmd/elarni-core/supervisor_linux_test.go`.
+  core no longer runs, it sends the core's pending log lines. Both take SIGPIPE, so a write to an app
+  that is gone fails and the cleanup still runs. A failed write ends the supervisor as the end of its
+  input does, after it has read a quit's stop that was on its way. Test:
+  `cmd/elarni-core/{supervisor,supervisor_gone}_linux_test.go`.
+- `cmd/elarni-core/{main,vpn_linux}.go`: the core and its Linux helpers take the Ctrl+C and the
+  hang-up of a daemon's terminal and end with their input, so the daemon's stop can still lift the kill
+  switch. While they own a tunnel they take SIGTERM as well, which a service manager and a logout send to
+  all of them at once, and end by themselves only when no stop came for 20 s. Test:
+  `cmd/elarni-core/{main,supervisor_gone_linux}_test.go`, `scripts/check-linux-vpn --case service-stop`,
+  `scripts/check-linux-elevation`.
+- `cmd/elarni-core/vpn_windows.go`: at a logoff Windows ends the core and its helper after the app, whose
+  stop needs them.
 - `cmd/elarni-core/helper_linux.go`: `pkexec` starts only a core that root alone can replace: an
   installed package, or the protected copy of this build with its pinned ShadowQUIC client. Test:
   `cmd/elarni-core/helper_linux_test.go`.
 - `cmd/elarni-core/service_linux.go`: a systemd socket service starts the supervisor without a
   prompt for the accounts an administrator listed. Test: `cmd/elarni-core/service_linux_test.go`.
 - `cmd/elarni-core/{probe_linux,probe_deadlines}.go`: a root service runs the probes that must
-  bypass the tunnel, with limits on their number and memory. Its deadlines grow with the samples of
-  a probe. Test: `cmd/elarni-core/{probe_linux,probe_deadlines}_test.go`.
+  bypass the tunnel, with limits on their number and memory. It serves only the cores of the app that
+  started the supervisor, known by their parent process, its start time and their program; any other
+  program is denied and probes by itself. Its deadlines grow with the samples of a probe. Test:
+  `cmd/elarni-core/{probe_linux,probe_caller_linux,probe_deadlines}_test.go`.
 - `cmd/elarni-core/platform_linux.go`: the encrypted catalog on Linux, recording directories and the
   lookup of system tools in fixed root-owned places, never through PATH. Test:
   `cmd/elarni-core/platform_linux_test.go`.

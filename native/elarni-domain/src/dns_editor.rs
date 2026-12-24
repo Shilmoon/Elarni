@@ -3,7 +3,7 @@
 //! validates/composes edited drafts back into canonical DNS field patches without touching
 //! unrelated profile keys.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -11,12 +11,12 @@ use serde_json::{Map, Value, json};
 
 use crate::compiler::{
     CUSTOM_DNS_FIELDS, doh_url_host, invalid_regexp, is_geodata_site, unreadable_geodata,
-    valid_ip_target, valid_static_host_key,
+    valid_doh_dns_server, valid_ip_target, valid_static_host_key,
 };
-use crate::dns_names::{has_rule_prefix, parse_dns_name};
+use crate::dns_names::{has_rule_prefix, parse_dns_name, usable_hosts};
 use crate::routing::{
     DNS_LOOKUPS_VERSION, DnsType, MAX_DNS_HOSTS, MAX_DNS_LOOKUPS, MAX_ROUTING_TARGETS,
-    MAX_SYSTEM_DNS_NAMES, dns_site, host_key, validate_dns,
+    MAX_SYSTEM_DNS_NAMES, dns_site, fixed_name, host_key, validate_dns,
 };
 
 const LEGACY_ALIASES: [&str; 4] = ["DomesticDNSIp", "DomesticDns", "RemoteDNSIp", "RemoteDns"];
@@ -433,8 +433,7 @@ fn check_resolvers(rows: &[DraftRow], ids: &[String], custom: bool, out: &mut Ve
             }
             Some("DoU") => {}
             Some("DoH") => {
-                let frag = url::Url::parse(&r.url).is_ok_and(|u| u.fragment().is_some());
-                if !ok(DnsType::DoH, &r.url, "") || frag {
+                if valid_doh_dns_server(&r.url).is_none() {
                     add("invalidResolverUrl", Some(i), Some(&r.url));
                 }
                 if !ok(DnsType::DoH, "https://example.invalid/", &r.ip) {
@@ -482,8 +481,7 @@ fn check_bootstrap_conflicts(
             if let Some(addr) = v.as_str().map(str::trim)
                 && addr.parse::<IpAddr>().is_ok()
             {
-                seen.entry(host_key(k).to_ascii_lowercase())
-                    .or_insert_with(|| addr.to_owned());
+                seen.entry(fixed_name(k)).or_insert_with(|| addr.to_owned());
             }
         }
     }
@@ -500,13 +498,14 @@ fn check_bootstrap_conflicts(
         let Some(host) = doh_url_host(&url) else {
             continue;
         };
-        match seen.get(host) {
+        let name = fixed_name(host);
+        match seen.get(&name) {
             Some(existing) if existing != &r.ip => {
                 push(out, "conflictingBootstrapHost", Some(i), Some(host));
             }
             Some(_) => {}
             None => {
-                seen.insert(host.to_owned(), r.ip.clone());
+                seen.insert(name, r.ip.clone());
             }
         }
     }
@@ -554,10 +553,23 @@ fn check_hosts(
     if hs.len() > MAX_DNS_HOSTS {
         push(out, "tooManyHosts", None, None);
     }
-    let (mut seen, mut map) = (HashSet::new(), Map::new());
+    // What the profile already held is taken as the profile's reader takes it; only a new name is checked in full.
+    let (mut saved, mut rows) = (BTreeMap::new(), Vec::new());
     for (i, e) in hs.iter().enumerate() {
         let (h, addr) = (e.host.trim(), e.address.trim());
-        if let Some(k) = host_canonical(h, imp.contains(h), custom) {
+        if imp.contains(h) && !saved.contains_key(h) {
+            saved.insert(h.to_owned(), (i, addr));
+        } else {
+            rows.push((i, h.to_owned(), addr, false));
+        }
+    }
+    let saved = usable_hosts(saved).into_iter();
+    rows.extend(saved.map(|(h, (i, addr))| (i, h, addr, true)));
+    rows.sort_unstable_by_key(|row| row.0);
+    let (mut seen, mut map) = (HashSet::new(), Map::new());
+    for (i, h, addr, imported) in &rows {
+        let (i, h) = (*i, h.as_str());
+        if let Some(k) = host_canonical(h, *imported, custom) {
             if !seen.insert(k) {
                 push(out, "duplicateHostName", Some(i), Some(h));
             }

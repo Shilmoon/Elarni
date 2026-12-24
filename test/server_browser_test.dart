@@ -1333,6 +1333,24 @@ void main() {
         );
         const edit = '{"outbounds": [{"protocol": "trojan"}]}';
         await tester.enterText(field, edit);
+        final secrets = <Object?>[];
+        final messenger = tester.binding.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
+          call,
+        ) async {
+          if (call.method != 'copySecret') return null;
+          secrets.add((call.arguments as Map)['text']);
+          return true;
+        });
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(
+            DesktopIntegration.channel,
+            null,
+          ),
+        );
+        await tester.tap(find.text('Copy'));
+        await tester.pumpAndSettle();
+        expect(secrets, [edit]);
         control.nodeConfigError = PlatformException(code: 'invalid_profile');
         await tester.tap(find.text('Validate and save'));
         await tester.pumpAndSettle();

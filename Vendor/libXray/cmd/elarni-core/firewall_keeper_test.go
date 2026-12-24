@@ -137,7 +137,7 @@ func TestFirewallKeeperPausedPutsNothingBack(t *testing.T) {
 
 func TestFirewallKeeperChecksOnChangesAndRecheck(t *testing.T) {
 	var count uint64
-	up, bump, state, checks, restores := true, false, firewallWhole, 0, 0
+	up, bump, state, checks, restores, wholes := true, false, firewallWhole, 0, 0, 0
 	keeper := firewallKeeper{
 		changes: func() (uint64, bool) { return count, up },
 		check: func() firewallState {
@@ -148,6 +148,7 @@ func TestFirewallKeeperChecksOnChangesAndRecheck(t *testing.T) {
 			return state
 		},
 		restore: func() error { restores++; state = firewallWhole; return nil },
+		whole:   func() { wholes++ },
 	}
 	now := time.Unix(1_800_000_000, 0)
 	step := func(wantChecks, wantRestores int, label string) {
@@ -174,6 +175,10 @@ func TestFirewallKeeperChecksOnChangesAndRecheck(t *testing.T) {
 	up = false
 	step(8, 1, "watch down 1")
 	step(9, 1, "watch down 2")
+	// All but the check that found nothing and the one that learned nothing.
+	if wholes != 7 {
+		t.Fatalf("%d looks after a whole firewall, want 7", wholes)
+	}
 }
 
 func TestFirewallKeeperRecheckAllowsTickJitter(t *testing.T) {

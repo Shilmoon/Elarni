@@ -2186,3 +2186,18 @@ func TestF5FixedExitIgnoresUnrelatedIPRuleAndSharesIncarnationGeneration(t *test
 		t.Fatalf("fixed.test leaked dials to exit-default: %d", dohDisp.dialCount("exit-default"))
 	}
 }
+
+func TestRuleMatchesQueryTypeRanges(t *testing.T) {
+	rules, err := buildRules(&Config{Rule: []*DNSRuleConfig{{
+		QType:       []int32{1},
+		QTypeRanges: &net.PortList{Range: []*net.PortRange{{From: 5, To: 6}, {From: 64, To: 65535}}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for qType, want := range map[uint16]bool{0: false, 1: true, 2: false, 5: true, 6: true, 7: false, 63: false, 64: true, 65535: true} {
+		if got := rules[0].Apply(qType, "a.example."); got != want {
+			t.Errorf("type %d matches: %v", qType, got)
+		}
+	}
+}

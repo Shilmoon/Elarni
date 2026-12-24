@@ -71,8 +71,7 @@ impl UdpSocketFactory {
             let try_create_dual_stack = || {
                 let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
                 socket.set_only_v6(false)?;
-                let bind_addr: SocketAddr = "[::]:0".parse().unwrap();
-                socket.bind(&bind_addr.into())?;
+                bind_any_port_of_both_families(&socket)?;
                 Ok(socket) as Result<Socket, io::Error>
             };
             if self.try_dual_stack
@@ -166,6 +165,23 @@ impl UdpSocketFactory {
         }
         Ok(())
     }
+}
+
+/// Binds a UDP socket of both families to a port of the system's choice.
+///
+/// Elarni: an Apple system picks that port without a look at the IPv4 sockets. On a port that one of
+/// them holds, in any process, IPv4 answers go there and this socket hears nothing. So an IPv4 socket
+/// picks the port, which avoids both, and holds it until this one has it.
+fn bind_any_port_of_both_families(socket: &Socket) -> io::Result<()> {
+    let any = |port| SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into();
+    #[cfg(target_vendor = "apple")]
+    if let Ok(holder) = std::net::UdpSocket::bind("0.0.0.0:0")
+        && let Ok(held) = holder.local_addr()
+        && socket.bind(&any(held.port())).is_ok()
+    {
+        return Ok(());
+    }
+    socket.bind(&any(0))
 }
 
 /// A UDP socket for one address family, bound to its unspecified address.

@@ -168,6 +168,7 @@ func (proxy *ClashProxy) UnmarshalYAML(node *yaml.Node) error {
 	if err := node.Decode((*plain)(proxy)); err != nil {
 		return err
 	}
+	proxy.Network = strings.ToLower(proxy.Network)
 	if proxy.Type == "shadowquic" {
 		return proxy.decodeShadowQUIC(node)
 	}

@@ -52,6 +52,9 @@ func buildRules(config *Config) ([]*DNSRule, error) {
 		for _, t := range r.QType {
 			rule.qTypes = append(rule.qTypes, uint16(t))
 		}
+		if r.QTypeRanges != nil {
+			rule.qRanges = net.PortListFromProto(r.QTypeRanges)
+		}
 		if len(r.Domain) > 0 {
 			m, err := geodata.DomainReg.BuildDomainMatcher(r.Domain)
 			if err != nil {

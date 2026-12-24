@@ -15,6 +15,7 @@ import threading
 import zipfile
 
 from check_report import record_check
+from windows_ports import lasting_port
 
 ROOT = Path(__file__).resolve().parents[1]
 record_check(ROOT)
@@ -86,12 +87,6 @@ class Core:
         self.close()
 
 
-def free_port():
-    with socket.socket() as listener:
-        listener.bind(('127.0.0.1', 0))
-        return listener.getsockname()[1]
-
-
 def recv_exact(conn, count):
     result = b''
     while len(result) < count:
@@ -136,7 +131,8 @@ class Target(http.server.BaseHTTPRequestHandler):
         pass
 
 
-with tempfile.TemporaryDirectory(prefix='elarni diagnostics ') as temporary:
+# A virus scanner may still hold a file for a moment; one that stays behind in Temp must not fail the check.
+with tempfile.TemporaryDirectory(prefix='elarni diagnostics ', ignore_cleanup_errors=True) as temporary:
     root = Path(temporary)
     core = root / 'elarni-core.exe'
     shutil.copy2(args.core, core)
@@ -144,7 +140,7 @@ with tempfile.TemporaryDirectory(prefix='elarni diagnostics ') as temporary:
     env = dict(os.environ, ELARNI_DIAGNOSTICS_DIR=str(root / 'logs'))
     target = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Target)
     threading.Thread(target=target.serve_forever, daemon=True).start()
-    port = free_port()
+    port = lasting_port()
     config = {'log': {'loglevel': 'none'}, 'inbounds': [
         {'tag': 'elarni-socks', 'listen': '127.0.0.1', 'port': port,
          'protocol': 'socks', 'settings': {'auth': 'noauth', 'udp': True}}],

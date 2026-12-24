@@ -24,6 +24,36 @@ namespace {
 const UINT kTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 constexpr UINT kTrayMessage = WM_APP + 17;
 constexpr UINT_PTR kTrayBusyTimer = 1;
+constexpr UINT kEndMessage = WM_APP + 18;
+// Windows waits 5 s for a program at a logoff or shutdown before it asks the user what to do with it.
+constexpr ULONGLONG kEndTime = 4500;
+
+HWND g_console_window = nullptr;
+
+BOOL WINAPI OnConsoleEvent(DWORD event) {
+  if (event != CTRL_BREAK_EVENT && event != CTRL_CLOSE_EVENT) return FALSE;
+  PostMessageW(g_console_window, kEndMessage, 0, 0);
+  // A closed console ends the process as soon as this returns, or after 5 s. Dart exits before that.
+  if (event == CTRL_CLOSE_EVENT) Sleep(INFINITE);
+  return TRUE;
+}
+
+// Handles this thread's messages, which Dart runs on, until Dart exits the process or the time is up.
+void WaitForExit() {
+  const auto end = GetTickCount64() + kEndTime;
+  for (auto now = GetTickCount64(); now < end; now = GetTickCount64()) {
+    MsgWaitForMultipleObjects(0, nullptr, FALSE, static_cast<DWORD>(end - now), QS_ALLINPUT);
+    MSG message;
+    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+      if (message.message == WM_QUIT) {
+        PostQuitMessage(static_cast<int>(message.wParam));
+        return;
+      }
+      TranslateMessage(&message);
+      DispatchMessageW(&message);
+    }
+  }
+}
 // The tray icon for a look Dart chose, 0 for an unknown one; busy starts on the off icon.
 int TrayIcon(const std::string& look) {
   return look == "on" ? IDI_APP_ICON : look == "off" || look == "busy" ? IDI_TRAY_OFF
@@ -71,7 +101,7 @@ std::wstring AppPath() {
   const DWORD size = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
   if (size == 0 || size >= path.size()) return {};
   path.resize(size);
-  return path;
+  return LongPath(path);
 }
 
 bool RegistryText(const std::wstring& path, const wchar_t* name, const std::wstring& value) {
@@ -81,6 +111,38 @@ bool RegistryText(const std::wstring& path, const wchar_t* name, const std::wstr
       static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
   RegCloseKey(key);
   return status == ERROR_SUCCESS;
+}
+
+// Copies a secret for the user to paste. By the three registered formats Windows leaves it out of the
+// clipboard history and the cloud clipboard.
+bool CopySecret(HWND window, const std::wstring& text) {
+  bool opened = OpenClipboard(window) != 0;
+  // Another program may hold the clipboard for a moment; an ordinary copy would then lack the marks.
+  for (int attempt = 0; attempt < 9 && !opened; ++attempt) {
+    Sleep(10);
+    opened = OpenClipboard(window) != 0;
+  }
+  if (!opened) return false;
+  const auto put = [](UINT format, const void* data, size_t size) {
+    HGLOBAL memory = format ? GlobalAlloc(GMEM_MOVEABLE, size) : nullptr;
+    void* target = memory ? GlobalLock(memory) : nullptr;
+    if (target) {
+      memcpy(target, data, size);
+      GlobalUnlock(memory);
+      // The clipboard owns the memory it took.
+      if (SetClipboardData(format, memory)) return true;
+    }
+    if (memory) GlobalFree(memory);
+    return false;
+  };
+  const DWORD no = 0;
+  const bool copied = EmptyClipboard() &&
+      put(RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"), &no, sizeof(no)) &&
+      put(RegisterClipboardFormatW(L"CanIncludeInClipboardHistory"), &no, sizeof(no)) &&
+      put(RegisterClipboardFormatW(L"CanUploadToCloudClipboard"), &no, sizeof(no)) &&
+      put(CF_UNICODETEXT, text.c_str(), (text.size() + 1) * sizeof(wchar_t));
+  CloseClipboard();
+  return copied;
 }
 
 constexpr const wchar_t* kSchemes[] = {L"elarni", L"happ", L"incy", L"vless", L"vmess", L"trojan", L"ss", L"socks", L"socks5", L"hy2", L"hysteria2", L"tuic", L"sq", L"shadowquic", L"vpn", L"wireguard"};
@@ -313,6 +375,14 @@ bool FlutterWindow::OnCreate() {
         }
         result->Success(); return;
       }
+      if (call.method_name() == "copySecret") {
+        const auto entry = args->find(EncodableValue("text"));
+        const auto* text = entry == args->end() ? nullptr : std::get_if<std::string>(&entry->second);
+        if (!text || !CopySecret(GetHandle(), std::wstring(winrt::to_hstring(*text)))) {
+          result->Error("copy_failed", "The text could not be copied."); return;
+        }
+        result->Success(EncodableValue(true)); return;
+      }
       if (call.method_name() == "showExpiryReminder") {
         const auto entry = args->find(EncodableValue("count"));
         const auto* count = entry == args->end() ? nullptr : std::get_if<int32_t>(&entry->second);
@@ -386,6 +456,9 @@ bool FlutterWindow::OnCreate() {
   wcscpy_s(tray_.szTip, L"Elarni");
   AddTray();
 
+  session_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+      flutter_controller_->engine()->messenger(), "com.elarni/session",
+      &flutter::StandardMethodCodec::GetInstance());
   platform_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       flutter_controller_->engine()->messenger(), "com.elarni/windows",
       &flutter::StandardMethodCodec::GetInstance());
@@ -568,6 +641,7 @@ void FlutterWindow::OnDestroy() {
   if (tray_added_) Shell_NotifyIconW(NIM_DELETE, &tray_);
   tray_added_ = false;
   desktop_channel_ = nullptr;
+  session_channel_ = nullptr;
   platform_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -587,6 +661,11 @@ void ShowAppWindow(HWND window) {
   ShowWindow(window, SW_SHOW);
   if (IsIconic(window)) ShowWindow(window, SW_RESTORE);
   SetForegroundWindow(window);
+}
+
+void EndWithConsole(HWND window) {
+  g_console_window = window;
+  SetConsoleCtrlHandler(OnConsoleEvent, TRUE);
 }
 
 LRESULT
@@ -631,6 +710,16 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case kEndMessage:
+      if (session_channel_) session_channel_->InvokeMethod("end", nullptr);
+      return 0;
+    case WM_ENDSESSION:
+      // The user logs off or shuts down; Windows ends the process once this returns.
+      if (wparam && session_channel_) {
+        session_channel_->InvokeMethod("end", nullptr);
+        WaitForExit();
+      }
+      return 0;
     case WM_POWERBROADCAST:
       if (platform_channel_ && (wparam == PBT_APMSUSPEND || wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND)) {
         platform_channel_->InvokeMethod("sleepChanged", std::make_unique<flutter::EncodableValue>(wparam == PBT_APMSUSPEND));

@@ -90,10 +90,7 @@ Future<void> main(List<String> arguments) async {
           },
         );
         final signals = [
-          for (final signal in [
-            ProcessSignal.sigint,
-            if (!Platform.isWindows) ProcessSignal.sigterm,
-          ])
+          for (final signal in daemonSignals())
             signal.watch().listen((_) async {
               // Windows Process.kill is TerminateProcess; ask the owner to clean up.
               try {
@@ -329,11 +326,7 @@ Future<void> main(List<String> arguments) async {
     );
     exitCode = 1;
   } finally {
-    // The core, catalog lease and keyring are gone, after a stop or a failure;
-    // a reply timer left by an interrupted request must not hold the service for minutes.
-    if (daemon) {
-      await stderr.flush();
-      exit(exitCode);
-    }
+    // The core, catalog lease and keyring are gone, after a stop or a failure.
+    if (daemon) await exitHeadless(exitCode);
   }
 }

@@ -732,8 +732,13 @@ func (m *ProcessNameMatcher) Apply(ctx routing.Context) (matched bool) {
 		dstPort = uint16(lookupContext.GetTargetPort())
 	}
 
-	find := func() (int, string, string, error) {
-		pid, name, path, err := lookupProcess(network, srcIP, srcPort, dstIP, dstPort)
+	original, inSession := lookupContext.(*routingsession.Context)
+	find := func() (pid int, name, path string, err error) {
+		if inSession && original.Inbound != nil && original.Inbound.Owner != nil {
+			pid, name, path, err = original.Inbound.Owner.Find() // asked as the flow arrived
+		} else {
+			pid, name, path, err = lookupProcess(network, srcIP, srcPort, dstIP, dstPort)
+		}
 		if err != nil && err != net.ErrNotLocal {
 			// Elarni: once per connection rather than per process rule, and at info: the connection is still routed by the other rules.
 			errors.LogInfo(context.Background(), "Unable to find the process of ", network, " ", srcIP, ":", srcPort, ": ", err)
@@ -743,7 +748,7 @@ func (m *ProcessNameMatcher) Apply(ctx routing.Context) (matched bool) {
 	var pid int
 	var name, absPath string
 	var err error
-	if original, ok := lookupContext.(*routingsession.Context); ok {
+	if inSession {
 		pid, name, absPath, err = original.LookupProcess(find)
 	} else {
 		pid, name, absPath, err = find()

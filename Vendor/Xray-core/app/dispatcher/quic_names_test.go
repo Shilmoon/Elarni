@@ -105,3 +105,20 @@ func TestAResumedQUICFlowKeepsItsName(t *testing.T) {
 		t.Errorf("%d names kept, limit %d", len(d.quic.names), quicNameLimit)
 	}
 }
+
+// A full table gives up the connection that was quiet the longest, not one that is being refused right now.
+func TestAFullTableOfQUICNamesForgetsTheQuietest(t *testing.T) {
+	q := quicNames{names: make(map[quicNameKey]quicName)}
+	site := net.UDPDestination(net.ParseAddress("203.0.113.10"), 443)
+	source := func(i int) net.Destination {
+		return net.UDPDestination(net.ParseAddress("172.19.0.1"), net.Port(i+1))
+	}
+	for i := range quicNameLimit {
+		q.names[quicNameKey{source(i), site}] = quicName{"video.test", time.Now().Add(time.Duration(i+1) * time.Second)}
+	}
+	q.recall(source(0), site)
+	q.remember(source(quicNameLimit), site, "video.test")
+	if _, kept := q.names[quicNameKey{source(1), site}]; kept || len(q.names) != quicNameLimit {
+		t.Errorf("the quietest connection is kept: %v, %d names", kept, len(q.names))
+	}
+}

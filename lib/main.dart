@@ -82,6 +82,16 @@ Future<void> main(List<String> arguments) async {
           return null;
         },
       );
+  // How the daemon and the window end. Once: a quit, of the window or for an
+  // update, closes first, then the window's dispose follows.
+  Future<void>? closing;
+  Future<void> close({bool keepBlock = false}) => closing ??= () async {
+    try {
+      await (await control)?.close();
+    } finally {
+      await desktop?.dispose(keepBlock: keepBlock);
+    }
+  }();
   if (headless) {
     final server = await control;
     try {
@@ -107,32 +117,23 @@ Future<void> main(List<String> arguments) async {
     } on Object {
       if (server != null) stderr.writeln('Elarni local control unavailable.');
       try {
-        await server?.close();
+        await close();
       } finally {
-        await desktop?.dispose();
         exit(1);
       }
     }
-    final signals = [
-      for (final signal in [
-        ProcessSignal.sigint,
-        if (!Platform.isWindows) ProcessSignal.sigterm,
-      ])
-        signal.watch().listen((_) {
-          if (!done.isCompleted) done.complete();
-        }),
-    ];
+    quitOnSignal(endSignals(), () async {
+      if (!done.isCompleted) done.complete();
+    });
     stderr.writeln('Elarni headless control ready.');
     await done.future;
     try {
-      await server.close();
+      await close();
     } on Object {
-      // A leftover endpoint file must not keep the VPN up.
+      // A leftover endpoint file must not keep the daemon running.
       exitCode = 1;
     }
-    if (desktop != null) {
-      await desktop.dispose();
-    } else {
+    if (desktop == null) {
       try {
         await const MethodChannel(
           'com.elarni/tunnel',
@@ -142,22 +143,12 @@ Future<void> main(List<String> arguments) async {
         exitCode = 1;
       }
     }
-    for (final signal in signals) {
-      await signal.cancel();
-    }
     exit(exitCode);
   }
-  // Once: a quit, of the window or for an update, closes first, then the
-  // window's dispose follows.
-  Future<void>? closing;
-  Future<void> close({bool keepBlock = false}) => closing ??= () async {
-    try {
-      await (await control)?.close();
-    } finally {
-      await desktop?.dispose(keepBlock: keepBlock);
-    }
-  }();
-  final quitGate = QuitGate(onConfirming: showWindowForQuit);
+  final quitGate = QuitGate(
+    onConfirming: showWindowForQuit,
+    onAsking: desktop?.quitAsks,
+  );
   if (desktop != null) {
     AppLifecycleListener(
       onExitRequested: () => quitDesktop(
@@ -167,6 +158,10 @@ Future<void> main(List<String> arguments) async {
         isConfirming: () => quitGate.confirming || quitGate.deciding,
       ),
     );
+    quitOnSignal(endSignals(), () async {
+      await quitDesktop(desktop.releaseSystemProxy, close);
+      exit(0);
+    });
   } else {
     // macOS releases nothing here; the window still saves its edits first.
     AppLifecycleListener(
@@ -272,6 +267,40 @@ Future<AppExitResponse> quitDesktop(
     // A core that does not answer must not keep the app from quitting.
   }
   return AppExitResponse.exit;
+}
+
+/// How the system ends the app from outside, but for the signals it was started
+/// to ignore, as with `nohup`. Windows' runner sends what Dart cannot watch: a
+/// logoff or a shutdown, and for the daemon a closed console or Ctrl+Break.
+List<Stream<Object>> endSignals() => [
+  for (final signal in daemonSignals())
+    if (Platform.isWindows || !ignoresSignal(signal)) signal.watch(),
+  if (Platform.isWindows) runnerEnd(),
+];
+
+/// The Windows runner's word to end the app.
+Stream<Object> runnerEnd() {
+  final ends = StreamController<Object>();
+  const MethodChannel(
+    'com.elarni/session',
+  ).setMethodCallHandler((call) async => ends.add(call.method));
+  return ends.stream;
+}
+
+/// Calls [quit] at the first of [signals]. It must ask nothing, as nobody may be
+/// left to answer. The later ones are taken, too, until the exit: a terminal
+/// sends its signal more than once, and none may cut the disconnect short.
+void quitOnSignal(
+  Iterable<Stream<Object>> signals,
+  Future<void> Function() quit,
+) {
+  var quitting = false;
+  for (final signal in signals)
+    signal.listen((_) {
+      if (quitting) return;
+      quitting = true;
+      unawaited(quit());
+    });
 }
 
 /// Presents the desktop window over [channel] before awaiting a quit-time

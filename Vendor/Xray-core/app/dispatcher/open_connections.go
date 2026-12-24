@@ -202,6 +202,10 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 		finishInFlight()
 	}
 	handler.Dispatch(ctx, link)
+	// A slow app may still be reading the end of a reply that the outbound is done with (proxy/tun's TCPWriter).
+	if w, ok := writer.(interface{ Drained(context.Context) }); ok {
+		w.Drained(ctx)
+	}
 	// An outbound that handed the connection on returned before its end: it is kept until both
 	// ends of its link are closed, or its inbound's context ends.
 	uplink, downlink := linkEnd(reader), linkEnd(writer)
@@ -260,7 +264,7 @@ func firstDecision(link *routing_session.Context) *routing_session.Context {
 	kept := &routing_session.Context{Pinned: link.Pinned}
 	if inbound := link.Inbound; inbound != nil {
 		kept.Inbound = &session.Inbound{Source: inbound.Source, Local: inbound.Local, Gateway: inbound.Gateway,
-			Tag: inbound.Tag, Name: inbound.Name, User: inbound.User, VlessRoute: inbound.VlessRoute}
+			Tag: inbound.Tag, Owner: inbound.Owner, Name: inbound.Name, User: inbound.User, VlessRoute: inbound.VlessRoute}
 	}
 	if ob := link.Outbound; ob != nil {
 		kept.Outbound = &session.Outbound{OriginalTarget: ob.OriginalTarget, Target: ob.Target, RouteTarget: ob.RouteTarget}

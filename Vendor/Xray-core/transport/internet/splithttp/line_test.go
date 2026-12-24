@@ -42,6 +42,8 @@ type line struct {
 	conns    []*lineConn
 	next     int
 	nextFree time.Time
+	stalled  time.Duration // how long the line stood still because the machine did not run schedule
+	carried  int64         // bytes it has sent
 }
 
 type lineConn struct {
@@ -71,6 +73,7 @@ func (l *line) schedule() {
 	for {
 		l.mu.Lock()
 		var c *lineConn
+		idle := false // nobody had anything to send
 		for c == nil {
 			for i := range l.conns {
 				candidate := l.conns[(l.next+i)%len(l.conns)]
@@ -81,15 +84,20 @@ func (l *line) schedule() {
 				}
 			}
 			if c == nil {
+				idle = true
 				l.cond.Wait()
 			}
 		}
 		data := c.pending[0]
 		c.pending = c.pending[1:]
 		c.queued -= len(data)
+		l.carried += int64(len(data))
 		now := time.Now()
 		start := l.nextFree
 		if start.Before(now) {
+			if !idle && !start.IsZero() {
+				l.stalled += now.Sub(start)
+			}
 			start = now
 		}
 		l.nextFree = start.Add(time.Duration(float64(len(data)) / l.rate * float64(time.Second)))
@@ -101,6 +109,20 @@ func (l *line) schedule() {
 			time.Sleep(wait)
 		}
 	}
+}
+
+// standstill returns how long the machine has kept the line from sending so far.
+func (l *line) standstill() time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.stalled
+}
+
+// sent returns how many bytes the line has sent so far.
+func (l *line) sent() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.carried
 }
 
 // relay accepts client connections and forwards them to target through the line.
@@ -187,7 +209,13 @@ func (l *line) serve(client, server gonet.Conn) {
 			for c.queued+n > l.backlog && !c.closed {
 				l.cond.Wait()
 			}
-			c.pending = append(c.pending, b[:n])
+			// A turn on the line is a block, not a read: on Windows small answers come one to a read,
+			// and each would wait behind a block of every other connection.
+			if last := len(c.pending) - 1; last >= 0 && len(c.pending[last])+n <= chunkBytes {
+				c.pending[last] = append(c.pending[last], b[:n]...)
+			} else {
+				c.pending = append(c.pending, b[:n])
+			}
 			c.queued += n
 			l.cond.Broadcast()
 			l.mu.Unlock()

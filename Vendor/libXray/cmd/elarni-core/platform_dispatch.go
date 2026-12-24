@@ -62,6 +62,7 @@ type desktopPlatform struct {
 	otherVPNNames        func() []string
 	otherVPNs            func() []otherVPN
 	staleVPNGuard        func() bool
+	guardOwnerEnds       func() bool
 	clearVPNGuard        func(json.RawMessage) (any, error)
 	vpnServiceStatus     func() any
 	setVPNService        func(json.RawMessage) (any, error)
@@ -144,7 +145,17 @@ func dispatchDesktopRequest(p desktopPlatform, method string, payload json.RawMe
 		if p.staleVPNGuard == nil {
 			return nil, nil, false
 		}
-		return map[string]any{"stale": p.staleVPNGuard()}, nil, true
+		reply := map[string]any{}
+		var options struct {
+			Quit bool `json:"quit"`
+		}
+		_ = json.Unmarshal(payload, &options)
+		// Asked before stale: an owner that ends in between shows as stale, not as nothing at all.
+		if options.Quit && p.guardOwnerEnds != nil {
+			reply["wait"] = p.guardOwnerEnds()
+		}
+		reply["stale"] = p.staleVPNGuard()
+		return reply, nil, true
 	case "clearVPNGuard":
 		if p.clearVPNGuard == nil {
 			return nil, nil, false

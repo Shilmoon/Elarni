@@ -35,6 +35,7 @@ type pipe struct {
 	readSignal  *signal.Notifier
 	writeSignal *signal.Notifier
 	done        *done.Instance
+	ended       *done.Instance // Elarni: done, and nothing is left to read of a failed pipe (Fail)
 	errChan     chan error
 	option      pipeOption
 	state       state
@@ -69,6 +70,9 @@ func (p *pipe) getState(forRead bool) error {
 		}
 		return io.EOF
 	case errord:
+		if forRead && !p.data.IsEmpty() { // Elarni: written before Fail
+			return nil
+		}
 		return io.ErrClosedPipe
 	default:
 		panic("impossible case")
@@ -85,6 +89,9 @@ func (p *pipe) readMultiBufferInternal() (buf.MultiBuffer, error) {
 
 	data := p.data
 	p.data = nil
+	if p.state == errord {
+		common.Must(p.ended.Close())
+	}
 	return data, nil
 }
 
@@ -183,7 +190,25 @@ func (p *pipe) Close() error {
 
 	p.state = closed
 	common.Must(p.done.Close())
+	common.Must(p.ended.Close())
 	return nil
+}
+
+// Fail ends the pipe as Interrupt does, but what was written before can still be read (Elarni). After it,
+// reads fail as those of an interrupted pipe do. A later Interrupt discards what was not read.
+func (p *pipe) Fail() {
+	p.Lock()
+	defer p.Unlock()
+
+	if p.state == closed || p.state == errord {
+		return
+	}
+
+	p.state = errord
+	common.Must(p.done.Close())
+	if p.data.IsEmpty() {
+		common.Must(p.ended.Close())
+	}
 }
 
 // Interrupt implements common.Interruptible.
@@ -198,6 +223,7 @@ func (p *pipe) Interrupt() {
 			p.state = errord
 		}
 	}
+	common.Must(p.ended.Close())
 
 	if p.state == closed || p.state == errord {
 		return

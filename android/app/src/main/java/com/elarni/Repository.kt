@@ -1134,6 +1134,7 @@ class Repository(private val app: ElarniApplication) {
                 // Before validation, which derives the DNS flag from the mode and so hides the old pair.
                 val dnsMigrated = catalog.migrateDNS()
                 val feedMigrated = catalog.migrateUpdateFeed()
+                if (catalog.dropRefusedSettings()) store.keepOriginal()
                 catalog.validate()
                 // A catalog that allowed external control before keys existed gets one, which Settings shows.
                 if (dnsMigrated or feedMigrated or catalog.migrateSessionLimits() or catalog.ensureControlKey() or hadInlinePending) persist(catalog)
@@ -1163,23 +1164,17 @@ class Repository(private val app: ElarniApplication) {
      *  the failure ended then runs: a VPN the system ended along with its process comes back, as at a process start, and
      *  one at boot or by Always-on connects, unless a Stop came since. The user is there to see it, so that start shows its
      *  failure at once, as a Connect does. */
-    suspend fun retryOpen() {
+    suspend fun retryOpen() = openAgain(reset = false)
+    /** The Reset of a saved catalog that does not open: an empty one takes its place ([EncryptedStore.startOver]). Storage
+     *  that failed for a moment may open it by now, as Retry does; then it stays. */
+    suspend fun reset() = openAgain(reset = true)
+    private suspend fun openAgain(reset: Boolean) {
         ready.await()
         var refresh = false
         var resume = false
         mutex.withLock {
-            if (!catalogUnavailable) return
-            val failure = storageFailure
-            // The placeholder is gone once the saved catalog opens; a migration it needs saves again.
-            loadFailed = false; storageFailure = null; catalog = Catalog.empty()
-            open()
-            if (loadFailed) return
-            // Publishing copies the catalog only when the edits counter moved.
-            edits++
-            mutable.update { it.copy(error = it.error.takeUnless { error -> error == failure }) }
-            // The opened catalog's automation is new and knows no network; no callback comes until the network changes.
-            observeNetwork()
-            publish()
+            if (if (reset) !loadFailed else !catalogUnavailable) return
+            if (!reopen() && !(reset && startOver())) return
             // A Stop meanwhile holds, although the placeholder could not save it.
             if (!stopRequested.get()) {
                 var restored = false
@@ -1197,6 +1192,26 @@ class Repository(private val app: ElarniApplication) {
         app.scheduleRefresh(refresh)
         // Outside the lock, which it takes.
         if (resume) runConnectReporting({ requestConnect(false) }, ::report, ignoreCancelledFailure = false)
+    }
+    /** Opens the stored catalog in place of the one that failed to open, under the lock; false when it fails again. */
+    private fun reopen(): Boolean {
+        val failure = storageFailure
+        // The placeholder is gone once the saved catalog opens; a migration it needs saves again.
+        loadFailed = false; storageFailure = null; catalog = Catalog.empty()
+        open()
+        if (loadFailed) return false
+        // Publishing copies the catalog only when the edits counter moved.
+        edits++
+        mutable.update { it.copy(error = it.error.takeUnless { error -> error == failure }) }
+        // The opened catalog's automation is new and knows no network; no callback comes until the network changes.
+        observeNetwork()
+        publish()
+        return true
+    }
+    private fun startOver(): Boolean {
+        try { store.startOver(PolicyRouting.journalEnvelope(committed = Catalog.empty().data)) } catch (error: AppFailure) { report(error); return false }
+        blockedStart = null
+        return reopen()
     }
     private fun endedWhileConnected(): Boolean {
         // Without its service the VPN was already down: a failed Connect, a reboot or an earlier start that stayed down.
@@ -2660,7 +2675,19 @@ class Repository(private val app: ElarniApplication) {
         }))
     }
     private fun wantsRecovery(value: Catalog = catalog) = automation.intent && (value.settings.optBoolean("onDemandEnabled") || value.data.mapObject("automation").optBoolean("enabled"))
-    suspend fun networkChanged() { ready.await(); mutex.withLock { observeNetwork() } }
+    suspend fun networkChanged() {
+        ready.await(); mutex.withLock {
+            observeNetwork()
+            // The per-app rules name the Private DNS provider: another one is reached once the tunnel is built again. When the
+            // saved catalog builds none and the old core runs on, whatever the state says of it, the catalog that core runs is
+            // built: its rules would keep the way to a provider that Android no longer uses open for any socket without an owner.
+            if (!stopRequested.get() && engine.privateDnsRouteChanged(catalog.settings)) {
+                if (restart(epoch.get()) == RestartOutcome.FAILED && engine.running)
+                    engine.runningCatalog()?.let { restart(epoch.get(), value = it) }
+                publish()
+            }
+        }
+    }
     /** Reads the network path now, under the lock: for a network callback, and for a catalog that opened later, whose
      *  automation knows no network yet. */
     private fun observeNetwork() {
@@ -2818,12 +2845,12 @@ class Repository(private val app: ElarniApplication) {
      *  failures are reported. A per-app server target that a refresh took fails the start before it stops the old core,
      *  which then carries traffic as before: the state stays Connected and says why, as after a change that fails so
      *  ([apply]), and no retry can succeed until the target changes ([keptAfter]). [decision]: as for [start]; a restart it
-     *  drops is no failure either and leaves the running core's state and checks intact. */
-    private fun restart(generation: Long, decision: PathDecision? = null): RestartOutcome {
+     *  drops is no failure either and leaves the running core's state and checks intact. [value]: the catalog to build from. */
+    private fun restart(generation: Long, decision: PathDecision? = null, value: Catalog = catalog): RestartOutcome {
         val editsBefore = edits
         try {
             if (decision == null) state("connecting")
-            start(catalog, generation, decision = decision, beforeStop = { if (decision != null) state("connecting") })
+            start(value, generation, decision = decision, beforeStop = { if (decision != null) state("connecting") })
             wakeResuming = false
             commitStartCatalog(editsBefore)
             automation.healthy(Automation.clock()); state("connected"); return RestartOutcome.RESTARTED

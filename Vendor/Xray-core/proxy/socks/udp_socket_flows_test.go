@@ -254,11 +254,21 @@ func (s *appSocket) send(t *testing.T, dst net.Destination, payload string) {
 // receive returns the next datagram the association hands the socket and the sender its header names.
 func (s *appSocket) receive(t *testing.T) (from net.Destination, payload string) {
 	t.Helper()
-	data := make([]byte, 2048)
-	s.udp.SetReadDeadline(time.Now().Add(5 * time.Second))
-	n, _, err := s.udp.ReadFrom(data)
+	from, payload, err := s.receiveWithin(t, 5*time.Second)
 	if err != nil {
 		t.Fatalf("no answer: %v", err)
+	}
+	return from, payload
+}
+
+// receiveWithin is receive for a datagram that may not come.
+func (s *appSocket) receiveWithin(t *testing.T, wait time.Duration) (from net.Destination, payload string, err error) {
+	t.Helper()
+	data := make([]byte, 2048)
+	s.udp.SetReadDeadline(time.Now().Add(wait))
+	n, _, err := s.udp.ReadFrom(data)
+	if err != nil {
+		return from, "", err
 	}
 	data = data[:n]
 	if len(data) < 4 || data[0] != 0 || data[1] != 0 || data[2] != 0 {
@@ -276,7 +286,7 @@ func (s *appSocket) receive(t *testing.T) (from net.Destination, payload string)
 	default:
 		t.Fatalf("bad SOCKS address type in %v", data)
 	}
-	return net.UDPDestination(address, net.Port(binary.BigEndian.Uint16(rest))), string(rest[2:])
+	return net.UDPDestination(address, net.Port(binary.BigEndian.Uint16(rest))), string(rest[2:]), nil
 }
 
 // exchange sends a datagram to dst and returns the sender its answer names and the port the server
@@ -446,8 +456,9 @@ func TestSocksUDPWithoutSocketFlowsStillEchoes(t *testing.T) {
 // startRealIPReportingProxy starts a minimal SOCKS5 UDP relay that acts like a remote proxy
 // outbound (Shadowsocks, Trojan, XUDP): when it receives a datagram addressed to a domain name,
 // it resolves it remotely and replies with a real server IP (realServerIP) in the SOCKS5 header,
-// rather than echoing the domain name. For literal IP destinations it echoes the literal IP.
-func startRealIPReportingProxy(t *testing.T, realServerIP stdnet.IP, unsolicited *net.Destination) (port int) {
+// rather than echoing the domain name. For literal IP destinations it echoes the literal IP. ended
+// tells each time the core has closed a flow.
+func startRealIPReportingProxy(t *testing.T, realServerIP stdnet.IP, unsolicited *net.Destination) (port int, ended <-chan struct{}) {
 	t.Helper()
 	tcpLn, err := stdnet.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -460,6 +471,7 @@ func startRealIPReportingProxy(t *testing.T, realServerIP stdnet.IP, unsolicited
 	}
 	t.Cleanup(func() { udpRelay.Close() })
 	relayAddr := udpRelay.LocalAddr().(*stdnet.UDPAddr)
+	closed := make(chan struct{}, 64)
 
 	go func() {
 		for {
@@ -496,6 +508,7 @@ func startRealIPReportingProxy(t *testing.T, realServerIP stdnet.IP, unsolicited
 				rep = binary.BigEndian.AppendUint16(rep, uint16(relayAddr.Port))
 				_, _ = c.Write(rep)
 				_, _ = io.Copy(io.Discard, c)
+				closed <- struct{}{}
 			}(conn)
 		}
 	}()
@@ -548,7 +561,7 @@ func startRealIPReportingProxy(t *testing.T, realServerIP stdnet.IP, unsolicited
 		}
 	}()
 
-	return tcpLn.Addr().(*stdnet.TCPAddr).Port
+	return tcpLn.Addr().(*stdnet.TCPAddr).Port, closed
 }
 
 // A proxy outbound (Shadowsocks, Trojan, XUDP, SOCKS) resolves the socket's first FakeDNS
@@ -559,7 +572,7 @@ func startRealIPReportingProxy(t *testing.T, realServerIP stdnet.IP, unsolicited
 func TestSocksUDPRemoteProxyRealIPReplyMapsBackToFirstFakeDNS(t *testing.T) {
 	realServerIP := stdnet.ParseIP("142.250.1.1")
 	unsolicited := net.UDPDestination(net.ParseAddress("198.51.100.9"), 51234)
-	remotePort := startRealIPReportingProxy(t, realServerIP, &unsolicited)
+	remotePort, _ := startRealIPReportingProxy(t, realServerIP, &unsolicited)
 
 	modes := []struct {
 		name        string
@@ -1020,7 +1033,7 @@ func TestSocksUDPRemoteProxySecondaryPortBeforeFirstReplyDoesNotCaptureFirstIden
 // and share the flow: it must split so follow-up replies for the first name are never stolen.
 func TestSocksUDPRemoteProxyLocalDNSDisagreementAliasSplits(t *testing.T) {
 	realServerIP := stdnet.ParseIP("142.250.1.1")
-	remotePort := startRealIPReportingProxy(t, realServerIP, nil)
+	remotePort, _ := startRealIPReportingProxy(t, realServerIP, nil)
 
 	modes := []struct {
 		name        string

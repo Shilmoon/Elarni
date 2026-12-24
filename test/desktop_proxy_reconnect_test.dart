@@ -588,6 +588,8 @@ void main() {
     // What the running core names itself; its probe scheduler then grants each
     // check outside it (reserveProbeStart, in [onCore]).
     String? session,
+    // Runs before each save of the catalog, which fails when it does.
+    Future<void> Function()? onSave,
   }) async {
     final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final socksPort = probe.port;
@@ -623,6 +625,7 @@ void main() {
       catalogIO: (method, payload) async {
         if (method == 'loadCatalog') return {'revision': '$revision', 'catalog': {'version': 1, 'committed': copyCatalog(committed)}};
         if (method == 'saveCatalog') {
+          await onSave?.call();
           committed = copyCatalog(catalogMap(catalogMap(payload['catalog'])['committed']));
           return {'revision': '${++revision}'};
         }
@@ -700,7 +703,8 @@ void main() {
         }, keepOpen: (r) => const {'runXrayFromJson', 'runVPN', 'stopVPN', 'reserveProbeStart', 'releaseProbeStart'}.contains(r['method']));
       },
     );
-    addTearDown(() async { await proxy.dispose(); await socksServer?.close(); await httpServer?.close(); });
+    // dispose waits for the system proxy's restore only as long as for a helper; the restore still reads its backup.
+    addTearDown(() async { await proxy.dispose(); await proxy.releaseSystemProxy(); await socksServer?.close(); await httpServer?.close(); });
     return (proxy: proxy, stored: () => committed, runtime: () => runtimeProcess, runningNode: () => activeNode);
   }
 
@@ -879,6 +883,93 @@ void main() {
     }
   });
 
+  test('restoring a backup waits for a scheduled refresh', () async {
+    var due = true;
+    final fetching = Completer<void>(), fetched = Completer<void>();
+    final fixture = await connectedProxy(
+      livenessTargets: const [], livenessInterval: const Duration(hours: 1), transferTargets: const [],
+      sourceURL: 'https://provider.test/sub', refreshInterval: const Duration(milliseconds: 20),
+      domainSync: (operation, payload) => operation == 'subscriptionSchedule' && payload['op'] == 'due'
+          ? {'due': due}
+          : subscriptionDomain(operation, payload) ?? {},
+      onCore: (request, _) async {
+        if (request['method'] == 'fetchSubscription') {
+          due = false;
+          fetching.complete();
+          await fetched.future;
+          return {'success': false, 'error': 'fetch_failed'};
+        }
+        return {'success': false, 'error': 'invalid_backup'};
+      },
+    );
+    await fixture.proxy.request('state');
+    await fetching.future;
+    final restored = expectLater(
+      fixture.proxy.request('restoreCatalogBackup', {'headless': true, 'content': 'backup', 'password': 'password'}),
+      throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_backup')),
+    );
+    await pumpEventQueue();
+    fetched.complete();
+    await restored;
+  });
+
+  test('recovery settings refused after a refresh removed their server leave a health check due', () async {
+    var due = false, checks = 0;
+    final fetching = Completer<void>(), fetched = Completer<void>(), again = Completer<void>();
+    final fixture = await connectedProxy(
+      livenessTargets: const [], transferTargets: const [],
+      sourceURL: 'https://provider.test/sub', refreshInterval: const Duration(milliseconds: 20),
+      domainSync: (operation, payload) => switch (operation) {
+        'profileEndpoints' => {'endpoints': const <Object?>[], 'probeLanes': const <Object?>[]},
+        'subscriptionSchedule' when payload['op'] == 'due' => {'due': due},
+        // The feed has node-a as it was, and node-b no more.
+        'subscriptionMerge' => {
+          'nodes': [{'position': 0, 'previousId': 'node-a', 'unchanged': true}],
+          'selection': {'action': 'keep', 'candidates': const <Object?>[]}, 'skipped': {'count': 0, 'kinds': const <Object?>[]},
+        },
+        _ => subscriptionDomain(operation, payload) ?? {},
+      },
+      onCore: (request, _) async {
+        // A latency sample is no health check.
+        final payload = catalogMap(request['payload'] ?? {});
+        if (payload['url'] == 'https://health.test/' && payload['samples'] == null && ++checks == 2) again.complete();
+        return switch (request['method']) {
+          'fetchSubscription' => await () async {
+            due = false;
+            fetching.complete();
+            await fetched.future;
+            return {'success': true, 'data': {'url': 'https://provider.test/sub', 'body': 'feed', 'approvedChain': const <String>[]}};
+          }(),
+          'importClientProfiles' => {'success': true, 'data': {'profiles': [
+            {'name': 'node-a', 'format': 'xrayProfile', 'config': {'id': 'node-a', 'outbounds': [{'protocol': 'vless'}]}},
+          ]}},
+          _ => {'success': true, 'data': {'delay': 10}},
+        };
+      },
+    );
+    final proxy = fixture.proxy;
+    Future<CatalogMap> configure(List<String> servers) => proxy.request('configureAutomation', {
+      'schemaVersion': 1, 'enabled': true, 'policy': 'orderedFallback', 'subscriptionID': 'source', 'nodeIDs': servers,
+      'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+    });
+    await proxy.request('connect');
+    await configure(['node-a']);
+    while ((await proxy.request('automationStatus'))['status'] != 'healthy') {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    expect(checks, 1);
+    due = true;
+    await fetching.future;
+    final refused = expectLater(configure(['node-a', 'node-b']), failsWith('invalid_automation'));
+    await pumpEventQueue();
+    fetched.complete();
+    await refused;
+    expect(catalogList(catalogList(fixture.stored()['subscriptions']).single['nodes']).map((node) => node['id']), ['node-a']);
+    expect(catalogMap(fixture.stored()['automation'])['nodeIDs'], ['node-a']);
+    // The settings in force keep checking the connected server.
+    await again.future.timeout(const Duration(seconds: 10), onTimeout: () => fail('no further health check'));
+  });
+
   test('a scheduled refresh that gives the verified server another config leaves it unverified', () async {
     var due = false;
     final sampled = <String>[];
@@ -986,6 +1077,68 @@ void main() {
     }
   });
 
+  test('a health check without a verdict is not repeated at every tick', () async {
+    var checks = 0;
+    final fixture = await connectedProxy(
+      transferTargets: const [], livenessInterval: const Duration(seconds: 1),
+      livenessTargets: [{'id': 'l', 'url': 'https://live.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+      onCore: (request, _) async {
+        if (catalogMap(request['payload'] ?? {})['url'] != 'https://health.test/') return {'success': true, 'data': {'delay': 10}};
+        checks++;
+        return {'success': false, 'error': 'ping_failed', 'data': {'diagnostics': {'httpStatus': 500}}};
+      },
+    );
+    await fixture.proxy.request('connect');
+    await fixture.proxy.request('configureAutomation', {
+      'schemaVersion': 1, 'enabled': true, 'policy': 'fixed', 'subscriptionID': 'source', 'nodeIDs': ['node-a'],
+      'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+    });
+    while ((await fixture.proxy.request('automationStatus'))['status'] != 'invalidTarget') {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    expect(checks, 1);
+    // Liveness keeps the ticks coming each second. The next check is due in 30 s.
+    for (final ticks = fixture.proxy.automationTicks; fixture.proxy.automationTicks < ticks + 2;) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    await pumpEventQueue();
+    expect(checks, 1);
+    await fixture.proxy.request('disconnect');
+  });
+
+  test('a health check begun before a sleep does not postpone the one after it', () async {
+    final releasing = Completer<void>(), release = Completer<void>(), again = Completer<void>();
+    var checks = 0;
+    final fixture = await connectedProxy(
+      session: 'core-1', livenessTargets: const [], transferTargets: const [],
+      onCore: (request, _) async {
+        if (request['method'] == 'reserveProbeStart') return {'success': true, 'data': {'permitId': 'permit'}};
+        if (request['method'] == 'releaseProbeStart' && !releasing.isCompleted) {
+          releasing.complete();
+          await release.future;
+        }
+        if (catalogMap(request['payload'] ?? {})['url'] != 'https://health.test/') return {'success': true, 'data': {}};
+        if (++checks == 2) again.complete();
+        return {'success': false, 'error': 'ping_failed', 'data': {'diagnostics': {'httpStatus': 500}}};
+      },
+    );
+    final proxy = fixture.proxy;
+    await proxy.request('connect');
+    await proxy.request('configureAutomation', {
+      'schemaVersion': 1, 'enabled': true, 'policy': 'fixed', 'subscriptionID': 'source', 'nodeIDs': ['node-a'],
+      'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+    });
+    // The first check has its answer and only gives its start back.
+    await releasing.future;
+    expect(checks, 1);
+    await proxy.handleSleep(true);
+    await proxy.handleSleep(false);
+    release.complete();
+    // The wake asked for a check at once, not in the 30 s after an unclear one.
+    await again.future.timeout(const Duration(seconds: 10));
+    await proxy.request('disconnect');
+  });
+
   test('a core move to an XDNS, unknown or retained server leaves it unverified and unobserved, and discards checks begun before the move', () async {
     for (final kind in ['ordinary', 'xdns', 'unknown', 'retained', 'late failure']) {
       final release = Completer<void>();
@@ -1010,7 +1163,7 @@ void main() {
             ],
             'selection': {'action': 'keep', 'candidates': const <Object?>[]}, 'skipped': {'count': 0, 'kinds': const <Object?>[]},
           },
-          _ => subscriptionDomain(operation, payload) ?? {},
+          _ => subscriptionDomain(operation, payload) ?? liveDomain(operation, payload),
         },
         onCore: (request, _) async {
           if (request['method'] == 'fetchSubscription') {
@@ -1055,9 +1208,11 @@ void main() {
         await fixture.proxy.request('refreshSubscription', {'id': 'source'});
         expect(fixture.runtime(), same(failoverRuntime), reason: reason);
       }
+      // The next health check, which would interrupt the manual ones below, then comes in 30 s.
       for (var i = 0; i < 150 && (await fixture.proxy.request('automationStatus'))['status'] != 'invalidTarget'; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 20));
       }
+      expect((await fixture.proxy.request('automationStatus'))['status'], 'invalidTarget', reason: reason);
       await started['https://live.test/']!.future;
       final manualActive = fixture.proxy.request('pingNode', {'nodeId': 'node-a', 'protocol': 'activeProxy', 'timeout': 5, 'url': 'https://manual-a.test/', 'method': 'GET', 'mode': 'default'});
       final manualProxy = fixture.proxy.request('pingNode', {'nodeId': 'node-a', 'protocol': 'proxy', 'timeout': 5, 'url': 'https://manual-p.test/', 'method': 'GET', 'mode': 'default'});
@@ -1474,14 +1629,18 @@ void main() {
   });
 
   // A page that hangs until its worker is killed, or for 2 s as a frozen
-  // path does for 8 s.
-  Future<Map<String, Object?>> hang(_FakeSessionProcess proc) async {
-    await Future.any([proc.exitCode, Future<void>.delayed(const Duration(seconds: 2))]);
+  // path does for 8 s. [killed] tells which.
+  Future<Map<String, Object?>> hang(_FakeSessionProcess proc, [Completer<bool>? killed]) async {
+    final ended = await Future.any([
+      proc.exitCode.then((_) => true),
+      Future<bool>.delayed(const Duration(seconds: 2), () => false),
+    ]);
+    if (killed?.isCompleted == false) killed!.complete(ended);
     return {'success': false, 'error': 'timeout'};
   }
 
   test('a server pick ends a hanging transfer check instead of waiting for it', () async {
-    final hanging = Completer<void>(), pages = <Object?>[];
+    final hanging = Completer<void>(), killed = Completer<bool>(), pages = <Object?>[];
     final fixture = await connectedProxy(
       livenessTargets: const [],
       transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}, {'id': 'ty', 'url': 'https://transfer2.test/'}],
@@ -1491,21 +1650,20 @@ void main() {
         if (payload['transfer'] != true) return {'success': true, 'data': {'delay': 5}};
         pages.add(payload['url']);
         if (!hanging.isCompleted) hanging.complete();
-        return hang(proc);
+        return hang(proc, killed);
       },
     );
     await fixture.proxy.request('connect');
     await hanging.future.timeout(const Duration(seconds: 5));
-    final watch = Stopwatch()..start();
     await fixture.proxy.request('selectNode', {'id': 'node-b'});
-    expect(watch.elapsed, lessThan(const Duration(milliseconds: 500)));
+    expect(await killed.future, isTrue);
     expect(fixture.runningNode(), 'node-b');
     // The ended check started no second page.
     expect(pages, ['https://transfer.test/']);
   });
 
   test('configureAutomation ends a hanging transfer check, which counts no stall and runs again', () async {
-    final hanging = Completer<void>();
+    final hanging = Completer<void>(), killed = Completer<bool>();
     var checks = 0;
     final fixture = await connectedProxy(
       // A pass speaks only for a server known to name no resolver.
@@ -1519,7 +1677,7 @@ void main() {
         // The first check stalls, the second hangs, the third stalls again.
         if (++checks == 2) {
           hanging.complete();
-          return hang(proc);
+          return hang(proc, killed);
         }
         return {'success': true, 'data': {'delay': 5, 'verdict': 'stalled'}};
       },
@@ -1527,11 +1685,10 @@ void main() {
     final proxy = fixture.proxy;
     await proxy.request('connect');
     await hanging.future.timeout(const Duration(seconds: 10));
-    final watch = Stopwatch()..start();
     await proxy.request('configureAutomation', {
       'schemaVersion': 1, 'enabled': false, 'policy': 'fixed', 'subscriptionID': '', 'nodeIDs': <String>[], 'targets': <Object>[],
     });
-    expect(watch.elapsed, lessThan(const Duration(milliseconds: 500)));
+    expect(await killed.future, isTrue);
     // One stall: the ended check added none.
     expect(await proxy.request('state'), {'state': 'connected', 'liveness': 'ok'});
     // Nor did it end the run, or wait 15 min: the next check confirms the stall.
@@ -1541,8 +1698,83 @@ void main() {
     expect((checks, (await proxy.request('state'))['liveness']), (3, 'stalled'));
   });
 
+  test('recovery settings that could not be saved leave a health check due', () async {
+    for (final reason in ['storage_failed', 'busy']) {
+      final again = Completer<void>(), saving = Completer<void>(), release = Completer<void>();
+      var checks = 0;
+      Future<void> Function()? onSave;
+      final fixture = await connectedProxy(
+        livenessTargets: const [], transferTargets: const [],
+        onSave: () async => onSave?.call(),
+        onCore: (request, _) async {
+          if (catalogMap(request['payload'] ?? {})['url'] == 'https://health.test/' && ++checks == 2) again.complete();
+          return {'success': true, 'data': {'delay': 10}};
+        },
+      );
+      final proxy = fixture.proxy;
+      Future<CatalogMap> configure(String policy) => proxy.request('configureAutomation', {
+        'schemaVersion': 1, 'enabled': true, 'policy': policy, 'subscriptionID': 'source', 'nodeIDs': ['node-a'],
+        'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+      });
+      await proxy.request('connect');
+      await configure('fixed');
+      while ((await proxy.request('automationStatus'))['status'] != 'healthy') {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(checks, 1, reason: reason);
+      Future<CatalogMap>? other;
+      if (reason == 'busy') {
+        // Another edit is still being saved.
+        onSave = () async { onSave = null; saving.complete(); await release.future; };
+        other = proxy.request('setNodeFavorite', {'nodeId': 'node-b', 'favorite': true});
+        await saving.future;
+      } else {
+        onSave = () async { onSave = null; throw PlatformException(code: reason); };
+      }
+      await expectLater(configure('orderedFallback'), failsWith(reason));
+      release.complete();
+      await other;
+      expect(catalogMap(fixture.stored()['automation'])['policy'], 'fixed', reason: reason);
+      // The old settings stay in force, and so do their health checks.
+      await again.future.timeout(const Duration(seconds: 10), onTimeout: () => fail('no health check after $reason'));
+      await proxy.request('disconnect');
+    }
+  });
+
+  test('a Connect whose save fails leaves the app\'s own work as it was', () async {
+    var full = true;
+    final fixture = await connectedProxy(
+      livenessTargets: const [], transferTargets: const [],
+      onSave: () async {
+        if (full) throw PlatformException(code: 'storage_unavailable');
+      },
+      onCore: (_, _) async => {'success': true, 'data': {}},
+    );
+    final proxy = fixture.proxy;
+    const calm = Duration(seconds: 30);
+    await proxy.request('state');
+    await expectLater(proxy.request('connect'), failsWith('storage_unavailable'));
+    full = false;
+    // A wake looks for work that is due: a wanted connection would be.
+    await proxy.handleSleep(false);
+    expect(proxy.nextAutomationDelay, calm, reason: 'the app must not connect on its own after the refusal');
+    expect(fixture.stored()['connectionIntent'], isNot(true));
+
+    await proxy.request('connect');
+    expect(fixture.stored()['connectionIntent'], isTrue);
+    // The user still wants the connection whose recovery they try to hasten.
+    fixture.runtime()!.kill();
+    for (var i = 0; i < 300 && catalogMap(fixture.stored()['automationEpisode'] ?? {})['interrupted'] != true; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    full = true;
+    await expectLater(proxy.request('connect'), failsWith('storage_unavailable'));
+    await proxy.handleSleep(false);
+    expect(proxy.nextAutomationDelay, lessThan(calm), reason: 'the recovery goes on');
+  });
+
   test('Connect after the tunnel stopped ends a hanging transfer check', () async {
-    final hanging = Completer<void>();
+    final hanging = Completer<void>(), killed = Completer<bool>();
     final fixture = await connectedProxy(
       livenessTargets: const [],
       transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}],
@@ -1550,7 +1782,7 @@ void main() {
       onCore: (request, proc) async {
         if (catalogMap(request['payload'] ?? {})['transfer'] != true) return {'success': true, 'data': {'delay': 5}};
         if (!hanging.isCompleted) hanging.complete();
-        return hang(proc);
+        return hang(proc, killed);
       },
     );
     final proxy = fixture.proxy;
@@ -1561,9 +1793,8 @@ void main() {
     for (var i = 0; i < 100 && (await proxy.request('state'))['state'] != 'failed'; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
-    final watch = Stopwatch()..start();
     expect(await proxy.request('connect'), {'state': 'connected'});
-    expect(watch.elapsed, lessThan(const Duration(milliseconds: 500)));
+    expect(await killed.future, isTrue);
   });
 
   test('a transfer check ends with the tunnel it checks', () async {
@@ -1597,12 +1828,16 @@ void main() {
   });
 
   test('a server pick ends a transfer check that waits between its pages', () async {
-    final answered = Completer<void>();
+    final answered = Completer<void>(), moving = Completer<void>();
+    var picked = false;
     final fixture = await connectedProxy(
       livenessTargets: const [],
       transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}, {'id': 'ty', 'url': 'https://transfer2.test/'}],
       transferDelay: const Duration(milliseconds: 50),
-      probeLanes: ['server.test'],
+      domainSync: (operation, payload) {
+        if (picked && !moving.isCompleted) moving.complete();
+        return operation == 'profileEndpoints' ? {'probeLanes': ['server.test']} : liveDomain(operation, payload);
+      },
       onCore: (request, proc) async {
         if (catalogMap(request['payload'] ?? {})['transfer'] != true) return {'success': true, 'data': {'delay': 5}};
         if (!answered.isCompleted) answered.complete();
@@ -1613,18 +1848,24 @@ void main() {
     await answered.future.timeout(const Duration(seconds: 5));
     // The answer reaches the check, which then waits to ask the second page.
     await Future<void>.delayed(const Duration(milliseconds: 50));
-    final watch = Stopwatch()..start();
-    await fixture.proxy.request('selectNode', {'id': 'node-b'});
-    // The second page, to the same server, waits until 500 ms after the first.
-    expect(watch.elapsed, lessThan(const Duration(milliseconds: 350)));
+    picked = true;
+    final pick = fixture.proxy.request('selectNode', {'id': 'node-b'});
+    // The second page, to the same server, waits until 500 ms after the first. The pick's work begins before that.
+    expect(await Future.any([moving.future.then((_) => true), Future<bool>.delayed(const Duration(milliseconds: 350), () => false)]), isTrue);
+    await pick;
     expect(fixture.runningNode(), 'node-b');
   });
 
   test('a server pick ends a transfer check that waits for its start', () async {
     // The running core's scheduler is full, or grants the start after the pick.
     for (final late in [false, true]) {
-      final asked = Completer<void>(), released = <Object?>[];
-      var pages = 0;
+      final asked = Completer<void>(), released = <Object?>[], asks = <_FakeSessionProcess>[];
+      var pages = 0, waited = Duration.zero;
+      // Notes the longest wait that ran out, the check's own waits too, as it starts from a timer of this zone.
+      final waits = ZoneSpecification(createTimer: (_, parent, zone, wait, done) => parent.createTimer(zone, wait, () {
+        if (wait > waited) waited = wait;
+        done();
+      }));
       final fixture = await connectedProxy(
         session: 'core-1',
         livenessTargets: const [],
@@ -1634,6 +1875,7 @@ void main() {
           final payload = catalogMap(request['payload'] ?? {});
           switch (request['method']) {
             case 'reserveProbeStart':
+              asks.add(proc);
               if (!asked.isCompleted) asked.complete();
               if (!late) return {'success': false, 'error': 'probe_queue_timeout'};
               await Future<void>.delayed(const Duration(milliseconds: 200));
@@ -1645,11 +1887,16 @@ void main() {
           return {'success': true, 'data': {'delay': 5}};
         },
       );
-      await fixture.proxy.request('connect');
+      await runZoned(() => fixture.proxy.request('connect'), zoneSpecification: waits);
       await asked.future.timeout(const Duration(seconds: 5));
-      final watch = Stopwatch()..start();
-      await fixture.proxy.request('selectNode', {'id': 'node-b'});
-      expect(watch.elapsed, lessThan(const Duration(milliseconds: 700)), reason: 'late: $late');
+      final core = fixture.runtime();
+      int asksOfCore() => asks.where((proc) => proc == core).length;
+      final before = asksOfCore();
+      waited = Duration.zero;
+      await runZoned(() => fixture.proxy.request('selectNode', {'id': 'node-b'}), zoneSpecification: waits);
+      // The check asks a full scheduler again every 50 ms for up to 16 s. One question can cross the pick.
+      expect(asksOfCore() - before, lessThanOrEqualTo(1), reason: 'late: $late');
+      expect(waited, lessThan(const Duration(seconds: 2)), reason: 'late: $late');
       expect(fixture.runningNode(), 'node-b');
       expect(pages, 0, reason: 'late: $late');
       expect(released, [if (late) 'late'], reason: 'late: $late');

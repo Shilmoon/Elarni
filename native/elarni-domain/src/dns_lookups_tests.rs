@@ -512,27 +512,95 @@ fn fixed_addresses_take_wildcards_beside_exact_names_and_rule_keys() {
 }
 
 #[test]
-fn fixed_address_names_with_stars_are_whole_wildcards_written_once() {
-    for hosts in [
-        json!({"NAS.Home":"127.0.0.1","nas.home":"127.0.0.2"}),
-        json!({"*.lan":"127.0.0.1","full:*.lan":"127.0.0.2"}),
-        json!({"a..lan":"127.0.0.1"}),
-        json!({".lan":"127.0.0.1"}),
-        json!({"*.lan":"127.0.0.1","FULL:*.lan":"127.0.0.2"}),
-        json!({"*": "10.0.0.1"}),
-        json!({"a*.lan": "10.0.0.1"}),
-        json!({"a.*.lan": "10.0.0.1"}),
-        json!({"*.lan": "not an address"}),
-        json!({"*.lan": "10.0.0.1", "*.LAN.": "10.0.0.2"}),
+fn fixed_addresses_with_a_bad_address_are_refused() {
+    let mut profile = lookups_profile(three_resolvers());
+    profile["DnsHosts"] = json!({"*.lan": "not an address"});
+    assert!(decoded(&profile).is_err());
+}
+
+/// Every fixed name that 0.4.0 to 0.7.0 saved and 0.7.1 refused, with what a profile keeps of it.
+#[test]
+fn fixed_names_of_older_versions_keep_what_they_did_and_refuse_nothing() {
+    for (saved, kept) in [
+        (json!({"*": "192.0.2.1"}), json!({})),
+        (json!({"a.*.lan": "192.0.2.1"}), json!({})),
+        (json!({"*lan": "192.0.2.1"}), json!({})),
+        (json!({"a..b": "192.0.2.1"}), json!({})),
+        (json!({"full:*": "192.0.2.1"}), json!({})),
+        (
+            json!({"*.lan": "192.0.2.1", "a.*.lan": "192.0.2.2"}),
+            json!({"*.lan": "192.0.2.1"}),
+        ),
+        (
+            json!({"*.lan": "192.0.2.1", "*": "192.0.2.2"}),
+            json!({"*.lan": "192.0.2.1"}),
+        ),
+        (
+            json!({".a.lan": "192.0.2.1"}),
+            json!({"*.a.lan": "192.0.2.1"}),
+        ),
+        (
+            json!({"A.lan": "192.0.2.1", "a.lan": "192.0.2.2"}),
+            json!({"a.lan": "192.0.2.2"}),
+        ),
+        // The final dot kept a name from ever matching up to 0.7.0.
+        (
+            json!({"a.lan": "192.0.2.1", "a.lan.": "192.0.2.2"}),
+            json!({"a.lan": "192.0.2.1"}),
+        ),
+        (
+            json!({"a.lan": "192.0.2.1", "full:a.lan": "192.0.2.2"}),
+            json!({"full:a.lan": "192.0.2.2"}),
+        ),
+        (
+            json!({"*.LAN": "192.0.2.2", "*.lan": "192.0.2.1"}),
+            json!({"*.lan": "192.0.2.1"}),
+        ),
+        // Odd names the core takes as they are.
+        (json!({"a b": "192.0.2.1"}), json!({"a b": "192.0.2.1"})),
+        (
+            json!({"domain:*.lan": "192.0.2.1"}),
+            json!({"domain:*.lan": "192.0.2.1"}),
+        ),
     ] {
         let mut profile = lookups_profile(three_resolvers());
-        profile["DnsHosts"] = hosts.clone();
-        assert!(decoded(&profile).is_err(), "{hosts}");
+        profile["DnsHosts"] = saved.clone();
+        let (stored, routes) = decoded(&profile).unwrap_or_else(|e| panic!("{saved}: {e}"));
+        assert_eq!(json!(stored.dns_hosts), kept, "{saved}");
+        // A start compiles the route model that version saved: its names, in lower case.
+        let mut model = serde_json::to_value(&routes).unwrap();
+        model["staticHosts"] = saved
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(name, address)| (name.to_ascii_lowercase(), json!([address])))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        let config = compiled(
+            &serde_json::from_value(model).unwrap(),
+            &RuntimeOptions::default(),
+        );
+        let mut hosts = config["dns"]["hosts"].as_object().unwrap().clone();
+        hosts.remove("remote.example").unwrap();
+        let expected: serde_json::Map<_, _> = kept
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(name, address)| (name.clone(), json!([address])))
+            .collect();
+        assert_eq!(hosts, expected, "{saved}");
     }
-    // A legacy profile's plain names are read as before.
+    // The first resolver's own address stands against another spelling of its name.
     let mut profile = lookups_profile(three_resolvers());
-    profile["DnsHosts"] = json!({"NAS.Home": "192.0.2.10", "nas.home": "192.0.2.10"});
-    assert!(decoded(&profile).is_ok());
+    for saved in ["192.0.2.1", "192.0.2.2"] {
+        profile["DnsHosts"] = json!({"full:Remote.example": saved});
+        let config = compiled(&decoded(&profile).unwrap().1, &RuntimeOptions::default());
+        let own = json!({"remote.example": ["192.0.2.1"]});
+        assert_eq!(config["dns"]["hosts"], own, "{saved}");
+    }
+    profile["DnsHosts"] = json!({".a.lan": "192.0.2.1"});
+    let below = preview(&profile, "db.a.lan");
+    assert_eq!(below.fixed.unwrap().address, "192.0.2.1");
 }
 
 fn preview(profile: &Value, name: &str) -> crate::routing_explain::DnsCheckView {

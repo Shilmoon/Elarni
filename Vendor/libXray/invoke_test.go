@@ -80,10 +80,12 @@ func TestParallelProbesKeepIndependentDNSAndCompleteInOneRound(t *testing.T) {
 	var workers sync.WaitGroup
 	workers.Add(count)
 	replies := make([]invokeResponse, count)
+	ended := make(chan struct{}, count)
 	started := time.Now()
 	for index := range count {
 		go func() {
 			defer workers.Done()
+			defer func() { ended <- struct{}{} }()
 			socks := socksPorts[index]
 			config := fmt.Sprintf(`{"log":{"loglevel":"none"},"dns":{"hosts":{"probe.test":"%s"}},"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks"}],"outbounds":[{"protocol":"freedom","settings":{"domainStrategy":"UseIP"}}]}`, addresses[index%2], socks)
 			operation := fmt.Sprintf("00000000-0000-4000-8000-%012x", index)
@@ -103,21 +105,22 @@ func TestParallelProbesKeepIndependentDNSAndCompleteInOneRound(t *testing.T) {
 			}
 		}()
 	}
-	deadline := time.NewTimer(2 * time.Second)
-	defer deadline.Stop()
+	// Every request waits for the release, so a probe that ends before it failed, at the latest at its own
+	// limit. How long 26 cores take to start is the machine's: a busy one needed more than two seconds.
 	reached := 0
 wait:
 	for reached < count {
 		select {
 		case <-arrived:
 			reached++
-		case <-deadline.C:
+		case <-ended:
 			break wait
 		}
 	}
+	released := time.Now()
 	close(release)
 	workers.Wait()
-	t.Logf("26 parallel proxy probes: %s; %d reached responder together", time.Since(started), reached)
+	t.Logf("26 parallel proxy probes: %s, %s of it before the release; %d reached responder together", time.Since(started), released.Sub(started), reached)
 	if reached != count {
 		t.Errorf("only %d/%d probes reached the responder before release", reached, count)
 	}
@@ -126,7 +129,7 @@ wait:
 			t.Errorf("probe %d failed: %s", index, reply.Err)
 		}
 	}
-	if time.Since(started) >= 3*time.Second {
+	if time.Since(released) >= 3*time.Second {
 		t.Error("probes did not complete in one round")
 	}
 }
@@ -1551,7 +1554,50 @@ func TestInvokeRunXrayFromJSONActivatesPolicyFallback(t *testing.T) {
 	}
 }
 
-func startInvokeDelayedCONNECTResponder(t *testing.T, delay time.Duration) int {
+// invokeProbeOrder makes one server's probe take longer than another's however busy the machine is: the slow
+// server holds its answer until the fast one's probe has ended, and for 80 ms more than that one can have taken.
+type invokeProbeOrder struct {
+	mu        sync.Mutex
+	started   time.Time
+	fastTook  time.Duration
+	fastEnded chan struct{}
+}
+
+// begin is called before each start of the core, whose probes it orders.
+func (o *invokeProbeOrder) begin() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.started, o.fastTook, o.fastEnded = time.Now(), 0, make(chan struct{})
+}
+
+func (o *invokeProbeOrder) endFast() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.fastTook == 0 {
+		o.fastTook = time.Since(o.started)
+		close(o.fastEnded)
+	}
+}
+
+func (o *invokeProbeOrder) holdSlow(ctx context.Context) {
+	asked := time.Now()
+	o.mu.Lock()
+	fastEnded := o.fastEnded
+	o.mu.Unlock()
+	select {
+	case <-fastEnded:
+	case <-ctx.Done():
+		return
+	}
+	o.mu.Lock()
+	hold := o.fastTook + 80*time.Millisecond
+	o.mu.Unlock()
+	time.Sleep(time.Until(asked.Add(hold)))
+}
+
+// startInvokeOrderedCONNECTResponder answers a probe after before returns and calls after once the probe has
+// closed its connection.
+func startInvokeOrderedCONNECTResponder(t *testing.T, before, after func()) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1577,10 +1623,10 @@ func startInvokeDelayedCONNECTResponder(t *testing.T, delay time.Duration) int {
 					if err != nil || n == 0 {
 						return
 					}
-					if delay > 0 {
-						time.Sleep(delay)
-					}
+					before()
 					_, _ = c.Write([]byte("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+					_, _ = c.Read(buf)
+					after()
 				}
 			}(conn)
 		}
@@ -1651,14 +1697,16 @@ func TestInvokeRunXrayFromJSONActivatesPolicyLatency(t *testing.T) {
 	withPolicyReleaseStage(t, "groups")
 	t.Cleanup(func() { _ = xray.StopXray() })
 
-	// Slot 0 is deliberately slower (80 ms) than slot 1 (0 ms) so url-test MUST pick slot 1!
-	portSlowA := startInvokeDelayedCONNECTResponder(t, 80*time.Millisecond)
-	portFastB := startInvokeCONNECTResponder(t)
+	// Slot 0 is deliberately slower than slot 1 so url-test MUST pick slot 1!
+	var order invokeProbeOrder
+	portSlowA := startInvokeOrderedCONNECTResponder(t, func() { order.holdSlow(t.Context()) }, func() {})
+	portFastB := startInvokeOrderedCONNECTResponder(t, func() {}, order.endFast)
 	portPrimary := startInvokeCONNECTResponder(t)
 	portBackup := startInvokeCONNECTResponder(t)
 	cfg, manifest := makeInvokeURLTestFixture(t, portSlowA, portFastB, portPrimary, portBackup)
 
 	// 1. Explicit policyLatency activates url-test automatically and picks faster slot 1.
+	order.begin()
 	startResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
 		"configJSON":     cfg,
 		"policyManifest": manifest,
@@ -1675,6 +1723,7 @@ func TestInvokeRunXrayFromJSONActivatesPolicyLatency(t *testing.T) {
 	}
 
 	// 2. PolicyFallback-derived targets activate url-test automatically when policyLatency is omitted.
+	order.begin()
 	fbDerivedResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
 		"configJSON":     cfg,
 		"policyManifest": manifest,
@@ -1691,6 +1740,7 @@ func TestInvokeRunXrayFromJSONActivatesPolicyLatency(t *testing.T) {
 	}
 
 	// 3. Failover-derived targets activate url-test automatically when both policyLatency and policyFallback are omitted.
+	order.begin()
 	foDerivedResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
 		"configJSON":     cfg,
 		"policyManifest": manifest,

@@ -760,21 +760,32 @@ struct AppTunnelSettings: Codable, Equatable {
 }
 final class TunnelSettingsStore {
   private static let key = "ElarniTunnelSettingsV1"
+  private static let refusedKey = "ElarniTunnelSettingsV1.unreadable"
   private static let sessionLimitsKey = "ElarniSessionLimitsMigrated"
   private let defaults: UserDefaults
   private(set) var current: AppTunnelSettings
-  /// No settings were ever saved: a fresh install.
-  let isFresh: Bool
+  /// The saved settings as they were read, while they hold one that this version refuses.
+  private var refused: Data?
+  /// Nothing says whether other apps need a login: a fresh install, or a saved choice that this version refuses.
+  let loginUndecided: Bool
 
   init(defaults: UserDefaults = .standard) {
     self.defaults = defaults
-    isFresh = defaults.data(forKey: Self.key) == nil
-    if let data = defaults.data(forKey: Self.key),
-       let arguments = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-       let saved = try? AppTunnelSettings(arguments: arguments) {
-      current = saved
+    if let data = defaults.data(forKey: Self.key) {
+      let arguments = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+      if let arguments, let saved = try? AppTunnelSettings(arguments: arguments) {
+        current = saved
+        loginUndecided = false
+      } else {
+        let kept = SettingsPlanDomain.acceptedPart(of: arguments ?? [:]) { (try? AppTunnelSettings(arguments: $0)) != nil }
+        current = (try? AppTunnelSettings(arguments: kept)) ?? AppTunnelSettings.resolvedDefaults()
+        refused = data
+        loginUndecided = SettingsPlanDomain.loginUndecided(saved: arguments, kept: kept)
+        if loginUndecided, current.inboundCredentialRef != nil { current.inboundAuthEnabled = true }
+      }
     } else {
       current = AppTunnelSettings.resolvedDefaults()
+      loginUndecided = true
     }
     // The old 256 TCP / 128 UDP defaults refuse new flows under daily load.
     // Raise them once; a value the user picks afterwards is kept.
@@ -790,7 +801,12 @@ final class TunnelSettingsStore {
 
   func save(_ value: AppTunnelSettings) throws {
     try value.validate()
-    defaults.set(try JSONEncoder().encode(value), forKey: Self.key)
+    let data = try JSONEncoder().encode(value)
+    if let refused {
+      defaults.set(refused, forKey: Self.refusedKey)
+      self.refused = nil
+    }
+    defaults.set(data, forKey: Self.key)
     current = value
   }
 

@@ -10,6 +10,7 @@ import (
 	"go/token"
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -21,6 +22,16 @@ import (
 
 // Provider-controlled text reaches these parsers. `go test` replays the seeds and
 // testdata/fuzz; `go test -run=^$ -fuzz=FuzzImportClientProfiles ./share/` mutates them.
+
+// A runtime error that buildOutbound recovers would crash the core on some Windows machines
+// (hasNullEntry), so every test and seed of this package fails on one.
+func init() {
+	builderPanicked = func(recovered any) {
+		if err, ok := recovered.(runtime.Error); ok {
+			panic(err)
+		}
+	}
+}
 
 // fixtureStrings collects the string literals in this package's tests that keep accepts,
 // so every corpus starts from the fixtures the unit tests use.
@@ -210,7 +221,8 @@ func FuzzClientLink(f *testing.F) {
 		if outbound, err := parseVMessQrCode(line); (outbound == nil) == (err == nil) {
 			t.Fatalf("VMess QR returned %v and error %v", outbound, err)
 		}
-		if profile, err := importWireGuardLink(line); (err == nil) != (profile.Format == "xrayProfile") || err == nil && !json.Valid(profile.Config) {
+		amneziaBudget := maxAmneziaKeys
+		if profile, err := importWireGuardLink(line, &amneziaBudget); (err == nil) != (profile.Format == "xrayProfile") || err == nil && !json.Valid(profile.Config) {
 			t.Fatalf("WireGuard link returned %+v and error %v", profile, err)
 		}
 		if target, ok := TelegramProxyURL(line); ok {

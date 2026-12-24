@@ -732,28 +732,39 @@ func (tuicLoopbackHandler) NewPacketConnectionEx(ctx context.Context, conn N.Pac
 	if onClose != nil {
 		defer onClose(nil)
 	}
-	upstream, err := net.ListenPacket("udp", "[::]:0")
-	if err != nil {
-		return
-	}
-	stop := context.AfterFunc(ctx, func() { conn.Close(); upstream.Close() })
-	defer stop()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		defer conn.Close()
-		data := make([]byte, 65535)
-		for {
-			n, peer, err := upstream.ReadFrom(data)
-			if err != nil {
-				return
-			}
-			if err := conn.WritePacket(sbuf.As(data[:n]), M.SocksaddrFromNet(peer)); err != nil {
-				return
-			}
+	// A socket for each loopback address: macOS may give one on [::] a port that another process has
+	// on 127.0.0.1, which then gets the answers.
+	sockets := map[bool]net.PacketConn{} // by whether they are IPv4; a machine may have no IPv6
+	for _, ip := range []string{"127.0.0.1", "::1"} {
+		if socket, err := net.ListenPacket("udp", net.JoinHostPort(ip, "0")); err == nil {
+			sockets[ip == "127.0.0.1"] = socket
 		}
-	}()
-	defer func() { upstream.Close(); conn.Close(); <-done }()
+	}
+	end := func() {
+		conn.Close()
+		for _, socket := range sockets {
+			socket.Close()
+		}
+	}
+	stop := context.AfterFunc(ctx, end)
+	defer stop()
+	var answers sync.WaitGroup
+	for _, upstream := range sockets {
+		answers.Go(func() {
+			defer conn.Close()
+			data := make([]byte, 65535)
+			for {
+				n, peer, err := upstream.ReadFrom(data)
+				if err != nil {
+					return
+				}
+				if err := conn.WritePacket(sbuf.As(data[:n]), M.SocksaddrFromNet(peer)); err != nil {
+					return
+				}
+			}
+		})
+	}
+	defer func() { end(); answers.Wait() }()
 	for {
 		buffer := sbuf.NewSize(65535)
 		target, err := conn.ReadPacket(buffer)
@@ -771,7 +782,10 @@ func (tuicLoopbackHandler) NewPacketConnectionEx(ctx context.Context, conn N.Pac
 		}
 		peer, err := net.ResolveUDPAddr("udp", address)
 		if err == nil {
-			_, err = upstream.WriteTo(buffer.Bytes(), peer)
+			err = net.ErrClosed
+			if upstream := sockets[peer.IP.To4() != nil]; upstream != nil {
+				_, err = upstream.WriteTo(buffer.Bytes(), peer)
+			}
 		}
 		buffer.Release()
 		if err != nil {

@@ -91,6 +91,10 @@ type routeRules interface {
 	InUseRoute(ctx context.Context) (context.Context, uint64)
 }
 
+type quicRules interface {
+	NoteQUICPeer(ctx context.Context, destination net.Destination, packets buf.MultiBuffer) bool
+}
+
 type fakeDNSRules interface {
 	FakeDNSDomain(ctx context.Context, address net.Address) (string, bool)
 }
@@ -135,6 +139,12 @@ func (s *Server) SharesOutbound(ctx context.Context, flow *routing_session.FlowR
 		return rules.SharesOutbound(ctx, flow, original, target)
 	}
 	return true
+}
+
+// NoteQUICPeer forwards the first datagrams of a new peer to a dispatcher that reads their QUIC connection.
+func (s *Server) NoteQUICPeer(ctx context.Context, destination net.Destination, packets buf.MultiBuffer) bool {
+	rules, ok := s.dispatcher.(quicRules)
+	return ok && rules.NoteQUICPeer(ctx, destination, packets)
 }
 
 // FakeDNSDomain forwards FakeDNS pool lookup to the underlying dispatcher when supported.
@@ -315,7 +325,7 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 			}
 			errors.LogInfoInner(ctx, err, "XUDP new ", meta.GlobalID)
 		}
-		x.Mux = &Session{
+		s := &Session{
 			input:        x.Mux.input,
 			output:       x.Mux.output,
 			parent:       w.sessionManager,
@@ -323,12 +333,16 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 			transferType: protocol.TransferTypePacket,
 			XUDP:         x,
 		}
-		x.Status = Active
-		if !w.sessionManager.Add(x.Mux) {
-			x.Mux.Close(false)
+		// Elarni: the cleanup of the ended ones reads the status meanwhile, and once it is active another
+		// connection can put its own session into x.Mux.
+		XUDPManager.Lock()
+		x.Mux, x.Status = s, Active
+		XUDPManager.Unlock()
+		if !w.sessionManager.Add(s) {
+			s.Close(false)
 			return errors.New("failed to add new session")
 		}
-		go handle(ctx, x.Mux, w.link.Writer)
+		go handle(ctx, s, w.link.Writer)
 		return nil
 	}
 

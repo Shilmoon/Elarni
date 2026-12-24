@@ -343,13 +343,6 @@ func (m *ClientWorker) Close() error {
 	return m.done.Close()
 }
 
-func (m *ClientWorker) carrierWriter() buf.Writer {
-	if w, ok := m.link.Writer.(*MutexWriter); ok {
-		return w.Writer
-	}
-	return m.link.Writer
-}
-
 func (m *ClientWorker) monitor() {
 	defer m.timer.Stop()
 
@@ -361,16 +354,15 @@ func (m *ClientWorker) monitor() {
 		case <-m.done.Wait():
 			// Elarni: the sessions still open lost their carrier
 			m.sessionManager.Interrupt()
-			// Elarni: MutexWriter passes on only writes; the carrier below it is interrupted, so that the
-			// outbound ends the connection now rather than at its idle timeout.
-			common.Interrupt(m.carrierWriter())
+			// Elarni: the outbound ends the connection now rather than at its idle timeout.
+			common.Interrupt(m.link.Writer)
 			common.Interrupt(m.link.Reader)
 			return
 		case <-drained:
 			// Elarni: retired by a network change, and its last session ended. Close the uplink rather
 			// than interrupting it so frames still buffered in the pipe reach the server before EOF.
 			common.Must(m.done.Close())
-			common.Close(m.carrierWriter())
+			common.Close(m.link.Writer)
 			return
 		case <-m.timer.C:
 			if !m.sessionManager.drained.Done() && m.sessionManager.CloseIfNoSessionAndIdle(checkSize, checkCount) {
@@ -535,7 +527,7 @@ func (m *ClientWorker) handleStatusKeep(meta *FrameMetadata, reader *buf.Buffere
 func (m *ClientWorker) handleStatusEnd(meta *FrameMetadata, reader *buf.BufferedReader) error {
 	if s, found := m.sessionManager.Get(meta.SessionID); found {
 		// Elarni: the server ends a session with its error option when its copy of the reply failed: the
-		// reply was cut, so its output is interrupted (the app gets a reset), not closed as a reply that ended.
+		// reply was cut, so its output fails (the app gets what came, then a reset), not closed as a reply that ended.
 		// An output that still drains ends off this reader, which the carrier's other sessions share.
 		s.endOffReader(meta.Option.Has(OptionError))
 	}

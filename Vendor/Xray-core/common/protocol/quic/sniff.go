@@ -66,6 +66,18 @@ var (
 	}
 )
 
+// MayBeOpening reports whether a datagram can be one that a client sends before the server has answered, by its
+// first five bytes: it starts with an Initial or a 0-RTT packet of a version that SniffQUIC reads (Elarni). The
+// other long headers, Handshake and Retry, come after the first Initial or from a server.
+func MayBeOpening(b []byte) bool {
+	if len(b) < 5 || b[0]&0xc0 != 0xc0 {
+		return false
+	}
+	version, known := quicVersionSpecMap[binary.BigEndian.Uint32(b[1:5])]
+	packetType := b[0] & 0x30 >> 4
+	return known && (packetType == version.typeInitial || packetType == version.typeInitial+1) // 0-RTT is the next one
+}
+
 func SniffQUIC(b []byte) (*SniffHeader, error) {
 	if len(b) == 0 {
 		return nil, common.ErrNoClue
@@ -277,7 +289,8 @@ func SniffQUIC(b []byte) (*SniffHeader, error) {
 
 		tlsHdr := &ptls.SniffHeader{}
 		err = ptls.ReadClientHello(cryptoDataBuf.BytesRange(0, cryptoLen), tlsHdr)
-		if err != nil {
+		// Elarni: a whole ClientHello without a name, as peer-to-peer apps send, is QUIC, and no later packet names it.
+		if err != nil && err != ptls.ErrNoServerName {
 			// The crypto data may have not been fully recovered in current packets,
 			// So we continue to sniff rest packets.
 			b = restPayload

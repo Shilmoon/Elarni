@@ -689,7 +689,7 @@ fn index_file(
             continue;
         }
         let (start, end) = reader.delimited()?;
-        let mut groups: Vec<(String, AttributeGroupBuilder)> = Vec::new();
+        let mut groups: Vec<AttributeGroupBuilder> = Vec::new();
         let list = index_list(bytes, start, end, kind, &mut groups)?;
         // Xray reads the first list of a code.
         let code = list.code.to_lowercase();
@@ -703,7 +703,7 @@ fn index_file(
                 code.clone(),
                 groups
                     .into_iter()
-                    .map(|(_, group)| GeoAttributeGroup {
+                    .map(|group| GeoAttributeGroup {
                         attributes: group.attributes,
                         count: group.count,
                         examples: group
@@ -751,9 +751,11 @@ fn index_list(
     start: usize,
     end: usize,
     kind: ListKind,
-    groups: &mut Vec<(String, AttributeGroupBuilder)>,
+    groups: &mut Vec<AttributeGroupBuilder>,
 ) -> Result<GeoListInfo, FormatError> {
     let mut reader = Reader::new(bytes, start, end);
+    // The place of each set of attributes in groups.
+    let mut places: HashMap<String, usize> = HashMap::new();
     let mut code = String::new();
     let mut count = 0;
     let mut shortest = Vec::new();
@@ -784,20 +786,15 @@ fn index_list(
                         .map(|name| name.as_str())
                         .collect::<Vec<_>>()
                         .join("\n");
-                    let group = match groups.iter().position(|(existing, _)| *existing == key) {
-                        Some(at) => &mut groups[at].1,
-                        None => {
-                            groups.push((
-                                key,
-                                AttributeGroupBuilder {
-                                    attributes,
-                                    count: 0,
-                                    shortest: Vec::new(),
-                                },
-                            ));
-                            &mut groups.last_mut().expect("just pushed").1
-                        }
-                    };
+                    let at = *places.entry(key).or_insert_with(|| {
+                        groups.push(AttributeGroupBuilder {
+                            attributes,
+                            count: 0,
+                            shortest: Vec::new(),
+                        });
+                        groups.len() - 1
+                    });
+                    let group = &mut groups[at];
                     group.count += 1;
                     if let Some(shown) = shown {
                         keep_shortest(&mut group.shortest, shown);

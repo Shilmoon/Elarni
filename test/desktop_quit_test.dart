@@ -15,11 +15,33 @@ import 'package:elarni/main.dart'
         defaultBeforeQuitTimeout,
         defaultQuitDesktopTimeout,
         quitDesktop,
+        quitOnSignal,
+        runnerEnd,
         showWindowForQuit;
 import 'package:elarni/system_proxy.dart';
 
 import 'support/live_domain.dart';
 import 'support/tun_guard_fixture.dart';
+
+/// Adds up the limits that ran out in [during]: how long it waits for what does
+/// not answer, whatever time the machine takes for the rest.
+final class _WaitedOut {
+  Duration total = Duration.zero;
+
+  /// A clock that only those limits move.
+  DateTime now() => DateTime.utc(2026).add(total);
+
+  Future<void> during(Future<void> Function() body) => runZoned(
+    body,
+    zoneSpecification: ZoneSpecification(
+      createTimer: (_, parent, zone, duration, callback) =>
+          parent.createTimer(zone, duration, () {
+            total += duration;
+            callback();
+          }),
+    ),
+  );
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -70,6 +92,50 @@ void main() {
       expect(response, AppExitResponse.exit);
     },
   );
+
+  test(
+    'a signal quits once: the later ones do not cut the disconnect short',
+    () async {
+      final ctrlC = StreamController<int>(), hangup = StreamController<int>();
+      final closed = Completer<void>();
+      final calls = <String>[];
+      quitOnSignal([ctrlC.stream, hangup.stream], () async {
+        await quitDesktop(() async => calls.add('release'), () {
+          calls.add('close');
+          return closed.future;
+        });
+        calls.add('exit');
+      });
+      await pumpEventQueue();
+      expect(calls, isEmpty);
+      hangup.add(1);
+      await pumpEventQueue();
+      expect(calls, ['release', 'close']);
+      hangup.add(1);
+      ctrlC.add(2);
+      await pumpEventQueue();
+      expect(calls, ['release', 'close']);
+      expect(hangup.hasListener && ctrlC.hasListener, isTrue);
+      closed.complete();
+      await pumpEventQueue();
+      expect(calls, ['release', 'close', 'exit']);
+    },
+  );
+
+  test('the Windows runner ends the app without a question', () async {
+    var quits = 0;
+    quitOnSignal([runnerEnd()], () async => quits++);
+    Future<void> end() => messenger.handlePlatformMessage(
+      'com.elarni/session',
+      const StandardMethodCodec().encodeMethodCall(const MethodCall('end')),
+      (_) {},
+    );
+    // A logoff can follow the closed console.
+    await end();
+    await end();
+    await pumpEventQueue();
+    expect(quits, 1);
+  });
 
   test('a disconnect that fails still lets the app exit', () async {
     final calls = <String>[];
@@ -377,28 +443,34 @@ void main() {
       expect(defaultBeforeQuitTimeout, lessThan(defaultQuitDesktopTimeout));
     });
 
-    test(
-      'quitDesktop bounds beforeQuit independently of the close timeout',
-      () async {
+    for (final limit in [null, const Duration(milliseconds: 25)])
+    testWidgets(
+      'quitDesktop bounds beforeQuit independently of the close timeout, its limit ${limit ?? 'left out'}',
+      (tester) async {
         final calls = <String>[];
-        final stopwatch = Stopwatch()..start();
-        final response = await quitDesktop(
-          () async => calls.add('release'),
-          () async {
-            calls.add('close');
-            await Future<void>.delayed(const Duration(milliseconds: 60));
-          },
-          beforeQuit: () {
-            calls.add('ask');
-            return Completer<bool>().future;
-          },
-          beforeQuitTimeout: const Duration(milliseconds: 25),
-          timeout: const Duration(milliseconds: 300),
+        AppExitResponse? response;
+        unawaited(
+          quitDesktop(
+            () async => calls.add('release'),
+            () async {
+              calls.add('close');
+              await Future<void>.delayed(const Duration(milliseconds: 60));
+            },
+            beforeQuit: () {
+              calls.add('ask');
+              return Completer<bool>().future;
+            },
+            beforeQuitTimeout: limit,
+          ).then((value) => response = value),
         );
-        stopwatch.stop();
-        expect(response, AppExitResponse.exit);
+        const last = Duration(milliseconds: 1);
+        await tester.pump((limit ?? defaultBeforeQuitTimeout) - last);
+        expect(calls, ['ask']);
+        await tester.pump(last);
         expect(calls, ['ask', 'release', 'close']);
-        expect(stopwatch.elapsed, lessThan(const Duration(milliseconds: 250)));
+        expect(response, isNull);
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(response, AppExitResponse.exit);
       },
     );
 
@@ -409,9 +481,13 @@ void main() {
         Map<String, Object?> payload,
       )
       onRequest,
-      bool Function()? staleGuard,
+      void Function(Map<String, Object?> request)? onQueuedAtClose,
+      FutureOr<bool> Function()? staleGuard,
+      bool ownerEnds = false,
       bool blockWithoutVPN = true,
+      bool? disconnectOnSleep,
       Duration helperExitGrace = const Duration(milliseconds: 120),
+      DateTime Function()? clock,
     }) async {
       final socksPort = await freeLoopbackPort();
       ServerSocket? socksServer;
@@ -419,8 +495,11 @@ void main() {
         socksPort: socksPort,
         helperExitGrace: helperExitGrace,
         blockWithoutVPN: blockWithoutVPN,
+        disconnectOnSleep: disconnectOnSleep,
         stale: staleGuard,
+        ownerEnds: ownerEnds,
         domainSync: liveDomain,
+        clock: clock,
         startProcess: (_) async => _FakeQuitSessionProcess(
           (request) async {
             final method = request['method'] as String;
@@ -442,6 +521,7 @@ void main() {
             'reloadVPN',
             'stopVPN',
           }.contains(request['method']),
+          onQueuedAtClose: onQueuedAtClose,
         ),
       ).proxy;
       return (
@@ -461,7 +541,7 @@ void main() {
         final runEntered = Completer<void>();
         final releaseRun = Completer<void>();
         final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
-          helperExitGrace: const Duration(milliseconds: 600),
+          helperExitGrace: DesktopProxy.defaultHelperExitGrace,
           onRequest: (method, payload) async {
             if (method == 'runVPN') {
               events.add('runVPN');
@@ -495,7 +575,8 @@ void main() {
         await runEntered.future;
 
         final disposing = proxy.dispose(keepBlock: false);
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await pumpEventQueue();
+        expect(events, ['runVPN'], reason: 'The helper takes one command');
         releaseRun.complete();
 
         await disposing;
@@ -511,7 +592,7 @@ void main() {
         final reloadEntered = Completer<void>();
         final releaseReload = Completer<void>();
         final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
-          helperExitGrace: const Duration(milliseconds: 600),
+          helperExitGrace: DesktopProxy.defaultHelperExitGrace,
           onRequest: (method, payload) async {
             if (method == 'reloadVPN') {
               events.add('reloadVPN');
@@ -549,7 +630,8 @@ void main() {
         await reloadEntered.future;
 
         final disposing = proxy.dispose(keepBlock: false);
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await pumpEventQueue();
+        expect(events, ['runVPN', 'reloadVPN'], reason: 'The helper takes one command');
         releaseReload.complete();
 
         await disposing;
@@ -557,6 +639,54 @@ void main() {
         expect(events, ['runVPN', 'reloadVPN', 'stopVPN release']);
       },
     );
+
+    // The check of the local ports is the last wait before the helper, which
+    // asks for consent and sets the kill switch.
+    for (final quit in [false, true])
+      test(
+        '${quit ? 'a quit' : 'a Disconnect'} while a connect checks its ports starts no tunnel',
+        () async {
+          final events = <String>[];
+          final checking = Completer<void>(), checked = Completer<void>();
+          final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+            onRequest: (method, payload) async {
+              events.add(method);
+              return {'success': true, 'data': {}};
+            },
+          );
+          addTearDown(cleanup);
+          if (!quit) addTearDown(proxy.dispose);
+          await proxy.request('state');
+
+          final connect = expectLater(
+            IOOverrides.runZoned(
+              () => proxy.request('connect'),
+              serverSocketBind:
+                  (address, port, {backlog = 0, v6Only = false, shared = false}) async {
+                    if (!checking.isCompleted) checking.complete();
+                    await checked.future;
+                    return Zone.root.run(() => ServerSocket.bind(address, port));
+                  },
+            ),
+            throwsA(
+              isA<PlatformException>().having(
+                (error) => error.code,
+                'code',
+                'cancelled',
+              ),
+            ),
+          );
+          await checking.future;
+          final ended = quit
+              ? proxy.dispose(keepBlock: false)
+              : proxy.request('disconnect');
+          await pumpEventQueue();
+          checked.complete();
+          await ended;
+          await connect;
+          expect(events, isNot(contains('runVPN')));
+        },
+      );
 
     test(
       'dispose(keepBlock: false) runs fallback clearVPNGuard when in-flight runVPN hangs',
@@ -600,6 +730,49 @@ void main() {
         expect(stale, isFalse);
       },
     );
+
+    // The core reads the stop once its input ends, and lifts the kill switch
+    // without an answer. No clear, which could ask for approval, is left to do.
+    for (final quit in [true, false])
+      test(
+        '${quit ? 'a quit' : 'a Disconnect'} during a long start asks its helper to lift the kill switch',
+        () async {
+          final events = <String>[];
+          final runEntered = Completer<void>();
+          var stale = false;
+          final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+            helperExitGrace: const Duration(milliseconds: 90),
+            staleGuard: () => stale,
+            onRequest: (method, payload) async {
+              if (const {'runVPN', 'clearVPNGuard'}.contains(method))
+                events.add(method);
+              if (method != 'runVPN') return {'success': true, 'data': {}};
+              stale = true;
+              runEntered.complete();
+              return Completer<Map<String, Object?>>().future;
+            },
+            onQueuedAtClose: (request) {
+              events.add('${request['method']} ${request['payload']}');
+              stale = false;
+            },
+          );
+          addTearDown(cleanup);
+          addTearDown(proxy.dispose);
+
+          final connect = expectLater(
+            proxy.request('connect'),
+            throwsA(isA<PlatformException>()),
+          );
+          await runEntered.future;
+
+          await (quit
+              ? proxy.dispose(keepBlock: false)
+              : proxy.request('disconnect'));
+          await connect;
+          expect(events, ['runVPN', 'stopVPN {release: true}']);
+          expect(stale, isFalse);
+        },
+      );
 
     test(
       'dispose(keepBlock: true) during in-flight runVPN preserves kill switch without release or clear',
@@ -695,6 +868,228 @@ void main() {
         },
       );
 
+    // The settings a restart applies are saved only once its tunnel is up. The
+    // kill switch that tunnel sets, or the one held until it is up, is lifted.
+    for (final (quit, on) in [
+      (false, false),
+      (false, true),
+      (true, false),
+      (true, true),
+    ])
+      test(
+        '${quit ? 'a quit' : 'a Disconnect'} while a restart turns the kill switch ${on ? 'on' : 'off'} lifts it',
+        () async {
+          final events = <String>[];
+          final entered = Completer<void>(), release = Completer<void>();
+          final starts = <Object?>[];
+          final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+            blockWithoutVPN: !on,
+            helperExitGrace: const Duration(seconds: 8),
+            onRequest: (method, payload) async {
+              if (method == 'validateConfig')
+                return {
+                  'success': true,
+                  'data': {'valid': true},
+                };
+              if (method == 'runVPN') {
+                starts.add(catalogMap(payload['routePolicy'])['blockWithoutVPN']);
+                if (starts.length == 2) {
+                  entered.complete();
+                  await release.future;
+                }
+              }
+              if (method == 'stopVPN')
+                events.add(
+                  payload['release'] == true
+                      ? 'stopVPN release'
+                      : 'stopVPN hold ${payload['hold']}',
+                );
+              if (method == 'clearVPNGuard') events.add(method);
+              return {'success': true, 'data': {}};
+            },
+          );
+          addTearDown(cleanup);
+          if (!quit) addTearDown(proxy.dispose);
+
+          await proxy.request('connect');
+          final current = await proxy.control.tunnelSettings();
+          final change = expectLater(
+            proxy.control.updateTunnelSettings(
+              current.copyWith(blockWithoutVPN: on),
+            ),
+            throwsA(isA<PlatformException>()),
+          );
+          await entered.future;
+          final ended = quit
+              ? proxy.dispose(keepBlock: false)
+              : proxy.request('disconnect');
+          await pumpEventQueue();
+          release.complete();
+          await ended;
+          await change;
+          expect(starts, [!on, on]);
+          expect(events, ['stopVPN hold true', 'stopVPN release']);
+        },
+      );
+
+    // A helper that refuses its stop, or never answers it, ends with the kill
+    // switch in place, which the Disconnect or the quit after a sleep, or the
+    // quit itself, then clears.
+    for (final (stop, end, refused) in [
+      ('a sleep', 'a Disconnect', true),
+      ('a sleep', 'a quit', true),
+      ('a sleep during a restart', 'a Disconnect', true),
+      ('a sleep during a restart', 'a quit', true),
+      ('a quit', 'the quit', true),
+      ('a quit', 'the quit', false),
+    ])
+      test(
+        'the kill switch a helper kept when it ${refused ? 'refused' : 'did not answer'} the stop of $stop is lifted by $end',
+        () async {
+          final events = <String>[];
+          final restarting = Completer<void>();
+          var stale = false;
+          final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+            helperExitGrace: const Duration(seconds: 2),
+            disconnectOnSleep: true,
+            staleGuard: () => stale,
+            onRequest: (method, payload) async {
+              if (method == 'validateConfig') {
+                restarting.complete();
+                return Completer<Map<String, Object?>>().future;
+              }
+              if (method == 'stopVPN') {
+                events.add('stopVPN');
+                if (payload['hold'] != true) {
+                  stale = true;
+                  if (!refused)
+                    return Completer<Map<String, Object?>>().future;
+                  return {'success': false, 'error': 'vpn_failed'};
+                }
+              }
+              if (method == 'clearVPNGuard') {
+                events.add(method);
+                stale = false;
+              }
+              return {'success': true, 'data': {}};
+            },
+          );
+          addTearDown(cleanup);
+
+          await proxy.request('connect');
+          if (stop == 'a quit') {
+            await proxy.dispose(keepBlock: false);
+          } else {
+            addTearDown(proxy.dispose);
+            Future<void>? restart;
+            if (stop != 'a sleep') {
+              final current = await proxy.control.tunnelSettings();
+              restart = expectLater(
+                proxy.control.updateTunnelSettings(
+                  current.copyWith(resolveServer: !current.resolveServer),
+                ),
+                throwsA(isA<PlatformException>()),
+              );
+              await restarting.future;
+            }
+            await proxy.handleSleep(true);
+            await restart;
+            await (end == 'a quit'
+                ? proxy.dispose(keepBlock: false)
+                : proxy.request('disconnect'));
+          }
+          expect(events.last, 'clearVPNGuard');
+          expect(stale, isFalse);
+        },
+      );
+
+    // The elevated part of an ended helper owns the kill switch until its core
+    // has stopped: until then the check says that nobody left it. A quit that
+    // could not lift it then, or finds no owner, does not wait for it.
+    for (final (looksAgain, ends, outcome) in [
+      (true, true, 'and lifts it'),
+      (true, false, 'only until its limit'),
+      (false, false, 'only once when that cannot help'),
+    ])
+      test(
+        'a quit looks again for the kill switch of an ended helper $outcome',
+        () async {
+          final events = <String>[];
+          var stopped = false, looks = 0;
+          final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+            helperExitGrace: const Duration(seconds: 2),
+            staleGuard: () => stopped && ++looks > 2 && ends,
+            ownerEnds: looksAgain,
+            onRequest: (method, payload) async {
+              if (method == 'stopVPN') {
+                stopped = true;
+                return {'success': false, 'error': 'vpn_failed'};
+              }
+              if (method == 'clearVPNGuard') events.add(method);
+              return {'success': true, 'data': {}};
+            },
+          );
+          addTearDown(cleanup);
+
+          await proxy.request('connect');
+          await proxy.dispose(keepBlock: false);
+          expect(events, [if (ends) 'clearVPNGuard']);
+          // At once, then every 250 ms of the two seconds.
+          expect(looks, switch ((looksAgain, ends)) {
+            (true, true) => 3,
+            (true, false) => inInclusiveRange(2, 9),
+            _ => 1,
+          });
+        },
+      );
+
+    // Nothing else ends a look here, so without its own limit the quit hangs.
+    for (final answered in [0, 1])
+      test(
+        'a quit ends within its limit when look ${answered + 1} for a kill switch gets no answer',
+        () async {
+          const limit = Duration(seconds: 2);
+          final silent = Completer<bool>(), waits = <Duration>[];
+          var stopped = false, looks = 0;
+          final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
+            helperExitGrace: limit,
+            staleGuard: () =>
+                stopped && ++looks > answered ? silent.future : false,
+            ownerEnds: true,
+            onRequest: (method, payload) async {
+              if (method != 'stopVPN') return {'success': true, 'data': {}};
+              stopped = true;
+              return {'success': false, 'error': 'vpn_failed'};
+            },
+          );
+          addTearDown(cleanup);
+
+          await proxy.request('connect');
+          await runZoned(
+            () => proxy.dispose(keepBlock: false),
+            zoneSpecification: ZoneSpecification(
+              createTimer: (_, parent, zone, wait, done) {
+                if (looks > answered) waits.add(wait);
+                return parent.createTimer(zone, wait, done);
+              },
+            ),
+          );
+          // What is left of the limit, less the 250 ms before a second look.
+          expect(waits, isNotEmpty);
+          expect(
+            waits,
+            everyElement(
+              lessThanOrEqualTo(
+                limit - const Duration(milliseconds: 200) * answered,
+              ),
+            ),
+          );
+          // An answer after the quit reaches nobody.
+          silent.completeError(StateError('late'));
+          await pumpEventQueue();
+        },
+      );
+
     test(
       'non-kill-switch disconnect during hung runVPN reaps immediately without waiting for helperExitGrace',
       () async {
@@ -721,11 +1116,10 @@ void main() {
         );
         await runEntered.future;
 
-        final stopwatch = Stopwatch()..start();
-        await proxy.request('disconnect');
-        stopwatch.stop();
+        final waited = _WaitedOut();
+        await waited.during(() => proxy.request('disconnect'));
         await connect;
-        expect(stopwatch.elapsed, lessThan(const Duration(seconds: 1)));
+        expect(waited.total, Duration.zero);
       },
     );
 
@@ -784,9 +1178,11 @@ void main() {
       () async {
         final runEntered = Completer<void>();
         final clearEntered = Completer<void>();
+        final waited = _WaitedOut();
         var stale = false;
         final (:proxy, socksPort: _, :cleanup) = await makeBlockingVPNProxy(
           helperExitGrace: const Duration(milliseconds: 240),
+          clock: waited.now,
           staleGuard: () => stale,
           onRequest: (method, payload) async {
             if (method == 'runVPN') {
@@ -810,12 +1206,12 @@ void main() {
         );
         await runEntered.future;
 
-        final stopwatch = Stopwatch()..start();
-        await proxy.dispose(keepBlock: false);
-        stopwatch.stop();
+        await waited.during(() => proxy.dispose(keepBlock: false));
         await connect;
         expect(clearEntered.isCompleted, isTrue);
-        expect(stopwatch.elapsed, lessThan(const Duration(milliseconds: 700)));
+        // The wait for the start takes 60 ms and leaves the clear 180 ms; a
+        // limit of its own would make it 300 ms.
+        expect(waited.total, lessThan(const Duration(milliseconds: 270)));
       },
     );
 
@@ -845,12 +1241,11 @@ void main() {
         );
         await runEntered.future;
 
-        final stopwatch = Stopwatch()..start();
-        await proxy.request('disconnect');
-        stopwatch.stop();
+        final waited = _WaitedOut();
+        await waited.during(() => proxy.request('disconnect'));
         await connect;
         // Settle wait is grace/4 (~80ms) and reap uses only remaining grace (~240ms).
-        expect(stopwatch.elapsed, lessThan(const Duration(milliseconds: 500)));
+        expect(waited.total, lessThanOrEqualTo(const Duration(milliseconds: 320)));
       },
     );
   });
@@ -1029,7 +1424,11 @@ void main() {
 }
 
 class _FakeQuitSessionProcess implements Process {
-  _FakeQuitSessionProcess(this._handle, {required this.keepOpen}) {
+  _FakeQuitSessionProcess(
+    this._handle, {
+    required this.keepOpen,
+    this.onQueuedAtClose,
+  }) {
     final buffer = StringBuffer();
     _stdinController.stream.listen(
       (chunk) {
@@ -1044,10 +1443,16 @@ class _FakeQuitSessionProcess implements Process {
             ..write(text.substring(newline + 1));
           if (line.isEmpty) continue;
           final request = jsonDecode(line) as Map<String, Object?>;
-          unawaited(_dispatch(request));
+          // Like the core: the next command waits for the one before it.
+          _queued = request;
+          _busy = _busy.then((_) {
+            if (_queued == request) _queued = null;
+            return _dispatch(request);
+          });
         }
       },
       onDone: () {
+        if (_queued case final request?) onQueuedAtClose?.call(request);
         if (!_stdoutController.isClosed) _stdoutController.close();
         if (!_stderrController.isClosed) _stderrController.close();
         if (!_exit.isCompleted) _exit.complete(0);
@@ -1068,6 +1473,9 @@ class _FakeQuitSessionProcess implements Process {
 
   final Future<Map<String, Object?>> Function(Map<String, Object?>) _handle;
   final bool Function(Map<String, Object?>) keepOpen;
+  final void Function(Map<String, Object?> request)? onQueuedAtClose;
+  Future<void> _busy = Future.value();
+  Map<String, Object?>? _queued;
   final _stdinController = StreamController<List<int>>();
   final _stdoutController = StreamController<List<int>>();
   final _stderrController = StreamController<List<int>>();

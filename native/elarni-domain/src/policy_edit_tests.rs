@@ -251,6 +251,15 @@ fn replace_with(target: Value) -> Value {
     json!({"action": "replaceWith", "target": target})
 }
 
+// Serde reads a list as a profile whose fields come in order.
+#[test]
+fn a_policy_is_not_saved_with_a_profile_that_is_a_list() {
+    let mut edit = save(&policy(&[]));
+    edit["profile"] = json!([]);
+    let error = Catalog::with(&[], &[]).request(edit).unwrap_err();
+    assert_eq!(error["code"], "policy_invalid", "{error}");
+}
+
 #[test]
 fn a_saved_policy_remembers_its_servers_and_sets_the_portable_profile() {
     let mut catalog = Catalog::with(&[group("office", "fallback", &["a/2"])], &[]);

@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"iter"
 	"os"
 	"slices"
 	"strings"
@@ -717,9 +718,11 @@ func verifyChain(certs []*x509.Certificate, pinnedPeerCertSha256 [][]byte) (veri
 	return certNotFound, nil
 }
 
-var bundleCertPool = sync.OnceValue(func() *x509.CertPool {
+var bundleCertPool = sync.OnceValue(func() *x509.CertPool { return rootPool(bundle.Roots()) })
+
+func rootPool(roots iter.Seq[bundle.Root]) *x509.CertPool {
 	pool := x509.NewCertPool()
-	for r := range bundle.Roots() {
+	for r := range roots {
 		cert, err := x509.ParseCertificate(r.Certificate)
 		if err != nil {
 			continue
@@ -731,7 +734,7 @@ var bundleCertPool = sync.OnceValue(func() *x509.CertPool {
 		}
 	}
 	return pool
-})
+}
 
 var systemCertPool = sync.OnceValue(func() *x509.CertPool {
 	pool, err := x509.SystemCertPool()

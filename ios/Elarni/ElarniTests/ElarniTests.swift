@@ -17,6 +17,22 @@ func domainFixture(_ name: String) throws -> [String: Any] {
   return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
 }
 
+@MainActor private final class RootRedraws { var root = 0; var busy = false; var revision = 0 }
+/// Lets SwiftUI fill in the root's state and environment as a part of the view that counts.
+extension ContentView: @retroactive DynamicProperty {}
+/// The root's body as this view's own: what redraws the root redraws this view, and is counted.
+private struct CountedRoot: View {
+  private let root = ContentView()
+  let redraws: RootRedraws
+  init(redraws: RootRedraws) { self.redraws = redraws }
+  var body: some View { let _ = redraws.root += 1; root.body }
+}
+private struct CommandWatch: View {
+  @Environment(IOSAppModel.self) private var model
+  let redraws: RootRedraws
+  var body: some View { let _ = ((redraws.busy, redraws.revision) = (model.busy, model.catalogRevision)); Color.clear.allowsHitTesting(false) }
+}
+
 extension RoutingChanges {
   /// The change list the draft tests read: each rule by its own text.
   static func describe(
@@ -1058,6 +1074,151 @@ final class ElarniTests: XCTestCase {
     XCTAssertNotEqual(IOSAppError.unsupportedProtection.errorDescription, IOSAppError.invalidSettings.errorDescription)
   }
 
+  // The settings are on the disk before the recovery episode is written. When only that one cannot be, the app shows and
+  // uses what its next launch reads: turned off, recovery stops, and another setting's save does not bring it back.
+  func testSettingsStaySavedWhenTheRecoveryEpisodeCannotBe() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+    await model.start()
+    let group = try await importLocal(model, "socks://127.0.0.1:1081#Tunnel"), node = try XCTUnwrap(group.nodes.first)
+    try await model.select(node)
+    var on = model.preferences
+    on.automation = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: group.id, nodeIDs: [node.id],
+      targets: [.init(id: "a", url: "https://a.invalid/204", expectedStatus: 204, expectedBody: "")])
+    let off = model.preferences, file = fixture.dir.appendingPathComponent("ios-recovery.json")
+    for (name, before, change) in [("on", off, on), ("off", on, off)] {
+      try? FileManager.default.removeItem(at: file)
+      try model.savePreferences(before)
+      // A folder of its name: the episode cannot be written.
+      try? FileManager.default.removeItem(at: file)
+      try FileManager.default.createDirectory(at: file.appendingPathComponent("taken"), withIntermediateDirectories: true)
+      try model.savePreferences(change)
+      XCTAssertEqual(model.preferences, change, "turned \(name): not shown")
+      var other = model.preferences; other.favoritesFirst = !(other.favoritesFirst ?? false)
+      try model.savePreferences(other)
+      // What the next launch finds is the record from before.
+      try FileManager.default.removeItem(at: file)
+      try JSONEncoder().encode(AutomationPolicy.Episode(attempts: 6, exhausted: true)).write(to: file)
+      let next = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+      await next.start()
+      XCTAssertTrue(next.loaded, "turned \(name)")
+      XCTAssertEqual(next.preferences.automation, change.automation, "turned \(name): another setting's save undid it")
+    }
+  }
+
+  // Recovery's record is best effort for the commands, too: without it a retry still brings the tunnel back, and a Stop
+  // still ends the VPN.
+  func testARetryAndAStopNeedNoRecoveryRecord() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+    await model.start()
+    let group = try await importLocal(model, "socks://127.0.0.1:1081#Tunnel"), node = try XCTUnwrap(group.nodes.first)
+    try await model.select(node)
+    let tunnel = try await fixtureTunnel(model, on: node)
+    var preferences = model.preferences
+    preferences.automation = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: group.id, nodeIDs: [node.id],
+      targets: [.init(id: "a", url: "https://a.invalid/204", expectedStatus: 204, expectedBody: "")])
+    try model.savePreferences(preferences)
+    model.foreground = true; defer { model.foreground = false }
+    let now = ProcessInfo.processInfo.systemUptime
+    _ = model.recovery.pathChanged("fixture", available: true, now: now)
+    let file = fixture.dir.appendingPathComponent("ios-recovery.json")
+    try? FileManager.default.removeItem(at: file)
+    try FileManager.default.createDirectory(at: file.appendingPathComponent("taken"), withIntermediateDirectories: true)
+
+    tunnel.session.fixtureStatus = .reasserting; tunnel.session.providerState = "protectedFailure"
+    try await model.vpn.refreshProvider()
+    _ = model.recovery.scheduleRetry(now: now - 60, jitter: 0)
+    let switches = tunnel.session.switches
+    await model.recoverIfNeeded()
+    XCTAssertEqual(tunnel.session.switches, switches + 1, "the retry did nothing")
+
+    tunnel.session.fixtureStatus = .connected; tunnel.session.providerState = "connected"
+    try await model.vpn.refreshProvider()
+    model.errorMessage = nil
+    await model.disconnect()
+    XCTAssertEqual(tunnel.session.stops, 1, "the VPN was not told to stop")
+    XCTAssertFalse(model.vpn.active)
+    XCTAssertNil(model.errorMessage)
+  }
+
+  // The foreground loop reads the routing repairs every two seconds, and a write redraws the screens that show them even
+  // when it is equal. Such a redraw closed the server configuration while its Discard question opened, with the edit in it.
+  func testReadingUnchangedRepairsRedrawsNothing() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+    await model.start()
+    _ = try await importLocal(model, "socks://127.0.0.1:1081#Tunnel")
+    await model.reconcileForegroundState()
+    let unchanged = expectation(description: "a view that shows the repairs is redrawn"); unchanged.isInverted = true
+    withObservationTracking { _ = (model.policyRepairSummary, model.policyRepairStatus) } onChange: { unchanged.fulfill() }
+    await model.reconcileForegroundState()
+    model.reconcilePolicyDivergence()
+    await fulfillment(of: [unchanged], timeout: 0.05)
+  }
+
+  // A command turns `busy` on and off and reads the catalog again, also the app's own refresh in the background. The root
+  // may show none of it: on iOS 26.4 its redraw while a question opens over a sheet over a sheet closes the upper sheet,
+  // with the edit in it.
+  func testCommandsLeaveTheRootView() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+    model.acceptPrivacyNotice()
+    await model.start()
+    _ = try await importLocal(model, "socks://127.0.0.1:1081#Tunnel")
+    func drawn(_ what: String, _ done: () -> Bool) async throws {
+      let deadline = ProcessInfo.processInfo.systemUptime + 10
+      while !done() && ProcessInfo.processInfo.systemUptime < deadline { try await Task.sleep(for: .milliseconds(10)) }
+      XCTAssertTrue(done(), "\(what) was not drawn")
+    }
+    // The first test after a launch can be ahead of the app's window.
+    func scenes() -> [UIWindowScene] { UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene } }
+    try await drawn("the app's window") { !scenes().isEmpty }
+    let scene = try XCTUnwrap(scenes().first)
+    let previousWindow = scene.windows.first(where: \.isKeyWindow), window = UIWindow(windowScene: scene)
+    let redraws = RootRedraws()
+    // In the background, so that no loop of the root's own runs.
+    window.rootViewController = UIHostingController(rootView: ZStack { CountedRoot(redraws: redraws); CommandWatch(redraws: redraws) }
+      .environment(model).environment(\.scenePhase, .background))
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true; previousWindow?.makeKeyAndVisible() }
+    // The watch is drawn in the same update as the root: once it shows the last write, the root's redraw has happened too.
+    func settled() -> Bool { redraws.root > 0 && !redraws.busy && redraws.revision == model.catalogRevision }
+    try await drawn("the app", settled)
+
+    var before = redraws.root
+    let done = await model.perform(automatic: true, reportError: false) { try await drawn("busy") { redraws.busy } }
+    XCTAssertTrue(done)
+    try await drawn("the end of the command", settled)
+    XCTAssertEqual(redraws.root, before, "the app's own command redrew the root")
+    _ = try await importLocal(model, "socks://127.0.0.1:1082#Other")
+    try await drawn("the import", settled)
+    XCTAssertEqual(redraws.root, before, "an import redrew the root")
+
+    // A refresh that drops one of recovery's servers turns recovery off, in the settings that hold the accent and theme.
+    let feed = try await serveFeed(); defer { feed.stop() }
+    try await model.importInput("http://127.0.0.1:\(feed.port)/shrink")
+    for _ in 0..<2 { if let warning = model.approval { try await model.refresh(warning.subscriptionID, challenge: warning.challenge) } }
+    model.reload()
+    let source = try XCTUnwrap(model.subscriptions.first { !$0.local }), backup = try XCTUnwrap(source.nodes.first), kept = try XCTUnwrap(source.nodes.last)
+    try await model.select(kept)
+    var strict = model.settings; strict.includeAllNetworks = true; try await model.saveSettings(strict)
+    var preferences = model.preferences; preferences.automation = recoveryOver([kept, backup]); try model.savePreferences(preferences)
+    try await drawn("recovery turned on", settled)
+    before = redraws.root
+    feed.fail()
+    let refreshed = await model.perform(automatic: true, reportError: false) { _ = try await XCTUnwrap(model.store).refresh(id: source.id, interactive: false) }
+    XCTAssertTrue(refreshed)
+    XCTAssertFalse(model.preferences.automation.enabled, "the refresh left recovery on")
+    try await drawn("the refresh", settled)
+    XCTAssertEqual(redraws.root, before, "recovery turned off by a refresh redrew the root")
+
+    // What the root does show still redraws it.
+    before = redraws.root
+    model.selectedTab = 2
+    try await drawn("the other tab") { redraws.root > before }
+  }
+
   // A Connect to an XDNS server under Strict is refused before it changes anything: disconnected intent with fixed
   // recovery stays so through a retry interval, a failed connection keeps its state, and a concurrent Stop is not reversed.
   func testStrictRefusedConnectKeepsIntentAndRecovery() async throws {
@@ -1334,13 +1495,16 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(upgraded.settings.fragmentInterval, "0-1")
     XCTAssertEqual(upgraded.preferences.probeMode, "proxy")
 
-    // Genuinely invalid >11-byte fragment ranges still fail startup as storage_corrupt.
+    // Genuinely invalid >11-byte fragment ranges are refused, and cost no other setting.
     var badLegacy = IOSTunnelSettings()
     badLegacy.fragmentLength = "00001-999999"
+    badLegacy.socksPort = 20_890
     try JSONEncoder().encode(badLegacy).write(to: fixture.dir.appendingPathComponent("ios-settings.json"))
-    let corruptModel = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
-    await corruptModel.start()
-    XCTAssertEqual(corruptModel.storageFailure?.code, "storage_corrupt")
+    let refusedModel = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await refusedModel.start()
+    XCTAssertNil(refusedModel.storageFailure)
+    XCTAssertEqual(refusedModel.settings.fragmentLength, "100-200")
+    XCTAssertEqual(refusedModel.settings.socksPort, 20_890)
 
     // 2. Fresh iOS install consumes injected Rust settingsPlan defaults while preserving local onDemandEnabled: true.
     let freshFixture = try makeStorageFixture(); defer { freshFixture.cleanup() }
@@ -4293,6 +4457,167 @@ final class ElarniTests: XCTestCase {
     XCTAssertFalse(IOSConnectionAlerts.stoppedByUser())
   }
 
+  // A removal holds its thread until the notification service answers, and a busy simulator's did not for minutes:
+  // Connect and Stop then held the main thread.
+  func testConnectAndStopDoNotWaitForTheNotificationService() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#Silent%20Alerts")
+    let node = try XCTUnwrap(group.nodes.first)
+    try await model.select(node)
+    let tunnel = FixtureTunnel(plan: try await model.makePlan(nodeID: node.id))
+    tunnel.session.fixtureStatus = .disconnected
+    model.vpn.manager = tunnel
+    try await model.vpn.refreshProvider()
+    let silent = SilentNotificationService()
+    let service = IOSNotifications.service
+    IOSNotifications.service = { silent }
+    defer { silent.release(); IOSNotifications.service = service }
+    // The simulator cannot start a tunnel, but Connect still clears the alerts of the one before.
+    await model.connect()
+    await model.disconnect()
+    XCTAssertFalse(silent.gaveUp, "Connect or Stop waited for a notification service that does not answer")
+    silent.release()
+    let answered = expectation(description: "every call reached the service")
+    IOSNotifications.afterAnswers(within: 30) { answered.fulfill() }
+    await fulfillment(of: [answered], timeout: 10)
+    let cleared = ["remove pending elarni.connection.lost", "remove delivered elarni.connection.lost",
+                   "remove delivered elarni.ondemand.restart"]
+    // The app that hosts the tests may ask about its expiry reminders meanwhile.
+    XCTAssertEqual(silent.asked.filter(cleared.contains), cleared + cleared, "a call was lost or overtook another")
+
+    // The new tunnel's extension arms from a process of its own, ahead of a removal still queued in the app.
+    model.vpn.allowSimulatorConnect = true
+    let preferences = model.preferences
+    var recovering = preferences
+    recovering.automation = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: group.id, nodeIDs: [node.id],
+      targets: [.init(id: "a", url: "https://a.invalid/204", expectedStatus: 204, expectedBody: "")])
+    try model.savePreferences(recovering)
+    model.foreground = true
+    defer { model.vpn.allowSimulatorConnect = false; model.foreground = false; try? model.savePreferences(preferences) }
+    let alert = UNNotificationRequest(identifier: IOSConnectionAlerts.identifier, content: UNNotificationContent(), trigger: nil)
+    for attempt in ["up", "down", "down, its turn during the start", "down, up by recovery", "down, up by On Demand", "up, then lost"] {
+      let late = SilentNotificationService()
+      IOSNotifications.service = { late }
+      late.add(alert, withCompletionHandler: nil) // the tunnel before
+      IOSNotifications.setCategories([]) // holds the app's queue
+      tunnel.session.failStart = attempt.hasPrefix("down")
+      tunnel.session.onStart = attempt.contains("turn") ? {
+        let turn = DispatchSemaphore(value: 0)
+        late.release(); IOSNotifications.afterAnswers(within: 10) { turn.signal() }; turn.wait()
+      } : nil
+      await model.connect()
+      XCTAssertEqual(model.vpn.connected, attempt.hasPrefix("up"))
+      if attempt.contains("recovery") {
+        tunnel.session.failStart = false
+        let now = ProcessInfo.processInfo.systemUptime
+        _ = model.recovery.pathChanged("late", available: true, now: now)
+        model.recovery.rearm(now: now); _ = model.recovery.scheduleRetry(now: now - 60, jitter: 0)
+        await model.recoverIfNeeded()
+      }
+      if attempt.contains("On Demand") { tunnel.session.fixtureStatus = .connected; model.vpn.updateStatus() }
+      let up = attempt.contains("up"), lost = attempt.contains("lost")
+      XCTAssertEqual(model.vpn.connected, up, attempt)
+      if up { late.add(alert, withCompletionHandler: nil) }
+      if lost { late.deliver() }
+      late.release()
+      await withCheckedContinuation { answered in IOSNotifications.afterAnswers(within: 30) { answered.resume() } }
+      XCTAssertEqual(late.pending, up && !lost ? [alert.identifier] : [], attempt)
+      XCTAssertEqual(late.delivered, lost ? [alert.identifier] : [], attempt)
+      await model.disconnect()
+    }
+    model.vpn.manager = nil
+    try await model.delete(group)
+  }
+
+  // The pending alert tells the user of a tunnel that died, so its calls keep their order, and the extension reports a
+  // stop or a sleep, after which iOS may end or suspend it, once they are out.
+  func testTheTunnelsAlertIsOutBeforeItReportsAStop() async throws {
+    let service = IOSNotifications.service
+    let directory = IOSConnectionAlerts.directory
+    IOSConnectionAlerts.directory = nil
+    let silent = SilentNotificationService()
+    IOSNotifications.service = { silent }
+    defer { silent.release(); IOSNotifications.service = service; IOSConnectionAlerts.directory = directory }
+    let lost: Set = [IOSConnectionAlerts.identifier]
+    func alert(after calls: () -> Void) async -> Set<String> {
+      calls()
+      return await withCheckedContinuation { reported in
+        IOSNotifications.afterAnswers(within: 30) { reported.resume(returning: silent.pending) }
+      }
+    }
+
+    // A service that does not answer holds neither the tunnel nor, for longer than the limit, its stop.
+    IOSConnectionAlerts.connected()
+    let unanswered = expectation(description: "a stop is reported without the service's answer")
+    IOSNotifications.afterAnswers(within: 0.05) { unanswered.fulfill() }
+    await fulfillment(of: [unanswered], timeout: 4)
+    XCTAssertFalse(silent.gaveUp, "the tunnel waited for a notification service that does not answer")
+
+    let release = Task.detached { try? await Task.sleep(for: .milliseconds(50)); silent.release() }
+    let armed = await alert {}
+    XCTAssertEqual(armed, lost, "a tunnel that died right after its start would not be reported")
+    await release.value
+    let stopped = await alert { IOSConnectionAlerts.arm(); IOSConnectionAlerts.disarm() }
+    XCTAssertEqual(stopped, [], "the user's own stop left the alert armed")
+    let restarted = await alert { IOSConnectionAlerts.disarm(); IOSConnectionAlerts.arm() }
+    XCTAssertEqual(restarted, lost, "an earlier removal took the new tunnel's alert")
+    let ended = await alert { IOSConnectionAlerts.disarm(); IOSConnectionAlerts.stopped("fixture") }
+    XCTAssertEqual(ended, lost, "a stop by iOS was not reported")
+  }
+
+  func testTheNewTunnelsAlertIsOutBeforeItsStartIsReported() async throws {
+    let silent = SilentNotificationService(), service = IOSNotifications.service, lifecycle = ProviderLifecycleCoordinator()
+    IOSNotifications.service = { silent }
+    defer { silent.release(); IOSNotifications.service = service }
+    let alerts = ProviderAlertPublisher(lifecycle: lifecycle, actions: .init(
+      connected: { IOSConnectionAlerts.connected() }, arm: {}, disarm: {}, failed: {}, stopped: { _ in }))
+    let generation = try XCTUnwrap(lifecycle.beginStart())
+    XCTAssertTrue(lifecycle.markRunning(generation))
+    let pending = await withCheckedContinuation { reported in
+      alerts.reportStart(generation) { reported.resume(returning: silent.pending) }
+    }
+    XCTAssertEqual(pending, [IOSConnectionAlerts.identifier], "a tunnel that dies now would not be reported")
+  }
+
+  // Stop ends the wait, not the reminder on its way: turning reminders off still has to remove it.
+  func testRemindersCutShortByAStopCanBeTurnedOff() async throws {
+    let feed = try await serveFeed(), model = IOSAppModel(), silent = SilentNotificationService(), service = IOSNotifications.service
+    defer { feed.stop(); silent.release(); IOSNotifications.service = service; model.approval = nil }
+    await model.start()
+    let existing = Set(model.subscriptions.map(\.id))
+    try await model.importInput("http://127.0.0.1:\(feed.port)/expiring")
+    if let warning = model.approval { try await model.refresh(warning.subscriptionID, challenge: warning.challenge) }
+    model.reload()
+    try await model.setReminders(false)
+    IOSNotifications.service = { silent }
+    var enabled = model.preferences; enabled.expiryReminders = true
+    try model.savePreferences(enabled)
+    let turningOn = Task { await model.perform { await model.refreshReminders(force: true) } }
+    for _ in 0..<500 where silent.asked.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+    await model.disconnect()
+    _ = await turningOn.value
+    silent.release()
+    try await model.setReminders(false)
+    await withCheckedContinuation { answered in IOSNotifications.afterAnswers(within: 30) { answered.resume() } }
+    XCTAssertTrue(silent.asked.contains { $0.hasPrefix("add elarni.expiry.") })
+    XCTAssertEqual(silent.pending, [], "a reminder stayed after reminders were turned off")
+    for source in model.subscriptions where !existing.contains(source.id) { try await model.delete(source) }
+  }
+
+  // Stop cancels the commands ahead of it, so one that waits for the service's answer has to let go.
+  func testACancelledWaitForTheNotificationServiceEnds() async {
+    let waiting = Task { try await IOSNotifications.answer { (_: @escaping @Sendable (Result<Bool, Error>) -> Void) in } }
+    waiting.cancel()
+    let ended = expectation(description: "the wait ended")
+    Task {
+      do { _ = try await waiting.value; XCTFail("an answer nobody gave") }
+      catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+      ended.fulfill()
+    }
+    await fulfillment(of: [ended], timeout: 5)
+  }
+
   // The app reports a VPN that went down without a Stop, but not one the user stopped with iOS's switch.
   func testAStopFromTheSystemSwitchIsNotReportedAsALostConnection() async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -6425,6 +6750,7 @@ final class ElarniTests: XCTestCase {
           connections.hwids[String(path)] = hwid.dropFirst("x-hwid:".count).trimmingCharacters(in: .whitespaces)
         }
         var headers = "Connection: close\r\n", body = "socks://127.0.0.1:1080#Feed%20Fixture\n"
+        if request.contains("/expiring") { headers += "Subscription-Userinfo: expire=4102444800\r\n" }
         if request.contains("/flaky") && connections.failing {
           peer.send(content: Data("HTTP/1.1 503 Service Unavailable\r\n\(headers)Content-Length: 0\r\n\r\n".utf8),
             completion: .contentProcessed { _ in peer.cancel() })
@@ -7621,21 +7947,101 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(reopened.routingProfiles.map(\.name), ["Before"])
   }
 
-  func testResetStorageCorruptIOSSettingsAndPreferencesPreserveCatalog() async throws {
+  /// A saved setting that this version refuses is the only one lost, and the saved file stays until the next save,
+  /// which first keeps a copy.
+  func testARefusedSettingCostsOnlyItselfAndIsKeptAside() async throws {
     let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
     let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
-    var invalid = IOSTunnelSettings(); invalid.socksPort = 0
-    try JSONEncoder().encode(invalid).write(to: fixture.dir.appendingPathComponent("ios-settings.json"))
-    let settingsModel = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
-    await settingsModel.start()
-    XCTAssertEqual(settingsModel.storageFailure?.code, "storage_corrupt")
-    XCTAssertTrue(settingsModel.storageResettable)
-    await settingsModel.resetStorage()
-    XCTAssertTrue(settingsModel.loaded)
-    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-settings").count, 1)
-    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
-    XCTAssertEqual(settingsModel.subscriptions.map(\.id), [subID])
-    XCTAssertEqual(settingsModel.routingProfiles.map(\.name), ["Before"])
+    let file = fixture.dir.appendingPathComponent("ios-settings.json")
+    var valid = try JSONDecoder().decode(IOSTunnelSettings.self, from: Data(contentsOf: file))
+    let reference = try XCTUnwrap(valid.inboundCredentialRef)
+    valid.includeAllNetworks = true
+    valid.protectOnFailure = true
+    valid.inboundAuthEnabled = true
+    valid.allowLAN = true
+    valid.httpInboundEnabled = true
+    // The two ports trade the defaults' places, so each is refused without the other.
+    valid.socksPort = 10_891
+    valid.httpPort = 10_890
+    valid.muxEnabled = true
+    valid.trustedWiFiNetworks = ["Home"]
+    try valid.validate()
+    func open(_ broken: [String: Any], _ expected: IOSTunnelSettings, _ name: String) async throws -> IOSAppModel {
+      for old in asideFiles(in: fixture.dir, stem: "ios-settings") {
+        try FileManager.default.removeItem(at: fixture.dir.appendingPathComponent(old))
+      }
+      let map = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(valid)) as? [String: Any])
+      let saved = try JSONSerialization.data(withJSONObject: map.merging(broken) { $1 })
+      try saved.write(to: file)
+      let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+      await model.start()
+      XCTAssertNil(model.storageFailure, name)
+      XCTAssertEqual(model.settings, expected, name)
+      XCTAssertEqual(model.subscriptions.map(\.id), [subID], name)
+      XCTAssertEqual(try Data(contentsOf: file), saved, "\(name): opening changed the saved file")
+      XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-settings"), [], name)
+      for idle in [600, 601] {
+        var next = model.settings; next.idleTimeoutSeconds = idle
+        try await model.saveSettings(next)
+      }
+      let aside = asideFiles(in: fixture.dir, stem: "ios-settings")
+      XCTAssertEqual(aside.count, 1, name)
+      XCTAssertEqual(try aside.first.map { try Data(contentsOf: fixture.dir.appendingPathComponent($0)) }, saved, name)
+      return model
+    }
+    _ = try await open(["socksPort": 0, "httpPort": 10_891], {
+      var expected = valid; expected.socksPort = 10_890; expected.httpPort = 10_891; return expected
+    }(), "a port out of range")
+    _ = try await open(["tcpMaxConnections": "many"], valid, "a limit of a wrong type")
+    _ = try await open(["tcpMaxConnections": -1, "preferredIP": 7], valid, "two refused settings")
+    _ = try await open(["includeAllNetworks": "strict", "includedRoutes": ["10.0.0.0/8"]], {
+      var expected = valid; expected.includeAllNetworks = false; return expected
+    }(), "a refused kill switch")
+    // The login is asked for as in a new install, although the choice itself could not be read.
+    let login = try await open(["inboundAuthEnabled": "on"], {
+      var expected = valid; expected.allowLAN = false; return expected
+    }(), "a refused login choice")
+    XCTAssertEqual(login.settings.inboundCredentialRef, reference)
+  }
+
+  func testSettingsThatCannotBeReadStillAskForALogin() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    let file = fixture.dir.appendingPathComponent("ios-settings.json")
+    let cut = Data(#"{"socksPort":20890,"inboundAuth"#.utf8)
+    try cut.write(to: file)
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await model.start()
+    XCTAssertNil(model.storageFailure)
+    XCTAssertEqual(model.subscriptions.map(\.id), [subID])
+    XCTAssertTrue(model.settings.inboundAuthEnabled)
+    XCTAssertNotNil(model.settings.inboundCredentialRef)
+    // Saving the new login keeps the file that could not be read.
+    let aside = asideFiles(in: fixture.dir, stem: "ios-settings")
+    XCTAssertEqual(try aside.map { try Data(contentsOf: fixture.dir.appendingPathComponent($0)) }, [cut])
+  }
+
+  /// The file holds only how far an automatic reconnect had come, so nothing of it is kept.
+  func testABrokenRecoveryFileIsReplacedByTheNextSave() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    let saved = try Data(contentsOf: fixture.dir.appendingPathComponent("ios-settings.json"))
+    let file = fixture.dir.appendingPathComponent("ios-recovery.json")
+    try Data("{bad".utf8).write(to: file)
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await model.start()
+    XCTAssertTrue(model.loaded)
+    XCTAssertNil(model.storageFailure)
+    XCTAssertEqual(model.subscriptions.map(\.id), [subID])
+    XCTAssertEqual(try Data(contentsOf: fixture.dir.appendingPathComponent("ios-settings.json")), saved)
+    await model.disconnect()
+    XCTAssertNoThrow(try JSONDecoder().decode(AutomationPolicy.Episode.self, from: Data(contentsOf: file)))
+    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-recovery"), [])
+  }
+
+  func testResetStorageCorruptPreferencesPreserveCatalog() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
     try Data("{bad".utf8).write(to: fixture.dir.appendingPathComponent("ios-preferences.json"))
     let prefsModel = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
     await prefsModel.start()
@@ -7643,16 +8049,9 @@ final class ElarniTests: XCTestCase {
     await prefsModel.resetStorage()
     XCTAssertTrue(prefsModel.loaded)
     XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-preferences").count, 1)
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
     XCTAssertEqual(prefsModel.subscriptions.map(\.id), [subID])
     XCTAssertEqual(prefsModel.routingProfiles.map(\.name), ["Before"])
-    try Data("{bad".utf8).write(to: fixture.dir.appendingPathComponent("ios-recovery.json"))
-    let recoveryModel = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
-    await recoveryModel.start()
-    XCTAssertEqual(recoveryModel.storageFailure?.code, "storage_corrupt")
-    await recoveryModel.resetStorage()
-    XCTAssertTrue(recoveryModel.loaded)
-    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-recovery").count, 1)
-    XCTAssertEqual(recoveryModel.subscriptions.map(\.id), [subID])
   }
 
   func testResetStorageRefusesHealthyAndUnavailableStorage() async throws {
@@ -7933,6 +8332,10 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub()), "identical inputs stay stable")
   }
 
+  // Off the main thread, as the app reads it: UIKit can hold a read there while its "clipboard changed" notice waits for
+  // the main thread, and then neither ends.
+  private func clipboardText() async -> String? { await Task.detached { UIPasteboard.general.string }.value }
+
   func testSubscriptionDetailDeviceIDRefreshesWhenAccountPageLearnsActiveFormatHost() async throws {
     let queue = DispatchQueue(label: "ios-device-id-account-fixture"), params = NWParameters.tcp
     params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
@@ -7981,13 +8384,13 @@ final class ElarniTests: XCTestCase {
       window.makeKeyAndVisible()
       let tA = ProcessInfo.processInfo.systemUptime
       while (observedID != idA || !entered) && ProcessInfo.processInfo.systemUptime - tA < 5 { try await Task.sleep(for: .milliseconds(20)) }
-      XCTAssertEqual(observedID, idA); copyLatest?(); XCTAssertEqual(UIPasteboard.general.string, idA)
+      XCTAssertEqual(observedID, idA); copyLatest?(); let copiedA = await clipboardText(); XCTAssertEqual(copiedA, idA)
       release?.resume()
       let tB = ProcessInfo.processInfo.systemUptime
       while observedID == idA && ProcessInfo.processInfo.systemUptime - tB < 5 { try await Task.sleep(for: .milliseconds(20)) }
       let after = try XCTUnwrap(model.subscriptions.first(where: { $0.id == id })), idB = try model.deviceID(subscriptionID: id)
       XCTAssertEqual(after.lastRefresh, refreshBefore); XCTAssertEqual(after.raw["publishedRevision"] as? String, revisionBefore)
-      XCTAssertNotEqual(idA, idB); XCTAssertEqual(observedID, idB); copyLatest?(); XCTAssertEqual(UIPasteboard.general.string, idB)
+      XCTAssertNotEqual(idA, idB); XCTAssertEqual(observedID, idB); copyLatest?(); let copiedB = await clipboardText(); XCTAssertEqual(copiedB, idB)
       if let s = model.subscriptions.first(where: { $0.id == id }) { try await model.delete(s) }
     } catch { if let s = model.subscriptions.first(where: { $0.id == id }) { try? await model.delete(s) }; throw error }
   }
@@ -10211,13 +10614,13 @@ final class ElarniTests: XCTestCase {
       let blockNextRetry = PR30AsyncGate()
 
       let retryCoord = EndpointRetryCoordinator(backoffSeconds: [0.002, 0.002]) { _ in
-        let hold = state.lock.withLock { state.stopCalls > 0 }
-        if hold { await blockNextRetry.wait() }
         try await Task.sleep(for: .milliseconds(2))
       }
       let mockCore = PR30MockXrayCore(
         onPrepare: {
           let call = state.lock.withLock { state.prepareCalls += 1; return state.prepareCalls }
+          // The move wakes the retry on B at once, without its delay. Hold it: what it applies is not stale.
+          if call >= 3 { await blockNextRetry.wait() }
           return call == 1 ? oldPrepared : candidateOnA
         },
         onStart: { prepared in
@@ -15302,6 +15705,52 @@ private final class ProbeConnections: @unchecked Sendable {
   var queuedBinding: Binding<QueuedSaves<Value>?> { Binding(get: { self.queued }, set: { self.queued = $0 }) }
 }
 
+/// A notification service that answers nothing until it is released. It keeps what it was asked, in order, and the
+/// alerts that are left pending.
+private final class SilentNotificationService: NotificationService, @unchecked Sendable {
+  private let lock = NSLock()
+  private let answers = DispatchGroup()
+  private var state = (asked: [String](), pending: Set<String>(), delivered: Set<String>(), released: false, gaveUp: false)
+  init() { answers.enter() }
+  var asked: [String] { lock.withLock { state.asked } }
+  var pending: Set<String> { lock.withLock { state.pending } }
+  var delivered: Set<String> { lock.withLock { state.delivered } }
+  /// The pending alerts' time has come: the user sees them.
+  func deliver() { lock.withLock { state.delivered.formUnion(state.pending); state.pending = [] } }
+  /// Whether a caller was held until the time ran out.
+  var gaveUp: Bool { lock.withLock { state.gaveUp } }
+
+  func release() {
+    let first = lock.withLock { defer { state.released = true }; return !state.released }
+    if first { answers.leave() }
+  }
+
+  private func take(_ call: String, _ change: (inout Set<String>) -> Void = { _ in }) {
+    lock.withLock { state.asked.append(call); change(&state.pending) }
+    // Lets a held main thread go in the end, so the test fails instead of hanging.
+    guard answers.wait(timeout: .now() + 10) == .timedOut else { return }
+    lock.withLock { state.gaveUp = true }
+    release()
+  }
+
+  func add(_ request: UNNotificationRequest, withCompletionHandler completionHandler: (@Sendable (Error?) -> Void)?) {
+    // As the system's own: handed over at once, answered later.
+    lock.withLock { state.asked.append("add \(request.identifier)"); _ = state.pending.insert(request.identifier) }
+    answers.notify(queue: .global()) { completionHandler?(nil) }
+  }
+  func removePendingNotificationRequests(withIdentifiers identifiers: [String]) {
+    take("remove pending \(identifiers.joined(separator: " "))") { $0.subtract(identifiers) }
+  }
+  func removeDeliveredNotifications(withIdentifiers identifiers: [String]) {
+    lock.withLock { state.delivered.subtract(identifiers) }
+    take("remove delivered \(identifiers.joined(separator: " "))")
+  }
+  func setNotificationCategories(_ categories: Set<UNNotificationCategory>) { take("categories") }
+  func getPendingNotificationRequests(completionHandler: @escaping @Sendable ([UNNotificationRequest]) -> Void) {
+    completionHandler(pending.map { UNNotificationRequest(identifier: $0, content: UNNotificationContent(), trigger: nil) })
+  }
+}
+
 // Every OS preference call is overridden; the fixture never saves a VPN profile.
 private final class FixtureTunnel: NETunnelProviderManager {
   let session = FixtureSession()
@@ -15345,6 +15794,7 @@ private final class FixtureSession: NETunnelProviderSession {
   var alwaysSwitchBridgeLost = false
   var failStateQuery = false
   var failStart = false
+  var onStart: (() -> Void)?
   var transferStalled = false
   var transferPassed = false
   var reply = "switched"
@@ -15371,6 +15821,7 @@ private final class FixtureSession: NETunnelProviderSession {
   override var connectedDate: Date? { nil }
   override func startTunnel(options: [String: Any]? = nil) throws {
     startAttempts += 1
+    onStart?()
     if failStart { throw IOSAppError.providerUnavailable }
     starts += 1
     generation += 1

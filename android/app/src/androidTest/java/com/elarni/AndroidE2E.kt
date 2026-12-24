@@ -448,13 +448,117 @@ class AndroidE2E {
         // The key is gone for good, so a save reports it as a load does.
         assertEquals("A save keeps a file whose key is gone", "storage_locked", expectFailure { store.save(obj("secret" to "replacement")) })
         assertTrue(file.readBytes().contentEquals(good))
-        // Reset clears the app's data, the file with it: the store starts over under a new key.
-        file.delete()
-        assertNull(store.load())
-        store.save(original)
+        // Reset puts the file aside, byte for byte, and starts over under a new key.
+        store.startOver(original)
         assertEquals(original.toString(), store.load().toString())
+        val kept = setAside(file)
+        assertTrue(kept.single().readBytes().contentEquals(good))
+        kept.forEach(File::delete)
         file.delete()
         keys.deleteEntry("${context.packageName}.$name.v1")
+    }
+    private fun setAside(file: File) = file.parentFile!!.listFiles { it: File -> it.name.startsWith("${file.nameWithoutExtension}.unreadable-") }!!.toList()
+    @Test fun e_aRefusedSettingCostsOnlyItself() {
+        val store = EncryptedStore(ui.activity)
+        val file = File(ui.activity.noBackupFilesDir, "catalog.v1.enc")
+        val original = store.load()!!
+        val before = setAside(file)
+        // The two ports trade the defaults' places, so each is refused without the other.
+        val valid = obj("httpInboundEnabled" to true, "socksPort" to 10891, "httpPort" to 10890, "inboundAuthEnabled" to true, "allowLAN" to true,
+            "includeAllNetworks" to true, "trustedWiFiNetworks" to JSONArray(listOf("Home")), "perAppMode" to "bypass",
+            "perAppProcesses" to JSONArray(listOf("com.example.first")))
+        fun open(settings: JSONObject, check: suspend (Repository, Catalog) -> Unit) {
+            val changed = JSONObject(original.getJSONObject("committed").toString())
+            changed.getJSONObject("settings").merge(valid).merge(settings)
+            store.save(obj("journalVersion" to 1, "committed" to changed))
+            val saved = file.readBytes()
+            val opened = Repository(ui.activity.application as ElarniApplication)
+            try {
+                runBlocking {
+                    opened.awaitReady()
+                    assertNull(opened.state.value.error)
+                    assertTrue("Opening changed the saved catalog", file.readBytes().contentEquals(saved))
+                    check(opened, Catalog(opened.execute("read")))
+                    assertEquals("Opening kept a copy before anything replaced the original", before.toSet(), setAside(file).toSet())
+                    repeat(2) { opened.execute("settings", obj("settings" to obj("idleTimeoutSeconds" to 600 + it))) }
+                }
+                val kept = setAside(file) - before.toSet()
+                assertTrue("The refused catalog was not kept once", kept.single().readBytes().contentEquals(saved))
+                kept.forEach(File::delete)
+            } finally { opened.scope.cancel() }
+        }
+        try {
+            open(obj("tcpMaxConnections" to "many", "bootstrapDNS" to "dns.example")) { _, catalog ->
+                for (key in valid.keys()) assertEquals(key, valid.get(key).toString(), catalog.settings.get(key).toString())
+                assertEquals(2048, catalog.settings.getInt("tcpMaxConnections"))
+                assertEquals(Settings.DEFAULT_BOOTSTRAP_DNS, catalog.settings.getString("bootstrapDNS"))
+            }
+            // The login is asked for as in a new install, although the choice itself could not be read.
+            val credentials = original.getJSONObject("committed").getJSONObject("inboundCredentials").toString()
+            open(obj("inboundAuthEnabled" to "on")) { _, catalog ->
+                assertTrue(catalog.settings.getBoolean("inboundAuthEnabled"))
+                assertFalse(catalog.settings.getBoolean("allowLAN"))
+                assertEquals(credentials, catalog.data.getJSONObject("inboundCredentials").toString())
+                assertEquals(10891, catalog.settings.getInt("socksPort"))
+            }
+        } finally { store.save(original) }
+    }
+    @Test fun e_resetKeepsTheDamagedCatalogBesideTheNewOne() {
+        val store = EncryptedStore(ui.activity)
+        val file = File(ui.activity.noBackupFilesDir, "catalog.v1.enc")
+        val original = store.load()!!
+        val before = setAside(file).toSet()
+        val damaged = file.readBytes().also { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() }
+        file.writeBytes(damaged)
+        val failed = Repository(ui.activity.application as ElarniApplication)
+        try {
+            runBlocking {
+                failed.awaitReady()
+                assertEquals("storage_corrupt", failed.state.value.error)
+                // A Reset that fails leaves the file in its place, and its error goes with the one that works.
+                val folder = ui.activity.noBackupFilesDir
+                assertTrue(folder.setWritable(false))
+                try { failed.reset() } finally { assertTrue(folder.setWritable(true)) }
+                assertEquals("storage_unavailable", failed.state.value.error)
+                assertTrue(file.readBytes().contentEquals(damaged))
+                failed.reset()
+                assertNull(failed.state.value.error)
+                assertFalse(failed.catalogUnreadable)
+                assertTrue(Catalog(failed.execute("read")).sources.isEmpty())
+                // A catalog that opens is never replaced.
+                val installed = store.load()!!.toString()
+                failed.reset()
+                assertEquals(installed, store.load()!!.toString())
+            }
+            val kept = setAside(file) - before
+            assertTrue(kept.single().readBytes().contentEquals(damaged))
+            kept.forEach(File::delete)
+        } finally {
+            failed.scope.cancel()
+            store.save(original)
+        }
+    }
+    @Test fun e_resetKeepsACatalogThatOpensByNow() {
+        val file = File(ui.activity.noBackupFilesDir, "catalog.v1.enc")
+        val before = setAside(file).toSet()
+        val saved = file.readBytes()
+        assertTrue(file.setReadable(false))
+        val failed = Repository(ui.activity.application as ElarniApplication)
+        try {
+            runBlocking {
+                failed.awaitReady()
+                assertEquals("storage_unavailable", failed.state.value.error)
+                assertTrue(file.setReadable(true))
+                failed.reset()
+                assertNull(failed.state.value.error)
+                assertFalse(failed.catalogUnavailable)
+            }
+            assertTrue("Reset replaced a catalog that opens", file.readBytes().contentEquals(saved))
+            assertEquals(before, setAside(file).toSet())
+        } finally {
+            file.setReadable(true)
+            failed.scope.cancel()
+        }
     }
     @Test fun e_stopAfterFailedLoadKeepsStoredData() {
         val store = EncryptedStore(ui.activity)

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -203,7 +204,24 @@ func (s *Server) handleConnect(ctx context.Context, _ *http.Request, buffer *buf
 
 var errWaitAnother = errors.New("keep alive")
 
-func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, writer io.Writer, dest net.Destination, dispatcher routing.Dispatcher) error {
+// bodyRest is how long the rest of a request body is read once nothing wants it (Elarni): as long as nginx's
+// lingering_time. A var so tests can shorten it.
+var bodyRest = 30 * time.Second
+
+// outboundWriter notes that the outbound stopped taking the request (Elarni): the request's own errors do not
+// tell that from a client that went away.
+type outboundWriter struct {
+	buf.Writer
+	ended bool
+}
+
+func (w *outboundWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	err := w.Writer.WriteMultiBuffer(mb)
+	w.ended = w.ended || err != nil
+	return err
+}
+
+func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, writer stat.Connection, dest net.Destination, dispatcher routing.Dispatcher) error {
 	if !s.config.AllowTransparent && request.URL.Host == "" {
 		// RFC 2068 (HTTP/1.1) requires URL to be absolute URL in HTTP proxy.
 		response := &http.Response{
@@ -252,14 +270,35 @@ func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, wri
 
 	// Plain HTTP request is not a stream. The request always finishes before response. Hense request has to be closed later.
 	defer common.Close(link.Writer)
+	// Elarni: nothing reads what comes after the response, and a connection kept alive would hold it.
+	defer common.Interrupt(link.Reader)
 	var result error = errWaitAnother
+
+	// Elarni: an outbound may end before it took the whole request: a blocked host, a server that refuses an
+	// upload. Its reply is still delivered, and the rest of the body is read meanwhile, for a client that sends
+	// all of it first. Once the outbound has ended and the reply is written, that takes bodyRest at most.
+	body, bodyLeft := request.Body, false
+	if body != http.NoBody {
+		request.Body = io.NopCloser(body) // a failed Write closes it, which reads the rest without a limit
+	}
+	var ends atomic.Int32
+	limitBody := func() {
+		if ends.Add(1) == 2 {
+			writer.SetReadDeadline(time.Now().Add(bodyRest))
+		}
+	}
 
 	requestDone := func() error {
 		request.Header.Set("Connection", "close")
 
-		requestWriter := buf.NewBufferedWriter(link.Writer)
+		outbound := &outboundWriter{Writer: link.Writer}
+		requestWriter := buf.NewBufferedWriter(outbound)
 		common.Must(requestWriter.SetBuffered(false))
-		if err := request.Write(requestWriter); err != nil {
+		if err := request.Write(requestWriter); outbound.ended {
+			limitBody()
+			_, err := io.Copy(io.Discard, body)
+			bodyLeft = err != nil
+		} else if err != nil {
 			return errors.New("failed to write whole request").Base(err)
 		}
 		return nil
@@ -295,10 +334,17 @@ func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, wri
 			}
 			response.Header.Set("Connection", "close")
 			response.Header.Set("Proxy-Connection", "close")
+			result = nil
 		}
 		if err := response.Write(writer); err != nil {
+			if response.ContentLength < 0 && len(response.TransferEncoding) == 0 {
+				// Elarni: only the connection's end tells the client that such a reply is whole. One that was cut
+				// short is reset, as in a CONNECT tunnel.
+				common.Interrupt(proxy.NewReplyWriter(writer))
+			}
 			return errors.New("failed to write response").Base(err)
 		}
+		limitBody()
 		return nil
 	}
 
@@ -306,6 +352,9 @@ func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, wri
 		common.Interrupt(link.Reader)
 		common.Interrupt(link.Writer)
 		return errors.New("connection ends").Base(err)
+	}
+	if bodyLeft {
+		return nil // the client's next request is somewhere behind the rest
 	}
 
 	return result

@@ -1,8 +1,12 @@
 //! `directSources`: each answer is checked against the config the same payload compiles to.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
 
-use crate::direct_sources::{Certainty, Source, Sources, classified};
+use crate::direct_sources::{
+    Certainty, Source, Sources, classified, extract_profile_manual_alternatives,
+};
 use crate::ffi::{
     ELARNI_STATUS_COMPILE_ERROR, ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK,
     ELARNI_STATUS_RESPONSE_TOO_LARGE,
@@ -574,6 +578,18 @@ fn rule_fields_are_read_as_the_core_reads_them() {
     ] {
         rule["outboundTag"] = json!("direct");
         let config = hand(outbounds.clone(), json!([rule]), doh.clone());
+        sees(&config, "dns:certain profileOwn:certain");
+    }
+
+    // The core dials an h2c resolver on port 443 too when its URL names none.
+    for address in [
+        "https://dns.example/dns-query",
+        "h2c://dns.example/dns-query",
+        "h2c://dns.M\u{dc}nchen.example/dns-query",
+    ] {
+        let names = ["full:dns.example", "full:dns.xn--mnchen-3ya.example"];
+        let rules = json!([{"domain": names, "port": "443", "outboundTag": "direct"}]);
+        let config = hand(outbounds.clone(), rules, json!([address]));
         sees(&config, "dns:certain profileOwn:certain");
     }
 
@@ -2916,4 +2932,45 @@ fn round2_regressions_imported_group_filtering_unverified_marker_and_generated_p
         "4,000-outbound prepared config with manualGroups + 2 recovery sets took {:?}",
         elapsed
     );
+}
+
+#[test]
+fn manual_alternatives_follow_nested_groups() {
+    let select = |name: &str, options: Value, selected: &str| json!({"name": name, "type": "select", "options": options, "selected": selected});
+    let alternatives = |groups: Value| {
+        extract_profile_manual_alternatives(&json!({"elarniGroups": groups})).group_alt_tags
+    };
+    let found = alternatives(json!([
+        select("top", json!(["mid", "z", "low"]), "mid"),
+        select("mid", json!(["low", "b"]), "low"),
+        select("low", json!(["c", "a", "c"]), "a"),
+        select("only", json!(["a"]), "a"),
+        select("loop", json!(["back", "d"]), "back"),
+        select("back", json!(["loop", "e"]), "loop"),
+    ]));
+    let want = [
+        ("back", vec!["d", "e"]),
+        ("loop", vec!["d", "e"]),
+        ("low", vec!["c"]),
+        ("mid", vec!["b", "c"]),
+        ("top", vec!["b", "c", "z"]),
+    ];
+    assert_eq!(json!(found), json!(BTreeMap::from(want)));
+
+    // Each group names all later ones: 2 MB took five seconds when each group walked them all.
+    let count = 1000;
+    let groups: Vec<Value> = (0..count)
+        .map(|index| {
+            let mut options: Vec<String> = (index + 1..count).map(|i| format!("g{i}")).collect();
+            options.push(format!("leaf{index}"));
+            let selected = options[0].clone();
+            select(&format!("g{index}"), json!(options), &selected)
+        })
+        .collect();
+    let started = WorkClock::start();
+    let found = alternatives(json!(groups));
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+    assert_eq!(found["g0"].len(), 999);
+    assert_eq!(found["g998"], ["leaf998"]);
+    assert!(!found.contains_key("g999"));
 }

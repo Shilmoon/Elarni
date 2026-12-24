@@ -249,7 +249,8 @@ func (s *Session) Close(locked bool) error {
 	return nil
 }
 
-// Interrupt ends a session whose carrier failed (Elarni): its output is interrupted, not closed.
+// Interrupt ends a session whose carrier failed (Elarni): its output fails after what came (pipe.Fail), it is
+// not closed.
 func (s *Session) Interrupt(locked bool) {
 	s.end(locked, true, false)
 }
@@ -316,7 +317,7 @@ func (s *Session) finishStreamEnd(interrupted bool) {
 
 func (s *Session) endOutput(interrupted bool) {
 	if interrupted {
-		common.Interrupt(s.output)
+		pipe.Fail(s.output) // Elarni: what the carrier had delivered is still read
 	} else {
 		common.Close(s.output)
 	}

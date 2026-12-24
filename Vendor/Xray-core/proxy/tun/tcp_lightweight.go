@@ -554,6 +554,9 @@ func (c *tcpConn) acknowledge(s segment) {
 	if acked != 0 {
 		c.sndUna = s.ack
 		c.dupAcks, c.stalled, c.retransmits = 0, 0, 0
+		if c.tracked != nil {
+			c.tracked.touch() // Elarni: an app that reads slowly is not idle, however long one write to it takes
+		}
 		c.release()
 		n := 0
 		for n < len(c.sacked) && int32(c.sacked[n][0]-c.sndUna) <= 0 {
@@ -1268,6 +1271,13 @@ func (c *tcpConn) Close() error {
 	}
 	c.arm(tcpTick)
 	return nil
+}
+
+// acknowledged tells how far the system has taken what was written (Elarni).
+func (c *tcpConn) acknowledged() uint32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sndUna
 }
 
 // CloseWrite tells the system that nothing more comes, while what it sends is still read (Elarni): an app

@@ -206,10 +206,24 @@ void main() {
       addTearDown(() => temp.delete(recursive: true));
       final pidFile = File('${temp.path}/child.pid');
 
-      await expectLater(
-        runBoundedProcess('/bin/sh', ['-c', 'echo \$\$ > "\$1"; exec sleep 30', '--', pidFile.path],
-            timeout: const Duration(milliseconds: 150)),
-        throwsA(isA<TimeoutException>()),
+      // The limit runs out only once the child has written its pid: a busy machine may need longer to start it.
+      const limit = Duration(milliseconds: 150);
+      final written = () async {
+        while (!pidFile.existsSync() || !pidFile.readAsStringSync().endsWith('\n')) {
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+        }
+      }();
+      await runZoned(
+        () => expectLater(
+          runBoundedProcess('/bin/sh', ['-c', 'echo \$\$ > "\$1"; exec sleep 30', '--', pidFile.path],
+              timeout: limit),
+          throwsA(isA<TimeoutException>()),
+        ),
+        zoneSpecification: ZoneSpecification(
+          createTimer: (self, parent, zone, duration, callback) => parent.createTimer(
+            zone, duration, duration == limit ? () => unawaited(written.then((_) => callback())) : callback,
+          ),
+        ),
       );
       final childPid = int.parse((await pidFile.readAsString()).trim());
       var alive = true;

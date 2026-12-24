@@ -30,6 +30,39 @@ type packet struct {
 	err  error
 }
 
+// hopPorts are the ports to hop between, kept as ranges.
+type hopPorts struct {
+	ranges net.MemoryPortList
+	count  int
+}
+
+func newHopPorts(list *net.PortList) hopPorts {
+	var ports hopPorts
+	if list == nil {
+		return ports
+	}
+	for _, r := range net.PortListFromProto(list) {
+		if r.From <= r.To { // a range written backwards holds no port
+			ports.ranges = append(ports.ranges, r)
+			ports.count += int(r.To-r.From) + 1
+		}
+	}
+	return ports
+}
+
+// pick returns one of the ports, a port in two ranges twice as likely. There must be one.
+func (p hopPorts) pick() net.Port {
+	n := mrand.Intn(p.count)
+	for _, r := range p.ranges {
+		size := int(r.To-r.From) + 1
+		if n < size {
+			return r.From + net.Port(n)
+		}
+		n -= size
+	}
+	panic("unreachable")
+}
+
 type udpHopConn struct {
 	dialer *finalmask.Dialer
 	local  bool
@@ -38,7 +71,7 @@ type udpHopConn struct {
 	intervalMin int64
 	intervalMax int64
 	remoteIPs   []netip.Prefix
-	remotePorts []uint32
+	remotePorts hopPorts
 
 	deadline      time.Time
 	readDeadline  time.Time
@@ -61,13 +94,13 @@ func NewUDPHopConn(c *Config, dest *net.Destination, dialer *finalmask.Dialer) (
 	for _, ip := range c.RemoteIPs {
 		remoteIPs = append(remoteIPs, netip.MustParsePrefix(ip))
 	}
-	remotePorts := c.RemotePorts
+	remotePorts := newHopPorts(c.RemotePorts)
 	if c.Remote || c.RemoteOnce {
 		if len(remoteIPs) > 0 {
 			dest.Address = net.IPAddress(randPrefix(remoteIPs[mrand.Intn(len(remoteIPs))]))
 		}
-		if len(remotePorts) > 0 {
-			dest.Port = net.Port(remotePorts[mrand.Intn(len(remotePorts))])
+		if remotePorts.count > 0 {
+			dest.Port = remotePorts.pick()
 		}
 	}
 	conn, err := dialer.DialUDP(*dest)
@@ -132,8 +165,8 @@ func (c *udpHopConn) hop() {
 		if len(c.remoteIPs) > 0 {
 			c.addr.IP = randPrefix(c.remoteIPs[mrand.Intn(len(c.remoteIPs))])
 		}
-		if len(c.remotePorts) > 0 {
-			c.addr.Port = int(c.remotePorts[mrand.Intn(len(c.remotePorts))])
+		if c.remotePorts.count > 0 {
+			c.addr.Port = int(c.remotePorts.pick())
 		}
 	}
 	if c.local {

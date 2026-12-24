@@ -26,6 +26,7 @@ import (
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/xray-core/common/flightrecorder"
 	"github.com/xtls/xray-core/common/probe"
+	"github.com/xtls/xray-core/proxy/tun"
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
@@ -162,7 +163,6 @@ var wfpCommit = wfpDLL.NewProc("FwpmTransactionCommit0")
 var wfpAbort = wfpDLL.NewProc("FwpmTransactionAbort0")
 var wfpAddSublayer = wfpDLL.NewProc("FwpmSubLayerAdd0")
 var wfpAddFilter = wfpDLL.NewProc("FwpmFilterAdd0")
-var wfpAppID = wfpDLL.NewProc("FwpmGetAppIdFromFileName0")
 var wfpFree = wfpDLL.NewProc("FwpmFreeMemory0")
 var wfpDeleteFilter = wfpDLL.NewProc("FwpmFilterDeleteByKey0")
 var wfpDeleteSublayer = wfpDLL.NewProc("FwpmSubLayerDeleteByKey0")
@@ -282,9 +282,14 @@ func currentGuardMarker() guardMarkerFile {
 
 // A static session: its objects outlive this process until they are deleted,
 // BFE stops or Windows restarts.
-func openWFP() (uintptr, error) {
+func openWFP() (uintptr, error) { return openWFPSession(0) }
+
+// fwpmSessionFlagDynamic: what the session adds goes with it.
+const fwpmSessionFlagDynamic = 1
+
+func openWFPSession(flags uint32) (uintptr, error) {
 	name, _ := windows.UTF16PtrFromString("Elarni DNS")
-	session := wfpSession{Display: wfpDisplay{Name: name, Description: name}, Timeout: 5000}
+	session := wfpSession{Display: wfpDisplay{Name: name, Description: name}, Flags: flags, Timeout: 5000}
 	var engine uintptr
 	code, _, _ := wfpOpen.Call(0, 10, 0, uintptr(unsafe.Pointer(&session)), uintptr(unsafe.Pointer(&engine)))
 	if code != 0 {
@@ -367,7 +372,10 @@ const guardOwnerSDDL = "O:BAD:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x120000;;;WD)"
 // WFP program permit filters match only elevated Administrators or SYSTEM tokens,
 // so an unelevated process running the installed helper binary cannot bypass WFP.
 const (
-	guardPermitUserSDDL       = "D:(A;;CC;;;SY)(A;;CC;;;BA)"
+	guardPermitUserSDDL = "D:(A;;CC;;;SY)(A;;CC;;;BA)"
+	// The DNS Client service's own SID (NT SERVICE\Dnscache), the same on every Windows: it is made
+	// from the service's name. The service's process has it in its token.
+	guardDNSClientSDDL        = "D:(A;;CC;;;S-1-5-80-859482183-879914841-863379149-1145462774-2388618682)"
 	fwpMatchEqual             = 0
 	fwpSecurityDescriptorType = 14
 )
@@ -386,19 +394,23 @@ var (
 	wfpCondRemoteAddress  = wfpGUID("b235ae9a-1d64-49b8-a44c-5ff3d9095045")
 )
 
-func guardPermitUserBlob() (*windows.SECURITY_DESCRIPTOR, wfpBlob, error) {
-	sd, err := windows.SecurityDescriptorFromString(guardPermitUserSDDL)
+func guardUserBlob(sddl string) (*windows.SECURITY_DESCRIPTOR, wfpBlob, error) {
+	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return nil, wfpBlob{}, err
 	}
 	return sd, wfpBlob{Size: sd.Length(), Data: (*byte)(unsafe.Pointer(sd))}, nil
 }
 
-func guardFilterConditions(filter guardFilter, luid *uint64, others []uint64, outside []*wfpBlob, userBlob *wfpBlob, v4 *[2]uint32, v6 *wfpV6AddrMask, pin *runtime.Pinner) []wfpCondition {
+func guardFilterConditions(filter guardFilter, luid *uint64, others []uint64, outside []*wfpBlob, userBlob, serviceBlob *wfpBlob, v4 *[2]uint32, v6 *wfpV6AddrMask, pin *runtime.Pinner) []wfpCondition {
 	var conditions []wfpCondition
 	if filter.dns != 0 {
 		conditions = append(conditions, wfpCondition{Field: wfpCondRemotePort, Value: wfpValue{Type: 2, Value: 53}},
 			wfpCondition{Field: wfpCondProtocol, Value: wfpValue{Type: 1, Value: filter.dns}})
+	}
+	if filter.service {
+		conditions = append(conditions, wfpCondition{Field: wfpCondProtocol, Value: wfpValue{Type: 1, Value: windows.IPPROTO_TCP}},
+			wfpCondition{Field: wfpCondUserID, Match: fwpMatchEqual, Value: wfpValue{Type: fwpSecurityDescriptorType, Value: uintptr(unsafe.Pointer(serviceBlob))}})
 	}
 	if filter.program > 0 {
 		conditions = append(conditions,
@@ -734,6 +746,12 @@ func liveGuardWith(elevated bool) bool {
 	return hint != "" && openLiveGuardEvent(hint)
 }
 
+// guardOwnerEnds reports whether a quit may still have a guard to clear: a helper that ends owns
+// it, and only the VPN service clears it without an approval.
+func guardOwnerEnds() bool {
+	return liveGuard() && vpnServiceEnabled()
+}
+
 // clearVPNGuard backs Repair and the first connect after a helper crash, and asks
 // for consent only when a guard may remain (unless nonInteractive is requested,
 // as during app quit, where only the non-interactive VPN service clears it).
@@ -784,28 +802,24 @@ func protectDNS(luid uint64, others []uint64, protected, named []netip.Prefix) e
 	if err != nil {
 		return failed
 	}
-	path, _ := windows.UTF16PtrFromString(executable)
-	var appID *wfpBlob
-	code, _, _ := wfpAppID.Call(uintptr(unsafe.Pointer(path)), uintptr(unsafe.Pointer(&appID)))
-	if code != 0 {
-		return syscall.Errno(code)
+	appID, err := tun.ProgramAppID(executable)
+	if err != nil {
+		return err
 	}
 	defer wfpFree.Call(uintptr(unsafe.Pointer(&appID)))
 	// The ShadowQUIC client is a program of its own, started from this one's folder. Its
 	// QUIC socket leaves on the physical link, like the sockets of the core's other servers.
-	outside := []*wfpBlob{appID}
+	outside := []*wfpBlob{(*wfpBlob)(appID)}
 	if client := filepath.Join(filepath.Dir(executable), shadowquicProgram); helperInstalled(filepath.Dir(executable), shadowquicProgram) {
-		clientPath, _ := windows.UTF16PtrFromString(client)
-		var clientID *wfpBlob
-		code, _, _ := wfpAppID.Call(uintptr(unsafe.Pointer(clientPath)), uintptr(unsafe.Pointer(&clientID)))
-		if code != 0 {
-			return syscall.Errno(code)
+		clientID, err := tun.ProgramAppID(client)
+		if err != nil {
+			return err
 		}
 		defer wfpFree.Call(uintptr(unsafe.Pointer(&clientID)))
-		outside = append(outside, clientID)
+		outside = append(outside, (*wfpBlob)(clientID))
 	}
 	sublayer := wfpSublayer{Key: guardSublayer, Display: display, Weight: 65535}
-	code, _, _ = wfpBegin.Call(engine, 0)
+	code, _, _ := wfpBegin.Call(engine, 0)
 	if code != 0 {
 		return syscall.Errno(code)
 	}
@@ -822,7 +836,76 @@ func protectDNS(luid uint64, others []uint64, protected, named []netip.Prefix) e
 	if code != 0 {
 		return syscall.Errno(code)
 	}
-	userSD, userBlob, err := guardPermitUserBlob()
+	if err := addGuardFilters(engine, guardFilterKey, guardFilters(len(outside), len(others), protected), luid, others, outside); err != nil {
+		return err
+	}
+	runtime.KeepAlive(outside)
+	// Written first, so a crash right after the commit still leaves it for Repair. It keeps
+	// naming the fallback routes; without them it is empty, as before them.
+	if err := currentGuardMarker().write(named); err != nil {
+		return err
+	}
+	code, _, _ = wfpCommit.Call(engine)
+	if code != 0 {
+		return syscall.Errno(code)
+	}
+	complete = true
+	return nil
+}
+
+// adapterLUID is the LUID of the interface index, unless Windows gave the index to another adapter
+// than the one with that GUID.
+func adapterLUID(index uint32, adapter string) (uint64, error) {
+	luid, err := winipcfg.LUIDFromIndex(index)
+	if err != nil {
+		return 0, err
+	}
+	guid, err := luid.GUID()
+	if err != nil {
+		return 0, err
+	}
+	if guid.String() != adapter {
+		return 0, errSystemDNSChanged
+	}
+	return uint64(luid), nil
+}
+
+// openDNSClient lets the DNS Client service's connections out on one interface past its block in the
+// guard in place, until close is called. The filters belong to a dynamic session: Windows removes
+// them with it, also when this process is killed.
+func openDNSClient(luid uint64) (close func(), err error) {
+	engine, err := openWFPSession(fwpmSessionFlagDynamic)
+	if err != nil {
+		return nil, err
+	}
+	close = func() { wfpClose.Call(engine) }
+	code, _, _ := wfpBegin.Call(engine, 0)
+	if code == 0 {
+		// Without keys of their own: Windows makes them up.
+		if err = addGuardFilters(engine, func(uint32) windows.GUID { return windows.GUID{} }, askingFilters(), 0, []uint64{luid}, nil); err == nil {
+			code, _, _ = wfpCommit.Call(engine)
+		}
+	}
+	if code != 0 {
+		err = syscall.Errno(code)
+	}
+	if err != nil {
+		close()
+		return nil, err
+	}
+	return close, nil
+}
+
+// addGuardFilters adds filters to the guard's sublayer, each under the key of its number, inside the
+// caller's transaction. outside are the programs the filters number.
+func addGuardFilters(engine uintptr, key func(uint32) windows.GUID, filters []guardFilter, luid uint64, others []uint64, outside []*wfpBlob) error {
+	name, _ := windows.UTF16PtrFromString("Elarni DNS")
+	display := wfpDisplay{Name: name, Description: name}
+	userSD, userBlob, err := guardUserBlob(guardPermitUserSDDL)
+	if err != nil {
+		return err
+	}
+	serviceSD, serviceBlob, err := guardUserBlob(guardDNSClientSDDL)
 	if err != nil {
 		return err
 	}
@@ -831,13 +914,15 @@ func protectDNS(luid uint64, others []uint64, protected, named []netip.Prefix) e
 	pinned.Pin(&luid)
 	pinned.Pin(userSD)
 	pinned.Pin(&userBlob)
+	pinned.Pin(serviceSD)
+	pinned.Pin(&serviceBlob)
 	if len(others) > 0 {
 		pinned.Pin(&others[0])
 	}
 	defer pinned.Unpin()
 	var next uint32
 	add := func(layer windows.GUID, conditions []wfpCondition, action uint32, weight uintptr) error {
-		filter := wfpFilter{Key: guardFilterKey(next), Display: display, Layer: layer, Sublayer: guardSublayer, Weight: wfpValue{Type: 1, Value: weight},
+		filter := wfpFilter{Key: key(next), Display: display, Layer: layer, Sublayer: guardSublayer, Weight: wfpValue{Type: 1, Value: weight},
 			Count: uint32(len(conditions)), Conditions: &conditions[0], Action: wfpAction{Type: action}}
 		code, _, _ := wfpAddFilter.Call(engine, uintptr(unsafe.Pointer(&filter)), 0, 0)
 		runtime.KeepAlive(conditions)
@@ -847,7 +932,7 @@ func protectDNS(luid uint64, others []uint64, protected, named []netip.Prefix) e
 		next++
 		return nil
 	}
-	for _, filter := range guardFilters(len(outside), len(others), protected) {
+	for _, filter := range filters {
 		layer := layers[0]
 		if filter.v6 {
 			layer = layers[1]
@@ -855,7 +940,7 @@ func protectDNS(luid uint64, others []uint64, protected, named []netip.Prefix) e
 		var v4 [2]uint32
 		var v6 wfpV6AddrMask
 		var pin runtime.Pinner
-		conditions := guardFilterConditions(filter, &luid, others, outside, &userBlob, &v4, &v6, &pin)
+		conditions := guardFilterConditions(filter, &luid, others, outside, &userBlob, &serviceBlob, &v4, &v6, &pin)
 		action := uint32(0x1001) // FWP_ACTION_BLOCK
 		if filter.permit {
 			action = 0x1002 // FWP_ACTION_PERMIT
@@ -869,15 +954,7 @@ func protectDNS(luid uint64, others []uint64, protected, named []netip.Prefix) e
 	runtime.KeepAlive(outside)
 	runtime.KeepAlive(userSD)
 	runtime.KeepAlive(&userBlob)
-	// Written first, so a crash right after the commit still leaves it for Repair. It keeps
-	// naming the fallback routes; without them it is empty, as before them.
-	if err := currentGuardMarker().write(named); err != nil {
-		return err
-	}
-	code, _, _ = wfpCommit.Call(engine)
-	if code != 0 {
-		return syscall.Errno(code)
-	}
-	complete = true
+	runtime.KeepAlive(serviceSD)
+	runtime.KeepAlive(&serviceBlob)
 	return nil
 }

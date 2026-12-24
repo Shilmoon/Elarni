@@ -39,10 +39,10 @@ use crate::policy_manifest::{
 use crate::profile::{
     DnsHostViewIndex, FAILOVER_HOSTS_KEY, FAILOVER_SERVERS, OwnRules, POLICY_HOSTS_KEY,
     POLICY_STRATEGIES_KEY, ProfileEndpoint, ProfileFailover, ProfileFailoverMember, ServerIdentity,
-    Tunnel, apply_group_selections_with_version, chooses_among_servers_with_imported, host_key,
-    lead_to_balancer, outbound_dependencies, outbound_dependency_paths, outbound_dns_view,
-    own_hosts, own_rules, profile_endpoints, resolve_dns_host_addresses, server_profile,
-    standing_outbound, uses_fake_dns,
+    Tunnel, add_missing_hosts, apply_group_selections_with_version, bootstrap_addresses,
+    chooses_among_servers_with_imported, host_answers, lead_to_balancer, outbound_dependencies,
+    outbound_dependency_paths, outbound_dns_view, own_hosts, own_rules, profile_endpoints,
+    replace_hosts, server_profile, standing_outbound, uses_fake_dns,
 };
 
 /// The key of the rule sets in a config, as libXray's rule_sets.go reads it.
@@ -585,11 +585,8 @@ impl Combined {
                     .as_object()
                     .cloned()
                     .unwrap_or_default();
-                for (name, addresses) in own_hosts(&its_endpoints, 0) {
-                    if !merged.keys().any(|key| host_key(key) == name) {
-                        merged.insert(name, json!(addresses));
-                    }
-                }
+                let own = own_hosts(&its_endpoints, 0).into_iter();
+                add_missing_hosts(&mut merged, own.map(|(name, held)| (name, json!(held))));
                 // Only share without a rule set when the IP-only `elarniFailoverHosts` overlay
                 // produces the exact same effective DNS-host view (literal IPs, aliases, blocked
                 // answers like `#3`/`[]`, and pattern rules) as the candidate's own DNS.
@@ -1337,12 +1334,9 @@ impl Placed<'_> {
                     .cloned()
                     .unwrap_or_default();
                 let mut overlay_dns = self.own_dns_hosts.as_object().cloned().unwrap_or_default();
-                for (host, val) in &merged_hosts {
-                    let needle = host_key(host);
-                    overlay_dns.retain(|existing, _| host_key(existing) != needle);
-                    overlay_dns.insert(host.clone(), val.clone());
-                }
-                let overlay_dns_val = Value::Object(overlay_dns);
+                replace_hosts(&mut overlay_dns, merged_hosts.clone());
+                let overlay_dns = host_answers(&overlay_dns);
+                let mut differing = Vec::new();
                 let base = format!("/outbounds/{its_index}/");
                 for ep in self
                     .its_endpoints
@@ -1352,13 +1346,11 @@ impl Placed<'_> {
                     if ep.host.parse::<std::net::IpAddr>().is_ok() {
                         continue;
                     }
-                    let resolved = resolve_dns_host_addresses(&overlay_dns_val, &ep.host);
-                    if resolved != ep.addresses {
-                        let lower = ep.host.to_ascii_lowercase();
-                        merged_hosts.retain(|existing, _| host_key(existing) != lower);
-                        merged_hosts.insert(lower, json!(ep.addresses));
+                    if bootstrap_addresses(&overlay_dns, &ep.host) != ep.addresses {
+                        differing.push((ep.host.to_ascii_lowercase(), json!(ep.addresses)));
                     }
                 }
+                replace_hosts(&mut merged_hosts, differing);
                 if !merged_hosts.is_empty() {
                     self.policy_hosts
                         .insert(name.clone(), Value::Object(merged_hosts));

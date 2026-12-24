@@ -456,7 +456,7 @@ fn xdns_servers_are_told_apart_by_what_they_carry_and_not_by_their_resolvers() {
     untagged.as_object_mut().unwrap().remove("tag");
     assert_eq!(server, untagged);
     assert_eq!(
-        view.exact,
+        view.exact().cloned().collect::<BTreeMap<_, _>>(),
         BTreeMap::from([("vpn.example.com".to_owned(), vec![json!(["192.0.2.10"])])])
     );
     assert!(view.patterns.is_empty());

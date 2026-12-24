@@ -80,3 +80,9 @@ elarni-cli --socket /private/run/control.sock daemon \
 
 It needs an unlocked Secret Service in the session (or `--keyring-password-file`
 for a dedicated service account). A system VPN still needs root or polkit.
+
+A unit of your own disconnects when systemd stops it, like the boot service. In a
+user unit (`systemctl --user`), start `elarni-cli` itself, without
+`dbus-run-session`: your account's systemd already has a session bus, and behind that
+wrapper it kills the daemon before it can disconnect, so Block traffic without VPN
+stays on.

@@ -18,6 +18,7 @@ import (
 	"github.com/xtls/xray-core/transport/internet/finalmask/salamander"
 	"github.com/xtls/xray-core/transport/internet/finalmask/udphop"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
+	"gopkg.in/yaml.v3"
 	"image/png"
 	"io"
 	"net/url"
@@ -421,6 +422,50 @@ func TestOutboundsWithMissingServersAreRejectedWithoutPanicking(t *testing.T) {
 	}
 }
 
+// Every list of objects that an outbound's settings have in Xray, with a null in it. The panic hook in
+// fuzz_test.go fails a builder that dereferences one.
+func TestNullEntriesAreRefusedBeforeXrayBuildsThem(t *testing.T) {
+	lists := 0
+	for protocol, settings := range map[string]any{
+		"direct": conf.FreedomConfig{}, "freedom": conf.FreedomConfig{}, "blackhole": conf.BlackholeConfig{}, "loopback": conf.LoopbackConfig{},
+		"http": conf.HTTPClientConfig{}, "shadowsocks": conf.ShadowsocksClientConfig{}, "socks": conf.SocksClientConfig{},
+		"vless": conf.VLessOutboundConfig{}, "vmess": conf.VMessOutboundConfig{}, "trojan": conf.TrojanClientConfig{},
+		"hysteria": conf.HysteriaClientConfig{}, "tuic": conf.TUICClientConfig{}, "shadowquic": conf.ShadowQUICClientConfig{},
+		"dns": conf.DNSOutboundConfig{}, "wireguard": conf.WireGuardConfig{}, "amneziawg": conf.WireGuardConfig{},
+	} {
+		for _, field := range reflect.VisibleFields(reflect.TypeOf(settings)) {
+			if field.Type.Kind() != reflect.Slice || field.Type.Elem().Kind() != reflect.Pointer {
+				continue
+			}
+			lists++
+			name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+			// Alone, in capitals, and between lists of another type, which stop only their own decoding.
+			for _, fields := range []string{`"` + name + `":[null]`, `"` + strings.ToUpper(name) + `":[null]`,
+				`"unused":0,"` + name + `":[null]`, `"tag":[],"` + name + `":[null],"address":null`} {
+				if _, err := ImportClientProfiles(`{"protocol":"` + protocol + `","settings":{` + fields + `}}`); err == nil {
+					t.Errorf("%s: %s accepted", protocol, fields)
+				}
+			}
+		}
+	}
+	if lists < 13 {
+		t.Fatalf("found %d lists", lists)
+	}
+	for _, settings := range []string{`{"protocol":"vless","settings":{"servers":0,"rules":"","vnext":[null]}}`,
+		`{"protocol":"trojan","settings":{"servers":[null],"vnext":{},"noises":true}}`} {
+		if _, err := ImportClientProfiles(settings); err == nil {
+			t.Errorf("%s accepted", settings)
+		}
+	}
+	// A null that no builder reads stays harmless.
+	const server = `"address":"127.0.0.1","port":443,"id":"00000000-0000-4000-8000-000000000001","encryption":"none"`
+	for _, settings := range []string{`{` + server + `,"vnext":[null]}`, `{` + server + `,"rules":[null]}`} {
+		if _, err := ImportClientProfiles(`{"protocol":"vless","settings":` + settings + `}`); err != nil {
+			t.Errorf("%s: %v", settings, err)
+		}
+	}
+}
+
 func TestHTTPAndSOCKSCredentialsAndTLS(t *testing.T) {
 	for _, input := range []string{"socks://user:p%2Ba%3Ass@127.0.0.1:1080", "socks://" + base64.RawURLEncoding.EncodeToString([]byte("user:p+a:ss")) + "@127.0.0.1:1080",
 		"http://user:p%2Ba%3Ass@127.0.0.1:8080", "https://user:p%2Ba%3Ass@127.0.0.1:8443"} {
@@ -547,6 +592,92 @@ func TestClashSelfReferencingAliasIsRejectedInBoundedMemory(t *testing.T) {
 	}
 	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 16<<20 {
 		t.Fatalf("rejecting %d bytes of aliases allocated %d MiB", len(text), allocated>>20)
+	}
+}
+
+// yaml.v3 compares every two keys of a mapping each time it decodes it: 800 KB of keys took ten
+// seconds, and an import of the largest size minutes.
+func TestClashMappingWithManyKeysIsRefusedEarly(t *testing.T) {
+	const head = "proxies:\n - {name: p0, type: trojan, server: 127.0.0.1, port: 443, password: x}\n"
+	keys := func(count int, name string) string {
+		var text strings.Builder
+		for i := range count {
+			fmt.Fprintf(&text, "%s%d: 1, ", name, i)
+		}
+		return "{" + text.String() + "}"
+	}
+	for name, input := range map[string]string{
+		"one mapping":  head + "dns: " + keys(120_000, "k"),
+		"proxy fields": "proxies:\n - " + keys(120_000, "k") + "\n",
+		"many":         "proxies: [" + strings.Repeat(keys(8000, "k")+", ", 32) + "]\n",
+		"long keys":    head + "dns: " + keys(9000, strings.Repeat("k", 400)),
+		"aliases":      "proxies: [&a " + keys(5000, "k") + strings.Repeat(", *a", 90) + "]\n",
+	} {
+		started := time.Now()
+		_, err := ImportClientProfiles(input)
+		elapsed := time.Since(started)
+		// The race detector slows both down, a busy machine too.
+		started = time.Now()
+		_ = yaml.Unmarshal([]byte(input), new(yaml.Node))
+		if err == nil || elapsed > max(5*time.Second, 10*time.Since(started)) ||
+			!strings.Contains(err.Error(), "key limit") && !strings.Contains(err.Error(), "aliases expand too far") {
+			t.Errorf("%s: %v after %v", name, err, elapsed)
+		}
+	}
+	if _, err := ImportClientProfiles(head + "dns: {enable: false, hosts: " + keys(20_000, "a-long-host-name.subdomain.example-") + "}\n"); err != nil {
+		t.Errorf("20000 host names: %v", err)
+	}
+}
+
+// Groups that empty one another took one pass over all groups per link of the chain, copying every
+// option each time: gigabytes for one import.
+func TestClashGroupChainIsPrunedOnce(t *testing.T) {
+	const count = 1000
+	groups := make([]clashGroup, count)
+	names := map[string]bool{}
+	for i := range groups {
+		next := fmt.Sprintf("g%d", i+1)
+		if i == count-1 {
+			next = "gone"
+		}
+		groups[i] = clashGroup{Name: fmt.Sprintf("g%d", i), Type: "select", Options: slices.Repeat([]string{next}, 500)}
+		names[groups[i].Name] = true
+	}
+	kept := clashGroup{Name: "kept", Type: "select", Options: []string{"g0", "p", "gone"}, Selected: "g0"}
+	names["kept"], names["p"] = true, true
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	pruned := pruneClashGroups(append(groups, kept), map[string]bool{"gone": true}, names)
+	runtime.ReadMemStats(&after)
+	if want := []clashGroup{{Name: "kept", Type: "select", Options: []string{"p"}}}; !reflect.DeepEqual(pruned, want) || len(names) != 2 {
+		t.Fatalf("pruned to %+v with names %v", pruned, names)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 200<<20 {
+		t.Fatalf("pruning %d groups allocated %d MiB", count, allocated>>20)
+	}
+}
+
+// yaml.v3 panics on a mapping that merges another ("<<") and has a list or mapping as a key.
+func TestClashMappingKeyThatIsNotTextIsRefused(t *testing.T) {
+	const proxy = "proxies:\n  - {name: p0, type: trojan, server: 127.0.0.1, port: 443, password: x}\n"
+	for _, input := range []string{
+		"proXY-groups:\n  - &g {}\n  - {<<,*g}",
+		"proxies:\n  - {<<: {type: trojan}, {}: 1}\n",
+		"proxies:\n  - {<<: {[a]: 1}, name: p0}\n",
+		proxy + "proxy-groups:\n  - {<<: {type: select}, {a: b}: 1, name: g, proxies: [p0]}\n",
+		proxy + "dns: {<<: {enable: false}, ? [a] : 1}\n",
+		proxy + "proxy-groups:\n  - &g {name: g, type: url-test, proxies: [p0]}\n  - {<<: {}, *g : 1}\n",
+	} {
+		if _, err := ImportClientProfiles(input); err == nil {
+			t.Errorf("%q imported", input)
+		}
+		if _, err := ConvertShareLinksToXrayJson(input); err == nil {
+			t.Errorf("%q converted", input)
+		}
+	}
+	merged := "proxies:\n  - &p {name: p0, type: trojan, server: 127.0.0.1, port: 443, password: x}\n  - {<<: *p, name: p1}\n"
+	if result, err := ImportClientProfiles(merged); err != nil {
+		t.Errorf("a merge with text keys: %v, %+v", err, result)
 	}
 }
 
@@ -808,6 +939,41 @@ func TestShareLinkParametersKeepABareSemicolon(t *testing.T) {
 		}
 		if got := config.Outbounds[0].Stream.WS.Path; got != path {
 			t.Fatalf("%s: path %q, want %q", link, got, path)
+		}
+	}
+}
+
+// The core reads a transport name in any letter case, so an import that knew only lower case kept
+// the transport and lost its path, host or service name.
+func TestTransportNamesAreReadInAnyLetterCase(t *testing.T) {
+	const id = "00000000-0000-4000-8000-000000000001"
+	qr := func(network, header string) string {
+		return "vmess://" + base64.StdEncoding.EncodeToString([]byte(`{"v":"2","ps":"q","add":"127.0.0.1","port":"443","id":"`+id+`","aid":"0","net":"`+network+
+			`","type":"`+header+`","host":"cdn.example","path":"/p","tls":"tls","sni":"cdn.example"}`))
+	}
+	clash := func(network, options string) string {
+		return "proxies:\n - {name: c, type: vless, server: 127.0.0.1, port: 443, uuid: " + id + ", tls: true, network: " + network + ", " + options + "}\n"
+	}
+	for _, test := range []struct{ name, plain, other string }{
+		{"ws link", "vless://" + id + "@127.0.0.1:443?type=ws&host=cdn.example&path=%2Fp", "vless://" + id + "@127.0.0.1:443?type=WS&host=cdn.example&path=%2Fp"},
+		{"grpc link", "trojan://fixture@127.0.0.1:443?type=grpc&security=tls&serviceName=svc", "trojan://fixture@127.0.0.1:443?type=gRPC&security=tls&serviceName=svc"},
+		{"xhttp link", "vless://" + id + "@127.0.0.1:443?type=xhttp&host=cdn.example&path=%2Fp&mode=packet-up", "vless://" + id + "@127.0.0.1:443?type=XHTTP&host=cdn.example&path=%2Fp&mode=packet-up"},
+		{"raw link", "vless://" + id + "@127.0.0.1:80?type=tcp&headerType=http&host=cdn.example", "vless://" + id + "@127.0.0.1:80?type=TCP&headerType=HTTP&host=cdn.example"},
+		{"ws code", qr("ws", "none"), qr("WS", "none")},
+		{"grpc code", qr("grpc", "multi"), qr("gRPC", "multi")},
+		{"xhttp code", qr("xhttp", "packet-up"), qr("XHTTP", "packet-up")},
+		{"ws clash", clash("ws", "ws-opts: {path: /p}"), clash("WS", "ws-opts: {path: /p}")},
+		{"grpc clash", clash("grpc", "grpc-opts: {grpc-service-name: svc}"), clash("gRPC", "grpc-opts: {grpc-service-name: svc}")},
+	} {
+		plain, err := ImportClientProfiles(test.plain)
+		if err != nil {
+			t.Fatalf("%s: %v", test.name, err)
+		}
+		other, err := ImportClientProfiles(test.other)
+		if err != nil {
+			t.Errorf("%s in another letter case: %v", test.name, err)
+		} else if want, got := plain.Profiles[0].Config, other.Profiles[0].Config; !bytes.Equal(got, want) {
+			t.Errorf("%s in another letter case:\n got %s\nwant %s", test.name, got, want)
 		}
 	}
 }
@@ -1341,7 +1507,7 @@ func TestHysteria2PortHoppingBuildsTheUDPHopMask(t *testing.T) {
 	}
 	config, ok := hop.(*udphop.Config)
 	if !ok || !config.Local || !config.Remote || config.RemoteOnce || config.IntervalMin != 15 || config.IntervalMax != 15 ||
-		!slices.Equal(config.RemotePorts, []uint32{20000, 20001, 20002, 20003, 20004, 20005, 20006, 20007, 20008, 20009}) {
+		!slices.Equal(config.RemotePorts.Ports(), []uint32{20000, 20001, 20002, 20003, 20004, 20005, 20006, 20007, 20008, 20009}) {
 		t.Fatalf("second mask %T %v", hop, hop)
 	}
 	if obfs, err := masks[0].GetInstance(); err != nil || reflect.TypeOf(obfs) != reflect.TypeOf(&salamander.Config{}) {
@@ -1444,7 +1610,7 @@ func TestHysteria2LinkParametersMergeWithItsFinalMask(t *testing.T) {
 				}
 				masks = append(masks, "gecko")
 			case *udphop.Config:
-				if !instance.Local || !instance.Remote || instance.IntervalMin != test.interval || instance.IntervalMax != test.interval || !slices.Equal(instance.RemotePorts, hops) {
+				if !instance.Local || !instance.Remote || instance.IntervalMin != test.interval || instance.IntervalMax != test.interval || !slices.Equal(instance.RemotePorts.Ports(), hops) {
 					t.Errorf("%s: udphop %v", test.name, instance)
 				}
 				masks = append(masks, "udphop")
@@ -1576,6 +1742,23 @@ func TestSubscriptionMigrationURLIsStorable(t *testing.T) {
 	for hint, want := range map[string]string{"https://new.example/a b": "https://new.example/a%20b", "https://new.example/\u00e9": "https://new.example/%C3%A9"} {
 		if got, err := SubscriptionMigrationURL(source, nil, map[string]string{"new-url": hint}); err != nil || got != want {
 			t.Errorf("%q: %q %v, want %q", hint, got, err, want)
+		}
+	}
+}
+
+// A port to hop to past 65535 is refused also when it is a number: the core cut that to 16 bits.
+func TestHysteria2HopPortPastTheLastIsRefused(t *testing.T) {
+	const link = "hysteria2://pw@example.com:443/?sni=example.com&fm="
+	for port, refused := range map[string]bool{`65535`: false, `"65535"`: false, `65536`: true, `70000`: true, `"65536"`: true, `"1-65536"`: true, `"443,65536"`: true} {
+		mask := `{"udp":[{"type":"udphop","settings":{"mode":"intervalRemote","remotePorts":` + port + `}}]}`
+		for name, text := range map[string]string{
+			"a link":               link + url.QueryEscape(mask),
+			"a link with udpHop":   link + url.QueryEscape(`{"quicParams":{"udpHop":{"ports":`+port+`}}}`),
+			"an Xray JSON profile": `{"outbounds":[{"tag":"p","protocol":"hysteria","settings":{"version":2,"address":"example.com","port":443},"streamSettings":{"network":"hysteria","security":"tls","hysteriaSettings":{"version":2,"auth":"pw"},"finalmask":` + mask + `}}]}`,
+		} {
+			if _, err := ImportClientProfiles(text); (err != nil) != refused {
+				t.Errorf("%s to port %s: %v", name, port, err)
+			}
 		}
 	}
 }

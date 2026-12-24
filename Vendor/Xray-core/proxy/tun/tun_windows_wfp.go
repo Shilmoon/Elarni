@@ -12,6 +12,7 @@ import (
 	"unsafe"
 
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
@@ -409,6 +410,22 @@ func closeWFPEngine(engine windows.Handle) {
 	procFwpmEngineClose0.Call(uintptr(engine))
 }
 
+// ProgramAppID returns the identity WFP gives a program's connections, an FWP_BYTE_BLOB
+// that the caller frees with FwpmFreeMemory0. WFP knows a program by its long path, whichever started it, while
+// FwpmGetAppIdFromFileName0 keeps the short 8.3 names it is given: a permit made from those
+// matches nothing.
+func ProgramAppID(path string) (unsafe.Pointer, error) {
+	name, err := windows.UTF16PtrFromString(net.LongPath(path))
+	if err != nil {
+		return nil, err
+	}
+	var appID unsafe.Pointer
+	if err := fwpmResult(procFwpmGetAppIdFromFileName0.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&appID)))); err != nil {
+		return nil, errors.New("FwpmGetAppIdFromFileName0 failed").Base(err)
+	}
+	return appID, nil
+}
+
 // addLeakFilters adds the filters of blockLeaks in a sublayer of their own.
 // blockLeaks runs it in a transaction, so that they take effect all at once.
 func addLeakFilters(engine windows.Handle, tun winipcfg.LUID, block leakFilters) error {
@@ -416,13 +433,9 @@ func addLeakFilters(engine windows.Handle, tun winipcfg.LUID, block leakFilters)
 	if err != nil {
 		return err
 	}
-	exePath, err := windows.UTF16PtrFromString(exe)
+	appID, err := ProgramAppID(exe)
 	if err != nil {
 		return err
-	}
-	var appID *fwpByteBlob
-	if err := fwpmResult(procFwpmGetAppIdFromFileName0.Call(uintptr(unsafe.Pointer(exePath)), uintptr(unsafe.Pointer(&appID)))); err != nil {
-		return errors.New("FwpmGetAppIdFromFileName0 failed for ", exe).Base(err)
 	}
 	defer func() { procFwpmFreeMemory0.Call(uintptr(unsafe.Pointer(&appID))) }()
 
@@ -453,7 +466,7 @@ func addLeakFilters(engine windows.Handle, tun winipcfg.LUID, block leakFilters)
 	// it, only a callout's veto does. Xray's own connections out get such a
 	// hard permit. Connections from outside to Xray get an ordinary one, so
 	// that firewalls keep guarding its inbounds.
-	self := condition(&fwpmConditionALEAppID, fwpByteBlobType, uintptr(unsafe.Pointer(appID)))
+	self := condition(&fwpmConditionALEAppID, fwpByteBlobType, uintptr(appID))
 	// A connection goes through the TUN when its local address is the TUN's,
 	// and it also leaves, or arrives, through the TUN. The local address alone
 	// decides by default, but with weak host sending or receiving enabled,

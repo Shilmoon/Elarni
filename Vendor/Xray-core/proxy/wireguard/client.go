@@ -27,7 +27,6 @@ import (
 	"github.com/xtls/xray-core/common/net/cnc"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/policy"
@@ -35,6 +34,7 @@ import (
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/pipe"
 	"golang.zx2c4.com/wireguard/device"
 )
 
@@ -210,6 +210,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	}
 
 	sessionPolicy := h.policyManager.ForLevel(0)
+	connection := ctx // Elarni: ends when the connection is cut; ctx below also when it is idle
 	ctx, cancel := context.WithCancel(ctx)
 	timer := signal.CancelAfterInactivity(ctx, func() {
 		cancel()
@@ -217,6 +218,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			newCancel()
 		}
 	}, sessionPolicy.Timeouts.ConnectionIdle)
+	exchange := proxy.NewExchange(ctx, timer, sessionPolicy.Timeouts, ob.Target)
 
 	if newCtx != nil {
 		ctx = newCtx
@@ -275,19 +277,16 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	}
 
 	requestFunc := func() error {
-		defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
 		return buf.Copy(link.Reader, writer, buf.UpdateActivity(timer))
 	}
 
 	responseFunc := func() error {
-		defer timer.SetTimeout(sessionPolicy.Timeouts.UplinkOnly)
 		return buf.Copy(reader, link.Writer, buf.UpdateActivity(timer))
 	}
 
-	responseDonePost := task.OnSuccess(responseFunc, task.Close(link.Writer))
-	if err := task.Run(ctx, requestFunc, responseDonePost); err != nil {
+	if err := exchange.Run(ctx, link.Writer, requestFunc, responseFunc); err != nil {
 		common.Interrupt(link.Reader)
-		common.Interrupt(link.Writer)
+		pipe.FailReply(connection, link.Writer)
 		return errors.New("connection ends").Base(err)
 	}
 

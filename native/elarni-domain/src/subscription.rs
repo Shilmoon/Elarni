@@ -622,22 +622,22 @@ fn apply_group_overrides(config: &mut Value, overrides: &BTreeMap<String, String
     }
 }
 
-fn group_map(config: &Value) -> BTreeMap<String, (String, Option<String>)> {
-    config
-        .get("elarniGroups")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|group| {
-            let name = group.get("name").and_then(Value::as_str)?.to_owned();
-            let kind = group.get("type").and_then(Value::as_str)?.to_owned();
-            let selected = group
-                .get("selected")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            Some((name, (kind, selected)))
-        })
-        .collect()
+/// The groups of a profile by name: their type and their choice.
+type Groups<'a> = BTreeMap<&'a str, (&'a str, Option<&'a str>)>;
+
+fn group_map(config: &Value) -> Groups<'_> {
+    let groups = config.get("elarniGroups").and_then(Value::as_array);
+    let groups = groups.into_iter().flatten().filter_map(|group| {
+        let text = |key: &str| group.get(key).and_then(Value::as_str);
+        Some((text("name")?, (text("type")?, text("selected"))))
+    });
+    groups.collect()
+}
+
+/// Makes `choice` that of the group; an automatic one keeps its own. Whether it had another.
+fn choose<'a>(groups: &mut Groups<'a>, name: &'a str, choice: &'a str) -> bool {
+    let (kind, selected) = groups.entry(name).or_insert(("select", None));
+    *kind == "select" && selected.replace(choice) != Some(choice)
 }
 
 /// Effective previous group state used to determine which groups were previously non-Direct.
@@ -647,120 +647,101 @@ fn group_map(config: &Value) -> BTreeMap<String, (String, Option<String>)> {
 /// destination (closing the loophole where a `DIRECT` default in `old.config` hid a non-Direct
 /// override, while preventing a previously rejected indirect override like `PROXY -> one` after
 /// `one` became `freedom` from fabricating prior consent to `DIRECT` on subsequent refreshes).
-fn previous_effective_groups(old: &PreviousNode) -> BTreeMap<String, (String, Option<String>)> {
+fn previous_effective_groups(old: &PreviousNode) -> Groups<'_> {
     let mut groups = group_map(&old.config);
-    for (name, choice) in &old.group_overrides {
-        if choice != "DIRECT" {
-            continue;
-        }
-        match groups.get_mut(name) {
-            Some((kind, selected)) if kind == "select" => {
-                *selected = Some(choice.clone());
-            }
-            Some(_) => {}
-            None => {
-                groups.insert(name.clone(), ("select".to_owned(), Some(choice.clone())));
-            }
-        }
+    let overrides = old.group_overrides.iter();
+    let (direct, others): (Vec<_>, Vec<_>) = overrides
+        .map(|(name, choice)| (name.as_str(), choice.as_str()))
+        .partition(|(_, choice)| *choice == "DIRECT");
+    for (name, choice) in direct {
+        choose(&mut groups, name, choice);
     }
-    let non_direct_overrides: Vec<(&String, &String)> = old
-        .group_overrides
+    // None of them leads another group to DIRECT, so each is made once at most.
+    let mut to = Destinations::with(&old.config, &groups);
+    while others
         .iter()
-        .filter(|(_, choice)| choice.as_str() != "DIRECT")
-        .collect();
-    for _pass in 0..non_direct_overrides.len() {
-        let mut changed = false;
-        for &(name, choice) in &non_direct_overrides {
-            if target_resolves_to_direct_with_groups(&old.config, &groups, choice) {
-                continue;
-            }
-            match groups.get_mut(name) {
-                Some((kind, selected)) if kind == "select" => {
-                    if selected.as_deref() != Some(choice.as_str()) {
-                        *selected = Some(choice.clone());
-                        changed = true;
-                    }
-                }
-                Some(_) => {}
-                None => {
-                    groups.insert(name.clone(), ("select".to_owned(), Some(choice.clone())));
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
+        .filter(|(name, choice)| !to.direct(choice) && choose(&mut groups, name, choice))
+        .count()
+        > 0
+    {
+        to = Destinations::with(&old.config, &groups);
     }
     groups
 }
 
-/// Whether `start_tag` transitively resolves (through `select` groups in `groups`) to a `freedom`
-/// (`DIRECT`) outbound. Automatic groups never contain `DIRECT`, so they return `false`.
-fn target_resolves_to_direct_with_groups(
-    config: &Value,
-    groups: &BTreeMap<String, (String, Option<String>)>,
-    start_tag: &str,
-) -> bool {
-    let mut current = start_tag;
-    let mut seen = BTreeSet::new();
-    while let Some((kind, selected)) = groups.get(current) {
-        if !seen.insert(current) {
-            return false;
-        }
-        if kind != "select" {
-            return false;
-        }
-        let Some(next) = selected.as_deref() else {
-            return false;
-        };
-        current = next;
-    }
-    if let Some(outbounds) = config.get("outbounds").and_then(Value::as_array)
-        && let Some(ob) = outbounds
-            .iter()
-            .find(|ob| ob.get("tag").and_then(Value::as_str) == Some(current))
-    {
-        return ob
-            .get("protocol")
-            .and_then(Value::as_str)
-            .is_some_and(|proto| proto.eq_ignore_ascii_case("freedom"));
-    }
-    current == "DIRECT"
-}
-
 fn target_resolves_to_direct(config: &Value, start_tag: &str) -> bool {
-    let groups = group_map(config);
-    target_resolves_to_direct_with_groups(config, &groups, start_tag)
+    Destinations::of(config).direct(start_tag)
 }
 
-fn is_group_name(config: &Value, tag: &str) -> bool {
-    config
-        .get("elarniGroups")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .any(|group| group.get("name").and_then(Value::as_str) == Some(tag))
+/// Where the tags of a profile lead, worked out once for one state of its groups.
+struct Destinations<'a> {
+    /// The first outbound of each tag, by protocol.
+    protocols: BTreeMap<&'a str, &'a str>,
+    /// Whether each group leads to `DIRECT`. An automatic one never does.
+    groups: BTreeMap<&'a str, bool>,
 }
 
-/// Whether `tag` names a true terminal `blackhole` outbound (and NOT an `elarniGroups` placeholder
-/// outbound whose group selection could alias to `DIRECT` or another group).
-fn outbound_is_terminal_blackhole(config: &Value, tag: &str) -> bool {
-    !is_group_name(config, tag)
-        && config
-            .get("outbounds")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .find(|ob| ob.get("tag").and_then(Value::as_str) == Some(tag))
-            .and_then(|ob| ob.get("protocol").and_then(Value::as_str))
-            .is_some_and(|proto| proto.eq_ignore_ascii_case("blackhole"))
+impl<'a> Destinations<'a> {
+    fn of(config: &'a Value) -> Self {
+        Self::with(config, &group_map(config))
+    }
+
+    /// Where they lead with other `groups`.
+    fn with(config: &'a Value, groups: &Groups<'a>) -> Self {
+        let mut protocols = BTreeMap::new();
+        let outbounds = config.get("outbounds").and_then(Value::as_array);
+        for outbound in outbounds.into_iter().flatten() {
+            let text = |key: &str| outbound.get(key).and_then(Value::as_str);
+            if let Some(tag) = text("tag") {
+                let protocol = text("protocol").unwrap_or_default();
+                protocols.entry(tag).or_insert(protocol);
+            }
+        }
+        let mut found = Self {
+            protocols,
+            groups: BTreeMap::new(),
+        };
+        for &name in groups.keys() {
+            let (mut path, mut next) = (BTreeSet::new(), Some(name));
+            // A circle, or a group without a choice, leads nowhere.
+            while let Some(tag) = next.filter(|tag| {
+                groups.contains_key(tag) && !found.groups.contains_key(tag) && path.insert(*tag)
+            }) {
+                let (kind, selected) = groups[tag];
+                next = selected.filter(|_| kind == "select");
+            }
+            let direct = next.is_some_and(|tag| !path.contains(tag) && found.direct(tag));
+            found
+                .groups
+                .extend(path.into_iter().map(|tag| (tag, direct)));
+        }
+        found
+    }
+
+    fn direct(&self, tag: &str) -> bool {
+        self.groups.get(tag).copied().unwrap_or_else(|| {
+            self.protocols.get(tag).map_or(tag == "DIRECT", |protocol| {
+                protocol.eq_ignore_ascii_case("freedom")
+            })
+        })
+    }
+
+    /// Whether `tag` names a true terminal `blackhole` outbound (and NOT an `elarniGroups`
+    /// placeholder outbound whose group selection could alias to `DIRECT` or another group).
+    fn blackhole(&self, tag: &str) -> bool {
+        !self.groups.contains_key(tag)
+            && self
+                .protocols
+                .get(tag)
+                .is_some_and(|protocol| protocol.eq_ignore_ascii_case("blackhole"))
+    }
 }
 
 fn ensure_fail_closed_blackhole_tag(config: &mut Value) -> Option<String> {
     let outbounds = config.get("outbounds")?.as_array()?;
+    let to = Destinations::of(config);
     for preferred in ["REJECT", "REJECT-DROP"] {
-        if outbound_is_terminal_blackhole(config, preferred) {
+        if to.blackhole(preferred) {
             return Some(preferred.to_owned());
         }
     }
@@ -768,7 +749,7 @@ fn ensure_fail_closed_blackhole_tag(config: &mut Value) -> Option<String> {
         return outbounds
             .iter()
             .filter_map(|ob| ob.get("tag").and_then(Value::as_str))
-            .find(|tag| outbound_is_terminal_blackhole(config, tag))
+            .find(|tag| to.blackhole(tag))
             .map(str::to_owned);
     }
     let mut existing: BTreeSet<String> = outbounds
@@ -795,10 +776,18 @@ fn ensure_fail_closed_blackhole_tag(config: &mut Value) -> Option<String> {
     Some(tag)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many profiles [compiles_with_version] has compiled on this thread.
+    pub(crate) static COMPILED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether a profile compiles with neutral settings under the trusted `policy_group_import_version`
 /// capability: the app compiled the provider's choice of each group with its own; a restored choice
 /// is checked against that choice here.
 fn compiles_with_version(profile: &Value, policy_group_import_version: u32) -> bool {
+    #[cfg(test)]
+    COMPILED.set(COMPILED.get() + 1);
     let runtime = crate::model::RuntimeOptions {
         policy_group_import_version,
         ..Default::default()
@@ -859,13 +848,10 @@ fn restore_group_overrides(
     // taking precedence over stale `old.config` selections). Any group whose prior effective
     // destination was non-Direct must NEVER silently resolve to `DIRECT` after refresh.
     let old_effective = previous_effective_groups(old);
-    let previously_non_direct: BTreeSet<String> = old_effective
-        .iter()
-        .filter_map(|(name, (kind, _))| {
-            let was_direct = kind == "select"
-                && target_resolves_to_direct_with_groups(&old.config, &old_effective, name);
-            (!was_direct).then(|| name.clone())
-        })
+    let old_to = Destinations::with(&old.config, &old_effective);
+    let previously_non_direct: BTreeSet<String> = (old_effective.into_keys())
+        .filter(|name| !old_to.direct(name))
+        .map(str::to_owned)
         .collect();
 
     let imported_defaults: BTreeMap<String, String> = imported
@@ -883,6 +869,67 @@ fn restore_group_overrides(
         })
         .collect();
 
+    // Compiling once per replaced group costs too much for a list of many, so the replacements are
+    // checked together, and one by one only where that fails. A group taken off a `DIRECT` that dials
+    // through another such group could break a circle that the replacement before it made: those are
+    // checked one by one too.
+    let direct = &previously_non_direct;
+    if !direct_dials_through_replaced(&config, direct)
+        && let Ok(replaced) =
+            keep_groups_from_direct(config.clone(), &imported_defaults, direct, |_| Ok(true))
+        && (replaced == config || candidate_ok(&replaced))
+    {
+        return Ok(replaced);
+    }
+    let size = serde_json::to_vec(&config).map_or(0, |bytes| bytes.len());
+    let mut checks = MAX_CHECKED_BYTES / (size as u64).max(1);
+    keep_groups_from_direct(config, &imported_defaults, direct, |candidate| {
+        checks = checks
+            .checked_sub(1)
+            .ok_or(SubscriptionError::Invalid("elarniGroups"))?;
+        Ok(candidate_ok(candidate))
+    })
+}
+
+/// How much of a profile `restore_group_overrides` compiles to check replacements one by one: two for
+/// each of 1024 groups in the largest profile an import takes.
+const MAX_CHECKED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Whether a direct outbound dials through one of `groups` that leads to `DIRECT`, whatever the
+/// groups on the way choose.
+fn direct_dials_through_replaced(config: &Value, groups: &BTreeSet<String>) -> bool {
+    let (mut leads, mut next) = (BTreeMap::new(), Vec::new());
+    for outbound in config["outbounds"].as_array().into_iter().flatten() {
+        let dialers = crate::profile::outbound_dependencies_all(outbound);
+        let protocol = outbound["protocol"].as_str().unwrap_or_default();
+        if protocol.eq_ignore_ascii_case("freedom") {
+            next.extend(&dialers);
+        }
+        leads.insert(outbound["tag"].as_str(), dialers);
+    }
+    for group in config["elarniGroups"].as_array().into_iter().flatten() {
+        let options = group["options"].as_array().into_iter().flatten();
+        let options = options.filter_map(Value::as_str).collect();
+        leads.insert(group["name"].as_str(), options);
+    }
+    let to = Destinations::of(config);
+    while let Some(tag) = next.pop() {
+        if groups.contains(tag) && to.direct(tag) {
+            return true;
+        }
+        next.extend(leads.remove(&Some(tag)).into_iter().flatten());
+    }
+    false
+}
+
+/// Replaces the choice of every `previously_non_direct` select group that leads to `DIRECT`, by
+/// what `candidate_ok` accepts, or fails when such a group is left.
+fn keep_groups_from_direct(
+    mut config: Value,
+    imported_defaults: &BTreeMap<String, String>,
+    previously_non_direct: &BTreeSet<String>,
+    mut candidate_ok: impl FnMut(&Value) -> Result<bool, SubscriptionError>,
+) -> Result<Value, SubscriptionError> {
     let group_count = config
         .get("elarniGroups")
         .and_then(Value::as_array)
@@ -911,11 +958,10 @@ fn restore_group_overrides(
             })
             .collect();
 
+        let to = Destinations::of(&config);
         let needing_fix: BTreeSet<&str> = select_groups
             .iter()
-            .filter(|(_, name, _, _)| {
-                previously_non_direct.contains(name) && target_resolves_to_direct(&config, name)
-            })
+            .filter(|(_, name, _, _)| previously_non_direct.contains(name) && to.direct(name))
             .map(|(_, name, _, _)| name.as_str())
             .collect();
         if needing_fix.is_empty() {
@@ -934,7 +980,8 @@ fn restore_group_overrides(
             if has_leaf && needing_fix.contains(current_selected.as_str()) {
                 continue;
             }
-            if !target_resolves_to_direct(&config, name) {
+            let to = Destinations::of(&config);
+            if !to.direct(name) {
                 continue;
             }
 
@@ -944,22 +991,22 @@ fn restore_group_overrides(
             // outbound and option so traffic never silently leaks to DIRECT.
             let mut non_blackhole_candidates = Vec::new();
             let mut blackhole_candidates = Vec::new();
+            let mut seen = BTreeSet::new();
             if let Some(default_opt) = imported_defaults.get(name)
                 && options.iter().any(|o| o == default_opt)
-                && !target_resolves_to_direct(&config, default_opt)
-                && !outbound_is_terminal_blackhole(&config, default_opt)
+                && !to.direct(default_opt)
+                && !to.blackhole(default_opt)
             {
+                seen.insert(default_opt);
                 non_blackhole_candidates.push(default_opt.as_str());
             }
             for opt in options {
-                if target_resolves_to_direct(&config, opt) {
+                if to.direct(opt) || !seen.insert(opt) {
                     continue;
                 }
-                if outbound_is_terminal_blackhole(&config, opt) {
-                    if !blackhole_candidates.contains(&opt.as_str()) {
-                        blackhole_candidates.push(opt.as_str());
-                    }
-                } else if !non_blackhole_candidates.contains(&opt.as_str()) {
+                if to.blackhole(opt) {
+                    blackhole_candidates.push(opt.as_str());
+                } else {
                     non_blackhole_candidates.push(opt.as_str());
                 }
             }
@@ -968,16 +1015,13 @@ fn restore_group_overrides(
                 .into_iter()
                 .chain(blackhole_candidates)
             {
-                let mut trial = config.clone();
-                if let Some(obj) = trial["elarniGroups"][idx].as_object_mut() {
-                    obj.insert("selected".into(), Value::String(candidate_opt.to_owned()));
-                }
-                if !target_resolves_to_direct(&trial, name) && candidate_ok(&trial) {
-                    config = trial;
+                config["elarniGroups"][idx]["selected"] = json!(candidate_opt);
+                if !target_resolves_to_direct(&config, name) && candidate_ok(&config)? {
                     replaced = true;
                     changed = true;
                     break;
                 }
+                config["elarniGroups"][idx]["selected"] = json!(current_selected);
             }
             if !replaced {
                 let mut trial = config.clone();
@@ -990,7 +1034,7 @@ fn restore_group_overrides(
                     if let Some(obj) = trial["elarniGroups"][idx].as_object_mut() {
                         obj.insert("selected".into(), Value::String(block_tag));
                     }
-                    if !target_resolves_to_direct(&trial, name) && candidate_ok(&trial) {
+                    if !target_resolves_to_direct(&trial, name) && candidate_ok(&trial)? {
                         config = trial;
                         changed = true;
                     }
@@ -1005,13 +1049,14 @@ fn restore_group_overrides(
     // Fail closed if any previously non-Direct group still resolves to DIRECT (e.g., 1,024-option
     // ceiling prevented inserting a terminal blackhole replacement).
     if let Some(groups) = config.get("elarniGroups").and_then(Value::as_array) {
+        let to = Destinations::of(&config);
         for group in groups {
             if group.get("type").and_then(Value::as_str) != Some("select") {
                 continue;
             }
             if let Some(name) = group.get("name").and_then(Value::as_str)
                 && previously_non_direct.contains(name)
-                && target_resolves_to_direct(&config, name)
+                && to.direct(name)
             {
                 return Err(SubscriptionError::Invalid("elarniGroups"));
             }

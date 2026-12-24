@@ -61,6 +61,7 @@ starts the Windows emulator and adb through `scripts/android-windows-host/`. The
 own address, which the tests get as `hostAddress`: the emulator's `10.0.2.2` is the Windows loopback, and UDP sent
 there does not reach WSL. WSL's interface needs an MTU of 1500 for the QUIC peers: WSL copies the smallest MTU of the
 host's adapters (1280 beside Tailscale), and the script then stops and names the command, which a restart of WSL undoes.
+An emulator's run writes almost 2 GB to the Windows drive; with less than 2 GB free for each the script stops before it builds.
 There it starts each emulator once the one before it is ready, as cold starts side by side hung there, and on a
 restart or cancellation it also stops the owned qemu process, which outlives an emulator stopped from WSL. Disposable
 Windows guests must pass positive readiness checks beyond `sys.boot_completed` (responsive Android services, SystemUI,

@@ -89,16 +89,53 @@ std::string Utf8FromUtf16(const wchar_t* utf16_string) {
 
 static constexpr wchar_t kHiddenFlag[] = L" --hidden";
 
+std::wstring LongPath(const std::wstring& path) {
+  if (path.find(L'~') == std::wstring::npos) return path;
+  std::wstring longer(32768, L'\0');
+  const DWORD size = GetLongPathNameW(path.c_str(), longer.data(), static_cast<DWORD>(longer.size()));
+  if (size == 0 || size >= longer.size()) return path;
+  longer.resize(size);
+  return longer;
+}
+
 std::wstring LaunchCommand(const std::wstring& app, bool hidden) {
   return L"\"" + app + L"\"" + (hidden ? kHiddenFlag : L"");
 }
 
+static std::vector<std::wstring> PathParts(const std::wstring& path) {
+  std::vector<std::wstring> parts(1);
+  for (const wchar_t letter : path) {
+    if (letter == L'\\') parts.emplace_back();
+    else parts.back() += letter;
+  }
+  return parts;
+}
+
+// Whether path names the program app, each part by its long or its short 8.3 name. Only app itself is
+// looked up: path is the user's own text, and a link in it can lead to any place.
+static bool SameProgram(const std::wstring& path, const std::wstring& app) {
+  const auto same = [](const std::wstring& one, const std::wstring& other) {
+    return one.size() == other.size() && _wcsnicmp(one.c_str(), other.c_str(), one.size()) == 0;
+  };
+  if (same(path, app)) return true;
+  std::wstring short_app(32768, L'\0');
+  const DWORD size = GetShortPathNameW(app.c_str(), short_app.data(), static_cast<DWORD>(short_app.size()));
+  if (size == 0 || size >= short_app.size()) return false;
+  short_app.resize(size);
+  const auto parts = PathParts(path), long_parts = PathParts(app), short_parts = PathParts(short_app);
+  if (parts.size() != long_parts.size() || parts.size() != short_parts.size()) return false;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (!same(parts[i], long_parts[i]) && !same(parts[i], short_parts[i])) return false;
+  }
+  return true;
+}
+
 bool IsLaunchCommand(const std::wstring& command, const std::wstring& app, bool* hidden) {
-  const auto bare = LaunchCommand(app, false);
-  const std::wstring flag = kHiddenFlag;
+  const auto end = command.empty() || command[0] != L'"' ? std::wstring::npos : command.find(L'"', 1);
+  if (end == std::wstring::npos) return false;
   // The flag is compared as the runner reads it, with its case.
-  const bool flagged = command.size() == bare.size() + flag.size() && command.compare(bare.size(), flag.size(), flag) == 0;
-  if ((!flagged && command.size() != bare.size()) || _wcsnicmp(command.c_str(), bare.c_str(), bare.size()) != 0) return false;
+  const bool flagged = command.compare(end + 1, std::wstring::npos, kHiddenFlag) == 0;
+  if ((!flagged && command.size() != end + 1) || !SameProgram(command.substr(1, end - 1), app)) return false;
   if (hidden) *hidden = flagged;
   return true;
 }

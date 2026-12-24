@@ -12,10 +12,13 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -208,6 +211,127 @@ func TestParentEOFDuringStartupDoesNotWaitForStartup(t *testing.T) {
 		t.Fatal("EOF waited for startup")
 	}
 	<-stopped
+}
+
+// A quit asks for the stop and closes the input without waiting for an answer, also while a start still runs:
+// the helper hears of the release before it is stopped. An input that just ends releases nothing, nor does a
+// stop that dispatch refuses, one that holds or one from before the last start.
+func TestQuitReleasesTheVPNBeforeItsStop(t *testing.T) {
+	defer func(wait time.Duration) { releaseVPN, releaseWait = platformRelease, wait }(releaseWait)
+	start := `{"apiVersion":1,"method":"runVPN","payload":{"reuseSession":true}}`
+	stop := `{"apiVersion":1,"method":"stopVPN","payload":{"release":true}}`
+	for name, test := range map[string]struct {
+		requests []string
+		hangs    int // the request whose answer never comes
+		stuck    bool
+		want     string
+	}{
+		"during a start":                 {[]string{start, stop}, 0, false, "[release stop]"},
+		"already taken by the session":   {[]string{start, stop}, 1, false, "[release stop]"},
+		"to a helper that does not read": {[]string{start, stop}, 0, true, "[release stop]"},
+		"lost app during a start":        {[]string{start}, 0, false, "[stop]"},
+		"lost app after a later start":   {[]string{start, stop, start}, 2, false, "[stop]"},
+		"without a version":              {[]string{start, `{"method":"stopVPN","payload":{"release":true}}`}, 0, false, "[stop]"},
+		"of another version":             {[]string{start, `{"apiVersion":2,"method":"stopVPN","payload":{"release":true}}`}, 0, false, "[stop]"},
+		"held":                           {[]string{start, `{"apiVersion":1,"method":"stopVPN","payload":{"hold":true,"release":true}}`}, 0, false, "[stop]"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			input, parent, _, _ := corePipes(t)
+			hung := make(chan struct{})
+			defer close(hung)
+			events, invoked := make(chan string, 2), make(chan struct{})
+			releaseWait = 8 * time.Second
+			if test.stuck {
+				releaseWait = 10 * time.Millisecond
+			}
+			releaseVPN = func() {
+				events <- "release"
+				if test.stuck {
+					<-hung
+				}
+			}
+			calls, done := 0, make(chan int, 1)
+			go func() {
+				done <- serve(input, io.Discard, func(raw string) response {
+					call := calls
+					calls++
+					invoked <- struct{}{}
+					if call == test.hangs {
+						<-hung
+					}
+					return response{text: `{"success":true}`, session: true, run: strings.Contains(raw, "runVPN")}
+				}, func() error { events <- "stop"; return nil }, func() bool { return true }, func() bool { return true })
+			}()
+			for i, request := range test.requests {
+				_, _ = io.WriteString(parent, request+"\n")
+				if i <= test.hangs {
+					<-invoked
+				}
+			}
+			_ = parent.Close()
+			<-done
+			var got []string
+			for len(events) > 0 {
+				got = append(got, <-events)
+			}
+			if fmt.Sprint(got) != test.want {
+				t.Fatalf("%v, want %s", got, test.want)
+			}
+		})
+	}
+}
+
+// The core as the app starts it, for the test below.
+func TestCoreProcess(t *testing.T) {
+	if os.Getenv("ELARNI_CORE_FIXTURE") != "" {
+		main()
+	}
+}
+
+// Ctrl+C and the end of the terminal reach every program of a daemon started in it: the core still takes the
+// daemon's requests, and ends with its input.
+func TestCoreOutlivesItsTerminal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the app starts the core without its console")
+	}
+	command := exec.Command(os.Args[0], "-test.run=^TestCoreProcess$")
+	command.Env = append(os.Environ(), "ELARNI_CORE_FIXTURE=1")
+	input, err := command.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := command.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer command.Process.Kill()
+	replies := bufio.NewScanner(output)
+	ask := func(method, payload, answer string) {
+		t.Helper()
+		if _, err := fmt.Fprintf(input, `{"apiVersion":1,"method":%q,"payload":%s}`+"\n", method, payload); err != nil {
+			t.Fatal(err)
+		}
+		for replies.Scan() {
+			if strings.Contains(replies.Text(), answer) {
+				return
+			}
+		}
+		t.Fatalf("no reply to %s, %v", method, replies.Err())
+	}
+	ask("runXrayFromJson", `{"configJSON":"{\"log\":{\"loglevel\":\"none\"},\"outbounds\":[{\"protocol\":\"freedom\"}]}"}`, `"success":true`)
+	for _, sent := range []os.Signal{os.Interrupt, syscall.SIGHUP} {
+		if err := command.Process.Signal(sent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ask("readFailover", `{}`, `"success"`)
+	input.Close()
+	if err := command.Wait(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestParentEOFAfterReadinessStopsCore(t *testing.T) {
@@ -1365,6 +1489,8 @@ func TestLongLivedProxyPolicyIPCAndReload(t *testing.T) {
 		t.Fatalf("readFailover failed: %v", res)
 	}
 
+	// The app reads until the core ends. An event that nobody reads would hold the core before the next command.
+	go func() { _, _ = io.Copy(io.Discard, reader) }()
 	// Disallowed command on proxy session terminates cleanly with exit 1.
 	_, _ = io.WriteString(parent, `{"apiVersion":1,"method":"importClientProfiles","payload":{}}`+"\n")
 	select {

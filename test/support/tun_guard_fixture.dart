@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -23,8 +24,10 @@ final class TunGuardFixture {
     required Future<Process> Function(String) startProcess,
     bool? blockWithoutVPN,
     bool? disconnectOnSleep,
-    bool Function()? stale,
+    FutureOr<bool> Function()? stale,
+    bool ownerEnds = false,
     DomainRequest? domainSync,
+    DateTime Function()? clock,
   }) {
     catalog.putSource({
       'id': 'source',
@@ -80,6 +83,7 @@ final class TunGuardFixture {
       domainPath: 'unused-domain',
       replyTimeout: const Duration(seconds: 2),
       helperExitGrace: helperExitGrace,
+      clock: clock,
       catalogIO: (method, payload) async {
         if (method == 'loadCatalog') {
           return {
@@ -95,7 +99,10 @@ final class TunGuardFixture {
           return {'revision': '$revision'};
         }
         if (method == 'staleVPNGuard') {
-          return {'stale': stale?.call() ?? false};
+          return {
+            'stale': await stale?.call() ?? false,
+            if (payload['quit'] == true) 'wait': ownerEnds,
+          };
         }
         return {'revision': '$revision'};
       },

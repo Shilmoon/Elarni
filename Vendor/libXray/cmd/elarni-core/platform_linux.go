@@ -130,6 +130,7 @@ var linuxPlatform = desktopPlatform{
 	otherVPNNames:        otherVPNNames,
 	otherVPNs:            otherVPNs,
 	staleVPNGuard:        linuxGuardLeft,
+	guardOwnerEnds:       guardOwnerEnds,
 	clearVPNGuard:        clearVPNGuard,
 	vpnServiceStatus:     vpnServiceStatus,
 	setVPNService:        setVPNService,

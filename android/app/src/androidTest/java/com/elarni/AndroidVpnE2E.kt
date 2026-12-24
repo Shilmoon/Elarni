@@ -69,13 +69,13 @@ class AndroidVpnE2E {
     /** Whether the fixture app's last request had the VPN as its network. */
     private var inTunnel = false
     private var lastTraffic: JSONObject? = null
-    private fun traffic(identity: String, mode: String, port: Int, address: String = fixtureHost, proxyAddress: String = "", proxyPort: Int = 0, expectReply: Boolean = true): String {
+    private fun traffic(identity: String, mode: String, port: Int, address: String = fixtureHost, proxyAddress: String = "", proxyPort: Int = 0, expectReply: Boolean = true, extras: String = ""): String {
         val token = newId()
         val packageName = "com.elarni.traffic.$identity"
         val proxy = if (proxyPort == 0) "" else " --es proxyAddress $proxyAddress --ei proxyPort $proxyPort"
         // A fast fixture may finish before its first frame; Android 11's -W
         // launch wait can then remain blocked. The token below proves completion.
-        shell("am start -n $packageName/com.elarni.traffic.TrafficActivity --es token $token --es mode $mode --es address $address --ei port $port$proxy")
+        shell("am start -n $packageName/com.elarni.traffic.TrafficActivity --es token $token --es mode $mode --es address $address --ei port $port$proxy $extras")
         var result: JSONObject? = null
         // Two direct TCP tries of 4 s connect and 4 s read each fit (TrafficActivity).
         ui.waitUntil(20_000) {
@@ -340,6 +340,131 @@ class AndroidVpnE2E {
             }
         }
     }
+    /** The tunnel's interface, which every app can name. */
+    private fun tunnel() = NetworkInterface.getNetworkInterfaces().asSequence().first { it.inetAddresses.asSequence().any { address -> address.hostAddress == "198.51.100.253" } }
+    /** What became of [count] flows of [kind] (udp, tcp, or dns: a question to the tunnel's DNS), each from a socket of its
+     *  own: "proxy" or "direct" by the peer that answered, "answer" or "refused" for DNS, else the error. [bind] sends them into the
+     *  tunnel's interface: "device" binds the socket to it (Linux 5.7 and later let any app), "hint" names it for unicast. */
+    private fun flows(identity: String, kind: String, count: Int, bind: String = "none", source: Int = 0): List<String> {
+        val via = tunnel()
+        traffic(identity, "flows", if (kind == "tcp") httpPort else udpPort, expectReply = false,
+            extras = "--es kind $kind --ei count $count --es bind $bind --es via ${via.name} --ei index ${via.index} --ei source $source")
+        return lastTraffic!!.strings("flows").also { assertEquals("$identity $kind $bind: $lastTraffic", count, it.size) }
+    }
+    /** Puts [name], a global setting of Android, back as [value] had it. */
+    private fun restoreGlobal(name: String, value: String) = shell(if (value == "null") "settings delete global $name" else "settings put global $name $value")
+    /** Android keeps an app out of the VPN, not its sockets: one bound to the tunnel's interface sends into it, and Android
+     *  names no owner for it. Such a flow gets neither the server nor the tunnel's DNS, nor the flow another app had on its
+     *  port, while the apps in the VPN lose nothing: neither short flows nor DNS questions, whose socket closes at once. */
+    @Test fun anAppOutsideTheVpnCannotSendThroughItsInterface() {
+        val policy = shell("settings get global hidden_api_policy").trim()
+        // Binding to a device from Java takes a hidden method; a native library needs none.
+        shell("settings put global hidden_api_policy 1")
+        listOf("a", "b").forEach { shell("am force-stop com.elarni.traffic.$it") }
+        try {
+            SocksFixture().use { upstream ->
+                val profile = obj("remarks" to "Synthetic SOCKS upstream", "outbounds" to JSONArray(listOf(obj("protocol" to "socks", "settings" to obj("servers" to JSONArray(listOf(obj("address" to "127.0.0.1", "port" to upstream.port))))))))
+                call("import", obj("text" to profile.toString()))
+                call("select", obj("id" to snapshot().nodes.single().getString("id")))
+                call("settings", obj("settings" to obj("monitoringEnabled" to true)))
+                for ((mode, inside, outside) in listOf(Triple("bypass", "b", "a"), Triple("proxyOnly", "a", "b"))) {
+                    call("settings", obj("settings" to obj("perAppMode" to mode, "perAppProcesses" to JSONArray(listOf("com.elarni.traffic.a")))))
+                    if (repo.state.value.connection != "connected") connect()
+                    for (kind in listOf("udp", "tcp")) assertEquals("$mode: $kind of an app in the VPN", List(20) { "proxy" }, flows(inside, kind, 20))
+                    assertEquals("$mode: DNS of an app in the VPN", List(40) { "answer" }, flows(inside, "dns", 40))
+                    assertTrue("$mode: Android's resolver for an app in the VPN", traffic(inside, "systemDns", udpPort).contains("198.18.0.81"))
+                    val source = 40_123
+                    assertEquals(listOf("proxy"), flows(inside, "udp", 1, source = source))
+                    val seen = upstream.requests
+                    for (bind in listOf("device", "hint")) {
+                        for (kind in listOf("udp", "dns")) flows(outside, kind, 2, bind).forEach {
+                            assertFalse("$mode: $kind of an app outside the VPN, bound by $bind: $it", it == "proxy" || it == "answer")
+                        }
+                        assertNotEquals("$mode: the port of a flow in the VPN, bound by $bind", "proxy", flows(outside, "udp", 1, bind, source).single())
+                    }
+                    // The hint does not move TCP into the tunnel.
+                    flows(outside, "tcp", 2, "device").forEach { assertNotEquals("$mode: TCP of an app outside the VPN", "proxy", it) }
+                    assertEquals("$mode: the server got traffic of an app outside the VPN", seen, upstream.requests)
+                    assertTrue("$mode: no flow reached the tunnel's interface", Native.call("readConnections", obj("epoch" to 0, "after" to 0))
+                        .objects("connections").any { "elarni-per-app-unknown" in it.strings("rules") })
+                    assertEquals("$mode: an app in the VPN afterwards", listOf("proxy"), flows(inside, "udp", 1))
+                }
+            }
+        } finally { restoreGlobal("hidden_api_policy", policy) }
+    }
+    /** "Only listed apps" leaves Android's resolver out of the VPN too. With a Private DNS provider set, the resolver connects
+     *  to it for the listed apps, as itself: the tunnel carries that connection, to the provider alone, and only while it is
+     *  set, also when the saved catalog builds no tunnel: a refresh took a listed app's server, or the server cannot start. */
+    @Test fun onlyListedAppsReachThePrivateDnsProvider() {
+        val provider = "dot.elarni.test"
+        val specifier = shell("settings get global private_dns_specifier").trim(); val dnsMode = shell("settings get global private_dns_mode").trim()
+        SocksFixture().use { upstream -> HTTPFixture().use { feed ->
+            val profile = obj("remarks" to "Synthetic SOCKS upstream", "outbounds" to JSONArray(listOf(obj("protocol" to "socks", "settings" to obj("servers" to JSONArray(listOf(obj("address" to "127.0.0.1", "port" to upstream.port))))))))
+            call("import", obj("text" to profile.toString()))
+            call("select", obj("id" to snapshot().nodes.single().getString("id")))
+            feed.body = "socks://127.0.0.1:${upstream.port}#App%20server"
+            call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+            val subscription = snapshot().sources.single { it.string("url") == feed.url }.getString("id")
+            val appServer = snapshot().source(subscription).objects("nodes").single().getString("id")
+            call("settings", obj("settings" to obj("perAppMode" to "proxyOnly", "perAppProcesses" to JSONArray(listOf("com.elarni.traffic.a")),
+                "perAppTargets" to obj("com.elarni.traffic.a" to "node:$appServer"))))
+            connect()
+            fun secured() = upstream.targets.filter { it.endsWith(":853") }.toSet()
+            assertEquals("No provider is set yet", emptySet<String>(), secured())
+            try {
+                shell("settings put global private_dns_specifier $provider"); shell("settings put global private_dns_mode hostname")
+                ui.waitUntil(45_000) { secured().isNotEmpty() }
+                assertEquals("Only the provider is reached", setOf("$provider:853"), secured())
+                // The resolver may ask the tunnel's DNS for the provider alone, and so may whatever else has no owner.
+                assertEquals(List(2) { "refused" }, flows("b", "dns", 2, "hint"))
+                assertEquals(List(2) { "answer" }, flows("a", "dns", 2))
+                ui.waitUntil(30_000) { repo.state.value.connection == "connected" }
+                feed.body = "socks://127.0.0.1:1#Another%20server"
+                assertEquals(listOf("com.elarni.traffic.a"), call("refresh", obj("id" to subscription)).strings("perAppTargetsLeft"))
+                assertEquals("connected", repo.state.value.connection)
+            } finally { restoreGlobal("private_dns_mode", dnsMode); restoreGlobal("private_dns_specifier", specifier) }
+            // Without the provider the tunnel is built again and its DNS answers the listed app.
+            val connectivity = ui.activity.getSystemService(android.net.ConnectivityManager::class.java)
+            ui.waitUntil(30_000) { connectivity.getLinkProperties(connectivity.activeNetwork)?.privateDnsServerName == null }
+            ui.waitUntil(30_000) { repo.state.value.connection == "connected" && !repo.engine.privateDnsRouteChanged(snapshot().settings) }
+            assertEquals("per_app_target_missing", repo.state.value.error)
+            flows("b", "dns", 2, "hint").forEach { assertFalse("A socket without an owner still has its way in: $it", it == "refused" || it == "answer") }
+            awaitWiFiAlone()
+            assertTrue(traffic("a", "systemDns", udpPort).contains("198.18.0.81"))
+            assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
+            // A saved server that cannot start says Failed and leaves the old core running just so. The tunnel is then built from
+            // what that core runs, or the start is tried again while that builds none either.
+            call("settings", obj("settings" to obj("perAppTargets" to JSONObject(), "onDemandEnabled" to true)))
+            fun settled() = repo.state.value.connection == "connected" && !repo.engine.privateDnsRouteChanged(snapshot().settings)
+            fun outcome() = repo.state.value.run { "$connection $automationStatus $error" }
+            // No command saves a server that the running core does not have without a start of its own.
+            fun field(owner: Any, name: String) = owner.javaClass.getDeclaredField(name).apply { isAccessible = true }
+            fun format(catalog: Catalog, value: String) { catalog.nodes.single { it.getString("id") == catalog.selected }.put("format", value) }
+            val saved = field(repo, "catalog"); var startable: Any? = null
+            try {
+                lateinit var running: Catalog
+                try {
+                    shell("settings put global private_dns_specifier $provider"); shell("settings put global private_dns_mode hostname")
+                    ui.waitUntil(30_000) { connectivity.getLinkProperties(connectivity.activeNetwork)?.privateDnsServerName == provider }
+                    ui.waitUntil(30_000) { settled() }
+                    running = field(repo.engine, "recoveryContext").get(repo.engine)!!.let { field(it, "catalog").get(it) as Catalog }
+                    format(running, "telegram")
+                    startable = saved.get(repo)
+                    saved.set(repo, (startable as Catalog).copy().also { format(it, "telegram") })
+                } finally { restoreGlobal("private_dns_mode", dnsMode); restoreGlobal("private_dns_specifier", specifier) }
+                runCatching { ui.waitUntil(30_000) { outcome() == "failed retrying unsupported_profile" } }
+                assertEquals("failed retrying unsupported_profile", outcome())
+                assertTrue("The old core stopped", repo.engine.running)
+                assertTrue(repo.engine.privateDnsRouteChanged(snapshot().settings))
+                format(running, "xrayProfile")
+                runBlocking { repo.networkChanged() }
+                assertEquals("connected healthy unsupported_profile", outcome())
+                assertTrue("The rules still name the provider", settled())
+                assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
+            } finally { startable?.let { saved.set(repo, it) } }
+        } }
+    }
+
     @Test fun vpnUidRoutingRollbackAndLocalProxy() {
         val installed = call("apps").objects("apps").map { it.getString("package") }
         assertTrue("Network apps without launcher activities must be selectable", installed.containsAll(listOf("com.elarni.traffic.a", "com.elarni.traffic.b")))
@@ -1515,6 +1640,7 @@ class AndroidVpnE2E {
                 runCatching { wifiOn() }
                 shell("pm enable --user 0 $google")
                 rule(false, emptyList())
+                awaitWiFiAlone()
                 WiFiRule.reports = setOf("process", "service")
                 // ActivityScenario tracks lifecycle by its MAIN/LAUNCHER launch Intent.
                 shell("am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n ${context.packageName}/com.elarni.MainActivity")
@@ -1582,6 +1708,7 @@ class AndroidVpnE2E {
                 // Later tests need Wi-Fi joined; the test's own failure, if any, stays the one reported.
                 runCatching { wifiOn() }
                 rule(false, emptyList())
+                awaitWiFiAlone()
             }
         }
     }
@@ -1735,6 +1862,7 @@ class AndroidVpnE2E {
             } finally {
                 shell("cmd statusbar collapse")
                 shell("cmd statusbar remove-tile $tile")
+                awaitWiFiAlone()
             }
         }
     }
@@ -2330,6 +2458,8 @@ private class SocksFixture(private val status: Int = 200, port: Int = 0, address
     private val executor = Executors.newCachedThreadPool()
     private val sockets = java.util.concurrent.ConcurrentLinkedQueue<AutoCloseable>()
     @Volatile var requests = 0
+    /** The host and port of every CONNECT. */
+    val targets = java.util.concurrent.ConcurrentLinkedQueue<String>()
     val port get() = listener.localPort
     init { executor.submit { while (!listener.isClosed) { val socket = runCatching { listener.accept() }.getOrNull() ?: break; sockets.add(socket); executor.submit { runCatching { handle(socket) }; socket.close(); sockets.remove(socket) } } } }
     private fun address(input: DataInputStream): ByteArray {
@@ -2345,8 +2475,9 @@ private class SocksFixture(private val status: Int = 200, port: Int = 0, address
         repeat(input.readUnsignedByte()) { input.readByte() }
         output.write(byteArrayOf(5, 0))
         if (input.readUnsignedByte() != 5) return
-        val command = input.readUnsignedByte(); input.readByte(); val target = address(input); input.readUnsignedShort()
+        val command = input.readUnsignedByte(); input.readByte(); val target = address(input); val targetPort = input.readUnsignedShort()
         if (command == 1) {
+            targets += "${if (target[0].toInt() == 3) String(target, 2, target.size - 2) else InetAddress.getByAddress(target.copyOfRange(1, target.size)).hostAddress}:$targetPort"
             output.write(byteArrayOf(5,0,0,1,127,0,0,1,0,0))
             val reader = input.bufferedReader()
             while (!reader.readLine().isNullOrEmpty()) { }
@@ -2371,6 +2502,8 @@ private class SocksFixture(private val status: Int = 200, port: Int = 0, address
                         } catch (_: SocketTimeoutException) { } catch (_: Exception) { break }
                     }
                 }
+                // The relay lives as long as this connection (RFC 1928, section 7), which stays silent.
+                socket.soTimeout = 0
                 while (input.read() != -1) { }
                 sockets.remove(relay)
             }

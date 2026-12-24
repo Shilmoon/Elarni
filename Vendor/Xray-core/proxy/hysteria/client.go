@@ -14,9 +14,9 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/hysteria"
@@ -81,6 +81,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 			newCancel()
 		}
 	}, sessionPolicy.Timeouts.ConnectionIdle)
+	exchange := proxy.NewExchange(ctx, timer, sessionPolicy.Timeouts, target)
 
 	if newCtx != nil {
 		ctx = newCtx
@@ -88,7 +89,6 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 
 	if target.Network == net.Network_TCP {
 		requestDone := func() error {
-			defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
 			bufferedWriter := buf.NewBufferedWriter(buf.NewWriter(conn))
 			err := WriteTCPRequest(bufferedWriter, target.NetAddr())
 			if err != nil {
@@ -101,7 +101,6 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		}
 
 		responseDone := func() error {
-			defer timer.SetTimeout(sessionPolicy.Timeouts.UplinkOnly)
 			ok, msg, err := ReadTCPResponse(conn)
 			if err != nil {
 				return err
@@ -112,8 +111,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 			return buf.Copy(buf.NewReader(conn), link.Writer, buf.UpdateActivity(timer))
 		}
 
-		responseDoneAndCloseWriter := task.OnSuccess(responseDone, task.Close(link.Writer))
-		if err := task.Run(ctx, requestDone, responseDoneAndCloseWriter); err != nil {
+		if err := exchange.Run(ctx, link.Writer, requestDone, responseDone); err != nil {
 			return errors.New("connection ends").Base(err)
 		}
 
@@ -128,8 +126,6 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		}
 
 		requestDone := func() error {
-			defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
-
 			writer := &UDPWriter{
 				writer: conn,
 				addr:   target.NetAddr(),
@@ -143,8 +139,6 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		}
 
 		responseDone := func() error {
-			defer timer.SetTimeout(sessionPolicy.Timeouts.UplinkOnly)
-
 			reader := &UDPReader{
 				reader: conn,
 				df:     &Defragger{},
@@ -157,8 +151,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 			return nil
 		}
 
-		responseDoneAndCloseWriter := task.OnSuccess(responseDone, task.Close(link.Writer))
-		if err := task.Run(ctx, requestDone, responseDoneAndCloseWriter); err != nil {
+		if err := exchange.Run(ctx, link.Writer, requestDone, responseDone); err != nil {
 			return errors.New("connection ends").Base(err)
 		}
 

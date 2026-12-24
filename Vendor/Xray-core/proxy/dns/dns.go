@@ -73,12 +73,13 @@ func init() {
 type DNSRule struct {
 	action  RuleAction
 	qTypes  []uint16
+	qRanges net.MemoryPortList // Elarni
 	domains geodata.DomainMatcher
 	rCode   dnsmessage.RCode
 }
 
 func (r *DNSRule) matchQType(qType uint16) bool {
-	if len(r.qTypes) == 0 {
+	if len(r.qTypes) == 0 && len(r.qRanges) == 0 {
 		return true
 	}
 	for _, t := range r.qTypes {
@@ -86,7 +87,7 @@ func (r *DNSRule) matchQType(qType uint16) bool {
 			return true
 		}
 	}
-	return false
+	return r.qRanges.Contains(net.Port(qType))
 }
 
 func (r *DNSRule) Apply(qType uint16, domain string) bool {
@@ -264,7 +265,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		if origin == "" {
 			origin = inbound.Tag
 		}
-		asker = dnsAsker{tag: origin, source: inbound.Source, network: srcNetwork, server: server}
+		asker = dnsAsker{tag: origin, source: inbound.Source, network: srcNetwork, server: server, owner: inbound.Owner}
 	}
 
 	// Elarni: the flow as it came, for what each query is handled by (rule_sets.go); ctx may

@@ -2,6 +2,7 @@ package internet
 
 import (
 	"context"
+	goerrors "errors"
 	"math/rand/v2"
 	gonet "net"
 	"slices"
@@ -390,4 +391,24 @@ func (e *udpCandidatesError) Error() string {
 // Unwrap returns the failure of the address started last.
 func (e *udpCandidatesError) Unwrap() error {
 	return e.errs[len(e.errs)-1]
+}
+
+// UDPDialFailures returns the failure of each address that a dial of DialUDPCandidates tried, of which err wraps
+// only the last, or err alone if it is not such a dial's.
+func UDPDialFailures(err error) []error {
+	var failed *udpCandidatesError
+	if goerrors.As(err, &failed) {
+		return failed.errs
+	}
+	return []error{err}
+}
+
+// UDPUnreachable reports whether nothing answered at one of those addresses.
+func UDPUnreachable(err error) bool {
+	return slices.ContainsFunc(UDPDialFailures(err), func(err error) bool {
+		var lookup *gonet.DNSError
+		var timed gonet.Error
+		return noRoute(err) || goerrors.As(err, &lookup) || goerrors.Is(err, context.DeadlineExceeded) ||
+			goerrors.As(err, &timed) && timed.Timeout()
+	})
 }

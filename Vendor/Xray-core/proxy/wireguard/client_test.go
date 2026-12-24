@@ -20,8 +20,12 @@ import (
 	awg "github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/policy"
+	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/pipe"
 	"golang.zx2c4.com/wireguard/device"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
@@ -457,5 +461,172 @@ func TestBurstOfPathChangesRebindsOnceMore(t *testing.T) {
 	time.Sleep(3 * gap)
 	if n := passes.Load(); n < 1 || n > 2 {
 		t.Fatalf("a burst of %d signals ran %d rebinds, want 1 or 2", signals, n)
+	}
+}
+
+// toldWriter is the reply's end of a pipe that tells when it was written to.
+type toldWriter struct {
+	*pipe.Writer
+	wrote chan struct{}
+}
+
+func (w *toldWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	err := w.Writer.WriteMultiBuffer(mb)
+	w.wrote <- struct{}{}
+	return err
+}
+
+// A reply through the tunnel that the app has not read yet stays to be read when the server resets the
+// connection, and then the error; and when the reply ended and the app's side stays open past the time that
+// is left for it (policy's UplinkOnly), and then its end.
+func TestWireGuardLeavesTheReplyToBeRead(t *testing.T) {
+	f := newTunnelFixture(t, fixtureOptions{})
+	f.handler.policyManager = policy.DefaultManager{}
+	for i, tc := range []struct {
+		name   string
+		unread int // of the upload, when the server closes: a reset
+		end    error
+	}{
+		{"reset", 5, io.ErrClosedPipe},
+		{"ended", 0, io.EOF},
+	} {
+		port := uint16(18181 + i)
+		full, family := convertToFullAddr(netip.AddrPortFrom(netip.MustParseAddr("10.29.0.1"), port))
+		listener, err := gonet.ListenTCP(f.serverStack, full, family)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		replied := make(chan struct{})
+		go func() {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			conn.Write([]byte("reply"))
+			io.ReadFull(conn, make([]byte, len("upload")-tc.unread))
+			<-replied
+			conn.Close()
+		}()
+
+		uplink, upload := pipe.New()
+		reply, w := pipe.New()
+		output := &toldWriter{Writer: w, wrote: make(chan struct{}, 8)}
+		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: xnet.TCPDestination(xnet.ParseAddress("10.29.0.1"), xnet.Port(port))}})
+		ended := make(chan error, 1)
+		go func() { ended <- f.handler.Process(ctx, &transport.Link{Reader: uplink, Writer: output}, nil) }()
+		if err := upload.WriteMultiBuffer(buf.MergeBytes(nil, []byte("upload"))); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-output.wrote:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: the reply did not come", tc.name)
+		}
+		close(replied)
+		select {
+		case err := <-ended:
+			if err == nil {
+				t.Fatalf("%s: the connection ended without an error", tc.name)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: the connection did not end", tc.name)
+		}
+		if got, err := reply.ReadMultiBufferTimeout(5 * time.Second); got.String() != "reply" || err != nil {
+			t.Fatalf("%s: read %q, %v", tc.name, got, err)
+		}
+		if _, err := reply.ReadMultiBufferTimeout(5 * time.Second); err != tc.end {
+			t.Fatalf("%s: then read %v; want %v", tc.name, err, tc.end)
+		}
+	}
+}
+
+// lateClose is a reply's writer whose Close is held up until the outbound gives the reply up, or for a moment;
+// one that drains waits only for that, as the TUN's does while the app reads nothing.
+type lateClose struct {
+	*pipe.Writer
+	drains bool
+	failed chan struct{}
+}
+
+func (w *lateClose) Draining() bool { return w.drains }
+
+func (w *lateClose) Fail() {
+	w.Writer.Fail()
+	close(w.failed)
+}
+
+func (w *lateClose) Close() error {
+	wait := time.After(100 * time.Millisecond)
+	if w.drains {
+		wait = nil
+	}
+	select {
+	case <-w.failed:
+	case <-wait:
+	}
+	return w.Writer.Close()
+}
+
+// uplinkOnly is the policy with that time for the app's side after the reply.
+type uplinkOnly struct {
+	policy.DefaultManager
+	time.Duration
+}
+
+func (p uplinkOnly) ForLevel(level uint32) policy.Session {
+	s := p.DefaultManager.ForLevel(level)
+	s.Timeouts.UplinkOnly = p.Duration
+	return s
+}
+
+// A whole reply ends as one, also when no time is left for the app's side after it. One that still drains is
+// given up after that time.
+func TestWireGuardClosesAWholeReplyBeforeItsConnection(t *testing.T) {
+	f := newTunnelFixture(t, fixtureOptions{})
+	full, family := convertToFullAddr(netip.MustParseAddrPort("10.29.0.1:18191"))
+	listener, err := gonet.ListenTCP(f.serverStack, full, family)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			io.ReadFull(conn, make([]byte, len("upload")))
+			conn.Write([]byte("reply"))
+			conn.Close()
+		}
+	}()
+	for _, drains := range []bool{false, true} {
+		f.handler.policyManager = uplinkOnly{Duration: 0}
+		want := io.EOF
+		if drains {
+			f.handler.policyManager, want = uplinkOnly{Duration: 50 * time.Millisecond}, io.ErrClosedPipe
+		}
+		uplink, upload := pipe.New()
+		reply, output := pipe.New()
+		if err := upload.WriteMultiBuffer(buf.MergeBytes(nil, []byte("upload"))); err != nil {
+			t.Fatal(err)
+		}
+		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: xnet.TCPDestination(xnet.ParseAddress("10.29.0.1"), 18191)}})
+		ended := make(chan error, 1)
+		go func() {
+			ended <- f.handler.Process(ctx, &transport.Link{Reader: uplink, Writer: &lateClose{Writer: output, drains: drains, failed: make(chan struct{})}}, nil)
+		}()
+		select {
+		case <-ended:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("drains %t: the connection did not end", drains)
+		}
+		if got, err := reply.ReadMultiBufferTimeout(5 * time.Second); got.String() != "reply" || err != nil {
+			t.Fatalf("drains %t: read %q, %v", drains, got, err)
+		}
+		if _, err := reply.ReadMultiBufferTimeout(5 * time.Second); err != want {
+			t.Errorf("drains %t: then read %v; want %v", drains, err, want)
+		}
 	}
 }

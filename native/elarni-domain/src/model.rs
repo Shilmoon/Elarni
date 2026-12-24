@@ -182,6 +182,9 @@ pub struct RuntimeOptions {
     /// Listed apps with their own target; the others take the mode's.
     #[serde(default)]
     pub per_app_targets: Vec<PerAppTarget>,
+    /// The Private DNS provider set in Android, which its resolver asks for every app.
+    #[serde(default)]
+    pub private_dns_host: Option<String>,
     #[serde(default)]
     pub fragmentation_enabled: bool,
     #[serde(default = "default_fragment_packets")]
@@ -255,6 +258,7 @@ impl Default for RuntimeOptions {
             per_app_mode: PerAppMode::Off,
             per_app_processes: Vec::new(),
             per_app_targets: Vec::new(),
+            private_dns_host: None,
             fragmentation_enabled: false,
             fragment_packets: default_fragment_packets(),
             fragment_length: default_fragment_length(),
@@ -595,7 +599,7 @@ pub struct RouteRule {
 pub struct RouteModel {
     pub rules: Vec<RouteRule>,
     pub dns_servers: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::dns_names::deserialize_hosts")]
     pub static_hosts: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub fallback_action: Option<RouteAction>,
@@ -701,7 +705,7 @@ fn is_false(value: &bool) -> bool {
 pub(crate) const ROUTE_MODEL_V2_VERSION: u32 = 2;
 
 /// Typed destination of an effective v2 routing rule (Plan §3.2).
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(
     remote = "Self",
     tag = "kind",

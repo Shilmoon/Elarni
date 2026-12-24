@@ -40,6 +40,7 @@ if len(sys.argv) == 3 and sys.argv[1] == '--owner':
 from check_report import record_check
 from shadowquic_fixture import shadowquic_outbound, shadowquic_peer
 from tuic_fixture import android_tuic_peer
+from windows_ports import lasting_port, start_report
 record_check(Path(__file__).resolve().parent.parent)
 modes = ('graceful', 'reconnect', 'startup-cancel', 'helper-death', 'broker-death', 'block-broker-death', 'app-owner-death', 'route-enforcement', 'session-limits', 'adapter-loss', 'per-app-reload', 'switch', 'policy-fixed', 'policy-ipc', 'per-app')
 # A policy case needs a core built for it (docs/TESTING.md), so it runs only when named.
@@ -83,12 +84,6 @@ def powershell(script):
     return value.stdout.strip()
 
 
-def free_port():
-    with socket.socket() as listener:
-        listener.bind(('127.0.0.1', 0))
-        return listener.getsockname()[1]
-
-
 def request(process, method, payload):
     process.stdin.write(json.dumps({'apiVersion': 1, 'method': method, 'payload': payload}) + '\n')
     process.stdin.flush()
@@ -108,7 +103,10 @@ def request(process, method, payload):
     thread.start()
     thread.join(120 if deny_elevation else 45)
     if thread.is_alive() or failure or not reply.get('success'):
-        raise RuntimeError('Native startup failed: ' + str(reply.get('error', 'no readiness response')))
+        error = str(reply.get('error', 'no readiness response'))
+        if report := start_report(error, payload.get('configJSON')):
+            print(report, flush=True)
+        raise RuntimeError('Native startup failed: ' + error)
     return reply.get('data') or {}
 
 
@@ -366,7 +364,7 @@ if deny_elevation:
     try:
         try:
             request(broker, 'runVPN', {'configJSON': json.dumps({
-                'inbounds': [{'protocol': 'tun'}, {'protocol': 'socks', 'listen': '127.0.0.1', 'port': free_port()}],
+                'inbounds': [{'protocol': 'tun'}, {'protocol': 'socks', 'listen': '127.0.0.1', 'port': lasting_port()}],
                 'outbounds': [{'protocol': 'blackhole'}],
             })})
         except RuntimeError as error:
@@ -387,9 +385,9 @@ dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 dns.bind(('127.0.0.1', 0))
 dns_port = dns.getsockname()[1]
 threading.Thread(target=dns_server, args=(dns,), daemon=True).start()
-upstream_port, fixed_upstream_port, socks_port = free_port(), free_port(), free_port()
+upstream_port, fixed_upstream_port, socks_port = lasting_port(), lasting_port(), lasting_port()
 # The ShadowQUIC peer's requests leave through the upstream core, whose rules lead to the fixtures.
-upstream_socks = [{'listen': '127.0.0.1', 'port': free_port(), 'protocol': 'socks', 'settings': {'udp': True}}] if arguments.protocol == 'shadowquic' else []
+upstream_socks = [{'listen': '127.0.0.1', 'port': lasting_port(), 'protocol': 'socks', 'settings': {'udp': True}}] if arguments.protocol == 'shadowquic' else []
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route_probe:
     # UDP connect chooses a source address without sending a packet.
     route_probe.connect(('192.0.2.1', 9))
