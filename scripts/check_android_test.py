@@ -1,6 +1,7 @@
 """Exercise check-android's verdict through a fake adb: every suite failure fails the run while isolated reruns diagnose FLAKY vs FAILED."""
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -13,7 +14,9 @@ SCRIPT = Path(__file__).with_name('check-android').resolve()
 TEST = 'com.elarni.AndroidUIE2E#slowButton'
 # Stands in for adb on two emulators. FAKE_ADB_<serial digits> says how the instrumented test ends there:
 # "pass", "flaky" (fails once, then passes), "failed" (fails every time) or "short" (fails once, passes alone,
-# but its suite ran fewer tests than it has).
+# but its suite ran fewer tests than it has). With FAKE_FULL_SHARD_METHODS it runs each piece's share of numbered tests
+# and appends what it ran to state/ran-*.txt; there FAKE_LAST=<serial> keeps that emulator's first piece running until
+# every other piece has started, and FAKE_DIES=<serials> kills check-android's child in that emulator's first piece.
 FAKE_ADB = r'''#!/usr/bin/env python3
 import os, sys
 from pathlib import Path
@@ -70,9 +73,19 @@ elif 'am instrument' in text:
         num_shards = int(ns.group(1)) if ns else 1
         shard_idx = int(si.group(1)) if si else 0
         counts = {'com.elarni.AndroidE2E': 86, 'com.elarni.AndroidUIE2E': 71, 'com.elarni.AndroidVpnE2E': 38}
+        with open(Path(os.environ['FAKE_ADB_STATE']) / 'ran-order.txt', 'a') as logf:
+            logf.write(f'{serial} {cls}\n')
         if cls in counts:
-            with open(Path(os.environ['FAKE_ADB_STATE']) / 'ran-shards.txt', 'a') as logf:
+            shards_log = Path(os.environ['FAKE_ADB_STATE']) / 'ran-shards.txt'
+            with open(shards_log, 'a') as logf:
                 logf.write(f'{serial} {cls} {shard_idx}/{num_shards}\n')
+            if serial in os.environ.get('FAKE_DIES', '').split(','):
+                os.kill(os.getppid(), 9)
+                sys.exit()
+            if serial == os.environ.get('FAKE_LAST'):
+                import time
+                while len(shards_log.read_text().splitlines()) < num_shards:
+                    time.sleep(0.02)
             methods = [f'm_{i}' for i in range(counts[cls]) if i % num_shards == shard_idx]
             with open(Path(os.environ['FAKE_ADB_STATE']) / 'ran-methods.txt', 'a') as logf:
                 for m in methods:
@@ -94,6 +107,14 @@ elif 'am instrument' in text:
                 print(f'INSTRUMENTATION_STATUS: elarni={kill_markers[cls]}\nProcess crashed\nINSTRUMENTATION_CODE: 0')
             else:
                 print('INSTRUMENTATION_STATUS_CODE: 0\n\nOK (1 test)\n\nINSTRUMENTATION_CODE: -1')
+    elif os.environ.get('FAKE_TIMED_TESTS'):
+        import time
+        for test, seconds in (('quick', 0), ('slow', 0.6), ('middle', 0.3)):
+            block = f'INSTRUMENTATION_STATUS: class=com.elarni.AndroidUIE2E\nINSTRUMENTATION_STATUS: test={test}\nINSTRUMENTATION_STATUS_CODE: '
+            print(block + '1', flush=True)
+            time.sleep(seconds)
+            print(block + '0', flush=True)
+        print('\nOK (71 tests)\n\nINSTRUMENTATION_CODE: -1')
     elif 'f_leaveEncryptedCatalogForProcessRestart' in text:
         leave_mode = os.environ.get('FAKE_ADB_LEAVE', 'pass')
         if leave_mode == 'crash':
@@ -206,8 +227,11 @@ class AcceptanceVerdict(unittest.TestCase):
     def test_leave_shard_count_emitted_only_when_leave_executed_one_test(self):
         def run_shard(leave_mode):
             env = self.fake_environment(FAKE_ADB_LEAVE=leave_mode)
+            queue = Path(tempfile.mkdtemp(dir=self.sdk))
+            for piece in ('000.catalog.0-6.todo', '001.catalog_extras.0-1.todo'):
+                (queue / piece).touch()
             command = [sys.executable, str(SCRIPT), '--skip-build', '--case', 'catalog',
-                       '--serial', 'emulator-5554', '--shard', '0/2']
+                       '--serial', 'emulator-5554', '--queue', str(queue)]
             result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
             return result.returncode, result.stdout + result.stderr
 
@@ -301,11 +325,11 @@ class AcceptanceVerdict(unittest.TestCase):
     def test_three_same_avd_workers_run_each_catalog_and_ui_method_once_and_preserve_extras(self):
         for case, expected_methods, expected_extras in (
             ('catalog', {f'com.elarni.AndroidE2E#m_{i}' for i in range(86)}, [
-                'emulator-5554 com.elarni.AndroidE2E#f_leaveEncryptedCatalogForProcessRestart',
-                'emulator-5554 com.elarni.AndroidRestartE2E',
-                'emulator-5554 com.elarni.AndroidJournalSeedE2E',
-                'emulator-5554 com.elarni.AndroidRestartE2E',
-                'emulator-5554 com.elarni.AndroidE2E#e_geofileOverTheCoreLimitIsReducedOrRefused',
+                'com.elarni.AndroidE2E#f_leaveEncryptedCatalogForProcessRestart',
+                'com.elarni.AndroidRestartE2E',
+                'com.elarni.AndroidJournalSeedE2E',
+                'com.elarni.AndroidRestartE2E',
+                'com.elarni.AndroidE2E#e_geofileOverTheCoreLimitIsReducedOrRefused',
             ]),
             ('ui', {f'com.elarni.AndroidUIE2E#m_{i}' for i in range(71)}, []),
         ):
@@ -322,7 +346,9 @@ class AcceptanceVerdict(unittest.TestCase):
             self.assertEqual(len(ran), len(expected_methods), output)
             self.assertEqual(set(ran), expected_methods, output)
             extras = (self.sdk / 'state/ran-extras.txt').read_text().splitlines() if (self.sdk / 'state/ran-extras.txt').exists() else []
-            self.assertEqual(extras, expected_extras, output)
+            # On one emulator, whichever took them.
+            self.assertEqual([line.split(' ', 1)[1] for line in extras], expected_extras, output)
+            self.assertLessEqual(len({line.split(' ', 1)[0] for line in extras}), 1, output)
         script_text = SCRIPT.read_text()
         self.assertIn("EXPECTED = {'com.elarni.AndroidE2E': 87, 'com.elarni.AndroidUIE2E': 71, 'com.elarni.AndroidVpnE2E': 38}", script_text)
 
@@ -331,7 +357,7 @@ class AcceptanceVerdict(unittest.TestCase):
         scripts = self.sdk / 'repo/scripts'
         if not scripts.exists():
             shutil.copytree(SCRIPT.parent, scripts, ignore=shutil.ignore_patterns('__pycache__'))
-        for fname in ('ran-methods.txt', 'ran-extras.txt', 'ran-shards.txt'):
+        for fname in ('ran-methods.txt', 'ran-extras.txt', 'ran-shards.txt', 'ran-order.txt'):
             (self.sdk / 'state' / fname).unlink(missing_ok=True)
         bin_dir = self.sdk / 'bin'
         bin_dir.mkdir(exist_ok=True)
@@ -387,76 +413,94 @@ class AcceptanceVerdict(unittest.TestCase):
             self.assertTrue((state / f'vpn-{serial}').exists(), output)
             self.assertTrue((state / f'stopped-{serial}').exists(), output)
 
-    def _run_sharded_case(self, case, serials, *, windows_host=False):
+    def _state(self, name):
+        path = self.sdk / 'state' / name
+        return [line.split(' ') for line in path.read_text().splitlines()] if path.exists() else []
+
+    def _run_sharded_case(self, case, serials, *, windows_host=False, **fake):
+        """Run a case on emulators of one AVD; return (methods, extras, pieces by class, output) of a run that passed."""
         command, env = self._sharded_command(case, serials, windows_host)
-        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=240)
+        result = subprocess.run(command, env=dict(env, **fake), capture_output=True, text=True, timeout=240)
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         self.assertIn('Summary: every suite passed', output)
-        methods = [line.split(' ', 1)[1] for line in (self.sdk / 'state/ran-methods.txt').read_text().splitlines()]
-        extras = (self.sdk / 'state/ran-extras.txt').read_text().splitlines() if (self.sdk / 'state/ran-extras.txt').exists() else []
-        shards = {}
-        for line in (self.sdk / 'state/ran-shards.txt').read_text().splitlines():
-            serial, cls, spec = line.split(' ')
-            shards[(serial, cls)] = spec
-        return methods, extras, shards, output
+        pieces = {}
+        for serial, cls, piece in self._state('ran-shards.txt'):
+            pieces.setdefault(cls, []).append(piece)
+        return [method for _, method in self._state('ran-methods.txt')], self._state('ran-extras.txt'), pieces, output
 
-    def test_windows_three_same_avd_workers_balance_shards_and_preserve_method_identities_and_ordered_chains(self):
+    CATALOG_ORDER = [
+        'com.elarni.AndroidE2E#f_leaveEncryptedCatalogForProcessRestart',
+        'com.elarni.AndroidRestartE2E',
+        'com.elarni.AndroidJournalSeedE2E',
+        'com.elarni.AndroidRestartE2E',
+        'com.elarni.AndroidE2E#e_geofileOverTheCoreLimitIsReducedOrRefused',
+    ]
+    DEATH_ORDER = ['com.elarni.AndroidProcessDeathE2E#' + method for method in (
+        'a_connectedProcessIsKilled', 'b_vpnReturnsWithoutTheUser',
+        'c_processWithoutTheServiceIsKilled', 'd_vpnStaysDownWithoutItsService',
+        'e_processPausedForSleepIsKilled', 'f_vpnStaysPausedUntilTheScreenTurnsOn',
+        'g_connectedProcessCrashes', 'h_vpnReturnsAfterACrash',
+        'i_restoredProcessCrashesAgain', 'j_secondCrashSoonStaysDown')]
+
+    def test_same_avd_workers_run_every_piece_once_and_each_ordered_chain_whole_on_one_emulator(self):
+        for serials, windows_host in ((('emulator-5554', 'emulator-5556', 'emulator-5558'), False),
+                                      (('emulator-5554', 'emulator-5556', 'emulator-5558'), True),
+                                      (('emulator-5554', 'emulator-5556'), True)):
+            for case, cls, count, chain in (('catalog', 'com.elarni.AndroidE2E', 86, self.CATALOG_ORDER),
+                                            ('ui', 'com.elarni.AndroidUIE2E', 71, []),
+                                            ('vpn', 'com.elarni.AndroidVpnE2E', 38, self.DEATH_ORDER)):
+                with self.subTest(case=case, emulators=len(serials), windows_host=windows_host):
+                    methods, extras, pieces, output = self._run_sharded_case(case, serials, windows_host=windows_host)
+                    self.assertEqual(len(methods), count, output)
+                    self.assertEqual(set(methods), {f'{cls}#m_{i}' for i in range(count)}, output)
+                    split = 3 * len(serials)
+                    self.assertEqual(sorted(pieces[cls]), sorted(f'{i}/{split}' for i in range(split)), output)
+                    self.assertEqual([name for _, name in extras], chain, output)
+                    if chain:
+                        # One emulator runs the whole chain with nothing between its steps, and no catalog test after it.
+                        worker = extras[0][0]
+                        ran = [name for serial, name in self._state('ran-order.txt') if serial == worker]
+                        first = ran.index(chain[0])
+                        self.assertEqual(ran[first:first + len(chain)], chain, output)
+                        if case == 'catalog':
+                            self.assertEqual(ran[first:], chain, output)
+
+    def test_the_last_suite_starts_with_its_longest_pieces(self):
+        self._run_sharded_case('vpn', ('emulator-5554', 'emulator-5556', 'emulator-5558'))
+        # Whichever emulator reports first took one of the first three pieces.
+        self.assertIn(self._state('ran-shards.txt')[0][2], ('6/9', '5/9', '8/9'))
+
+    def test_an_emulator_with_a_slow_piece_leaves_the_other_pieces_to_the_others(self):
         serials = ('emulator-5554', 'emulator-5556', 'emulator-5558')
-        death_order = [
-            'com.elarni.AndroidProcessDeathE2E#a_connectedProcessIsKilled',
-            'com.elarni.AndroidProcessDeathE2E#b_vpnReturnsWithoutTheUser',
-            'com.elarni.AndroidProcessDeathE2E#c_processWithoutTheServiceIsKilled',
-            'com.elarni.AndroidProcessDeathE2E#d_vpnStaysDownWithoutItsService',
-            'com.elarni.AndroidProcessDeathE2E#e_processPausedForSleepIsKilled',
-            'com.elarni.AndroidProcessDeathE2E#f_vpnStaysPausedUntilTheScreenTurnsOn',
-            'com.elarni.AndroidProcessDeathE2E#g_connectedProcessCrashes',
-            'com.elarni.AndroidProcessDeathE2E#h_vpnReturnsAfterACrash',
-            'com.elarni.AndroidProcessDeathE2E#i_restoredProcessCrashesAgain',
-            'com.elarni.AndroidProcessDeathE2E#j_secondCrashSoonStaysDown',
-        ]
-        catalog_order = [
-            'com.elarni.AndroidE2E#f_leaveEncryptedCatalogForProcessRestart',
-            'com.elarni.AndroidRestartE2E',
-            'com.elarni.AndroidJournalSeedE2E',
-            'com.elarni.AndroidRestartE2E',
-            'com.elarni.AndroidE2E#e_geofileOverTheCoreLimitIsReducedOrRefused',
-        ]
-        for case, cls, count, expected_win_shards, base_extra, win_extra in (
-            ('catalog', 'com.elarni.AndroidE2E', 86,
-             {'emulator-5554': '0/3', 'emulator-5556': '2/3', 'emulator-5558': '1/3'},
-             [f'emulator-5554 {item}' for item in catalog_order],
-             [f'emulator-5554 {item}' for item in catalog_order]),
-            ('ui', 'com.elarni.AndroidUIE2E', 71,
-             {'emulator-5554': '0/3', 'emulator-5556': '2/3', 'emulator-5558': '1/3'},
-             [], []),
-            ('vpn', 'com.elarni.AndroidVpnE2E', 38,
-             {'emulator-5554': '0/3', 'emulator-5556': '1/3', 'emulator-5558': '2/3'},
-             [f'emulator-5554 {item}' for item in death_order],
-             [f'emulator-5556 {item}' for item in death_order]),
-        ):
-            base_methods, base_extras, base_shards, _ = self._run_sharded_case(case, serials, windows_host=False)
-            win_methods, win_extras, win_shards, _ = self._run_sharded_case(case, serials, windows_host=True)
-            self.assertEqual(len(base_methods), count)
-            self.assertEqual(len(win_methods), count)
-            self.assertEqual(sorted(win_methods), sorted(base_methods))
-            self.assertEqual(len(set(win_methods)), count)
-            self.assertEqual(base_shards, {('emulator-5554', cls): '0/3', ('emulator-5556', cls): '1/3', ('emulator-5558', cls): '2/3'})
-            self.assertEqual(win_shards, {(serial, cls): spec for serial, spec in expected_win_shards.items()})
-            self.assertEqual(base_extras, base_extra)
-            self.assertEqual(win_extras, win_extra)
+        _, _, _, output = self._run_sharded_case('ui', serials, FAKE_LAST='emulator-5554')
+        ran = [serial for serial, _, _ in self._state('ran-shards.txt')]
+        self.assertEqual((ran.count('emulator-5554'), len(ran)), (1, 9), output)
 
-    def test_windows_two_workers_keep_identity_shards_and_worker_zero_process_death_chain(self):
+    def test_pieces_of_children_that_died_fail_the_run_by_name(self):
         serials = ('emulator-5554', 'emulator-5556')
-        for case, cls, count in (('catalog', 'com.elarni.AndroidE2E', 86),
-                                 ('ui', 'com.elarni.AndroidUIE2E', 71),
-                                 ('vpn', 'com.elarni.AndroidVpnE2E', 38)):
-            methods, extras, shards, _ = self._run_sharded_case(case, serials, windows_host=True)
-            self.assertEqual(len(methods), count)
-            self.assertEqual(len(set(methods)), count)
-            self.assertEqual(shards, {('emulator-5554', cls): '0/2', ('emulator-5556', cls): '1/2'})
-            if case == 'vpn':
-                self.assertTrue(extras and all(line.startswith('emulator-5554 com.elarni.AndroidProcessDeathE2E#') for line in extras))
+        for dying in (serials[:1], serials):
+            with self.subTest(dying=dying):
+                command, env = self._sharded_command('ui', serials)
+                result = subprocess.run(command, env=dict(env, FAKE_DIES=','.join(dying)), capture_output=True, text=True, timeout=60)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 1, output)
+                taken = {serial: piece for serial, _, piece in self._state('ran-shards.txt') if serial in dying}
+                for serial, piece in taken.items():
+                    self.assertIn(f"INCOMPLETE ui piece {piece.replace('/', '-')}: {serial} ended before it was done", output)
+                # A survivor runs the rest; without one the rest is named too.
+                self.assertEqual(output.count('no emulator was left to run it'), 0 if len(dying) == 1 else 4, output)
+                if len(dying) == 1:
+                    self.assertEqual(len(self._state('ran-shards.txt')), 6, output)
+
+    def test_the_slowest_tests_are_named_with_their_seconds(self):
+        command = [sys.executable, str(SCRIPT), '--skip-build', '--case', 'ui', '--serial', 'emulator-5554']
+        result = subprocess.run(command, env=self.fake_environment(FAKE_TIMED_TESTS='1'), capture_output=True, text=True, timeout=60)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        slowest = re.search(r'^Slowest of com\.elarni\.AndroidUIE2E: slow=([\d.]+)s, middle=([\d.]+)s, quick=([\d.]+)s$', output, re.M)
+        self.assertTrue(slowest, output)
+        self.assertGreaterEqual(float(slowest.group(1)), 0.5, output)
 
 
 if __name__ == '__main__':
