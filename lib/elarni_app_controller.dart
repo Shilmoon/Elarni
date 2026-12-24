@@ -520,7 +520,8 @@ extension _HomeController on _ElarniHomeState {
     if (asked == null) return;
     unawaited(() async {
       final direct = await widget.tunnelControl.serverRestDirect(asked.$1);
-      if (direct && mounted) _set(() => _serverRestDirect = asked);
+      if (!direct || !mounted || _serverRestAsked != asked) return;
+      _set(() => _serverRestDirect = asked);
     }());
   }
 

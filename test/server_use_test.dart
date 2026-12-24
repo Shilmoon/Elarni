@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:elarni/desktop_catalog.dart';
@@ -202,4 +203,66 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets('a late answer for the server before does not replace this one', (
+    tester,
+  ) async {
+    SubscriptionSnapshot selecting(String id) => SubscriptionSnapshot(
+      selectedNodeId: id,
+      subscriptions: [
+        SubscriptionGroup(
+          id: 'group',
+          name: 'Fixture',
+          status: 'ready',
+          nodes: [
+            for (final node in ['a', 'b'])
+              SubscriptionNode(
+                id: node,
+                name: 'Node $node',
+                protocol: 'VLESS',
+                transport: 'tcp',
+                security: 'tls',
+                selected: node == id,
+                serverRouting: true,
+              ),
+          ],
+        ),
+      ],
+    );
+    final control = _SlowRest()..snapshot = selecting('a');
+    await tester.binding.setSurfaceSize(const Size(2000, 1400));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    // The test font is wider than the app's.
+    tester.platformDispatcher.textScaleFactorTestValue = 0.9;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pumpWidget(
+      ElarniApp(key: UniqueKey(), tunnelControl: control),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('nav-routing')));
+    await tester.pumpAndSettle();
+    control.snapshot = selecting('b');
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(control.asked.keys, ['a', 'b']);
+    control.asked['b']!.complete(true);
+    await tester.pumpAndSettle();
+    control.asked['a']!.complete(true);
+    await tester.pumpAndSettle();
+    final outcome = find.descendant(
+      of: find.byKey(const Key('routing-step-other')),
+      matching: find.byType(RuleOutcome),
+    );
+    expect(outcome, findsOneWidget);
+    expect(tester.widget<RuleOutcome>(outcome).action, RuleAction.direct);
+    await tester.pumpWidget(const SizedBox());
+  });
+}
+
+/// Answers where a server's configuration sends the rest when it is told to.
+class _SlowRest extends FakeTunnelControl {
+  final asked = <String, Completer<bool>>{};
+  @override
+  Future<bool> serverRestDirect(String nodeId) =>
+      (asked[nodeId] = Completer<bool>()).future;
 }
