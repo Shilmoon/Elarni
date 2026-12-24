@@ -514,6 +514,8 @@ object Widgets {
         val server = state.currentServerName
         val running = state.controlConnection in active
         setTextViewText(R.id.widget_status, if (server == null && !running) tr(R.string.choose_a_server_in_elarni) else statusLabel(state.connection, state.trafficState))
+        // Cut to one line, "Server not used" loses what it says.
+        setInt(R.id.widget_status, "setMaxLines", if (state.trafficState == "serverUnused") 2 else 1)
         setTextViewText(R.id.widget_server, server.orEmpty())
         setViewVisibility(R.id.widget_server, if (server == null) View.GONE else View.VISIBLE)
         val shown = speed.takeIf { state.connection == "connected" }
