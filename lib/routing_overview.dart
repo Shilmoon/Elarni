@@ -123,6 +123,7 @@ class RoutingOverview extends StatefulWidget {
     this.usedBy = const {},
     this.serverCarriesUdp = true,
     this.serverRouting = false,
+    this.serverRestDirect = false,
     this.notice,
     this.connected = false,
     this.policyGroups = const [],
@@ -208,6 +209,9 @@ class RoutingOverview extends StatefulWidget {
   /// Whether the chosen server is a full Xray configuration: with no profile
   /// running, its own routing decides what the steps above do not.
   final bool serverRouting;
+
+  /// Whether that configuration sends Direct what none of its rules takes.
+  final bool serverRestDirect;
 
   /// What the page says over the steps about the kill switch, or null.
   final Widget? notice;
@@ -717,6 +721,13 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     // While the Apps list is in use the path forks after it: steps 3 and 4
     // are only for the apps that go on.
     final listed = settings.xrayTunEnabled && _appList;
+    final serverDecidesRest = _usePolicyExplain && policyOverview != null
+        ? policyOverview.fallback.kind == ExplainTargetKind.proxy &&
+              (policyOverview.fallback.defaultProxyKind ==
+                      DefaultProxyKind.providerProfile ||
+                  _serverRouting)
+        : _serverRouting && (overview == null || overview.proxyFallback);
+    final serverRestDirect = widget.serverRestDirect && serverDecidesRest;
     final hasAnyOverview = _usePolicyExplain
         ? policyOverview != null
         : overview != null;
@@ -799,6 +810,8 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           compact: true,
           trailing: active != null && !hasAnyOverview
               ? null
+              : serverRestDirect
+              ? const RuleOutcome(RuleAction.direct)
               : _usePolicyExplain && policyOverview != null
               ? _explainTargetTag(
                   context,
@@ -815,6 +828,12 @@ class _RoutingOverviewState extends State<RoutingOverview> {
             if (active != null && !hasAnyOverview)
               Text(
                 _isOverviewPending ? l10n.checkReading : l10n.checkUnreadable,
+                style: _subtle(context),
+              )
+            else if (serverRestDirect)
+              Text(
+                l10n.routingServerRules,
+                key: const Key('routing-server-rules'),
                 style: _subtle(context),
               ),
           ],

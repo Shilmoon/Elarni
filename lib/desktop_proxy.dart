@@ -1286,8 +1286,14 @@ final class DesktopProxy {
       nodeIpPreference: node['ipPreference'] as String?,
       backups: backups,
     );
+    // Whose choice it is when the tunnel sends everything Direct: a tunnel
+    // is asked for `serverUse`.
+    final choices = {
+      'routing': routeID != null && source['manualRouting'] == true,
+      'groups': node['groupOverrides'] ?? const <String, Object?>{},
+    };
     return {
-      ..._compileReply(request, built.context, node),
+      ..._compileReply(request, {...built.context, 'choices': choices}, node),
       if (built.plan case final plan?) 'policyGroupSlots': plan['groupIds'],
     };
   }
@@ -1908,6 +1914,7 @@ typedef _CompiledTunnel = ({
   Object? failover,
   CatalogMap? policyManifest,
   Map<String, _PolicyGroupSlotInfo> policySlotMap,
+  String? serverUse,
 });
 
 typedef _PolicyRepairSeed = ({
@@ -2004,6 +2011,9 @@ typedef _Prepared = ({
   String? primaryTag,
   String? neutralTag,
   _PolicyRepairSeed? repairSeed,
+  // The compiler's `serverUse`: 'unused' when no traffic reaches a server,
+  // 'chosen' when the user chose that, null otherwise.
+  String? serverUse,
 });
 
 final class _Compiled {

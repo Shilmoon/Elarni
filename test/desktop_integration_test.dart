@@ -89,6 +89,7 @@ void main() {
       'connected': 'on',
       'connected, no traffic': 'warning',
       'connected, transfers cut off': 'warning',
+      'server not used': 'warning',
       'failed': 'failed',
       'invalid': 'failed',
       'unknown': 'off',
@@ -100,6 +101,75 @@ void main() {
       expect(trayIcon(state), look, reason: state);
     }
   });
+
+  testWidgets(
+    'a configuration that uses no server says so on Home and in the tray, but '
+    'not when the user chose Direct',
+    (tester) async {
+      Map<Object?, Object?>? status;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'getPreferences') return '{}';
+        if (call.method == 'setStatus') status = call.arguments as Map;
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final control = FakeTunnelControl()
+        ..phase = 'connected'
+        ..liveness = 'ok'
+        ..serverUse = 'unused';
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pumpAndSettle();
+      const explanation =
+          'This server’s configuration sends all traffic directly. Sites see '
+          'your real address; choose another server.';
+      final warning = ElarniPalette.warning.of(Brightness.light);
+      final state = find.byKey(const Key('connection-state'));
+      final icon = find.byKey(const Key('connection-icon'));
+      expect(tester.widget<Text>(state).data, 'Connected · server not used');
+      expect(tester.widget<Text>(state).style?.color, warning);
+      expect(tester.widget<Icon>(icon).color, warning);
+      expect(find.text(explanation), findsOneWidget);
+      expect(status?['state'], 'server not used');
+      expect(status?['stateLabel'], 'server not used');
+      expect(status?['icon'], 'warning');
+      // Neither the server's own silence nor a stall says more.
+      for (final liveness in ['noTraffic', 'stalled', null]) {
+        control.liveness = liveness;
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pumpAndSettle();
+        expect(tester.widget<Text>(state).data, 'Connected · server not used');
+        expect(find.text(explanation), findsOneWidget);
+      }
+
+      control
+        ..liveness = 'ok'
+        ..serverUse = 'chosen';
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(tester.widget<Text>(state).data, 'Connected');
+      expect(
+        find.text('All traffic goes directly, by your rules'),
+        findsOneWidget,
+      );
+      expect(status?['state'], 'connected');
+      expect(status?['icon'], 'on');
+
+      control.serverUse = null;
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(find.text('Traffic passes through the server'), findsOneWidget);
+
+      // A tunnel that is not up has no such state.
+      control
+        ..serverUse = 'unused'
+        ..phase = 'disconnected';
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(find.text('Disconnected'), findsOneWidget);
+      expect(find.text(explanation), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 
   testWidgets(
     'a connected server that passes no traffic says so on Home and in the tray',

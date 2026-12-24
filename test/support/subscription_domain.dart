@@ -4,6 +4,7 @@ import 'live_domain.dart';
 
 const _catalogOperations = {
   'subscriptionMerge',
+  'subscriptionMove',
   'subscriptionSchedule',
   'settingsPlan',
   'sharingEligibility',

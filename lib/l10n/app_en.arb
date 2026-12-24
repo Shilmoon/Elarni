@@ -1562,6 +1562,7 @@
   "stateDisconnecting": "Disconnecting…",
   "stateConnectedNoTraffic": "Connected · no traffic",
   "stateConnectedStalled": "Connected · transfers cut off",
+  "stateConnectedServerNotUsed": "Connected · server not used",
   "stateConnected": "Connected",
   "stateConnecting": "Connecting…",
   "statePreparing": "Preparing…",
@@ -1718,6 +1719,25 @@
   },
   "connectionNotChecked": "Connection has not been checked",
   "trafficPassesThroughServer": "Traffic passes through the server",
+  "trafficDirectByYourRules": "All traffic goes directly, by your rules",
+  "subscriptionMovedTitle": "Subscription address changed",
+  "subscriptionMovedNotice": "The provider moved “{name}” from {from} to {to}. If you did not expect this, ask the provider.",
+  "@subscriptionMovedNotice": {
+    "placeholders": {
+      "name": {"type": "String"},
+      "from": {"type": "String"},
+      "to": {"type": "String"}
+    }
+  },
+  "subscriptionMovedRecord": "{when}: {from} → {to}. Set by the provider.",
+  "@subscriptionMovedRecord": {
+    "placeholders": {
+      "when": {"type": "String"},
+      "from": {"type": "String"},
+      "to": {"type": "String"}
+    }
+  },
+  "serverNotUsedExplanation": "This server’s configuration sends all traffic directly. Sites see your real address; choose another server.",
   "dnsTunnelNotVerified": "Checks can’t verify this DNS tunnel connection",
   "recoveryInProgress": "Recovery in progress…",
   "automaticChecksUnavailable": "Automatic checks unavailable for this routing setup",
@@ -3140,6 +3160,7 @@
   "trayStateFailed": "failed",
   "trayStateConnectedNoTraffic": "connected, no traffic",
   "trayStateConnectedTransfersCutOff": "connected, transfers cut off",
+  "trayStateServerNotUsed": "server not used",
   "expiryReminderTitle": "Subscription expires soon",
   "expiryReminderBody": "{count, plural, =1{1 subscription expires within three days. Open Elarni for details.} other{{count} subscriptions expire within three days. Open Elarni for details.}}",
   "@expiryReminderBody": {"placeholders": {"count": {"type": "int"}}},

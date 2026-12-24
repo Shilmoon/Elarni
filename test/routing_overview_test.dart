@@ -118,6 +118,7 @@ void main() {
     String? systemDnsNotice,
     bool serverCarriesUdp = true,
     bool serverRouting = false,
+    bool serverRestDirect = false,
     double textScale = 1,
     Size size = const Size(1300, 1400),
     ValueChanged<String?>? onAssign,
@@ -173,6 +174,7 @@ void main() {
               onProfileAction: onProfileAction ?? (_, _) {},
               serverCarriesUdp: serverCarriesUdp,
               serverRouting: serverRouting,
+              serverRestDirect: serverRestDirect,
             ),
           ),
         ),
@@ -729,6 +731,49 @@ void main() {
         inStep4(find.byKey(const Key('routing-server-rules'))),
         findsNothing,
       );
+      expect(inStep4(find.byType(RuleOutcome)), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'step 4 says Direct when the server configuration sends the rest there',
+    (tester) async {
+      final step4 = find.byKey(const Key('routing-step-other'));
+      Finder inStep4(Finder finder) =>
+          find.descendant(of: step4, matching: finder);
+      final rules = find.byKey(const Key('routing-server-rules'));
+      void isDirect() {
+        final tag = inStep4(find.byType(RuleOutcome));
+        expect(tester.widget<RuleOutcome>(tag).action, RuleAction.direct);
+        expect(
+          tester.widget<Text>(inStep4(rules)).data,
+          "By the server configuration's rules",
+        );
+        expect(
+          tester.getTopLeft(inStep4(rules)).dy,
+          greaterThan(tester.getBottomLeft(tag).dy),
+        );
+      }
+
+      // With no profile, and with one whose rest goes to the server.
+      await pump(
+        tester,
+        assignedId: null,
+        serverRouting: true,
+        serverRestDirect: true,
+      );
+      isDirect();
+      await pump(tester, serverRouting: true, serverRestDirect: true);
+      isDirect();
+      // A profile that sends the rest Direct itself is why.
+      await pump(
+        tester,
+        serverRouting: true,
+        serverRestDirect: true,
+        explainHandler: (op, _) =>
+            op == 'routingOverview' ? _overview(proxyFallback: false) : null,
+      );
+      expect(inStep4(rules), findsNothing);
       expect(inStep4(find.byType(RuleOutcome)), findsOneWidget);
     },
   );

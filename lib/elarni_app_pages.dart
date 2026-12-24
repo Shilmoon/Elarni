@@ -199,6 +199,13 @@ extension _HomePages on _ElarniHomeState {
   bool get _groupExhausted =>
       _stateAvailable && _state == TunnelState.connected && _liveness == 'exhausted';
 
+  // The configuration sends everything Direct, and the user did not choose it.
+  bool get _serverUnused =>
+      _stateAvailable &&
+      _state == TunnelState.connected &&
+      _serverUse == 'unused' &&
+      !_groupExhausted;
+
   bool get _noTraffic =>
       _stateAvailable &&
       _state == TunnelState.connected &&
@@ -226,6 +233,7 @@ extension _HomePages on _ElarniHomeState {
           ? l10n.refreshStatusToCheck
           : l10n.lastKnownState(_lastKnownState!.name);
     if (_state != TunnelState.connected || _groupExhausted) return '';
+    if (_serverUnused) return l10n.serverNotUsedExplanation;
     final currentCheck =
         _healthNodeId == _runningNode?.id &&
         _healthRevision == _runningNode?.revision;
@@ -289,7 +297,9 @@ extension _HomePages on _ElarniHomeState {
         (_liveness == 'ok' || _liveness == null && !widget.desktopCore))
       return l10n.dnsTunnelNotVerified;
     return _liveness == 'ok'
-        ? l10n.trafficPassesThroughServer
+        ? _serverUse == 'chosen'
+              ? l10n.trafficDirectByYourRules
+              : l10n.trafficPassesThroughServer
         : l10n.connectionNotChecked;
   }
 
@@ -435,14 +445,22 @@ extension _HomePages on _ElarniHomeState {
   static String _dayAndTime(double seconds) {
     final date = DateTime.fromMillisecondsSinceEpoch((seconds * 1000).toInt());
     final now = DateTime.now();
-    final time =
-        '${date.hour.toString().padLeft(2, '0')}:'
-        '${date.minute.toString().padLeft(2, '0')}';
+    final time = _clockTime(date);
     return date.year == now.year &&
             date.month == now.month &&
             date.day == now.day
         ? time
         : '${_shortDay(date)} $time';
+  }
+
+  static String _clockTime(DateTime date) =>
+      '${date.hour.toString().padLeft(2, '0')}:'
+      '${date.minute.toString().padLeft(2, '0')}';
+
+  /// When a subscription moved: "21 Dec, 14:03", today too.
+  static String _movedAt(double seconds) {
+    final date = DateTime.fromMillisecondsSinceEpoch((seconds * 1000).toInt());
+    return '${_shortDay(date)}, ${_clockTime(date)}';
   }
 
   /// How long ago [seconds] since the epoch was, in its largest whole unit.
@@ -521,6 +539,16 @@ extension _HomePages on _ElarniHomeState {
           icon: CupertinoIcons.speaker_2,
           title: l10n.providerNotice,
           body: l10n.unsupportedProviderDirectives,
+        ),
+      if (group.moved case final moved?)
+        DetailNotice(
+          icon: CupertinoIcons.link,
+          title: l10n.subscriptionMovedTitle,
+          body: l10n.subscriptionMovedRecord(
+            _movedAt(moved.at),
+            moved.from,
+            moved.to,
+          ),
         ),
       if (skipped != null && skipped > 0)
         DetailNotice(
@@ -1348,6 +1376,7 @@ extension _HomePages on _ElarniHomeState {
   // A notice above the connection control: amber warns, red reports a block.
   Widget _homeNotice(
     BuildContext context, {
+    Key? key,
     required String title,
     required String? body,
     required List<Widget> actions,
@@ -1359,6 +1388,7 @@ extension _HomePages on _ElarniHomeState {
       severe ? StatusTone.bad : StatusTone.warning,
     );
     return Padding(
+      key: key,
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
       child: Semantics(
         container: true,
@@ -1512,6 +1542,20 @@ extension _HomePages on _ElarniHomeState {
           ),
         ],
       ),
+    for (final group in _subscriptions.subscriptions)
+      if (group.moved case final moved? when !moved.hidden)
+        _homeNotice(
+          context,
+          key: ValueKey('subscription-moved:${group.id}'),
+          title: l10n.subscriptionMovedTitle,
+          body: l10n.subscriptionMovedNotice(group.name, moved.from, moved.to),
+          actions: [
+            TextButton(
+              onPressed: () => unawaited(_hideSubscriptionMove(group)),
+              child: Text(l10n.hide),
+            ),
+          ],
+        ),
     ?_updateNotice(context),
   ];
   }
@@ -1713,9 +1757,10 @@ extension _HomePages on _ElarniHomeState {
         _stateAvailable &&
             const {TunnelState.failed, TunnelState.invalid}.contains(_state);
     final warning = statusToneColors(context, StatusTone.warning).$1;
+    final warned = _serverUnused || _noTraffic || _stalled;
     final iconColor = failed
         ? scheme.error
-        : _noTraffic || _stalled
+        : warned
         ? warning
         : scheme.onSurfaceVariant.withValues(alpha: .7);
     final disconnect =
@@ -1733,7 +1778,9 @@ extension _HomePages on _ElarniHomeState {
             TunnelState.connecting => l10n.stateConnecting,
             TunnelState.connected when _groupExhausted => l10n.stateConnectionFailed,
             TunnelState.connected =>
-              _noTraffic
+              _serverUnused
+                  ? l10n.stateConnectedServerNotUsed
+                  : _noTraffic
                   ? l10n.stateConnectedNoTraffic
                   : _stalled
                   ? l10n.stateConnectedStalled
@@ -1757,8 +1804,7 @@ extension _HomePages on _ElarniHomeState {
             tween: Tween(
               end:
                   !failed &&
-                      !_noTraffic &&
-                      !_stalled &&
+                      !warned &&
                       _stateAvailable &&
                       _state == TunnelState.connected
                   ? 1.0
@@ -1812,7 +1858,7 @@ extension _HomePages on _ElarniHomeState {
               style: TextStyle(
                 fontSize: 18,
                 fontWeight: FontWeight.w600,
-                color: _noTraffic || _stalled ? warning : null,
+                color: warned ? warning : null,
               ),
             ),
           ),

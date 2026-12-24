@@ -534,6 +534,9 @@ class _ElarniHomeState extends State<ElarniHome> {
   List<DirectSource>? _directSources;
   _DirectInputs? _directSourcesAsked, _directSourcesFor;
   int _directSourcesRun = 0;
+  // The selected server asked where its configuration sends the rest, with its
+  // revision, and the last one that answered Direct.
+  (String, String?)? _serverRestAsked, _serverRestDirect;
   bool _strictNoticeOpen = false;
   bool _importing = false;
   PerAppRoutingDraft? _perAppDraft;
@@ -621,7 +624,7 @@ class _ElarniHomeState extends State<ElarniHome> {
   DateTime? _healthAt;
   // Whether the connected server passes traffic: ok, noTraffic, stalled (small
   // probes pass, longer transfers are cut off), exhausted or null.
-  String? _liveness;
+  String? _liveness, _serverUse;
   DateTime? _noTrafficAt;
   // The saved local proxy login, shown in Settings on request.
   Map<String, String> _inboundLogin = const {};
@@ -879,6 +882,7 @@ class _ElarniHomeState extends State<ElarniHome> {
     _troubleshootRefresh?.call(() {});
     _sendTrayStatus();
     _followDirectSources();
+    _followServerRest();
   }
 
   // The tray's label and its Connect and Disconnect items follow each change,
@@ -889,6 +893,8 @@ class _ElarniHomeState extends State<ElarniHome> {
     widget.desktop.status(
       _groupExhausted
           ? 'failed'
+          : _serverUnused
+          ? 'server not used'
           : _noTraffic
           ? 'connected, no traffic'
           : _stalled
@@ -1121,6 +1127,8 @@ class _ElarniHomeState extends State<ElarniHome> {
       usedBy: usedBy,
       serverCarriesUdp: _selectedNode?.protocol != 'HTTP',
       serverRouting: _selectedNode?.serverRouting ?? false,
+      serverRestDirect:
+          _serverRestDirect != null && _serverRestDirect == _serverRestAsked,
       settings: _withRouteChecks(perAppSettings),
       desktopCore: widget.desktopCore,
       linux: widget.linux,

@@ -193,7 +193,10 @@ extension _ProxyCommands on DesktopProxy {
                   (repairSummary['pendingConfirmations'] as int? ?? 0);
         return {
           'state': _state,
-          if (_state == 'connected') 'liveness': _reportedLiveness,
+          if (_state == 'connected') ...{
+            'liveness': _reportedLiveness,
+            'serverUse': ?_coreReady?.serverUse,
+          },
           if (_runningSnapshotDiverged || repairCount > 0) ...{
             'usingPreviousConfig': _runningSnapshotDiverged,
             'runningSnapshotDiverged': _runningSnapshotDiverged,
@@ -458,6 +461,11 @@ extension _ProxyCommands on DesktopProxy {
         return DesktopSharing(_catalog!, _native).shareClient(args);
       case 'nodeConfig':
         return DesktopSharing(_catalog!, _native).nodeConfig(args);
+      case 'serverDefault':
+        final node = _catalog!.node(args['id'] as String? ?? '');
+        return node['format'] == 'xrayProfile'
+            ? _domainOffCall('serverDefault', {'profile': node['config']})
+            : const {'direct': false};
       case 'shareLinks':
         return DesktopSharing(_catalog!, _native).shareLinks(args);
       case 'qrCode':
@@ -800,6 +808,7 @@ extension _ProxyCommands on DesktopProxy {
       'showNode',
       'updateNodeConfig',
       'renameSubscription',
+      'hideSubscriptionMove',
       'resetSubscriptionDeviceID',
       'updateSubscriptionFetchOptions',
       'deleteSubscription',
@@ -1254,6 +1263,13 @@ extension _ProxyCommands on DesktopProxy {
             'deviceSalt': desktopID(),
             'nextRefreshAt': candidate.now,
           });
+        case 'hideSubscriptionMove':
+          final source = candidate.source(args['id']! as String);
+          if (source['moved'] case final Map moved)
+            candidate.putSource({
+              ...source,
+              'moved': {...moved, 'hidden': true},
+            });
         case 'renameSubscription':
           final source = candidate.source(args['id']! as String);
           final text = (args['name'] as String?)?.trim();
@@ -1526,6 +1542,7 @@ extension _ProxyCommands on DesktopProxy {
         },
         'selectNode' => {'subscriptions': candidate.snapshot()},
         'renameSubscription' ||
+        'hideSubscriptionMove' ||
         'resetSubscriptionDeviceID' ||
         'setNodeFavorite' ||
         'renameNode' ||
