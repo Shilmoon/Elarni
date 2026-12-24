@@ -1386,7 +1386,7 @@ class AndroidVpnE2E {
             select("Direct first", direct, server)
             connect()
             ui.waitUntil(5000) { notified("VPN connected · server not used") }
-            ui.waitUntil(5000) { shows("Connected · server not used") && shows("This server’s configuration sends all traffic directly. Sites see your real address; choose another server.") }
+            ui.waitUntil(5000) { shows("Connected · server not used") && shows("Sites see your real address") }
             ui.onNode(hasText("Routing") and hasClickAction()).performClick()
             ui.waitUntil(10_000) {
                 runCatching { ui.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("routing-step-other")) }

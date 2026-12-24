@@ -199,10 +199,7 @@ void main() {
         find.descendant(of: notice, matching: find.text(text));
     expect(inNotice('Subscription address changed'), findsOneWidget);
     expect(
-      inNotice(
-        'The provider moved “boVPN Premium” from sub.bovpn.example to '
-        'sub.fastcdn.example. If you did not expect this, ask the provider.',
-      ),
+      inNotice('boVPN Premium: sub.bovpn.example → sub.fastcdn.example'),
       findsOneWidget,
     );
     await tester.tap(inNotice('Hide'));
@@ -225,10 +222,7 @@ void main() {
       ('Servers not added', false),
     ]);
     expect(
-      find.text(
-        '21 Dec, 14:03: sub.bovpn.example → sub.fastcdn.example. '
-        'Set by the provider.',
-      ),
+      find.text('21 Dec, 14:03: sub.bovpn.example → sub.fastcdn.example'),
       findsOneWidget,
     );
     await tester.pumpWidget(const SizedBox());

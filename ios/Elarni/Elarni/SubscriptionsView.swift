@@ -131,7 +131,7 @@ struct SubscriptionDetailView: View {
           }
           if let moved = source.moved {
             let when = moved.at.formatted(.dateTime.day().month(.abbreviated).hour().minute())
-            VStack(alignment: .leading, spacing: 4) { Text("Subscription address changed").font(.caption).foregroundStyle(AppPalette.secondary); Text("\(when): \(moved.from) → \(moved.to). Set by the provider.") }
+            VStack(alignment: .leading, spacing: 4) { Text("Subscription address changed").font(.caption).foregroundStyle(AppPalette.secondary); Text(verbatim: "\(when): \(moved.from) → \(moved.to)") }
           }
           if let skipped = source.metadata["skippedServers"] as? Int, skipped > 0 {
             let kinds = source.metadata["skippedKinds"] as? String ?? ""

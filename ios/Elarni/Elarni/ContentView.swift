@@ -569,7 +569,7 @@ struct HomeView: View {
               Label {
                 VStack(alignment: .leading, spacing: 3) {
                   Text("Subscription address changed").font(.headline)
-                  Text("The provider moved “\(source.name)” from \(moved.from) to \(moved.to). If you did not expect this, ask the provider.")
+                  Text(verbatim: "\(source.name): \(moved.from) → \(moved.to)")
                     .font(.footnote).foregroundStyle(AppPalette.secondary)
                 }
               } icon: {
@@ -611,7 +611,7 @@ struct HomeView: View {
             Text(model.vpn.stateLabel).font(.headline).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
               .foregroundStyle(warned ? AppPalette.warning : Color.primary)
             if model.vpn.serverUnused {
-              Text("This server’s configuration sends all traffic directly. Sites see your real address; choose another server.")
+              Text("Sites see your real address")
                 .font(.footnote).foregroundStyle(AppPalette.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             } else if model.vpn.noTraffic, let since = model.vpn.noTrafficSince {
               Text("The server passed no traffic at \(since.formatted(date: .omitted, time: .shortened)). Checking again each minute.")

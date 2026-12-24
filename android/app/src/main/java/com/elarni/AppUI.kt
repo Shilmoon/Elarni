@@ -813,7 +813,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
         }
         subscriptionMoves(catalog).forEach { source ->
             val moved = source.getJSONObject("moved")
-            HomeNotice(tr(R.string.subscription_address_changed), tr(R.string.subscription_moved_notice, source.string("name"), moved.string("from"), moved.string("to")),
+            HomeNotice(tr(R.string.subscription_address_changed), "${source.string("name")}: ${moved.string("from")} → ${moved.string("to")}",
                 tr(R.string.hide_2) to { activity.run("hideSubscriptionMove", obj("id" to source.string("id"))) })
         }
         var loginNoticeHidden by remember { mutableStateOf(prefs.getBoolean("loginWarningDismissed", false)) }
@@ -866,7 +866,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
         Text(when (state.connection) { "connected" -> if (serverUnused) tr(R.string.connected_server_not_used) else if (noTraffic) tr(R.string.connected_no_traffic) else if (stalled) tr(R.string.connected_transfers_cut_off) else tr(R.string.connected); "connecting" -> tr(R.string.connecting); "paused" -> tr(R.string.paused); "failed" -> tr(R.string.connection_failed); "disconnecting" -> tr(R.string.disconnecting); else -> tr(R.string.disconnected) }, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
             // TalkBack hears each change; the artwork above stays decorative, as on iPhone and desktop.
             color = if (warned) warning else Color.Unspecified, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-        if (serverUnused) Text(tr(R.string.this_server_s_configuration_sends_all_traffic_directly), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+        if (serverUnused) Text(tr(R.string.sites_see_your_real_address), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         if (noTraffic) state.noTrafficSince?.let { since ->
             val time = android.text.format.DateFormat.getTimeFormat(LocalContext.current).format(java.util.Date(since))
             Text(tr(R.string.the_server_passed_no_traffic_at, time), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
@@ -1513,7 +1513,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
         val moved = source.optJSONObject("moved")?.let {
             val time = android.text.format.DateUtils.formatDateTime(activity, (it.optDouble("at") * 1000).toLong(), android.text.format.DateUtils.FORMAT_SHOW_DATE or
                 android.text.format.DateUtils.FORMAT_SHOW_TIME or android.text.format.DateUtils.FORMAT_ABBREV_MONTH or android.text.format.DateUtils.FORMAT_NO_YEAR)
-            tr(R.string.subscription_moved_record, time, it.string("from"), it.string("to"))
+            "$time: ${it.string("from")} → ${it.string("to")}"
         }
         val notices = listOf(tr(R.string.notice) to notice("announcement"), tr(R.string.configuration_notice) to notice("directiveNotice") { tr(R.string.unsupported_provider_directives) },
             tr(R.string.subscription_address_changed) to moved, tr(R.string.servers_not_added) to notice("skippedServers") { tr(R.string.servers_not_added_text, it, metadata.string("skippedKinds")) },

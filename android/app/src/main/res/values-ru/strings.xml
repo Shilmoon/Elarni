@@ -1535,10 +1535,8 @@
     <string name="policy_check_dns_suppressed">Системный DNS подавлен для этого защищённого домена.</string>
     <string name="policy_connections_private_note">Хранится только на этом устройстве. Прошлые подключения сохраняют фактический выход и никогда не попадают в экспорт или диагностику.</string>
     <string name="connected_server_not_used">Подключено · сервер не используется</string>
-    <string name="this_server_s_configuration_sends_all_traffic_directly">Конфигурация этого сервера отправляет весь трафик напрямую. Сайты видят ваш настоящий адрес; выберите другой сервер.</string>
+    <string name="sites_see_your_real_address">Сайты видят ваш настоящий адрес</string>
     <string name="server_not_used">Сервер не используется</string>
     <string name="server_is_not_used">" · сервер не используется"</string>
     <string name="subscription_address_changed">Адрес подписки изменён</string>
-    <string name="subscription_moved_notice">Провайдер перенёс «%1$s» с %2$s на %3$s. Если вы этого не ждали, спросите провайдера.</string>
-    <string name="subscription_moved_record">%1$s: %2$s → %3$s. Так указал провайдер.</string>
 </resources>

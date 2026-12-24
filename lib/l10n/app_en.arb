@@ -1721,23 +1721,7 @@
   "trafficPassesThroughServer": "Traffic passes through the server",
   "trafficDirectByYourRules": "All traffic goes directly, by your rules",
   "subscriptionMovedTitle": "Subscription address changed",
-  "subscriptionMovedNotice": "The provider moved “{name}” from {from} to {to}. If you did not expect this, ask the provider.",
-  "@subscriptionMovedNotice": {
-    "placeholders": {
-      "name": {"type": "String"},
-      "from": {"type": "String"},
-      "to": {"type": "String"}
-    }
-  },
-  "subscriptionMovedRecord": "{when}: {from} → {to}. Set by the provider.",
-  "@subscriptionMovedRecord": {
-    "placeholders": {
-      "when": {"type": "String"},
-      "from": {"type": "String"},
-      "to": {"type": "String"}
-    }
-  },
-  "serverNotUsedExplanation": "This server’s configuration sends all traffic directly. Sites see your real address; choose another server.",
+  "sitesSeeYourRealAddress": "Sites see your real address",
   "dnsTunnelNotVerified": "Checks can’t verify this DNS tunnel connection",
   "recoveryInProgress": "Recovery in progress…",
   "automaticChecksUnavailable": "Automatic checks unavailable for this routing setup",

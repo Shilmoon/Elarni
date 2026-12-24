@@ -119,9 +119,7 @@ void main() {
         ..serverUse = 'unused';
       await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
       await tester.pumpAndSettle();
-      const explanation =
-          'This server’s configuration sends all traffic directly. Sites see '
-          'your real address; choose another server.';
+      const explanation = 'Sites see your real address';
       final warning = ElarniPalette.warning.of(Brightness.light);
       final state = find.byKey(const Key('connection-state'));
       final icon = find.byKey(const Key('connection-icon'));

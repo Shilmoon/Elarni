@@ -233,7 +233,7 @@ extension _HomePages on _ElarniHomeState {
           ? l10n.refreshStatusToCheck
           : l10n.lastKnownState(_lastKnownState!.name);
     if (_state != TunnelState.connected || _groupExhausted) return '';
-    if (_serverUnused) return l10n.serverNotUsedExplanation;
+    if (_serverUnused) return l10n.sitesSeeYourRealAddress;
     final currentCheck =
         _healthNodeId == _runningNode?.id &&
         _healthRevision == _runningNode?.revision;
@@ -544,11 +544,7 @@ extension _HomePages on _ElarniHomeState {
         DetailNotice(
           icon: CupertinoIcons.link,
           title: l10n.subscriptionMovedTitle,
-          body: l10n.subscriptionMovedRecord(
-            _movedAt(moved.at),
-            moved.from,
-            moved.to,
-          ),
+          body: '${_movedAt(moved.at)}: ${moved.from} → ${moved.to}',
         ),
       if (skipped != null && skipped > 0)
         DetailNotice(
@@ -1548,7 +1544,7 @@ extension _HomePages on _ElarniHomeState {
           context,
           key: ValueKey('subscription-moved:${group.id}'),
           title: l10n.subscriptionMovedTitle,
-          body: l10n.subscriptionMovedNotice(group.name, moved.from, moved.to),
+          body: '${group.name}: ${moved.from} → ${moved.to}',
           actions: [
             TextButton(
               onPressed: () => unawaited(_hideSubscriptionMove(group)),
