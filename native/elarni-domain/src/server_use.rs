@@ -16,7 +16,7 @@ use crate::direct_sources::{
 use crate::geodata::{GeoEntries, ListKind};
 use crate::model::PacketBackend;
 use crate::policy_manifest::PolicyManifest;
-use crate::profile::outbound_dependencies_all;
+use crate::profile::{outbound_dependencies_all, port_value_covers_all_ports};
 
 /// What the user chose themselves, given with a compile that is to answer `serverUse`.
 #[derive(Clone, Debug, Deserialize)]
@@ -129,7 +129,7 @@ impl<'a> Reached<'a> {
                 Step::Router(inbound) => {
                     for (rule, targets) in view.rules.iter().zip(&view.targets) {
                         let takes = Takes::of(rule, inbound, network);
-                        if takes == Takes::None || takes_no_site(rule) {
+                        if takes == Takes::None || takes_no_site(view, rule) {
                             continue;
                         }
                         reached.server |= targets.unknown;
@@ -194,11 +194,7 @@ impl Takes {
         }
         let whole = rule.whole_but(|key, value| match key {
             "network" => networks.as_ref().is_some_and(Option::is_some),
-            "port" => ports(value).is_some_and(|ranges| {
-                ranges
-                    .iter()
-                    .any(|&(low, high)| low <= 1 && high == u16::MAX)
-            }),
+            "port" => port_value_covers_all_ports(value, false),
             _ => false,
         });
         match (from, whole) {
@@ -209,12 +205,17 @@ impl Takes {
 }
 
 /// Whether what [rule] takes says nothing about the apps' sites: port 53 alone, or flows whose app
-/// was not found ("-1", compiler.rs), which a per-app mode keeps in the tunnel.
-fn takes_no_site(rule: &Rule) -> bool {
+/// was not found ("-1"), which the compiler keeps in the tunnel by a rule of its own into the
+/// router again. One the user listed may have a target instead.
+fn takes_no_site(view: &View, rule: &Rule) -> bool {
     let only_dns = (rule.0.get("port").and_then(|value| ports(value)))
         .is_some_and(|ranges| ranges.iter().all(|range| *range == (53, 53)));
     let no_app = (rule.0.get("process").and_then(|value| strings(value)))
-        .is_some_and(|names| names.iter().all(|name| *name == "-1"));
+        .is_some_and(|names| names.iter().all(|name| *name == "-1"))
+        && (rule
+            .text("outboundtag")
+            .and_then(|tag| view.outbounds.get(tag)))
+        .is_some_and(|outbound| outbound["protocol"] == "loopback");
     only_dns || no_app
 }
 
@@ -283,16 +284,18 @@ fn server_use_in<'a>(
     if reached.server || reached.direct.is_empty() {
         return None;
     }
-    // Their pick in a group of the provider keeps the traffic from a server of that group.
+    // Their pick of Direct in a group of the provider keeps the traffic from a server of that group.
     let picked = || {
-        reached.outbounds.iter().any(|tag| {
+        reached.outbounds.iter().any(|&tag| {
             let Some((group, selected)) = groups.deciding(tag) else {
                 return false;
             };
+            let sends = Reached::follow(view, &[Step::Outbound(tag, Source::ProfileOwn)]);
             choices
                 .groups
                 .get(group)
                 .is_some_and(|choice| choice == selected)
+                && !sends.direct.is_empty()
                 && {
                     let options = groups.options(group).into_iter();
                     let options: Vec<Step> = options

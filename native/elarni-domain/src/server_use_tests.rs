@@ -112,6 +112,8 @@ fn a_config_whose_first_outbound_is_direct_uses_no_server() {
     check(&last_rule, None, none(), Some("unused"));
     for rules in [
         json!([{"port": "0-65535", "outboundTag": "direct"}]),
+        json!([{"network": "tcp,udp", "port": "1025-65535,1-1024", "outboundTag": "direct"}]),
+        json!([{"port": "1-1024,1025-65535", "outboundTag": "direct"}]),
         json!([{"network": "udp", "outboundTag": "direct"},
             {"network": "tcp", "outboundTag": "direct"}]),
     ] {
@@ -143,6 +145,12 @@ fn a_config_that_sends_some_sites_to_a_server_is_no_warning() {
         json!([{"network": "tcp", "outboundTag": "direct"}]),
     );
     check(&udp, None, none(), None);
+    // Every port but one.
+    let ports = config(
+        json!([server("proxy"), freedom("direct")]),
+        json!([{"port": "1025-65535,1-1023", "outboundTag": "direct"}]),
+    );
+    check(&ports, None, none(), None);
     // An ordinary server, and one that blocks everything.
     let plain = config(json!([server("proxy"), freedom("direct")]), json!([]));
     check(&plain, None, none(), None);
@@ -231,6 +239,9 @@ fn direct_picked_in_a_providers_group_is_the_users_choice() {
         );
         check(&grouped(options.clone(), "one"), routes, none(), None);
     }
+    // Their block is not what sends the provider's own site Direct.
+    let reject = grouped(options, "REJECT");
+    check(&reject, None, picked("PROXY", "REJECT"), Some("unused"));
     // A group without a server leaves no choice of one.
     let no_server = grouped(json!(["DIRECT", "REJECT"]), "DIRECT");
     check(&no_server, None, picked("PROXY", "DIRECT"), Some("unused"));
@@ -293,18 +304,19 @@ fn per_app_modes_count_as_the_users_only_when_they_decide_alone() {
         Some("chosen"),
     );
     check_with(&all_direct(), None, own_target, none(), Some("chosen"));
-    // One app has a server of its own.
-    let other = json!({"perAppMode": "bypass", "perAppProcesses": ["com.example.app"],
-        "perAppTargets": [{"process": "com.example.app", "target": "server",
-            "server": {"protocol": "trojan", "settings": {"address": "trojan.example.com",
-                "port": 443, "password": "fixture-secret"}}}]});
-    check_with(
-        &all_direct(),
-        Some(routes(json!([]), "proxy")),
-        other,
-        none(),
-        None,
-    );
+    // One app has a server of its own, or the traffic whose app is not found has.
+    for (mode, process) in [
+        ("bypass", "com.example.app"),
+        ("bypass", "-1"),
+        ("proxyOnly", "-1"),
+    ] {
+        let other = json!({"perAppMode": mode, "perAppProcesses": [process],
+            "perAppTargets": [{"process": process, "target": "server",
+                "server": {"protocol": "trojan", "settings": {"address": "trojan.example.com",
+                    "port": 443, "password": "fixture-secret"}}}]});
+        let to_server = Some(routes(json!([]), "proxy"));
+        check_with(&all_direct(), to_server, other, none(), None);
+    }
 }
 
 #[test]
@@ -445,6 +457,18 @@ fn a_servers_config_says_whether_the_rest_goes_direct() {
     assert_eq!(direct(config(outbounds.clone(), by_network)), true);
     let tcp = json!([{"network": "tcp", "outboundTag": "direct"}]);
     assert_eq!(direct(config(outbounds.clone(), tcp)), false);
+    for (ports, expected) in [
+        ("1025-65535,1-1024", true),
+        ("1-1024,1025-65535", true),
+        ("1025-65535,1-1023", false),
+    ] {
+        let by_port = json!([{"port": ports, "outboundTag": "direct"}]);
+        assert_eq!(
+            direct(config(outbounds.clone(), by_port)),
+            expected,
+            "{ports}"
+        );
+    }
     let inside = json!([
         {"inboundTag": ["again"], "domain": ["domain:example.com"], "outboundTag": "proxy"},
         {"inboundTag": ["again"], "port": "0-65535", "outboundTag": "direct"},

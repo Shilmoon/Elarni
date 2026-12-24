@@ -1438,7 +1438,7 @@ impl<'a> Rule<'a> {
         json!(conditions).to_string()
     }
 
-    fn text(&self, key: &str) -> Option<&'a str> {
+    pub(crate) fn text(&self, key: &str) -> Option<&'a str> {
         self.0
             .get(key)
             .and_then(|value| value.as_str())
