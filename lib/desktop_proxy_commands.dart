@@ -195,7 +195,7 @@ extension _ProxyCommands on DesktopProxy {
           'state': _state,
           if (_state == 'connected') ...{
             'liveness': _reportedLiveness,
-            'serverUse': ?_coreReady?.serverUse,
+            'serverUse': ?_serverUse,
           },
           if (_runningSnapshotDiverged || repairCount > 0) ...{
             'usingPreviousConfig': _runningSnapshotDiverged,

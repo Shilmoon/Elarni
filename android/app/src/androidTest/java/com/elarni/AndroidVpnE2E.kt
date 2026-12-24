@@ -1371,7 +1371,8 @@ class AndroidVpnE2E {
     }
 
     // A server whose own configuration sends everything Direct: Home and the notification say that it is not used, whatever the
-    // checks find, and the Routing page's last step shows where its traffic goes. A server that is used takes the words back.
+    // checks find, and the Routing page's last step shows where its traffic goes. A server that is used takes the words back, and
+    // so does the user's own pick of Direct in the provider's group, without a restart.
     @Test fun connectedSaysWhenTheServerIsNotUsed() {
         SocksFixture().use { upstream ->
             val direct = obj("tag" to "direct", "protocol" to "freedom")
@@ -1396,6 +1397,18 @@ class AndroidVpnE2E {
             select("Server first", server, direct)
             ui.waitUntil(15_000) { repo.state.value.connection == "connected" && notified("VPN connected") && shows("Connected") }
             assertFalse(shows("Connected · server not used"))
+            call("import", obj("text" to "proxies:\n  - {name: one, type: socks5, server: 127.0.0.1, port: ${upstream.port}}\n" +
+                "proxy-groups:\n  - {name: PROXY, type: select, proxies: [DIRECT, one]}\nrules:\n  - MATCH,PROXY\n"))
+            val grouped = snapshot().nodes.single { it.mapObject("config").objects("elarniGroups").isNotEmpty() }.getString("id")
+            call("select", obj("id" to grouped))
+            ui.waitUntil(15_000) { notified("VPN connected · server not used") && shows("Connected · server not used") }
+            val seen = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val watch = repo.scope.launch(Dispatchers.Unconfined) { repo.state.collect { seen += it.connection } }
+            try {
+                call("group", obj("id" to grouped, "group" to "PROXY", "choice" to "DIRECT"))
+                ui.waitUntil(5000) { notified("VPN connected") && shows("Connected") }
+            } finally { watch.cancel() }
+            assertEquals(setOf("connected"), seen.toSet())
         }
     }
 
