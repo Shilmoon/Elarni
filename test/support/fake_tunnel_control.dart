@@ -64,6 +64,11 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
 
   final shownNodes = <String>[];
   @override
+  Future<SubscriptionSnapshot> hideSubscriptionMove(String id) async =>
+      snapshot = onHideMove!(id);
+  SubscriptionSnapshot Function(String id)? onHideMove;
+
+  @override
   Future<SubscriptionSnapshot> showNode(String nodeId) async {
     shownNodes.add(nodeId);
     return snapshot;
@@ -112,6 +117,12 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
     return directSourceReply;
   }
 
+  /// The servers whose configuration sends Direct what no rule takes.
+  final restDirect = <String>{};
+  @override
+  Future<bool> serverRestDirect(String nodeId) async =>
+      restDirect.contains(nodeId);
+
   @override
   Future<SubscriptionSnapshot> resetSubscriptionDeviceID(String id) async {
     resetDeviceIDs.add(id);
@@ -144,6 +155,8 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   String phase = 'disconnected';
   @override
   String? liveness;
+  @override
+  String? serverUse;
   int connectCalls = 0;
   int disconnectCalls = 0;
   int settingsReads = 0;

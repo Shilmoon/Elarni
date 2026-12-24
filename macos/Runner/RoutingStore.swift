@@ -1643,6 +1643,14 @@ final class RoutingStore {
 
   func isManual(subscriptionID: String) -> Bool { catalog.manualAssignments?.contains(subscriptionID) == true }
 
+  /// Whether the subscription's routing profile is the user's: they assigned it, and it is not the provider's or they
+  /// edited it. A refresh rewrites the provider's own.
+  func isOwn(subscriptionID: String) -> Bool {
+    guard isManual(subscriptionID: subscriptionID), let id = catalog.assignments[subscriptionID],
+          let profile = catalog.profiles.first(where: { $0.id == id }) else { return false }
+    return profile.providerSubscriptionID == nil || profile.edited
+  }
+
   private func assignByUser(_ subscriptionID: String, _ profileID: String?) {
     catalog.assignments[subscriptionID] = profileID
     if !isManual(subscriptionID: subscriptionID) { catalog.manualAssignments = (catalog.manualAssignments ?? []) + [subscriptionID] }

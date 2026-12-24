@@ -129,6 +129,10 @@ abstract interface class TunnelControl implements RoutingExplain {
   Future<SubscriptionSnapshot> deleteNodes(List<String> nodeIds);
   Future<SubscriptionSnapshot> showNode(String nodeId);
 
+  /// Hides Home's notice that the provider moved subscription [id]
+  /// ([SubscriptionGroup.moved]); its details keep the record.
+  Future<SubscriptionSnapshot> hideSubscriptionMove(String id);
+
   /// The X-HWID this subscription's provider gets.
   Future<String> subscriptionDeviceID(String id);
 
@@ -150,6 +154,10 @@ abstract interface class TunnelControl implements RoutingExplain {
   /// subscription's routing ([decodeDirectSources]); null when not known. Only
   /// macOS answers: elsewhere the kill switch does not drop Direct traffic.
   Future<List<DirectSource>?> directSources();
+
+  /// Whether the server [nodeId], a full Xray configuration, sends Direct
+  /// what none of its rules takes; false when that cannot be told.
+  Future<bool> serverRestDirect(String nodeId);
 
   /// Gives this subscription a new device ID; the others keep theirs.
   Future<SubscriptionSnapshot> resetSubscriptionDeviceID(String id);
@@ -312,6 +320,11 @@ abstract interface class TunnelControl implements RoutingExplain {
   /// ok, noTraffic, stalled (transfers cut off), exhausted (group retrying), or null
   /// when not checked yet.
   String? get liveness;
+
+  /// Whether the connected tunnel's configuration sends everything Direct, as
+  /// of the last [state]: unused when it does, chosen when the user chose
+  /// that, or null when some traffic goes to a server.
+  String? get serverUse;
   Future<PingResult> pingNode(
     String nodeId, {
     required String protocol,
@@ -542,6 +555,12 @@ final class NativeTunnelControl
   Future<SubscriptionSnapshot> renameNode(String nodeId, String name) async =>
       SubscriptionSnapshot.fromMap(
         await _mapResult('renameNode', {'nodeId': nodeId, 'name': name}),
+      );
+
+  @override
+  Future<SubscriptionSnapshot> hideSubscriptionMove(String id) async =>
+      SubscriptionSnapshot.fromMap(
+        await _mapResult('hideSubscriptionMove', {'id': id}),
       );
 
   @override
@@ -1249,6 +1268,16 @@ final class NativeTunnelControl
   }
 
   @override
+  Future<bool> serverRestDirect(String nodeId) async {
+    try {
+      final reply = await _mapResult('serverDefault', {'id': nodeId});
+      return reply['direct'] == true;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  @override
   Future<TunnelSettings> tunnelSettings() async =>
       TunnelSettings.fromMap(await _mapResult('tunnelSettings'));
 
@@ -1268,12 +1297,17 @@ final class NativeTunnelControl
   Future<String> state() async {
     final value = await _mapResult('state');
     _liveness = value['liveness'] as String?;
+    _serverUse = value['serverUse'] as String?;
     return value['state'] as String? ?? 'failed';
   }
 
   String? _liveness;
   @override
   String? get liveness => _liveness;
+
+  String? _serverUse;
+  @override
+  String? get serverUse => _serverUse;
 
   @override
   Future<PingResult> pingNode(
@@ -3202,6 +3236,7 @@ final class SubscriptionGroup {
     this.fetchOptions = const <String, String>{},
     this.hiddenNodes = const [],
     this.notices = const <String>[],
+    this.moved,
   });
 
   factory SubscriptionGroup.fromMap(Map<String, Object?> value) {
@@ -3237,6 +3272,16 @@ final class SubscriptionGroup {
           (id: item['id'] as String, name: item['name'] as String),
       ],
       notices: List<String>.from(value['notices'] as List? ?? const []),
+      moved: switch (value['moved']) {
+        {
+          'from': final String from,
+          'to': final String to,
+          'at': final num at,
+          'hidden': final bool hidden,
+        } =>
+          (from: from, to: to, at: at.toDouble(), hidden: hidden),
+        _ => null,
+      },
       nodes: nodes
           .map(
             (item) => SubscriptionNode.fromMap(
@@ -3266,6 +3311,11 @@ final class SubscriptionGroup {
   /// The provider's message lines of the last refresh, such as the traffic
   /// left; at most five, shown under the subscription's name.
   final List<String> notices;
+
+  /// The last time the provider moved the subscription to another host: from
+  /// which to which, when (Unix seconds), and whether the user hid Home's
+  /// notice of it.
+  final ({String from, String to, double at, bool hidden})? moved;
 }
 
 /// Parsed provider location metadata produced by `elarni-domain`'s `serverLocation`.

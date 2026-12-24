@@ -1025,6 +1025,9 @@ final class IOSAppModel {
   }
 
   func rename(_ group: ServerSubscription, name: String) throws { _ = try catalog().rename(id: group.id, name: name) }
+  func hideMove(_ group: ServerSubscription) throws { _ = try catalog().hideMove(id: group.id) }
+  /// Whether the server's own configuration sends Direct what none of its rules takes.
+  func serverRestDirect(_ nodeID: String) async -> Bool { await (try? catalog())?.serverRestDirect(nodeID: nodeID) ?? false }
   func delete(_ group: ServerSubscription, expectedRevision: UInt64? = nil, approvedImpact: Bool = false,
               resolution: PolicyDeleteResolution? = nil) async throws {
     let store = try catalog()
@@ -1919,13 +1922,14 @@ final class IOSAppModel {
       _ = try compile(try store.outbound(nodeID: nodeID), routes: try store.routing.previewRoutes(subscriptionID: source),
                       preference: preference, port: effectiveSettings.socksPort, settings: effectiveSettings)
     }
+    let choices = try store.choices(nodeID: nodeID)
     let plan = TunnelPlan(schemaVersion: policy == nil ? TunnelPlan.schemaVersion : TunnelPlan.policySchemaVersion, secretRef: ref, socksPort: UInt16(effectiveSettings.socksPort), mtu: 1500,
       dnsServers: TunnelSettingsFactory.dnsServers(includedRoutes: effectiveSettings.includedRoutes, excludedRoutes: effectiveSettings.effectiveExcludedRoutes), controlledRoutes: [], staticHosts: [:],
       outboundFormat: format, fallbackAction: .proxy,
       routingRevision: policy?.routes.name ?? routes?.name, routingDigest: policy?.routes.digest ?? routes?.digest,
       assetRevision: routes?.assetRevision,
       backend: .nativeTun2Proxy, settings: try effectiveSettings.runtime(nodePreference: preference),
-      failover: policy?.failover ?? failover, policy: policy?.routing)
+      failover: policy?.failover ?? failover, policy: policy?.routing, choices: TunnelChoices(routing: choices.routing, groups: choices.groups))
     try plan.validate()
     let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
     let data = try encoder.encode(plan)

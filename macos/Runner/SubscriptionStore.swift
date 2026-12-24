@@ -938,6 +938,12 @@ final class SubscriptionStore {
           providerHideURL: metadata.hideURL == true, previousHideURL: old.metadata?.hideURL == true,
           previousFormatLinks: stored.urls, feedFormatLinks: fetched.formatLinks, migratedURL: imported.newSourceURL))
       replacement.record.preferredFormat = imported.newSourceURL == nil ? requestedFormat : "source"
+      if let migrated = imported.newSourceURL, let left = try? validatedURL(stored.urls["refresh"] ?? sourceText),
+         let moved = try? RoutingDomainDecoder.request("subscriptionMove", payload: [
+           "from": left.absoluteString, "to": migrated,
+         ])["moved"] as? [String: String], let from = moved["from"], let to = moved["to"] {
+        replacement.record.moved = SubscriptionMove(from: from, to: to, at: now())
+      }
       replacement.record.isLocal = old.isLocal
       newRefs = replacement.newSecretRefs
       let succeededAt = now()
@@ -1196,6 +1202,8 @@ final class SubscriptionStore {
     let removed = previous != nil && !candidate.record.nodes.contains { $0.id == catalog.selectedNodeID }
     var record = candidate.record
     record.manualName = oldRecord.manualName
+    // The last move stays until the next one, hidden or not.
+    if record.moved == nil { record.moved = oldRecord.moved }
     // A restriction learned while this candidate waited (an account page) stays (D-9b).
     if oldRecord.metadata?.hideURL == true {
       if record.metadata == nil { record.metadata = ProviderMetadata() }
@@ -1407,6 +1415,15 @@ final class SubscriptionStore {
     return snapshot()
   }
 
+  /// Hides Home's notice of the subscription's move to another host; the record stays.
+  func hideMove(id: String) throws -> [String: Any] {
+    guard let index = catalog.subscriptions.firstIndex(where: { $0.id == id }) else { throw SubscriptionError.notFound }
+    let previous = catalog
+    catalog.subscriptions[index].moved?.hidden = true
+    do { try saveCatalog(affectsRefreshMerge: false) } catch { catalog = previous; throw error }
+    return snapshot()
+  }
+
   func delete(id: String, perAppTargets: [String: String] = [:],
               expectedRevision: UInt64? = nil, approvedImpact: Bool = false,
               policyResolution: [String: Any]? = nil,
@@ -1536,6 +1553,22 @@ final class SubscriptionStore {
     guard let node = catalog.subscriptions.lazy.flatMap(\.nodes).first(where: { $0.id == nodeID }),
           node.format != "telegram" else { throw SubscriptionError.notFound }
     return node.ipPreference
+  }
+
+  /// What of the server's routing the user chose, for its plan (TunnelChoices): its groups' options, and the routing
+  /// profile of its subscription when it is their own, which counts only while that profile runs.
+  func choices(nodeID: String) throws -> (routing: Bool, groups: [String: String]) {
+    let subscription = try subscriptionID(nodeID: nodeID)
+    let node = catalog.subscriptions.lazy.flatMap(\.nodes).first { $0.id == nodeID }
+    return (try routing.isOwn(subscriptionID: subscription) && routing.runtimeRevision(subscriptionID: subscription) != nil,
+            node?.groupOverrides ?? [:])
+  }
+
+  /// Whether the server, a full Xray configuration, sends Direct what none of its rules takes; false when that cannot
+  /// be told.
+  func serverRestDirect(nodeID: String) async -> Bool {
+    guard let config = try? outbound(nodeID: nodeID), config["outbounds"] != nil else { return false }
+    return (try? await RoutingDomainDecoder.explain("serverDefault", payload: ["profile": config]))?["direct"] as? Bool == true
   }
 
   /// Whether the server's own outbound reaches it through XDNS resolvers (its stored `xdns`), with no Keychain read.
@@ -4118,6 +4151,7 @@ final class SubscriptionStore {
       "fetchOptions": record.fetchOptions ?? [:],
       "hiddenNodes": (record.hiddenNodes ?? []).map { ["id": $0.id, "name": $0.displayName] },
       "notices": record.notices ?? [],
+      "moved": record.moved?.channelMap ?? NSNull(),
       "nodes": record.nodes.map { node in
         let revision = scope.flatMap { try? nodeRevision(node, scope: $0) }
         let eligibility = lostSecrets.contains(node.outboundRef) ? "ineligible" : knownFacts(node)?.eligibility
@@ -5165,6 +5199,19 @@ private struct SubscriptionRecord: Codable {
   var notices: [String]? = nil
   /// The provider's reserve policy (docs/PROVIDERS.md) by server ID; each refresh replaces it.
   var reserve: ProviderReserve? = nil
+  /// The last time the provider moved the subscription to another host.
+  var moved: SubscriptionMove? = nil
+}
+
+/// A provider's move of a subscription's address: the two hosts alone, as the address carries the user's token.
+private struct SubscriptionMove: Codable {
+  let from: String
+  let to: String
+  let at: Date
+  /// Whether the user hid Home's notice of it.
+  var hidden = false
+
+  var channelMap: [String: Any] { ["from": from, "to": to, "at": at.timeIntervalSince1970, "hidden": hidden] }
 }
 
 /// A provider's reserve policy: its ordinary servers, the first being its automatic entry, and its metered reserve ones.

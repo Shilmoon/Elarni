@@ -2535,6 +2535,16 @@
         }
       }
     },
+    "Connected · server not used" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Подключено · сервер не используется"
+          }
+        }
+      }
+    },
     "CPU count" : {
       "localizations" : {
         "ru" : {
@@ -9186,6 +9196,16 @@
         }
       }
     },
+    "Server not used" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер не используется"
+          }
+        }
+      }
+    },
     "SOCKS port" : {
       "localizations" : {
         "ru" : {
@@ -9991,6 +10011,16 @@
         }
       }
     },
+    "Sites see your real address" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сайты видят ваш настоящий адрес"
+          }
+        }
+      }
+    },
     "Size reduction" : {
       "localizations" : {
         "ru" : {
@@ -10173,6 +10203,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Подписка"
+          }
+        }
+      }
+    },
+    "Subscription address changed" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Адрес подписки изменён"
           }
         }
       }

@@ -50,6 +50,12 @@ struct ServerSubscription: Identifiable {
   var hiddenNodes: [HiddenServer] { (raw["hiddenNodes"] as? [[String: Any]] ?? []).map { HiddenServer(id: $0["id"] as? String ?? "", name: $0["name"] as? String ?? String(localized: "Server")) } }
   /// The provider's message lines of the last refresh, such as the traffic left; shown as text, never as servers.
   var notices: [String] { raw["notices"] as? [String] ?? [] }
+  /// The last time the provider moved it to another host, and whether the user hid Home's notice of that.
+  var moved: (from: String, to: String, at: Date, hidden: Bool)? {
+    guard let move = raw["moved"] as? [String: Any], let from = move["from"] as? String, let to = move["to"] as? String,
+          let at = move["at"] as? Double else { return nil }
+    return (from, to, Date(timeIntervalSince1970: at), move["hidden"] as? Bool == true)
+  }
   var metadata: [String: Any] { raw["metadata"] as? [String: Any] ?? [:] }
   var actions: [String] { raw["actions"] as? [String] ?? [] }
   var lastRefresh: Date? { (raw["lastSuccessfulFetch"] as? Double).map(Date.init(timeIntervalSince1970:)) }

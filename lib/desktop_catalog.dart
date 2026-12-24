@@ -1749,6 +1749,7 @@ final class DesktopCatalog {
                 {'id': node['id'], 'name': node['manualName'] ?? node['name']},
             ],
             'notices': source['notices'] ?? const <Object?>[],
+            'moved': ?source['moved'],
             'nodes': [
               for (final node in catalogList(source['nodes']))
                 {
@@ -4000,6 +4001,7 @@ final class DesktopCatalog {
       if (migratedURL != null) ...{
         'url': migratedURL,
         'shareLink': migratedURL,
+        'moved': ?_moved(current['url'], migratedURL),
       },
       if (targetFormat == 'source' && imported['fallbackURL'] is String)
         'fallbackURL': imported['fallbackURL'],
@@ -4045,6 +4047,16 @@ final class DesktopCatalog {
       lastReconcileSummary = null;
     }
     return merged.selection['ended'] == true;
+  }
+
+  /// What a subscription keeps of the provider's move of its address to
+  /// another host: the two hosts, when, and whether the user hid the notice.
+  /// Null when the host is the same, which leaves an earlier record.
+  CatalogMap? _moved(Object? from, String to) {
+    final reply = domain('subscriptionMove', {'from': from, 'to': to});
+    if (reply['moved'] case final Map moved)
+      return {...catalogMap(moved), 'at': now, 'hidden': false};
+    return null;
   }
 
   /// Most recent policy reconciliation summary produced by [applyFeed].

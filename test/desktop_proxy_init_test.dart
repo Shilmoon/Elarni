@@ -156,6 +156,8 @@ final class _ReserveGroup {
   // sent with its start's reply.
   List<CatalogMap>? members;
   CatalogMap? verdict;
+  // What the compiler says of the server's use (null: nothing).
+  String? serverUse;
   final started = <CatalogMap>[], reloads = <CatalogMap>[];
   final restores = <CatalogMap>[], prepared = <CatalogMap>[];
   final stops = <CatalogMap>[];
@@ -385,11 +387,13 @@ final class _ReserveGroup {
                     {'ipPool': pool, 'poolSize': 65535},
                   ],
               }),
+              'serverUse': ?serverUse,
             };
           case 'compileTunnel':
             compiledFor = payload['nodeId'];
             return {
               'configUtf8': jsonEncode(compiled),
+              'serverUse': ?serverUse,
               'failover': {
                 'balancer': 'elarni-failover',
                 'members':
@@ -2102,6 +2106,23 @@ void main() {
       expect(group.committed['selectedNodeId'], 'node-a');
     },
   );
+
+  test('the state says whether the running tunnel uses a server', () async {
+    final group = _ReserveGroup()
+      ..mapping = {
+        'addresses': ['192.0.2.10'],
+      }
+      ..serverUse = 'unused';
+    await group.open();
+    expect(await group.proxy.request('state'), isNot(contains('serverUse')));
+    await group.proxy.request('connect');
+    expect((await group.proxy.request('state'))['serverUse'], 'unused');
+    await group.proxy.request('disconnect');
+    expect(await group.proxy.request('state'), isNot(contains('serverUse')));
+    group.serverUse = null;
+    await group.proxy.request('connect');
+    expect(await group.proxy.request('state'), isNot(contains('serverUse')));
+  });
 
   // The core's status of a provider group that found no member working.
   CatalogMap exhausted(int seq) => {

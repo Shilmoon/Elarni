@@ -32,6 +32,7 @@ struct LiveTunnelChecks {
     try await livePolicySwitchKeepsDirectAndG2Alive()
     try await policyFixedCheckpointAndBlockedPathQualification()
     try await xdnsResolvers()
+    try await serverUse()
     try await xdnsCheckBinding()
     try require(elarni_packet_abi_version() == ELARNI_PACKET_ABI_VERSION, "packet bridge ABI")
     let hosts = try invoke("profileHostMappings", ["configJSON": "{\"dns\":{\"hosts\":{\"domain:provider.test\":\"192.0.2.8\"}}}", "hosts": ["edge.provider.test"]]) as! [String: Any]
@@ -1008,6 +1009,35 @@ struct LiveTunnelChecks {
     let expected = ["ruled-first", "shared-1", "shared-2", "shared-3", "shared-4", "shared-5", "shared-6", "shared-7"]
     try require(kept == expected, "backup limit did not preserve configured order: got \(kept), expected \(expected)")
     print("PASS Apple 8-backup limit preserves configured order across ruled and shared backups")
+  }
+
+  // The extension compiles its plan with what the user chose, and keeps the answer whether a server is used.
+  static func serverUse() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    let direct: [String: Any] = ["tag": "direct", "protocol": "freedom"]
+    let server: [String: Any] = ["tag": "proxy", "protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 9]]]]
+    func use(_ outbounds: [[String: Any]], fallback: ControlledRoute.Action?, choices: TunnelChoices?) async throws -> String? {
+      let plan = TunnelPlan(schemaVersion: 1, secretRef: "server-use", socksPort: 18084, mtu: 1500,
+        dnsServers: ["198.18.0.1"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
+        fallbackAction: fallback, routingRevision: nil, routingDigest: nil, assetRevision: nil,
+        backend: .nativeTun2Proxy, settings: .defaults, choices: choices)
+      var endpoint = SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": outbounds]))
+      defer { endpoint.clear() }
+      return try await NativeXrayCore().prepare(plan: plan, endpoint: &endpoint, servers: [:], inboundCredentials: nil,
+                                                attempt: attempt).serverUse
+    }
+    let provider = TunnelChoices(routing: false, groups: [:]), user = TunnelChoices(routing: true, groups: [:])
+    for (outbounds, fallback, choices, expected) in [
+      ([server, direct], nil, provider, nil), ([direct, server], nil, provider, "unused"),
+      ([server, direct], .direct, provider, "unused"), ([server, direct], .direct, user, "chosen"),
+      // A plan saved before the choices were in it says nothing.
+      ([direct, server], nil, nil, nil),
+    ] as [([[String: Any]], ControlledRoute.Action?, TunnelChoices?, String?)] {
+      let answer = try await use(outbounds, fallback: fallback, choices: choices)
+      try require(answer == expected, "\(outbounds.map { $0["tag"] ?? "" }), fallback \(String(describing: fallback)), \(String(describing: choices)): \(answer ?? "none"), expected \(expected ?? "none")")
+    }
+    print("PASS the extension's own compile says when no traffic reaches a server, and whose choice that is")
   }
 
   // An XDNS server is reached through its resolvers, which the provider dials itself: they are literals that are

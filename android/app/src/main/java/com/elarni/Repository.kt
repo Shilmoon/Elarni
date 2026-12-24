@@ -118,11 +118,14 @@ data class AppState(
     val dnsTunnels: Set<String> = emptySet(),
     /** No check through the running core says anything of the selected server ([Engine.uncheckable]): none can verify that it works. */
     val uncheckable: Boolean = false,
+    /** The running tunnel uses no server, and not by the user's choice ([Engine.serverUnused]). */
+    val serverUnused: Boolean = false,
 ) {
-    /** What Home, the tile, the widget and the notification show: "noTraffic" first, then "stalled", else [liveness]; nothing
+    /** What Home, the tile, the widget and the notification show: "serverUnused" first, whatever the checks say of a server no
+     *  app's traffic reaches; then "noTraffic", then "stalled", else [liveness]; nothing
      *  while no check can verify the server the core uses ([uncheckable]): the running core's checks, also one that ends late,
      *  say nothing of it. The checks' own evidence stays for the monitor and recovery. */
-    val trafficState get() = if (uncheckable) null else if (liveness != "noTraffic" && stalled) "stalled" else liveness
+    val trafficState get() = if (serverUnused) "serverUnused" else if (uncheckable) null else if (liveness != "noTraffic" && stalled) "stalled" else liveness
     /** An exhausted selector still holds the session. Toggles must stop it while the displayed verdict stays failed. */
     val controlConnection get() = if (retryingGroup) "connecting" else connection
     val currentServerName get() = Catalog(catalog).let { source ->
@@ -957,9 +960,10 @@ class Repository(private val app: ElarniApplication) {
             uncheckable: Boolean = false,
             activeNode: String? = null,
             retryingGroup: Boolean = false,
+            serverUnused: Boolean = false,
         ): String = listOf(
             loading, edits, approvalWarning, automationStatus, whitelist, connection, trafficState, privateDnsHost,
-            uncheckable, activeNode, retryingGroup,
+            uncheckable, activeNode, retryingGroup, serverUnused,
             policySequence, usingPreviousConfig, runningCatalogRevision, pendingCatalogRevision,
             installedPolicyRevision, isPolicySession, policySnapshotError,
         ).joinToString("\u0000")
@@ -1336,7 +1340,7 @@ class Repository(private val app: ElarniApplication) {
             snap.policyGroupsSnapshot?.optLong("policySequence", -1L) ?: -1L,
             snap.usingPreviousConfig, snap.runningCatalogRevision, snap.pendingCatalogRevision,
             snap.installedPolicyRevision, snap.isPolicySession, snap.policySnapshotError,
-            uncheckable = uncheckable, activeNode = snap.activeNode, retryingGroup = snap.retryingGroup)
+            uncheckable = uncheckable, activeNode = snap.activeNode, retryingGroup = snap.retryingGroup, serverUnused = engine.serverUnused)
         if (signature == published) return
         published = signature
         // The core reads its log level as it records, so the saved one applies without a reconnect.
@@ -1347,7 +1351,7 @@ class Repository(private val app: ElarniApplication) {
         val dnsTunnels = if (!changed) mutable.value.dnsTunnels else engine.dnsTunnels.of(catalog)
         mutable.update { it.copy(catalog = copy, loading = loading, privateDnsHost = engine.privateDnsHost,
             approval = approval?.warning?.copy(), automationStatus = automation.status, whitelistMode = automation.whitelist,
-            dnsTunnels = dnsTunnels, uncheckable = uncheckable) }
+            dnsTunnels = dnsTunnels, uncheckable = uncheckable, serverUnused = engine.serverUnused) }
         // Whatever changed what the state shows may have work for the monitor that its long wait would hold back.
         wake()
         app.refreshTile()
@@ -2354,6 +2358,7 @@ class Repository(private val app: ElarniApplication) {
                 } else source.put("manualName", name(requested)).put("name", name(requested))
             }
             "pinSource" -> candidate.source(id).put("pinned", args.getBoolean("value"))
+            "hideSubscriptionMove" -> candidate.hideMove(id)
             // A new random key changes this subscription's device ID only. The next background refresh sends it at once:
             // after a device reply the provider may take it.
             "resetDeviceID" -> candidate.source(id).also { if (!it.has("url")) throw AppFailure("invalid_input") }.put("deviceSalt", newId())

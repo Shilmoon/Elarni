@@ -44,6 +44,7 @@ use crate::profile::{
     outbound_dependency_paths, outbound_dns_view, own_hosts, own_rules, profile_endpoints,
     replace_hosts, server_profile, standing_outbound, uses_fake_dns,
 };
+use crate::server_use::uses_no_server;
 
 /// The key of the rule sets in a config, as libXray's rule_sets.go reads it.
 pub(crate) const RULE_SETS_KEY: &str = "elarniRuleSets";
@@ -64,6 +65,8 @@ pub(crate) const RULE_SETS_KEY: &str = "elarniRuleSets";
 /// - `dnsOutbound`: its DNS outbound is not the tunnel's with other settings;
 /// - `endpoint`: its rules lead to an address of their own that the tunnel would dial;
 /// - `budget`: the tunnel would grow past `RuntimeOptions::failover_budget` or device-class limits;
+/// - `direct`: one of the two tunnels sends everything Direct (server_use.rs), which the apps say
+///   when they start it;
 /// - `policy`: candidate cannot preserve the primary tunnel's declared policy groups/rules,
 ///   conflicts with a group member's effective configuration, or attempts to introduce an
 ///   undeclared policy group.
@@ -80,6 +83,7 @@ const BUDGET: FailoverBudget = FailoverBudget::common_ceiling();
 struct Own<'a> {
     first: String,
     prefix: String,
+    uses_no_server: bool,
     rules: OwnRules,
     preferred_ip: Option<PreferredIp>,
     policy_routing: Option<&'a PolicyRoutingRuntime>,
@@ -155,6 +159,7 @@ where
         );
     }
     let own = Own {
+        uses_no_server: uses_no_server(&tunnel.config, (&tunnel.prefix, true)),
         first: tunnel.first,
         prefix: tunnel.prefix,
         rules: tunnel.own_rules,
@@ -332,6 +337,9 @@ impl Combined {
         }
         if its.prefix != own.prefix {
             return Err("tags");
+        }
+        if uses_no_server(&its.config, (&its.prefix, true)) != own.uses_no_server {
+            return Err("direct");
         }
         if let Some(reason) = one_per_core(&self.config, &its.config) {
             return Err(reason);

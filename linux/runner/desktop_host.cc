@@ -109,7 +109,8 @@ const char* tray_state(const char* state) {
       {"reasserting", "восстановление связи"}, {"reconnecting", "переподключение"},
       {"invalid", "требуется настройка"}, {"failed", "ошибка подключения"},
       {"connected, no traffic", "подключено, нет трафика"},
-      {"connected, transfers cut off", "подключено, передача обрывается"}};
+      {"connected, transfers cut off", "подключено, передача обрывается"},
+      {"server not used", "сервер не используется"}};
   const auto found = russian.find(state);
   return russian_interface() && found != russian.end() ? found->second : state;
 }

@@ -3604,7 +3604,7 @@ fn parse_xray_port_u16(raw: &str) -> Option<u16> {
     raw.parse::<u16>().ok()
 }
 
-fn port_value_covers_all_ports(v: &Value, require_zero: bool) -> bool {
+pub(crate) fn port_value_covers_all_ports(v: &Value, require_zero: bool) -> bool {
     match v {
         Value::Null => true,
         Value::String(raw) => {

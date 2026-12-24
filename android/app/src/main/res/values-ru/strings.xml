@@ -1535,4 +1535,9 @@
     <string name="policy_check_dns_suppressed">Системный DNS подавлен для этого защищённого домена.</string>
     <string name="policy_connections_private_note">Хранится только на этом устройстве. Прошлые подключения сохраняют фактический выход и никогда не попадают в экспорт или диагностику.</string>
     <string name="waiting">Ждёт очереди…</string>
+    <string name="connected_server_not_used">Подключено · сервер не используется</string>
+    <string name="sites_see_your_real_address">Сайты видят ваш настоящий адрес</string>
+    <string name="server_not_used">Сервер не используется</string>
+    <string name="server_is_not_used">" · сервер не используется"</string>
+    <string name="subscription_address_changed">Адрес подписки изменён</string>
 </resources>

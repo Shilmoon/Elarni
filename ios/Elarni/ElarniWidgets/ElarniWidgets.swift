@@ -95,7 +95,7 @@ struct ConnectionStatusView: View {
   private var dot: Color {
     switch entry.state {
     case .connected: Palette.connected
-    case .connecting: Palette.warning
+    case .serverUnused, .connecting: Palette.warning
     case .disconnected, .unknown: Palette.secondary
     }
   }

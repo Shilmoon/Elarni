@@ -395,6 +395,16 @@
         }
       }
     },
+    "server not used" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "сервер не используется"
+          }
+        }
+      }
+    },
     "Show Elarni" : {
       "localizations" : {
         "ru" : {

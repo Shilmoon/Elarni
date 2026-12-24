@@ -520,7 +520,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           ConnectionWidgetStatus.publish(state: .connecting)
           self.alerts.failed(generation)
         } else if code == "switched" {
-          ConnectionWidgetStatus.publish(state: .connected)
+          ConnectionWidgetStatus.publish(state: self.runningWidgetState())
           self.alerts.connected(generation, now: ProcessInfo.processInfo.systemUptime)
         }
 #endif
@@ -614,6 +614,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         status["instance"] = "\(instanceID):\(lifecycleState.generation ?? 0):\(stops)"
         response["failover"] = status
       }
+      if case .running = lifecycleState, let use = core?.serverUse { response["serverUse"] = use }
       if let core, core.policyManifest != nil {
         response["hasRetryableOptionalEndpoints"] = core.hasRetryableOptionalEndpoints
         if case .running = lifecycleState, let policySnap = try? await xray.readPolicyGroups() {
@@ -661,7 +662,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 #if os(iOS)
     alerts.wake()
     if case .running = lifecycle.state {
-      Task { ConnectionWidgetStatus.heartbeat(state: ConnectionWidgetStatus.state([.connected], groupExhausted: await self.providerGroupExhausted())) }
+      Task { ConnectionWidgetStatus.heartbeat(state: self.runningWidgetState(groupExhausted: await self.providerGroupExhausted())) }
     }
 #endif
     DiagnosticLog.record("wake", ["asleep_s": asleep.map { $0.components.seconds } ?? -1])
@@ -791,7 +792,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       ConnectionWidgetStatus.publish(state: .connecting)
       alerts.failed(generation)
     } else if code == "switched" {
-      ConnectionWidgetStatus.publish(state: .connected)
+      ConnectionWidgetStatus.publish(state: runningWidgetState())
       alerts.connected(generation, now: ProcessInfo.processInfo.systemUptime)
     }
 #endif
@@ -970,7 +971,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       runtime.startupFinished(generation)
       updateEndpointRetry(generation: generation, plan: plan, prepared: prepared)
 #if os(iOS)
-      ConnectionWidgetStatus.publish(state: .connected)
+      ConnectionWidgetStatus.publish(state: runningWidgetState())
       alerts.reportStart(generation) { completionHandler(nil) }
 #else
       completionHandler(nil)
@@ -1555,13 +1556,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       if exhausted != groupExhausted, lifecycle.state == .running(generation) {
         groupExhausted = exhausted
         lastWidgetHeartbeat = now
-        ConnectionWidgetStatus.publish(state: ConnectionWidgetStatus.state([.connected], groupExhausted: exhausted), nowUptime: now)
+        ConnectionWidgetStatus.publish(state: runningWidgetState(groupExhausted: exhausted), nowUptime: now)
       }
       if now - lastWidgetHeartbeat >= ConnectionWidgetStatus.heartbeatInterval {
         lastWidgetHeartbeat = now
         switch lifecycle.state {
         case .running(generation):
-          ConnectionWidgetStatus.heartbeat(state: ConnectionWidgetStatus.state([.connected], groupExhausted: groupExhausted), nowUptime: now)
+          ConnectionWidgetStatus.heartbeat(state: runningWidgetState(groupExhausted: groupExhausted), nowUptime: now)
         case .protectedFailure(generation), .quarantinedFailClosed(generation):
           ConnectionWidgetStatus.heartbeat(state: .connecting, nowUptime: now)
         default:
@@ -1941,6 +1942,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     guard backendLock.withLock({ activeConfiguration?.1.failover?.reserve.isEmpty == false }) else { return false }
     return await xray.failover()?.exhausted == true
   }
+#if os(iOS)
+  /// What the widget shows of a tunnel that runs.
+  private func runningWidgetState(groupExhausted: Bool = false) -> ConnectionWidgetStatus.State {
+    ConnectionWidgetStatus.state([.connected], groupExhausted: groupExhausted,
+                                 serverUnused: backendLock.withLock { activeConfiguration?.1.serverUse == "unused" })
+  }
+#endif
 
   /// The app's plan for the server the core moved to by itself becomes the running plan, with
   /// nothing restarted: the core that runs is that plan's too (TunnelPlan.adopts). Refused unless

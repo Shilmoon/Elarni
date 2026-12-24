@@ -1443,4 +1443,9 @@
     <string name="policy_check_dns_suppressed">System DNS is suppressed for this protected domain.</string>
     <string name="policy_connections_private_note">Private to this device. Past connections keep the exit they actually used and are never included in shares or diagnostics.</string>
     <string name="waiting">Waiting…</string>
+    <string name="connected_server_not_used">Connected · server not used</string>
+    <string name="sites_see_your_real_address">Sites see your real address</string>
+    <string name="server_not_used">Server not used</string>
+    <string name="server_is_not_used">" · server not used"</string>
+    <string name="subscription_address_changed">Subscription address changed</string>
 </resources>

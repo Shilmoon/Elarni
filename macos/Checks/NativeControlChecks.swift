@@ -748,6 +748,7 @@ struct NativeControlChecks {
     await record("perAppTargetRestoreFallbackCheck") { try await perAppTargetRestoreFallbackCheck(defaults: defaults) }
     await record("perAppTargetRestoreHiddenCheck") { try await perAppTargetRestoreHiddenCheck(defaults: defaults) }
     await record("catalogBackupContractCheck") { try await catalogBackupContractCheck(defaults: defaults) }
+    await record("serverUseCheck") { try await serverUseCheck(defaults: defaults) }
     await record("perAppTargetRefreshCheck") { try await perAppTargetRefreshCheck(defaults: defaults) }
     await record("missingTargetSettingsCheck") { try await missingTargetSettingsCheck(defaults: defaults) }
     await record("replacedTargetSettingsCheck") { try await replacedTargetSettingsCheck(defaults: defaults) }
@@ -6272,6 +6273,87 @@ struct NativeControlChecks {
     print("PASS catalogBackup contract fixtures, schemaVersion==1 guard, hidden-ID shown-identity fallback, and Desktop/Android/Apple cross-writer compile & restore")
   }
 
+  // The window hears whether the running tunnel uses a server, and where a server's own configuration sends the rest;
+  // the plan tells the extension what of its routing the user chose.
+  static func serverUseCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-server-use-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try makeFixtureStore(in: directory)
+    func imported(_ text: String) async throws -> String {
+      let known = Set(nodes().map { $0["id"] as! String })
+      _ = try await store.refresh(id: try await store.registerProfiles(text), explicitImport: true)
+      guard let id = nodes().map({ $0["id"] as! String }).first(where: { !known.contains($0) }) else {
+        throw Failure(message: "server use fixture import")
+      }
+      return id
+    }
+    func nodes() -> [[String: Any]] {
+      (store.snapshot()["subscriptions"] as! [[String: Any]]).flatMap { $0["nodes"] as! [[String: Any]] }
+    }
+    let server = #"{"tag":"proxy","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}}"#
+    let free = #"{"tag":"direct","protocol":"freedom"}"#
+    let direct = try await imported(#"{"remarks":"Direct","outbounds":[\#(free),\#(server)]}"#)
+    let proxied = try await imported(#"{"remarks":"Proxied","outbounds":[\#(server),\#(free)]}"#)
+    try store.commitSelection(nodeID: direct)
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    defer { try? TunnelCommandCoordinator(defaults: defaults).persist(.disconnected) }
+    let manager = SwitchManager(plan: Data("{}".utf8)), session = manager.fixtureSession
+    session.providerState = "connected"
+    let (messenger, controller) = channel(defaults, store, manager)
+    defer { withExtendedLifetime(controller) {} }
+    _ = try controller.subscriptionStore()
+    for (id, expected) in [(direct, true), (proxied, false), ("missing", false)] {
+      guard try await messenger.call("serverDefault", arguments: ["id": id])["direct"] as? Bool == expected else {
+        throw Failure(message: "serverDefault of \(id == direct ? "Direct" : id == proxied ? "Proxied" : id) is not \(expected)")
+      }
+    }
+    for use in ["unused", "chosen", nil] {
+      session.serverUse = use
+      let reply = try await messenger.call("state")
+      guard reply["state"] as? String == "connected", reply["serverUse"] as? String == use else {
+        throw Failure(message: "the state does not say serverUse \(use ?? "none"): \(reply)")
+      }
+    }
+    func routing() throws -> Bool? {
+      let plan = try controller.makePlan(secretRef: store.outboundRef(nodeID: direct))
+      let choices = try JSONDecoder().decode(TunnelPlan.self, from: plan).choices
+      guard choices?.groups == [:] else { throw Failure(message: "the plan names group choices nobody made") }
+      return choices?.routing
+    }
+    let subscription = try store.subscriptionID(nodeID: direct)
+    guard try routing() == false else { throw Failure(message: "a plan without a routing profile calls its routing chosen") }
+    let profile = try store.routing.create(#"{"Name":"Mine","GlobalProxy":"false"}"#)
+    _ = try store.routing.assign(subscriptionID: subscription, profileID: profile)
+    guard try routing() == true else { throw Failure(message: "the plan does not say the user assigned the routing profile") }
+    _ = try store.routing.assign(subscriptionID: subscription, profileID: nil)
+    guard try routing() == false else { throw Failure(message: "choosing no profile was called a routing choice") }
+    // A refresh rewrites the provider's own profile, also one the user assigned by hand: when it turns Direct, that is
+    // not the user's choice until they edit it.
+    let owner = try store.subscriptionID(nodeID: proxied)
+    func use() throws -> String? {
+      let plan = try controller.makePlan(secretRef: store.outboundRef(nodeID: proxied))
+      guard let choices = try JSONDecoder().decode(TunnelPlan.self, from: plan).choices else { throw Failure(message: "the plan has no choices") }
+      var payload: [String: Any] = ["profile": try store.outbound(nodeID: proxied), "socksPort": 10890,
+        "choices": ["routing": choices.routing, "groups": choices.groups] as [String: Any]]
+      payload["routes"] = try store.routing.previewRoutes(subscriptionID: owner)
+      return try RoutingDomainDecoder.request("compileProfile", payload: payload)["serverUse"] as? String
+    }
+    func theirs(proxy: Bool) -> String { #"{"Name":"Theirs","GlobalProxy":"\#(proxy)"}"# }
+    try store.routing.importProvider(theirs(proxy: true), subscriptionID: owner)
+    guard let profiles = store.routing.snapshot()["profiles"] as? [[String: Any]],
+          let provided = profiles.first(where: { $0["providerSubscriptionId"] as? String == owner })?["id"] as? String else {
+      throw Failure(message: "the provider's profile is missing")
+    }
+    _ = try store.routing.assign(subscriptionID: owner, profileID: provided)
+    guard try use() == nil else { throw Failure(message: "a profile that uses the server was called Direct") }
+    try store.routing.importProvider(theirs(proxy: false), subscriptionID: owner)
+    guard try use() == "unused" else { throw Failure(message: "the provider's profile that turned Direct is not said: \(try use() ?? "none")") }
+    _ = try store.routing.update(id: provided, content: theirs(proxy: false))
+    guard try use() == "chosen" else { throw Failure(message: "the user's own edit is called the provider's: \(try use() ?? "none")") }
+    _ = try await messenger.call("hideSubscriptionMove", arguments: ["id": subscription])
+    print("PASS the window hears whether a server is used, and the plan carries the user's own choices")
+  }
+
   // While connected, an update that drops the server an app is routed through still publishes, as
   // on Windows, Linux and Android: the tunnel keeps its plan and that server's secret, the refresh says
   // why, and once nothing runs the next Connect names the rule.
@@ -10717,6 +10799,7 @@ final class SwitchSession: NETunnelProviderSession {
   // As NativeControlInfo.plist gives this check binary; nil models an extension from before the field.
   var extensionVersion: String? = "1.2.3+45"
   var perAppTargetUnresolved = false
+  var serverUse: String?
   // The provider's lifecycle in its state answer (ProviderLifecycleState.label); nil leaves it out.
   var providerState: String?
   var bridgeLost = false
@@ -10786,6 +10869,7 @@ final class SwitchSession: NETunnelProviderSession {
       state["bridgeLost"] = bridgeLost
       state["resourceRecoveryRequired"] = bridgeLost
       state["perAppTargetUnresolved"] = perAppTargetUnresolved
+      state["serverUse"] = serverUse
       if transferStalled { state["transferStalled"] = true }
       if transferPassed { state["transferPassed"] = true }
       state["failover"] = failover

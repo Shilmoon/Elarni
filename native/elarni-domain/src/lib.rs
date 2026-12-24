@@ -29,6 +29,7 @@ mod routing_explain;
 mod routing_export;
 mod rule_sets;
 mod server_location;
+mod server_use;
 mod settings;
 mod strict_json;
 mod subscription;
@@ -72,6 +73,9 @@ mod client_input_tests;
 
 #[cfg(test)]
 mod direct_sources_tests;
+
+#[cfg(test)]
+mod server_use_tests;
 
 #[cfg(test)]
 mod dns_legacy_tests;

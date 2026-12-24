@@ -534,6 +534,7 @@ extension _ProxyAutomation on DesktopProxy {
           primaryTag: _corePrimaryOutboundTag,
           neutralTag: _coreNeutralOutboundTag,
           repairSeed: null,
+          serverUse: started?.serverUse,
         );
         var applied = false;
         try {
@@ -941,6 +942,7 @@ extension _ProxyAutomation on DesktopProxy {
         primaryTag: ready.primaryTag,
         neutralTag: ready.neutralTag,
         repairSeed: ready.repairSeed,
+        serverUse: ready.serverUse,
       );
     } on Object {
       // An operation that began meanwhile goes first; the ask waits for it.

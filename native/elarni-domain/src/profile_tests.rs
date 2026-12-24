@@ -9594,7 +9594,7 @@ mod policy_fixed_server_tests {
         );
         routes.dns_servers = vec!["https://1.1.1.1/dns-query".into()];
         let direct_fallback_v1: RouteModel = serde_json::from_value(json!({
-            "rules": [],
+            "rules": [{"action": "proxy", "domains": ["domain:site.rec.test"], "ips": []}],
             "dnsServers": ["1.1.1.1"],
             "fallbackAction": "direct"
         }))
