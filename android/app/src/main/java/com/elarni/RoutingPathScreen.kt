@@ -599,6 +599,17 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     val foundApp = if (usePolicyExplain) foundPolicy?.app else foundLegacy?.app
     val markedLegacy = foundLegacy?.marked
     val fallback = if (overview == null || overview.proxyFallback) PathAction.Proxy else PathAction.Direct
+    // Whether the selected server's own rules, where they take what no step here does, send it Direct: a true answer under its key.
+    val fallbackTarget = policyOverview?.fallback
+    val serverTakesRest = if (usePolicyExplain) fallbackTarget is PolicyExplainTarget.Proxy && (serverRouting || fallbackTarget.defaultProxyKind == "providerProfile")
+        else serverRouting && fallback == PathAction.Proxy
+    val serverKey = node?.let { it.string("id") to it.string("configurationRevision") }
+    var directRest by remember { mutableStateOf<Any?>(null) }
+    LaunchedEffect(serverKey, serverTakesRest) {
+        if (nodeConfig != null && serverTakesRest && withContext(Dispatchers.Default) {
+                runCatching { Native.domain("serverDefault", obj("profile" to nodeConfig)).optBoolean("direct") }.getOrDefault(false) }) directRest = serverKey
+    }
+    val serverRestDirect = serverTakesRest && serverKey != null && directRest == serverKey
     val servers = remember(catalog) { serverNames(catalog.targetServerList) }
     fun targetLabel(target: String) = when {
         target == "direct" -> tr(R.string.direct); target == "block" -> tr(R.string.block); target == "routing" -> tr(R.string.follow_routing_rules)
@@ -773,14 +784,16 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
         }
         item(key = "other") {
             PathStep(4, tr(R.string.routing_step_other), "routing-step-other", stop = step == 4, dim = if (step != null) step != 4 else profileInactive, trailing = {
-                if (usePolicyExplain && policyOverview != null) {
+                if (serverRestDirect) {
+                    Outcome(PathAction.Direct)
+                } else if (usePolicyExplain && policyOverview != null) {
                     ExplainTargetTag(policyOverview.fallback)
                 } else if (serverRouting && fallback == PathAction.Proxy) {
                     PathTag(tr(R.string.routing_server_rules), MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurface)
                 } else {
                     Outcome(fallback)
                 }
-            })
+            }) { if (serverRestDirect) Subtle(tr(R.string.routing_server_rules)) }
         }
         item(key = "dns") {
             val custom = settings.optString("profileDNSMode") == "custom"

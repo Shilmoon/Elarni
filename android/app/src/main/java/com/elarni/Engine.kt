@@ -787,6 +787,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val failedTargets: List<EndpointRecoveryBackoff.Target>,
         val perAppTargetUnresolved: Boolean = false,
         val privateDns: String = "",
+        val serverUnused: Boolean = false,
     )
     internal val policy = PolicySessionController()
     val isPolicySession: Boolean get() = policy.policyManaged
@@ -867,6 +868,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     fun listedAppsChanged() = running && listedUids?.let { it != it.keys.associateWith(::uid) } == true
     /** The Private DNS provider the running tunnel's per-app rules let Android's resolver reach ([privateDnsRoute]). */
     private var routedPrivateDns = ""
+    /** The running tunnel sends every app's traffic Direct, and not by the user's choice ([Catalog.CompiledTunnel.serverUnused]). */
+    @Volatile var serverUnused = false; private set
     /** Whether another provider was set in Android, or none any more, since the running tunnel started. */
     fun privateDnsRouteChanged(settings: JSONObject) = running && privateDnsRoute(settings) { defaultLink(app) }?.let { it != routedPrivateDns } == true
     private val dnsPools = DnsPools()
@@ -1030,6 +1033,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val activeMemberKeys: Set<String>,
         val perAppTargetUnresolved: Boolean,
         val privateDns: String,
+        val serverUnused: Boolean,
         val xdns: Set<String>,
     )
     private fun endpointMemberKey(endpoint: JSONObject, compiled: Catalog.CompiledTunnel, fallbackTag: String): String {
@@ -1167,6 +1171,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             activeMemberKeys = activeMemberKeys,
             perAppTargetUnresolved = perAppClosed(endpoints, prepared, unavailable),
             privateDns = compiled.privateDnsHost,
+            serverUnused = compiled.serverUnused,
             xdns = xdnsServers(endpoints, standby, id),
         )
     }
@@ -1231,7 +1236,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             // installing the new VPN network and UID routes after reconfiguration.
             if (vpn) owner.awaitTunnelReady(valid)
             valid()
-            activeAssets = directory; running = true; sessionAuth = auth; fetchProxy = socksProxy(catalog); this.network = network; this.endpoints = prepared.endpoints; listedUids = uids; routedPrivateDns = prepared.privateDns; perAppTargetUnresolved = prepared.perAppTargetUnresolved
+            activeAssets = directory; running = true; sessionAuth = auth; fetchProxy = socksProxy(catalog); this.network = network; this.endpoints = prepared.endpoints; listedUids = uids; routedPrivateDns = prepared.privateDns; serverUnused = prepared.serverUnused; perAppTargetUnresolved = prepared.perAppTargetUnresolved
             providerSelector = prepared.core != null && catalog.providerGroup() != null
             coreNodes = prepared.core?.nodes; xdnsServers = prepared.xdns; coreRevisions = revisions
             coreStart = prepared.core?.let { core -> CoreStart(prepared.config, catalog.selected, backups,
@@ -1280,6 +1285,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         coreStart = updated.coreStart
         perAppTargetUnresolved = updated.perAppTargetUnresolved
         routedPrivateDns = prepared.privateDns
+        serverUnused = prepared.serverUnused
         activePrimaryOutboundTag = updated.activePrimaryOutboundTag
         recoveryContext = RecoveryContext(catalog.copy(), catalog.selected, sessionAuth?.copy(), backups, activeAssets)
         snap
@@ -1354,6 +1360,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                     failedTargets = prepared.failedTargets,
                     perAppTargetUnresolved = prepared.perAppTargetUnresolved,
                     privateDns = prepared.privateDns,
+                    serverUnused = prepared.serverUnused,
                 ).also { reloaded = it }
             },
             onRestartNeeded = { _, liveSelections ->
@@ -1388,6 +1395,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                     coreStart = updated.coreStart
                     perAppTargetUnresolved = updated.perAppTargetUnresolved
                     routedPrivateDns = rep.privateDns
+                    serverUnused = rep.serverUnused
                     activePrimaryOutboundTag = updated.activePrimaryOutboundTag
                 }
                 runningCatalog()?.let { recoveryContext = recoveryContext?.copy(catalog = it) }
@@ -1410,7 +1418,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         try { Native.call("stopXray") }
         finally {
             policy.onStopped()
-            running = false; activeAssets = ""; fetchProxy = null; sessionAuth = null; listedUids = null; endpoints = null; coreNodes = null; perAppTargetUnresolved = false; xdnsServers = emptySet(); coreRevisions = emptyMap()
+            running = false; activeAssets = ""; fetchProxy = null; sessionAuth = null; listedUids = null; endpoints = null; coreNodes = null; serverUnused = false; perAppTargetUnresolved = false; xdnsServers = emptySet(); coreRevisions = emptyMap()
             coreStart = null; activeNode = null
             providerSelector = false
             activePrimaryOutboundTag = null; recoveryContext = null

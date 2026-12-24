@@ -6,6 +6,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- Elarni says when a connection does not use the server: if the server's configuration sends all traffic directly and you did not
+  choose that, Home, the tray, the menu bar, the Android tile, notification and widget, and the iPhone widget say that the server is
+  not used. The Routing page shows that such a server sends everything else directly, also before you connect.
+- When a provider moves a subscription to another host, Home names both hosts until you hide the notice, and the subscription's details
+  keep the last move.
 - For contributors: no merge and no release waits for a Mac of GitHub any more while the owner's Mac is online. It has had too few of them since
   November 2026 and dropped about half of our jobs after 15 minutes. The macOS checks queue on the owner's Mac, and the newest server cores run
   on macOS in `supply-chain.yml`, daily and on every `main` commit.

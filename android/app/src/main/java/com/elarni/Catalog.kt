@@ -543,6 +543,8 @@ class Catalog(
         return true
     }
     private fun feedURL(source: JSONObject, format: String) = if (format == "source") source.getString("url") else source.mapObject("links").getString(format)
+    /** Hides Home's notice of the provider's last move of [id]. */
+    fun hideMove(id: String) { source(id).optJSONObject("moved")?.put("hidden", true) }
     /** The X-HWID the next refresh of this subscription sends, named by the same Go code. */
     fun deviceID(id: String): String {
         val source = source(id)
@@ -623,7 +625,12 @@ class Catalog(
         val providerLinks = provider.mapObject("links")
         listOf("support", "account", "banner").forEach { key -> providerLinks.string(key).takeIf(String::isNotEmpty)?.let { links.put(key, it) } }
         merged.formatLinks.forEach { (key, value) -> links.put(key, value) }
-        if (migrated.isNotEmpty()) source.put("url", migrated).put("shareLink", migrated)
+        if (migrated.isNotEmpty()) {
+            // Home names a move to another host until the user hides it; the details keep the last one.
+            domain("subscriptionMove", obj("from" to source.string("url"), "to" to migrated)).optJSONObject("moved")
+                ?.let { source.put("moved", it.put("at", now()).put("hidden", false)) }
+            source.put("url", migrated).put("shareLink", migrated)
+        }
         if (targetFormat == "source" && imported.string("fallbackURL").isNotEmpty()) source.put("fallbackURL", imported.getString("fallbackURL"))
         val fallbackHost = runCatching { URI(feed.getString("url")).host }.getOrNull()?.takeIf(String::isNotEmpty) ?: feed.getString("url")
         val title = provider.string("title").ifEmpty { null } ?: source.string("importedName", source.string("providerName", fallbackHost))
@@ -1040,6 +1047,8 @@ class Catalog(
         val slotMap: PolicyRouting.PolicySlotMap? = null,
         /** The Private DNS provider its per-app rules let Android's resolver reach ([privateDnsRoute]). */
         val privateDnsHost: String = "",
+        /** No app's traffic reaches a server, and that is not the user's own choice. */
+        val serverUnused: Boolean = false,
     )
 
     fun compile(
@@ -1191,7 +1200,9 @@ class Catalog(
             node, routeFor(id), setting, context, setting.getBoolean("xrayTunEnabled"),
             inboundAuth, backups, requireManagedLists = true, revisionOverride = revisionOverride, allowPolicy = allowPolicy, link = link,
         )
-        request.put("profile", node.getJSONObject("config"))
+        // What the user chose themselves, for the compiler to tell from what the server's configuration does.
+        val choices = obj("routing" to (routeFor(id) != null && sourceFor(id).optBoolean("manualRouting")), "groups" to node.mapObject("groupOverrides"))
+        request.put("profile", node.getJSONObject("config")).put("choices", choices)
         val reply = domain("compileProfile", request)
         val manifest = if (policyActive) requirePolicyCompileManifest(reply) else null
         val config = tunnelConfig(reply)
@@ -1200,7 +1211,8 @@ class Catalog(
             enforceFinalAndroidBudget(config, configUtf8)
             manifest.put("configDigest", PolicyRouting.sha256Hex(configUtf8.toByteArray(Charsets.UTF_8)))
         }
-        return CompiledTunnel(config, configUtf8, reply.optJSONObject("failover"), manifest, slotMap, request.getJSONObject("runtime").optString("privateDnsHost"))
+        return CompiledTunnel(config, configUtf8, reply.optJSONObject("failover"), manifest, slotMap, request.getJSONObject("runtime").optString("privateDnsHost"),
+            serverUnused = reply.string("serverUse") == "unused")
     }
 
     /** [compile] for the tunnel of server [id] whose core may move to [backups], each given as the tunnel its own start would

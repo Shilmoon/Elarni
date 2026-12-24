@@ -3020,6 +3020,7 @@ class AndroidUIE2E {
             language("ru")
             ui.waitUntil(10_000) { shows("Главная") }
             assertEquals("Отключено", statusLabel("disconnected", null))
+            assertEquals("Сервер не используется", statusLabel("connected", "serverUnused"))
             ui.onNode(hasText("Настройки") and hasClickAction()).performClick()
             ui.onNodeWithText("Общие").assertExists()
         } finally {

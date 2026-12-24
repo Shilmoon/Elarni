@@ -528,7 +528,7 @@ class ElarniVpnService : VpnService() {
     private fun notification(state: String): Notification {
         val vpn = app.repository.state.value.catalog.mapObject("settings").optBoolean("xrayTunEnabled", true)
         val passes = when (app.repository.state.value.trafficState) {
-            "noTraffic" -> tr(R.string.server_passes_no_traffic); "stalled" -> tr(R.string.server_cuts_transfers_off); else -> "" }
+            "serverUnused" -> tr(R.string.server_is_not_used); "noTraffic" -> tr(R.string.server_passes_no_traffic); "stalled" -> tr(R.string.server_cuts_transfers_off); else -> "" }
         val text = when (state) { "connected" -> (if (vpn) tr(R.string.vpn_connected) else tr(R.string.local_proxy_running)) + passes; "paused" -> tr(R.string.paused_while_screen_is_off); "failed" -> tr(R.string.connection_failed_open_to_review); "disconnecting" -> tr(R.string.disconnecting_2); "disconnected" -> tr(R.string.disconnected); else -> tr(R.string.connecting_2) }
         val publicNotification = Notification.Builder(this, ElarniApplication.CONNECTION_CHANNEL)
             .setSmallIcon(R.drawable.ic_elarni).setContentTitle("Elarni").setContentText(text)

@@ -270,7 +270,7 @@ internal suspend fun handleDeferredWidgetToggle(
 internal fun resolveControlAction(action: String, connection: String): String =
     if (action != ACTION_TOGGLE) action else if (connection in active) ACTION_DISCONNECT else ACTION_CONNECT
 fun statusLabel(connection: String, liveness: String?) = when (connection) {
-    "connected" -> when (liveness) { "noTraffic" -> tr(R.string.no_traffic); "stalled" -> tr(R.string.transfers_cut_off); else -> tr(R.string.connected) }
+    "connected" -> when (liveness) { "serverUnused" -> tr(R.string.server_not_used); "noTraffic" -> tr(R.string.no_traffic); "stalled" -> tr(R.string.transfers_cut_off); else -> tr(R.string.connected) }
     "connecting" -> tr(R.string.connecting_2); "paused" -> tr(R.string.paused)
     "disconnecting" -> tr(R.string.disconnecting_2); "failed" -> tr(R.string.failed); else -> tr(R.string.disconnected)
 }

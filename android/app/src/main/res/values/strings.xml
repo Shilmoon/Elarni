@@ -1442,4 +1442,11 @@
     <string name="policy_check_dns_preliminary">Preliminary protected DNS lookup via %1$s.</string>
     <string name="policy_check_dns_suppressed">System DNS is suppressed for this protected domain.</string>
     <string name="policy_connections_private_note">Private to this device. Past connections keep the exit they actually used and are never included in shares or diagnostics.</string>
+    <string name="connected_server_not_used">Connected · server not used</string>
+    <string name="this_server_s_configuration_sends_all_traffic_directly">This server’s configuration sends all traffic directly. Sites see your real address; choose another server.</string>
+    <string name="server_not_used">Server not used</string>
+    <string name="server_is_not_used">" · server not used"</string>
+    <string name="subscription_address_changed">Subscription address changed</string>
+    <string name="subscription_moved_notice">The provider moved “%1$s” from %2$s to %3$s. If you did not expect this, ask the provider.</string>
+    <string name="subscription_moved_record">%1$s: %2$s → %3$s. Set by the provider.</string>
 </resources>

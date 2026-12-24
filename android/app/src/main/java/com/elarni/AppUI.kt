@@ -811,6 +811,11 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                 tr(R.string.private_dns_open_settings) to { activity.networkSettings() },
                 tr(R.string.hide_2) to { hiddenPrivateDns = hiddenPrivateDns + host; prefs.edit().putStringSet("hiddenPrivateDns", hiddenPrivateDns).apply() })
         }
+        subscriptionMoves(catalog).forEach { source ->
+            val moved = source.getJSONObject("moved")
+            HomeNotice(tr(R.string.subscription_address_changed), tr(R.string.subscription_moved_notice, source.string("name"), moved.string("from"), moved.string("to")),
+                tr(R.string.hide_2) to { activity.run("hideSubscriptionMove", obj("id" to source.string("id"))) })
+        }
         var loginNoticeHidden by remember { mutableStateOf(prefs.getBoolean("loginWarningDismissed", false)) }
         // With System VPN on, the proxy always needs a login; only local proxy mode can be open.
         if (!catalog.settings.optBoolean("xrayTunEnabled") && !catalog.settings.optBoolean("inboundAuthEnabled") && !loginNoticeHidden)
@@ -854,18 +859,21 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
         val noTraffic = state.connection == "connected" && state.trafficState == "noTraffic"
         // Small probes pass, but the server's network cuts longer transfers off.
         val stalled = state.connection == "connected" && state.trafficState == "stalled"
+        val serverUnused = state.connection == "connected" && state.trafficState == "serverUnused"
+        val warned = serverUnused || noTraffic || stalled
         val warning = Palette.warning.current
-        ConnectionArtwork(state.connection == "connected", state.connection == "failed", if (noTraffic || stalled) warning else null)
-        Text(when (state.connection) { "connected" -> if (noTraffic) tr(R.string.connected_no_traffic) else if (stalled) tr(R.string.connected_transfers_cut_off) else tr(R.string.connected); "connecting" -> tr(R.string.connecting); "paused" -> tr(R.string.paused); "failed" -> tr(R.string.connection_failed); "disconnecting" -> tr(R.string.disconnecting); else -> tr(R.string.disconnected) }, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
+        ConnectionArtwork(state.connection == "connected", state.connection == "failed", if (warned) warning else null)
+        Text(when (state.connection) { "connected" -> if (serverUnused) tr(R.string.connected_server_not_used) else if (noTraffic) tr(R.string.connected_no_traffic) else if (stalled) tr(R.string.connected_transfers_cut_off) else tr(R.string.connected); "connecting" -> tr(R.string.connecting); "paused" -> tr(R.string.paused); "failed" -> tr(R.string.connection_failed); "disconnecting" -> tr(R.string.disconnecting); else -> tr(R.string.disconnected) }, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
             // TalkBack hears each change; the artwork above stays decorative, as on iPhone and desktop.
-            color = if (noTraffic || stalled) warning else Color.Unspecified, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            color = if (warned) warning else Color.Unspecified, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        if (serverUnused) Text(tr(R.string.this_server_s_configuration_sends_all_traffic_directly), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         if (noTraffic) state.noTrafficSince?.let { since ->
             val time = android.text.format.DateFormat.getTimeFormat(LocalContext.current).format(java.util.Date(since))
             Text(tr(R.string.the_server_passed_no_traffic_at, time), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         }
         if (stalled) Text(tr(R.string.this_server_s_network_cuts_transfers_off), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         // No check names an XDNS server's outbound, so none says whether it carries traffic; the title is the VPN's own status.
-        if (connectionUncheckable(state.connection, state.uncheckable)) Text(tr(R.string.this_server_cannot_be_checked_so), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+        if (connectionUncheckable(state.connection, state.uncheckable) && !serverUnused) Text(tr(R.string.this_server_cannot_be_checked_so), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         // A provider group's core may use another of its servers than the selected entry: the name says which.
         val activeName = state.activeNode?.let { id -> catalog.nodes.firstOrNull { it.string("id") == id }?.string("name") }
         Text(selected?.string("name")?.let { name -> name + activeName?.let { tr(R.string.route_via, it) }.orEmpty() } ?: tr(R.string.no_server_selected), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, modifier = Modifier.heightIn(min = 48.dp).clickable(enabled = selected != null, onClick = scrollServers).wrapContentHeight(), color = if (selected != null) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1501,7 +1509,15 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                     below = if (code in providerFaults && support.isNotEmpty()) {{ TextButton({ activity.openURL(support) }) { Text(tr(R.string.contact_provider)) } }} else null)
             }
         }
-        val notices = listOf("announcement" to tr(R.string.notice), "directiveNotice" to tr(R.string.configuration_notice), "skippedServers" to tr(R.string.servers_not_added), "dnsNotice" to "DNS", "bannerText" to tr(R.string.message)).filter { metadata.string(it.first).isNotEmpty() }
+        fun notice(key: String, text: (String) -> String = { it }) = metadata.string(key).takeIf(String::isNotEmpty)?.let(text)
+        val moved = source.optJSONObject("moved")?.let {
+            val time = android.text.format.DateUtils.formatDateTime(activity, (it.optDouble("at") * 1000).toLong(), android.text.format.DateUtils.FORMAT_SHOW_DATE or
+                android.text.format.DateUtils.FORMAT_SHOW_TIME or android.text.format.DateUtils.FORMAT_ABBREV_MONTH or android.text.format.DateUtils.FORMAT_NO_YEAR)
+            tr(R.string.subscription_moved_record, time, it.string("from"), it.string("to"))
+        }
+        val notices = listOf(tr(R.string.notice) to notice("announcement"), tr(R.string.configuration_notice) to notice("directiveNotice") { tr(R.string.unsupported_provider_directives) },
+            tr(R.string.subscription_address_changed) to moved, tr(R.string.servers_not_added) to notice("skippedServers") { tr(R.string.servers_not_added_text, it, metadata.string("skippedKinds")) },
+            "DNS" to notice("dnsNotice") { tr(R.string.provider_dns_notice) }, tr(R.string.message) to notice("bannerText")).mapNotNull { (title, text) -> text?.let { title to it } }
         val facts = listOf("enabled" to tr(R.string.account_enabled), "online" to tr(R.string.online)).mapNotNull { (key, title) -> (account?.opt(key) as? Boolean)?.let { title to it } }
         val links = source.mapObject("links").let { links -> listOf("support" to tr(R.string.support), "account" to tr(R.string.account), "banner" to metadata.string("bannerButtonText", tr(R.string.open_provider_page))).filter { links.string(it.first).isNotEmpty() }.map { (key, title) -> title to links.getString(key) } }
         if (remote || notices.isNotEmpty() || facts.isNotEmpty()) SettingsGroup(tr(R.string.provider)) {
@@ -1510,7 +1526,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                 SettingsTile(tr(R.string.time), time)
                 SettingsTile(tr(R.string.data), data, below = if (fraction == null) null else {{ LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp).semantics { contentDescription = tr(R.string.data_remaining) }) }})
             }
-            notices.forEach { (key, title) -> SettingsTile(title, when (key) { "directiveNotice" -> tr(R.string.unsupported_provider_directives); "skippedServers" -> tr(R.string.servers_not_added_text, metadata.string(key), metadata.string("skippedKinds")); "dnsNotice" -> tr(R.string.provider_dns_notice); else -> metadata.string(key) }) }
+            notices.forEach { (title, text) -> SettingsTile(title, text) }
             facts.forEach { (title, value) -> SettingsTile(title, if (value) tr(R.string.yes) else tr(R.string.no)) }
             if (metadata.has("routingEnabled") && !metadata.optBoolean("routingEnabled")) SettingsTile(tr(R.string.provider_routing_is_disabled))
         }
@@ -2111,6 +2127,8 @@ internal fun exitFailureRes(exit: JSONObject) = if (pingUncheckable(exit)) R.str
 /** Whether Home says the selected server cannot be checked: the VPN is connected, and no check through its core says anything
  *  of that server ([AppState.uncheckable]), so none says whether it carries traffic. */
 internal fun connectionUncheckable(connection: String, uncheckable: Boolean) = connection == "connected" && uncheckable
+/** The subscriptions whose provider moved them to another host, which Home says until the user hides it. */
+internal fun subscriptionMoves(catalog: Catalog) = catalog.sources.filter { it.optJSONObject("moved")?.optBoolean("hidden") == false }
 /** What Select unreachable ticks: a current test that failed to reach the server. */
 fun pingUnreachable(node: JSONObject, result: JSONObject, time: Double): Boolean {
     if (!pingFresh(node, result, time) || result.string("status") == "success" && result.optLong("latencyMs", -1) >= 0) return false
