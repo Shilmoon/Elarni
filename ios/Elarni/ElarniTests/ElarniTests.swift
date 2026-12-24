@@ -1040,6 +1040,8 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(vpn.serverUnused)
     XCTAssertEqual(vpn.stateLabel, "Connected · server not used")
     XCTAssertEqual(vpn.widgetState, .serverUnused)
+    // The reply reaches the widget itself, without another event.
+    XCTAssertEqual(ConnectionWidgetStatus.currentState, .serverUnused)
     tunnel.session.liveness = "ok"
     for use in ["chosen", nil] {
       tunnel.session.serverUse = use
@@ -1047,6 +1049,7 @@ final class ElarniTests: XCTestCase {
       XCTAssertFalse(vpn.serverUnused)
       XCTAssertEqual(vpn.stateLabel, "Connected")
       XCTAssertEqual(vpn.widgetState, .connected)
+      XCTAssertEqual(ConnectionWidgetStatus.currentState, .connected)
     }
     tunnel.session.serverUse = "unused"
     tunnel.session.failover = ["reserveGroup": true, "exhausted": true]

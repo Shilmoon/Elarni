@@ -394,10 +394,10 @@ final class IOSVPNController {
     }
     guard request > stateReceived, connected else { return }
     stateReceived = request
-    let wasExhausted = groupExhausted
+    let wasWidget = widgetState
     provider = reply
     noTrafficSince = noTraffic ? noTrafficSince ?? Date() : nil
-    if groupExhausted != wasExhausted { updateStatus() }
+    if widgetState != wasWidget { updateStatus() }
     onProviderRefreshed?()
   }
 
