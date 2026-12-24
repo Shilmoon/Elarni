@@ -24,7 +24,8 @@ A kill switch that was on before the levels existed is Strict.
 Standard keeps the tunnel's routes in place. It does not promise that nothing ever leaves:
 
 - **Traffic outside the tunnel's routes**: your excluded routes, apps that bind to a network
-  interface, and, with Enforce tunnel routes on, the VPN server's own address.
+  interface, and, with Enforce tunnel routes on, the addresses of the VPN servers in use, backup
+  servers included.
 - **A reconnect you start yourself**: switching servers, changing settings, Reconnect.
 - **A tunnel that is not up**: before the first start, after a failed start, between the tunnel's
   process dying and the system starting it again, and with Disconnect on sleep on.
