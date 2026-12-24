@@ -6207,8 +6207,10 @@ fn has_compiled_per_app_proxy_only_direct_gate<'a>(
                 .is_some_and(|rt| rt.starts_with("elarni-per-app-listed-"))
                 && rule_matches_inbound(rule, Some(tun_tag))
                 && rule.get("process").is_some_and(|p| {
-                    // The compiler's own rule for traffic of no known program is no listed app.
-                    !value_is_empty_condition(p) && *p != json!(["-1"])
+                    // The rule the compiler adds for traffic of no known program is no listed
+                    // app. It has no target of its own; one the user listed may have.
+                    !value_is_empty_condition(p)
+                        && (*p != json!(["-1"]) || rule["outboundTag"].as_str() != Some(reentry))
                 })
         })
         .peekable();

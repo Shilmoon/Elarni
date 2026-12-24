@@ -15789,9 +15789,9 @@ fn balancers_that_expand_past_a_reply_are_refused_early() {
 #[test]
 fn only_listed_needs_the_server_its_apps_follow_the_rules_to() {
     use std::collections::{BTreeMap, BTreeSet};
-    let started = |targets: Value, routes: Option<&RouteModel>, up: bool| {
+    let start = |processes: Value, targets: Value, routes: Option<&RouteModel>, up: bool| {
         let runtime: RuntimeOptions = serde_json::from_value(json!({
-            "perAppMode": "proxyOnly", "perAppProcesses": ["telegram", "game"], "perAppTargets": targets}))
+            "perAppMode": "proxyOnly", "perAppProcesses": processes, "perAppTargets": targets}))
         .unwrap();
         let compiled = compile_profile(
             json!({"outbounds": [node("proxy", "edge.example.com"),
@@ -15814,6 +15814,7 @@ fn only_listed_needs_the_server_its_apps_follow_the_rules_to() {
         )
         .is_ok()
     };
+    let started = |targets, routes, up| start(json!(["telegram", "game"]), targets, routes, up);
     let one = json!([{"process": "game", "target": "direct"}]);
     let all = json!([{"process": "game", "target": "direct"}, {"process": "telegram", "target": "block"}]);
     for targets in [json!([]), one] {
@@ -15826,4 +15827,10 @@ fn only_listed_needs_the_server_its_apps_follow_the_rules_to() {
         "rules": [], "dnsServers": ["1.1.1.1"], "fallbackAction": "direct"}))
     .unwrap();
     assert!(started(json!([]), Some(&direct), false));
+    // Unidentified traffic, listed by the user, counts as an app.
+    for target in ["direct", "block"] {
+        let own = json!([{"process": "-1", "target": target}]);
+        assert!(start(json!(["-1"]), own, None, false), "{target}");
+    }
+    assert!(!start(json!(["-1"]), json!([]), None, false));
 }
