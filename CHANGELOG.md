@@ -24,8 +24,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - For contributors: the checks are faster. A pull request runs only the checks its files can affect, and `main` does not repeat
   those that passed on the same files in the pull request. The script tests run in several processes (`scripts/check-tests scripts`,
   under a minute instead of four), and `scripts/check-tests swift` builds the native libraries once and runs its four suites side by
-  side (76 s instead of 285 s on an M-series Mac). A Rust test that failed runs once more, alone, and is reported as `FLAKY` when it
-  then passes, as in Go. The iPhone UI tests run in six even classes, on three simulator clones when the Mac has 10 GB of memory
+  side (76 s instead of 285 s on an M-series Mac). The Flutter tests run one file per CPU, the slowest first (84 s instead of 148 s
+  on 16 CPUs). A Rust or Flutter test that failed runs once more, alone, and is reported as `FLAKY` when it then passes, as in Go. The iPhone UI tests run in six even classes, on three simulator clones when the Mac has 10 GB of memory
   available (10 minutes instead of 14). `scripts/check-android` starts an emulator's tests as soon as it is ready, lets emulators of
   the same name share the suites from a queue, and names the slowest tests (12 minutes instead of 18 for three API 30 emulators on
   the Linux server). `scripts/native-build` waits for a build already running instead of failing.
