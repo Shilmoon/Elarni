@@ -16,8 +16,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   other modes. The VPN used to show as connected while the listed apps had no server. It still starts when no listed app uses the server.
 - Mac: the help for the **Standard** kill switch no longer says that the VPN server's own address stays outside the tunnel: since
   0.8.0 other apps reach it through the tunnel, except with **Enforce tunnel routes**.
-- Windows: a ping or a connect no longer fails now and then because Elarni's core ended by itself while it started. On a busy computer that
-  happened to about one start in 2,000.
+- Windows: a ping or a connect no longer fails, very rarely and mostly on a busy computer, because Elarni's core ended by itself while it
+  started.
 
 ## 0.8.0 - 2026-12-24
 
