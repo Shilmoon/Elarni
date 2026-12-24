@@ -59,9 +59,8 @@ def crowded(runners, queue, limit, *labels):
     """Whether a pull request's job would find at least limit jobs waiting for the runners with any label given.
 
     It then goes to a GitHub-hosted runner: slower, but free at once, so it ends sooner. The limits come from the job
-    times of December 2026, in minutes, self-hosted against hosted: Linux checks 5-7, Linux release 3 against 20, macOS
-    release 2 against 13, Swift and iPhone 6 against 32, Windows 13 on the VM and 6 on the PC. An unknown queue (None)
-    moves nothing.
+    times of December 2026, in minutes, self-hosted against hosted: Linux checks 5-7, Linux release 3 against 20,
+    Windows 13 on the VM and 6 on the PC. An unknown queue (None) moves nothing.
     """
     if queue is None:
         return False
@@ -116,15 +115,11 @@ def plan(event, ref, jobs, runners, queue, external):
     if standing(runners, 'elarni-linux-native') == 'idle':
         linux = ['self-hosted', 'elarni-linux-native']
 
-    # On every event the three Apple parts go to the Mac's runner (label elarni-mac) while it is online, busy or not:
-    # they queue there behind its current job, which beats hosted macOS runners, where about half of the jobs are dropped
-    # after 15 minutes, and the iPhone part with its UI tests takes 45 to 55 minutes. An offline or unregistered Mac, or
-    # no runner list, sends all three to hosted runners. The parts run one after another on the Mac.
+    # On every event the three Apple parts go to the Mac's runner (label elarni-mac) while it is online, however long its
+    # queue, and run there one after another. That beats hosted macOS runners: about half of their jobs are dropped after
+    # 15 minutes, and the iPhone part with its UI tests takes 45 to 55 minutes. An offline or unregistered Mac, or no
+    # runner list, sends all three to hosted runners.
     on_mac = ('macos', 'macos-release', 'apple') if standing(runners, 'elarni-mac') in ('idle', 'busy') else ()
-    # GitHub runs five hosted macOS jobs at a time: with some already waiting there, the Mac's queue is shorter.
-    if not crowded(runners, queue, 2, 'macos-15', 'macos-26'):
-        limits = {'macos': 4, 'macos-release': 4, 'apple': 7}
-        on_mac = [job for job in on_mac if not crowded(runners, queue, limits[job], 'elarni-mac')]
     windows, desktop = windows_runners(event, runners, queue)
     matrix = []
     for row in CHECKS:

@@ -187,8 +187,8 @@ the release commit; flag any that is not before starting the build.
    the build number goes up by one (`<version>+<build>` names it). It writes `pubspec.yaml` and the
    copies in the Android build, the core and the iPhone project, and dates the changelog's Unreleased
    entries. CI fails when a copy differs (`scripts/bump-version --check`).
-2. Merge that commit and wait for its Development checks run to pass (CI runs the suites,
-   including `python scripts/check-server-cores` on Linux and Windows, on Linux, Windows and macOS).
+2. Merge that commit and wait for its Development checks run to pass. It runs the suites on Linux,
+   Windows and macOS, and `python scripts/check-server-cores` on Linux and Windows.
 
 The sections below are for packages built by hand; the release's own come from the release workflow.
 Build them with the pinned toolchains (`mise.toml`, `rust-toolchain.toml`) from a clean checkout,

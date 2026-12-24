@@ -361,8 +361,6 @@ class ChangedFilesRouting(WorkflowStep):
         linux, docker = ['self-hosted', 'elarni-linux'], ['self-hosted', 'elarni-linux-docker']
         limits = (('linux', 'elarni-linux', 4, linux, 'ubuntu-24.04'), ('linux', 'elarni-linux-docker', 4, linux, 'ubuntu-24.04'),
                   ('linux-release', 'elarni-linux', 4, docker, 'ubuntu-24.04'),
-                  ('macos', 'elarni-mac', 4, MAC, 'macos-15'), ('macos-release', 'elarni-mac', 4, MAC, 'macos-15'),
-                  ('apple', 'elarni-mac', 7, MAC, 'macos-26'),
                   ('windows', 'elarni-windows-pr', 2, POOL, 'windows-2022'),
                   ('windows-desktop', 'elarni-windows', 1, WINDOWS, 'windows-2022'))
         for job, label, limit, kept, hosted in limits:
@@ -393,12 +391,11 @@ class ChangedFilesRouting(WorkflowStep):
             with self.subTest(case):
                 self.assertEqual(self.where('windows-desktop', self.changes(runners=runners, queue=queue)), expected)
 
-    def test_a_queue_for_hosted_macs_keeps_the_apple_parts_on_the_mac(self):
-        waiting = [('queued', MAC)] * 9
-        for hosted, expected in ((1, 'macos-15'), (2, MAC)):
-            with self.subTest(hosted=hosted):
-                queue = {RUN - 1: waiting + [('queued', ['macos-15'])] * hosted}
-                self.assertEqual(self.where('macos-release', self.plan(runners=fleet(busy={'elarni-mac'}), queue=queue)), expected)
+    def test_a_long_queue_keeps_the_apple_parts_on_the_mac(self):
+        # A hosted Mac may never come.
+        for runners in (fleet(), fleet(busy={'elarni-mac'})):
+            routes = self.plan(runners=runners, queue=queued(9, *MAC)).routes
+            self.assertEqual([routes[job] for job in HOSTED_APPLE], [MAC] * 3)
 
     def test_otherwise_windows_keeps_the_vm(self):
         for case, runners in (('offline PC', fleet(pc='offline')),

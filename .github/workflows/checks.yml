@@ -304,8 +304,7 @@ jobs:
     # a pull request's also on the LAN PC's native runner; pull requests from forks, and ELARNI_HOSTED runs, use the
     # GitHub-hosted image, as in the linux job. Self-hosted runners keep their build outputs between jobs.
     # The changes job names each part's runner: the self-hosted Windows VM or the pool it shares with the PC, the
-    # Mac's runner for the Apple parts (while it is online; the macOS checks only while it is idle), or else the
-    # hosted image.
+    # Mac's runner for the Apple parts while it is online, or else the hosted image.
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:

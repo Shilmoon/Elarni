@@ -34,9 +34,9 @@ secret; without it, or when the list cannot be read, each job takes its fallback
 
 A pull request does not join a long queue. The `changes` job counts the jobs that wait for each self-hosted runner in
 the other unfinished runs, and sends a part to a GitHub-hosted runner when at least this many wait: 4 for the Linux
-checks, the Linux release, the macOS checks and the macOS release, 7 for the Swift and iPhone part, 2 for the Windows pool, 1 for the VM
-alone. The Apple parts stay on the Mac while 2 or more jobs wait for hosted macOS runners. `main` and manual runs keep
-their runners. The step's log lists the runners and, on a pull request, the queue it saw.
+checks and the Linux release, 2 for the Windows pool, 1 for the VM alone. The Apple parts always wait for the Mac while
+it is online, as a hosted one may never come. `main` and manual runs keep their runners. The step's log lists the
+runners and, on a pull request, the queue it saw.
 
 Pull requests from forks, and runs with the repository variable `ELARNI_HOSTED=true`, use only GitHub-hosted
 runners. A fork's run needs approval, and its own workflow file runs: check that it leaves `.github/` alone first.
