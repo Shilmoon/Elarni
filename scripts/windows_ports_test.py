@@ -19,12 +19,18 @@ class WindowsPorts(unittest.TestCase):
         dynamic = [range(49152, 65536), range(1024, 48000)]
         for _ in range(50):
             self.assertIn(windows_ports.lasting_port(dynamic), range(48000, 49152))
-        with self.assertRaises(RuntimeError):
-            windows_ports.lasting_port([range(1024, 65536)])
 
     def test_looks_further_when_an_own_dynamic_range_takes_the_usual_ports(self):
         for start in (32000, 10000):
             self.assertIn(windows_ports.lasting_port([range(start, 65536), range(49152, 65536)]), range(1024, start))
+
+    def test_takes_a_free_port_where_the_dynamic_range_leaves_none(self):
+        everything = [range(1024, 65535), range(49152, 65536)]
+        self.assertIn(windows_ports.lasting_port(everything), range(32000, 49152))
+        with socket.socket() as holder:
+            holder.bind(('127.0.0.1', 0))
+            with self.assertRaises(RuntimeError):
+                windows_ports.lasting_port(everything, [holder.getsockname()[1]])
 
     def test_skips_a_port_that_is_taken_for_tcp_or_udp(self):
         for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
