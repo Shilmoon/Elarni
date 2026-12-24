@@ -65,6 +65,7 @@ void main() {
       ),
       // Both ports are one row of Settings.
       (['httpPort', 'socksPort'], 'Setting reset: ${l10n.socksAndHttpPorts}'),
+      (['logLevel'], 'Setting reset: Log level'),
       (<String>[], 'Settings reset'),
       (['ofAnotherVersion'], 'Settings reset'),
     ]) {

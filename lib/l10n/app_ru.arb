@@ -5,6 +5,7 @@
   "saveEllipsis": "Сохранить…",
   "copy": "Копировать",
   "logLevel": "Уровень",
+  "logLevelSetting": "Уровень журнала",
   "logNotSaved": "Не удалось сохранить журнал.",
   "saved": "Сохранено",
   "copied": "Скопировано",

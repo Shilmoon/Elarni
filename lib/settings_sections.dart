@@ -68,6 +68,7 @@ SettingPlace? settingPlace(String name) {
     'sniffingEnabled' => row(.advanced, l10n.enableSniffing),
     'monitoringEnabled' => row(.advanced, l10n.showMonitoringOnMain),
     'recordDiagnostics' => row(.advanced, l10n.recordConnectionDiagnostics),
+    'logLevel' => row(.system, l10n.logLevelSetting),
     'perAppMode' => route(1, l10n.perAppRouting),
     'includedRoutes' => route(2, l10n.includedRoutes),
     'excludedRoutes' => route(2, l10n.excludedRoutes),

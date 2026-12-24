@@ -5,6 +5,7 @@
   "saveEllipsis": "Save…",
   "copy": "Copy",
   "logLevel": "Level",
+  "logLevelSetting": "Log level",
   "logNotSaved": "The log could not be saved.",
   "saved": "Saved",
   "copied": "Copied",
