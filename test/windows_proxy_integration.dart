@@ -648,6 +648,7 @@ void main() {
           SubscriptionQuestion(:final address) => address.text,
           ServersQuestion(:final addresses) => addresses.first.text,
           RoutingQuestion(:final name) => '$name',
+          RoutingOffQuestion() => 'off',
         });
         return linkAnswer;
       },
