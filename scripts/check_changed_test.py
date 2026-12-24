@@ -1,4 +1,5 @@
 """Exercise change-based check selection through git in a scratch repository."""
+import json
 import os
 from pathlib import Path
 import re
@@ -15,6 +16,8 @@ try:
     import fcntl
 except ImportError:  # Windows
     fcntl = None
+
+from script_loader import load_script
 
 SCRIPT = Path(__file__).with_name('check-changed').resolve()
 DESKTOP = sys.platform != 'darwin'
@@ -80,9 +83,17 @@ class CheckChangedSelection(unittest.TestCase):
             self.write(f'Vendor/{fork}/flow_controller_connection.go')
             self.assertEqual(self.selection()[0], sorted(['go', 'windows'] + LINT) if DESKTOP else ['go', 'ios', 'swift'])
 
-    def test_the_compose_server_contract_fixture_also_runs_flutter(self):
-        self.write('Vendor/libXray/share/testdata/compose_server_cases.json')
-        self.assertEqual(self.selection()[0], sorted(['flutter', 'go', 'windows'] + LINT) if DESKTOP else ['flutter', 'go', 'ios', 'swift'])
+    def test_the_core_fixtures_other_suites_read_run_them_too(self):
+        for path, others in (('Vendor/libXray/share/testdata/compose_server_cases.json', ['android', 'flutter']),
+                             ('Vendor/libXray/cmd/elarni-core/testdata/rpc_contract.json', ['flutter'])):
+            with self.subTest(path=path):
+                self.write(path)
+                self.assertEqual(self.selection()[0], sorted(['go', 'windows'] + others + LINT) if DESKTOP else sorted(['go', 'ios', 'swift'] + others))
+                (self.root / path).unlink()
+
+    def test_the_version_file_runs_the_core_and_packaging_tests_that_read_it(self):
+        self.write('pubspec.yaml')
+        self.assertEqual(self.selection()[0], sorted(['flutter', 'go', 'scripts', 'windows'] + LINT) if DESKTOP else ['flutter', 'go', 'scripts'])
 
     def test_documentation_only_runs_nothing(self):
         self.write('README.md', 'changed\n')
@@ -111,13 +122,28 @@ class CheckChangedSelection(unittest.TestCase):
         self.write('Vendor/tun2proxy/src/lib.rs')
         self.assertEqual(self.selection()[0], sorted(['rust', 'scripts'] + LINT) if DESKTOP else ['ios', 'rust', 'scripts', 'swift'])
 
-    def test_the_palette_source_runs_the_script_checks(self):
-        self.write('design/palette.json')
-        self.assertEqual(self.selection(), (['scripts'], ''))
+    def test_the_design_sources_and_the_list_of_vendored_changes_run_the_tests_that_read_them(self):
+        for path, expected in (('design/palette.json', ['scripts']), ('design/url_schemes.json', ['flutter', 'scripts']),
+                               ('third_party/modifications.json', ['scripts'])):
+            with self.subTest(path=path):
+                self.write(path)
+                self.assertEqual(self.selection(), (expected, ''))
+                (self.root / path).unlink()
+
+    def test_a_script_that_is_a_check_runs_it_and_the_script_tests(self):
+        for path, expected in (('scripts/check-tests', ['flutter', 'go', 'rust', 'scripts'] + (['swift'] if MAC else LINT)),
+                               ('scripts/check-windows', ['scripts', 'windows'] if DESKTOP else ['scripts']),
+                               ('scripts/check-live-tunnel', ['scripts', 'swift'] if MAC else ['scripts']),
+                               ('scripts/check-ios', ['ios', 'scripts'] if MAC else ['scripts'])):
+            with self.subTest(path=path):
+                self.write(path)
+                self.assertEqual(self.selection(), (sorted(expected), ''))
+                (self.root / path).unlink()
 
     def test_diagnostics_allowlists_and_generated_files_select_all_consuming_checks(self):
         cases = (
-            ('design/diagnostics_allowlists.json', ['flutter', 'scripts'], ['flutter', 'ios', 'scripts', 'swift']),
+            ('design/diagnostics_allowlists.json', sorted(['android', 'flutter', 'go', 'scripts'] + LINT),
+             ['android', 'flutter', 'go', 'ios', 'scripts', 'swift']),
             ('lib/diagnostics_allowlists.g.dart', ['flutter', 'scripts', 'windows'], ['flutter', 'ios', 'scripts', 'swift']),
             ('macos/Runner/DiagnosticsAllowlists.generated.swift', ['flutter', 'scripts'], ['flutter', 'ios', 'scripts', 'swift']),
             ('ios/Elarni/Elarni/Shared/DiagnosticsAllowlists.generated.swift', ['flutter', 'scripts'], ['flutter', 'ios', 'scripts', 'swift']),
@@ -239,6 +265,7 @@ class CheckChangedSelection(unittest.TestCase):
     def test_shared_go_and_rust_policy_and_input_fixtures_run_both_suites(self):
         for path in (
             'Vendor/libXray/share/testdata/client_input_cases.json',
+            'Vendor/libXray/share/testdata/compiled_routing.json',
             'Vendor/libXray/share/testdata/provider_policy_cases.json',
             'Vendor/libXray/share/testdata/xdns_cases.json',
             'Vendor/libXray/share/testdata/xdns_capacity_cases.json',
@@ -291,7 +318,7 @@ class CheckChangedSelection(unittest.TestCase):
     def test_shared_server_list_and_traffic_fixture_selects_flutter_swift_and_ios(self):
         self.write('test/fixtures/server_list_and_traffic.json', '{}\n')
         selected, notes = self.selection()
-        self.assertEqual(selected, ['flutter', 'ios', 'swift'] if MAC else ['flutter'])
+        self.assertEqual(selected, ['android', 'flutter', 'ios', 'swift'] if MAC else ['android', 'flutter'])
         self.assertEqual(notes, '')
 
     def test_apple_localization_edits_select_flutter_l10n_checks(self):
@@ -420,16 +447,27 @@ class CheckChangedSelection(unittest.TestCase):
 
     def test_unmapped_platform_code_is_reported_not_ignored(self):
         self.write('android/app/Main.kt')
-        self.write('.github/workflows/checks.yml')
-        selected, notes = self.selection()
-        self.assertEqual(selected, [])
-        self.assertIn('android/app/Main.kt', notes)
-        self.assertIn('.github/workflows/checks.yml', notes)
+        self.assertEqual(self.selection()[0], [])
+        self.assertIn('android/app/Main.kt', self.selection()[1])
         # Nothing ran, so a real run must not report a pass.
         result = subprocess.run([sys.executable, str(self.root / 'scripts/check-changed')], cwd=self.root,
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn('UNCHECKED', result.stdout)
+
+    def test_a_workflow_runs_the_script_tests_that_read_it_and_is_still_reported(self):
+        self.write('.github/workflows/checks.yml')
+        selected, notes = self.selection()
+        self.assertEqual(selected, ['scripts'])
+        self.assertIn('.github/workflows/checks.yml', notes)
+
+    def test_only_runs_the_named_checks_whatever_changed(self):
+        self.write('lib/app.dart', 'changed\n')
+        self.assertEqual(self.selection('--only', 'scripts,go'), (['go', 'scripts'], ''))
+        result = subprocess.run([sys.executable, str(self.root / 'scripts/check-changed'), '--only', 'go,release'], cwd=self.root,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('no such check: release', result.stderr)
 
     def test_a_check_that_passed_on_its_retry_prints_its_flaky_line(self):
         (self.root / 'scripts/check-tests').write_text("#!/bin/sh\necho 'FLAKY splithttp: failed, then passed when rerun'\n")
@@ -481,6 +519,22 @@ class CheckChangedSelection(unittest.TestCase):
             with self.subTest(last=last):
                 self.assertEqual(self.checks_ended_when_the_desktop_flow_started(str(8 << 30), last), (self.HEAVY, self.HEAVY))
 
+    @unittest.skipIf(sys.platform.startswith('linux'), 'Linux runs what fits side by side')
+    def test_a_windows_or_macos_machine_with_little_memory_runs_one_check_at_a_time(self):
+        (self.root / 'scripts/check-tests').write_text(
+            '#!/bin/sh\n[ ! -e running ] || touch overlapped\ntouch running\nsleep 0.3\nrm running\necho "$1" >> ran\n')
+        (self.root / 'memory.max').write_text(str(8 << 30))
+        for cap, overlapped in ((8 << 30, False), (17 << 30, True)):
+            with self.subTest(cap=cap):
+                (self.root / 'memory.max').write_text(str(cap))
+                result = subprocess.run([sys.executable, str(self.root / 'scripts/check-changed'), '--only', 'flutter,go,rust,scripts'],
+                                        cwd=self.root, capture_output=True, text=True, timeout=60,
+                                        env=dict(os.environ, ELARNI_MEMORY_MAX_FILE=str(self.root / 'memory.max')))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((self.root / 'overlapped').exists(), overlapped)
+                self.assertEqual(sorted((self.root / 'ran').read_text().split()), ['flutter', 'go', 'rust', 'scripts'])
+                (self.root / 'ran').unlink()
+
     @unittest.skipUnless(DESKTOP, 'the desktop flow is not a check on macOS')
     def test_with_room_or_no_cap_the_desktop_flow_runs_beside_the_other_checks(self):
         for cap in (str(17 << 30), 'max'):
@@ -527,15 +581,20 @@ class CheckChangedSelection(unittest.TestCase):
                 process.communicate()
 
 
-class CIJobSelection(unittest.TestCase):
-    """--ci-jobs: the jobs of the checks workflow that a pull request's changed paths need."""
-    ALL = 'linux windows macos macos-release apple'
+class CIChecks(unittest.TestCase):
+    """--ci-checks: what a pull request's changed paths need of each job of the checks workflow."""
+    # Everything a pull request can get: main adds the iPhone UI tests and the Flutter tests on macOS.
+    ALL = {'linux': 'flutter go lint race rust scripts windows', 'linux-release': 'release',
+           'windows': 'flutter go release rust scripts windows', 'macos': 'go rust scripts', 'macos-release': 'release',
+           'apple': 'ios swift', 'server-cores': 'linux windows'}
+    MAIN = {**ALL, 'macos': 'flutter go rust scripts', 'apple': 'ios ios-ui swift'}
+    SCRIPTS = {'linux': 'scripts'}
 
-    def jobs(self, *paths, everything=False):
-        result = subprocess.run([sys.executable, str(SCRIPT), '--ci-jobs', *(['--all'] if everything else [])],
+    def checks(self, *paths, everything=False, script=SCRIPT):
+        result = subprocess.run([sys.executable, str(script), '--ci-checks', *(['--all'] if everything else [])],
                                 input=''.join(path + '\n' for path in paths), capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        return result.stdout.strip()
+        return {job: ' '.join(checks) for job, checks in json.loads(result.stdout).items()}
 
     def test_it_runs_from_a_checkout_of_this_file_alone(self):
         # The workflow's first job checks out only scripts/check-changed and scripts/ci_plan.py to pick the others.
@@ -543,65 +602,83 @@ class CIJobSelection(unittest.TestCase):
             alone = Path(directory) / 'scripts/check-changed'
             alone.parent.mkdir()
             shutil.copy(SCRIPT, alone)
-            result = subprocess.run([sys.executable, str(alone), '--ci-jobs'], input='lib/app.dart\n',
-                                    capture_output=True, text=True, timeout=30)
-        self.assertEqual((result.returncode, result.stdout.strip()), (0, self.ALL), result.stderr)
+            self.assertEqual(self.checks('mise.toml', script=alone), self.ALL)
 
-    def test_code_shared_by_the_platforms_runs_every_job(self):
-        for path in ('lib/app.dart', 'test/app_test.dart', 'Vendor/Xray-core/proxy/tuic/client.go', 'native/elarni-domain/src/lib.rs',
-                     'native/elarni-domain/tests/fixtures/probe_schedule.json',
-                     'native/elarni-domain/tests/fixtures/protection_and_wifi.json',
-                     'native/elarni-domain/tests/fixtures/recovery_decisions.json',
-                     'native/elarni-domain/tests/fixtures/recovery_lifecycle.json',
-                     'native/shared/version_folder.h', 'native/elarni-domain/tests/fixtures/version_folder_cases.json',
-                     'native/elarni-domain/tests/fixtures/settings_plan.json',
-                     'native/elarni-domain/tests/fixtures/catalog_mutations.json',
-                     'native/elarni-domain/tests/fixtures/catalog_backup.json',
-                     'native/elarni-domain/tests/fixtures/dns_editor.json',
-                     'native/elarni-domain/tests/fixtures/routing_changes.json',
-                     'scripts/check-tests', '.github/workflows/checks.yml', 'pubspec.lock', 'include/elarni_ffi.h', 'mise.toml'):
-            self.assertEqual(self.jobs(path), self.ALL, path)
+    def test_shared_code_runs_the_checks_that_can_see_it_on_every_system(self):
+        releases = {'linux-release': 'release', 'macos-release': 'release'}
+        core = {'server-cores': 'linux windows', 'macos': 'go', 'apple': 'ios swift'}
+        for path, expected in (
+                ('lib/app.dart', {'linux': 'flutter scripts windows', 'windows': 'flutter release windows', **releases}),
+                ('Vendor/Xray-core/proxy/tuic/client.go',
+                 {'linux': 'go lint race scripts windows', 'windows': 'go release windows', **core, **releases}),
+                ('native/elarni-domain/src/lib.rs',
+                 {'linux': 'flutter lint rust scripts windows', 'windows': 'flutter release rust windows', 'macos': 'rust', 'apple': 'ios swift', **releases}),
+                ('native/shared/version_folder.h',
+                 {'linux': 'lint rust scripts windows', 'windows': 'release rust windows', 'macos': 'rust', 'apple': 'ios swift', **releases}),
+                # A test is in no app: no release builds.
+                ('test/app_test.dart', {'linux': 'flutter scripts', 'windows': 'flutter'}),
+                ('Vendor/libXray/share/links_test.go', {'linux': 'go lint race scripts windows', 'windows': 'go windows', **core}),
+                # The Android JVM tests, which read this one, are in the Linux release job.
+                ('test/fixtures/server_list_and_traffic.json',
+                 {'linux': 'flutter scripts', 'linux-release': 'release', 'windows': 'flutter', 'apple': 'ios swift'}),
+                ('design/palette.json', self.SCRIPTS), ('third_party/modifications.json', self.SCRIPTS)):
+            with self.subTest(path=path):
+                self.assertEqual(self.checks(path), expected)
 
-    def test_an_android_change_runs_only_the_linux_job_which_builds_android_and_reads_its_translations(self):
-        self.assertEqual(self.jobs('android/app/src/main/java/com/elarni/Platform.kt', 'android/app/src/main/res/values-ru/strings.xml'), 'linux')
+    def test_a_file_no_rule_knows_or_that_every_part_uses_runs_everything(self):
+        for path in ('.github/workflows/checks.yml', '.github/dependabot.yml', 'include/elarni_ffi.h', 'mise.toml', 'assets/logo.png',
+                     '.gitattributes', 'test/linux_desktop_host_test.cc', 'scripts/check-changed', 'scripts/check-tests', 'scripts/release_support.py',
+                     # The workflow passes "many" when GitHub lists more files than it returns, and an empty line for no files.
+                     'many', ''):
+            with self.subTest(path=path):
+                self.assertEqual(self.checks(path), self.ALL)
 
-    def test_an_iphone_change_runs_the_iphone_build_and_the_mac_checks_that_read_its_translations(self):
-        self.assertEqual(self.jobs('ios/Elarni/Elarni/Localizable.xcstrings'), 'macos apple')
+    def test_a_platform_change_runs_its_own_jobs_and_the_linux_tests_that_read_every_folder(self):
+        shared = {'linux': 'flutter scripts'}
+        for path, expected in (
+                ('android/app/src/main/java/com/elarni/Platform.kt', {'linux-release': 'release'}),
+                ('ios/Elarni/Elarni/Localizable.xcstrings', {'macos': 'scripts', 'apple': 'ios'}),
+                ('macos/Runner/AppDelegate.swift', {'macos': 'scripts', 'macos-release': 'release', 'apple': 'ios swift'}),
+                ('windows/runner/main.cpp', {'windows': 'flutter release scripts', 'linux-release': 'release'}),
+                ('linux/runner/my_application.cc', {'linux-release': 'release'})):
+            with self.subTest(path=path):
+                self.assertEqual(self.checks(path), {**shared, **expected})
 
-    def test_a_mac_change_runs_the_three_mac_jobs(self):
-        self.assertEqual(self.jobs('macos/Runner/AppDelegate.swift'), 'macos macos-release apple')
-
-    def test_a_windows_runner_change_runs_windows_and_the_linux_build_that_installs_its_license_files(self):
-        self.assertEqual(self.jobs('windows/runner/main.cpp'), 'linux windows')
-        self.assertEqual(self.jobs('windows/GOZXING_LICENSE.txt'), 'linux windows macos-release')
-        self.assertEqual(self.jobs('windows/XERRORS_LICENSE.txt'), 'linux windows macos-release')
-
-    def test_a_linux_runner_change_runs_only_linux(self):
-        self.assertEqual(self.jobs('linux/runner/my_application.cc'), 'linux')
-        self.assertEqual(self.jobs('linux/README.md'), 'linux')
-        self.assertEqual(self.jobs('linux/HEADLESS.md'), 'linux')
-        self.assertEqual(self.jobs('docs/HEADLESS.md'), 'linux')
-
-    def test_platform_changes_add_up_and_one_shared_file_runs_every_job(self):
-        self.assertEqual(self.jobs('android/app/build.gradle.kts', 'ios/Elarni/Elarni/Info.plist'), 'linux macos apple')
-        self.assertEqual(self.jobs('android/app/build.gradle.kts', 'lib/app.dart'), self.ALL)
-
-    def test_packaged_root_notices_run_their_consuming_platform_jobs(self):
+    def test_packaged_notices_and_documents_run_the_builds_that_carry_them(self):
+        for path in ('windows/GOZXING_LICENSE.txt', 'windows/XERRORS_LICENSE.txt'):
+            self.assertEqual(self.checks(path), {**self.SCRIPTS, 'linux-release': 'release', 'windows': 'release', 'macos-release': 'release'}, path)
+        for path in ('linux/README.md', 'linux/HEADLESS.md', 'docs/HEADLESS.md'):
+            self.assertEqual(self.checks(path), {**self.SCRIPTS, 'linux-release': 'release'}, path)
         for path in ('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES'):
-            self.assertEqual(self.jobs(path), 'linux windows macos-release apple', path)
-            self.assertEqual(self.jobs(path, everything=True), self.ALL, path)
+            self.assertEqual(self.checks(path), {**self.SCRIPTS, 'linux-release': 'release', 'windows': 'release',
+                                                 'macos-release': 'release', 'apple': 'ios'}, path)
 
-    def test_documentation_runs_no_job_and_does_not_widen_a_platform_change(self):
-        self.assertEqual(self.jobs('README.md', 'docs/TESTING.md', 'docs/images/main.png'), '')
-        self.assertEqual(self.jobs('CHANGELOG.md', 'android/README.md', 'android/app/build.gradle.kts'), 'linux')
+    def test_a_script_runs_the_part_that_uses_it(self):
+        for path, expected in (
+                ('scripts/check_changed_test.py', {'windows': 'scripts', 'macos': 'scripts'}),
+                ('scripts/check-android', {'linux-release': 'release'}), ('scripts/check-live-tunnel', {'apple': 'swift'}),
+                ('scripts/check-ios', {'apple': 'ios'}), ('scripts/check-server-cores', {'server-cores': 'linux windows'}),
+                ('scripts/check-windows', {'linux': 'scripts windows', 'windows': 'windows'}), ('scripts/check-linux-vpn', {}),
+                ('.github/workflows/release.yml', {})):
+            with self.subTest(path=path):
+                self.assertEqual(self.checks(path), {**self.SCRIPTS, **expected})
 
-    def test_a_file_list_that_was_cut_short_runs_every_job(self):
-        # The workflow passes "many" when GitHub lists more files than it returns.
-        self.assertEqual(self.jobs('many'), self.ALL)
+    def test_every_script_with_a_rule_of_its_own_exists(self):
+        module = load_script('check-changed')
+        self.assertEqual([path for path in module.SCRIPT_CHECKS if not (SCRIPT.parents[1] / path).is_file()], [])
 
-    def test_all_runs_every_job_for_any_code_and_none_for_documentation(self):
-        self.assertEqual(self.jobs('android/app/build.gradle.kts', everything=True), self.ALL)
-        self.assertEqual(self.jobs('README.md', everything=True), '')
+    def test_changes_add_up(self):
+        self.assertEqual(self.checks('android/app/build.gradle.kts', 'ios/Elarni/Elarni/Info.plist', 'CHANGELOG.md'),
+                         {'linux': 'flutter scripts', 'linux-release': 'release', 'macos': 'scripts', 'apple': 'ios'})
+        self.assertEqual(self.checks('android/app/build.gradle.kts', 'mise.toml'), self.ALL)
+
+    def test_documentation_runs_nothing(self):
+        for everything in (False, True):
+            self.assertEqual(self.checks('README.md', 'docs/TESTING.md', 'docs/images/main.png', everything=everything), {})
+
+    def test_main_runs_everything_for_any_code(self):
+        for path in ('android/app/build.gradle.kts', 'LICENSE', 'linux/README.md', 'scripts/check-linux-vpn'):
+            self.assertEqual(self.checks(path, everything=True), self.MAIN, path)
 
 
 if __name__ == '__main__':

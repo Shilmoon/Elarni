@@ -3,6 +3,8 @@
 /build/
 /.build/
 /.dart_tool/
+# Tools the scripts install; a self-hosted runner keeps them between jobs
+/.toolchains
 __pycache__/
 # Headers that build-rust-macos.sh is still generating
 /include/.elarni_*

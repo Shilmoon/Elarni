@@ -23,9 +23,10 @@ concurrency:
 
 jobs:
   changes:
-    # Documentation-only changes skip the builds, and a pull request that changes only a platform's own folder
-    # (android/, ios/, macos/, windows/, linux/) skips the jobs it cannot affect: scripts/check-changed --ci-jobs
-    # names the ones it needs. main and manual runs check everything. "checks passed" reports in every case.
+    # Documentation-only changes skip the builds, and a pull request runs only the checks its files can affect:
+    # scripts/check-changed --ci-checks names them for each job. main and manual runs check everything, but main does not
+    # repeat a check that passed on the same tree in its pull request's run (scripts/ci_plan.py). "checks passed"
+    # reports in every case.
     name: changed files
     runs-on: ubuntu-24.04
     permissions:
@@ -33,10 +34,11 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      linux: ${{ steps.files.outputs.linux }}
+      linux_checks: ${{ steps.files.outputs.linux_checks }}
+      linux_release: ${{ steps.files.outputs.linux_release }}
       matrix: ${{ steps.files.outputs.matrix }}
+      reused: ${{ steps.files.outputs.reused }}
       server_cores: ${{ steps.files.outputs.server_cores }}
-      ios_ui: ${{ steps.files.outputs.ios_ui }}
       linux_runner: ${{ steps.files.outputs.linux_runner }}
       linux_release_runner: ${{ steps.files.outputs.linux_release_runner }}
       pc_emulators: ${{ steps.files.outputs.pc_emulators }}
@@ -63,9 +65,37 @@ jobs:
           RUNNERS_TOKEN: ${{ secrets.RUNNER_HEALTH_TOKEN }}
         # The jobs, their matrix and the rules that pick each runner.
         run: python3 scripts/ci_plan.py
+      - name: Keep the plan for main
+        # Named after the tree: main's run of the same tree reads it. Without it main repeats the checks.
+        if: steps.files.outputs.plan != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.files.outputs.plan }}
+          path: plan.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 30
+
+  reused:
+    # The jobs of main that have nothing left to run: every check of theirs passed on this same tree in the run named
+    # here. Each reports under its own name, which release.yml asks for.
+    name: ${{ matrix.name }}
+    needs: changes
+    if: needs.changes.outputs.reused != '[]'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.reused) }}
+    steps:
+      - name: Name the run that passed
+        env:
+          RUNS: ${{ matrix.runs }}
+        run: echo "::notice::Every check of this job passed on this same tree in run $RUNS; not repeated"
 
   linux:
-    # Every Linux check at once (check-changed --all). On the server, in the warm Ubuntu 22.04 container of
+    # The Linux checks side by side (check-changed --only). On the server, in the warm Ubuntu 22.04 container of
     # scripts/check-linux-container, which keeps apt packages, toolchains, caches and an incremental checkout;
     # on the runner in WSL on the LAN PC, natively in a checkout of its own (ELARNI_LINUX_NATIVE in its .env).
     # The changes job picks the runner. Pull requests from forks run on a GitHub-hosted runner instead, so their
@@ -74,7 +104,7 @@ jobs:
     # manual run) moves every job to GitHub-hosted runners, for when the server is down.
     name: linux checks
     needs: changes
-    if: needs.changes.outputs.linux == 'true'
+    if: needs.changes.outputs.linux_checks != ''
     runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || inputs.hosted || vars.ELARNI_HOSTED == 'true') && 'ubuntu-24.04' || fromJSON(needs.changes.outputs.linux_runner) }}
     timeout-minutes: 60
     steps:
@@ -87,7 +117,9 @@ jobs:
           # The container fetches the commit from this checkout, which a shallow clone cannot always serve.
           fetch-depth: 0
       - name: Linux checks
-        run: python3 scripts/check-linux-container
+        env:
+          CHECKS: ${{ needs.changes.outputs.linux_checks }}
+        run: python3 scripts/check-linux-container -- python scripts/check-changed --only "$CHECKS"
       - name: Name the flaky tests
         # A test that failed and then passed on its rerun does not fail its check. The run's summary lists it, and
         # scripts/flaky-report ranks such tests over the last runs.
@@ -115,7 +147,7 @@ jobs:
     # run beside the Linux checks.
     name: linux release
     needs: changes
-    if: needs.changes.outputs.linux == 'true'
+    if: needs.changes.outputs.linux_release == 'true'
     runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || inputs.hosted || vars.ELARNI_HOSTED == 'true') && 'ubuntu-24.04' || fromJSON(needs.changes.outputs.linux_release_runner) }}
     timeout-minutes: 90
     steps:
@@ -146,7 +178,8 @@ jobs:
             python scripts/check_report.py -- python scripts/package-dependencies --output .build/release-dependencies
             cp -r .build/release-candidate .build/release-source .build/release-dependencies /out/'
       - name: Select the Android checks
-        # Android builds the Go core, the Rust domain and its own sources; other changes cannot break it.
+        # Android builds the Go core, the Rust domain and its own sources, and its JVM tests read two shared JSON files;
+        # other changes cannot break it.
         # Branches skip it when none of those changed since main; main and manual runs always build.
         # The emulator acceptance (about 20 minutes) runs only on main and manual runs: dispatch the workflow to try a branch.
         # A branch that holds main's tip is merged as the tree its dispatched run tested, so main does not repeat the
@@ -175,7 +208,7 @@ jobs:
           echo emulators=$emulators >> "$GITHUB_OUTPUT"
           if [ $main = true ] ||
              git diff --name-only "$(git merge-base origin/main HEAD)" HEAD | grep -E \
-               '^(android/|Vendor/|native/|include/|go\.work|Cargo\.|rust-toolchain\.toml|mise\.toml|LICENSE|NOTICE|THIRD_PARTY_NOTICES|\.github/workflows/|scripts/(check-android|check-android-release|build-android-native|prepare-android-linux|export-android-.*|tuic_fixture\.py|shadowquic_fixture\.py|check-linux-container|check_report\.py)$)' > /dev/null
+               '^(android/|Vendor/|native/|include/|test/fixtures/|design/diagnostics_allowlists\.json$|go\.work|Cargo\.|rust-toolchain\.toml|mise\.toml|LICENSE|NOTICE|THIRD_PARTY_NOTICES|\.github/workflows/|scripts/(check-android|check-android-release|build-android-native|prepare-android-linux|export-android-.*|tuic_fixture\.py|shadowquic_fixture\.py|check-linux-container|check_report\.py)$)' > /dev/null
           then echo run=true; else echo run=false; fi >> "$GITHUB_OUTPUT"
       - name: Android unsigned release build
         if: steps.android.outputs.run == 'true'
@@ -251,7 +284,7 @@ jobs:
     # Only when that runner was idle as the run started (changes); otherwise the server runs every emulator.
     name: android emulators (API 36)
     needs: changes
-    if: needs.changes.outputs.linux == 'true' && needs.changes.outputs.pc_emulators == 'true'
+    if: needs.changes.outputs.linux_release == 'true' && needs.changes.outputs.pc_emulators == 'true'
     runs-on: [self-hosted, elarni-android-windows-host]
     timeout-minutes: 60
     steps:
@@ -393,24 +426,15 @@ jobs:
         run: |
           dotnet tool update --global wix --version 5.0.2
           echo "$USERPROFILE\\.dotnet\\tools" >> "$GITHUB_PATH"
-      - name: Script unit and integration checks
-        if: matrix.checks
-        run: python scripts/check_report.py -- python -m unittest discover -s scripts -p '*_test.py' -v
-      - name: Flutter analysis and widget checks
-        # Linux and Windows run the same Dart tests; on macOS they run on main and manual runs.
-        if: matrix.checks && (runner.os != 'macOS' || github.event_name != 'pull_request')
-        run: sh scripts/check-tests flutter
-      - name: Rust checks
-        if: matrix.checks
-        run: sh scripts/check-tests rust
-      - name: Go checks
-        if: matrix.go
-        run: sh scripts/check-tests go
-      - name: Shared desktop integration
-        if: matrix.go && runner.os != 'macOS'
-        run: python scripts/check-windows
+      - name: Script, Flutter, Rust, Go and desktop checks
+        # Those this change needs, side by side. The report of each is in the job's artifact.
+        if: matrix.run
+        env:
+          CHECKS: ${{ matrix.run }}
+        run: python scripts/check-changed --only "$CHECKS"
       - name: Restore cbindgen
-        if: runner.os == 'macOS'
+        # The self-hosted Mac keeps .toolchains; restoring it there took 14 to 20 seconds a job.
+        if: runner.os == 'macOS' && runner.environment == 'github-hosted'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .toolchains/cbindgen
@@ -418,7 +442,7 @@ jobs:
       - name: Prepare macOS native tools
         if: runner.os == 'macOS'
         run: |
-          [ -x .toolchains/cbindgen/bin/cbindgen ] || cargo install cbindgen --version 0.29.4 --locked --root .toolchains/cbindgen
+          [ "$(.toolchains/cbindgen/bin/cbindgen --version 2>/dev/null)" = 'cbindgen 0.29.4' ] || cargo install cbindgen --version 0.29.4 --locked --root .toolchains/cbindgen
           ln -sfn "$(mise where go)" .toolchains/go
       - name: Swift and native FFI checks
         if: matrix.swift
@@ -482,9 +506,10 @@ jobs:
         run: sh scripts/check-ios --build
       - name: iOS tests on Simulator
         id: simulator
-        if: matrix.ios
+        if: matrix.ios || matrix.ios_ui
         env:
-          IOS_UI: ${{ needs.changes.outputs.ios_ui }}
+          # The UI tests run on main and manual runs, not on pull requests: dispatch the workflow to try a branch.
+          IOS_UI: ${{ matrix.ios_ui }}
         # A simulator of its own, made once: on the self-hosted Mac, agents and the owner use the others.
         run: |
           udid=$(xcrun simctl list devices available -j | python3 -c "import json, sys

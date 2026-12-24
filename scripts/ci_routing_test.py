@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import unittest
 
 import ci_plan
+from script_loader import load_script
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / '.github' / 'workflows'
@@ -24,10 +25,13 @@ MAC = ['self-hosted', 'elarni-mac']
 WINDOWS = ['self-hosted', 'elarni-windows']
 # The shared pool of pull requests' Windows checks: the VM, and the native runner on the PC that also hosts WSL.
 POOL = ['self-hosted', 'elarni-windows-pr']
+PC = ['self-hosted', 'elarni-windows-pc']
 HOSTED_APPLE = {'macos': 'macos-15', 'macos-release': 'macos-15', 'apple': 'macos-26'}
-CODE = ('lib/app.dart',)
-# The jobs scripts/check-changed names for CODE.
-JOBS = ('linux', 'windows', 'macos', 'macos-release', 'apple')
+# A file that every check depends on.
+CODE = ('mise.toml',)
+TREE = 'd' * 40
+# What scripts/check-changed names for each job: for CODE on a pull request, and on main.
+PULL_REQUEST, MAIN = (load_script('check-changed').ci_checks(CODE, every) for every in (False, True))
 # In place of the runner list or of the queue, for a reply GitHub refused.
 REFUSED = None
 RUN = 1000
@@ -117,7 +121,7 @@ def fleet(server='online', wsl='online', windows='online', mac='online', pc='onl
 
 # gh as the steps call it: "api [--paginate] <path> [--jq <filter>]", replying in GitHub's shapes; --jq goes to jq -r.
 FAKE_GH = '''
-import json, os, subprocess, sys
+import json, os, subprocess, sys, zipfile
 args = sys.argv[1:]
 with open(os.environ['FAKE_GH_LOG'], 'a') as log:
     log.write(json.dumps({'args': args, 'token': os.environ.get('GH_TOKEN', '')}) + '\\n')
@@ -139,6 +143,22 @@ if path.startswith(repo + 'pulls/'):
     reply = files
 elif path.startswith(repo + 'compare/'):
     reply = {'files': files}
+elif path == repo + 'git/commits/' + os.environ['GITHUB_SHA']:
+    reply = {'tree': {'sha': state['tree']}}
+elif path == repo + 'actions/artifacts':
+    if state['passed'] is None:
+        sys.exit('HTTP 502: Bad Gateway')
+    assert next(word for word in args if 'artifacts?' in word).split('?')[1].split('&')[0] == 'name=plan-' + state['tree']
+    reply = {'artifacts': [{'id': number, 'expired': run.get('expired', False),
+                            'workflow_run': {'id': int(run['id']), 'repository_id': 7, 'head_repository_id': run.get('repository', 7)}}
+                           for number, run in enumerate(state['passed'])]}
+elif path.startswith(repo + 'actions/artifacts/') and path.endswith('/zip'):
+    with zipfile.ZipFile(sys.stdout.buffer, 'w') as archive:
+        archive.writestr('plan.json', state['passed'][int(path.split('/')[-2])]['plan'])
+    sys.exit()
+elif path.split('/')[-1] == 'jobs' and path.split('/')[-2] in [str(run['id']) for run in state['passed'] or ()]:
+    run = next(run for run in state['passed'] if str(run['id']) == path.split('/')[-2])
+    reply = {'jobs': [{'name': name, 'conclusion': conclusion} for name, conclusion in run['jobs'].items()]}
 elif path == repo + 'actions/workflows/checks.yml/runs':
     if state['queue'] is None:
         sys.exit('HTTP 502: Bad Gateway')
@@ -169,9 +189,9 @@ else:
 @unittest.skipIf(sys.platform == 'win32', 'these steps run on ubuntu-24.04 runners')
 @unittest.skipUnless(shutil.which('bash') and shutil.which('jq'), 'needs bash and jq, as on the GitHub-hosted runner')
 class WorkflowStep(unittest.TestCase):
-    def run_step(self, workflow, first_line, env, files=(), runners=None, checkout=(), queue=()):
+    def run_step(self, workflow, first_line, env, files=(), runners=None, checkout=(), queue=(), passed=()):
         """Run the step's script with bash -e, as GitHub does for a run step without a shell; return the result,
-        its outputs and the gh calls."""
+        its outputs (the plan it keeps for main among them) and the gh calls."""
         defaults, script = step(workflow, first_line)
         expressions = sorted(name for name, value in defaults.items() if '${{' in value)
         self.assertEqual(sorted(set(expressions) & set(env)), expressions, 'each ${{ }} env value is set by the test')
@@ -187,7 +207,8 @@ class WorkflowStep(unittest.TestCase):
             gh.write_text(f'#!{sys.executable}\n{FAKE_GH}')
             gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
             (directory / 'state.json').write_text(json.dumps(
-                {'files': files, 'runners': runners, 'queue': dict(queue) if queue is not None else None, 'planning': PLANNING}))
+                {'files': files, 'runners': runners, 'queue': dict(queue) if queue is not None else None, 'planning': PLANNING,
+                 'tree': TREE, 'passed': passed}))
             (directory / 'step.sh').write_text(script)
             (directory / 'output').touch()
             # This environment (HOME and the like, which tool shims such as mise's need) without the GitHub and gh
@@ -200,6 +221,8 @@ class WorkflowStep(unittest.TestCase):
             result = subprocess.run(['bash', '-e', str(directory / 'step.sh')], cwd=work, env=environment,
                                     capture_output=True, text=True, timeout=60)
             outputs = dict(line.split('=', 1) for line in (directory / 'output').read_text().splitlines() if '=' in line)
+            if (work / 'plan.json').exists():
+                outputs['kept'] = (work / 'plan.json').read_text()
             log = directory / 'gh.log'
             calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
         return result, outputs, calls
@@ -209,13 +232,18 @@ class ChangedFilesRouting(WorkflowStep):
     """checks.yml's "changed files" step picks the jobs and, from one runner list, the runner of each."""
     REFS = {'pull_request': 'refs/pull/7/merge', 'push': 'refs/heads/main', 'workflow_dispatch': 'refs/heads/feature'}
 
-    def run_changes(self, files=CODE, runners=(), event='pull_request', fork=False, hosted=False, token=RUNNERS_TOKEN, queue=()):
+    def run_changes(self, files=CODE, runners=(), event='pull_request', fork=False, hosted=False, token=RUNNERS_TOKEN, queue=(), passed=()):
         """Run the step from the files the job checks out: its result, outputs and gh calls. runners=() means fleet()."""
         env = {'GITHUB_EVENT_NAME': event, 'GITHUB_REF': self.REFS[event], 'GH_TOKEN': GITHUB_TOKEN,
                'PR': '7' if event == 'pull_request' else '', 'BEFORE': 'b' * 40 if event == 'push' else '',
                'FORK': str(fork).lower(), 'HOSTED': str(hosted).lower(), 'RUNNERS_TOKEN': token}
         return self.run_step('checks.yml', 'id: files', env, files=files, runners=fleet() if runners == () else runners,
-                             checkout=checkout_options('checks.yml', 'changes')['sparse-checkout'], queue=queue)
+                             checkout=checkout_options('checks.yml', 'changes')['sparse-checkout'], queue=queue, passed=passed)
+
+    @staticmethod
+    def routes(outputs):
+        """The runner of each matrix row: {job: runner}, with the Go and desktop tests of a split Windows row apart."""
+        return {'windows-desktop' if entry['part'] == 'Go and desktop' else entry['job']: entry['runner'] for entry in json.loads(outputs['matrix'])}
 
     def changes(self, **options):
         """The step's outputs, its matrix as {job: runner}, its runner-list calls and log, for run_changes's options."""
@@ -223,7 +251,7 @@ class ChangedFilesRouting(WorkflowStep):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for value in (RUNNERS_TOKEN, GITHUB_TOKEN):
             self.assertNotIn(value, result.stdout + result.stderr)
-        return SimpleNamespace(**outputs, routes={entry['job']: entry['runner'] for entry in json.loads(outputs['matrix'])},
+        return SimpleNamespace(**outputs, routes=self.routes(outputs),
                                runner_calls=[call for call in calls if '/actions/runners' in ' '.join(call['args'])],
                                log=result.stdout + result.stderr)
 
@@ -231,21 +259,22 @@ class ChangedFilesRouting(WorkflowStep):
         """ci_plan.plan() for a change that needs every job: the same outputs and routes, without running the step."""
         # The step reads no queue without a runner list.
         jobs = None if queue is REFUSED or runners is REFUSED else [job for jobs in dict(queue).values() for job in jobs]
-        outputs = ci_plan.plan(event, self.REFS[event], JOBS, fleet() if runners == () else runners, jobs, external)
-        return SimpleNamespace(**outputs, routes={entry['job']: entry['runner'] for entry in json.loads(outputs['matrix'])})
+        needed = PULL_REQUEST if event == 'pull_request' else MAIN
+        outputs = ci_plan.plan(event, self.REFS[event], needed, fleet() if runners == () else runners, jobs, external)
+        return SimpleNamespace(**outputs, routes=self.routes(outputs))
 
     def test_an_idle_mac_takes_the_three_apple_parts(self):
-        self.assertEqual(self.plan().routes, {'windows': POOL, 'windows-desktop': WINDOWS, 'macos': MAC, 'macos-release': MAC, 'apple': MAC})
+        self.assertEqual(self.plan().routes, {'windows': PC, 'windows-desktop': WINDOWS, 'macos': MAC, 'macos-release': MAC, 'apple': MAC})
 
     def test_a_busy_mac_keeps_the_three_apple_parts(self):
         outputs = self.changes(runners=fleet(busy={'elarni-mac'}))
-        self.assertEqual(outputs.routes, {'windows': POOL, 'windows-desktop': WINDOWS, 'macos': MAC, 'macos-release': MAC, 'apple': MAC})
+        self.assertEqual(outputs.routes, {'windows': PC, 'windows-desktop': WINDOWS, 'macos': MAC, 'macos-release': MAC, 'apple': MAC})
         self.assertIn('elarni-mac: busy', outputs.log)
 
     def test_an_offline_or_unregistered_mac_sends_every_apple_part_to_hosted_runners(self):
         for status in ('offline', 'absent'):
             with self.subTest(status):
-                self.assertEqual(self.plan(runners=fleet(mac=status)).routes, {'windows': POOL, 'windows-desktop': WINDOWS, **HOSTED_APPLE})
+                self.assertEqual(self.plan(runners=fleet(mac=status)).routes, {'windows': PC, 'windows-desktop': WINDOWS, **HOSTED_APPLE})
 
     def test_without_a_runner_list_every_job_keeps_its_fallback(self):
         refused, untokened = self.changes(event='push', runners=REFUSED), self.changes(event='push', token='')
@@ -262,11 +291,11 @@ class ChangedFilesRouting(WorkflowStep):
         self.assertEqual([call['token'] for call in calls], [RUNNERS_TOKEN])
 
     def test_forks_and_hosted_runs_never_read_the_runners_or_use_self_hosted_ones(self):
-        for case, outputs in (('fork', self.changes(fork=True)), ('hosted', self.changes(hosted=True)),
-                              ('hosted manual run', self.changes(hosted=True, event='workflow_dispatch'))):
+        for case, options in (('fork', {'fork': True}), ('hosted', {'hosted': True}), ('hosted manual run', {'hosted': True, 'event': 'workflow_dispatch'})):
+            outputs = self.changes(**options)
             with self.subTest(case):
                 self.assertEqual(outputs.routes, {'windows': 'windows-2022', **HOSTED_APPLE})
-                self.assertEqual(outputs.matrix, self.plan(external=True).matrix)
+                self.assertEqual(outputs.matrix, self.plan(external=True, event=options.get('event', 'pull_request')).matrix)
                 self.assertEqual(outputs.runner_calls, [])
                 self.assertNotIn('Unfinished jobs', outputs.log)
                 self.assertEqual(outputs.pc_emulators, 'false')
@@ -285,39 +314,129 @@ class ChangedFilesRouting(WorkflowStep):
             with self.subTest(event=event, expected=expected):
                 self.assertEqual(self.plan(event=event, runners=runners).pc_emulators, expected)
 
-    def test_main_and_manual_runs_check_everything_and_pull_requests_skip_the_iphone_ui_tests(self):
+    def rows(self, outputs):
+        """The steps of each matrix row: what scripts/check-changed runs there, then the flags of the others."""
+        return {f"{entry['os']} {entry['part']}": ' '.join([entry['run'], *(name for name in ('release', 'swift', 'ios', 'ios_ui') if entry.get(name))]).strip()
+                for entry in json.loads(outputs.matrix)}
+
+    def test_main_and_manual_runs_check_everything(self):
         for event in ('push', 'workflow_dispatch'):
             with self.subTest(event):
                 outputs = self.changes(files=('android/app/build.gradle.kts',), event=event, runners=fleet(busy={'elarni-mac'}))
-                self.assertEqual((outputs.linux, outputs.ios_ui), ('true', 'true'))
+                self.assertEqual((outputs.linux_checks, outputs.linux_release), ('flutter,go,lint,race,rust,scripts,windows', 'true'))
                 self.assertEqual(outputs.routes, {'windows': WINDOWS, 'macos': MAC, 'macos-release': MAC, 'apple': MAC})
+                self.assertEqual(self.rows(outputs), {
+                    'windows-2022 checks and release': 'flutter,go,rust,scripts,windows release', 'macos-15 checks': 'flutter,go,rust,scripts',
+                    'macos-15 release': 'release', 'macos-26 swift and ios': 'swift ios ios_ui'})
+
+    def test_a_pull_request_runs_only_the_checks_its_files_can_affect(self):
         outputs = self.changes(files=('lib/app.dart',))
-        self.assertEqual((outputs.linux, outputs.ios_ui), ('true', 'false'))
+        self.assertEqual((outputs.linux_checks, outputs.linux_release, outputs.server_cores), ('flutter,scripts,windows', 'true', '[]'))
+        self.assertEqual(self.rows(outputs), {'windows-2022 checks and release': 'flutter release', 'windows-2022 Go and desktop': 'windows',
+                                              'macos-15 release': 'release'})
+        outputs = self.changes(files=('third_party/modifications.json',))
+        self.assertEqual((outputs.linux_checks, outputs.linux_release, outputs.matrix), ('scripts', 'false', '[]'))
+        # Without a check for the pool, only the part that needs an administrator runs on Windows.
+        self.assertEqual(self.rows(self.changes(files=('Vendor/libXray/share/links_test.go',))),
+                         {'windows-2022 Go and desktop': 'go,windows', 'macos-15 checks': 'go', 'macos-26 swift and ios': 'swift ios'})
+
+    def test_every_check_of_the_plan_has_its_step(self):
+        # scripts/check-changed runs those of a row's "run"; each other one is the condition of a step.
+        commands, conditions = load_script('check-changed').COMMANDS, ' '.join(entry.get('if', '') for entry in job_steps('checks.yml', 'checks'))
+        for job in ('windows', 'macos', 'macos-release', 'apple'):
+            for check in MAIN[job]:
+                with self.subTest(job=job, check=check):
+                    if check in ci_plan.STEPS:
+                        self.assertRegex(conditions, rf"matrix\.{check.replace('-', '_')}\b")
+                    else:
+                        self.assertIn(check, commands)
 
     def test_documentation_runs_no_platform_job(self):
         for event in ('pull_request', 'push'):
             with self.subTest(event):
                 outputs = self.changes(files=('README.md', 'docs/TESTING.md'), event=event)
-                self.assertEqual((outputs.linux, outputs.matrix, outputs.server_cores), ('false', '[]', '[]'))
+                self.assertEqual((outputs.linux_checks, outputs.linux_release, outputs.matrix, outputs.server_cores, outputs.reused),
+                                 ('', 'false', '[]', '[]', '[]'))
 
     def test_a_platform_folder_runs_only_its_jobs_on_their_runners(self):
         busy = fleet(busy={'elarni-mac'})
         for files, expected in ((('ios/Elarni/Elarni/Info.plist',), {'macos': MAC, 'apple': MAC}),
                                 (('macos/Runner/AppDelegate.swift',), {'macos': MAC, 'macos-release': MAC, 'apple': MAC}),
-                                (('windows/runner/main.cpp',), {'windows': POOL, 'windows-desktop': WINDOWS}),
+                                (('windows/runner/main.cpp',), {'windows': PC}),
                                 (('android/app/build.gradle.kts',), {})):
             with self.subTest(files[0]):
                 self.assertEqual(self.changes(files=files, runners=busy).routes, expected)
 
+    # What main has left once its pull request passed every check on the same tree.
+    LEFT = {'windows-2022 checks and release': 'release', 'macos-15 checks': 'flutter', 'macos-15 release': 'release', 'macos-26 swift and ios': 'ios_ui'}
+
+    def passed(self, run=501, event='pull_request', files=CODE, failed=(), **artifact):
+        """A finished run on main's tree as GitHub lists it: the plan the step kept there, and how its jobs ended."""
+        kept = self.changes(event=event, files=files).kept
+        return {'id': run, 'plan': kept, 'jobs': {row['name']: 'failure' if row['name'] in failed else 'success' for row in json.loads(kept)}, **artifact}
+
+    def test_main_does_not_repeat_what_passed_on_its_tree(self):
+        outputs = self.changes(event='push', passed=[self.passed()])
+        self.assertEqual((outputs.linux_checks, outputs.linux_release), ('', 'true'))
+        self.assertEqual(self.rows(outputs), self.LEFT)
+        self.assertEqual(json.loads(outputs.reused), [{'name': 'linux checks', 'runs': '501'}])
+        self.assertEqual(len(json.loads(outputs.server_cores)), 2)
+        self.assertIn('Passed on this tree in run 501, not repeated: linux flutter', outputs.log)
+
+    def test_after_a_manual_run_only_the_builds_main_keeps_are_left(self):
+        outputs = self.changes(event='push', passed=[self.passed(event='workflow_dispatch')])
+        self.assertEqual(self.rows(outputs), {'windows-2022 checks and release': 'release', 'macos-15 release': 'release'})
+        self.assertEqual([row['name'] for row in json.loads(outputs.reused)], ['linux checks', 'macos-15 checks', 'macos-26 swift and ios'])
+
+    def test_main_runs_what_the_pull_request_skipped_or_failed(self):
+        outputs = self.changes(event='push', passed=[self.passed(files=('lib/app.dart',))])
+        self.assertEqual(outputs.linux_checks, 'go,lint,race,rust')
+        self.assertEqual(self.rows(outputs), {**self.LEFT, 'windows-2022 checks and release': 'go,rust,scripts release',
+                                              'macos-15 checks': 'flutter,go,rust,scripts', 'macos-26 swift and ios': 'swift ios ios_ui'})
+        failed = self.passed(failed={'linux checks', 'windows-2022 Go and desktop'})
+        outputs = self.changes(event='push', passed=[failed])
+        self.assertEqual((outputs.linux_checks, outputs.reused), (','.join(MAIN['linux']), '[]'))
+        self.assertEqual(self.rows(outputs), {**self.LEFT, 'windows-2022 checks and release': 'go,windows release'})
+        # Another run of the same tree fills the gap.
+        outputs = self.changes(event='push', passed=[failed, self.passed(502)])
+        self.assertEqual((outputs.linux_checks, self.rows(outputs)), ('', self.LEFT))
+
+    def test_main_runs_everything_when_no_run_of_its_tree_can_be_trusted_or_read(self):
+        for case, passed in (('no run', []), ('a fork', [self.passed(repository=8)]), ('expired', [self.passed(expired=True)]),
+                             ('refused', None), ('damaged', [self.passed(plan='{')])):
+            with self.subTest(case):
+                outputs = self.changes(event='push', passed=passed)
+                self.assertEqual(outputs.linux_checks, ','.join(MAIN['linux']))
+                self.assertEqual((outputs.matrix, outputs.reused), (self.plan(event='push').matrix, '[]'))
+                self.assertEqual('::warning::Could not read what already passed' in outputs.log, case in ('refused', 'damaged'))
+
+    def test_only_runs_that_main_may_trust_keep_their_plan_and_manual_runs_repeat_everything(self):
+        for options, kept in (({}, True), ({'event': 'workflow_dispatch'}, True), ({'hosted': True}, True), ({'fork': True}, False), ({'event': 'push'}, False)):
+            with self.subTest(**options):
+                outputs = self.changes(**options)
+                self.assertEqual(outputs.plan, f'plan-{TREE}' if kept else '')
+                self.assertEqual(hasattr(outputs, 'kept'), kept)
+        outputs = self.changes(event='workflow_dispatch', passed=[self.passed()])
+        self.assertEqual((outputs.matrix, outputs.reused), (self.plan(event='workflow_dispatch').matrix, '[]'))
+
     def test_a_pull_request_shares_the_windows_pool_while_the_pc_is_online(self):
         # A busy worker stays in the pool: the job takes whichever frees first. The VM needs only the pool label.
         # WSL on the PC may be busy with Linux checks, offline or gone.
-        for runners in (fleet(), fleet(busy={'elarni-windows-pc'}), fleet(busy={'elarni-windows-vm'}),
-                        fleet(busy={'elarni-linux-wsl'}), fleet(wsl='offline'), fleet(wsl='absent'),
-                        fleet(busy={'elarni-windows-pc', 'elarni-windows-vm', 'elarni-mac'}), fleet(windows='offline')):
+        busy = {'elarni-windows-pc'}
+        for runners in (fleet(busy=busy), fleet(busy=busy | {'elarni-linux-wsl'}), fleet(busy=busy, wsl='offline'), fleet(busy=busy, wsl='absent'),
+                        fleet(busy=busy | {'elarni-windows-vm', 'elarni-mac'}), fleet(busy=busy, windows='offline')):
             with self.subTest(runners=[(r['name'], r['status'], r['busy']) for r in runners]):
                 self.assertEqual(self.plan(runners=runners).routes['windows'], POOL)
-        self.assertIn('Windows build: ["self-hosted","elarni-windows-pr"]', self.changes().log)
+        self.assertIn('Windows build: ["self-hosted","elarni-windows-pr"]', self.changes(runners=fleet(busy=busy)).log)
+
+    def test_an_idle_pc_gets_the_windows_part_unless_the_pool_has_jobs_waiting(self):
+        for runners in (fleet(), fleet(busy={'elarni-windows-vm'}), fleet(busy={'elarni-linux-wsl'}), fleet(wsl='absent'), fleet(windows='offline')):
+            with self.subTest(runners=[(r['name'], r['status'], r['busy']) for r in runners]):
+                self.assertEqual(self.plan(runners=runners).routes['windows'], PC)
+        for queue in (queued(1, *POOL), queued(1, *PC), {RUN - 1: PLANNING}, REFUSED):
+            with self.subTest(queue=queue):
+                self.assertEqual(self.changes(queue=queue).routes['windows'], POOL)
+        self.assertEqual(self.plan(queue=queued(1, *WINDOWS)).routes['windows'], PC)
 
     def test_windows_go_and_desktop_always_run_once_outside_the_limited_pool(self):
         for case, options, runner in (
@@ -329,14 +448,13 @@ class ChangedFilesRouting(WorkflowStep):
             with self.subTest(case):
                 matrix = json.loads(self.plan(**options).matrix)
                 windows = [row for row in matrix if row['os'] == 'windows-2022']
-                self.assertEqual([row['runner'] for row in windows if row.get('go')], [runner])
-                self.assertEqual([row['job'] for row in windows if row.get('checks')], ['windows'])
-                self.assertEqual([row['job'] for row in windows if row.get('release')], ['windows'])
-                self.assertEqual([row['job'] for row in matrix if row.get('go') and row not in windows], ['macos'])
+                runs = [(row['runner'], row['run'].split(',')) for row in windows]
+                for check in ('go', 'windows'):
+                    self.assertEqual([where for where, checks in runs if check in checks], [runner])
+                for check in ('flutter', 'rust', 'scripts'):
+                    self.assertEqual(sum(check in checks for _, checks in runs), 1)
+                self.assertEqual([row['part'] for row in windows if row.get('release')], ['checks and release'])
                 self.assertEqual(len({row['part'] for row in windows}), len(windows))
-        steps = {step.get('name'): step for step in job_steps('checks.yml', 'checks')}
-        self.assertEqual(steps['Go checks']['if'], 'matrix.go')
-        self.assertEqual(steps['Shared desktop integration']['if'], "matrix.go && runner.os != 'macOS'")
 
     def test_the_pc_takes_no_windows_job_beside_its_emulators(self):
         emulators = ['self-hosted', 'elarni-android-windows-host']
@@ -432,19 +550,19 @@ class ChangedFilesRouting(WorkflowStep):
     def test_a_moved_file_counts_in_its_old_folder_too(self):
         for event in ('pull_request', 'push'):
             with self.subTest(event):
-                self.assertEqual(self.changes(files=('docs/notes.txt <- lib/app.dart',), event=event).linux, 'true')
+                self.assertEqual(self.changes(files=('docs/notes.txt <- lib/app.dart',), event=event).linux_release, 'true')
 
     def test_a_file_list_github_may_have_cut_short_runs_every_job(self):
         for event, limit in (('pull_request', 3000), ('push', 300)):
             for count, expected in ((limit - 1, 'false'), (limit, 'true')):
                 with self.subTest(event=event, count=count):
-                    self.assertEqual(self.changes(files=[f'docs/{number}.md' for number in range(count)], event=event).linux, expected)
+                    self.assertEqual(self.changes(files=[f'docs/{number}.md' for number in range(count)], event=event).linux_release, expected)
 
     def test_a_carriage_return_in_a_name_is_not_a_line_break(self):
         # Read as one, the first name loses its odd ending and looks like a document, and the second list reaches 3000.
-        self.assertEqual(self.changes(files=('docs/notes.md\r\r',)).linux, 'true')
+        self.assertEqual(self.changes(files=('docs/notes.md\r\r',)).linux_release, 'true')
         names = ['docs/a\rb.md', *(f'docs/{number}.md' for number in range(2998))]
-        self.assertEqual(self.changes(files=names).linux, 'false')
+        self.assertEqual(self.changes(files=names).linux_release, 'false')
 
     def test_a_change_without_files_runs_every_job(self):
         self.assertEqual(self.changes(files=()).matrix, self.plan().matrix)
