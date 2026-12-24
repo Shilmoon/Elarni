@@ -55,10 +55,10 @@ final class TunnelCommandCoordinator {
   private var concurrentTail = false
   private var automatic: Set<UUID> = []
   private var probes: Set<UUID> = []
-  /// Told when a change of the user starts to wait for its turn, and when the last waiting one got it.
+  /// Told when a change of the user starts to wait for its turn, and when none waits any more.
   @MainActor var waitingChanged: ((Bool) -> Void)?
-  @MainActor private var waitingChanges = 0 {
-    didSet { if (waitingChanges > 0) != (oldValue > 0) { waitingChanged?(waitingChanges > 0) } }
+  @MainActor var waitingChanges: Set<UUID> = [] {
+    didSet { if waitingChanges.isEmpty != oldValue.isEmpty { waitingChanged?(!waitingChanges.isEmpty) } }
   }
   var revision: UInt64 { record?.revision ?? 0 }
 
@@ -138,6 +138,7 @@ final class TunnelCommandCoordinator {
     if requested == .disconnected {
       // Stop supersedes active and queued work before waiting for ownership.
       for task in pending.values { task.cancel() }
+      waitingChanges.removeAll()
       do { try persist(.disconnected) }
       catch {
         // Still allow an orderly stop; never overwrite an unknown durable schema.
@@ -160,11 +161,10 @@ final class TunnelCommandCoordinator {
     // core of its own, so it still waits for automatic work.
     let predecessor = readOnly ? commandTail : shared ? concurrentPredecessor : tail
     concurrentTail = shared
-    let waits = change && !pending.isEmpty
-    if waits { waitingChanges += 1 }
+    if change && !pending.isEmpty { waitingChanges.insert(id) }
     let task = Task { @MainActor in
       await predecessor?.value
-      if waits { self.waitingChanges -= 1 }
+      self.waitingChanges.remove(id)
       try Task.checkCancellation()
       try admit?()
       if requested == .connected { try self.persist(.connected) }
@@ -182,6 +182,9 @@ final class TunnelCommandCoordinator {
     defer { pending.removeValue(forKey: id); automatic.remove(id); probes.remove(id) }
     try await withTaskCancellationHandler {
       try await task.value
-    } onCancel: { task.cancel() }
+    } onCancel: {
+      task.cancel()
+      Task { @MainActor in self.waitingChanges.remove(id) }
+    }
   }
 }

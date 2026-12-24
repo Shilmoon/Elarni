@@ -3621,6 +3621,7 @@ struct NativeControlChecks {
   //    without waiting for the rest of the recovery round.
   // 2. A Disconnect arriving while a state read waits on a rollback is not cancelled by the waking read.
   // 3. A state read during an open selection publication does not attribute the candidate's stall to the old server.
+  // The window hears that a change waits from the rollback on, and until the round is over.
   static func restoringSwitchEdgeCasesCheck(store: SubscriptionStore, defaults: UserDefaults, nodes: [String]) async throws {
     guard let current = store.selectedNodeID(), let other = nodes.first(where: { $0 != current }) else {
       throw Failure(message: "restoring edge case fixture")
@@ -3666,12 +3667,25 @@ struct NativeControlChecks {
     var stateReply: String?
     let readDuringRound = Task { @MainActor in stateReply = try await roundMessenger.call("state")["state"] as? String }
     for _ in 0..<50 { await Task.yield() }
+    let waitsOfRead = roundMessenger.waits
+    let changeDuringRound = Task { @MainActor in
+      _ = try await roundMessenger.call("setNodeFavorite", arguments: ["nodeId": current, "favorite": false])
+    }
+    for _ in 0..<50 { await Task.yield() }
+    let waitsOfRollback = roundMessenger.waits
     roundManager.resumeSave()
     for _ in 0..<400 where stateReply == nil { try await Task.sleep(for: .milliseconds(5)) }
     let answeredWhileRoundHeld = stateReply == "connected" && roundStillRunning
+    for _ in 0..<50 { await Task.yield() }
+    let waitsOfRound = roundMessenger.waits
     holdRound?.resume()
     try await round.value
     try await readDuringRound.value
+    try await changeDuringRound.value
+    guard waitsOfRead.isEmpty, waitsOfRollback == [true], waitsOfRound == [true], roundMessenger.waits == [true, false] else {
+      throw Failure(message: "a change during a rollback: \(waitsOfRead) for a read, \(waitsOfRollback) in the rollback, " +
+        "\(waitsOfRound) in the rest of the round, \(roundMessenger.waits) after it")
+    }
     guard answeredWhileRoundHeld else {
       throw Failure(message: "state read after rollback waited for the rest of the recovery round: state=\(stateReply ?? "nil"), held=\(roundStillRunning)")
     }

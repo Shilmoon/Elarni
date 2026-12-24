@@ -3563,20 +3563,28 @@ struct CoreChecks {
     for task in [round, read, work] + changes { try await task.value }
     try expect(waits == [true, false], "the wait did not end with the last change's turn: \(waits)")
 
-    // A Stop that ends a waiting change ends its wait too.
+    // A change that is cancelled, or that a Stop ends, waits no more, although the work before it still runs.
     waits = []
     let (second, ended) = await hold(automatic: true)
-    let dropped = Task { @MainActor in try await commands.perform(change: true) {} }
+    let cancelled = Task { @MainActor in try await commands.perform(change: true) {} }
     await settle()
     try expect(waits == [true], "the change does not wait: \(waits)")
+    cancelled.cancel()
+    await settle()
+    try expect(waits == [true, false], "a cancelled change still waits: \(waits)")
+    waits = []
+    let dropped = Task { @MainActor in try await commands.perform(change: true) {} }
+    await settle()
     let stop = Task { @MainActor in try await commands.perform(intent: .disconnected) {} }
     await settle()
+    try expect(waits == [true, false], "a change that a Stop ended still waits: \(waits)")
     // The fixture's round does not hear its cancellation until it is let go.
     await ended.fire()
     _ = await second.result
+    do { try await cancelled.value; throw Failure(message: "the cancelled change ran") } catch is CancellationError {}
     do { try await dropped.value; throw Failure(message: "Stop left the waiting change") } catch is CancellationError {}
     try await stop.value
-    try expect(waits == [true, false], "the wait outlived its change: \(waits)")
+    try expect(waits == [true, false], "the end of a wait was told again: \(waits)")
   }
 
   static func checkEndpointRetryCoordinator() async throws {
