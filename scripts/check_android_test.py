@@ -69,7 +69,7 @@ elif 'am instrument' in text:
         si = _re.search(r'shardIndex (\d+)', text)
         num_shards = int(ns.group(1)) if ns else 1
         shard_idx = int(si.group(1)) if si else 0
-        counts = {'com.elarni.AndroidE2E': 86, 'com.elarni.AndroidUIE2E': 69, 'com.elarni.AndroidVpnE2E': 38}
+        counts = {'com.elarni.AndroidE2E': 86, 'com.elarni.AndroidUIE2E': 71, 'com.elarni.AndroidVpnE2E': 38}
         if cls in counts:
             with open(Path(os.environ['FAKE_ADB_STATE']) / 'ran-shards.txt', 'a') as logf:
                 logf.write(f'{serial} {cls} {shard_idx}/{num_shards}\n')
@@ -307,7 +307,7 @@ class AcceptanceVerdict(unittest.TestCase):
                 'emulator-5554 com.elarni.AndroidRestartE2E',
                 'emulator-5554 com.elarni.AndroidE2E#e_geofileOverTheCoreLimitIsReducedOrRefused',
             ]),
-            ('ui', {f'com.elarni.AndroidUIE2E#m_{i}' for i in range(69)}, []),
+            ('ui', {f'com.elarni.AndroidUIE2E#m_{i}' for i in range(71)}, []),
         ):
             for fname in ('ran-methods.txt', 'ran-extras.txt'):
                 (self.sdk / 'state' / fname).unlink(missing_ok=True)
@@ -324,7 +324,7 @@ class AcceptanceVerdict(unittest.TestCase):
             extras = (self.sdk / 'state/ran-extras.txt').read_text().splitlines() if (self.sdk / 'state/ran-extras.txt').exists() else []
             self.assertEqual(extras, expected_extras, output)
         script_text = SCRIPT.read_text()
-        self.assertIn("EXPECTED = {'com.elarni.AndroidE2E': 87, 'com.elarni.AndroidUIE2E': 69, 'com.elarni.AndroidVpnE2E': 38}", script_text)
+        self.assertIn("EXPECTED = {'com.elarni.AndroidE2E': 87, 'com.elarni.AndroidUIE2E': 71, 'com.elarni.AndroidVpnE2E': 38}", script_text)
 
     def _sharded_command(self, case, serials, windows_host=False):
         # VPN peers open per-serial logs under the script's root. Keep real run logs intact.
@@ -427,7 +427,7 @@ class AcceptanceVerdict(unittest.TestCase):
              {'emulator-5554': '0/3', 'emulator-5556': '2/3', 'emulator-5558': '1/3'},
              [f'emulator-5554 {item}' for item in catalog_order],
              [f'emulator-5554 {item}' for item in catalog_order]),
-            ('ui', 'com.elarni.AndroidUIE2E', 69,
+            ('ui', 'com.elarni.AndroidUIE2E', 71,
              {'emulator-5554': '0/3', 'emulator-5556': '2/3', 'emulator-5558': '1/3'},
              [], []),
             ('vpn', 'com.elarni.AndroidVpnE2E', 38,
@@ -449,7 +449,7 @@ class AcceptanceVerdict(unittest.TestCase):
     def test_windows_two_workers_keep_identity_shards_and_worker_zero_process_death_chain(self):
         serials = ('emulator-5554', 'emulator-5556')
         for case, cls, count in (('catalog', 'com.elarni.AndroidE2E', 86),
-                                 ('ui', 'com.elarni.AndroidUIE2E', 69),
+                                 ('ui', 'com.elarni.AndroidUIE2E', 71),
                                  ('vpn', 'com.elarni.AndroidVpnE2E', 38)):
             methods, extras, shards, _ = self._run_sharded_case(case, serials, windows_host=True)
             self.assertEqual(len(methods), count)
