@@ -862,6 +862,12 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
         val noTraffic = state.connection == "connected" && state.trafficState == "noTraffic"
         // Small probes pass, but the server's network cuts longer transfers off.
         val stalled = state.connection == "connected" && state.trafficState == "stalled"
+        // A provider group's core may use another of its servers than the selected entry.
+        val running = state.activeNode ?: catalog.selected
+        if (noTraffic && remember(catalog, running) { catalog.trojanMux(running) != null }) {
+            if (catalog.configRefusal(running) == "sharing_disabled") HomeNotice(tr(R.string.mux_may_be_the_cause_provider), null)
+            else HomeNotice(tr(R.string.mux_may_be_the_cause), null, tr(R.string.turn_mux_off) to { activity.run("turnTrojanMuxOff", obj("id" to running)) })
+        }
         val warning = Palette.warning.current
         ConnectionArtwork(state.connection == "connected", state.connection == "failed", if (noTraffic || stalled) warning else null)
         Text(when (state.connection) { "connected" -> if (noTraffic) tr(R.string.connected_no_traffic) else if (stalled) tr(R.string.connected_transfers_cut_off) else tr(R.string.connected); "connecting" -> tr(R.string.connecting); "paused" -> tr(R.string.paused); "failed" -> tr(R.string.connection_failed); "disconnecting" -> tr(R.string.disconnecting); else -> tr(R.string.disconnected) }, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
@@ -897,7 +903,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
 @Composable private fun HomeNotice(title: String, body: String?, vararg actions: Pair<String, () -> Unit>) {
     val ink = Palette.warning.current
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Palette.warningBackground.current)
-        .semantics { liveRegion = LiveRegionMode.Polite }.padding(start = 16.dp, end = 8.dp, top = 12.dp)) {
+        .semantics { liveRegion = LiveRegionMode.Polite }.padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = if (actions.isEmpty()) 12.dp else 0.dp)) {
         Text(title, Modifier.padding(end = 8.dp), style = MaterialTheme.typography.titleSmall, color = ink)
         if (body != null) Text(body, Modifier.padding(end = 8.dp), style = MaterialTheme.typography.bodyMedium, color = ink)
         // Large text puts the second button on its own line.

@@ -137,6 +137,18 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   String phase = 'disconnected';
   @override
   String? liveness;
+  @override
+  ({String nodeId, bool hidden})? trojanMux;
+  final trojanMuxTurnedOff = <String>[];
+  Object? trojanMuxError;
+  @override
+  Future<SubscriptionSnapshot> turnTrojanMuxOff(String nodeId) async {
+    trojanMuxTurnedOff.add(nodeId);
+    if (trojanMuxError case final error?) throw error;
+    trojanMux = null;
+    return snapshot;
+  }
+
   int connectCalls = 0;
   int disconnectCalls = 0;
   int settingsReads = 0;

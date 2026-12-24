@@ -1514,7 +1514,28 @@ extension _HomePages on _ElarniHomeState {
       ),
     ?_updateNotice(context),
     ?_resetSettingsNotice(context),
+    ?_trojanMuxNotice(context),
   ];
+  }
+
+  Widget? _trojanMuxNotice(BuildContext context) {
+    final (server, running) = (_trojanMux, _runningNode);
+    if (!_noTraffic || server == null || server.nodeId != running?.id)
+      return null;
+    return _homeNotice(
+      context,
+      title: server.hidden
+          ? l10n.muxMayBeTheCauseProvider
+          : l10n.muxMayBeTheCause,
+      body: null,
+      actions: [
+        if (!server.hidden)
+          TextButton(
+            onPressed: _busy ? null : () => _turnTrojanMuxOff(running!),
+            child: Text(l10n.turnMuxOff),
+          ),
+      ],
+    );
   }
 
   // Only names: nobody needs the old value, and it can hold a personal key.

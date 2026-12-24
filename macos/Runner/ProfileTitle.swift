@@ -33,6 +33,11 @@ private func storedEndpointFacts(reply: [String: Any]?) -> (probeKeys: Set<Strin
   return (Set(lanes.filter { !$0.isEmpty }.map(probeFingerprint)), xdns)
 }
 
+/// The outbound of a saved server that is Trojan with Mux on (profileEndpoints `trojanMux`), as its index.
+func trojanMuxOutbound(_ root: [String: Any]) -> Int? {
+  (endpointManifest(outbound: root)?["trojanMux"] as? NSNumber)?.intValue
+}
+
 private func endpointManifest(outbound root: [String: Any]) -> [String: Any]? {
   let config: [String: Any] = root["outbounds"] is [Any] ? root : ["outbounds": [root]]
   return try? RoutingDomainDecoder.request("profileEndpoints", payload: ["config": config])

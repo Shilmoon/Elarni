@@ -11,6 +11,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   on macOS in `supply-chain.yml`, daily and on every `main` commit.
 - iPhone, macOS, Android: when a new version cannot take a saved setting and resets it, Home names the setting until you set
   it again or hide the notice.
+- When a Trojan server with Mux on passes no traffic, Home says that Mux may be the cause and offers to turn it off: Xray
+  servers from 26.12.22 refuse such connections.
 
 ## 0.8.0 - 2026-12-24
 

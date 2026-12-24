@@ -1311,12 +1311,16 @@ fn endpoint_operation(raw: &[u8], operation: &str, payload: Value) -> Result<Val
         };
         let found = crate::profile::profile_endpoints_with_context(&config, &context)
             .map_err(compile_refused)?;
-        return Ok(json!({
+        let mut reply = json!({
             "schemaVersion": 1,
             "endpoints": found.endpoints,
             "probeLanes": found.probe_lanes,
             "dnsSections": found.dns_sections,
-        }));
+        });
+        if let Some(index) = crate::profile::trojan_mux(&config) {
+            reply["trojanMux"] = json!(index);
+        }
+        return Ok(reply);
     }
 
     let options = crate::profile::PrepareOptions {

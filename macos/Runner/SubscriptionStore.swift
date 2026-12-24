@@ -245,6 +245,7 @@ final class SubscriptionStore {
   static let noShareLinkSuffix = " has no share link. Share it from its own page."
 
   private var catalog: SubscriptionCatalog
+  private var trojanMuxAnswer: (ref: String, found: Bool)?
   // A join or restore must not replace edits saved while the helper was running.
   private var catalogRevision: UInt64 = 0
   // Tracks durable catalog edits that can invalidate an in-flight refresh candidate
@@ -2429,10 +2430,43 @@ final class SubscriptionStore {
 
   /// A server's stored Xray JSON, refused where sharing it would be; only an Xray profile has one to show.
   func nodeConfig(nodeID: String) throws -> [String: Any] {
+    try checkNodeConfigEligibility(nodeID: nodeID)
+    return try outbound(nodeID: nodeID)
+  }
+
+  private func checkNodeConfigEligibility(nodeID: String) throws {
     guard let record = catalog.subscriptions.first(where: { $0.nodes.contains(where: { $0.id == nodeID }) }),
           let node = record.nodes.first(where: { $0.id == nodeID }) else { throw SubscriptionError.notFound }
     try checkNodeConfigEligibility(record: record, node: node)
-    return try outbound(nodeID: nodeID)
+  }
+
+  /// Server `nodeID` when it is Trojan with Mux on. Asked with each state while nothing passes, so the last answer is
+  /// kept with the secret it was read from, which an edit or a refresh replaces.
+  func trojanMux(nodeID: String) -> TrojanMuxServer? {
+    guard let ref = try? outboundRef(nodeID: nodeID) else { return nil }
+    if trojanMuxAnswer?.ref != ref {
+      guard let config = try? outbound(nodeID: nodeID) else { return nil }
+      trojanMuxAnswer = (ref, trojanMuxOutbound(config) != nil)
+    }
+    guard trojanMuxAnswer?.found == true else { return nil }
+    do { try checkNodeConfigEligibility(nodeID: nodeID) }
+    catch NodeConfigRefusal.sharingDisabled { return TrojanMuxServer(nodeID: nodeID, hidden: true) }
+    // The change itself says to refresh the subscription first.
+    catch NodeConfigRefusal.refreshRequired {}
+    catch { return nil }
+    return TrojanMuxServer(nodeID: nodeID, hidden: false)
+  }
+
+  /// Turns Mux off where `trojanMux` found it on, as an edit of the configuration that changes nothing else.
+  func turnTrojanMuxOff(nodeID: String) async throws -> [String: Any] {
+    var config = try nodeConfig(nodeID: nodeID)
+    guard let index = trojanMuxOutbound(config), var outbounds = config["outbounds"] as? [[String: Any]],
+          var mux = outbounds[index]["mux"] as? [String: Any] else { return snapshot() }
+    mux["enabled"] = false
+    outbounds[index]["mux"] = mux
+    config["outbounds"] = outbounds
+    return try await replaceNodeConfig(nodeID: nodeID,
+      content: String(decoding: try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys]), as: UTF8.self))
   }
 
   /// A selected server on its way to a share link: its Telegram link or Xray JSON for the core to check or
@@ -5303,6 +5337,12 @@ enum SubscriptionError: Error, Equatable {
   var hwidStatus: String? {
     switch self { case .hwidRequired: "device_required"; case .hwidLimit: "device_limit"; default: nil }
   }
+}
+
+/// The server in use when it is Trojan with Mux on; `hidden` when its provider keeps the app from changing it.
+struct TrojanMuxServer: Equatable {
+  let nodeID: String
+  let hidden: Bool
 }
 
 /// Why a server's config cannot be shown or replaced, in the codes the Windows and Linux backends give.

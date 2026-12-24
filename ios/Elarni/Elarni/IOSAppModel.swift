@@ -296,6 +296,12 @@ final class IOSAppModel {
   /// verdict on it: Home keeps the VPN's own status and says traffic is not confirmed.
   var dnsTunnelUnverified: Bool { vpn.unverified && !vpn.failed && runningNode?.xdns == true }
 
+  /// The server in use, when nothing passes through it and it is Trojan with Mux on, which newer Xray servers refuse.
+  var trojanMux: TrojanMuxServer? {
+    guard vpn.noTraffic, !vpn.failed, let running = runningNode else { return nil }
+    return store?.trojanMux(nodeID: running.id)
+  }
+
   func acceptPrivacyNotice() {
     defaults.set(true, forKey: Self.privacyNoticeKey)
     privacyNoticeAccepted = true
@@ -1171,6 +1177,11 @@ final class IOSAppModel {
   func replaceNodeConfig(_ node: ServerNode, text: String) async throws {
     do { _ = try await catalog().replaceNodeConfig(nodeID: node.id, content: text) }
     // Text the importer refuses is not one Xray server either; macOS reports both as unsupported_profile.
+    catch SubscriptionError.incompatibleProfile { throw NodeConfigRefusal.unsupportedProfile }
+  }
+  /// As an edit of the configuration, which changes nothing else there.
+  func turnTrojanMuxOff(_ server: TrojanMuxServer) async throws {
+    do { _ = try await catalog().turnTrojanMuxOff(nodeID: server.nodeID) }
     catch SubscriptionError.incompatibleProfile { throw NodeConfigRefusal.unsupportedProfile }
   }
   func updateFetch(_ id: String, options: [String: Any]) throws { _ = try catalog().updateFetchOptions(id: id, options: options) }

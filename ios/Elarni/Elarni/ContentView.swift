@@ -577,6 +577,21 @@ struct HomeView: View {
               .disabled(model.busy).accessibilityIdentifier("home.hideResetSettings")
           }
         }
+        if let server = model.trojanMux {
+          Section {
+            Label {
+              Text(server.hidden ? String(localized: "Mux may be the cause. Only the provider can turn it off.") : String(localized: "Mux may be the cause"))
+                .font(.headline)
+            } icon: { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppPalette.warning) }
+              .accessibilityIdentifier("home.trojanMux")
+            if !server.hidden {
+              AppActionRow("Turn Mux off", systemImage: "wrench.and.screwdriver") {
+                model.launch { try await model.turnTrojanMuxOff(server) }
+              }
+              .disabled(model.busy).accessibilityIdentifier("home.turnMuxOff")
+            }
+          }
+        }
         if model.settings.monitoringEnabled && model.vpn.connected { TrafficSection() }
 #if ELARNI_RECORDING
         if model.settings.recordDiagnostics == true {

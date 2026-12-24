@@ -15,7 +15,7 @@ extension TunnelMethodChannel {
     "selectNode", "refreshSubscription", "deleteSubscription", "deleteNode", "importClientProfiles", "selectProfileGroup", "setNodeIPPreference",
     "updateTunnelSettings", "updateInboundCredentials", "updateRoutingProfile",
     "assignRoutingProfile", "setRoutingProfileEnabled", "resetRoutingProfile", "deleteRoutingProfile",
-    "refreshRoutingGeofiles", "importRouting", "configureAutomation", "updateNodeConfig", "refreshManagedLists",
+    "refreshRoutingGeofiles", "importRouting", "configureAutomation", "updateNodeConfig", "turnTrojanMuxOff", "refreshManagedLists",
   ]
 
   @MainActor
@@ -35,7 +35,7 @@ extension TunnelMethodChannel {
 
   /// The core's own selector by server ID, as the desktop apps report it (DesktopAutomation.coreStatus).
   @MainActor
-  private func coreSnapshot() -> [String: Any]? {
+  func coreSnapshot() -> [String: Any]? {
     guard let status = coreFailover, let store = try? subscriptionStore(),
           let active = (status["active"] as? String).flatMap({ try? store.nodeID(secretRef: $0) }) else { return nil }
     return ["activeNodeID": active, "switches": status["switches"] as? Int ?? 0,

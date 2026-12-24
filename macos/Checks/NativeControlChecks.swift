@@ -868,6 +868,7 @@ struct NativeControlChecks {
     await record("headlessPolicyChannelParityCheck") { try await headlessPolicyChannelParityCheck(defaults: defaults) }
     await record("coreLogCheck") { try await coreLogCheck(defaults: defaults) }
     await record("nodeConfigCheck") { try await nodeConfigCheck(defaults: defaults) }
+    await record("trojanMuxCheck") { try await trojanMuxCheck(defaults: defaults) }
     await record("mixedFeedCheck") { try await mixedFeedCheck(defaults: defaults) }
     await record("shareLinksCheck") { try await shareLinksCheck(defaults: defaults) }
     await record("versionsFolderCheck") { try await versionsFolderCheck() }
@@ -4899,6 +4900,78 @@ struct NativeControlChecks {
       }
     }
     print("PASS a feed with a routing link imports its servers, and an unreadable link alone is a routing error")
+  }
+
+  // A Trojan server with Mux on is named only while it is in use and nothing passes. Turning its Mux off changes
+  // that one field and reaches the running tunnel; a provider that hides the configuration keeps it.
+  static func trojanMuxCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-trojan-mux-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.trojan-mux-checks")
+    let config: [String: Any] = ["outbounds": [["tag": "proxy", "protocol": "trojan",
+      "settings": ["servers": [["address": "127.0.0.1", "port": 1080, "password": "fixture"]]],
+      "streamSettings": ["network": "tcp", "security": "tls", "tlsSettings": ["serverName": "fixture.example"]],
+      "mux": ["enabled": true, "concurrency": 8, "xudpConcurrency": 16]]]]
+    let id = try await store.registerProfiles(String(decoding: JSONSerialization.data(withJSONObject: config), as: UTF8.self))
+    _ = try await store.refresh(id: id)
+    let node = ((store.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]])[0]["id"] as! String
+    try store.commitSelection(nodeID: node)
+    let restoreSettings = settingsRestorer(defaults)
+    defer { restoreSettings() }
+    defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    defaults.removeObject(forKey: "ElarniTunnelSettingsV1")
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8)), session = manager.fixtureSession
+    session.providerState = "connected"
+    let (messenger, controller) = channel(defaults, store, manager)
+    defer { withExtendedLifetime(controller) {} }
+    controller.validateRefresh = { _ in }
+    _ = try await messenger.call("subscriptions")
+    func named(_ messenger: ControlMessenger) async throws -> NSDictionary? {
+      try await messenger.call("state")["trojanMux"] as? NSDictionary
+    }
+    for liveness in ["ok", "stalled", nil] {
+      session.liveness = liveness
+      guard try await named(messenger) == nil else { throw Failure(message: "Mux was blamed while the state is \(liveness ?? "unchecked")") }
+    }
+    session.liveness = "noTraffic"
+    guard try await named(messenger) == ["nodeId": node, "hidden": false] else { throw Failure(message: "a Trojan server with Mux was not named") }
+    session.fixtureStatus = .disconnected
+    guard try await named(messenger) == nil else { throw Failure(message: "Mux was blamed while disconnected") }
+    session.fixtureStatus = .connected
+    var expected = try store.nodeConfig(nodeID: node)
+    var outbounds = expected["outbounds"] as! [[String: Any]], mux = outbounds[0]["mux"] as! [String: Any]
+    mux["enabled"] = false; outbounds[0]["mux"] = mux; expected["outbounds"] = outbounds
+    let catalogURL = directory.appendingPathComponent("subscriptions-v1.json"), before = try Data(contentsOf: catalogURL)
+    let kept = keychain.values
+    _ = try await messenger.call("turnTrojanMuxOff", arguments: ["nodeId": node])
+    guard try store.nodeConfig(nodeID: node) as NSDictionary == expected as NSDictionary else {
+      throw Failure(message: "turning Mux off changed something else: \(try store.nodeConfig(nodeID: node))")
+    }
+    guard session.switches == 1, try await named(messenger) == nil else {
+      throw Failure(message: "the running tunnel kept Mux: \(session.switches) switches")
+    }
+    // The same server as a provider that hides it gives it.
+    var hidden = try JSONSerialization.jsonObject(with: before) as! [String: Any]
+    var groups = hidden["subscriptions"] as! [[String: Any]]
+    groups[0]["metadata"] = (groups[0]["metadata"] as? [String: Any] ?? [:]).merging(["hideURL": true]) { $1 }
+    hidden["subscriptions"] = groups
+    let hiddenDirectory = directory.appendingPathComponent("hidden")
+    try FileManager.default.createDirectory(at: hiddenDirectory, withIntermediateDirectories: true)
+    try JSONSerialization.data(withJSONObject: hidden).write(to: hiddenDirectory.appendingPathComponent("subscriptions-v1.json"))
+    // The edit's cleanup may have removed the secret that the saved copy names.
+    keychain.values.merge(kept) { current, _ in current }
+    let (hiddenStore, _) = try keychainStore(hiddenDirectory, group: "TEST.com.elarni.trojan-mux-checks", keychain: keychain)
+    let (hiddenMessenger, hiddenController) = channel(defaults, hiddenStore, manager)
+    defer { withExtendedLifetime(hiddenController) {} }
+    _ = try await hiddenMessenger.call("subscriptions")
+    guard try await named(hiddenMessenger) == ["nodeId": node, "hidden": true] else { throw Failure(message: "a hidden Trojan server with Mux was not named as hidden") }
+    do {
+      _ = try await hiddenMessenger.call("turnTrojanMuxOff", arguments: ["nodeId": node])
+      throw Failure(message: "Mux was turned off in a hidden configuration")
+    } catch let failure as Failure where failure.message == "turnTrojanMuxOff: sharing_disabled" {}
+    try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
+    print("PASS a Trojan server with Mux is named while nothing passes, and only its Mux is turned off")
   }
 
   // A server's Xray JSON shows and takes a hand edit under the rules sharing follows, with the
@@ -10720,6 +10793,7 @@ final class SwitchSession: NETunnelProviderSession {
   var onStop: (() -> Void)?
   var transferStalled = false
   var transferPassed = false
+  var liveness: String?
   var configurationDigest: String?
   // Where the core's own selector stands, in the state answer (ProviderFailoverStatus.map); nil for a core without one.
   var failover: [String: Any]?
@@ -10778,6 +10852,7 @@ final class SwitchSession: NETunnelProviderSession {
       state["perAppTargetUnresolved"] = perAppTargetUnresolved
       if transferStalled { state["transferStalled"] = true }
       if transferPassed { state["transferPassed"] = true }
+      state["liveness"] = liveness
       state["failover"] = failover
       if let runningPlan { state["configurationDigest"] = Data(SHA256.hash(data: runningPlan)).base64EncodedString() }
       else if let configurationDigest { state["configurationDigest"] = configurationDigest }

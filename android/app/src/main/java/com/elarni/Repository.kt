@@ -2360,6 +2360,9 @@ class Repository(private val app: ElarniApplication) {
                 source.put("fallbackHosts", JSONArray(validated.fallbackHosts))
             }
             "updateNodeConfig" -> candidate.replaceNodeConfig(id, args.getString("text"), policyGroupImportVersion = PolicyRouting.negotiatedGroupImportCapability())
+            "turnTrojanMuxOff" -> candidate.turnTrojanMuxOff(id) { text ->
+                candidate.replaceNodeConfig(id, text, policyGroupImportVersion = PolicyRouting.negotiatedGroupImportCapability())
+            }
             "group" -> candidate.selectGroup(id, args.getString("group"), args.getString("choice"))
             "nodeIP" -> {
                 if (args.getString("value") !in listOf("inherit", "automatic", "ipv4", "ipv6")) throw AppFailure("invalid_settings")

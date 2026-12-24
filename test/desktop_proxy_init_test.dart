@@ -148,6 +148,8 @@ final class _ReserveGroup {
   CatalogMap? tracePayload;
   Future<void>? reloadReply;
   bool perApp = false, third = false;
+  // B is a Trojan server with Mux on.
+  bool trojanMux = false;
   // The joined Wi-Fi network, read often (null: not read).
   Future<WiFiReading> Function()? wifi;
   // B's XDNS resolvers, as profileEndpoints names them (none: B is ordinary).
@@ -272,7 +274,26 @@ final class _ReserveGroup {
                 'security': 'none',
                 'format': 'xrayProfile',
                 'configurationRevision': 'cfg-$id',
-                'config': server(host, port),
+                'config': trojanMux && id == 'node-b'
+                    ? {
+                        'outbounds': [
+                          {
+                            'tag': 'proxy',
+                            'protocol': 'trojan',
+                            'settings': {
+                              'servers': [
+                                {
+                                  'address': host,
+                                  'port': port,
+                                  'password': 'fixture',
+                                },
+                              ],
+                            },
+                            'mux': {'enabled': true},
+                          },
+                        ],
+                      }
+                    : server(host, port),
               },
           ],
         },
@@ -359,7 +380,11 @@ final class _ReserveGroup {
       platformIO: (_, _) async => {},
       domainSync: (operation, payload) =>
           subscriptionDomain(operation, payload) ??
-          (const {'recoveryDecision', 'perAppRouting'}.contains(operation)
+          (const {
+                    'recoveryDecision',
+                    'perAppRouting',
+                  }.contains(operation) ||
+                  trojanMux && operation == 'profileEndpoints'
               ? liveDomain(operation, payload)
               : const {}),
       domainIO: (operation, payload) async {
@@ -2102,6 +2127,35 @@ void main() {
       expect(group.committed['selectedNodeId'], 'node-a');
     },
   );
+
+  test('a provider group names the member its core is on as Trojan with Mux, not the selected entry', () async {
+    final group = _ReserveGroup()
+      ..trojanMux = true
+      ..mapping = {
+        'addresses': ['192.0.2.10'],
+      };
+    await group.open();
+    await group.proxy.request('connect');
+    Future<Object?> named(String active) async {
+      group.emit('failover', {
+        'seq': active == 'proxy' ? 1 : 2,
+        'active': active,
+        'switches': 0,
+        'exhausted': true,
+        'members': [
+          {'tag': 'proxy', 'state': 'failed', 'reason': 'dial'},
+          {'tag': 'elarni-failover-b', 'state': 'failed', 'reason': 'dial'},
+        ],
+      });
+      await pumpEventQueue();
+      final state = await group.proxy.request('state');
+      expect(state['liveness'], 'noTraffic');
+      return state['trojanMux'];
+    }
+
+    expect(await named('proxy'), isNull);
+    expect(await named('elarni-failover-b'), {'nodeId': 'node-b', 'hidden': false});
+  });
 
   // The core's status of a provider group that found no member working.
   CatalogMap exhausted(int seq) => {

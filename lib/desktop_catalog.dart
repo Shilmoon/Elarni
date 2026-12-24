@@ -11,7 +11,12 @@ import 'tunnel_channel.dart';
 typedef CatalogMap = Map<String, Object?>;
 typedef DesktopRequest = Future<CatalogMap> Function(String, CatalogMap);
 typedef DomainRequest = CatalogMap Function(String, CatalogMap);
-typedef _EndpointFacts = ({Set<String> lanes, bool? roles, bool dnsTunnel});
+typedef _EndpointFacts = ({
+  Set<String> lanes,
+  bool? roles,
+  bool dnsTunnel,
+  int? trojanMux,
+});
 
 /// What the routing policy needs to know about a server: whether a rule may
 /// name it, and the digests that recognize it after a refresh.
@@ -1872,7 +1877,7 @@ final class DesktopCatalog {
   _EndpointFacts _endpointFacts(CatalogMap node) {
     final config = node['config'];
     if (config is! Map)
-      return (lanes: const {}, roles: null, dnsTunnel: false);
+      return (lanes: const {}, roles: null, dnsTunnel: false, trojanMux: null);
     return _endpoints[config] ??= () {
       try {
         final reply = domain('profileEndpoints', {
@@ -1896,10 +1901,16 @@ final class DesktopCatalog {
                   _ => false,
                 },
           ),
+          trojanMux: reply['trojanMux'] as int?,
         );
       } on Object {
         // A profile the domain rejects is not probed either.
-        return (lanes: const <String>{}, roles: null, dnsTunnel: false);
+        return (
+          lanes: const <String>{},
+          roles: null,
+          dnsTunnel: false,
+          trojanMux: null,
+        );
       }
     }();
   }
@@ -3481,22 +3492,27 @@ final class DesktopCatalog {
     throw desktopError('invalid_profile');
   }
 
-  /// A hand edit must still parse as one Xray server; the provider's next
-  /// refresh replaces it like any other change.
-  Future<CatalogMap?> replaceNodeConfig(String id, String content) async {
-    final current = node(id);
+  /// Why the configuration of server [id] may be neither shown nor edited.
+  String? _configRefusal(String id) {
     final source = sources.firstWhere(
       (source) => catalogList(source['nodes']).any((node) => node['id'] == id),
     );
     final eligibility = sharingEligibility({
       'action': 'nodeConfig',
       'source': sharingSourceSummary(source),
-      'node': sharingNodeSummary(current),
+      'node': sharingNodeSummary(node(id)),
       'formatFirst': false,
     });
-    if (eligibility['allowed'] != true) {
-      throw desktopError(eligibility['reason']! as String);
-    }
+    return eligibility['allowed'] == true
+        ? null
+        : eligibility['reason']! as String;
+  }
+
+  /// A hand edit must still parse as one Xray server; the provider's next
+  /// refresh replaces it like any other change.
+  Future<CatalogMap?> replaceNodeConfig(String id, String content) async {
+    final current = node(id);
+    if (_configRefusal(id) case final reason?) throw desktopError(reason);
     final profiles = catalogList(
       (await native('importClientProfiles', {
         'text': content,
@@ -3517,6 +3533,25 @@ final class DesktopCatalog {
       return summary;
     }
     return null;
+  }
+
+  /// Server [id] when it is Trojan with Mux on, and whether its provider keeps
+  /// the app from changing it.
+  ({String nodeId, bool hidden})? trojanMux(String id) {
+    if (_endpointFacts(node(id)).trojanMux == null) return null;
+    return (nodeId: id, hidden: _configRefusal(id) == 'sharing_disabled');
+  }
+
+  /// Turns Mux off where [trojanMux] found it on, as an edit of the server's
+  /// configuration that changes nothing else.
+  Future<void> turnTrojanMuxOff(String id) async {
+    final current = node(id);
+    final index = _endpointFacts(current).trojanMux;
+    if (index == null) return;
+    final config = copyCatalog(catalogMap(current['config']));
+    final outbound = (config['outbounds']! as List)[index] as Map;
+    (outbound['mux']! as Map)['enabled'] = false;
+    await replaceNodeConfig(id, jsonEncode(config));
   }
 
   void recordSuccess(String id) {

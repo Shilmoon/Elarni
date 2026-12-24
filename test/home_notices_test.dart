@@ -2,6 +2,7 @@ import 'package:elarni/elarni_app.dart';
 import 'package:elarni/strings.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/fake_tunnel_control.dart';
@@ -79,5 +80,67 @@ void main() {
   testWidgets('nothing is said without a reset setting', (tester) async {
     await pump(tester, reset(null));
     expect(find.text('Open settings'), findsNothing);
+  });
+
+  FakeTunnelControl trojan({
+    String node = 'a',
+    bool hidden = false,
+    String? liveness = 'noTraffic',
+  }) => FakeTunnelControl()
+    ..phase = 'connected'
+    ..liveness = liveness
+    ..trojanMux = (nodeId: node, hidden: hidden);
+
+  testWidgets('Home offers to turn Mux off for the Trojan server in use', (
+    tester,
+  ) async {
+    final control = await pump(tester, trojan());
+    expect(find.text('Mux may be the cause'), findsOneWidget);
+    await tester.tap(find.text('Turn Mux off'));
+    await tester.pumpAndSettle();
+    expect(control.trojanMuxTurnedOff, ['a']);
+    expect(find.textContaining('Mux'), findsNothing);
+  });
+
+  testWidgets('a hidden configuration leaves Mux to the provider', (
+    tester,
+  ) async {
+    await pump(tester, trojan(hidden: true));
+    expect(
+      find.text('Mux may be the cause. Only the provider can turn it off.'),
+      findsOneWidget,
+    );
+    expect(find.text('Turn Mux off'), findsNothing);
+  });
+
+  testWidgets('Mux is not named while traffic passes or for another server', (
+    tester,
+  ) async {
+    for (final control in [
+      trojan(liveness: 'ok'),
+      trojan(liveness: 'stalled'),
+      trojan(liveness: null),
+      trojan()..phase = 'disconnected',
+      trojan(node: 'b'),
+      FakeTunnelControl()
+        ..phase = 'connected'
+        ..liveness = 'noTraffic',
+    ]) {
+      await tester.pumpWidget(const SizedBox());
+      await pump(tester, control);
+      expect(find.textContaining('Mux'), findsNothing);
+    }
+  });
+
+  testWidgets('a refused change says why and keeps the notice', (tester) async {
+    await pump(
+      tester,
+      trojan()
+        ..trojanMuxError = PlatformException(code: 'sharing_refresh_required'),
+    );
+    await tester.tap(find.text('Turn Mux off'));
+    await tester.pumpAndSettle();
+    expect(find.text('Mux may be the cause'), findsOneWidget);
+    expect(find.textContaining('to show this server’s config'), findsOneWidget);
   });
 }

@@ -6475,6 +6475,26 @@
         }
       }
     },
+    "Mux may be the cause" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Возможно, мешает Mux"
+          }
+        }
+      }
+    },
+    "Mux may be the cause. Only the provider can turn it off." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Возможно, мешает Mux. Отключить может провайдер."
+          }
+        }
+      }
+    },
     "My own" : {
       "localizations" : {
         "ru" : {
@@ -11813,6 +11833,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Доверенная. VPN здесь остаётся как есть."
+          }
+        }
+      }
+    },
+    "Turn Mux off" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выключить Mux"
           }
         }
       }

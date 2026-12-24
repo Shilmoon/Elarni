@@ -6501,6 +6501,44 @@ final class ElarniTests: XCTestCase {
     try await model.delete(source)
   }
 
+  // A Trojan server with Mux on is named only while it is in use and nothing passes; turning its Mux off changes that
+  // one field and reaches the tunnel.
+  func testATrojanServerWithMuxIsNamedAndOnlyItsMuxIsTurnedOff() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let config = #"{"outbounds":[{"tag":"proxy","protocol":"trojan","settings":{"servers":[{"address":"127.0.0.1","port":1080,"password":"fixture"}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"fixture.example"}},"mux":{"enabled":true,"concurrency":8,"xudpConcurrency":16}}]}"#
+    let group = try await importLocal(model, config)
+    let node = try XCTUnwrap(group.nodes.first)
+    try await model.select(node)
+    addTeardownBlock { @MainActor in
+      await model.disconnect()
+      model.vpn.manager = nil
+      for source in model.subscriptions where source.id == group.id { try await model.delete(source) }
+    }
+    XCTAssertNil(model.trojanMux)
+    let tunnel = try await fixtureTunnel(model, on: node)
+    for liveness in ["ok", "stalled", nil] {
+      tunnel.session.liveness = liveness
+      try await model.vpn.refreshProvider()
+      XCTAssertNil(model.trojanMux, liveness ?? "unchecked")
+    }
+    tunnel.session.liveness = "noTraffic"
+    try await model.vpn.refreshProvider()
+    let named = try XCTUnwrap(model.trojanMux)
+    XCTAssertEqual(named, TrojanMuxServer(nodeID: node.id, hidden: false))
+    func object(_ text: String) throws -> NSDictionary { try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? NSDictionary) }
+    let before = try model.nodeConfig(node), plan = model.vpn.savedPlan
+    XCTAssertEqual(before.components(separatedBy: "\"enabled\" : true").count, 2)
+    try await model.turnTrojanMuxOff(named)
+    model.reload()
+    XCTAssertEqual(try object(model.nodeConfig(node)), try object(before.replacingOccurrences(of: "\"enabled\" : true", with: "\"enabled\" : false")))
+    XCTAssertNotEqual(model.vpn.savedPlan, plan, "the connected tunnel kept Mux")
+    try await model.vpn.refreshProvider()
+    XCTAssertTrue(model.vpn.noTraffic)
+    XCTAssertNil(model.trojanMux)
+  }
+
   // An edit must stay one Xray server: two servers, or JSON that is no server, are refused and change nothing.
   func testServerConfigEditThatIsNotOneServerIsRefused() async throws {
     let model = IOSAppModel()

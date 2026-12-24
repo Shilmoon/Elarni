@@ -319,6 +319,17 @@ final class DesktopProxy {
                 _trafficServer != _trafficIdentity(_catalog!))
       ? null
       : _liveness;
+  // The server in use, while nothing passes through it and Mux may be why. A
+  // provider group's core may be on another server than the selected entry.
+  ({String nodeId, bool hidden})? get _trojanMux {
+    if (_state != 'connected' || _reportedLiveness != 'noTraffic') return null;
+    final id = _coreNodes[_coreStatus?['active']] ?? _catalog?.selected;
+    try {
+      return id == null ? null : _catalog?.trojanMux(id);
+    } on PlatformException {
+      return null; // A refresh removed the member the core runs on.
+    }
+  }
   double _pathReadAt = -1000;
   final DateTime Function() _refreshClock;
   static final _platform = desktopPlatformChannel(linux: Platform.isLinux);

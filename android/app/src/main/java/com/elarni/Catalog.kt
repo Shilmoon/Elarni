@@ -1364,6 +1364,17 @@ class Catalog(
         val config = profile?.takeIf { it.string("format") == "xrayProfile" }?.optJSONObject("config") ?: throw AppFailure("unsupported_profile")
         if (canonical(config) != canonical(node.getJSONObject("config"))) node.put("config", config).put("configurationRevision", newId())
     }
+    /** The outbound of server [id] that is Trojan with Mux on, which newer Xray servers refuse (profileEndpoints `trojanMux`); null
+     *  when it has none. */
+    fun trojanMux(id: String): Int? = runCatching { domain("profileEndpoints", obj("config" to node(id).getJSONObject("config"))) }
+        .getOrNull()?.takeIf { it.has("trojanMux") }?.getInt("trojanMux")
+    /** Turns Mux off there, as an edit of the configuration that changes nothing else. */
+    fun turnTrojanMuxOff(id: String, replace: (String) -> Unit) {
+        val index = trojanMux(id) ?: return
+        val config = node(id).getJSONObject("config").copy()
+        config.getJSONArray("outbounds").getJSONObject(index).getJSONObject("mux").put("enabled", false)
+        replace(config.toString())
+    }
     /** IDs among [nodes] that have a share link, evaluated in one batched domain call. */
     fun linkableIds(nodes: List<JSONObject>, domain: (String, JSONObject) -> JSONObject = this.domain): Set<String> {
         if (nodes.isEmpty()) return emptySet()

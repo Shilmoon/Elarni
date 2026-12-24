@@ -6227,6 +6227,97 @@ if tunnel: note('closed')
     }
   });
 
+  test('a Trojan server with Mux is named while nothing passes, and only its Mux is turned off', () async {
+    await backend.dispose();
+    backend = createBackend(
+      automationProbeSeconds: 2,
+      livenessInterval: const Duration(seconds: 2),
+      livenessTargets: [fixtureTarget().toMap()],
+    );
+    final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    relay.listen((client) => client.destroy());
+    final control = backend.control;
+    Future<void> noTraffic() async {
+      for (var i = 0; i < 60; i++) {
+        await control.state();
+        if (control.liveness == 'noTraffic') return;
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+      fail('the dead server is said to pass traffic');
+    }
+
+    final config = {
+      'outbounds': [
+        {
+          'tag': 'proxy',
+          'protocol': 'trojan',
+          'settings': {
+            'servers': [
+              {'address': '127.0.0.1', 'port': relay.port, 'password': 'fixture'},
+            ],
+          },
+          'streamSettings': {
+            'network': 'tcp',
+            'security': 'tls',
+            'tlsSettings': {'serverName': 'fixture.example'},
+          },
+          'mux': {'enabled': true, 'concurrency': 8, 'xudpConcurrency': 16},
+        },
+      ],
+    };
+    Future<String> use(SubscriptionOperationResult added) async {
+      final id = added.snapshot.subscriptions.last.nodes.single.id;
+      await control.selectNode(id);
+      return id;
+    }
+
+    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    feed.listen((request) async {
+      request.response.headers.set('Hide-Url', 'yes');
+      request.response.write(jsonEncode(config));
+      await request.response.close();
+    });
+
+    try {
+      final id = await use(await control.importClientProfiles(content: jsonEncode(config)));
+      await control.state();
+      expect(control.trojanMux, isNull, reason: 'disconnected');
+      final before = jsonDecode(await control.nodeConfig(id)) as Map;
+      expect(await control.connect(), 'connected');
+      await noTraffic();
+      expect(control.trojanMux, (nodeId: id, hidden: false));
+      await control.turnTrojanMuxOff(id);
+      (((before['outbounds']! as List).single as Map)['mux']! as Map)['enabled'] = false;
+      expect(jsonDecode(await control.nodeConfig(id)), before);
+      expect(await control.state(), 'connected');
+      await noTraffic();
+      expect(control.trojanMux, isNull);
+      await control.disconnect();
+
+      // Its provider hides the configuration, so the app may not change it.
+      final added = await control.addSubscription('http://127.0.0.1:${feed.port}/hidden');
+      final hidden = await use(
+        await control.refreshSubscription(
+          added.snapshot.subscriptions.last.id,
+          challenge: added.warning!.challenge,
+        ),
+      );
+      expect(await control.connect(), 'connected');
+      await noTraffic();
+      expect(control.trojanMux, (nodeId: hidden, hidden: true));
+      await expectLater(
+        control.turnTrojanMuxOff(hidden),
+        throwsA(isA<PlatformException>().having((error) => error.code, 'code', 'sharing_disabled')),
+      );
+      expect(await control.state(), 'connected');
+      expect(control.trojanMux, (nodeId: hidden, hidden: true));
+    } finally {
+      await control.disconnect();
+      await relay.close();
+      await feed.close(force: true);
+    }
+  });
+
   // Decision D1: without failover, a server that passed traffic and then
   // failed two checks in a row is started again; one that never passed is not.
   test('a tunnel whose server stopped passing traffic restarts', () async {

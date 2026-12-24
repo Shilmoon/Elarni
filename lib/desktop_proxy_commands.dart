@@ -194,6 +194,8 @@ extension _ProxyCommands on DesktopProxy {
         return {
           'state': _state,
           if (_state == 'connected') 'liveness': _reportedLiveness,
+          if (_trojanMux case final server?)
+            'trojanMux': {'nodeId': server.nodeId, 'hidden': server.hidden},
           if (_runningSnapshotDiverged || repairCount > 0) ...{
             'usingPreviousConfig': _runningSnapshotDiverged,
             'runningSnapshotDiverged': _runningSnapshotDiverged,
@@ -799,6 +801,7 @@ extension _ProxyCommands on DesktopProxy {
       'deleteNodes',
       'showNode',
       'updateNodeConfig',
+      'turnTrojanMuxOff',
       'renameSubscription',
       'resetSubscriptionDeviceID',
       'updateSubscriptionFetchOptions',
@@ -1196,6 +1199,8 @@ extension _ProxyCommands on DesktopProxy {
             args['nodeId']! as String,
             args['content']! as String,
           );
+        case 'turnTrojanMuxOff':
+          await candidate.turnTrojanMuxOff(args['nodeId']! as String);
         case 'selectProfileGroup':
           candidate.selectGroup(
             args['nodeId']! as String,
@@ -1533,6 +1538,7 @@ extension _ProxyCommands on DesktopProxy {
         'deleteNodes' ||
         'showNode' ||
         'updateNodeConfig' ||
+        'turnTrojanMuxOff' ||
         'deleteSubscription' ||
         'updateSubscriptionFetchOptions' => candidate.snapshot(),
         'updateTunnelSettings' ||

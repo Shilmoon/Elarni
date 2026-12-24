@@ -660,6 +660,9 @@
     <string name="setting_reset_named">Setting reset: %1$s</string>
     <string name="settings_reset">Settings reset</string>
     <string name="settings_reset_named">Settings reset: %1$s</string>
+    <string name="mux_may_be_the_cause">Mux may be the cause</string>
+    <string name="mux_may_be_the_cause_provider">Mux may be the cause. Only the provider can turn it off.</string>
+    <string name="turn_mux_off">Turn Mux off</string>
     <string name="dns_override">DNS override</string>
     <string name="let_other_apps_control_the_connection">Let other apps control the connection</string>
     <string name="automation_apps_such_as_tasker_can">For Tasker and similar apps. They need the control key.</string>
