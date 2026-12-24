@@ -439,6 +439,22 @@ class CatalogTest {
         for (other in listOf(state.copy(liveness = "ok"), state.copy(liveness = null), state.copy(connection = "failed"))) assertNull(other.trojanMux(catalog))
     }
 
+    @Test fun hidingTheResetNoticeChangesNothingElse() {
+        // Neither of these passes the checks of a configuration change, which would turn recovery off or refuse to save.
+        val catalog = backupCatalog("one", listOf(backupSource("source", "Provider", listOf(backupNode("one", "fixture.example"),
+            backupNode("empty", "fixture.example").put("config", JSONObject())))))
+        catalog.data.put("automation", obj("enabled" to true, "targets" to JSONArray(listOf(obj("url" to "not a link")))))
+            .put("inboundCredentials", obj("username" to "user", "password" to "fixture")).put("resetSettings", JSONArray(listOf("customDNS")))
+        assertThrows(Exception::class.java) { catalog.copy().validateNodes {} }
+        assertThrows(Exception::class.java) { Automation.validate(catalog.data.getJSONObject("automation"), catalog) }
+        val before = catalog.data.copy(); val saved = mutableListOf<Catalog>()
+        Repository.hideResetSettings(catalog) { saved += it }
+        assertEquals(Catalog.canonical(before.copy().apply { remove("resetSettings") }), Catalog.canonical(saved.single().data))
+        // A save that fails leaves the notice.
+        assertThrows(AppFailure::class.java) { Repository.hideResetSettings(catalog) { throw AppFailure("storage_unavailable") } }
+        assertEquals(Catalog.canonical(before), Catalog.canonical(catalog.data))
+    }
+
     @Test fun chainedTargetsReplaysSharedGoldenFixtureAndNamesAffectedApps() {
         val fixture = PerAppEligibilityFixture
         assertTrue("Expected comprehensive golden fixture", fixture.cases.size >= 14)

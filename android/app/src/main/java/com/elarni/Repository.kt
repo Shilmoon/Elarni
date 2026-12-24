@@ -310,6 +310,9 @@ class Repository(private val app: ElarniApplication) {
             if (hadSeparatePending) runCatching { clearPending() }
             return recovered to hadInlinePending
         }
+        /** Home's notice of reset settings goes from [catalog], and nothing else changes: [save] gets the copy without it. */
+        internal fun hideResetSettings(catalog: Catalog, save: (Catalog) -> Unit) =
+            save(catalog.copy().apply { ResetSettings.hide(data) })
         /** Production catalog persistence helper used directly by [Repository.persist]: stages candidates into sibling encrypted file. */
         internal fun persistCatalog(
             saveCommitted: (JSONObject) -> Unit,
@@ -2063,6 +2066,7 @@ class Repository(private val app: ElarniApplication) {
                 if (value.command == "prepareConnection") result.put("reconnectAfterReview", true)
                 return result
             }
+            "hideResetSettings" -> { hideResetSettings(catalog, ::note); return obj("saved" to true) }
             "share" -> return catalog.share(id, args.optBoolean("subscription"))
             "deviceID" -> return obj("deviceId" to catalog.deviceID(id))
             "shareLinks" -> return catalog.shareLinks(args.strings("ids"))
@@ -2386,7 +2390,6 @@ class Repository(private val app: ElarniApplication) {
                 ResetSettings.userSet(candidate.data, args.getJSONObject("settings").keys().asSequence().asIterable())
                 candidate.ensureControlKey()
             }
-            "hideResetSettings" -> ResetSettings.hide(candidate.data)
             // Apps that hold the old key stop working until they get this one.
             "newControlKey" -> candidate.data.put("externalControlKey", RemoteControl.newKey())
             "credentials" -> {
@@ -3365,14 +3368,17 @@ class Repository(private val app: ElarniApplication) {
             if (storageFailure != null) return@withLock
             val learned = catalog.copy()
             if (!learned.learnAccount(id, request.getString("url"), answer)) return@withLock
-            try {
-                persist(learned)
-                // As [apply] does: a route's review built on the catalog before would undo this.
-                catalog = learned; revision++; if (approval?.command?.isEmpty() != true) approval = null
-                publish()
-            } catch (error: Exception) { report(error) }
+            try { note(learned) } catch (error: Exception) { report(error) }
         }
         answer
+    }
+    /** Saves [changed], a copy of the catalog with a change that no server, setting or tunnel depends on: unlike [apply] it
+     *  checks, compiles and restarts nothing. */
+    private fun note(changed: Catalog) {
+        persist(changed)
+        // As [apply] does: a route's review built on the catalog before would undo this.
+        catalog = changed; revision++; if (approval?.command?.isEmpty() != true) approval = null
+        publish()
     }
     /** The refresh job [wait]s for the lock; a pass the 2 s tick or an action holds back would be its only run. */
     suspend fun maintenance(time: Double = now(), wait: Boolean = false) {
