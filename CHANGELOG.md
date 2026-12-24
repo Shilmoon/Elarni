@@ -10,6 +10,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   November 2026 and dropped about half of our jobs after 15 minutes. The macOS checks queue on the owner's Mac, and the newest server cores run
   on macOS in `supply-chain.yml`, daily and on every `main` commit.
 
+### Fixed
+
+- Per-app routing with **Only listed**: when the server's address cannot be found, connecting now fails and a backup server is tried, as in the
+  other modes. The VPN used to show as connected while the listed apps had no server. It still starts when no listed app uses the server.
+
 ## 0.8.0 - 2026-12-24
 
 ### Changed
