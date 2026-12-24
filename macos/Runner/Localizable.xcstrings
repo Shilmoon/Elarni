@@ -539,6 +539,26 @@
         }
       }
     },
+    "Turn Off" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выключить"
+          }
+        }
+      }
+    },
+    "Turn off the routing profile?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выключить профиль маршрутизации?"
+          }
+        }
+      }
+    },
     "and %lld more" : {
       "localizations" : {
         "ru" : {

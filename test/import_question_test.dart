@@ -86,6 +86,7 @@ CatalogMap _spelled(ImportQuestion question) {
         if (routing != null) 'routing': {'name': ?routing.name},
       },
     RoutingQuestion(:final name) => {'kind': 'routing', 'name': ?name},
+    RoutingOffQuestion() => {'kind': 'routingOff'},
   };
 }
 
@@ -219,6 +220,19 @@ void main() {
     expect(nodes.single['name'], 'DE Frankfurt');
   });
 
+  test('Import imports the routing profile of another link', () async {
+    final item = named('routing file in a wrapper');
+    final (:proxy, :notices, :asked, :saved) = proxyFor(
+      item,
+      (_, _) async => true,
+    );
+    await proxy.handleLinks([link(item)]);
+    expect(notices, everyElement(isNull), reason: '$asked');
+    final committed = catalogMap(saved.last['committed']);
+    expect(catalogList(committed['profiles']).single['name'], 'Asked');
+    expect(committed['subscriptions'], isEmpty);
+  });
+
   test('without a window nothing is read or added', () async {
     final (:proxy, :notices, :asked, saved: _) = proxyFor(
       named('one server'),
@@ -337,6 +351,14 @@ void main() {
 
       await show(tester, 'routing profile without a name');
       expect(find.text('Import this routing profile?'), findsOneWidget);
+      expect(
+        tester.widget<AlertDialog>(find.byType(AlertDialog)).content,
+        isNull,
+      );
+
+      await show(tester, 'routing off, happ');
+      expect(find.text('Turn off the routing profile?'), findsOneWidget);
+      expect(find.widgetWithText(FilledButton, 'Turn off'), findsOneWidget);
       expect(
         tester.widget<AlertDialog>(find.byType(AlertDialog)).content,
         isNull,

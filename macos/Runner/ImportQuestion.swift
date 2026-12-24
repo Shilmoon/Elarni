@@ -5,7 +5,7 @@ import Foundation
 struct ImportQuestion: Equatable {
   let title: String
   /// The addresses, each on a line of its own, and a warning about one that mixes alphabets. Empty for a routing profile
-  /// without a name.
+  /// without a name and for turning one off.
   let message: String
   let action: String
 
@@ -36,6 +36,9 @@ struct ImportQuestion: Equatable {
       title = String(localized: "Import this routing profile?")
       if let name = reply["name"] as? String { lines.append(name) }
       action = String(localized: "Import")
+    case "routingOff":
+      title = String(localized: "Turn off the routing profile?")
+      action = String(localized: "Turn Off")
     default: return nil
     }
     let lookalike = addresses.lazy.compactMap { $0["looksLike"] as? String }.first.map {

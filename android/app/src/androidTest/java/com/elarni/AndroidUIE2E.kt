@@ -444,6 +444,9 @@ class AndroidUIE2E {
         shows("de1.bovpn.example"); shows("VLESS · DE Frankfurt")
         answer("Cancel")
         assertTrue(snapshot().nodes.isEmpty())
+        ask("happ://routing/off", "Turn off the routing profile?")
+        shows("Turn off")
+        answer("Cancel")
         ask(server, "Add this server?")
         answer("Add")
         ui.waitUntil(10_000) { snapshot().nodes.map { it.string("name") } == listOf("DE Frankfurt") }

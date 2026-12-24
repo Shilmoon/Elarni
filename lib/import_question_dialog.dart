@@ -54,6 +54,14 @@ class ImportQuestionDialog extends StatelessWidget {
         null,
         l10n.importAction,
       ),
+      RoutingOffQuestion() => (
+        l10n.turnOffRoutingQuestion,
+        const <ImportAddress>[],
+        0,
+        null,
+        null,
+        l10n.turnOffAction,
+      ),
     };
     final secondary = TextStyle(
       color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -66,7 +74,7 @@ class ImportQuestionDialog extends StatelessWidget {
       title: Text(title),
       // Only the text scrolls; the buttons stay in view.
       scrollable: true,
-      // A routing profile without a name has nothing below the title.
+      // Without a routing profile's name nothing is below the title.
       content: addresses.isEmpty
           ? null
           : Column(

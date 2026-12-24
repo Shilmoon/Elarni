@@ -39,6 +39,7 @@ sealed class ImportQuestion {
         },
       ),
       'routing' => RoutingQuestion(reply['name'] as String?),
+      'routingOff' => const RoutingOffQuestion(),
       _ => throw const FormatException('Unknown import question.'),
     };
   }
@@ -69,4 +70,9 @@ final class ServersQuestion extends ImportQuestion {
 final class RoutingQuestion extends ImportQuestion {
   const RoutingQuestion(this.name);
   final String? name;
+}
+
+/// The link turns the routing profile off.
+final class RoutingOffQuestion extends ImportQuestion {
+  const RoutingOffQuestion();
 }

@@ -15,6 +15,8 @@ sealed interface ImportQuestion {
      *  comes with them. */
     data class Servers(val count: Int, val addresses: List<ImportAddress>, val more: Int, val detail: String?, val routing: Routing?) : ImportQuestion
     data class Routing(val name: String?) : ImportQuestion
+    /** The link turns the routing profile off. */
+    data object RoutingOff : ImportQuestion
 
     companion object {
         /** The question about [text], read without the network. The core reads the servers of a text that is no subscription or
@@ -43,6 +45,7 @@ sealed interface ImportQuestion {
                 "servers" -> Servers(reply.getInt("count"), addresses(), reply.getInt("more"), reply.strictOptionalString("detail"),
                     reply.optJSONObject("routing")?.let { Routing(it.strictOptionalString("name")) })
                 "routing" -> Routing(reply.strictOptionalString("name"))
+                "routingOff" -> RoutingOff
                 else -> throw AppFailure("unsupported_profile")
             }
         }

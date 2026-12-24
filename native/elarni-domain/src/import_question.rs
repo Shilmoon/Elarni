@@ -4,15 +4,19 @@
 //! routing profile is asked about twice: first alone, then with the importer's `profiles` and
 //! `directives`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::client_input::{ClientInputKind, normalize_client_input};
 use crate::dns_names::canonical_query_name;
-use crate::profile::host_key;
+use crate::model::{PacketBackend, RuntimeOptions};
+use crate::profile::{
+    POLICY_GROUP_IMPORT_V1, compile_profile, copies_overfill_reply, host_key, profile_endpoints,
+};
 use crate::routing::{RoutingImport, decode_routing};
 use crate::shown_host::{ShownHost, shown_host, shown_origin};
 
@@ -53,8 +57,8 @@ pub(crate) enum ImportQuestion {
     },
     Servers {
         count: usize,
-        /// The first different addresses, in order. One that mixes alphabets comes first, so the
-        /// warning about it never speaks of an address that is not shown.
+        /// The first server's own address, then those that mix alphabets, so the warning about one
+        /// never speaks of an address that is not shown, then the other different ones, in order.
         addresses: Vec<ShownHost>,
         /// How many different addresses are not in `addresses`.
         more: usize,
@@ -66,6 +70,8 @@ pub(crate) enum ImportQuestion {
         routing: Option<RoutingName>,
     },
     Routing(RoutingName),
+    /// The link turns the routing profile off.
+    RoutingOff,
 }
 
 /// A routing profile by its own name, when it has one.
@@ -79,8 +85,11 @@ pub(crate) struct RoutingName {
 /// could not be imported and asks nothing.
 pub(crate) fn import_question(request: &ImportQuestionRequest) -> Option<ImportQuestion> {
     let input = normalize_client_input(&request.text).ok()?;
-    if let Some(routing) = routing(&input.text) {
-        return Some(ImportQuestion::Routing(routing));
+    if let Ok(routing) = decode_routing(&input.text) {
+        return Some(match routing {
+            RoutingImport::Off => ImportQuestion::RoutingOff,
+            routing => ImportQuestion::Routing(RoutingName::of(&routing)),
+        });
     }
     if input.kind == ClientInputKind::Subscription {
         return Some(ImportQuestion::Subscription {
@@ -93,15 +102,16 @@ pub(crate) fn import_question(request: &ImportQuestionRequest) -> Option<ImportQ
     }
 }
 
-/// The routing profile [text] is, if it is one.
-fn routing(text: &str) -> Option<RoutingName> {
-    let name = match decode_routing(text).ok()? {
-        RoutingImport::Add { profile, .. } => one_line(profile.name.as_deref().unwrap_or("")),
-        RoutingImport::Off => String::new(),
-    };
-    Some(RoutingName {
-        name: (!name.is_empty()).then_some(name),
-    })
+impl RoutingName {
+    fn of(routing: &RoutingImport) -> Self {
+        let name = match routing {
+            RoutingImport::Add { profile, .. } => one_line(profile.name.as_deref().unwrap_or("")),
+            RoutingImport::Off => String::new(),
+        };
+        Self {
+            name: (!name.is_empty()).then_some(name),
+        }
+    }
 }
 
 /// The routing profile the apps import with a list of servers: the last one that can be read, of
@@ -118,7 +128,8 @@ fn routing_beside(directives: &[String]) -> Option<RoutingName> {
                 .iter()
                 .any(|scheme| link.starts_with(scheme))
         })
-        .find_map(|link| routing(link))
+        .find_map(|link| decode_routing(link).ok())
+        .map(|routing| RoutingName::of(&routing))
 }
 
 fn servers(profiles: &[ImportedProfile], directives: &[String]) -> Option<ImportQuestion> {
@@ -139,23 +150,23 @@ fn servers(profiles: &[ImportedProfile], directives: &[String]) -> Option<Import
         led.extend(own.iter().flat_map(|host| answers.lead(host)));
         hosts.extend(own);
     }
+    // What is no name and no address is never told, as it can be a link with its keys. A server's
+    // own is counted, since the compiler takes it; no lookup finds one that a profile leads to.
+    let untold: BTreeSet<&String> = hosts
+        .iter()
+        .filter(|host| shown_host(host).is_none())
+        .collect();
     let mut addresses: Vec<ShownHost> = Vec::new();
-    for host in hosts.into_iter().chain(led) {
-        // What is no name is still told, sign by sign.
-        let shown = shown_host(&host).unwrap_or_else(|| ShownHost {
-            text: host.escape_default().to_string(),
-            network: None,
-            looks_like: None,
-        });
+    for shown in hosts.iter().chain(&led).filter_map(|host| shown_host(host)) {
         if !addresses.contains(&shown) {
             addresses.push(shown);
         }
     }
-    if count == 0 {
+    if addresses.is_empty() || !profiles.iter().any(usable) {
         return None;
     }
-    addresses.sort_by_key(|address| address.looks_like.is_none());
-    let more = addresses.len().saturating_sub(LISTED);
+    addresses[1..].sort_by_key(|address| address.looks_like.is_none());
+    let more = untold.len() + addresses.len().saturating_sub(LISTED);
     addresses.truncate(LISTED);
     Some(ImportQuestion::Servers {
         count,
@@ -164,6 +175,27 @@ fn servers(profiles: &[ImportedProfile], directives: &[String]) -> Option<Import
         detail: detail.filter(|_| count == 1),
         routing: routing_beside(directives),
     })
+}
+
+/// Whether the import adds the profile: whether the compiler takes it, as the apps ask it then.
+/// Automatic groups count as known; an app without them says so when it imports.
+fn usable(profile: &ImportedProfile) -> bool {
+    let runtime = RuntimeOptions {
+        policy_group_import_version: POLICY_GROUP_IMPORT_V1,
+        ..RuntimeOptions::default()
+    };
+    !profile.url.is_empty()
+        || !copies_overfill_reply(&profile.config)
+            && compile_profile(
+                profile.config.clone(),
+                None,
+                1080,
+                PacketBackend::default(),
+                1500,
+                &runtime,
+                None,
+            )
+            .is_ok()
 }
 
 /// Every host the profile's servers are reached at.
@@ -179,10 +211,19 @@ fn server_hosts(profile: &ImportedProfile) -> Vec<String> {
             .into_iter()
             .collect();
     }
-    crate::profile::profile_endpoints(&profile.config)
+    profile_endpoints(&profile.config)
         .unwrap_or_default()
         .into_iter()
-        .map(|endpoint| endpoint.host)
+        .map(|endpoint| {
+            // An "address:port" is read as a URL, which writes other alphabets in percent signs.
+            if endpoint.endpoint_string {
+                percent_decode_str(&endpoint.host)
+                    .decode_utf8_lossy()
+                    .into_owned()
+            } else {
+                endpoint.host
+            }
+        })
         .collect()
 }
 

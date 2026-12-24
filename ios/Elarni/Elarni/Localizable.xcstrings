@@ -11951,6 +11951,16 @@
         }
       }
     },
+    "Turn off the routing profile?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выключить профиль маршрутизации?"
+          }
+        }
+      }
+    },
     "Turn on Record connection diagnostics in Advanced, repeat the problem, mark it and save." : {
       "localizations" : {
         "ru" : {
