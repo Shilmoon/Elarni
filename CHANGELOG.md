@@ -223,6 +223,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - All platforms: the DNS editors refuse a DNS over HTTPS address that the connection can't use, such as `https://192.0.2.010/dns-query`. Such an address could be typed, and the refusal came only later, without naming it.
 - All platforms: with server groups on, a profile's DNS server is asked through the VPN also when a Direct rule of the profile's own writes its IPv6 address in another way, such as `2001:0db8::53` or `[2001:db8::53]` for `2001:db8::53`.
 - Per-app routing: on a busy device, the connections of a local proxy listed with its own port as its target could now and then be sent back to it for about a second. They no longer are when Elarni once fails to see in time which app runs the proxy.
+- Updated the packet library of the tunnel (etherparse 0.20.5) for RUSTSEC-2026-0720 and RUSTSEC-2026-0721. Elarni gives each
+  fragmented packet a buffer of its own and passes on only complete ones, so no data of other packets got out.
 
 ## 0.7.1 - 2026-12-16
 
