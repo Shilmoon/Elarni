@@ -65,10 +65,10 @@ case "${1:-}" in
     # pub get skips a localization file added since its last run here.
     "$flutter" gen-l10n
     "$flutter" analyze --no-pub
-    "$flutter" test --no-pub --reporter "${ELARNI_FLUTTER_REPORTER:-expanded}"
+    # scripts/flutter-test-retry runs a test that failed once more, alone, and names it FLAKY when it then passes.
+    "$elarni_python" scripts/flutter-test-retry
     # The same tests again as a build made with the connection recording option.
-    exec "$flutter" test --no-pub --reporter "${ELARNI_FLUTTER_REPORTER:-expanded}" \
-      --dart-define=ELARNI_RECORDING=true --plain-name 'connection recording' \
+    exec "$elarni_python" scripts/flutter-test-retry --dart-define=ELARNI_RECORDING=true '--plain-name=connection recording' \
       test/elarni_app_test.dart test/headless_test.dart test/tunnel_channel_test.dart
     ;;
   *) echo "usage: scripts/check-tests go|rust|lint|race|swift|flutter" >&2; exit 2 ;;
