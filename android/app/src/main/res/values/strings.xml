@@ -1442,4 +1442,5 @@
     <string name="policy_check_dns_preliminary">Preliminary protected DNS lookup via %1$s.</string>
     <string name="policy_check_dns_suppressed">System DNS is suppressed for this protected domain.</string>
     <string name="policy_connections_private_note">Private to this device. Past connections keep the exit they actually used and are never included in shares or diagnostics.</string>
+    <string name="waiting">Waiting…</string>
 </resources>

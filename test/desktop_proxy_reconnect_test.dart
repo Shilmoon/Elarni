@@ -590,6 +590,7 @@ void main() {
     String? session,
     // Runs before each save of the catalog, which fails when it does.
     Future<void> Function()? onSave,
+    Future<bool> Function(String prompt)? confirmLink,
   }) async {
     final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final socksPort = probe.port;
@@ -621,7 +622,7 @@ void main() {
       coreFailover: coreFailover, livenessTargets: livenessTargets, livenessInterval: livenessInterval,
       transferTargets: transferTargets, transferDelay: transferDelay, transferRecheck: transferRecheck,
       automationProbeSeconds: automationProbeSeconds, automationRetrySeconds: automationRetrySeconds,
-      systemProxy: systemProxy, tcpDial: tcpDial, domainSync: domainSync ?? (probeLanes.isEmpty ? liveDomain : (op, payload) => op == 'profileEndpoints' ? {'probeLanes': probeLanes} : liveDomain(op, payload)), refreshInterval: refreshInterval,
+      systemProxy: systemProxy, tcpDial: tcpDial, confirmLink: confirmLink, domainSync: domainSync ?? (probeLanes.isEmpty ? liveDomain : (op, payload) => op == 'profileEndpoints' ? {'probeLanes': probeLanes} : liveDomain(op, payload)), refreshInterval: refreshInterval,
       catalogIO: (method, payload) async {
         if (method == 'loadCatalog') return {'revision': '$revision', 'catalog': {'version': 1, 'committed': copyCatalog(committed)}};
         if (method == 'saveCatalog') {
@@ -902,16 +903,76 @@ void main() {
         return {'success': false, 'error': 'invalid_backup'};
       },
     );
+    final waits = <bool>[];
+    fixture.proxy.control.setWaitingListener(waits.add);
     await fixture.proxy.request('state');
     await fetching.future;
+    expect(waits, isEmpty);
     final restored = expectLater(
       fixture.proxy.request('restoreCatalogBackup', {'headless': true, 'content': 'backup', 'password': 'password'}),
       throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_backup')),
     );
     await pumpEventQueue();
+    expect(waits, [true]);
     fetched.complete();
     await restored;
+    expect(waits, [true, false]);
   });
+
+  // [scheduled]: the app began the download itself, so a confirmed link waits for it; else the user did, and nothing waits.
+  for (final (name, scheduled, quits) in [
+    ('a scheduled download makes a confirmed link wait', true, false),
+    ('a quit ends the wait of a confirmed link', true, true),
+    ('a download the user asked for is no wait', false, false),
+  ])
+    test(name, () async {
+      var due = scheduled;
+      final fetching = Completer<void>(), fetched = Completer<void>();
+      final fixture = await connectedProxy(
+        livenessTargets: const [], livenessInterval: const Duration(hours: 1), transferTargets: const [],
+        sourceURL: 'https://provider.test/sub', refreshInterval: const Duration(milliseconds: 20),
+        confirmLink: (_) async => true,
+        domainSync: (operation, payload) => switch (operation) {
+          'subscriptionSchedule' when payload['op'] == 'due' => {'due': due},
+          'classifyLinkAction' => const {'schemaVersion': 1, 'kind': 'nonCommand', 'action': null},
+          _ => subscriptionDomain(operation, payload) ?? {},
+        },
+        onCore: (request, _) async {
+          if (request['method'] == 'fetchSubscription') {
+            due = false;
+            fetching.complete();
+            await fetched.future;
+          }
+          return {'success': false, 'error': 'fetch_failed'};
+        },
+      );
+      final waits = <bool>[];
+      fixture.proxy.control.setWaitingListener(waits.add);
+      await fixture.proxy.request('state');
+      final work = scheduled
+          ? null
+          : fixture.proxy.request('refreshSubscription', {'id': 'source'}).then((_) {}, onError: (Object _) {});
+      await fetching.future;
+      expect(waits, isEmpty);
+      if (scheduled) {
+        final link = fixture.proxy.handleLinks(['vless://127.0.0.1:443#Fixture']);
+        await pumpEventQueue();
+        expect(waits, [true]);
+        // The download is held still when the window hears that the wait is over.
+        final quit = quits ? fixture.proxy.dispose() : null;
+        expect(waits, [true, if (quits) false]);
+        fetched.complete();
+        await link;
+        await quit;
+        expect(waits, [true, false]);
+      } else {
+        // Behind the user's own work a change is refused as before.
+        await expectLater(fixture.proxy.request('renameNode', {'nodeId': 'node-a', 'name': 'New'}), failsWith('busy'));
+        fetched.complete();
+        await work;
+        expect(waits, isEmpty);
+      }
+    });
 
   test('recovery settings refused after a refresh removed their server leave a health check due', () async {
     var due = false, checks = 0;

@@ -59,6 +59,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.contentDescription
@@ -93,6 +94,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 
 // Icons take their container's content color, so they match their neighbours and dim with a disabled button.
@@ -442,6 +444,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable fun ElarniUI(activity: MainActivity) {
     val state by activity.repository.state.collectAsStateWithLifecycle()
+    val waits by remember { activity.repository.state.let { all -> waitStrip(all.map { it.waiting }, all.map { it.working }) } }.collectAsState(WaitStrip.NONE)
     val catalog = remember(state.catalog) { Catalog(state.catalog, snapshot = true) }
     var page by rememberSaveable { mutableStateOf("home") }
     var detail by rememberSaveable { mutableStateOf("") }
@@ -753,11 +756,15 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                             } }
                             }
                             // A subscription update shows on the update line at the top of a page that has one; the strip is for
-                            // every other operation, on its own background so the page under it does not show through.
+                            // every other operation, on its own background so the page under it does not show through. A change
+                            // that waits for the app's own work has nothing to cancel, so the strip only says that it waits.
                             val updateLine = detail.isEmpty() && catalog.sources.any { it.has("url") } && (page == "sources" || page == "home" && catalog.nodes.isNotEmpty())
-                            if (state.busy && !(state.refreshing && updateLine)) Surface(Modifier.align(Alignment.BottomCenter).fillMaxWidth().testTag("busy-strip"), color = MaterialTheme.colorScheme.surfaceContainer) {
-                                Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    LinearProgressIndicator(Modifier.weight(1f)); TextButton({ activity.repository.cancelUpdate() }) { Text(tr(R.string.cancel)) }
+                            val runs = state.busy && !(state.refreshing && updateLine)
+                            if (runs || waits != WaitStrip.NONE) Surface(Modifier.align(Alignment.BottomCenter).fillMaxWidth().testTag("busy-strip"), color = MaterialTheme.colorScheme.surfaceContainer) {
+                                if (!runs && waits == WaitStrip.WORDS) WaitingLine()
+                                else Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    LinearProgressIndicator(Modifier.weight(1f))
+                                    if (runs) TextButton({ activity.repository.cancelUpdate() }) { Text(tr(R.string.cancel)) }
                                 }
                             }
                         }
@@ -787,6 +794,12 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
             dismissButton = { TextButton({ activity.run("reject") }, enabled = !state.busy) { Text(tr(R.string.cancel)) } }) }
         activity.interaction.share?.let { result -> ShareDialog(result, activity) { activity.interaction.share = null } }
     }
+}
+
+/** The strip of a change that waits for its turn. A screen reader hears its words, and not that the line has no end. */
+@Composable internal fun WaitingLine() = Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Text(tr(R.string.waiting), Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    LinearProgressIndicator(Modifier.fillMaxWidth().clearAndSetSemantics { })
 }
 
 // Compact, so the server list starts on the first screen; Troubleshooting and recovery live in Settings.

@@ -1570,5 +1570,6 @@
   "policyGroupBlockedShort": "{name} · Трафик заблокирован",
   "policyLiveActiveLabel": "Активный сервер: {server}",
   "policyLiveSavedChoice": "Сохранённый выбор: {server}",
-  "policyLiveRefresh": "Обновить"
+  "policyLiveRefresh": "Обновить",
+  "waiting": "Ждёт очереди…"
 }

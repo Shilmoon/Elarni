@@ -9,6 +9,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - For contributors: no merge and no release waits for a Mac of GitHub any more while the owner's Mac is online. It has had too few of them since
   November 2026 and dropped about half of our jobs after 15 minutes. The macOS checks queue on the owner's Mac, and the newest server cores run
   on macOS in `supply-chain.yml`, daily and on every `main` commit.
+- Windows, Linux, macOS, Android: a change that has to wait for the app's own work, such as a search for a working server, says "Waiting…"
+  at the bottom of the screen after a second. Before, the tap seemed to have done nothing until that work ended.
 
 ### Fixed
 

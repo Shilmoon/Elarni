@@ -3689,6 +3689,44 @@ void main() {
         expect(servers()['node-b']!['manualName'], 'Renamed');
       });
 
+      test('the window hears that changes wait until the last got its turn', () async {
+        final waits = <bool>[];
+        group.proxy.control.setWaitingListener(waits.add);
+        // The app's own save alone is no change of the user.
+        await pumpEventQueue();
+        expect(waits, isEmpty);
+        final changes = [
+          change('setNodeFavorite', {'nodeId': 'node-a', 'favorite': true}),
+          change('renameNode', {'nodeId': 'node-b', 'name': 'Renamed'}),
+          change(
+            'configureAutomation',
+            catalogMap(group.committed['automation']! as Map),
+          ),
+        ];
+        await pumpEventQueue();
+        expect(waits, [true]);
+        saved.complete();
+        expect(await Future.wait(changes), everyElement('done'));
+        expect(waits, [true, false]);
+        // Nothing holds the controller now.
+        expect(
+          await change('renameNode', {'nodeId': 'node-b', 'name': 'Again'}),
+          'done',
+        );
+        expect(waits, [true, false]);
+      });
+
+      test('a quit ends the wait the window heard of', () async {
+        final waits = <bool>[];
+        group.proxy.control.setWaitingListener(waits.add);
+        final waiting = change('selectNode', {'id': 'node-c'});
+        await pumpEventQueue();
+        expect(waits, [true]);
+        group.proxy.quitAsks(true);
+        expect(await waiting, 'busy');
+        expect(waits, [true, false]);
+      });
+
       Future<void> command(CatalogMap settings) => HeadlessControl(
         group.proxy.request,
       ).request({'command': 'settings', 'settings': settings});

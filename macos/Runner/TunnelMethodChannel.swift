@@ -192,6 +192,18 @@ final class TunnelMethodChannel {
     "policyGroups", "readPolicyGroups", "policyGroupStatus", "policyRepairState", "policyCapabilities",
     "routingPolicy", "validateRoutingPolicy", "routingPolicyImpact", "exportRoutingProfile",
   ]
+  /// What the user changes, for the window's "Waiting…" while it waits for its turn.
+  private static let changeMethods: Set<String> = [
+    "importClientProfiles", "addSubscription", "refreshSubscription",
+    "selectNode", "selectProfileGroup", "setNodeIPPreference", "updateNodeConfig",
+    "setNodeFavorite", "renameNode", "deleteNode", "deleteNodes", "showNode",
+    "renameSubscription", "deleteSubscription", "resetSubscriptionDeviceID", "updateSubscriptionFetchOptions",
+    "updateTunnelSettings", "updateInboundCredentials", "configureAutomation", "setLaunchAtLogin",
+    "importRouting", "createRoutingProfile", "updateRoutingProfile", "duplicateRoutingProfile", "deleteRoutingProfile",
+    "resetRoutingProfile", "setRoutingProfileEnabled", "assignRoutingProfile", "updateRoutingPolicy", "confirmRoutingTarget",
+    "refreshRoutingGeofiles", "refreshManagedLists",
+    "createPolicyGroup", "updatePolicyGroup", "deletePolicyGroup", "selectPolicyMember", "restoreCatalogBackup",
+  ]
   private var maintenanceTimer: Task<Void, Never>?
   private var maintenanceWork: Task<Void, Never>?
   var maintenanceNow: () -> Date = Date.init
@@ -262,6 +274,8 @@ final class TunnelMethodChannel {
     }
     self.storageFolders = storageFolders
     channel = FlutterMethodChannel(name: "com.elarni/tunnel", binaryMessenger: messenger)
+    // Told to the window instead of read with the state: that read waits behind the change as well.
+    commands.waitingChanged = { [weak self] in self?.channel.invokeMethod("waitingChanged", arguments: $0) }
     channel.setMethodCallHandler { [weak self] call, result in
       guard let self else { return result(Self.flutterError("unavailable")) }
       // Routing explanations are pure functions of profile text and file paths; they run off the
@@ -378,6 +392,7 @@ final class TunnelMethodChannel {
           // Refused under Strict before authorizing teardown or downloading lists; `admit` refuses again in turn before intent and recovery change.
           if call.method == "connect" { try self.requireProtectionAllowsSelected() }
           try await self.reconcileInterruptedIfNeeded(stopping: stopping, allowProtectedTeardown: allowsTeardown,
+                                                      change: Self.changeMethods.contains(call.method),
                                                       admit: call.method == "connect" ? self.requireProtectionAllowsSelected : nil)
           if !explicitStop && !readOnly && self.explicitStopGeneration != stopGeneration {
             throw CancellationError()
@@ -431,12 +446,12 @@ final class TunnelMethodChannel {
             let store = try self.subscriptionStore()
             let input = try store.normalizeClientInput(content)
             if RoutingDomainDecoder.isRoutingLink(input.text) || RoutingDomainDecoder.isRoutingInput(input.text) {
-              try await self.commands.perform { _ = try await self.importRoutingContent(input.text) }
+              try await self.commands.perform(change: true) { _ = try await self.importRoutingContent(input.text) }
               result(SubscriptionOperationResult(snapshot: store.snapshot(), removedSelection: false, warning: nil).channelMap)
               return
             }
             var id = ""
-            try await self.commands.perform { id = try await store.registerProfiles(content) }
+            try await self.commands.perform(change: true) { id = try await store.registerProfiles(content) }
             // What the user imports, a subscription or a local server, selects its first server when none is selected (D-6).
             result(self.refreshMap(try await store.refresh(id: id, explicitImport: true), id: id))
             return
@@ -460,7 +475,7 @@ final class TunnelMethodChannel {
             } else if call.method == "addSubscription" {
               guard let url = arguments["url"] as? String else { throw SubscriptionError.invalidURL }
               var id = ""
-              try await self.commands.perform { id = try store.registerSubscription(urlText: url) }
+              try await self.commands.perform(change: true) { id = try store.registerSubscription(urlText: url) }
               result(self.refreshMap(try await store.refresh(id: id, explicitImport: true), id: id))
             } else {
               guard let id = arguments["id"] as? String else { throw SubscriptionError.notFound }
@@ -498,6 +513,7 @@ final class TunnelMethodChannel {
           let concurrentProbe = call.method == "pingNode" &&
             (call.arguments as? [String: Any])?["protocol"] as? String != "icmp"
           try await self.commands.perform(intent: intent, concurrent: concurrentProbe, readOnly: readOnly,
+                                          change: Self.changeMethods.contains(call.method),
                                           admit: call.method == "connect" ? self.requireProtectionAllowsSelected : nil) {
             if !["disconnect", "restoreCatalogBackup", "repairTunnel", "resetStorage"].contains(call.method) {
               try await self.reconcileDisconnectedIntent()
@@ -1384,11 +1400,11 @@ final class TunnelMethodChannel {
         guard await confirmLink(routing ? String(localized: "A link wants to import a routing profile.") : String(localized: "A link wants to import a client profile."),
                                 action: String(localized: "Import")) else { continue }
         if routing {
-          try await commands.perform { _ = try await self.importRoutingContent(input.text) }
+          try await commands.perform(change: true) { _ = try await self.importRoutingContent(input.text) }
         } else {
           defer { scheduleMaintenance() }
           var id = ""
-          try await commands.perform { id = try await store.registerProfiles(value) }
+          try await commands.perform(change: true) { id = try await store.registerProfiles(value) }
           _ = try await store.refresh(id: id, explicitImport: true)
           notice = refreshNotices.removeValue(forKey: id) ?? notice
         }
@@ -2199,13 +2215,14 @@ final class TunnelMethodChannel {
     }
     store.publishRefresh = { [weak self, weak store] candidate in
       guard let self, let store else { throw CancellationError() }
-      try await self.commands.perform {
+      try await self.commands.perform(change: candidate.interactive) {
         try await self.publishSubscription(candidate, store: store)
       }
     }
     store.routing.publishManaged = { [weak self, weak store] candidate in
       guard let self, let store else { throw CancellationError() }
-      try await self.commands.perform {
+      // Neither the schedule nor a Connect that fetches its missing lists is a change of the user.
+      try await self.commands.perform(change: !Self.automaticPublication && self.connectListDownload == nil) {
         guard !store.publicationRecoveryRequired else { throw SubscriptionError.invalidState }
         try store.routing.requireCandidate(candidate)
         _ = try await self.performRoutingMutation(store) {
@@ -2241,7 +2258,12 @@ final class TunnelMethodChannel {
   /// that here: taking the mark for an interruption stops the tunnel and saves a Stop nobody gave.
   /// The window reads its state every second, also while recovery switches servers.
   @MainActor
-  func publicationRestored() async {
+  func publicationRestored(change: Bool = false) async {
+    guard restoringPublication > 0 else { return }
+    let id = UUID()
+    if change { commands.waitingChanges.insert(id) }
+    // A turn later: a change that now waits for its command's turn is still the same wait.
+    defer { Task { @MainActor in commands.waitingChanges.remove(id) } }
     while restoringPublication > 0 {
       await withCheckedContinuation { restorationWaiters.append($0) }
     }
@@ -2251,11 +2273,11 @@ final class TunnelMethodChannel {
   /// an interrupted publication if its mark remains. Concurrent callers share one reconciliation
   /// task so a waking read cannot cancel a Stop's in-flight reconciliation.
   @MainActor
-  func reconcileInterruptedIfNeeded(stopping: Bool, allowProtectedTeardown: Bool,
+  func reconcileInterruptedIfNeeded(stopping: Bool, allowProtectedTeardown: Bool, change: Bool = false,
                                     admit: (@MainActor () throws -> Void)? = nil) async throws {
     let store = stopping ? try? subscriptionStore() : try subscriptionStore()
     while true {
-      if !stopping { await publicationRestored() }
+      if !stopping { await publicationRestored(change: change) }
       guard store?.runtimeReconciliationRequired == true else { return }
       if !allowProtectedTeardown && activeRollbackDepth > 0 { return }
       if let active = reconcilingPublication {

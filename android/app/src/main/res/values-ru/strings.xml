@@ -1534,4 +1534,5 @@
     <string name="policy_check_dns_preliminary">Предварительный защищённый DNS-запрос через %1$s.</string>
     <string name="policy_check_dns_suppressed">Системный DNS подавлен для этого защищённого домена.</string>
     <string name="policy_connections_private_note">Хранится только на этом устройстве. Прошлые подключения сохраняют фактический выход и никогда не попадают в экспорт или диагностику.</string>
+    <string name="waiting">Ждёт очереди…</string>
 </resources>
