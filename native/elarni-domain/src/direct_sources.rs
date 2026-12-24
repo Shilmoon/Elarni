@@ -1220,7 +1220,7 @@ impl Sources {
 
 /// The strings of a field the core reads as a string list (infra/conf common.go StringList): a
 /// list of them, or one string split at its commas and not trimmed; None for anything else.
-fn strings(value: &Value) -> Option<Vec<&str>> {
+pub(crate) fn strings(value: &Value) -> Option<Vec<&str>> {
     match value {
         Value::String(text) => Some(text.split(',').collect()),
         Value::Array(items) => items.iter().map(Value::as_str).collect(),
@@ -1231,7 +1231,7 @@ fn strings(value: &Value) -> Option<Vec<&str>> {
 /// Which of tcp and udp a rule's networks name, read as the core reads them (infra/conf
 /// common.go NetworkList: as a string list, each in lower case; any other name is no network
 /// a connection has); None when they cannot be read.
-fn networks(value: &Value) -> Option<BTreeSet<&'static str>> {
+pub(crate) fn networks(value: &Value) -> Option<BTreeSet<&'static str>> {
     let names = strings(value)?;
     let named = |network: &&str| names.iter().any(|name| name.eq_ignore_ascii_case(network));
     Some(["tcp", "udp"].into_iter().filter(named).collect())
@@ -1255,7 +1255,7 @@ fn exact_site(rule: &str) -> bool {
 }
 
 /// A rule's port ranges (53, "53", "1-52,54-65535"); None when they cannot be read.
-fn ports(value: &Value) -> Option<Vec<(u16, u16)>> {
+pub(crate) fn ports(value: &Value) -> Option<Vec<(u16, u16)>> {
     let text = match value {
         Value::Number(number) => number.to_string(),
         Value::String(text) => text.clone(),
@@ -1410,7 +1410,7 @@ fn plain(address: &str, port: Option<u16>) -> Vec<Query> {
 }
 
 /// A routing rule with its keys in lower case, as Xray reads them.
-struct Rule<'a>(BTreeMap<String, &'a Value>);
+pub(crate) struct Rule<'a>(pub(crate) BTreeMap<String, &'a Value>);
 
 impl<'a> Rule<'a> {
     /// Its fields that make conditions or targets.
@@ -1451,7 +1451,7 @@ impl<'a> Rule<'a> {
 
     /// Whether its listeners let it take what enters from [inbound] (an empty tag is none a rule
     /// names, app/router condition.go InboundTagMatcher); None when they cannot be read.
-    fn from(&self, inbound: Option<&str>) -> Option<bool> {
+    pub(crate) fn from(&self, inbound: Option<&str>) -> Option<bool> {
         let Some(tags) = self.0.get("inboundtag") else {
             return Some(true);
         };
@@ -1461,11 +1461,17 @@ impl<'a> Rule<'a> {
 
     /// Whether it takes every connection of an inbound it is for; None when a field cannot be
     /// read.
-    fn whole(&self) -> Option<bool> {
+    pub(crate) fn whole(&self) -> Option<bool> {
+        self.whole_but(|_, _| false)
+    }
+
+    /// [Self::whole] without the fields that are no condition by [aside].
+    pub(crate) fn whole_but(&self, aside: impl Fn(&str, &Value) -> bool) -> Option<bool> {
         any(self.0.iter().map(|(key, value)| match key.as_str() {
             "type" | "outboundtag" | "balancertag" | "ruletag" | "fallback" | "inboundtag" => {
                 Some(false)
             }
+            key if aside(key, value) => Some(false),
             "network" => networks(value).map(|set| set.len() < 2),
             "port" => ports(value).map(|_| true),
             "ip" | "domain" | "domains" | "protocol" | "process" => strings(value).map(|_| true),
@@ -1557,7 +1563,7 @@ impl<'a> Rule<'a> {
 
 /// How many (inbound, certainty) states one walk of the rules follows before it gives up with
 /// `possible`: a provider's profile may chain loopbacks through balancers without end.
-const MAX_WALK: usize = 64;
+pub(crate) const MAX_WALK: usize = 64;
 
 /// Where a rule sends what it takes.
 #[derive(Clone, Copy)]
@@ -1573,7 +1579,7 @@ enum Lead<'a> {
 
 /// The inbound tag a loopback outbound re-enters the router with: none is the empty tag
 /// (infra/conf loopback.go); None when it cannot be read.
-fn reentry(outbound: &Value) -> Option<&str> {
+pub(crate) fn reentry(outbound: &Value) -> Option<&str> {
     match &outbound["settings"]["inboundTag"] {
         Value::Null => Some(""),
         tag => tag.as_str(),
@@ -1603,8 +1609,8 @@ fn socket_dialer(outbound: &Value) -> Option<&str> {
 ///   transport), or through a manual select group whose inactive alternative dials Direct.
 /// - `alt_reentries`: inactive loopback re-entry inbound tags reachable through a freedom's dialer
 ///   chain via manual select alternatives (always propagated at `Certainty::Possible`).
-struct Ends<'a> {
-    primary: BTreeMap<&'a str, Option<&'a str>>,
+pub(crate) struct Ends<'a> {
+    pub(crate) primary: BTreeMap<&'a str, Option<&'a str>>,
     mixed: BTreeSet<&'a str>,
     alt_reentries: BTreeMap<&'a str, BTreeSet<&'a str>>,
 }
@@ -1770,10 +1776,10 @@ fn ends<'a>(
 
 /// Active choices, inactive alternatives, and conservative unknown evidence for a rule target.
 #[derive(Clone, Default)]
-struct TargetResolution<'a> {
-    active: Vec<&'a str>,
-    alternatives: Vec<&'a str>,
-    unknown: bool,
+pub(crate) struct TargetResolution<'a> {
+    pub(crate) active: Vec<&'a str>,
+    pub(crate) alternatives: Vec<&'a str>,
+    pub(crate) unknown: bool,
 }
 
 /// Resolves [rule]'s target (single outbound, declared managed policy balancer via
@@ -2021,17 +2027,19 @@ fn leads<'a>(
 }
 
 /// One routing of a config: its main one, or a failover rule set's.
-struct View<'a> {
+pub(crate) struct View<'a> {
     block_tag: Option<&'a str>,
-    outbounds: BTreeMap<&'a str, &'a Value>,
-    rules: Vec<Rule<'a>>,
+    pub(crate) outbounds: BTreeMap<&'a str, &'a Value>,
+    pub(crate) rules: Vec<Rule<'a>>,
+    /// The outbounds each of `rules` chooses.
+    pub(crate) targets: Vec<TargetResolution<'a>>,
     /// Where each of `rules` sends what it takes, each with whether it surely goes there.
     leads: Vec<Vec<(Lead<'a>, Certainty)>>,
     /// Whether each of `rules` surely takes something (Rule::sure).
     sure: Vec<Certainty>,
     as_is: bool,
     /// Where the freedom and loopback outbounds lead.
-    ends: Ends<'a>,
+    pub(crate) ends: Ends<'a>,
     dns: &'a Value,
     /// A rule set's own settings of DNS outbounds, by tag (rule_sets.rs dnsOutbounds).
     dns_outbounds: &'a Value,
@@ -2052,6 +2060,19 @@ struct View<'a> {
 }
 
 impl<'a> View<'a> {
+    /// The main routing of [config].
+    pub(crate) fn of(
+        config: &'a Value,
+        default: Option<&'a Value>,
+        (prefix, profile): (&str, bool),
+        context: &'a DirectSourcesContext<'a>,
+        entries: Lookup<'a>,
+    ) -> Self {
+        let block_tag = effective_block_tag(config, context.policy_manifest);
+        let scope = (prefix, profile, None);
+        Self::new(config, config, default, scope, block_tag, context, entries)
+    }
+
     fn new(
         config: &'a Value,
         scope: &'a Value,
@@ -2119,11 +2140,11 @@ impl<'a> View<'a> {
         let first = config["outbounds"][0]["tag"].as_str();
         let watched = !config["observatory"].is_null() || !config["burstObservatory"].is_null();
         let mut members = BTreeMap::new();
-        let leads = rules
+        let targets: Vec<TargetResolution> = rules
             .iter()
             .map(|rule| {
                 let (balancers, failing) = (&routing["balancers"], (first, watched));
-                let resolved = resolve_target(
+                resolve_target(
                     rule,
                     balancers,
                     &outbounds,
@@ -2132,9 +2153,14 @@ impl<'a> View<'a> {
                     block_tag,
                     context,
                     &mut members,
-                );
+                )
+            })
+            .collect();
+        let leads = targets
+            .iter()
+            .map(|resolved| {
                 leads(
-                    &resolved,
+                    resolved,
                     &ends,
                     &context.manual_alternatives,
                     &context.failed_outbounds,
@@ -2147,6 +2173,7 @@ impl<'a> View<'a> {
         let mut view = Self {
             block_tag,
             rules,
+            targets,
             leads,
             sure,
             as_is: routing["domainStrategy"]
@@ -2232,7 +2259,7 @@ impl<'a> View<'a> {
 
     /// The part of the request [rule], sending to the Direct outbound [tag], comes from; None for
     /// a rule the compiler does not write in a form this knows.
-    fn source(&self, rule: &Rule, tag: &str) -> Option<Source> {
+    pub(crate) fn source(&self, rule: &Rule, tag: &str) -> Option<Source> {
         if rule
             .text("ruletag")
             .is_some_and(|tag| tag.starts_with(PER_APP_RULE_PREFIX))

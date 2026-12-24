@@ -21,6 +21,7 @@ use crate::policy::{PolicyError, PolicyErrorCode, ROUTING_POLICY_VERSION, Unique
 use crate::policy_manifest::{PolicyBudgetReport, PolicyManifest, PolicyManifestError};
 use crate::profile::{CompiledProfile, ProfileFailover};
 use crate::routing::decode_routing;
+use crate::server_use::{Groups, UserChoices, server_use};
 
 pub const ELARNI_ABI_VERSION: u32 = 1;
 pub const ELARNI_SCHEMA_MIN: u32 = 1;
@@ -308,6 +309,7 @@ struct CompileUriRequest {
     #[serde(default)]
     runtime: RuntimeOptions,
     policy_version: Option<u32>,
+    choices: Option<UserChoices>,
 }
 
 #[derive(Deserialize)]
@@ -324,6 +326,7 @@ struct CompileOutboundRequest {
     #[serde(default)]
     runtime: RuntimeOptions,
     policy_version: Option<u32>,
+    choices: Option<UserChoices>,
 }
 
 #[derive(Deserialize)]
@@ -342,6 +345,8 @@ struct CompileProfileRequest {
     preferred_ip: Option<PreferredIp>,
     policy_version: Option<u32>,
     policy_group_import_version: Option<u32>,
+    /// Asks for `serverUse`: whether the tunnel sends everything Direct, and by whose choice.
+    choices: Option<UserChoices>,
 }
 
 fn default_tun_mtu() -> u16 {
@@ -802,8 +807,10 @@ fn reply(operation: &str, payload: Value, raw: &[u8]) -> Result<ExecuteBody, Ref
         }
         "routingDraft" => return routing_draft(payload),
         "compileHy2Uri" => {
-            let request: CompileUriRequest = compile_request(raw, payload, INVALID_URI_PAYLOAD)?;
-            request.compile()?.response()
+            let mut request: CompileUriRequest =
+                compile_request(raw, payload, INVALID_URI_PAYLOAD)?;
+            let choices = request.choices.take();
+            request.compile()?.answer(choices.as_ref())
         }
         "compileProfile" => {
             if !payload_requests_policy_compilation(&payload) {
@@ -815,15 +822,52 @@ fn reply(operation: &str, payload: Value, raw: &[u8]) -> Result<ExecuteBody, Ref
             request.runtime.policy_group_import_version = request
                 .policy_group_import_version
                 .unwrap_or(crate::profile::POLICY_GROUP_IMPORT_DISABLED);
+            let groups = match request.choices {
+                Some(_) => Groups::of(&request.profile),
+                None => Groups::default(),
+            };
             let compiled = request.compile()?;
-            request.response(&compiled)
+            let mut response = request.response(&compiled);
+            if let Some(choices) = &request.choices {
+                let (scope, manifest) = (
+                    (compiled.prefix.as_str(), true),
+                    compiled.policy_manifest.as_ref(),
+                );
+                add_server_use(&mut response, &compiled.config, |config| {
+                    server_use(config, scope, manifest, &groups, choices)
+                });
+            }
+            response
         }
         "compileOutbound" => {
-            let request: CompileOutboundRequest =
+            let mut request: CompileOutboundRequest =
                 compile_request(raw, payload, INVALID_OUTBOUND_PAYLOAD)?;
-            request.compile()?.response()
+            let choices = request.choices.take();
+            request.compile()?.answer(choices.as_ref())
         }
         "directSources" => direct_sources(raw, &payload)?,
+        "serverDefault" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Payload {
+                profile: Value,
+            }
+            let refused = json!({"error": "invalid server default payload"});
+            let request: Payload = decode(payload, refused)?;
+            let direct = crate::server_use::rest_goes_direct(request.profile);
+            json!({"schemaVersion": 1, "direct": direct})
+        }
+        "subscriptionMove" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Payload {
+                from: String,
+                to: String,
+            }
+            let refused = json!({"error": "invalid subscription move payload"});
+            let request: Payload = decode(payload, refused)?;
+            crate::server_use::subscription_move(&request.from, &request.to)
+        }
         "routingPolicyImpact" => {
             let refused = policy_invalid("invalid routing policy impact payload");
             let request = strict(raw, refused)?;
@@ -1569,6 +1613,17 @@ fn add_policy_fields(
     }
 }
 
+/// [response] with `serverUse` when [answer] finds one in the compiled [config].
+fn add_server_use(
+    response: &mut Value,
+    config: &[u8],
+    answer: impl FnOnce(&Value) -> Option<crate::server_use::ServerUse>,
+) {
+    if let Some(answer) = (serde_json::from_slice(config).ok()).and_then(|config| answer(&config)) {
+        response["serverUse"] = json!(answer);
+    }
+}
+
 /// One server compiled by `compileOutbound` or `compileHy2Uri`.
 struct CompiledOutbound {
     config: Vec<u8>,
@@ -1619,6 +1674,19 @@ impl CompiledOutbound {
             self.budget,
             &self.dns_warnings,
         );
+        response
+    }
+
+    /// [Self::response], with `serverUse` for the user's [choices].
+    fn answer(&self, choices: Option<&UserChoices>) -> Value {
+        let mut response = self.response();
+        if let Some(choices) = choices {
+            let scope = (crate::direct_sources::OUTBOUND_PREFIX, false);
+            let manifest = self.policy_manifest.as_ref();
+            add_server_use(&mut response, &self.config, |config| {
+                server_use(config, scope, manifest, &Groups::default(), choices)
+            });
+        }
         response
     }
 }
