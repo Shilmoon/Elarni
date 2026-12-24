@@ -35,7 +35,7 @@ extension TunnelMethodChannel {
 
   /// The core's own selector by server ID, as the desktop apps report it (DesktopAutomation.coreStatus).
   @MainActor
-  func coreSnapshot() -> [String: Any]? {
+  private func coreSnapshot() -> [String: Any]? {
     guard let status = coreFailover, let store = try? subscriptionStore(),
           let active = (status["active"] as? String).flatMap({ try? store.nodeID(secretRef: $0) }) else { return nil }
     return ["activeNodeID": active, "switches": status["switches"] as? Int ?? 0,
@@ -47,6 +47,18 @@ extension TunnelMethodChannel {
         if let reason = member["reason"] as? String { entry["reason"] = reason }
         return entry
       }]
+  }
+
+  /// The Trojan server with Mux on that the connection uses. A tunnel kept from before a change of its server names a
+  /// secret that no server has any more, so what the app stores now is not blamed for it.
+  @MainActor
+  func trojanMux() -> TrojanMuxServer? {
+    guard !policyRepairStatus.usingPreviousConfig, let store = subscriptions,
+          let saved = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data,
+          let plan = try? JSONSerialization.jsonObject(with: saved) as? [String: Any],
+          let running = coreFailover?["active"] as? String ?? plan["secretRef"] as? String,
+          let node = try? store.nodeID(secretRef: running) else { return nil }
+    return store.trojanMux(nodeID: node)
   }
 
   @MainActor

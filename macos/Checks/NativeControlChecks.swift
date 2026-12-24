@@ -4921,7 +4921,9 @@ struct NativeControlChecks {
     defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
     defaults.removeObject(forKey: "ElarniTunnelSettingsV1")
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
-    let manager = SwitchManager(plan: Data("{}".utf8)), session = manager.fixtureSession
+    let ref = try store.outboundRef(nodeID: node)
+    func plan(_ secretRef: String) throws -> Data { try JSONSerialization.data(withJSONObject: ["secretRef": secretRef]) }
+    let manager = SwitchManager(plan: try plan(ref)), session = manager.fixtureSession
     session.providerState = "connected"
     let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
@@ -4939,6 +4941,17 @@ struct NativeControlChecks {
     session.fixtureStatus = .disconnected
     guard try await named(messenger) == nil else { throw Failure(message: "Mux was blamed while disconnected") }
     session.fixtureStatus = .connected
+    // Not while the tunnel runs a configuration from before a change, or a server that the app no longer has.
+    controller.policyRepairStatus.usingPreviousConfig = true
+    guard try await named(messenger) == nil else { throw Failure(message: "Mux was blamed for a configuration that the tunnel does not run") }
+    controller.policyRepairStatus.usingPreviousConfig = false
+    session.failover = ["active": "retired", "switches": 1, "exhausted": false]
+    guard try await named(messenger) == nil else { throw Failure(message: "the selected server was blamed for one that the app no longer has") }
+    session.failover = nil
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": try plan("retired")]
+    guard try await named(messenger) == nil else { throw Failure(message: "Mux was blamed for a tunnel kept from before a change of its server") }
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": try plan(ref)]
+    guard try await named(messenger) != nil else { throw Failure(message: "the server in use was not named again") }
     var expected = try store.nodeConfig(nodeID: node)
     var outbounds = expected["outbounds"] as! [[String: Any]], mux = outbounds[0]["mux"] as! [String: Any]
     mux["enabled"] = false; outbounds[0]["mux"] = mux; expected["outbounds"] = outbounds
@@ -4962,6 +4975,7 @@ struct NativeControlChecks {
     // The edit's cleanup may have removed the secret that the saved copy names.
     keychain.values.merge(kept) { current, _ in current }
     let (hiddenStore, _) = try keychainStore(hiddenDirectory, group: "TEST.com.elarni.trojan-mux-checks", keychain: keychain)
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": try plan(ref)]
     let (hiddenMessenger, hiddenController) = channel(defaults, hiddenStore, manager)
     defer { withExtendedLifetime(hiddenController) {} }
     _ = try await hiddenMessenger.call("subscriptions")

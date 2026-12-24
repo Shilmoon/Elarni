@@ -2798,8 +2798,17 @@ void main() {
     },
   );
 
+  for (final (:revised, :repair) in [
+    (revised: false, repair: false),
+    (revised: true, repair: false),
+    (revised: true, repair: true),
+  ])
   test(
-    'a refresh that drops the member a provider group\'s core runs on, and keeps the tunnel for an app\'s missing server, leaves the state readable',
+    repair
+        ? 'Mux is not blamed while a refresh keeps the tunnel for a routing rule to repair'
+        : revised
+        ? 'Mux is not blamed for a tunnel that a refresh kept from before the server had it'
+        : 'a refresh that drops the member a provider group\'s core runs on, and keeps the tunnel for an app\'s missing server, leaves the state readable',
     () async {
       final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       final socksPort = probe.port;
@@ -2808,26 +2817,28 @@ void main() {
       addTearDown(() async => socksServer?.close());
       final started = <CatalogMap>[];
       final notices = <String?>[];
-      CatalogMap profile(String name, int port) => {
+      late void Function() fail;
+      CatalogMap profile(String name, int port, {bool mux = false}) => {
         'name': name,
         'format': 'xrayProfile',
         'config': {
           'outbounds': [
             {
               'tag': 'proxy',
-              'protocol': 'socks',
+              'protocol': 'trojan',
               'settings': {
                 'servers': [
-                  {'address': '127.0.0.1', 'port': port},
+                  {'address': '127.0.0.1', 'port': port, 'password': 'fixture'},
                 ],
               },
+              'mux': {'enabled': mux},
             },
           ],
         },
       };
       var profiles = [
         profile('Auto', 1080),
-        profile('NL', 1081),
+        profile('NL', 1081, mux: repair),
         profile('Mobile', 1082),
       ];
       CatalogMap policy = {
@@ -2845,7 +2856,9 @@ void main() {
           // An app routed through the reserve the core runs on.
           'perAppMode': 'bypass',
           'perAppProcesses': ['app.exe'],
-          'perAppTargets': {'app.exe': 'node:node-b'},
+          'perAppTargets': {
+            'app.exe': revised && !repair ? 'node:node-c' : 'node:node-b',
+          },
         },
         'subscriptions': [
           {
@@ -2876,6 +2889,7 @@ void main() {
         // A refresh compiles the servers of an app whose server is gone in
         // workers of its own.
         domainPath: liveDomainPath,
+        policyGroupsEnabled: repair,
         coreFailover: true,
         replyTimeout: const Duration(seconds: 2),
         helperExitGrace: const Duration(milliseconds: 50),
@@ -2947,10 +2961,32 @@ void main() {
           if (operation == 'prepareConfig')
             return {'config': payload['config']};
           if (operation == 'refused') return {'nodeIds': <String>[]};
-          throw StateError('unexpected domain op: $operation');
+          return liveDomain(operation, payload);
         },
         startProcess: (_) async {
           late final _FakeCore process;
+          void failover(int seq, {required bool exhausted}) => process.emit({
+            'event': 'failover',
+            'data': {
+              'seq': seq,
+              'active': 'elarni-failover-0',
+              'switches': 1,
+              'exhausted': exhausted,
+              'members': [
+                {'tag': 'proxy', 'state': 'failed'},
+                {
+                  'tag': 'elarni-failover-0',
+                  'state': exhausted ? 'failed' : 'active',
+                  'reserve': true,
+                },
+                {
+                  'tag': 'elarni-failover-1',
+                  'state': 'standby',
+                  'reserve': true,
+                },
+              ],
+            },
+          });
           process = _FakeCore(
             (request) async {
               final method = request['method'] as String;
@@ -2965,28 +3001,8 @@ void main() {
                     socksPort,
                   );
                   // The core runs on node-b, the first reserve.
-                  process.emit({
-                    'event': 'failover',
-                    'data': {
-                      'seq': 1,
-                      'active': 'elarni-failover-0',
-                      'switches': 1,
-                      'exhausted': false,
-                      'members': [
-                        {'tag': 'proxy', 'state': 'failed'},
-                        {
-                          'tag': 'elarni-failover-0',
-                          'state': 'active',
-                          'reserve': true,
-                        },
-                        {
-                          'tag': 'elarni-failover-1',
-                          'state': 'standby',
-                          'reserve': true,
-                        },
-                      ],
-                    },
-                  });
+                  failover(1, exhausted: false);
+                  fail = () => failover(2, exhausted: true);
                 case 'stopVPN':
                   await socksServer?.close();
                   socksServer = null;
@@ -3016,6 +3032,36 @@ void main() {
       );
       addTearDown(proxy.dispose);
       proxy.control.setImportListener(notices.add);
+      if (repair) {
+        await proxy.request('importRouting', {
+          'content': jsonEncode({
+            'Name': 'Work',
+            'GlobalProxy': 'true',
+            'RouteOrder': 'block-proxy-direct',
+          }),
+        });
+        await proxy.request('updateRoutingPolicy', {
+          'id': catalogList(committed['profiles']).single['id'],
+          'policy': {
+            'version': 1,
+            'rules': [
+              {'kind': 'builtin', 'action': 'block'},
+              {
+                'kind': 'custom',
+                'id': 'rule',
+                'domains': ['domain:rule.example'],
+                'ips': <String>[],
+                'target': {
+                  'kind': 'server',
+                  'server': {'subscriptionId': 'sub', 'nodeId': 'node-c'},
+                },
+              },
+              {'kind': 'builtin', 'action': 'proxy'},
+              {'kind': 'builtin', 'action': 'direct'},
+            ],
+          },
+        });
+      }
 
       await proxy.request('connect');
       // A pass through the tunnel speaks for node-b, the member in use.
@@ -3027,6 +3073,32 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 20));
       }
       expect((await proxy.request('state'))['liveness'], 'ok');
+
+      if (revised) {
+        // The provider turns Mux on at node-b and drops the app's server, so
+        // the running tunnel stays as it is, without Mux.
+        profiles = [profile('Auto', 1080), profile('NL', 1081, mux: true)];
+        policy = {
+          'primary': [0],
+          'reserve': [1],
+        };
+        await proxy.request('refreshSubscription', {'id': 'sub'});
+        expect(
+          notices.last,
+          repair ? 'policy_reference_missing' : 'per_app_target_missing',
+        );
+        expect(started, hasLength(1));
+        final node = catalogList(
+          catalogList(committed['subscriptions']).single['nodes'],
+        ).singleWhere((node) => node['id'] == 'node-b');
+        expect(jsonEncode(node['config']), contains('"mux":{"enabled":true}'));
+        fail();
+        await pumpEventQueue();
+        final state = await proxy.request('state');
+        expect(state['liveness'], 'noTraffic');
+        expect(state['trojanMux'], isNull);
+        return;
+      }
 
       // The provider drops node-b. The app's server is gone, so the running
       // tunnel stays as it is, still on node-b.

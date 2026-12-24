@@ -1191,11 +1191,7 @@ final class TunnelMethodChannel {
               if state == "connected", self.coreFailover?["reserveGroup"] as? Bool == true,
                  self.coreFailover?["exhausted"] as? Bool == true { liveness = "exhausted" }
               let repairSummary = self.subscriptions?.routing.policyRepairSummary()
-              var trojanMux: TrojanMuxServer?
-              if liveness == "noTraffic", let store = self.subscriptions,
-                 let running = self.coreSnapshot()?["activeNodeID"] as? String ?? store.selectedNodeID() {
-                trojanMux = store.trojanMux(nodeID: running)
-              }
+              let trojanMux = liveness == "noTraffic" ? self.trojanMux() : nil
               result(["state": state,
                       "connectionIntent": self.commands.intent?.rawValue ?? "unknown",
                       "liveness": liveness.map { $0 as Any } ?? NSNull(),

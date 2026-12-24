@@ -862,9 +862,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
         val noTraffic = state.connection == "connected" && state.trafficState == "noTraffic"
         // Small probes pass, but the server's network cuts longer transfers off.
         val stalled = state.connection == "connected" && state.trafficState == "stalled"
-        // A provider group's core may use another of its servers than the selected entry.
-        val running = state.activeNode ?: catalog.selected
-        if (noTraffic && remember(catalog, running) { catalog.trojanMux(running) != null }) {
+        remember(catalog, state.activeNode, noTraffic, state.usingPreviousConfig) { state.trojanMux(catalog) }?.let { running ->
             if (catalog.configRefusal(running) == "sharing_disabled") HomeNotice(tr(R.string.mux_may_be_the_cause_provider), null)
             else HomeNotice(tr(R.string.mux_may_be_the_cause), null, tr(R.string.turn_mux_off) to { activity.run("turnTrojanMuxOff", obj("id" to running)) })
         }

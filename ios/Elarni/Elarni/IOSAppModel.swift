@@ -297,9 +297,12 @@ final class IOSAppModel {
   var dnsTunnelUnverified: Bool { vpn.unverified && !vpn.failed && runningNode?.xdns == true }
 
   /// The server in use, when nothing passes through it and it is Trojan with Mux on, which newer Xray servers refuse.
+  /// None while the tunnel runs a configuration from before a change, or a server the app no longer has.
   var trojanMux: TrojanMuxServer? {
-    guard vpn.noTraffic, !vpn.failed, let running = runningNode else { return nil }
-    return store?.trojanMux(nodeID: running.id)
+    guard vpn.noTraffic, !vpn.failed, !usingPreviousConfig, let store else { return nil }
+    let active = (vpn.provider["failover"] as? [String: Any])?["active"] as? String
+    guard let running = active.map({ try? store.nodeID(secretRef: $0) }) ?? selectedID else { return nil }
+    return store.trojanMux(nodeID: running)
   }
 
   func acceptPrivacyNotice() {

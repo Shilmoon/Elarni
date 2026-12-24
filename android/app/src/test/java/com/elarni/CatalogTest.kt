@@ -427,6 +427,18 @@ class CatalogTest {
         assertEquals(Catalog.canonical(server()), Catalog.canonical(hidden.node("one").getJSONObject("config")))
     }
 
+    @Test fun muxIsBlamedOnlyForTheConfigurationThatTheConnectionRuns() {
+        fun node(id: String, mux: Boolean) = backupNode(id, "fixture.example").put("config", JSONObject(
+            """{"outbounds":[{"tag":"proxy","protocol":"trojan","settings":{"servers":[{"address":"127.0.0.1","port":1080,"password":"fixture"}]},"mux":{"enabled":$mux}}]}"""))
+        val catalog = backupCatalog("off", listOf(backupSource("source", "Provider", listOf(node("off", mux = false), node("on", mux = true)))))
+        val state = AppState(catalog.data, connection = "connected", liveness = "noTraffic", activeNode = "on")
+        assertEquals("on", state.trojanMux(catalog))
+        assertNull("the selected entry has Mux off", state.copy(activeNode = null).trojanMux(catalog))
+        assertNull("a refresh kept the tunnel on its older configuration", state.copy(usingPreviousConfig = true).trojanMux(catalog))
+        assertNull("a member that is no saved server", state.copy(activeNode = "gone").trojanMux(catalog))
+        for (other in listOf(state.copy(liveness = "ok"), state.copy(liveness = null), state.copy(connection = "failed"))) assertNull(other.trojanMux(catalog))
+    }
+
     @Test fun chainedTargetsReplaysSharedGoldenFixtureAndNamesAffectedApps() {
         val fixture = PerAppEligibilityFixture
         assertTrue("Expected comprehensive golden fixture", fixture.cases.size >= 14)

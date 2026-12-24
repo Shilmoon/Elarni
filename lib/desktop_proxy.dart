@@ -321,11 +321,21 @@ final class DesktopProxy {
       : _liveness;
   // The server in use, while nothing passes through it and Mux may be why. A
   // provider group's core may be on another server than the selected entry.
+  // None while the tunnel runs an older configuration than the saved one: a
+  // refresh can keep it for a policy repair or for an app's missing server.
   ({String nodeId, bool hidden})? get _trojanMux {
-    if (_state != 'connected' || _reportedLiveness != 'noTraffic') return null;
-    final id = _coreNodes[_coreStatus?['active']] ?? _catalog?.selected;
+    if (_state != 'connected' ||
+        _reportedLiveness != 'noTraffic' ||
+        _runningSnapshotDiverged)
+      return null;
+    final catalog = _catalog, status = _coreStatus;
+    final id = status == null
+        ? catalog?.selected
+        : _coreNodes[status['active']];
+    if (catalog == null || id == null) return null;
     try {
-      return id == null ? null : _catalog?.trojanMux(id);
+      final revision = catalog.node(id)['configurationRevision'] ?? id;
+      return _coreRevisions[id] == revision ? catalog.trojanMux(id) : null;
     } on PlatformException {
       return null; // A refresh removed the member the core runs on.
     }

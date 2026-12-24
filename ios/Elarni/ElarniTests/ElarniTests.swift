@@ -6508,7 +6508,9 @@ final class ElarniTests: XCTestCase {
     await model.start()
     restoreSavedState(of: model)
     let config = #"{"outbounds":[{"tag":"proxy","protocol":"trojan","settings":{"servers":[{"address":"127.0.0.1","port":1080,"password":"fixture"}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"fixture.example"}},"mux":{"enabled":true,"concurrency":8,"xudpConcurrency":16}}]}"#
-    let group = try await importLocal(model, config)
+    // The second server is the same without Mux.
+    let group = try await importLocal(model, "[\(config),\(config.replacingOccurrences(of: "1080", with: "1081").replacingOccurrences(of: #""enabled":true"#, with: #""enabled":false"#))]")
+    XCTAssertEqual(group.nodes.count, 2)
     let node = try XCTUnwrap(group.nodes.first)
     try await model.select(node)
     addTeardownBlock { @MainActor in
@@ -6527,6 +6529,17 @@ final class ElarniTests: XCTestCase {
     try await model.vpn.refreshProvider()
     let named = try XCTUnwrap(model.trojanMux)
     XCTAssertEqual(named, TrojanMuxServer(nodeID: node.id, hidden: false))
+    // The core's own selector may stand on another server, or on one the app no longer has.
+    let backup = try XCTUnwrap(model.store).outboundRef(nodeID: group.nodes[1].id)
+    for active in [backup, "retired"] {
+      tunnel.session.failover = ["active": active, "switches": 1, "exhausted": false]
+      try await model.vpn.refreshProvider()
+      XCTAssertTrue(model.vpn.noTraffic)
+      XCTAssertNil(model.trojanMux, active)
+    }
+    tunnel.session.failover = nil
+    try await model.vpn.refreshProvider()
+    XCTAssertEqual(model.trojanMux, named)
     func object(_ text: String) throws -> NSDictionary { try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? NSDictionary) }
     let before = try model.nodeConfig(node), plan = model.vpn.savedPlan
     XCTAssertEqual(before.components(separatedBy: "\"enabled\" : true").count, 2)
@@ -11354,6 +11367,15 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(model.usingPreviousConfig)
     XCTAssertTrue(model.runningSnapshotDiverged)
     XCTAssertGreaterThanOrEqual(model.policyRepairStatus.unavailableRules, 1)
+
+    // The tunnel does not run what is stored now, so a stored Trojan server with Mux is not blamed for it.
+    _ = try await store.replaceNodeConfig(nodeID: primaryID, content: #"{"outbounds":[{"tag":"proxy","protocol":"trojan","settings":{"servers":[{"address":"127.0.0.1","port":1080,"password":"fixture"}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"fixture.example"}},"mux":{"enabled":true}}]}"#)
+    XCTAssertNotNil(store.trojanMux(nodeID: primaryID))
+    tunnel.session.liveness = "noTraffic"
+    try await model.vpn.refreshProvider()
+    XCTAssertTrue(model.vpn.noTraffic)
+    XCTAssertTrue(model.usingPreviousConfig)
+    XCTAssertNil(model.trojanMux)
   }
 
   /// Finding 1 & Finding 3 iOS pinning:
