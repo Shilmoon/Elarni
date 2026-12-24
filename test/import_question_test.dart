@@ -219,6 +219,19 @@ void main() {
     expect(nodes.single['name'], 'DE Frankfurt');
   });
 
+  test('Import imports the routing profile of another link', () async {
+    final item = named('routing file in a wrapper');
+    final (:proxy, :notices, :asked, :saved) = proxyFor(
+      item,
+      (_, _) async => true,
+    );
+    await proxy.handleLinks([link(item)]);
+    expect(notices, everyElement(isNull), reason: '$asked');
+    final committed = catalogMap(saved.last['committed']);
+    expect(catalogList(committed['profiles']).single['name'], 'Asked');
+    expect(committed['subscriptions'], isEmpty);
+  });
+
   test('without a window nothing is read or added', () async {
     final (:proxy, :notices, :asked, saved: _) = proxyFor(
       named('one server'),

@@ -2683,8 +2683,14 @@ struct NativeControlChecks {
     answer = true
     await controller.processDeepLinks([link])
     guard asked.count == 2, names() == ["Asked"] else { throw Failure(message: "Add added \(names()) after \(asked.count) questions") }
+    // A routing profile in another link comes in as the one the question names, not as servers.
+    await controller.processDeepLinks(["incy://import/" + Data(#"{"Name":"Asked routing","GlobalProxy":"true"}"#.utf8).base64EncodedString()])
+    let profiles = (store.routing.snapshot()["profiles"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
+    guard asked.count == 3, asked[2].message == "Asked routing", asked[2].action == "Import", profiles == ["Asked routing"], names() == ["Asked"] else {
+      throw Failure(message: "a routing profile in another link gave \(profiles) after \(asked), \(messenger.notices)")
+    }
     await controller.processDeepLinks(["elarni://connect?x=1"])
-    guard asked.count == 2, messenger.notices.last?.hasPrefix("One or more client links could not be handled.") == true else {
+    guard asked.count == 3, messenger.notices.last?.hasPrefix("One or more client links could not be handled.") == true else {
       throw Failure(message: "a link that adds nothing was asked about, or not reported: \(asked), \(messenger.notices)")
     }
     print("PASS a link is asked about by what it adds and from where, and adds it once")

@@ -1381,7 +1381,7 @@ final class TunnelMethodChannel {
         // An unreadable link is refused before the user is asked about it.
         let question = try await store.importQuestion(value)
         guard await confirmLink(question.message, title: question.title, action: question.action) else { continue }
-        if RoutingDomainDecoder.isRoutingLink(input.text) {
+        if RoutingDomainDecoder.isRoutingLink(input.text) || RoutingDomainDecoder.isRoutingInput(input.text) {
           try await commands.perform { _ = try await self.importRoutingContent(input.text) }
         } else {
           defer { scheduleMaintenance() }

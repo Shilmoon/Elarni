@@ -20,6 +20,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - A subscription address in other letters, such as Cyrillic ones, is looked up in DNS under the same network name (xn--) the download
   then uses.
 - iPhone: a routing profile's link inside an import link (`incy://import/…`) is imported instead of refused.
+- macOS: a routing profile's JSON inside an import link is imported instead of refused.
 
 ## 0.8.0 - 2026-12-24
 
