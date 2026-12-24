@@ -44,6 +44,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   then uses.
 - iPhone: a routing profile's link inside an import link (`incy://import/…`) is imported instead of refused.
 - macOS: a routing profile's JSON inside an import link is imported instead of refused.
+- For contributors: `scripts/check-extension --build-only` builds with `xcodebuild` on every Mac. `xcodebuildmcp` kept another copy of each
+  test build, about 0.5 GB, for three days: 68 GB on the owner's Mac.
 
 ## 0.8.0 - 2026-12-24
 

@@ -116,11 +116,8 @@ class RunnerChecks(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(runner.main(["--build-only"]), 0)
             command = run.call_args.args[0]
-            self.assertEqual(command[:3], ["xcodebuildmcp", "macos", "build"])
-            options = json.loads(command[-1])
-            self.assertIn("CODE_SIGNING_ALLOWED=NO", options["extraArgs"])
-            self.assertTrue(options["buildForTesting"])
-            self.assertNotIn("testRunnerEnv", options)
+            self.assertEqual((command[0], command[-1]), ("xcodebuild", "build-for-testing"))
+            self.assertIn("CODE_SIGNING_ALLOWED=NO", command)
 
     def test_summary_refuses_zero_skipped_missing_and_partial_passes(self):
         good = {"result": "Passed", "totalTestCount": 11, "passedTests": 11,
