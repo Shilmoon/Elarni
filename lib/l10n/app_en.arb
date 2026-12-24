@@ -1191,7 +1191,7 @@
   "killSwitchStandardLine": "If the VPN fails, traffic the tunnel's routes cover is blocked. Direct rules work.",
   "killSwitchStrictLine": "The system sends every connection into the tunnel. Route exclusions do not apply.",
   "killSwitchOffHelp": "After a failure Elarni may stop and restart the tunnel; traffic can leave outside it meanwhile.",
-  "killSwitchStandardHelp": "If the tunnel fails, its routes stay in place and Elarni does not stop it by itself, so traffic those routes cover is blocked instead of leaving outside the tunnel, and the system starts the tunnel again if it is gone. Direct rules keep working. Not covered: traffic outside the tunnel's routes (your route exclusions, the VPN server's own address, apps bound to a network interface); a reconnect you start yourself (switching servers, changing settings, Reconnect); the time before the tunnel first starts, after a failed start, or with Disconnect on sleep on.",
+  "killSwitchStandardHelp": "If the tunnel fails, its routes stay in place and Elarni does not stop it by itself, so traffic those routes cover is blocked instead of leaving outside the tunnel, and the system starts the tunnel again if it is gone. Direct rules keep working. Not covered: traffic outside the tunnel's routes (your route exclusions, apps bound to a network interface); a reconnect you start yourself (switching servers, changing settings, Reconnect); the time before the tunnel first starts, after a failed start, or with Disconnect on sleep on.",
   "strictDirectWarningTitle": "In Strict mode macOS blocks Direct connections",
   "strictDirectWarningBody": "Going Direct now: {sources}. Standard removes the system-level block and keeps Direct working.",
   "@strictDirectWarningBody": {
