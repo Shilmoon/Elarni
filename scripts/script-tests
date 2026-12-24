@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Run the script tests (scripts/*_test.py) in several processes: they mostly wait, so they wait side by side.
+
+Usage: script-tests [module | module.Class | module.Class.test ...]   (default: every test)
+
+Finds the tests that `python -m unittest discover -s scripts -p '*_test.py'` finds. Each test class runs in a process
+of its own, so nothing it leaves in memory reaches another; a class named in SLOW is cut into single tests, each in
+its own process. Prints the full report of a test that failed, with what its process wrote, and at the end the counts
+unittest prints. A process that died, a module that cannot be imported, and a test that was found but never reported
+fail the run.
+"""
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import io
+import itertools
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+SCRIPTS = Path(__file__).resolve().parent
+# The boot tests hold a real check-android to allowances of a few seconds. More processes than this do not end
+# sooner, because one boot test takes 40 s, and only load the machine those allowances are measured on.
+WORKERS = min(os.cpu_count() or 1, 8)
+# What takes longest, longest first: these start first, so no long test is left to run alone at the end. A stale name
+# costs only time.
+SLOW = (
+    'check_android_boot_test.EmulatorStartup'
+    '.test_windows_readiness_rejects_missing_or_failed_policy_and_anr_scans_and_truncated_output',
+    'check_android_boot_test.EmulatorStartup',
+    'check_android_test.AcceptanceVerdict',
+    'ci_simulator_test.CiSimulator',
+)
+# The first argument of the processes this script starts: the file for their outcome and the tests follow.
+CHUNK = '--chunk'
+
+
+class Result(unittest.TextTestResult):
+    """Counts the tests that ended; testsRun counts those that started."""
+    reported = 0
+
+    def stopTest(self, test):
+        super().stopTest(test)
+        self.reported += 1
+
+
+def flat(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from flat(test)
+        else:
+            yield test
+
+
+def run_tests(suite):
+    """Run the tests of one class here; return the counts and the reports of the failures."""
+    found = suite.countTestCases()
+    result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0, resultclass=Result).run(suite)
+    if any(not isinstance(test, unittest.TestCase) for test, _ in result.skipped):
+        result.reported = found  # setUpClass or setUpModule skipped the whole class, which no test of it reports.
+    reports = [[kind, result.getDescription(test), text]
+               for kind, tests in (('ERROR', result.errors), ('FAIL', result.failures)) for test, text in tests]
+    reports += [['UNEXPECTED SUCCESS', result.getDescription(test), ''] for test in result.unexpectedSuccesses]
+    return {'reports': reports, 'counts': {
+        'reported': result.reported, 'failures': len(result.failures), 'errors': len(result.errors),
+        'skipped': len(result.skipped), 'expected failures': len(result.expectedFailures),
+        'unexpected successes': len(result.unexpectedSuccesses)}}
+
+
+def cut(names):
+    """The tests of each process, in the order they start."""
+    chunks = []
+    for name, group in itertools.groupby(names, key=lambda test: test.rsplit('.', 1)[0]):
+        chunks += [[test] for test in group] if name in SLOW else [list(group)]
+
+    def place(chunk):
+        return next((index for index, slow in enumerate(SLOW) if f'{chunk[0]}.'.startswith(f'{slow}.')), len(SLOW))
+    return sorted(chunks, key=place)
+
+
+def run_chunk(names, outcome):
+    """Run the tests in a new process; return what run_tests returned there and what the process wrote."""
+    log = outcome.with_suffix('.log')
+    # A file, not a pipe: a program that a test left running would hold a pipe open after the tests ended.
+    with log.open('wb') as output:
+        status = subprocess.call([sys.executable, __file__, CHUNK, str(outcome), *names], stdin=subprocess.DEVNULL,
+                                 stdout=output, stderr=subprocess.STDOUT)
+    text = log.read_text(encoding='utf-8', errors='replace')
+    try:
+        return json.loads(outcome.read_text(encoding='utf-8')), text
+    except (OSError, ValueError):
+        died = f'The process ended with status {status} before it reported.\n'
+        return {'reports': [['ERROR', '\n'.join(names), died]], 'counts': {'errors': 1}}, text
+
+
+def main(names):
+    started = time.monotonic()
+    loader = unittest.defaultTestLoader
+    tests = list(flat(loader.loadTestsFromNames(names) if names else loader.discover(str(SCRIPTS), '*_test.py')))
+    counts = Counter()
+
+    def add(outcome, output=''):
+        counts.update(outcome['counts'])
+        if outcome['reports'] and output:
+            print(output.rstrip('\n'))
+        for kind, description, text in outcome['reports']:
+            print(f"{'=' * 70}\n{kind}: {description}\n{'-' * 70}\n{text}", flush=True)
+
+    # unittest's own stand-ins, for a module that cannot be imported or skips itself, have no name to load again.
+    stand_ins = [test for test in tests if type(test).__module__ == 'unittest.loader']
+    add(run_tests(unittest.TestSuite(stand_ins)))
+    chunks = cut([test.id() for test in tests if test not in stand_ins])
+    with tempfile.TemporaryDirectory(prefix='elarni-script-tests-', ignore_cleanup_errors=True) as directory, \
+            ThreadPoolExecutor(WORKERS) as pool:
+        running = [pool.submit(run_chunk, chunk, Path(directory) / f'{index}.json')
+                   for index, chunk in enumerate(chunks)]
+        try:
+            for future in as_completed(running):
+                add(*future.result())
+        except KeyboardInterrupt:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+    reported = counts.pop('reported', 0)
+    failed = any(counts[kind] for kind in ('failures', 'errors', 'unexpected successes'))
+    print(f"{'-' * 70}\nRan {reported} tests in {time.monotonic() - started:.3f}s\n")
+    if reported != len(tests) or not tests:
+        print(f'{len(tests)} tests were found and {reported} reported')
+        failed = True
+    details = ', '.join(f'{kind}={count}' for kind, count in counts.items() if count)
+    print(('FAILED' if failed else 'OK') + (f' ({details})' if details else ''))
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    # Windows gives a pipe the ANSI code page: a character it lacks must not end the run.
+    sys.stdout.reconfigure(errors='backslashreplace')
+    # As `python -m unittest` in the repository: its root is the working directory and on the path after scripts/.
+    os.chdir(SCRIPTS.parent)
+    sys.path.insert(1, str(SCRIPTS.parent))
+    if sys.argv[1:2] == [CHUNK]:
+        done = run_tests(unittest.defaultTestLoader.loadTestsFromNames(sys.argv[3:]))
+        Path(sys.argv[2]).write_text(json.dumps(done), encoding='utf-8')
+    else:
+        sys.exit(main(sys.argv[1:]))

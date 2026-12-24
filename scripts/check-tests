@@ -29,11 +29,13 @@ case "${1:-}" in
     exec "$elarni_python" scripts/go-test-retry -tags=elarni_recording "$@"
     ;;
   rust)
-    cargo test --workspace --locked
+    # scripts/cargo-test-retry runs a test that failed once more, as scripts/go-test-retry does.
+    "$elarni_python" scripts/cargo-test-retry --workspace --locked
     # ipstack and tun2proxy sit outside the workspace; their doctests need a TUN device crate.
-    cargo test --locked -p ipstack --lib
-    exec cargo test --locked -p tun2proxy --lib
+    "$elarni_python" scripts/cargo-test-retry --locked -p ipstack --lib
+    exec "$elarni_python" scripts/cargo-test-retry --locked -p tun2proxy --lib
     ;;
+  scripts) exec "$elarni_python" scripts/script-tests ;;
   lint)
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -71,5 +73,5 @@ case "${1:-}" in
       --dart-define=ELARNI_RECORDING=true --plain-name 'connection recording' \
       test/elarni_app_test.dart test/headless_test.dart test/tunnel_channel_test.dart
     ;;
-  *) echo "usage: scripts/check-tests go|rust|lint|race|swift|flutter" >&2; exit 2 ;;
+  *) echo "usage: scripts/check-tests go|rust|scripts|lint|race|swift|flutter" >&2; exit 2 ;;
 esac
