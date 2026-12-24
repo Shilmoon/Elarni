@@ -4,6 +4,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-24
+
 ### Changed
 
 - iPhone: on first launch Elarni shows what it sends and to whom, with a link to the [privacy policy](https://elarni.app/privacy/), before it can be used. The app and its extensions now carry Apple privacy manifests, as App Store review requires.
