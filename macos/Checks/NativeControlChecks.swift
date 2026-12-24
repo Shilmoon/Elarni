@@ -88,7 +88,7 @@ struct NativeControlChecks {
         delete: { _ in keychainCalls += 1; return errSecInteractionNotAllowed },
         accessGroup: { "TEST.com.elarni.control-checks" })
       return try SubscriptionStore(directory: directory,
-        routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets)
+        routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.withCatalogKey())
     }
     let messenger = ControlMessenger()
     let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults,
@@ -1906,7 +1906,7 @@ struct NativeControlChecks {
     }, delete: { query in values.removeValue(forKey: key(query)); return errSecSuccess },
       accessGroup: { "TEST.com.elarni.audit-checks" })
     let store = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets)
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.withCatalogKey())
     store.publishRefresh = { [weak store] candidate in
       guard let store else { throw SubscriptionError.invalidState }
       _ = try store.beginPublication(candidate)
@@ -2170,7 +2170,7 @@ struct NativeControlChecks {
       }, delete: { query in values.removeValue(forKey: key(query)); return errSecSuccess },
         accessGroup: { "TEST.com.elarni.xdns-strict-checks" })
       let store = try SubscriptionStore(directory: dir,
-        routing: RoutingStore(directory: dir.appendingPathComponent("routing")), secretAccess: secrets)
+        routing: RoutingStore(directory: dir.appendingPathComponent("routing")), secretAccess: secrets.withCatalogKey())
       store.publishRefresh = { [weak store] candidate in
         guard let store else { throw SubscriptionError.invalidState }
         _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
@@ -2189,7 +2189,7 @@ struct NativeControlChecks {
     try imported.commitSelection(nodeID: plain)
     // The app still refuses XDNS profiles at import, so the stored fact is written as an import would store it.
     let catalogURL = dir.appendingPathComponent("subscriptions-v1.json")
-    var catalog = try JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as! [String: Any]
+    var catalog = try JSONSerialization.jsonObject(with: savedCatalog(catalogURL)) as! [String: Any]
     catalog["subscriptions"] = (catalog["subscriptions"] as! [[String: Any]]).map { record in
       var record = record
       record["nodes"] = (record["nodes"] as! [[String: Any]]).map { node in
@@ -3039,7 +3039,7 @@ struct NativeControlChecks {
     }, delete: { query in clockSecrets.removeValue(forKey: clockKey(query)); return errSecSuccess },
       accessGroup: { "TEST.com.elarni.clock-checks" })
     let clockStore = try SubscriptionStore(directory: clockDir,
-      routing: RoutingStore(directory: clockDir.appendingPathComponent("routing")), secretAccess: clockAccess)
+      routing: RoutingStore(directory: clockDir.appendingPathComponent("routing")), secretAccess: clockAccess.withCatalogKey())
     clockStore.now = { testClock }
     var sleepDelays: [Double] = []
     let clockMessenger = ControlMessenger()
@@ -3103,7 +3103,7 @@ struct NativeControlChecks {
       defer { try? FileManager.default.removeItem(at: directory) }
       if let text { defaults.set(Data(text.utf8), forKey: "ElarniTunnelSettingsV1") }
       let store = try SubscriptionStore(directory: directory,
-        routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets)
+        routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.withCatalogKey())
       let (messenger, controller) = channel(defaults, store)
       defer { withExtendedLifetime(controller) {} }
       let settings = try await messenger.call("tunnelSettings")
@@ -3153,7 +3153,7 @@ struct NativeControlChecks {
       accessGroup: { "TEST.com.elarni.switch-checks" })
     func open(_ directory: URL) throws -> SubscriptionStore {
       try SubscriptionStore(directory: directory,
-        routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets)
+        routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.withCatalogKey())
     }
     let store = try open(directory)
     store.publishRefresh = { candidate in
@@ -4208,7 +4208,7 @@ struct NativeControlChecks {
     }, delete: { query in pubValues.removeValue(forKey: pubKey(query)); return errSecSuccess },
       accessGroup: { "TEST.com.elarni.bridge-pub-checks" })
     let pubStore = try SubscriptionStore(directory: pubDir,
-      routing: RoutingStore(directory: pubDir.appendingPathComponent("routing")), secretAccess: pubSecrets)
+      routing: RoutingStore(directory: pubDir.appendingPathComponent("routing")), secretAccess: pubSecrets.withCatalogKey())
     pubStore.publishRefresh = { candidate in
       _ = try pubStore.beginPublication(candidate); try pubStore.finishPublication(candidate)
     }
@@ -4398,11 +4398,11 @@ struct NativeControlChecks {
       throw Failure(message: "scheduled refresh with disconnected intent dropped untrusted-Wi-Fi macOS kill switch")
     }
     let pubCatalogURL = pubDir.appendingPathComponent("subscriptions-v1.json")
-    var pubCatalogJSON = try JSONSerialization.jsonObject(with: Data(contentsOf: pubCatalogURL)) as! [String: Any]
+    var pubCatalogJSON = try JSONSerialization.jsonObject(with: savedCatalog(pubCatalogURL)) as! [String: Any]
     pubCatalogJSON["runtimeReconciliationRequired"] = true
     try JSONSerialization.data(withJSONObject: pubCatalogJSON).write(to: pubCatalogURL, options: [.atomic])
     let reconciledStore = try SubscriptionStore(directory: pubDir,
-      routing: RoutingStore(directory: pubDir.appendingPathComponent("routing")), secretAccess: pubSecrets)
+      routing: RoutingStore(directory: pubDir.appendingPathComponent("routing")), secretAccess: pubSecrets.withCatalogKey())
     let (reconcileMessenger, reconcileController) = channel(defaults, reconciledStore, pubManager)
     defer { withExtendedLifetime(reconcileController) {} }
     _ = try await reconcileMessenger.call("state")
@@ -4529,7 +4529,7 @@ struct NativeControlChecks {
     while pubManager.pendingSave == nil { await Task.yield() }
     try FileManager.default.copyItem(at: pubDir, to: interruptedRoutingDir)
     let reopenedRouting = try SubscriptionStore(directory: interruptedRoutingDir,
-      routing: RoutingStore(directory: interruptedRoutingDir.appendingPathComponent("routing")), secretAccess: pubSecrets)
+      routing: RoutingStore(directory: interruptedRoutingDir.appendingPathComponent("routing")), secretAccess: pubSecrets.withCatalogKey())
     guard (reopenedRouting.routing.snapshot()["assignments"] as? [String: String])?[pubSubID] == nil,
           reopenedRouting.runtimeReconciliationRequired else {
       throw Failure(message: "interrupted routing edit did not restore pre-edit routing checkpoint on relaunch")
@@ -4853,7 +4853,7 @@ struct NativeControlChecks {
     let edit = stored.replacingOccurrences(of: "1080", with: "1090")
     let reply = try await messenger.call("updateNodeConfig", arguments: ["nodeId": local.node, "content": edit])
     let saved = try await shown()
-    let catalog = try JSONSerialization.jsonObject(with: Data(contentsOf: directory.appendingPathComponent("subscriptions-v1.json"))) as? [String: Any]
+    let catalog = try JSONSerialization.jsonObject(with: savedCatalog(directory.appendingPathComponent("subscriptions-v1.json"))) as? [String: Any]
     let persisted = (catalog?["subscriptions"] as? [[String: Any]])?.flatMap { $0["nodes"] as? [[String: Any]] ?? [] }
       .first { $0["id"] as? String == local.node }
     let newRef = try store.outboundRef(nodeID: local.node)
@@ -4871,7 +4871,7 @@ struct NativeControlChecks {
       accessGroup: { "TEST.com.elarni.other-assets-checks" })
     let remoteDir = directory.appendingPathComponent("remote")
     func openRemote() throws -> SubscriptionStore {
-      let s = try SubscriptionStore(directory: remoteDir, routing: RoutingStore(directory: remoteDir.appendingPathComponent("routing")), secretAccess: remoteSecrets)
+      let s = try SubscriptionStore(directory: remoteDir, routing: RoutingStore(directory: remoteDir.appendingPathComponent("routing")), secretAccess: remoteSecrets.withCatalogKey())
       s.publishRefresh = { _ = try s.beginPublication($0); try s.finishPublication($0) }
       return s
     }
@@ -4886,7 +4886,7 @@ struct NativeControlChecks {
     do { _ = try await remoteStore.replaceNodeConfig(nodeID: remoteNode, content: edit); throw Failure(message: "replaceNodeConfig allowed an unrefreshed remote subscription") }
     catch NodeConfigRefusal.refreshRequired {}
     let remoteCatalogURL = remoteDir.appendingPathComponent("subscriptions-v1.json")
-    var remoteCatalog = try JSONSerialization.jsonObject(with: Data(contentsOf: remoteCatalogURL)) as! [String: Any]
+    var remoteCatalog = try JSONSerialization.jsonObject(with: savedCatalog(remoteCatalogURL)) as! [String: Any]
     var remoteSubs = remoteCatalog["subscriptions"] as! [[String: Any]]
     var remoteMeta = remoteSubs[0]["metadata"] as? [String: Any] ?? [:]
     remoteMeta["hideURL"] = false
@@ -5086,7 +5086,7 @@ struct NativeControlChecks {
     }, delete: { query in values.removeValue(forKey: key(query)); return errSecSuccess },
       accessGroup: { "TEST.com.elarni.reserve-refresh-checks" })
     let store = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets)
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.withCatalogKey())
     // The local HTTP fixture supplies the body. Simulate the metadata from a final HTTPS response
     // at the fetch/import boundary. The Go fetch tests exercise the transport restriction.
     let invoke = store.invokeCore
@@ -6478,7 +6478,7 @@ struct NativeControlChecks {
     func storage(_ name: String, now: Date? = nil) -> CatalogStorage {
       let directory = root.appendingPathComponent(name, isDirectory: true)
       var storage = CatalogStorage(directory: directory,
-        routingDirectory: directory.appendingPathComponent("routing", isDirectory: true))
+        routingDirectory: directory.appendingPathComponent("routing", isDirectory: true), secretAccess: .catalogKeyOnly)
       if let now { storage.now = { now } }
       return storage
     }
@@ -6535,9 +6535,9 @@ struct NativeControlChecks {
       let journal = aside(damaged.directory, "refresh-transaction-v1")
       guard reset["setAside"] as? Bool == true, reset["state"] as? String == "disconnected",
             stamped(name, "subscriptions-v1"),
-            try Data(contentsOf: damaged.directory.appendingPathComponent(name)) == catalogBytes,
+            try savedCatalog(damaged.directory.appendingPathComponent(name)) == catalogBytes,
             journal.count == 1, stamped(journal[0], "refresh-transaction-v1"),
-            try Data(contentsOf: damaged.directory.appendingPathComponent(journal[0])) == journalBytes else {
+            try savedCatalog(damaged.directory.appendingPathComponent(journal[0])) == journalBytes else {
         throw Failure(message: "resetStorage did not keep the damaged catalog and journal: \(reset), \(listing(damaged))")
       }
       let listed = try await messenger.call("subscriptions")["subscriptions"] as? [Any]
@@ -6554,7 +6554,7 @@ struct NativeControlChecks {
     let id = try await content.registerProfiles("socks://127.0.0.1:1080#Kept")
     _ = try await content.refresh(id: id)
     let catalogURL = routing.directory.appendingPathComponent("subscriptions-v1.json")
-    let savedCatalog = try Data(contentsOf: catalogURL)
+    let catalogBefore = try Data(contentsOf: catalogURL)
     let routingBytes = Data("{ damaged routing".utf8)
     try routingBytes.write(to: routing.routingDirectory.appendingPathComponent("routing-v1.json"))
     do {
@@ -6569,9 +6569,9 @@ struct NativeControlChecks {
       let listed = (try await messenger.call("subscriptions")["subscriptions"] as? [[String: Any]] ?? [])
         .compactMap { $0["id"] as? String }
       guard reset["setAside"] as? Bool == true, stamped(name, "routing-v1"),
-            try Data(contentsOf: routing.routingDirectory.appendingPathComponent(name)) == routingBytes,
+            try savedCatalog(routing.routingDirectory.appendingPathComponent(name)) == routingBytes,
             aside(routing.directory, "subscriptions-v1").isEmpty, aside(routing.directory, "refresh-transaction-v1").isEmpty,
-            try Data(contentsOf: catalogURL) == savedCatalog, listed == [id] else {
+            try Data(contentsOf: catalogURL) == catalogBefore, listed == [id] else {
         throw Failure(message: "a reset of the routing file touched the subscriptions: \(reset), \(listed), \(listing(routing))")
       }
     }
@@ -6588,8 +6588,8 @@ struct NativeControlChecks {
       names.append(try collision.reset { _ = try open(collision) })
     }
     guard names == ["subscriptions-v1.unreadable-\(stamp)-2.json", "subscriptions-v1.unreadable-\(stamp)-3.json"],
-          try Data(contentsOf: earlier) == Data("earlier".utf8),
-          try Data(contentsOf: collision.directory.appendingPathComponent(names[0] ?? "")) == Data("damaged 1".utf8) else {
+          try savedCatalog(earlier) == Data("earlier".utf8),
+          try savedCatalog(collision.directory.appendingPathComponent(names[0] ?? "")) == Data("damaged 1".utf8) else {
       throw Failure(message: "set-aside names collided or replaced a file: \(names), \(listing(collision))")
     }
 
@@ -6684,7 +6684,7 @@ struct NativeControlChecks {
         let reset = try await messenger.call("resetStorage")
         let name = reset["name"] as? String ?? ""
         guard reset["setAside"] as? Bool == true, stamped(name, "refresh-transaction-v1"),
-              try Data(contentsOf: badJournal.directory.appendingPathComponent(name)) == journalBytes,
+              try savedCatalog(badJournal.directory.appendingPathComponent(name)) == journalBytes,
               aside(badJournal.directory, "subscriptions-v1").isEmpty,
               try Data(contentsOf: validCatalogURL) == validCatalogBytes else {
           throw Failure(message: "a malformed journal reset touched the valid catalog: \(reset), \(listing(badJournal))")
@@ -6717,6 +6717,38 @@ struct NativeControlChecks {
       }
     }
     print("PASS storage_corrupt offers Reset, which keeps only what does not open under a new name and starts empty")
+
+    // 9. The files came from another Mac, whose key stayed there: the catalog starts empty without an error or a
+    // Reset, recovery no longer names the servers that are gone, and the other Mac's files stay under new names.
+    let moved = storage("moved")
+    let (old, new) = (FixtureKeychain(), FixtureKeychain())
+    func open(_ keychain: FixtureKeychain) throws -> SubscriptionStore {
+      try keychainStore(moved.directory, group: "TEST.com.elarni.storage-reset-checks", keychain: keychain, ownCatalogKey: true).store
+    }
+    let source = try open(old)
+    let movedID = try await source.registerProfiles("socks://127.0.0.1:1080#Old")
+    _ = try await source.refresh(id: movedID)
+    let node = ((source.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]])?.first?["id"] as? String ?? ""
+    let movedBytes = try Data(contentsOf: moved.directory.appendingPathComponent("subscriptions-v1.json"))
+    let recovery = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: movedID, nodeIDs: [node],
+      targets: AutomationConfiguration.builtInTargets)
+    defaults.set(try JSONEncoder().encode(recovery), forKey: TunnelMethodChannel.automationKey)
+    defaults.removeObject(forKey: intentKey)
+    for round in ["first", "second"] {
+      let messenger = ControlMessenger()
+      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+        makeSubscriptions: { try open(new) }, storageFolders: { moved }, loadPreferences: { [] })
+      defer { withExtendedLifetime(controller) {} }
+      let listed = try await messenger.call("subscriptions")["subscriptions"] as? [Any]
+      let automation = try await messenger.call("automationStatus")["configuration"] as? [String: Any]
+      let kept = aside(moved.directory, "subscriptions-v1")
+      guard listed?.isEmpty == true, try await status(messenger) == "null false", automation?["enabled"] as? Bool == false,
+            kept.count == 1, try Data(contentsOf: moved.directory.appendingPathComponent(kept[0])) == movedBytes else {
+        throw Failure(message: "\(round) start with another Mac's files: \(listed?.count ?? -1) subscriptions, " +
+          "recovery \(automation?["enabled"] ?? "nil"), \(listing(moved))")
+      }
+    }
+    print("PASS a catalog of another Mac starts empty, without an error, and turns recovery off")
   }
 
   final class FixtureKeychain {
@@ -6727,7 +6759,7 @@ struct NativeControlChecks {
 
   // A store over an in-memory keychain whose entries the check reads and replaces.
   static func keychainStore(_ directory: URL, group: String, keychain: FixtureKeychain = FixtureKeychain(),
-                            policyGroupsEnabled: Bool = false,
+                            ownCatalogKey: Bool = false, policyGroupsEnabled: Bool = false,
                             restorePerAppTargets: (([String: String]) throws -> Void)? = nil) throws -> (store: SubscriptionStore, keychain: FixtureKeychain) {
     func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
     let secrets = SubscriptionSecretAccess(add: { query, _ in
@@ -6743,8 +6775,9 @@ struct NativeControlChecks {
       keychain.values[key(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
     }, delete: { query in keychain.values.removeValue(forKey: key(query)); return errSecSuccess },
       accessGroup: { group })
+    let access = ownCatalogKey ? secrets : secrets.withCatalogKey()
     let store = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets,
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing"), secretAccess: access), secretAccess: access,
       restorePerAppTargets: restorePerAppTargets, policyGroupsEnabled: policyGroupsEnabled)
     store.publishRefresh = { candidate in
       _ = try store.beginPublication(candidate); try store.finishPublication(candidate)

@@ -1239,7 +1239,7 @@ final class ElarniTests: XCTestCase {
     try seed.savePreferences(recovery)
     // The app still refuses XDNS profiles at import, so the stored fact is written as an import would store it.
     let catalogURL = fixture.dir.appendingPathComponent("subscriptions-v1.json")
-    var catalog = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as? [String: Any])
+    var catalog = try XCTUnwrap(JSONSerialization.jsonObject(with: savedCatalog(catalogURL)) as? [String: Any])
     catalog["subscriptions"] = (catalog["subscriptions"] as? [[String: Any]] ?? []).map { record in
       var r = record; r["nodes"] = (r["nodes"] as? [[String: Any]] ?? []).map { var n = $0; n["xdns"] = true; return n }; return r
     }
@@ -1298,7 +1298,7 @@ final class ElarniTests: XCTestCase {
     let group = try await importLocal(seed, "socks://127.0.0.1:1080#Slow\nsocks://127.0.0.1:1081#Tunnel\nsocks://127.0.0.1:1082#Fast")
     let (slow, xdns, fast) = (group.nodes[0], group.nodes[1], group.nodes[2])
     let catalogURL = fixture.dir.appendingPathComponent("subscriptions-v1.json")
-    var catalog = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as? [String: Any])
+    var catalog = try XCTUnwrap(JSONSerialization.jsonObject(with: savedCatalog(catalogURL)) as? [String: Any])
     catalog["subscriptions"] = (catalog["subscriptions"] as? [[String: Any]] ?? []).map { record in
       var r = record; r["nodes"] = (r["nodes"] as? [[String: Any]] ?? []).map { var n = $0; if n["id"] as? String == xdns.id { n["xdns"] = true }; return n }; return r
     }
@@ -2726,7 +2726,7 @@ final class ElarniTests: XCTestCase {
 
     let catalogURL = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
       appropriateFor: nil, create: true).appendingPathComponent("Elarni/subscriptions-v1.json")
-    var catalogJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as? [String: Any])
+    var catalogJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: savedCatalog(catalogURL)) as? [String: Any])
     catalogJSON["runtimeReconciliationRequired"] = true
     try JSONSerialization.data(withJSONObject: catalogJSON).write(to: catalogURL, options: [.atomic])
     let relaunched = IOSAppModel()
@@ -3177,7 +3177,8 @@ final class ElarniTests: XCTestCase {
     let copyDir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-routing-journal-\(UUID())")
     defer { try? FileManager.default.removeItem(at: copyDir) }
     try FileManager.default.copyItem(at: try XCTUnwrap(model.directory), to: copyDir)
-    let reopened = try SubscriptionStore(directory: copyDir, routing: RoutingStore(directory: copyDir.appendingPathComponent("Routing", isDirectory: true)))
+    let reopened = try SubscriptionStore(directory: copyDir, routing: RoutingStore(directory: copyDir.appendingPathComponent("Routing", isDirectory: true)),
+                                         secretAccess: IOSAppModel.defaultSecretAccess())
     XCTAssertNil((reopened.routing.snapshot()["assignments"] as? [String: String])?[group.id])
     XCTAssertTrue(reopened.runtimeReconciliationRequired)
     tunnel.resumeSave(); try await editTask.value
@@ -3926,7 +3927,7 @@ final class ElarniTests: XCTestCase {
     func id(_ name: String) throws -> String { try XCTUnwrap(imported.nodes.first { $0.name == name }).id }
     let files = FileManager.default.enumerator(at: fixture.dir, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL } ?? []
     let catalog = try XCTUnwrap(files.first { $0.lastPathComponent == "subscriptions-v1.json" })
-    var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: catalog)) as? [String: Any])
+    var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: savedCatalog(catalog)) as? [String: Any])
     var sources = try XCTUnwrap(saved["subscriptions"] as? [[String: Any]])
     let place = try XCTUnwrap(sources.firstIndex { $0["id"] as? String == imported.id })
     sources[place]["reserve"] = ["primary": [try id("Auto"), try id("NL")], "reserve": [try id("Mobile")]]
@@ -4025,7 +4026,7 @@ final class ElarniTests: XCTestCase {
     func id(_ name: String) throws -> String { try XCTUnwrap(imported.nodes.first { $0.name == name }).id }
     let files = FileManager.default.enumerator(at: fixture.dir, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL } ?? []
     let catalog = try XCTUnwrap(files.first { $0.lastPathComponent == "subscriptions-v1.json" })
-    var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: catalog)) as? [String: Any])
+    var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: savedCatalog(catalog)) as? [String: Any])
     var sources = try XCTUnwrap(saved["subscriptions"] as? [[String: Any]])
     let place = try XCTUnwrap(sources.firstIndex { $0["id"] as? String == imported.id })
     sources[place]["reserve"] = ["primary": [try id("Auto"), try id("NL")], "reserve": [try id("Mobile")]]
@@ -6882,19 +6883,9 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(try store.inboundCredentialsMissing(ref: ref))
 
     // A temporarily locked Keychain must throw rather than look like a missing item.
-    let lockedAccess = SubscriptionSecretAccess(
-      add: { _, _ in errSecInteractionNotAllowed },
-      copy: { _, _ in errSecInteractionNotAllowed },
-      update: { _, _ in errSecInteractionNotAllowed },
-      delete: { _ in errSecInteractionNotAllowed },
-      accessGroup: { "fixture.ios.shared" }
-    )
-    let lockedStore = try SubscriptionStore(
-      directory: fixture.directory.appendingPathComponent("Locked", isDirectory: true),
-      routing: try RoutingStore(directory: fixture.directory.appendingPathComponent("LockedRouting", isDirectory: true)),
-      secretAccess: lockedAccess
-    )
-    XCTAssertThrowsError(try lockedStore.inboundCredentialsMissing(ref: ref))
+    fixture.locked = true
+    XCTAssertThrowsError(try store.inboundCredentialsMissing(ref: ref))
+    fixture.locked = false
 
     // App model creates Logs & Diagnostics with backup exclusion.
     let model = IOSAppModel()
@@ -8110,7 +8101,7 @@ final class ElarniTests: XCTestCase {
     let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
     let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
     let catalogURL = fixture.dir.appendingPathComponent("subscriptions-v1.json")
-    let savedCatalog = try Data(contentsOf: catalogURL)
+    let catalogBefore = try Data(contentsOf: catalogURL)
     let journalBytes = Data("{bad".utf8)
     try journalBytes.write(to: fixture.dir.appendingPathComponent("refresh-transaction-v1.json"))
     let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
@@ -8125,11 +8116,103 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.subscriptions.map(\.id), [subID])
     XCTAssertEqual(model.routingProfiles.map(\.name), ["Before"])
     XCTAssertTrue(FileManager.default.fileExists(atPath: catalogURL.path))
-    XCTAssertEqual(try Data(contentsOf: catalogURL), savedCatalog)
+    XCTAssertEqual(try Data(contentsOf: catalogURL), catalogBefore)
     XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
     let movedJournal = asideFiles(in: fixture.dir, stem: "refresh-transaction-v1")
     XCTAssertEqual(movedJournal.count, 1)
-    XCTAssertEqual(try Data(contentsOf: fixture.dir.appendingPathComponent(movedJournal[0])), journalBytes)
+    XCTAssertEqual(try savedCatalog(fixture.dir.appendingPathComponent(movedJournal[0])), journalBytes)
+  }
+
+  private static let catalogFiles = ["Routing/routing-v1.json", "subscriptions-v1.json"]
+
+  /// The device's own Keychain: the files of a version before the encryption are sealed, with a key no backup carries.
+  func testPlainCatalogIsSealedWithAKeyThatStaysOnThisDevice() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    let files = Self.catalogFiles.map { fixture.dir.appendingPathComponent($0) }
+    for file in files { try savedCatalog(file).write(to: file) }
+    XCTAssertTrue(try String(contentsOf: files[1], encoding: .utf8).contains("Kept"))
+    for _ in 1...2 {
+      let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+      await model.start()
+      XCTAssertNil(model.storageFailure)
+      XCTAssertEqual(model.subscriptions.map(\.id), [subID])
+      XCTAssertEqual(model.routingProfiles.map(\.name), ["Before"])
+      for file in files {
+        XCTAssertNotEqual(try Data(contentsOf: file), try savedCatalog(file), "\(file.lastPathComponent) stayed plain")
+        XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains("Kept"))
+      }
+    }
+    var found: CFTypeRef?
+    XCTAssertEqual(SecItemCopyMatching([
+      kSecClass: kSecClassGenericPassword, kSecAttrService: SubscriptionSecretAccess.service, kSecAttrAccount: CatalogSeal.keyRef,
+      kSecUseDataProtectionKeychain: true, kSecReturnAttributes: true,
+    ] as CFDictionary, &found), errSecSuccess)
+    let item = try XCTUnwrap(found as? [String: Any])
+    XCTAssertEqual(item[kSecAttrAccessible as String] as? String, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
+    XCTAssertEqual((item[kSecAttrSynchronizable as String] as? NSNumber)?.boolValue ?? false, false)
+  }
+
+  /// A backup restored on another iPhone brings the files without their key.
+  func testCatalogOfAnotherDeviceStartsEmptyAndSaysNothing() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let (old, new) = (try CatalogFixture(), try CatalogFixture()); defer { old.remove(); new.remove() }
+    func open(_ device: CatalogFixture) async -> IOSAppModel {
+      let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false, secretAccess: device.access())
+      await model.start()
+      return model
+    }
+    let seed = await open(old)
+    try await seed.importInput("socks://127.0.0.1:1080#Old")
+    let group = try XCTUnwrap(seed.subscriptions.first)
+    var recovery = seed.preferences
+    recovery.theme = "dark"
+    recovery.automation = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: group.id, nodeIDs: [group.nodes[0].id],
+      targets: [.init(id: "a", url: "https://a.invalid/204", expectedStatus: 204, expectedBody: "")])
+    try seed.savePreferences(recovery)
+    let before = try Self.catalogFiles.map { try Data(contentsOf: fixture.dir.appendingPathComponent($0)) }
+    let model = await open(new)
+    XCTAssertTrue(model.loaded)
+    XCTAssertNil(model.storageFailure)
+    XCTAssertNil(model.errorMessage)
+    XCTAssertNil(model.notice)
+    XCTAssertTrue(model.subscriptions.isEmpty)
+    XCTAssertTrue(model.routingProfiles.isEmpty)
+    XCTAssertFalse(model.preferences.automation.enabled)
+    XCTAssertEqual(model.preferences.theme, "dark")
+    let kept = asideFiles(in: fixture.dir.appendingPathComponent("Routing"), stem: "routing-v1").map { "Routing/" + $0 }
+      + asideFiles(in: fixture.dir, stem: "subscriptions-v1")
+    XCTAssertEqual(try kept.map { try Data(contentsOf: fixture.dir.appendingPathComponent($0)) }, before)
+    try await model.importInput("socks://127.0.0.1:1081#New")
+    let again = await open(new)
+    XCTAssertEqual(again.subscriptions.flatMap(\.nodes).map(\.name), ["New"])
+    XCTAssertNil(again.notice)
+  }
+
+  func testLockedKeychainIsNoEmptyCatalog() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let device = try CatalogFixture(); defer { device.remove() }
+    func model() -> IOSAppModel {
+      IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false, secretAccess: device.access())
+    }
+    let seed = model()
+    await seed.start()
+    try await seed.importInput("socks://127.0.0.1:1080#Kept")
+    let files = Self.catalogFiles.map { fixture.dir.appendingPathComponent($0) }
+    let before = try files.map { try Data(contentsOf: $0) }
+    device.locked = true
+    let locked = model()
+    await locked.start()
+    XCTAssertFalse(locked.loaded)
+    XCTAssertEqual(locked.storageFailure?.code, StorageFailure.unavailable)
+    XCTAssertFalse(locked.storageResettable)
+    await locked.resetStorage()
+    XCTAssertEqual(try files.map { try Data(contentsOf: $0) }, before)
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
+    device.locked = false
+    await locked.start()
+    XCTAssertTrue(locked.loaded)
+    XCTAssertEqual(locked.subscriptions.flatMap(\.nodes).map(\.name), ["Kept"])
   }
 
   func testResetStoragePropagatesVPNLoadErrorBeforeRenaming() async throws {
@@ -8301,7 +8384,7 @@ final class ElarniTests: XCTestCase {
     let sid = try await store.registerProfiles("vless://11111111-1111-1111-1111-111111111111@192.0.2.1:443?security=tls&sni=example.com#Legacy")
     _ = try await store.refresh(id: sid)
     let file = fixture.directory.appendingPathComponent("subscriptions-v1.json")
-    var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+    var json = try XCTUnwrap(JSONSerialization.jsonObject(with: savedCatalog(file, fixture.access())) as? [String: Any])
     var subs = try XCTUnwrap(json["subscriptions"] as? [[String: Any]])
     var nodes = try XCTUnwrap(subs[0]["nodes"] as? [[String: Any]])
     nodes[0].removeValue(forKey: "probeKeys"); nodes[0]["probeKey"] = "example.com"
@@ -8698,7 +8781,7 @@ final class ElarniTests: XCTestCase {
     XCTAssertFalse(completed.runtimeReconciliationRequired)
 
     // Stale journal -> discarded without rollback even when subscription-only writes advanced rev ahead of routing rev (Finding 5)
-    let oldSubData = try Data(contentsOf: fixture.directory.appendingPathComponent("subscriptions-v1.json"))
+    let oldSubData = try savedCatalog(fixture.directory.appendingPathComponent("subscriptions-v1.json"), fixture.access())
     let oldRoutingData = try completed.routing.checkpoint()
     _ = try completed.rename(id: sub, name: "IOSNewerSubName")
     let newerRev = completed.coordinatedRevision
@@ -8970,7 +9053,7 @@ final class ElarniTests: XCTestCase {
       XCTAssertEqual(err.dimension, "membersPerReachableGroup")
       XCTAssertEqual(err.allowed, 4)
     }
-    XCTAssertTrue(iosRestoreFix.secrets.isEmpty)
+    XCTAssertEqual(Array(iosRestoreFix.secrets.keys), [CatalogSeal.keyRef])
 
     // Finding 4: finishBackupRestore preserves pinned credentials and records failed Keychain deletes before clearing journal
     let pinFix = try CatalogFixture(); defer { pinFix.remove() }
@@ -11776,7 +11859,7 @@ final class ElarniTests: XCTestCase {
     legacyDraft.add("domain:more.example", to: .direct, network: false)
     let legacyUpdatedContent = String(decoding: try JSONSerialization.data(withJSONObject: try legacyDraft.validated(), options: [.sortedKeys]), as: UTF8.self)
     _ = try await defaultModel.saveRoutingProfile(profileID: prof0.id, content: legacyUpdatedContent, policy: nil, expectedRevision: snap0.revision)
-    let onDiskAfterLegacy = try XCTUnwrap(JSONSerialization.jsonObject(with: try Data(contentsOf: routingURL)) as? [String: Any])
+    let onDiskAfterLegacy = try XCTUnwrap(JSONSerialization.jsonObject(with: savedCatalog(routingURL)) as? [String: Any])
     XCTAssertEqual(onDiskAfterLegacy["schemaVersion"] as? Int, 1)
     let profAfterLegacy = try XCTUnwrap(defaultModel.routingProfiles.first { $0.id == prof0.id })
     let profAfterLegacyObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(profAfterLegacy.json.utf8)) as? [String: Any])
@@ -15918,6 +16001,15 @@ private final class FixtureSession: NETunnelProviderSession {
   }
 }
 
+extension RoutingStore {
+  convenience init(directory: URL) throws { try self.init(directory: directory, secretAccess: IOSAppModel.defaultSecretAccess()) }
+}
+
+/// What a store saved in `file`, or the file as it is when it was not sealed.
+@MainActor private func savedCatalog(_ file: URL, _ access: SubscriptionSecretAccess? = nil) throws -> Data {
+  try XCTUnwrap(CatalogSeal(access ?? IOSAppModel.defaultSecretAccess()).read(file)).data
+}
+
 @MainActor
 private final class CatalogFixture {
   let directory: URL
@@ -15954,7 +16046,7 @@ private final class CatalogFixture {
       }, accessGroup: { "fixture.ios.shared" })
   }
   func store(policyGroupsEnabled: Bool = false, releaseCheckpoint: ApplePolicyReleaseCheckpoint? = nil) throws -> SubscriptionStore {
-    let routing = try RoutingStore(directory: directory.appendingPathComponent("Routing"))
+    let routing = try RoutingStore(directory: directory.appendingPathComponent("Routing"), secretAccess: access())
     let store = try SubscriptionStore(directory: directory, routing: routing, secretAccess: access(), policyGroupsEnabled: policyGroupsEnabled, releaseCheckpoint: releaseCheckpoint)
     store.publishRefresh = { [weak store] candidate in
       guard let store else { throw SubscriptionError.invalidState }

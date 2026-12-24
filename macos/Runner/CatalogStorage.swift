@@ -1,5 +1,7 @@
+import CryptoKit
 import Darwin
 import Foundation
+import Security
 
 /// Why the saved catalog did not open, in the desktop core's codes: `storage_corrupt` when what was saved
 /// can never be read again, the only failure a reset sets aside, and `storage_unavailable` for a failed
@@ -36,6 +38,121 @@ struct StorageFailure: Error, Equatable {
   }
 }
 
+/// Keeps the catalog, its journal and the routing file unreadable outside this device, as in a device backup: they
+/// are sealed as the Linux core seals its catalog (`RVL1`, then the nonce, ciphertext and tag of AES-256-GCM), with a
+/// key that this device's Keychain does not give away.
+///
+/// Only the app reads these files; the tunnel extension and the widget do not. The key is an item like those of the
+/// servers, readable from the first unlock after a start on. iOS opens the files themselves no earlier, so a Keychain
+/// that has no key for a file just read has lost it, and any other failure is one that may pass.
+final class CatalogSeal {
+  /// The key that sealed a file is not in this device's Keychain: the backup of another device.
+  private struct KeyMissing: Error {}
+
+  private struct Envelope: Codable {
+    /// Above every version that a plain file has. An app from before the encryption reads it, beside the lists its
+    /// own files always hold, and says that a newer version saved the file instead of offering to reset it.
+    static let version = 3
+    var schemaVersion = Envelope.version
+    var subscriptions: [String]? = []
+    var profiles: [String]? = []
+    var assignments: [String: String]? = [:]
+    /// Tells a damaged file from one that another device's key sealed.
+    let key: String
+    let sealed: Data
+  }
+
+  static let keyRef = "catalog.key"
+  private static let header = Data("RVL1".utf8)
+  private let access: SubscriptionSecretAccess
+  private var known: SymmetricKey?
+
+  init(_ access: SubscriptionSecretAccess) { self.access = access }
+
+  /// What `url` holds and whether it was sealed; nil when there is no file.
+  func read(_ url: URL) throws -> (data: Data, sealed: Bool)? {
+    guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+    let saved = try Data(contentsOf: url)
+    guard let envelope = try? JSONDecoder().decode(Envelope.self, from: saved) else { return (saved, false) }
+    guard envelope.schemaVersion == Envelope.version else { throw StorageFailure(code: StorageFailure.unsupportedVersion) }
+    guard let key = try savedKey() else { throw KeyMissing() }
+    guard envelope.sealed.starts(with: Self.header),
+          let box = try? AES.GCM.SealedBox(combined: envelope.sealed.dropFirst(Self.header.count)),
+          let data = try? AES.GCM.open(box, using: key, authenticating: Self.header) else {
+      if envelope.key != Self.name(of: key) { throw KeyMissing() }
+      throw StorageFailure(code: StorageFailure.corrupt)
+    }
+    return (data, true)
+  }
+
+  /// `read` for a start: a file without its key moves aside, never deleted, and the app starts without it.
+  func open(_ url: URL) throws -> (data: Data, sealed: Bool)? {
+    do { return try read(url) } catch is KeyMissing {
+      let folder = url.deletingLastPathComponent()
+      _ = try CatalogStorage(directory: folder, routingDirectory: folder, secretAccess: access).setAside(url)
+      return nil
+    }
+  }
+
+  /// Replaces the file whole, so a write that is cut off leaves the earlier one.
+  func write(_ data: Data, to url: URL) throws {
+    let key = try savedKey() ?? newKey()
+    let sealed = try AES.GCM.seal(data, using: key, authenticating: Self.header)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.withoutEscapingSlashes]
+    // The nonce has the usual length, so there is a combined form.
+    try encoder.encode(Envelope(key: Self.name(of: key), sealed: Self.header + sealed.combined!)).write(to: url, options: [.atomic])
+  }
+
+  /// Seals what an older version left readable: `url`, which the caller has just opened, its copies set aside and the
+  /// rest of a write that was cut off. What fails now, as on a full disk, stays as it is until the next start.
+  func migrate(_ url: URL, _ saved: (data: Data, sealed: Bool)?) {
+    if let saved, !saved.sealed { try? write(saved.data, to: url) }
+    let folder = url.deletingLastPathComponent(), aside = CatalogStorage.asidePrefix(of: url)
+    for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] {
+      let file = folder.appendingPathComponent(name)
+      if name.hasPrefix(aside) {
+        if let copy = try? read(file), !copy.sealed { try? write(copy.data, to: file) }
+      } else if name.hasPrefix(url.lastPathComponent + ".sb-") || name.hasPrefix(".dat.nosync"),
+                let changed = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                changed.timeIntervalSinceNow < -60 {
+        // Foundation's temporary file of an atomic write; no write takes a minute.
+        try? FileManager.default.removeItem(at: file)
+      }
+    }
+  }
+
+  /// Of the contents, which a file keeps when it is sealed again.
+  func digest(of url: URL) -> String? {
+    guard let saved = try? read(url) else { return nil }
+    return SHA256.hash(data: saved.data).map { String(format: "%02x", $0) }.joined()
+  }
+
+  private static func name(of key: SymmetricKey) -> String {
+    key.withUnsafeBytes { SHA256.hash(data: Data($0)) }.prefix(8).map { String(format: "%02x", $0) }.joined()
+  }
+
+  /// The key, or nil when the Keychain has none; one that cannot be read now throws.
+  private func savedKey() throws -> SymmetricKey? {
+    if let known { return known }
+    guard let data = try access.read(ref: Self.keyRef) else { return nil }
+    guard data.count == 32 else { throw SubscriptionError.keychainFailure }
+    known = SymmetricKey(data: data)
+    return known
+  }
+
+  private func newKey() throws -> SymmetricKey {
+    let key = SymmetricKey(size: .bits256)
+    // An item that is there after all is never replaced.
+    guard try access.store(key.withUnsafeBytes { Data($0) }, ref: Self.keyRef) == errSecSuccess else {
+      guard let saved = try savedKey() else { throw SubscriptionError.keychainFailure }
+      return saved
+    }
+    known = key
+    return key
+  }
+}
+
 /// The Apple app's saved catalog, and its reset: a file that cannot be read again is renamed in its own
 /// folder, never deleted and never over another file, so that the next open starts empty. Keychain items
 /// and settings stay.
@@ -44,6 +161,7 @@ struct CatalogStorage {
   let directory: URL
   /// `routing-v1.json` (RoutingStore).
   let routingDirectory: URL
+  var secretAccess = SubscriptionSecretAccess()
   var now: () -> Date = Date.init
 
 #if os(macOS)
@@ -78,7 +196,7 @@ struct CatalogStorage {
       guard failure.resettable else { throw failure }
       let routing: StorageFailure?
       do {
-        _ = try RoutingStore(directory: routingDirectory)
+        _ = try RoutingStore(directory: routingDirectory, secretAccess: secretAccess)
         routing = nil
       } catch { routing = StorageFailure(error) }
       if let routing {
@@ -100,6 +218,8 @@ struct CatalogStorage {
     }
   }
 
+  static func asidePrefix(of file: URL) -> String { file.deletingPathExtension().lastPathComponent + ".unreadable-" }
+
   /// Renames `file` to `<stem>.unreadable-<UTC time>[-N].<extension>` in its folder, as the desktop core
   /// names a catalog it sets aside, and returns the new name. With `copy` the file stays, and a copy takes that name.
   func setAside(_ file: URL, copy: Bool = false) throws -> String {
@@ -108,9 +228,8 @@ struct CatalogStorage {
     format.timeZone = TimeZone(identifier: "UTC")
     format.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
     let stamp = format.string(from: now())
-    let stem = file.deletingPathExtension().lastPathComponent
     for attempt in 1...100 {
-      let name = "\(stem).unreadable-\(stamp)\(attempt > 1 ? "-\(attempt)" : "").\(file.pathExtension)"
+      let name = "\(Self.asidePrefix(of: file))\(stamp)\(attempt > 1 ? "-\(attempt)" : "").\(file.pathExtension)"
       let target = file.deletingLastPathComponent().appendingPathComponent(name).path
       // Both fail on a name that exists, so no earlier file is ever replaced.
       if (copy ? copyfile(file.path, target, nil, copyfile_flags_t(COPYFILE_ALL | COPYFILE_EXCL))

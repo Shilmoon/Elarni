@@ -390,6 +390,7 @@ final class RoutingStore {
   private(set) var currentRevision: UInt64 = 0
   private(set) var persistedRoutingRevision: UInt64 = 0
   private let catalogURL: URL
+  private let seal: CatalogSeal
   private let revisionsURL: URL
   var revisionsDirectory: URL { revisionsURL }
   private let assetsURL: URL
@@ -441,7 +442,8 @@ final class RoutingStore {
     try? target.setResourceValues(values)
   }
 
-  init(directory: URL? = nil) throws {
+  init(directory: URL? = nil, secretAccess: SubscriptionSecretAccess) throws {
+    seal = CatalogSeal(secretAccess)
     let root: URL
     if let directory {
       root = directory
@@ -459,11 +461,10 @@ final class RoutingStore {
     try FileManager.default.createDirectory(at: assetsURL, withIntermediateDirectories: true)
     Self.excludeFromBackup(assetsURL)
     catalogURL = root.appendingPathComponent("routing-v1.json")
-    if FileManager.default.fileExists(atPath: catalogURL.path) {
-      let data = try Data(contentsOf: catalogURL, options: [.mappedIfSafe])
+    if let saved = try seal.open(catalogURL) {
       let decoded: RoutingCatalog
       do {
-        decoded = try JSONDecoder().decode(RoutingCatalog.self, from: data)
+        decoded = try JSONDecoder().decode(RoutingCatalog.self, from: saved.data)
       } catch let error as RoutingStoreError {
         throw error
       } catch {
@@ -471,6 +472,7 @@ final class RoutingStore {
       }
       try Self.validateCatalogSchema(decoded)
       catalog = decoded
+      seal.migrate(catalogURL, saved)
       currentRevision = decoded.revision ?? 0
       persistedRoutingRevision = decoded.routingMutationRevision ?? decoded.revision ?? 0
       // Assets/ is excluded from backup; after an iOS device restore, reconcile any missing asset
@@ -517,14 +519,11 @@ final class RoutingStore {
     }
   }
 
-  func catalogFileDigest() -> String? {
-    guard let data = try? Data(contentsOf: catalogURL) else { return nil }
-    return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-  }
+  func catalogFileDigest() -> String? { seal.digest(of: catalogURL) }
 
   func onDiskRevision() -> UInt64? {
-    guard let data = try? Data(contentsOf: catalogURL),
-          let decoded = try? JSONDecoder().decode(RoutingCatalog.self, from: data),
+    guard let saved = try? seal.read(catalogURL),
+          let decoded = try? JSONDecoder().decode(RoutingCatalog.self, from: saved.data),
           (try? Self.validateCatalogSchema(decoded)) != nil else { return nil }
     return decoded.revision ?? 0
   }
@@ -2663,7 +2662,7 @@ final class RoutingStore {
     let snapshot = preparedForPersistence()
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
-    try encoder.encode(snapshot).write(to: catalogURL, options: [.atomic])
+    try seal.write(encoder.encode(snapshot), to: catalogURL)
     catalog.schemaVersion = snapshot.schemaVersion
     catalog.revision = snapshot.revision
     catalog.routingMutationRevision = snapshot.routingMutationRevision

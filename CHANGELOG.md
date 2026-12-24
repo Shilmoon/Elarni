@@ -10,6 +10,13 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   November 2026 and dropped about half of our jobs after 15 minutes. The macOS checks queue on the owner's Mac, and the newest server cores run
   on macOS in `supply-chain.yml`, daily and on every `main` commit.
 
+### Fixed
+
+- iPhone, iPad, Mac: a device backup no longer shows the names of your servers and subscriptions, or your routing rules. Elarni
+  now encrypts the files that hold them with a key that never leaves the device; saved ones are encrypted at the first start.
+  On a new device restored from a backup the server list starts empty: the servers' own keys never came along either. An
+  older Elarni cannot open the encrypted files.
+
 ## 0.8.0 - 2026-12-24
 
 ### Changed

@@ -462,7 +462,7 @@ final class IOSAppModel {
         if raised != settings { try writeSettings(raised); settings = raised }
         defaults.set(true, forKey: "ElarniSessionLimitsMigrated")
       }
-      let routing = try RoutingStore(directory: root.appendingPathComponent("Routing", isDirectory: true))
+      let routing = try RoutingStore(directory: root.appendingPathComponent("Routing", isDirectory: true), secretAccess: secretAccess)
       let catalog = try SubscriptionStore(
         directory: root,
         routing: routing,
@@ -473,6 +473,12 @@ final class IOSAppModel {
       store = catalog
       storageOpened = true
       storageFailure = nil
+      if catalog.catalogKeyWasMissing, preferences.automation != AutomationConfiguration() {
+        // The servers that recovery could use did not come with this device's backup, so none was removed.
+        var next = preferences; next.automation = AutomationConfiguration()
+        try write(next, name: "ios-preferences.json")
+        preferences = next
+      }
       // As on macOS: other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457), nor
       // those of an install whose saved choice was refused.
       // Also recover devices restored from backup without ThisDeviceOnly Keychain items, while leaving temporary
@@ -586,7 +592,7 @@ final class IOSAppModel {
       directory = root
       _ = try read(IOSPreferences.self, name: "ios-preferences.json")
       _ = try loadSettings()
-      let routing = try RoutingStore(directory: root.appendingPathComponent("Routing", isDirectory: true))
+      let routing = try RoutingStore(directory: root.appendingPathComponent("Routing", isDirectory: true), secretAccess: secretAccess)
       _ = try SubscriptionStore(directory: root, routing: routing, secretAccess: secretAccess)
       return nil
     } catch {
@@ -627,7 +633,8 @@ final class IOSAppModel {
         try await self.vpn.clearSavedPlan()
         try Task.checkCancellation()
         try self.commands.requireReadableIntent()
-        let storage = CatalogStorage(directory: root, routingDirectory: root.appendingPathComponent("Routing", isDirectory: true))
+        let storage = CatalogStorage(directory: root, routingDirectory: root.appendingPathComponent("Routing", isDirectory: true),
+                                     secretAccess: self.secretAccess)
         let checks: [(String, () throws -> Void)] = [
           ("ios-preferences.json", { _ = try self.read(IOSPreferences.self, name: "ios-preferences.json") }),
           ("ios-settings.json", { _ = try self.loadSettings() }),
@@ -641,7 +648,7 @@ final class IOSAppModel {
           }
         }
         _ = try storage.reset {
-          let routing = try RoutingStore(directory: storage.routingDirectory)
+          let routing = try RoutingStore(directory: storage.routingDirectory, secretAccess: self.secretAccess)
           _ = try SubscriptionStore(directory: storage.directory, routing: routing, secretAccess: self.secretAccess)
         }
         if var prefs = try self.read(IOSPreferences.self, name: "ios-preferences.json"), prefs.automation != AutomationConfiguration() {
