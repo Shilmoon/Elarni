@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -1530,6 +1533,97 @@ class ElarniMessageBanner extends StatelessWidget {
   );
 }
 
+/// Says that a change waits for its turn, once it has waited for a second, and
+/// then for a second at least, so that it does not flash.
+class ElarniWaitingStrip extends StatefulWidget {
+  const ElarniWaitingStrip({required this.waiting, super.key});
+
+  final ValueListenable<bool> waiting;
+
+  @override
+  State<ElarniWaitingStrip> createState() => _ElarniWaitingStripState();
+}
+
+class _ElarniWaitingStripState extends State<ElarniWaitingStrip> {
+  static const _after = Duration(seconds: 1), _hold = Duration(seconds: 1);
+  Timer? _timer;
+  bool _shown = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.waiting.addListener(_changed);
+    _changed();
+  }
+
+  @override
+  void dispose() {
+    widget.waiting.removeListener(_changed);
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  void _changed() {
+    if (_shown) {
+      // While the timer runs, the strip has not been up for its second yet.
+      if (!widget.waiting.value && _timer == null) {
+        setState(() => _shown = false);
+      }
+      return;
+    }
+    _timer?.cancel();
+    _timer = widget.waiting.value ? Timer(_after, _show) : null;
+  }
+
+  void _show() {
+    setState(() => _shown = true);
+    _timer = Timer(_hold, () {
+      _timer = null;
+      _changed();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_shown) return const SizedBox.shrink();
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      key: const Key('waiting-strip'),
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 9),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerLow,
+        border: Border(top: BorderSide(color: scheme.outlineVariant)),
+      ),
+      child: LayoutBuilder(
+        builder: (context, constraints) => Row(
+          children: [
+            // Large text wraps before it takes the line's place.
+            ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: constraints.maxWidth - 64),
+              child: Semantics(
+                liveRegion: true,
+                child: Text(
+                  l10n.waiting,
+                  style: TextStyle(
+                    fontSize: 14,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 16),
+            const Expanded(
+              child: ExcludeSemantics(
+                child: LinearProgressIndicator(minHeight: 3),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class ElarniShell extends StatelessWidget {
   const ElarniShell({
     required this.page,
@@ -1538,9 +1632,12 @@ class ElarniShell extends StatelessWidget {
     required this.importBusy,
     required this.child,
     this.importing = false,
+    this.waiting,
     super.key,
   });
 
+  /// Whether a change waits for its turn, for the strip under every page.
+  final ValueListenable<bool>? waiting;
   final DesktopPage page;
   final ValueChanged<DesktopPage> onNavigate;
   final ValueChanged<String> onImport;
@@ -1551,6 +1648,15 @@ class ElarniShell extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final selectedColors = elarniSelectedColors(context);
+    final child = switch (waiting) {
+      final waiting? => Column(
+        children: [
+          Expanded(child: this.child),
+          ElarniWaitingStrip(waiting: waiting),
+        ],
+      ),
+      null => this.child,
+    };
     return Scaffold(
       body: SafeArea(
         child: LayoutBuilder(

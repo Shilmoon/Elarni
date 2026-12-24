@@ -3340,5 +3340,6 @@
   "@policyLiveActiveLabel": {"placeholders": {"server": {"type": "String"}}},
   "policyLiveSavedChoice": "Saved choice: {server}",
   "@policyLiveSavedChoice": {"placeholders": {"server": {"type": "String"}}},
-  "policyLiveRefresh": "Refresh"
+  "policyLiveRefresh": "Refresh",
+  "waiting": "Waiting…"
 }

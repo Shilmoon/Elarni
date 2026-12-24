@@ -326,6 +326,7 @@ final class DesktopProxy {
     invoke: _handleRequest,
     importListener: (listener) => _listener = listener,
     stateListener: (listener) => _stateListener = listener,
+    waitingListener: (listener) => _waitingListener = listener,
   );
   ElarniDomainFfi? _domain;
   DesktopCatalog? _catalog;
@@ -457,6 +458,8 @@ final class DesktopProxy {
   String _rejectedRevision = '';
   void Function(String?)? _listener;
   void Function()? _stateListener;
+  void Function(bool)? _waitingListener;
+  int _waitingChanges = 0;
   bool _disposed = false, _storageLost = false, _initialized = false;
   int _generation = 0;
   Process? _metricsProcess;
@@ -657,7 +660,14 @@ final class DesktopProxy {
           continue;
         if (_disposed) return;
         _interruptTransferCheck();
-        await _operation?.future;
+        if (_operation case final operation?) {
+          _changeWaits(true);
+          try {
+            await operation.future;
+          } finally {
+            _changeWaits(false);
+          }
+        }
         if (_disposed) return;
         await _invoke(routing ? 'importRouting' : 'importClientProfiles', {
           'content': value,
@@ -1809,6 +1819,7 @@ final class DesktopProxy {
     _wifiTimer?.cancel();
     _listener = null;
     _stateListener = null;
+    _waitingListener = null;
     // Start proxy restoration if quitDesktop did not already start one, without
     // letting a hung OS proxy subprocess starve VPN/helper teardown.
     final proxyRelease = _proxyReleased ? null : releaseSystemProxy();

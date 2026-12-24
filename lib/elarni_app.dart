@@ -698,6 +698,8 @@ class _ElarniHomeState extends State<ElarniHome> {
   // The profile the Routing page shows, picked to look at; null shows the
   // one the chosen server's subscription runs.
   String? _viewedRoutingProfile;
+  /// Whether a change waits for its turn in the backend.
+  final _waiting = ValueNotifier(false);
   // A connect asked for before the first load finished runs once it has.
   bool _firstLoaded = false, _connectAfterLoad = false;
   bool get _canConnect =>
@@ -782,6 +784,9 @@ class _ElarniHomeState extends State<ElarniHome> {
         });
       _load();
     });
+    widget.tunnelControl.setWaitingListener(
+      (waiting) => _waiting.value = waiting,
+    );
     widget.tunnelControl.setStateListener(() {
       if (mounted) {
         unawaited(_refreshState(queue: true));
@@ -855,6 +860,8 @@ class _ElarniHomeState extends State<ElarniHome> {
     _routingScroll.dispose();
     widget.tunnelControl.setImportListener(null);
     widget.tunnelControl.setStateListener(null);
+    widget.tunnelControl.setWaitingListener(null);
+    _waiting.dispose();
     _pingURL.dispose();
     _pingExpectedStatus.dispose();
     _pingExpectedBody.dispose();
@@ -1336,6 +1343,7 @@ class _ElarniHomeState extends State<ElarniHome> {
       importBusy: _busy,
       importing: _importing,
       onImport: _importProfiles,
+      waiting: _waiting,
       child: FocusTraversalGroup(
         policy: OrderedTraversalPolicy(),
         child: Stack(

@@ -113,6 +113,10 @@ abstract interface class TunnelControl implements RoutingExplain {
 
   /// The platform says its connection status changed.
   void setStateListener(void Function()? listener);
+
+  /// Whether a change the user made waits for its turn behind other work of
+  /// the backend; false again once every such change got its turn.
+  void setWaitingListener(void Function(bool waiting)? listener);
   Future<SubscriptionSnapshot> setNodeFavorite(String nodeId, bool favorite);
 
   /// An empty name restores the provider's.
@@ -507,16 +511,20 @@ final class NativeTunnelControl
     invoke,
     void Function(void Function(String?)?)? importListener,
     void Function(void Function()?)? stateListener,
+    void Function(void Function(bool)?)? waitingListener,
     bool? macOS,
   }) : _invoke = invoke,
        _importListener = importListener,
        _stateListenerRegistrar = stateListener,
+       _waitingListenerRegistrar = waitingListener,
        _macOS = macOS ?? Platform.isMacOS;
 
   final bool _macOS;
   final void Function(void Function(String?)?)? _importListener;
   final void Function(void Function()?)? _stateListenerRegistrar;
+  final void Function(void Function(bool)?)? _waitingListenerRegistrar;
   void Function()? _stateListener;
+  void Function(bool)? _waitingListener;
   bool? _policySupported;
 
   @override
@@ -595,6 +603,15 @@ final class NativeTunnelControl
   }
 
   @override
+  void setWaitingListener(void Function(bool waiting)? listener) {
+    if (_waitingListenerRegistrar != null) {
+      _waitingListenerRegistrar(listener);
+      return;
+    }
+    _waitingListener = listener;
+  }
+
+  @override
   void setImportListener(void Function(String? error)? listener) {
     if (_importListener != null) {
       _importListener(listener);
@@ -608,6 +625,8 @@ final class NativeTunnelControl
                 listener((call.arguments as Map?)?['error'] as String?);
               } else if (call.method == 'stateChanged') {
                 _stateListener?.call();
+              } else if (call.method == 'waitingChanged') {
+                _waitingListener?.call(call.arguments == true);
               }
             },
     );

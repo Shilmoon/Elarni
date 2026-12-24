@@ -132,6 +132,13 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   }
 
   void Function()? stateListener;
+
+  @override
+  void setWaitingListener(void Function(bool waiting)? listener) {
+    waitingListener = listener;
+  }
+
+  void Function(bool waiting)? waitingListener;
   SubscriptionSnapshot snapshot = fixtureSubscriptions;
   TunnelSettings settings = const TunnelSettings();
   String phase = 'disconnected';
