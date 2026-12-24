@@ -238,23 +238,31 @@ def needed_checks(event, files):
 
 def read_passed(repository, tree):
     """The checks that passed on this tree in a pull request's or manual run: {(job, check): run}. Empty when GitHub does
-    not answer: every check then runs."""
+    not answer: every check then runs.
+
+    A run can name its artifacts as it likes, so the name alone proves nothing. Only a run of this workflow counts, on a
+    branch of this repository whose own tree is this one: its workflow and this script were then main's own too.
+    """
     def read(path, *options):
-        reply = subprocess.run(['gh', 'api', *options, f'repos/{repository}/actions/{path}'], stdout=subprocess.PIPE)
+        reply = subprocess.run(['gh', 'api', *options, f'repos/{repository}/{path}'], stdout=subprocess.PIPE)
         if reply.returncode:
             raise OSError(f'no reply for {path}')
         return reply.stdout  # bytes: the artifact is a zip file
 
     passed = {}
     try:
-        # A fork's run can upload an artifact of any name: only runs of this repository's own branches count.
-        found = json.loads(read(f'artifacts?name=plan-{tree}&per_page=100', '--jq',
-                                '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)'
-                                ' | {id, run: .workflow_run.id}]'))
+        found = json.loads(read(f'actions/artifacts?name=plan-{tree}&per_page=100', '--jq',
+                                '[.artifacts[] | select(.expired | not) | {id, run: .workflow_run.id}]'))
         for artifact in found:
-            with zipfile.ZipFile(io.BytesIO(read(f"artifacts/{artifact['id']}/zip"))) as archive:
+            run = json.loads(read(f"actions/runs/{artifact['run']}", '--jq',
+                                  '{path, event, head_sha, own: (.head_repository.id == .repository.id)}'))
+            if (not run['own'] or run['path'] != '.github/workflows/checks.yml' or run['event'] not in ('pull_request', 'workflow_dispatch')
+                    or read(f"git/commits/{run['head_sha']}", '--jq', '.tree.sha').decode().strip() != tree):
+                print(f"Run {artifact['run']} has a plan for this tree and does not count: not a run of these checks on a branch with this tree")
+                continue
+            with zipfile.ZipFile(io.BytesIO(read(f"actions/artifacts/{artifact['id']}/zip"))) as archive:
                 rows = json.loads(archive.read('plan.json'))
-            green = read(f"runs/{artifact['run']}/jobs?per_page=100", '--paginate', '--jq',
+            green = read(f"actions/runs/{artifact['run']}/jobs?per_page=100", '--paginate', '--jq',
                          '.jobs[] | select(.conclusion == "success") | .name').decode().splitlines()
             for row in rows:
                 if row['name'] in green:
@@ -342,7 +350,7 @@ def main():
           f'separate Go and desktop: {compact(desktop)}')
 
     outputs = plan(event, environment['GITHUB_REF'], needed, runners, queue, external)
-    # A fork's results never stand for main's (read_passed), so its plan is not kept.
+    # A fork's results never stand for main's (read_passed): its plan is not kept.
     keep = event != 'push' and environment['FORK'] != 'true'
     if keep:
         Path('plan.json').write_text(compact(planned(outputs)))

@@ -143,15 +143,19 @@ if path.startswith(repo + 'pulls/'):
     reply = files
 elif path.startswith(repo + 'compare/'):
     reply = {'files': files}
-elif path == repo + 'git/commits/' + os.environ['GITHUB_SHA']:
-    reply = {'tree': {'sha': state['tree']}}
+elif path.startswith(repo + 'git/commits/'):
+    trees = {run['head']: run.get('tree', state['tree']) for run in state['passed'] or ()}
+    reply = {'tree': {'sha': trees.get(path.split('/')[-1], state['tree'])}}
 elif path == repo + 'actions/artifacts':
     if state['passed'] is None:
         sys.exit('HTTP 502: Bad Gateway')
     assert next(word for word in args if 'artifacts?' in word).split('?')[1].split('&')[0] == 'name=plan-' + state['tree']
-    reply = {'artifacts': [{'id': number, 'expired': run.get('expired', False),
-                            'workflow_run': {'id': int(run['id']), 'repository_id': 7, 'head_repository_id': run.get('repository', 7)}}
+    reply = {'artifacts': [{'id': number, 'expired': run.get('expired', False), 'workflow_run': {'id': run['id']}}
                            for number, run in enumerate(state['passed'])]}
+elif path in [repo + 'actions/runs/' + str(run['id']) for run in state['passed'] or ()]:
+    run = next(run for run in state['passed'] if str(run['id']) == path.split('/')[-1])
+    reply = {'path': run.get('path', '.github/workflows/checks.yml'), 'event': run['event'], 'head_sha': run['head'],
+             'head_repository': {'id': run.get('repository', 7)}, 'repository': {'id': 7}}
 elif path.startswith(repo + 'actions/artifacts/') and path.endswith('/zip'):
     with zipfile.ZipFile(sys.stdout.buffer, 'w') as archive:
         archive.writestr('plan.json', state['passed'][int(path.split('/')[-2])]['plan'])
@@ -373,7 +377,7 @@ class ChangedFilesRouting(WorkflowStep):
     def passed(self, run=501, event='pull_request', files=CODE, failed=(), **artifact):
         """A finished run on main's tree as GitHub lists it: the plan the step kept there, and how its jobs ended."""
         kept = self.changes(event=event, files=files).kept
-        return {'id': run, 'plan': kept, 'jobs': {row['name']: 'failure' if row['name'] in failed else 'success' for row in json.loads(kept)}, **artifact}
+        return {'id': run, 'event': event, 'head': f'{run:040}', 'plan': kept, 'jobs': {row['name']: 'failure' if row['name'] in failed else 'success' for row in json.loads(kept)}, **artifact}
 
     def test_main_does_not_repeat_what_passed_on_its_tree(self):
         outputs = self.changes(event='push', passed=[self.passed()])
@@ -403,7 +407,9 @@ class ChangedFilesRouting(WorkflowStep):
 
     def test_main_runs_everything_when_no_run_of_its_tree_can_be_trusted_or_read(self):
         for case, passed in (('no run', []), ('a fork', [self.passed(repository=8)]), ('expired', [self.passed(expired=True)]),
-                             ('refused', None), ('damaged', [self.passed(plan='{')])):
+                             ('another workflow', [self.passed(path='.github/workflows/other.yml')]), ('another event', [{**self.passed(), 'event': 'push'}]),
+                             # Its branch may have had a workflow or scripts of its own.
+                             ('a branch with another tree', [self.passed(tree='e' * 40)]), ('refused', None), ('damaged', [self.passed(plan='{')])):
             with self.subTest(case):
                 outputs = self.changes(event='push', passed=passed)
                 self.assertEqual(outputs.linux_checks, ','.join(MAIN['linux']))

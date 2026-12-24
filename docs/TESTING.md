@@ -10,15 +10,23 @@ analyze check.
 without an ID) and prints each job's result and the end of every failed job's log. It stops
 with exit code 3 when a job stays queued for a self-hosted runner that is offline (it looks
 every 5 minutes; listing runners needs admin rights on the repository).
-The Go checks run a test that failed once more, alone (`scripts/go-test-retry`): one that then passes prints
-a `FLAKY` line and does not fail the check, one that fails twice does.
+The Go and Rust checks run a test that failed once more, alone (`scripts/go-test-retry`, `scripts/cargo-test-retry`):
+one that then passes prints a `FLAKY` line and does not fail the check, one that fails twice does.
 `python scripts/flaky-report --ci 40` ranks the tests that failed and then passed, from
 the local check results and those of the last 40 CI runs; a failure on a revision whose
 check never passed is listed apart.
 
-A pull request that changes only one platform's own folder (`android/`, `ios/`, `macos/`,
-`windows/`, `linux/`) runs only the CI jobs it can affect; the list is `PLATFORM_JOBS` in
-`scripts/check-changed`. Any other code runs every job, and so does every commit on `main`.
+A pull request runs only the checks its files can affect, in each CI job: a Dart change runs no Go tests, and a change in
+`android/` starts no Mac or Windows. `ci_needs` in `scripts/check-changed` holds the rules; a file none of them knows runs
+everything. To see what a branch gets:
+`git diff --name-only --no-renames origin/main | python scripts/check-changed --ci-checks`. The script tests run on Linux for
+any code, because they read files of every folder.
+
+`main` checks everything, but nothing twice on the same files. A pull request's or manual run keeps its plan in an artifact
+named after the git tree it tested, and a commit on `main` with that same tree leaves out the checks whose job passed there.
+A job with nothing left reports as passed at once and names that run. Release builds, server cores, and whatever the pull
+request skipped still run. When `main` moved on before the merge, the trees differ and everything runs. A manual run always
+runs everything.
 
 CI runs on these self-hosted runners, picked by the `changes` job of `checks.yml` (the rules are in
 `scripts/ci_plan.py`) from one list of the runners, idle, busy or offline (read with the `RUNNER_HEALTH_TOKEN`
@@ -29,7 +37,7 @@ secret; without it, or when the list cannot be read, each job takes its fallback
 | Linux server | `elarni-linux`, `elarni-linux-docker` | Linux checks in the Docker container when the WSL runner is busy; always the Linux and Android release builds and, on `main` and manual runs, the Android emulators (API 30 alone when the PC takes API 36) |
 | WSL on the LAN PC | `elarni-linux-native`, `elarni-android-windows-host` | Linux checks, natively (`ELARNI_LINUX_NATIVE` and `ELARNI_LINUX_NATIVE_LOCKS` in its `.env`; see `scripts/check-linux-container`). When idle on `main` and manual runs, with the second label, and while the PC's Windows runner is not busy: the API 36 Android emulators, which run on its Windows host (`ELARNI_ANDROID_WINDOWS_SDK`, `ANDROID_HOME` and `JAVA_HOME`, a JDK 17, in its `.env`; see `android/README.md`). Removing the label sends them back to the server |
 | Windows VM on the server | `elarni-windows`, `elarni-windows-pr` | Windows checks and release. When a PR uses the pool, the VM runs Go and shared desktop tests separately because both run administrator-only tests. A GitHub-hosted Windows runner takes that part if the VM is offline |
-| Windows on the LAN PC | `elarni-windows-pc`, `elarni-windows-pr` | a pull request's script, Flutter and Rust checks and Windows release build, through the pool, while it is online (busy or not), no run has the API 36 emulators on this PC and the VM carries the pool label; whichever of the two frees first takes them. Never `main` or manual runs, forks or server cores. It runs as a limited local account of its own; its jobs trim only their own temporary folder and keep 30 GB free (the VM: 8) |
+| Windows on the LAN PC | `elarni-windows-pc`, `elarni-windows-pr` | a pull request's script, Flutter and Rust checks and Windows release build, while it is online, no run has the API 36 emulators on this PC and the VM carries the pool label. Idle with nothing waiting for the pool, it gets them directly; otherwise whichever of the two frees first takes them. Never `main` or manual runs, forks or server cores. It runs as a limited local account of its own; its jobs trim only their own temporary folder and keep 30 GB free (the VM: 8) |
 | The owner's Mac | `elarni-mac` | while online, busy or not: the Swift and iPhone part (with the iPhone UI tests on `main` and manual runs), the macOS release build and the macOS checks, queued behind its current job. Offline or unregistered: hosted macOS runners take all three |
 
 A pull request does not join a long queue. The `changes` job counts the jobs that wait for each self-hosted runner in
@@ -61,10 +69,10 @@ These use loopback fixtures and never change routes, DNS or adapters.
 | Swift under `macos/` (macOS only) | `sh scripts/check-tests swift`, and the iPhone build below: the iPhone app links these sources |
 | Swift under `ios/` (macOS only) | `sh scripts/check-ios --build` compiles the app, its extensions and its tests; a simulator runs them (below) |
 | Kotlin logic under `android/` (needs the Android SDK and native build) | `android/gradlew -p android :app:testDebugUnitTest` (the tests ask the real `elarni-domain` library: `python3 scripts/build-android-native` builds it for this machine too, `--host` only that) |
-| Tooling in `scripts/` | `python -m unittest discover -s scripts -p '*_test.py'` |
+| Tooling in `scripts/` | `sh scripts/check-tests scripts` runs every test in several processes; `python scripts/script-tests <module>[.<Class>[.<test>]]` only the named ones |
 | Windows local proxy | `python scripts/check-windows` |
 | `windows/runner` | after a release build, `python scripts/check-windows-console`: a closed console, Ctrl+Break and a logoff end the app normally |
-| Everything CI runs on this OS | `python scripts/check-changed --all` |
+| Everything CI runs on this OS | `python scripts/check-changed --all`; `--only go,rust` runs the named checks. On Windows and macOS with less than 12 GB of memory they run one after another |
 | Any check on a Mac, over SSH | `python scripts/check-mac --host user@mac [-- <command>]` |
 
 Lint, as CI runs it:
