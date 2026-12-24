@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
+import 'package:elarni/import_question.dart';
 import 'package:elarni/system_proxy.dart';
 import 'package:elarni/tunnel_channel.dart' show TunnelSettings;
 
@@ -590,7 +591,7 @@ void main() {
     String? session,
     // Runs before each save of the catalog, which fails when it does.
     Future<void> Function()? onSave,
-    Future<bool> Function(String prompt)? confirmLink,
+    Future<bool> Function(ImportQuestion question)? confirmImport,
   }) async {
     final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final socksPort = probe.port;
@@ -622,7 +623,7 @@ void main() {
       coreFailover: coreFailover, livenessTargets: livenessTargets, livenessInterval: livenessInterval,
       transferTargets: transferTargets, transferDelay: transferDelay, transferRecheck: transferRecheck,
       automationProbeSeconds: automationProbeSeconds, automationRetrySeconds: automationRetrySeconds,
-      systemProxy: systemProxy, tcpDial: tcpDial, confirmLink: confirmLink, domainSync: domainSync ?? (probeLanes.isEmpty ? liveDomain : (op, payload) => op == 'profileEndpoints' ? {'probeLanes': probeLanes} : liveDomain(op, payload)), refreshInterval: refreshInterval,
+      systemProxy: systemProxy, tcpDial: tcpDial, confirmImport: confirmImport, domainSync: domainSync ?? (probeLanes.isEmpty ? liveDomain : (op, payload) => op == 'profileEndpoints' ? {'probeLanes': probeLanes} : liveDomain(op, payload)), refreshInterval: refreshInterval,
       catalogIO: (method, payload) async {
         if (method == 'loadCatalog') return {'revision': '$revision', 'catalog': {'version': 1, 'committed': copyCatalog(committed)}};
         if (method == 'saveCatalog') {
@@ -931,10 +932,11 @@ void main() {
       final fixture = await connectedProxy(
         livenessTargets: const [], livenessInterval: const Duration(hours: 1), transferTargets: const [],
         sourceURL: 'https://provider.test/sub', refreshInterval: const Duration(milliseconds: 20),
-        confirmLink: (_) async => true,
+        confirmImport: (_) async => true,
         domainSync: (operation, payload) => switch (operation) {
           'subscriptionSchedule' when payload['op'] == 'due' => {'due': due},
           'classifyLinkAction' => const {'schemaVersion': 1, 'kind': 'nonCommand', 'action': null},
+          'importQuestion' => const {'kind': 'servers', 'count': 1, 'addresses': [{'text': '127.0.0.1'}], 'more': 0},
           _ => subscriptionDomain(operation, payload) ?? {},
         },
         onCore: (request, _) async {
