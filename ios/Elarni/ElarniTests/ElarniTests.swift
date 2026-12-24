@@ -7970,7 +7970,7 @@ final class ElarniTests: XCTestCase {
     valid.muxEnabled = true
     valid.trustedWiFiNetworks = ["Home"]
     try valid.validate()
-    func open(_ broken: [String: Any], _ expected: IOSTunnelSettings, _ name: String) async throws -> IOSAppModel {
+    func open(_ broken: [String: Any], _ expected: IOSTunnelSettings, _ reset: [String], _ name: String) async throws -> IOSAppModel {
       for old in asideFiles(in: fixture.dir, stem: "ios-settings") {
         try FileManager.default.removeItem(at: fixture.dir.appendingPathComponent(old))
       }
@@ -7984,6 +7984,8 @@ final class ElarniTests: XCTestCase {
       XCTAssertEqual(model.subscriptions.map(\.id), [subID], name)
       XCTAssertEqual(try Data(contentsOf: file), saved, "\(name): opening changed the saved file")
       XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-settings"), [], name)
+      // Home names what was left out: by setting, never with its value, and after a restart too.
+      XCTAssertEqual(model.resetSettings.names, reset, name)
       for idle in [600, 601] {
         var next = model.settings; next.idleTimeoutSeconds = idle
         try await model.saveSettings(next)
@@ -7991,21 +7993,87 @@ final class ElarniTests: XCTestCase {
       let aside = asideFiles(in: fixture.dir, stem: "ios-settings")
       XCTAssertEqual(aside.count, 1, name)
       XCTAssertEqual(try aside.first.map { try Data(contentsOf: fixture.dir.appendingPathComponent($0)) }, saved, name)
+      XCTAssertEqual(fixture.defaults.stringArray(forKey: ResetSettings.key), reset, name)
+      let restarted = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+      await restarted.start()
+      XCTAssertEqual(restarted.resetSettings.names, reset, "\(name): another setting's save lost the names")
+      try restarted.hideResetSettings()
+      let hidden = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+      await hidden.start()
+      XCTAssertNil(hidden.resetSettings.names, "\(name): the hidden notice came back")
+      XCTAssertEqual(hidden.settings, model.settings, name)
       return model
     }
     _ = try await open(["socksPort": 0, "httpPort": 10_891], {
       var expected = valid; expected.socksPort = 10_890; expected.httpPort = 10_891; return expected
-    }(), "a port out of range")
-    _ = try await open(["tcpMaxConnections": "many"], valid, "a limit of a wrong type")
-    _ = try await open(["tcpMaxConnections": -1, "preferredIP": 7], valid, "two refused settings")
+    }(), ["socksPort"], "a port out of range")
+    _ = try await open(["tcpMaxConnections": "many"], valid, ["tcpMaxConnections"], "a limit of a wrong type")
+    _ = try await open(["tcpMaxConnections": -1, "preferredIP": 7], valid, ["preferredIP", "tcpMaxConnections"], "two refused settings")
+    _ = try await open(["fragmentLength": "100-20000000"], valid, ["fragmentationEnabled"], "a fragment range that is too long")
     _ = try await open(["includeAllNetworks": "strict", "includedRoutes": ["10.0.0.0/8"]], {
       var expected = valid; expected.includeAllNetworks = false; return expected
-    }(), "a refused kill switch")
+    }(), ["includeAllNetworks", "includedRoutes"], "a refused kill switch")
     // The login is asked for as in a new install, although the choice itself could not be read.
     let login = try await open(["inboundAuthEnabled": "on"], {
       var expected = valid; expected.allowLAN = false; return expected
-    }(), "a refused login choice")
+    }(), ["allowLAN", "inboundAuthEnabled"], "a refused login choice")
     XCTAssertEqual(login.settings.inboundCredentialRef, reference)
+  }
+
+  /// Home names a reset setting until it is set again or the notice is hidden, before any other save too.
+  func testAResetSettingIsNamedUntilItIsSetAgainOrHidden() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    _ = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    let file = fixture.dir.appendingPathComponent("ios-settings.json")
+    let map = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+    // The path of a DNS address can be a personal key.
+    let dns = #"{"DomesticDNSIP":"203.0.113.54","DomesticDNSType":"DoU","RemoteDNSDomain":"https://dns.example/key%zz","RemoteDNSType":"DoH"}"#
+    let broken = try JSONSerialization.data(withJSONObject: map.merging(["customDNS": dns, "tcpMaxConnections": -1]) { $1 })
+    func open() async -> IOSAppModel {
+      let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+      await model.start()
+      return model
+    }
+    try broken.write(to: file)
+    let model = await open()
+    XCTAssertEqual(model.resetSettings.names, ["customDNS", "tcpMaxConnections"])
+    try await model.saveSettings { $0.tcpMaxConnections = 512 }
+    XCTAssertEqual(model.resetSettings.names, ["customDNS"])
+    var reopened = await open()
+    XCTAssertEqual(reopened.resetSettings.names, ["customDNS"])
+    try await reopened.saveSettings { $0.profileDNSMode = "default" }
+    XCTAssertNil(reopened.resetSettings.names)
+    reopened = await open()
+    XCTAssertNil(reopened.resetSettings.names)
+
+    try broken.write(to: file)
+    try await open().hideResetSettings()
+    reopened = await open()
+    XCTAssertNil(reopened.resetSettings.names)
+    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-settings").count, 2)
+    XCTAssertFalse(fixture.defaults.dictionaryRepresentation().values.contains { "\($0)".contains("dns.example") })
+  }
+
+  func testTheResetNoticeNamesTheSettingsAndOpensTheirPage() {
+    func notice(_ names: [String]?) -> ResetSettingsNotice? { ResetSettingsNotice(ResetSettings(names: names)) }
+    XCTAssertNil(notice(nil))
+    XCTAssertEqual(notice(["customDNS"])?.title, String(localized: "Setting reset: \(String(localized: "Custom DNS"))"))
+    XCTAssertEqual(notice(["customDNS"])?.page, .dns)
+    XCTAssertEqual(notice(["fragmentationEnabled"])?.page, .advanced)
+    XCTAssertEqual(notice(["customDNS", "fragmentationEnabled"])?.title,
+                   String(localized: "Settings reset: \("\(String(localized: "Custom DNS")), \(String(localized: "Fragmentation"))")"))
+    XCTAssertNil(notice(["customDNS", "fragmentationEnabled"])?.page)
+    // A file that could not be read, or a setting of another version, has no name to say.
+    for names in [[], ["ofAnotherVersion"]] {
+      XCTAssertEqual(notice(names)?.title, String(localized: "Settings reset"))
+      XCTAssertNil(notice(names)?.page)
+    }
+    // Every setting that can be left out has a title.
+    for name in Mirror(reflecting: IOSTunnelSettings()).children.compactMap(\.label) where name != "version" {
+      var reset = ResetSettings()
+      reset.leaveOut(saved: [name: "saved"], kept: [:], current: [:])
+      XCTAssertNotEqual(ResetSettingsNotice(reset)?.title, String(localized: "Settings reset"), name)
+    }
   }
 
   func testSettingsThatCannotBeReadStillAskForALogin() async throws {
@@ -8020,9 +8088,33 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.subscriptions.map(\.id), [subID])
     XCTAssertTrue(model.settings.inboundAuthEnabled)
     XCTAssertNotNil(model.settings.inboundCredentialRef)
+    XCTAssertEqual(model.resetSettings.names, [])
     // Saving the new login keeps the file that could not be read.
     let aside = asideFiles(in: fixture.dir, stem: "ios-settings")
     XCTAssertEqual(try aside.map { try Data(contentsOf: fixture.dir.appendingPathComponent($0)) }, [cut])
+  }
+
+  /// A login that could not be made yet is not saved as turned off, so the next launch asks for one again.
+  func testHidingTheResetNoticeKeepsALoginThatCouldNotBeMade() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    try Data(#"{"socksPort":20890,"inboundAuth"#.utf8).write(to: fixture.dir.appendingPathComponent("ios-settings.json"))
+    let locked = SubscriptionSecretAccess(
+      add: { _, _ in errSecInteractionNotAllowed },
+      copy: { _, _ in errSecInteractionNotAllowed },
+      update: { _, _ in errSecInteractionNotAllowed },
+      delete: { _ in errSecInteractionNotAllowed },
+      accessGroup: { "fixture.ios.shared" }
+    )
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, secretAccess: locked)
+    await model.start()
+    XCTAssertNil(model.settings.inboundCredentialRef)
+    XCTAssertEqual(model.resetSettings.names, [])
+    try model.hideResetSettings()
+    XCTAssertNil(model.resetSettings.names)
+    let reopened = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await reopened.start()
+    XCTAssertTrue(reopened.settings.inboundAuthEnabled)
+    XCTAssertNotNil(reopened.settings.inboundCredentialRef)
   }
 
   /// The file holds only how far an automatic reconnect had come, so nothing of it is kept.

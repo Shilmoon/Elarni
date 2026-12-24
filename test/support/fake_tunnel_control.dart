@@ -766,6 +766,13 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   Future<TunnelSettings> updateTunnelSettings(TunnelSettings value) =>
       onUpdate?.call(value) ?? Future.value(settings = value);
 
+  int resetSettingsHides = 0;
+  @override
+  Future<TunnelSettings> hideResetSettings() async {
+    resetSettingsHides++;
+    return settings = TunnelSettings.fromMap(settings.toMap());
+  }
+
   Map<String, String> inboundLogin = {};
   @override
   Future<Map<String, String>> inboundCredentials() async => inboundLogin;

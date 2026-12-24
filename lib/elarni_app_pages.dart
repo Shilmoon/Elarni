@@ -1513,7 +1513,38 @@ extension _HomePages on _ElarniHomeState {
         ],
       ),
     ?_updateNotice(context),
+    ?_resetSettingsNotice(context),
   ];
+  }
+
+  // Only names: nobody needs the old value, and it can hold a personal key.
+  Widget? _resetSettingsNotice(BuildContext context) {
+    final names = _settings.resetSettings;
+    if (names == null) return null;
+    // Two of them can be one row, such as the ports.
+    final places = {for (final name in names) ?settingPlace(name)};
+    final titles = places.map((place) => place.title).join(', ');
+    return _homeNotice(
+      context,
+      title: switch (places.length) {
+        0 => l10n.settingsReset,
+        1 => l10n.settingReset(titles),
+        _ => l10n.settingsResetNamed(titles),
+      },
+      body: null,
+      actions: [
+        TextButton(
+          onPressed: () => unawaited(
+            _openSetting(places.length == 1 ? places.single : null),
+          ),
+          child: Text(l10n.openSettings),
+        ),
+        TextButton(
+          onPressed: _busy ? null : _hideResetSettings,
+          child: Text(l10n.hide),
+        ),
+      ],
+    );
   }
 
   // The VPN is on or coming up, so an update interrupts it.

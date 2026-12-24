@@ -7497,6 +7497,16 @@
         }
       }
     },
+    "Open settings" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Открыть настройки"
+          }
+        }
+      }
+    },
     "Operating system" : {
       "localizations" : {
         "ru" : {
@@ -9182,6 +9192,36 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Выбранный сервер недоступен"
+          }
+        }
+      }
+    },
+    "Setting reset: %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Настройка сброшена: %@"
+          }
+        }
+      }
+    },
+    "Settings reset" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Настройки сброшены"
+          }
+        }
+      }
+    },
+    "Settings reset: %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Настройки сброшены: %@"
           }
         }
       }

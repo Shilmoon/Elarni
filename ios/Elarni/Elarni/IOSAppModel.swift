@@ -60,6 +60,8 @@ final class IOSAppModel {
   /// Protected repair publication state when a connected update keeps the previous live tunnel config.
   private(set) var policyRepairStatus = PolicyRepairStatus()
   var usingPreviousConfig: Bool { policyRepairStatus.usingPreviousConfig }
+  /// What Home says was reset; written with the settings.
+  private(set) var resetSettings = ResetSettings()
   var runningSnapshotDiverged: Bool { policyRepairStatus.runningSnapshotDiverged }
   var livePolicy = LivePolicyState()
   /// Atomic catalog policy snapshot state kept in lockstep by `reload()`.
@@ -78,6 +80,7 @@ final class IOSAppModel {
   @ObservationIgnored private(set) var directory: URL?
   /// The saved settings hold one that this version refuses, and no copy of them was put aside yet.
   @ObservationIgnored private var refusedSettings = false
+  @ObservationIgnored private var loginUndecided = false
   @ObservationIgnored private var pathMonitorStarted = false
   @ObservationIgnored private var commands: TunnelCommandCoordinator
   @ObservationIgnored private let defaults: UserDefaults
@@ -401,6 +404,7 @@ final class IOSAppModel {
   /// choice that this version refuses. A refused setting costs only itself, and `writeSettings` keeps the original.
   private func loadSettings() throws -> (settings: IOSTunnelSettings, loginUndecided: Bool) {
     refusedSettings = false
+    resetSettings = ResetSettings(defaults: self.defaults)
     let defaults = IOSTunnelSettings.resolvedDefaults()
     guard let data = try readData(name: "ios-settings.json") else {
       try defaults.validate(requireEffectiveRoutes: false)
@@ -427,6 +431,7 @@ final class IOSAppModel {
     refusedSettings = true
     let loginUndecided = SettingsPlanDomain.loginUndecided(saved: saved, kept: kept)
     if loginUndecided, recovered.inboundCredentialRef != nil { recovered.inboundAuthEnabled = true }
+    resetSettings.leaveOut(saved: saved, kept: kept, current: try recovered.savedMap())
     return (recovered, loginUndecided)
   }
 
@@ -451,7 +456,6 @@ final class IOSAppModel {
         // It holds only how far an automatic reconnect had come: the app opens without it, and the next save replaces it.
       }
       recovery = AutomationPolicy(savedEpisode: savedEpisode)
-      let loginUndecided: Bool
       (settings, loginUndecided) = try loadSettings()
       // The old 256 TCP / 128 UDP defaults refuse new flows, DNS queries first, under daily load.
       // Raise them once; a value the user picks afterwards is kept.
@@ -2134,7 +2138,7 @@ final class IOSAppModel {
               try await vpn.clearSavedPlan()
             }
           }
-          try writeSettings(next)
+          try writeSettings(next, changedFrom: previous)
         } catch {
           settings = previous
           try Task.checkCancellation()
@@ -2174,7 +2178,7 @@ final class IOSAppModel {
         else if onDemandWaiting, let nextPlan {
           try await vpn.persist(nextPlan, settings: next, allowOnDemand: commands.intent == .connected)
         } else { try await vpn.clearSavedPlan() }
-        try writeSettings(next)
+        try writeSettings(next, changedFrom: previous)
         recovery.invalidate(configuration: true)
       } catch {
         if let nextPlan, isConnected { noteRolledBackPlan(nextPlan, restored: currentPlan) }
@@ -2201,6 +2205,15 @@ final class IOSAppModel {
     var next = settings; change(&next)
     try await saveSettings(next)
     return next
+  }
+
+  /// The user hid the notice. The settings are written as they are, or the next launch would name the same ones again.
+  /// Not without the login that a refused choice asks for: written so, it would stay off, and the next launch makes it.
+  func hideResetSettings() throws {
+    let named = resetSettings
+    resetSettings = ResetSettings()
+    if loginUndecided, settings.inboundCredentialRef == nil { return resetSettings.save(to: defaults) }
+    do { try writeSettings(settings) } catch { resetSettings = named; throw error }
   }
 
   func updateCredentials(username: String, password: String) async throws {
@@ -4674,13 +4687,16 @@ final class IOSAppModel {
   private func read<T: Decodable>(_ type: T.Type, name: String) throws -> T? {
     try readData(name: name).map { try JSONDecoder().decode(type, from: $0) }
   }
-  private func writeSettings(_ value: IOSTunnelSettings) throws {
+  /// [changedFrom] is set for the user's own change: what it set again is no longer said to be reset.
+  private func writeSettings(_ value: IOSTunnelSettings, changedFrom previous: IOSTunnelSettings? = nil) throws {
     if refusedSettings, let directory {
       _ = try CatalogStorage(directory: directory, routingDirectory: directory)
         .setAside(directory.appendingPathComponent("ios-settings.json"), copy: true)
       refusedSettings = false
     }
     try write(value, name: "ios-settings.json")
+    if let previous { resetSettings.userSet(from: try previous.savedMap(), to: try value.savedMap()) }
+    resetSettings.save(to: defaults)
   }
   private func write<T: Encodable>(_ value: T, name: String) throws {
     guard let url = directory?.appendingPathComponent(name) else { throw IOSPlatformError.signingRequired }

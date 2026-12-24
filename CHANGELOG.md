@@ -9,6 +9,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - For contributors: no merge and no release waits for a Mac of GitHub any more while the owner's Mac is online. It has had too few of them since
   November 2026 and dropped about half of our jobs after 15 minutes. The macOS checks queue on the owner's Mac, and the newest server cores run
   on macOS in `supply-chain.yml`, daily and on every `main` commit.
+- iPhone, macOS, Android: when a new version cannot take a saved setting and resets it, Home names the setting until you set
+  it again or hide the notice.
 
 ## 0.8.0 - 2026-12-24
 

@@ -2375,8 +2375,10 @@ class Repository(private val app: ElarniApplication) {
                 Catalog.newDanglingTargets(saved, candidate.settings, candidate.targetServers).takeIf { it.isNotEmpty() }?.let { throw AppFailure("per_app_target_missing", apps = it) }
                 Catalog.newChainedTargets(saved, candidate.settings, candidate.nodes, uid = { name -> runCatching { app.packageManager.getApplicationInfo(name, 0).uid }.getOrNull() })
                     .takeIf { it.isNotEmpty() }?.let { throw AppFailure("per_app_target_chained", apps = it) }
+                ResetSettings.userSet(candidate.data, args.getJSONObject("settings").keys().asSequence().asIterable())
                 candidate.ensureControlKey()
             }
+            "hideResetSettings" -> ResetSettings.hide(candidate.data)
             // Apps that hold the old key stop working until they get this one.
             "newControlKey" -> candidate.data.put("externalControlKey", RemoteControl.newKey())
             "credentials" -> {
@@ -2392,6 +2394,7 @@ class Repository(private val app: ElarniApplication) {
                 val value = Settings.perAppProfile(args.getString("text"), candidate.settings)
                 // As the editor's save: an active mode with System VPN off is refused (per_app_needs_vpn), not turned on.
                 candidate.data.put("settings", Settings.normalize(candidate.settings.put("perAppMode", value.getString("mode")).put("perAppProcesses", value.getJSONArray("processes")).put("perAppTargets", value.optJSONObject("targets") ?: JSONObject()), candidate.data.optJSONObject("inboundCredentials")))
+                ResetSettings.userSet(candidate.data, listOf("perAppMode"))
             }
             // The editor's "New profile" starts every draft under one name, so a new profile never replaces another.
             "saveRouting" -> { createdRoute = saveRoutingWithPolicy(candidate, id, args.getString("text"), args.optJSONObject("policy")).takeIf { id.isEmpty() } }

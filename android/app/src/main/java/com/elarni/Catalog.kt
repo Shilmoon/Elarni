@@ -180,11 +180,13 @@ class Catalog(
         // The defaults alone fail too: that is no setting's fault.
         if (!accepted(kept)) return false
         // A new install asks for a login too, so other apps never get the proxy without one because this was refused.
+        val opened = kept.copy()
         if (saved.has("inboundAuthEnabled") && !kept.has("inboundAuthEnabled")) {
-            kept.put("inboundAuthEnabled", true)
+            opened.put("inboundAuthEnabled", true)
             if (credentials == null) data.put("inboundCredentials", generatedLogin())
         }
-        data.put("settings", kept)
+        data.put("settings", opened)
+        ResetSettings.leaveOut(data, saved, kept, settings)
         return true
     }
     /** Raises the old 256 TCP / 128 UDP defaults once; they refuse new TUN flows under daily load. Later choices are kept. */

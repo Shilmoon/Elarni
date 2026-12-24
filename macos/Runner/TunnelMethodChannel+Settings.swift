@@ -768,9 +768,12 @@ final class TunnelSettingsStore {
   private var refused: Data?
   /// Nothing says whether other apps need a login: a fresh install, or a saved choice that this version refuses.
   let loginUndecided: Bool
+  /// What Home says was reset; written with the settings.
+  private(set) var reset: ResetSettings
 
   init(defaults: UserDefaults = .standard) {
     self.defaults = defaults
+    reset = ResetSettings(defaults: defaults)
     if let data = defaults.data(forKey: Self.key) {
       let arguments = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
       if let arguments, let saved = try? AppTunnelSettings(arguments: arguments) {
@@ -782,6 +785,7 @@ final class TunnelSettingsStore {
         refused = data
         loginUndecided = SettingsPlanDomain.loginUndecided(saved: arguments, kept: kept)
         if loginUndecided, current.inboundCredentialRef != nil { current.inboundAuthEnabled = true }
+        reset.leaveOut(saved: arguments, kept: kept, current: current.planMap)
       }
     } else {
       current = AppTunnelSettings.resolvedDefaults()
@@ -801,13 +805,45 @@ final class TunnelSettingsStore {
 
   func save(_ value: AppTunnelSettings) throws {
     try value.validate()
+    try write(value)
+  }
+
+  private func write(_ value: AppTunnelSettings) throws {
     let data = try JSONEncoder().encode(value)
     if let refused {
       defaults.set(refused, forKey: Self.refusedKey)
       self.refused = nil
     }
     defaults.set(data, forKey: Self.key)
+    reset.save(to: defaults)
     current = value
+  }
+
+  /// The user's change from [previous] is in force: what it set again is no longer said to be reset.
+  func userSet(since previous: AppTunnelSettings) {
+    // The interface sends every setting, and names the default where the saved settings name none.
+    func chosen(_ settings: AppTunnelSettings) -> [String: Any] {
+      let unnamed: [String: Any] = ["perAppMode": "off", "perAppProcesses": [String](), "tlsFingerprint": "server"]
+      return settings.planMap.merging(unnamed) { set, _ in set }
+    }
+    reset.userSet(from: chosen(previous), to: chosen(current))
+    reset.save(to: defaults)
+  }
+
+  /// The user hid the notice. The settings are written as they are, or the next launch would name the same ones again.
+  /// Not without the login that a refused choice asks for: written so, it would stay off, and the next launch makes it.
+  func hideReset() throws {
+    let named = reset
+    reset = ResetSettings()
+    if loginUndecided, current.inboundCredentialRef == nil { return reset.save(to: defaults) }
+    do { try write(current) } catch { reset = named; throw error }
+  }
+
+  /// The settings for the interface, with the names of those that were reset.
+  var channelMap: [String: Any] {
+    var map = current.channelMap
+    map["resetSettings"] = reset.names
+    return map
   }
 
   /// Restores original per-app server targets saved in a deletion journal on rollback or recovery.

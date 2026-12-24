@@ -155,6 +155,9 @@ abstract interface class TunnelControl implements RoutingExplain {
   Future<Map<String, Object?>> automationStatus();
   Future<TunnelSettings> tunnelSettings();
   Future<TunnelSettings> updateTunnelSettings(TunnelSettings settings);
+
+  /// Hides [TunnelSettings.resetSettings] for good. Only macOS has them.
+  Future<TunnelSettings> hideResetSettings();
   Future<TunnelSettings> updateInboundCredentials(
     String username,
     String password,
@@ -1238,6 +1241,10 @@ final class NativeTunnelControl
       TunnelSettings.fromMap(
         await _mapResult('updateTunnelSettings', settings.toMap()),
       );
+
+  @override
+  Future<TunnelSettings> hideResetSettings() async =>
+      TunnelSettings.fromMap(await _mapResult('hideResetSettings'));
 
   @override
   Future<String> connect() => _stateResult('connect');
@@ -2427,6 +2434,7 @@ final class TunnelSettings {
     this.answerInbound = false,
     this.includedRoutes = const <String>['0.0.0.0/0', '::/0'],
     this.excludedRoutes = const <String>[],
+    this.resetSettings,
   });
 
   factory TunnelSettings.fromMap(Map<String, Object?> value) => TunnelSettings(
@@ -2494,6 +2502,7 @@ final class TunnelSettings {
     excludedRoutes: List<String>.from(
       value['excludedRoutes'] as List? ?? const <String>[],
     ),
+    resetSettings: (value['resetSettings'] as List?)?.cast<String>(),
   );
 
   final int schemaVersion;
@@ -2750,6 +2759,11 @@ final class TunnelSettings {
   final List<String> includedRoutes;
   final List<String> excludedRoutes;
 
+  /// The settings that macOS had to leave out of the saved ones, until the
+  /// notice about it is hidden or they are set again: their names, none when
+  /// the saved settings could not be read, or null. Not part of [toMap].
+  final List<String>? resetSettings;
+
   // Every VPN core refuses to enforce default routes, which the defaults include.
   /// What route enforcement conflicts with, as a code the interface words
   /// (includeAllNetworks, blockWithoutVPN, defaultRoutes), or null.
@@ -2939,6 +2953,7 @@ final class TunnelSettings {
     answerInbound: answerInbound ?? this.answerInbound,
     includedRoutes: includedRoutes ?? this.includedRoutes,
     excludedRoutes: excludedRoutes ?? this.excludedRoutes,
+    resetSettings: resetSettings,
   );
 }
 

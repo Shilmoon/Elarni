@@ -657,6 +657,9 @@
     <string name="private_dns_on">Private DNS is on (%1$s)</string>
     <string name="private_dns_rule_notice">Apps use that DNS provider instead of Elarni for lookups. Elarni’s DNS settings and DNS-based rules do not apply to those lookups.</string>
     <string name="private_dns_open_settings">Open settings</string>
+    <string name="setting_reset_named">Setting reset: %1$s</string>
+    <string name="settings_reset">Settings reset</string>
+    <string name="settings_reset_named">Settings reset: %1$s</string>
     <string name="dns_override">DNS override</string>
     <string name="let_other_apps_control_the_connection">Let other apps control the connection</string>
     <string name="automation_apps_such_as_tasker_can">For Tasker and similar apps. They need the control key.</string>

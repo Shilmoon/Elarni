@@ -508,7 +508,7 @@ final class TunnelMethodChannel {
             case "automationStatus":
               result(self.automationSnapshot())
             case "tunnelSettings":
-              result(self.settingsStore.current.channelMap)
+              result(self.settingsStore.channelMap)
             case "inboundCredentials":
               result(try self.settingsStore.current.inboundCredentialRef.map { try self.subscriptionStore().inboundCredentials(ref: $0) } ?? [:])
             case "systemInfo":
@@ -550,10 +550,15 @@ final class TunnelMethodChannel {
               let apps = arguments["apps"] as? [String] ?? []
               result(try await SubscriptionFeedFetcher.invokeAsync("checkProcessRules", ["rules": rules, "apps": apps]))
             case "updateTunnelSettings":
-              let settings = try AppTunnelSettings(arguments: Self.arguments(call), base: self.settingsStore.current)
-              let applied = try await self.apply(settings: settings)
+              let previous = self.settingsStore.current
+              let settings = try AppTunnelSettings(arguments: Self.arguments(call), base: previous)
+              _ = try await self.apply(settings: settings)
+              self.settingsStore.userSet(since: previous)
               self.syncHostRecording()
-              result(applied)
+              result(self.settingsStore.channelMap)
+            case "hideResetSettings":
+              try self.settingsStore.hideReset()
+              result(self.settingsStore.channelMap)
             case "updateInboundCredentials":
               let arguments = try Self.arguments(call)
               guard let username = arguments["username"] as? String,
@@ -562,13 +567,15 @@ final class TunnelMethodChannel {
               }
               let store = try self.subscriptionStore()
               let reference = try store.storeInboundCredentials(username: username, password: password)
-              let previous = self.settingsStore.current.inboundCredentialRef
-              var settings = self.settingsStore.current
+              let previous = self.settingsStore.current
+              var settings = previous
               settings.inboundCredentialRef = reference
               settings.inboundAuthEnabled = true
               do {
-                result(try await self.apply(settings: settings))
-                if let previous { store.removeInboundCredentials(ref: previous) }
+                _ = try await self.apply(settings: settings)
+                self.settingsStore.userSet(since: previous)
+                result(self.settingsStore.channelMap)
+                if let old = previous.inboundCredentialRef { store.removeInboundCredentials(ref: old) }
               } catch {
                 if self.settingsStore.current.inboundCredentialRef != reference {
                   store.removeInboundCredentials(ref: reference)

@@ -74,6 +74,35 @@ internal fun acceptedPart(saved: JSONObject, accepts: (JSONObject) -> Boolean): 
 }
 
 /**
+ * The settings that this or an earlier version left out of the saved ones, which Home names until the user hides that or sets
+ * them again. The catalog holds their names under [KEY], never a value: a DNS address can hold a personal key. Kept apart from
+ * [Settings], whose titles need the application, so unit tests can call it.
+ */
+internal object ResetSettings {
+    private const val KEY = "resetSettings"
+    fun names(catalog: JSONObject): List<String> = catalog.strings(KEY)
+    /** Adds to [catalog] what the settings now in force ([current]) lack of [saved], after [acceptedPart] took [kept] of it. */
+    fun leaveOut(catalog: JSONObject, saved: JSONObject, kept: JSONObject, current: JSONObject) {
+        val lost = saved.keys().asSequence().filter { !kept.has(it) && Catalog.canonical(saved.get(it)) != Catalog.canonical(current.opt(it)) }
+        store(catalog, names(catalog) + lost.mapNotNull(::setting))
+    }
+    /** Forgets in [catalog] each setting that the user set through one of [keys]. */
+    fun userSet(catalog: JSONObject, keys: Iterable<String>) = store(catalog, names(catalog) - keys.mapNotNull(::setting).toSet())
+    fun hide(catalog: JSONObject) = store(catalog, emptyList())
+    private fun store(catalog: JSONObject, names: List<String>) {
+        if (names.isEmpty()) catalog.remove(KEY) else catalog.put(KEY, JSONArray(names.distinct().sorted()))
+    }
+    /** The setting that [key] is a part of on the screens, by its main key; null for what is no setting. */
+    private fun setting(key: String) = when {
+        key == "schemaVersion" -> null
+        key.startsWith("perApp") -> "perAppMode"
+        key.startsWith("fragment") -> "fragmentationEnabled"
+        key == "profileDNSMode" || key == "useDNSFromJSON" -> "customDNS"
+        else -> key
+    }
+}
+
+/**
  * The per-app settings' rules: the package list, the apps' targets and what saving refuses. [Settings.normalize] and the
  * per-app editor's "Use package list" and "Load into draft" share the package names and the limit, so the editor never
  * takes a list that saving would refuse for them. Elarni itself is where they differ: [refusal], which saving, an import
@@ -453,6 +482,16 @@ object Settings {
         SettingField("probeExpectedStatus", tr(R.string.expected_http_status), 204, "Server tests"),
         SettingField("probeExpectedBody", tr(R.string.expected_response_body), "", "Server tests"),
     )
+    /** The title of the setting that [ResetSettings] keeps by [name], and the page it is on with that page's ID; null for one of
+     *  another version. */
+    fun named(name: String): Pair<String, Pair<String, String>>? = when (name) {
+        "customDNS" -> tr(R.string.custom_dns) to ("settingsEditor" to "DNS")
+        "perAppMode" -> tr(R.string.per_app_routing) to ("perApp" to "")
+        "trustedWiFiNetworks" -> tr(R.string.trusted_wi_fi_networks) to ("trustedWiFi" to "")
+        "includedRoutes" -> tr(R.string.included_cidrs) to ("settingsEditor" to "Apps & routes")
+        "excludedRoutes" -> tr(R.string.excluded_cidrs) to ("settingsEditor" to "Apps & routes")
+        else -> fields.firstOrNull { it.key == name }?.let { it.title to if (it.section == "Logs") "logs" to "" else "settingsEditor" to it.section }
+    }
     private val portableKeys = setOf(
         "schemaVersion", "socksPort", "httpPort", "httpInboundEnabled", "allowLAN", "inboundAuthEnabled",
         "subscriptionAutoUpdateHours", "preferredIP", "profilePreferredIP", "profileDNSMode", "useDNSFromJSON",

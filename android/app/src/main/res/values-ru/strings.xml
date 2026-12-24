@@ -657,6 +657,9 @@
     <string name="private_dns_on">Включён частный DNS (%1$s)</string>
     <string name="private_dns_rule_notice">Приложения отправляют DNS-запросы этому провайдеру. Настройки DNS и правила Elarni, зависящие от DNS, к этим запросам не применяются.</string>
     <string name="private_dns_open_settings">Открыть настройки</string>
+    <string name="setting_reset_named">Настройка сброшена: %1$s</string>
+    <string name="settings_reset">Настройки сброшены</string>
+    <string name="settings_reset_named">Настройки сброшены: %1$s</string>
     <string name="dns_override">Свой DNS</string>
     <string name="let_other_apps_control_the_connection">Разрешить другим приложениям управлять подключением</string>
     <string name="automation_apps_such_as_tasker_can">Для приложений вроде Tasker. Нужен ключ управления.</string>
