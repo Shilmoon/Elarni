@@ -145,13 +145,16 @@ fn servers(profiles: &[ImportedProfile], directives: &[String]) -> Option<Import
         count += 1;
         detail = Some(described(profile));
         let answers = OwnHosts::of(&profile.config);
-        led.extend(own.iter().flat_map(|host| answers.lead(host)));
-        // An "address:port" is read as a URL, which writes other alphabets in percent signs. The
-        // core asks for that spelling; the question tells the name.
-        hosts.extend(
-            own.iter()
-                .map(|host| percent_decode_str(host).decode_utf8_lossy().into_owned()),
-        );
+        for host in own {
+            // An "address:port" is read as a URL, which writes other alphabets in percent signs. The
+            // apps look that spelling up before the start, and the core the name itself without them.
+            let name = percent_decode_str(&host).decode_utf8_lossy().into_owned();
+            led.extend(answers.lead(&host));
+            if name != host {
+                led.extend(answers.lead(&name));
+            }
+            hosts.push(name);
+        }
     }
     // What is no name and no address is never told, as it can be a link with its keys. A server's
     // own is counted, since the compiler takes it; no lookup finds one that a profile leads to.
