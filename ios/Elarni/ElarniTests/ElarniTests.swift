@@ -6795,6 +6795,51 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(ToggleConnectionIntent.authenticationPolicy, .requiresLocalDeviceAuthentication)
   }
 
+  /// The links every platform is asked about (import_question_tests.rs), read by the linked core.
+  func testAnImportedLinkIsAskedAboutByWhatItAddsAndFromWhere() async throws {
+    let table = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+      .deletingLastPathComponent().appendingPathComponent("Vendor/libXray/share/testdata/import_question_cases.json")
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try SubscriptionStore(directory: directory, routing: RoutingStore(directory: directory.appendingPathComponent("routing")))
+    for entry in try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: table)) as? [[String: Any]]) {
+      let name = try XCTUnwrap(entry["name"] as? String)
+      let question = try? await store.importQuestion(try XCTUnwrap(entry["input"] as? String))
+      // What the domain's reply says is what the table wants, as the Mac app's check reads it line by line.
+      XCTAssertEqual(question, (entry["want"] as? [String: Any]).flatMap(ImportQuestion.init), name)
+      XCTAssertEqual(question == nil, entry["want"] is NSNull, name)
+    }
+  }
+
+  func testAnImportedLinkWaitsForTheAnswer() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    for source in model.subscriptions { try await model.delete(source) }
+    func open(_ link: String) async throws {
+      model.incoming = nil; model.errorMessage = nil
+      model.acceptURL(try XCTUnwrap(URL(string: link)))
+      for _ in 0..<100 where model.incoming == nil && model.errorMessage == nil { try await Task.sleep(for: .milliseconds(20)) }
+    }
+    try await open("https://sub.bovpn.example/feed#Official")
+    XCTAssertEqual(model.incoming?.question.title, "Add this subscription?")
+    XCTAssertEqual(model.incoming?.question.message, "sub.bovpn.example")
+    XCTAssertTrue(model.subscriptions.isEmpty, "a link was added before the answer")
+    // A link that adds nothing is refused without a question.
+    try await open("elarni://connect?x=1")
+    XCTAssertNil(model.incoming)
+    XCTAssertNotNil(model.errorMessage)
+    model.errorMessage = nil
+    // A routing profile inside another link comes in as the one the question names.
+    let wrapped = "incy://import/" + Data(("happ://routing/add/" + Data(#"{"Name":"Asked","GlobalProxy":"true"}"#.utf8).base64EncodedString()).utf8).base64EncodedString()
+    try await open(wrapped)
+    let incoming = try XCTUnwrap(model.incoming)
+    XCTAssertEqual(incoming.question.title, "Import this routing profile?")
+    try await model.importInput(incoming.text)
+    let profile = try XCTUnwrap(model.routingProfiles.first { $0.name == "Asked" })
+    try await model.editRouting { _ = try $0.delete(id: profile.id) }
+    model.incoming = nil
+  }
+
   func testExternalConnectionURLsRequireConfirmation() async throws {
     let model = IOSAppModel()
     await model.start()

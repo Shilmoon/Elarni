@@ -48,10 +48,10 @@ struct ContentView: View {
     .task { await model.start(); model.setForeground(scenePhase == .active) }
     .background { StrictDirectWatch() }
     .onChange(of: scenePhase) { _, phase in model.setForeground(phase == .active) }
-    .confirmationDialog("Import this link?", isPresented: Binding(get: { model.incomingText != nil }, set: { if !$0 { model.incomingText = nil } }), titleVisibility: .visible, presenting: model.incomingText) { value in
-      Button("Import") { importText(value) }
+    .alert(model.incoming?.question.title ?? "", isPresented: Binding(get: { model.incoming != nil }, set: { if !$0 { model.incoming = nil } }), presenting: model.incoming) { incoming in
       Button("Cancel", role: .cancel) {}
-    } message: { _ in Text("A link or file wants to add profiles to Elarni.") }
+      Button(incoming.question.action) { importText(incoming.text) }
+    } message: { if !$0.question.message.isEmpty { Text($0.question.message) } }
     .confirmationDialog("Connect Elarni?", isPresented: Binding(get: { model.linkConnectRequested }, set: { model.linkConnectRequested = $0 }), titleVisibility: .visible) {
       Button("Connect") { model.linkConnectRequested = false; Task { await model.connect() } }
       Button("Cancel", role: .cancel) { model.linkConnectRequested = false }

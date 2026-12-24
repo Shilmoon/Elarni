@@ -600,6 +600,27 @@ final class SubscriptionStore {
     catalog.subscriptions.firstIndex(where: { $0.isLocal == true && $0.metadata?.hideURL != true })
   }
 
+  /// The question before `text`, which a link or a file brings, adds anything: what it adds and from which address.
+  /// Nothing is downloaded or stored here, and a text that adds nothing fails as its import would.
+  func importQuestion(_ text: String) async throws -> ImportQuestion {
+    _ = try normalizeClientInput(text)
+    var payload: [String: Any] = ["text": text]
+    var reply = try RoutingDomainDecoder.request("importQuestion", payload: payload)
+    if reply["kind"] as? String == "link" {
+      // The core reads the servers of a text that is no subscription or routing profile.
+      let envelope = try await coreReplies([importRequest(Data(text.utf8))])[0]
+      guard let envelope, envelope["success"] as? Bool == true, let imported = envelope["data"] as? [String: Any] else {
+        _ = try Self.unwrapCapabilityRefusal { try importedFeed(envelope) }
+        throw SubscriptionError.invalidFeed
+      }
+      payload["profiles"] = imported["profiles"]
+      payload["directives"] = imported["directives"]
+      reply = try RoutingDomainDecoder.request("importQuestion", payload: payload)
+    }
+    guard let question = ImportQuestion(reply) else { throw SubscriptionError.invalidFeed }
+    return question
+  }
+
   func registerProfiles(_ content: String) async throws -> String {
     let input = try normalizeClientInput(content)
     let text = input.text

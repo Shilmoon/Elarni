@@ -9,6 +9,7 @@ import 'package:flutter_test/flutter_test.dart' as flutter_test show test;
 import 'package:elarni/connection_support.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/desktop_catalog.dart';
+import 'package:elarni/import_question.dart';
 import 'package:elarni/domain_ffi.dart';
 import 'package:elarni/routing_explain.dart';
 import 'package:elarni/routing_policy.dart';
@@ -640,6 +641,14 @@ void main() {
       wifiInterval: const Duration(milliseconds: 50),
       confirmLink: (prompt) async {
         linkPrompts.add(prompt);
+        return linkAnswer;
+      },
+      confirmImport: (question) async {
+        linkPrompts.add(switch (question) {
+          SubscriptionQuestion(:final address) => address.text,
+          ServersQuestion(:final addresses) => addresses.first.text,
+          RoutingQuestion(:final name) => '$name',
+        });
         return linkAnswer;
       },
       cameraScan: (decode) async {
@@ -5925,10 +5934,11 @@ if tunnel: note('closed')
             .length,
         3,
       );
-      // Connect, disconnect and import links all require confirmation.
+      // Connect, disconnect and import links all require confirmation, and a
+      // link that adds nothing is refused without a question.
       expect(linkPrompts, [
-        'importClient',
-        'importClient',
+        '127.0.0.1',
+        '127.0.0.1',
         'connect',
         'connect',
         'disconnect',
@@ -5937,9 +5947,6 @@ if tunnel: note('closed')
         'disconnect',
         'connect',
         'disconnect',
-        'importClient',
-        'importClient',
-        'importClient',
       ]);
     },
   );

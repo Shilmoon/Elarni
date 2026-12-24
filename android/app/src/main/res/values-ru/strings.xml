@@ -366,8 +366,17 @@
     <string name="disconnect_elarni">Отключить Elarni?</string>
     <string name="a_link_asks_elarni_to_disconnect">Ссылка просит Elarni отключиться.</string>
     <string name="import_action">Импорт</string>
-    <string name="import_this_link">Импортировать эту ссылку?</string>
-    <string name="a_link_wants_to_add_profiles">Ссылка хочет добавить профили в Elarni.</string>
+    <string name="add_this_subscription">Добавить подписку?</string>
+    <string name="add_this_server">Добавить сервер?</string>
+    <plurals name="add_servers_question">
+        <item quantity="one">Добавить %1$d сервер?</item>
+        <item quantity="few">Добавить %1$d сервера?</item>
+        <item quantity="many">Добавить %1$d серверов?</item>
+        <item quantity="other">Добавить %1$d сервера?</item>
+    </plurals>
+    <string name="import_this_routing_profile">Импортировать профиль маршрутизации?</string>
+    <string name="lookalike_address">Похожий адрес</string>
+    <string name="looks_like_address">Выглядит как «%1$s», но это другой адрес.</string>
     <string name="automation_apps">Для приложений автоматизации (Tasker и другие)</string>
     <string name="automation_apps_footer">Нужно включить «Разрешить другим приложениям управлять подключением» в «Общих». Ключ управления передаётся в строковом extra «key».</string>
     <string name="package_name">Пакет</string>

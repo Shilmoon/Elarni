@@ -759,6 +759,17 @@ fn reply(operation: &str, payload: Value, raw: &[u8]) -> Result<ExecuteBody, Ref
                 }
             }
         }
+        // The question before an import (import_question.rs): what is added and from where.
+        "importQuestion" => {
+            let request = decode_object(payload, json!({"code":"invalidPayload"}))?;
+            let question = crate::import_question::import_question(&request).ok_or_else(|| {
+                (
+                    ELARNI_STATUS_PARSE_ERROR,
+                    json!({"code":"invalidClientInput"}),
+                )
+            })?;
+            json!(question)
+        }
         "classifyLinkAction" => {
             let error = json!({"code": "invalidPayload", "error": "invalid link action payload"});
             let payload: crate::link_action::ClassifyLinkActionRequest =

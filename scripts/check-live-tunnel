@@ -56,6 +56,6 @@ for stage_flag in ELARNI_POLICY_RELEASE_FIXED ELARNI_POLICY_RELEASE_GROUPS; do
     macos/Runner/SubscriptionStore.swift macos/Runner/SubscriptionSafety.swift \
     macos/Runner/RoutingStore.swift macos/Runner/SubscriptionFeedFetcher.swift \
     macos/Runner/CatalogImportPanels.swift macos/Runner/ProbeProcess.swift \
-    macos/Runner/ProfileTitle.swift
+    macos/Runner/ProfileTitle.swift macos/Runner/ImportQuestion.swift
 done
 echo "PASS Apple build-time release checkpoints typechecked (FIXED and GROUPS)"

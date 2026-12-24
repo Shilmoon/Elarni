@@ -16,6 +16,7 @@ import 'desktop_catalog.dart';
 import 'desktop_automation.dart';
 import 'desktop_sharing.dart';
 import 'desktop_system_info.dart';
+import 'import_question.dart';
 import 'routing_policy.dart';
 import 'update_check.dart' show isHttpsURL;
 import 'connection_diagnostics.dart';
@@ -48,6 +49,7 @@ final class DesktopProxy {
     Future<String> Function(Future<String> Function(Uint8List))? cameraScan,
     void Function()? cancelCamera,
     Future<bool> Function(String prompt)? confirmLink,
+    Future<bool> Function(ImportQuestion question)? confirmImport,
     Duration? replyTimeout,
     Duration? helperExitGrace,
     Duration? managedListTimeout,
@@ -84,6 +86,7 @@ final class DesktopProxy {
        _cameraScan = cameraScan,
        _cancelCamera = cancelCamera,
        _confirmLink = confirmLink,
+       _confirmImport = confirmImport,
        // Tests shorten these waits; the defaults bound real helpers and networks.
        _replyTimeout = replyTimeout ?? const Duration(seconds: 20),
        _helperExitGrace = helperExitGrace ?? defaultHelperExitGrace,
@@ -140,9 +143,10 @@ final class DesktopProxy {
   final bool _policyGroupsEnabled;
   final int _policyGroupImportReleaseCap;
   // Links come from web pages and other apps. Imports and stops wait for the
-  // user; without a window to ask, they are declined. The prompt is
-  // disconnect, importRouting or importClient; the window words it.
+  // user; without a window to ask, they are declined. The prompt is connect
+  // or disconnect; the window words it and the question about an import.
   final Future<bool> Function(String prompt)? _confirmLink;
+  final Future<bool> Function(ImportQuestion question)? _confirmImport;
   // A service keeps retrying and may use explicitly allowed backups from any
   // source. Interactive desktop recovery retains its existing bounded policy.
   final bool unattended;
@@ -649,19 +653,20 @@ final class DesktopProxy {
           await _invoke(stop ? 'disconnect' : 'connect', {});
           continue;
         }
-        final routing = DesktopCatalog.isRoutingLink(value);
-        if (await _confirmLink?.call(
-              routing ? 'importRouting' : 'importClient',
-            ) !=
-            true)
+        final confirm = _confirmImport;
+        // A link that adds nothing is refused here, before any question.
+        if (confirm == null || !await confirm(await _importQuestion(value)))
           continue;
         if (_disposed) return;
         _interruptTransferCheck();
         await _operation?.future;
         if (_disposed) return;
-        await _invoke(routing ? 'importRouting' : 'importClientProfiles', {
-          'content': value,
-        });
+        await _invoke(
+          DesktopCatalog.isRoutingLink(value)
+              ? 'importRouting'
+              : 'importClientProfiles',
+          {'content': value},
+        );
       } on Object catch (error) {
         // The listener carries codes; the window words them (listenerNotice).
         failure ??=
@@ -672,6 +677,25 @@ final class DesktopProxy {
       }
     }
     if (!_disposed) _listener?.call(failure);
+  }
+
+  /// What [link] adds and from where, read without the network. The core
+  /// reads the servers of a link that is no subscription or routing profile.
+  Future<ImportQuestion> _importQuestion(String link) async {
+    var reply = _domainRequest('importQuestion', {'text': link});
+    if (reply['kind'] == 'link') {
+      if (_policyGroupImportReleaseCap > 0) await _queryPolicyCapabilities();
+      final imported = await _native('importClientProfiles', {
+        'text': link,
+        'policyGroupImportVersion': _trustedPolicyGroupImportVersion(),
+      });
+      reply = _domainRequest('importQuestion', {
+        'text': link,
+        'profiles': imported['profiles'],
+        'directives': imported['directives'],
+      });
+    }
+    return ImportQuestion.decode(reply);
   }
 
   Future<void> _takeLinks() async {

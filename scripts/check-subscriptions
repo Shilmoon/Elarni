@@ -14,7 +14,7 @@ swiftc -swift-version 5 -parse-as-library \
   macos/Runner/SubscriptionStore.swift macos/Runner/SubscriptionSafety.swift \
   macos/Runner/RoutingStore.swift macos/Runner/SubscriptionFeedFetcher.swift \
   macos/Runner/CatalogImportPanels.swift macos/Runner/ProbeProcess.swift \
-  macos/Runner/ProfileTitle.swift macos/Checks/SubscriptionChecks.swift \
+  macos/Runner/ProfileTitle.swift macos/Runner/ImportQuestion.swift macos/Checks/SubscriptionChecks.swift \
   .build/rust-macos/current/libelarni_domain.a \
   -o .build/checks/subscriptions
 python3 macos/Checks/SubscriptionFixture.py .build/checks/subscriptions --core .build/libxray-macos-arm64/elarni-core "$@"

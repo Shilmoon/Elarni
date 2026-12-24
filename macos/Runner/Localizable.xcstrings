@@ -105,26 +105,6 @@
         }
       }
     },
-    "A link wants to import a client profile." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ссылка хочет импортировать профиль клиента."
-          }
-        }
-      }
-    },
-    "A link wants to import a routing profile." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ссылка хочет импортировать профиль маршрутизации."
-          }
-        }
-      }
-    },
     "A server that an app is routed through is gone from its subscription. Choose another server for that app in Per-app routing." : {
       "localizations" : {
         "ru" : {
@@ -161,6 +141,70 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сервер, через который направлено приложение, теперь подключается через другой сервер и не может быть целью приложения. Подключение работает со старыми настройками; выберите для этого приложения другой сервер в разделе «Маршрутизация приложений»."
+          }
+        }
+      }
+    },
+    "Add" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавить"
+          }
+        }
+      }
+    },
+    "Add %lld servers?" : {
+      "localizations" : {
+        "ru" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Добавить %lld сервер?"
+                }
+              },
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Добавить %lld сервера?"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Добавить %lld серверов?"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Добавить %lld сервера?"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Add this server?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавить сервер?"
+          }
+        }
+      }
+    },
+    "Add this subscription?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавить подписку?"
           }
         }
       }
@@ -285,6 +329,26 @@
         }
       }
     },
+    "Import this routing profile?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Импортировать профиль маршрутизации?"
+          }
+        }
+      }
+    },
+    "Looks like “%@” but is a different address." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выглядит как «%@», но это другой адрес."
+          }
+        }
+      }
+    },
     "Open Elarni link?" : {
       "localizations" : {
         "ru" : {
@@ -311,6 +375,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Восстановить копию Elarni"
+          }
+        }
+      }
+    },
+    "Routing profile" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Профиль маршрутизации"
           }
         }
       }
@@ -451,6 +525,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Переключить Elarni"
+          }
+        }
+      }
+    },
+    "and %lld more" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "и ещё %lld"
           }
         }
       }

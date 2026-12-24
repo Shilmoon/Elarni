@@ -92,8 +92,8 @@ class AndroidE2E {
         // External ACTION_SEND payloads wait behind confirmation before importing.
         ui.waitUntil(5000) { ui.activity.interaction.linkImport != null }
         assertTrue(snapshot().nodes.isEmpty())
-        // Home's top bar has an Import button too: confirm in the dialog.
-        ui.onNode(hasText("Import") and hasAnyAncestor(isDialog())).performClick()
+        // Home has an Add button too: confirm in the dialog.
+        ui.onNode(hasText("Add") and hasAnyAncestor(isDialog())).performClick()
         ui.waitUntil(10_000) { snapshot().nodes.map { it.string("name") } == listOf("Synthetic Android server") }
         assertNull(ui.activity.interaction.incoming)
         assertNull(ui.activity.interaction.linkImport)

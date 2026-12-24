@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:elarni/desktop_proxy.dart';
+import 'package:elarni/import_question.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -14,7 +15,7 @@ void main() {
   final maxQueuedLinks = manifest['maxQueuedLinks']! as int;
 
   DesktopProxy makeProxy(
-    Future<bool> Function(String prompt) confirmLink,
+    Future<bool> Function(ImportQuestion question) confirmImport,
     List<String?> notices, [
     List<String>? ioCalls,
   ]) {
@@ -28,8 +29,8 @@ void main() {
       platformIO: (_, _) async => {},
       domainSync: (op, _) => op == 'classifyLinkAction'
           ? const {'schemaVersion': 1, 'kind': 'nonCommand', 'action': null}
-          : const {},
-      confirmLink: confirmLink,
+          : const {'kind': 'routing'},
+      confirmImport: confirmImport,
     );
     addTearDown(proxy.dispose);
     proxy.control.setImportListener(notices.add);
@@ -37,10 +38,10 @@ void main() {
   }
 
   test('accepts every manifest scheme and ignores unknown schemes', () async {
-    final asked = <String>[];
+    final asked = <ImportQuestion>[];
     final notices = <String?>[];
-    final proxy = makeProxy((prompt) async {
-      asked.add(prompt);
+    final proxy = makeProxy((question) async {
+      asked.add(question);
       return false;
     }, notices);
 
@@ -48,7 +49,7 @@ void main() {
     await proxy.handleLinks([
       for (final scheme in schemes) '$scheme://127.0.0.1:443#Fixture',
     ]);
-    expect(asked, List.filled(schemes.length, 'importClient'));
+    expect(asked, hasLength(schemes.length));
     expect(notices, [null]);
 
     asked.clear();
@@ -60,7 +61,7 @@ void main() {
       'unknown://127.0.0.1:443',
       'VLESS://127.0.0.1:443#Upper',
     ]);
-    expect(asked, ['importClient']);
+    expect(asked, hasLength(1));
     expect(notices, [null]);
   });
 
@@ -75,13 +76,13 @@ void main() {
     expect(utf8.encode(overLimit).length, maxLinkBytes + 1);
     expect(overLimit.length, lessThan(maxLinkBytes));
 
-    final asked = <String>[];
+    final asked = <ImportQuestion>[];
     final notices = <String?>[];
     final ioCalls = <String>[];
     var accept = false;
     final proxy = makeProxy(
-      (prompt) async {
-        asked.add(prompt);
+      (question) async {
+        asked.add(question);
         return accept;
       },
       notices,
@@ -89,7 +90,7 @@ void main() {
     );
 
     await proxy.handleLinks([atLimit]);
-    expect(asked, ['importClient']);
+    expect(asked, hasLength(1));
     expect(notices, [null]);
 
     // _handleLinks throws desktopError('import_too_large') before confirming
@@ -104,10 +105,10 @@ void main() {
   });
 
   test('caps queued links per batch at maxQueuedLinks', () async {
-    final asked = <String>[];
+    final asked = <ImportQuestion>[];
     final notices = <String?>[];
-    final proxy = makeProxy((prompt) async {
-      asked.add(prompt);
+    final proxy = makeProxy((question) async {
+      asked.add(question);
       return false;
     }, notices);
 
@@ -115,7 +116,7 @@ void main() {
       for (var i = 0; i < maxQueuedLinks; i++) 'vless://127.0.0.1:443#link-$i',
       for (var i = 0; i < 4; i++) 'elarni://routing/dropped-$i',
     ]);
-    expect(asked, List.filled(maxQueuedLinks, 'importClient'));
+    expect(asked, hasLength(maxQueuedLinks));
     expect(notices, [null]);
 
     asked.clear();

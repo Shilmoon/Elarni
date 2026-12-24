@@ -26,6 +26,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -35,8 +36,8 @@ import java.nio.charset.CodingErrorAction
 
 class InteractionModel : ViewModel() {
     var incoming by mutableStateOf<String?>(null)
-    // ACTION_VIEW and ACTION_SEND inputs come from web pages and other apps; AppUI confirms them.
-    var linkImport by mutableStateOf<String?>(null)
+    // ACTION_VIEW and ACTION_SEND inputs come from web pages and other apps; AppUI asks about them first.
+    var linkImport by mutableStateOf<Pair<String, ImportQuestion>?>(null)
     var linkConnect by mutableStateOf(false)
     var linkStop by mutableStateOf(false)
     var restore by mutableStateOf<String?>(null)
@@ -220,7 +221,7 @@ class MainActivity : ComponentActivity() {
                 ViewLinkAction.CONNECT -> interaction.linkConnect = true
                 ViewLinkAction.DISCONNECT -> interaction.linkStop = true
                 ViewLinkAction.STATUS -> interaction.notice = tr(R.string.connection, repository.state.value.connection)
-                ViewLinkAction.IMPORT -> interaction.linkImport = link
+                ViewLinkAction.IMPORT -> ask(link)
             }
         }
         if (intent.action == Intent.ACTION_SEND) {
@@ -228,8 +229,19 @@ class MainActivity : ComponentActivity() {
             // Any app may send this; an extra that is no Uri is ignored, not cast, and so are extras of a class this app lacks, which throw.
             @Suppress("DEPRECATION") runCatching { text = intent.getStringExtra(Intent.EXTRA_TEXT); stream = intent.extras?.get(Intent.EXTRA_STREAM) as? Uri }
             // Externally supplied ACTION_SEND payloads require the same confirmation dialog as ACTION_VIEW.
-            text?.let { interaction.linkImport = it }
+            text?.let(::ask)
             stream?.let { read(it, if (intent.type?.startsWith("image/") == true) "qr" else "import", confirm = true) }
+        }
+    }
+    private var asking: Job? = null
+    /** Asks before [text] adds anything, naming what and from which address. A text that adds nothing is reported instead. */
+    private fun ask(text: String) {
+        asking?.cancel()
+        asking = repository.scope.launch {
+            try {
+                val question = ImportQuestion.of(text)
+                withContext(Dispatchers.Main) { interaction.linkImport = text to question }
+            } catch (error: AppFailure) { repository.report(error) }
         }
     }
     fun connect(generation: Long = repository.beginConnectionRequest()) {
@@ -374,7 +386,7 @@ class MainActivity : ComponentActivity() {
                     when (importDestination(action, confirm)) {
                         ImportDestination.RESTORE -> interaction.restore = text
                         ImportDestination.PER_APP -> interaction.perAppImport = text
-                        ImportDestination.CONFIRM -> interaction.linkImport = text
+                        ImportDestination.CONFIRM -> ask(text)
                         ImportDestination.DIRECT -> interaction.incoming = text
                     }
                 }

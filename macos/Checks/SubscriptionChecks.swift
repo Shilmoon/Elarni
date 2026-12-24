@@ -1358,6 +1358,37 @@ struct SubscriptionChecks {
     try check("a backup with a multi-scalar emoji name up to 256 Characters restores cleanly") {
       try expect(joinerNodes().first?["name"] as? String == flags, "multi-scalar backup name was rejected or altered")
     }
+    // The links every platform is asked about (import_question_tests.rs, import_question_cases_test.go), read by the real core.
+    try await checkAsync("a link is asked about by what it adds and from where") {
+      let table = try Data(contentsOf: URL(fileURLWithPath: "Vendor/libXray/share/testdata/import_question_cases.json"))
+      let before = localStore.snapshot() as NSDictionary
+      for entry in try JSONSerialization.jsonObject(with: table) as! [[String: Any]] {
+        let name = entry["name"] as! String
+        let question = try? await localStore.importQuestion(entry["input"] as! String)
+        guard let want = entry["want"] as? [String: Any] else {
+          try expect(question == nil, "\(name): a text that adds nothing was asked about: \(String(describing: question))")
+          continue
+        }
+        guard let question else { throw Failure(message: "\(name): not asked about") }
+        let addresses = want["addresses"] as? [[String: Any]] ?? []
+        var lines = addresses.flatMap { [$0["text"] as? String, $0["network"] as? String].compactMap { $0 } }
+        lines += [want["detail"] as? String ?? want["name"] as? String].compactMap { $0 }
+        if let more = want["more"] as? Int, more > 0 { lines.append("and \(more) more") }
+        if let routing = want["routing"] as? [String: Any] {
+          lines.append((routing["name"] as? String).map { "Routing profile · \($0)" } ?? "Routing profile")
+        }
+        if let lookalike = addresses.compactMap({ $0["looksLike"] as? String }).first {
+          lines += ["", "Looks like “\(lookalike)” but is a different address."]
+        }
+        try expect(question.message == lines.joined(separator: "\n"), "\(name): \(question)")
+        let count = want["count"] as? Int
+        try expect(question.title == (want["kind"] as? String == "subscription" ? "Add this subscription?" :
+          want["kind"] as? String == "routing" ? "Import this routing profile?" : count == 1 ? "Add this server?" : "Add \(count!) servers?"),
+          "\(name): \(question)")
+        try expect(question.action == (want["kind"] as? String == "routing" ? "Import" : "Add"), "\(name): \(question)")
+      }
+      try expect(before.isEqual(localStore.snapshot()), "a question changed the catalog")
+    }
     try await checkAsync("a local group shares its servers as links in group order") {
       let group = (localStore.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == localID }!
       let ids = (group["nodes"] as! [[String: Any]]).map { $0["id"] as! String }

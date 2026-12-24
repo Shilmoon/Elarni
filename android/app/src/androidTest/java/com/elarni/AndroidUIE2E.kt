@@ -373,11 +373,11 @@ class AndroidUIE2E {
         ui.waitUntil(5000) { ui.onAllNodesWithText("A link asks Elarni to disconnect.").fetchSemanticsNodes().isNotEmpty() }
         ui.onNode(hasText("Cancel") and hasAnyAncestor(isDialog())).performClick()
         assertFalse(ui.activity.interaction.linkStop)
+        // A link that adds nothing is refused without a question.
         send("elarni://connect?unexpected=1")
-        ui.waitUntil(5000) { ui.onAllNodesWithText("A link wants to add profiles to Elarni.").fetchSemanticsNodes().isNotEmpty() }
+        ui.waitUntil(5000) { repo.state.value.error == "unsupported_profile" }
+        assertNull(ui.activity.interaction.linkImport)
         assertNull(ui.activity.interaction.incoming)
-        ui.onNode(hasText("Import") and hasAnyAncestor(isDialog())).performClick()
-        ui.waitUntil(5000) { repo.state.value.error != null }
         assertTrue(snapshot().nodes.isEmpty())
         ui.onNodeWithText("Link or configuration").assertDoesNotExist()
         ui.onNodeWithContentDescription("Dismiss").performClick()
@@ -415,6 +415,43 @@ class AndroidUIE2E {
     }
 
     // The core runs in this process: the screen shows its redacted lines at the saved level and shares them as a file.
+    @Test fun aLinkIsAskedAboutByWhatItAddsAndFromWhere() {
+        val launch = Intent(ui.activity.intent)
+        fun shows(text: String) = ui.waitUntil(5000) { ui.onAllNodes(hasText(text) and hasAnyAncestor(isDialog())).fetchSemanticsNodes().isNotEmpty() }
+        fun ask(link: String, title: String) {
+            ui.runOnUiThread { ui.activity.startActivity(Intent(ui.activity, MainActivity::class.java).setAction(Intent.ACTION_VIEW).setData(Uri.parse(link))) }
+            shows(title)
+        }
+        fun answer(button: String) {
+            ui.onNode(hasText(button) and hasAnyAncestor(isDialog())).performClick()
+            ui.waitUntil(5000) { ui.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() }
+        }
+        HTTPFixture().use { feed ->
+            val address = feed.url.removeSuffix("/feed")
+            ask("happ://add/${feed.url}#Official", "Add this subscription?")
+            shows(address)
+            ui.onAllNodesWithText("Official", substring = true).assertCountEquals(0)
+            answer("Cancel")
+            assertTrue(snapshot().sources.isEmpty())
+            assertEquals("Nothing is downloaded before the answer", 0, feed.requests.get())
+        }
+        ask("happ://add/https://b%D0%BEvpn.example/feed", "Add this subscription?")
+        shows("xn--bvpn-55d.example"); shows("Lookalike address")
+        shows("Looks like “bоvpn.example” but is a different address.")
+        answer("Cancel")
+        val server = "vless://00000000-0000-4000-8000-000000000001@de1.bovpn.example:443?encryption=none&security=tls&sni=front.example#DE%20Frankfurt"
+        ask(server, "Add this server?")
+        shows("de1.bovpn.example"); shows("VLESS · DE Frankfurt")
+        answer("Cancel")
+        assertTrue(snapshot().nodes.isEmpty())
+        ask(server, "Add this server?")
+        answer("Add")
+        ui.waitUntil(10_000) { snapshot().nodes.map { it.string("name") } == listOf("DE Frankfurt") }
+        assertNull(ui.activity.interaction.linkImport)
+        assertNull(ui.activity.interaction.incoming)
+        ui.runOnUiThread { ui.activity.intent = launch }
+    }
+
     @Test fun coreLogFollowsTheChosenLevelAndShares() {
         ui.onNode(hasText("Settings") and hasClickAction()).performClick()
         click("Backup and repair"); click("Logs")

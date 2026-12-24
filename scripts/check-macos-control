@@ -30,7 +30,7 @@ swiftc -swift-version 5 -D DEBUG -D ELARNI_CONTROL_CHECKS -parse-as-library \
   macos/Runner/RoutingStore.swift macos/Runner/PolicyPlan.swift macos/Runner/LivePolicy.swift macos/Runner/SubscriptionFeedFetcher.swift \
   macos/Runner/CatalogImportPanels.swift \
   macos/Runner/CatalogStorage.swift macos/Runner/DarwinNetworkProbe.swift \
-  macos/Runner/ProfileTitle.swift macos/Runner/ProbeProcess.swift \
+  macos/Runner/ProfileTitle.swift macos/Runner/ImportQuestion.swift macos/Runner/ProbeProcess.swift \
   macos/Runner/DiagnosticLog.swift \
   macos/ElarniPacketTunnel/ProviderDebugFaults.swift \
   macos/ElarniPacketTunnel/DomainBridge.swift \
