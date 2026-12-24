@@ -14687,10 +14687,11 @@ final class ElarniTests: XCTestCase {
 
   /// The cores of an endpoint retry during which the monitor gives a standby server back. The missing standby server had
   /// one of its addresses. It comes back with another, and the optional server that the retry finds is at the first:
-  /// the retry's servers have the addresses of its snapshot, and not those installed.
+  /// the retry's servers have the addresses of its snapshot, and not those installed. `unmoved`: the optional server has
+  /// no address after all, so that nothing but its next lookup differs from the snapshot.
   private struct RetryRestoreCores {
     static let addresses = (entry: "198.51.100.1", shared: "198.51.100.2", returned: "198.51.100.3")
-    let initial, resolved, candidate: PreparedXray
+    let initial, resolved, candidate, unmoved: PreparedXray
 
     init() throws {
       let (entry, shared, returned) = Self.addresses
@@ -14698,6 +14699,7 @@ final class ElarniTests: XCTestCase {
                               optional: ["/outbounds/4/settings/vnext/0/address"])
       resolved = try Self.core("resolved", standby: "vless", ["proxy": [entry], "elarni-failover-1": [returned]])
       candidate = try Self.core("candidate", standby: "blackhole", ["proxy": [entry], "elarni-policy-fixed-0": [shared]])
+      unmoved = try Self.core("candidate", standby: "blackhole", ["proxy": [entry], "elarni-failover-1": [shared]])
     }
 
     private static func core(_ digest: String, standby: String, _ byTag: [String: Set<String>],
@@ -14734,11 +14736,13 @@ final class ElarniTests: XCTestCase {
     ])
     let (entryIP, sharedIP, returnedIP) = RetryRestoreCores.addresses
     let cores = try RetryRestoreCores()
-    let (initial, resolved, candidate) = (cores.initial, cores.resolved, cores.candidate)
+    let (initial, resolved) = (cores.initial, cores.resolved)
     XCTAssertEqual(initial.failover?.missing, ["elarni-failover-1"])
-    XCTAssertEqual(candidate.addresses, initial.addresses)
+    XCTAssertEqual(cores.candidate.addresses, initial.addresses)
+    XCTAssertTrue(cores.unmoved.sameEndpointAddresses(as: initial))
 
-    for (strict, enforced) in [(true, false), (false, true), (false, false)] {
+    for (strict, enforced, candidate) in [(true, false, cores.candidate), (false, true, cores.candidate), (false, false, cores.candidate),
+                                          (true, false, cores.unmoved), (false, true, cores.unmoved)] {
       final class Capture: @unchecked Sendable {
         let lock = NSLock()
         var prepares = 0

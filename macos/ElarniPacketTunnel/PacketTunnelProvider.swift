@@ -2322,13 +2322,15 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
         }
       }
       let includeAllNetworks = hooks.includeAllNetworks(), enforceRoutes = hooks.enforceRoutes()
-      let candidateSettings = settingsChanged
-        ? try PacketTunnelProvider.settings(plan, candidate, includeAllNetworks: includeAllNetworks, enforceRoutes: enforceRoutes) : nil
-      // Where no server leaves the tunnel's routes, its address changes none, and applying the same settings again would
-      // reset the tunnel's interface for nothing. Elsewhere it is applied: until pauseMonitor returns, the monitor may
-      // give a standby server back and change the installed exclusions, so `oldCore` does not tell which they are.
-      let nextSettings = includeAllNetworks || enforceRoutes || plan.dnsServers != oldPlan.dnsServers ? candidateSettings : nil
+      let candidateSettings = try PacketTunnelProvider.settings(
+        plan, candidate, includeAllNetworks: includeAllNetworks, enforceRoutes: enforceRoutes)
       await pauseMonitor()
+      // Compared with the core that ran, not with `oldCore`: until pauseMonitor returned, the monitor may have given a
+      // standby server back and changed the installed exclusions. The same settings again would reset the tunnel's
+      // interface for nothing.
+      let routesChanged = plan.dnsServers != oldPlan.dnsServers ||
+        candidate.routeExclusions(includeAllNetworks: includeAllNetworks, enforceRoutes: enforceRoutes).sorted() !=
+        rollbackCore.routeExclusions(includeAllNetworks: includeAllNetworks, enforceRoutes: enforceRoutes).sorted()
       try requireActive(generation)
       try requirePathCurrent()
       hooks.beginCoreStop(generation)
@@ -2338,9 +2340,9 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
       try requireActive(generation)
       // Re-verify path currency before mutating active tunnel settings or starting the candidate core.
       try requirePathCurrent()
-      if let nextSettings {
+      if routesChanged {
         settingsAttempted = true
-        try await hooks.applySettings(NetworkSettingsBox(value: nextSettings))
+        try await hooks.applySettings(NetworkSettingsBox(value: candidateSettings))
       }
       try requireActive(generation)
       try requirePathCurrent()

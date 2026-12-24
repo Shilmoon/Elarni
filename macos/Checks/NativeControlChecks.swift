@@ -907,6 +907,25 @@ struct NativeControlChecks {
       do { _ = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(closedPort), timeout: 2, preference: "ipv4", prohibitedInterfaceTypes: prohibited); throw Failure(message: "closed port succeeded") }
       catch DarwinNetworkProbe.Failure.unavailable {}
     }
+    // The Mac app's latency test beside a VPN: a connection that no route lets out ends at once, and only then does the
+    // fallback interface count, so a local server that it cannot reach still answers.
+    let noRoute = NWParameters.tcp
+    noRoute.prohibitedInterfaceTypes = [.loopback]
+    let noRouteStart = ProcessInfo.processInfo.systemUptime
+    do { _ = try await DarwinNetworkProbe.runTCP(connection: NWConnection(host: .init("127.0.0.1"), port: NWEndpoint.Port(rawValue: UInt16(port))!,
+                                                 using: noRoute), timeout: .seconds(10), endsWithoutRoute: true)
+      throw Failure(message: "a connection without a route succeeded") } catch DarwinNetworkProbe.Failure.noRoute {}
+    guard ProcessInfo.processInfo.systemUptime - noRouteStart < 5 else { throw Failure(message: "a connection without a route waited") }
+    let network = NWPathMonitor()
+    let interfaces = await withCheckedContinuation { (reply: CheckedContinuation<[NWInterface], Never>) in
+      network.pathUpdateHandler = { network.pathUpdateHandler = nil; reply.resume(returning: $0.availableInterfaces) }
+      network.start(queue: DispatchQueue(label: "elarni.checks.network"))
+    }
+    network.cancel()
+    if let outside = interfaces.first(where: { $0.type != .loopback }) {
+      _ = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(port), timeout: 2, preference: "ipv4",
+                                           prohibitedInterfaceTypes: [.other], fallbackInterface: outside)
+    }
     func stalledConn() -> NWConnection {
       let params = NWParameters.tcp
       params.defaultProtocolStack.applicationProtocols.insert(NWProtocolFramer.Options(definition: StallingProbeFramer.definition), at: 0)

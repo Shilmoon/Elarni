@@ -221,18 +221,19 @@ extension TunnelMethodChannel {
       exit = nativeResult["exit"]
     case "tcp":
       guard !trace else { throw RunnerTunnelError.pingFailure }
-      let connected = (try? await loadManager())?.connection.status == .connected
       // Include all networks sends even a socket bound to Wi-Fi into the tunnel.
-      if settingsStore.current.includeAllNetworks, connected { throw RunnerTunnelError.disconnectToTest }
+      if settingsStore.current.includeAllNetworks, (try? await loadManager())?.connection.status == .connected {
+        throw RunnerTunnelError.disconnectToTest
+      }
       let endpoint = try Self.outboundEndpoint(outbound, requireTCP: true)
       try await spaceProbe(nodeID, outbound: outbound)
       do {
-        // Direct means outside the VPN, as on Windows and Linux: a tunnel's interface type is .other. While the VPN is on,
-        // its routes leave such a connection none, so it names the network's own interface.
+        // Direct means outside the VPN, as on Windows and Linux: a tunnel's interface type is .other. The routes of a VPN
+        // leave such a connection none to most servers, so it then names the network's own interface.
         delay = try await DarwinNetworkProbe.tcp(
           host: endpoint.host, port: endpoint.port, timeout: timeout,
           preference: endpointPreference, prohibitedInterfaceTypes: [.other],
-          requiredInterface: connected ? networkInterface : nil
+          fallbackInterface: networkInterface
         )
       } catch is CancellationError { throw CancellationError() }
       catch { throw RunnerTunnelError.pingFailure }
