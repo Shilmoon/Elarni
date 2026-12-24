@@ -192,7 +192,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   managers that know the mark skip or hide it. Pasting works as before.
 - For contributors: Windows and Linux builds use the Go, Rust and Dart now on `PATH`. A build folder made before a toolchain update kept the old ones, and an old Go could download the pinned version again, which failed a build when the download broke off.
 - Linux: connecting the VPN could fail now and then because another program's UDP socket had the port Elarni picked for the tunnel's DNS. It now picks a port that is free for all of the tunnel's DNS listeners.
-- For contributors: `scripts/check-windows-vpn` no longer fails with `vpn_core_failed_10013` when Windows reserves or gives away a port the check uses again in a later case: it takes its ports from outside Windows' dynamic range. If the core still cannot start, it prints what has the port.
+- For contributors: `scripts/check-windows-vpn` no longer fails with `vpn_core_failed_10013` when Windows reserves or gives away a port the check uses again in a later case: it takes its ports from outside Windows' dynamic range, if that leaves any. If the core still cannot start, it prints what has the port.
 - Hysteria2 with port hopping takes less memory: the ports to hop between stay ranges instead of a list of every port.
 - Windows: a subscription with an empty (`null`) server or rule in a profile no longer closes the connection core on computers with newer processors. That profile is skipped, as on other platforms.
 - All platforms: a server profile or subscription with very long selector lists in its observatory or balancers no longer freezes the import or the connection, and balancers that would expand past any usable size are refused at once instead of filling memory.
@@ -224,7 +224,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - All platforms: with server groups on, a profile's DNS server is asked through the VPN also when a Direct rule of the profile's own writes its IPv6 address in another way, such as `2001:0db8::53` or `[2001:db8::53]` for `2001:db8::53`.
 - Per-app routing: on a busy device, the connections of a local proxy listed with its own port as its target could now and then be sent back to it for about a second. They no longer are when Elarni once fails to see in time which app runs the proxy.
 - Updated the packet library of the tunnel (etherparse 0.20.5) for RUSTSEC-2026-0720 and RUSTSEC-2026-0721. Elarni gives each
-  fragmented packet a buffer of its own and passes on only complete ones, so no data of other packets got out.
+  fragmented packet a buffer of its own and passes on only complete ones.
 
 ## 0.7.1 - 2026-12-16
 

@@ -36,7 +36,7 @@ def bind_error(kind, port):
 
 
 def lasting_port(dynamic=None, *candidates):
-    """A port free for TCP and UDP that Windows does not hand out or reserve by itself; another one each time."""
+    """A port free for TCP and UDP, one that Windows does not hand out or reserve by itself if any; another one each time."""
     if dynamic is None:
         dynamic = [dynamic_range(netsh('dynamicport', protocol)) for protocol in ('tcp', 'udp')]
     for ports in candidates or CANDIDATES:
@@ -46,7 +46,9 @@ def lasting_port(dynamic=None, *candidates):
             if not bind_error(socket.SOCK_STREAM, port) and not bind_error(socket.SOCK_DGRAM, port):
                 _given.add(port)
                 return port
-    raise RuntimeError(f'No free port outside the dynamic ranges {dynamic}')
+    if any(dynamic):  # They can cover every port, as 1024-65534 does; then a free one is the best there is.
+        return lasting_port([], *candidates)
+    raise RuntimeError('No free port')
 
 
 def port_report(port):
