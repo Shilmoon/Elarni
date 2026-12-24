@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:elarni/desktop_integration.dart' show DesktopIntegration;
 import 'package:elarni/desktop_proxy.dart'
     show desktopFailureCode, domainFailureCode;
 import 'package:elarni/domain_ffi.dart';
@@ -188,6 +189,22 @@ void main() {
           return null;
         },
       );
+      // The provider knows this device by its ID, so the copy is marked.
+      final marked = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        DesktopIntegration.channel,
+        (call) async {
+          if (call.method != 'copySecret') return null;
+          marked.add((call.arguments as Map)['text'] as String);
+          return true;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          null,
+        ),
+      );
       final control = FakeTunnelControl()
         ..snapshot = _subscriptions()
         ..routingSnapshot = const RoutingSnapshot(
@@ -233,7 +250,8 @@ void main() {
 
       await tester.tap(find.byKey(const ValueKey('copy-device-id:acme')));
       await tester.pumpAndSettle();
-      expect(copied, [control.deviceID]);
+      expect(marked, [control.deviceID]);
+      expect(copied, isEmpty);
 
       await tester.tap(find.byKey(const ValueKey('reset-device-id:acme')));
       await tester.pumpAndSettle();
@@ -292,6 +310,17 @@ void main() {
           }
           return null;
         },
+      );
+      // A host that cannot mark a secret: the ID is copied as text.
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        DesktopIntegration.channel,
+        (_) async => null,
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          null,
+        ),
       );
       final control = FakeTunnelControl()
         ..snapshot = _subscriptions(fetched: 1000)

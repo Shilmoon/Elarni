@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/netip"
@@ -866,15 +867,25 @@ func validateObservatorySection(section map[string]any, isBurst bool, outbounds 
 		proto, _ := foldedString(ob, "protocol")
 		refs = append(refs, outboundRef{tag: tag, protocol: strings.ToLower(proto)})
 	}
+	// Each different selector looks its outbounds up in tag order, so a long provider list costs no
+	// more than its own length and the tags' instead of one comparison per selector and outbound.
+	slices.SortFunc(refs, func(a, b outboundRef) int { return strings.Compare(a.tag, b.tag) })
 	matchedClient := false
+	seen := map[string]bool{}
 	for _, item := range selectors {
 		sel, ok := item.(string)
 		if !ok {
 			return fmt.Errorf("invalid observatory subjectSelector entry")
 		}
-		for _, ref := range refs {
+		if seen[sel] {
+			continue
+		}
+		seen[sel] = true
+		start, _ := slices.BinarySearchFunc(refs, strings.TrimPrefix(sel, "elarni-exact:"),
+			func(ref outboundRef, tag string) int { return strings.Compare(ref.tag, tag) })
+		for _, ref := range refs[start:] {
 			if !observatorySelectorMatches(ref.tag, sel) {
-				continue
+				break
 			}
 			if !clientProxyProtocols[ref.protocol] {
 				if strictWildcard || sel != "" {
@@ -1217,14 +1228,12 @@ func outboundDialerTargets(ob map[string]any) ([]string, bool) {
 	return targets, malformed
 }
 
-func selectorMatchesAnyTag(rawSelector any, targets map[string]bool) bool {
+// selectorMatchesAnyTag reports whether a selector picks one of the sorted tags. Each part looks up the
+// first tag it may pick, so a long provider list is not compared with every tag.
+func selectorMatchesAnyTag(rawSelector any, tags []string) bool {
 	check := func(sel string) bool {
-		for tag := range targets {
-			if observatorySelectorMatches(tag, sel) {
-				return true
-			}
-		}
-		return false
+		first, _ := slices.BinarySearch(tags, strings.TrimPrefix(sel, "elarni-exact:"))
+		return first < len(tags) && observatorySelectorMatches(tags[first], sel)
 	}
 	switch sel := rawSelector.(type) {
 	case string:
@@ -1549,6 +1558,7 @@ func validateElarniGroups(rawGroups any, root map[string]any, policyGroupImportV
 		return fmt.Errorf("%w: %v", ErrInvalidElarniGroups, err)
 	}
 
+	unchained := map[string]bool{} // members read already: one may stand in every group
 	for name := range autoGroups {
 		if outboundProto[name] != "blackhole" {
 			return fmt.Errorf("%w: automatic group placeholder must be blackhole", ErrInvalidElarniGroups)
@@ -1565,35 +1575,39 @@ func validateElarniGroups(rawGroups any, root map[string]any, policyGroupImportV
 			if opt == "DIRECT" || opt == "REJECT" || opt == "REJECT-DROP" || !clientProxyProtocols[outboundProto[opt]] {
 				return fmt.Errorf("%w: automatic group allows only terminal client proxies", ErrInvalidElarniGroups)
 			}
-			targets, malformed := outboundDialerTargets(outboundByTag[opt])
-			if malformed || len(targets) > 0 {
+			if unchained[opt] {
+				continue
+			}
+			if targets, malformed := outboundDialerTargets(outboundByTag[opt]); malformed || len(targets) > 0 {
 				return fmt.Errorf("%w: automatic group member cannot chain via dialerProxy", ErrInvalidElarniGroups)
 			}
+			unchained[opt] = true
 		}
 	}
 
 	if len(autoGroups) > 0 {
-		autoReaching := make(map[string]bool, len(autoGroups))
-		for name := range autoGroups {
-			autoReaching[name] = true
-		}
-		for {
-			before := len(autoReaching)
-			for name, opts := range groupOptions {
-				if autoReaching[name] {
-					continue
-				}
-				for _, opt := range opts {
-					if autoReaching[opt] {
-						autoReaching[name] = true
-						break
-					}
+		// Backwards from the automatic groups: each group is followed once, however deep the groups nest.
+		namedIn := map[string][]string{}
+		for name, options := range groupOptions {
+			for _, opt := range options {
+				if _, isGroup := groupTypes[opt]; isGroup {
+					namedIn[opt] = append(namedIn[opt], name)
 				}
 			}
-			if len(autoReaching) == before {
-				break
+		}
+		autoReaching := maps.Clone(autoGroups)
+		pending := slices.Collect(maps.Keys(autoGroups))
+		for len(pending) > 0 {
+			name := pending[len(pending)-1]
+			pending = pending[:len(pending)-1]
+			for _, outer := range namedIn[name] {
+				if !autoReaching[outer] {
+					autoReaching[outer] = true
+					pending = append(pending, outer)
+				}
 			}
 		}
+		autoTags := slices.Sorted(maps.Keys(autoReaching))
 		for _, ob := range outboundByTag {
 			targets, malformed := outboundDialerTargets(ob)
 			if malformed {
@@ -1615,7 +1629,7 @@ func validateElarniGroups(rawGroups any, root map[string]any, policyGroupImportV
 					if fb, ok := foldedString(bal, "fallbacktag"); ok && autoReaching[fb] {
 						return fmt.Errorf("%w: balancer fallbackTag cannot target automatic group", ErrInvalidElarniGroups)
 					}
-					if selectorMatchesAnyTag(foldedValue(bal, "selector"), autoReaching) {
+					if selectorMatchesAnyTag(foldedValue(bal, "selector"), autoTags) {
 						return fmt.Errorf("%w: balancer selector cannot match automatic group", ErrInvalidElarniGroups)
 					}
 				}
@@ -1623,7 +1637,7 @@ func validateElarniGroups(rawGroups any, root map[string]any, policyGroupImportV
 		}
 		for _, sectionKey := range []string{"observatory", "burstobservatory"} {
 			if section, ok := foldedValue(root, sectionKey).(map[string]any); ok {
-				if selectorMatchesAnyTag(foldedValue(section, "subjectselector"), autoReaching) {
+				if selectorMatchesAnyTag(foldedValue(section, "subjectselector"), autoTags) {
 					return fmt.Errorf("%w: observatory subjectSelector cannot match automatic group", ErrInvalidElarniGroups)
 				}
 			}

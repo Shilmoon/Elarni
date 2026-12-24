@@ -585,7 +585,7 @@ final class RoutingStore {
     Set(catalog.profiles.flatMap { $0.policy?.referencedServers ?? [] } + policyGroupsSnapshot().flatMap { $0.members.map(\.server) })
   }
 
-  struct PolicyRepairSummary {
+  struct PolicyRepairSummary: Equatable {
     let pendingIdentityChanges: Int
     let pendingIdentityChangeDetails: [[String: Any]]
     let unavailableRules: Int
@@ -596,6 +596,12 @@ final class RoutingStore {
       pendingIdentityChanges + unavailableRules + blockedGroups + emptyGroups
     }
     var hasRepairs: Bool { affectedCount > 0 }
+
+    static func == (a: Self, b: Self) -> Bool {
+      a.pendingIdentityChanges == b.pendingIdentityChanges && a.unavailableRules == b.unavailableRules
+        && a.blockedGroups == b.blockedGroups && a.emptyGroups == b.emptyGroups
+        && (a.pendingIdentityChangeDetails as NSArray).isEqual(to: b.pendingIdentityChangeDetails)
+    }
   }
 
   /// Computes current catalog policy repair items across pending identity changes, unavailable rules,
@@ -3127,6 +3133,36 @@ enum SettingsPlanDomain {
   static func isBoolTrue(_ value: Any?) -> Bool {
     guard let flag = value as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return false }
     return flag.boolValue
+  }
+
+  /// The most of the [saved] settings that [accepts] takes over the defaults, so that a refused one takes no other
+  /// with it, such as the kill switch. Some settings need each other, such as two ports that trade places: when none
+  /// is taken alone, two are tried together. The per-app fields stay together: a mode without its apps means another thing.
+  static func acceptedPart(of saved: [String: Any], accepts: ([String: Any]) -> Bool) -> [String: Any] {
+    let perApp = saved.filter { $0.key.hasPrefix("perApp") }
+    var left = [perApp] + saved.keys.sorted().filter { perApp[$0] == nil }.map { [$0: saved[$0]!] }
+    var kept: [String: Any] = [:]
+    func take(_ parts: [Int]) -> Bool {
+      let more = parts.reduce(kept) { $0.merging(left[$1]) { $1 } }
+      guard accepts(more) else { return false }
+      kept = more
+      left = left.indices.filter { !parts.contains($0) }.map { left[$0] }
+      return true
+    }
+    while left.indices.contains(where: { take([$0]) })
+      || left.indices.contains(where: { first in left.indices.dropFirst(first + 1).contains { take([first, $0]) } }) {}
+    // The route lists count only without it, and might send less through the VPN than the defaults do.
+    if saved["includeAllNetworks"] != nil, kept["includeAllNetworks"] == nil {
+      kept["includedRoutes"] = nil
+      kept["excludedRoutes"] = nil
+    }
+    return kept
+  }
+
+  /// Whether [acceptedPart] left out the choice that other apps need a login, or [saved] cannot be read at all. The
+  /// listeners then ask for one as in a fresh install.
+  static func loginUndecided(saved: [String: Any]?, kept: [String: Any]) -> Bool {
+    (saved == nil || saved?["inboundAuthEnabled"] != nil) && kept["inboundAuthEnabled"] == nil
   }
 
   /// Portable settings payload with credentials and OS-only fields stripped locally.

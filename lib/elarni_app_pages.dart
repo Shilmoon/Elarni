@@ -1167,7 +1167,7 @@ extension _HomePages on _ElarniHomeState {
                 style: elarniCompactButton(context),
                 onPressed: id == null
                     ? null
-                    : () => Clipboard.setData(ClipboardData(text: id)),
+                    : () => DesktopIntegration.copySecret(id),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [

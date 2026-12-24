@@ -786,6 +786,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val endpoints: EndpointTable,
         val failedTargets: List<EndpointRecoveryBackoff.Target>,
         val perAppTargetUnresolved: Boolean = false,
+        val privateDns: String = "",
     )
     internal val policy = PolicySessionController()
     val isPolicySession: Boolean get() = policy.policyManaged
@@ -864,6 +865,10 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     fun noListedAppInstalled(settings: JSONObject) = Catalog.noListedAppInstalled(settings, app.packageName, ::uid)
     /** Whether a listed app was installed, removed or reinstalled since the running tunnel started. */
     fun listedAppsChanged() = running && listedUids?.let { it != it.keys.associateWith(::uid) } == true
+    /** The Private DNS provider the running tunnel's per-app rules let Android's resolver reach ([privateDnsRoute]). */
+    private var routedPrivateDns = ""
+    /** Whether another provider was set in Android, or none any more, since the running tunnel started. */
+    fun privateDnsRouteChanged(settings: JSONObject) = running && privateDnsRoute(settings) { defaultLink(app) }?.let { it != routedPrivateDns } == true
     private val dnsPools = DnsPools()
     private val connectivity get() = app.getSystemService(ConnectivityManager::class.java)
     @Volatile private var bestPhysical: Network? = null
@@ -903,7 +908,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     /** Serializes the core's resolver under its own short lock (outside [Native.runtimeLock] and the repository's mutex). */
     private val resolver = ResolverState(
         currentNetwork = ::defaultPhysical,
-        readLink = { network -> connectivity.getLinkProperties(network)?.let { ResolverLink(it.dnsServers, it.isPrivateDnsActive, it.privateDnsServerName) } },
+        readLink = { network -> connectivity.getLinkProperties(network)?.resolverLink() },
         apply = { servers -> LibXray.setDNS(app.socketController, servers) },
         clear = { LibXray.resetDNS() },
         applySystem = ::bindSystemDns,
@@ -1024,6 +1029,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val failedTargets: List<EndpointRecoveryBackoff.Target>,
         val activeMemberKeys: Set<String>,
         val perAppTargetUnresolved: Boolean,
+        val privateDns: String,
         val xdns: Set<String>,
     )
     private fun endpointMemberKey(endpoint: JSONObject, compiled: Catalog.CompiledTunnel, fallbackTag: String): String {
@@ -1160,6 +1166,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             failedTargets = retryableFailedTargets,
             activeMemberKeys = activeMemberKeys,
             perAppTargetUnresolved = perAppClosed(endpoints, prepared, unavailable),
+            privateDns = compiled.privateDnsHost,
             xdns = xdnsServers(endpoints, standby, id),
         )
     }
@@ -1224,7 +1231,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             // installing the new VPN network and UID routes after reconfiguration.
             if (vpn) owner.awaitTunnelReady(valid)
             valid()
-            activeAssets = directory; running = true; sessionAuth = auth; fetchProxy = socksProxy(catalog); this.network = network; this.endpoints = prepared.endpoints; listedUids = uids; perAppTargetUnresolved = prepared.perAppTargetUnresolved
+            activeAssets = directory; running = true; sessionAuth = auth; fetchProxy = socksProxy(catalog); this.network = network; this.endpoints = prepared.endpoints; listedUids = uids; routedPrivateDns = prepared.privateDns; perAppTargetUnresolved = prepared.perAppTargetUnresolved
             providerSelector = prepared.core != null && catalog.providerGroup() != null
             coreNodes = prepared.core?.nodes; xdnsServers = prepared.xdns; coreRevisions = revisions
             coreStart = prepared.core?.let { core -> CoreStart(prepared.config, catalog.selected, backups,
@@ -1272,6 +1279,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         coreNodes = updated.coreNodes
         coreStart = updated.coreStart
         perAppTargetUnresolved = updated.perAppTargetUnresolved
+        routedPrivateDns = prepared.privateDns
         activePrimaryOutboundTag = updated.activePrimaryOutboundTag
         recoveryContext = RecoveryContext(catalog.copy(), catalog.selected, sessionAuth?.copy(), backups, activeAssets)
         snap
@@ -1345,6 +1353,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                     endpoints = prepared.endpoints,
                     failedTargets = prepared.failedTargets,
                     perAppTargetUnresolved = prepared.perAppTargetUnresolved,
+                    privateDns = prepared.privateDns,
                 ).also { reloaded = it }
             },
             onRestartNeeded = { _, liveSelections ->
@@ -1378,15 +1387,18 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                     coreNodes = updated.coreNodes
                     coreStart = updated.coreStart
                     perAppTargetUnresolved = updated.perAppTargetUnresolved
+                    routedPrivateDns = rep.privateDns
                     activePrimaryOutboundTag = updated.activePrimaryOutboundTag
                 }
-                recoveryContext?.let { cur ->
-                    val liveCatalog = cur.catalog.copy()
-                    policy.manualSelectionsSnapshot().forEach { (gid, mid) ->
-                        liveCatalog.policyGroups.firstOrNull { it.string("id") == gid }?.put("selectedMemberId", mid)
-                    }
-                    recoveryContext = cur.copy(catalog = liveCatalog)
-                }
+                runningCatalog()?.let { recoveryContext = recoveryContext?.copy(catalog = it) }
+            }
+        }
+    }
+    /** The catalog the running core was built from, with the policy members chosen since; null while none runs. */
+    fun runningCatalog(): Catalog? = synchronized(Native.runtimeLock) {
+        recoveryContext?.catalog?.copy()?.also { running ->
+            policy.manualSelectionsSnapshot().forEach { (gid, mid) ->
+                running.policyGroups.firstOrNull { it.string("id") == gid }?.put("selectedMemberId", mid)
             }
         }
     }

@@ -165,8 +165,10 @@ type gatedPacketConn struct {
 }
 
 func (c *gatedPacketConn) WriteTo(p []byte, addr gonet.Addr) (int, error) {
+	// read before the datagram leaves: the test may hold the next write once this one has arrived
+	gate := c.f.gate.Load()
 	n, err := c.PacketConn.WriteTo(p, addr)
-	if gate := c.f.gate.Load(); gate != nil {
+	if gate != nil {
 		select {
 		case <-*gate:
 		case <-c.f.closed:

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // fakeLinuxKeyring stands in for secret-tool and gdbus. The key item is the
@@ -496,6 +497,41 @@ func TestLinuxProxyProbeSkipsTheRootProbe(t *testing.T) {
 	// An isolated probe of another server brings its own listener; it must still bypass the VPN.
 	if !ping(map[string]any{"proxy": "socks5://u:p@127.0.0.1:1081", "configJSON": `{"inbounds":[{"protocol":"socks","listen":"127.0.0.1","port":1081}],"outbounds":[{"protocol":"freedom"}]}`}) || calls.Load() != 2 {
 		t.Fatal("an isolated probe did not reach the root probe", calls.Load())
+	}
+}
+
+// A request too large for a frame is never sent, so the service has nothing to answer.
+func TestLinuxProbeTooLargeFailsWithoutWaitingForAnAnswer(t *testing.T) {
+	previous := linuxProbeRoot
+	linuxProbeRoot = t.TempDir()
+	defer func() { linuxProbeRoot = previous }()
+	path := linuxProbePath(os.Getuid())
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A connection waits in its backlog, unanswered.
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	payload, _ := json.Marshal(map[string]any{"timeout": 30, "configJSON": strings.Repeat("x", maxMessage)})
+	type answer struct {
+		err     error
+		handled bool
+	}
+	answered := make(chan answer, 1)
+	go func() {
+		_, err, handled := callLinuxProbe("ping", payload, nil)
+		answered <- answer{err, handled}
+	}()
+	select {
+	case got := <-answered:
+		if !got.handled || got.err == nil || got.err.Error() != "ping_failed" {
+			t.Fatalf("an oversized probe: %+v", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("an oversized probe waited for an answer")
 	}
 }
 

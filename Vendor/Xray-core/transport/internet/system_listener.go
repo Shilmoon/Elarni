@@ -35,7 +35,11 @@ func getControlFunc(ctx context.Context, sockopt *SocketConfig, controllers []fu
 				}
 			}
 
-			setReusePort(fd)
+			// Elarni: only for a chosen port. Asked for any free one, Linux may return a port that another socket of the
+			// same user holds with this option, and then divides the datagrams between the two.
+			if _, port, _ := net.SplitHostPort(address); port != "0" {
+				setReusePort(fd)
+			}
 		})
 	}
 }

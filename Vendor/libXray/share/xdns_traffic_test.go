@@ -59,9 +59,9 @@ type xdnsFixture struct {
 
 func newXDNSFixture(t *testing.T) *xdnsFixture {
 	t.Helper()
-	// A closed mKCP connection keeps its XDNS client until its close states end, up to 8 s, so the clients
-	// of the tests before still hold places in the account of the process. The tests get room for them, at
-	// the default limits on questions.
+	// A closed mKCP connection of a running core keeps its XDNS client until its close states end, up to 8 s,
+	// and with it a place in the account of the process. The tests get room for them, at the default limits
+	// on questions.
 	limits := xdns.DefaultLimits(false)
 	limits.Clients = 64
 	if err := xdns.SetLimits(limits); err != nil {

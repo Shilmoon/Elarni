@@ -9,12 +9,49 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/xray"
 	"github.com/xtls/xray-core/app/dispatcher"
 )
+
+// pausedWriter is a helper's input that stops before the second write, a command's first geofile.
+type pausedWriter struct {
+	io.Writer
+	writes         atomic.Int32
+	paused, resume chan struct{}
+}
+
+func newPausedWriter(to io.Writer) *pausedWriter {
+	return &pausedWriter{Writer: to, paused: make(chan struct{}), resume: make(chan struct{})}
+}
+
+func (w *pausedWriter) Write(data []byte) (int, error) {
+	if w.writes.Add(1) == 2 {
+		close(w.paused)
+		<-w.resume
+	}
+	return w.Writer.Write(data)
+}
+
+func (w *pausedWriter) Close() error { return nil }
+
+// quitBetween calls platformRelease while a start is written up to its first geofile, then lets the start go on.
+// The release comes after the whole start, or, without a lock, now.
+func (w *pausedWriter) quitBetween() (released <-chan struct{}) {
+	<-w.paused
+	done := make(chan struct{})
+	go func() { platformRelease(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(w.resume)
+	return done
+}
 
 // syntheticLinuxReply mirrors linuxReply (vpn_linux.go) on all hosts so OS-agnostic tests verify
 // the exact embedded JSON wire layout regardless of target GOOS.

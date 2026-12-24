@@ -1,4 +1,5 @@
 #include "routing_applications.h"
+#include "utils.h"
 #include "../../native/shared/version_folder.h"
 #include <windows.h>
 #include <shellapi.h>
@@ -276,11 +277,14 @@ flutter::EncodableList RunningApplications() {
     DWORD size = 32768;
     const bool found = QueryFullProcessImageNameW(process, 0, path, &size) != 0;
     CloseHandle(process);
-    if (!found || RoutingUTF8(path).size() > 1024) continue;
-    const auto rule = ExecutableRule(path);
+    if (!found) continue;
+    // Windows reports the path that started the program, which may hold short 8.3 names.
+    const std::wstring program = LocalApplicationPath(path) ? LongPath(path) : std::wstring(path);
+    if (RoutingUTF8(program.c_str()).size() > 1024) continue;
+    const auto rule = ExecutableRule(program);
     std::wstring key(rule);
     CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
-    if (seen.insert(key).second) apps.emplace_back(RoutingApplication(path, true, rule));
+    if (seen.insert(key).second) apps.emplace_back(RoutingApplication(program, true, rule));
   } while (Process32NextW(snapshot, &entry));
   return apps;
 }
@@ -367,7 +371,8 @@ flutter::EncodableList ShortcutApplications(const std::vector<std::wstring>& fol
   for (const auto& shortcut : shortcuts) {
     const auto start = shortcut.find_last_of(L"\\/") + 1;
     const auto name = shortcut.substr(start, shortcut.size() - start - 4);
-    const auto target = ShortcutTarget(shortcut);
+    auto target = ShortcutTarget(shortcut);
+    if (LocalApplicationPath(target)) target = LongPath(target);  // as a running program is listed
     if (InstallerName(name) || !EndsWith(target, L".exe") || !LocalApplicationPath(target) ||
         InstallerName(target.substr(target.find_last_of(L"\\/") + 1)) || RoutingUTF8(target.c_str()).size() > 1024) continue;
     const auto attributes = GetFileAttributesW(target.c_str());

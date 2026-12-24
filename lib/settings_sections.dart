@@ -735,8 +735,7 @@ final class ConnectionSettings {
                 message: l10n.copyPassword,
                 child: TextButton(
                   key: const Key('proxy-copy-password'),
-                  onPressed: () =>
-                      Clipboard.setData(ClipboardData(text: password)),
+                  onPressed: () => DesktopIntegration.copySecret(password),
                   child: Text(l10n.copy),
                 ),
               ),

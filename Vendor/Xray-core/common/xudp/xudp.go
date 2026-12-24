@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"strconv"
@@ -70,9 +71,21 @@ func GetGlobalID(ctx context.Context) (globalID [8]byte) {
 		(inbound.Name == "dokodemo-door" || inbound.Name == "socks" || inbound.Name == "shadowsocks" || inbound.Name == "tun") {
 		h := blake3.New(8, ensureBaseKey())
 		h.Write([]byte(inbound.Source.String()))
+		// Elarni: of two flows with one id the server ends the first, so each flow of a source has its own.
+		number := uint64(0)
+		if flow := session.UDPFlowFromContext(ctx); flow != nil {
+			number = flow.Number
+			if outbounds := session.OutboundsFromContext(ctx); len(outbounds) > 0 {
+				target := outbounds[len(outbounds)-1].Target
+				flow.Target.Store(&target)
+			}
+		}
+		if number != 0 {
+			h.Write(binary.BigEndian.AppendUint64(nil, number))
+		}
 		copy(globalID[:], h.Sum(nil))
 		if Show.Load() {
-			errors.LogInfo(ctx, fmt.Sprintf("XUDP inbound.Source.String(): %v\tglobalID: %v\n", inbound.Source.String(), globalID))
+			errors.LogInfo(ctx, fmt.Sprintf("XUDP inbound.Source.String(): %v\tflow: %v\tglobalID: %v\n", inbound.Source.String(), number, globalID))
 		}
 	}
 	return
@@ -105,12 +118,15 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		eb := buf.New()
 		eb.Write([]byte{0, 0, 0, 0}) // Meta data length; Mux Session ID
 		if w.Dest.Network == net.Network_UDP {
-			eb.WriteByte(1) // New
-			eb.WriteByte(1) // Opt
-			eb.WriteByte(2) // UDP
-			AddrParser.WriteAddressPort(eb, w.Dest.Address, w.Dest.Port)
+			eb.WriteByte(1)   // New
+			eb.WriteByte(1)   // Opt
+			eb.WriteByte(2)   // UDP
 			if b.UDP != nil { // make sure it's user's proxy request
+				// Elarni: its own target, as the datagram the flow was opened for may have been dropped above
+				AddrParser.WriteAddressPort(eb, b.UDP.Address, b.UDP.Port)
 				eb.Write(w.GlobalID[:]) // no need to check whether it's empty
+			} else {
+				AddrParser.WriteAddressPort(eb, w.Dest.Address, w.Dest.Port)
 			}
 			w.Dest.Network = net.Network_Unknown
 		} else {

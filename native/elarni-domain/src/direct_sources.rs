@@ -22,7 +22,7 @@ use crate::policy_manifest::{
     MAX_MANIFEST_GROUPS, MAX_MANIFEST_OWNERS, PRIMARY_FAILOVER_BALANCER, PolicyGroupLiveChoice,
     PolicyManifest, fold_key, folded_entry, has_duplicate_folded_keys, has_policy_prefix_fold,
 };
-use crate::profile::{outbound_dependencies_all, selector_matches};
+use crate::profile::{outbound_dependencies_all, selected_tags};
 use crate::routing_explain::{
     Lookup, ProfileLists, Target, check_target, network_rules_take, site_matches,
 };
@@ -234,17 +234,50 @@ pub(crate) struct DirectSourcesContext<'a> {
     pub(crate) verified_block_tag: Option<Option<&'a str>>,
 }
 
+/// The leaf options each group reaches through any groups it names, without the active one. The
+/// groups and leaves a group names are bits, so groups that all name one another take milliseconds
+/// to follow instead of seconds.
 fn collect_manual_group_alternatives(
     groups: &[(&str, Vec<&str>, &str)],
 ) -> BTreeMap<String, Vec<String>> {
-    let options: BTreeMap<&str, &[&str]> = groups
+    fn set(bits: &mut [u64], index: usize) {
+        bits[index / 64] |= 1 << (index % 64);
+    }
+    let group_index: BTreeMap<&str, usize> = groups
         .iter()
-        .map(|(name, opts, _)| (*name, opts.as_slice()))
+        .enumerate()
+        .map(|(index, (name, _, _))| (*name, index))
+        .collect();
+    let leaves: BTreeSet<&str> = groups
+        .iter()
+        .flat_map(|(_, options, _)| options.iter().copied())
+        .filter(|option| !group_index.contains_key(option))
+        .collect();
+    let leaf_index: BTreeMap<&str, usize> = leaves
+        .iter()
+        .enumerate()
+        .map(|(index, leaf)| (*leaf, index))
+        .collect();
+    let no_groups = vec![0u64; groups.len().div_ceil(64)];
+    let no_leaves = vec![0u64; leaves.len().div_ceil(64)];
+    let named: Vec<(Vec<u64>, Vec<u64>)> = groups
+        .iter()
+        .map(|(_, options, _)| {
+            let (mut inner, mut own) = (no_groups.clone(), no_leaves.clone());
+            for option in options {
+                if let Some(&index) = group_index.get(option) {
+                    set(&mut inner, index);
+                } else if let Some(&index) = leaf_index.get(option) {
+                    set(&mut own, index);
+                }
+            }
+            (inner, own)
+        })
         .collect();
     let selected: BTreeMap<&str, &str> =
         groups.iter().map(|(name, _, sel)| (*name, *sel)).collect();
     let mut result = BTreeMap::new();
-    for &(name, _, _) in groups {
+    for (&name, &start) in &group_index {
         // Resolve the currently active leaf (guarded against any cycle).
         let mut active = name;
         let mut seen_active = BTreeSet::new();
@@ -254,28 +287,28 @@ fn collect_manual_group_alternatives(
             }
             active = next;
         }
-        // Collect all transitive leaf options reachable from `name`.
-        let mut leaves = BTreeSet::new();
-        let mut visited_groups = BTreeSet::new();
-        let mut stack = vec![name];
-        while let Some(curr) = stack.pop() {
-            if !visited_groups.insert(curr) {
-                continue;
+        let (mut visited, mut found) = (no_groups.clone(), no_leaves.clone());
+        set(&mut visited, start);
+        let mut stack = vec![start];
+        while let Some(group) = stack.pop() {
+            let (inner, own) = &named[group];
+            for (found, own) in found.iter_mut().zip(own) {
+                *found |= own;
             }
-            if let Some(&opts) = options.get(curr) {
-                for &opt in opts {
-                    if options.contains_key(opt) {
-                        stack.push(opt);
-                    } else {
-                        leaves.insert(opt);
-                    }
+            for (word, (visited, inner)) in visited.iter_mut().zip(inner).enumerate() {
+                let mut unvisited = inner & !*visited;
+                *visited |= inner;
+                while unvisited != 0 {
+                    stack.push(word * 64 + unvisited.trailing_zeros() as usize);
+                    unvisited &= unvisited - 1;
                 }
             }
         }
         let alts: Vec<String> = leaves
-            .into_iter()
-            .filter(|&leaf| leaf != active)
-            .map(str::to_owned)
+            .iter()
+            .enumerate()
+            .filter(|&(index, &leaf)| found[index / 64] >> (index % 64) & 1 == 1 && leaf != active)
+            .map(|(_, leaf)| (*leaf).to_owned())
             .collect();
         if !alts.is_empty() {
             result.insert(name.to_owned(), alts);
@@ -1343,14 +1376,14 @@ fn resolver<'a>(address: &str, port: Option<u16>, inbound: Option<&'a str>) -> O
     if plain.parse::<std::net::IpAddr>().is_ok() {
         return Some(routed("udp", plain, port.unwrap_or(53)));
     }
-    let Ok(url) = url::Url::parse(address) else {
+    let h2c = crate::compiler::valid_h2c_dns_server(address);
+    let Ok(url) = h2c.map_or_else(|| url::Url::parse(address), Ok) else {
         // A name: classic DNS over UDP.
         return Some(routed("udp", address, port.unwrap_or(53)));
     };
     let host = url.host_str().unwrap_or("");
     Some(match url.scheme().to_ascii_lowercase().as_str() {
-        "https" => routed("tcp", host, url.port().unwrap_or(443)),
-        "h2c" => routed("tcp", host, url.port().unwrap_or(80)),
+        "https" | "h2c" => routed("tcp", host, url.port().unwrap_or(443)),
         "tcp" => routed("tcp", host, url.port().unwrap_or(53)),
         _ => Asks::Unknown,
     })
@@ -1873,16 +1906,16 @@ fn resolve_target<'a>(
                 }
             };
             let fallback = balancer["fallbackTag"].as_str();
-            let mut picks: Vec<&str> = outbounds
-                .keys()
-                .copied()
-                .filter(|tag| {
-                    fallback == Some(*tag)
-                        || selectors
-                            .iter()
-                            .any(|selector| selector_matches(tag, selector))
-                })
-                .collect();
+            let mut picked = selected_tags(
+                |from| outbounds.range::<str, _>(from).map(|(tag, _)| *tag),
+                selectors,
+            );
+            picked.extend(
+                fallback
+                    .and_then(|tag| outbounds.get_key_value(tag))
+                    .map(|(tag, _)| *tag),
+            );
+            let mut picks: Vec<&str> = picked.into_iter().collect();
             // Without a fallback, a balancer that picks nothing leaves it to the first outbound
             // (app/router balancing.go, app/dispatcher default.go): one that selects none, one
             // that picks by observations, which there may not be (strategy_leastping.go,
@@ -2615,14 +2648,14 @@ fn base_routing_has_live_member(
     };
     let selectors = strings(&fb["selector"]).unwrap_or_default();
     let fallback = fb["fallbackTag"].as_str();
-    outbounds.keys().copied().any(|tag| {
-        !set_members.contains(tag)
-            && is_live_outbound_tag(outbounds, failed, tag)
-            && (fallback == Some(tag)
-                || selectors
-                    .iter()
-                    .any(|selector| selector_matches(tag, selector)))
-    })
+    let picked = selected_tags(
+        |from| outbounds.range::<str, _>(from).map(|(tag, _)| *tag),
+        selectors,
+    );
+    picked
+        .into_iter()
+        .chain(fallback)
+        .any(|tag| !set_members.contains(tag) && is_live_outbound_tag(outbounds, failed, tag))
 }
 
 /// The views of [config]: its routing and each live failover rule set's (rule_sets.rs), honoring

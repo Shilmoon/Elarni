@@ -58,7 +58,7 @@ pub(crate) const POLICY_PROVIDER_GROUP_RULE_PREFIX: &str = "elarni-policy-provid
 /// Maximum accepted length in bytes for an outbound tag (matching `profile.rs`).
 pub(crate) const MAX_TAG_BYTES: usize = 256;
 /// Maximum deterministic numeric suffixes tried for an exact/hash collision (`-1` .. `-4096`).
-pub(crate) const MAX_COLLISION_SUFFIXES: usize = 4_096;
+const MAX_COLLISION_SUFFIXES: usize = 4_096;
 /// Maximum `elarni{n}-` namespace escalations tried when avoiding provider wildcard selectors.
 pub(crate) const MAX_ELARNI_PREFIX_INDEX: usize = 64;
 /// Fallback root prefixes used only when a provider wildcard captures all `elarni*` tags
@@ -736,38 +736,8 @@ impl EffectiveOutboundConfig {
         if !include_env {
             return fnv1a_64(sanitized.to_string().as_bytes());
         }
-        let mut envelope = Map::new();
-        envelope.insert("outbound".to_owned(), sanitized);
-        if self.preferred_ip != PreferredIp::Automatic {
-            let ip_str = match self.preferred_ip {
-                PreferredIp::Automatic => "automatic",
-                PreferredIp::Ipv4 => "ipv4",
-                PreferredIp::Ipv6 => "ipv6",
-            };
-            envelope.insert("preferredIp".to_owned(), json!(ip_str));
-        }
-        if !self.dns_view.is_empty() {
-            let exact: Map<String, Value> = self
-                .dns_view
-                .exact
-                .iter()
-                .map(|(k, v)| (k.clone(), Value::Array(v.clone())))
-                .collect();
-            let patterns: Map<String, Value> = self
-                .dns_view
-                .patterns
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            envelope.insert(
-                "dnsView".to_owned(),
-                json!({"exact": exact, "patterns": patterns}),
-            );
-        }
-        if !self.bootstrap_hosts.is_empty() {
-            envelope.insert("bootstrapHosts".to_owned(), json!(self.bootstrap_hosts));
-        }
-        fnv1a_64(Value::Object(envelope).to_string().as_bytes())
+        let (ip, view, hosts) = (self.preferred_ip, self.dns_view.hash, &self.bootstrap_hosts);
+        fnv1a_64(json!([sanitized, ip, view, hosts]).to_string().as_bytes())
     }
 }
 
@@ -1381,10 +1351,8 @@ impl OutboundRegistry {
                         if !addrs.is_empty() {
                             bootstrap_hosts.insert(name.clone(), addrs);
                         }
-                        if !merged.keys().any(|key| host_key(key) == host_key(name)) {
-                            merged.insert(name.clone(), val.clone());
-                        }
                     }
+                    crate::profile::add_missing_hosts(&mut merged, own_hosts_obj.clone());
                     entry_dns_view = crate::profile::outbound_dns_view(
                         &all_endpoints,
                         idx,
@@ -1410,12 +1378,21 @@ impl OutboundRegistry {
         Ok(registry)
     }
 
-    pub fn namespace(&self) -> &ProviderNamespace {
-        &self.namespace
-    }
-
     pub fn namespace_mut(&mut self) -> &mut ProviderNamespace {
         &mut self.namespace
+    }
+
+    /// Takes the first free tag of `name` and a number.
+    pub(crate) fn take_free_tag(&mut self, name: &str) -> Option<String> {
+        let tag = (0..=MAX_COLLISION_SUFFIXES)
+            .map(|index| format!("{name}{index}"))
+            .find(|tag| {
+                self.namespace.is_available(tag)
+                    && !self.is_reserved(tag)
+                    && self.entry(tag).is_none()
+            })?;
+        self.namespace.add_occupied(tag.clone());
+        Some(tag)
     }
 
     pub fn is_reserved(&self, tag: &str) -> bool {
@@ -1743,20 +1720,21 @@ impl OutboundRegistry {
             }
         }
 
-        let retained_matches_for =
-            |domain: OwnershipDomain, effective: &EffectiveOutboundConfig| -> Vec<usize> {
-                let hash = effective.sanitized_hash(domain);
-                retained_by_bucket
-                    .get(&(domain, hash))
-                    .map(|indices| {
-                        indices
-                            .iter()
-                            .copied()
-                            .filter(|&idx| retained[idx].effective == *effective)
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
+        let retained_matches_for = |domain: OwnershipDomain,
+                                    hash: u64,
+                                    effective: &EffectiveOutboundConfig|
+         -> Vec<usize> {
+            retained_by_bucket
+                .get(&(domain, hash))
+                .map(|indices| {
+                    indices
+                        .iter()
+                        .copied()
+                        .filter(|&idx| retained[idx].effective == *effective)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
 
         // Deduplicate requests into unique `(domain, effective)` candidates within each domain.
         struct UniqueCandidate {
@@ -1817,7 +1795,7 @@ impl OutboundRegistry {
         // Pass 1: preserve unambiguous retained tags whose exact `(domain, effective)` matches
         // and whose tag remains free of provider namespace/wildcard/cross-domain conflicts.
         for cand in &mut unique {
-            let matches = retained_matches_for(cand.domain, &cand.effective);
+            let matches = retained_matches_for(cand.domain, cand.sanitized_hash, &cand.effective);
             if matches.is_empty() {
                 continue;
             }

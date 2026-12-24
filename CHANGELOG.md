@@ -48,23 +48,117 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Linux: the VPN's helper runs connection tests outside the VPN only for the app that started it. Any program of the same user
+  could ask it for one, also with Block traffic without VPN on.
+- Linux: with the VPN on, this computer no longer answers other devices on the local network that ask for the tunnel's own
+  address (ARP, or a packet sent to it), which is the same on every install.
+- Linux: with the VPN on, a program's name lookup no longer fails now and then with "Operation not permitted" because it
+  got a port that Elarni had just used for a lookup of its own. Elarni's lookup of a server's address no longer goes into
+  the tunnel for the same reason.
+- All platforms: when a server refuses or ends a UDP flow whose address Elarni had replaced (FakeDNS, a sniffed name), an app
+  behind the SOCKS proxy is told at once. The flow took its packets for up to a minute more and sent them nowhere.
+- Windows and Linux: with server groups enabled, a sleep while the tunnel restarts for a server whose name resolves again no
+  longer leaves Elarni connected with no tunnel running; it reports a failure and reconnects after the wake.
+- iPhone and iPad: Connect, Stop and the tunnel no longer wait for the system's notification service. When it did not answer,
+  the app froze as it cleared the "Elarni disconnected" alert. An alert about a VPN that On Demand started, or that failed
+  meanwhile, is no longer cleared with the older ones.
+- Windows and Linux: Disconnect or a quit while a connect checks its local ports no longer starts the tunnel first. After a
+  quit, that tunnel's kill switch could stay in place.
+- Windows and Linux: when the tunnel's helper refuses a stop or never answers it, as before a sleep, the kill switch it
+  leaves is lifted by the next Disconnect, and by a quit where that needs no approval.
+- Windows and Linux: a quit while a connection takes long to start lifts the kill switch instead of leaving the computer
+  without internet, and a Disconnect then lifts it without a second approval.
+- Linux: a quit while a settings change hangs lifts the kill switch, and with the kill switch off an app that dies leaves
+  no DNS or firewall rules behind. The tunnel's helper ended before its cleanup when it wrote to the closed app.
+- Linux: `elarni-cli daemon` no longer ends without its cleanup when the program that read its log is gone.
+- Linux: Ctrl+C lifts the kill switch of `elarni-cli daemon` instead of leaving the computer without internet, and so does
+  the end of its terminal or SSH session. A daemon started with `nohup` keeps its connection then.
+- Linux: `elarni-cli daemon` run by a user account lifts the kill switch when systemd stops its service, and when the user
+  is logged out or the system does a soft reboot. The computer had no internet then until the next start of Elarni.
+- Linux: the window app quits as from its menu when its terminal gets Ctrl+C or closes, or when it is told to end: it
+  lifts the kill switch and puts the system proxy back instead of leaving the computer without internet.
+- Windows: signing out, or shutting the PC down, disconnects and lifts the kill switch, and so do a closed console window
+  and Ctrl+Break for `elarni-cli daemon`. The app started from a terminal keeps running when that closes.
+- macOS: `elarni-cli daemon` disconnects when its terminal or SSH session ends, as with Ctrl+C.
+- Windows and Linux: Disconnect or a quit while a settings change turns the kill switch on no longer leaves the block in
+  place, and a change that fails goes back to the old tunnel past the kill switch of the new one.
+- Windows and Linux: a server check without a clear result, such as an error page from the check address, is repeated after
+  30 seconds instead of every second, and so cancels far fewer of the latency tests you start.
+- Local HTTP proxy: a request for `http://v1.mux.cool`, an address the core keeps for itself, no longer stays open for
+  good with its memory. It ends at once.
+- All platforms: Hysteria2 and TUIC no longer go on over the connection from before a network change when one address of
+  the server refuses the new one (a wrong certificate) and another address of its name does not answer. The refusal went
+  unnoticed whenever the silent address failed last. Connections opened in the seconds after a refusal, by a wrong
+  password too, no longer take the old one either.
+- Apps behind the SOCKS proxy, all platforms: the last UDP answer of a session that the server ends is no longer lost when
+  the app sends once more in that moment.
+- XDNS, all platforms: after you leave a server whose DNS resolvers do not answer, the next XDNS server connects at once.
+  It got no DNS question of its own for up to 18 seconds.
+- Windows and Linux: changing the recovery settings while another change was still being saved, or when the save failed, no
+  longer stops the automatic server checks until the next network change.
+- Windows: a slow or paused download no longer ends early when the server closes the connection right after sending it.
+- Local HTTP proxy with per-app or provider routing: an upload to a blocked or closed address no longer stays open for good
+  with its memory after the answer.
+- Local HTTP proxy: the answer to an upload that the server or a rule refuses before it was sent whole (such as "too large")
+  is no longer cut short, and a stopped upload no longer keeps its connection open for good.
+- Windows, Linux, Mac: an `http://` request through the system proxy keeps the answer of a server that replies and closes before it has read the whole upload (413, for example). Elarni often gave the app a 503 instead, most of all through a server with Mux.
+- Windows, Linux, Mac: an `http://` download through the system proxy that breaks off, from a server that did not say its size, now fails in the app instead of looking complete.
+- Mac, iPhone, iPad, Android, Linux: a direct connection, one that does not go through the server, keeps the answer of a site that refuses an upload ("too large", for example). A few in a hundred such uploads ended without it.
+- A connection through a server, too, now reads the answer of a site that refuses an upload to its end, and keeps the end of a download when the imported profile gives a finished connection no time (`uplinkOnly` 0). How often such an answer was lost depended on the protocol: most often with Shadowsocks 2022, TUIC and Hysteria2. A server that drops the answer itself still can. When a server ends a WebSocket connection with early data, or one with the XMC mask, before it is set up, the app now gets an error instead of an empty answer.
+- ShadowQUIC: the built-in client no longer drops such an answer. Most of them were lost, and are until the server has the same fix.
+- WireGuard, TUIC on Windows, Linux and Mac: an `http://` download through the system proxy no longer loses its last part when the app pauses for more than a second near the end.
+- Windows and Linux: a server you pick, a setting or another change you make while Elarni itself recovers the connection,
+  refreshes a subscription or saves the server it moved to waits for that instead of being refused with "Another
+  operation is in progress."
+- Windows and Linux: when Connect fails because Elarni cannot save that you want to be connected, as on a full disk, it no
+  longer connects by itself later.
+- Windows and Linux, with server groups in the routing rules: a provider's server whose name had no address at the start and
+  that came back since is still there after the connection restarts for a server of a group that came back too.
+- Windows and Linux: a change of the routing rules no longer restarts a tunnel only because such a server came back.
+- Mac: when two programs change different settings with `elarni-cli settings` at the same time, both changes are kept. On
+  Windows and Linux they are when both wait for work Elarni began itself.
+- iPhone, iPad, Mac: with Mux on, a call or game over UDP keeps its port at the server when the connection to the server is
+  lost and made again, also when it sends to a name (FakeDNS). Not with the Xray TUN of the Mac.
+- All platforms: with VLESS, VMess or Mux, when the first UDP packet of an app is too large for the server and dropped, the
+  next one reaches the port the app sent it to. It went to the port of the dropped one.
+- Linux, Android: two apps that send UDP through Elarni's local SOCKS proxy could now and then get the same port of it, and
+  one of them lost its datagrams. Each has a port of its own now.
+- iPhone: Disconnect ends the VPN also when Elarni cannot save its own record of the recovery attempts, as on a full
+  disk; before, it showed an error and the VPN stayed on. A recovery retry goes on then, too, and Connection recovery no
+  longer jumps back to its old setting.
+- iPhone: a server's configuration no longer closes by itself, losing your edits, while Elarni asks whether to discard them.
 - iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
+- iPhone, iPad, Mac: a UDP connection of the core, as of a call, a game or a QUIC server, now and then got no answers at all,
+  because the system gave it a port that another app already used.
 - Windows and Linux: after the connection moves to a backup server, a change of routing rules gives that server its own rules
   and geofiles, not those of the server it replaced.
 - A backup server's own address is no longer replaced by a wildcard entry of the profile's DNS hosts, and on iPhone and Mac
   another server with the same name keeps its own address.
 - Mac: an encrypted backup that does not open, as with a wrong password, says so instead of "operation failed".
 - The command in `docs/RELEASING.md` that checks the signature of `SHA256SUMS` refused every real release: it named the repository in lower case. The publish stage now runs the same command on the signature it has just made.
+- All platforms: a QUIC connection that a VLESS server with Vision refuses is refused until the app falls back to TCP. Its
+  next packets could leave Direct when the same app socket also had a Direct connection, or when a rule asks for QUIC by
+  protocol. A QUIC connection that carries on after an idle pause keeps its route in the same cases.
+- All platforms: when an app's UDP socket already has a connection, a QUIC connection that it opens to another server
+  follows the rule for that server's name, and other traffic does not follow a rule for QUIC. Both went the way of the
+  first connection. A rule for QUIC also matches a QUIC connection that names no server.
 - ShadowQUIC: UDP and DNS work again through a server that sends its traffic on through a SOCKS5 server. Since 0.7.0
   only TCP passed there, on every platform.
 - Windows and Linux: picking another server, Connect or a settings change no longer waits up to 16 s for the background check that the server can carry downloads; the check stops and runs again shortly after.
 - Automatic server switching: when every server of a group stops answering, each new attempt also checks one backup that failed a check moments ago, so a recovered backup can take the traffic within the next few attempts.
 - Automatic server switching: when a server first refuses connections and then stops answering, calls and games that were still connecting to it move to the working server after about 3 seconds instead of 16.
 - Windows and Linux VPN with the Kill switch off: changing to another server (your pick, failover, the next server after a failed check, and the way back) keeps the tunnel up and starts the new server inside it, so no app traffic leaves outside the VPN during the change. With the Kill switch on, or when the tunnel cannot take the change, Elarni restarts the tunnel as before.
+- Windows: a program started through a short path (`C:\PROGRA~1\...`), as some shortcuts and older programs start others, is
+  recognised by its real path. Before, an app rule saved by that path missed it, and its connections were routed as those of
+  an unlisted app. Elarni started that way now also finds its open window, its updates and its start-at-login setting.
+- Windows VPN with the Kill switch off: when Windows is set to encrypt its DNS (DNS over HTTPS or TLS), its lookups no
+  longer go to that DNS server past the VPN. Windows may connect to it only while System DNS asks for a name you listed.
+  On such a network a name that does not exist now takes about 12 seconds to fail, as on any other.
 - A routing rule that asks for QUIC by protocol also matches a QUIC connection that carries on after an idle pause. Before, such a connection was recognised by its name only, so the rule passed it by.
 - Routing on Android: when a provider changes the address of a downloaded list, its rules keep working until the new list arrives. They were dropped at once.
 - Routing on Mac and iPhone: importing a routing profile again leaves it off if you had turned it off.
 - Android: testing many servers while disconnected no longer shows working servers as failed when the routing uses geofiles. Every test read the geofiles again, one test after another, while the time limit of the waiting tests was running. A batch now reads them once.
+- Hysteria2: after a network change, an app's connection no longer hangs when the new connection to the server fails and the old one already carries as many streams as the server allows. It ends within a few seconds, so the app can try again.
 - Hysteria2 with obfuscation and other masked QUIC servers: a fast download over a long distance no longer stands still for a round trip at a time or loses packets in a full socket buffer. At 100 ms one stream reaches about 470 Mbit/s instead of 250.
 - Desktop discards connection, server and exit checks that finish after the active server changes.
 - All platforms: an error from a core that could not load, start or reload its configuration no longer carries the server names, addresses or keys of that configuration into the app's messages and records; they are redacted as in the logs.
@@ -82,8 +176,47 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - For contributors: the macOS window reads the same `dnsTunnel` key from its subscription store. While a DNS tunnel server is selected there, Home also says checks can't verify the connection while the tunnel reports no liveness result. On every desktop a Check connection the backend refuses for such a server (`unsupported_ping_method`) no longer reads as a failed check or records an issue, and a refused server test of it no longer suggests Proxy testing; a macOS Connect or switch to it under the Strict kill switch (`unsupported_protection`) says the server cannot run while Strict is on, which stays on, and to choose another server. The app still refuses XDNS profiles.
 - For contributors: Android reads XDNS resolver endpoints as `elarni-domain` reports them. A start never reads a resolver URL back as an address it wrote, looks up no resolver or logical server name, and records which servers the core carries over XDNS. Direct, probe-core and running-core checks of such a server are refused (`unsupported_ping_method`) before anything is sent, because none of them names the XDNS outbound; its health stays unchecked instead of failing, and the failover round neither counts it as a failure nor picks it. A start leaves out a resolver the network has no route for (an IPv4 literal on IPv6-only data without 464XLAT; a NAT64 prefix alone does not count) and keeps the outbound's others, and a network move restarts the core only when none it uses routes there and one it left out does; so does a change of the link of the network the core keeps using (Wi-Fi that loses IPv4), and a move to a network whose link Android has yet to report waits for that link. A check through the running core reports the configuration revision the core started with, and the liveness and stall-restart bookkeeping count that revision, so after a refresh and the core's failover to the refreshed server neither its result nor a restart for it stands for the new configuration. A new selection or revision discards pending evidence even if an editor keeps the tunnel running. Checks that never run for a server the core carries over XDNS no longer keep the monitor waking every 2 seconds. A new Android Go test (`TestAndroidXDNSResolverSocketsNeedProtection`) shows resolver sockets, and the replacement of one that failed, are protected and a denied protection sends nothing. The app still refuses XDNS profiles.
 - Routing on Mac and iPhone: when a provider turns its routing off and later on again, the profile turns on again. It stayed off.
+- Android: with per-app routing on, an app kept out of the VPN can no longer send through it. A socket such an app bound to the VPN's interface has no app Android names, and the server or the VPN's DNS answered it; it is blocked now. A UDP port that one app closed and another took is routed as the new app's. In "Only listed apps", Android's Private DNS keeps working, and the VPN carries it to the provider you set alone.
 - Go 1.27.5 and golang.org/x/net 0.64.0 fix six published vulnerabilities in the core (GO-2026-7037, GO-2026-7038, GO-2026-7039, GO-2026-7049, GO-2026-7051, GO-2026-7052).
+- The list of certificate authorities inside the core, used for TLS servers on every platform, is Mozilla's current one.
+  Certificates of emSign Root CA - G1 that are valid from after 2026-11-16 are now refused; two other authorities have such
+  a date and six retired ones are gone.
+- Windows, Linux, Mac: a copied password, share link, server configuration or device ID is marked as a secret. Windows keeps
+  it out of the clipboard history and the cloud clipboard, a Mac does not pass it to your other devices, and clipboard
+  managers that know the mark skip or hide it. Pasting works as before.
 - For contributors: Windows and Linux builds use the Go, Rust and Dart now on `PATH`. A build folder made before a toolchain update kept the old ones, and an old Go could download the pinned version again, which failed a build when the download broke off.
+- Linux: connecting the VPN could fail now and then because another program's UDP socket had the port Elarni picked for the tunnel's DNS. It now picks a port that is free for all of the tunnel's DNS listeners.
+- For contributors: `scripts/check-windows-vpn` no longer fails with `vpn_core_failed_10013` when Windows reserves or gives away a port the check uses again in a later case: it takes its ports from outside Windows' dynamic range. If the core still cannot start, it prints what has the port.
+- Hysteria2 with port hopping takes less memory: the ports to hop between stay ranges instead of a list of every port.
+- Windows: a subscription with an empty (`null`) server or rule in a profile no longer closes the connection core on computers with newer processors. That profile is skipped, as on other platforms.
+- All platforms: a server profile or subscription with very long selector lists in its observatory or balancers no longer freezes the import or the connection, and balancers that would expand past any usable size are refused at once instead of filling memory.
+- All platforms: a Clash file with very many keys in one section, or a long chain of groups that name skipped servers, no longer freezes the import. Such a section is refused, and groups are cleaned up in one pass.
+- All platforms: a Clash file that merges a mapping (`<<`) beside a key that is a list or a mapping is refused as an unreadable profile instead of failing with an internal error.
+- All platforms: a subscription of AmneziaVPN keys may unpack to 32 MiB in total. One of 3 MB could take a gigabyte of memory before.
+- All platforms: a profile with hundreds of nested server groups no longer takes seconds each time the app works out which traffic goes direct.
+- All platforms: a server link, QR code or Clash file that writes its transport in capital letters (`type=WS`, `gRPC`) keeps its path, host and service name. The server was imported without them and could not connect.
+- For contributors: `prepareConfig` and saving a routing policy no longer answer "internal panic contained" when a field has the wrong JSON type.
+- All platforms: a profile or subscription with very many nested groups, chained servers, WireGuard peers, rules or fixed addresses no longer freezes the import, the refresh or the connection for minutes, or fills the memory. A profile whose groups expand past any usable size is refused at once.
+- DNS rules with wide ranges of query types take less memory.
+- All platforms: the routing overview no longer fills the memory when many rules name the same large network list, and a site list whose entries each have their own attributes no longer takes seconds to open.
+- All platforms: a DNS server over QUIC (`quic://`) in a subscription's own DNS is left out, as the core can't ask one through the tunnel. Lookups sent to it failed. When the subscription names no other server, Elarni's own DNS is used.
+- All platforms: a Hysteria2 server that hops to a port above 65535 is refused also when the port is written as a number. It was imported, and hopped to a wrong port.
+- All platforms: a DNS server that a subscription writes as `udp://1.1.1.1` or `1.1.1.1:53` works. Lookups sent to the first failed, and with the second the connection did not start. A server with a scheme the core does not know, such as `tls://`, is left out like `quic://`.
+- Mac: when an update refuses one saved tunnel setting, such as an app rule written for Windows, only that setting returns to its default, and the saved ones are kept aside. All of them were lost before, the kill switch included.
+- VLESS without Vision, and VMess: a call or a game that first reaches a server on UDP port 443 and then others from the same socket now reaches them all. Everything it sent went to the first server.
+- iPhone, iPad, Mac: after the connection to a VLESS or VMess server was lost, an app that uses one UDP socket for several peers, as calls and games do, could get what one peer sent as if it came from another. Each packet keeps its sender now, also behind the local SOCKS proxy on every platform.
+- An app that uses one UDP socket for two servers with different names on one machine got what the second sent as if the first had sent it. Each packet has its own sender now.
+- For contributors: behind the packet bridge of iPhone, iPad and Mac, and behind the local proxy, each UDP flow of an app socket has an XUDP id of its own. Since flows are split by rule, the flows of a socket had one id, and a VLESS or VMess server ended one of them when another sent: answers were lost, or each packet opened a new connection. No release had this.
+- iPhone and iPad: when an update refuses one saved tunnel setting, only that setting returns to its default, and the saved ones are kept aside. Elarni did not open before, and a reset lost all of them. A broken note of the last automatic reconnect no longer keeps the app closed either.
+- Android: when an update refuses one saved setting, only that setting returns to its default, and the saved data are kept aside. The saved servers did not open before, and Elarni offered no way out.
+- Android: Reset opens the saved data again when that works by then. Data that can't be read stay under a new name beside the new ones, as on the other systems. Reset deleted them before, together with the downloaded files and the app's other data. Its question says so, in the words of the iPhone app.
+- iPhone, iPad, Mac and the system proxy of Windows and Linux: a download that breaks off in the middle no longer looks complete to the app, with an imported JSON profile whose policy sets `uplinkOnly` to 0.
+- All platforms: a DNS server or destination without a name ends that one request instead of the whole core.
+- All platforms: with server groups on, an `h2c://` DNS server of a profile whose address names no port is asked through the VPN, whatever the profile's own rules say. Elarni kept port 80 in the VPN, while the core asks on port 443. The same holds for such a server with an international name, which the core asks by its ASCII form.
+- All platforms: a routing profile that 0.7.0 or an older version saved with a fixed address for a name such as `*` or `a.*.lan` can be edited, restored and refreshed again, and it connects also when a wildcard such as `*.lan` stands beside that name. Such a name never had an effect and is left out. A name saved as `.a.lan` again gives its address to every name below `a.lan`, and of one name saved in two spellings the last counts. For a DNS server's own name, also one saved in another spelling such as `full:dns.example`, the address set with that server counts; beside a wildcard the connection did not start.
+- All platforms: the DNS editors refuse a DNS over HTTPS address that the connection can't use, such as `https://192.0.2.010/dns-query`. Such an address could be typed, and the refusal came only later, without naming it.
+- All platforms: with server groups on, a profile's DNS server is asked through the VPN also when a Direct rule of the profile's own writes its IPv6 address in another way, such as `2001:0db8::53` or `[2001:db8::53]` for `2001:db8::53`.
+- Per-app routing: on a busy device, the connections of a local proxy listed with its own port as its target could now and then be sent back to it for about a second. They no longer are when Elarni once fails to see in time which app runs the proxy.
 
 ## 0.7.1 - 2026-12-16
 

@@ -62,11 +62,16 @@ type activeConn struct {
 	net.Conn
 	activity
 	closed atomic.Bool // the app closed its side: it sends no more
+	writer atomic.Pointer[TCPWriter]
 }
 
 func newActiveConn(conn net.Conn) *activeConn {
 	c := &activeConn{Conn: conn}
-	c.done = c.closed.Load
+	c.done = func() bool {
+		// what waits for a slow app is not over
+		w := c.writer.Load()
+		return c.closed.Load() && (w == nil || !w.Draining())
+	}
 	return c
 }
 

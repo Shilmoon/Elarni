@@ -42,6 +42,17 @@ func parentPID(pid int) (int, bool) {
 	return ppid, true
 }
 
+// ParentStart returns the parent of a process, init too, and when the parent started, which tells it from
+// a later process that got its ID.
+func ParentStart(pid int) (ppid int, started uint64, ok bool) {
+	ppid, own, ok := procStat(pid)
+	if !ok {
+		return 0, 0, false
+	}
+	_, started, ok = procStat(ppid)
+	return ppid, started, ok && started <= own
+}
+
 // ParentProcess names the program that started a process, as FindProcess names programs.
 func ParentProcess(pid int) (Process, bool) {
 	ppid, ok := parentPID(pid)

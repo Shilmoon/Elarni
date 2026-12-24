@@ -76,11 +76,13 @@ func (RuleAction) EnumDescriptor() ([]byte, []int) {
 }
 
 type DNSRuleConfig struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Action        RuleAction             `protobuf:"varint,1,opt,name=action,proto3,enum=xray.proxy.dns.RuleAction" json:"action,omitempty"`
-	QType         []int32                `protobuf:"varint,2,rep,packed,name=q_type,json=qType,proto3" json:"q_type,omitempty"`
-	Domain        []*geodata.DomainRule  `protobuf:"bytes,3,rep,name=domain,proto3" json:"domain,omitempty"`
-	RCode         uint32                 `protobuf:"varint,4,opt,name=r_code,json=rCode,proto3" json:"r_code,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Action RuleAction             `protobuf:"varint,1,opt,name=action,proto3,enum=xray.proxy.dns.RuleAction" json:"action,omitempty"`
+	QType  []int32                `protobuf:"varint,2,rep,packed,name=q_type,json=qType,proto3" json:"q_type,omitempty"`
+	Domain []*geodata.DomainRule  `protobuf:"bytes,3,rep,name=domain,proto3" json:"domain,omitempty"`
+	RCode  uint32                 `protobuf:"varint,4,opt,name=r_code,json=rCode,proto3" json:"r_code,omitempty"`
+	// Elarni: the ranges of query types, next to the single ones in q_type.
+	QTypeRanges   *net.PortList `protobuf:"bytes,5,opt,name=q_type_ranges,json=qTypeRanges,proto3" json:"q_type_ranges,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -141,6 +143,13 @@ func (x *DNSRuleConfig) GetRCode() uint32 {
 		return x.RCode
 	}
 	return 0
+}
+
+func (x *DNSRuleConfig) GetQTypeRanges() *net.PortList {
+	if x != nil {
+		return x.QTypeRanges
+	}
+	return nil
 }
 
 type Config struct {
@@ -217,12 +226,13 @@ var File_proxy_dns_config_proto protoreflect.FileDescriptor
 
 const file_proxy_dns_config_proto_rawDesc = "" +
 	"\n" +
-	"\x16proxy/dns/config.proto\x12\x0exray.proxy.dns\x1a\x1ccommon/net/destination.proto\x1a\x1bcommon/geodata/geodat.proto\"\xaa\x01\n" +
+	"\x16proxy/dns/config.proto\x12\x0exray.proxy.dns\x1a\x1ccommon/net/destination.proto\x1a\x15common/net/port.proto\x1a\x1bcommon/geodata/geodat.proto\"\xe9\x01\n" +
 	"\rDNSRuleConfig\x122\n" +
 	"\x06action\x18\x01 \x01(\x0e2\x1a.xray.proxy.dns.RuleActionR\x06action\x12\x15\n" +
 	"\x06q_type\x18\x02 \x03(\x05R\x05qType\x127\n" +
 	"\x06domain\x18\x03 \x03(\v2\x1f.xray.common.geodata.DomainRuleR\x06domain\x12\x15\n" +
-	"\x06r_code\x18\x04 \x01(\rR\x05rCode\"\xbb\x01\n" +
+	"\x06r_code\x18\x04 \x01(\rR\x05rCode\x12=\n" +
+	"\rq_type_ranges\x18\x05 \x01(\v2\x19.xray.common.net.PortListR\vqTypeRanges\"\xbb\x01\n" +
 	"\x06Config\x12\x1d\n" +
 	"\n" +
 	"user_level\x18\x01 \x01(\rR\tuserLevel\x121\n" +
@@ -260,18 +270,20 @@ var file_proxy_dns_config_proto_goTypes = []any{
 	(*DNSRuleConfig)(nil),      // 1: xray.proxy.dns.DNSRuleConfig
 	(*Config)(nil),             // 2: xray.proxy.dns.Config
 	(*geodata.DomainRule)(nil), // 3: xray.common.geodata.DomainRule
-	(*net.Endpoint)(nil),       // 4: xray.common.net.Endpoint
+	(*net.PortList)(nil),       // 4: xray.common.net.PortList
+	(*net.Endpoint)(nil),       // 5: xray.common.net.Endpoint
 }
 var file_proxy_dns_config_proto_depIdxs = []int32{
 	0, // 0: xray.proxy.dns.DNSRuleConfig.action:type_name -> xray.proxy.dns.RuleAction
 	3, // 1: xray.proxy.dns.DNSRuleConfig.domain:type_name -> xray.common.geodata.DomainRule
-	1, // 2: xray.proxy.dns.Config.rule:type_name -> xray.proxy.dns.DNSRuleConfig
-	4, // 3: xray.proxy.dns.Config.rewrite_server:type_name -> xray.common.net.Endpoint
-	4, // [4:4] is the sub-list for method output_type
-	4, // [4:4] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	4, // 2: xray.proxy.dns.DNSRuleConfig.q_type_ranges:type_name -> xray.common.net.PortList
+	1, // 3: xray.proxy.dns.Config.rule:type_name -> xray.proxy.dns.DNSRuleConfig
+	5, // 4: xray.proxy.dns.Config.rewrite_server:type_name -> xray.common.net.Endpoint
+	5, // [5:5] is the sub-list for method output_type
+	5, // [5:5] is the sub-list for method input_type
+	5, // [5:5] is the sub-list for extension type_name
+	5, // [5:5] is the sub-list for extension extendee
+	0, // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_proxy_dns_config_proto_init() }

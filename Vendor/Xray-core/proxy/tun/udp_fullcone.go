@@ -11,6 +11,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/xudp"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
@@ -36,6 +37,9 @@ type udpConnectionHandler struct {
 
 	udpConns map[udpFlowKey]*udpConn
 	closed   bool
+	// numbers tells the flows of the one app socket served here apart for the server they go to; nil for the TUN,
+	// whose flows carry no id.
+	numbers *xudp.FlowNumbers
 
 	handleConnection func(conn net.Conn, dest net.Destination)
 	writePacket      func(data []byte, src net.Destination, dst net.Destination) error
@@ -51,11 +55,18 @@ type udpConnectionHandler struct {
 	// checkPeers asks alike for literal IP and domain peers too, not only FakeDNS names and stale
 	// flows after a move (TUN and SocketFlows on Apple SOCKS5 UDP associations).
 	checkPeers bool
+	// noteQUIC reads the QUIC connection that packets, all that src has sent to its new peer dst, begin, for alike
+	// to know its name; true asks for the rest of its ClientHello. nil when nothing reads names.
+	noteQUIC func(src, dst net.Destination, packets buf.MultiBuffer) bool
 	// moves is the router's F5 routeGeneration (or legacy Moves), and inUse a context for one
 	// decision by what is in use now, the server, its rules, policy selections and DNS, with that
 	// generation (udp_moves.go); nil when the tunnel never moves.
 	moves func() uint64
 	inUse func() (context.Context, uint64)
+	// owner starts the lookup of the app that owns a new flow's socket, nil where routing asks itself
+	// (udp_owner.go).
+	owner func(src, dst net.Destination) *net.SocketOwner
+	clock func() time.Time // time.Now unless a test sets it
 	// pending holds datagrams for new peers whose routing decision is currently settling in
 	// checkPeers mode, keyed by (src, dst); guarded by RWMutex. socketPending bounds concurrent
 	// settlements per socket src.
@@ -92,6 +103,12 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
 		key = own // this destination has a flow of its own
 	}
 	if conn, found := u.udpConns[key]; found {
+		if conn.owner != nil {
+			// The next DNS query may be another app's (Elarni: udp_owner.go).
+			u.RUnlock()
+			u.joinOwned(key, src, dst, data)
+			return
+		}
 		queued, retired, apart := conn.take(dst, data)
 		if !retired && !apart {
 			if !queued {
@@ -126,7 +143,7 @@ func (u *udpConnectionHandler) placeAfter(key udpFlowKey, src, dst net.Destinati
 	for {
 		conn, found := u.udpConns[key]
 		if !found {
-			conn = &udpConn{handler: u, queue: newPacketQueue(udpQueueLimit), key: key, src: src, dst: dst}
+			conn = &udpConn{handler: u, queue: newPacketQueue(udpQueueLimit), key: key, src: src, dst: dst, owner: u.ownerOf(src, dst)}
 			if dst.Port == 53 {
 				conn.done, conn.retire = conn.answered, conn.retireAnswered
 			}
@@ -138,6 +155,10 @@ func (u *udpConnectionHandler) placeAfter(key udpFlowKey, src, dst net.Destinati
 			}
 			if former != nil && former.key == key {
 				conn.follow(former)
+			}
+			if u.numbers != nil {
+				// a DNS flow, which no peer needs to find at its port again
+				conn.id = xudp.NewFlow()
 			}
 			u.udpConns[key] = conn
 		}
@@ -171,14 +192,9 @@ func (u *udpConnectionHandler) Close() {
 	u.Lock()
 	defer u.Unlock()
 	u.closed = true
-	for key, conn := range u.udpConns {
-		delete(u.udpConns, key)
+	for key := range u.udpConns {
 		// with the socket's former flows, which still have their peers (udp_moves.go)
-		for conn != nil {
-			next := conn.former.Load()
-			conn.evict()
-			conn = next
-		}
+		u.endFlowsLocked(key)
 	}
 	for key, entry := range u.pending {
 		delete(u.pending, key)
@@ -191,6 +207,20 @@ func (u *udpConnectionHandler) Close() {
 func (u *udpConnectionHandler) connectionFinished(conn *udpConn) {
 	u.Lock()
 	conn.over.Store(true)
+	if u.numbers != nil && !conn.finished && !conn.key.dst.IsValid() {
+		first, names := conn.dst, conn.names.Load() // all that is kept of the flow
+		u.numbers.End(conn.id, first, func(peer net.Destination) (net.Destination, bool) {
+			if names != nil {
+				names.Lock()
+				if sent, looked := names.fake[udpPeer{peer.Address, peer.Port}]; looked {
+					peer.Address = sent
+				}
+				names.Unlock()
+			}
+			return peer, hasPeer(first, names, peer, false) || hasPeer(first, names, peer, true)
+		})
+	}
+	conn.finished = true
 	if conn.route != nil {
 		conn.route.End()
 	}
@@ -226,6 +256,15 @@ type udpConn struct {
 	confirmed atomic.Uint64
 	former    atomic.Pointer[udpConn]
 	over      atomic.Bool
+	// The app the socket belonged to as the flow began, nil where routing asks itself, and when the
+	// socket last sent something and was last asked for its owner, kept by its newest flow (Elarni:
+	// udp_owner.go).
+	owner        *net.SocketOwner
+	heard, asked atomic.Int64
+	// id tells the flow from the socket's others at the server (xudp.FlowNumbers), and finished that its
+	// outbound has let go of it; the handler's lock guards both, and id is set before the flow is served.
+	id       *xudp.Flow
+	finished bool
 	// Dispatch context cancellation attached by Handler.serve / SocketFlows.Open so LRU eviction
 	// or handler Close terminates blocked outbounds (e.g. blackhole) promptly.
 	cancelMu sync.Mutex
@@ -649,6 +688,13 @@ func (c *udpConn) appPeer(peer net.Destination) net.Destination {
 			}
 		}
 		if remoteFirst {
+			atPort := peer.Port == c.dst.Port || names.alike[udpPeer{c.dst.Address, peer.Port}]
+			if atPort && peer.Address != names.remoteFirst {
+				// not the first destination's if it is from another peer of an ended flow
+				if sent, ok := c.id.Sender(peer); ok && sent.Address != c.dst.Address {
+					return sent
+				}
+			}
 			if peer.Port == c.dst.Port {
 				if names.remoteFirst == nil {
 					names.remoteFirst = peer.Address
@@ -752,10 +798,12 @@ func (c *udpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	for i, b := range mb {
 		dst := c.dst
 		if b.UDP != nil {
-			if b.UDP.Address.Family().IsDomain() {
-				errors.LogError(context.Background(), "impossible domain packet ", b.UDP, " reply via original target ", dst)
-			} else {
+			if !b.UDP.Address.Family().IsDomain() {
 				dst = c.appPeer(*b.UDP)
+			} else if sent, ok := c.id.Sender(*b.UDP); ok {
+				dst = sent
+			} else {
+				errors.LogError(context.Background(), "impossible domain packet ", b.UDP, " reply via original target ", dst)
 			}
 		}
 		err := c.handler.writePacket(b.Bytes(), dst, c.src)

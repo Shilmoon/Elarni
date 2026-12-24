@@ -444,6 +444,9 @@ jobs:
         run: |
           python scripts/check_report.py -- cmake --build build/windows/x64 --config Release --target elarni_routing_checks
           python scripts/check_report.py -- build/windows/x64/checks/Release/elarni_routing_checks.exe
+      - name: Windows end of a console and of a session
+        if: matrix.release && runner.os == 'Windows'
+        run: python scripts/check-windows-console
       - name: macOS unsigned Release build
         if: matrix.release && runner.os == 'macOS'
         run: |

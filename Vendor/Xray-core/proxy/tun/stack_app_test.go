@@ -37,14 +37,20 @@ func dialThroughTun(t testing.TB, handler *Handler) func(port uint16) (*gonet.TC
 // connectThroughTun is dialThroughTun that also returns the app's endpoint, to reset the connection.
 // The app is a gVisor stack on the other side of the link.
 func connectThroughTun(t testing.TB, handler *Handler) func(port uint16) (*gonet.TCPConn, tcpip.Endpoint, error) {
+	return connectThroughDevice(t, handler, func(l *link) Tun { return l })
+}
+
+// connectThroughDevice is connectThroughTun over the device that wrap makes of the link, with options for the
+// app's stack.
+func connectThroughDevice(t testing.TB, handler *Handler, wrap func(*link) Tun, options ...tcpip.SettableTransportProtocolOption) func(port uint16) (*gonet.TCPConn, tcpip.Endpoint, error) {
 	device, appSide := newLink(), channel.New(256, 1500, "")
 	device.out = func(packet []byte) {
 		pkt := gstack.NewPacketBuffer(gstack.PacketBufferOptions{Payload: buffer.MakeWithData(packet)})
 		appSide.InjectInbound(ipv4.ProtocolNumber, pkt)
 		pkt.DecRef()
 	}
-	handler.ctx, handler.config, handler.tun = context.Background(), &Config{}, device
-	network, err := NewStack(handler.ctx, StackOptions{Tun: device, MTU: 1500}, handler)
+	handler.ctx, handler.config, handler.tun = context.Background(), &Config{}, wrap(device)
+	network, err := NewStack(handler.ctx, StackOptions{Tun: handler.tun, MTU: 1500}, handler)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,6 +59,11 @@ func connectThroughTun(t testing.TB, handler *Handler) func(port uint16) (*gonet
 	}
 	handler.stack = network
 	app := gstack.New(gstack.Options{NetworkProtocols: []gstack.NetworkProtocolFactory{ipv4.NewProtocol}, TransportProtocols: []gstack.TransportProtocolFactory{tcp.NewProtocol}})
+	for _, option := range options {
+		if err := app.SetTransportProtocolOption(tcp.ProtocolNumber, option); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := app.CreateNIC(1, appSide); err != nil {
 		t.Fatal(err)
 	}

@@ -35,8 +35,13 @@ func (c *DNSOutboundRuleConfig) Build() (*dns.DNSRuleConfig, error) {
 
 	if c.QType != nil {
 		for _, r := range c.QType.Range {
-			for qType := r.From; qType <= r.To; qType++ {
-				rule.QType = append(rule.QType, int32(qType))
+			if r.From == r.To {
+				rule.QType = append(rule.QType, int32(r.From))
+			} else if r.From < r.To { // Elarni: kept as a range, not as each of its types
+				if rule.QTypeRanges == nil {
+					rule.QTypeRanges = new(net.PortList)
+				}
+				rule.QTypeRanges.Range = append(rule.QTypeRanges.Range, r.Build())
 			}
 		}
 	}

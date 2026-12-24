@@ -2,12 +2,14 @@ package mux
 
 import (
 	"context"
+	"io"
 	"testing"
 	"time"
 
 	"github.com/xtls/xray-core/common/bitmask"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
@@ -316,5 +318,58 @@ func TestServerEndOfADrainingSessionDoesNotHoldTheReader(t *testing.T) {
 				time.Sleep(time.Millisecond)
 			}
 		})
+	}
+}
+
+// A session that the server ends with its error option, or whose carrier ends, leaves what the carrier had
+// delivered to be read, and then an error: not the end of a whole reply.
+func TestACutSessionLeavesItsReplyToBeRead(t *testing.T) {
+	for _, cut := range []string{"server's error", "carrier"} {
+		upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
+		downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
+		worker, err := NewClientWorker(transport.Link{Reader: downReader, Writer: upWriter}, ClientStrategy{MaxConcurrency: 8, MaxConnection: 16})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.LocalHostIP, 443)}})
+		input, _ := pipe.New(pipe.WithoutSizeLimit())
+		reply, output := pipe.New(pipe.WithoutSizeLimit())
+		if !worker.Dispatch(ctx, &transport.Link{Reader: input, Writer: output}) {
+			t.Fatal("not dispatched")
+		}
+		// The server answers a session that it was told of.
+		opened, err := upReader.ReadMultiBuffer()
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf.ReleaseMulti(opened)
+		if err := NewResponseWriter(1, downWriter, protocol.TransferTypeStream).WriteMultiBuffer(buf.MergeBytes(nil, []byte("reply"))); err != nil {
+			t.Fatal(err)
+		}
+		if cut == "carrier" {
+			downWriter.Close()
+		} else {
+			frame := buf.New()
+			if err := (FrameMetadata{SessionID: 1, SessionStatus: SessionStatusEnd, Option: OptionError}).WriteTo(frame); err != nil {
+				t.Fatal(err)
+			}
+			if err := downWriter.WriteMultiBuffer(buf.MultiBuffer{frame}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The session has ended, and nothing was read of its reply.
+		for deadline := time.Now().Add(5 * time.Second); worker.sessionManager.Size() != 0; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: the session did not end", cut)
+			}
+		}
+		if got, err := reply.ReadMultiBufferTimeout(5 * time.Second); got.String() != "reply" || err != nil {
+			t.Errorf("%s: read %q, %v", cut, got, err)
+		}
+		if _, err := reply.ReadMultiBufferTimeout(5 * time.Second); err != io.ErrClosedPipe {
+			t.Errorf("%s: the reply ended with %v; want %v", cut, err, io.ErrClosedPipe)
+		}
+		worker.Close()
+		upReader.Interrupt()
 	}
 }

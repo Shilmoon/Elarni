@@ -90,9 +90,8 @@ func (h *MultiHunkReaderWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		}
 	}
 
-	err := h.hc.Send(&MultiHunk{Data: hunks})
-	if err != nil {
-		return err
+	if err := h.hc.Send(&MultiHunk{Data: hunks}); err != nil {
+		return sendError(err)
 	}
 	return nil
 }

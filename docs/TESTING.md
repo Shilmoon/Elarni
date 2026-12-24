@@ -63,6 +63,7 @@ These use loopback fixtures and never change routes, DNS or adapters.
 | Kotlin logic under `android/` (needs the Android SDK and native build) | `android/gradlew -p android :app:testDebugUnitTest` (the tests ask the real `elarni-domain` library: `python3 scripts/build-android-native` builds it for this machine too, `--host` only that) |
 | Tooling in `scripts/` | `python -m unittest discover -s scripts -p '*_test.py'` |
 | Windows local proxy | `python scripts/check-windows` |
+| `windows/runner` | after a release build, `python scripts/check-windows-console`: a closed console, Ctrl+Break and a logoff end the app normally |
 | Everything CI runs on this OS | `python scripts/check-changed --all` |
 | Any check on a Mac, over SSH | `python scripts/check-mac --host user@mac [-- <command>]` |
 

@@ -22,11 +22,11 @@ import (
 	"github.com/xtls/xray-core/common/retry"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -236,12 +236,14 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	default:
 		mbuf, _ = link.Reader.ReadMultiBuffer()
 	}
-	len := mbuf.Len()
+	// Elarni: no more than goes out in one write. The rest follows once the reply is read, too: a server that
+	// refuses the upload answers before it has all of this.
+	len := min(mbuf.Len(), buf.Size)
 	firstPayload := bytespool.Alloc(len)
-	mbuf, _ = buf.SplitBytes(mbuf, firstPayload)
+	mbuf, _ = buf.SplitBytes(mbuf, firstPayload[:len])
 	firstPayload = firstPayload[:len]
 
-	buf.ReleaseMulti(mbuf)
+	defer func() { buf.ReleaseMulti(mbuf) }()
 	defer bytespool.Free(firstPayload)
 
 	header, err := fillRequestHeader(ctx, c.header)
@@ -289,14 +291,21 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 			newCancel()
 		}
 	}, p.Timeouts.ConnectionIdle)
+	exchange := proxy.NewExchange(ctx, timer, p.Timeouts, target)
 
+	rest := mbuf
+	mbuf = nil // requestFunc's now
 	requestFunc := func() error {
-		defer timer.SetTimeout(p.Timeouts.DownlinkOnly)
-		return buf.Copy(link.Reader, buf.NewWriter(conn), buf.UpdateActivity(timer))
+		writer := buf.NewWriter(conn)
+		if !rest.IsEmpty() {
+			if err := writer.WriteMultiBuffer(rest); err != nil {
+				return buf.WriteError(err)
+			}
+		}
+		return buf.Copy(link.Reader, writer, buf.UpdateActivity(timer))
 	}
 	responseFunc := func() error {
 		ob.CanSpliceCopy = 1
-		defer timer.SetTimeout(p.Timeouts.UplinkOnly)
 		return buf.Copy(buf.NewReader(conn), link.Writer, buf.UpdateActivity(timer))
 	}
 
@@ -304,8 +313,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		ctx = newCtx
 	}
 
-	responseDonePost := task.OnSuccess(responseFunc, task.Close(link.Writer))
-	if err := task.Run(ctx, requestFunc, responseDonePost); err != nil {
+	if err := exchange.Run(ctx, link.Writer, requestFunc, responseFunc); err != nil {
 		return errors.New("connection ends").Base(err)
 	}
 

@@ -107,6 +107,8 @@ type linuxChild struct {
 	command    *exec.Cmd     // nil for a service connection
 	connection *net.UnixConn // nil for a process
 	input      io.WriteCloser
+	writing    sync.Mutex // held for one whole command (write)
+	quit       bool       // under writing: a quit asked for the release, and no command may follow it
 	replies    chan linuxReply
 	done       chan struct{}
 	err        error       // published by closing done
@@ -123,6 +125,8 @@ var linuxBroker struct {
 	closed  bool
 	metrics *xray.RuntimeMetrics
 	path    *uint64 // the worker's path generation, once its running tunnel reported it
+	// Set with child: this process then ends with its input and not with SIGTERM (outliveStop), until platformStop.
+	giveBack func()
 }
 
 func linuxReadFrame(reader io.Reader, target any) error {
@@ -346,13 +350,23 @@ func (child *linuxChild) giveUp() bool {
 	child.gaveUp = !child.forwarding
 	return child.gaveUp
 }
+
+// write sends one whole command: a quit's stop between a start and its geodata would be read as geodata.
+func (child *linuxChild) write(command linuxCommand) error {
+	child.writing.Lock()
+	defer child.writing.Unlock()
+	if child.quit {
+		return errors.New("cancelled")
+	}
+	return linuxWriteCommand(child.input, command)
+}
 func (child *linuxChild) request(command linuxCommand, timeout time.Duration) (linuxReply, error) {
 	// One request at a time: the last one had its reply, or gave up and closed the input.
 	child.mu.Lock()
 	child.forwarding = false
 	child.mu.Unlock()
 	sent := make(chan error, 1)
-	go func() { sent <- linuxWriteCommand(child.input, command) }()
+	go func() { sent <- child.write(command) }()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	expired := timer.C
@@ -480,6 +494,9 @@ func startVPN(payload json.RawMessage) (any, error) {
 	} else if service != nil {
 		// Another start won the race: its supervisor serves this one too.
 		service.Close()
+	}
+	if linuxBroker.giveBack == nil {
+		linuxBroker.giveBack = outliveStop(func() { os.Exit(1) })
 	}
 	linuxBroker.metrics = nil
 	linuxBroker.path = nil
@@ -662,6 +679,12 @@ func stopVPN(payload json.RawMessage) (any, error) {
 	return map[string]any{}, err
 }
 
+// guardOwnerEnds reports whether a quit may still have a guard to clear: a supervisor that ends
+// owns it, and only root, as the root service, clears it without an approval.
+func guardOwnerEnds() bool {
+	return os.Geteuid() == 0 && linuxSupervisorRunning()
+}
+
 // clearVPNGuard backs Repair and the first connect after a helper crash, and asks
 // for consent only when a guard may remain (unless nonInteractive is requested,
 // as during app quit, which avoids popping a doomed polkit prompt under a quit deadline).
@@ -716,14 +739,33 @@ func platformTunnelUp() bool {
 	defer linuxBroker.Unlock()
 	return !linuxBroker.closed && linuxBroker.child != nil && linuxBroker.child.up.Load()
 }
+
+// platformRelease tells the supervisor, before its input ends, that the user wants no VPN: without it
+// the end keeps the kill switch, as a lost app's does. A start behind it would bring that back.
+func platformRelease() {
+	linuxBroker.Lock()
+	child := linuxBroker.child
+	linuxBroker.Unlock()
+	if child != nil {
+		child.writing.Lock()
+		defer child.writing.Unlock()
+		child.quit = true
+		_ = linuxWriteCommand(child.input, linuxCommand{Action: "stop", Release: true})
+	}
+}
+
 func platformStop() error {
 	linuxBroker.Lock()
 	child := linuxBroker.child
-	linuxBroker.child = nil
+	giveBack := linuxBroker.giveBack
+	linuxBroker.child, linuxBroker.giveBack = nil, nil
 	linuxBroker.closed = true
 	linuxBroker.metrics = nil
 	linuxBroker.path = nil
 	linuxBroker.Unlock()
+	if giveBack != nil {
+		giveBack()
+	}
 	relayFailover(nil)
 	relayPolicy(nil)
 	if child != nil {
@@ -779,7 +821,7 @@ func platformMain() (bool, int) {
 		current := func(users []int) bool { return err == nil && linuxServiceSystem.current(executable, users) }
 		output := os.Stdout
 		os.Stdout = os.Stderr
-		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+		ctx, cancel := linuxHelperContext()
 		defer cancel()
 		return true, linuxServiceBroker(ctx, os.Stdin, output, os.Args[2], trusted, current, linuxSupervisor)
 	}
@@ -806,7 +848,7 @@ func platformMain() (bool, int) {
 	}
 	output := os.Stdout
 	os.Stdout = os.Stderr
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	ctx, cancel := linuxHelperContext()
 	defer cancel()
 	if mode == "--linux-probe" {
 		return true, linuxProbeChild(ctx, os.Stdin, output)
@@ -823,11 +865,50 @@ func platformMain() (bool, int) {
 		}
 		owner = parsed
 	}
-	return true, linuxSupervisor(ctx, os.Stdin, output, owner)
+	// pkexec becomes the supervisor, so the core that ran it is this process's parent.
+	return true, linuxSupervisor(ctx, os.Stdin, output, owner, os.Getppid())
+}
+
+// linuxStopWait is how long SIGTERM leaves a tunnel's processes for the stop their owner sends. It is below the 30 s
+// elarni.service has to end, after which systemd kills what is left.
+var linuxStopWait = 20 * time.Second
+
+// outliveStop puts off the end that SIGTERM asks for. A service manager, a logout and a shutdown signal the daemon, its
+// core and their helpers at once, and the daemon's stop, which lifts the kill switch, must still find them: they end
+// with their input. late runs when none came within linuxStopWait. The returned function gives the signal back.
+func outliveStop(late func()) func() {
+	taken, over := make(chan os.Signal, 1), make(chan struct{})
+	signal.Notify(taken, syscall.SIGTERM)
+	go func() {
+		select {
+		case <-taken:
+		case <-over:
+			return
+		}
+		select {
+		case <-time.After(linuxStopWait):
+			late()
+		case <-over:
+		}
+	}()
+	return sync.OnceFunc(func() {
+		signal.Stop(taken)
+		close(over)
+	})
+}
+
+// linuxHelperContext ends when a stop of the system finds no owner that ends the helper (outliveStop). The terminal of
+// the daemon that started it does not end it.
+func linuxHelperContext() (context.Context, context.CancelFunc) {
+	outliveTerminal()
+	ctx, cancel := context.WithCancel(context.Background())
+	giveBack := outliveStop(cancel)
+	return ctx, func() { giveBack(); cancel() }
 }
 
 func linuxCommands(ctx context.Context, input io.Reader) (<-chan linuxCommand, <-chan struct{}) {
-	commands := make(chan linuxCommand)
+	// The end of the input shows also behind a command nobody took yet: a quit's stop during a start.
+	commands := make(chan linuxCommand, 1)
 	closed := make(chan struct{})
 	go func() {
 		defer close(closed)
@@ -867,10 +948,13 @@ type linuxTunnelHost struct {
 	cleanup func(linuxNetwork) error
 	forget  func(linuxNetwork)
 	worker  func(events func(linuxReply)) (*linuxChild, error)
+	// quitWait bounds the wait for the end of the input after a write that found no reader.
+	quitWait time.Duration
 }
 
-// linuxSupervisor serves one app session for uid, the account that started it.
-func linuxSupervisor(ctx context.Context, input io.Reader, output io.Writer, uid int) int {
+// linuxSupervisor serves one app session for uid, the account that started it, through core, the
+// app's process that did.
+func linuxSupervisor(ctx context.Context, input io.Reader, output io.Writer, uid, core int) int {
 	commands, closed := linuxCommands(ctx, input)
 	var stableMark atomic.Uint32
 	var writer sync.Mutex
@@ -884,7 +968,7 @@ func linuxSupervisor(ctx context.Context, input io.Reader, output io.Writer, uid
 		return 1
 	}
 	defer self.Close()
-	probeServer, err := startLinuxProbeServer(ctx, uid, executable, func() uint32 { return stableMark.Load() })
+	probeServer, err := startLinuxProbeServer(ctx, uid, linuxProbeAppOf(core), executable, func() uint32 { return stableMark.Load() })
 	if err != nil {
 		return 1
 	}
@@ -925,8 +1009,14 @@ func linuxSupervisor(ctx context.Context, input io.Reader, output io.Writer, uid
 		worker: func(events func(linuxReply)) (*linuxChild, error) {
 			return startLinuxChild(exec.Command(executable, "--linux-worker"), events)
 		},
+		quitWait: time.Second,
 	})
 }
+
+// outliveReader makes a write to an app, or to a supervisor, that is gone return an error. Go otherwise ends a
+// process whose write to file descriptor 1 or 2 finds no reader, by SIGPIPE and without its deferred cleanup: the
+// firewall stayed. The signal is taken, not ignored: the programs started from here would inherit that.
+func outliveReader() { signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE) }
 
 // linuxPauseWait bounds the worker's answer to a pause: a tick that is checking and putting back
 // its firewall takes at most two nft runs of 5 seconds.
@@ -936,7 +1026,29 @@ const linuxPauseWait = 10 * time.Second
 // to start or ends by itself is reported and this root process waits for the next
 // connect, which then needs no new consent. It exits on a stop it cannot clean up,
 // on a protocol violation and when its owner goes.
-func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, closed <-chan struct{}, send func(linuxReply) error, owner int, host linuxTunnelHost) (code int) {
+func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, inputEnd <-chan struct{}, write func(linuxReply) error, owner int, host linuxTunnelHost) (code int) {
+	outliveReader()
+	// The owner is gone at the end of its input or with the first write that fails: an event's too, and one while a
+	// start or a switch runs.
+	owned, gone := context.WithCancel(ctx)
+	defer gone()
+	go func() {
+		select {
+		case <-inputEnd:
+			gone()
+		case <-owned.Done():
+		}
+	}()
+	closed := owned.Done()
+	var unheard atomic.Bool
+	send := func(reply linuxReply) error {
+		err := write(reply)
+		if err != nil {
+			unheard.Store(true)
+			gone()
+		}
+		return err
+	}
 	var worker *linuxChild
 	var network linuxNetwork
 	var previous linuxNetwork
@@ -1024,6 +1136,29 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 		}
 	}
 	defer func() {
+		// A quit's stop can still be unread behind the closed input, which ended a start or a switch. A write that
+		// failed can also be ahead of the input's reader, which queues that stop before it shows the end.
+		unread := func(next linuxCommand) {
+			if next.Action == "stop" && next.Release && !next.Hold {
+				block = false
+			}
+		}
+		limit := time.After(host.quitWait)
+		for waiting := unheard.Load(); waiting; {
+			select {
+			case next := <-commands:
+				unread(next)
+			case <-inputEnd:
+				waiting = false
+			case <-limit:
+				waiting = false
+			}
+		}
+		select {
+		case next := <-commands:
+			unread(next)
+		default:
+		}
 		if ended() != nil {
 			code = 1
 		}
@@ -1355,6 +1490,7 @@ func reloadLinuxTunnel(running *linuxCommand, next linuxCommand) (*xray.PolicyGr
 }
 
 func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code int) {
+	outliveReader()
 	commands, closed := linuxCommands(ctx, input)
 	var command linuxCommand
 	select {
@@ -1435,6 +1571,8 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	}
 	xray.SetMemoryLimit(limit)
 	logCursor := xray.LastLogSeq()
+	// Before the core gives the tunnel its addresses.
+	hidesARP := network.hideAddresses()
 	started := make(chan error, 1)
 	go func() {
 		if len(reboundManifest) > 0 {
@@ -1491,6 +1629,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 		// Before the firewall goes in: those it keeps from the start.
 		network.older = &linuxOlder{connections: xray.OpenedOutside(tunnelPrefixes())}
 	}
+	network.noZone = new(bool)
 	if err := network.install(command.Request.RoutePolicy, dns); err != nil {
 		return 1
 	}
@@ -1551,6 +1690,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	// A reload keeps the route policy (sameSession), so the firewall it put back is the same.
 	firewall := firewallKeeper{check: network.firewallCheck(command.Request.RoutePolicy),
 		restore: func() error { return network.restoreFirewall(command.Request.RoutePolicy, dns) },
+		whole:   network.hidingKeeper(hidesARP),
 		changes: watchFirewallChanges()}
 	if network.KeepOlder {
 		// A connection opened while the table was missing got no tag, and looks older than the

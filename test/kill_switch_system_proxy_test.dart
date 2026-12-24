@@ -333,6 +333,8 @@ void main() {
           },
         ),
       );
+      // dispose waits for the proxy's restore only as long as for a helper; the restore still reads its backup.
+      addTearDown(proxy.releaseSystemProxy);
       addTearDown(proxy.dispose);
       proxy.control.setImportListener(events.add);
       await proxy.request('state');

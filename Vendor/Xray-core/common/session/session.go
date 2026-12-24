@@ -46,6 +46,9 @@ type Inbound struct {
 	// OriginTag is the tag of the inbound the connection first came in by, set when a loopback
 	// outbound re-enters routing (Elarni).
 	OriginTag string
+	// Owner is the program that owns the source's socket, where the TUN asked for it as the
+	// flow arrived; nil elsewhere, and routing then asks itself (Elarni).
+	Owner *net.SocketOwner
 	// Name of the inbound proxy that handles the connection.
 	Name string
 	// User is the user that authenticates for the inbound. May be nil if the protocol allows anonymous traffic.

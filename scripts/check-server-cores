@@ -11,6 +11,7 @@ authenticated download steps from unprivileged execution steps in CI).
 """
 import argparse
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -20,6 +21,8 @@ import re
 import subprocess
 import sys
 import tarfile
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -68,10 +71,22 @@ class _StripAuthOnCrossOriginRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_StripAuthOnCrossOriginRedirect())
 
 
+# Seconds before each further try of a download that the server or the network, not the request, failed.
+RETRY_WAITS = (2, 10, 30)
+
+
 def fetch(url, headers=None):
-    request = urllib.request.Request(url, headers={'User-Agent': 'elarni-check-server-cores', **(headers or {})})
-    with _OPENER.open(request, timeout=300) as response:
-        return response.read()
+    for wait in (*RETRY_WAITS, None):
+        # A new one for each try: a proxy changes the request it gets, and the second use would go out as plain HTTP.
+        request = urllib.request.Request(url, headers={'User-Agent': 'elarni-check-server-cores', **(headers or {})})
+        try:
+            with _OPENER.open(request, timeout=300) as response:
+                return response.read()
+        except (OSError, http.client.HTTPException) as error:
+            if wait is None or isinstance(error, urllib.error.HTTPError) and error.code < 500 and error.code != 429:
+                raise
+            print(f'{urllib.parse.urlsplit(url).netloc}: {error}; trying again in {wait} s', file=sys.stderr)
+            time.sleep(wait)
 
 
 def verified(data, digest, what):

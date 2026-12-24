@@ -21,7 +21,6 @@ import (
 	"github.com/xtls/xray-core/common/retry"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
@@ -331,6 +330,11 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		}
 	}
 
+	// Elarni: Go takes an empty name for this machine and gives it no IP, which the packet writer would read.
+	if destination.Address.Family().IsDomain() && destination.Address.Domain() == "" {
+		return errors.New("target has an empty name")
+	}
+
 	input := link.Reader
 	output := link.Writer
 
@@ -475,9 +479,8 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		}
 	}, plcy.Timeouts.ConnectionIdle)
 
+	exchange := proxy.NewExchange(ctx, timer, plcy.Timeouts, ob.Target) // Elarni: not where a redirect sends it
 	requestDone := func() error {
-		defer timer.SetTimeout(plcy.Timeouts.DownlinkOnly)
-
 		var writer buf.Writer
 		if destination.Network == net.Network_TCP {
 			if h.config.Fragment != nil {
@@ -514,7 +517,6 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	// Elarni: read before ctx may become newCtx, which does not carry the values of Process's.
 	flow := routing_session.FlowRouteFromContext(ctx)
 	responseDone := func() error {
-		defer timer.SetTimeout(plcy.Timeouts.UplinkOnly)
 		if destination.Network == net.Network_TCP && useSplice.Load() && proxy.IsRAWTransportWithoutSecurity(conn) { // it would be tls conn in special use case of MITM, we need to let link handle traffic
 			var writeConn net.Conn
 			var inTimer *signal.ActivityTimer
@@ -547,7 +549,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		ctx = newCtx
 	}
 
-	if err := task.Run(ctx, requestDone, task.OnSuccess(responseDone, task.Close(output))); err != nil {
+	if err := exchange.Run(ctx, output, requestDone, responseDone); err != nil {
 		return errors.New("connection ends").Base(err)
 	}
 

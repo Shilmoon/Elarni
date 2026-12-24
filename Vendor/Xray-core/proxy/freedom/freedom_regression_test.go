@@ -18,6 +18,7 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -148,6 +149,43 @@ func TestFreedomProxyProtocolRejectsNilInboundWithoutPanic(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "PROXY protocol") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// Go resolves an empty name to an address without an IP, which the packet writer kept for that name and
+// then read: a DNS server with the address "" ended the core at the first lookup.
+func TestFreedomRefusesAnEmptyNameWithoutPanic(t *testing.T) {
+	for _, target := range []net.Destination{
+		net.UDPDestination(net.DomainAddress(""), 53),
+		net.TCPDestination(net.DomainAddress(""), 53),
+	} {
+		t.Run(target.Network.SystemString(), func(t *testing.T) {
+			ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: target}})
+			inR, inW := pipe.New()
+			packet := buf.FromBytes([]byte("query"))
+			if target.Network == net.Network_UDP {
+				packet.UDP = &target
+			}
+			_ = inW.WriteMultiBuffer(buf.MultiBuffer{packet})
+			_ = inW.Close()
+			outR, outW := pipe.New()
+			defer outR.Interrupt()
+			dialer := &stubDialer{connFn: func() (stat.Connection, error) {
+				socket, err := gonet.ListenPacket("udp", "127.0.0.1:0")
+				if err != nil {
+					return nil, err
+				}
+				dest, err := gonet.ResolveUDPAddr("udp", target.NetAddr())
+				return &net.PacketConnWrapper{PacketConn: socket, Dest: dest}, err
+			}}
+			h := &Handler{config: &Config{}, policyManager: policy.DefaultManager{}}
+			if err := h.Process(ctx, &transport.Link{Reader: inR, Writer: outW}, dialer); err == nil {
+				t.Fatal("a target without a name was accepted")
+			}
+			if dialer.dialed.Load() != 0 {
+				t.Fatal("a target without a name was dialed")
+			}
+		})
 	}
 }
 

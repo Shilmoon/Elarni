@@ -2185,9 +2185,10 @@ final class TunnelMethodChannel {
       }
     }
     subscriptions = store
-    // Other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457).
+    // Other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457), nor those of an
+    // install whose saved choice was refused.
     // Without a keychain the install keeps unauthenticated listeners rather than failing to open.
-    if settingsStore.isFresh, settingsStore.current.inboundCredentialRef == nil {
+    if settingsStore.loginUndecided, settingsStore.current.inboundCredentialRef == nil {
       let token = { (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined() }
       if let reference = try? store.storeInboundCredentials(username: token(), password: token()) {
         var settings = settingsStore.current

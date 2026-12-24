@@ -128,21 +128,34 @@ func TestFindProcessAttributesForeignTCPAndUDP(t *testing.T) {
 }
 
 // tcpAndUDPOnOnePort listens on one port number for both: the child dials both
-// at the listener's address. Another process may hold the UDP port of a free TCP
-// one (seen on macOS CI), so it takes the next free TCP port then.
+// at the listener's address. The system picks a port for one protocol without a
+// look at the other: another process may hold it there (seen on macOS CI), and
+// Windows, which hands ports out one after the other, reserves them for UDP in
+// blocks of 100. So the two take turns to pick the port.
 func tcpAndUDPOnOnePort(t *testing.T, ip string) (net.Listener, net.PacketConn) {
 	t.Helper()
+	free := net.JoinHostPort(ip, "0")
 	var err error
-	for range 20 {
+	for try := range 20 {
 		var listener net.Listener
-		if listener, err = net.Listen("tcp", net.JoinHostPort(ip, "0")); err != nil {
-			t.Fatal(err)
-		}
 		var udp net.PacketConn
-		if udp, err = net.ListenPacket("udp", listener.Addr().String()); err == nil {
-			return listener, udp
+		if try%2 == 0 {
+			if listener, err = net.Listen("tcp", free); err != nil {
+				t.Fatal(err)
+			}
+			if udp, err = net.ListenPacket("udp", listener.Addr().String()); err == nil {
+				return listener, udp
+			}
+			listener.Close()
+		} else {
+			if udp, err = net.ListenPacket("udp", free); err != nil {
+				t.Fatal(err)
+			}
+			if listener, err = net.Listen("tcp", udp.LocalAddr().String()); err == nil {
+				return listener, udp
+			}
+			udp.Close()
 		}
-		listener.Close() // address in use: try another port
 	}
 	t.Fatalf("no port number free for both TCP and UDP: %v", err)
 	return nil, nil

@@ -15,7 +15,7 @@ use crate::geodata::{
     geodata_list, in_network, index_geodata, sha256_hex,
 };
 use crate::routing_explain::{GeoFiles, ProfileLists};
-use crate::test_support::{assert_golden, ffi, fixture_text};
+use crate::test_support::{WorkClock, assert_golden, ffi, fixture_text};
 
 // Protobuf wire format, as geofiles write it.
 pub(crate) fn varint(mut value: u64) -> Vec<u8> {
@@ -177,6 +177,32 @@ impl Drop for TempDir {
     }
 }
 
+/// Entries that each have their own attributes cost about as much to read as entries that share
+/// them. On the processor time of one thread, so a busy machine slows both.
+#[test]
+fn entries_with_many_attribute_sets_are_grouped_in_one_pass() {
+    let read = |sets: usize| {
+        let entries: Vec<Vec<u8>> = (0..20_000)
+            .map(|index| {
+                domain(
+                    SiteMatch::Domain,
+                    "a.example",
+                    &[&format!("set{}", index % sets)],
+                )
+            })
+            .collect();
+        let file = file(&[site("x", &entries)]);
+        let started = WorkClock::start();
+        assert_eq!(
+            index_geodata(&file, ListKind::Sites).unwrap()[0].1.count,
+            20_000
+        );
+        started.elapsed()
+    };
+    let (shared, own) = (read(1), read(20_000));
+    assert!(own < shared * 15, "{own:?} against {shared:?}");
+}
+
 #[test]
 fn the_index_names_each_list_once_with_its_size_and_short_names() {
     let lists = index_geodata(&sites_file(), ListKind::Sites).unwrap();
@@ -302,6 +328,31 @@ fn a_list_rule_with_attributes_counts_and_shows_only_its_entries() {
     assert_eq!(info("geosite:google").count, 4);
     // The Dart counts map reads each rule's size the same way.
     assert_eq!(info("geosite:google@none").count, 0);
+}
+
+/// Two requests that read a new file at once leave one of them with lists of a file no longer kept,
+/// as other files do here.
+#[test]
+fn a_request_reads_each_list_once() {
+    let directory = TempDir::new("read-once");
+    let list = file(&[ip("a", &[cidr("192.0.2.0", 24)], false)]);
+    let files = GeodataFiles::new();
+    let networks = directory.write("geoip.dat", &list);
+    let lists = ProfileLists::open(
+        &files,
+        &GeoFiles {
+            sites: None,
+            networks: Some(networks.clone()),
+        },
+    );
+    for other in 0..4 {
+        let other = directory.write(&format!("{other}.dat"), &list);
+        assert!(files.index(&other, ListKind::Networks).is_some());
+    }
+    assert!(!files.cached_files().contains(&networks));
+    let read = |code| lists.lookup(ListKind::Networks, code).unwrap();
+    assert!(Arc::ptr_eq(&read("a"), &read("A")));
+    assert!(Arc::ptr_eq(&read("none"), &read("other")));
 }
 
 #[test]

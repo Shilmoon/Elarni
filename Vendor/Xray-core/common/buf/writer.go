@@ -253,7 +253,7 @@ func (w *BufferedWriter) SetBuffered(f bool) error {
 
 	w.buffered = f
 	if !f {
-		return w.flushInternal()
+		return WriteError(w.flushInternal()) // Elarni
 	}
 	return nil
 }

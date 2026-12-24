@@ -939,7 +939,7 @@
     <string name="reset_elarni">Сбросить Elarni</string>
     <string name="retry">Повторить</string>
     <string name="reset_elarni_2">Сбросить Elarni?</string>
-    <string name="this_deletes_every_subscription_server_and">Все подписки, серверы и настройки на этом устройстве будут удалены. Отменить это нельзя.</string>
+    <string name="reset_elarni_body">Сохранённые данные Elarni на этом устройстве не удаётся прочитать. Сброс сохранит нечитаемый файл и начнёт с пустого списка: подписки, серверы и настройки придётся восстановить из копии или добавить заново. Провайдеры, которые считают устройства, могут увидеть это устройство как новое.</string>
     <string name="a_chosen_server_has_no_share">У выбранного сервера нет ссылки, которая сохраняет все его настройки. Поделитесь им с его страницы.</string>
     <string name="russian_sites_direct">Российские сайты напрямую</string>
     <string name="russian_sites_preset_help">.ru, .рф, .su и другие домены этих сервисов</string>

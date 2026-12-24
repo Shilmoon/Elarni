@@ -22,6 +22,13 @@ func (w *MutexWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return w.Writer.WriteMultiBuffer(mb)
 }
 
+// Interrupt and Close pass the end of the carrier on to the writer below (Elarni), which the embedded
+// interface hides. They take no lock: a write that waits for room holds it, and this is what ends it.
+func (w *MutexWriter) Interrupt() { common.Interrupt(w.Writer) }
+
+// Close implements common.Closable.
+func (w *MutexWriter) Close() error { return common.Close(w.Writer) }
+
 type Writer struct {
 	dest         net.Destination
 	writer       buf.Writer
@@ -102,6 +109,11 @@ func writeMetaWithFrame(writer buf.Writer, meta FrameMetadata, data buf.MultiBuf
 func (w *Writer) writeData(mb buf.MultiBuffer) error {
 	meta := w.getNextFrameMeta()
 	meta.Option.Set(OptionData)
+	// Elarni: the server sends the datagram of a New frame to the frame's target. It is not always the one the
+	// flow was opened for, which is dropped when it is too large.
+	if meta.SessionStatus == SessionStatusNew && w.transferType == protocol.TransferTypePacket && mb[0].UDP != nil {
+		meta.Target.Address, meta.Target.Port = mb[0].UDP.Address, mb[0].UDP.Port
+	}
 
 	return writeMetaWithFrame(w.writer, meta, mb)
 }

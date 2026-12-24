@@ -6,6 +6,8 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/common/xudp"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/routing"
@@ -83,6 +85,7 @@ func (f *SocketFlows) Open(ctx context.Context, source net.Destination,
 		if flow.route != nil {
 			flowCtx = routing_session.ContextWithFlowRoute(flowCtx, flow.route)
 		}
+		flowCtx = session.ContextWithUDPFlow(flowCtx, &flow.id.UDPFlow)
 		serve(flowCtx, destination, &transport.Link{
 			// the dispatcher's sniffing reads with a timeout
 			Reader: &buf.TimeoutWrapperReader{Reader: buf.NewReader(conn)},
@@ -94,6 +97,7 @@ func (f *SocketFlows) Open(ctx context.Context, source net.Destination,
 		return nil // a reply the app's side fails to take never ends a flow
 	}
 	udp := newUdpConnectionHandler(handle, write)
+	udp.numbers = new(xudp.FlowNumbers)
 	udp.checkPeers = true
 	udp.fake = func(address net.Address) bool { return fakeDNSAddress(f.fakeDNS.Load(), address) }
 	udp.real = func(ctx context.Context, fake net.Address) (net.Address, error) {
@@ -110,6 +114,12 @@ func (f *SocketFlows) Open(ctx context.Context, source net.Destination,
 	} else if rules, ok := f.rules().(flowRules); ok {
 		udp.moves = rules.Moves
 		udp.inUse = func() (context.Context, uint64) { return rules.InUse(f.ctx) }
+	}
+	if rules, ok := f.rules().(quicRules); ok {
+		// ctx has the socket's address and what its inbound sniffs, as serve gives them to each flow
+		udp.noteQUIC = func(_, dst net.Destination, packets buf.MultiBuffer) bool {
+			return rules.NoteQUICPeer(ctx, dst, packets)
+		}
 	}
 	return &SocketFlow{udp: udp, source: source, stop: context.AfterFunc(ctx, udp.Close)}
 }

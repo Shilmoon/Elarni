@@ -8,6 +8,7 @@ import platform
 from pathlib import Path
 import re
 import shlex
+import shutil
 import signal
 import socket
 import socketserver
@@ -37,6 +38,8 @@ parser.add_argument('--sleep-minutes', type=float, default=0.25,
 parser.add_argument('--shard', help=argparse.SUPPRESS)  # INDEX/COUNT, set by the parent run for instances of one AVD
 # Seconds an emulator start may take to boot, between checks, and before a restart; tests shorten them.
 parser.add_argument('--startup-waits', default='300,2,5', help=argparse.SUPPRESS)
+# Free space each emulator needs on a Windows host's drive: what a run writes to its disks reached 1.7 GB there.
+parser.add_argument('--emulator-disk-gb', type=float, default=2, help=argparse.SUPPRESS)
 args = parser.parse_args()
 if not args.serial and not args.avd:
     parser.error('name an emulator with --serial or boot one with --avd')
@@ -60,6 +63,12 @@ if sys.platform == 'darwin' and not env.get('JAVA_HOME'):
 # that host's Android SDK as WSL sees it; the wrappers run its adb.exe and emulator.exe.
 windows_host = bool(env.get('ELARNI_ANDROID_WINDOWS_SDK'))
 tools = ROOT / 'scripts/android-windows-host' if windows_host else None
+if windows_host and args.avd:
+    # On a drive that fills up they break halfway: adb loses them, or the app finds its files corrupt.
+    free, needed = shutil.disk_usage(env['ELARNI_ANDROID_WINDOWS_SDK']).free / 1e9, args.emulator_disk_gb * len(args.avd)
+    if free < needed:
+        raise SystemExit(f"The Windows host's drive has {free:.1f} GB free, and {len(args.avd)} emulators need {needed:.0f} GB. "
+                         'Free some space there, or run fewer emulators.')
 adb = tools / 'adb' if tools else sdk / 'platform-tools/adb'
 emulator = tools / 'emulator' if tools else sdk / 'emulator/emulator'
 
@@ -84,7 +93,7 @@ def fixture_mtu():
 RUNNER = 'com.elarni.debug.test/androidx.test.runner.AndroidJUnitRunner'
 # Tests per class (the catalog's without its large-geofile test, with the one that runs apart before the restart tests);
 # shards of one AVD must add up to them.
-EXPECTED = {'com.elarni.AndroidE2E': 84, 'com.elarni.AndroidUIE2E': 69, 'com.elarni.AndroidVpnE2E': 35}
+EXPECTED = {'com.elarni.AndroidE2E': 87, 'com.elarni.AndroidUIE2E': 69, 'com.elarni.AndroidVpnE2E': 37}
 out = ROOT / '.build/android-development'
 native_env = env.copy()
 host = 'darwin-x86_64' if sys.platform == 'darwin' else 'linux-x86_64'

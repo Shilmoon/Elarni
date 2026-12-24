@@ -32,7 +32,7 @@ func TestHelperUninstallStopsRunningCopiesThenRemovesTheRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// CI temp paths may use 8.3 names; Windows reports a process image by its long one.
+	// CI temp paths may use 8.3 names; the helper compares long ones.
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -106,12 +106,12 @@ func TestUninstallStopsTheAppInTheInstallFolder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// CI temp paths may use 8.3 names; Windows reports a process image by its long one.
+	// CI temp paths may use 8.3 names; the helper compares long ones.
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	install := filepath.Join(base, "Elarni")
+	install := filepath.Join(base, "Elarni Install Folder")
 	start := func(directory, name string) windows.Handle {
 		if err := os.MkdirAll(directory, 0o755); err != nil {
 			t.Fatal(err)
@@ -144,7 +144,9 @@ func TestUninstallStopsTheAppInTheInstallFolder(t *testing.T) {
 		state, err := windows.WaitForSingleObject(process, 0)
 		return err == nil && state == uint32(windows.WAIT_TIMEOUT)
 	}
-	app, core, cli := start(install, "elarni.exe"), start(install, "Elarni-Core.exe"), start(install, "elarni-cli.exe")
+	app, core := start(install, "elarni.exe"), start(install, "Elarni-Core.exe")
+	// Windows reports a program under the path that started it, here the folder's short one.
+	cli := start(shortPath(t, install), "elarni-cli.exe")
 	other, nested := start(install, "other.exe"), start(filepath.Join(install, "tools"), "elarni.exe")
 	stopApp(install)
 	if running(app) || running(core) || running(cli) {
@@ -354,13 +356,7 @@ func TestOpenRunningWindowsImageWorksFromShortPath(t *testing.T) {
 	if _, err := copyHelperFile(self, exePath); err != nil {
 		t.Fatal(err)
 	}
-	launchPath := exePath
-	if utf16Path, err := windows.UTF16PtrFromString(exePath); err == nil {
-		buf := make([]uint16, 32768)
-		if n, err := windows.GetShortPathName(utf16Path, &buf[0], uint32(len(buf))); err == nil && n > 0 && int(n) < len(buf) {
-			launchPath = windows.UTF16ToString(buf[:n])
-		}
-	}
+	launchPath := shortPath(t, exePath)
 	cmd := exec.Command(launchPath, "-test.run=^TestOpenRunningWindowsImageWorksFromShortPath$")
 	cmd.Env = append(os.Environ(), "ELARNI_SHORT_PATH_CHILD=1")
 	out, err := cmd.CombinedOutput()
@@ -370,4 +366,19 @@ func TestOpenRunningWindowsImageWorksFromShortPath(t *testing.T) {
 	if got := strings.TrimSpace(string(out)); got != expectedDigest {
 		t.Fatalf("short-path digest %q != expected %q", got, expectedDigest)
 	}
+}
+
+// shortPath returns a path by its short 8.3 names, or as it is on a volume that makes none.
+func shortPath(t *testing.T, path string) string {
+	t.Helper()
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buffer := make([]uint16, 32768)
+	n, err := windows.GetShortPathName(name, &buffer[0], uint32(len(buffer)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return windows.UTF16ToString(buffer[:n])
 }

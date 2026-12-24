@@ -2,13 +2,18 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
+import 'package:elarni/elarni_app.dart';
+import 'package:elarni/headless.dart';
 import 'package:elarni/system_proxy.dart';
 import 'package:elarni/tunnel_channel.dart';
+import 'package:elarni/wifi_network.dart';
 
+import 'elarni_app_test.dart' show openNetworkRoutes, reveal;
 import 'support/live_domain.dart';
 import 'support/subscription_domain.dart';
 
@@ -143,6 +148,8 @@ final class _ReserveGroup {
   CatalogMap? tracePayload;
   Future<void>? reloadReply;
   bool perApp = false, third = false;
+  // The joined Wi-Fi network, read often (null: not read).
+  Future<WiFiReading> Function()? wifi;
   // B's XDNS resolvers, as profileEndpoints names them (none: B is ordinary).
   List<String> resolvers = const [];
   // The members compileTunnel took (null: both), and the core's first status,
@@ -166,6 +173,7 @@ final class _ReserveGroup {
   final reserved = <CatalogMap>[], released = <CatalogMap>[];
   // What the answer to a permit waits for, and each request's flush.
   Future<void>? permitReply;
+  bool stopFails = false;
   Future<void>? Function()? flushing;
   Duration exitGrace = const Duration(milliseconds: 50);
   // The server each switch was prepared for, and what each validation waits
@@ -319,6 +327,8 @@ final class _ReserveGroup {
       automationProbeSeconds: 1,
       automationRetrySeconds: 1,
       clock: () => now,
+      wifiNetwork: wifi,
+      wifiInterval: wifi == null ? null : const Duration(milliseconds: 20),
       livenessTargets: const [
         {'id': 't1', 'url': 'http://127.0.0.1:9/204', 'expectedStatus': 204},
       ],
@@ -495,6 +505,7 @@ final class _ReserveGroup {
                 stops.add(payload);
                 await socks?.close();
                 socks = null;
+                if (stopFails) return jsonEncode({'success': false, 'error': 'vpn_failed'});
               case 'ping':
                 if (payload['trace'] == true) tracePayload = payload;
                 return await ping?.call() ?? ok({'delay': 5});
@@ -2187,6 +2198,45 @@ void main() {
     expect(catalogMap(group.started.last['failover'])['missing'], ['proxy']);
   });
 
+  test('a change waits while the core takes back a server', () async {
+    final reply = Completer<void>();
+    final group = _ReserveGroup()..reloadReply = reply.future;
+    await group.open();
+    await group.proxy.request('connect');
+    group.lookup = () async => ['192.0.2.10'];
+    group.ask(1, 'token-1');
+    await group.until(() => group.reloads.isNotEmpty);
+    final favorite = group.proxy.request('setNodeFavorite', {
+      'nodeId': 'node-b',
+      'favorite': true,
+    });
+    await pumpEventQueue();
+    reply.complete();
+    await favorite;
+    expect(jsonEncode(group.committed['subscriptions']), contains('"favorite":true'));
+  });
+
+  test('a pick waits for the connect that joining a Wi-Fi network started', () async {
+    final group = _ReserveGroup(reserve: false)
+      ..lookup = (() async => ['192.0.2.10'])
+      ..wifi = () async => (name: 'Cafe', denied: false);
+    await group.open();
+    (group.committed['settings']! as Map)['connectOnUntrustedWiFi'] = true;
+    final entered = Completer<void>(), saved = Completer<void>();
+    group.saving = () {
+      if (!entered.isCompleted) entered.complete();
+      return saved.future;
+    };
+    await group.proxy.request('state');
+    await entered.future;
+    final picked = group.proxy.request('selectNode', {'id': 'node-b'});
+    await pumpEventQueue();
+    saved.complete();
+    expect((await picked)['state'], 'connected');
+    expect(group.committed['selectedNodeId'], 'node-b');
+    expect(group.started, hasLength(1));
+  });
+
   test('an old queued restore cannot cross a network change', () async {
     final group = _ReserveGroup();
     await group.open();
@@ -3148,6 +3198,61 @@ void main() {
     expect((await group.proxy.request('state'))['state'], 'disconnected');
   }, timeout: const Timeout(Duration(seconds: 15)));
 
+  // The helper keeps the kill switch of the tunnel it stops, which the saved
+  // settings do not have yet: no name can be looked up on the way back.
+  test('a kill switch whose save failed does not stop the old tunnel from starting again', () async {
+    final group = _ReserveGroup(reserve: false);
+    bool blocks(CatalogMap run) =>
+        catalogMap(run['routePolicy'])['blockWithoutVPN'] == true;
+    group.lookup = () async =>
+        group.started.isNotEmpty &&
+            blocks(group.started.last) &&
+            group.stops.last['hold'] == true
+        ? throw const SocketException('blocked')
+        : ['192.0.2.1'];
+    await group.open();
+    await group.proxy.request('connect');
+    group.saving = () async {
+      if (group.started.length != 2) return;
+      group.saving = null;
+      throw desktopError('storage_unavailable');
+    };
+    final settings = await group.proxy.control.tunnelSettings();
+    await expectLater(
+      group.proxy.control.updateTunnelSettings(
+        settings.copyWith(blockWithoutVPN: true),
+      ),
+      throwsA(
+        isA<PlatformException>().having(
+          (error) => error.code,
+          'code',
+          'storage_unavailable',
+        ),
+      ),
+    );
+    expect(group.started.map(blocks), [false, true, false]);
+    // A server without an address cannot be connected to.
+    expect(group.prepared.last['unavailable'], isEmpty);
+    expect((await group.proxy.request('state'))['state'], 'connected');
+  });
+
+  // The helper lifted its kill switch, but its answer was lost: the next connect
+  // finds none left and looks the server's name up again.
+  test('a sleep whose stop got no answer does not keep the server\'s old address', () async {
+    final group = _ReserveGroup(block: true, reserve: false);
+    var address = '192.0.2.1';
+    group.lookup = () async => [address];
+    await group.open();
+    (group.committed['settings'] as Map)['disconnectOnSleep'] = true;
+    await group.proxy.request('connect');
+    group.stopFails = true;
+    await group.proxy.handleSleep(true);
+    group.stopFails = false;
+    address = '192.0.2.2';
+    await group.proxy.request('connect');
+    expect(jsonEncode(group.prepared.last), contains(address));
+  }, skip: !Platform.isWindows && !Platform.isLinux);
+
   // Kill switch off, the tunnel's helper starts the other server's core over
   // the device it holds (switchVPN), so no app traffic leaves past the tunnel
   // (plan 4b). Both servers compile to the same config here: the change of
@@ -3477,21 +3582,301 @@ void main() {
     });
 
     test('a newer pick cancels the next server while it is checked', () async {
-      final group = await connected(third: true, setup: failover(() => true));
-      await group.until(() => group.switchedTo.isNotEmpty, tries: 1500);
       final entered = Completer<void>(), held = Completer<void>();
-      group.validating = () {
-        if (!entered.isCompleted) entered.complete();
-        return held.future;
-      };
+      final group = await connected(
+        third: true,
+        setup: (group) => failover(() => true)(group).validating = () async {
+          if (group.compiledFor != 'node-c') return;
+          if (!entered.isCompleted) entered.complete();
+          await held.future;
+        },
+      );
       await entered.future;
       final newer = pick(group, 'node-b');
       await Future<void>.delayed(const Duration(milliseconds: 100));
-      group.validating = null;
       held.complete();
       await newer;
       expect(group.switchedTo.first, 'node-b');
       expect(group.switchedTo, isNot(contains('node-c')));
+    });
+
+    // Recovery saves its state as soon as the way back is done.
+    test('a pick while a failed recovery goes back to the old server follows it', () async {
+      final entered = Completer<void>(), held = Completer<void>();
+      final group = await connected(
+        third: true,
+        setup: (group) => failover(() => true)(group).validating = () async {
+          if (group.switchedTo.length != 2) return;
+          if (!entered.isCompleted) entered.complete();
+          await held.future;
+        },
+      );
+      await entered.future;
+      final newer = pick(group, 'node-b');
+      held.complete();
+      await newer;
+      expect(group.switchedTo, ['node-b', 'node-c', 'node-a', 'node-b']);
+      expect(group.committed['selectedNodeId'], 'node-b');
+    });
+
+    group('while the app saves the server the core moved to', () {
+      late Completer<void> saved;
+      late _ReserveGroup group;
+      setUp(() async {
+        saved = Completer<void>();
+        group = await connected(third: true, setup: failover(() => false));
+        // Before the controller's dispose, which waits for the save.
+        addTearDown(() {
+          if (!saved.isCompleted) saved.complete();
+        });
+        final entered = Completer<void>();
+        group.saving = () async {
+          if (entered.isCompleted) return;
+          entered.complete();
+          await saved.future;
+        };
+        group.emit('failover', {
+          'seq': 2,
+          'active': 'elarni-failover-b',
+          'switches': 1,
+          'exhausted': false,
+          'members': [
+            {'tag': 'proxy', 'state': 'failed'},
+            {'tag': 'elarni-failover-b', 'state': 'active'},
+            {'tag': 'elarni-failover-c', 'state': 'available'},
+          ],
+        });
+        await entered.future;
+      });
+      Future<String> change(String method, CatalogMap arguments) => group.proxy
+          .request(method, arguments)
+          .then((_) => 'done', onError: (Object e) => (e as PlatformException).code);
+      Map<Object?, Map> servers() => {
+        for (final node
+            in ((group.committed['subscriptions']! as List).single as Map)['nodes']
+                as List)
+          (node as Map)['id']: node,
+      };
+
+      test('changes wait for it, in their order, and see what each left', () async {
+        final changes = [
+          change('setNodeFavorite', {'nodeId': 'node-a', 'favorite': true}),
+          change('renameNode', {'nodeId': 'node-b', 'name': 'Renamed'}),
+          change('deleteNode', {'nodeId': 'node-c'}),
+          change('selectNode', {'id': 'node-c'}),
+          change('renameNode', {'nodeId': 'node-c', 'name': 'Gone'}),
+          // Selected since: it was not when the change was asked for.
+          change('deleteNode', {'nodeId': 'node-b'}),
+          change('configureAutomation', {
+            ...catalogMap(group.committed['automation']! as Map),
+            'policy': 'fixed',
+          }),
+        ];
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        saved.complete();
+        expect(await Future.wait(changes), [
+          'done',
+          'done',
+          'done',
+          'invalid_profile',
+          'invalid_profile',
+          'invalid_profile',
+          'invalid_automation',
+        ]);
+        expect(group.committed['selectedNodeId'], 'node-b');
+        expect(servers().keys, ['node-a', 'node-b']);
+        expect(servers()['node-a']!['favorite'], isTrue);
+        expect(servers()['node-b']!['manualName'], 'Renamed');
+      });
+
+      Future<void> command(CatalogMap settings) => HeadlessControl(
+        group.proxy.request,
+      ).request({'command': 'settings', 'settings': settings});
+      TunnelSettings settings() =>
+          TunnelSettings.fromMap(catalogMap(group.committed['settings']! as Map));
+
+      test('two partial settings changes keep each other', () async {
+        final changes = [
+          command({'disconnectOnSleep': true, 'monitoringEnabled': true}),
+          command({'connectOnUntrustedWiFi': true}),
+          // Set back before it was saved: the later command counts.
+          command({'monitoringEnabled': false}),
+        ];
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        saved.complete();
+        await Future.wait(changes);
+        expect(settings().disconnectOnSleep, isTrue);
+        expect(settings().connectOnUntrustedWiFi, isTrue);
+        expect(settings().monitoringEnabled, isFalse);
+      });
+
+      // Settings and the log level on the Logs page.
+      test('the window\'s settings keep a change they wait behind', () async {
+        final window = group.proxy.control;
+        final shown = await window.tunnelSettings();
+        final changes = [
+          command({'disconnectOnSleep': true}),
+          window.updateTunnelSettings(
+            shown.copyWith(connectOnUntrustedWiFi: true),
+          ),
+          window.updateTunnelSettings(shown.copyWith(monitoringEnabled: true)),
+        ];
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        saved.complete();
+        await Future.wait(changes);
+        expect(settings().disconnectOnSleep, isTrue);
+        expect(settings().connectOnUntrustedWiFi, isTrue);
+        expect(settings().monitoringEnabled, isTrue);
+      });
+
+      test('a change follows it also when it fails', () async {
+        final favourite = change('setNodeFavorite', {
+          'nodeId': 'node-a',
+          'favorite': true,
+        });
+        saved.completeError(const FileSystemException('disk full'));
+        expect(await favourite, 'done');
+        expect(servers()['node-a']!['favorite'], isTrue);
+      });
+
+      for (final method in ['disconnect', 'repairTunnel'])
+        test('$method goes before a waiting pick, which is then only saved', () async {
+          final newer = change('selectNode', {'id': 'node-c'});
+          await Future<void>.delayed(Duration.zero);
+          final stop = change(method, {});
+          await group.until(() => group.stops.isNotEmpty);
+          expect(group.stops, hasLength(1));
+          saved.complete();
+          expect(await stop, 'done');
+          expect(await newer, 'done');
+          expect(group.committed['selectedNodeId'], 'node-c');
+          expect(group.committed['connectionIntent'], isFalse);
+          expect(await state(group), 'prepared');
+          expect(group.started, hasLength(1));
+          expect(group.switches, isEmpty);
+        });
+
+      test('changes are refused as busy while a quit asks, and wait again after it', () async {
+        final waiting = [
+          change('selectNode', {'id': 'node-c'}),
+          change('renameNode', {'nodeId': 'node-b', 'name': 'Renamed'}),
+          change(
+            'configureAutomation',
+            catalogMap(group.committed['automation']! as Map),
+          ),
+        ];
+        await Future<void>.delayed(Duration.zero);
+        group.proxy.quitAsks(true);
+        expect(await Future.wait(waiting), everyElement('busy'));
+        expect(
+          await change('renameNode', {'nodeId': 'node-b', 'name': 'Renamed'}),
+          'busy',
+        );
+        // The quit was refused.
+        group.proxy.quitAsks(false);
+        final after = change('renameNode', {'nodeId': 'node-b', 'name': 'Kept'});
+        await Future<void>.delayed(Duration.zero);
+        saved.complete();
+        expect(await after, 'done');
+        expect(servers()['node-b']!['manualName'], 'Kept');
+        expect(group.committed['selectedNodeId'], 'node-b');
+      }, timeout: const Timeout(Duration(seconds: 10)));
+
+      testWidgets('the window answers a quit at once while its save waits', (
+        tester,
+      ) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 1100));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final gate = QuitGate(onAsking: group.proxy.quitAsks);
+        await tester.pumpWidget(
+          ElarniApp(
+            // Without the pings the window starts, whose timers outlast it.
+            tunnelControl: NativeTunnelControl(
+              invoke: (method, arguments) async => method == 'pingNode'
+                  ? throw PlatformException(code: 'ping_failed')
+                  : await group.proxy.request(method, arguments ?? {}),
+              macOS: false,
+            ),
+            windows: true,
+            quitGate: gate,
+          ),
+        );
+        // The controller works in real time, the window in the test's.
+        Future<bool> until(bool Function() done, {int tries = 100}) async {
+          for (var i = 0; i < tries && !done(); i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 10)),
+            );
+            await tester.pump(const Duration(milliseconds: 10));
+          }
+          return done();
+        }
+
+        final before = settings().includeAllNetworks;
+        await until(() => false);
+        await openNetworkRoutes(tester);
+        await reveal(tester, find.text('Include all networks'));
+        await tester.tap(find.text('Include all networks'));
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('per-app-save')));
+        // The save now waits for the work.
+        await until(() => false, tries: 20);
+
+        bool? answer;
+        try {
+          unawaited(gate.allows().then((value) => answer = value));
+          expect(await until(() => answer != null), isTrue);
+          // Refused, as a save refused before the quit asks.
+          expect(answer, isFalse);
+          expect(find.textContaining('Another operation'), findsOneWidget);
+
+          // The next quit asks about the switch; its Save does not wait either.
+          answer = null;
+          unawaited(gate.allows().then((value) => answer = value));
+          expect(
+            await until(() => find.text('Save changes?').evaluate().isNotEmpty),
+            isTrue,
+          );
+          // An installing update asks meanwhile, and the user stays there.
+          bool? update;
+          unawaited(gate.allows().then((value) => update = value));
+          expect(
+            await until(
+              () => find.text('Save changes?').evaluate().length == 2,
+            ),
+            isTrue,
+          );
+          await tester.tap(find.byKey(const Key('per-app-leave-stay')).last);
+          expect(await until(() => update != null), isTrue);
+          expect(update, isFalse);
+          await until(
+            () => find.text('Save changes?').evaluate().length == 1,
+          );
+          await tester.tap(find.byKey(const Key('per-app-leave-save')));
+          expect(await until(() => answer != null), isTrue);
+          expect(answer, isFalse);
+          expect(saved.isCompleted, isFalse);
+          expect(settings().includeAllNetworks, before);
+        } finally {
+          // A save that still waits ends only while the window is pumped.
+          saved.complete();
+          await until(() => answer != null);
+          await tester.pumpWidget(const SizedBox());
+        }
+      });
+
+      test('a quit ends the wait of a pick', () async {
+        String? ended;
+        unawaited(
+          change('selectNode', {'id': 'node-c'}).then((code) => ended = code),
+        );
+        await Future<void>.delayed(Duration.zero);
+        final quit = group.proxy.dispose();
+        saved.complete();
+        await quit;
+        expect(ended, 'cancelled');
+        expect(group.committed['selectedNodeId'], 'node-b');
+      });
     });
 
     test('other geofiles take the stop and start', () async {

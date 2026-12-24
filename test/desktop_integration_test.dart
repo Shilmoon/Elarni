@@ -230,6 +230,40 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
 
+  test('a secret is copied once: marked by the host, or as ordinary text', () async {
+    final marked = <String>[], ordinary = <String>[];
+    String? text(MethodCall call) => (call.arguments as Map)['text'] as String?;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') ordinary.add(text(call)!);
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method != 'copySecret') return null;
+      marked.add(text(call)!);
+      return true;
+    });
+    await DesktopIntegration.copySecret('one');
+    expect(marked, ['one']);
+    expect(ordinary, isEmpty);
+    // A clipboard another program holds, and a host without the method.
+    messenger.setMockMethodCallHandler(
+      channel,
+      (_) async => throw PlatformException(code: 'copy_failed'),
+    );
+    await DesktopIntegration.copySecret('two');
+    messenger.setMockMethodCallHandler(
+      channel,
+      (_) async => throw MissingPluginException(),
+    );
+    await DesktopIntegration.copySecret('three');
+    expect(marked, ['one']);
+    expect(ordinary, ['two', 'three']);
+  });
+
   testWidgets(
     'the local proxy login shows and copies, and dropping it needs a warning',
     (tester) async {
@@ -895,11 +929,16 @@ void main() {
               messenger.setMockMethodCallHandler(SystemChannels.platform, null),
         );
         Map<Object?, Object?>? status;
+        String? secret;
         messenger.setMockMethodCallHandler(channel, (call) async {
           if (call.method == 'getPreferences') return stored;
           if (call.method == 'setPreferences')
             stored = (call.arguments as Map)['json'] as String;
           if (call.method == 'setStatus') status = call.arguments as Map;
+          if (call.method == 'copySecret') {
+            secret = (call.arguments as Map)['text'] as String;
+            return true;
+          }
           return null;
         });
         addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
@@ -1005,7 +1044,8 @@ void main() {
         );
         await tester.tap(find.text('Copy'));
         await tester.pumpAndSettle();
-        expect(copied, 'https://sub.example.com/test-vector');
+        expect(secret, 'https://sub.example.com/test-vector');
+        expect(copied, isNull);
         expect(find.byType(AlertDialog), findsNothing);
         control.sharingPNG = base64Encode(
           File('test/windows_profile_qr.png').readAsBytesSync(),

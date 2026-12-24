@@ -1,6 +1,37 @@
 part of 'desktop_proxy.dart';
 
 extension _ProxyAutomation on DesktopProxy {
+  // The wait of a user's change for the work the app began itself, null when
+  // none of it holds the controller. The change fails busy only behind another
+  // operation of the user.
+  Future<void>? get _automaticWork =>
+      _disconnecting != null ||
+          _operation != null &&
+              (_automationBusy ||
+                  _followingCore ||
+                  _policyRepairBusy ||
+                  _restoring ||
+                  _wifiBusy)
+      ? _turn()
+      : null;
+
+  // A save can follow the work at once, and a change that waited longer goes
+  // first. So does a Disconnect: the change after it is only saved. A quit ends
+  // the wait, and the change finds the work still there.
+  Future<void> _turn() async {
+    while (!_quitAsked.isCompleted) {
+      final Future<void> work;
+      if (_disconnecting case final stop?) {
+        work = stop.then((_) {}, onError: (Object _) {});
+      } else if (_operation case final operation?) {
+        work = operation.future;
+      } else {
+        return;
+      }
+      await Future.any([work, _quitAsked.future]);
+    }
+  }
+
   Future<void> _refreshDue() async {
     if (_disposed ||
         _automationBusy ||
@@ -387,6 +418,47 @@ extension _ProxyAutomation on DesktopProxy {
       final nextConfigMap = catalogMap(
         jsonDecode(prepared['configUtf8']! as String),
       );
+      // The raw config closes each server the start found no address for. One
+      // the core was given back since (_restoreOnce) stays as it runs: the
+      // core takes no reload that closes it, and a restart would drop it.
+      final started = _coreReady;
+      final running = {
+        for (final outbound in catalogList(
+          catalogMap(jsonDecode(started?.config ?? '{}'))['outbounds'] ??
+              const [],
+        ))
+          if (_coreNodes.containsKey(outbound['tag']) &&
+              outbound['protocol'] != 'blackhole')
+            outbound['tag']: outbound,
+      };
+      final outbounds = catalogList(nextConfigMap['outbounds'] ?? const []);
+      bool returned(CatalogMap outbound) =>
+          outbound['protocol'] == 'blackhole' &&
+          running.containsKey(outbound['tag']);
+      if (outbounds.any(returned)) {
+        // A tunnel's helper answered that it took it. Of a local proxy only the
+        // core knows: after a network change it refuses it, without a word.
+        if (!catalog.settings.xrayTunEnabled) {
+          final status = catalogMap(
+            (await _sendLiveControl('readFailover', {}))['status'] ?? const {},
+          );
+          if (isObsolete()) return;
+          final open = {
+            for (final member in catalogList(status['members'] ?? const []))
+              if (member['state'] != 'missing') member['tag'],
+          };
+          running.removeWhere((tag, _) => !open.contains(tag));
+        }
+        nextConfigMap['outbounds'] = [
+          for (final outbound in outbounds)
+            returned(outbound) ? running[outbound['tag']] : outbound,
+        ];
+      }
+      // What the core was given meanwhile is not in there yet.
+      if (_restoring || _coreReady != started) {
+        repair.nextRetryAt = _now + 1;
+        return;
+      }
       final nextManifest = catalogMap(prepared['policyManifest']);
       final currentRev =
           (_policyGroupsSnapshot?['revision'] as num?)?.toInt() ??
@@ -513,8 +585,8 @@ extension _ProxyAutomation on DesktopProxy {
           if (validation['valid'] != true || isObsolete()) return;
           final hold = catalog.settings.xrayTunEnabled;
           await _stopProcess(hold: hold);
-          if (_disposed || _generation != generation) return;
           try {
+            _checkGeneration(generation);
             await _start(catalog, generation, prepared: readyForRepair);
             if (remainingUnresolved.isNotEmpty && _coreSessionId != null) {
               _policyRepair = _PolicyRepairState(
@@ -544,12 +616,19 @@ extension _ProxyAutomation on DesktopProxy {
             applied = true;
           } on Object {
             await _stopProcess(hold: hold);
-            if (!_disposed && _generation == generation) {
-              try {
-                await _start(catalog, generation);
-              } on Object {
+            try {
+              _checkGeneration(generation);
+              await _start(catalog, generation);
+            } on Object {
+              await _stopProcess(hold: hold);
+              // A sleep cancels the restart but leaves the connection on: no
+              // core runs for it now. A Disconnect sets its own state.
+              if (generation == _generation ||
+                  {'connecting', 'connected'}.contains(_state)) {
                 _state = 'failed';
               }
+              await _syncSystemProxy();
+              if (!_disposed) _stateListener?.call();
             }
           }
         }
@@ -1722,10 +1801,11 @@ extension _ProxyAutomation on DesktopProxy {
         healthy = true;
         _automation.healthy(_now);
       } on PlatformException catch (error) {
-        if (error.code != 'endpointFailure') rethrow;
-        // A failure measured on a path the core has since left neither counts
-        // nor restarts anything; the path change asked for a new check.
+        // A failure measured on a path the core has since left, or before a
+        // sleep, neither counts nor restarts anything, and does not postpone
+        // the new check that change asked for.
         _checkAutomation(epoch, failover: false);
+        if (error.code != 'endpointFailure') rethrow;
         // The core has seen the same traffic fail and is moving, or has found
         // the server alive by its own probe: this check only reports, for as
         // long as DesktopAutomation.leftToCore says. After that it fails over
@@ -1960,7 +2040,9 @@ extension _ProxyAutomation on DesktopProxy {
         'indeterminate',
         'invalid_automation',
       ].contains(error.code)) {
+        // That starts the count of failures over and leaves the time of the next check alone.
         _automation.classifyHealth('otherFailure', _now, healthInterval: 30);
+        _automation.healthAt = _now + 30;
         _automation.status = error.code;
       } else if (_ProxyProbes._isProbeSchedulerNonFailureError(error)) {
         _automation.healthAt = _now + 30;

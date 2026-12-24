@@ -1,7 +1,6 @@
 package com.elarni
 
 import android.Manifest
-import android.app.ActivityManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -440,8 +439,7 @@ class MainActivity : ComponentActivity() {
             try { startActivity(intent); return } catch (_: ActivityNotFoundException) { }
         appSettings()
     }
-    // Android removes the app's data and ends its process; nothing here runs after it.
-    fun resetApp() { getSystemService(ActivityManager::class.java).clearApplicationUserData() }
+    fun resetApp() { repository.scope.launch { repository.reset() } }
 
     internal enum class ImportDestination { DIRECT, CONFIRM, RESTORE, PER_APP }
     companion object {

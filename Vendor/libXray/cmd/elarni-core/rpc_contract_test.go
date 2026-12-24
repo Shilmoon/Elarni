@@ -95,7 +95,7 @@ func runServe(t *testing.T, line string, closeInput bool, invoke func(string) re
 			t.Fatal(err)
 		}
 		return out.String(), code
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second): // Only against a hang: 16 MiB with the race detector take seconds.
 		_ = input.Close()
 		_ = parent.Close()
 		<-writeDone

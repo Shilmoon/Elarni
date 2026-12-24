@@ -19,6 +19,7 @@ import (
 
 	"github.com/xtls/libxray/share"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/proxy/tun"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/sys/windows"
@@ -147,7 +148,11 @@ func TestSquattedGuardNameBlocksNothing(t *testing.T) {
 }
 
 func TestGuardFilterConditionsRequireElevatedUserForProgramPermits(t *testing.T) {
-	sd, userBlob, err := guardPermitUserBlob()
+	sd, userBlob, err := guardUserBlob(guardPermitUserSDDL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, serviceBlob, err := guardUserBlob(guardDNSClientSDDL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,24 +167,31 @@ func TestGuardFilterConditionsRequireElevatedUserForProgramPermits(t *testing.T)
 	luid := uint64(42)
 	others := []uint64{99}
 	cases := [][]guardFilter{
-		guardFilters(len(outside), len(others), nil),
+		append(guardFilters(len(outside), len(others), nil), askingFilters()...),
 		guardFilters(len(outside), 0, []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("2001:db8::/32")}),
 	}
-	programFilters := 0
+	programFilters, serviceFilters := 0, 0
 	for _, filters := range cases {
 		for _, filter := range filters {
 			var v4 [2]uint32
 			var v6 wfpV6AddrMask
 			var pin runtime.Pinner
-			conditions := guardFilterConditions(filter, &luid, others, outside, &userBlob, &v4, &v6, &pin)
-			var sawApp, sawUser bool
+			conditions := guardFilterConditions(filter, &luid, others, outside, &userBlob, &serviceBlob, &v4, &v6, &pin)
+			var sawApp, sawUser, sawTCP bool
+			user := &userBlob
+			if filter.service {
+				user = &serviceBlob
+			}
 			for _, cond := range conditions {
 				if cond.Field == wfpCondApplication {
 					sawApp = true
 				}
+				if cond.Field == wfpCondProtocol && cond.Value.Value == windows.IPPROTO_TCP {
+					sawTCP = true
+				}
 				if cond.Field == wfpCondUserID {
 					sawUser = true
-					if cond.Match != fwpMatchEqual || cond.Value.Type != fwpSecurityDescriptorType || cond.Value.Value != uintptr(unsafe.Pointer(&userBlob)) {
+					if cond.Match != fwpMatchEqual || cond.Value.Type != fwpSecurityDescriptorType || cond.Value.Value != uintptr(unsafe.Pointer(user)) {
 						pin.Unpin()
 						t.Fatalf("unexpected ALE_USER_ID condition %+v for filter %+v", cond, filter)
 					}
@@ -191,13 +203,29 @@ func TestGuardFilterConditionsRequireElevatedUserForProgramPermits(t *testing.T)
 				if !sawApp || !sawUser {
 					t.Fatalf("program permit filter %+v missing app (%v) or ALE_USER_ID (%v)", filter, sawApp, sawUser)
 				}
+			} else if filter.service {
+				serviceFilters++
+				if sawApp || !sawUser || !sawTCP {
+					t.Fatalf("DNS Client filter %+v: app %v, ALE_USER_ID %v, TCP %v", filter, sawApp, sawUser, sawTCP)
+				}
 			} else if sawUser {
 				t.Fatalf("non-program filter %+v unexpectedly carried ALE_USER_ID", filter)
 			}
 		}
 	}
-	if programFilters == 0 {
-		t.Fatal("expected at least one program permit filter")
+	if programFilters == 0 || serviceFilters == 0 {
+		t.Fatalf("%d program permit filters and %d DNS Client filters, want some of each", programFilters, serviceFilters)
+	}
+}
+
+// The guard names the DNS Client service by the SID Windows gives it.
+func TestGuardNamesTheDNSClientService(t *testing.T) {
+	sid, _, _, err := windows.LookupSID("", `NT SERVICE\Dnscache`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "D:(A;;CC;;;" + sid.String() + ")"; guardDNSClientSDDL != want {
+		t.Fatalf("the guard names %q, Windows %q", guardDNSClientSDDL, want)
 	}
 }
 
@@ -532,7 +560,7 @@ type privilegeSet struct {
 func makeRestrictedNonAdminToken(t *testing.T) windows.Token {
 	t.Helper()
 	var current windows.Token
-	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY|windows.TOKEN_ASSIGN_PRIMARY, &current); err != nil {
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY|windows.TOKEN_ASSIGN_PRIMARY|windows.TOKEN_ADJUST_DEFAULT, &current); err != nil {
 		t.Fatal(err)
 	}
 	defer current.Close()
@@ -556,6 +584,25 @@ func makeRestrictedNonAdminToken(t *testing.T) windows.Token {
 	}
 	runtime.KeepAlive(disable)
 	runtime.KeepAlive(admins)
+	// An elevated token's new objects are open to Administrators and SYSTEM only. A process without
+	// the Administrators group could not open its own and would end at its start with
+	// STATUS_DLL_INIT_FAILED, so its account gets access too.
+	user, err := current.GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := windows.SecurityDescriptorFromString("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;" + user.User.Sid.String() + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := descriptor.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaults := struct{ dacl *windows.ACL }{dacl} // TOKEN_DEFAULT_DACL
+	if err := windows.SetTokenInformation(restricted, windows.TokenDefaultDacl, (*byte)(unsafe.Pointer(&defaults)), uint32(unsafe.Sizeof(defaults))); err != nil {
+		t.Fatal(err)
+	}
 	return restricted
 }
 
@@ -607,7 +654,7 @@ func accessCheckFWP(t *testing.T, dacl *windows.ACL, primary windows.Token) bool
 }
 
 func TestGuardPermitUserSecurityDescriptorEnforcesElevatedAccess(t *testing.T) {
-	sd, _, err := guardPermitUserBlob()
+	sd, _, err := guardUserBlob(guardPermitUserSDDL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -710,13 +757,14 @@ func TestWFPFilterAddAndEnforcementWithALEUserID(t *testing.T) {
 		t.Fatal(err)
 	}
 	exePtr, _ := windows.UTF16PtrFromString(executable)
-	var appID *wfpBlob
-	if code, _, _ := wfpAppID.Call(uintptr(unsafe.Pointer(exePtr)), uintptr(unsafe.Pointer(&appID))); code != 0 {
-		t.Fatalf("FwpmGetAppIdFromFileName0 failed: %v", syscall.Errno(code))
+	// The guard's own identity of a program: this one may run from a short 8.3 path (hosted CI).
+	appID, err := tun.ProgramAppID(executable)
+	if err != nil {
+		t.Fatal(err)
 	}
 	defer wfpFree.Call(uintptr(unsafe.Pointer(&appID)))
 
-	userSD, userBlob, err := guardPermitUserBlob()
+	userSD, userBlob, err := guardUserBlob(guardPermitUserSDDL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -741,7 +789,7 @@ func TestWFPFilterAddAndEnforcementWithALEUserID(t *testing.T) {
 	loopbackPrefix := netip.MustParsePrefix("127.0.0.1/32")
 	var blockV4 [2]uint32
 	var blockV6 wfpV6AddrMask
-	blockConds := guardFilterConditions(guardFilter{remote: loopbackPrefix}, new(uint64), nil, nil, &userBlob, &blockV4, &blockV6, &pin)
+	blockConds := guardFilterConditions(guardFilter{remote: loopbackPrefix}, new(uint64), nil, nil, &userBlob, nil, &blockV4, &blockV6, &pin)
 	blockConds = append(blockConds,
 		wfpCondition{Field: wfpCondRemotePort, Value: wfpValue{Type: 2, Value: uintptr(port)}},
 		wfpCondition{Field: wfpCondProtocol, Value: wfpValue{Type: 1, Value: 6}},
@@ -759,7 +807,7 @@ func TestWFPFilterAddAndEnforcementWithALEUserID(t *testing.T) {
 
 	var permitV4 [2]uint32
 	var permitV6 wfpV6AddrMask
-	permitConds := guardFilterConditions(guardFilter{program: 1, remote: loopbackPrefix}, new(uint64), nil, []*wfpBlob{appID}, &userBlob, &permitV4, &permitV6, &pin)
+	permitConds := guardFilterConditions(guardFilter{program: 1, remote: loopbackPrefix}, new(uint64), nil, []*wfpBlob{(*wfpBlob)(appID)}, &userBlob, nil, &permitV4, &permitV6, &pin)
 	permitConds = append(permitConds,
 		wfpCondition{Field: wfpCondRemotePort, Value: wfpValue{Type: 2, Value: uintptr(port)}},
 		wfpCondition{Field: wfpCondProtocol, Value: wfpValue{Type: 1, Value: 6}},
@@ -828,6 +876,42 @@ func TestWFPFilterAddAndEnforcementWithALEUserID(t *testing.T) {
 	}
 	if exitCode != 2 {
 		t.Fatalf("unelevated restricted copy of the helper was NOT blocked by WFP (exit=%d, want 2)", exitCode)
+	}
+}
+
+// WFP knows a program by its long path, whichever started it, so a permit for a short path must hold
+// the long one's identity, and still no other program's.
+func TestProgramAppIDOfAShortPathIsTheLongPaths(t *testing.T) {
+	folder, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder = filepath.Join(folder, "Folder With A Long Name")
+	if err := os.Mkdir(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	identity := func(path string) string {
+		t.Helper()
+		id, err := tun.ProgramAppID(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wfpFree.Call(uintptr(unsafe.Pointer(&id)))
+		blob := (*wfpBlob)(id)
+		return string(unsafe.Slice(blob.Data, blob.Size))
+	}
+	// Two programs whose short names differ in the number only.
+	programs := []string{filepath.Join(folder, "program with a long name.exe"), filepath.Join(folder, "program with another name.exe")}
+	for _, program := range programs {
+		if err := os.WriteFile(program, []byte("MZ"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, program := range programs {
+		short := shortPath(t, program)
+		if got := identity(short); got != identity(program) || got == identity(programs[1-i]) {
+			t.Errorf("the identity of %s is not that of %s alone", short, program)
+		}
 	}
 }
 

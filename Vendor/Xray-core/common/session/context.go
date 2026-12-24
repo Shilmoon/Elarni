@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"sync/atomic"
 	_ "unsafe"
 
 	"github.com/xtls/xray-core/common/ctx"
@@ -31,6 +32,7 @@ const (
 	streamSettingsKey    ctx.SessionKey = 13
 	probeKey             ctx.SessionKey = 14 // Elarni: failover probe marker
 	probeDialObserverKey ctx.SessionKey = 15 // Elarni: probe physical dial observer
+	udpFlowKey           ctx.SessionKey = 16 // Elarni: which flow of its app socket a UDP flow is
 )
 
 func ContextWithInbound(ctx context.Context, inbound *Inbound) context.Context {
@@ -246,4 +248,23 @@ func ContextWithProbeDialObserver(ctx context.Context, obs ProbeDialObserver) co
 func ProbeDialObserverFromContext(ctx context.Context) ProbeDialObserver {
 	obs, _ := ctx.Value(probeDialObserverKey).(ProbeDialObserver)
 	return obs
+}
+
+// UDPFlow tells a UDP flow from the others of the same source, which the inbound serves at the same time.
+type UDPFlow struct {
+	// Number is 0 for the first flow of a source.
+	Number uint64
+	// Target is what the flow's first destination is called at the server that an outbound sent the flow's id to;
+	// nil without one.
+	Target atomic.Pointer[net.Destination]
+}
+
+func ContextWithUDPFlow(ctx context.Context, flow *UDPFlow) context.Context {
+	return context.WithValue(ctx, udpFlowKey, flow)
+}
+
+// UDPFlowFromContext returns the flow given with ContextWithUDPFlow, else nil.
+func UDPFlowFromContext(ctx context.Context) *UDPFlow {
+	flow, _ := ctx.Value(udpFlowKey).(*UDPFlow)
+	return flow
 }

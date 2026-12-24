@@ -139,6 +139,9 @@ fn save_policy(
             check_new_target(target, &catalog)?;
         }
     }
+    if !profile.is_object() {
+        return Err(PolicyError::InvalidField("profile"));
+    }
     let decoded: HappRoutingProfile = serde_json::from_value(profile.clone())
         .map_err(|_| PolicyError::InvalidField("profile"))?;
     let order = prepare_candidate_policy(

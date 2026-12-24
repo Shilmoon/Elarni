@@ -139,11 +139,11 @@ func TestLinuxServiceBrokerAdmitsOnlyListedAccounts(t *testing.T) {
 			if _, err := client.Write([]byte("pending")); err != nil {
 				t.Fatal(err)
 			}
-			owner := -1
+			owner, core := -1, -1
 			current := func(users []int) bool { return host.current(serviceHelperFixture, users) }
 			code := linuxServiceBroker(context.Background(), server, server, test.list, test.trusted, current,
-				func(_ context.Context, input io.Reader, output io.Writer, uid int) int {
-					owner = uid
+				func(_ context.Context, input io.Reader, output io.Writer, uid, process int) int {
+					owner, core = uid, process
 					if input != io.Reader(server) || output != io.Writer(server) {
 						t.Error("the supervisor does not serve the connection")
 					}
@@ -154,8 +154,8 @@ func TestLinuxServiceBrokerAdmitsOnlyListedAccounts(t *testing.T) {
 				t.Fatal("no frame:", err)
 			}
 			if test.admit {
-				if code != 7 || owner != uid || reply.Service != "ready" || reply.Error != "" {
-					t.Fatalf("exit %d, owner %d, hello %+v", code, owner, reply)
+				if code != 7 || owner != uid || core != os.Getpid() || reply.Service != "ready" || reply.Error != "" {
+					t.Fatalf("exit %d, owner %d, core %d, hello %+v", code, owner, core, reply)
 				}
 				return
 			}
@@ -177,7 +177,7 @@ func TestLinuxServiceBrokerAdmitsOnlyListedAccounts(t *testing.T) {
 	var output bytes.Buffer
 	entered := false
 	if code := linuxServiceBroker(context.Background(), input, &output, strconv.Itoa(uid), true, func([]int) bool { return true },
-		func(context.Context, io.Reader, io.Writer, int) int { entered = true; return 0 }); code != 1 || entered || output.Len() != 0 {
+		func(context.Context, io.Reader, io.Writer, int, int) int { entered = true; return 0 }); code != 1 || entered || output.Len() != 0 {
 		t.Fatalf("a pipe got exit %d, supervisor %v, output %q", code, entered, output.String())
 	}
 }
@@ -612,6 +612,10 @@ func TestLinuxServiceSupervisorKeepsItsNetwork(t *testing.T) {
 	}
 	if !linuxSupervisorRunning() {
 		t.Error("no supervisor found while a service supervisor runs")
+	}
+	// A quit waits for that supervisor to end only as root, which can clear the guard without an approval.
+	if got, root := guardOwnerEnds(), os.Geteuid() == 0; got != root {
+		t.Fatalf("guardOwnerEnds() = %v, root %v", got, root)
 	}
 }
 

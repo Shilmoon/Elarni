@@ -18,10 +18,10 @@ import (
 	"github.com/xtls/xray-core/common/retry"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/common/xudp"
 	core "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/vmess"
 	"github.com/xtls/xray-core/proxy/vmess/encoding"
 	"github.com/xtls/xray-core/transport"
@@ -58,6 +58,17 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 
 // Process implements proxy.Outbound.Process().
 func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+	outbounds := session.OutboundsFromContext(ctx)
+	if !proxy.OnePeerRequest(outbounds[len(outbounds)-1].Target, h.cone) {
+		return h.process(ctx, link, dialer, true)
+	}
+	return proxy.CarryPeers(ctx, link, func(ctx context.Context, link *transport.Link, everyPeer bool) error {
+		return h.process(ctx, link, dialer, everyPeer)
+	})
+}
+
+// process runs one connection. The packets of a UDP one carry their addresses with everyPeer (proxy/one_peer.go).
+func (h *Handler) process(ctx context.Context, link *transport.Link, dialer internet.Dialer, everyPeer bool) error {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() {
@@ -147,16 +158,15 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			newCancel()
 		}
 	}, sessionPolicy.Timeouts.ConnectionIdle)
+	exchange := proxy.NewExchange(ctx, timer, sessionPolicy.Timeouts, target)
 
-	if request.Command == protocol.RequestCommandUDP && h.cone && request.Port != 53 && request.Port != 443 {
+	if request.Command == protocol.RequestCommandUDP && everyPeer {
 		request.Command = protocol.RequestCommandMux
 		request.Address = net.DomainAddress("v1.mux.cool")
 		request.Port = net.Port(666)
 	}
 
 	requestDone := func() error {
-		defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
-
 		writer := buf.NewBufferedWriter(buf.NewWriter(conn))
 		if err := session.EncodeRequestHeader(request, writer); err != nil {
 			return errors.New("failed to encode request").Base(err)
@@ -187,7 +197,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 
 		if request.Option.Has(protocol.RequestOptionChunkStream) && !account.NoTerminationSignal {
 			if err := bodyWriter2.WriteMultiBuffer(buf.MultiBuffer{}); err != nil {
-				return err
+				return buf.WriteError(err) // Elarni: a server may refuse this, too, and still reply
 			}
 		}
 
@@ -195,8 +205,6 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	}
 
 	responseDone := func() error {
-		defer timer.SetTimeout(sessionPolicy.Timeouts.UplinkOnly)
-
 		reader := &buf.BufferedReader{Reader: buf.NewReader(conn)}
 		header, err := session.DecodeResponseHeader(reader)
 		if err != nil {
@@ -219,8 +227,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		ctx = newCtx
 	}
 
-	responseDonePost := task.OnSuccess(responseDone, task.Close(output))
-	if err := task.Run(ctx, requestDone, responseDonePost); err != nil {
+	if err := exchange.Run(ctx, output, requestDone, responseDone); err != nil {
 		return errors.New("connection ends").Base(err)
 	}
 

@@ -169,6 +169,24 @@ class Catalog(
         data.put("settings", Settings.normalize(settings, data.optJSONObject("inboundCredentials")))
         PolicyRouting.validateCatalogV2(this)
     }
+    /** Leaves out the saved settings that this version refuses, and only them ([acceptedPart]); false when it refuses none.
+     *  Before [validate]. */
+    fun dropRefusedSettings(): Boolean {
+        val credentials = data.optJSONObject("inboundCredentials")
+        fun accepted(part: JSONObject) = runCatching { Settings.normalize(part, credentials) }.isSuccess
+        val saved = data.mapObject("settings")
+        if (accepted(saved)) return false
+        val kept = acceptedPart(saved, ::accepted)
+        // The defaults alone fail too: that is no setting's fault.
+        if (!accepted(kept)) return false
+        // A new install asks for a login too, so other apps never get the proxy without one because this was refused.
+        if (saved.has("inboundAuthEnabled") && !kept.has("inboundAuthEnabled")) {
+            kept.put("inboundAuthEnabled", true)
+            if (credentials == null) data.put("inboundCredentials", generatedLogin())
+        }
+        data.put("settings", kept)
+        return true
+    }
     /** Raises the old 256 TCP / 128 UDP defaults once; they refuse new TUN flows under daily load. Later choices are kept. */
     fun migrateSessionLimits(): Boolean {
         if (data.optBoolean("sessionLimitsMigrated")) return false
@@ -1020,6 +1038,8 @@ class Catalog(
         val failover: JSONObject?,
         val policyManifest: JSONObject? = null,
         val slotMap: PolicyRouting.PolicySlotMap? = null,
+        /** The Private DNS provider its per-app rules let Android's resolver reach ([privateDnsRoute]). */
+        val privateDnsHost: String = "",
     )
 
     fun compile(
@@ -1055,6 +1075,7 @@ class Catalog(
         requireManagedLists: Boolean,
         revisionOverride: Long? = null,
         allowPolicy: Boolean = true,
+        link: () -> ResolverLink? = { context?.let(::defaultLink) },
     ): Triple<JSONObject, Boolean, PolicyRouting.PolicySlotMap?> {
         val plan = Settings.runtimePlan(setting, node.string("ipPreference").ifEmpty { null })
         val perApp = context != null && setting.getString("perAppMode") != "off"
@@ -1065,6 +1086,7 @@ class Catalog(
             .put("perAppProcesses", JSONArray(setting.strings("perAppProcesses").map(::process)))
         // Validating every server leaves targets out: one deleted server must fail its app's connect, not every catalog change.
         if (perApp) runtime.put("perAppTargets", perAppTargets(setting, ::process))
+        privateDnsRoute(setting, link)?.takeIf(String::isNotEmpty)?.let { runtime.put("privateDnsHost", it) }
         if (setting.optString("profileDNSMode") == "custom") setting.optJSONObject("customDNS")?.let {
             PolicyRouting.stripNullFields(it)?.let { clean -> runtime.put("customDns", clean) }
         }
@@ -1151,7 +1173,7 @@ class Catalog(
     /** [compile] for the tunnel of server [id] whose core may move to [backups], returning the full [CompiledTunnel]
      *  including exact `configUtf8`, validated `policyManifest` (with recomputed digest over final Android-tuned bytes),
      *  and [PolicyRouting.PolicySlotMap] when policy-active. */
-    fun compileTunnelWithPolicy(
+    internal fun compileTunnelWithPolicy(
         id: String,
         backups: List<String>,
         context: Context?,
@@ -1159,6 +1181,7 @@ class Catalog(
         revisionOverride: Long? = null,
         allowPolicy: Boolean = true,
         settingsOverride: JSONObject? = null,
+        link: () -> ResolverLink? = { context?.let(::defaultLink) },
         domain: (String, JSONObject) -> JSONObject = Native::domain,
     ): CompiledTunnel {
         val node = node(id)
@@ -1166,7 +1189,7 @@ class Catalog(
         val setting = settingsOverride ?: settings
         val (request, policyActive, slotMap) = buildCompileRequest(
             node, routeFor(id), setting, context, setting.getBoolean("xrayTunEnabled"),
-            inboundAuth, backups, requireManagedLists = true, revisionOverride = revisionOverride, allowPolicy = allowPolicy,
+            inboundAuth, backups, requireManagedLists = true, revisionOverride = revisionOverride, allowPolicy = allowPolicy, link = link,
         )
         request.put("profile", node.getJSONObject("config"))
         val reply = domain("compileProfile", request)
@@ -1177,7 +1200,7 @@ class Catalog(
             enforceFinalAndroidBudget(config, configUtf8)
             manifest.put("configDigest", PolicyRouting.sha256Hex(configUtf8.toByteArray(Charsets.UTF_8)))
         }
-        return CompiledTunnel(config, configUtf8, reply.optJSONObject("failover"), manifest, slotMap)
+        return CompiledTunnel(config, configUtf8, reply.optJSONObject("failover"), manifest, slotMap, request.getJSONObject("runtime").optString("privateDnsHost"))
     }
 
     /** [compile] for the tunnel of server [id] whose core may move to [backups], each given as the tunnel its own start would

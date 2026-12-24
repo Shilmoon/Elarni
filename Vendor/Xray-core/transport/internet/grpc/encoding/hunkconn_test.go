@@ -1,12 +1,14 @@
 package encoding
 
 import (
+	"io"
 	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
 	"testing"
 
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/errors"
 )
 
 // Protobuf allocates a fresh Hunk.Data for every received message.
@@ -51,6 +53,40 @@ func TestReadMultiBufferDropsReceivedDataAtGC(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type endedHunkConn struct{ HunkConn }
+
+func (endedHunkConn) Send(*Hunk) error     { return io.EOF }
+func (endedHunkConn) Recv() (*Hunk, error) { return nil, io.EOF }
+
+type endedMultiHunkConn struct{ MultiHunkConn }
+
+func (endedMultiHunkConn) Send(*MultiHunk) error     { return io.EOF }
+func (endedMultiHunkConn) Recv() (*MultiHunk, error) { return nil, io.EOF }
+
+// gRPC's Send returns io.EOF once the server has ended the stream. A copy would take that for the end of what it
+// reads, so the upload would pass for a whole one.
+func TestAnEndedStreamFailsWritesAndEndsReads(t *testing.T) {
+	type stream interface {
+		buf.Reader
+		buf.Writer
+	}
+	single := NewHunkReadWriter(endedHunkConn{}, nil)
+	for name, stream := range map[string]stream{
+		"tun": struct {
+			buf.Reader
+			buf.Writer
+		}{single, buf.NewWriter(single)},
+		"multi": NewMultiHunkReadWriter(endedMultiHunkConn{}, nil),
+	} {
+		if err := stream.WriteMultiBuffer(buf.MergeBytes(nil, []byte("upload"))); errors.Cause(err) != io.ErrClosedPipe {
+			t.Errorf("%s: a write failed with %v; want %v", name, err, io.ErrClosedPipe)
+		}
+		if _, err := stream.ReadMultiBuffer(); err != io.EOF {
+			t.Errorf("%s: a read ended with %v; want %v", name, err, io.EOF)
+		}
 	}
 }
 

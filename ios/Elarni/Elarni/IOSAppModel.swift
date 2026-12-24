@@ -76,10 +76,13 @@ final class IOSAppModel {
   @ObservationIgnored private let storageDirectory: URL?
   @ObservationIgnored private let secretAccess: SubscriptionSecretAccess
   @ObservationIgnored private(set) var directory: URL?
+  /// The saved settings hold one that this version refuses, and no copy of them was put aside yet.
+  @ObservationIgnored private var refusedSettings = false
   @ObservationIgnored private var pathMonitorStarted = false
   @ObservationIgnored private var commands: TunnelCommandCoordinator
   @ObservationIgnored private let defaults: UserDefaults
   @ObservationIgnored private var maintenance: Task<Void, Never>?
+  @ObservationIgnored private var remindersTask: Task<Void, Never>?
   @ObservationIgnored private var trafficTask: Task<Void, Never>?
   @ObservationIgnored private var probeTask: Task<Void, Never>?
   @ObservationIgnored let probeStarts = ProbeStartSpacing()
@@ -394,21 +397,37 @@ final class IOSAppModel {
 #endif
   }
 
-  private func loadValidatedSettings() throws -> IOSTunnelSettings? {
-    var saved = try read(IOSTunnelSettings.self, name: "ios-settings.json")
-    saved?.normalizeLegacyPersistedRoutes()
-    var candidate = saved ?? IOSTunnelSettings.resolvedDefaults()
-    if saved != nil { candidate.canonicalizeLegacyFragmentRanges() }
-    // A saved list without an effective route or with legacy mapped IPv6 routes still opens;
-    // Save and connect refuse it until corrected.
-    do { try candidate.validate(requireEffectiveRoutes: false, allowLegacyRoutes: saved != nil) }
-    catch {
-      if saved != nil, error is IOSAppError || error is TunnelPlanError || error is DecodingError {
-        throw StorageFailure(code: StorageFailure.corrupt)
-      }
-      throw error
+  /// The saved tunnel settings, and whether nothing says that other apps need a login: a fresh install, or a saved
+  /// choice that this version refuses. A refused setting costs only itself, and `writeSettings` keeps the original.
+  private func loadSettings() throws -> (settings: IOSTunnelSettings, loginUndecided: Bool) {
+    refusedSettings = false
+    let defaults = IOSTunnelSettings.resolvedDefaults()
+    guard let data = try readData(name: "ios-settings.json") else {
+      try defaults.validate(requireEffectiveRoutes: false)
+      return (defaults, true)
     }
-    return saved == nil ? nil : candidate
+    func opened(_ data: Data) throws -> IOSTunnelSettings {
+      var value = try JSONDecoder().decode(IOSTunnelSettings.self, from: data)
+      value.normalizeLegacyPersistedRoutes()
+      value.canonicalizeLegacyFragmentRanges()
+      // A saved list without an effective route or with legacy mapped IPv6 routes still opens;
+      // Save and connect refuse it until corrected.
+      try value.validate(requireEffectiveRoutes: false, allowLegacyRoutes: true)
+      return value
+    }
+    if let settings = try? opened(data) { return (settings, false) }
+    let saved = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    let base = try JSONSerialization.jsonObject(with: JSONEncoder().encode(defaults)) as? [String: Any] ?? [:]
+    func settings(_ part: [String: Any]) -> IOSTunnelSettings? {
+      try? opened(JSONSerialization.data(withJSONObject: base.merging(part) { $1 }))
+    }
+    let kept = SettingsPlanDomain.acceptedPart(of: saved ?? [:]) { settings($0) != nil }
+    // The defaults alone fail too: that is no setting's fault.
+    guard var recovered = settings(kept) else { throw StorageFailure(code: StorageFailure.corrupt) }
+    refusedSettings = true
+    let loginUndecided = SettingsPlanDomain.loginUndecided(saved: saved, kept: kept)
+    if loginUndecided, recovered.inboundCredentialRef != nil { recovered.inboundAuthEnabled = true }
+    return (recovered, loginUndecided)
   }
 
   private func initialize() async {
@@ -424,18 +443,23 @@ final class IOSAppModel {
       }
       preferences = try read(IOSPreferences.self, name: "ios-preferences.json") ?? IOSPreferences()
       preferences.probeMode = IOSTunnelSettings.migrateProbeMode(preferences.probeMode)
-      let savedEpisode = try read(AutomationPolicy.Episode.self, name: "ios-recovery.json")
-        .flatMap { $0.schemaVersion == 1 && (0...6).contains($0.attempts) ? $0 : nil }
+      var savedEpisode: AutomationPolicy.Episode?
+      do {
+        savedEpisode = try read(AutomationPolicy.Episode.self, name: "ios-recovery.json")
+          .flatMap { $0.schemaVersion == 1 && (0...6).contains($0.attempts) ? $0 : nil }
+      } catch is DecodingError {
+        // It holds only how far an automatic reconnect had come: the app opens without it, and the next save replaces it.
+      }
       recovery = AutomationPolicy(savedEpisode: savedEpisode)
-      let savedSettings = try loadValidatedSettings()
-      settings = savedSettings ?? IOSTunnelSettings.resolvedDefaults()
+      let loginUndecided: Bool
+      (settings, loginUndecided) = try loadSettings()
       // The old 256 TCP / 128 UDP defaults refuse new flows, DNS queries first, under daily load.
       // Raise them once; a value the user picks afterwards is kept.
       if !defaults.bool(forKey: "ElarniSessionLimitsMigrated") {
         var raised = settings
         if raised.tcpMaxConnections == 256 { raised.tcpMaxConnections = 2_048 }
         if raised.udpMaxConnections == 128 { raised.udpMaxConnections = 1_024 }
-        if raised != settings { try write(raised, name: "ios-settings.json"); settings = raised }
+        if raised != settings { try writeSettings(raised); settings = raised }
         defaults.set(true, forKey: "ElarniSessionLimitsMigrated")
       }
       let routing = try RoutingStore(directory: root.appendingPathComponent("Routing", isDirectory: true))
@@ -449,11 +473,12 @@ final class IOSAppModel {
       store = catalog
       storageOpened = true
       storageFailure = nil
-      // As on macOS: other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457).
+      // As on macOS: other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457), nor
+      // those of an install whose saved choice was refused.
       // Also recover devices restored from backup without ThisDeviceOnly Keychain items, while leaving temporary
       // Keychain lock errors untouched.
       let needsInboundCredentials: Bool
-      if savedSettings == nil, settings.inboundCredentialRef == nil {
+      if loginUndecided, settings.inboundCredentialRef == nil {
         needsInboundCredentials = true
       } else if let ref = settings.inboundCredentialRef,
                 (try? catalog.inboundCredentialsMissing(ref: ref)) == true {
@@ -465,8 +490,8 @@ final class IOSAppModel {
         let token = { (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined() }
         if let reference = try? catalog.storeInboundCredentials(username: token(), password: token()) {
           var next = settings; next.inboundCredentialRef = reference
-          if savedSettings == nil { next.inboundAuthEnabled = true }
-          do { try write(next, name: "ios-settings.json"); settings = next } catch { catalog.removeInboundCredentials(ref: reference) }
+          if loginUndecided { next.inboundAuthEnabled = true }
+          do { try writeSettings(next); settings = next } catch { catalog.removeInboundCredentials(ref: reference) }
         }
       }
       catalog.activeSnapshotSecretRefs = { [weak self] in self?.activePlanSecretRefs() ?? [] }
@@ -560,8 +585,7 @@ final class IOSAppModel {
       try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
       directory = root
       _ = try read(IOSPreferences.self, name: "ios-preferences.json")
-      _ = try read(AutomationPolicy.Episode.self, name: "ios-recovery.json")
-      _ = try loadValidatedSettings()
+      _ = try loadSettings()
       let routing = try RoutingStore(directory: root.appendingPathComponent("Routing", isDirectory: true))
       _ = try SubscriptionStore(directory: root, routing: routing, secretAccess: secretAccess)
       return nil
@@ -606,8 +630,7 @@ final class IOSAppModel {
         let storage = CatalogStorage(directory: root, routingDirectory: root.appendingPathComponent("Routing", isDirectory: true))
         let checks: [(String, () throws -> Void)] = [
           ("ios-preferences.json", { _ = try self.read(IOSPreferences.self, name: "ios-preferences.json") }),
-          ("ios-recovery.json", { _ = try self.read(AutomationPolicy.Episode.self, name: "ios-recovery.json") }),
-          ("ios-settings.json", { _ = try self.loadValidatedSettings() }),
+          ("ios-settings.json", { _ = try self.loadSettings() }),
         ]
         for (name, check) in checks {
           do { try check() }
@@ -627,7 +650,7 @@ final class IOSAppModel {
         }
         self.recovery.stop()
         self.recoveryStatus = String(localized: "Off")
-        try self.saveEpisode()
+        self.saveEpisode()
         self.errorMessage = nil
         didReset = true
         await self.initialize()
@@ -714,7 +737,13 @@ final class IOSAppModel {
         }
       }
     }
-    await refreshReminders()
+    // On its own: a notification service that does not answer must not hold recovery.
+    if remindersTask == nil {
+      remindersTask = Task { [weak self] in
+        await self?.refreshReminders()
+        self?.remindersTask = nil
+      }
+    }
     await recoverIfNeeded()
   }
 
@@ -845,13 +874,16 @@ final class IOSAppModel {
   }
 
   /// Disconnect alerts come from the VPN extension under the app's notification permission.
-  private func requestAlertPermission() async {
+  private func requestAlertPermission() {
 #if targetEnvironment(simulator)
     if vpn.allowSimulatorConnect { return }
 #endif
-    let center = UNUserNotificationCenter.current()
-    guard await center.notificationSettings().authorizationStatus == .notDetermined else { return }
-    _ = try? await center.requestAuthorization(options: [.alert, .sound])
+    IOSNotifications.ask { center in
+      center.getNotificationSettings { settings in
+        guard settings.authorizationStatus == .notDetermined else { return }
+        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+      }
+    }
   }
 
   private func catalog() throws -> SubscriptionStore {
@@ -894,7 +926,7 @@ final class IOSAppModel {
     commands.invalidateAutomatic()
     recoveryStatus = String(localized: "Off — allowed servers changed")
     notice = String(localized: "Automatic recovery was turned off because an allowed server was removed. Review the servers in Settings.")
-    do { try write(preferences, name: "ios-preferences.json"); try saveEpisode() }
+    do { try write(preferences, name: "ios-preferences.json"); saveEpisode() }
     catch { show(error) }
   }
 
@@ -1012,7 +1044,7 @@ final class IOSAppModel {
           if removesSelection {
             stopped = true
             try await self.vpn.disconnect(); try await self.vpn.clearSavedPlan()
-            try self.commands.persist(.disconnected); self.recovery.stop(); try self.saveEpisode()
+            try self.commands.persist(.disconnected); self.recovery.stop(); self.saveEpisode()
             return
           }
           // Its servers leave a tunnel whose core may move to them too: deleting a keychain entry does not
@@ -1040,11 +1072,11 @@ final class IOSAppModel {
           do {
             try commands.persist(intent)
             if wasConnected {
-              recovery.rearm(now: ProcessInfo.processInfo.systemUptime); try saveEpisode()
+              recovery.rearm(now: ProcessInfo.processInfo.systemUptime); saveEpisode()
               try await vpn.connect(previous, settings: settings)
             } else if waiting { try await vpn.persist(previous, settings: settings, allowOnDemand: intent == .connected) }
           } catch {
-            try? commands.persist(.disconnected); recovery.stop(); try? saveEpisode()
+            try? commands.persist(.disconnected); recovery.stop(); saveEpisode()
           }
         }
         reload()
@@ -1233,7 +1265,7 @@ final class IOSAppModel {
         recovery.rearm(now: ProcessInfo.processInfo.systemUptime)
         healthPassedNode = nil
         healthFailureUnverified = []
-        try saveEpisode()
+        saveEpisode()
         if preferences.automation.enabled, preferences.automation.policy == .lowestLatency, !vpn.active {
           id = try await chooseBeforeConnecting(current: id)
           try Task.checkCancellation()
@@ -1323,7 +1355,7 @@ final class IOSAppModel {
         recoveryStatus = String(localized: "Connected, awaiting check")
       }
     }
-    if connected { await requestAlertPermission() }
+    if connected { requestAlertPermission() }
   }
 
   func disconnect() async {
@@ -1334,7 +1366,7 @@ final class IOSAppModel {
       self.rolledBackPlanDigests.removeAll()
       self.clearLivePolicySessionState()
       self.recovery.stop(); self.recoveryStatus = String(localized: "Stopped")
-      try self.saveEpisode()
+      self.saveEpisode()
       try await self.vpn.disconnect()
       // A switch this Stop interrupted may have posted a "connection lost" alert.
       IOSConnectionAlerts.clear()
@@ -1375,7 +1407,7 @@ final class IOSAppModel {
         // later selection connects by itself. A running tunnel stops in synchronize().
         if removed, next == nil, !vpn.connected, commands.intent == .connected {
           try commands.persist(.disconnected); endedIntent = true
-          recovery.stop(); try saveEpisode()
+          recovery.stop(); saveEpisode()
         }
         if wasConnected, (!removed || next != nil), keepProtectedForPolicyRepair {
           // Protected repair publication: keep the live tunnel running safely on its previous configuration,
@@ -1418,11 +1450,7 @@ final class IOSAppModel {
               installedPolicyRevision: livePolicy.snapshot?.revision ?? savedPlanPolicyRevision()
             )
           } else {
-            policyRepairStatus.pendingCatalogRevision = store.coordinatedRevision
-            policyRepairStatus.pendingIdentityChanges = repairsAfter.pendingIdentityChanges
-            policyRepairStatus.unavailableRules = repairsAfter.unavailableRules
-            policyRepairStatus.blockedGroups = repairsAfter.blockedGroups
-            policyRepairStatus.emptyGroups = repairsAfter.emptyGroups
+            updateRepairStatus { $0.take(repairsAfter, catalogRevision: store.coordinatedRevision) }
           }
           if let selected, let next, wasConnected {
             notice = String(localized: "\(selected.name) is gone from \(subscriptions.first { $0.id == selected.subscriptionID }?.name ?? String(localized: "its subscription")). Connected to \(next.name).")
@@ -1521,7 +1549,7 @@ final class IOSAppModel {
         throw AutomationFailure.unsupportedPolicy
       }
       onMutated()
-      try await vpn.disconnect(); try await vpn.clearSavedPlan(); try commands.persist(.disconnected); recovery.stop(); try saveEpisode()
+      try await vpn.disconnect(); try await vpn.clearSavedPlan(); try commands.persist(.disconnected); recovery.stop(); saveEpisode()
     } else if vpn.active {
       throw IOSAppError.busy
     } else if onDemandWaiting, let node = store.selectedNodeID() {
@@ -2106,7 +2134,7 @@ final class IOSAppModel {
               try await vpn.clearSavedPlan()
             }
           }
-          try write(next, name: "ios-settings.json")
+          try writeSettings(next)
         } catch {
           settings = previous
           try Task.checkCancellation()
@@ -2146,7 +2174,7 @@ final class IOSAppModel {
         else if onDemandWaiting, let nextPlan {
           try await vpn.persist(nextPlan, settings: next, allowOnDemand: commands.intent == .connected)
         } else { try await vpn.clearSavedPlan() }
-        try write(next, name: "ios-settings.json")
+        try writeSettings(next)
         recovery.invalidate(configuration: true)
       } catch {
         if let nextPlan, isConnected { noteRolledBackPlan(nextPlan, restored: currentPlan) }
@@ -2193,7 +2221,7 @@ final class IOSAppModel {
       recovery.invalidate(configuration: true)
       if !next.automation.enabled { recovery.stop() }
       recoveryStatus = next.automation.enabled ? String(localized: "Ready while app is open") : String(localized: "Off")
-      try saveEpisode()
+      saveEpisode()
     }
     preferences = next
   }
@@ -2213,14 +2241,20 @@ final class IOSAppModel {
 
   func setReminders(_ enabled: Bool) async throws {
     if enabled {
-      guard try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) else { throw IOSAppError.notificationPermission }
+      let allowed: Bool = try await IOSNotifications.answer { answered in
+        IOSNotifications.ask {
+          $0.requestAuthorization(options: [.alert, .sound]) { allowed, error in
+            answered(error.map { .failure($0) } ?? .success(allowed))
+          }
+        }
+      }
+      guard allowed else { throw IOSAppError.notificationPermission }
     }
     var next = preferences; next.expiryReminders = enabled; try savePreferences(next)
     await refreshReminders(force: true)
   }
 
-  private func refreshReminders(force: Bool = false) async {
-    let center = UNUserNotificationCenter.current()
+  func refreshReminders(force: Bool = false) async {
     let now = Date()
     let signature = "\(preferences.expiryReminders)|\(Calendar.current.startOfDay(for: now))|" + subscriptions.map { "\($0.id):\($0.expireSeconds ?? 0)" }.sorted().joined(separator: "|")
     guard signature != reminderSnapshot else { return }
@@ -2236,16 +2270,19 @@ final class IOSAppModel {
     do {
       saved = try read([String: Double].self, name: "ios-reminders.json") ?? [:]
       let plan = IOSExpiryReminders.plan(sources: subscriptions, enabled: preferences.expiryReminders, recorded: saved, now: now)
-      let pending = await center.pendingNotificationRequests()
+      let pending = try await IOSNotifications.pendingIdentifiers()
       let desired = Set((Array(plan.retained.keys) + plan.additions.map(\.id)).map { "elarni.expiry.\($0)" })
-      center.removePendingNotificationRequests(withIdentifiers: pending.map(\.identifier).filter { $0.hasPrefix("elarni.expiry.") && !desired.contains($0) } + plan.removals.map { "elarni.expiry.\($0)" })
+      IOSNotifications.removePending(pending.filter { $0.hasPrefix("elarni.expiry.") && !desired.contains($0) } + plan.removals.map { "elarni.expiry.\($0)" })
       var updated = plan.retained
       recorded = updated
       for reminder in plan.additions {
         let content = UNMutableNotificationContent(); content.title = String(localized: "Subscription expiry")
         content.body = String(localized: "Check your subscription in Elarni before it expires."); content.sound = .default
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: reminder.delay, repeats: false)
-        try await center.add(UNNotificationRequest(identifier: "elarni.expiry.\(reminder.id)", content: content, trigger: trigger))
+        let request = UNNotificationRequest(identifier: "elarni.expiry.\(reminder.id)", content: content, trigger: trigger)
+        let _: Void = try await IOSNotifications.answer { added in
+          IOSNotifications.add(request) { error in added(error.map { .failure($0) } ?? .success(())) }
+        }
         updated[reminder.id] = reminder.expiration
         recorded = updated
       }
@@ -2255,9 +2292,12 @@ final class IOSAppModel {
       reminderRetryAfter = nil
       reminderBackoff = 0
     } catch {
+      reminderSnapshot = nil // Some may be on their way, others gone.
       if let recorded, recorded != saved {
         try? write(recorded, name: "ios-reminders.json")
       }
+      // Stop cut the wait short: nothing failed, and the next round goes on.
+      if error is CancellationError { return }
       reminderBackoff = reminderBackoff == 0 ? 30 : min(reminderBackoff * 2, 1_800)
       reminderRetryAfter = now.addingTimeInterval(reminderBackoff)
       if force || reminderFailureSignature != signature {
@@ -2308,7 +2348,7 @@ final class IOSAppModel {
       _ = try await store.beginBackupRestore(payload)
       try await vpn.clearSavedPlan()
       var next = preferences; next.automation = AutomationConfiguration(); try savePreferences(next)
-      try commands.persist(.disconnected); recovery.stop(); try saveEpisode()
+      try commands.persist(.disconnected); recovery.stop(); saveEpisode()
       try store.finishBackupRestore()
       reload()
     } catch { try store.rollbackPublication(); throw error }
@@ -2884,10 +2924,10 @@ final class IOSAppModel {
     negotiatedExtensionGroupImportVersion = 0
     runningPolicyPlanData = nil
     acknowledgedLiveRoutingRevision = nil
-    policyRepairStatus.usingPreviousConfig = false
-    policyRepairStatus.runningSnapshotDiverged = false
-    policyRepairStatus.installedPolicyRevision = nil
-    policyRepairStatus.divergenceReason = nil
+    updateRepairStatus {
+      $0.diverge(nil)
+      $0.installedPolicyRevision = nil
+    }
   }
 
   /// The running groups, those that a profile's rules use when `profileID` names one.
@@ -2911,15 +2951,7 @@ final class IOSAppModel {
       if livePolicy.snapshot != nil || livePolicy.error != nil || policyRepairStatus.usingPreviousConfig || policyRepairStatus.runningSnapshotDiverged {
         clearLivePolicySessionState()
       }
-      if let store {
-        let summary = store.routing.policyRepairSummary()
-        policyRepairSummary = summary
-        policyRepairStatus.pendingCatalogRevision = store.coordinatedRevision
-        policyRepairStatus.pendingIdentityChanges = summary.pendingIdentityChanges
-        policyRepairStatus.unavailableRules = summary.unavailableRules
-        policyRepairStatus.blockedGroups = summary.blockedGroups
-        policyRepairStatus.emptyGroups = summary.emptyGroups
-      }
+      if let store { updateRepairSummary(in: store) }
       return
     }
     if hasActiveLivePolicyContext {
@@ -2928,26 +2960,34 @@ final class IOSAppModel {
     reconcilePolicyDivergence()
   }
 
+  // The foreground loop comes here every two seconds, so both write only what changed: a write redraws the screens that
+  // show it even when it is equal.
+  private func updateRepairStatus(_ change: (inout PolicyRepairStatus) -> Void) {
+    var status = policyRepairStatus
+    change(&status)
+    if status != policyRepairStatus { policyRepairStatus = status }
+  }
+
+  @discardableResult
+  private func updateRepairSummary(in store: SubscriptionStore) -> RoutingStore.PolicyRepairSummary {
+    let summary = store.routing.policyRepairSummary()
+    if summary != policyRepairSummary { policyRepairSummary = summary }
+    updateRepairStatus { $0.take(summary, catalogRevision: store.coordinatedRevision) }
+    return summary
+  }
+
   func reconcilePolicyDivergence() {
     guard let store else { return }
     // Never latch transient mid-switch digest mismatches while a journaled selection/routing publication
     // is between `switchPlan` (which refreshes provider state) and `persist` + `finishPublication`.
     guard !store.publicationInProgress else { return }
-    let summary = store.routing.policyRepairSummary()
-    policyRepairSummary = summary
-    policyRepairStatus.pendingCatalogRevision = store.coordinatedRevision
-    policyRepairStatus.pendingIdentityChanges = summary.pendingIdentityChanges
-    policyRepairStatus.unavailableRules = summary.unavailableRules
-    policyRepairStatus.blockedGroups = summary.blockedGroups
-    policyRepairStatus.emptyGroups = summary.emptyGroups
+    let summary = updateRepairSummary(in: store)
     let installedRev = livePolicy.snapshot?.revision ?? savedPlanPolicyRevision()
-    policyRepairStatus.installedPolicyRevision = installedRev
+    updateRepairStatus { $0.installedPolicyRevision = installedRev }
 
     guard vpn.connected, hasActiveLivePolicyContext else {
       negotiatedExtensionGroupImportVersion = 0
-      policyRepairStatus.usingPreviousConfig = false
-      policyRepairStatus.runningSnapshotDiverged = false
-      policyRepairStatus.divergenceReason = nil
+      updateRepairStatus { $0.diverge(nil) }
       return
     }
     if let caps = vpn.provider["policyCapabilities"] as? [String: Any],
@@ -2986,22 +3026,16 @@ final class IOSAppModel {
     let revDivergedFromSaved = (installedRev != nil && savedRev != nil && installedRev != savedRev)
     let pendingCatalogDiverged = (acknowledgedRoutingRev != nil && store.routing.persistedRoutingRevision > acknowledgedRoutingRev!)
     if summary.hasRepairs && (savedRev != nil || livePolicy.snapshot != nil) {
-      policyRepairStatus.usingPreviousConfig = true
-      policyRepairStatus.runningSnapshotDiverged = true
-      policyRepairStatus.divergenceReason = "policy_repair_required"
+      updateRepairStatus { $0.diverge("policy_repair_required") }
     } else if revDivergedFromSaved || (reportedDigest != nil && !(reportedDigest?.isEmpty ?? true) && !digestMatchesSaved) {
-      policyRepairStatus.usingPreviousConfig = true
-      policyRepairStatus.runningSnapshotDiverged = true
-      policyRepairStatus.divergenceReason = policyRepairStatus.divergenceReason ?? "running_snapshot_diverged"
+      updateRepairStatus { $0.diverge($0.divergenceReason ?? "running_snapshot_diverged") }
     } else if pendingCatalogDiverged {
-      policyRepairStatus.usingPreviousConfig = true
-      policyRepairStatus.runningSnapshotDiverged = true
-      policyRepairStatus.divergenceReason = policyRepairStatus.divergenceReason ?? "pending_catalog_revision"
+      updateRepairStatus { $0.diverge($0.divergenceReason ?? "pending_catalog_revision") }
     } else {
-      policyRepairStatus.usingPreviousConfig = false
-      policyRepairStatus.runningSnapshotDiverged = false
-      policyRepairStatus.runningCatalogRevision = store.coordinatedRevision
-      policyRepairStatus.divergenceReason = nil
+      updateRepairStatus {
+        $0.diverge(nil)
+        $0.runningCatalogRevision = store.coordinatedRevision
+      }
     }
   }
 
@@ -3028,11 +3062,7 @@ final class IOSAppModel {
   func policyRepairState() -> [String: Any] {
     if let store {
       let summary = store.routing.policyRepairSummary()
-      policyRepairStatus.pendingIdentityChanges = summary.pendingIdentityChanges
-      policyRepairStatus.unavailableRules = summary.unavailableRules
-      policyRepairStatus.blockedGroups = summary.blockedGroups
-      policyRepairStatus.emptyGroups = summary.emptyGroups
-      policyRepairStatus.pendingCatalogRevision = store.coordinatedRevision
+      updateRepairStatus { $0.take(summary, catalogRevision: store.coordinatedRevision) }
       return policyRepairStatus.channelMap(pendingIdentityChangeDetails: summary.pendingIdentityChangeDetails)
     }
     return policyRepairStatus.channelMap()
@@ -3259,7 +3289,7 @@ final class IOSAppModel {
     rolledBackPlanDigests.removeAll()
     try await vpn.removePlan()
     try commands.persist(.disconnected)
-    recovery.stop(); try saveEpisode()
+    recovery.stop(); saveEpisode()
     if let store, store.runtimeReconciliationRequired { try store.finishRuntimeReconciliation() }
     if !loaded { await start() }
     notice = String(localized: "VPN configuration removed. Connect to create it again.")
@@ -3759,7 +3789,9 @@ final class IOSAppModel {
     return AutomationConfiguration.transferVerdict(verdicts)
   }
 
-  private func saveEpisode() throws { try write(recovery.episode, name: "ios-recovery.json") }
+  /// Best effort: the record only carries recovery's attempts over a restart of the app, and the next save replaces it.
+  /// One that cannot be written, as on a full disk, must not keep a command from its end: a Stop, a retry, a saved setting.
+  private func saveEpisode() { try? write(recovery.episode, name: "ios-recovery.json") }
 
   private func requireRecoveryPolicy(_ node: ServerNode) throws {
     try requireRecoveryPolicy(nodeID: node.id, subscriptionID: node.subscriptionID)
@@ -4139,7 +4171,7 @@ final class IOSAppModel {
           if preferences.automation.enabled {
             recovery.invalidate()
             _ = recovery.scheduleRetry(now: ProcessInfo.processInfo.systemUptime, jitter: 0)
-            try? saveEpisode()
+            saveEpisode()
             recoveryStatus = String(localized: "Waiting to retry")
           }
         }
@@ -4273,7 +4305,7 @@ final class IOSAppModel {
         if vpn.connected && hasActiveLivePolicyContext { await readLivePolicy() }
         // The retries that waited were the old server's (AutomationPolicy.followed).
         _ = recovery.followed(now: ProcessInfo.processInfo.systemUptime, intent: commands.intent == .connected)
-        try? saveEpisode()
+        saveEpisode()
         recoveryStatus = String(localized: "Recovered")
       }
     }
@@ -4306,7 +4338,7 @@ final class IOSAppModel {
     let now = probeNow()
     guard recovery.online else { recoveryStatus = String(localized: "Waiting for network"); return }
     // A spent episode starts over by itself after a wait, as on the other platforms.
-    if recovery.episode.exhausted && recovery.rearmUnattended(now: now, intent: true) { try? saveEpisode() }
+    if recovery.episode.exhausted && recovery.rearmUnattended(now: now, intent: true) { saveEpisode() }
     guard !recovery.episode.exhausted else { recoveryStatus = String(localized: "Retry limit reached. Tap Connect to retry."); return }
     // A failed provider reports reasserting until it is restarted; treat it as down.
     // Unconfirmed cleanup quarantine requires user action; a lost bridge uses its own bounded
@@ -4314,7 +4346,7 @@ final class IOSAppModel {
     guard vpn.provider["state"] as? String != "quarantinedFailClosed", !vpn.bridgeLost else { return }
     let failed = vpn.failed
     guard failed || ![.connecting, .disconnecting, .reasserting].contains(vpn.status) else { return }
-    if (!vpn.connected || failed) && recovery.retryAt == nil { _ = recovery.scheduleRetry(now: now, jitter: Double.random(in: -1...1)); try? saveEpisode() }
+    if (!vpn.connected || failed) && recovery.retryAt == nil { _ = recovery.scheduleRetry(now: now, jitter: Double.random(in: -1...1)); saveEpisode() }
     let retry = recovery.retryAt.map { now >= $0 } ?? false
     let health = vpn.connected && !failed && recovery.retryAt == nil && now >= (recovery.healthAt ?? now)
     guard retry || health else { return }
@@ -4331,7 +4363,7 @@ final class IOSAppModel {
       let stalled = self.vpn.connected && !failed && self.vpn.provider["transferStalled"] as? Bool == true
       if retry {
         guard self.recovery.beginRetry(now: now) else { return }
-        try self.saveEpisode()
+        self.saveEpisode()
         self.recoveryStatus = String(localized: "Recovery attempt \(self.recovery.episode.attempts) of 6")
       }
       do {
@@ -4388,12 +4420,12 @@ final class IOSAppModel {
           guard self.vpn.providerReady else { throw AutomationFailure.providerFailure }
           self.recovery.healthy(now: ProcessInfo.processInfo.systemUptime, jitter: 0)
           self.recoveryStatus = String(localized: "Connected; traffic check unavailable with these routes")
-          try self.saveEpisode()
+          self.saveEpisode()
           return
         }
         try await self.activeHealth(node)
         self.recovery.healthy(now: ProcessInfo.processInfo.systemUptime, jitter: Double.random(in: -1...1))
-        self.recoveryStatus = String(localized: "Healthy"); self.lastCheck = Date(); try self.saveEpisode()
+        self.recoveryStatus = String(localized: "Healthy"); self.lastCheck = Date(); self.saveEpisode()
       } catch is CancellationError { throw CancellationError() }
       catch {
         let failure = error as? AutomationFailure ?? .indeterminate
@@ -4437,7 +4469,7 @@ final class IOSAppModel {
                   break
                 }
                 self.recovery.healthy(now: self.probeNow(), jitter: 0)
-                self.recoveryStatus = String(localized: "Recovered"); try self.saveEpisode(); return
+                self.recoveryStatus = String(localized: "Recovered"); self.saveEpisode(); return
               } catch is CancellationError { throw CancellationError() }
               catch AutomationFailure.deadline {
                 guard self.recovery.acceptCompletion(
@@ -4449,7 +4481,7 @@ final class IOSAppModel {
                 break
               }
               catch {
-                if self.store?.runtimeReconciliationRequired == true { self.recovery.expireEpisode(); try self.saveEpisode(); self.recoveryStatus = String(localized: "Recovery stopped. Disconnect to reconcile the previous connection."); return }
+                if self.store?.runtimeReconciliationRequired == true { self.recovery.expireEpisode(); self.saveEpisode(); self.recoveryStatus = String(localized: "Recovery stopped. Disconnect to reconcile the previous connection."); return }
                 let completion = self.recovery.acceptCompletion(
                   epoch: tickEpoch,
                   now: self.probeNow(),
@@ -4462,7 +4494,7 @@ final class IOSAppModel {
             }
           }
           _ = self.recovery.scheduleRetry(now: ProcessInfo.processInfo.systemUptime, jitter: Double.random(in: -1...1))
-          try self.saveEpisode()
+          self.saveEpisode()
           self.recoveryStatus = self.recovery.episode.exhausted ? String(localized: "Retry limit reached. Tap Connect to retry.") : String(localized: "Waiting to retry")
         } else {
           self.recovery.scheduleHealth(now: now, jitter: 0)
@@ -4471,7 +4503,7 @@ final class IOSAppModel {
       }
     }
     if ProcessInfo.processInfo.systemUptime >= deadline, commands.intent == .connected {
-      recovery.expireEpisode(); try? saveEpisode()
+      recovery.expireEpisode(); saveEpisode()
       recoveryStatus = String(localized: "Recovery time limit reached. Disconnect, then tap Connect to retry.")
     }
   }
@@ -4634,10 +4666,21 @@ final class IOSAppModel {
     }
   }
 
-  private func read<T: Decodable>(_ type: T.Type, name: String) throws -> T? {
+  private func readData(name: String) throws -> Data? {
     guard let url = directory?.appendingPathComponent(name) else { throw IOSPlatformError.signingRequired }
     guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-    return try JSONDecoder().decode(type, from: Data(contentsOf: url))
+    return try Data(contentsOf: url)
+  }
+  private func read<T: Decodable>(_ type: T.Type, name: String) throws -> T? {
+    try readData(name: name).map { try JSONDecoder().decode(type, from: $0) }
+  }
+  private func writeSettings(_ value: IOSTunnelSettings) throws {
+    if refusedSettings, let directory {
+      _ = try CatalogStorage(directory: directory, routingDirectory: directory)
+        .setAside(directory.appendingPathComponent("ios-settings.json"), copy: true)
+      refusedSettings = false
+    }
+    try write(value, name: "ios-settings.json")
   }
   private func write<T: Encodable>(_ value: T, name: String) throws {
     guard let url = directory?.appendingPathComponent(name) else { throw IOSPlatformError.signingRequired }
@@ -4653,4 +4696,21 @@ extension IOSAppModel: LivePolicyHost {
   }
 
   func livePolicyAccepted() { reconcilePolicyDivergence() }
+}
+
+private extension PolicyRepairStatus {
+  mutating func take(_ summary: RoutingStore.PolicyRepairSummary, catalogRevision: UInt64) {
+    pendingCatalogRevision = catalogRevision
+    pendingIdentityChanges = summary.pendingIdentityChanges
+    unavailableRules = summary.unavailableRules
+    blockedGroups = summary.blockedGroups
+    emptyGroups = summary.emptyGroups
+  }
+
+  /// Why the running tunnel keeps an older configuration; nil when it runs the current one.
+  mutating func diverge(_ reason: String?) {
+    usingPreviousConfig = reason != nil
+    runningSnapshotDiverged = reason != nil
+    divergenceReason = reason
+  }
 }

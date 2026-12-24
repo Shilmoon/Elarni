@@ -24,11 +24,13 @@ import (
 //     DnsQueryRaw over plaintext times out under the guard).
 //   - Otherwise Windows' own resolver, DnsQueryRaw pinned to P, which applies Windows' DoH and DoT
 //     settings and its name rules (NRPT) in the DNS Client service. A name under a name rule always
-//     goes this way: the rule, not P's servers, decides where Windows sends it.
+//     goes this way: the rule, not P's servers, decides where Windows sends it. The guard keeps the
+//     service's encrypted connections in the tunnel and lets them out only while such a question is
+//     asked (tunnelDNSGuard).
 //   - With protected routes (Block traffic without VPN, Include all networks, Enforce routes) the
 //     guard also blocks the DNS Client service's encrypted connections to them outside the tunnel,
-//     so an encrypted network whose servers all lie in them has no System DNS then; nothing is
-//     permitted through the guard for it.
+//     so an encrypted network whose servers all lie in them has no System DNS then; a question lets
+//     nothing out to them.
 //
 // A name System DNS does not answer goes on to the profile's name servers in the core: no other
 // resolver, and never P's servers in plaintext when Windows would have encrypted.
@@ -163,8 +165,9 @@ func nameRuleCovers(rules []string, domain string) bool {
 // first, one for Windows' own resolver when they are older than ttl, and a change registers a new
 // resolver, so the core drops what the replaced one still answers.
 type windowsSystemDNS struct {
-	read   func() windowsDNSFacts
-	native func(ctx context.Context, query []byte, index uint32) ([]byte, error)
+	read func() windowsDNSFacts
+	// native asks Windows' own resolver on the interface index, the adapter with that GUID.
+	native func(ctx context.Context, query []byte, index uint32, adapter string) ([]byte, error)
 	// servers asks P's servers over sockets bound to P; check is asked before each socket is used.
 	servers  func(index uint32, servers []netip.Addr, check func() error) (resolver features_dns.SystemResolver, closeResolver func(), err error)
 	register func(features_dns.SystemResolver) (remove func())
@@ -305,7 +308,7 @@ func (c *windowsDNSConfig) Exchange(ctx context.Context, query []byte) ([]byte, 
 		}
 		return c.servers.Exchange(ctx, query)
 	case routeNative:
-		return s.native(ctx, query, c.facts.index)
+		return s.native(ctx, query, c.facts.index, c.facts.adapter)
 	}
 	return nil, errSystemDNSUnavailable
 }

@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -205,7 +206,7 @@ func linuxWorkerFixture(mode string) *exec.Cmd {
 
 // linuxSupervisorFixture runs superviseLinuxTunnels on a host that reserves the networks
 // rv000000000001, rv000000000002, ..., starts workers in the given modes and records its calls.
-// A test may replace the host's functions before start.
+// A test may replace the host's functions and send before start.
 type linuxSupervisorFixture struct {
 	t        *testing.T
 	host     linuxTunnelHost
@@ -218,6 +219,7 @@ type linuxSupervisorFixture struct {
 	commands chan linuxCommand
 	closed   chan struct{}
 	replies  chan linuxReply
+	send     func(linuxReply) error // to replies
 	done     chan int
 }
 
@@ -225,9 +227,11 @@ func newLinuxSupervisorFixture(t *testing.T, modes ...string) *linuxSupervisorFi
 	f := &linuxSupervisorFixture{t: t, lock: filepath.Join(t.TempDir(), "vpn.lock"), workers: make(chan *linuxChild, len(modes)),
 		recorded: map[string]bool{}, commands: make(chan linuxCommand), closed: make(chan struct{}),
 		replies: make(chan linuxReply, 4), done: make(chan int, 1)}
+	f.send = func(reply linuxReply) error { f.replies <- reply; return nil }
 	reserved := 0
 	f.host = linuxTunnelHost{
-		lock: func() (*os.File, error) { return acquireLinuxVPNLock(f.lock) },
+		quitWait: time.Minute, // longer than exit waits
+		lock:     func() (*os.File, error) { return acquireLinuxVPNLock(f.lock) },
 		reserve: func() (linuxNetwork, error) {
 			reserved++
 			network := linuxNetwork{Name: fmt.Sprintf("rv%012d", reserved), Table: 12000 + reserved, Priority: 12000 + reserved, Mark: 0x52560000 | uint32(12000+reserved), DNSPort: 5353}
@@ -270,7 +274,7 @@ func (f *linuxSupervisorFixture) start(ctx context.Context) {
 	})
 	go func() {
 		defer close(ended)
-		f.done <- superviseLinuxTunnels(ctx, f.commands, f.closed, func(reply linuxReply) error { f.replies <- reply; return nil }, os.Getuid(), f.host)
+		f.done <- superviseLinuxTunnels(ctx, f.commands, f.closed, f.send, os.Getuid(), f.host)
 	}()
 }
 
@@ -705,20 +709,25 @@ func TestLinuxBrokerTellsEventsFromReplies(t *testing.T) {
 // starting used to skip cleanup of the loop-local previous kill-switch network.
 // When the replacement has block==false, both networks must be cleaned up so no old
 // kill switch is stranded; when block==true, only the half-started replacement is
-// cleaned up and previous stays as the sole recorded kill switch.
+// cleaned up and previous stays as the sole recorded kill switch, unless a stop that
+// releases it came first: the user quit while the tunnel started.
 func TestLinuxSupervisorReconcilesPreviousNetworkOnExitDuringRestart(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		nextBlock bool
 		viaCancel bool
+		quit      *linuxCommand
 	}{
 		{name: "release_ctx_cancel", nextBlock: false, viaCancel: true},
 		{name: "release_broker_eof", nextBlock: false, viaCancel: false},
 		{name: "keep_ctx_cancel", nextBlock: true, viaCancel: true},
 		{name: "keep_broker_eof", nextBlock: true, viaCancel: false},
+		{name: "release_quit", nextBlock: true, quit: &linuxCommand{Action: "stop", Release: true}},
+		{name: "keep_held_quit", nextBlock: true, quit: &linuxCommand{Action: "stop", Hold: true, Release: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newLinuxSupervisorFixture(t, "run", "hang")
+			f.commands = make(chan linuxCommand, 1) // As linuxCommands: a quit's stop waits there.
 			// Only the hanging worker notes its start.
 			startedMarker := filepath.Join(t.TempDir(), "worker-started")
 			f.env = []string{"ELARNI_LINUX_WORKER_STARTED=" + startedMarker}
@@ -751,6 +760,9 @@ func TestLinuxSupervisorReconcilesPreviousNetworkOnExitDuringRestart(t *testing.
 				time.Sleep(10 * time.Millisecond)
 			}
 
+			if tc.quit != nil {
+				f.order("quit", *tc.quit)
+			}
 			if tc.viaCancel {
 				cancel()
 			} else {
@@ -766,7 +778,7 @@ func TestLinuxSupervisorReconcilesPreviousNetworkOnExitDuringRestart(t *testing.
 				left = append(left, name)
 			}
 			f.mu.Unlock()
-			if tc.nextBlock {
+			if tc.nextBlock && tc.name != "release_quit" {
 				f.want("exit during restart", "reserve rv000000000002", "cleanup rv000000000002", "forget rv000000000002")
 				if fmt.Sprint(left) != "[rv000000000001]" {
 					t.Fatalf("recorded networks left = %v, want only [rv000000000001]", left)
@@ -780,6 +792,97 @@ func TestLinuxSupervisorReconcilesPreviousNetworkOnExitDuringRestart(t *testing.
 				}
 			}
 		})
+	}
+}
+
+// A quit does not wait for a switch either, or for its stop to be read while the supervisor is idle with a lost
+// tunnel's kill switch, and lifts it. A lost app keeps it, also with another command unread.
+func TestLinuxSupervisorReleasesOnAnUnreadQuit(t *testing.T) {
+	blocking := vpnRequest{Config: linuxConfigFixture, RoutePolicy: &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}, BlockWithoutVPN: true}}
+	hangs := blocking
+	hangs.MemoryLimitMB = 4 // The worker does not answer its switch.
+	quit, held := linuxCommand{Action: "stop", Release: true}, linuxCommand{Action: "stop", Hold: true, Release: true}
+	for name, test := range map[string]struct {
+		switching bool
+		unread    linuxCommand
+		calls     []string
+	}{
+		"quit during a switch":     {true, quit, []string{"cleanup rv000000000001", "forget rv000000000001"}},
+		"held":                     {true, held, nil},
+		"lost app during a switch": {true, linuxCommand{Action: "control", Method: "readConnections"}, nil},
+		"quit":                     {false, quit, []string{"cleanup rv000000000001", "forget rv000000000001"}},
+		"lost app":                 {false, linuxCommand{Action: "control", Method: "readConnections"}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newLinuxSupervisorFixture(t, "run")
+			f.commands = make(chan linuxCommand, 1)
+			f.start(context.Background())
+			f.step("start", linuxCommand{Action: "start", Request: blocking}, true, "reserve rv000000000001")
+			if test.switching {
+				f.order("switch", linuxCommand{Action: "switch", Request: hangs})
+				f.order("unread", test.unread) // Fits once the switch was taken.
+			} else {
+				_ = (<-f.workers).stop()
+				if reply := f.reply("lost tunnel"); !reply.Lost {
+					t.Fatalf("lost tunnel: %+v", reply)
+				}
+				f.order("unread", test.unread)
+			}
+			f.end()
+			f.want("end", test.calls...)
+		})
+	}
+}
+
+// The end of the input shows behind a stop that is still unread.
+func TestLinuxCommandsShowTheEndBehindAnUnreadStop(t *testing.T) {
+	var input bytes.Buffer
+	if err := linuxWriteCommand(&input, linuxCommand{Action: "stop", Release: true}); err != nil {
+		t.Fatal(err)
+	}
+	commands, closed := linuxCommands(t.Context(), &input)
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the end of the input did not show")
+	}
+	if command := <-commands; command.Action != "stop" || !command.Release {
+		t.Fatalf("got %+v", command)
+	}
+}
+
+// A quit's stop does not land between a start and its geodata, where the supervisor would read it as geodata.
+func TestLinuxQuitLeavesAStartWhole(t *testing.T) {
+	var stream bytes.Buffer
+	input := newPausedWriter(&stream)
+	child := &linuxChild{input: input, replies: make(chan linuxReply, 1), done: make(chan struct{})}
+	linuxBroker.Lock()
+	linuxBroker.child = child
+	linuxBroker.Unlock()
+	defer func() {
+		linuxBroker.Lock()
+		linuxBroker.child = nil
+		linuxBroker.Unlock()
+	}()
+	start := linuxCommand{Action: "start", assets: map[string][]byte{"geoip.dat": bytes.Repeat([]byte{7}, 4096), "geosite.dat": {8, 9}}}
+	child.replies <- linuxReply{vpnReplyBase: vpnReplyBase{Ready: true}}
+	answered := make(chan error, 1)
+	go func() { _, err := child.request(start, time.Minute); answered <- err }()
+	released := input.quitBetween()
+	if err := <-answered; err != nil {
+		t.Fatal(err)
+	}
+	<-released
+	if got, err := linuxReadCommand(&stream); err != nil || got.Action != "start" || !reflect.DeepEqual(got.assets, start.assets) {
+		t.Fatalf("the start came as %q with other geodata (%v)", got.Action, err)
+	}
+	if got, err := linuxReadCommand(&stream); err != nil || got.Action != "stop" || !got.Release {
+		t.Fatalf("the quit came as %+v (%v)", got, err)
+	}
+	// Nor does a start follow it: the end of the input would keep that one's kill switch.
+	child.replies <- linuxReply{vpnReplyBase: vpnReplyBase{Ready: true}}
+	if _, err := child.request(start, time.Minute); err == nil || stream.Len() != 0 {
+		t.Fatalf("a start after the quit: %v, %d bytes sent", err, stream.Len())
 	}
 }
 

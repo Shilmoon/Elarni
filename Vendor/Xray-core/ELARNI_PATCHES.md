@@ -118,6 +118,28 @@ and a path that ends with `/` for the whole folder.
 - `app/dispatcher/{quic_names,default}.go`: `DefaultDispatcher.TakeQUICNames` copies these names from
   the core that a switch replaces, after the new one started. A resumed QUIC flow also carries the
   protocol `quic`, for the rules that ask for it. Test: `app/dispatcher/quic_switch_test.go`.
+- `app/dispatcher/{flow_route,default,quic_names}.go`: a QUIC connection whose flow has ended, as when
+  Vision refuses it, joins another flow of its socket only when the rules send its remembered name and
+  the protocol `quic` there. A FakeDNS address and a SOCKS domain keep their name and get the protocol
+  back. A full table drops the quietest. Upstream (XTLS/Xray-core#7467) keeps the refused flow open
+  for 30 to 90 s to swallow the rest; here the socket's other peers for that server would join it and
+  be swallowed too. Test: `proxy/tun/udp_refused_quic_test.go`.
+- `app/dispatcher/{quic_peers,flow_route}.go`, `common/protocol/{quic,tls}/sniff.go`, `common/mux/server.go`,
+  `proxy/tun/{udp_moves,udp_fullcone,handler,socket_flows}.go`,
+  `transport/internet/udp/{moves,dispatcher}.go`: a QUIC connection to a new peer of a socket that has
+  a flow already is compared with that flow by the name and the protocol in its first datagrams, not by
+  its address alone. It still shares the flow, and its port, when the rules send it there. A new peer
+  that speaks no QUIC is not compared as QUIC because the socket's first one was. Another protocol, such
+  as BitTorrent, is still taken from the first peer: that app has one socket for all its peers and the
+  later ones are not sniffed, so without it they would miss the rule and the port they share. Only a
+  datagram that can be a QUIC Initial or 0-RTT data is read. Datagrams that begin a ClientHello are held
+  until its rest has come, at most 32 of them and 200 ms, and are dropped after that: the client sends it
+  again whole. 0-RTT data that comes before the ClientHello is held with it in the same way, also at an
+  address that the socket knows by an earlier connection's name. A Retry or Handshake packet is not held:
+  a QUIC server behind the tunnel may send one first. A ClientHello without a server name, as peer-to-peer
+  apps send, is QUIC for the rules, and is no longer waited on for the 200 ms, here and at the start of a
+  flow. Tests: `proxy/tun/udp_new_quic_peer_test.go`,
+  `transport/internet/udp/dispatcher_hello_test.go`, `common/protocol/quic/sniff_test.go`.
 - `app/dispatcher/open_connections.go`, `app/dispatcher/default.go`: the dispatcher keeps every open
   connection the router routed, by a copy of its first decision, until both ends of its link close
   or its session ends; an outbound such as Mux.Cool returns before that. It then cancels the context
@@ -139,12 +161,21 @@ and a path that ends with `/` for the whole folder.
 - `app/dispatcher/default.go`: a flow that began before a move to another server keeps the rules it
   began with, also when it re-enters the rules. Test: `app/dispatcher/rule_sets_test.go`.
 - `app/dispatcher/stats.go`: `SizeStatWriter` passes on whether the TUN writer it counts for still
-  drains what it queued, for the Mux client.
+  drains what it queued, for the Mux client, and the wait for that, for the dispatcher.
 - `app/dispatcher/{default,flow_route,open_connections}.go`: a connection keeps who owns its route
   (the default proxy, a rule's server or a group), noted at its first decision, and a failover or a
   change of a group's server ends only the connections of that owner. Recent connections name the
   group and the server they took. Test:
   `app/dispatcher/{open_connections,flow_route,recent}_test.go`.
+- `common/buf/io.go`, `app/dispatcher/default.go`: `TimeoutWrapperReader` and `cachedReader` pass the
+  outbound's `Interrupt` on to a pipe that they wrap, not to a connection, which it would close. Behind
+  a loopback outbound the inbound's pipe is wrapped so, and an upload to a blocked host waited for room
+  in it for good. Test: `app/dispatcher/wrapped_link_test.go`.
+- `proxy/http/server.go`: a plain HTTP request whose outbound ends before it took the whole body (a
+  blocked host, a server that refuses an upload) still delivers the reply. The failed write ended the
+  handler and cut a reply under way, or kept it for as long as the client held back the rest of its
+  body. The rest is now read for at most 30 s once the reply is written, and a connection with an
+  unread rest is not used again. Test: `proxy/http/upload_end_test.go`.
 
 ## Routing and rule sets
 
@@ -207,6 +238,8 @@ and a path that ends with `/` for the whole folder.
   settled when rules load and when the router starts. A probe connection and the process finder find
   the process, which counts while the owner's path matches it, or a child of it with the same
   executable. The answer stands 15 s and is then refreshed in the background while decisions use it.
+  A refresh that finds nobody keeps the known process and asks again after 1 s; a second one in a
+  row means nobody.
   Test: `app/router/own_proxy{,_probe}_test.go`.
 - `common/net/find_process_darwin.{go,s}`: the owner of a socket is found through the kernel's
   socket table, which the App Sandbox allows, with libproc as the second way. Scoped IPv6 addresses
@@ -214,13 +247,20 @@ and a path that ends with `/` for the whole folder.
   interface index, on any interface. Test: `common/net/find_process{,_sandbox}_darwin_test.go`.
 - `common/net/find_process_windows.go`: TCP lookups match the full pair of addresses, so two
   programs on one local port are told apart, and one keyed question to the kernel (NSI) replaces a
-  read of the whole table where Windows takes it. Test: `common/net/find_process_windows_test.go`.
+  read of the whole table where Windows takes it. Windows reports a program under the path that
+  started it, so a path with short 8.3 names (`~`) on a local fixed drive is replaced by the long one
+  (`ProgramPath`), which rules hold; no other path costs a disk access. Links and other computers'
+  shares are not followed, as an elevated process also asks about other accounts' programs. Test:
+  `common/net/find_process_windows_test.go`, `app/router/process_link_windows_test.go`.
 - `common/net/find_process_linux.go`: the lookup asks netlink for one socket and tries the recent
   socket owners before scanning every process. Test: `common/net/find_process_linux_test.go`.
-- `common/net/{find_process_android,socket_owner,socket_owner_other}.go`: Android names the owner of
-  a socket only while the socket exists, and routing asks after sniffing, so the TUN asks for it
-  when the flow begins, but only while the router has process rules. Test:
-  `common/net/socket_owner_test.go`.
+- `common/net/{find_process_android,socket_owner,socket_owner_other}.go`, `common/session/session.go`,
+  `app/dispatcher/open_connections.go`, `app/router/condition.go`, `proxy/dns/{dns,ipv6_check}.go`:
+  Android names the owner of a socket only while the socket exists, and routing asks after sniffing,
+  so the TUN asks for it when the flow begins, but only while the router has process rules. The
+  answer goes with the flow (`Inbound.Owner`) and is never another flow's from the same port. An owner
+  that was not found is asked for once more when a rule needs it. Test:
+  `common/net/socket_owner_test.go`, `app/router/process_lookup_test.go`.
 - `common/net/process_table.go`: lookups that wait at the same time share the next read of the
   system's table, while each later caller sees a fresh one. Test:
   `common/net/{process_table,find_process,find_process_bench}_test.go`.
@@ -341,6 +381,9 @@ and a path that ends with `/` for the whole folder.
   asker's when no loopback re-entered it (the Windows and Linux TUN).
 - `proxy/dns/rule_sets.go`: each rule set has its own settings of the DNS outbound, and every query
   on a connection uses the ones in use when it comes. Test: `proxy/dns/rule_sets_test.go`.
+- `infra/conf/dns_proxy.go`, `proxy/dns/{config.proto,config.pb.go,dns.go,rule_sets.go}`: a range in a
+  rule's `qType` stays a range (`q_type_ranges`), not a list of every type in it. Test:
+  `infra/conf/dns_nil_test.go`, `proxy/dns/rule_sets_test.go`.
 - `common/protocol/dns/io.go`: a TCP message and its length go out together, as several goroutines
   answer on one connection. Test: `common/protocol/dns/io_test.go`.
 - `app/dns/{views,dns,nameserver,cache_controller}.go`, `features/dns/flow.go`: names of a flow that
@@ -385,11 +428,21 @@ and a path that ends with `/` for the whole folder.
   socket, so an app that asks STUN servers for its address and then talks to a peer shows them all
   the same port. A DNS datagram's flow also depends on its server, and a FakeDNS name that the rules
   send another way gets a flow of its own. FakeDNS addresses are mapped to real ones and replies
-  come from the address the app used. A flow hands its whole backlog to the outbound in one read.
-  Test: `proxy/tun/udp_{fullcone,flows,fake_names}_test.go`.
+  come from the address the app used. A server that looked up the first name of a flow gives every
+  answer from that host the name; when this core finds a later name at the same address, the answers
+  from its port are that name's. At one port the two names cannot be told apart, and an address that
+  the app uses for the host has its answers under the first name. A flow hands its whole backlog to
+  the outbound in one read. Test: `proxy/tun/udp_{fullcone,flows,fake_names}_test.go`,
+  `proxy/socks/udp_flow_ids_test.go`.
 - `proxy/tun/udp_moves.go`: after the tunnel moved to another server the peers a socket already
   talks to keep their flow. The first new peer is routed by the rules now in use and starts a new
   flow when they send it another way. Test: `proxy/tun/udp_moves_test.go`.
+- `proxy/tun/udp_owner.go`, `proxy/tun/{udp_fullcone,udp_moves,handler}.go`: on Android, while the
+  router has process rules, a UDP port has its owner asked for again before it sends to a new peer,
+  goes on after a second's pause or adds a query to a DNS flow, and each second beside its traffic.
+  Another app on the port, or one that is not known, gets flows of its own. Datagrams that waited a
+  second for a name or a route have it asked for again, and are dropped when the port changed hands.
+  Test: `proxy/tun/udp_owner_test.go`.
 - `proxy/tun/socket_flows.go`: `SocketFlows` gives app sockets that reach the core through another
   inbound the same treatment. The Apple packet bridge uses it: it opens one SOCKS5 UDP association
   for each app socket. Test: `proxy/tun/socket_flows_test.go`.
@@ -403,6 +456,18 @@ and a path that ends with `/` for the whole folder.
   when it is full, splits large batches and gives up when the context ends or the app's window stays
   at zero. `TCPWriter.Draining` tells the Mux client that a session's output is still being written.
   Test: `proxy/tun/perf_parts_test.go`.
+- `proxy/tun/{handler,tcp_lightweight}.go`, `app/dispatcher/{open_connections,stats}.go`: a reply that
+  came whole stays for a slow app. The outbound is done with it once it is in the pipeline above, gives
+  the connection up after policy `uplinkOnly` and cancels what it did not finish, which took the end of
+  the reply from an app that needed longer. After `Close`, `Cancel` and `Fail` now leave the reply
+  alone; `pipe.CloseReply` tells the writer that the reply is whole (`Whole`) before the time of
+  `uplinkOnly` starts, which can be 0. `Close` gives up an app that took nothing for policy `connIdle`,
+  and the dispatcher keeps the connection open until then (`Drained`), so a rule change, a server change
+  and Stop still cut it. A reply that was cut is reset, as before. Test: `proxy/tun/slow_app_test.go`.
+- `proxy/tun/{session_limits,tcp_lightweight}.go`: for a full session table, what an app acknowledges
+  counts as activity, and a connection whose app ended its side is not over while a reply still waits for
+  the app. An app that takes nothing for 10 s can be replaced, as before. Test:
+  `proxy/tun/slow_app_test.go`.
 - `proxy/tun/hold.go`, `proxy/tun/{handler,stack,tun_linux,tun_windows}.go`: a switch of the tunnel's
   core keeps the TUN device. While the hold of `HoldDevice` exists, the stopping core's handler gives
   its device to the hold instead of closing it. Its reads end without a close: by a read deadline in
@@ -416,9 +481,28 @@ and a path that ends with `/` for the whole folder.
   moves only the flows of that group. Test:
   `proxy/tun/{udp_fullcone,udp_moves,udp_fake_names}_test.go`,
   `transport/internet/udp/dispatcher_moves_test.go`.
+- `common/xudp/{flow_numbers,xudp}.go`, `common/session/context.go`,
+  `proxy/tun/{udp_fullcone,udp_moves,socket_flows}.go`, `transport/internet/udp/{dispatcher,moves}.go`:
+  each flow of an app socket behind `SocketFlows` or the UDP dispatcher has an XUDP id of its own. Of
+  two flows with one id a server ends the first. The first flow of a socket has the id made of the
+  socket's address, as upstream. Another one adds a number that no other flow of the process had, and
+  a flow that starts again takes the number of the ended flow its peer was in last, unless a flow that
+  lives has it. With the number it can get the socket the server kept, and what the ended flows' peers
+  still send there. Each such answer keeps its sender, the peer as the app knows it: an ended flow
+  knows its first peer by what the outbound called it, its later ones by their addresses, also those
+  that this core looked up for a name. An address is asked for only at a port where it could be taken
+  for the new flow's named peer. `GetGlobalID` notes in the flow that a server has its id, so behind an
+  outbound without ids the ended flows are never asked. Known limits: the peers of the last 8 ended
+  flows are remembered, and an answer by the name of an older one has the sender it had before, the new
+  flow's first peer; an address that the app sent to in an ended flow stays itself when it is also that
+  of the new flow's name. Test:
+  `proxy/tun/flow_numbers_test.go`, `transport/internet/udp/dispatcher_moves_test.go`,
+  `common/xudp/xudp_test.go`, `proxy/socks/udp_flow_ids_test.go`.
 
 ## TUN on Windows
 
+- `proxy/tun/tun_windows_wfp.go`: the permit for this process is made from its long path, by which WFP
+  knows a program also when a short 8.3 one started it. Test: `proxy/tun/tun_windows_wfp_test.go`.
 - `proxy/tun/tun_windows.go`: the receive mutex is apart from the write lock, which lets writes run
   in parallel, and the adapter advertises a 2 MiB TCP window (window shift 6, earlier wakeups on an
   ACK). These changes raise the throughput of several streams at once. Test:
@@ -491,9 +575,42 @@ code does the same, so nothing of them is left to carry over:
   refused dial fails at once. Test: `proxy/freedom/freedom_test.go`.
 - `proxy/freedom/freedom.go`: `AsIs` looks a name up in the core's static hosts first, which the
   system resolver cannot see. The final rules also check an address from the hosts before the dial,
-  the blackhole delay ends with its context, a PROXY header without an inbound is an error, and
-  negative fragment and noise sizes no longer panic. Test:
-  `proxy/freedom/freedom_regression_test.go`.
+  the blackhole delay ends with its context, a PROXY header without an inbound is an error, a target
+  with an empty name is refused before the dial, and negative fragment and noise sizes no longer
+  panic. Test: `proxy/freedom/freedom_regression_test.go`.
+- `proxy/refused_upload.go`: a TCP server that refuses an upload answers and closes without reading the
+  rest. The upload fails then, and the outbounds returned at once, closed the connection and lost an answer
+  that was not read yet. `Exchange.Run` runs the upload and the reply of every outbound (Direct, VLESS,
+  VMess, Trojan, Shadowsocks, HTTP, SOCKS, Hysteria, TUIC, ShadowQUIC, WireGuard) and reads on until the
+  answer ends, the connection is cut, or the server has said nothing for a second
+  (`RefusedUploadReplyIdle`; not the policy's `downlinkOnly`, which Elarni sets to 0). The error is the one
+  of the upload. Any other end of the upload, and UDP, are as before. So is a connection that carries Mux:
+  waiting for one flow's reply would hold up the others. Direct tells one by the target it was given, not by
+  where a `redirect` sends it.
+  - It also starts the policy's times for one side alone, and closes a whole reply before the time for the
+    app's side starts (`pipe.CloseReply`): that time can be 0, and the reply would pass for one that was cut.
+    A reply that fails starts no time: its error ends the run, and a time of 0 would cancel the connection
+    first, so the cut reply passed for a whole one behind the SOCKS and HTTP inbounds.
+  - A server can refuse the upload in its first write already, which holds all that the app sent while the
+    outbound dialed. `buf.CopyOnceTimeout`, `buf.BufferedWriter.SetBuffered` and the outbounds that write it
+    themselves mark its failure as one of writing (`buf.WriteError`), and `buf.IsWriteError` also knows a
+    wrapped one (`common/buf/{copy,writer}.go`). VMess marks the end of the upload that it writes after the
+    app's last byte the same way (`proxy/vmess/outbound/outbound.go`). `proxy/http/client.go` wrote all of it before it read anything; now only the first 8 KB, and
+    the rest while it reads the reply.
+  - A copy takes `io.EOF` for the end of what it reads, also when it comes from the write, and the upload passed
+    for a whole one. gRPC's `Send` returns it once the server has ended the stream, so the write fails with
+    `io.ErrClosedPipe` now (`transport/internet/grpc/encoding/{hunkconn,multiconn}.go`). A WebSocket with early
+    data and the XMC mask shake hands with the first write, and a server that ends the connection meanwhile gave
+    the app an empty reply with a clean end. That is `io.ErrUnexpectedEOF` now
+    (`transport/internet/websocket/dialer.go`, `transport/internet/finalmask/xmc/client.go`).
+  - Linux moves a reply between two sockets inside the kernel (splice) and the timer does not see it, so
+    there the rest has that second in all. A splice that starts after the refusal does not lift this limit:
+    `ActivityTimer.EndWithin` sets it, and `proxy/proxy.go` starts a splice with `ActivityTimer.Relax`,
+    which does nothing from then on (`common/signal/timer.go`).
+
+  Tests: `proxy/{refused_upload,cut_reply}_test.go`, `proxy/{freedom,tuic,shadowquic,wireguard}/refused_upload_test.go`,
+  `proxy/freedom/refused_upload_linux_test.go`, `transport/internet/grpc/encoding/hunkconn_test.go`;
+  `proxy/internal/refusaltest/refusaltest.go` holds what they share.
 
 ## Sockets and network changes
 
@@ -539,14 +656,22 @@ code does the same, so nothing of them is left to carry over:
   labels, empty records and the timeout. Test:
   `transport/internet/{flow_dns,dialer_strategy}_test.go`.
 - `transport/internet/system_listener.go`: a larger UDP send buffer on Apple systems, whose default
-  rejects valid large datagrams. Test: `transport/internet/system_listener_udp_test.go`.
+  rejects valid large datagrams. A listener on any free port, which is that of a SOCKS UDP
+  association, does not set `SO_REUSEPORT`: Linux may give such a socket the port of another one, and
+  then divides the datagrams between the two. Test:
+  `transport/internet/system_listener_udp_test.go`.
 - `transport/internet/system_dialer.go`: UDP sockets allow path-MTU discovery on Android, which QUIC
   needs there for Hysteria and XHTTP/3.
+- `transport/internet/udp_port_{darwin,other}.go`: on Apple systems a dialed UDP socket takes a port
+  that an IPv4 socket picked. The system gives a socket of both families a port without a look at the
+  IPv4 sockets, and on a port one of them holds, in any process, that one gets the IPv4 answers. Test:
+  `transport/internet/udp_port_test.go`.
 - `transport/internet/udp/{dispatcher,moves}.go`: a flow of the UDP dispatcher ends after an idle
   time, by replies alone where every datagram asks for an answer (`KeptByReplies`), so a silent
   relay is left behind. After the tunnel moved to another server, new destinations of an open
-  association follow the rules now in use. Test:
-  `transport/internet/udp/dispatcher_{idle,moves}_test.go`.
+  association follow the rules now in use. A flow whose outbound ended takes no more datagrams, but
+  still hands over the replies it holds; a send in that moment closed it with them. Test:
+  `transport/internet/udp/dispatcher_{idle,moves,ended}_test.go`.
 - `common/net/net.go`: a miss in the cached list of local addresses reads the list again, as a TUN
   adapter or an IPv6 address may have appeared, and per-app routing would be skipped for its
   connections.
@@ -566,6 +691,10 @@ code does the same, so nothing of them is left to carry over:
   off where a certificate is pinned or checked by another name, because a resumed session would skip
   the check, and other sessions are cached per policy. Test: `infra/conf/client_tls_test.go`,
   `transport/internet/tls/config_security_test.go`.
+- `transport/internet/tls/config.go`: the pool of bundled roots is built by a function of its own
+  (`rootPool`), so that a test can check that it keeps the distrust date of a root. Another test
+  fails when the bundle has no such date for a root that Mozilla trusts only for older
+  certificates. Test: `transport/internet/tls/bundled_roots_test.go`.
 - `transport/internet/tls/config_{other,windows}.go`: a certificate that cannot be added returns an
   empty pool with the error; without a pool Go would trust every CA of the system.
 - `transport/internet/tls/tls.go`: the versions and ciphers of the configuration are checked against
@@ -680,6 +809,10 @@ code does the same, so nothing of them is left to carry over:
   question carries. Test: `transport/internet/kcp/xdns_limits_test.go`.
 - `transport/internet/kcp/{output,sending}.go`: a write that FinalMask refuses for want of credit
   (`finalmask.ErrBackpressure`) leaves the segment as not yet sent.
+- `transport/internet/kcp/{dialer,connection}.go`, `transport/internet/memory_settings.go`: once an
+  outbound is closed, its closed XDNS connections end at once, also one whose dial ended later. Their
+  closing exchange with a server that nobody reaches held the questions that the next one needed. Test:
+  `transport/internet/kcp/xdns_orphan_test.go`.
 - `transport/internet/stat/connection.go`: the counting connection tells the health account of each
   server about its writes and when it closes.
 - `transport/internet/masque/dialer.go`, `transport/internet/xdrive/client.go`: the packet
@@ -745,6 +878,11 @@ code does the same, so nothing of them is left to carry over:
 - `transport/internet/finalmask/noise/{conn,lua}.go`, `transport/internet/finalmask/udphop/conn.go`:
   their random ranges follow `RandBetween`, which now includes the upper end, and noise sizes are
   limited to one datagram. Test: `transport/internet/finalmask/noise/conn_test.go`.
+- `transport/internet/finalmask/udphop/{config.proto,config.pb.go,conn.go}`, `infra/conf/transport_finalmask.go`:
+  the ports to hop between stay ranges (`remote_ports` is a `PortList` in a new field), not a list of
+  every port. Test: `transport/internet/finalmask/udphop/ports_test.go`, `infra/conf/udphop_test.go`.
+- `infra/conf/transport_finalmask.go`: `udphop` refuses a port past 65535 written as a number, as it
+  did one in a text, instead of cutting it to 16 bits. Test: `Vendor/libXray/share/client_compatibility_test.go`.
 - `transport/internet/finalmask/fragment/conn.go`,
   `transport/internet/finalmask/header/custom/udp.go`: sizes are checked before use, and a full
   delivery queue drops its oldest datagram instead of blocking the reader, which has to see
@@ -778,9 +916,21 @@ code does the same, so nothing of them is left to carry over:
   than the step, else waits within its own deadline. The flows that wait for one step share the one
   dial after it and get its result, even when it fails at once; its timeout starts then. A flow that
   gave up starts no dial. Test: `transport/internet/hysteria/redial_test.go`.
+- `transport/internet/hysteria/dialer.go`: a flow whose dial failed also asks such a connection. It
+  waits for another flow to free a stream there no longer than the step, or than `probeBound` when no
+  step runs, and then gets the dial's error; it waited until its own end. A free stream, and the wait
+  for the connection's check, are as before. Test:
+  `transport/internet/hysteria/failed_dial_test.go`.
 - `transport/internet/hysteria/dialer.go`: after a network change a connection that answers keeps
   its streams, a dead one is closed and one without a route waits for the next network. Test:
   `transport/internet/hysteria/{path,gap,unreachable_unix,unreachable_windows}_test.go`.
+- `transport/internet/hysteria/dialer.go`, `proxy/tuic/client.go`: when the dial after a network change
+  fails, new flows go on over the old connection only if no address of the server's name refused it
+  and one was out of reach (`UDPDialFailures` in `transport/internet/udp_candidates.go`). The error of
+  a dial over several addresses wraps only the last failure, which hid a certificate refused at
+  another address. The flows that wait for the next dial after a refusal keep off the old connection
+  too. Test: `transport/internet/hysteria/{next_address,path}_test.go`,
+  `proxy/tuic/{next_address,path,redial}_test.go`.
 - `transport/internet/hysteria/hub.go`, `infra/conf/transport_method.go`: as in official Hysteria,
   the rate that the client reports turns Brutal on, the server's own rate only caps it, and rates
   count in decimal units.
@@ -817,9 +967,10 @@ code does the same, so nothing of them is left to carry over:
 - `proxy/tuic/client.go`: `RedialBackoff` spaces the handshakes, one for each TUIC upstream. Each
   handshake of sing-quic's shared dial is admitted in the socket dialer, a failed lookup counts, and
   one that would start within a step is refused, so its flows get the failure before it. A 0-RTT
-  connection that ended unanswered is settled before its replacement is admitted, and an older
-  result never overrides a newer one. The tests time the steps from the recorded failure and tell
-  dials apart by their first QUIC connection ID. Test: `proxy/tuic/redial_test.go`.
+  connection that ended unanswered is settled before its replacement is admitted, a refusal
+  published just after that still counts, and an older result never overrides a newer one. The tests
+  time the steps from the recorded failure and tell dials apart by their first QUIC connection ID.
+  Test: `proxy/tuic/redial_test.go`.
 - `proxy/tuic/client.go`: after a network change new flows go to a new connection, and the old ones
   are checked: a dead one is closed, one that answers closes after its last flow, one without a
   route waits. Test: `proxy/tuic/{path,gap}_test.go`.
@@ -929,6 +1080,14 @@ code does the same, so nothing of them is left to carry over:
   saves the server a TLS or REALITY handshake for each QUIC attempt of an app. Connections made in
   advance are capped, spaced after failures and closed with the outbound. Test:
   `proxy/vless/outbound/{udp443,preconn}_test.go`.
+- `proxy/one_peer.go`, `proxy/{vless,vmess}/outbound/outbound.go`: a UDP flow whose first peer is on
+  port 443 or 53 has a plain request, whose packets carry no address, so the server sent every datagram
+  of the socket to that peer. Those to other peers now have one connection of their own, with XUDP,
+  opened by the first of them that is not empty, and again once the server has ended it; the flow with
+  one peer is the same on the wire. The frame that opens a
+  flow at the server names the target of its own datagram (`common/xudp/xudp.go`): the one before it may
+  have been dropped, as empty or too large. Test:
+  `proxy/one_peer_test.go`, `proxy/socks/udp_port_443_test.go`, `common/xudp/xudp_test.go`.
 - `proxy/vless/encoding/addons.go`: UDP packets above the 8 KiB of a buffer are split for the
   server, as standard servers do, and are read whole.
 - `proxy/vless/encryption/{common,client}.go`: a padding probability of 0 percent means never,
@@ -980,15 +1139,22 @@ code does the same, so nothing of them is left to carry over:
 - `common/mux/{client,session}.go`: after a network change workers take no new session and close
   when their last one ends, and a worker's connection goes to the server of the flow it was made
   for. Test: `common/mux/{path_retire,client_pinned}_test.go`.
-- `common/mux/session.go`: when the carrier fails its sessions are interrupted, so an app sees a cut
-  reply and not an end. `Session.end` releases the lock of the `SessionManager` before it closes the
+- `common/mux/session.go`: when the carrier fails its sessions fail too (`pipe.Fail`), so an app sees a
+  cut reply and not an end. `Session.end` releases the lock of the `SessionManager` before it closes the
   output, and still completes the output before the session counts as done. Test:
   `common/mux/carrier_end_test.go`.
 - `common/mux/client.go`: a session that the server ends while its output still drains
   (`TCPWriter.Draining`) ends that output on a goroutine of its own, so the reader that all sessions
   share goes on. Test: `common/mux/carrier_end_test.go`.
+- `common/mux/{writer,client}.go`: `MutexWriter`, which the sessions of a carrier share, passes on
+  `Interrupt` and `Close` to the carrier. The server worker's end never reached its downlink, so an
+  inbound asked for `http://v1.mux.cool/` kept the request and its goroutines for good. Test:
+  `common/mux/server_end_test.go`.
 - `common/mux/server.go`: the server passes on what the dispatcher tells of the tunnel's moves,
   because an inbound gets this server as its dispatcher.
+- `common/mux/server.go`: the server sets the status of an XUDP session under the lock with which the cleanup of
+  the ended ones reads it, and starts that session by its own reference, as another connection can take the
+  flow over from then on. Test: `common/mux/xudp_status_test.go` (it fails only with the race detector).
 - `common/mux/reader.go`, `common/xudp/xudp.go`: a large UDP frame is read whole, while frames for
   the server stay within the 8 KiB that standard servers accept. Test: `common/mux/reader_test.go`.
 - `common/mux/client.go`: connections of different owners and checks never share a carrier. Test:
@@ -1005,6 +1171,22 @@ code does the same, so nothing of them is left to carry over:
   own size, data that comes together with an error is delivered first, and a read with a timeout
   uses a timer instead of a goroutine that slept through the whole time. `PacketSizeLimitReader`
   drops datagrams above a limit. Test: `common/buf/{reader,io}_test.go`.
+- `common/buf/{override,reader}.go`: the readers and writers that replace the address of a datagram or
+  limit its size pass Interrupt and Close on to what they wrap. The embedded interface hid both, so a
+  UDP flow with a replaced target went on after its outbound had refused or ended it. Test:
+  `app/proxyman/outbound/handler_test.go`, `proxy/tun/udp_refused_quic_test.go`.
+- `common/buf/override.go`: `NewEndpointOverrideReader` keeps the timeout of the reader it wraps, for the
+  outbound handler, the reverse portal (`app/reverse/portal.go`) and the VLESS reverse outbound
+  (`proxy/vless/inbound/inbound.go`). Without it an outbound could not wait for the first datagram of a UDP
+  flow with a replaced target and sent the flow's header alone. With Mux that first frame then had no XUDP
+  id, so the server gave the flow a new port when its Mux connection was lost. Only flows of an inbound
+  whose context says "cone" have an id: SOCKS, which the Apple packet bridge uses, not the TUN. Test:
+  `common/buf/reader_test.go`, `app/proxyman/outbound/{handler,mux_rejoin}_test.go`,
+  `proxy/socks/udp_flow_ids_test.go`.
+- `common/mux/writer.go`, `common/xudp/xudp.go`: a frame that opens a UDP flow and carries a datagram names
+  the target of that datagram, as the frames after it do, not the one the flow was opened for: the datagram
+  the flow was opened for may have been too large and dropped. Test:
+  `app/proxyman/outbound/mux_rejoin_test.go`.
 - `common/crypto/crypto.go`: `RandBetween` draws a range narrower than 2^63 from crypto/rand without
   big.Int, and a range includes its upper end, as the ranges of a configuration mean it. Test:
   `common/crypto/crypto_test.go`.
@@ -1018,6 +1200,25 @@ code does the same, so nothing of them is left to carry over:
   `common/retry/retry_test.go`.
 - `transport/pipe/{reader,writer}.go`: `Done` is closed once the pipe is closed or interrupted from
   either end, for the dispatcher's list of open connections.
+- `transport/pipe/{impl,pipe,reader,writer}.go`: `Writer.Fail` ends a reply whose outbound failed. What
+  was written is still read, and then the read fails, as from a socket that was reset after its last
+  bytes; `Interrupt`, which discards it, stays for connections that are cut. A server that answers and
+  closes with the upload unread resets the connection at once, and its answer was lost. `Done` waits
+  until what is left has been taken out of the pipe, so a rule change, a server change or Stop still
+  discards what is in it.
+  `pipe.Fail` is used by `common/mux/session.go` and passed on by `app/dispatcher/stats.go` and
+  `common/buf/override.go` (a UDP flow with a replaced target);
+  `pipe.FailReply`, which interrupts the reply when the connection's own context has ended, by
+  `app/proxyman/outbound/handler.go`, `proxy/wireguard/client.go` and `proxy/tuic/client.go`. The last
+  two also discarded a reply that had ended, once the app's side was idle for a second; TUIC decides
+  that before `Process` returns, as the dispatcher ends the connection's context after it. Both close a
+  whole reply before they start that second (`pipe.CloseReply`), which a policy can set to 0; that
+  second does not wait for a reply that still drains to the app (`proxy/tun`).
+  `proxy/http/server.go` lets go of the reply's pipe after a plain HTTP response, and resets the
+  client's connection when a response without a length or chunks was cut short. Test:
+  `transport/pipe/fail_test.go`, `app/proxyman/outbound/handler_test.go`,
+  `app/dispatcher/open_connections_test.go`, `common/mux/carrier_end_test.go`,
+  `proxy/{wireguard/client,tuic/reply,http/interrupt,http/upload_end}_test.go`.
 
 ## Configuration
 

@@ -51,6 +51,7 @@ type Handler struct {
 	tcpAdmission, udpAdmission sessionAdmission
 	dnsAdmission               sessionAdmission // UDP port 53: lookups get through a full UDP table
 	dnsIdle, udpIdle           time.Duration
+	replyIdle                  time.Duration // see TCPWriter.Idle
 	// Elarni: the FakeDNS pool, when the instance has one; set while the instance is built.
 	fakeDNS atomic.Pointer[dns.FakeDNSEngineRev0]
 	// Elarni: the hold that has this handler's device: it gave the device to it, or took it over and Resume
@@ -87,10 +88,16 @@ type routeFlowRules interface {
 	InUseRoute(ctx context.Context) (context.Context, uint64)
 }
 
+// quicRules reads the QUIC connections of a UDP socket's new peers (app/dispatcher/quic_peers.go).
+type quicRules interface {
+	NoteQUICPeer(ctx context.Context, destination net.Destination, packets buf.MultiBuffer) bool
+}
+
 // attach gives the UDP flows of a stack what this handler knows of FakeDNS, the rules and the tunnel's moves.
 func (t *Handler) attach(u *udpConnectionHandler) {
 	u.fake, u.real, u.realDomain, u.alike = t.fakeAddress, t.realAddress, domainRealAddress, t.sharesRoute
 	u.checkPeers = true
+	u.owner = net.PrefetchSocketOwner
 	// Without a dispatcher that tells of moves the names are looked up by this core's DNS, as they were.
 	u.inUse = func() (context.Context, uint64) { return t.ctx, 0 }
 	if rules, ok := t.dispatcher.(routeFlowRules); ok {
@@ -99,6 +106,13 @@ func (t *Handler) attach(u *udpConnectionHandler) {
 	} else if rules, ok := t.dispatcher.(flowRules); ok {
 		u.moves = rules.Moves
 		u.inUse = func() (context.Context, uint64) { return rules.InUse(t.ctx) }
+	}
+	if rules, ok := t.dispatcher.(quicRules); ok {
+		u.noteQUIC = func(src, dst net.Destination, packets buf.MultiBuffer) bool {
+			ctx := session.ContextWithInbound(t.ctx, &session.Inbound{Tag: t.tag, Source: src})
+			ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: t.sniffingRequest})
+			return rules.NoteQUICPeer(ctx, dst, packets)
+		}
 	}
 }
 
@@ -224,10 +238,15 @@ type TCPWriter struct {
 	CancelCh <-chan struct{}
 	// Async enables lazy downlink pipelining once bulk transfer starts.
 	Async bool
+	// Idle, if set, is how long Close waits for an app that takes nothing of what is queued (Elarni). Taken tells
+	// how far the app is.
+	Idle  time.Duration
+	Taken func() uint32
 
 	written     int64
 	mu          sync.Mutex
 	ended       bool
+	whole       bool // the reply is all here, and only the app's side can still cut it (Elarni)
 	interrupted bool
 	finSent     bool
 	pipe        atomic.Pointer[tcpWritePipe]
@@ -393,22 +412,38 @@ func (p *tcpWritePipe) write(mb buf.MultiBuffer) error {
 	return nil
 }
 
-func (p *tcpWritePipe) close(cancel <-chan struct{}, reset func()) (aborted bool, err error) {
+// close waits until all that is queued is written. It gives up when cancel closes, or when taken tells the same twice
+// in a row, idle apart (no limit if idle is 0).
+func (p *tcpWritePipe) close(cancel <-chan struct{}, reset func(), idle time.Duration, taken func() uint32) (aborted bool, err error) {
 	p.mu.Lock()
 	p.closed = true
 	p.cond.Broadcast()
 	p.mu.Unlock()
-	if cancel == nil {
-		<-p.done
-	} else {
-		select {
-		case <-p.done:
-		default:
+	select {
+	case <-p.done:
+	default:
+		var stalled <-chan time.Time
+		var before uint32
+		if idle > 0 {
+			ticker := time.NewTicker(idle)
+			defer ticker.Stop()
+			stalled, before = ticker.C, taken()
+		}
+	wait:
+		for {
 			select {
 			case <-p.done:
+				break wait
 			case <-cancel:
 				p.abort(reset)
 				return true, nil
+			case <-stalled:
+				now := taken()
+				if now == before && p.pending() {
+					p.abort(reset)
+					return true, nil
+				}
+				before = now
 			}
 		}
 	}
@@ -465,12 +500,12 @@ func (w *TCPWriter) finish() {
 // whole session closes, after policy uplinkOnly.
 func (w *TCPWriter) Close() error {
 	w.mu.Lock()
-	w.ended = true
+	w.ended, w.whole = true, true
 	interrupted := w.interrupted
 	p := w.pipe.Load()
 	w.mu.Unlock()
 	if p != nil {
-		aborted, err := p.close(w.CancelCh, w.Reset)
+		aborted, err := p.close(w.CancelCh, w.Reset, w.Idle, w.Taken)
 		if aborted || interrupted {
 			return nil
 		}
@@ -504,19 +539,51 @@ func (w *TCPWriter) Draining() bool {
 	return p != nil && p.pending()
 }
 
-// Cancel aborts a pending async drain when the outbound is canceled (for example, by an
-// inactivity timeout while a stalled peer advertises a zero TCP window). A reply that
-// already completed its FIN is left untouched.
+// Whole tells before Close that the reply is all here (pipe.CloseReply): Close may come too late for that when the
+// outbound is given up at once.
+func (w *TCPWriter) Whole() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.whole = true
+}
+
+// Drained waits, after Close, until the app has what was queued of the reply, or ctx ends (Elarni). The outbound
+// gives its connection up after policy uplinkOnly, which can be too short for a slow app; the dispatcher then
+// waits here, so that what ends an open connection still ends this one.
+func (w *TCPWriter) Drained(ctx context.Context) {
+	w.mu.Lock()
+	whole := w.whole
+	w.mu.Unlock()
+	if p := w.pipe.Load(); p != nil && whole {
+		select {
+		case <-p.done:
+		case <-ctx.Done():
+		}
+	}
+}
+
+// Cancel ends the reply of an outbound that was canceled, for example by an inactivity timeout, as Interrupt does.
+// A reply that came whole stays, also what the app has not taken of it yet: Close bounds that.
 func (w *TCPWriter) Cancel() {
-	w.Interrupt()
+	w.end(false)
+}
+
+// Fail is Cancel for an outbound that failed (pipe.Fail).
+func (w *TCPWriter) Fail() {
+	w.end(false)
 }
 
 // Interrupt ends a response the outbound could not finish with a RST (Elarni): its socket failed (timed
 // out on a path that is gone, reset), or the mux carrier under it ended. A FIN would pass the cut for the
-// end of a reply without a length. A reply that already ended keeps its FIN.
+// end of a reply without a length. A reply that already ended keeps its FIN. One that came whole and that the app
+// has not taken yet is cut too: a change of the rules or of the server ends the connection this way.
 func (w *TCPWriter) Interrupt() {
+	w.end(true)
+}
+
+func (w *TCPWriter) end(cut bool) {
 	w.mu.Lock()
-	if w.finSent {
+	if w.finSent || w.whole && !cut {
 		w.mu.Unlock()
 		return
 	}
@@ -605,6 +672,7 @@ func (t *Handler) Init(ctx context.Context, pm policy.Manager, dispatcher routin
 		t.dnsAdmission.limit = min(dnsSessionLimit, t.udpAdmission.limit)
 	}
 	t.dnsAdmission.minIdle, t.dnsAdmission.finishedIdle = sessionEvictIdle, dnsFinishedIdle
+	t.replyIdle = pm.ForLevel(t.config.UserLevel).Timeouts.ConnectionIdle
 
 	if len(t.tag) > 0 && pm.ForSystem().Stats.InboundUplink {
 		statsManager := core.MustFromContext(ctx).GetFeature(stats.ManagerType()).(stats.Manager)
@@ -837,11 +905,19 @@ func (t *Handler) serve(conn net.Conn, destination net.Destination, admitted *ad
 
 	source := net.DestinationFromAddr(conn.RemoteAddr())
 
+	// Elarni: Android names a socket's owner only while it exists; routing asks after sniffing.
+	var owner *net.SocketOwner
+	if flow != nil && flow.owner != nil {
+		owner = flow.owner
+	} else {
+		owner = net.PrefetchSocketOwner(source, destination)
+	}
 	inbound := session.Inbound{
 		Name:          "tun",
 		Tag:           t.tag,
 		CanSpliceCopy: 3,
 		Source:        source,
+		Owner:         owner,
 		User: &protocol.MemoryUser{
 			Level: t.config.UserLevel,
 		},
@@ -860,10 +936,6 @@ func (t *Handler) serve(conn net.Conn, destination net.Destination, admitted *ad
 		Reason: "",
 	})
 	errors.LogInfo(ctx, "processing from ", source, " to ", destination)
-	// Elarni: Android names a socket's owner only while it exists; routing asks after sniffing.
-	if source.Address.Family().IsIP() && destination.Address.Family().IsIP() {
-		net.PrefetchSocketOwner(destination.Network.SystemString(), source.Address.IP().String(), uint16(source.Port), destination.Address.IP().String(), uint16(destination.Port))
-	}
 
 	// both kinds of connection are buf.Reader and buf.Writer, what they carry is counted on the way
 	reader := &buf.TimeoutWrapperReader{Reader: buf.NewReader(conn), Counter: t.uplinkCounter}
@@ -873,6 +945,10 @@ func (t *Handler) serve(conn net.Conn, destination net.Destination, admitted *ad
 		tcpWriter := &TCPWriter{Writer: writer, Counter: t.downlinkCounter, Async: async, CancelCh: ctx.Done()}
 		if stream != nil {
 			tcpWriter.CloseWrite, tcpWriter.Reset = stream.CloseWrite, stream.Reset
+			tcpWriter.Idle, tcpWriter.Taken = t.replyIdle, stream.acknowledged
+			if stream.tracked != nil {
+				stream.tracked.writer.Store(tcpWriter)
+			}
 		}
 		defer tcpWriter.finish()
 		writer = tcpWriter

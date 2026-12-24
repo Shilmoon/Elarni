@@ -13,10 +13,13 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/signal"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	libxray "github.com/xtls/libxray"
@@ -265,12 +268,20 @@ func nativeResponse(data any, err error) string {
 	return string(encoded)
 }
 
+// releaseWait bounds how long the end of serve waits for a quit's release to reach the VPN helper, so that
+// the stop behind it still runs in the time the core has to end.
+var releaseWait = 2 * time.Second
+
+// A quit does not wait for a start or a command to end: it asks for the stop and closes the input at once.
+// The reader notes that stop, whether or not a session still takes it, and it reaches the VPN helper before
+// the helper's input ends. The helper takes a second one as nothing.
 func serve(input io.Reader, output io.Writer, invoke func(string) response, stop func() error, running, up func() bool) int {
 	logCursor := xray.LastLogSeq()
 	// EOF detection cannot wait for Invoke: startup can hold the core mutex.
 	requests := make(chan string, 1)
 	restores := make(chan string, 1)
 	closed := make(chan struct{})
+	var released atomic.Bool // the last request was a stop that releases the VPN
 	// Written before the first request is sent, read after it is received.
 	var request struct {
 		Method  string `json:"method"`
@@ -289,8 +300,10 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 			if request.Method == "runVPN" && request.Payload.ReuseSession ||
 				request.Method == "acquireCatalog" {
 				for scanner.Scan() {
+					raw := scanner.Text()
+					released.Store(releasesVPN(raw))
 					select {
-					case requests <- scanner.Text():
+					case requests <- raw:
 					default: // Only one outstanding session or lease command is allowed.
 						close(closed)
 						return
@@ -326,7 +339,18 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 	}()
 	defer func() {
 		done := make(chan struct{})
-		go func() { _ = stop(); close(done) }()
+		go func() {
+			if released.Load() {
+				sent := make(chan struct{})
+				go func() { releaseVPN(); close(sent) }()
+				select {
+				case <-sent:
+				case <-time.After(releaseWait):
+				}
+			}
+			_ = stop()
+			close(done)
+		}()
 		select {
 		case <-done:
 		case <-time.After(8 * time.Second):
@@ -748,6 +772,35 @@ func serveCatalogLease(requests <-chan string, closed <-chan struct{}, output io
 	}
 }
 
+// releaseVPN is platformRelease unless a test replaces it.
+var releaseVPN = platformRelease
+
+// releasesVPN reports whether raw is a request dispatch takes for a stop that lifts the kill switch: hold wins.
+func releasesVPN(raw string) bool {
+	var request struct {
+		APIVersion int    `json:"apiVersion"`
+		Method     string `json:"method"`
+		Payload    struct {
+			Hold    bool `json:"hold"`
+			Release bool `json:"release"`
+		} `json:"payload"`
+	}
+	return json.Unmarshal([]byte(raw), &request) == nil && request.APIVersion == 1 && request.Method == "stopVPN" &&
+		request.Payload.Release && !request.Payload.Hold
+}
+
+// outliveTerminal keeps a process of the core running when the terminal the daemon was started in sends Ctrl+C or
+// closes. A terminal signals every program started from it at once, and the daemon's stop, which lifts the kill
+// switch, must still find the core and its helpers: they end with their input. The signals are taken, not ignored:
+// the programs started from here would inherit that. They do inherit what nohup ignored.
+func outliveTerminal() {
+	taken := make(chan os.Signal, 1)
+	signal.Notify(taken, os.Interrupt)
+	if !signal.Ignored(syscall.SIGHUP) {
+		signal.Notify(taken, syscall.SIGHUP)
+	}
+}
+
 func main() {
 	if handled, code := diagnosticsMain(); handled {
 		os.Exit(code)
@@ -756,6 +809,7 @@ func main() {
 		diagnosticsFlush()
 		os.Exit(code)
 	}
+	outliveTerminal()
 	protocol := os.Stdout
 	os.Stdout = os.Stderr // Reserve the original stdout for protocol responses.
 	code := serve(os.Stdin, protocol, dispatch, func() error { platformStop(); return xray.StopXray() },

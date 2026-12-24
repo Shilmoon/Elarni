@@ -1,6 +1,7 @@
 package buf
 
 import (
+	stderrors "errors"
 	"io"
 	"time"
 
@@ -82,10 +83,25 @@ func (e writeError) Unwrap() error {
 	return e.error
 }
 
-// IsWriteError returns true if the error in Copy() comes from writing.
+// WriteError marks err, unless it is nil, as one that comes from writing (Elarni).
+func WriteError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return writeError{err}
+}
+
+// IsWriteError returns true if the error in Copy() comes from writing, also when it was wrapped since (Elarni).
 func IsWriteError(err error) bool {
-	_, ok := err.(writeError)
-	return ok
+	for ; err != nil; err = stderrors.Unwrap(err) {
+		switch err.(type) {
+		case writeError:
+			return true
+		case readError:
+			return false
+		}
+	}
+	return false
 }
 
 func copyInternal(reader Reader, writer Writer, handler *copyHandler) error {
@@ -131,5 +147,5 @@ func CopyOnceTimeout(reader Reader, writer Writer, timeout time.Duration) error 
 	if err != nil {
 		return err
 	}
-	return writer.WriteMultiBuffer(mb)
+	return WriteError(writer.WriteMultiBuffer(mb)) // Elarni
 }

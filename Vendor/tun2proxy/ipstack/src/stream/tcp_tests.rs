@@ -152,13 +152,38 @@ impl Peer {
         self.input.send(packet).unwrap();
     }
 
-    /// Every segment the stack sends within `wait`.
-    async fn collect(&mut self, wait: Duration) -> Vec<(Duration, Segment)> {
-        self.collect_until(wait, |_| false).await
+    /// Every segment the stack sends until it is silent for `silence`, however long a busy machine takes for them, or
+    /// for 5 s if it never is.
+    async fn collect(&mut self, silence: Duration) -> Vec<(Duration, Segment)> {
+        let start = Instant::now();
+        let mut segments = Vec::new();
+        while start.elapsed() < Duration::from_secs(5)
+            && let Ok(Some(packet)) = tokio::time::timeout(silence, self.output.recv()).await
+        {
+            segments.extend(parse(&packet).map(|segment| (start.elapsed(), segment)));
+        }
+        segments
+    }
+
+    /// The bytes the stack sends to a client that never acknowledges: until it has sent `full`, however long a busy
+    /// machine takes for that, and what it sends beyond. A retransmission adds nothing.
+    async fn in_flight(&mut self, full: usize) -> usize {
+        let (mut sent, mut bytes) = (std::collections::HashMap::new(), 0);
+        let mut count = |s: &Segment| {
+            let known = sent.entry(s.seq).or_insert(0);
+            bytes += s.len.saturating_sub(*known);
+            *known = s.len.max(*known);
+            bytes >= full
+        };
+        self.collect_until(Duration::from_secs(5), &mut count).await;
+        for (_, segment) in self.collect(Duration::from_millis(150)).await {
+            count(&segment);
+        }
+        bytes
     }
 
     /// The segments the stack sends until one satisfies `done`, for at most `wait`.
-    async fn collect_until(&mut self, wait: Duration, done: impl Fn(&Segment) -> bool) -> Vec<(Duration, Segment)> {
+    async fn collect_until(&mut self, wait: Duration, mut done: impl FnMut(&Segment) -> bool) -> Vec<(Duration, Segment)> {
         let start = Instant::now();
         let mut segments = Vec::new();
         while let Some(left) = wait.checked_sub(start.elapsed()) {
@@ -249,7 +274,7 @@ async fn a_full_client_window_is_filled_past_sixteen_kib() {
         let chunk = vec![1u8; 8192];
         while stream.write_all(&chunk).await.is_ok() {}
     });
-    let sent: usize = peer.collect(Duration::from_millis(150)).await.iter().map(|(_, s)| s.len).sum();
+    let sent = peer.in_flight(60 * 1024).await;
     assert!(sent >= 60 * 1024, "only {sent} bytes in flight against a 64 KiB window");
     assert!(sent <= 65535, "{sent} bytes overran a 64 KiB window");
 }
@@ -258,7 +283,10 @@ async fn a_full_client_window_is_filled_past_sixteen_kib() {
 async fn segments_respect_the_client_mss() {
     let (mut peer, mut stream) = connect(65535, &[TcpOptionElement::MaximumSegmentSize(536)]).await;
     stream.write_all(&[2u8; 4000]).await.unwrap();
-    let segments = peer.collect(Duration::from_millis(200)).await;
+    let end = peer.server_seq.wrapping_add(4000);
+    let segments = peer
+        .collect_until(Duration::from_secs(1), |s| s.seq.wrapping_add(s.len as u32) == end)
+        .await;
     assert!(!segments.is_empty() && segments.iter().all(|(_, s)| s.len <= 536), "{segments:?}");
 }
 
@@ -267,8 +295,11 @@ async fn segments_respect_the_client_mss() {
 async fn a_lost_last_segment_is_retransmitted_without_client_traffic() {
     let (mut peer, mut stream) = connect(65535, &[]).await;
     stream.write_all(&[2u8; 4000]).await.unwrap();
-    let sent = peer.collect(Duration::from_millis(100)).await;
-    let last = sent.iter().filter(|(_, s)| s.len > 0).map(|(_, s)| s.seq).max().unwrap();
+    let end = peer.server_seq.wrapping_add(4000);
+    let sent = peer
+        .collect_until(Duration::from_secs(1), |s| s.seq.wrapping_add(s.len as u32) == end)
+        .await;
+    let last = sent.last().unwrap().1.seq;
     peer.send(0, last, Flags::default(), 65535, &[]); // all but the last segment arrived
     let resent = peer
         .collect_until(Duration::from_millis(2500), |s| s.seq == last && s.len > 0)
@@ -285,7 +316,8 @@ async fn an_unread_upload_closes_the_window_and_reopens_it_on_read() {
     let (mut peer, mut stream) = connect(65535, &[]).await;
     let (mut next, mut acked, mut window) = (0usize, 0usize, peer.syn_ack.window as usize);
     let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(800) {
+    // A busy machine may take longer to fill the window.
+    while start.elapsed() < Duration::from_millis(800) || window > 0 && start.elapsed() < Duration::from_secs(5) {
         while next < acked + window {
             let len = MSS.min(acked + window - next);
             peer.send(
@@ -309,7 +341,7 @@ async fn an_unread_upload_closes_the_window_and_reopens_it_on_read() {
     assert_eq!(window, 0, "the window must close while nothing is read");
     let mut buffer = vec![0u8; acked];
     stream.read_exact(&mut buffer).await.unwrap();
-    let update = peer.collect(Duration::from_millis(300)).await;
+    let update = peer.collect_until(Duration::from_secs(1), |s| s.window > 0).await;
     assert!(
         update.iter().any(|(_, s)| s.window > 0),
         "no window update after the read: {update:?}"
@@ -356,13 +388,7 @@ async fn a_client_fin_ends_the_read_and_the_reply_still_flows() {
     let data: Vec<u8> = reply.iter().flat_map(|(_, s)| s.payload.clone()).collect();
     assert_eq!(data, b"reply");
     peer.send(8, peer.server_seq + 5, Flags::default(), 65535, &[]);
-    let fin = peer.collect(Duration::from_millis(100)).await;
-    let fin = fin
-        .iter()
-        .find(|(_, s)| s.fin)
-        .unwrap_or_else(|| panic!("no FIN after the app shut down: {fin:?}"))
-        .1
-        .seq;
+    let fin = peer.fin().await;
     assert_eq!(fin, peer.server_seq + 5);
     peer.send(8, fin.wrapping_add(1), Flags::default(), 65535, &[]);
     tokio::time::timeout(Duration::from_secs(2), shutdown)
@@ -408,15 +434,15 @@ async fn out_of_order_segments_get_duplicate_acks_and_are_kept() {
         peer.send(index * 1000, peer.server_seq, flags, 65535, &[index as u8; 1000]);
     }
     let gap = ISN + 1 + 1000;
-    let duplicates = peer
-        .collect(Duration::from_millis(200))
-        .await
-        .iter()
-        .filter(|(_, s)| s.ack == gap)
-        .count();
-    assert!(duplicates >= 4, "{duplicates} ACKs at the gap, want one per segment");
+    let mut duplicates = 0;
+    peer.collect_until(Duration::from_secs(1), |s| {
+        duplicates += usize::from(s.ack == gap);
+        duplicates == 4
+    })
+    .await;
+    assert_eq!(duplicates, 4, "ACKs at the gap, want one per segment");
     peer.send(1000, peer.server_seq, flags, 65535, &[1u8; 1000]);
-    let acks = peer.collect(Duration::from_millis(200)).await;
+    let acks = peer.collect_until(Duration::from_secs(1), |s| s.ack == ISN + 1 + 6000).await;
     assert!(
         acks.iter().any(|(_, s)| s.ack == ISN + 1 + 6000),
         "the filled gap must ACK all data: {acks:?}"
@@ -960,17 +986,18 @@ async fn a_burst_of_upload_segments_is_acked_every_second_segment() {
         "the burst was not acknowledged: {acks:?}"
     );
     assert!(acks.len() <= 11, "{} ACKs for 20 segments: {acks:?}", acks.len());
-    // A lone segment, like a small request, is acknowledged at once.
+    // A lone segment, like a small request, is acknowledged at once: when each task had its turn, not after a wait.
     let flags = Flags {
         psh: true,
         ..Flags::default()
     };
     peer.send(20 * MSS as u32, peer.server_seq, flags, 65535, b"ping");
-    let lone = peer.collect_until(Duration::from_millis(500), |s| s.ack == end + 4).await;
-    assert!(
-        lone.iter().any(|(at, s)| s.ack == end + 4 && *at < Duration::from_millis(50)),
-        "a lone segment waited for its ACK: {lone:?}"
-    );
+    let mut lone = Vec::new();
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+        lone.extend(std::iter::from_fn(|| peer.output.try_recv().ok()).filter_map(|packet| parse(&packet)));
+    }
+    assert!(lone.iter().any(|s| s.ack == end + 4), "a lone segment waited for its ACK: {lone:?}");
 }
 
 // Without window scaling a client window stopped at 64 KiB, so one flow carried 64 KiB per local round trip.
@@ -982,20 +1009,20 @@ async fn window_scaling_is_answered_only_when_the_client_offers_it() {
     assert_eq!((scaled.syn_ack.wscale, scaled.syn_ack.mss), (Some(0), Some(MSS as u16)));
 }
 
-/// Bytes the stack sends within 150 ms to a client that never acknowledges, while the app writes without end.
-async fn bytes_in_flight(window: u16, shift: u8) -> usize {
+/// Bytes the stack sends to a client that never acknowledges, while the app writes without end.
+async fn bytes_in_flight(window: u16, shift: u8, full: usize) -> usize {
     let (mut peer, mut stream) = connect(window, &[TcpOptionElement::WindowScale(shift)]).await;
     tokio::spawn(async move {
         let chunk = vec![1u8; 8192];
         while stream.write_all(&chunk).await.is_ok() {}
     });
-    peer.collect(Duration::from_millis(150)).await.iter().map(|(_, s)| s.len).sum()
+    peer.in_flight(full).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scaled_client_window_is_filled_past_64_kib_up_to_the_send_limit() {
-    let sent = bytes_in_flight(2048, 7).await; // a 256 KiB client window
     let limit = 128 * 1024;
+    let sent = bytes_in_flight(2048, 7, limit - MSS).await; // a 256 KiB client window
     assert!(
         (limit - MSS..=limit).contains(&sent),
         "{sent} bytes in flight against a 256 KiB window and a 128 KiB limit"
@@ -1004,7 +1031,7 @@ async fn a_scaled_client_window_is_filled_past_64_kib_up_to_the_send_limit() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_client_window_is_scaled_by_its_shift() {
-    let sent = bytes_in_flight(1000, 4).await; // 1000 << 4
+    let sent = bytes_in_flight(1000, 4, 16000 - MSS).await; // 1000 << 4
     assert!(
         (16000 - MSS..=16000).contains(&sent),
         "{sent} bytes in flight against a 16000-byte window"
@@ -1018,7 +1045,10 @@ async fn duplicate_acks_with_a_scaled_window_trigger_a_fast_retransmit() {
     tcp.rto = Duration::from_secs(5); // only a fast retransmit resends within the test
     let (mut peer, mut stream) = connect_with(tcp, 4096, &[TcpOptionElement::WindowScale(4)]).await;
     stream.write_all(&[5u8; 4 * MSS]).await.unwrap();
-    let sent = peer.collect(Duration::from_millis(100)).await;
+    let end = peer.server_seq.wrapping_add(4 * MSS as u32);
+    let sent = peer
+        .collect_until(Duration::from_secs(1), |s| s.seq.wrapping_add(s.len as u32) == end)
+        .await;
     assert_eq!(sent.iter().map(|(_, s)| s.len).sum::<usize>(), 4 * MSS, "{sent:?}");
     let lost = peer.server_seq.wrapping_add(MSS as u32);
     for _ in 0..4 {

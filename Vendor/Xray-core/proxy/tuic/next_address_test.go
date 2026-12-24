@@ -2,14 +2,17 @@ package tuic
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	quicgo "github.com/sagernet/quic-go"
 	M "github.com/sagernet/sing/common/metadata"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
@@ -258,5 +261,50 @@ func TestServerNameLookupIsProbeWork(t *testing.T) {
 	}
 	if !recorder.CloseTransport(context.Background()) {
 		t.Fatal("the probe's work did not join once the lookup ended")
+	}
+}
+
+// An address whose certificate the client refused has answered, so new flows must not go on over a retired
+// connection because another address of the name could not be reached, whichever of them failed last.
+func TestARefusedAddressOfTheServerNameAllowsNoFallback(t *testing.T) {
+	server := startService(t, echo{}).String()
+	type attempt func(context.Context) (*quicgo.Conn, error)
+	refused := func(ctx context.Context) (*quicgo.Conn, error) {
+		return quicgo.DialAddr(ctx, server, &tls.Config{ServerName: "localhost", NextProtos: []string{"h3"}}, nil)
+	}
+	fails := func(err error) attempt { return func(context.Context) (*quicgo.Conn, error) { return nil, err } }
+	timeout, unavailable := fails(context.DeadlineExceeded), fails(&net.OpError{Op: "dial", Net: "udp", Err: internet.ErrRouteUnavailable})
+	local := fails(&net.AddrError{Err: "non-IPv4 address", Addr: "::1"})
+	closed := fails(&quicgo.ApplicationError{Remote: true})
+	for _, test := range []struct {
+		what     string
+		attempts []attempt
+		fallback bool
+	}{
+		{"refused, then a timeout", []attempt{refused, timeout}, false},
+		{"a timeout, then refused", []attempt{timeout, refused}, false},
+		{"refused at the only address", []attempt{refused}, false},
+		{"a timeout at both", []attempt{timeout, timeout}, true},
+		{"a timeout, then no route for the socket binder", []attempt{timeout, unavailable}, true},
+		{"no route for the socket binder at the only address", []attempt{unavailable}, true},
+		{"another local failure, then a timeout", []attempt{local, timeout}, true},
+		{"a timeout, then another local failure", []attempt{timeout, local}, true},
+		{"another local failure at the only address", []attempt{local}, false},
+		{"refused, then another local failure", []attempt{refused, local}, false},
+		{"closed by the server, then a timeout", []attempt{closed, timeout}, false},
+	} {
+		t.Run(test.what, func(t *testing.T) {
+			candidates := []xnet.Destination{xnet.UDPDestination(xnet.LocalHostIP, 1), xnet.UDPDestination(xnet.LocalHostIPv6, 1)}[:len(test.attempts)]
+			_, err := internet.DialUDPCandidates(context.Background(), xnet.UDPDestination(xnet.DomainAddress("tuic-refused.test"), 1), candidates, handshakeTimeout,
+				func(ctx context.Context, candidate xnet.Destination) (*quicgo.Conn, error) {
+					return test.attempts[slices.Index(candidates, candidate)](ctx)
+				}, func(conn *quicgo.Conn) { conn.CloseWithError(0, "") }, nil)
+			if err == nil {
+				t.Fatal("the handshake succeeded")
+			}
+			if got := canFallback(context.Background(), err); got != test.fallback {
+				t.Errorf("fallback %v, want %v, after: %v", got, test.fallback, err)
+			}
+		})
 	}
 }

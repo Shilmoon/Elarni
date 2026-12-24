@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
+
+import 'package:ffi/ffi.dart';
 
 import 'bounded_process.dart' show readLinuxRouteTable;
 import 'connection_diagnostics.dart' show supportIssueCode, supportIssueCodes;
@@ -698,11 +701,11 @@ final class HeadlessControl {
       case 'settings':
         if (input['settings'] == null) return call('tunnelSettings');
         if (input['settings'] is! Map) throw desktopError('invalid_request');
-        final settings = {
-          ...await call('tunnelSettings'),
-          ...catalogMap(input['settings']),
-        };
-        final result = await call('updateTunnelSettings', settings);
+        // The controller puts them over the settings saved by their turn.
+        final result = await call(
+          'updateTunnelSettings',
+          catalogMap(input['settings']),
+        );
         return {...result, ...approval(result)};
       case 'failover':
         final primary = await node(text('primary'));
@@ -1214,16 +1217,48 @@ Future<CatalogMap> attachHeadlessDaemonNotices(
   return started;
 }
 
-/// Serves [proxy] on [socketPath] until a shutdown request or SIGINT/SIGTERM,
+/// The signals that end a daemon normally: Ctrl+C, a service manager's stop, and
+/// the end of the terminal or SSH session it runs in. A daemon started to outlive
+/// that, with `nohup`, was told to ignore the last one and still does.
+List<ProcessSignal> daemonSignals() => [
+  ProcessSignal.sigint,
+  // Windows ends a program whose console closes as soon as Dart has noted it.
+  if (!Platform.isWindows) ...[
+    ProcessSignal.sigterm,
+    if (!ignoresSignal(ProcessSignal.sighup)) ProcessSignal.sighup,
+  ],
+];
+
+/// Whether this process was started to ignore [signal], as `nohup` does with a
+/// hangup and a script's `&` with Ctrl+C. Not for Windows.
+bool ignoresSignal(ProcessSignal signal) => using((arena) {
+  const sigIgn = 1;
+  // Larger than any struct sigaction, whose first field is the handler.
+  final current = arena.allocate<IntPtr>(256);
+  final read = DynamicLibrary.process()
+      .lookupFunction<
+        Int Function(Int, Pointer<Void>, Pointer<IntPtr>),
+        int Function(int, Pointer<Void>, Pointer<IntPtr>)
+      >('sigaction');
+  return read(signal.signalNumber, nullptr, current) == 0 &&
+      current.value == sigIgn;
+});
+
+/// Serves [proxy] on [socketPath] until a shutdown request or [daemonSignals],
 /// which return normally, or until [failure] completes with the error that
-/// ends the daemon instead. Its lines go to [log], stderr by default.
+/// ends the daemon instead. Its lines go to [log], stderr by default. The
+/// signals stay taken until [cleanUp] is done: a closed terminal sends its
+/// signal more than once, and a second Ctrl+C must not cut the cleanup short.
 Future<void> serveHeadless(
   String socketPath,
   DesktopProxy proxy, {
+  Future<void> Function()? cleanUp,
   Future<Object>? failure,
   void Function(String line)? log,
 }) async {
   final void Function(String line) write = log ?? stderr.writeln;
+  // A log nobody reads any more must not end the daemon before its cleanup.
+  if (log == null) unawaited(stderr.done.catchError((Object _) {}));
   Process? sleep;
   HeadlessServer? server;
   final done = Completer<void>();
@@ -1249,10 +1284,7 @@ Future<void> serveHeadless(
       sleep = await watchLinuxSleep((sleeping) {
         unawaited(proxy.handleSleep(sleeping));
       });
-    for (final signal in [
-      ProcessSignal.sigint,
-      if (!Platform.isWindows) ProcessSignal.sigterm,
-    ]) {
+    for (final signal in daemonSignals()) {
       signals.add(signal.watch().listen((_) => stop()));
     }
     if (failure != null)
@@ -1264,9 +1296,6 @@ Future<void> serveHeadless(
     write('Elarni headless control ready.');
     await done.future;
   } finally {
-    for (final signal in signals) {
-      await signal.cancel();
-    }
     if (sleep != null) {
       sleep.kill();
       try {
@@ -1275,8 +1304,30 @@ Future<void> serveHeadless(
         sleep.kill(ProcessSignal.sigkill);
       }
     }
-    await server?.close();
+    try {
+      await server?.close();
+    } finally {
+      try {
+        await cleanUp?.call();
+      } finally {
+        for (final signal in signals) {
+          await signal.cancel();
+        }
+      }
+    }
   }
+}
+
+/// Ends the daemon's process after its last lines: a reply timer left by an
+/// interrupted request must not hold the service for minutes.
+Future<void> exitHeadless(int code) async {
+  // The flush of a log without a reader never completes, or fails if it is the first to find out.
+  void unread(Object _) {}
+  await Future.any([
+    stderr.flush().catchError(unread),
+    stderr.done.catchError(unread),
+  ]);
+  exit(code);
 }
 
 Future<void> runHeadless({
@@ -1290,7 +1341,6 @@ Future<void> runHeadless({
   if (keyringPasswordFile != null && !Platform.isLinux)
     throw ArgumentError('keyring_password_requires_linux');
   Process? keyring;
-  DesktopProxy? proxy;
   try {
     if (keyringPasswordFile != null) {
       final password = File(keyringPasswordFile);
@@ -1328,7 +1378,7 @@ Future<void> runHeadless({
       }
       if (!ready) throw StateError('keyring_unavailable');
     }
-    proxy = DesktopProxy(
+    final proxy = DesktopProxy(
       corePath: corePath,
       domainPath: domainPath,
       unattended: true,
@@ -1350,14 +1400,11 @@ Future<void> runHeadless({
     await serveHeadless(
       socketPath,
       proxy,
+      cleanUp: proxy.dispose,
       failure: keyring?.exitCode.then((_) => StateError('keyring_exited')),
     );
   } finally {
-    try {
-      await proxy?.dispose();
-    } finally {
-      keyring?.kill();
-      if (keyring != null) await keyring.exitCode;
-    }
+    keyring?.kill();
+    if (keyring != null) await keyring.exitCode;
   }
 }

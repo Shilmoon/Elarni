@@ -34,7 +34,6 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/stats"
@@ -224,6 +223,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, _ internet.D
 		}
 	}
 	timer := signal.CancelAfterInactivity(ctx, end, p.Timeouts.ConnectionIdle)
+	exchange := proxy.NewExchange(ctx, timer, p.Timeouts, target)
 
 	var reader buf.Reader
 	var writer buf.Writer
@@ -252,17 +252,15 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, _ internet.D
 		reader, writer = &socks.UDPReader{Reader: counted}, &socks.UDPWriter{Writer: counted, Request: request}
 	}
 	requestDone := func() error {
-		defer timer.SetTimeout(p.Timeouts.DownlinkOnly)
 		return buf.Copy(link.Reader, writer, buf.UpdateActivity(timer))
 	}
 	responseDone := func() error {
-		defer timer.SetTimeout(p.Timeouts.UplinkOnly)
 		return buf.Copy(reader, link.Writer, buf.UpdateActivity(timer))
 	}
 	if detached != nil {
 		ctx = detached
 	}
-	if err := task.Run(ctx, requestDone, task.OnSuccess(responseDone, task.Close(link.Writer))); err != nil {
+	if err := exchange.Run(ctx, link.Writer, requestDone, responseDone); err != nil {
 		return errors.New("connection ends").Base(err)
 	}
 	return nil

@@ -12,7 +12,9 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/udp"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
+	"github.com/xtls/xray-core/common/xudp"
 	"github.com/xtls/xray-core/features/routing"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/transport"
@@ -313,6 +315,7 @@ type policyLink struct {
 	first    net.Destination
 	decision policyRouteDecision
 	route    *routing_session.FlowRoute
+	number   uint64
 	end      func()
 }
 
@@ -404,6 +407,7 @@ func (p *policyPeer) Dispatch(ctx context.Context, dest net.Destination) (*trans
 		first:    dest,
 		decision: dec,
 		route:    routing_session.FlowRouteFromContext(ctx),
+		number:   session.UDPFlowFromContext(ctx).Number,
 		end:      func() { downWriter.Close() },
 	}
 	p.links = append(p.links, pl)
@@ -638,6 +642,7 @@ func TestAssociationReverseSourceAddressesAndBatchSafety(t *testing.T) {
 		link:   &transport.Link{Reader: downR, Writer: upW},
 		cancel: cancel,
 		route:  route,
+		id:     xudp.NewFlow(),
 		first:  fakeDst,
 		peers:  map[net.Destination]struct{}{fakeDst: {}},
 	}
@@ -791,6 +796,193 @@ func TestAssociationBoundedSplitLinksLRUEvictionAndExpiryCleanup(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("expired links remained attached to association after idleTimeout")
+}
+
+// The links of an association go to one server, which tells them by their numbers: each has its own, the only one 0.
+// A peer whose link was lost, or made room for another, comes back with the number that link had.
+func TestTheLinksOfAnAssociationHaveTheirOwnNumbers(t *testing.T) {
+	pp := newPolicyPeer(func(_ uint64, dst net.Destination) policyRouteDecision {
+		return policyRouteDecision{owner: fmt.Sprintf("owner-%d", dst.Port), exit: "exit-a"}
+	})
+	replies := make(chan string, 64)
+	d := NewDispatcher(pp, func(_ context.Context, packet *udp.Packet) {
+		replies <- packet.Payload.String()
+		packet.Payload.Release()
+	})
+	t.Cleanup(d.RemoveRay)
+	// ask returns the link that carries the peer's datagram
+	ask := func(peer net.Destination) *policyLink {
+		t.Helper()
+		p := buf.New()
+		p.WriteString("x")
+		p.UDP = &peer
+		d.Dispatch(context.Background(), peer, p)
+		select {
+		case reply := <-replies:
+			var index int
+			if _, err := fmt.Sscanf(reply, "exit-a:%d", &index); err != nil {
+				t.Fatal(err)
+			}
+			pp.mu.Lock()
+			defer pp.mu.Unlock()
+			return pp.links[index]
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no reply from %v", peer)
+			return nil
+		}
+	}
+	lose := func(link *policyLink) {
+		t.Helper()
+		link.end()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+			select {
+			case index := <-pp.ended:
+				if index != link.index {
+					t.Fatalf("link %d ended, want link %d", index, link.index)
+				}
+			default:
+				if time.Now().After(deadline) {
+					t.Fatalf("link %d does not end", link.index)
+				}
+				continue
+			}
+			return
+		}
+	}
+
+	one, two, other := peerAt(1, 1000), peerAt(1, 1000), peerAt(3, 2000) // one and two share a link
+	two.Address = peerAt(2, 1000).Address
+	for range 3 { // whatever peer opens the only link
+		if first := ask(one); first.number != 0 {
+			t.Fatalf("the only link has the number %d", first.number)
+		} else {
+			lose(first)
+		}
+	}
+	first := ask(one)
+	if shared := ask(two); shared != first {
+		t.Fatalf("a peer routed as the first has link %d", shared.index)
+	}
+	second := ask(other)
+	if first.number != 0 || second.number == 0 {
+		t.Fatalf("two links have the numbers %d and %d", first.number, second.number)
+	}
+	lose(first)
+	if back := ask(two); back == first || back.number != 0 {
+		t.Errorf("the first link's peer came back to link %d as %d", back.index, back.number)
+	}
+	lose(second)
+	if back := ask(other); back == second || back.number != second.number {
+		t.Errorf("the second link's peer came back to link %d as %d, it was %d", back.index, back.number, second.number)
+	}
+
+	// A link that closed a moment ago, and that nothing has cleaned up after yet, does not live either.
+	d.Lock()
+	var closing *connEntry
+	for link := d.conn; link != nil; link = link.former {
+		if link.has(other) {
+			closing = link
+		}
+	}
+	closing.Close()
+	reopened, err := d.open(context.Background(), other, false, d.conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened.note(other)
+	d.Unlock()
+	if reopened.id.Number != second.number {
+		t.Errorf("the second link's peer came back as %d while its link closed, it was %d", reopened.id.Number, second.number)
+	}
+	if index := <-pp.ended; index != ask(other).index-1 {
+		t.Fatalf("link %d ended", index)
+	}
+
+	// The association may have maxAssociationLinks at a time: the one used the longest ago makes room.
+	numbers := map[uint64]bool{0: true, second.number: true}
+	for port := net.Port(3000); port < 3000+maxAssociationLinks-1; port++ {
+		time.Sleep(time.Millisecond) // lastUsed tells them apart
+		link := ask(peerAt(4, port))
+		if numbers[link.number] {
+			t.Errorf("link %d has the number %d of another", link.index, link.number)
+		}
+		numbers[link.number] = true
+	}
+	if back := ask(one); back.number != 0 {
+		t.Errorf("the peer of the link that made room came back as %d", back.number)
+	}
+}
+
+// linkTo is the association's next link, after the ones before it have ended. The server calls its first peer called;
+// nil when the outbound sends no id.
+func linkTo(t *testing.T, d *Dispatcher, peer net.Destination, called *net.Destination) *connEntry {
+	t.Helper()
+	link := &connEntry{first: peer, firstFake: called != nil && called.Address != peer.Address}
+	if link.id = d.numbers.Take(peer); link.id.Number != 0 {
+		t.Fatalf("the only link has the number %d", link.id.Number)
+	}
+	link.id.Target.Store(called)
+	link.note(peer)
+	return link
+}
+
+func expectSender(t *testing.T, d *Dispatcher, link *connEntry, from, sender net.Destination) {
+	t.Helper()
+	if got := d.replySource(link, link.first, from); got != sender {
+		t.Errorf("the app gets an answer of %v from %v, want %v", from, got, sender)
+	}
+}
+
+// The server gives a link the socket it kept of the ended ones that had its number, whose peers send to it still.
+func TestAnswersToAnEarlierLinkKeepTheirSender(t *testing.T) {
+	at := func(address string, port net.Port) net.Destination {
+		return net.UDPDestination(net.ParseAddress(address), port)
+	}
+	first, relay, second := at("198.18.0.1", 1000), at("198.18.0.2", 1000), at("198.18.0.3", 1000)
+	firstName, secondName := at("first.test", 1000), at("second.test", 1000)
+	literal, relayAt := at("192.0.2.1", 1000), at("192.0.2.3", 1000)
+	d := new(Dispatcher)
+
+	link := linkTo(t, d, first, &firstName)
+	link.note(relay) // a later peer goes to the server by the address that this core looked up
+	link.fake = map[udpPeer]net.Address{{relayAt.Address, relayAt.Port}: relay.Address}
+	d.forget(link)
+	d.forget(linkTo(t, d, literal, &literal))
+
+	link = linkTo(t, d, second, &secondName)
+	for range 2 {
+		expectSender(t, d, link, firstName, first)
+		expectSender(t, d, link, literal, literal)
+		expectSender(t, d, link, relayAt, relay)
+		// the first to answer from an address the app does not know
+		expectSender(t, d, link, at("192.0.2.2", 1000), second)
+	}
+	// not a peer that the app has sent to
+	for _, stranger := range []net.Destination{at("first.test", 2000), at("unknown.test", 1000)} {
+		expectSender(t, d, link, stranger, stranger)
+	}
+	d.forget(link)
+
+	// The later peer comes back first: its answer is the link's own now, which can take others from then on.
+	relayName := at("relay.test", 1000)
+	link = linkTo(t, d, relay, &relayName)
+	expectSender(t, d, link, relayAt, relay)
+	if link.remoteFirst != relayAt.Address {
+		t.Errorf("the link's first peer is at %v, want %v", link.remoteFirst, relayAt.Address)
+	}
+}
+
+// Without an id at the server a link gets the answers of its own peers alone.
+func TestALinkWithoutAnIDHasNoEarlierPeers(t *testing.T) {
+	peer := net.UDPDestination(net.ParseAddress("192.0.2.1"), 1000)
+	named, name := net.UDPDestination(net.ParseAddress("198.18.0.1"), 1000), net.UDPDestination(net.DomainAddress("first.test"), 1000)
+	for _, ids := range [][2]*net.Destination{{nil, nil}, {nil, &name}, {&peer, nil}} {
+		d := new(Dispatcher)
+		d.forget(linkTo(t, d, peer, ids[0]))
+		link := linkTo(t, d, named, ids[1])
+		link.firstFake = true
+		expectSender(t, d, link, peer, named)
+	}
 }
 
 // Concurrent first packets for the same peer across a generation switch must serialize settlement
@@ -1088,6 +1280,7 @@ func TestAssociationRemotelyResolvedFakeDNSRepliesIPv4AndIPv6(t *testing.T) {
 				link:      &transport.Link{Reader: downR, Writer: upW},
 				cancel:    cancel,
 				route:     routing_session.NewFlowRoute(), // Resolved() remains nil (remote proxy)
+				id:        xudp.NewFlow(),
 				first:     tc.fakeDst,
 				firstFake: true,
 				peers:     map[net.Destination]struct{}{tc.fakeDst: {}, literalPeer: {}},
