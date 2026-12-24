@@ -1819,6 +1819,7 @@ final class DesktopProxy {
     _wifiTimer?.cancel();
     _listener = null;
     _stateListener = null;
+    if (_waitingChanges > 0) _waitingListener?.call(false);
     _waitingListener = null;
     // Start proxy restoration if quitDesktop did not already start one, without
     // letting a hung OS proxy subprocess starve VPN/helper teardown.

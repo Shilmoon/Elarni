@@ -920,8 +920,12 @@ void main() {
   });
 
   // [scheduled]: the app began the download itself, so a confirmed link waits for it; else the user did, and nothing waits.
-  for (final scheduled in [true, false])
-    test('a ${scheduled ? 'scheduled download makes a confirmed link wait' : 'download the user asked for is no wait'}', () async {
+  for (final (name, scheduled, quits) in [
+    ('a scheduled download makes a confirmed link wait', true, false),
+    ('a quit ends the wait of a confirmed link', true, true),
+    ('a download the user asked for is no wait', false, false),
+  ])
+    test(name, () async {
       var due = scheduled;
       final fetching = Completer<void>(), fetched = Completer<void>();
       final fixture = await connectedProxy(
@@ -954,8 +958,12 @@ void main() {
         final link = fixture.proxy.handleLinks(['vless://127.0.0.1:443#Fixture']);
         await pumpEventQueue();
         expect(waits, [true]);
+        // The download is held still when the window hears that the wait is over.
+        final quit = quits ? fixture.proxy.dispose() : null;
+        expect(waits, [true, if (quits) false]);
         fetched.complete();
         await link;
+        await quit;
         expect(waits, [true, false]);
       } else {
         // Behind the user's own work a change is refused as before.
