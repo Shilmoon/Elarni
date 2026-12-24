@@ -65,17 +65,35 @@ def output_state(paths):
         return None
 
 
-def guarded_build(root, kind, identity, outputs, command, *, reusable=True):
+# Longer than a cold build of either kind takes.
+LOCK_SECONDS = 15 * 60
+
+
+def wait_for(lock, limit):
+    """Take the build lock; another check's build beside this one is waited for."""
+    deadline = time.monotonic() + limit
+    said = False
+    while True:
+        try:
+            return fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise RuntimeError('native build already running; retry when it finishes') from None
+        if not said:
+            print('native build already running; waiting for it', flush=True)
+            said = True
+        time.sleep(.1)
+
+
+def guarded_build(root, kind, identity, outputs, command, *, reusable=True, variant='', lock_seconds=LOCK_SECONDS):
     cache = root / '.build/native-inputs'
     cache.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
+    # The variants of a kind share its lock: their build script runs once at a time.
     with (cache / (kind + '.lock')).open('a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError('native build already running; retry when it finishes') from None
+        wait_for(lock, lock_seconds)
         key = fingerprint(root, kind, identity)
-        receipt = cache / (kind + '.json')
+        receipt = cache / (kind + variant + '.json')
         try:
             previous = json.loads(receipt.read_text())
         except (FileNotFoundError, ValueError):
@@ -130,13 +148,17 @@ def main():
     parser.add_argument('kind', choices=TREES)
     parser.add_argument('--release', action='store_true', help='release-equivalent development outputs')
     parser.add_argument('--diagnostics', action='store_true', help='separate development Go flight recorder outputs')
+    parser.add_argument('--live-checks', action='store_true', help='separate Go outputs of scripts/check-live-tunnel')
     args = parser.parse_args()
     if args.diagnostics and (args.release or args.kind != 'go'):
         parser.error('diagnostics is only supported for development Go builds')
+    if args.live_checks and (args.release or args.diagnostics or args.kind != 'go'):
+        parser.error('live-checks is only supported for development Go builds')
+    variant = ''
     root = Path(__file__).resolve().parents[1]
     def query(command, env=None):
         return subprocess.check_output(command, cwd=root, env=env, text=True, timeout=30).strip()
-    identity = [args.release, args.diagnostics, query(['xcrun', '--sdk', 'macosx', '--show-sdk-path']),
+    identity = [args.release, args.diagnostics, args.live_checks, query(['xcrun', '--sdk', 'macosx', '--show-sdk-path']),
                 query(['xcrun', '--sdk', 'macosx', '--show-sdk-version']),
                 query(['xcrun', 'clang', '--version'])]
     if args.kind == 'rust':
@@ -154,15 +176,18 @@ def main():
         go_env = dict(os.environ, GOWORK=str(root / 'go.work'),
                       GOTOOLCHAIN='local' if os.environ.get('ELARNI_GO') else 'auto')
         identity += [query([go, 'version'], env=go_env)]
-        command = ['sh', 'scripts/build-libxray-macos.sh', '--diagnostics' if args.diagnostics else '--dev']
-        output_dir = '.build/libxray-macos-arm64' + ('-diagnostics' if args.diagnostics else '')
+        # Its own receipt, so that this build and the plain one do not make each other stale.
+        variant = '-live-checks' if args.live_checks else ''
+        command = ['sh', 'scripts/build-libxray-macos.sh',
+                   '--diagnostics' if args.diagnostics else '--live-checks' if args.live_checks else '--dev']
+        output_dir = '.build/libxray-macos-arm64' + ('-diagnostics' if args.diagnostics else variant)
         outputs = [root / output_dir / name for name in ('libXray.a', 'libXray.h', 'elarni-core')]
         goenv = query([go, 'env', 'GOENV'], env=go_env)
         external_config = goenv != 'off' and Path(goenv).is_file()
     environment, reusable = environment_identity(os.environ)
     identity.append(environment)
     guarded_build(root, args.kind, json.dumps(identity), outputs, command,
-                  reusable=not external_config and reusable)
+                  reusable=not external_config and reusable, variant=variant)
 
 
 if __name__ == '__main__':

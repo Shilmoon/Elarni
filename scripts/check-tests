@@ -50,10 +50,15 @@ case "${1:-}" in
     exec "$elarni_python" scripts/go-test-retry -race -count=1 ./Vendor/Xray-core/common/flightrecorder ./Vendor/Xray-core/common/buf ./Vendor/Xray-core/common/signal ./Vendor/Xray-core/common/mux ./Vendor/Xray-core/app/proxyman/inbound ./Vendor/Xray-core/app/proxyman/outbound ./Vendor/Xray-core/app/observatory ./Vendor/Xray-core/app/observatory/burst ./Vendor/Xray-core/app/router ./Vendor/Xray-core/app/dispatcher ./Vendor/Xray-core/transport/internet ./Vendor/Xray-core/transport/internet/hysteria ./Vendor/Xray-core/transport/internet/splithttp ./Vendor/Xray-core/transport/internet/grpc ./Vendor/Xray-core/transport/internet/kcp ./Vendor/Xray-core/proxy/tun ./Vendor/Xray-core/transport/internet/udp ./Vendor/Xray-core/proxy/socks ./Vendor/Xray-core/proxy/http ./Vendor/Xray-core/proxy/tuic ./Vendor/Xray-core/proxy/shadowquic ./Vendor/Xray-core/proxy/hysteria ./Vendor/Xray-core/proxy/wireguard ./Vendor/Xray-core/app/dns ./Vendor/Xray-core/proxy/dns ./Vendor/libXray ./Vendor/libXray/share ./Vendor/libXray/update ./Vendor/libXray/dns ./Vendor/libXray/memory ./Vendor/libXray/nodep ./Vendor/libXray/xray ./Vendor/libXray/cmd/elarni-core ./Vendor/quic-go ./Vendor/sagernet-quic-go ./Vendor/wireguard-go/device ./Vendor/Xray-core/transport/pipe ./Vendor/Xray-core/proxy/freedom
     ;;
   swift)
-    sh scripts/check-core
-    sh scripts/check-subscriptions
-    sh scripts/check-macos-control
-    exec sh scripts/check-live-tunnel
+    # The builds the suites share come first, one after another; each suite then finds its own up to date.
+    "$elarni_python" scripts/native-build rust --release
+    "$elarni_python" scripts/native-build go
+    "$elarni_python" scripts/native-build go --live-checks
+    exec "$elarni_python" scripts/side_by_side.py \
+      'check-core=sh scripts/check-core' \
+      'check-subscriptions=sh scripts/check-subscriptions' \
+      'check-macos-control=sh scripts/check-macos-control' \
+      'check-live-tunnel=sh scripts/check-live-tunnel'
     ;;
   flutter)
     if [ -x .toolchains/flutter/bin/flutter ]; then
