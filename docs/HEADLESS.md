@@ -140,6 +140,12 @@ undone from its journal as on any start. Restore a backup or add the subscriptio
 again afterward. A busy store, a file that cannot be read for another reason, a
 locked keyring or a missing `secret-tool` is never reset.
 
+On macOS and iOS these files are encrypted with a key that stays in the Keychain of
+the device. A backup restored on another device has the files but not the key: the
+app starts with an empty catalog and keeps the files as
+`<name>.unreadable-<UTC time>.json`. A Keychain that cannot be read at the moment is
+`storage_unavailable`, and the files stay as they are.
+
 A daemon exits at start instead. Stop it, move the catalog out of its data folder,
 then start it again:
 

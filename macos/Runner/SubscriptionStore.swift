@@ -214,6 +214,11 @@ struct CompileRequest: @unchecked Sendable {
 }
 
 struct SubscriptionSecretAccess {
+#if os(iOS)
+  static let service = "com.elarni.ios.endpoint"
+#else
+  static let service = "com.elarni.mac.endpoint"
+#endif
   var add: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemAdd
   var copy: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemCopyMatching
   var update: (CFDictionary, CFDictionary) -> OSStatus = SecItemUpdate
@@ -230,15 +235,44 @@ struct SubscriptionSecretAccess {
     return group
 #endif
   }
+
+  /// The item `ref` of the data protection Keychain, or nil when it has none.
+  func read(ref: String) throws -> Data? {
+    var value: CFTypeRef?
+    let status = copy([
+      kSecClass: kSecClassGenericPassword,
+      kSecAttrService: Self.service,
+      kSecAttrAccount: ref,
+      kSecAttrAccessGroup: try accessGroup(),
+      kSecUseDataProtectionKeychain: true,
+      kSecReturnData: true,
+      kSecMatchLimit: kSecMatchLimitOne,
+    ] as CFDictionary, &value)
+    if status == errSecItemNotFound { return nil }
+    guard status == errSecSuccess, let data = value as? Data else {
+      throw SubscriptionError.keychainFailure
+    }
+    return data
+  }
+
+  /// Adds an item that stays on this device, readable from its first unlock after a start on.
+  func store(_ data: Data, ref: String) throws -> OSStatus {
+    add([
+      kSecClass: kSecClassGenericPassword,
+      kSecAttrService: Self.service,
+      kSecAttrAccount: ref,
+      kSecAttrAccessGroup: try accessGroup(),
+      kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+      kSecAttrSynchronizable: false,
+      kSecUseDataProtectionKeychain: true,
+      kSecValueData: data,
+    ] as CFDictionary, nil)
+  }
 }
 
 @MainActor
 final class SubscriptionStore {
-#if os(iOS)
-  private static let service = "com.elarni.ios.endpoint"
-#else
-  private static let service = "com.elarni.mac.endpoint"
-#endif
+  private static let service = SubscriptionSecretAccess.service
   private static let maxFeedBytes = 4 * 1024 * 1024
   /// The refusals of shareLinks, which the macOS window recognises to word them in its language.
   static let sharingDisabledMessage = "This provider has disabled sharing."
@@ -325,6 +359,9 @@ final class SubscriptionStore {
   var compileContext: () -> String = { "" }
   private let challengeVault = SubscriptionApprovalChallengeVault()
   private let secretAccess: SubscriptionSecretAccess
+  private let seal: CatalogSeal
+  /// This start found no catalog that it could open: a first one, also with the backup of another device.
+  let startedEmpty: Bool
   let routing: RoutingStore
 
   init(directory suppliedDirectory: URL? = nil, routing suppliedRouting: RoutingStore? = nil,
@@ -333,6 +370,8 @@ final class SubscriptionStore {
        policyGroupsEnabled: Bool = ApplePolicyCapabilities.releasePolicyGroupsEnabled,
        releaseCheckpoint: ApplePolicyReleaseCheckpoint? = nil) throws {
     self.secretAccess = secretAccess
+    let seal = CatalogSeal(secretAccess)
+    self.seal = seal
     self.restorePerAppTargets = restorePerAppTargets
     let effectiveCheckpoint: ApplePolicyReleaseCheckpoint
     if let releaseCheckpoint {
@@ -374,7 +413,7 @@ final class SubscriptionStore {
       )
     }
     routing = try suppliedRouting ?? RoutingStore(
-      directory: suppliedDirectory?.appendingPathComponent("routing", isDirectory: true)
+      directory: suppliedDirectory?.appendingPathComponent("routing", isDirectory: true), secretAccess: secretAccess
     )
     let directory = try suppliedDirectory ?? FileManager.default.url(
       for: .applicationSupportDirectory,
@@ -385,20 +424,25 @@ final class SubscriptionStore {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     catalogURL = directory.appendingPathComponent("subscriptions-v1.json")
     transactionURL = directory.appendingPathComponent("refresh-transaction-v1.json")
-    let recovery = try FileManager.default.fileExists(atPath: transactionURL.path)
-      ? JSONDecoder().decode(RefreshTransaction.self, from: Data(contentsOf: transactionURL)) : nil
+    let savedCatalog = try seal.open(catalogURL, journal: transactionURL), savedJournal = try seal.open(transactionURL)
+    startedEmpty = savedCatalog == nil && savedJournal == nil
+    let recovery = try savedJournal.map { try JSONDecoder().decode(RefreshTransaction.self, from: $0.data) }
     let onDiskCatalog: SubscriptionCatalog?
-    if FileManager.default.fileExists(atPath: catalogURL.path) {
-      let decoded = try JSONDecoder().decode(SubscriptionCatalog.self, from: Data(contentsOf: catalogURL))
+    if let savedCatalog {
+      let decoded = try JSONDecoder().decode(SubscriptionCatalog.self, from: savedCatalog.data)
       if decoded.schemaVersion > 1 { throw SubscriptionError.unsupportedSchemaVersion(decoded.schemaVersion) }
       onDiskCatalog = decoded
     } else {
       onDiskCatalog = nil
     }
-    var pendingRollback: RefreshTransaction? = nil
     if let recovery {
       if recovery.schemaVersion > 2 { throw SubscriptionError.unsupportedSchemaVersion(recovery.schemaVersion) }
       guard recovery.schemaVersion == 1 || recovery.schemaVersion == 2 else { throw SubscriptionError.invalidCatalog }
+    }
+    seal.migrate(catalogURL, savedCatalog)
+    seal.migrate(transactionURL, savedJournal)
+    var pendingRollback: RefreshTransaction? = nil
+    if let recovery {
       let onDiskSubRev = onDiskCatalog?.catalogRevision ?? 0
       let onDiskRoutingRev = routing.onDiskRevision() ?? 0
       let highestCommittedRev = max(onDiskSubRev, onDiskRoutingRev)
@@ -411,7 +455,7 @@ final class SubscriptionStore {
         guard recovery.phase == "acknowledged", onDiskCatalog != nil,
               let expSub = recovery.committedSubscriptionsDigest,
               let expRouting = recovery.committedRoutingDigest else { return false }
-        return Self.fileDigest(currentCatalogURL) == expSub && currentRoutingDigest == expRouting
+        return seal.digest(of: currentCatalogURL) == expSub && currentRoutingDigest == expRouting
       }()
       if isStaleJournal {
         var current = onDiskCatalog ?? SubscriptionCatalog(schemaVersion: 1, subscriptions: [], selectedNodeID: nil)
@@ -427,7 +471,7 @@ final class SubscriptionStore {
           needsWrite = true
         }
         if needsWrite {
-          try JSONEncoder().encode(current).write(to: catalogURL, options: [.atomic])
+          try seal.write(JSONEncoder().encode(current), to: catalogURL)
         }
         catalog = current
         try FileManager.default.removeItem(at: transactionURL)
@@ -457,7 +501,7 @@ final class SubscriptionStore {
     if coordinatedRevision > 0 {
       if (catalog.catalogRevision ?? 0) < coordinatedRevision {
         catalog.catalogRevision = coordinatedRevision
-        try JSONEncoder().encode(catalog).write(to: catalogURL, options: [.atomic])
+        try seal.write(JSONEncoder().encode(catalog), to: catalogURL)
       }
       if (routing.onDiskRevision() ?? 0) < coordinatedRevision {
         try routing.persistCoordinatedRevision(coordinatedRevision, recordRoutingMutation: false)
@@ -1129,11 +1173,6 @@ final class SubscriptionStore {
     Self.catalogLiveSecretRefs(catalog).union(activeSnapshotSecretRefs())
   }
 
-  private static func fileDigest(_ url: URL) -> String? {
-    guard let data = try? Data(contentsOf: url) else { return nil }
-    return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-  }
-
   func beginPublication(_ candidate: RefreshCandidate) throws -> Bool {
     guard transaction == nil, !runtimeReconciliationRequired else { throw SubscriptionError.invalidState }
     let index = try requireRefresh(candidate.record.id, candidate.generation)
@@ -1183,7 +1222,7 @@ final class SubscriptionStore {
       phase: "prepared",
       touchesApprovalChain: true
     )
-    try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+    try seal.write(JSONEncoder().encode(marker), to: transactionURL)
     transaction = marker
     do {
       candidate.merge?.removedAtPublication = removed
@@ -1230,9 +1269,9 @@ final class SubscriptionStore {
     _ = try requireRefresh(candidate.record.id, candidate.generation)
     guard var marker = transaction else { throw SubscriptionError.invalidState }
     marker.phase = "acknowledged"
-    marker.committedSubscriptionsDigest = Self.fileDigest(catalogURL)
+    marker.committedSubscriptionsDigest = seal.digest(of: catalogURL)
     marker.committedRoutingDigest = routing.catalogFileDigest()
-    try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+    try seal.write(JSONEncoder().encode(marker), to: transactionURL)
     transaction = marker
     try onTransactionPhase?("afterAcknowledge")
     try FileManager.default.removeItem(at: transactionURL)
@@ -1274,7 +1313,7 @@ final class SubscriptionStore {
           restored.detachedRetiredSecretRefs = Array(Set((restored.detachedRetiredSecretRefs ?? []) + marker.candidateSecretRefs)).sorted()
         }
       }
-      try JSONEncoder().encode(restored).write(to: catalogURL, options: [.atomic])
+      try seal.write(JSONEncoder().encode(restored), to: catalogURL)
       catalog = restored
       if marker.selection == true {
         let baseRevision = marker.baseRevision ?? max(restored.catalogRevision ?? 0, routing.persistedRoutingRevision)
@@ -1424,7 +1463,7 @@ final class SubscriptionStore {
       phase: "prepared",
       touchesApprovalChain: false
     )
-    try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+    try seal.write(JSONEncoder().encode(marker), to: transactionURL)
     transaction = marker
     challengeVault.invalidate(subscriptionID: id)
     var synced = false
@@ -1565,7 +1604,7 @@ final class SubscriptionStore {
       catalogReplacement: true, selection: true,
       baseRevision: coordinatedRevision, targetRevision: targetRevision,
       phase: "prepared", touchesApprovalChain: false)
-    try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+    try seal.write(JSONEncoder().encode(marker), to: transactionURL)
     transaction = marker
   }
 
@@ -1612,7 +1651,7 @@ final class SubscriptionStore {
       catalogReplacement: true, selection: false,
       baseRevision: coordinatedRevision, targetRevision: targetRevision,
       phase: "prepared", touchesApprovalChain: false)
-    try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+    try seal.write(JSONEncoder().encode(marker), to: transactionURL)
     transaction = marker
   }
 
@@ -1652,9 +1691,9 @@ final class SubscriptionStore {
       throw error
     }
     marker.phase = "acknowledged"
-    marker.committedSubscriptionsDigest = Self.fileDigest(catalogURL)
+    marker.committedSubscriptionsDigest = seal.digest(of: catalogURL)
     marker.committedRoutingDigest = routing.catalogFileDigest()
-    try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+    try seal.write(JSONEncoder().encode(marker), to: transactionURL)
     transaction = marker
     try FileManager.default.removeItem(at: transactionURL)
     transaction = nil
@@ -1722,7 +1761,7 @@ final class SubscriptionStore {
       phase: "prepared",
       touchesApprovalChain: false
     )
-    try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+    try seal.write(JSONEncoder().encode(marker), to: transactionURL)
     transaction = marker
     var synced = false
     do {
@@ -2935,7 +2974,7 @@ final class SubscriptionStore {
         routing: try routing.checkpoint(), subscriptionID: "", approvedChain: [], candidateSecretRefs: refs,
         catalogReplacement: true, baseRevision: coordinatedRevision, targetRevision: targetRevision,
         phase: "prepared", touchesApprovalChain: false)
-      try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+      try seal.write(JSONEncoder().encode(marker), to: transactionURL)
       transaction = marker
       try routing.restore(stagedRouting)
       try onTransactionPhase?("afterRoutingWrite")
@@ -3128,7 +3167,7 @@ final class SubscriptionStore {
         routing: try routing.checkpoint(), subscriptionID: "", approvedChain: [], candidateSecretRefs: refs,
         catalogReplacement: true, baseRevision: coordinatedRevision, targetRevision: targetRevision,
         phase: "prepared", touchesApprovalChain: false)
-      try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+      try seal.write(JSONEncoder().encode(marker), to: transactionURL)
       transaction = marker
       try routing.restore(stagedRouting)
       try onTransactionPhase?("afterRoutingWrite")
@@ -4425,7 +4464,7 @@ final class SubscriptionStore {
       phase: "prepared",
       touchesApprovalChain: false
     )
-    try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+    try seal.write(JSONEncoder().encode(marker), to: transactionURL)
     transaction = marker
     do {
       try routing.restore(nextRouting)
@@ -4434,9 +4473,9 @@ final class SubscriptionStore {
       try saveCatalog(coordinatedTarget: targetRevision)
       try onTransactionPhase?("afterCatalogWrite")
       marker.phase = "acknowledged"
-      marker.committedSubscriptionsDigest = Self.fileDigest(catalogURL)
+      marker.committedSubscriptionsDigest = seal.digest(of: catalogURL)
       marker.committedRoutingDigest = routing.catalogFileDigest()
-      try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+      try seal.write(JSONEncoder().encode(marker), to: transactionURL)
       transaction = marker
       try onTransactionPhase?("afterAcknowledge")
       try FileManager.default.removeItem(at: transactionURL)
@@ -4793,7 +4832,7 @@ final class SubscriptionStore {
     }
     do {
       let data = try JSONEncoder().encode(catalog)
-      try data.write(to: catalogURL, options: [.atomic])
+      try seal.write(data, to: catalogURL)
     } catch {
       coordinatedRevision = previousCoordinated
       catalog.catalogRevision = previousCatalogRevision
@@ -4808,17 +4847,7 @@ final class SubscriptionStore {
     guard !data.isEmpty, data.count <= Self.maxFeedBytes else {
       throw SubscriptionError.keychainFailure
     }
-    let status = secretAccess.add([
-      kSecClass: kSecClassGenericPassword,
-      kSecAttrService: Self.service,
-      kSecAttrAccount: ref,
-      kSecAttrAccessGroup: try effectiveAccessGroup(),
-      kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-      kSecAttrSynchronizable: false,
-      kSecUseDataProtectionKeychain: true,
-      kSecValueData: data,
-    ] as CFDictionary, nil)
-    guard status == errSecSuccess else { throw SubscriptionError.keychainFailure }
+    guard try secretAccess.store(data, ref: ref) == errSecSuccess else { throw SubscriptionError.keychainFailure }
   }
 
   func storeInboundCredentials(username: String, password: String) throws -> String {
@@ -4881,31 +4910,12 @@ final class SubscriptionStore {
   }
 
   private func readSecret(ref: String) throws -> Data {
-    try currentSecret(ref: ref) ?? migrateLegacySecret(ref: ref)
-  }
-
-  /// The secret `ref` of the data protection Keychain, or nil when it has none.
-  private func currentSecret(ref: String) throws -> Data? {
-    var value: CFTypeRef?
-    let status = secretAccess.copy([
-      kSecClass: kSecClassGenericPassword,
-      kSecAttrService: Self.service,
-      kSecAttrAccount: ref,
-      kSecAttrAccessGroup: try effectiveAccessGroup(),
-      kSecUseDataProtectionKeychain: true,
-      kSecReturnData: true,
-      kSecMatchLimit: kSecMatchLimitOne,
-    ] as CFDictionary, &value)
-    if status == errSecItemNotFound { return nil }
-    guard status == errSecSuccess, let data = value as? Data else {
-      throw SubscriptionError.keychainFailure
-    }
-    return data
+    try secretAccess.read(ref: ref) ?? migrateLegacySecret(ref: ref)
   }
 
   /// The secret `ref`, or nil when neither Keychain has it (an item lost or removed); one that cannot be read fails.
   private func storedSecret(ref: String) throws -> Data? {
-    if let data = try currentSecret(ref: ref) { return data }
+    if let data = try secretAccess.read(ref: ref) { return data }
     return try hasSecret(ref: ref, dataProtection: [false]) ? migrateLegacySecret(ref: ref) : nil
   }
 

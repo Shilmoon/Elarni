@@ -2107,6 +2107,14 @@ final class TunnelMethodChannel {
     try Task.checkCancellation()
     try commands.requireReadableIntent()
     let name = try storage.reset { _ = try self.subscriptionStore() }
+    try turnRecoveryOff()
+    await reclaimRoutingFiles()
+    return ["setAside": name != nil, "name": name.map { $0 as Any } ?? NSNull(), "state": "disconnected"]
+  }
+
+  /// For a catalog that starts empty: the servers that recovery could use are gone.
+  @MainActor
+  private func turnRecoveryOff() throws {
     let disabled = AutomationConfiguration()
     let disabledData = try JSONEncoder().encode(disabled)
     invalidateAutomation(configuration: true)
@@ -2116,8 +2124,6 @@ final class TunnelMethodChannel {
     automationPaused = false
     automationStatus = "disabled"
     saveEpisode()
-    await reclaimRoutingFiles()
-    return ["setAside": name != nil, "name": name.map { $0 as Any } ?? NSNull(), "state": "disconnected"]
   }
 
   @MainActor
@@ -2201,6 +2207,7 @@ final class TunnelMethodChannel {
       }
     }
     subscriptions = store
+    if store.startedEmpty, automationDefaults.object(forKey: Self.automationKey) != nil { try turnRecoveryOff() }
     // Other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457), nor those of an
     // install whose saved choice was refused.
     // Without a keychain the install keeps unauthenticated listeners rather than failing to open.
