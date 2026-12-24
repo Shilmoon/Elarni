@@ -10,6 +10,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   November 2026 and dropped about half of our jobs after 15 minutes. The macOS checks queue on the owner's Mac, and the newest server cores run
   on macOS in `supply-chain.yml`, daily and on every `main` commit.
 
+### Fixed
+
+- Mac: the help for the **Standard** kill switch no longer says that the VPN server's own address stays outside the tunnel: since
+  0.8.0 other apps reach it through the tunnel, except with **Enforce tunnel routes**.
+
 ## 0.8.0 - 2026-12-24
 
 ### Changed
