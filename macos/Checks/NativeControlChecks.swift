@@ -5013,7 +5013,7 @@ struct NativeControlChecks {
     var expected = try store.nodeConfig(nodeID: node)
     var outbounds = expected["outbounds"] as! [[String: Any]], mux = outbounds[0]["mux"] as! [String: Any]
     mux["enabled"] = false; outbounds[0]["mux"] = mux; expected["outbounds"] = outbounds
-    let catalogURL = directory.appendingPathComponent("subscriptions-v1.json"), before = try Data(contentsOf: catalogURL)
+    let catalogURL = directory.appendingPathComponent("subscriptions-v1.json"), before = try savedCatalog(catalogURL)
     let kept = keychain.values
     _ = try await messenger.call("turnTrojanMuxOff", arguments: ["nodeId": node])
     guard try store.nodeConfig(nodeID: node) as NSDictionary == expected as NSDictionary else {
