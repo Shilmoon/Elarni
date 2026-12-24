@@ -1,4 +1,5 @@
 """The release gate in release.yml names jobs of checks.yml: a renamed or split job must be renamed there too."""
+import json
 from pathlib import Path
 import re
 import unittest
@@ -23,6 +24,14 @@ class ReleaseGate(unittest.TestCase):
         required = re.findall(r'"([^"]+)"', gate)
         self.assertIn('linux checks', required)
         self.assertEqual(sorted(set(required) - check_job_names()), [])
+
+    def test_no_required_job_needs_a_mac_of_github(self):
+        # GitHub drops about half of them after 15 minutes without a machine: one of those would hold up every release.
+        online = [{'name': 'elarni-mac', 'status': 'online', 'busy': True, 'labels': [{'name': 'self-hosted'}, {'name': 'elarni-mac'}]}]
+        jobs = {entry['job'] for entry in ci_plan.CHECKS}
+        outputs = ci_plan.plan('push', 'refs/heads/main', jobs, online, None, False)
+        self.assertNotIn('macos', json.dumps([entry['runner'] for entry in json.loads(outputs['matrix'])]))
+        self.assertNotIn('macos', outputs['server_cores'])
 
     def test_the_names_template_is_the_one_read_here(self):
         text = (WORKFLOWS / 'checks.yml').read_text()
