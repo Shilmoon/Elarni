@@ -46,10 +46,11 @@ never starts a system VPN. Simulator runs need ad-hoc signing for Keychain acces
 Shared Swift changes also need `scripts/check-tests swift`.
 
 Except on GitHub-hosted runners, Xcode shuts that simulator down and runs the test
-classes on two clones of it, which it boots for the run and deletes afterwards (about
-8 GB of memory together). The two UI test classes take about 9 minutes each, so add a
-new UI test to the shorter one. `scripts/check-ios --unit <simulator-udid>` runs only
-the unit tests, one after another on the simulator itself.
+classes on three clones of it, or two when less than 10 GB of memory is available; it
+boots them for the run and deletes them afterwards (three hold about 9 GB). The six UI
+test classes take about 4 minutes each; keep them even when you add a test.
+`scripts/check-ios --unit <simulator-udid>` runs only the unit tests, one after another
+on the simulator itself.
 
 `scripts/check-ios --build` only compiles the app, its extensions and both test
 targets, without a simulator. `scripts/check-changed` runs it for a change under
