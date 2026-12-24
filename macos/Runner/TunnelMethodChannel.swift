@@ -317,6 +317,13 @@ final class TunnelMethodChannel {
       case "directSources":
         Task { @MainActor in result(await self.directSources()) }
         return
+      case "serverDefault":
+        let id = (call.arguments as? [String: Any])?["id"] as? String
+        Task { @MainActor in
+          guard let id, let store = self.subscriptions else { return result(["direct": false]) }
+          result(["direct": await store.serverRestDirect(nodeID: id)])
+        }
+        return
       default:
         break
       }
@@ -948,6 +955,9 @@ final class TunnelMethodChannel {
                 throw SubscriptionError.notFound
               }
               result(try self.subscriptionStore().rename(id: id, name: arguments["name"] as? String))
+            case "hideSubscriptionMove":
+              guard let id = try Self.arguments(call)["id"] as? String else { throw SubscriptionError.notFound }
+              result(try self.subscriptionStore().hideMove(id: id))
             case "openProviderLink":
               let arguments = try Self.arguments(call)
               guard let id = arguments["id"] as? String, let action = arguments["action"] as? String else { throw SubscriptionError.notFound }
@@ -1181,6 +1191,7 @@ final class TunnelMethodChannel {
               result(["state": state,
                       "connectionIntent": self.commands.intent?.rawValue ?? "unknown",
                       "liveness": liveness.map { $0 as Any } ?? NSNull(),
+                      "serverUse": (state == "connected" ? metrics?["serverUse"] : nil) ?? NSNull(),
                       "usingPreviousConfig": self.policyRepairStatus.usingPreviousConfig,
                       "runningSnapshotDiverged": self.policyRepairStatus.runningSnapshotDiverged,
                       "policyRepairCount": repairSummary?.affectedCount ?? self.policyRepairStatus.affectedCount])

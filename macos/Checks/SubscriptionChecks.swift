@@ -6269,7 +6269,51 @@ struct SubscriptionChecks {
       "the provider's fallback URL did not serve the subscription")
     try expect(!backupGroup.description.contains("fallback=token"), "fallback URL exposed in snapshot")
     print("PASS the provider's fallback URL serves the subscription while its main URL fails")
-    return 18
+    // The provider moves a subscription to another host: the record holds the two hosts and nothing of the address,
+    // stays until the next move, and hides with the user's word, over refreshes and a restart.
+    var moving = repaired
+    let movingID = try moving.register(urlText: fixture.appendingPathComponent("feed").absoluteString + "?moving=token")
+    func moved(_ value: String) async throws -> [String: Any]? {
+      try await mode(value)
+      var result = try await moving.refresh(id: movingID)
+      for _ in 0..<8 {
+        guard let warning = result.warning else { break }
+        result = try await moving.refresh(id: movingID, challenge: warning.challenge)
+      }
+      try expect(result.warning == nil, "\(value) approvals did not converge")
+      return shownMove()
+    }
+    func shownMove() -> [String: Any]? {
+      (moving.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == movingID }?["moved"] as? [String: Any]
+    }
+    func hosts(_ move: [String: Any]?) -> [String?] { [move?["from"] as? String, move?["to"] as? String] }
+    let stayed = try await moved("baseline")
+    try expect(stayed == nil, "a subscription that stayed says it moved")
+    let sameHost = try await moved("migration")
+    try expect(sameHost == nil, "another address on the same host is a move")
+    let firstMove = try await moved("moved_localhost")
+    try expect(hosts(firstMove) == ["127.0.0.1", "localhost"] && firstMove?["hidden"] as? Bool == false && firstMove?["at"] is Double,
+      "the move was not recorded: \(String(describing: firstMove))")
+    try expect(firstMove?.count == 4, "the record holds more than the hosts, the time and whether it is hidden")
+    let afterMove = try await moved("baseline")
+    try expect(NSDictionary(dictionary: afterMove ?? [:]) == NSDictionary(dictionary: firstMove ?? [:]),
+      "a later refresh changed the record")
+    _ = try moving.hideMove(id: movingID)
+    try expect(shownMove()?["hidden"] as? Bool == true, "the notice is not hidden")
+    moving = try open()
+    moving.publishRefresh = { [moving] candidate in
+      _ = try moving.beginPublication(candidate)
+      try moving.finishPublication(candidate)
+    }
+    try expect(hosts(shownMove()) == hosts(firstMove) && shownMove()?["hidden"] as? Bool == true, "a restart lost the hidden record")
+    let hiddenMove = try await moved("baseline")
+    try expect(hiddenMove?["hidden"] as? Bool == true, "a refresh showed a hidden notice again")
+    let secondMove = try await moved("moved_127.0.0.1")
+    try expect(hosts(secondMove) == ["localhost", "127.0.0.1"] && secondMove?["hidden"] as? Bool == false,
+      "a second move is not shown: \(String(describing: secondMove))")
+    try await mode("baseline")
+    print("PASS a provider's move to another host is recorded once, by its hosts, and stays hidden once hidden")
+    return 19
   }
 
   static func sharingEligibilityChecks(directory: URL) async throws -> Int {

@@ -32,6 +32,8 @@ struct TunnelPlan: Codable, Sendable {
   var failover: TunnelFailover? = nil
   /// Policy routing metadata for v2 plans (`schemaVersion == 2`); references Keychain secrets only.
   var policy: TunnelPolicyRouting? = nil
+  /// What of the plan's routing the user chose, for the compile's "serverUse" alone; plans saved before it have none.
+  var choices: TunnelChoices? = nil
 
   /// How long the provider gives this plan's start or switch. A provider's reserve group starts only once its core
   /// has a verdict (libXray's failoverVerdictBudget, 62 s), after the servers' lookups; the app waits as long
@@ -312,6 +314,7 @@ struct TunnelPlan: Codable, Sendable {
       object["secretRef"] = nil
       object["failover"] = nil
       object["assetRevision"] = nil
+      object["choices"] = nil
       if plan.schemaVersion == Self.policySchemaVersion {
         object["policy"] = nil
       }
@@ -354,6 +357,7 @@ struct TunnelPlan: Codable, Sendable {
       }
       policy["groups"] = groups
       object["policy"] = policy
+      object["choices"] = nil
       if var settings = object["settings"] as? [String: Any] {
         settings["monitoringEnabled"] = nil
         object["settings"] = settings
@@ -364,12 +368,13 @@ struct TunnelPlan: Codable, Sendable {
     return left == right
   }
 
-  /// Whether two serialized plans are identical for the provider (ignoring UI-only `monitoringEnabled`).
+  /// Whether two serialized plans are identical for the provider (ignoring UI-only `monitoringEnabled` and `choices`).
   static func sameEffectivePlan(_ a: Data?, _ b: Data) -> Bool {
     guard let a else { return false }
     if a == b { return true }
     func normalized(_ data: Data) -> Data? {
       guard var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+      object["choices"] = nil
       if var settings = object["settings"] as? [String: Any] {
         settings["monitoringEnabled"] = nil
         object["settings"] = settings
@@ -492,6 +497,15 @@ struct TunnelPlan: Codable, Sendable {
           isDirectory.boolValue else { throw TunnelPlanError.invalidRoutingRevision }
     return url.path
   }
+}
+
+/// What of a plan's routing the user chose themselves; the compiler tells by it whether a tunnel that sends
+/// everything Direct is their choice (native/elarni-domain/src/server_use.rs).
+struct TunnelChoices: Codable, Sendable, Equatable {
+  /// Whether they assigned the routing profile the plan runs, and not the provider.
+  let routing: Bool
+  /// Their options in the profile's groups, by group.
+  let groups: [String: String]
 }
 
 /// The servers the running core moves new connections to by itself (libXray's xray/failover.go),
@@ -1057,7 +1071,7 @@ struct TunnelPlanEnvelope: Codable, Sendable {
   private static let allowedTopLevelKeys: Set<String> = [
     "schemaVersion", "secretRef", "socksPort", "mtu", "dnsServers", "controlledRoutes",
     "staticHosts", "outboundFormat", "fallbackAction", "routingRevision", "routingDigest",
-    "assetRevision", "backend", "settings", "failover", "policy",
+    "assetRevision", "backend", "settings", "failover", "policy", "choices",
   ]
   private static let allowedPolicyKeys: Set<String> = [
     "version", "revision", "catalogDigest", "servers", "groups",
@@ -1068,6 +1082,7 @@ struct TunnelPlanEnvelope: Codable, Sendable {
   private static let allowedPolicyGroupKeys: Set<String> = [
     "slot", "strategy", "members", "selected",
   ]
+  private static let allowedChoicesKeys: Set<String> = ["routing", "groups"]
   private static let allowedFailoverKeys: Set<String> = [
     "servers", "targets", "members", "reserve",
   ]
@@ -1133,6 +1148,10 @@ struct TunnelPlanEnvelope: Codable, Sendable {
           try validateClosedObject(member, allowed: allowedFailoverMemberKeys)
         }
       }
+    }
+    if let choicesRaw = root["choices"], !(choicesRaw is NSNull) {
+      guard let choices = choicesRaw as? [String: Any] else { throw TunnelPlanError.invalidBounds }
+      try validateClosedObject(choices, allowed: allowedChoicesKeys)
     }
     if let settingsRaw = root["settings"], !(settingsRaw is NSNull) {
       guard let settings = settingsRaw as? [String: Any] else { throw TunnelPlanError.invalidBounds }

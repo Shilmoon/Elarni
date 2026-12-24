@@ -722,6 +722,13 @@ struct CoreChecks {
       try expect(backupWithMonitoring.adopts(running), "adopts refused plan differing only in monitoringEnabled")
       try expect(TunnelPlan.sameEffectivePlan(try encoder.encode(running), try encoder.encode(sameWithMonitoring)),
                  "sameEffectivePlan treated monitoringEnabled toggle as a plan change")
+      // What the user chose is for the app to say: it restarts no tunnel, nor does a plan saved before it.
+      var chosen = running, backupChosen = backupWithMonitoring
+      chosen.choices = TunnelChoices(routing: true, groups: ["PROXY": "DIRECT"])
+      backupChosen.choices = TunnelChoices(routing: false, groups: [:])
+      try expect(TunnelPlan.sameEffectivePlan(try encoder.encode(running), try encoder.encode(chosen)) &&
+        TunnelPlan.sameTopologyForLiveSelect(try encoder.encode(running), try encoder.encode(chosen)) &&
+        backupChosen.adopts(chosen) && backupChosen.adopts(running), "the user's choices made another tunnel of a plan")
       let realDiff = try plan(["outboundFormat": "xrayProfile", "secretRef": "fixture.a",
         "failover": ["servers": ["fixture.b"], "targets": ["https://probe.invalid/"]]],
         settings: ["muxEnabled": true])
@@ -949,6 +956,17 @@ struct CoreChecks {
           throw Failure(message: "unknown key inside failover was unexpectedly accepted")
         } catch TunnelPlanError.unknownField(let key) {
           try expect(key == "unexpected", "expected unknownField(\"unexpected\"), got \(key)")
+        }
+      }
+      // A v2 plan carries the user's own choices, and nothing else beside them.
+      for (choices, taken) in [(["routing": true, "groups": ["PROXY": "DIRECT"]] as [String: Any], true), (["routing": true, "groups": [:] as [String: String], "secret": "x"], false)] {
+        var object = try JSONSerialization.jsonObject(with: v2Bytes) as! [String: Any]
+        object["choices"] = choices
+        let data = try JSONSerialization.data(withJSONObject: object)
+        for budget in [TunnelPolicyBudget.ios, .desktop] {
+          let envelope = TunnelPlanEnvelope(payload: data, digest: Data(SHA256.hash(data: data)))
+          if taken { try expect(try envelope.validatedPlan(budget: budget).choices == TunnelChoices(routing: true, groups: ["PROXY": "DIRECT"]), "a v2 plan lost the user's choices") }
+          else { try rejects { _ = try envelope.validatedPlan(budget: budget) } }
         }
       }
       // Tampered digest, unknown schema, unknown top-level / nested fields, and inline secrets all reject.

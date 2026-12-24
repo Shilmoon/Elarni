@@ -65,6 +65,8 @@ final class IOSVPNController {
   var unverified: Bool { providerReady && provider["liveness"] as? String == nil }
   /// Small probes pass, but two transfer checks in a row stalled: the server's network cuts transfers off.
   var stalled: Bool { providerReady && provider["liveness"] as? String == "stalled" }
+  /// The configuration that runs sends everything Direct, and the user did not choose that.
+  var serverUnused: Bool { providerReady && !groupExhausted && provider["serverUse"] as? String == "unused" }
   /// The provider holds routes but carries no traffic until it is restarted, or a bridge restart left it down, or a
   /// provider's reserve group has no server that answers.
   var failed: Bool {
@@ -78,7 +80,7 @@ final class IOSVPNController {
     return failover["reserveGroup"] as? Bool == true && failover["exhausted"] as? Bool == true
   }
   /// What the widget and Control Center show (ConnectionWidgetStatus).
-  var widgetState: ConnectionWidgetStatus.State { ConnectionWidgetStatus.state([status], groupExhausted: groupExhausted) }
+  var widgetState: ConnectionWidgetStatus.State { ConnectionWidgetStatus.state([status], groupExhausted: groupExhausted, serverUnused: serverUnused) }
   /// The provider's packet bridge stopped on its own; only a full provider restart recovers it.
   var bridgeLost: Bool { active && CoreRestartBudget.bridgeLost(provider) }
   /// Whether stopping and starting the provider automatically is safe: under failure protection (Include all
@@ -99,6 +101,7 @@ final class IOSVPNController {
     switch status {
     case .connected:
       guard providerReady else { return String(localized: "Checking VPN status") }
+      if serverUnused { return String(localized: "Connected · server not used") }
       if noTraffic { return String(localized: "Connected · no traffic") }
       return stalled ? String(localized: "Connected · transfers cut off") : String(localized: "Connected")
     case .connecting: return String(localized: "Connecting")

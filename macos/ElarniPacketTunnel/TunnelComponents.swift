@@ -508,6 +508,8 @@ struct PreparedXray: Sendable {
   var pathOutcomes: [EndpointPreparationOutcome] = []
   /// Failed optional endpoint `addressPath`s eligible for F3 stable-network retry.
   var retryableOptionalPaths: [String] = []
+  /// `CompiledEndpoint.serverUse` of the configuration `config` was prepared from.
+  var serverUse: String? = nil
 
   var hasRetryableOptionalEndpoints: Bool { !retryableOptionalPaths.isEmpty }
 
@@ -624,7 +626,8 @@ struct PreparedXray: Sendable {
                         perAppTargetUnresolved: perAppTargetUnresolved, checkRoute: checkRoute, resolversOnly: resolversOnly,
                         addressesByTag: byTag, standbyTags: standbyTags,
                         policyManifest: updatedManifest, preparationDigest: updatedPreparationDigest,
-                        readiness: updatedReadiness, pathOutcomes: updatedOutcomes, retryableOptionalPaths: updatedRetryable)
+                        readiness: updatedReadiness, pathOutcomes: updatedOutcomes, retryableOptionalPaths: updatedRetryable,
+                        serverUse: serverUse)
   }
 
   /// Compares full per-member preparation state rather than only the deduplicated exclusion address union.

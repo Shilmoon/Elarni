@@ -233,6 +233,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Fallback-Url", origin + "/backup?fallback=token")
             if version == "migration":
                 self.send_header("New-Url", origin + "/feed?migrated=token")
+            if version in ("moved_localhost", "moved_127.0.0.1"):
+                host = "localhost" if version == "moved_localhost" else "127.0.0.1"
+                self.send_header("New-Url", f"http://{host}:{self.server.server_port}/feed?moved=token")
         self.end_headers()
         try:
             self.wfile.write(body)

@@ -339,6 +339,16 @@
         }
       }
     },
+    "%@: %@ → %@. Set by the provider." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@: %2$@ → %3$@. Так указал провайдер."
+          }
+        }
+      }
+    },
     "%@’s next refresh replaces your edits." : {
       "localizations" : {
         "ru" : {
@@ -2531,6 +2541,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "По правилам конфигурации сервера"
+          }
+        }
+      }
+    },
+    "Connected · server not used" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Подключено · сервер не используется"
           }
         }
       }
@@ -9186,6 +9206,16 @@
         }
       }
     },
+    "Server not used" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер не используется"
+          }
+        }
+      }
+    },
     "SOCKS port" : {
       "localizations" : {
         "ru" : {
@@ -10177,6 +10207,16 @@
         }
       }
     },
+    "Subscription address changed" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Адрес подписки изменён"
+          }
+        }
+      }
+    },
     "Subscription URL" : {
       "localizations" : {
         "ru" : {
@@ -10403,6 +10443,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сеансы TCP"
+          }
+        }
+      }
+    },
+    "The provider moved “%@” from %@ to %@. If you did not expect this, ask the provider." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Провайдер перенёс «%1$@» с %2$@ на %3$@. Если вы этого не ждали, спросите провайдера."
+          }
+        }
+      }
+    },
+    "This server’s configuration sends all traffic directly. Sites see your real address; choose another server." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Конфигурация этого сервера отправляет весь трафик напрямую. Сайты видят ваш настоящий адрес; выберите другой сервер."
           }
         }
       }

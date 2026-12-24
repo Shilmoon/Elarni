@@ -563,6 +563,24 @@ struct HomeView: View {
             AppActionRow("Dismiss", systemImage: "xmark.circle") { model.answerStrictDirect() }
           }
         }
+        ForEach(model.subscriptions) { source in
+          if let moved = source.moved, !moved.hidden {
+            Section {
+              Label {
+                VStack(alignment: .leading, spacing: 3) {
+                  Text("Subscription address changed").font(.headline)
+                  Text("The provider moved “\(source.name)” from \(moved.from) to \(moved.to). If you did not expect this, ask the provider.")
+                    .font(.footnote).foregroundStyle(AppPalette.secondary)
+                }
+              } icon: {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppPalette.warning)
+              }
+              .accessibilityIdentifier("home.subscriptionMoved")
+              AppActionRow("Dismiss", systemImage: "xmark.circle") { model.launch { try model.hideMove(source) } }
+                .accessibilityIdentifier("home.subscriptionMoved.dismiss")
+            }
+          }
+        }
         if model.settings.monitoringEnabled && model.vpn.connected { TrafficSection() }
 #if ELARNI_RECORDING
         if model.settings.recordDiagnostics == true {
@@ -583,23 +601,27 @@ struct HomeView: View {
         }
   }
   private func connectionSection(scroll: ScrollViewProxy) -> some View {
-    Section {
+    let warned = model.vpn.serverUnused || model.vpn.noTraffic || model.vpn.stalled
+    return Section {
         VStack(spacing: 8) {
           // An XDNS session no check has confirmed makes no claim that traffic passes: the glyph stays as while checking.
-          ConnectionArtwork(connected: model.vpn.providerReady && !model.vpn.noTraffic && !model.vpn.stalled && !model.dnsTunnelUnverified,
-                            failed: model.vpn.failed, warning: model.vpn.noTraffic || model.vpn.stalled)
+          ConnectionArtwork(connected: model.vpn.providerReady && !warned && !model.dnsTunnelUnverified,
+                            failed: model.vpn.failed, warning: warned)
           VStack(spacing: 6) {
             Text(model.vpn.stateLabel).font(.headline).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-              .foregroundStyle(model.vpn.noTraffic || model.vpn.stalled ? AppPalette.warning : Color.primary)
-            if model.vpn.noTraffic, let since = model.vpn.noTrafficSince {
+              .foregroundStyle(warned ? AppPalette.warning : Color.primary)
+            if model.vpn.serverUnused {
+              Text("This server’s configuration sends all traffic directly. Sites see your real address; choose another server.")
+                .font(.footnote).foregroundStyle(AppPalette.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            } else if model.vpn.noTraffic, let since = model.vpn.noTrafficSince {
               Text("The server passed no traffic at \(since.formatted(date: .omitted, time: .shortened)). Checking again each minute.")
                 .font(.footnote).foregroundStyle(AppPalette.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }
-            if model.vpn.stalled {
+            if model.vpn.stalled, !model.vpn.serverUnused {
               Text("Connected, but this server’s network cuts transfers off. Pages will not load; choose another server.")
                 .font(.footnote).foregroundStyle(AppPalette.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }
-            if model.dnsTunnelUnverified {
+            if model.dnsTunnelUnverified, !model.vpn.serverUnused {
               Text("Elarni has not confirmed that traffic passes through this server.")
                 .font(.footnote).foregroundStyle(AppPalette.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }

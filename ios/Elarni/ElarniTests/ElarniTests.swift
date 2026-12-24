@@ -1028,6 +1028,68 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(vpn.stateLabel, "Connected")
   }
 
+  // A tunnel whose configuration sends everything Direct says so before anything a check found, in the app and in the
+  // widget; the user's own choice changes nothing on a phone, and a group with no server that answers comes first.
+  func testConnectedTunnelThatUsesNoServerSaysSo() async throws {
+    let vpn = IOSVPNController()
+    let tunnel = FixtureTunnel(plan: Data())
+    tunnel.session.liveness = "noTraffic"
+    tunnel.session.serverUse = "unused"
+    vpn.manager = tunnel
+    try await vpn.refreshProvider()
+    XCTAssertTrue(vpn.serverUnused)
+    XCTAssertEqual(vpn.stateLabel, "Connected · server not used")
+    XCTAssertEqual(vpn.widgetState, .serverUnused)
+    tunnel.session.liveness = "ok"
+    for use in ["chosen", nil] {
+      tunnel.session.serverUse = use
+      try await vpn.refreshProvider()
+      XCTAssertFalse(vpn.serverUnused)
+      XCTAssertEqual(vpn.stateLabel, "Connected")
+      XCTAssertEqual(vpn.widgetState, .connected)
+    }
+    tunnel.session.serverUse = "unused"
+    tunnel.session.failover = ["reserveGroup": true, "exhausted": true]
+    try await vpn.refreshProvider()
+    XCTAssertFalse(vpn.serverUnused)
+    XCTAssertEqual(vpn.widgetState, .connecting)
+  }
+
+  // The Routing page's last step asks where the selected server's own configuration sends the rest.
+  func testServerWhoseConfigurationSendsTheRestDirectIsKnownBeforeConnecting() async throws {
+    let model = IOSAppModel(); await model.start()
+    let direct = #"{"tag":"direct","protocol":"freedom"}"#
+    let server = #"{"tag":"proxy","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}}"#
+    for (outbounds, expected) in [("\(direct),\(server)", true), ("\(server),\(direct)", false)] {
+      let group = try await importLocal(model, #"{"remarks":"Rest","outbounds":[\#(outbounds)]}"#)
+      let answer = await model.serverRestDirect(try XCTUnwrap(group.nodes.first).id)
+      XCTAssertEqual(answer, expected, outbounds)
+      try await model.delete(group)
+    }
+    let missing = await model.serverRestDirect("missing")
+    XCTAssertFalse(missing)
+  }
+
+  // Home says that the provider moved a subscription to another host until the user dismisses it, after a restart too.
+  func testMovedSubscriptionIsSaidUntilDismissed() async throws {
+    let feed = try await serveFeed(); defer { feed.stop() }
+    let model = IOSAppModel(); await model.start()
+    let known = Set(model.subscriptions.map(\.id))
+    try await model.importInput("http://127.0.0.1:\(feed.port)/moving")
+    for _ in 0..<4 { if let warning = model.approval { try await model.refresh(warning.subscriptionID, challenge: warning.challenge) } }
+    model.reload()
+    let source = try XCTUnwrap(model.subscriptions.first { !known.contains($0.id) }), moved = try XCTUnwrap(source.moved)
+    XCTAssertEqual([moved.from, moved.to], ["127.0.0.1", "localhost"])
+    XCTAssertFalse(moved.hidden)
+    XCTAssertLessThan(abs(moved.at.timeIntervalSinceNow), 60)
+    try model.hideMove(source)
+    let reopened = IOSAppModel(); await reopened.start()
+    let kept = try XCTUnwrap(reopened.subscriptions.first { $0.id == source.id }?.moved)
+    XCTAssertTrue(kept.hidden)
+    XCTAssertEqual([kept.from, kept.to], ["127.0.0.1", "localhost"])
+    try await model.delete(source)
+  }
+
   // Small probes pass on a server whose network cuts transfers off; the extension's transfer checks say so.
   func testConnectedServerWhoseNetworkCutsTransfersOffSaysSo() async throws {
     let vpn = IOSVPNController()
@@ -1391,6 +1453,8 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(statuses.map(ConnectionWidgetStatus.state), [.disconnected, .connected, .connecting, .connecting, .disconnected, .disconnected])
     XCTAssertEqual(ConnectionWidgetStatus.presentation(state: .connected, server: "DE Berlin"),
                    .init(status: "Connected", server: "DE Berlin", action: "Disconnect", connects: false))
+    XCTAssertEqual(ConnectionWidgetStatus.presentation(state: .serverUnused, server: "DE Berlin"),
+                   .init(status: "Server not used", server: "DE Berlin", action: "Disconnect", connects: false))
     XCTAssertEqual(ConnectionWidgetStatus.presentation(state: .connecting, server: "DE Berlin"),
                    .init(status: "Connecting…", server: "DE Berlin", action: "Disconnect", connects: false))
     XCTAssertEqual(ConnectionWidgetStatus.presentation(state: .disconnected, server: nil),
@@ -6763,6 +6827,8 @@ final class ElarniTests: XCTestCase {
           headers += "Profile-Title: Northwind\r\n"
         } else if request.contains("/shrink") {
           body = (connections.failing ? "" : "socks://127.0.0.1:1080#Shrink%20First\n") + "socks://127.0.0.1:1081#Shrink%20Second\n"
+        } else if request.contains("/moving") {
+          headers += "New-Url: http://localhost:\(connections.port)/moved\r\n"
         } else if request.contains("/telegram-only") {
           body = connections.failing
             ? "tg://proxy?server=198.51.100.1&port=443&secret=00000000000000000000000000000000\n"
@@ -6854,6 +6920,11 @@ final class ElarniTests: XCTestCase {
     // Heartbeat extends the connected lease without requiring a stop/start transition.
     ConnectionWidgetStatus.heartbeat(state: .connected, in: defaults, nowUptime: 400, bootID: bootA)
     XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 400 + ConnectionWidgetStatus.connectedTTL - 10, bootID: bootA), .connected)
+    // A tunnel that uses no server holds the same lease.
+    ConnectionWidgetStatus.heartbeat(state: .serverUnused, in: defaults, nowUptime: 400, bootID: bootA)
+    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 410, bootID: bootA), .serverUnused)
+    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 400 + ConnectionWidgetStatus.connectedTTL + 1, bootID: bootA), .unknown)
+    ConnectionWidgetStatus.heartbeat(state: .connected, in: defaults, nowUptime: 400, bootID: bootA)
     // Unclean provider exit without stop callback: lease expires to .unknown instead of staying Connected indefinitely.
     XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 400 + ConnectionWidgetStatus.connectedTTL + 1, bootID: bootA), .unknown)
     // Device reboot (different boot session UUID) immediately invalidates a previously published .connected state.
@@ -15812,6 +15883,7 @@ private final class FixtureSession: NETunnelProviderSession {
   var transferPassed = false
   var reply = "switched"
   var liveness: String?
+  var serverUse: String?
   var switches = 0
   var onSwitchCount: ((Int) -> Void)?
   var startAttempts = 0
@@ -15858,6 +15930,7 @@ private final class FixtureSession: NETunnelProviderSession {
     ]
     if transferStalled { response["transferStalled"] = true }
     if transferPassed { response["transferPassed"] = true }
+    response["serverUse"] = serverUse
     if !running.isEmpty { response["configurationDigest"] = running }
     if let failover { response["failover"] = failover }
     if let request = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any], request["operation"] as? String == "adopt" {
