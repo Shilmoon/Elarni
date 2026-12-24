@@ -561,6 +561,7 @@ extension _ProxyCatalog on DesktopProxy {
       primaryTag: primaryTag,
       neutralTag: neutralTag,
       repairSeed: repairSeed,
+      serverUse: compiled.serverUse,
     );
   }
 
@@ -1872,6 +1873,7 @@ extension _ProxyCatalog on DesktopProxy {
           ? catalogMap(reply['policyManifest'])
           : null,
       policySlotMap: _extractPolicySlotMap(catalog, reply),
+      serverUse: reply['serverUse'] as String?,
     );
   }
 
@@ -1908,6 +1910,7 @@ extension _ProxyCatalog on DesktopProxy {
           ? catalogMap(reply['policyManifest'])
           : null,
       policySlotMap: _extractPolicySlotMap(catalog, reply),
+      serverUse: reply['serverUse'] as String?,
     );
   }
 }

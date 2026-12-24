@@ -307,7 +307,7 @@ final class ExtensionIntegrationTests: InstalledVPNTestCase {
       }, accessGroup: { "fixture.mac.shared" }
     )
     let routingDir = root.appendingPathComponent("Routing", isDirectory: true)
-    let store = try SubscriptionStore(directory: root, routing: RoutingStore(directory: routingDir), secretAccess: access)
+    let store = try SubscriptionStore(directory: root, routing: RoutingStore(directory: routingDir, secretAccess: access), secretAccess: access)
     store.publishRefresh = { [weak store] candidate in
       guard let store else { throw SubscriptionError.invalidState }
       _ = try store.beginPublication(candidate)

@@ -64,6 +64,7 @@
 		E53800000000000000000002 /* AppleProtectionPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = E53800000000000000000001 /* AppleProtectionPolicy.swift */; };
 		A10000000000000000000004 /* SubscriptionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000003 /* SubscriptionStore.swift */; };
 		A10000000000000000000006 /* ProfileTitle.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000005 /* ProfileTitle.swift */; };
+		A10000000000000000000057 /* ImportQuestion.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000056 /* ImportQuestion.swift */; };
 		A10000000000000000000009 /* SubscriptionSafety.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000008 /* SubscriptionSafety.swift */; };
 		A10000000000000000000011 /* ConnectionAutomation.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000010 /* ConnectionAutomation.swift */; };
 		A10000000000000000000047 /* DiagnosticsAllowlists.generated.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000046 /* DiagnosticsAllowlists.generated.swift */; };
@@ -170,6 +171,7 @@
 		E53800000000000000000001 /* AppleProtectionPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleProtectionPolicy.swift; sourceTree = "<group>"; };
 		A10000000000000000000003 /* SubscriptionStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubscriptionStore.swift; sourceTree = "<group>"; };
 		A10000000000000000000005 /* ProfileTitle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileTitle.swift; sourceTree = "<group>"; };
+		A10000000000000000000056 /* ImportQuestion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportQuestion.swift; sourceTree = "<group>"; };
 		A10000000000000000000008 /* SubscriptionSafety.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubscriptionSafety.swift; sourceTree = "<group>"; };
 		A10000000000000000000010 /* ConnectionAutomation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionAutomation.swift; sourceTree = "<group>"; };
 		A10000000000000000000046 /* DiagnosticsAllowlists.generated.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsAllowlists.generated.swift; sourceTree = "<group>"; };
@@ -306,6 +308,7 @@
 				A10000000000000000000054 /* LivePolicy.swift */,
 				A10000000000000000000003 /* SubscriptionStore.swift */,
 				A10000000000000000000005 /* ProfileTitle.swift */,
+				A10000000000000000000056 /* ImportQuestion.swift */,
 				A10000000000000000000008 /* SubscriptionSafety.swift */,
 				A10000000000000000000010 /* ConnectionAutomation.swift */,
 				A10000000000000000000046 /* DiagnosticsAllowlists.generated.swift */,
@@ -594,6 +597,7 @@
 				A10000000000000000000055 /* LivePolicy.swift in Sources */,
 				A10000000000000000000004 /* SubscriptionStore.swift in Sources */,
 				A10000000000000000000006 /* ProfileTitle.swift in Sources */,
+				A10000000000000000000057 /* ImportQuestion.swift in Sources */,
 				A10000000000000000000009 /* SubscriptionSafety.swift in Sources */,
 				A10000000000000000000011 /* ConnectionAutomation.swift in Sources */,
 				A10000000000000000000047 /* DiagnosticsAllowlists.generated.swift in Sources */,

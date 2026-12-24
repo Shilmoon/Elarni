@@ -92,7 +92,8 @@ std::wstring TrayState(const std::string& state) {
       {"reasserting", L"восстановление связи"}, {"reconnecting", L"переподключение"},
       {"invalid", L"требуется настройка"}, {"failed", L"ошибка подключения"},
       {"connected, no traffic", L"подключено, нет трафика"},
-      {"connected, transfers cut off", L"подключено, передача обрывается"}};
+      {"connected, transfers cut off", L"подключено, передача обрывается"},
+      {"server not used", L"сервер не используется"}};
   const auto found = russian.find(state);
   return RussianInterface() && found != russian.end() ? std::wstring(found->second) : std::wstring(winrt::to_hstring(state));
 }

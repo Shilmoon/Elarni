@@ -30,13 +30,13 @@ swiftc -swift-version 5 -D DEBUG -D ELARNI_CONTROL_CHECKS -parse-as-library \
   macos/Runner/RoutingStore.swift macos/Runner/PolicyPlan.swift macos/Runner/LivePolicy.swift macos/Runner/SubscriptionFeedFetcher.swift \
   macos/Runner/CatalogImportPanels.swift \
   macos/Runner/CatalogStorage.swift macos/Runner/DarwinNetworkProbe.swift \
-  macos/Runner/ProfileTitle.swift macos/Runner/ProbeProcess.swift \
+  macos/Runner/ProfileTitle.swift macos/Runner/ImportQuestion.swift macos/Runner/ProbeProcess.swift \
   macos/Runner/DiagnosticLog.swift \
   macos/ElarniPacketTunnel/ProviderDebugFaults.swift \
   macos/ElarniPacketTunnel/DomainBridge.swift \
   macos/ElarniPacketTunnel/AssetRevision.swift \
   macos/ElarniPacketTunnel/TunnelPlan.swift macos/ElarniPacketTunnel/TunnelSettingsFactory.swift \
-  macos/Checks/RunningGroupsFake.swift macos/Checks/NativeControlChecks.swift \
+  macos/Checks/RunningGroupsFake.swift macos/Checks/CatalogKeyFixture.swift macos/Checks/NativeControlChecks.swift \
   .build/rust-macos/current/libelarni_domain.a \
   -o .build/checks/native-control
 .build/checks/native-control .build/libxray-macos-arm64/elarni-core

@@ -214,6 +214,11 @@ struct CompileRequest: @unchecked Sendable {
 }
 
 struct SubscriptionSecretAccess {
+#if os(iOS)
+  static let service = "com.elarni.ios.endpoint"
+#else
+  static let service = "com.elarni.mac.endpoint"
+#endif
   var add: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemAdd
   var copy: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemCopyMatching
   var update: (CFDictionary, CFDictionary) -> OSStatus = SecItemUpdate
@@ -230,21 +235,51 @@ struct SubscriptionSecretAccess {
     return group
 #endif
   }
+
+  /// The item `ref` of the data protection Keychain, or nil when it has none.
+  func read(ref: String) throws -> Data? {
+    var value: CFTypeRef?
+    let status = copy([
+      kSecClass: kSecClassGenericPassword,
+      kSecAttrService: Self.service,
+      kSecAttrAccount: ref,
+      kSecAttrAccessGroup: try accessGroup(),
+      kSecUseDataProtectionKeychain: true,
+      kSecReturnData: true,
+      kSecMatchLimit: kSecMatchLimitOne,
+    ] as CFDictionary, &value)
+    if status == errSecItemNotFound { return nil }
+    guard status == errSecSuccess, let data = value as? Data else {
+      throw SubscriptionError.keychainFailure
+    }
+    return data
+  }
+
+  /// Adds an item that stays on this device, readable from its first unlock after a start on.
+  func store(_ data: Data, ref: String) throws -> OSStatus {
+    add([
+      kSecClass: kSecClassGenericPassword,
+      kSecAttrService: Self.service,
+      kSecAttrAccount: ref,
+      kSecAttrAccessGroup: try accessGroup(),
+      kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+      kSecAttrSynchronizable: false,
+      kSecUseDataProtectionKeychain: true,
+      kSecValueData: data,
+    ] as CFDictionary, nil)
+  }
 }
 
 @MainActor
 final class SubscriptionStore {
-#if os(iOS)
-  private static let service = "com.elarni.ios.endpoint"
-#else
-  private static let service = "com.elarni.mac.endpoint"
-#endif
+  private static let service = SubscriptionSecretAccess.service
   private static let maxFeedBytes = 4 * 1024 * 1024
   /// The refusals of shareLinks, which the macOS window recognises to word them in its language.
   static let sharingDisabledMessage = "This provider has disabled sharing."
   static let noShareLinkSuffix = " has no share link. Share it from its own page."
 
   private var catalog: SubscriptionCatalog
+  private var trojanMuxAnswer: (ref: String, found: Bool)?
   // A join or restore must not replace edits saved while the helper was running.
   private var catalogRevision: UInt64 = 0
   // Tracks durable catalog edits that can invalidate an in-flight refresh candidate
@@ -325,6 +360,9 @@ final class SubscriptionStore {
   var compileContext: () -> String = { "" }
   private let challengeVault = SubscriptionApprovalChallengeVault()
   private let secretAccess: SubscriptionSecretAccess
+  private let seal: CatalogSeal
+  /// This start found no catalog that it could open: a first one, also with the backup of another device.
+  let startedEmpty: Bool
   let routing: RoutingStore
 
   init(directory suppliedDirectory: URL? = nil, routing suppliedRouting: RoutingStore? = nil,
@@ -333,6 +371,8 @@ final class SubscriptionStore {
        policyGroupsEnabled: Bool = ApplePolicyCapabilities.releasePolicyGroupsEnabled,
        releaseCheckpoint: ApplePolicyReleaseCheckpoint? = nil) throws {
     self.secretAccess = secretAccess
+    let seal = CatalogSeal(secretAccess)
+    self.seal = seal
     self.restorePerAppTargets = restorePerAppTargets
     let effectiveCheckpoint: ApplePolicyReleaseCheckpoint
     if let releaseCheckpoint {
@@ -374,7 +414,7 @@ final class SubscriptionStore {
       )
     }
     routing = try suppliedRouting ?? RoutingStore(
-      directory: suppliedDirectory?.appendingPathComponent("routing", isDirectory: true)
+      directory: suppliedDirectory?.appendingPathComponent("routing", isDirectory: true), secretAccess: secretAccess
     )
     let directory = try suppliedDirectory ?? FileManager.default.url(
       for: .applicationSupportDirectory,
@@ -385,20 +425,25 @@ final class SubscriptionStore {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     catalogURL = directory.appendingPathComponent("subscriptions-v1.json")
     transactionURL = directory.appendingPathComponent("refresh-transaction-v1.json")
-    let recovery = try FileManager.default.fileExists(atPath: transactionURL.path)
-      ? JSONDecoder().decode(RefreshTransaction.self, from: Data(contentsOf: transactionURL)) : nil
+    let savedCatalog = try seal.open(catalogURL, journal: transactionURL), savedJournal = try seal.open(transactionURL)
+    startedEmpty = savedCatalog == nil && savedJournal == nil
+    let recovery = try savedJournal.map { try JSONDecoder().decode(RefreshTransaction.self, from: $0.data) }
     let onDiskCatalog: SubscriptionCatalog?
-    if FileManager.default.fileExists(atPath: catalogURL.path) {
-      let decoded = try JSONDecoder().decode(SubscriptionCatalog.self, from: Data(contentsOf: catalogURL))
+    if let savedCatalog {
+      let decoded = try JSONDecoder().decode(SubscriptionCatalog.self, from: savedCatalog.data)
       if decoded.schemaVersion > 1 { throw SubscriptionError.unsupportedSchemaVersion(decoded.schemaVersion) }
       onDiskCatalog = decoded
     } else {
       onDiskCatalog = nil
     }
-    var pendingRollback: RefreshTransaction? = nil
     if let recovery {
       if recovery.schemaVersion > 2 { throw SubscriptionError.unsupportedSchemaVersion(recovery.schemaVersion) }
       guard recovery.schemaVersion == 1 || recovery.schemaVersion == 2 else { throw SubscriptionError.invalidCatalog }
+    }
+    seal.migrate(catalogURL, savedCatalog)
+    seal.migrate(transactionURL, savedJournal)
+    var pendingRollback: RefreshTransaction? = nil
+    if let recovery {
       let onDiskSubRev = onDiskCatalog?.catalogRevision ?? 0
       let onDiskRoutingRev = routing.onDiskRevision() ?? 0
       let highestCommittedRev = max(onDiskSubRev, onDiskRoutingRev)
@@ -411,7 +456,7 @@ final class SubscriptionStore {
         guard recovery.phase == "acknowledged", onDiskCatalog != nil,
               let expSub = recovery.committedSubscriptionsDigest,
               let expRouting = recovery.committedRoutingDigest else { return false }
-        return Self.fileDigest(currentCatalogURL) == expSub && currentRoutingDigest == expRouting
+        return seal.digest(of: currentCatalogURL) == expSub && currentRoutingDigest == expRouting
       }()
       if isStaleJournal {
         var current = onDiskCatalog ?? SubscriptionCatalog(schemaVersion: 1, subscriptions: [], selectedNodeID: nil)
@@ -427,7 +472,7 @@ final class SubscriptionStore {
           needsWrite = true
         }
         if needsWrite {
-          try JSONEncoder().encode(current).write(to: catalogURL, options: [.atomic])
+          try seal.write(JSONEncoder().encode(current), to: catalogURL)
         }
         catalog = current
         try FileManager.default.removeItem(at: transactionURL)
@@ -457,7 +502,7 @@ final class SubscriptionStore {
     if coordinatedRevision > 0 {
       if (catalog.catalogRevision ?? 0) < coordinatedRevision {
         catalog.catalogRevision = coordinatedRevision
-        try JSONEncoder().encode(catalog).write(to: catalogURL, options: [.atomic])
+        try seal.write(JSONEncoder().encode(catalog), to: catalogURL)
       }
       if (routing.onDiskRevision() ?? 0) < coordinatedRevision {
         try routing.persistCoordinatedRevision(coordinatedRevision, recordRoutingMutation: false)
@@ -598,6 +643,27 @@ final class SubscriptionStore {
 
   private func joinIndex() -> Int? {
     catalog.subscriptions.firstIndex(where: { $0.isLocal == true && $0.metadata?.hideURL != true })
+  }
+
+  /// The question before `text`, which a link or a file brings, adds anything: what it adds and from which address.
+  /// Nothing is downloaded or stored here, and a text that adds nothing fails as its import would.
+  func importQuestion(_ text: String) async throws -> ImportQuestion {
+    _ = try normalizeClientInput(text)
+    var payload: [String: Any] = ["text": text]
+    var reply = try RoutingDomainDecoder.request("importQuestion", payload: payload)
+    if reply["kind"] as? String == "link" {
+      // The core reads the servers of a text that is no subscription or routing profile.
+      let envelope = try await coreReplies([importRequest(Data(text.utf8))])[0]
+      guard let envelope, envelope["success"] as? Bool == true, let imported = envelope["data"] as? [String: Any] else {
+        _ = try Self.unwrapCapabilityRefusal { try importedFeed(envelope) }
+        throw SubscriptionError.invalidFeed
+      }
+      payload["profiles"] = imported["profiles"]
+      payload["directives"] = imported["directives"]
+      reply = try RoutingDomainDecoder.request("importQuestion", payload: payload)
+    }
+    guard let question = ImportQuestion(reply) else { throw SubscriptionError.invalidFeed }
+    return question
   }
 
   func registerProfiles(_ content: String) async throws -> String {
@@ -894,6 +960,12 @@ final class SubscriptionStore {
           providerHideURL: metadata.hideURL == true, previousHideURL: old.metadata?.hideURL == true,
           previousFormatLinks: stored.urls, feedFormatLinks: fetched.formatLinks, migratedURL: imported.newSourceURL))
       replacement.record.preferredFormat = imported.newSourceURL == nil ? requestedFormat : "source"
+      if let migrated = imported.newSourceURL, let left = try? validatedURL(stored.urls["refresh"] ?? sourceText),
+         let moved = try? RoutingDomainDecoder.request("subscriptionMove", payload: [
+           "from": left.absoluteString, "to": migrated,
+         ])["moved"] as? [String: String], let from = moved["from"], let to = moved["to"] {
+        replacement.record.moved = SubscriptionMove(from: from, to: to, at: now())
+      }
       replacement.record.isLocal = old.isLocal
       newRefs = replacement.newSecretRefs
       let succeededAt = now()
@@ -1129,11 +1201,6 @@ final class SubscriptionStore {
     Self.catalogLiveSecretRefs(catalog).union(activeSnapshotSecretRefs())
   }
 
-  private static func fileDigest(_ url: URL) -> String? {
-    guard let data = try? Data(contentsOf: url) else { return nil }
-    return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-  }
-
   func beginPublication(_ candidate: RefreshCandidate) throws -> Bool {
     guard transaction == nil, !runtimeReconciliationRequired else { throw SubscriptionError.invalidState }
     let index = try requireRefresh(candidate.record.id, candidate.generation)
@@ -1157,6 +1224,8 @@ final class SubscriptionStore {
     let removed = previous != nil && !candidate.record.nodes.contains { $0.id == catalog.selectedNodeID }
     var record = candidate.record
     record.manualName = oldRecord.manualName
+    // The last move stays until the next one, hidden or not.
+    if record.moved == nil { record.moved = oldRecord.moved }
     // A restriction learned while this candidate waited (an account page) stays (D-9b).
     if oldRecord.metadata?.hideURL == true {
       if record.metadata == nil { record.metadata = ProviderMetadata() }
@@ -1183,7 +1252,7 @@ final class SubscriptionStore {
       phase: "prepared",
       touchesApprovalChain: true
     )
-    try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+    try seal.write(JSONEncoder().encode(marker), to: transactionURL)
     transaction = marker
     do {
       candidate.merge?.removedAtPublication = removed
@@ -1230,9 +1299,9 @@ final class SubscriptionStore {
     _ = try requireRefresh(candidate.record.id, candidate.generation)
     guard var marker = transaction else { throw SubscriptionError.invalidState }
     marker.phase = "acknowledged"
-    marker.committedSubscriptionsDigest = Self.fileDigest(catalogURL)
+    marker.committedSubscriptionsDigest = seal.digest(of: catalogURL)
     marker.committedRoutingDigest = routing.catalogFileDigest()
-    try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+    try seal.write(JSONEncoder().encode(marker), to: transactionURL)
     transaction = marker
     try onTransactionPhase?("afterAcknowledge")
     try FileManager.default.removeItem(at: transactionURL)
@@ -1274,7 +1343,7 @@ final class SubscriptionStore {
           restored.detachedRetiredSecretRefs = Array(Set((restored.detachedRetiredSecretRefs ?? []) + marker.candidateSecretRefs)).sorted()
         }
       }
-      try JSONEncoder().encode(restored).write(to: catalogURL, options: [.atomic])
+      try seal.write(JSONEncoder().encode(restored), to: catalogURL)
       catalog = restored
       if marker.selection == true {
         let baseRevision = marker.baseRevision ?? max(restored.catalogRevision ?? 0, routing.persistedRoutingRevision)
@@ -1368,6 +1437,15 @@ final class SubscriptionStore {
     return snapshot()
   }
 
+  /// Hides Home's notice of the subscription's move to another host; the record stays.
+  func hideMove(id: String) throws -> [String: Any] {
+    guard let index = catalog.subscriptions.firstIndex(where: { $0.id == id }) else { throw SubscriptionError.notFound }
+    let previous = catalog
+    catalog.subscriptions[index].moved?.hidden = true
+    do { try saveCatalog(affectsRefreshMerge: false) } catch { catalog = previous; throw error }
+    return snapshot()
+  }
+
   func delete(id: String, perAppTargets: [String: String] = [:],
               expectedRevision: UInt64? = nil, approvedImpact: Bool = false,
               policyResolution: [String: Any]? = nil,
@@ -1424,7 +1502,7 @@ final class SubscriptionStore {
       phase: "prepared",
       touchesApprovalChain: false
     )
-    try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+    try seal.write(JSONEncoder().encode(marker), to: transactionURL)
     transaction = marker
     challengeVault.invalidate(subscriptionID: id)
     var synced = false
@@ -1499,6 +1577,22 @@ final class SubscriptionStore {
     return node.ipPreference
   }
 
+  /// What of the server's routing the user chose, for its plan (TunnelChoices): its groups' options, and the routing
+  /// profile of its subscription when it is their own, which counts only while that profile runs.
+  func choices(nodeID: String) throws -> (routing: Bool, groups: [String: String]) {
+    let subscription = try subscriptionID(nodeID: nodeID)
+    let node = catalog.subscriptions.lazy.flatMap(\.nodes).first { $0.id == nodeID }
+    return (try routing.isOwn(subscriptionID: subscription) && routing.runtimeRevision(subscriptionID: subscription) != nil,
+            node?.groupOverrides ?? [:])
+  }
+
+  /// Whether the server, a full Xray configuration, sends Direct what none of its rules takes; false when that cannot
+  /// be told.
+  func serverRestDirect(nodeID: String) async -> Bool {
+    guard let config = try? outbound(nodeID: nodeID), config["outbounds"] != nil else { return false }
+    return (try? await RoutingDomainDecoder.explain("serverDefault", payload: ["profile": config]))?["direct"] as? Bool == true
+  }
+
   /// Whether the server's own outbound reaches it through XDNS resolvers (its stored `xdns`), with no Keychain read.
   func xdns(nodeID: String) -> Bool {
     catalog.subscriptions.lazy.flatMap(\.nodes).first(where: { $0.id == nodeID })?.xdns == true
@@ -1565,7 +1659,7 @@ final class SubscriptionStore {
       catalogReplacement: true, selection: true,
       baseRevision: coordinatedRevision, targetRevision: targetRevision,
       phase: "prepared", touchesApprovalChain: false)
-    try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+    try seal.write(JSONEncoder().encode(marker), to: transactionURL)
     transaction = marker
   }
 
@@ -1612,7 +1706,7 @@ final class SubscriptionStore {
       catalogReplacement: true, selection: false,
       baseRevision: coordinatedRevision, targetRevision: targetRevision,
       phase: "prepared", touchesApprovalChain: false)
-    try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+    try seal.write(JSONEncoder().encode(marker), to: transactionURL)
     transaction = marker
   }
 
@@ -1652,9 +1746,9 @@ final class SubscriptionStore {
       throw error
     }
     marker.phase = "acknowledged"
-    marker.committedSubscriptionsDigest = Self.fileDigest(catalogURL)
+    marker.committedSubscriptionsDigest = seal.digest(of: catalogURL)
     marker.committedRoutingDigest = routing.catalogFileDigest()
-    try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+    try seal.write(JSONEncoder().encode(marker), to: transactionURL)
     transaction = marker
     try FileManager.default.removeItem(at: transactionURL)
     transaction = nil
@@ -1722,7 +1816,7 @@ final class SubscriptionStore {
       phase: "prepared",
       touchesApprovalChain: false
     )
-    try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+    try seal.write(JSONEncoder().encode(marker), to: transactionURL)
     transaction = marker
     var synced = false
     do {
@@ -2429,10 +2523,43 @@ final class SubscriptionStore {
 
   /// A server's stored Xray JSON, refused where sharing it would be; only an Xray profile has one to show.
   func nodeConfig(nodeID: String) throws -> [String: Any] {
+    try checkNodeConfigEligibility(nodeID: nodeID)
+    return try outbound(nodeID: nodeID)
+  }
+
+  private func checkNodeConfigEligibility(nodeID: String) throws {
     guard let record = catalog.subscriptions.first(where: { $0.nodes.contains(where: { $0.id == nodeID }) }),
           let node = record.nodes.first(where: { $0.id == nodeID }) else { throw SubscriptionError.notFound }
     try checkNodeConfigEligibility(record: record, node: node)
-    return try outbound(nodeID: nodeID)
+  }
+
+  /// Server `nodeID` when it is Trojan with Mux on. Asked with each state while nothing passes, so the last answer is
+  /// kept with the secret it was read from, which an edit or a refresh replaces.
+  func trojanMux(nodeID: String) -> TrojanMuxServer? {
+    guard let ref = try? outboundRef(nodeID: nodeID) else { return nil }
+    if trojanMuxAnswer?.ref != ref {
+      guard let config = try? outbound(nodeID: nodeID) else { return nil }
+      trojanMuxAnswer = (ref, trojanMuxOutbound(config) != nil)
+    }
+    guard trojanMuxAnswer?.found == true else { return nil }
+    do { try checkNodeConfigEligibility(nodeID: nodeID) }
+    catch NodeConfigRefusal.sharingDisabled { return TrojanMuxServer(nodeID: nodeID, hidden: true) }
+    // The change itself says to refresh the subscription first.
+    catch NodeConfigRefusal.refreshRequired {}
+    catch { return nil }
+    return TrojanMuxServer(nodeID: nodeID, hidden: false)
+  }
+
+  /// Turns Mux off where `trojanMux` found it on, as an edit of the configuration that changes nothing else.
+  func turnTrojanMuxOff(nodeID: String) async throws -> [String: Any] {
+    var config = try nodeConfig(nodeID: nodeID)
+    guard let index = trojanMuxOutbound(config), var outbounds = config["outbounds"] as? [[String: Any]],
+          var mux = outbounds[index]["mux"] as? [String: Any] else { return snapshot() }
+    mux["enabled"] = false
+    outbounds[index]["mux"] = mux
+    config["outbounds"] = outbounds
+    return try await replaceNodeConfig(nodeID: nodeID,
+      content: String(decoding: try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys]), as: UTF8.self))
   }
 
   /// A selected server on its way to a share link: its Telegram link or Xray JSON for the core to check or
@@ -2935,7 +3062,7 @@ final class SubscriptionStore {
         routing: try routing.checkpoint(), subscriptionID: "", approvedChain: [], candidateSecretRefs: refs,
         catalogReplacement: true, baseRevision: coordinatedRevision, targetRevision: targetRevision,
         phase: "prepared", touchesApprovalChain: false)
-      try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+      try seal.write(JSONEncoder().encode(marker), to: transactionURL)
       transaction = marker
       try routing.restore(stagedRouting)
       try onTransactionPhase?("afterRoutingWrite")
@@ -3128,7 +3255,7 @@ final class SubscriptionStore {
         routing: try routing.checkpoint(), subscriptionID: "", approvedChain: [], candidateSecretRefs: refs,
         catalogReplacement: true, baseRevision: coordinatedRevision, targetRevision: targetRevision,
         phase: "prepared", touchesApprovalChain: false)
-      try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+      try seal.write(JSONEncoder().encode(marker), to: transactionURL)
       transaction = marker
       try routing.restore(stagedRouting)
       try onTransactionPhase?("afterRoutingWrite")
@@ -4079,6 +4206,7 @@ final class SubscriptionStore {
       "fetchOptions": record.fetchOptions ?? [:],
       "hiddenNodes": (record.hiddenNodes ?? []).map { ["id": $0.id, "name": $0.displayName] },
       "notices": record.notices ?? [],
+      "moved": record.moved?.channelMap ?? NSNull(),
       "nodes": record.nodes.map { node in
         let revision = scope.flatMap { try? nodeRevision(node, scope: $0) }
         let eligibility = lostSecrets.contains(node.outboundRef) ? "ineligible" : knownFacts(node)?.eligibility
@@ -4425,7 +4553,7 @@ final class SubscriptionStore {
       phase: "prepared",
       touchesApprovalChain: false
     )
-    try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+    try seal.write(JSONEncoder().encode(marker), to: transactionURL)
     transaction = marker
     do {
       try routing.restore(nextRouting)
@@ -4434,9 +4562,9 @@ final class SubscriptionStore {
       try saveCatalog(coordinatedTarget: targetRevision)
       try onTransactionPhase?("afterCatalogWrite")
       marker.phase = "acknowledged"
-      marker.committedSubscriptionsDigest = Self.fileDigest(catalogURL)
+      marker.committedSubscriptionsDigest = seal.digest(of: catalogURL)
       marker.committedRoutingDigest = routing.catalogFileDigest()
-      try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+      try seal.write(JSONEncoder().encode(marker), to: transactionURL)
       transaction = marker
       try onTransactionPhase?("afterAcknowledge")
       try FileManager.default.removeItem(at: transactionURL)
@@ -4793,7 +4921,7 @@ final class SubscriptionStore {
     }
     do {
       let data = try JSONEncoder().encode(catalog)
-      try data.write(to: catalogURL, options: [.atomic])
+      try seal.write(data, to: catalogURL)
     } catch {
       coordinatedRevision = previousCoordinated
       catalog.catalogRevision = previousCatalogRevision
@@ -4808,17 +4936,7 @@ final class SubscriptionStore {
     guard !data.isEmpty, data.count <= Self.maxFeedBytes else {
       throw SubscriptionError.keychainFailure
     }
-    let status = secretAccess.add([
-      kSecClass: kSecClassGenericPassword,
-      kSecAttrService: Self.service,
-      kSecAttrAccount: ref,
-      kSecAttrAccessGroup: try effectiveAccessGroup(),
-      kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-      kSecAttrSynchronizable: false,
-      kSecUseDataProtectionKeychain: true,
-      kSecValueData: data,
-    ] as CFDictionary, nil)
-    guard status == errSecSuccess else { throw SubscriptionError.keychainFailure }
+    guard try secretAccess.store(data, ref: ref) == errSecSuccess else { throw SubscriptionError.keychainFailure }
   }
 
   func storeInboundCredentials(username: String, password: String) throws -> String {
@@ -4881,31 +4999,12 @@ final class SubscriptionStore {
   }
 
   private func readSecret(ref: String) throws -> Data {
-    try currentSecret(ref: ref) ?? migrateLegacySecret(ref: ref)
-  }
-
-  /// The secret `ref` of the data protection Keychain, or nil when it has none.
-  private func currentSecret(ref: String) throws -> Data? {
-    var value: CFTypeRef?
-    let status = secretAccess.copy([
-      kSecClass: kSecClassGenericPassword,
-      kSecAttrService: Self.service,
-      kSecAttrAccount: ref,
-      kSecAttrAccessGroup: try effectiveAccessGroup(),
-      kSecUseDataProtectionKeychain: true,
-      kSecReturnData: true,
-      kSecMatchLimit: kSecMatchLimitOne,
-    ] as CFDictionary, &value)
-    if status == errSecItemNotFound { return nil }
-    guard status == errSecSuccess, let data = value as? Data else {
-      throw SubscriptionError.keychainFailure
-    }
-    return data
+    try secretAccess.read(ref: ref) ?? migrateLegacySecret(ref: ref)
   }
 
   /// The secret `ref`, or nil when neither Keychain has it (an item lost or removed); one that cannot be read fails.
   private func storedSecret(ref: String) throws -> Data? {
-    if let data = try currentSecret(ref: ref) { return data }
+    if let data = try secretAccess.read(ref: ref) { return data }
     return try hasSecret(ref: ref, dataProtection: [false]) ? migrateLegacySecret(ref: ref) : nil
   }
 
@@ -5155,6 +5254,19 @@ private struct SubscriptionRecord: Codable {
   var notices: [String]? = nil
   /// The provider's reserve policy (docs/PROVIDERS.md) by server ID; each refresh replaces it.
   var reserve: ProviderReserve? = nil
+  /// The last time the provider moved the subscription to another host.
+  var moved: SubscriptionMove? = nil
+}
+
+/// A provider's move of a subscription's address: the two hosts alone, as the address carries the user's token.
+private struct SubscriptionMove: Codable {
+  let from: String
+  let to: String
+  let at: Date
+  /// Whether the user hid Home's notice of it.
+  var hidden = false
+
+  var channelMap: [String: Any] { ["from": from, "to": to, "at": at.timeIntervalSince1970, "hidden": hidden] }
 }
 
 /// A provider's reserve policy: its ordinary servers, the first being its automatic entry, and its metered reserve ones.
@@ -5303,6 +5415,12 @@ enum SubscriptionError: Error, Equatable {
   var hwidStatus: String? {
     switch self { case .hwidRequired: "device_required"; case .hwidLimit: "device_limit"; default: nil }
   }
+}
+
+/// The server in use when it is Trojan with Mux on; `hidden` when its provider keeps the app from changing it.
+struct TrojanMuxServer: Equatable {
+  let nodeID: String
+  let hidden: Bool
 }
 
 /// Why a server's config cannot be shown or replaced, in the codes the Windows and Linux backends give.

@@ -270,7 +270,7 @@ internal suspend fun handleDeferredWidgetToggle(
 internal fun resolveControlAction(action: String, connection: String): String =
     if (action != ACTION_TOGGLE) action else if (connection in active) ACTION_DISCONNECT else ACTION_CONNECT
 fun statusLabel(connection: String, liveness: String?) = when (connection) {
-    "connected" -> when (liveness) { "noTraffic" -> tr(R.string.no_traffic); "stalled" -> tr(R.string.transfers_cut_off); else -> tr(R.string.connected) }
+    "connected" -> when (liveness) { "serverUnused" -> tr(R.string.server_not_used); "noTraffic" -> tr(R.string.no_traffic); "stalled" -> tr(R.string.transfers_cut_off); else -> tr(R.string.connected) }
     "connecting" -> tr(R.string.connecting_2); "paused" -> tr(R.string.paused)
     "disconnecting" -> tr(R.string.disconnecting_2); "failed" -> tr(R.string.failed); else -> tr(R.string.disconnected)
 }
@@ -514,6 +514,8 @@ object Widgets {
         val server = state.currentServerName
         val running = state.controlConnection in active
         setTextViewText(R.id.widget_status, if (server == null && !running) tr(R.string.choose_a_server_in_elarni) else statusLabel(state.connection, state.trafficState))
+        // Cut to one line, "Server not used" loses what it says.
+        setInt(R.id.widget_status, "setMaxLines", if (state.trafficState == "serverUnused") 2 else 1)
         setTextViewText(R.id.widget_server, server.orEmpty())
         setViewVisibility(R.id.widget_server, if (server == null) View.GONE else View.VISIBLE)
         val shown = speed.takeIf { state.connection == "connected" }

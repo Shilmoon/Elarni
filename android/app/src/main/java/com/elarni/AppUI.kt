@@ -59,6 +59,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.contentDescription
@@ -93,6 +94,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 
 // Icons take their container's content color, so they match their neighbours and dim with a disabled button.
@@ -442,6 +444,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable fun ElarniUI(activity: MainActivity) {
     val state by activity.repository.state.collectAsStateWithLifecycle()
+    val waits by remember { activity.repository.state.let { all -> waitStrip(all.map { it.waiting }, all.map { it.working }) } }.collectAsState(WaitStrip.NONE)
     val catalog = remember(state.catalog) { Catalog(state.catalog, snapshot = true) }
     var page by rememberSaveable { mutableStateOf("home") }
     var detail by rememberSaveable { mutableStateOf("") }
@@ -731,7 +734,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                                     }
                                 }
                                 else -> CompositionLocalProvider(LocalReselect provides reselect) { when (page) {
-                                    "home" -> HomeScreen(catalog, state, splitHome, activity, ::navigate)
+                                    "home" -> HomeScreen(catalog, state, splitHome, activity, ::navigate, openSettings = { tab("settings") })
                                     "sources" -> SourcesScreen(catalog, state.busy, state.refreshing, state.dnsTunnels, activity, ::navigate)
                                     "routing" -> RoutingScreen(
                                         catalog,
@@ -753,11 +756,15 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                             } }
                             }
                             // A subscription update shows on the update line at the top of a page that has one; the strip is for
-                            // every other operation, on its own background so the page under it does not show through.
+                            // every other operation, on its own background so the page under it does not show through. A change
+                            // that waits for the app's own work has nothing to cancel, so the strip only says that it waits.
                             val updateLine = detail.isEmpty() && catalog.sources.any { it.has("url") } && (page == "sources" || page == "home" && catalog.nodes.isNotEmpty())
-                            if (state.busy && !(state.refreshing && updateLine)) Surface(Modifier.align(Alignment.BottomCenter).fillMaxWidth().testTag("busy-strip"), color = MaterialTheme.colorScheme.surfaceContainer) {
-                                Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    LinearProgressIndicator(Modifier.weight(1f)); TextButton({ activity.repository.cancelUpdate() }) { Text(tr(R.string.cancel)) }
+                            val runs = state.busy && !(state.refreshing && updateLine)
+                            if (runs || waits != WaitStrip.NONE) Surface(Modifier.align(Alignment.BottomCenter).fillMaxWidth().testTag("busy-strip"), color = MaterialTheme.colorScheme.surfaceContainer) {
+                                if (!runs && waits == WaitStrip.WORDS) WaitingLine()
+                                else Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    LinearProgressIndicator(Modifier.weight(1f))
+                                    if (runs) TextButton({ activity.repository.cancelUpdate() }) { Text(tr(R.string.cancel)) }
                                 }
                             }
                         }
@@ -771,8 +778,11 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
             dismissButton = { TextButton({ confirmation = null }) { Text(tr(R.string.cancel)) } }) }
         SubscriptionURLDialog(activity)
         NewServerDialog(activity)
-        activity.interaction.linkImport?.let { link -> AlertDialog(onDismissRequest = { activity.interaction.linkImport = null }, title = { Text(tr(R.string.import_this_link)) }, text = { Text(tr(R.string.a_link_wants_to_add_profiles)) },
-            confirmButton = { TextButton({ activity.interaction.linkImport = null; activity.interaction.incoming = link }) { Text(tr(R.string.import_action)) } }, dismissButton = { TextButton({ activity.interaction.linkImport = null }) { Text(tr(R.string.cancel)) } }) }
+        activity.interaction.linkImport?.let { (link, question) ->
+            ImportQuestionDialog(question, cancel = { activity.interaction.linkImport = null }) {
+                activity.interaction.linkImport = null; activity.interaction.incoming = link
+            }
+        }
         if (activity.interaction.linkConnect) AlertDialog(onDismissRequest = { activity.interaction.linkConnect = false }, title = { Text(tr(R.string.connect_elarni)) }, text = { Text(tr(R.string.a_link_asks_elarni_to_connect)) },
             confirmButton = { TextButton({ activity.interaction.linkConnect = false; activity.connect() }) { Text(tr(R.string.connect)) } }, dismissButton = { TextButton({ activity.interaction.linkConnect = false }) { Text(tr(R.string.cancel)) } })
         if (activity.interaction.linkStop) AlertDialog(onDismissRequest = { activity.interaction.linkStop = false }, title = { Text(tr(R.string.disconnect_elarni)) }, text = { Text(tr(R.string.a_link_asks_elarni_to_disconnect)) },
@@ -789,8 +799,54 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
     }
 }
 
+/** The strip of a change that waits for its turn. A screen reader hears its words, and not that the line has no end. */
+@Composable internal fun WaitingLine() = Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Text(tr(R.string.waiting), Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    LinearProgressIndicator(Modifier.fillMaxWidth().clearAndSetSemantics { })
+}
+
+/** Asks before a link adds something: what, and from which address, each address whole on lines of its own. */
+@Composable private fun ImportQuestionDialog(question: ImportQuestion, cancel: () -> Unit, add: () -> Unit) {
+    val servers = question as? ImportQuestion.Servers
+    val addresses = when (question) {
+        is ImportQuestion.Subscription -> listOf(question.address)
+        is ImportQuestion.Servers -> question.addresses
+        is ImportQuestion.Routing -> listOfNotNull(question.name?.let { ImportAddress(it, null, null) })
+        ImportQuestion.RoutingOff -> emptyList()
+    }
+    val beside = listOfNotNull(servers?.detail, servers?.more?.takeIf { it > 0 }?.let { trPlural(R.plurals.overlap_more, it) },
+        servers?.routing?.let { listOfNotNull(tr(R.string.routing_profile), it.name).joinToString(" · ") })
+    // Without a routing profile's name nothing is below the title.
+    AlertDialog(onDismissRequest = cancel, title = { Text(when (question) {
+        is ImportQuestion.Subscription -> tr(R.string.add_this_subscription)
+        is ImportQuestion.Servers -> if (question.count == 1) tr(R.string.add_this_server) else trPlural(R.plurals.add_servers_question, question.count)
+        is ImportQuestion.Routing -> tr(R.string.import_this_routing_profile)
+        ImportQuestion.RoutingOff -> tr(R.string.turn_off_the_routing_profile)
+    }) }, text = if (addresses.isEmpty()) null else ({ Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            addresses.forEach { address ->
+                Text(address.text, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                address.network?.let { Text(it) }
+            }
+            beside.forEach { Text(it) }
+        }
+        addresses.firstNotNullOfOrNull { it.looksLike }?.let { name ->
+            val ink = Palette.warning.current
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Palette.warningBackground.current).padding(horizontal = 16.dp, vertical = 12.dp)) {
+                Text(tr(R.string.lookalike_address), style = MaterialTheme.typography.titleSmall, color = ink)
+                Text(tr(R.string.looks_like_address, name), style = MaterialTheme.typography.bodyMedium, color = ink)
+            }
+        }
+    } }), confirmButton = { TextButton(add) { Text(tr(when (question) {
+        is ImportQuestion.Routing -> R.string.import_action
+        ImportQuestion.RoutingOff -> R.string.turn_off_action
+        else -> R.string.add_action
+    })) } },
+        dismissButton = { TextButton(cancel) { Text(tr(R.string.cancel)) } })
+}
+
 // Compact, so the server list starts on the first screen; Troubleshooting and recovery live in Settings.
-@Composable private fun ConnectionPanel(catalog: Catalog, state: AppState, activity: MainActivity, scrollServers: () -> Unit, navigate: (String, String) -> Unit = { _, _ -> }, freshness: @Composable () -> Unit = {}) {
+@Composable private fun ConnectionPanel(catalog: Catalog, state: AppState, activity: MainActivity, scrollServers: () -> Unit, navigate: (String, String) -> Unit = { _, _ -> }, openSettings: () -> Unit = {}, freshness: @Composable () -> Unit = {}) {
     val active = state.controlConnection in listOf("connected", "connecting", "paused", "disconnecting")
     val selected = catalog.nodes.firstOrNull { it.string("id") == catalog.selected }
     val policyHealth = remember(catalog) { PolicyRouting.summarizePolicyHealth(catalog) }
@@ -810,6 +866,11 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
             HomeNotice(tr(R.string.private_dns_on, host), tr(R.string.private_dns_rule_notice),
                 tr(R.string.private_dns_open_settings) to { activity.networkSettings() },
                 tr(R.string.hide_2) to { hiddenPrivateDns = hiddenPrivateDns + host; prefs.edit().putStringSet("hiddenPrivateDns", hiddenPrivateDns).apply() })
+        }
+        subscriptionMoves(catalog).forEach { source ->
+            val moved = source.getJSONObject("moved")
+            HomeNotice(tr(R.string.subscription_address_changed), "${source.string("name")}: ${moved.string("from")} → ${moved.string("to")}",
+                tr(R.string.hide_2) to { activity.run("hideSubscriptionMove", obj("id" to source.string("id"))) })
         }
         var loginNoticeHidden by remember { mutableStateOf(prefs.getBoolean("loginWarningDismissed", false)) }
         // With System VPN on, the proxy always needs a login; only local proxy mode can be open.
@@ -851,21 +912,36 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                     tr(R.string.install) to { application.repository.scope.launch { UpdateCheck.installNow(application) } }, later)
             }
         }
+        ResetSettings.names(catalog.data).takeIf(List<String>::isNotEmpty)?.let { names ->
+            val settings = names.mapNotNull(Settings::named)
+            val list = settings.joinToString(", ") { it.first }
+            val title = when (settings.size) { 0 -> tr(R.string.settings_reset); 1 -> tr(R.string.setting_reset_named, list); else -> tr(R.string.settings_reset_named, list) }
+            HomeNotice(title, null,
+                tr(R.string.private_dns_open_settings) to { settings.singleOrNull()?.second?.let { (page, id) -> navigate(page, id) } ?: openSettings() },
+                tr(R.string.hide_2) to { activity.run("hideResetSettings") })
+        }
         val noTraffic = state.connection == "connected" && state.trafficState == "noTraffic"
         // Small probes pass, but the server's network cuts longer transfers off.
         val stalled = state.connection == "connected" && state.trafficState == "stalled"
+        val serverUnused = state.connection == "connected" && state.trafficState == "serverUnused"
+        val warned = serverUnused || noTraffic || stalled
+        remember(catalog, state.activeNode, noTraffic, state.usingPreviousConfig) { state.trojanMux(catalog) }?.let { running ->
+            if (catalog.configRefusal(running) == "sharing_disabled") HomeNotice(tr(R.string.mux_may_be_the_cause_provider), null)
+            else HomeNotice(tr(R.string.mux_may_be_the_cause), null, tr(R.string.turn_mux_off) to { activity.run("turnTrojanMuxOff", obj("id" to running)) })
+        }
         val warning = Palette.warning.current
-        ConnectionArtwork(state.connection == "connected", state.connection == "failed", if (noTraffic || stalled) warning else null)
-        Text(when (state.connection) { "connected" -> if (noTraffic) tr(R.string.connected_no_traffic) else if (stalled) tr(R.string.connected_transfers_cut_off) else tr(R.string.connected); "connecting" -> tr(R.string.connecting); "paused" -> tr(R.string.paused); "failed" -> tr(R.string.connection_failed); "disconnecting" -> tr(R.string.disconnecting); else -> tr(R.string.disconnected) }, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
+        ConnectionArtwork(state.connection == "connected", state.connection == "failed", if (warned) warning else null)
+        Text(when (state.connection) { "connected" -> if (serverUnused) tr(R.string.connected_server_not_used) else if (noTraffic) tr(R.string.connected_no_traffic) else if (stalled) tr(R.string.connected_transfers_cut_off) else tr(R.string.connected); "connecting" -> tr(R.string.connecting); "paused" -> tr(R.string.paused); "failed" -> tr(R.string.connection_failed); "disconnecting" -> tr(R.string.disconnecting); else -> tr(R.string.disconnected) }, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
             // TalkBack hears each change; the artwork above stays decorative, as on iPhone and desktop.
-            color = if (noTraffic || stalled) warning else Color.Unspecified, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            color = if (warned) warning else Color.Unspecified, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        if (serverUnused) Text(tr(R.string.sites_see_your_real_address), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         if (noTraffic) state.noTrafficSince?.let { since ->
             val time = android.text.format.DateFormat.getTimeFormat(LocalContext.current).format(java.util.Date(since))
             Text(tr(R.string.the_server_passed_no_traffic_at, time), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         }
         if (stalled) Text(tr(R.string.this_server_s_network_cuts_transfers_off), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         // No check names an XDNS server's outbound, so none says whether it carries traffic; the title is the VPN's own status.
-        if (connectionUncheckable(state.connection, state.uncheckable)) Text(tr(R.string.this_server_cannot_be_checked_so), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+        if (connectionUncheckable(state.connection, state.uncheckable) && !serverUnused) Text(tr(R.string.this_server_cannot_be_checked_so), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         // A provider group's core may use another of its servers than the selected entry: the name says which.
         val activeName = state.activeNode?.let { id -> catalog.nodes.firstOrNull { it.string("id") == id }?.string("name") }
         Text(selected?.string("name")?.let { name -> name + activeName?.let { tr(R.string.route_via, it) }.orEmpty() } ?: tr(R.string.no_server_selected), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, modifier = Modifier.heightIn(min = 48.dp).clickable(enabled = selected != null, onClick = scrollServers).wrapContentHeight(), color = if (selected != null) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
@@ -886,13 +962,14 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
 }
 
 // An amber notice above the connection control, as on desktop Home.
-@Composable private fun HomeNotice(title: String, body: String, vararg actions: Pair<String, () -> Unit>) {
+@Composable private fun HomeNotice(title: String, body: String?, vararg actions: Pair<String, () -> Unit>) {
     val ink = Palette.warning.current
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Palette.warningBackground.current)
-        .semantics { liveRegion = LiveRegionMode.Polite }.padding(start = 16.dp, end = 8.dp, top = 12.dp)) {
+        .semantics { liveRegion = LiveRegionMode.Polite }.padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = if (actions.isEmpty()) 12.dp else 0.dp)) {
         Text(title, Modifier.padding(end = 8.dp), style = MaterialTheme.typography.titleSmall, color = ink)
-        Text(body, Modifier.padding(end = 8.dp), style = MaterialTheme.typography.bodyMedium, color = ink)
-        Row(Modifier.align(Alignment.End)) { actions.forEach { (label, action) -> TextButton(action, colors = ButtonDefaults.textButtonColors(contentColor = ink)) { Text(label) } } }
+        if (body != null) Text(body, Modifier.padding(end = 8.dp), style = MaterialTheme.typography.bodyMedium, color = ink)
+        // Large text puts the second button on its own line.
+        FlowRow(Modifier.align(Alignment.End), horizontalArrangement = Arrangement.End) { actions.forEach { (label, action) -> TextButton(action, colors = ButtonDefaults.textButtonColors(contentColor = ink)) { Text(label) } } }
     }
 }
 
@@ -964,7 +1041,7 @@ fun updatedAgo(seconds: Double): String = when {
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun HomeScreen(catalog: Catalog, state: AppState, expanded: Boolean, activity: MainActivity, navigate: (String, String) -> Unit, sourceId: String = "") {
+@Composable private fun HomeScreen(catalog: Catalog, state: AppState, expanded: Boolean, activity: MainActivity, navigate: (String, String) -> Unit, sourceId: String = "", openSettings: () -> Unit = {}) {
     val tick by rememberClock()
     // A newly completed measurement must not be compared with the previous
     // 30-second timer tick (which would label it as a future/outdated result).
@@ -1016,9 +1093,9 @@ fun updatedAgo(seconds: Double): String = when {
                 FreshnessLine(fetched, failed, clock, refreshing, hint = !pulled, enabled = !state.busy, modifier = modifier, cancel = if (sourceId.isEmpty()) {{ activity.repository.cancelUpdate() }} else null, refresh = refresh)
             }
         }
-        if (expanded) Box(Modifier.widthIn(max = 360.dp).weight(0.38f).verticalScroll(rememberScrollState())) { ConnectionPanel(catalog, state, activity, scrollServers, navigate) { freshness(Modifier) } }
+        if (expanded) Box(Modifier.widthIn(max = 360.dp).weight(0.38f).verticalScroll(rememberScrollState())) { ConnectionPanel(catalog, state, activity, scrollServers, navigate, openSettings) { freshness(Modifier) } }
         LazyColumn(Modifier.weight(if (expanded) 0.62f else 1f), state = listState, contentPadding = PaddingValues(bottom = 24.dp)) {
-            if (!expanded && sourceId.isEmpty()) item { ConnectionPanel(catalog, state, activity, scrollServers, navigate) { freshness(Modifier) } }
+            if (!expanded && sourceId.isEmpty()) item { ConnectionPanel(catalog, state, activity, scrollServers, navigate, openSettings) { freshness(Modifier) } }
             if (sourceId.isNotEmpty()) item { TextButton({ navigate("sourcePing", sourceId) }, Modifier.padding(horizontal = 24.dp), enabled = !state.busy) { Text(tr(R.string.test_subscription_servers)) } }
             // Elarni ships no servers, so a new install starts with where one comes from.
             if (catalog.nodes.isEmpty()) item {
@@ -1501,7 +1578,15 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                     below = if (code in providerFaults && support.isNotEmpty()) {{ TextButton({ activity.openURL(support) }) { Text(tr(R.string.contact_provider)) } }} else null)
             }
         }
-        val notices = listOf("announcement" to tr(R.string.notice), "directiveNotice" to tr(R.string.configuration_notice), "skippedServers" to tr(R.string.servers_not_added), "dnsNotice" to "DNS", "bannerText" to tr(R.string.message)).filter { metadata.string(it.first).isNotEmpty() }
+        fun notice(key: String, text: (String) -> String = { it }) = metadata.string(key).takeIf(String::isNotEmpty)?.let(text)
+        val moved = source.optJSONObject("moved")?.let {
+            val time = android.text.format.DateUtils.formatDateTime(activity, (it.optDouble("at") * 1000).toLong(), android.text.format.DateUtils.FORMAT_SHOW_DATE or
+                android.text.format.DateUtils.FORMAT_SHOW_TIME or android.text.format.DateUtils.FORMAT_ABBREV_MONTH or android.text.format.DateUtils.FORMAT_NO_YEAR)
+            "$time: ${it.string("from")} → ${it.string("to")}"
+        }
+        val notices = listOf(tr(R.string.notice) to notice("announcement"), tr(R.string.configuration_notice) to notice("directiveNotice") { tr(R.string.unsupported_provider_directives) },
+            tr(R.string.subscription_address_changed) to moved, tr(R.string.servers_not_added) to notice("skippedServers") { tr(R.string.servers_not_added_text, it, metadata.string("skippedKinds")) },
+            "DNS" to notice("dnsNotice") { tr(R.string.provider_dns_notice) }, tr(R.string.message) to notice("bannerText")).mapNotNull { (title, text) -> text?.let { title to it } }
         val facts = listOf("enabled" to tr(R.string.account_enabled), "online" to tr(R.string.online)).mapNotNull { (key, title) -> (account?.opt(key) as? Boolean)?.let { title to it } }
         val links = source.mapObject("links").let { links -> listOf("support" to tr(R.string.support), "account" to tr(R.string.account), "banner" to metadata.string("bannerButtonText", tr(R.string.open_provider_page))).filter { links.string(it.first).isNotEmpty() }.map { (key, title) -> title to links.getString(key) } }
         if (remote || notices.isNotEmpty() || facts.isNotEmpty()) SettingsGroup(tr(R.string.provider)) {
@@ -1510,7 +1595,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                 SettingsTile(tr(R.string.time), time)
                 SettingsTile(tr(R.string.data), data, below = if (fraction == null) null else {{ LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp).semantics { contentDescription = tr(R.string.data_remaining) }) }})
             }
-            notices.forEach { (key, title) -> SettingsTile(title, when (key) { "directiveNotice" -> tr(R.string.unsupported_provider_directives); "skippedServers" -> tr(R.string.servers_not_added_text, metadata.string(key), metadata.string("skippedKinds")); "dnsNotice" -> tr(R.string.provider_dns_notice); else -> metadata.string(key) }) }
+            notices.forEach { (title, text) -> SettingsTile(title, text) }
             facts.forEach { (title, value) -> SettingsTile(title, if (value) tr(R.string.yes) else tr(R.string.no)) }
             if (metadata.has("routingEnabled") && !metadata.optBoolean("routingEnabled")) SettingsTile(tr(R.string.provider_routing_is_disabled))
         }
@@ -2111,6 +2196,8 @@ internal fun exitFailureRes(exit: JSONObject) = if (pingUncheckable(exit)) R.str
 /** Whether Home says the selected server cannot be checked: the VPN is connected, and no check through its core says anything
  *  of that server ([AppState.uncheckable]), so none says whether it carries traffic. */
 internal fun connectionUncheckable(connection: String, uncheckable: Boolean) = connection == "connected" && uncheckable
+/** The subscriptions whose provider moved them to another host, which Home says until the user hides it. */
+internal fun subscriptionMoves(catalog: Catalog) = catalog.sources.filter { it.optJSONObject("moved")?.optBoolean("hidden") == false }
 /** What Select unreachable ticks: a current test that failed to reach the server. */
 fun pingUnreachable(node: JSONObject, result: JSONObject, time: Double): Boolean {
     if (!pingFresh(node, result, time) || result.string("status") == "success" && result.optLong("latencyMs", -1) >= 0) return false

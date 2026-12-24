@@ -59,11 +59,12 @@ struct SubscriptionChecks {
       .appendingPathComponent("elarni-subscription-checks-\(UUID())", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: directory) }
     let routing = try RoutingStore(directory: directory.appendingPathComponent("routing"))
-    let store = try SubscriptionStore(directory: directory, routing: routing)
+    let store = try SubscriptionStore(directory: directory, routing: routing, secretAccess: .catalogKeyOnly)
     let vless = "vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443?encryption=none&security=tls&sni=example.com&type=tcp#Test"
     let hy2 = "hysteria2://fixture-password@192.0.2.2:443?sni=example.com#Hysteria"
     let feed = "# provider comment\n\(vless)\nincy://settings/ignored-provider-metadata\n\(hy2)\n"
     var passed = 0
+    passed += try await catalogSealChecks(directory: directory.appendingPathComponent("catalog-seal"))
     passed += try routingRefreshChecks(directory: directory.appendingPathComponent("routing-refresh"))
     passed += try await backupRulesChecks(directory: directory.appendingPathComponent("routing-backup-rules"))
     passed += try await routingAssetChecks(directory: directory.appendingPathComponent("routing-assets"))
@@ -1357,6 +1358,39 @@ struct SubscriptionChecks {
     try joinerStore.finishBackupRestore()
     try check("a backup with a multi-scalar emoji name up to 256 Characters restores cleanly") {
       try expect(joinerNodes().first?["name"] as? String == flags, "multi-scalar backup name was rejected or altered")
+    }
+    // The links every platform is asked about (import_question_tests.rs, import_question_cases_test.go), read by the real core.
+    try await checkAsync("a link is asked about by what it adds and from where") {
+      let table = try Data(contentsOf: URL(fileURLWithPath: "Vendor/libXray/share/testdata/import_question_cases.json"))
+      let before = localStore.snapshot() as NSDictionary
+      for entry in try JSONSerialization.jsonObject(with: table) as! [[String: Any]] {
+        let name = entry["name"] as! String
+        let question = try? await localStore.importQuestion(entry["input"] as! String)
+        guard let want = entry["want"] as? [String: Any] else {
+          try expect(question == nil, "\(name): a text that adds nothing was asked about: \(String(describing: question))")
+          continue
+        }
+        guard let question else { throw Failure(message: "\(name): not asked about") }
+        let addresses = want["addresses"] as? [[String: Any]] ?? []
+        var lines = addresses.flatMap { [$0["text"] as? String, $0["network"] as? String].compactMap { $0 } }
+        lines += [want["detail"] as? String ?? want["name"] as? String].compactMap { $0 }
+        if let more = want["more"] as? Int, more > 0 { lines.append("and \(more) more") }
+        if let routing = want["routing"] as? [String: Any] {
+          lines.append((routing["name"] as? String).map { "Routing profile · \($0)" } ?? "Routing profile")
+        }
+        if let lookalike = addresses.compactMap({ $0["looksLike"] as? String }).first {
+          lines += ["", "Looks like “\(lookalike)” but is a different address."]
+        }
+        try expect(question.message == lines.joined(separator: "\n"), "\(name): \(question)")
+        let (title, action) = switch want["kind"] as? String {
+        case "subscription": ("Add this subscription?", "Add")
+        case "routing": ("Import this routing profile?", "Import")
+        case "routingOff": ("Turn off the routing profile?", "Turn Off")
+        default: (want["count"] as? Int == 1 ? "Add this server?" : "Add \(want["count"]!) servers?", "Add")
+        }
+        try expect(question.title == title && question.action == action, "\(name): \(question)")
+      }
+      try expect(before.isEqual(localStore.snapshot()), "a question changed the catalog")
     }
     try await checkAsync("a local group shares its servers as links in group order") {
       let group = (localStore.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == localID }!
@@ -2793,7 +2827,7 @@ struct SubscriptionChecks {
     let freedomSub = try await store.registerProfiles(freedomOnly)
     _ = try await store.refresh(id: freedomSub)
     let catalogFile = directory.appendingPathComponent("subscriptions-v1.json")
-    var legacyJson = try JSONSerialization.jsonObject(with: Data(contentsOf: catalogFile)) as! [String: Any]
+    var legacyJson = try JSONSerialization.jsonObject(with: savedCatalog(catalogFile)) as! [String: Any]
     var legacySubs = legacyJson["subscriptions"] as! [[String: Any]]
     for sIdx in legacySubs.indices {
       var nodes = legacySubs[sIdx]["nodes"] as! [[String: Any]]
@@ -2839,7 +2873,7 @@ struct SubscriptionChecks {
     let singleRouted = #"{"outbounds":[{"tag":"proxy","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1081}]}}],"routing":{"rules":[{"type":"field","domain":["geosite:private"],"outboundTag":"proxy"}]}}"#
     let singleRoutedSub = try await store.registerProfiles(singleRouted)
     _ = try await store.refresh(id: singleRoutedSub)
-    var transientJson = try JSONSerialization.jsonObject(with: Data(contentsOf: catalogFile)) as! [String: Any]
+    var transientJson = try JSONSerialization.jsonObject(with: savedCatalog(catalogFile)) as! [String: Any]
     var transientSubs = transientJson["subscriptions"] as! [[String: Any]]
     for sIdx in transientSubs.indices {
       var nodes = transientSubs[sIdx]["nodes"] as! [[String: Any]]
@@ -2939,7 +2973,7 @@ struct SubscriptionChecks {
     // A legacy record saved before `probeKeys` existed keeps zero Keychain reads during snapshots,
     // yet derives full address+SNI lanes from the already-loaded outbound without an extra read.
     let catalogFile = directory.appendingPathComponent("subscriptions-v1.json")
-    let originalCatalogData = try Data(contentsOf: catalogFile)
+    let originalCatalogData = try savedCatalog(catalogFile)
     var legacyJSON = try JSONSerialization.jsonObject(with: originalCatalogData) as! [String: Any]
     var legacySubs = legacyJSON["subscriptions"] as! [[String: Any]]
     var legacyNodes = legacySubs[0]["nodes"] as! [[String: Any]]
@@ -3272,7 +3306,7 @@ struct SubscriptionChecks {
       try current.commitSelection(nodeID: stored[1])
       secrets.values.removeValue(forKey: "true:\(try current.outboundRef(nodeID: stored[1]))")
       let file = directory.appendingPathComponent("handover").appendingPathComponent("subscriptions-v1.json")
-      var catalog = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+      var catalog = try JSONSerialization.jsonObject(with: savedCatalog(file)) as! [String: Any]
       var records = catalog["subscriptions"] as! [[String: Any]]
       let at = records.firstIndex { $0["id"] as? String == feedID }!
       var nodes = records[at]["nodes"] as! [[String: Any]]
@@ -3883,6 +3917,312 @@ struct SubscriptionChecks {
     func add(_ port: Int) { lock.withLock { ports.append(port); main = main || Thread.isMainThread } }
   }
 
+  /// The files below `directory` that a device backup holds and that show one of `names`, as text or inside base64.
+  /// Routing/Revisions and Routing/Assets are left out of backups.
+  static func readable(_ names: [String], in directory: URL) throws -> [String] {
+    let traces = names.flatMap { name -> [Data] in
+      [Data(name.utf8)] + (0..<3).map { shift in
+        // Whole groups of three bytes only: the ones at the edges depend on the text around the name.
+        let inner = Data(name.utf8).dropFirst(shift)
+        return Data(Data(inner.prefix(inner.count / 3 * 3)).base64EncodedString().utf8)
+      }
+    }
+    let files = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isRegularFileKey])!
+    return try files.compactMap { $0 as? URL }.filter { file in
+      guard !file.pathComponents.contains("Revisions"), !file.pathComponents.contains("Assets"),
+            try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { return false }
+      let data = try Data(contentsOf: file)
+      return traces.contains { data.range(of: $0) != nil }
+    }.map(\.lastPathComponent).sorted()
+  }
+
+  /// What can go wrong with the sealed catalog, its journal and the routing file:
+  /// - an older version's plain files: some or all of them still plain after a crash, a full disk, copies set aside,
+  ///   the rest of a cut write, an update that waited for its journal's removal;
+  /// - the key: a locked Keychain, no key (another device's backup), a key that another process added first;
+  /// - the file: damaged, cut, or saved by a newer version.
+  static func catalogSealChecks(directory: URL) async throws -> Int {
+    var passed = 0
+    func check(_ name: String, _ body: () async throws -> Void) async throws {
+      currentCheck = "catalog seal: \(name)"
+      try await body()
+      passed += 1
+      print("PASS catalog seal: \(name)")
+    }
+    let files = FileManager.default
+    let names = ["HiddenServerName", "HiddenRouteName"]
+    let saved = ["routing/routing-v1.json", "subscriptions-v1.json", "refresh-transaction-v1.json"]
+    let keyItem = "true:\(CatalogSeal.keyRef)"
+    func open(_ root: URL, _ access: SubscriptionSecretAccess) throws -> SubscriptionStore {
+      let store = try SubscriptionStore(directory: root,
+        routing: RoutingStore(directory: root.appendingPathComponent("routing"), secretAccess: access), secretAccess: access)
+      store.publishRefresh = { [weak store] candidate in
+        guard let store else { throw Failure(message: "store released") }
+        _ = try store.beginPublication(candidate)
+        try store.finishPublication(candidate)
+      }
+      return store
+    }
+    func servers(_ store: SubscriptionStore) -> [String] {
+      (store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).flatMap { $0["nodes"] as? [[String: Any]] ?? [] }
+        .compactMap { $0["name"] as? String }
+    }
+    func routes(_ store: SubscriptionStore) -> [String] {
+      (store.routing.snapshot()["profiles"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
+    }
+    func bytes(_ root: URL) throws -> [String: Data] {
+      try saved.reduce(into: [:]) { $0[$1] = files.fileExists(atPath: root.appendingPathComponent($1).path)
+        ? try Data(contentsOf: root.appendingPathComponent($1)) : nil }
+    }
+    func aside(_ root: URL, _ file: String) throws -> [URL] {
+      let url = root.appendingPathComponent(file), stem = url.deletingPathExtension().lastPathComponent
+      return try files.contentsOfDirectory(at: url.deletingLastPathComponent(), includingPropertiesForKeys: nil)
+        .filter { $0.lastPathComponent.hasPrefix(stem + ".unreadable-") }
+    }
+    func failure(_ root: URL, _ access: SubscriptionSecretAccess) -> StorageFailure? {
+      do { _ = try open(root, access); return nil } catch { return StorageFailure(error) }
+    }
+    /// A copy of `source` whose files, except the `sealed` ones, are as a version without the encryption left them.
+    func copy(_ source: URL, _ name: String, _ secrets: MemorySecrets, sealed: Set<String> = []) throws -> URL {
+      let root = directory.appendingPathComponent(name)
+      try files.copyItem(at: source, to: root)
+      for file in saved where !sealed.contains(file) {
+        let url = root.appendingPathComponent(file)
+        if let plain = try CatalogSeal(secrets.plainAccess()).read(url) { try plain.data.write(to: url) }
+      }
+      return root
+    }
+    func beforeUpdate(_ secrets: MemorySecrets) -> MemorySecrets {
+      let old = MemorySecrets(); old.values = secrets.values; old.values[keyItem] = nil; return old
+    }
+
+    // A catalog with a server, a routing profile and the journal of an edit that was cut off.
+    let live = directory.appendingPathComponent("live"), device = MemorySecrets()
+    var added: [NSDictionary] = []
+    var recording = device.plainAccess()
+    let add = recording.add
+    recording.add = { query, output in added.append(query as NSDictionary); return add(query, output) }
+    let store = try open(live, recording)
+    let id = try await store.registerProfiles("socks://127.0.0.1:1080#HiddenServerName")
+    _ = try await store.refresh(id: id)
+    _ = try store.routing.importContent(#"{"Name":"HiddenRouteName"}"#, selectedSubscriptionID: nil)
+    let quiet = directory.appendingPathComponent("quiet")
+    try files.copyItem(at: live, to: quiet)
+    try store.beginRoutingPublication()
+
+    try await check("no file shows the servers, and the key stays on this device") {
+      let present = try bytes(live)
+      try expect(present.count == 3, "expected the catalog, its journal and the routing file: \(present.keys)")
+      let shown = try readable(names, in: live)
+      try expect(shown.isEmpty, "a backup shows the catalog in \(shown)")
+      let keys = added.filter { $0[kSecAttrAccount] as? String == CatalogSeal.keyRef }
+      try expect(keys.count == 1 && (keys[0][kSecValueData] as? Data)?.count == 32
+        && keys[0][kSecAttrAccessible] as? String == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String
+        && keys[0][kSecAttrSynchronizable] as? Bool == false && keys[0][kSecUseDataProtectionKeychain] as? Bool == true,
+        "the catalog key is not a single item that stays on this device")
+      // 0.8.0 opens the routing file first, takes the version for a newer one's, and so offers no reset.
+      for (file, data) in present {
+        let top = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        try expect(top?["schemaVersion"] as? Int == 3 && (top?["subscriptions"] as? [Any])?.isEmpty == true
+          && (top?["profiles"] as? [Any])?.isEmpty == true && (top?["assignments"] as? [String: Any])?.isEmpty == true,
+          "\(file) does not tell 0.8.0 that a newer version saved it")
+      }
+    }
+
+    try await check("plain files are sealed at the next start, whichever a crash left") {
+      for mask in 0..<8 {
+        let sealed = Set(saved.enumerated().filter { mask & (1 << $0.offset) != 0 }.map(\.element))
+        let keychain = sealed.isEmpty ? beforeUpdate(device) : device
+        let root = try copy(live, "crash-\(mask)", device, sealed: sealed)
+        try expect(try readable(names, in: root).count == 3 - sealed.count, "the fixture is not plain: \(mask)")
+        for round in 1...2 {
+          let opened = try open(root, keychain.plainAccess())
+          try expect(servers(opened) == ["HiddenServerName"] && routes(opened) == ["HiddenRouteName"] && !opened.startedEmpty,
+            "start \(round) after a crash (\(mask)) lost data")
+          try expect(try readable(names, in: root).isEmpty, "start \(round) after a crash (\(mask)) left a plain file")
+          try expect(!files.fileExists(atPath: root.appendingPathComponent(saved[2]).path), "the journal stayed (\(mask))")
+        }
+      }
+    }
+
+    try await check("plain copies set aside are sealed and the rest of a cut write goes") {
+      let root = try copy(quiet, "leftovers", device), keychain = beforeUpdate(device)
+      let text = Data("{ cut HiddenServerName".utf8)
+      let old = [root.appendingPathComponent("subscriptions-v1.unreadable-20261101T000000Z.json"),
+                 root.appendingPathComponent("refresh-transaction-v1.unreadable-20261101T000000Z.json"),
+                 root.appendingPathComponent("routing/routing-v1.unreadable-20261101T000000Z-2.json")]
+      let cut = [root.appendingPathComponent("subscriptions-v1.json.sb-0a1b2c3d-AbCdEf"),
+                 root.appendingPathComponent("routing/.dat.nosync0a1b.AbCdEf")]
+      for file in old + cut { try text.write(to: file) }
+      for file in cut { try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -120)], ofItemAtPath: file.path) }
+      let running = root.appendingPathComponent("subscriptions-v1.json.sb-0a1b2c3d-GhIjKl")
+      try Data("being written".utf8).write(to: running)
+      for _ in 1...2 { _ = try open(root, keychain.plainAccess()) }
+      try expect(try readable(names, in: root).isEmpty, "a leftover still shows the servers")
+      try expect(!cut.contains { files.fileExists(atPath: $0.path) } && files.fileExists(atPath: running.path),
+        "the rest of a cut write stayed, or one that may still run was removed")
+      for file in old {
+        try expect(try CatalogSeal(keychain.plainAccess()).read(file)?.data == text, "a copy set aside changed: \(file.lastPathComponent)")
+      }
+    }
+
+    try await check("a full disk loses nothing and the next start seals") {
+      let root = try copy(quiet, "full", device), keychain = beforeUpdate(device), before = try bytes(root)
+      let folders = [root, root.appendingPathComponent("routing")]
+      // No file can be made in a folder without write permission, as on a full disk.
+      for folder in folders { try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path) }
+      defer { for folder in folders { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) } }
+      let opened = try open(root, keychain.plainAccess())
+      try expect(servers(opened) == ["HiddenServerName"] && routes(opened) == ["HiddenRouteName"], "a full disk hid the servers")
+      try expect(try bytes(root) == before, "a full disk changed a file")
+      for folder in folders { try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+      let later = try open(root, keychain.plainAccess())
+      try expect(servers(later) == ["HiddenServerName"] && routes(later) == ["HiddenRouteName"], "the servers did not outlast a full disk")
+      try expect(try readable(names, in: root).isEmpty, "the start after a full disk sealed nothing")
+    }
+
+    try await check("a locked Keychain is no empty catalog and changes no file") {
+      for (source, plain) in [(live, false), (quiet, false), (live, true), (quiet, true)] {
+        let keychain = plain ? beforeUpdate(device) : device
+        let root = try copy(source, "locked-\(source.lastPathComponent)-\(plain)", device, sealed: plain ? [] : Set(saved))
+        let before = try bytes(root)
+        keychain.locked = true
+        defer { keychain.locked = false }
+        do {
+          let opened = try open(root, keychain.plainAccess())
+          try expect(plain && servers(opened) == ["HiddenServerName"], "a locked Keychain opened a catalog without its servers")
+          try rejects { _ = try opened.rename(id: id, name: "Renamed") }
+        } catch let error where !(error is Failure) {
+          try expect(StorageFailure(error).code == StorageFailure.unavailable, "a locked Keychain is reported as \(StorageFailure(error).code)")
+        }
+        try expect(try bytes(root) == before, "a locked Keychain changed a file (\(root.lastPathComponent))")
+        try expect(try saved.allSatisfy { try aside(root, $0).isEmpty }, "a locked Keychain set a file aside")
+        keychain.locked = false
+        let opened = try open(root, keychain.plainAccess())
+        try expect(servers(opened) == ["HiddenServerName"] && routes(opened) == ["HiddenRouteName"], "the servers did not outlast the lock")
+        try expect(try readable(names, in: root).isEmpty, "the start after the lock sealed nothing")
+      }
+    }
+
+    try await check("a backup on another device starts empty, works, and deletes nothing") {
+      let root = try copy(live, "other-device", device, sealed: Set(saved)), before = try bytes(root)
+      let other = MemorySecrets()
+      let opened = try open(root, other.plainAccess())
+      try expect(servers(opened).isEmpty && routes(opened).isEmpty && opened.startedEmpty, "another device's catalog did not start empty")
+      try expect(!opened.runtimeReconciliationRequired && opened.selectedNodeID() == nil, "the empty catalog waits for something")
+      for file in saved {
+        let kept = try aside(root, file)
+        try expect(try kept.count == 1 && Data(contentsOf: kept[0]) == before[file], "another device's \(file) was not kept")
+      }
+      let next = try await opened.registerProfiles("socks://127.0.0.1:1081#NewServer")
+      _ = try await opened.refresh(id: next)
+      _ = try opened.routing.importContent(#"{"Name":"NewRoute"}"#, selectedSubscriptionID: nil)
+      let again = try open(root, other.plainAccess())
+      try expect(servers(again) == ["NewServer"] && routes(again) == ["NewRoute"] && !again.startedEmpty,
+        "the new device's catalog did not open again")
+      // Only some files had moved when the first start there was cut off, and a new key exists by then.
+      let halfway = try copy(live, "other-device-halfway", device, sealed: Set(saved)), third = MemorySecrets()
+      _ = try RoutingStore(directory: halfway.appendingPathComponent("routing"), secretAccess: third.plainAccess())
+      let resumed = try open(halfway, third.plainAccess())
+      try expect(servers(resumed).isEmpty && resumed.startedEmpty, "a cut first start on another device did not go on")
+    }
+
+    try await check("a plain journal beside another device's catalog is kept, not replayed") {
+      // The backup was made after a first start with the encryption that was cut off before it came to the journal.
+      let root = try copy(live, "other-device-plain-journal", device, sealed: [saved[0], saved[1]]), before = try bytes(root)
+      let other = MemorySecrets()
+      for round in 1...2 {
+        let opened = try open(root, other.plainAccess())
+        try expect(servers(opened).isEmpty && routes(opened).isEmpty && !opened.runtimeReconciliationRequired,
+          "start \(round) brought another device's servers back from the journal")
+        try expect(try readable(names, in: root).isEmpty, "start \(round) left the journal plain")
+      }
+      let catalogs = try aside(root, saved[1]), journals = try aside(root, saved[2])
+      try expect(try catalogs.count == 1 && Data(contentsOf: catalogs[0]) == before[saved[1]], "another device's catalog was not kept")
+      try expect(try journals.count == 1 && CatalogSeal(other.plainAccess()).read(journals[0])?.data == before[saved[2]],
+        "the journal beside another device's catalog was not kept")
+    }
+
+    try await check("plain copies set aside are sealed by one start also where no file is left beside them") {
+      let root = directory.appendingPathComponent("only-copies"), text = Data("{ cut HiddenServerName".utf8)
+      try files.createDirectory(at: root.appendingPathComponent("routing"), withIntermediateDirectories: true)
+      let copies = saved.map { root.appendingPathComponent($0.replacingOccurrences(of: ".json", with: ".unreadable-20261101T000000Z.json")) }
+      for file in copies { try text.write(to: file) }
+      let keychain = MemorySecrets()
+      _ = try open(root, keychain.plainAccess())
+      try expect(try readable(names, in: root).isEmpty, "plain copies stayed: \(try readable(names, in: root))")
+      try expect(try copies.allSatisfy { try CatalogSeal(keychain.plainAccess()).read($0)?.data == text }, "a copy set aside changed")
+    }
+
+    try await check("a damaged file is reported, kept, and costs only itself") {
+      for file in saved {
+        for cut in [false, true] {
+          let root = try copy(live, "damaged-\(saved.firstIndex(of: file)!)-\(cut)", device, sealed: Set(saved)), url = root.appendingPathComponent(file)
+          var bad = try Data(contentsOf: url)
+          if cut { bad = bad.prefix(bad.count / 2) } else {
+            var top = try JSONSerialization.jsonObject(with: bad) as! [String: Any]
+            var box = Data(base64Encoded: top["sealed"] as! String)!
+            box[box.count / 2] ^= 1
+            top["sealed"] = box.base64EncodedString()
+            bad = try JSONSerialization.data(withJSONObject: top)
+          }
+          try bad.write(to: url)
+          try expect(failure(root, device.plainAccess())?.code == StorageFailure.corrupt, "a damaged \(file) is not storage_corrupt")
+          try expect(try Data(contentsOf: url) == bad, "opening changed a damaged \(file)")
+          let storage = CatalogStorage(directory: root, routingDirectory: root.appendingPathComponent("routing"), secretAccess: device.plainAccess())
+          _ = try storage.reset { _ = try open(root, device.plainAccess()) }
+          try expect(try saved.map { try aside(root, $0).count } == saved.map { $0 == file ? 1 : 0 }
+            || file == saved[1], "a reset set aside more than \(file)")
+          let opened = try open(root, device.plainAccess())
+          try expect(!opened.startedEmpty && (file == saved[1] || servers(opened) == ["HiddenServerName"]),
+            "a damaged \(file) cost the servers")
+          try expect(try readable(names, in: root).isEmpty, "a reset left a plain file")
+        }
+      }
+    }
+
+    try await check("a file of a newer version stays as it is") {
+      for file in saved {
+        let root = try copy(live, "newer-\(saved.firstIndex(of: file)!)", device, sealed: Set(saved)), url = root.appendingPathComponent(file)
+        var top = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+        top["schemaVersion"] = 4
+        try JSONSerialization.data(withJSONObject: top).write(to: url)
+        let before = try bytes(root), found = failure(root, device.plainAccess())
+        try expect(found?.code == StorageFailure.unsupportedVersion && found?.resettable == false, "a newer \(file) is \(found?.code ?? "opened")")
+        try expect(try bytes(root) == before, "a newer \(file) was changed")
+      }
+    }
+
+    try await check("an update finished before its journal went is not undone by the first sealed start") {
+      let root = try copy(quiet, "acknowledged-source", device, sealed: Set(saved))
+      let updated = try open(root, device.plainAccess())
+      updated.onTransactionPhase = { if $0 == "afterAcknowledge" { throw SimulatedCrashError(phase: $0) } }
+      let second = try await updated.registerProfiles("socks://127.0.0.1:1082#Second")
+      do { _ = try await updated.refresh(id: second); throw Failure(message: "the simulated crash did not fire") } catch is SimulatedCrashError {}
+      let plain = try copy(root, "acknowledged", device)
+      let journal = try JSONSerialization.jsonObject(with: Data(contentsOf: plain.appendingPathComponent(saved[2]))) as! [String: Any]
+      let digest = SHA256.hash(data: try Data(contentsOf: plain.appendingPathComponent(saved[1]))).map { String(format: "%02x", $0) }.joined()
+      try expect(journal["committedSubscriptionsDigest"] as? String == digest, "the journal's digest is not the one older versions write")
+      let opened = try open(plain, beforeUpdate(device).plainAccess())
+      try expect(servers(opened) == ["HiddenServerName", "Second"] && !opened.runtimeReconciliationRequired, "a finished update was undone")
+    }
+
+    try await check("a key that another process added first is used, not replaced") {
+      let root = directory.appendingPathComponent("race"), secrets = MemorySecrets(), first = Data(repeating: 9, count: 32)
+      var access = secrets.plainAccess()
+      let add = access.add
+      access.add = { query, output in
+        if (query as NSDictionary)[kSecAttrAccount] as? String == CatalogSeal.keyRef { secrets.values[keyItem] = first }
+        return add(query, output)
+      }
+      _ = try open(root, access).register(urlText: "https://example.org/race")
+      try expect(secrets.values[keyItem] == first, "the other process's key was replaced")
+      let again = try open(root, secrets.plainAccess())
+      try expect((again.snapshot()["subscriptions"] as? [Any])?.count == 1, "the catalog was sealed with another key")
+    }
+    return passed
+  }
+
   final class MemorySecrets {
     var values: [String: Data] = [:]
     var queries: [String: Int] = [:]
@@ -3894,7 +4234,9 @@ struct SubscriptionChecks {
       return "\(query[kSecUseDataProtectionKeychain] as? Bool ?? false):\(query[kSecAttrAccount] as! String)"
     }
     func data(_ ref: String) -> Data? { values["true:\(ref)"] }
-    func access() -> SubscriptionSecretAccess {
+    func access() -> SubscriptionSecretAccess { plainAccess().withCatalogKey() }
+    /// Without the catalog key every check has.
+    func plainAccess() -> SubscriptionSecretAccess {
       SubscriptionSecretAccess(add: { query, _ in
         if self.locked { return errSecInteractionNotAllowed }
         let key = self.key(query)
@@ -4490,7 +4832,7 @@ struct SubscriptionChecks {
       // (c) Stale journal (older targetRevision than committed disk) -> discarded without rollback
       let orphanRef = "subscription.orphan.node.stale"
       secrets.values["true:\(orphanRef)"] = Data("{\"stale\":true}".utf8)
-      let staleSubData = try Data(contentsOf: dir.appendingPathComponent("subscriptions-v1.json"))
+      let staleSubData = try savedCatalog(dir.appendingPathComponent("subscriptions-v1.json"))
       let staleRoutingData = try afterAckCrash.routing.checkpoint()
       let staleJournal: [String: Any] = [
         "schemaVersion": 2,
@@ -4731,7 +5073,7 @@ struct SubscriptionChecks {
 
       // Finding 5: Subscription-only writes advance subscription rev ahead of routing rev -> stale journal must NOT roll back!
       let oldTargetRev = reloadedForRev.coordinatedRevision
-      let oldSubSnapshot = try Data(contentsOf: dir.appendingPathComponent("subscriptions-v1.json"))
+      let oldSubSnapshot = try savedCatalog(dir.appendingPathComponent("subscriptions-v1.json"))
       let oldRoutingSnapshot = try reloadedForRev.routing.checkpoint()
       _ = try reloadedForRev.rename(id: subA, name: "NewerCommittedSubName")
       _ = try reloadedForRev.setFavorite(nodeID: nodesA[0], favorite: true)
@@ -4873,7 +5215,7 @@ struct SubscriptionChecks {
       let mProfileID = try bgStore.routing.create(managedJSON)
       // Simulate fetched managed domains on disk before binding
       let mCatalogURL = bgDir.appendingPathComponent("routing/routing-v1.json")
-      var mSaved = try JSONSerialization.jsonObject(with: Data(contentsOf: mCatalogURL)) as! [String: Any]
+      var mSaved = try JSONSerialization.jsonObject(with: savedCatalog(mCatalogURL)) as! [String: Any]
       var mProfiles = mSaved["profiles"] as! [[String: Any]]
       let mIdx = try expectNonNil(mProfiles.firstIndex { $0["id"] as? String == mProfileID }, "managed profile not found on disk")
       var mStates = mProfiles[mIdx]["managedSources"] as! [[String: Any]]
@@ -5013,7 +5355,7 @@ struct SubscriptionChecks {
       let orphanDir = r2Dir.appendingPathComponent("routing")
       let orphanProfile = try r2Store.routing.create(profileV1JSON)
       let routingFile = orphanDir.appendingPathComponent("routing-v1.json")
-      var rawRouting = try JSONSerialization.jsonObject(with: Data(contentsOf: routingFile)) as! [String: Any]
+      var rawRouting = try JSONSerialization.jsonObject(with: savedCatalog(routingFile)) as! [String: Any]
       var rawProfiles = rawRouting["profiles"] as! [[String: Any]]
       for i in rawProfiles.indices where rawProfiles[i]["id"] as? String == orphanProfile {
         rawProfiles[i]["derivedFromSubscriptionIDs"] = ["deleted-owner-sub-id"]
@@ -5173,7 +5515,7 @@ struct SubscriptionChecks {
       }
       // Once m-empty is verified empty (lastSuccessfulFetch != nil, domains: []) -> NOT counted as reachable -> admitted on iOS!
       let eRoutingFile = emptyListDir.appendingPathComponent("routing/routing-v1.json")
-      var eRaw = try JSONSerialization.jsonObject(with: Data(contentsOf: eRoutingFile)) as! [String: Any]
+      var eRaw = try JSONSerialization.jsonObject(with: savedCatalog(eRoutingFile)) as! [String: Any]
       var eProfs = eRaw["profiles"] as! [[String: Any]]
       for i in eProfs.indices where eProfs[i]["id"] as? String == eProfile {
         var sources = eProfs[i]["managedSources"] as! [[String: Any]]
@@ -5836,7 +6178,7 @@ struct SubscriptionChecks {
       group()["notices"] as? [String] == [], "a feed served here did not keep all five lines as servers")
     // Saved notices load with the subscription, an older catalog without them loads too, and a refresh replaces them.
     let catalogURL = directory.appendingPathComponent("subscriptions-v1.json")
-    var saved = try JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as! [String: Any]
+    var saved = try JSONSerialization.jsonObject(with: savedCatalog(catalogURL)) as! [String: Any]
     var records = saved["subscriptions"] as! [[String: Any]]
     try expect(records[0]["notices"] == nil, "a subscription without notices saved the field")
     records[0]["notices"] = ["📊 10GB left"]
@@ -5972,7 +6314,7 @@ struct SubscriptionChecks {
     try expect(Set(group["actions"] as! [String]) == Set(["account", "support", "banner"]), "provider links missing")
     try expect(metadata["bannerText"] as? String == "Free provider notice" &&
       store.providerURL(subscriptionID: id, action: "banner").absoluteString == "https://provider.example/notice?fixture=token", "banner action missing")
-    let serializedCatalog = try String(contentsOf: directory.appendingPathComponent("subscriptions-v1.json"), encoding: .utf8)
+    let serializedCatalog = String(decoding: try savedCatalog(directory.appendingPathComponent("subscriptions-v1.json")), as: UTF8.self)
     try expect(!serializedCatalog.contains("fixture=token") && !serializedCatalog.contains("provider.example"), "provider action token leaked to catalog")
     try expect(try store.providerURL(subscriptionID: id, action: "support").host == "provider.example", "provider link not available through secret reference")
     print("PASS an approved source redirect publishes metadata with secure provider links")
@@ -6269,7 +6611,59 @@ struct SubscriptionChecks {
       "the provider's fallback URL did not serve the subscription")
     try expect(!backupGroup.description.contains("fallback=token"), "fallback URL exposed in snapshot")
     print("PASS the provider's fallback URL serves the subscription while its main URL fails")
-    return 18
+    // The provider moves a subscription to another host: the record holds the two hosts and nothing of the address,
+    // stays until the next move, and hides with the user's word, over refreshes and a restart.
+    var moving = repaired
+    var movingID = try moving.register(urlText: fixture.appendingPathComponent("feed").absoluteString + "?moving=token")
+    func moved(_ value: String) async throws -> [String: Any]? {
+      try await mode(value)
+      var result = try await moving.refresh(id: movingID)
+      for _ in 0..<8 {
+        guard let warning = result.warning else { break }
+        result = try await moving.refresh(id: movingID, challenge: warning.challenge)
+      }
+      try expect(result.warning == nil, "\(value) approvals did not converge")
+      return shownMove()
+    }
+    func shownMove() -> [String: Any]? {
+      (moving.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == movingID }?["moved"] as? [String: Any]
+    }
+    func hosts(_ move: [String: Any]?) -> [String?] { [move?["from"] as? String, move?["to"] as? String] }
+    let stayed = try await moved("baseline")
+    try expect(stayed == nil, "a subscription that stayed says it moved")
+    let sameHost = try await moved("migration")
+    try expect(sameHost == nil, "another address on the same host is a move")
+    let firstMove = try await moved("moved_localhost")
+    try expect(hosts(firstMove) == ["127.0.0.1", "localhost"] && firstMove?["hidden"] as? Bool == false && firstMove?["at"] is Double,
+      "the move was not recorded: \(String(describing: firstMove))")
+    try expect(firstMove?.count == 4, "the record holds more than the hosts, the time and whether it is hidden")
+    let afterMove = try await moved("baseline")
+    try expect(NSDictionary(dictionary: afterMove ?? [:]) == NSDictionary(dictionary: firstMove ?? [:]),
+      "a later refresh changed the record")
+    _ = try moving.hideMove(id: movingID)
+    try expect(shownMove()?["hidden"] as? Bool == true, "the notice is not hidden")
+    moving = try open()
+    moving.publishRefresh = { [moving] candidate in
+      _ = try moving.beginPublication(candidate)
+      try moving.finishPublication(candidate)
+    }
+    try expect(hosts(shownMove()) == hosts(firstMove) && shownMove()?["hidden"] as? Bool == true, "a restart lost the hidden record")
+    let hiddenMove = try await moved("baseline")
+    try expect(hiddenMove?["hidden"] as? Bool == true, "a refresh showed a hidden notice again")
+    let secondMove = try await moved("moved_127.0.0.1")
+    try expect(hosts(secondMove) == ["localhost", "127.0.0.1"] && secondMove?["hidden"] as? Bool == false,
+      "a second move is not shown: \(String(describing: secondMove))")
+    // A saved link can be a wrapper: the host it moved from is the one of the address inside.
+    for (value, from) in [("migration", nil), ("moved_localhost", "127.0.0.1")] {
+      let address = fixture.appendingPathComponent("feed").absoluteString + "?wrapped=\(value)"
+      movingID = try moving.register(urlText: address)
+      secrets.values["true:subscription.\(movingID).source"] = Data("incy://import/\(Data(address.utf8).base64EncodedString())".utf8)
+      let move = try await moved(value)
+      try expect(hosts(move) == [from, from.map { _ in "localhost" }], "a wrapped link moved from \(String(describing: move))")
+    }
+    try await mode("baseline")
+    print("PASS a provider's move to another host is recorded once, by its hosts, and stays hidden once hidden")
+    return 19
   }
 
   static func sharingEligibilityChecks(directory: URL) async throws -> Int {

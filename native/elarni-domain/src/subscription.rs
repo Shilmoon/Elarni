@@ -785,7 +785,7 @@ thread_local! {
 /// Whether a profile compiles with neutral settings under the trusted `policy_group_import_version`
 /// capability: the app compiled the provider's choice of each group with its own; a restored choice
 /// is checked against that choice here.
-fn compiles_with_version(profile: &Value, policy_group_import_version: u32) -> bool {
+pub(crate) fn compiles_with_version(profile: &Value, policy_group_import_version: u32) -> bool {
     #[cfg(test)]
     COMPILED.set(COMPILED.get() + 1);
     let runtime = crate::model::RuntimeOptions {

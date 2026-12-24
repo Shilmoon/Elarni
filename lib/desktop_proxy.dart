@@ -16,6 +16,7 @@ import 'desktop_catalog.dart';
 import 'desktop_automation.dart';
 import 'desktop_sharing.dart';
 import 'desktop_system_info.dart';
+import 'import_question.dart';
 import 'routing_policy.dart';
 import 'update_check.dart' show isHttpsURL;
 import 'connection_diagnostics.dart';
@@ -48,6 +49,7 @@ final class DesktopProxy {
     Future<String> Function(Future<String> Function(Uint8List))? cameraScan,
     void Function()? cancelCamera,
     Future<bool> Function(String prompt)? confirmLink,
+    Future<bool> Function(ImportQuestion question)? confirmImport,
     Duration? replyTimeout,
     Duration? helperExitGrace,
     Duration? managedListTimeout,
@@ -84,6 +86,7 @@ final class DesktopProxy {
        _cameraScan = cameraScan,
        _cancelCamera = cancelCamera,
        _confirmLink = confirmLink,
+       _confirmImport = confirmImport,
        // Tests shorten these waits; the defaults bound real helpers and networks.
        _replyTimeout = replyTimeout ?? const Duration(seconds: 20),
        _helperExitGrace = helperExitGrace ?? defaultHelperExitGrace,
@@ -140,9 +143,10 @@ final class DesktopProxy {
   final bool _policyGroupsEnabled;
   final int _policyGroupImportReleaseCap;
   // Links come from web pages and other apps. Imports and stops wait for the
-  // user; without a window to ask, they are declined. The prompt is
-  // disconnect, importRouting or importClient; the window words it.
+  // user; without a window to ask, they are declined. The prompt is connect
+  // or disconnect; the window words it and the question about an import.
   final Future<bool> Function(String prompt)? _confirmLink;
+  final Future<bool> Function(ImportQuestion question)? _confirmImport;
   // A service keeps retrying and may use explicitly allowed backups from any
   // source. Interactive desktop recovery retains its existing bounded policy.
   final bool unattended;
@@ -319,6 +323,27 @@ final class DesktopProxy {
                 _trafficServer != _trafficIdentity(_catalog!))
       ? null
       : _liveness;
+  // The server in use, while nothing passes through it and Mux may be why. A
+  // provider group's core may be on another server than the selected entry.
+  // None while the tunnel runs an older configuration than the saved one: a
+  // refresh can keep it for a policy repair or for an app's missing server.
+  ({String nodeId, bool hidden})? get _trojanMux {
+    if (_state != 'connected' ||
+        _reportedLiveness != 'noTraffic' ||
+        _runningSnapshotDiverged)
+      return null;
+    final catalog = _catalog, status = _coreStatus;
+    final id = status == null
+        ? catalog?.selected
+        : _coreNodes[status['active']];
+    if (catalog == null || id == null) return null;
+    try {
+      final revision = catalog.node(id)['configurationRevision'] ?? id;
+      return _coreRevisions[id] == revision ? catalog.trojanMux(id) : null;
+    } on PlatformException {
+      return null; // A refresh removed the member the core runs on.
+    }
+  }
   double _pathReadAt = -1000;
   final DateTime Function() _refreshClock;
   static final _platform = desktopPlatformChannel(linux: Platform.isLinux);
@@ -326,6 +351,7 @@ final class DesktopProxy {
     invoke: _handleRequest,
     importListener: (listener) => _listener = listener,
     stateListener: (listener) => _stateListener = listener,
+    waitingListener: (listener) => _waitingListener = listener,
   );
   ElarniDomainFfi? _domain;
   DesktopCatalog? _catalog;
@@ -457,6 +483,8 @@ final class DesktopProxy {
   String _rejectedRevision = '';
   void Function(String?)? _listener;
   void Function()? _stateListener;
+  void Function(bool)? _waitingListener;
+  int _waitingChanges = 0;
   bool _disposed = false, _storageLost = false, _initialized = false;
   int _generation = 0;
   Process? _metricsProcess;
@@ -649,19 +677,27 @@ final class DesktopProxy {
           await _invoke(stop ? 'disconnect' : 'connect', {});
           continue;
         }
-        final routing = DesktopCatalog.isRoutingLink(value);
-        if (await _confirmLink?.call(
-              routing ? 'importRouting' : 'importClient',
-            ) !=
-            true)
+        final confirm = _confirmImport;
+        // A link that adds nothing is refused here, before any question.
+        if (confirm == null || !await confirm(await _importQuestion(value)))
           continue;
         if (_disposed) return;
         _interruptTransferCheck();
-        await _operation?.future;
+        if (_operation case final operation?) {
+          _changeWaits(true);
+          try {
+            await operation.future;
+          } finally {
+            _changeWaits(false);
+          }
+        }
         if (_disposed) return;
-        await _invoke(routing ? 'importRouting' : 'importClientProfiles', {
-          'content': value,
-        });
+        await _invoke(
+          DesktopCatalog.isRoutingLink(value)
+              ? 'importRouting'
+              : 'importClientProfiles',
+          {'content': value},
+        );
       } on Object catch (error) {
         // The listener carries codes; the window words them (listenerNotice).
         failure ??=
@@ -672,6 +708,25 @@ final class DesktopProxy {
       }
     }
     if (!_disposed) _listener?.call(failure);
+  }
+
+  /// What [link] adds and from where, read without the network. The core
+  /// reads the servers of a link that is no subscription or routing profile.
+  Future<ImportQuestion> _importQuestion(String link) async {
+    var reply = _domainRequest('importQuestion', {'text': link});
+    if (reply['kind'] == 'link') {
+      if (_policyGroupImportReleaseCap > 0) await _queryPolicyCapabilities();
+      final imported = await _native('importClientProfiles', {
+        'text': link,
+        'policyGroupImportVersion': _trustedPolicyGroupImportVersion(),
+      });
+      reply = _domainRequest('importQuestion', {
+        'text': link,
+        'profiles': imported['profiles'],
+        'directives': imported['directives'],
+      });
+    }
+    return ImportQuestion.decode(reply);
   }
 
   Future<void> _takeLinks() async {
@@ -1279,15 +1334,27 @@ final class DesktopProxy {
           catalogList(source['nodes']).any((item) => item['id'] == node['id']),
     );
     final routeID = catalog.assignments[source['id']];
+    final route = routeID == null ? null : catalog.route(routeID as String);
     final built = _compileContextWithSlots(
       catalog,
-      routeID == null ? null : catalog.route(routeID as String),
+      route,
       catalog.settings,
       nodeIpPreference: node['ipPreference'] as String?,
       backups: backups,
     );
+    // Whose choice it is when the tunnel sends everything Direct: a tunnel
+    // is asked for `serverUse`. The routing profile is the user's when they
+    // assigned it, and it is not the provider's or they edited it: a refresh
+    // rewrites the provider's own.
+    final choices = {
+      'routing':
+          route != null &&
+          source['manualRouting'] == true &&
+          (route['providerSubscriptionId'] == null || route['edited'] == true),
+      'groups': node['groupOverrides'] ?? const <String, Object?>{},
+    };
     return {
-      ..._compileReply(request, built.context, node),
+      ..._compileReply(request, {...built.context, 'choices': choices}, node),
       if (built.plan case final plan?) 'policyGroupSlots': plan['groupIds'],
     };
   }
@@ -1809,6 +1876,8 @@ final class DesktopProxy {
     _wifiTimer?.cancel();
     _listener = null;
     _stateListener = null;
+    if (_waitingChanges > 0) _waitingListener?.call(false);
+    _waitingListener = null;
     // Start proxy restoration if quitDesktop did not already start one, without
     // letting a hung OS proxy subprocess starve VPN/helper teardown.
     final proxyRelease = _proxyReleased ? null : releaseSystemProxy();
@@ -1908,6 +1977,7 @@ typedef _CompiledTunnel = ({
   Object? failover,
   CatalogMap? policyManifest,
   Map<String, _PolicyGroupSlotInfo> policySlotMap,
+  String? serverUse,
 });
 
 typedef _PolicyRepairSeed = ({
@@ -2004,6 +2074,9 @@ typedef _Prepared = ({
   String? primaryTag,
   String? neutralTag,
   _PolicyRepairSeed? repairSeed,
+  // The compiler's `serverUse`: 'unused' when no traffic reaches a server,
+  // 'chosen' when the user chose that, null otherwise.
+  String? serverUse,
 });
 
 final class _Compiled {

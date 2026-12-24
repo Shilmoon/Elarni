@@ -49,7 +49,8 @@ final class IOSAppModel {
   var notice: String?
   var approval: SubscriptionSafetyWarning?
   @ObservationIgnored private var approvalFormats: [String: String] = [:]
-  var incomingText: String?
+  /// A link or a file that waits for the answer to its question.
+  var incoming: (text: String, question: ImportQuestion)?
   var linkConnectRequested = false
   var linkStopRequested = false
   var selectedTab = 0
@@ -60,6 +61,8 @@ final class IOSAppModel {
   /// Protected repair publication state when a connected update keeps the previous live tunnel config.
   private(set) var policyRepairStatus = PolicyRepairStatus()
   var usingPreviousConfig: Bool { policyRepairStatus.usingPreviousConfig }
+  /// What Home says was reset; written with the settings.
+  private(set) var resetSettings = ResetSettings()
   var runningSnapshotDiverged: Bool { policyRepairStatus.runningSnapshotDiverged }
   var livePolicy = LivePolicyState()
   /// Atomic catalog policy snapshot state kept in lockstep by `reload()`.
@@ -78,6 +81,7 @@ final class IOSAppModel {
   @ObservationIgnored private(set) var directory: URL?
   /// The saved settings hold one that this version refuses, and no copy of them was put aside yet.
   @ObservationIgnored private var refusedSettings = false
+  @ObservationIgnored private var loginUndecided = false
   @ObservationIgnored private var pathMonitorStarted = false
   @ObservationIgnored private var commands: TunnelCommandCoordinator
   @ObservationIgnored private let defaults: UserDefaults
@@ -293,6 +297,15 @@ final class IOSAppModel {
   /// verdict on it: Home keeps the VPN's own status and says traffic is not confirmed.
   var dnsTunnelUnverified: Bool { vpn.unverified && !vpn.failed && runningNode?.xdns == true }
 
+  /// The server in use, when nothing passes through it and it is Trojan with Mux on, which newer Xray servers refuse.
+  /// None while the tunnel runs a configuration from before a change, or a server the app no longer has.
+  var trojanMux: TrojanMuxServer? {
+    guard vpn.noTraffic, !vpn.failed, !usingPreviousConfig, let store else { return nil }
+    let active = (vpn.provider["failover"] as? [String: Any])?["active"] as? String
+    guard let running = active.map({ try? store.nodeID(secretRef: $0) }) ?? selectedID else { return nil }
+    return store.trojanMux(nodeID: running)
+  }
+
   func acceptPrivacyNotice() {
     defaults.set(true, forKey: Self.privacyNoticeKey)
     privacyNoticeAccepted = true
@@ -401,6 +414,7 @@ final class IOSAppModel {
   /// choice that this version refuses. A refused setting costs only itself, and `writeSettings` keeps the original.
   private func loadSettings() throws -> (settings: IOSTunnelSettings, loginUndecided: Bool) {
     refusedSettings = false
+    resetSettings = ResetSettings(defaults: self.defaults)
     let defaults = IOSTunnelSettings.resolvedDefaults()
     guard let data = try readData(name: "ios-settings.json") else {
       try defaults.validate(requireEffectiveRoutes: false)
@@ -427,6 +441,7 @@ final class IOSAppModel {
     refusedSettings = true
     let loginUndecided = SettingsPlanDomain.loginUndecided(saved: saved, kept: kept)
     if loginUndecided, recovered.inboundCredentialRef != nil { recovered.inboundAuthEnabled = true }
+    resetSettings.leaveOut(saved: saved, kept: kept, current: try recovered.savedMap())
     return (recovered, loginUndecided)
   }
 
@@ -451,7 +466,6 @@ final class IOSAppModel {
         // It holds only how far an automatic reconnect had come: the app opens without it, and the next save replaces it.
       }
       recovery = AutomationPolicy(savedEpisode: savedEpisode)
-      let loginUndecided: Bool
       (settings, loginUndecided) = try loadSettings()
       // The old 256 TCP / 128 UDP defaults refuse new flows, DNS queries first, under daily load.
       // Raise them once; a value the user picks afterwards is kept.
@@ -462,7 +476,7 @@ final class IOSAppModel {
         if raised != settings { try writeSettings(raised); settings = raised }
         defaults.set(true, forKey: "ElarniSessionLimitsMigrated")
       }
-      let routing = try RoutingStore(directory: root.appendingPathComponent("Routing", isDirectory: true))
+      let routing = try RoutingStore(directory: root.appendingPathComponent("Routing", isDirectory: true), secretAccess: secretAccess)
       let catalog = try SubscriptionStore(
         directory: root,
         routing: routing,
@@ -473,6 +487,12 @@ final class IOSAppModel {
       store = catalog
       storageOpened = true
       storageFailure = nil
+      if catalog.startedEmpty, preferences.automation != AutomationConfiguration() {
+        // The servers that recovery could use did not come with another device's backup: the user removed none.
+        var next = preferences; next.automation = AutomationConfiguration()
+        try write(next, name: "ios-preferences.json")
+        preferences = next
+      }
       // As on macOS: other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457), nor
       // those of an install whose saved choice was refused.
       // Also recover devices restored from backup without ThisDeviceOnly Keychain items, while leaving temporary
@@ -586,7 +606,7 @@ final class IOSAppModel {
       directory = root
       _ = try read(IOSPreferences.self, name: "ios-preferences.json")
       _ = try loadSettings()
-      let routing = try RoutingStore(directory: root.appendingPathComponent("Routing", isDirectory: true))
+      let routing = try RoutingStore(directory: root.appendingPathComponent("Routing", isDirectory: true), secretAccess: secretAccess)
       _ = try SubscriptionStore(directory: root, routing: routing, secretAccess: secretAccess)
       return nil
     } catch {
@@ -627,7 +647,8 @@ final class IOSAppModel {
         try await self.vpn.clearSavedPlan()
         try Task.checkCancellation()
         try self.commands.requireReadableIntent()
-        let storage = CatalogStorage(directory: root, routingDirectory: root.appendingPathComponent("Routing", isDirectory: true))
+        let storage = CatalogStorage(directory: root, routingDirectory: root.appendingPathComponent("Routing", isDirectory: true),
+                                     secretAccess: self.secretAccess)
         let checks: [(String, () throws -> Void)] = [
           ("ios-preferences.json", { _ = try self.read(IOSPreferences.self, name: "ios-preferences.json") }),
           ("ios-settings.json", { _ = try self.loadSettings() }),
@@ -641,7 +662,7 @@ final class IOSAppModel {
           }
         }
         _ = try storage.reset {
-          let routing = try RoutingStore(directory: storage.routingDirectory)
+          let routing = try RoutingStore(directory: storage.routingDirectory, secretAccess: self.secretAccess)
           _ = try SubscriptionStore(directory: storage.directory, routing: routing, secretAccess: self.secretAccess)
         }
         if var prefs = try self.read(IOSPreferences.self, name: "ios-preferences.json"), prefs.automation != AutomationConfiguration() {
@@ -933,10 +954,12 @@ final class IOSAppModel {
   func importInput(_ content: String) async throws {
     let store = try catalog()
     guard content.utf8.count <= 4 * 1024 * 1024 else { throw IOSAppError.invalidFile }
-    if RoutingDomainDecoder.isRoutingLink(content.trimmingCharacters(in: .whitespacesAndNewlines)) ||
-       RoutingDomainDecoder.isRoutingInput(content) {
+    // A routing link may come inside another one, as the question about it reads it.
+    let routing = (try? store.normalizeClientInput(content))?.text ?? content
+    if RoutingDomainDecoder.isRoutingLink(routing.trimmingCharacters(in: .whitespacesAndNewlines)) ||
+       RoutingDomainDecoder.isRoutingInput(routing) {
       let known = Set((store.routing.snapshot()["profiles"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String })
-      try await editRouting { _ = try $0.importContent(content, selectedSubscriptionID: store.selectedSubscriptionID()) }
+      try await editRouting { _ = try $0.importContent(routing, selectedSubscriptionID: store.selectedSubscriptionID()) }
       // The Routing tab opens on the profile just imported.
       routingViewedID = (store.routing.snapshot()["profiles"] as? [[String: Any]])?
         .compactMap { $0["id"] as? String }.first { !known.contains($0) } ?? routingViewedID
@@ -1018,6 +1041,9 @@ final class IOSAppModel {
   }
 
   func rename(_ group: ServerSubscription, name: String) throws { _ = try catalog().rename(id: group.id, name: name) }
+  func hideMove(_ group: ServerSubscription) throws { _ = try catalog().hideMove(id: group.id) }
+  /// Whether the server's own configuration sends Direct what none of its rules takes.
+  func serverRestDirect(_ nodeID: String) async -> Bool { await (try? catalog())?.serverRestDirect(nodeID: nodeID) ?? false }
   func delete(_ group: ServerSubscription, expectedRevision: UInt64? = nil, approvedImpact: Bool = false,
               resolution: PolicyDeleteResolution? = nil) async throws {
     let store = try catalog()
@@ -1167,6 +1193,11 @@ final class IOSAppModel {
   func replaceNodeConfig(_ node: ServerNode, text: String) async throws {
     do { _ = try await catalog().replaceNodeConfig(nodeID: node.id, content: text) }
     // Text the importer refuses is not one Xray server either; macOS reports both as unsupported_profile.
+    catch SubscriptionError.incompatibleProfile { throw NodeConfigRefusal.unsupportedProfile }
+  }
+  /// As an edit of the configuration, which changes nothing else there.
+  func turnTrojanMuxOff(_ server: TrojanMuxServer) async throws {
+    do { _ = try await catalog().turnTrojanMuxOff(nodeID: server.nodeID) }
     catch SubscriptionError.incompatibleProfile { throw NodeConfigRefusal.unsupportedProfile }
   }
   func updateFetch(_ id: String, options: [String: Any]) throws { _ = try catalog().updateFetchOptions(id: id, options: options) }
@@ -1912,13 +1943,14 @@ final class IOSAppModel {
       _ = try compile(try store.outbound(nodeID: nodeID), routes: try store.routing.previewRoutes(subscriptionID: source),
                       preference: preference, port: effectiveSettings.socksPort, settings: effectiveSettings)
     }
+    let choices = try store.choices(nodeID: nodeID)
     let plan = TunnelPlan(schemaVersion: policy == nil ? TunnelPlan.schemaVersion : TunnelPlan.policySchemaVersion, secretRef: ref, socksPort: UInt16(effectiveSettings.socksPort), mtu: 1500,
       dnsServers: TunnelSettingsFactory.dnsServers(includedRoutes: effectiveSettings.includedRoutes, excludedRoutes: effectiveSettings.effectiveExcludedRoutes), controlledRoutes: [], staticHosts: [:],
       outboundFormat: format, fallbackAction: .proxy,
       routingRevision: policy?.routes.name ?? routes?.name, routingDigest: policy?.routes.digest ?? routes?.digest,
       assetRevision: routes?.assetRevision,
       backend: .nativeTun2Proxy, settings: try effectiveSettings.runtime(nodePreference: preference),
-      failover: policy?.failover ?? failover, policy: policy?.routing)
+      failover: policy?.failover ?? failover, policy: policy?.routing, choices: TunnelChoices(routing: choices.routing, groups: choices.groups))
     try plan.validate()
     let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
     let data = try encoder.encode(plan)
@@ -2134,7 +2166,7 @@ final class IOSAppModel {
               try await vpn.clearSavedPlan()
             }
           }
-          try writeSettings(next)
+          try writeSettings(next, changedFrom: previous)
         } catch {
           settings = previous
           try Task.checkCancellation()
@@ -2174,7 +2206,7 @@ final class IOSAppModel {
         else if onDemandWaiting, let nextPlan {
           try await vpn.persist(nextPlan, settings: next, allowOnDemand: commands.intent == .connected)
         } else { try await vpn.clearSavedPlan() }
-        try writeSettings(next)
+        try writeSettings(next, changedFrom: previous)
         recovery.invalidate(configuration: true)
       } catch {
         if let nextPlan, isConnected { noteRolledBackPlan(nextPlan, restored: currentPlan) }
@@ -2201,6 +2233,15 @@ final class IOSAppModel {
     var next = settings; change(&next)
     try await saveSettings(next)
     return next
+  }
+
+  /// The user hid the notice. The settings are written as they are, or the next launch would name the same ones again.
+  /// Not without the login that a refused choice asks for: written so, it would stay off, and the next launch makes it.
+  func hideResetSettings() throws {
+    let named = resetSettings
+    resetSettings = ResetSettings()
+    if loginUndecided, settings.inboundCredentialRef == nil { return resetSettings.save(to: defaults) }
+    do { try writeSettings(settings) } catch { resetSettings = named; throw error }
   }
 
   func updateCredentials(username: String, password: String) async throws {
@@ -3457,9 +3498,12 @@ final class IOSAppModel {
         case "toggle": if vpn.active { linkStopRequested = true } else { linkConnectRequested = true }
         default: selectedTab = 0
         }
-    } else if url.isFileURL {
-      do { incomingText = try IOSImport.readText(url) } catch { show(error) }
-    } else { incomingText = url.absoluteString }
+    } else {
+      do {
+        let text = url.isFileURL ? try IOSImport.readText(url) : url.absoluteString
+        incoming = (text, try await catalog().importQuestion(text))
+      } catch { show(error) }
+    }
     }
   }
 
@@ -4674,13 +4718,16 @@ final class IOSAppModel {
   private func read<T: Decodable>(_ type: T.Type, name: String) throws -> T? {
     try readData(name: name).map { try JSONDecoder().decode(type, from: $0) }
   }
-  private func writeSettings(_ value: IOSTunnelSettings) throws {
+  /// [changedFrom] is set for the user's own change: what it set again is no longer said to be reset.
+  private func writeSettings(_ value: IOSTunnelSettings, changedFrom previous: IOSTunnelSettings? = nil) throws {
     if refusedSettings, let directory {
       _ = try CatalogStorage(directory: directory, routingDirectory: directory)
         .setAside(directory.appendingPathComponent("ios-settings.json"), copy: true)
       refusedSettings = false
     }
     try write(value, name: "ios-settings.json")
+    if let previous { resetSettings.userSet(from: try previous.savedMap(), to: try value.savedMap()) }
+    resetSettings.save(to: defaults)
   }
   private func write<T: Encodable>(_ value: T, name: String) throws {
     guard let url = directory?.appendingPathComponent(name) else { throw IOSPlatformError.signingRequired }

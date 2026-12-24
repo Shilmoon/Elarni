@@ -37,6 +37,8 @@ struct CompiledEndpoint: Sendable {
   var policyManifest: Data? = nil
   /// Asset directory to inject into `env["xray.location.asset"]` AFTER `prepareConfig`.
   var assetDirectory: String? = nil
+  /// The compile's answer that no traffic reaches a server: "unused", or "chosen" when the user chose that.
+  var serverUse: String? = nil
 
   /// How the physical endpoints are found, by address path: what the hosts of the DNS each is found under say of its
   /// name, and the IP preference of the backup it belongs to. A policy server's own is in its configuration.
@@ -689,6 +691,7 @@ private enum ElarniDomainCompiler {
         operationPayload["routes"] = routes
       }
     }
+    if let choices = plan.choices { operationPayload["choices"] = ["routing": choices.routing, "groups": choices.groups] }
     let response = try reply?(plan) ?? request(operation, payload: operationPayload)
     guard
       let compiledConfig = response["configUtf8"] as? String,
@@ -727,7 +730,8 @@ private enum ElarniDomainCompiler {
       backups: backups,
       candidates: ruled,
       policyManifest: policyManifestData,
-      assetDirectory: assetDirectory
+      assetDirectory: assetDirectory,
+      serverUse: response["serverUse"] as? String
     )
   }
 
@@ -1245,7 +1249,8 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
       preparationDigest: prepared.preparationDigest,
       readiness: prepared.readiness,
       pathOutcomes: prepared.pathOutcomes,
-      retryableOptionalPaths: prepared.retryableOptionalPaths
+      retryableOptionalPaths: prepared.retryableOptionalPaths,
+      serverUse: base.serverUse
     )
   }
 

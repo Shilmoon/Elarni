@@ -77,6 +77,16 @@
         }
       }
     },
+    "Server not used" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер не используется"
+          }
+        }
+      }
+    },
     "Shows whether Elarni is connected and to which server." : {
       "localizations" : {
         "ru" : {

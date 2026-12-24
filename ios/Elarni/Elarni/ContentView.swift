@@ -48,10 +48,10 @@ struct ContentView: View {
     .task { await model.start(); model.setForeground(scenePhase == .active) }
     .background { StrictDirectWatch() }
     .onChange(of: scenePhase) { _, phase in model.setForeground(phase == .active) }
-    .confirmationDialog("Import this link?", isPresented: Binding(get: { model.incomingText != nil }, set: { if !$0 { model.incomingText = nil } }), titleVisibility: .visible, presenting: model.incomingText) { value in
-      Button("Import") { importText(value) }
+    .alert(model.incoming?.question.title ?? "", isPresented: Binding(get: { model.incoming != nil }, set: { if !$0 { model.incoming = nil } }), presenting: model.incoming) { incoming in
       Button("Cancel", role: .cancel) {}
-    } message: { _ in Text("A link or file wants to add profiles to Elarni.") }
+      Button(incoming.question.action) { importText(incoming.text) }
+    } message: { if !$0.question.message.isEmpty { Text($0.question.message) } }
     .confirmationDialog("Connect Elarni?", isPresented: Binding(get: { model.linkConnectRequested }, set: { model.linkConnectRequested = $0 }), titleVisibility: .visible) {
       Button("Connect") { model.linkConnectRequested = false; Task { await model.connect() } }
       Button("Cancel", role: .cancel) { model.linkConnectRequested = false }
@@ -488,6 +488,7 @@ struct HomeView: View {
   @State private var list = ServerListCache()
   @State private var confirmingReset = false
   @State private var repairSnapshot: PolicyEditingSnapshot?
+  @State private var settingsPage: SettingsView.Category?
   @Environment(\.verticalSizeClass) private var verticalSizeClass
   // Compact, so servers show on the first screen; Troubleshooting and recovery live in Settings.
   var body: some View {
@@ -506,6 +507,7 @@ struct HomeView: View {
         }
       }.navigationTitle("").navigationBarTitleDisplayMode(.inline)
         .refreshable { await model.refreshAll() }
+        .navigationDestination(item: $settingsPage) { SettingsCategoryPage(category: $0) }
         .sheet(item: $details) { node in NavigationStack { ServerDetailView(nodeID: node.id) } }
         .sheet(item: $share) { ShareView(item: $0) }
         .sheet(isPresented: Binding(get: { repairSnapshot != nil }, set: { if !$0 { repairSnapshot = nil } })) {
@@ -563,6 +565,51 @@ struct HomeView: View {
             AppActionRow("Dismiss", systemImage: "xmark.circle") { model.answerStrictDirect() }
           }
         }
+        ForEach(model.subscriptions) { source in
+          if let moved = source.moved, !moved.hidden {
+            Section {
+              Label {
+                VStack(alignment: .leading, spacing: 3) {
+                  Text("Subscription address changed").font(.headline)
+                  Text(verbatim: "\(source.name): \(moved.from) → \(moved.to)")
+                    .font(.footnote).foregroundStyle(AppPalette.secondary)
+                }
+              } icon: {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppPalette.warning)
+              }
+              .accessibilityIdentifier("home.subscriptionMoved")
+              AppActionRow("Dismiss", systemImage: "xmark.circle") { model.launch { try model.hideMove(source) } }
+                .accessibilityIdentifier("home.subscriptionMoved.dismiss")
+            }
+          }
+        }
+        if let reset = ResetSettingsNotice(model.resetSettings) {
+          Section {
+            Label { Text(reset.title).font(.headline) } icon: { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppPalette.warning) }
+              .accessibilityIdentifier("home.resetSettings")
+            AppActionRow("Open settings", systemImage: "gearshape") {
+              if let page = reset.page { settingsPage = page } else { model.selectedTab = 4 }
+            }
+            .accessibilityIdentifier("home.openResetSettings")
+            AppActionRow("Dismiss", systemImage: "xmark.circle") { model.launch { try model.hideResetSettings() } }
+              .disabled(model.busy).accessibilityIdentifier("home.hideResetSettings")
+          }
+        }
+        if let server = model.trojanMux {
+          Section {
+            Label {
+              Text(server.hidden ? String(localized: "Mux may be the cause. Only the provider can turn it off.") : String(localized: "Mux may be the cause"))
+                .font(.headline)
+            } icon: { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppPalette.warning) }
+              .accessibilityIdentifier("home.trojanMux")
+            if !server.hidden {
+              AppActionRow("Turn Mux off", systemImage: "wrench.and.screwdriver") {
+                model.launch { try await model.turnTrojanMuxOff(server) }
+              }
+              .disabled(model.busy).accessibilityIdentifier("home.turnMuxOff")
+            }
+          }
+        }
         if model.settings.monitoringEnabled && model.vpn.connected { TrafficSection() }
 #if ELARNI_RECORDING
         if model.settings.recordDiagnostics == true {
@@ -583,23 +630,27 @@ struct HomeView: View {
         }
   }
   private func connectionSection(scroll: ScrollViewProxy) -> some View {
-    Section {
+    let warned = model.vpn.serverUnused || model.vpn.noTraffic || model.vpn.stalled
+    return Section {
         VStack(spacing: 8) {
           // An XDNS session no check has confirmed makes no claim that traffic passes: the glyph stays as while checking.
-          ConnectionArtwork(connected: model.vpn.providerReady && !model.vpn.noTraffic && !model.vpn.stalled && !model.dnsTunnelUnverified,
-                            failed: model.vpn.failed, warning: model.vpn.noTraffic || model.vpn.stalled)
+          ConnectionArtwork(connected: model.vpn.providerReady && !warned && !model.dnsTunnelUnverified,
+                            failed: model.vpn.failed, warning: warned)
           VStack(spacing: 6) {
             Text(model.vpn.stateLabel).font(.headline).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-              .foregroundStyle(model.vpn.noTraffic || model.vpn.stalled ? AppPalette.warning : Color.primary)
-            if model.vpn.noTraffic, let since = model.vpn.noTrafficSince {
+              .foregroundStyle(warned ? AppPalette.warning : Color.primary)
+            if model.vpn.serverUnused {
+              Text("Sites see your real address")
+                .font(.footnote).foregroundStyle(AppPalette.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            } else if model.vpn.noTraffic, let since = model.vpn.noTrafficSince {
               Text("The server passed no traffic at \(since.formatted(date: .omitted, time: .shortened)). Checking again each minute.")
                 .font(.footnote).foregroundStyle(AppPalette.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }
-            if model.vpn.stalled {
+            if model.vpn.stalled, !model.vpn.serverUnused {
               Text("Connected, but this server’s network cuts transfers off. Pages will not load; choose another server.")
                 .font(.footnote).foregroundStyle(AppPalette.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }
-            if model.dnsTunnelUnverified {
+            if model.dnsTunnelUnverified, !model.vpn.serverUnused {
               Text("Elarni has not confirmed that traffic passes through this server.")
                 .font(.footnote).foregroundStyle(AppPalette.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }

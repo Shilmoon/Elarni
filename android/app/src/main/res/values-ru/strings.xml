@@ -366,8 +366,17 @@
     <string name="disconnect_elarni">Отключить Elarni?</string>
     <string name="a_link_asks_elarni_to_disconnect">Ссылка просит Elarni отключиться.</string>
     <string name="import_action">Импорт</string>
-    <string name="import_this_link">Импортировать эту ссылку?</string>
-    <string name="a_link_wants_to_add_profiles">Ссылка хочет добавить профили в Elarni.</string>
+    <string name="add_this_subscription">Добавить подписку?</string>
+    <string name="add_this_server">Добавить сервер?</string>
+    <plurals name="add_servers_question">
+        <item quantity="one">Добавить %1$d сервер?</item>
+        <item quantity="few">Добавить %1$d сервера?</item>
+        <item quantity="many">Добавить %1$d серверов?</item>
+        <item quantity="other">Добавить %1$d сервера?</item>
+    </plurals>
+    <string name="import_this_routing_profile">Импортировать профиль маршрутизации?</string>
+    <string name="lookalike_address">Похожий адрес</string>
+    <string name="looks_like_address">Выглядит как «%1$s», но это другой адрес.</string>
     <string name="automation_apps">Для приложений автоматизации (Tasker и другие)</string>
     <string name="automation_apps_footer">Нужно включить «Разрешить другим приложениям управлять подключением» в «Общих». Ключ управления передаётся в строковом extra «key».</string>
     <string name="package_name">Пакет</string>
@@ -657,6 +666,12 @@
     <string name="private_dns_on">Включён частный DNS (%1$s)</string>
     <string name="private_dns_rule_notice">Приложения отправляют DNS-запросы этому провайдеру. Настройки DNS и правила Elarni, зависящие от DNS, к этим запросам не применяются.</string>
     <string name="private_dns_open_settings">Открыть настройки</string>
+    <string name="setting_reset_named">Настройка сброшена: %1$s</string>
+    <string name="settings_reset">Настройки сброшены</string>
+    <string name="settings_reset_named">Настройки сброшены: %1$s</string>
+    <string name="mux_may_be_the_cause">Возможно, мешает Mux</string>
+    <string name="mux_may_be_the_cause_provider">Возможно, мешает Mux. Отключить может провайдер.</string>
+    <string name="turn_mux_off">Выключить Mux</string>
     <string name="dns_override">Свой DNS</string>
     <string name="let_other_apps_control_the_connection">Разрешить другим приложениям управлять подключением</string>
     <string name="automation_apps_such_as_tasker_can">Для приложений вроде Tasker. Нужен ключ управления.</string>
@@ -1052,7 +1067,9 @@
     <string name="profile_off">Выключен</string>
     <string name="other_profiles">Другие профили</string>
     <string name="turn_on_profile">Включить профиль</string>
+    <string name="turn_off_action">Выключить</string>
     <string name="turn_off_profile">Выключить профиль</string>
+    <string name="turn_off_the_routing_profile">Выключить профиль маршрутизации?</string>
     <string name="routing_viewing">Вы смотрите «%1$s». Для «%2$s» сейчас работает «%3$s».</string>
     <string name="routing_viewing_off">Вы смотрите «%1$s». Для «%2$s» выбран «%3$s», но он выключен.</string>
     <string name="routing_viewing_none">Вы смотрите «%1$s». У «%2$s» сейчас нет своей маршрутизации.</string>
@@ -1534,4 +1551,10 @@
     <string name="policy_check_dns_preliminary">Предварительный защищённый DNS-запрос через %1$s.</string>
     <string name="policy_check_dns_suppressed">Системный DNS подавлен для этого защищённого домена.</string>
     <string name="policy_connections_private_note">Хранится только на этом устройстве. Прошлые подключения сохраняют фактический выход и никогда не попадают в экспорт или диагностику.</string>
+    <string name="waiting">Ждёт очереди…</string>
+    <string name="connected_server_not_used">Подключено · сервер не используется</string>
+    <string name="sites_see_your_real_address">Сайты видят ваш настоящий адрес</string>
+    <string name="server_not_used">Сервер не используется</string>
+    <string name="server_is_not_used">" · сервер не используется"</string>
+    <string name="subscription_address_changed">Адрес подписки изменён</string>
 </resources>

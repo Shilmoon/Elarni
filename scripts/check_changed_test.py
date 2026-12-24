@@ -252,6 +252,14 @@ class CheckChangedSelection(unittest.TestCase):
                 )
                 (self.root / path).unlink()
 
+    def test_the_links_every_platform_is_asked_about_run_every_platform(self):
+        self.write('Vendor/libXray/share/testdata/import_question_cases.json')
+        self.assertEqual(
+            self.selection()[0],
+            sorted(['android', 'flutter', 'go', 'rust', 'windows'] + LINT)
+            if DESKTOP else ['android', 'flutter', 'go', 'ios', 'rust', 'swift'],
+        )
+
     def test_the_policy_lists_built_into_the_domain_run_its_jvm_tests_too(self):
         self.write('Vendor/libXray/share/provider_policy_lists.json')
         self.assertEqual(

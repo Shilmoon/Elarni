@@ -390,6 +390,7 @@ final class RoutingStore {
   private(set) var currentRevision: UInt64 = 0
   private(set) var persistedRoutingRevision: UInt64 = 0
   private let catalogURL: URL
+  private let seal: CatalogSeal
   private let revisionsURL: URL
   var revisionsDirectory: URL { revisionsURL }
   private let assetsURL: URL
@@ -441,7 +442,8 @@ final class RoutingStore {
     try? target.setResourceValues(values)
   }
 
-  init(directory: URL? = nil) throws {
+  init(directory: URL? = nil, secretAccess: SubscriptionSecretAccess) throws {
+    seal = CatalogSeal(secretAccess)
     let root: URL
     if let directory {
       root = directory
@@ -459,11 +461,10 @@ final class RoutingStore {
     try FileManager.default.createDirectory(at: assetsURL, withIntermediateDirectories: true)
     Self.excludeFromBackup(assetsURL)
     catalogURL = root.appendingPathComponent("routing-v1.json")
-    if FileManager.default.fileExists(atPath: catalogURL.path) {
-      let data = try Data(contentsOf: catalogURL, options: [.mappedIfSafe])
+    if let saved = try seal.open(catalogURL) {
       let decoded: RoutingCatalog
       do {
-        decoded = try JSONDecoder().decode(RoutingCatalog.self, from: data)
+        decoded = try JSONDecoder().decode(RoutingCatalog.self, from: saved.data)
       } catch let error as RoutingStoreError {
         throw error
       } catch {
@@ -471,6 +472,7 @@ final class RoutingStore {
       }
       try Self.validateCatalogSchema(decoded)
       catalog = decoded
+      seal.migrate(catalogURL, saved)
       currentRevision = decoded.revision ?? 0
       persistedRoutingRevision = decoded.routingMutationRevision ?? decoded.revision ?? 0
       // Assets/ is excluded from backup; after an iOS device restore, reconcile any missing asset
@@ -479,6 +481,7 @@ final class RoutingStore {
     } else {
       catalog = RoutingCatalog(schemaVersion: 1, profiles: [], assignments: [:])
       try save()
+      seal.migrate(catalogURL, nil)
     }
   }
 
@@ -517,14 +520,11 @@ final class RoutingStore {
     }
   }
 
-  func catalogFileDigest() -> String? {
-    guard let data = try? Data(contentsOf: catalogURL) else { return nil }
-    return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-  }
+  func catalogFileDigest() -> String? { seal.digest(of: catalogURL) }
 
   func onDiskRevision() -> UInt64? {
-    guard let data = try? Data(contentsOf: catalogURL),
-          let decoded = try? JSONDecoder().decode(RoutingCatalog.self, from: data),
+    guard let saved = try? seal.read(catalogURL),
+          let decoded = try? JSONDecoder().decode(RoutingCatalog.self, from: saved.data),
           (try? Self.validateCatalogSchema(decoded)) != nil else { return nil }
     return decoded.revision ?? 0
   }
@@ -1643,6 +1643,14 @@ final class RoutingStore {
 
   func isManual(subscriptionID: String) -> Bool { catalog.manualAssignments?.contains(subscriptionID) == true }
 
+  /// Whether the subscription's routing profile is the user's: they assigned it, and it is not the provider's or they
+  /// edited it. A refresh rewrites the provider's own.
+  func isOwn(subscriptionID: String) -> Bool {
+    guard isManual(subscriptionID: subscriptionID), let id = catalog.assignments[subscriptionID],
+          let profile = catalog.profiles.first(where: { $0.id == id }) else { return false }
+    return profile.providerSubscriptionID == nil || profile.edited
+  }
+
   private func assignByUser(_ subscriptionID: String, _ profileID: String?) {
     catalog.assignments[subscriptionID] = profileID
     if !isManual(subscriptionID: subscriptionID) { catalog.manualAssignments = (catalog.manualAssignments ?? []) + [subscriptionID] }
@@ -2663,7 +2671,7 @@ final class RoutingStore {
     let snapshot = preparedForPersistence()
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
-    try encoder.encode(snapshot).write(to: catalogURL, options: [.atomic])
+    try seal.write(encoder.encode(snapshot), to: catalogURL)
     catalog.schemaVersion = snapshot.schemaVersion
     catalog.revision = snapshot.revision
     catalog.routingMutationRevision = snapshot.routingMutationRevision
@@ -3178,6 +3186,51 @@ enum SettingsPlanDomain {
       }
     }
     return map
+  }
+}
+
+/// The settings that this or an earlier version left out of the saved ones, which Home names until the user hides
+/// that or sets them again. Only names are kept, never a value: a DNS address can hold a personal key.
+struct ResetSettings: Equatable {
+  static let key = "ElarniResetSettings"
+  /// Nil when none was left out; empty when the saved settings could not be read, so nobody knows which.
+  private(set) var names: [String]?
+
+  init(names: [String]? = nil) { self.names = names }
+  init(defaults: UserDefaults) { self.init(names: defaults.stringArray(forKey: Self.key)) }
+
+  func save(to defaults: UserDefaults) {
+    if let names { defaults.set(names, forKey: Self.key) } else { defaults.removeObject(forKey: Self.key) }
+  }
+
+  /// Adds what the settings now in force lack of [saved], after `SettingsPlanDomain.acceptedPart` took [kept] of it.
+  mutating func leaveOut(saved: [String: Any]?, kept: [String: Any], current: [String: Any]) {
+    guard let saved, names != [] else { return names = [] }
+    let lost = saved.filter { kept[$0.key] == nil && !($0.value as AnyObject).isEqual(current[$0.key]) }
+    let left = Set(lost.keys.compactMap(Self.setting)).union(names ?? [])
+    names = left.isEmpty ? nil : left.sorted()
+  }
+
+  /// Forgets each setting that the user changed from [previous] to [current].
+  mutating func userSet(from previous: [String: Any], to current: [String: Any]) {
+    guard let names, !names.isEmpty else { return }
+    let changed = Set(previous.keys).union(current.keys).filter {
+      !((previous[$0] ?? NSNull()) as AnyObject).isEqual(current[$0] ?? NSNull())
+    }
+    let left = names.filter { !Set(changed.compactMap(Self.setting)).contains($0) }
+    self.names = left.isEmpty ? nil : left
+  }
+
+  /// The setting that [key] is a part of on the screens, by its main key; nil for what is no setting.
+  private static func setting(_ key: String) -> String? {
+    if key.hasPrefix("perApp") { return "perAppMode" }
+    if key.hasPrefix("fragment") { return "fragmentationEnabled" }
+    return switch key {
+    case "schemaVersion", "version": nil
+    case "profileDNSMode", "useDNSFromJSON": "customDNS"
+    case "protectOnFailure": "includeAllNetworks"
+    default: key
+    }
   }
 }
 private struct RoutingCatalog: Codable {

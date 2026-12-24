@@ -26,6 +26,7 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/net/dns/dnsmessage"
+	"golang.org/x/net/idna"
 	"golang.org/x/net/ipv4"
 	socksproxy "golang.org/x/net/proxy"
 )
@@ -282,6 +283,20 @@ func localName(host string) bool {
 	}
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	return host != "" && (strings.HasSuffix(host, ".local") || !strings.Contains(host, "."))
+}
+
+// lookupHostname is the name a URL's host is looked up as: its network form (xn--), which net/http puts in
+// the TLS name and the Host header, and which the question before an import names. mDNS has its names in
+// UTF-8, so a name of the local network stays as it is.
+func lookupHostname(host string) (string, error) {
+	if strings.IndexFunc(host, func(r rune) bool { return r > unicode.MaxASCII }) < 0 {
+		return host, nil
+	}
+	network, err := idna.Lookup.ToASCII(host)
+	if err == nil && localName(network) {
+		return host, nil
+	}
+	return network, err
 }
 
 // systemLookup asks the system resolver. While a VPN with FakeDNS carries the app's own
@@ -590,7 +605,11 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 		}
 		custom := origin == u.Scheme+"://"+u.Host
 		override := custom && own
-		dialHost := u.Hostname()
+		ownHost, err := lookupHostname(u.Hostname())
+		if err != nil {
+			return nil, errors.New("invalid_target")
+		}
+		dialHost := ownHost
 		if override && request.ConnectAddress != "" {
 			dialHost = strings.Trim(request.ConnectAddress, "[]")
 		}
@@ -632,7 +651,7 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 			}
 			chain = append(chain, fingerprint)
 			named := u.Scheme + "://" + u.Host
-			if dialHost != u.Hostname() {
+			if dialHost != ownHost {
 				// The risk is the connect address's; the URL alone would hide it.
 				named += " → " + dialHost
 			}

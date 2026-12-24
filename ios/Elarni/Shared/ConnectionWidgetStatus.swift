@@ -22,7 +22,8 @@ enum ConnectionWidgetStatus {
   static let connectedTTL: TimeInterval = 5 * 60
   static let connectingTTL: TimeInterval = 2 * 60
 
-  enum State: String, Equatable { case connected, connecting, disconnected, unknown }
+  /// `serverUnused`: connected, but the configuration sends everything Direct and the user did not choose that.
+  enum State: String, Equatable { case connected, serverUnused, connecting, disconnected, unknown }
 
   struct Presentation: Equatable {
     let status: String
@@ -47,7 +48,7 @@ enum ConnectionWidgetStatus {
 
   private static func ttl(for state: State) -> TimeInterval {
     switch state {
-    case .connected: connectedTTL
+    case .connected, .serverUnused: connectedTTL
     case .connecting: connectingTTL
     case .disconnected, .unknown: .infinity
     }
@@ -61,15 +62,20 @@ enum ConnectionWidgetStatus {
 
   /// A running provider's reserve group whose core found no server that answers is not connected: it shows as a
   /// failed provider does, until its core has a server again (IOSVPNController.groupExhausted).
-  static func state(_ statuses: [NEVPNStatus], groupExhausted: Bool) -> State {
+  static func state(_ statuses: [NEVPNStatus], groupExhausted: Bool, serverUnused: Bool = false) -> State {
     let state = state(statuses)
-    return state == .connected && groupExhausted ? .connecting : state
+    guard state == .connected else { return state }
+    return groupExhausted ? .connecting : serverUnused ? .serverUnused : .connected
   }
+
+  /// Whether the VPN runs or starts, which Disconnect ends.
+  private static func active(_ state: State) -> Bool { [.connected, .serverUnused, .connecting].contains(state) }
 
   static func presentation(state: State, server: String?) -> Presentation {
     let name = server.flatMap { $0.isEmpty ? nil : $0 } ?? String(localized: "No server selected")
     switch state {
     case .connected: return Presentation(status: String(localized: "Connected"), server: name, action: String(localized: "Disconnect"), connects: false)
+    case .serverUnused: return Presentation(status: String(localized: "Server not used"), server: name, action: String(localized: "Disconnect"), connects: false)
     case .connecting: return Presentation(status: String(localized: "Connecting…"), server: name, action: String(localized: "Disconnect"), connects: false)
     case .disconnected: return Presentation(status: String(localized: "Disconnected"), server: name, action: String(localized: "Connect"), connects: true)
     case .unknown: return Presentation(status: String(localized: "Status unavailable"), server: name, action: String(localized: "Connect"), connects: true)
@@ -86,9 +92,7 @@ enum ConnectionWidgetStatus {
     state(in: defaults)
   }
 
-  static var isActive: Bool {
-    currentState == .connected || currentState == .connecting
-  }
+  static var isActive: Bool { active(currentState) }
 
   static func state(
     in store: UserDefaults?,
@@ -102,7 +106,7 @@ enum ConnectionWidgetStatus {
     switch stored {
     case .disconnected, .unknown:
       return stored
-    case .connected, .connecting:
+    case .connected, .serverUnused, .connecting:
       guard let storedBoot = store.string(forKey: bootIDKey), storedBoot == bootID,
             let publishedUptime = store.object(forKey: uptimeKey) as? Double else {
         return .unknown
@@ -147,9 +151,7 @@ enum ConnectionWidgetStatus {
     store.set(nowUptime, forKey: uptimeKey)
     guard reload, previousEffective != next else { return }
     WidgetCenter.shared.reloadTimelines(ofKind: kind)
-    let wasActive = previousEffective == .connected || previousEffective == .connecting
-    let nowActive = next == .connected || next == .connecting
-    if wasActive != nowActive {
+    if active(previousEffective) != active(next) {
       ControlCenter.shared.reloadControls(ofKind: controlKind)
     }
   }

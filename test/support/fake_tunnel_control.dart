@@ -64,6 +64,11 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
 
   final shownNodes = <String>[];
   @override
+  Future<SubscriptionSnapshot> hideSubscriptionMove(String id) async =>
+      snapshot = onHideMove!(id);
+  SubscriptionSnapshot Function(String id)? onHideMove;
+
+  @override
   Future<SubscriptionSnapshot> showNode(String nodeId) async {
     shownNodes.add(nodeId);
     return snapshot;
@@ -112,6 +117,12 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
     return directSourceReply;
   }
 
+  /// The servers whose configuration sends Direct what no rule takes.
+  final restDirect = <String>{};
+  @override
+  Future<bool> serverRestDirect(String nodeId) async =>
+      restDirect.contains(nodeId);
+
   @override
   Future<SubscriptionSnapshot> resetSubscriptionDeviceID(String id) async {
     resetDeviceIDs.add(id);
@@ -132,11 +143,32 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   }
 
   void Function()? stateListener;
+
+  @override
+  void setWaitingListener(void Function(bool waiting)? listener) {
+    waitingListener = listener;
+  }
+
+  void Function(bool waiting)? waitingListener;
   SubscriptionSnapshot snapshot = fixtureSubscriptions;
   TunnelSettings settings = const TunnelSettings();
   String phase = 'disconnected';
   @override
   String? liveness;
+  @override
+  String? serverUse;
+  @override
+  ({String nodeId, bool hidden})? trojanMux;
+  final trojanMuxTurnedOff = <String>[];
+  Object? trojanMuxError;
+  @override
+  Future<SubscriptionSnapshot> turnTrojanMuxOff(String nodeId) async {
+    trojanMuxTurnedOff.add(nodeId);
+    if (trojanMuxError case final error?) throw error;
+    trojanMux = null;
+    return snapshot;
+  }
+
   int connectCalls = 0;
   int disconnectCalls = 0;
   int settingsReads = 0;
@@ -765,6 +797,13 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   @override
   Future<TunnelSettings> updateTunnelSettings(TunnelSettings value) =>
       onUpdate?.call(value) ?? Future.value(settings = value);
+
+  int resetSettingsHides = 0;
+  @override
+  Future<TunnelSettings> hideResetSettings() async {
+    resetSettingsHides++;
+    return settings = TunnelSettings.fromMap(settings.toMap());
+  }
 
   Map<String, String> inboundLogin = {};
   @override

@@ -1239,16 +1239,6 @@
         }
       }
     },
-    "A link or file wants to add profiles to Elarni." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ссылка или файл хочет добавить профили в Elarni."
-          }
-        }
-      }
-    },
     "A list downloaded from %@ (%@)." : {
       "localizations" : {
         "en" : {
@@ -2531,6 +2521,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "По правилам конфигурации сервера"
+          }
+        }
+      }
+    },
+    "Connected · server not used" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Подключено · сервер не используется"
           }
         }
       }
@@ -5689,12 +5689,76 @@
         }
       }
     },
-    "Import this link?" : {
+    "Add this subscription?" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Импортировать эту ссылку?"
+            "value" : "Добавить подписку?"
+          }
+        }
+      }
+    },
+    "Add this server?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавить сервер?"
+          }
+        }
+      }
+    },
+    "Add %lld servers?" : {
+      "localizations" : {
+        "ru" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Добавить %lld сервер?"
+                }
+              },
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Добавить %lld сервера?"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Добавить %lld серверов?"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Добавить %lld сервера?"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Import this routing profile?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Импортировать профиль маршрутизации?"
+          }
+        }
+      }
+    },
+    "Looks like “%@” but is a different address." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выглядит как «%@», но это другой адрес."
           }
         }
       }
@@ -6471,6 +6535,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Выше"
+          }
+        }
+      }
+    },
+    "Mux may be the cause" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Возможно, мешает Mux"
+          }
+        }
+      }
+    },
+    "Mux may be the cause. Only the provider can turn it off." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Возможно, мешает Mux. Отключить может провайдер."
           }
         }
       }
@@ -7493,6 +7577,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Открыть список серверов"
+          }
+        }
+      }
+    },
+    "Open settings" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Открыть настройки"
           }
         }
       }
@@ -9186,6 +9280,46 @@
         }
       }
     },
+    "Setting reset: %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Настройка сброшена: %@"
+          }
+        }
+      }
+    },
+    "Settings reset" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Настройки сброшены"
+          }
+        }
+      }
+    },
+    "Settings reset: %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Настройки сброшены: %@"
+          }
+        }
+      }
+    },
+    "Server not used" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер не используется"
+          }
+        }
+      }
+    },
     "SOCKS port" : {
       "localizations" : {
         "ru" : {
@@ -9991,6 +10125,16 @@
         }
       }
     },
+    "Sites see your real address" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сайты видят ваш настоящий адрес"
+          }
+        }
+      }
+    },
     "Size reduction" : {
       "localizations" : {
         "ru" : {
@@ -10173,6 +10317,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Подписка"
+          }
+        }
+      }
+    },
+    "Subscription address changed" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Адрес подписки изменён"
           }
         }
       }
@@ -11777,12 +11931,32 @@
         }
       }
     },
+    "Turn Mux off" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выключить Mux"
+          }
+        }
+      }
+    },
     "Turn Off" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Выключить"
+          }
+        }
+      }
+    },
+    "Turn off the routing profile?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выключить профиль маршрутизации?"
           }
         }
       }

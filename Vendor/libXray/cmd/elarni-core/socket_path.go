@@ -151,6 +151,11 @@ type pathSubscribe func(notify func(pathChange)) (ended <-chan struct{}, cancel 
 // backoff, and counts as down meanwhile. The caller counted it down before the first try.
 // status, when set, is called once per state transition (nil when subscribed, err when failing).
 func keepSubscribed(events *pathEvents, done <-chan struct{}, subscribe pathSubscribe, notify func(pathChange), backoff func(failures int) time.Duration, status func(error)) {
+	if done == nil {
+		// Go 1.27 can end the whole process in a select whose channels are all nil ("shrinkstack at
+		// bad time"), and ended is nil too for a subscription that cannot end by itself.
+		done = make(chan struct{})
+	}
 	failures := 0
 	var reported, lastFailed bool
 	for {

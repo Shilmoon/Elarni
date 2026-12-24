@@ -55,6 +55,11 @@ final class TunnelCommandCoordinator {
   private var concurrentTail = false
   private var automatic: Set<UUID> = []
   private var probes: Set<UUID> = []
+  /// Told when a change of the user starts to wait for its turn, and when none waits any more.
+  @MainActor var waitingChanged: ((Bool) -> Void)?
+  @MainActor var waitingChanges: Set<UUID> = [] {
+    didSet { if waitingChanges.isEmpty != oldValue.isEmpty { waitingChanged?(!waitingChanges.isEmpty) } }
+  }
   var revision: UInt64 { record?.revision ?? 0 }
 
   @MainActor
@@ -125,14 +130,15 @@ final class TunnelCommandCoordinator {
   }
 
   /// `admit` runs when the command's turn comes, before a Connect saves its intent: what it refuses leaves the saved
-  /// intent and its revision as they were.
+  /// intent and its revision as they were. `change` marks what the user changed, whose wait `waitingChanged` tells.
   @MainActor
   func perform(intent requested: Intent? = nil, automatic isAutomatic: Bool = false, concurrent: Bool = false,
-               readOnly: Bool = false, admit: (@MainActor () throws -> Void)? = nil,
+               readOnly: Bool = false, change: Bool = false, admit: (@MainActor () throws -> Void)? = nil,
                _ operation: @escaping @MainActor () async throws -> Void) async throws {
     if requested == .disconnected {
       // Stop supersedes active and queued work before waiting for ownership.
       for task in pending.values { task.cancel() }
+      waitingChanges.removeAll()
       do { try persist(.disconnected) }
       catch {
         // Still allow an orderly stop; never overwrite an unknown durable schema.
@@ -155,8 +161,10 @@ final class TunnelCommandCoordinator {
     // core of its own, so it still waits for automatic work.
     let predecessor = readOnly ? commandTail : shared ? concurrentPredecessor : tail
     concurrentTail = shared
+    if change && !pending.isEmpty { waitingChanges.insert(id) }
     let task = Task { @MainActor in
       await predecessor?.value
+      self.waitingChanges.remove(id)
       try Task.checkCancellation()
       try admit?()
       if requested == .connected { try self.persist(.connected) }
@@ -174,6 +182,9 @@ final class TunnelCommandCoordinator {
     defer { pending.removeValue(forKey: id); automatic.remove(id); probes.remove(id) }
     try await withTaskCancellationHandler {
       try await task.value
-    } onCancel: { task.cancel() }
+    } onCancel: {
+      task.cancel()
+      Task { @MainActor in self.waitingChanges.remove(id) }
+    }
   }
 }

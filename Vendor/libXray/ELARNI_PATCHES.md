@@ -129,6 +129,11 @@ and a path that ends with `/` for the whole folder.
 - `share/subscription_fetch.go`, `cmd/elarni-core/fetch.go`: the User-Agent of a subscription
   request carries the app version. Test: `cmd/elarni-core/fetch_test.go` compares it with
   `pubspec.yaml`.
+- `share/subscription_fetch.go`: a host in other letters is looked up by its network form (xn--),
+  which HTTP and TLS already used, so DNS is asked about the host that is contacted and that the
+  question before an import names. Test: `share/import_question_cases_test.go` with
+  `share/testdata/import_question_cases.json`, which also holds what the importer reads from each
+  link to elarni-domain's question.
 - `share/subscription_account.go`: a 3x-ui account page served as JSON is read, and a link to that
   page is followed to the feed it names. Only the links on an approved origin count.
 - `share/provider_reply.go`: what a provider says beside its servers (title, banner, traffic, backup

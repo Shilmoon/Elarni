@@ -1028,6 +1028,101 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(vpn.stateLabel, "Connected")
   }
 
+  // A tunnel whose configuration sends everything Direct says so before anything a check found, in the app and in the
+  // widget; the user's own choice changes nothing on a phone, and a group with no server that answers comes first.
+  func testConnectedTunnelThatUsesNoServerSaysSo() async throws {
+    let vpn = IOSVPNController()
+    let tunnel = FixtureTunnel(plan: Data())
+    tunnel.session.liveness = "noTraffic"
+    tunnel.session.serverUse = "unused"
+    vpn.manager = tunnel
+    try await vpn.refreshProvider()
+    XCTAssertTrue(vpn.serverUnused)
+    XCTAssertEqual(vpn.stateLabel, "Connected · server not used")
+    XCTAssertEqual(vpn.widgetState, .serverUnused)
+    // The reply reaches the widget itself, without another event.
+    XCTAssertEqual(ConnectionWidgetStatus.currentState, .serverUnused)
+    tunnel.session.liveness = "ok"
+    for use in ["chosen", nil] {
+      tunnel.session.serverUse = use
+      try await vpn.refreshProvider()
+      XCTAssertFalse(vpn.serverUnused)
+      XCTAssertEqual(vpn.stateLabel, "Connected")
+      XCTAssertEqual(vpn.widgetState, .connected)
+      XCTAssertEqual(ConnectionWidgetStatus.currentState, .connected)
+    }
+    tunnel.session.serverUse = "unused"
+    tunnel.session.failover = ["reserveGroup": true, "exhausted": true]
+    try await vpn.refreshProvider()
+    XCTAssertFalse(vpn.serverUnused)
+    XCTAssertEqual(vpn.widgetState, .connecting)
+  }
+
+  // The Routing page's last step asks where the selected server's own configuration sends the rest.
+  func testServerWhoseConfigurationSendsTheRestDirectIsKnownBeforeConnecting() async throws {
+    let model = IOSAppModel(); await model.start()
+    let direct = #"{"tag":"direct","protocol":"freedom"}"#
+    let server = #"{"tag":"proxy","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}}"#
+    for (outbounds, expected) in [("\(direct),\(server)", true), ("\(server),\(direct)", false)] {
+      let group = try await importLocal(model, #"{"remarks":"Rest","outbounds":[\#(outbounds)]}"#)
+      let answer = await model.serverRestDirect(try XCTUnwrap(group.nodes.first).id)
+      XCTAssertEqual(answer, expected, outbounds)
+      try await model.delete(group)
+    }
+    let missing = await model.serverRestDirect("missing")
+    XCTAssertFalse(missing)
+  }
+
+  // A refresh rewrites the provider's own routing profile, also one the user assigned by hand: when it turns Direct,
+  // that is not the user's choice until they edit it.
+  func testProviderProfileThatTurnsDirectIsNotTheUsersChoice() async throws {
+    let model = IOSAppModel(); await model.start()
+    let group = try await importLocal(model, #"{"remarks":"Theirs","outbounds":[{"tag":"proxy","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}},{"tag":"direct","protocol":"freedom"}]}"#)
+    let store = try XCTUnwrap(model.store), node = try XCTUnwrap(group.nodes.first).id
+    // What the extension's compile of the plan answers.
+    func use() async throws -> String? {
+      let plan = try await model.makePlan(nodeID: node)
+      let choices = try XCTUnwrap(JSONDecoder().decode(TunnelPlan.self, from: plan).choices)
+      var payload = try model.compilePayload(try store.outbound(nodeID: node), routes: try store.routing.previewRoutes(subscriptionID: group.id),
+                                             preference: nil, port: 10890).payload
+      payload["choices"] = ["routing": choices.routing, "groups": choices.groups]
+      return try RoutingDomainDecoder.request("compileProfile", payload: payload)["serverUse"] as? String
+    }
+    func profile(proxy: Bool) -> String { #"{"Name":"Theirs","GlobalProxy":"\#(proxy)"}"# }
+    try store.routing.importProvider(profile(proxy: true), subscriptionID: group.id)
+    let id = try XCTUnwrap((store.routing.snapshot()["profiles"] as? [[String: Any]])?.first { $0["providerSubscriptionId"] as? String == group.id }?["id"] as? String)
+    _ = try store.routing.assign(subscriptionID: group.id, profileID: id)
+    let through = try await use()
+    XCTAssertNil(through)
+    try store.routing.importProvider(profile(proxy: false), subscriptionID: group.id)
+    let rewritten = try await use()
+    XCTAssertEqual(rewritten, "unused")
+    _ = try store.routing.update(id: id, content: profile(proxy: false))
+    let edited = try await use()
+    XCTAssertEqual(edited, "chosen")
+    try await model.delete(group)
+  }
+
+  // Home says that the provider moved a subscription to another host until the user dismisses it, after a restart too.
+  func testMovedSubscriptionIsSaidUntilDismissed() async throws {
+    let feed = try await serveFeed(); defer { feed.stop() }
+    let model = IOSAppModel(); await model.start()
+    let known = Set(model.subscriptions.map(\.id))
+    try await model.importInput("http://127.0.0.1:\(feed.port)/moving")
+    for _ in 0..<4 { if let warning = model.approval { try await model.refresh(warning.subscriptionID, challenge: warning.challenge) } }
+    model.reload()
+    let source = try XCTUnwrap(model.subscriptions.first { !known.contains($0.id) }), moved = try XCTUnwrap(source.moved)
+    XCTAssertEqual([moved.from, moved.to], ["127.0.0.1", "localhost"])
+    XCTAssertFalse(moved.hidden)
+    XCTAssertLessThan(abs(moved.at.timeIntervalSinceNow), 60)
+    try model.hideMove(source)
+    let reopened = IOSAppModel(); await reopened.start()
+    let kept = try XCTUnwrap(reopened.subscriptions.first { $0.id == source.id }?.moved)
+    XCTAssertTrue(kept.hidden)
+    XCTAssertEqual([kept.from, kept.to], ["127.0.0.1", "localhost"])
+    try await model.delete(source)
+  }
+
   // Small probes pass on a server whose network cuts transfers off; the extension's transfer checks say so.
   func testConnectedServerWhoseNetworkCutsTransfersOffSaysSo() async throws {
     let vpn = IOSVPNController()
@@ -1239,7 +1334,7 @@ final class ElarniTests: XCTestCase {
     try seed.savePreferences(recovery)
     // The app still refuses XDNS profiles at import, so the stored fact is written as an import would store it.
     let catalogURL = fixture.dir.appendingPathComponent("subscriptions-v1.json")
-    var catalog = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as? [String: Any])
+    var catalog = try XCTUnwrap(JSONSerialization.jsonObject(with: savedCatalog(catalogURL)) as? [String: Any])
     catalog["subscriptions"] = (catalog["subscriptions"] as? [[String: Any]] ?? []).map { record in
       var r = record; r["nodes"] = (r["nodes"] as? [[String: Any]] ?? []).map { var n = $0; n["xdns"] = true; return n }; return r
     }
@@ -1298,7 +1393,7 @@ final class ElarniTests: XCTestCase {
     let group = try await importLocal(seed, "socks://127.0.0.1:1080#Slow\nsocks://127.0.0.1:1081#Tunnel\nsocks://127.0.0.1:1082#Fast")
     let (slow, xdns, fast) = (group.nodes[0], group.nodes[1], group.nodes[2])
     let catalogURL = fixture.dir.appendingPathComponent("subscriptions-v1.json")
-    var catalog = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as? [String: Any])
+    var catalog = try XCTUnwrap(JSONSerialization.jsonObject(with: savedCatalog(catalogURL)) as? [String: Any])
     catalog["subscriptions"] = (catalog["subscriptions"] as? [[String: Any]] ?? []).map { record in
       var r = record; r["nodes"] = (r["nodes"] as? [[String: Any]] ?? []).map { var n = $0; if n["id"] as? String == xdns.id { n["xdns"] = true }; return n }; return r
     }
@@ -1391,6 +1486,8 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(statuses.map(ConnectionWidgetStatus.state), [.disconnected, .connected, .connecting, .connecting, .disconnected, .disconnected])
     XCTAssertEqual(ConnectionWidgetStatus.presentation(state: .connected, server: "DE Berlin"),
                    .init(status: "Connected", server: "DE Berlin", action: "Disconnect", connects: false))
+    XCTAssertEqual(ConnectionWidgetStatus.presentation(state: .serverUnused, server: "DE Berlin"),
+                   .init(status: "Server not used", server: "DE Berlin", action: "Disconnect", connects: false))
     XCTAssertEqual(ConnectionWidgetStatus.presentation(state: .connecting, server: "DE Berlin"),
                    .init(status: "Connecting…", server: "DE Berlin", action: "Disconnect", connects: false))
     XCTAssertEqual(ConnectionWidgetStatus.presentation(state: .disconnected, server: nil),
@@ -2726,7 +2823,7 @@ final class ElarniTests: XCTestCase {
 
     let catalogURL = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
       appropriateFor: nil, create: true).appendingPathComponent("Elarni/subscriptions-v1.json")
-    var catalogJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as? [String: Any])
+    var catalogJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: savedCatalog(catalogURL)) as? [String: Any])
     catalogJSON["runtimeReconciliationRequired"] = true
     try JSONSerialization.data(withJSONObject: catalogJSON).write(to: catalogURL, options: [.atomic])
     let relaunched = IOSAppModel()
@@ -3177,7 +3274,8 @@ final class ElarniTests: XCTestCase {
     let copyDir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-routing-journal-\(UUID())")
     defer { try? FileManager.default.removeItem(at: copyDir) }
     try FileManager.default.copyItem(at: try XCTUnwrap(model.directory), to: copyDir)
-    let reopened = try SubscriptionStore(directory: copyDir, routing: RoutingStore(directory: copyDir.appendingPathComponent("Routing", isDirectory: true)))
+    let reopened = try SubscriptionStore(directory: copyDir, routing: RoutingStore(directory: copyDir.appendingPathComponent("Routing", isDirectory: true)),
+                                         secretAccess: IOSAppModel.defaultSecretAccess())
     XCTAssertNil((reopened.routing.snapshot()["assignments"] as? [String: String])?[group.id])
     XCTAssertTrue(reopened.runtimeReconciliationRequired)
     tunnel.resumeSave(); try await editTask.value
@@ -3926,7 +4024,7 @@ final class ElarniTests: XCTestCase {
     func id(_ name: String) throws -> String { try XCTUnwrap(imported.nodes.first { $0.name == name }).id }
     let files = FileManager.default.enumerator(at: fixture.dir, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL } ?? []
     let catalog = try XCTUnwrap(files.first { $0.lastPathComponent == "subscriptions-v1.json" })
-    var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: catalog)) as? [String: Any])
+    var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: savedCatalog(catalog)) as? [String: Any])
     var sources = try XCTUnwrap(saved["subscriptions"] as? [[String: Any]])
     let place = try XCTUnwrap(sources.firstIndex { $0["id"] as? String == imported.id })
     sources[place]["reserve"] = ["primary": [try id("Auto"), try id("NL")], "reserve": [try id("Mobile")]]
@@ -4025,7 +4123,7 @@ final class ElarniTests: XCTestCase {
     func id(_ name: String) throws -> String { try XCTUnwrap(imported.nodes.first { $0.name == name }).id }
     let files = FileManager.default.enumerator(at: fixture.dir, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL } ?? []
     let catalog = try XCTUnwrap(files.first { $0.lastPathComponent == "subscriptions-v1.json" })
-    var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: catalog)) as? [String: Any])
+    var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: savedCatalog(catalog)) as? [String: Any])
     var sources = try XCTUnwrap(saved["subscriptions"] as? [[String: Any]])
     let place = try XCTUnwrap(sources.firstIndex { $0["id"] as? String == imported.id })
     sources[place]["reserve"] = ["primary": [try id("Auto"), try id("NL")], "reserve": [try id("Mobile")]]
@@ -6501,6 +6599,57 @@ final class ElarniTests: XCTestCase {
     try await model.delete(source)
   }
 
+  // A Trojan server with Mux on is named only while it is in use and nothing passes; turning its Mux off changes that
+  // one field and reaches the tunnel.
+  func testATrojanServerWithMuxIsNamedAndOnlyItsMuxIsTurnedOff() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let config = #"{"outbounds":[{"tag":"proxy","protocol":"trojan","settings":{"servers":[{"address":"127.0.0.1","port":1080,"password":"fixture"}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"fixture.example"}},"mux":{"enabled":true,"concurrency":8,"xudpConcurrency":16}}]}"#
+    // The second server is the same without Mux.
+    let group = try await importLocal(model, "[\(config),\(config.replacingOccurrences(of: "1080", with: "1081").replacingOccurrences(of: #""enabled":true"#, with: #""enabled":false"#))]")
+    XCTAssertEqual(group.nodes.count, 2)
+    let node = try XCTUnwrap(group.nodes.first)
+    try await model.select(node)
+    addTeardownBlock { @MainActor in
+      await model.disconnect()
+      model.vpn.manager = nil
+      for source in model.subscriptions where source.id == group.id { try await model.delete(source) }
+    }
+    XCTAssertNil(model.trojanMux)
+    let tunnel = try await fixtureTunnel(model, on: node)
+    for liveness in ["ok", "stalled", nil] {
+      tunnel.session.liveness = liveness
+      try await model.vpn.refreshProvider()
+      XCTAssertNil(model.trojanMux, liveness ?? "unchecked")
+    }
+    tunnel.session.liveness = "noTraffic"
+    try await model.vpn.refreshProvider()
+    let named = try XCTUnwrap(model.trojanMux)
+    XCTAssertEqual(named, TrojanMuxServer(nodeID: node.id, hidden: false))
+    // The core's own selector may stand on another server, or on one the app no longer has.
+    let backup = try XCTUnwrap(model.store).outboundRef(nodeID: group.nodes[1].id)
+    for active in [backup, "retired"] {
+      tunnel.session.failover = ["active": active, "switches": 1, "exhausted": false]
+      try await model.vpn.refreshProvider()
+      XCTAssertTrue(model.vpn.noTraffic)
+      XCTAssertNil(model.trojanMux, active)
+    }
+    tunnel.session.failover = nil
+    try await model.vpn.refreshProvider()
+    XCTAssertEqual(model.trojanMux, named)
+    func object(_ text: String) throws -> NSDictionary { try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? NSDictionary) }
+    let before = try model.nodeConfig(node), plan = model.vpn.savedPlan
+    XCTAssertEqual(before.components(separatedBy: "\"enabled\" : true").count, 2)
+    try await model.turnTrojanMuxOff(named)
+    model.reload()
+    XCTAssertEqual(try object(model.nodeConfig(node)), try object(before.replacingOccurrences(of: "\"enabled\" : true", with: "\"enabled\" : false")))
+    XCTAssertNotEqual(model.vpn.savedPlan, plan, "the connected tunnel kept Mux")
+    try await model.vpn.refreshProvider()
+    XCTAssertTrue(model.vpn.noTraffic)
+    XCTAssertNil(model.trojanMux)
+  }
+
   // An edit must stay one Xray server: two servers, or JSON that is no server, are refused and change nothing.
   func testServerConfigEditThatIsNotOneServerIsRefused() async throws {
     let model = IOSAppModel()
@@ -6763,6 +6912,8 @@ final class ElarniTests: XCTestCase {
           headers += "Profile-Title: Northwind\r\n"
         } else if request.contains("/shrink") {
           body = (connections.failing ? "" : "socks://127.0.0.1:1080#Shrink%20First\n") + "socks://127.0.0.1:1081#Shrink%20Second\n"
+        } else if request.contains("/moving") {
+          headers += "New-Url: http://localhost:\(connections.port)/moved\r\n"
         } else if request.contains("/telegram-only") {
           body = connections.failing
             ? "tg://proxy?server=198.51.100.1&port=443&secret=00000000000000000000000000000000\n"
@@ -6793,6 +6944,51 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(ConnectIntent.authenticationPolicy, .requiresLocalDeviceAuthentication)
     XCTAssertEqual(DisconnectIntent.authenticationPolicy, .requiresLocalDeviceAuthentication)
     XCTAssertEqual(ToggleConnectionIntent.authenticationPolicy, .requiresLocalDeviceAuthentication)
+  }
+
+  /// The links every platform is asked about (import_question_tests.rs), read by the linked core.
+  func testAnImportedLinkIsAskedAboutByWhatItAddsAndFromWhere() async throws {
+    let table = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+      .deletingLastPathComponent().appendingPathComponent("Vendor/libXray/share/testdata/import_question_cases.json")
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = try SubscriptionStore(directory: directory, routing: RoutingStore(directory: directory.appendingPathComponent("routing")))
+    for entry in try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: table)) as? [[String: Any]]) {
+      let name = try XCTUnwrap(entry["name"] as? String)
+      let question = try? await store.importQuestion(try XCTUnwrap(entry["input"] as? String))
+      // What the domain's reply says is what the table wants, as the Mac app's check reads it line by line.
+      XCTAssertEqual(question, (entry["want"] as? [String: Any]).flatMap(ImportQuestion.init), name)
+      XCTAssertEqual(question == nil, entry["want"] is NSNull, name)
+    }
+  }
+
+  func testAnImportedLinkWaitsForTheAnswer() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    for source in model.subscriptions { try await model.delete(source) }
+    func open(_ link: String) async throws {
+      model.incoming = nil; model.errorMessage = nil
+      model.acceptURL(try XCTUnwrap(URL(string: link)))
+      for _ in 0..<100 where model.incoming == nil && model.errorMessage == nil { try await Task.sleep(for: .milliseconds(20)) }
+    }
+    try await open("https://sub.bovpn.example/feed#Official")
+    XCTAssertEqual(model.incoming?.question.title, "Add this subscription?")
+    XCTAssertEqual(model.incoming?.question.message, "sub.bovpn.example")
+    XCTAssertTrue(model.subscriptions.isEmpty, "a link was added before the answer")
+    // A link that adds nothing is refused without a question.
+    try await open("elarni://connect?x=1")
+    XCTAssertNil(model.incoming)
+    XCTAssertNotNil(model.errorMessage)
+    model.errorMessage = nil
+    // A routing profile inside another link comes in as the one the question names.
+    let wrapped = "incy://import/" + Data(("happ://routing/add/" + Data(#"{"Name":"Asked","GlobalProxy":"true"}"#.utf8).base64EncodedString()).utf8).base64EncodedString()
+    try await open(wrapped)
+    let incoming = try XCTUnwrap(model.incoming)
+    XCTAssertEqual(incoming.question.title, "Import this routing profile?")
+    try await model.importInput(incoming.text)
+    let profile = try XCTUnwrap(model.routingProfiles.first { $0.name == "Asked" })
+    try await model.editRouting { _ = try $0.delete(id: profile.id) }
+    model.incoming = nil
   }
 
   func testExternalConnectionURLsRequireConfirmation() async throws {
@@ -6854,6 +7050,11 @@ final class ElarniTests: XCTestCase {
     // Heartbeat extends the connected lease without requiring a stop/start transition.
     ConnectionWidgetStatus.heartbeat(state: .connected, in: defaults, nowUptime: 400, bootID: bootA)
     XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 400 + ConnectionWidgetStatus.connectedTTL - 10, bootID: bootA), .connected)
+    // A tunnel that uses no server holds the same lease.
+    ConnectionWidgetStatus.heartbeat(state: .serverUnused, in: defaults, nowUptime: 400, bootID: bootA)
+    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 410, bootID: bootA), .serverUnused)
+    XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 400 + ConnectionWidgetStatus.connectedTTL + 1, bootID: bootA), .unknown)
+    ConnectionWidgetStatus.heartbeat(state: .connected, in: defaults, nowUptime: 400, bootID: bootA)
     // Unclean provider exit without stop callback: lease expires to .unknown instead of staying Connected indefinitely.
     XCTAssertEqual(ConnectionWidgetStatus.state(in: defaults, nowUptime: 400 + ConnectionWidgetStatus.connectedTTL + 1, bootID: bootA), .unknown)
     // Device reboot (different boot session UUID) immediately invalidates a previously published .connected state.
@@ -6882,19 +7083,9 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(try store.inboundCredentialsMissing(ref: ref))
 
     // A temporarily locked Keychain must throw rather than look like a missing item.
-    let lockedAccess = SubscriptionSecretAccess(
-      add: { _, _ in errSecInteractionNotAllowed },
-      copy: { _, _ in errSecInteractionNotAllowed },
-      update: { _, _ in errSecInteractionNotAllowed },
-      delete: { _ in errSecInteractionNotAllowed },
-      accessGroup: { "fixture.ios.shared" }
-    )
-    let lockedStore = try SubscriptionStore(
-      directory: fixture.directory.appendingPathComponent("Locked", isDirectory: true),
-      routing: try RoutingStore(directory: fixture.directory.appendingPathComponent("LockedRouting", isDirectory: true)),
-      secretAccess: lockedAccess
-    )
-    XCTAssertThrowsError(try lockedStore.inboundCredentialsMissing(ref: ref))
+    fixture.locked = true
+    XCTAssertThrowsError(try store.inboundCredentialsMissing(ref: ref))
+    fixture.locked = false
 
     // App model creates Logs & Diagnostics with backup exclusion.
     let model = IOSAppModel()
@@ -7970,7 +8161,7 @@ final class ElarniTests: XCTestCase {
     valid.muxEnabled = true
     valid.trustedWiFiNetworks = ["Home"]
     try valid.validate()
-    func open(_ broken: [String: Any], _ expected: IOSTunnelSettings, _ name: String) async throws -> IOSAppModel {
+    func open(_ broken: [String: Any], _ expected: IOSTunnelSettings, _ reset: [String], _ name: String) async throws -> IOSAppModel {
       for old in asideFiles(in: fixture.dir, stem: "ios-settings") {
         try FileManager.default.removeItem(at: fixture.dir.appendingPathComponent(old))
       }
@@ -7984,6 +8175,8 @@ final class ElarniTests: XCTestCase {
       XCTAssertEqual(model.subscriptions.map(\.id), [subID], name)
       XCTAssertEqual(try Data(contentsOf: file), saved, "\(name): opening changed the saved file")
       XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-settings"), [], name)
+      // Home names what was left out: by setting, never with its value, and after a restart too.
+      XCTAssertEqual(model.resetSettings.names, reset, name)
       for idle in [600, 601] {
         var next = model.settings; next.idleTimeoutSeconds = idle
         try await model.saveSettings(next)
@@ -7991,21 +8184,87 @@ final class ElarniTests: XCTestCase {
       let aside = asideFiles(in: fixture.dir, stem: "ios-settings")
       XCTAssertEqual(aside.count, 1, name)
       XCTAssertEqual(try aside.first.map { try Data(contentsOf: fixture.dir.appendingPathComponent($0)) }, saved, name)
+      XCTAssertEqual(fixture.defaults.stringArray(forKey: ResetSettings.key), reset, name)
+      let restarted = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+      await restarted.start()
+      XCTAssertEqual(restarted.resetSettings.names, reset, "\(name): another setting's save lost the names")
+      try restarted.hideResetSettings()
+      let hidden = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+      await hidden.start()
+      XCTAssertNil(hidden.resetSettings.names, "\(name): the hidden notice came back")
+      XCTAssertEqual(hidden.settings, model.settings, name)
       return model
     }
     _ = try await open(["socksPort": 0, "httpPort": 10_891], {
       var expected = valid; expected.socksPort = 10_890; expected.httpPort = 10_891; return expected
-    }(), "a port out of range")
-    _ = try await open(["tcpMaxConnections": "many"], valid, "a limit of a wrong type")
-    _ = try await open(["tcpMaxConnections": -1, "preferredIP": 7], valid, "two refused settings")
+    }(), ["socksPort"], "a port out of range")
+    _ = try await open(["tcpMaxConnections": "many"], valid, ["tcpMaxConnections"], "a limit of a wrong type")
+    _ = try await open(["tcpMaxConnections": -1, "preferredIP": 7], valid, ["preferredIP", "tcpMaxConnections"], "two refused settings")
+    _ = try await open(["fragmentLength": "100-20000000"], valid, ["fragmentationEnabled"], "a fragment range that is too long")
     _ = try await open(["includeAllNetworks": "strict", "includedRoutes": ["10.0.0.0/8"]], {
       var expected = valid; expected.includeAllNetworks = false; return expected
-    }(), "a refused kill switch")
+    }(), ["includeAllNetworks", "includedRoutes"], "a refused kill switch")
     // The login is asked for as in a new install, although the choice itself could not be read.
     let login = try await open(["inboundAuthEnabled": "on"], {
       var expected = valid; expected.allowLAN = false; return expected
-    }(), "a refused login choice")
+    }(), ["allowLAN", "inboundAuthEnabled"], "a refused login choice")
     XCTAssertEqual(login.settings.inboundCredentialRef, reference)
+  }
+
+  /// Home names a reset setting until it is set again or the notice is hidden, before any other save too.
+  func testAResetSettingIsNamedUntilItIsSetAgainOrHidden() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    _ = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    let file = fixture.dir.appendingPathComponent("ios-settings.json")
+    let map = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+    // The path of a DNS address can be a personal key.
+    let dns = #"{"DomesticDNSIP":"203.0.113.54","DomesticDNSType":"DoU","RemoteDNSDomain":"https://dns.example/key%zz","RemoteDNSType":"DoH"}"#
+    let broken = try JSONSerialization.data(withJSONObject: map.merging(["customDNS": dns, "tcpMaxConnections": -1]) { $1 })
+    func open() async -> IOSAppModel {
+      let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+      await model.start()
+      return model
+    }
+    try broken.write(to: file)
+    let model = await open()
+    XCTAssertEqual(model.resetSettings.names, ["customDNS", "tcpMaxConnections"])
+    try await model.saveSettings { $0.tcpMaxConnections = 512 }
+    XCTAssertEqual(model.resetSettings.names, ["customDNS"])
+    var reopened = await open()
+    XCTAssertEqual(reopened.resetSettings.names, ["customDNS"])
+    try await reopened.saveSettings { $0.profileDNSMode = "default" }
+    XCTAssertNil(reopened.resetSettings.names)
+    reopened = await open()
+    XCTAssertNil(reopened.resetSettings.names)
+
+    try broken.write(to: file)
+    try await open().hideResetSettings()
+    reopened = await open()
+    XCTAssertNil(reopened.resetSettings.names)
+    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-settings").count, 2)
+    XCTAssertFalse(fixture.defaults.dictionaryRepresentation().values.contains { "\($0)".contains("dns.example") })
+  }
+
+  func testTheResetNoticeNamesTheSettingsAndOpensTheirPage() {
+    func notice(_ names: [String]?) -> ResetSettingsNotice? { ResetSettingsNotice(ResetSettings(names: names)) }
+    XCTAssertNil(notice(nil))
+    XCTAssertEqual(notice(["customDNS"])?.title, String(localized: "Setting reset: \(String(localized: "Custom DNS"))"))
+    XCTAssertEqual(notice(["customDNS"])?.page, .dns)
+    XCTAssertEqual(notice(["fragmentationEnabled"])?.page, .advanced)
+    XCTAssertEqual(notice(["customDNS", "fragmentationEnabled"])?.title,
+                   String(localized: "Settings reset: \("\(String(localized: "Custom DNS")), \(String(localized: "Fragmentation"))")"))
+    XCTAssertNil(notice(["customDNS", "fragmentationEnabled"])?.page)
+    // A file that could not be read, or a setting of another version, has no name to say.
+    for names in [[], ["ofAnotherVersion"]] {
+      XCTAssertEqual(notice(names)?.title, String(localized: "Settings reset"))
+      XCTAssertNil(notice(names)?.page)
+    }
+    // Every setting that can be left out has a title.
+    for name in Mirror(reflecting: IOSTunnelSettings()).children.compactMap(\.label) where name != "version" {
+      var reset = ResetSettings()
+      reset.leaveOut(saved: [name: "saved"], kept: [:], current: [:])
+      XCTAssertNotEqual(ResetSettingsNotice(reset)?.title, String(localized: "Settings reset"), name)
+    }
   }
 
   func testSettingsThatCannotBeReadStillAskForALogin() async throws {
@@ -8020,9 +8279,33 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.subscriptions.map(\.id), [subID])
     XCTAssertTrue(model.settings.inboundAuthEnabled)
     XCTAssertNotNil(model.settings.inboundCredentialRef)
+    XCTAssertEqual(model.resetSettings.names, [])
     // Saving the new login keeps the file that could not be read.
     let aside = asideFiles(in: fixture.dir, stem: "ios-settings")
     XCTAssertEqual(try aside.map { try Data(contentsOf: fixture.dir.appendingPathComponent($0)) }, [cut])
+  }
+
+  /// A login that could not be made yet is not saved as turned off, so the next launch asks for one again.
+  func testHidingTheResetNoticeKeepsALoginThatCouldNotBeMade() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    try Data(#"{"socksPort":20890,"inboundAuth"#.utf8).write(to: fixture.dir.appendingPathComponent("ios-settings.json"))
+    let locked = SubscriptionSecretAccess(
+      add: { _, _ in errSecInteractionNotAllowed },
+      copy: { _, _ in errSecInteractionNotAllowed },
+      update: { _, _ in errSecInteractionNotAllowed },
+      delete: { _ in errSecInteractionNotAllowed },
+      accessGroup: { "fixture.ios.shared" }
+    )
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, secretAccess: locked)
+    await model.start()
+    XCTAssertNil(model.settings.inboundCredentialRef)
+    XCTAssertEqual(model.resetSettings.names, [])
+    try model.hideResetSettings()
+    XCTAssertNil(model.resetSettings.names)
+    let reopened = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await reopened.start()
+    XCTAssertTrue(reopened.settings.inboundAuthEnabled)
+    XCTAssertNotNil(reopened.settings.inboundCredentialRef)
   }
 
   /// The file holds only how far an automatic reconnect had come, so nothing of it is kept.
@@ -8110,7 +8393,7 @@ final class ElarniTests: XCTestCase {
     let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
     let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
     let catalogURL = fixture.dir.appendingPathComponent("subscriptions-v1.json")
-    let savedCatalog = try Data(contentsOf: catalogURL)
+    let catalogBefore = try Data(contentsOf: catalogURL)
     let journalBytes = Data("{bad".utf8)
     try journalBytes.write(to: fixture.dir.appendingPathComponent("refresh-transaction-v1.json"))
     let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
@@ -8125,11 +8408,112 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.subscriptions.map(\.id), [subID])
     XCTAssertEqual(model.routingProfiles.map(\.name), ["Before"])
     XCTAssertTrue(FileManager.default.fileExists(atPath: catalogURL.path))
-    XCTAssertEqual(try Data(contentsOf: catalogURL), savedCatalog)
+    XCTAssertEqual(try Data(contentsOf: catalogURL), catalogBefore)
     XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
     let movedJournal = asideFiles(in: fixture.dir, stem: "refresh-transaction-v1")
     XCTAssertEqual(movedJournal.count, 1)
-    XCTAssertEqual(try Data(contentsOf: fixture.dir.appendingPathComponent(movedJournal[0])), journalBytes)
+    XCTAssertEqual(try savedCatalog(fixture.dir.appendingPathComponent(movedJournal[0])), journalBytes)
+  }
+
+  private static let catalogFiles = ["Routing/routing-v1.json", "subscriptions-v1.json"]
+
+  /// The device's own Keychain: the files of a version before the encryption are sealed, with a key no backup carries.
+  func testPlainCatalogIsSealedWithAKeyThatStaysOnThisDevice() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    let files = Self.catalogFiles.map { fixture.dir.appendingPathComponent($0) }
+    for file in files { try savedCatalog(file).write(to: file) }
+    XCTAssertTrue(try String(contentsOf: files[1], encoding: .utf8).contains("Kept"))
+    for _ in 1...2 {
+      let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+      await model.start()
+      XCTAssertNil(model.storageFailure)
+      XCTAssertEqual(model.subscriptions.map(\.id), [subID])
+      XCTAssertEqual(model.routingProfiles.map(\.name), ["Before"])
+      for file in files {
+        XCTAssertNotEqual(try Data(contentsOf: file), try savedCatalog(file), "\(file.lastPathComponent) stayed plain")
+        XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains("Kept"))
+      }
+    }
+    var found: CFTypeRef?
+    XCTAssertEqual(SecItemCopyMatching([
+      kSecClass: kSecClassGenericPassword, kSecAttrService: SubscriptionSecretAccess.service, kSecAttrAccount: CatalogSeal.keyRef,
+      kSecUseDataProtectionKeychain: true, kSecReturnAttributes: true,
+    ] as CFDictionary, &found), errSecSuccess)
+    let item = try XCTUnwrap(found as? [String: Any])
+    XCTAssertEqual(item[kSecAttrAccessible as String] as? String, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
+    XCTAssertEqual((item[kSecAttrSynchronizable as String] as? NSNumber)?.boolValue ?? false, false)
+  }
+
+  /// A backup restored on another iPhone brings the files without their key.
+  func testCatalogOfAnotherDeviceStartsEmptyAndSaysNothing() async throws { try await catalogOfAnotherDevice(cut: false) }
+
+  /// The same when the app ended after it had set the files aside and before it changed recovery.
+  func testCutFirstStartWithTheCatalogOfAnotherDeviceSaysNothing() async throws { try await catalogOfAnotherDevice(cut: true) }
+
+  private func catalogOfAnotherDevice(cut: Bool) async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let (old, new) = (try CatalogFixture(), try CatalogFixture()); defer { old.remove(); new.remove() }
+    func open(_ device: CatalogFixture) async -> IOSAppModel {
+      let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false, secretAccess: device.access())
+      await model.start()
+      return model
+    }
+    let seed = await open(old)
+    try await seed.importInput("socks://127.0.0.1:1080#Old")
+    let group = try XCTUnwrap(seed.subscriptions.first)
+    var recovery = seed.preferences
+    recovery.theme = "dark"
+    recovery.automation = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: group.id, nodeIDs: [group.nodes[0].id],
+      targets: [.init(id: "a", url: "https://a.invalid/204", expectedStatus: 204, expectedBody: "")])
+    try seed.savePreferences(recovery)
+    let before = try Self.catalogFiles.map { try Data(contentsOf: fixture.dir.appendingPathComponent($0)) }
+    if cut {
+      _ = try SubscriptionStore(directory: fixture.dir, routing: RoutingStore(directory: fixture.dir.appendingPathComponent("Routing"),
+        secretAccess: new.access()), secretAccess: new.access())
+    }
+    let model = await open(new)
+    XCTAssertTrue(model.loaded)
+    XCTAssertNil(model.storageFailure)
+    XCTAssertNil(model.errorMessage)
+    XCTAssertNil(model.notice)
+    XCTAssertTrue(model.subscriptions.isEmpty)
+    XCTAssertTrue(model.routingProfiles.isEmpty)
+    XCTAssertFalse(model.preferences.automation.enabled)
+    XCTAssertEqual(model.preferences.theme, "dark")
+    let kept = asideFiles(in: fixture.dir.appendingPathComponent("Routing"), stem: "routing-v1").map { "Routing/" + $0 }
+      + asideFiles(in: fixture.dir, stem: "subscriptions-v1")
+    XCTAssertEqual(try kept.map { try Data(contentsOf: fixture.dir.appendingPathComponent($0)) }, before)
+    try await model.importInput("socks://127.0.0.1:1081#New")
+    let again = await open(new)
+    XCTAssertEqual(again.subscriptions.flatMap(\.nodes).map(\.name), ["New"])
+    XCTAssertNil(again.notice)
+  }
+
+  func testLockedKeychainIsNoEmptyCatalog() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let device = try CatalogFixture(); defer { device.remove() }
+    func model() -> IOSAppModel {
+      IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false, secretAccess: device.access())
+    }
+    let seed = model()
+    await seed.start()
+    try await seed.importInput("socks://127.0.0.1:1080#Kept")
+    let files = Self.catalogFiles.map { fixture.dir.appendingPathComponent($0) }
+    let before = try files.map { try Data(contentsOf: $0) }
+    device.locked = true
+    let locked = model()
+    await locked.start()
+    XCTAssertFalse(locked.loaded)
+    XCTAssertEqual(locked.storageFailure?.code, StorageFailure.unavailable)
+    XCTAssertFalse(locked.storageResettable)
+    await locked.resetStorage()
+    XCTAssertEqual(try files.map { try Data(contentsOf: $0) }, before)
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
+    device.locked = false
+    await locked.start()
+    XCTAssertTrue(locked.loaded)
+    XCTAssertEqual(locked.subscriptions.flatMap(\.nodes).map(\.name), ["Kept"])
   }
 
   func testResetStoragePropagatesVPNLoadErrorBeforeRenaming() async throws {
@@ -8301,7 +8685,7 @@ final class ElarniTests: XCTestCase {
     let sid = try await store.registerProfiles("vless://11111111-1111-1111-1111-111111111111@192.0.2.1:443?security=tls&sni=example.com#Legacy")
     _ = try await store.refresh(id: sid)
     let file = fixture.directory.appendingPathComponent("subscriptions-v1.json")
-    var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+    var json = try XCTUnwrap(JSONSerialization.jsonObject(with: savedCatalog(file, fixture.access())) as? [String: Any])
     var subs = try XCTUnwrap(json["subscriptions"] as? [[String: Any]])
     var nodes = try XCTUnwrap(subs[0]["nodes"] as? [[String: Any]])
     nodes[0].removeValue(forKey: "probeKeys"); nodes[0]["probeKey"] = "example.com"
@@ -8698,7 +9082,7 @@ final class ElarniTests: XCTestCase {
     XCTAssertFalse(completed.runtimeReconciliationRequired)
 
     // Stale journal -> discarded without rollback even when subscription-only writes advanced rev ahead of routing rev (Finding 5)
-    let oldSubData = try Data(contentsOf: fixture.directory.appendingPathComponent("subscriptions-v1.json"))
+    let oldSubData = try savedCatalog(fixture.directory.appendingPathComponent("subscriptions-v1.json"), fixture.access())
     let oldRoutingData = try completed.routing.checkpoint()
     _ = try completed.rename(id: sub, name: "IOSNewerSubName")
     let newerRev = completed.coordinatedRevision
@@ -8970,7 +9354,7 @@ final class ElarniTests: XCTestCase {
       XCTAssertEqual(err.dimension, "membersPerReachableGroup")
       XCTAssertEqual(err.allowed, 4)
     }
-    XCTAssertTrue(iosRestoreFix.secrets.isEmpty)
+    XCTAssertEqual(Array(iosRestoreFix.secrets.keys), [CatalogSeal.keyRef])
 
     // Finding 4: finishBackupRestore preserves pinned credentials and records failed Keychain deletes before clearing journal
     let pinFix = try CatalogFixture(); defer { pinFix.remove() }
@@ -11224,6 +11608,15 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(model.usingPreviousConfig)
     XCTAssertTrue(model.runningSnapshotDiverged)
     XCTAssertGreaterThanOrEqual(model.policyRepairStatus.unavailableRules, 1)
+
+    // The tunnel does not run what is stored now, so a stored Trojan server with Mux is not blamed for it.
+    _ = try await store.replaceNodeConfig(nodeID: primaryID, content: #"{"outbounds":[{"tag":"proxy","protocol":"trojan","settings":{"servers":[{"address":"127.0.0.1","port":1080,"password":"fixture"}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"fixture.example"}},"mux":{"enabled":true}}]}"#)
+    XCTAssertNotNil(store.trojanMux(nodeID: primaryID))
+    tunnel.session.liveness = "noTraffic"
+    try await model.vpn.refreshProvider()
+    XCTAssertTrue(model.vpn.noTraffic)
+    XCTAssertTrue(model.usingPreviousConfig)
+    XCTAssertNil(model.trojanMux)
   }
 
   /// Finding 1 & Finding 3 iOS pinning:
@@ -11776,7 +12169,7 @@ final class ElarniTests: XCTestCase {
     legacyDraft.add("domain:more.example", to: .direct, network: false)
     let legacyUpdatedContent = String(decoding: try JSONSerialization.data(withJSONObject: try legacyDraft.validated(), options: [.sortedKeys]), as: UTF8.self)
     _ = try await defaultModel.saveRoutingProfile(profileID: prof0.id, content: legacyUpdatedContent, policy: nil, expectedRevision: snap0.revision)
-    let onDiskAfterLegacy = try XCTUnwrap(JSONSerialization.jsonObject(with: try Data(contentsOf: routingURL)) as? [String: Any])
+    let onDiskAfterLegacy = try XCTUnwrap(JSONSerialization.jsonObject(with: savedCatalog(routingURL)) as? [String: Any])
     XCTAssertEqual(onDiskAfterLegacy["schemaVersion"] as? Int, 1)
     let profAfterLegacy = try XCTUnwrap(defaultModel.routingProfiles.first { $0.id == prof0.id })
     let profAfterLegacyObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(profAfterLegacy.json.utf8)) as? [String: Any])
@@ -15812,6 +16205,7 @@ private final class FixtureSession: NETunnelProviderSession {
   var transferPassed = false
   var reply = "switched"
   var liveness: String?
+  var serverUse: String?
   var switches = 0
   var onSwitchCount: ((Int) -> Void)?
   var startAttempts = 0
@@ -15858,6 +16252,7 @@ private final class FixtureSession: NETunnelProviderSession {
     ]
     if transferStalled { response["transferStalled"] = true }
     if transferPassed { response["transferPassed"] = true }
+    response["serverUse"] = serverUse
     if !running.isEmpty { response["configurationDigest"] = running }
     if let failover { response["failover"] = failover }
     if let request = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any], request["operation"] as? String == "adopt" {
@@ -15918,6 +16313,15 @@ private final class FixtureSession: NETunnelProviderSession {
   }
 }
 
+extension RoutingStore {
+  convenience init(directory: URL) throws { try self.init(directory: directory, secretAccess: IOSAppModel.defaultSecretAccess()) }
+}
+
+/// What a store saved in `file`, or the file as it is when it was not sealed.
+@MainActor private func savedCatalog(_ file: URL, _ access: SubscriptionSecretAccess? = nil) throws -> Data {
+  try XCTUnwrap(CatalogSeal(access ?? IOSAppModel.defaultSecretAccess()).read(file)).data
+}
+
 @MainActor
 private final class CatalogFixture {
   let directory: URL
@@ -15954,7 +16358,7 @@ private final class CatalogFixture {
       }, accessGroup: { "fixture.ios.shared" })
   }
   func store(policyGroupsEnabled: Bool = false, releaseCheckpoint: ApplePolicyReleaseCheckpoint? = nil) throws -> SubscriptionStore {
-    let routing = try RoutingStore(directory: directory.appendingPathComponent("Routing"))
+    let routing = try RoutingStore(directory: directory.appendingPathComponent("Routing"), secretAccess: access())
     let store = try SubscriptionStore(directory: directory, routing: routing, secretAccess: access(), policyGroupsEnabled: policyGroupsEnabled, releaseCheckpoint: releaseCheckpoint)
     store.publishRefresh = { [weak store] candidate in
       guard let store else { throw SubscriptionError.invalidState }

@@ -25,7 +25,7 @@ Future<void> main(List<String> arguments) async {
           }
         : {'revision': '2'},
     platformIO: (_, _) async => {},
-    confirmLink: (_) async => true,
+    confirmImport: (_) async => true,
   );
   Completer<void>? held;
   final input = stdin

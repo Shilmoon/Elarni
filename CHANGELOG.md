@@ -6,9 +6,44 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- Elarni says when a connection does not use the server: if the server's configuration sends all traffic directly and you did not
+  choose that, Home, the tray, the menu bar, the Android tile, notification and widget, and the iPhone widget say that the server is
+  not used. A routing profile of the provider counts as your choice only once you edited it. The Routing page shows that such a server
+  sends everything else directly, also before you connect.
+- When a provider moves a subscription to another host, Home names both hosts until you hide the notice, and the subscription's details
+  keep the last move.
+- The question before a link adds something says what it adds and from which address, on a line of its own and never cut: a
+  subscription's address, a server's address, protocol and name, how many servers, or the routing profile. The name a
+  subscription link gives itself is not shown. An address that mixes alphabets, such as a Latin name with a Cyrillic letter, is
+  shown in its network form (xn--) with a warning. A link that adds nothing is refused without a question. A link that turns the
+  routing profile off asks about that.
+- iPhone: this question is an ordinary alert with Cancel in sight.
 - For contributors: no merge and no release waits for a Mac of GitHub any more while the owner's Mac is online. It has had too few of them since
   November 2026 and dropped about half of our jobs after 15 minutes. The macOS checks queue on the owner's Mac, and the newest server cores run
   on macOS in `supply-chain.yml`, daily and on every `main` commit.
+- Windows, Linux, macOS, Android: a change that has to wait for the app's own work, such as a search for a working server, says "Waiting…"
+  at the bottom of the screen after a second. Before, the tap seemed to have done nothing until that work ended.
+- iPhone, macOS, Android: when a new version cannot take a saved setting and resets it, Home names the setting until you set
+  it again or hide the notice.
+- When a Trojan server with Mux on passes no traffic, Home says that Mux may be the cause and offers to turn it off: Xray
+  servers from 26.12.22 refuse such connections.
+
+### Fixed
+
+- Per-app routing with **Only listed**: when the server's address cannot be found, connecting now fails and a backup server is tried, as in the
+  other modes. The VPN used to show as connected while the listed apps had no server. It still starts when no listed app uses the server.
+- Mac: the help for the **Standard** kill switch no longer says that the VPN server's own address stays outside the tunnel: since
+  0.8.0 other apps reach it through the tunnel, except with **Enforce tunnel routes**.
+- Windows: a ping or a connect no longer fails, very rarely and mostly on a busy computer, because Elarni's core ended by itself while it
+  started.
+- iPhone, iPad, Mac: a device backup no longer shows the names of your servers and subscriptions, or your routing rules. Elarni
+  now encrypts the files that hold them with a key that never leaves the device; saved ones are encrypted at the first start.
+  On a new device restored from a backup the server list starts empty: the servers' own keys never came along either. An
+  older Elarni cannot open the encrypted files.
+- A subscription address in other letters, such as Cyrillic ones, is looked up in DNS under the same network name (xn--) the download
+  then uses.
+- iPhone: a routing profile's link inside an import link (`incy://import/…`) is imported instead of refused.
+- macOS: a routing profile's JSON inside an import link is imported instead of refused.
 
 ## 0.8.0 - 2026-12-24
 

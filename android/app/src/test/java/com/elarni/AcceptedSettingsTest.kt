@@ -43,6 +43,31 @@ class AcceptedSettingsTest {
     @Test fun routeListsGoWithTheSwitchThatOverrodeThem() =
         assertSame(valid.without("includeAllNetworks", "excludedRoutes"), kept(obj("includeAllNetworks" to "strict", "includedRoutes" to JSONArray(listOf("10.0.0.0/8")))))
 
+    // Home names what was left out by setting, never with its value: a DNS address can hold a personal key.
+    @Test fun whatWasLeftOutIsNamedUntilItIsSetAgainOrHidden() {
+        val dns = obj("RemoteDNSType" to "DoH", "RemoteDNSDomain" to "https://dns.example/key%zz", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "203.0.113.54")
+        val saved = valid.copy().merge(obj("schemaVersion" to 1, "customDNS" to dns, "profileDNSMode" to "custom", "perAppProcesses" to JSONArray(listOf("not a package")),
+            "tcpMaxConnections" to "many", "udpMaxConnections" to 1024, "fragmentLength" to "1-2-3", "fragmentInterval" to "x"))
+        val kept = valid.without("perAppMode", "perAppProcesses", "perAppTargets")
+        val current = Settings.portableDefaults().merge(kept)
+        val catalog = obj("version" to 1)
+        ResetSettings.leaveOut(catalog, saved, kept, current)
+        val names = listOf("customDNS", "fragmentationEnabled", "perAppMode", "tcpMaxConnections")
+        assertEquals(names, ResetSettings.names(catalog))
+        assertEquals(JSONArray(names).toString(), catalog.getJSONArray("resetSettings").toString())
+        // Opened again before any save, the same ones are found again.
+        ResetSettings.leaveOut(catalog, saved, kept, current)
+        assertEquals(names, ResetSettings.names(catalog))
+        ResetSettings.userSet(catalog, listOf("sort", "socksPort"))
+        assertEquals(names, ResetSettings.names(catalog))
+        ResetSettings.userSet(catalog, listOf("profileDNSMode"))
+        assertEquals(names - "customDNS", ResetSettings.names(catalog))
+        ResetSettings.userSet(catalog, listOf("perAppMode", "perAppProcesses", "perAppTargets"))
+        assertEquals(listOf("fragmentationEnabled", "tcpMaxConnections"), ResetSettings.names(catalog))
+        ResetSettings.hide(catalog)
+        assertFalse(catalog.has("resetSettings"))
+    }
+
     @Test fun aFilePutAsideTakesAFreeName() {
         val directory = Files.createTempDirectory("aside").toFile()
         try {

@@ -14,12 +14,17 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -42,6 +47,8 @@ data class AppState(
     val working: Boolean = false,
     /** Subscription updates the user started that have not ended; one runs a command for each subscription. */
     val updates: Int = 0,
+    /** Changes of the user that wait for work which was there first, such as a recovery round. */
+    val waitingChanges: Int = 0,
     val connection: String = "disconnected",
     /** The strict Private DNS provider apps ask instead of the tunnel's DNS while the core runs ([Engine.privateDnsHost]). */
     val privateDnsHost: String? = null,
@@ -111,20 +118,52 @@ data class AppState(
     val dnsTunnels: Set<String> = emptySet(),
     /** No check through the running core says anything of the selected server ([Engine.uncheckable]): none can verify that it works. */
     val uncheckable: Boolean = false,
+    /** The running tunnel uses no server, and not by the user's choice ([Engine.serverUnused]). */
+    val serverUnused: Boolean = false,
 ) {
-    /** What Home, the tile, the widget and the notification show: "noTraffic" first, then "stalled", else [liveness]; nothing
+    /** What Home, the tile, the widget and the notification show: "serverUnused" first, whatever the checks say of a server no
+     *  app's traffic reaches; then "noTraffic", then "stalled", else [liveness]; nothing
      *  while no check can verify the server the core uses ([uncheckable]): the running core's checks, also one that ends late,
      *  say nothing of it. The checks' own evidence stays for the monitor and recovery. */
-    val trafficState get() = if (uncheckable) null else if (liveness != "noTraffic" && stalled) "stalled" else liveness
+    val trafficState get() = if (serverUnused) "serverUnused" else if (uncheckable) null else if (liveness != "noTraffic" && stalled) "stalled" else liveness
     /** An exhausted selector still holds the session. Toggles must stop it while the displayed verdict stays failed. */
     val controlConnection get() = if (retryingGroup) "connecting" else connection
     val currentServerName get() = Catalog(catalog).let { source ->
         activeNode?.let { source.nodeOrNull(it)?.string("name") } ?: source.selectedName
     }
+    /** The server in use, when nothing passes through it and it is Trojan with Mux on ([Catalog.trojanMux]); null while the
+     *  tunnel runs an older configuration than [source] has. A provider group's core may use another of its servers than the
+     *  selected entry. */
+    fun trojanMux(source: Catalog) = (activeNode ?: source.selected).takeIf {
+        connection == "connected" && trafficState == "noTraffic" && !usingPreviousConfig && source.trojanMux(it) != null }
     /** A subscription update is running, between its commands too. */
     val refreshing get() = updates > 0
     val busy get() = working || refreshing
+    /** A change waits, and no command runs, whose own strip shows then. */
+    val waiting get() = waitingChanges > 0 && !working
 }
+
+/** Runs [block] with the lock, and tells [waits] when it has to wait for it and when that wait ended. */
+internal suspend inline fun <T> Mutex.inTurn(waits: (Boolean) -> Unit, block: () -> T): T {
+    if (!tryLock()) { waits(true); try { lock() } finally { waits(false) } }
+    try { return block() } finally { unlock() }
+}
+
+/** What a change that waits brings to the strip: nothing, its words, or the line alone. */
+internal enum class WaitStrip { NONE, WORDS, LINE }
+
+/** The strip comes up after [after] milliseconds of [waiting] and stays for [hold] at least. A command that [runs] meanwhile
+ *  shows itself there, and the words do not come back after it for the rest of that time. */
+internal fun waitStrip(waiting: Flow<Boolean>, runs: Flow<Boolean>, after: Long = 1000, hold: Long = 1000): Flow<WaitStrip> = flow {
+    while (true) {
+        waiting.first { it }
+        if (withTimeoutOrNull(after) { waiting.first { !it } } != null) continue
+        emit(WaitStrip.WORDS)
+        withTimeoutOrNull(hold) { runs.first { it }; emit(WaitStrip.LINE); awaitCancellation() }
+        if (waiting.first()) { emit(WaitStrip.WORDS); waiting.first { !it } }
+        emit(WaitStrip.NONE)
+    }
+}.distinctUntilChanged()
 
 // Up to two probes share an SNI, so a part takes at most four probe timeouts.
 private const val CONNECTED_TEST_BATCH = 8
@@ -175,6 +214,12 @@ class Repository(private val app: ElarniApplication) {
         val expectedGroupGeneration: Long,
     )
     companion object {
+        /** The commands of [execute] that change nothing, and the subscription update, which shows its line and Cancel from the tap on. */
+        private val silentWaits = setOf("read", "reject", "share", "deviceID", "shareLinks", "policyCapabilities", "readPolicyGroups", "checkPolicyGroup",
+            "readConnections", "directSources", "routingPolicyImpact", "exportRouting", "exportRoutingProfile", "decodeRouting", "exportPerApp",
+            "backup", "diagnostics", "ping", "refresh")
+        /** Whether the strip says that [command] waits for its turn: it changes something. */
+        fun saysItWaits(command: String) = command !in silentWaits
         /** Refuses a change made on another revision than the [saved] one. */
         fun checkRevision(saved: Catalog, expected: Long?) {
             if (expected != null && saved.revision != expected) throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
@@ -305,6 +350,9 @@ class Repository(private val app: ElarniApplication) {
             if (hadSeparatePending) runCatching { clearPending() }
             return recovered to hadInlinePending
         }
+        /** Home's notice of reset settings goes from [catalog], and nothing else changes: [save] gets the copy without it. */
+        internal fun hideResetSettings(catalog: Catalog, save: (Catalog) -> Unit) =
+            save(catalog.copy().apply { ResetSettings.hide(data) })
         /** Production catalog persistence helper used directly by [Repository.persist]: stages candidates into sibling encrypted file. */
         internal fun persistCatalog(
             saveCommitted: (JSONObject) -> Unit,
@@ -920,9 +968,10 @@ class Repository(private val app: ElarniApplication) {
             uncheckable: Boolean = false,
             activeNode: String? = null,
             retryingGroup: Boolean = false,
+            serverUnused: Boolean = false,
         ): String = listOf(
             loading, edits, approvalWarning, automationStatus, whitelist, connection, trafficState, privateDnsHost,
-            uncheckable, activeNode, retryingGroup,
+            uncheckable, activeNode, retryingGroup, serverUnused,
             policySequence, usingPreviousConfig, runningCatalogRevision, pendingCatalogRevision,
             installedPolicyRevision, isPolicySession, policySnapshotError,
         ).joinToString("\u0000")
@@ -1299,7 +1348,7 @@ class Repository(private val app: ElarniApplication) {
             snap.policyGroupsSnapshot?.optLong("policySequence", -1L) ?: -1L,
             snap.usingPreviousConfig, snap.runningCatalogRevision, snap.pendingCatalogRevision,
             snap.installedPolicyRevision, snap.isPolicySession, snap.policySnapshotError,
-            uncheckable = uncheckable, activeNode = snap.activeNode, retryingGroup = snap.retryingGroup)
+            uncheckable = uncheckable, activeNode = snap.activeNode, retryingGroup = snap.retryingGroup, serverUnused = engine.serverUnused)
         if (signature == published) return
         published = signature
         // The core reads its log level as it records, so the saved one applies without a reconnect.
@@ -1310,7 +1359,7 @@ class Repository(private val app: ElarniApplication) {
         val dnsTunnels = if (!changed) mutable.value.dnsTunnels else engine.dnsTunnels.of(catalog)
         mutable.update { it.copy(catalog = copy, loading = loading, privateDnsHost = engine.privateDnsHost,
             approval = approval?.warning?.copy(), automationStatus = automation.status, whitelistMode = automation.whitelist,
-            dnsTunnels = dnsTunnels, uncheckable = uncheckable) }
+            dnsTunnels = dnsTunnels, uncheckable = uncheckable, serverUnused = engine.serverUnused) }
         // Whatever changed what the state shows may have work for the monitor that its long wait would hold back.
         wake()
         app.refreshTile()
@@ -1981,7 +2030,8 @@ class Repository(private val app: ElarniApplication) {
         // The installed apps are read as the editor reads them ([installedApps]), so a test of this command tests its path.
         if (command == "apps") { ready.await(); return@withContext installedApps(mutable.value.catalog.mapObject("settings").strings("perAppProcesses")) }
         if (command == "systemInfo" || command == "routeTable") return@withContext systemPage(command)
-        ready.await(); mutex.withLock {
+        ready.await()
+        mutex.inTurn({ waits -> if (saysItWaits(command)) mutable.update { it.copy(waitingChanges = it.waitingChanges + if (waits) 1 else -1) } }) {
             storageFailure?.let { throw AppFailure(it) }
             if (unless()) throw AppFailure("cancelled")
             val generation = epoch.get()
@@ -2058,6 +2108,7 @@ class Repository(private val app: ElarniApplication) {
                 if (value.command == "prepareConnection") result.put("reconnectAfterReview", true)
                 return result
             }
+            "hideResetSettings" -> { hideResetSettings(catalog, ::note); return obj("saved" to true) }
             "share" -> return catalog.share(id, args.optBoolean("subscription"))
             "deviceID" -> return obj("deviceId" to catalog.deviceID(id))
             "shareLinks" -> return catalog.shareLinks(args.strings("ids"))
@@ -2316,6 +2367,7 @@ class Repository(private val app: ElarniApplication) {
                 } else source.put("manualName", name(requested)).put("name", name(requested))
             }
             "pinSource" -> candidate.source(id).put("pinned", args.getBoolean("value"))
+            "hideSubscriptionMove" -> candidate.hideMove(id)
             // A new random key changes this subscription's device ID only. The next background refresh sends it at once:
             // after a device reply the provider may take it.
             "resetDeviceID" -> candidate.source(id).also { if (!it.has("url")) throw AppFailure("invalid_input") }.put("deviceSalt", newId())
@@ -2360,6 +2412,9 @@ class Repository(private val app: ElarniApplication) {
                 source.put("fallbackHosts", JSONArray(validated.fallbackHosts))
             }
             "updateNodeConfig" -> candidate.replaceNodeConfig(id, args.getString("text"), policyGroupImportVersion = PolicyRouting.negotiatedGroupImportCapability())
+            "turnTrojanMuxOff" -> candidate.turnTrojanMuxOff(id) { text ->
+                candidate.replaceNodeConfig(id, text, policyGroupImportVersion = PolicyRouting.negotiatedGroupImportCapability())
+            }
             "group" -> candidate.selectGroup(id, args.getString("group"), args.getString("choice"))
             "nodeIP" -> {
                 if (args.getString("value") !in listOf("inherit", "automatic", "ipv4", "ipv6")) throw AppFailure("invalid_settings")
@@ -2375,6 +2430,7 @@ class Repository(private val app: ElarniApplication) {
                 Catalog.newDanglingTargets(saved, candidate.settings, candidate.targetServers).takeIf { it.isNotEmpty() }?.let { throw AppFailure("per_app_target_missing", apps = it) }
                 Catalog.newChainedTargets(saved, candidate.settings, candidate.nodes, uid = { name -> runCatching { app.packageManager.getApplicationInfo(name, 0).uid }.getOrNull() })
                     .takeIf { it.isNotEmpty() }?.let { throw AppFailure("per_app_target_chained", apps = it) }
+                ResetSettings.userSet(candidate.data, args.getJSONObject("settings").keys().asSequence().asIterable())
                 candidate.ensureControlKey()
             }
             // Apps that hold the old key stop working until they get this one.
@@ -2392,6 +2448,7 @@ class Repository(private val app: ElarniApplication) {
                 val value = Settings.perAppProfile(args.getString("text"), candidate.settings)
                 // As the editor's save: an active mode with System VPN off is refused (per_app_needs_vpn), not turned on.
                 candidate.data.put("settings", Settings.normalize(candidate.settings.put("perAppMode", value.getString("mode")).put("perAppProcesses", value.getJSONArray("processes")).put("perAppTargets", value.optJSONObject("targets") ?: JSONObject()), candidate.data.optJSONObject("inboundCredentials")))
+                ResetSettings.userSet(candidate.data, listOf("perAppMode"))
             }
             // The editor's "New profile" starts every draft under one name, so a new profile never replaces another.
             "saveRouting" -> { createdRoute = saveRoutingWithPolicy(candidate, id, args.getString("text"), args.optJSONObject("policy")).takeIf { id.isEmpty() } }
@@ -3354,14 +3411,17 @@ class Repository(private val app: ElarniApplication) {
             if (storageFailure != null) return@withLock
             val learned = catalog.copy()
             if (!learned.learnAccount(id, request.getString("url"), answer)) return@withLock
-            try {
-                persist(learned)
-                // As [apply] does: a route's review built on the catalog before would undo this.
-                catalog = learned; revision++; if (approval?.command?.isEmpty() != true) approval = null
-                publish()
-            } catch (error: Exception) { report(error) }
+            try { note(learned) } catch (error: Exception) { report(error) }
         }
         answer
+    }
+    /** Saves [changed], a copy of the catalog with a change that no server, setting or tunnel depends on: unlike [apply] it
+     *  checks, compiles and restarts nothing. */
+    private fun note(changed: Catalog) {
+        persist(changed)
+        // As [apply] does: a route's review built on the catalog before would undo this.
+        catalog = changed; revision++; if (approval?.command?.isEmpty() != true) approval = null
+        publish()
     }
     /** The refresh job [wait]s for the lock; a pass the 2 s tick or an action holds back would be its only run. */
     suspend fun maintenance(time: Double = now(), wait: Boolean = false) {

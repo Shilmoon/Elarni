@@ -1,8 +1,7 @@
 import SwiftUI
 
 struct SettingsView: View {
-  @Environment(IOSAppModel.self) private var model
-  private enum Category: String {
+  enum Category: String {
     case general = "General", appearance = "Appearance", connection = "Connection", dns = "DNS"
     case apps = "Apps & routes", advanced = "Advanced", tests = "Server tests"
     case backup = "Backup and repair", system = "System info", routes = "Route table"
@@ -17,12 +16,18 @@ struct SettingsView: View {
   private func categorySection(_ title: LocalizedStringKey, categories: [Category]) -> some View {
     Section(title) {
       ForEach(categories, id: \.self) { category in
-        NavigationLink(LocalizedStringKey(category.rawValue)) { categoryContent(category) }
+        NavigationLink(LocalizedStringKey(category.rawValue)) { SettingsCategoryPage(category: category) }
           .accessibilityIdentifier("settingsCategory.\(category.rawValue)")
       }
     }
   }
-  @ViewBuilder private func categoryContent(_ category: Category) -> some View {
+}
+
+/// One page of Settings, which Home opens too.
+struct SettingsCategoryPage: View {
+  let category: SettingsView.Category
+  @Environment(IOSAppModel.self) private var model
+  var body: some View {
     switch category {
     case .general: PreferencesEditor(kind: .general, initial: model.preferences, inline: true)
     case .appearance: PreferencesEditor(kind: .appearance, initial: model.preferences, inline: true)
@@ -34,6 +39,59 @@ struct SettingsView: View {
     case .backup: BackupView()
     case .system: SystemInformationView()
     case .routes: RouteTableView()
+    }
+  }
+}
+
+/// Home's notice about settings that a version left out: its title, and the settings page it opens, or nil for Settings.
+struct ResetSettingsNotice: Equatable {
+  let title: String
+  let page: SettingsView.Category?
+
+  init?(_ reset: ResetSettings) {
+    guard let names = reset.names else { return nil }
+    let settings = names.compactMap(Self.setting)
+    let list = settings.map(\.title).joined(separator: ", ")
+    title = switch settings.count {
+    case 0: String(localized: "Settings reset")
+    case 1: String(localized: "Setting reset: \(list)")
+    default: String(localized: "Settings reset: \(list)")
+    }
+    page = settings.count == 1 ? settings[0].page : nil
+  }
+
+  /// A setting's title on its page, by the name `ResetSettings` keeps.
+  private static func setting(_ name: String) -> (title: String, page: SettingsView.Category)? {
+    switch name {
+    case "onDemandEnabled": (String(localized: "On Demand"), .general)
+    case "connectOnUntrustedWiFi": (String(localized: "Connect on untrusted Wi-Fi"), .general)
+    case "trustedWiFiNetworks": (String(localized: "Trusted Wi-Fi networks"), .general)
+    case "disconnectOnSleep": (String(localized: "Disconnect on sleep"), .general)
+    case "profilePreferredIP": (String(localized: "Default IP type"), .connection)
+    case "preferredIP": (String(localized: "Share-link servers"), .connection)
+    case "socksPort": (String(localized: "SOCKS port"), .connection)
+    case "httpInboundEnabled": (String(localized: "HTTP inbound"), .connection)
+    case "httpPort": (String(localized: "HTTP port"), .connection)
+    case "inboundCredentialRef": (String(localized: "Proxy login"), .connection)
+    case "inboundAuthEnabled": (String(localized: "Require SOCKS5 and HTTP authentication"), .connection)
+    case "allowLAN": (String(localized: "Allow LAN connections (IPv4)"), .connection)
+    case "customDNS": (String(localized: "Custom DNS"), .dns)
+    case "resolveServer": (String(localized: "Resolve server before connecting"), .dns)
+    case "includeAllNetworks": (String(localized: "Kill switch"), .apps)
+    case "enforceRoutes": (String(localized: "Enforce tunnel routes"), .apps)
+    case "hideVPNIcon": (String(localized: "Hide VPN icon"), .apps)
+    case "includedRoutes": (String(localized: "Included routes"), .apps)
+    case "excludedRoutes": (String(localized: "Excluded routes"), .apps)
+    case "fragmentationEnabled": (String(localized: "Fragmentation"), .advanced)
+    case "muxEnabled": (String(localized: "Default VLESS mux"), .advanced)
+    case "tlsFingerprint": (String(localized: "TLS fingerprint"), .advanced)
+    case "idleTimeoutSeconds": (String(localized: "Idle timeout"), .advanced)
+    case "tcpMaxConnections": (String(localized: "TCP max connections"), .advanced)
+    case "udpMaxConnections": (String(localized: "UDP max connections"), .advanced)
+    case "sniffingEnabled": (String(localized: "Sniffing"), .advanced)
+    case "monitoringEnabled": (String(localized: "Show monitoring on main screen"), .advanced)
+    case "recordDiagnostics": (String(localized: "Record connection diagnostics"), .advanced)
+    default: nil
     }
   }
 }

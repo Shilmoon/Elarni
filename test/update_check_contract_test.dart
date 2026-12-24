@@ -603,6 +603,7 @@ target_include_directories(check_guards PRIVATE "$repoRoot")
           'connected, transfers cut off',
           'подключено, передача обрывается',
         ),
+        'server not used': ('server not used', 'сервер не используется'),
       };
       for (final MapEntry(:key, :value) in expectedStates.entries) {
         expect(DesktopIntegration.trayStateLabelFor(key, enStrings), value.$1);

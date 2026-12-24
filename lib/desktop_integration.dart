@@ -23,7 +23,9 @@ String trayIcon(String state) => switch (state) {
   'reasserting' ||
   'reconnecting' => 'busy',
   'connected' => 'on',
-  'connected, no traffic' || 'connected, transfers cut off' => 'warning',
+  'connected, no traffic' ||
+  'connected, transfers cut off' ||
+  'server not used' => 'warning',
   'failed' || 'invalid' => 'failed',
   _ => 'off',
 };
@@ -78,6 +80,7 @@ final class DesktopIntegration extends ChangeNotifier {
         'connected, no traffic' => strings.trayStateConnectedNoTraffic,
         'connected, transfers cut off' =>
           strings.trayStateConnectedTransfersCutOff,
+        'server not used' => strings.trayStateServerNotUsed,
         _ => state,
       };
 

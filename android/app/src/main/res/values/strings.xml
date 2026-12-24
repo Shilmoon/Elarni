@@ -366,8 +366,15 @@
     <string name="disconnect_elarni">Disconnect Elarni?</string>
     <string name="a_link_asks_elarni_to_disconnect">A link asks Elarni to disconnect.</string>
     <string name="import_action">Import</string>
-    <string name="import_this_link">Import this link?</string>
-    <string name="a_link_wants_to_add_profiles">A link wants to add profiles to Elarni.</string>
+    <string name="add_this_subscription">Add this subscription?</string>
+    <string name="add_this_server">Add this server?</string>
+    <plurals name="add_servers_question">
+        <item quantity="one">Add %1$d server?</item>
+        <item quantity="other">Add %1$d servers?</item>
+    </plurals>
+    <string name="import_this_routing_profile">Import this routing profile?</string>
+    <string name="lookalike_address">Lookalike address</string>
+    <string name="looks_like_address">Looks like “%1$s” but is a different address.</string>
     <string name="automation_apps">For automation apps (Tasker and others)</string>
     <string name="automation_apps_footer">Needs “Let other apps control the connection” in General. Send the control key as the string extra “key”.</string>
     <string name="package_name">Package</string>
@@ -657,6 +664,12 @@
     <string name="private_dns_on">Private DNS is on (%1$s)</string>
     <string name="private_dns_rule_notice">Apps use that DNS provider instead of Elarni for lookups. Elarni’s DNS settings and DNS-based rules do not apply to those lookups.</string>
     <string name="private_dns_open_settings">Open settings</string>
+    <string name="setting_reset_named">Setting reset: %1$s</string>
+    <string name="settings_reset">Settings reset</string>
+    <string name="settings_reset_named">Settings reset: %1$s</string>
+    <string name="mux_may_be_the_cause">Mux may be the cause</string>
+    <string name="mux_may_be_the_cause_provider">Mux may be the cause. Only the provider can turn it off.</string>
+    <string name="turn_mux_off">Turn Mux off</string>
     <string name="dns_override">DNS override</string>
     <string name="let_other_apps_control_the_connection">Let other apps control the connection</string>
     <string name="automation_apps_such_as_tasker_can">For Tasker and similar apps. They need the control key.</string>
@@ -998,7 +1011,9 @@
     <string name="profile_off">Off</string>
     <string name="other_profiles">Other profiles</string>
     <string name="turn_on_profile">Turn on profile</string>
+    <string name="turn_off_action">Turn off</string>
     <string name="turn_off_profile">Turn off profile</string>
+    <string name="turn_off_the_routing_profile">Turn off the routing profile?</string>
     <string name="routing_viewing">You are looking at “%1$s”. %2$s runs “%3$s” now.</string>
     <string name="routing_viewing_off">You are looking at “%1$s”. %2$s has “%3$s”, which is turned off.</string>
     <string name="routing_viewing_none">You are looking at “%1$s”. %2$s has no routing profile now.</string>
@@ -1442,4 +1457,10 @@
     <string name="policy_check_dns_preliminary">Preliminary protected DNS lookup via %1$s.</string>
     <string name="policy_check_dns_suppressed">System DNS is suppressed for this protected domain.</string>
     <string name="policy_connections_private_note">Private to this device. Past connections keep the exit they actually used and are never included in shares or diagnostics.</string>
+    <string name="waiting">Waiting…</string>
+    <string name="connected_server_not_used">Connected · server not used</string>
+    <string name="sites_see_your_real_address">Sites see your real address</string>
+    <string name="server_not_used">Server not used</string>
+    <string name="server_is_not_used">" · server not used"</string>
+    <string name="subscription_address_changed">Subscription address changed</string>
 </resources>

@@ -5,6 +5,7 @@
   "saveEllipsis": "Save…",
   "copy": "Copy",
   "logLevel": "Level",
+  "logLevelSetting": "Log level",
   "logNotSaved": "The log could not be saved.",
   "saved": "Saved",
   "copied": "Copied",
@@ -306,8 +307,28 @@
   "desktopStatusNotUpdated": "Desktop status could not be updated.",
   "linkAsksConnect": "A link asks Elarni to connect.",
   "linkAsksDisconnect": "A link asks Elarni to disconnect.",
-  "linkImportsRoutingProfile": "A link wants to import a routing profile.",
-  "linkImportsClientProfile": "A link wants to import a client profile.",
+  "addSubscriptionQuestion": "Add this subscription?",
+  "addServerQuestion": "Add this server?",
+  "addServersQuestion": "Add {count} servers?",
+  "@addServersQuestion": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "importRoutingQuestion": "Import this routing profile?",
+  "turnOffRoutingQuestion": "Turn off the routing profile?",
+  "turnOffAction": "Turn off",
+  "lookalikeAddress": "Lookalike address",
+  "looksLikeAddress": "Looks like “{address}” but is a different address.",
+  "@looksLikeAddress": {
+    "placeholders": {
+      "address": {
+        "type": "String"
+      }
+    }
+  },
   "disconnect": "Disconnect",
   "appRoutingUses": "App routing uses {engine}. Unlisted apps connect directly in only-selected mode and follow normal routing in bypass mode. Traffic Elarni cannot link to an app (WSL, virtual machines, containers, connections that closed early) may come from a listed app: in only-selected mode it follows normal routing. Add Unidentified traffic to the list to choose where it goes.",
   "@appRoutingUses": {
@@ -1191,7 +1212,7 @@
   "killSwitchStandardLine": "If the VPN fails, traffic the tunnel's routes cover is blocked. Direct rules work.",
   "killSwitchStrictLine": "The system sends every connection into the tunnel. Route exclusions do not apply.",
   "killSwitchOffHelp": "After a failure Elarni may stop and restart the tunnel; traffic can leave outside it meanwhile.",
-  "killSwitchStandardHelp": "If the tunnel fails, its routes stay in place and Elarni does not stop it by itself, so traffic those routes cover is blocked instead of leaving outside the tunnel, and the system starts the tunnel again if it is gone. Direct rules keep working. Not covered: traffic outside the tunnel's routes (your route exclusions, the VPN server's own address, apps bound to a network interface); a reconnect you start yourself (switching servers, changing settings, Reconnect); the time before the tunnel first starts, after a failed start, or with Disconnect on sleep on.",
+  "killSwitchStandardHelp": "If the tunnel fails, its routes stay in place and Elarni does not stop it by itself, so traffic those routes cover is blocked instead of leaving outside the tunnel, and the system starts the tunnel again if it is gone. Direct rules keep working. Not covered: traffic outside the tunnel's routes (your route exclusions, apps bound to a network interface); a reconnect you start yourself (switching servers, changing settings, Reconnect); the time before the tunnel first starts, after a failed start, or with Disconnect on sleep on.",
   "strictDirectWarningTitle": "In Strict mode macOS blocks Direct connections",
   "strictDirectWarningBody": "Going Direct now: {sources}. Standard removes the system-level block and keeps Direct working.",
   "@strictDirectWarningBody": {
@@ -1562,6 +1583,7 @@
   "stateDisconnecting": "Disconnecting…",
   "stateConnectedNoTraffic": "Connected · no traffic",
   "stateConnectedStalled": "Connected · transfers cut off",
+  "stateConnectedServerNotUsed": "Connected · server not used",
   "stateConnected": "Connected",
   "stateConnecting": "Connecting…",
   "statePreparing": "Preparing…",
@@ -1572,6 +1594,15 @@
   "notNow": "Not now",
   "download": "Download",
   "requireLogin": "Require a login",
+  "settingReset": "Setting reset: {name}",
+  "@settingReset": {"placeholders": {"name": {"type": "String"}}},
+  "settingsReset": "Settings reset",
+  "settingsResetNamed": "Settings reset: {names}",
+  "@settingsResetNamed": {"placeholders": {"names": {"type": "String"}}},
+  "openSettings": "Open settings",
+  "muxMayBeTheCause": "Mux may be the cause",
+  "muxMayBeTheCauseProvider": "Mux may be the cause. Only the provider can turn it off.",
+  "turnMuxOff": "Turn Mux off",
   "anyProgramCanUseProxy": "Any program on this device can use it.",
   "localProxyWithoutLogin": "Your local proxy accepts apps without a login",
   "liftBlock": "Lift block",
@@ -1718,6 +1749,9 @@
   },
   "connectionNotChecked": "Connection has not been checked",
   "trafficPassesThroughServer": "Traffic passes through the server",
+  "trafficDirectByYourRules": "All traffic goes directly, by your rules",
+  "subscriptionMovedTitle": "Subscription address changed",
+  "sitesSeeYourRealAddress": "Sites see your real address",
   "dnsTunnelNotVerified": "Checks can’t verify this DNS tunnel connection",
   "recoveryInProgress": "Recovery in progress…",
   "automaticChecksUnavailable": "Automatic checks unavailable for this routing setup",
@@ -3140,6 +3174,7 @@
   "trayStateFailed": "failed",
   "trayStateConnectedNoTraffic": "connected, no traffic",
   "trayStateConnectedTransfersCutOff": "connected, transfers cut off",
+  "trayStateServerNotUsed": "server not used",
   "expiryReminderTitle": "Subscription expires soon",
   "expiryReminderBody": "{count, plural, =1{1 subscription expires within three days. Open Elarni for details.} other{{count} subscriptions expire within three days. Open Elarni for details.}}",
   "@expiryReminderBody": {"placeholders": {"count": {"type": "int"}}},
@@ -3340,5 +3375,6 @@
   "@policyLiveActiveLabel": {"placeholders": {"server": {"type": "String"}}},
   "policyLiveSavedChoice": "Saved choice: {server}",
   "@policyLiveSavedChoice": {"placeholders": {"server": {"type": "String"}}},
-  "policyLiveRefresh": "Refresh"
+  "policyLiveRefresh": "Refresh",
+  "waiting": "Waiting…"
 }

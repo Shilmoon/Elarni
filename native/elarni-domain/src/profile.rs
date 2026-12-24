@@ -3604,7 +3604,7 @@ fn parse_xray_port_u16(raw: &str) -> Option<u16> {
     raw.parse::<u16>().ok()
 }
 
-fn port_value_covers_all_ports(v: &Value, require_zero: bool) -> bool {
+pub(crate) fn port_value_covers_all_ports(v: &Value, require_zero: bool) -> bool {
     match v {
         Value::Null => true,
         Value::String(raw) => {
@@ -4695,6 +4695,47 @@ pub(crate) fn outbound_dependencies_all(outbound: &Value) -> Vec<&str> {
         }
     }
     result
+}
+
+/// The outbound of a saved server that is Trojan with Mux on, as an index into [config]'s outbounds:
+/// Xray servers from 26.12.22 refuse such a connection. A chain's exit comes before its hops. None
+/// when the config holds several servers, as nothing here says which of them is in use.
+pub(crate) fn trojan_mux(config: &Value) -> Option<usize> {
+    let outbounds = json_array(&config["outbounds"]);
+    let by_tag: BTreeMap<&str, usize> = (outbounds.iter().enumerate())
+        .filter_map(|(index, outbound)| Some((nonempty_tag(outbound.get("tag"))?, index)))
+        .collect();
+    let chain = |exit: usize| {
+        let (mut chain, mut next) = (vec![exit], 0);
+        while next < chain.len() {
+            for tag in outbound_dependencies_all(&outbounds[chain[next]]) {
+                if let Some(&hop) = by_tag.get(tag).filter(|hop| !chain.contains(hop)) {
+                    chain.push(hop);
+                }
+            }
+            next += 1;
+        }
+        chain
+    };
+    let clients: Vec<usize> = (0..outbounds.len())
+        .filter(|&index| {
+            let protocol = outbounds[index]["protocol"].as_str();
+            protocol.is_some_and(crate::compiler::is_client_protocol)
+        })
+        .collect();
+    // The server in use is the one whose chain holds all the others, whatever helper dials it.
+    let mut chains = (clients.iter().map(|&exit| chain(exit)))
+        .filter(|chain| clients.iter().all(|index| chain.contains(index)));
+    let (Some(chain), None) = (chains.next(), chains.next()) else {
+        return None;
+    };
+    // A negative number of connections leaves TCP outside Mux.
+    chain.into_iter().find(|&index| {
+        let (outbound, mux) = (&outbounds[index], &outbounds[index]["mux"]);
+        outbound["protocol"] == "trojan"
+            && mux["enabled"] == true
+            && mux["concurrency"].as_i64().is_none_or(|number| number >= 0)
+    })
 }
 
 /// The domain strategy a chain of freedom outbounds from [tag] gives a server that has none: that
@@ -6144,11 +6185,14 @@ fn is_live_unchained_direct(outbound: &Value, failed: &BTreeSet<String>) -> bool
 /// Returns `true` only for a genuine compiler-emitted `PerAppMode::ProxyOnly` TUN gate
 /// (`elarni-apps-<N>` loopback + `elarni-per-app-dns` + `elarni-per-app-listed-*` process gate +
 /// `elarni-per-app-other` as the first unconditional catch-all on `tun` routing to live unchained
-/// Direct). A standalone TUN-only Direct rule merely tagged `elarni-per-app-other` does NOT match.
-fn has_compiled_per_app_proxy_only_direct_gate(
-    config: &Value,
-    by_tag: &BTreeMap<&str, &Value>,
+/// Direct) whose listed apps all do without the default server: one that follows the routing rules
+/// needs it, as every app does without the gate. A standalone TUN-only Direct rule merely tagged
+/// `elarni-per-app-other` does NOT match.
+fn has_compiled_per_app_proxy_only_direct_gate<'a>(
+    config: &'a Value,
+    by_tag: &BTreeMap<&'a str, &'a Value>,
     failed: &BTreeSet<String>,
+    goes_direct: impl Fn(Option<&'a str>) -> bool,
 ) -> bool {
     let Some(tun_tag) = json_array(&config["inbounds"])
         .iter()
@@ -6193,36 +6237,51 @@ fn has_compiled_per_app_proxy_only_direct_gate(
             && ob.pointer("/settings/inboundTag").and_then(Value::as_str) == Some(tag))
         .then_some(tag)
     });
-    let Some(_) = dns_reentry else {
+    let Some(reentry) = dns_reentry else {
         return false;
     };
-    rules.iter().any(|rule| {
-        rule["ruleTag"]
-            .as_str()
-            .is_some_and(|rt| rt.starts_with("elarni-per-app-listed-"))
-            && rule_matches_inbound(rule, Some(tun_tag))
-            && rule
-                .get("process")
-                .is_some_and(|p| !value_is_empty_condition(p))
-    })
+    let mut listed = rules
+        .iter()
+        .filter(|rule| {
+            rule["ruleTag"]
+                .as_str()
+                .is_some_and(|rt| rt.starts_with("elarni-per-app-listed-"))
+                && rule_matches_inbound(rule, Some(tun_tag))
+                && rule.get("process").is_some_and(|p| {
+                    // The rule the compiler adds for traffic of no known program is no listed
+                    // app. It has no target of its own; one the user listed may have.
+                    !value_is_empty_condition(p)
+                        && (*p != json!(["-1"]) || rule["outboundTag"].as_str() != Some(reentry))
+                })
+        })
+        .peekable();
+    listed.peek().is_some()
+        && listed
+            .all(|rule| rule["outboundTag"].as_str() != Some(reentry) || goes_direct(Some(reentry)))
 }
 
 fn has_explicit_direct_catchall(config: &Value, failed: &BTreeSet<String>) -> bool {
     let outbounds = json_array(&config["outbounds"]);
     let by_tag = tagged_outbounds(outbounds);
     let catch_alls = CatchAlls::of(config);
-    let all_inbounds_direct = collect_app_inbounds(config).into_iter().all(|ib| {
-        match resolve_effective_default_target_for_inbound(&catch_alls, &by_tag, failed, ib).0 {
-            EffectiveDefaultTarget::Outbound(tag) => by_tag
-                .get(tag)
-                .is_some_and(|ob| is_live_unchained_direct(ob, failed)),
-            EffectiveDefaultTarget::FirstOutbound => outbounds
-                .first()
-                .is_some_and(|ob| is_live_unchained_direct(ob, failed)),
-            EffectiveDefaultTarget::Balancer(_) => false,
-        }
-    });
-    all_inbounds_direct || has_compiled_per_app_proxy_only_direct_gate(config, &by_tag, failed)
+    let goes_direct = |inbound| match resolve_effective_default_target_for_inbound(
+        &catch_alls,
+        &by_tag,
+        failed,
+        inbound,
+    )
+    .0
+    {
+        EffectiveDefaultTarget::Outbound(tag) => by_tag
+            .get(tag)
+            .is_some_and(|ob| is_live_unchained_direct(ob, failed)),
+        EffectiveDefaultTarget::FirstOutbound => outbounds
+            .first()
+            .is_some_and(|ob| is_live_unchained_direct(ob, failed)),
+        EffectiveDefaultTarget::Balancer(_) => false,
+    };
+    collect_app_inbounds(config).into_iter().all(goes_direct)
+        || has_compiled_per_app_proxy_only_direct_gate(config, &by_tag, failed, goes_direct)
 }
 
 fn is_default_responsibility_owner(kind: EndpointOwnerKind) -> bool {

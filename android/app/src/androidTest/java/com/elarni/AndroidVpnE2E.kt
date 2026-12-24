@@ -1370,6 +1370,35 @@ class AndroidVpnE2E {
         } finally { Automation.livenessInterval = 60.0; Automation.livenessTargets = Automation.defaultTargets }
     }
 
+    // A server whose own configuration sends everything Direct: Home and the notification say that it is not used, whatever the
+    // checks find, and the Routing page's last step shows where its traffic goes. A server that is used takes the words back.
+    @Test fun connectedSaysWhenTheServerIsNotUsed() {
+        SocksFixture().use { upstream ->
+            val direct = obj("tag" to "direct", "protocol" to "freedom")
+            val server = obj("tag" to "proxy", "protocol" to "socks", "settings" to obj("servers" to JSONArray(listOf(obj("address" to "127.0.0.1", "port" to upstream.port)))))
+            fun select(name: String, vararg outbounds: JSONObject) {
+                call("import", obj("text" to obj("remarks" to name, "outbounds" to JSONArray(outbounds.toList())).toString()))
+                call("select", obj("id" to snapshot().nodes.single { it.string("name") == name }.getString("id")))
+            }
+            val manager = ui.activity.getSystemService(android.app.NotificationManager::class.java)
+            fun notified(text: String) = manager.activeNotifications.any { it.id == 1 && it.notification.extras.getString(android.app.Notification.EXTRA_TEXT) == text }
+            fun shows(text: String) = ui.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
+            select("Direct first", direct, server)
+            connect()
+            ui.waitUntil(5000) { notified("VPN connected · server not used") }
+            ui.waitUntil(5000) { shows("Connected · server not used") && shows("Sites see your real address") }
+            ui.onNode(hasText("Routing") and hasClickAction()).performClick()
+            ui.waitUntil(10_000) {
+                runCatching { ui.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("routing-step-other")) }
+                shows("By the server configuration's rules")
+            }
+            ui.onNode(hasText("Home") and hasClickAction()).performClick()
+            select("Server first", server, direct)
+            ui.waitUntil(15_000) { repo.state.value.connection == "connected" && notified("VPN connected") && shows("Connected") }
+            assertFalse(shows("Connected · server not used"))
+        }
+    }
+
     @Test fun connectedReviewsPreferencesAndServerRemoval() {
         SocksFixture().use { upstream ->
             call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Removal%20fixture"))

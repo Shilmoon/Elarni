@@ -113,6 +113,10 @@ abstract interface class TunnelControl implements RoutingExplain {
 
   /// The platform says its connection status changed.
   void setStateListener(void Function()? listener);
+
+  /// Whether a change the user made waits for its turn behind other work of
+  /// the backend; false again once every such change got its turn.
+  void setWaitingListener(void Function(bool waiting)? listener);
   Future<SubscriptionSnapshot> setNodeFavorite(String nodeId, bool favorite);
 
   /// An empty name restores the provider's.
@@ -124,6 +128,10 @@ abstract interface class TunnelControl implements RoutingExplain {
   /// [deleteNode] for each server, all or none.
   Future<SubscriptionSnapshot> deleteNodes(List<String> nodeIds);
   Future<SubscriptionSnapshot> showNode(String nodeId);
+
+  /// Hides Home's notice that the provider moved subscription [id]
+  /// ([SubscriptionGroup.moved]); its details keep the record.
+  Future<SubscriptionSnapshot> hideSubscriptionMove(String id);
 
   /// The X-HWID this subscription's provider gets.
   Future<String> subscriptionDeviceID(String id);
@@ -147,6 +155,10 @@ abstract interface class TunnelControl implements RoutingExplain {
   /// macOS answers: elsewhere the kill switch does not drop Direct traffic.
   Future<List<DirectSource>?> directSources();
 
+  /// Whether the server [nodeId], a full Xray configuration, sends Direct
+  /// what none of its rules takes; false when that cannot be told.
+  Future<bool> serverRestDirect(String nodeId);
+
   /// Gives this subscription a new device ID; the others keep theirs.
   Future<SubscriptionSnapshot> resetSubscriptionDeviceID(String id);
   Future<Map<String, Object?>> configureAutomation(
@@ -155,6 +167,9 @@ abstract interface class TunnelControl implements RoutingExplain {
   Future<Map<String, Object?>> automationStatus();
   Future<TunnelSettings> tunnelSettings();
   Future<TunnelSettings> updateTunnelSettings(TunnelSettings settings);
+
+  /// Hides [TunnelSettings.resetSettings] for good. Only macOS has them.
+  Future<TunnelSettings> hideResetSettings();
   Future<TunnelSettings> updateInboundCredentials(
     String username,
     String password,
@@ -242,6 +257,10 @@ abstract interface class TunnelControl implements RoutingExplain {
 
   /// The edit must still parse as one Xray server.
   Future<SubscriptionSnapshot> updateNodeConfig(String nodeId, String content);
+
+  /// Turns Mux off in the configuration of [trojanMux]'s server, and changes
+  /// nothing else there.
+  Future<SubscriptionSnapshot> turnTrojanMuxOff(String nodeId);
   Future<SubscriptionOperationResult> importClientProfiles({
     String source = 'text',
     String? content,
@@ -308,6 +327,16 @@ abstract interface class TunnelControl implements RoutingExplain {
   /// ok, noTraffic, stalled (transfers cut off), exhausted (group retrying), or null
   /// when not checked yet.
   String? get liveness;
+
+  /// Whether the connected tunnel's configuration sends everything Direct, as
+  /// of the last [state]: unused when it does, chosen when the user chose
+  /// that, or null when some traffic goes to a server.
+  String? get serverUse;
+
+  /// The server in use as of the last [state], when nothing passes through it
+  /// and it is Trojan with Mux on, which newer Xray servers refuse; `hidden`
+  /// when its provider hides the configuration, so the app may not change it.
+  ({String nodeId, bool hidden})? get trojanMux;
   Future<PingResult> pingNode(
     String nodeId, {
     required String protocol,
@@ -507,16 +536,20 @@ final class NativeTunnelControl
     invoke,
     void Function(void Function(String?)?)? importListener,
     void Function(void Function()?)? stateListener,
+    void Function(void Function(bool)?)? waitingListener,
     bool? macOS,
   }) : _invoke = invoke,
        _importListener = importListener,
        _stateListenerRegistrar = stateListener,
+       _waitingListenerRegistrar = waitingListener,
        _macOS = macOS ?? Platform.isMacOS;
 
   final bool _macOS;
   final void Function(void Function(String?)?)? _importListener;
   final void Function(void Function()?)? _stateListenerRegistrar;
+  final void Function(void Function(bool)?)? _waitingListenerRegistrar;
   void Function()? _stateListener;
+  void Function(bool)? _waitingListener;
   bool? _policySupported;
 
   @override
@@ -534,6 +567,12 @@ final class NativeTunnelControl
   Future<SubscriptionSnapshot> renameNode(String nodeId, String name) async =>
       SubscriptionSnapshot.fromMap(
         await _mapResult('renameNode', {'nodeId': nodeId, 'name': name}),
+      );
+
+  @override
+  Future<SubscriptionSnapshot> hideSubscriptionMove(String id) async =>
+      SubscriptionSnapshot.fromMap(
+        await _mapResult('hideSubscriptionMove', {'id': id}),
       );
 
   @override
@@ -595,6 +634,15 @@ final class NativeTunnelControl
   }
 
   @override
+  void setWaitingListener(void Function(bool waiting)? listener) {
+    if (_waitingListenerRegistrar != null) {
+      _waitingListenerRegistrar(listener);
+      return;
+    }
+    _waitingListener = listener;
+  }
+
+  @override
   void setImportListener(void Function(String? error)? listener) {
     if (_importListener != null) {
       _importListener(listener);
@@ -608,6 +656,8 @@ final class NativeTunnelControl
                 listener((call.arguments as Map?)?['error'] as String?);
               } else if (call.method == 'stateChanged') {
                 _stateListener?.call();
+              } else if (call.method == 'waitingChanged') {
+                _waitingListener?.call(call.arguments == true);
               }
             },
     );
@@ -834,6 +884,12 @@ final class NativeTunnelControl
       'content': content,
     }),
   );
+
+  @override
+  Future<SubscriptionSnapshot> turnTrojanMuxOff(String nodeId) async =>
+      SubscriptionSnapshot.fromMap(
+        await _mapResult('turnTrojanMuxOff', {'nodeId': nodeId}),
+      );
 
   @override
   Future<SubscriptionOperationResult> importClientProfiles({
@@ -1230,6 +1286,16 @@ final class NativeTunnelControl
   }
 
   @override
+  Future<bool> serverRestDirect(String nodeId) async {
+    try {
+      final reply = await _mapResult('serverDefault', {'id': nodeId});
+      return reply['direct'] == true;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  @override
   Future<TunnelSettings> tunnelSettings() async =>
       TunnelSettings.fromMap(await _mapResult('tunnelSettings'));
 
@@ -1238,6 +1304,10 @@ final class NativeTunnelControl
       TunnelSettings.fromMap(
         await _mapResult('updateTunnelSettings', settings.toMap()),
       );
+
+  @override
+  Future<TunnelSettings> hideResetSettings() async =>
+      TunnelSettings.fromMap(await _mapResult('hideResetSettings'));
 
   @override
   Future<String> connect() => _stateResult('connect');
@@ -1249,12 +1319,28 @@ final class NativeTunnelControl
   Future<String> state() async {
     final value = await _mapResult('state');
     _liveness = value['liveness'] as String?;
+    _serverUse = value['serverUse'] as String?;
+    _trojanMux = switch (value['trojanMux']) {
+      {'nodeId': final String nodeId, 'hidden': final bool hidden} => (
+        nodeId: nodeId,
+        hidden: hidden,
+      ),
+      _ => null,
+    };
     return value['state'] as String? ?? 'failed';
   }
 
   String? _liveness;
   @override
   String? get liveness => _liveness;
+
+  String? _serverUse;
+  @override
+  String? get serverUse => _serverUse;
+
+  ({String nodeId, bool hidden})? _trojanMux;
+  @override
+  ({String nodeId, bool hidden})? get trojanMux => _trojanMux;
 
   @override
   Future<PingResult> pingNode(
@@ -2427,6 +2513,7 @@ final class TunnelSettings {
     this.answerInbound = false,
     this.includedRoutes = const <String>['0.0.0.0/0', '::/0'],
     this.excludedRoutes = const <String>[],
+    this.resetSettings,
   });
 
   factory TunnelSettings.fromMap(Map<String, Object?> value) => TunnelSettings(
@@ -2494,6 +2581,7 @@ final class TunnelSettings {
     excludedRoutes: List<String>.from(
       value['excludedRoutes'] as List? ?? const <String>[],
     ),
+    resetSettings: (value['resetSettings'] as List?)?.cast<String>(),
   );
 
   final int schemaVersion;
@@ -2750,6 +2838,11 @@ final class TunnelSettings {
   final List<String> includedRoutes;
   final List<String> excludedRoutes;
 
+  /// The settings that macOS had to leave out of the saved ones, until the
+  /// notice about it is hidden or they are set again: their names, none when
+  /// the saved settings could not be read, or null. Not part of [toMap].
+  final List<String>? resetSettings;
+
   // Every VPN core refuses to enforce default routes, which the defaults include.
   /// What route enforcement conflicts with, as a code the interface words
   /// (includeAllNetworks, blockWithoutVPN, defaultRoutes), or null.
@@ -2939,6 +3032,7 @@ final class TunnelSettings {
     answerInbound: answerInbound ?? this.answerInbound,
     includedRoutes: includedRoutes ?? this.includedRoutes,
     excludedRoutes: excludedRoutes ?? this.excludedRoutes,
+    resetSettings: resetSettings,
   );
 }
 
@@ -3183,6 +3277,7 @@ final class SubscriptionGroup {
     this.fetchOptions = const <String, String>{},
     this.hiddenNodes = const [],
     this.notices = const <String>[],
+    this.moved,
   });
 
   factory SubscriptionGroup.fromMap(Map<String, Object?> value) {
@@ -3218,6 +3313,16 @@ final class SubscriptionGroup {
           (id: item['id'] as String, name: item['name'] as String),
       ],
       notices: List<String>.from(value['notices'] as List? ?? const []),
+      moved: switch (value['moved']) {
+        {
+          'from': final String from,
+          'to': final String to,
+          'at': final num at,
+          'hidden': final bool hidden,
+        } =>
+          (from: from, to: to, at: at.toDouble(), hidden: hidden),
+        _ => null,
+      },
       nodes: nodes
           .map(
             (item) => SubscriptionNode.fromMap(
@@ -3247,6 +3352,11 @@ final class SubscriptionGroup {
   /// The provider's message lines of the last refresh, such as the traffic
   /// left; at most five, shown under the subscription's name.
   final List<String> notices;
+
+  /// The last time the provider moved the subscription to another host: from
+  /// which to which, when (Unix seconds), and whether the user hid Home's
+  /// notice of it.
+  final ({String from, String to, double at, bool hidden})? moved;
 }
 
 /// Parsed provider location metadata produced by `elarni-domain`'s `serverLocation`.

@@ -373,11 +373,11 @@ class AndroidUIE2E {
         ui.waitUntil(5000) { ui.onAllNodesWithText("A link asks Elarni to disconnect.").fetchSemanticsNodes().isNotEmpty() }
         ui.onNode(hasText("Cancel") and hasAnyAncestor(isDialog())).performClick()
         assertFalse(ui.activity.interaction.linkStop)
+        // A link that adds nothing is refused without a question.
         send("elarni://connect?unexpected=1")
-        ui.waitUntil(5000) { ui.onAllNodesWithText("A link wants to add profiles to Elarni.").fetchSemanticsNodes().isNotEmpty() }
+        ui.waitUntil(5000) { repo.state.value.error == "unsupported_profile" }
+        assertNull(ui.activity.interaction.linkImport)
         assertNull(ui.activity.interaction.incoming)
-        ui.onNode(hasText("Import") and hasAnyAncestor(isDialog())).performClick()
-        ui.waitUntil(5000) { repo.state.value.error != null }
         assertTrue(snapshot().nodes.isEmpty())
         ui.onNodeWithText("Link or configuration").assertDoesNotExist()
         ui.onNodeWithContentDescription("Dismiss").performClick()
@@ -415,6 +415,46 @@ class AndroidUIE2E {
     }
 
     // The core runs in this process: the screen shows its redacted lines at the saved level and shares them as a file.
+    @Test fun aLinkIsAskedAboutByWhatItAddsAndFromWhere() {
+        val launch = Intent(ui.activity.intent)
+        fun shows(text: String) = ui.waitUntil(5000) { ui.onAllNodes(hasText(text) and hasAnyAncestor(isDialog())).fetchSemanticsNodes().isNotEmpty() }
+        fun ask(link: String, title: String) {
+            ui.runOnUiThread { ui.activity.startActivity(Intent(ui.activity, MainActivity::class.java).setAction(Intent.ACTION_VIEW).setData(Uri.parse(link))) }
+            shows(title)
+        }
+        fun answer(button: String) {
+            ui.onNode(hasText(button) and hasAnyAncestor(isDialog())).performClick()
+            ui.waitUntil(5000) { ui.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() }
+        }
+        HTTPFixture().use { feed ->
+            val address = feed.url.removeSuffix("/feed")
+            ask("happ://add/${feed.url}#Official", "Add this subscription?")
+            shows(address)
+            ui.onAllNodesWithText("Official", substring = true).assertCountEquals(0)
+            answer("Cancel")
+            assertTrue(snapshot().sources.isEmpty())
+            assertEquals("Nothing is downloaded before the answer", 0, feed.requests.get())
+        }
+        ask("happ://add/https://b%D0%BEvpn.example/feed", "Add this subscription?")
+        shows("xn--bvpn-55d.example"); shows("Lookalike address")
+        shows("Looks like “bоvpn.example” but is a different address.")
+        answer("Cancel")
+        val server = "vless://00000000-0000-4000-8000-000000000001@de1.bovpn.example:443?encryption=none&security=tls&sni=front.example#DE%20Frankfurt"
+        ask(server, "Add this server?")
+        shows("de1.bovpn.example"); shows("VLESS · DE Frankfurt")
+        answer("Cancel")
+        assertTrue(snapshot().nodes.isEmpty())
+        ask("happ://routing/off", "Turn off the routing profile?")
+        shows("Turn off")
+        answer("Cancel")
+        ask(server, "Add this server?")
+        answer("Add")
+        ui.waitUntil(10_000) { snapshot().nodes.map { it.string("name") } == listOf("DE Frankfurt") }
+        assertNull(ui.activity.interaction.linkImport)
+        assertNull(ui.activity.interaction.incoming)
+        ui.runOnUiThread { ui.activity.intent = launch }
+    }
+
     @Test fun coreLogFollowsTheChosenLevelAndShares() {
         ui.onNode(hasText("Settings") and hasClickAction()).performClick()
         click("Backup and repair"); click("Logs")
@@ -2215,6 +2255,30 @@ class AndroidUIE2E {
             assertEquals(before + 2, requests())
         } }
     }
+    // A tap during the app's own work, a recovery round or a scheduled refresh, changed nothing on the screen until that work
+    // ended. The strip now says that the change waits; the work alone shows none, and a wait has nothing to cancel.
+    @Test fun aChangeThatWaitsForItsTurnShowsInTheStrip() {
+        HTTPFixture().use { feed ->
+            feed.body = "socks://127.0.0.1:18100#Germany%20Demo"
+            call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+            val node = snapshot().nodes.single().string("id")
+            val strip = hasTestTag("busy-strip"); val words = hasText("Waiting…") and hasAnyAncestor(strip)
+            val requests = feed.requests.get()
+            feed.stall = 6000
+            val refresh = repo.scope.launch { repo.maintenance(snapshot().sources.single().getDouble("nextRefreshAt"), wait = true) }
+            ui.waitUntil(5000) { feed.requests.get() == requests + 1 }
+            Thread.sleep(1500)
+            ui.onNode(strip).assertDoesNotExist()
+            val change = repo.scope.launch { repo.execute("favorite", obj("id" to node, "value" to true)) }
+            ui.waitUntil(3000) { ui.onAllNodes(words).fetchSemanticsNodes().isNotEmpty() }
+            assertTrue(repo.state.value.waiting && !repo.state.value.busy)
+            ui.onNode(hasText("Cancel") and hasAnyAncestor(strip)).assertDoesNotExist()
+            capture("waiting-strip")
+            runBlocking { change.join(); refresh.join() }
+            assertTrue(snapshot().nodes.single().getBoolean("favorite"))
+            ui.waitUntil(3000) { ui.onAllNodes(strip).fetchSemanticsNodes().isEmpty() }
+        }
+    }
     @Test fun subscriptionsAndRoutingUseIPhoneSections() {
         HTTPFixture().use { feed ->
             feed.body = "socks://127.0.0.1:18100#Provider%20server"
@@ -3020,6 +3084,7 @@ class AndroidUIE2E {
             language("ru")
             ui.waitUntil(10_000) { shows("Главная") }
             assertEquals("Отключено", statusLabel("disconnected", null))
+            assertEquals("Сервер не используется", statusLabel("connected", "serverUnused"))
             ui.onNode(hasText("Настройки") and hasClickAction()).performClick()
             ui.onNodeWithText("Общие").assertExists()
         } finally {

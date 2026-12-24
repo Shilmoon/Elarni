@@ -534,6 +534,9 @@ class _ElarniHomeState extends State<ElarniHome> {
   List<DirectSource>? _directSources;
   _DirectInputs? _directSourcesAsked, _directSourcesFor;
   int _directSourcesRun = 0;
+  // The selected server asked where its configuration sends the rest, with its
+  // revision, and the last one that answered Direct.
+  (String, String?)? _serverRestAsked, _serverRestDirect;
   bool _strictNoticeOpen = false;
   bool _importing = false;
   PerAppRoutingDraft? _perAppDraft;
@@ -621,7 +624,8 @@ class _ElarniHomeState extends State<ElarniHome> {
   DateTime? _healthAt;
   // Whether the connected server passes traffic: ok, noTraffic, stalled (small
   // probes pass, longer transfers are cut off), exhausted or null.
-  String? _liveness;
+  String? _liveness, _serverUse;
+  ({String nodeId, bool hidden})? _trojanMux;
   DateTime? _noTrafficAt;
   // The saved local proxy login, shown in Settings on request.
   Map<String, String> _inboundLogin = const {};
@@ -698,6 +702,8 @@ class _ElarniHomeState extends State<ElarniHome> {
   // The profile the Routing page shows, picked to look at; null shows the
   // one the chosen server's subscription runs.
   String? _viewedRoutingProfile;
+  /// Whether a change waits for its turn in the backend.
+  final _waiting = ValueNotifier(false);
   // A connect asked for before the first load finished runs once it has.
   bool _firstLoaded = false, _connectAfterLoad = false;
   bool get _canConnect =>
@@ -782,6 +788,9 @@ class _ElarniHomeState extends State<ElarniHome> {
         });
       _load();
     });
+    widget.tunnelControl.setWaitingListener(
+      (waiting) => _waiting.value = waiting,
+    );
     widget.tunnelControl.setStateListener(() {
       if (mounted) {
         unawaited(_refreshState(queue: true));
@@ -855,6 +864,8 @@ class _ElarniHomeState extends State<ElarniHome> {
     _routingScroll.dispose();
     widget.tunnelControl.setImportListener(null);
     widget.tunnelControl.setStateListener(null);
+    widget.tunnelControl.setWaitingListener(null);
+    _waiting.dispose();
     _pingURL.dispose();
     _pingExpectedStatus.dispose();
     _pingExpectedBody.dispose();
@@ -879,6 +890,7 @@ class _ElarniHomeState extends State<ElarniHome> {
     _troubleshootRefresh?.call(() {});
     _sendTrayStatus();
     _followDirectSources();
+    _followServerRest();
   }
 
   // The tray's label and its Connect and Disconnect items follow each change,
@@ -889,6 +901,8 @@ class _ElarniHomeState extends State<ElarniHome> {
     widget.desktop.status(
       _groupExhausted
           ? 'failed'
+          : _serverUnused
+          ? 'server not used'
           : _noTraffic
           ? 'connected, no traffic'
           : _stalled
@@ -1121,6 +1135,8 @@ class _ElarniHomeState extends State<ElarniHome> {
       usedBy: usedBy,
       serverCarriesUdp: _selectedNode?.protocol != 'HTTP',
       serverRouting: _selectedNode?.serverRouting ?? false,
+      serverRestDirect:
+          _serverRestDirect != null && _serverRestDirect == _serverRestAsked,
       settings: _withRouteChecks(perAppSettings),
       desktopCore: widget.desktopCore,
       linux: widget.linux,
@@ -1336,6 +1352,7 @@ class _ElarniHomeState extends State<ElarniHome> {
       importBusy: _busy,
       importing: _importing,
       onImport: _importProfiles,
+      waiting: _waiting,
       child: FocusTraversalGroup(
         policy: OrderedTraversalPolicy(),
         child: Stack(

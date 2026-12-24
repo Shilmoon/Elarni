@@ -1113,6 +1113,8 @@ extension TunnelMethodChannel {
     if baseSettings.xrayTunEnabled { plan["backend"] = "xrayTun" }
     plan["failover"] = try policy?.failover.map(RoutingDomainDecoder.encodeJSONObject) ?? failover
     plan["policy"] = try (policy?.routing).map(RoutingDomainDecoder.encodeJSONObject)
+    let choices = try store.choices(nodeID: nodeID)
+    plan["choices"] = ["routing": choices.routing, "groups": choices.groups] as [String: Any]
     let data = try JSONSerialization.data(withJSONObject: plan, options: [.sortedKeys])
     guard data.count <= AppTunnelSettings.maxPlanPayloadBytes else {
       throw RunnerTunnelError.invalidSettings

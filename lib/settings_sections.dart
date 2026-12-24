@@ -23,6 +23,61 @@ typedef SaveDesktop =
       bool? autoUpdate,
     });
 
+/// A setting's title and where it is: a Settings category, or a view of the
+/// Routing page.
+typedef SettingPlace = ({
+  String title,
+  SettingsCategory? category,
+  int? routingTab,
+});
+
+/// Where a setting of [TunnelSettings.resetSettings] is; null for one that this
+/// version does not show.
+SettingPlace? settingPlace(String name) {
+  SettingPlace row(SettingsCategory category, String title) =>
+      (title: title, category: category, routingTab: null);
+  SettingPlace route(int tab, String title) =>
+      (title: title, category: null, routingTab: tab);
+  return switch (name) {
+    'onDemandEnabled' => row(.general, l10n.onDemand),
+    'connectOnUntrustedWiFi' => row(.general, l10n.connectOnUntrustedWifi),
+    'trustedWiFiNetworks' => row(.general, l10n.trustedWifiNetworks),
+    'disconnectOnSleep' => row(.general, l10n.disconnectOnSleep),
+    'subscriptionAutoUpdateHours' => row(
+      .general,
+      l10n.subscriptionAutoUpdateHours,
+    ),
+    'xrayTunEnabled' => row(.connection, 'Xray TUN'),
+    'includeAllNetworks' => row(.connection, l10n.killSwitch),
+    'profilePreferredIP' => row(.connection, l10n.defaultIpType),
+    'preferredIP' => row(.connection, l10n.shareLinkServers),
+    'httpInboundEnabled' => row(.connection, l10n.httpInbound),
+    'socksPort' || 'httpPort' => row(.connection, l10n.socksAndHttpPorts),
+    'inboundCredentialRef' => row(.connection, l10n.proxyLogin),
+    'inboundAuthEnabled' => row(.connection, l10n.requireProxyAuth),
+    'allowLAN' => row(.connection, l10n.allowLan),
+    'customDNS' => row(.dns, l10n.customDns),
+    'resolveServer' => row(.dns, l10n.resolveServerBeforeConnecting),
+    'fragmentationEnabled' => row(.advanced, l10n.fragmentationOptions),
+    'muxEnabled' => row(.advanced, l10n.enableDefaultVlessMux),
+    'tlsFingerprint' => row(.advanced, l10n.tlsFingerprint),
+    'memoryLimitMB' => row(.advanced, l10n.xrayMemoryLimit),
+    'idleTimeoutSeconds' => row(.advanced, l10n.connectionIdleTimeout),
+    'tcpMaxConnections' => row(.advanced, l10n.tcpMaxConnections),
+    'udpMaxConnections' => row(.advanced, l10n.udpMaxConnections),
+    'sniffingEnabled' => row(.advanced, l10n.enableSniffing),
+    'monitoringEnabled' => row(.advanced, l10n.showMonitoringOnMain),
+    'recordDiagnostics' => row(.advanced, l10n.recordConnectionDiagnostics),
+    'logLevel' => row(.system, l10n.logLevelSetting),
+    'perAppMode' => route(1, l10n.perAppRouting),
+    'includedRoutes' => route(2, l10n.includedRoutes),
+    'excludedRoutes' => route(2, l10n.excludedRoutes),
+    'enforceRoutes' => route(2, l10n.enforceTunnelRoutes),
+    'hideVPNIcon' => route(2, l10n.compatibilityRouteExclusions),
+    _ => null,
+  };
+}
+
 /// The rows several categories are made of: [save] stores a changed setting,
 /// and nothing can change while [busy].
 final class SettingsRows {

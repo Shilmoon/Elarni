@@ -26,6 +26,9 @@ struct RoutingView: View {
   /// While the saved kill switch is Strict or Standard, the Direct-traffic warning from Rust `directSources`.
   @State private var directWarning: (mode: IOSTunnelSettings.KillSwitch, text: String)?
 
+  /// The `restServer` that answered that it sends the rest Direct.
+  @State private var directRestServer: String?
+
   /// The answer for a checked text, kept while the next one is worked out.
   struct CheckState: Equatable { let text: String; let outcome: PolicyCheckOutcome? }
   struct CheckKey: Equatable {
@@ -69,6 +72,11 @@ struct RoutingView: View {
   private var serverCarriesUdp: Bool { model.selected?.protocolName.uppercased() != "HTTP" }
   /// Full Xray configurations with their own routing graph delegate Proxy outcomes to the server config.
   private var serverRouting: Bool { model.selected?.serverRouting == true }
+  /// The selected server, when its own rules take what no rule here does.
+  private var restServer: String? {
+    guard let server = model.selected, case .proxy(let kind, _, _) = fallbackTarget, kind == "providerProfile" || server.serverRouting else { return nil }
+    return "\(server.id) \(server.revision)"
+  }
   private var overviewKey: RoutingExplainCache.PolicyKey? {
     active.map { model.policyOverviewCacheKey(profile: $0, isViewedOnly: viewing) }
   }
@@ -169,6 +177,10 @@ struct RoutingView: View {
       }
       let sources = await model.directSources()
       if !Task.isCancelled { directWarning = model.settings.directWarning(sources) }
+    }
+    .task(id: restServer) {
+      guard let restServer, let server = model.selected?.id else { return }
+      if await model.serverRestDirect(server), !Task.isCancelled { directRestServer = restServer }
     }
     .task(id: model.routingProfiles.map(\.json)) { await cache.loadCounts(model.routingProfiles.map(\.json)) }
     .task(id: CheckKey(text: trimmed, overviewKey: overviewState == .invalid ? nil : overviewKey,
@@ -769,12 +781,13 @@ struct RoutingView: View {
   }
 
   private var otherStep: some View {
-    RoutingStep(number: 3, title: String(localized: "Everything else"), stop: stopStep == 3,
+    let direct = restServer != nil && restServer == directRestServer
+    return RoutingStep(number: 3, title: String(localized: "Everything else"), stop: stopStep == 3,
                 dim: (stopStep != nil && stopStep != 3) || (stopStep == nil && profileInactive),
                 identifier: "routing.step.other") {
-      PolicyTargetTag(target: fallbackTarget, serverRouting: serverRouting)
+      if direct { RuleTag(action: .direct) } else { PolicyTargetTag(target: fallbackTarget, serverRouting: serverRouting) }
     } content: {
-      EmptyView()
+      if direct { subtle(String(localized: "By the server configuration’s rules")) }
     }
   }
 

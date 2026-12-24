@@ -19,17 +19,29 @@ extension _ProxyAutomation on DesktopProxy {
   // first. So does a Disconnect: the change after it is only saved. A quit ends
   // the wait, and the change finds the work still there.
   Future<void> _turn() async {
-    while (!_quitAsked.isCompleted) {
-      final Future<void> work;
-      if (_disconnecting case final stop?) {
-        work = stop.then((_) {}, onError: (Object _) {});
-      } else if (_operation case final operation?) {
-        work = operation.future;
-      } else {
-        return;
+    _changeWaits(true);
+    try {
+      while (!_quitAsked.isCompleted) {
+        final Future<void> work;
+        if (_disconnecting case final stop?) {
+          work = stop.then((_) {}, onError: (Object _) {});
+        } else if (_operation case final operation?) {
+          work = operation.future;
+        } else {
+          return;
+        }
+        await Future.any([work, _quitAsked.future]);
       }
-      await Future.any([work, _quitAsked.future]);
+    } finally {
+      _changeWaits(false);
     }
+  }
+
+  /// Tells the window when the first change of the user begins to wait for its
+  /// turn, and when the last one has it.
+  void _changeWaits(bool waits) {
+    _waitingChanges += waits ? 1 : -1;
+    if (_waitingChanges == (waits ? 1 : 0)) _waitingListener?.call(waits);
   }
 
   Future<void> _refreshDue() async {
@@ -522,6 +534,7 @@ extension _ProxyAutomation on DesktopProxy {
           primaryTag: _corePrimaryOutboundTag,
           neutralTag: _coreNeutralOutboundTag,
           repairSeed: null,
+          serverUse: started?.serverUse,
         );
         var applied = false;
         try {
@@ -929,6 +942,7 @@ extension _ProxyAutomation on DesktopProxy {
         primaryTag: ready.primaryTag,
         neutralTag: ready.neutralTag,
         repairSeed: ready.repairSeed,
+        serverUse: ready.serverUse,
       );
     } on Object {
       // An operation that began meanwhile goes first; the ask waits for it.

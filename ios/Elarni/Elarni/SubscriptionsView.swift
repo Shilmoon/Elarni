@@ -129,6 +129,10 @@ struct SubscriptionDetailView: View {
           ForEach([("announcement", String(localized: "Provider notice")), ("directiveNotice", String(localized: "Configuration notice")), ("dnsNotice", "DNS"), ("bannerText", String(localized: "Message"))], id: \.0) { key, title in
             if let text = source.metadata[key] as? String, !text.isEmpty { VStack(alignment: .leading, spacing: 4) { Text(title).font(.caption).foregroundStyle(AppPalette.secondary); Text(text) } }
           }
+          if let moved = source.moved {
+            let when = moved.at.formatted(.dateTime.day().month(.abbreviated).hour().minute())
+            VStack(alignment: .leading, spacing: 4) { Text("Subscription address changed").font(.caption).foregroundStyle(AppPalette.secondary); Text(verbatim: "\(when): \(moved.from) → \(moved.to)") }
+          }
           if let skipped = source.metadata["skippedServers"] as? Int, skipped > 0 {
             let kinds = source.metadata["skippedKinds"] as? String ?? ""
             VStack(alignment: .leading, spacing: 4) { Text(String(localized: "Servers not added")).font(.caption).foregroundStyle(AppPalette.secondary); Text(String(localized: "\(skipped) (\(kinds)). Elarni does not support these servers; the rest were added.")) }

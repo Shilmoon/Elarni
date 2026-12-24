@@ -180,11 +180,13 @@ class Catalog(
         // The defaults alone fail too: that is no setting's fault.
         if (!accepted(kept)) return false
         // A new install asks for a login too, so other apps never get the proxy without one because this was refused.
+        val opened = kept.copy()
         if (saved.has("inboundAuthEnabled") && !kept.has("inboundAuthEnabled")) {
-            kept.put("inboundAuthEnabled", true)
+            opened.put("inboundAuthEnabled", true)
             if (credentials == null) data.put("inboundCredentials", generatedLogin())
         }
-        data.put("settings", kept)
+        data.put("settings", opened)
+        ResetSettings.leaveOut(data, saved, kept, settings)
         return true
     }
     /** Raises the old 256 TCP / 128 UDP defaults once; they refuse new TUN flows under daily load. Later choices are kept. */
@@ -543,6 +545,8 @@ class Catalog(
         return true
     }
     private fun feedURL(source: JSONObject, format: String) = if (format == "source") source.getString("url") else source.mapObject("links").getString(format)
+    /** Hides Home's notice of the provider's last move of [id]. */
+    fun hideMove(id: String) { source(id).optJSONObject("moved")?.put("hidden", true) }
     /** The X-HWID the next refresh of this subscription sends, named by the same Go code. */
     fun deviceID(id: String): String {
         val source = source(id)
@@ -623,7 +627,12 @@ class Catalog(
         val providerLinks = provider.mapObject("links")
         listOf("support", "account", "banner").forEach { key -> providerLinks.string(key).takeIf(String::isNotEmpty)?.let { links.put(key, it) } }
         merged.formatLinks.forEach { (key, value) -> links.put(key, value) }
-        if (migrated.isNotEmpty()) source.put("url", migrated).put("shareLink", migrated)
+        if (migrated.isNotEmpty()) {
+            // Home names a move to another host until the user hides it; the details keep the last one.
+            domain("subscriptionMove", obj("from" to source.string("url"), "to" to migrated)).optJSONObject("moved")
+                ?.let { source.put("moved", it.put("at", now()).put("hidden", false)) }
+            source.put("url", migrated).put("shareLink", migrated)
+        }
         if (targetFormat == "source" && imported.string("fallbackURL").isNotEmpty()) source.put("fallbackURL", imported.getString("fallbackURL"))
         val fallbackHost = runCatching { URI(feed.getString("url")).host }.getOrNull()?.takeIf(String::isNotEmpty) ?: feed.getString("url")
         val title = provider.string("title").ifEmpty { null } ?: source.string("importedName", source.string("providerName", fallbackHost))
@@ -1040,6 +1049,8 @@ class Catalog(
         val slotMap: PolicyRouting.PolicySlotMap? = null,
         /** The Private DNS provider its per-app rules let Android's resolver reach ([privateDnsRoute]). */
         val privateDnsHost: String = "",
+        /** No app's traffic reaches a server, and that is not the user's own choice. */
+        val serverUnused: Boolean = false,
     )
 
     fun compile(
@@ -1191,7 +1202,12 @@ class Catalog(
             node, routeFor(id), setting, context, setting.getBoolean("xrayTunEnabled"),
             inboundAuth, backups, requireManagedLists = true, revisionOverride = revisionOverride, allowPolicy = allowPolicy, link = link,
         )
-        request.put("profile", node.getJSONObject("config"))
+        // What the user chose themselves, for the compiler to tell from what the server's configuration does. The routing
+        // profile is the user's when they assigned it, and it is not the provider's or they edited it: a refresh rewrites
+        // the provider's own.
+        val own = routeFor(id)?.let { it.string("providerSubscriptionId").isEmpty() || it.optBoolean("edited") } == true
+        val choices = obj("routing" to (own && sourceFor(id).optBoolean("manualRouting")), "groups" to node.mapObject("groupOverrides"))
+        request.put("profile", node.getJSONObject("config")).put("choices", choices)
         val reply = domain("compileProfile", request)
         val manifest = if (policyActive) requirePolicyCompileManifest(reply) else null
         val config = tunnelConfig(reply)
@@ -1200,7 +1216,8 @@ class Catalog(
             enforceFinalAndroidBudget(config, configUtf8)
             manifest.put("configDigest", PolicyRouting.sha256Hex(configUtf8.toByteArray(Charsets.UTF_8)))
         }
-        return CompiledTunnel(config, configUtf8, reply.optJSONObject("failover"), manifest, slotMap, request.getJSONObject("runtime").optString("privateDnsHost"))
+        return CompiledTunnel(config, configUtf8, reply.optJSONObject("failover"), manifest, slotMap, request.getJSONObject("runtime").optString("privateDnsHost"),
+            serverUnused = reply.string("serverUse") == "unused")
     }
 
     /** [compile] for the tunnel of server [id] whose core may move to [backups], each given as the tunnel its own start would
@@ -1361,6 +1378,17 @@ class Catalog(
         val profile = importProfiles(text, null, null).objects("profiles").singleOrNull()
         val config = profile?.takeIf { it.string("format") == "xrayProfile" }?.optJSONObject("config") ?: throw AppFailure("unsupported_profile")
         if (canonical(config) != canonical(node.getJSONObject("config"))) node.put("config", config).put("configurationRevision", newId())
+    }
+    /** The outbound of server [id] that is Trojan with Mux on, which newer Xray servers refuse (profileEndpoints `trojanMux`); null
+     *  when it has none. */
+    fun trojanMux(id: String): Int? = runCatching { domain("profileEndpoints", obj("config" to node(id).getJSONObject("config"))) }
+        .getOrNull()?.takeIf { it.has("trojanMux") }?.getInt("trojanMux")
+    /** Turns Mux off there, as an edit of the configuration that changes nothing else. */
+    fun turnTrojanMuxOff(id: String, replace: (String) -> Unit) {
+        val index = trojanMux(id) ?: return
+        val config = node(id).getJSONObject("config").copy()
+        config.getJSONArray("outbounds").getJSONObject(index).getJSONObject("mux").put("enabled", false)
+        replace(config.toString())
     }
     /** IDs among [nodes] that have a share link, evaluated in one batched domain call. */
     fun linkableIds(nodes: List<JSONObject>, domain: (String, JSONObject) -> JSONObject = this.domain): Set<String> {

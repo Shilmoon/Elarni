@@ -507,6 +507,24 @@ extension _HomeController on _ElarniHomeState {
     }());
   }
 
+  /// Asks where the selected server's own configuration sends the rest, for
+  /// the Routing page's last step.
+  void _followServerRest() {
+    if (!mounted) return;
+    final node = _selectedNode;
+    final asked = node == null || !node.serverRouting
+        ? null
+        : (node.id, node.revision);
+    if (asked == _serverRestAsked) return;
+    _serverRestAsked = asked;
+    if (asked == null) return;
+    unawaited(() async {
+      final direct = await widget.tunnelControl.serverRestDirect(asked.$1);
+      if (!direct || !mounted || _serverRestAsked != asked) return;
+      _set(() => _serverRestDirect = asked);
+    }());
+  }
+
   // Periodic reads give new objects: equal values ask nothing.
   static bool _sameDirectInputs(_DirectInputs a, _DirectInputs b) =>
       (identical(a.$1, b.$1) || _sameJson(a.$1.toMap(), b.$1.toMap())) &&
@@ -1538,6 +1556,25 @@ extension _HomeController on _ElarniHomeState {
     _routesNotice = null;
   }
 
+  /// Opens the page [place] is on, or Settings without one.
+  Future<void> _openSetting(SettingPlace? place) async {
+    if (place?.routingTab case final tab?) return _openRoutingTab(tab);
+    if (place?.category case final category?) _selectSettingsCategory(category);
+    await _navigate(DesktopPage.settings);
+  }
+
+  Future<void> _hideResetSettings() async {
+    _set(() => _busy = true);
+    try {
+      final settings = await widget.tunnelControl.hideResetSettings();
+      if (mounted) _set(() => _settings = settings);
+    } on Object {
+      if (mounted) _set(() => _message = l10n.settingNotAppliedCheck);
+    } finally {
+      if (mounted) _set(() => _busy = false);
+    }
+  }
+
   /// Opens a view of the Routing page, see [_routingTab]; per-app edits not
   /// saved are asked about first.
   Future<void> _openRoutingTab(int? index) async {
@@ -1823,6 +1860,17 @@ extension _HomeController on _ElarniHomeState {
       if (mounted) _set(() => _applySnapshot(snapshot));
     } on Object {
       if (mounted) _set(() => _message = l10n.favoriteNotSaved);
+    }
+  }
+
+  Future<void> _hideSubscriptionMove(SubscriptionGroup group) async {
+    try {
+      final snapshot = await widget.tunnelControl.hideSubscriptionMove(
+        group.id,
+      );
+      if (mounted) _set(() => _applySnapshot(snapshot));
+    } on Object catch (error) {
+      if (mounted) _set(() => _recordIssue(ConnectionIssue.from(error)));
     }
   }
 
@@ -2475,16 +2523,24 @@ extension _HomeController on _ElarniHomeState {
       final liveness = state == TunnelState.connected
           ? widget.tunnelControl.liveness
           : null;
+      final serverUse = state == TunnelState.connected
+          ? widget.tunnelControl.serverUse
+          : null;
+      final trojanMux = widget.tunnelControl.trojanMux;
       final available = supportStates.contains(value) && value != 'unavailable';
       // The poll runs every second; an unchanged unavailable state must not repaint.
       if (_state != state ||
           _stateAvailable != available ||
-          _liveness != liveness) {
+          _liveness != liveness ||
+          _serverUse != serverUse ||
+          _trojanMux != trojanMux) {
         final previousState = _state;
         _set(() {
           if (liveness == 'noTraffic' && _liveness != 'noTraffic')
             _noTrafficAt = DateTime.now();
           _liveness = liveness;
+          _serverUse = serverUse;
+          _trojanMux = trojanMux;
           if (state == TunnelState.connected) _connectFailed = false;
           if (const {
                 TunnelState.connecting,

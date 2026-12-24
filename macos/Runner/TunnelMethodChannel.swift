@@ -192,6 +192,18 @@ final class TunnelMethodChannel {
     "policyGroups", "readPolicyGroups", "policyGroupStatus", "policyRepairState", "policyCapabilities",
     "routingPolicy", "validateRoutingPolicy", "routingPolicyImpact", "exportRoutingProfile",
   ]
+  /// What the user changes, for the window's "Waiting…" while it waits for its turn.
+  private static let changeMethods: Set<String> = [
+    "importClientProfiles", "addSubscription", "refreshSubscription",
+    "selectNode", "selectProfileGroup", "setNodeIPPreference", "updateNodeConfig", "turnTrojanMuxOff",
+    "setNodeFavorite", "renameNode", "deleteNode", "deleteNodes", "showNode",
+    "renameSubscription", "deleteSubscription", "resetSubscriptionDeviceID", "updateSubscriptionFetchOptions", "hideSubscriptionMove",
+    "updateTunnelSettings", "hideResetSettings", "updateInboundCredentials", "configureAutomation", "setLaunchAtLogin",
+    "importRouting", "createRoutingProfile", "updateRoutingProfile", "duplicateRoutingProfile", "deleteRoutingProfile",
+    "resetRoutingProfile", "setRoutingProfileEnabled", "assignRoutingProfile", "updateRoutingPolicy", "confirmRoutingTarget",
+    "refreshRoutingGeofiles", "refreshManagedLists",
+    "createPolicyGroup", "updatePolicyGroup", "deletePolicyGroup", "selectPolicyMember", "restoreCatalogBackup",
+  ]
   private var maintenanceTimer: Task<Void, Never>?
   private var maintenanceWork: Task<Void, Never>?
   var maintenanceNow: () -> Date = Date.init
@@ -262,6 +274,8 @@ final class TunnelMethodChannel {
     }
     self.storageFolders = storageFolders
     channel = FlutterMethodChannel(name: "com.elarni/tunnel", binaryMessenger: messenger)
+    // Told to the window instead of read with the state: that read waits behind the change as well.
+    commands.waitingChanged = { [weak self] in self?.channel.invokeMethod("waitingChanged", arguments: $0) }
     channel.setMethodCallHandler { [weak self] call, result in
       guard let self else { return result(Self.flutterError("unavailable")) }
       // Routing explanations are pure functions of profile text and file paths; they run off the
@@ -316,6 +330,13 @@ final class TunnelMethodChannel {
       // Advisory and read-only: it never waits for the command owner.
       case "directSources":
         Task { @MainActor in result(await self.directSources()) }
+        return
+      case "serverDefault":
+        let id = (call.arguments as? [String: Any])?["id"] as? String
+        Task { @MainActor in
+          guard let id, let store = self.subscriptions else { return result(["direct": false]) }
+          result(["direct": await store.serverRestDirect(nodeID: id)])
+        }
         return
       default:
         break
@@ -378,6 +399,7 @@ final class TunnelMethodChannel {
           // Refused under Strict before authorizing teardown or downloading lists; `admit` refuses again in turn before intent and recovery change.
           if call.method == "connect" { try self.requireProtectionAllowsSelected() }
           try await self.reconcileInterruptedIfNeeded(stopping: stopping, allowProtectedTeardown: allowsTeardown,
+                                                      change: Self.changeMethods.contains(call.method),
                                                       admit: call.method == "connect" ? self.requireProtectionAllowsSelected : nil)
           if !explicitStop && !readOnly && self.explicitStopGeneration != stopGeneration {
             throw CancellationError()
@@ -417,6 +439,12 @@ final class TunnelMethodChannel {
             })
             return
           }
+          if call.method == "turnTrojanMuxOff" {
+            guard let nodeID = try Self.arguments(call)["nodeId"] as? String else { throw SubscriptionError.invalidFeed }
+            let store = try self.subscriptionStore()
+            result(try await Self.$publishingEdit.withValue(true) { try await store.turnTrojanMuxOff(nodeID: nodeID) })
+            return
+          }
           if call.method == "importClientProfiles" {
             let arguments = try Self.arguments(call)
             let content: String
@@ -431,12 +459,12 @@ final class TunnelMethodChannel {
             let store = try self.subscriptionStore()
             let input = try store.normalizeClientInput(content)
             if RoutingDomainDecoder.isRoutingLink(input.text) || RoutingDomainDecoder.isRoutingInput(input.text) {
-              try await self.commands.perform { _ = try await self.importRoutingContent(input.text) }
+              try await self.commands.perform(change: true) { _ = try await self.importRoutingContent(input.text) }
               result(SubscriptionOperationResult(snapshot: store.snapshot(), removedSelection: false, warning: nil).channelMap)
               return
             }
             var id = ""
-            try await self.commands.perform { id = try await store.registerProfiles(content) }
+            try await self.commands.perform(change: true) { id = try await store.registerProfiles(content) }
             // What the user imports, a subscription or a local server, selects its first server when none is selected (D-6).
             result(self.refreshMap(try await store.refresh(id: id, explicitImport: true), id: id))
             return
@@ -460,7 +488,7 @@ final class TunnelMethodChannel {
             } else if call.method == "addSubscription" {
               guard let url = arguments["url"] as? String else { throw SubscriptionError.invalidURL }
               var id = ""
-              try await self.commands.perform { id = try store.registerSubscription(urlText: url) }
+              try await self.commands.perform(change: true) { id = try store.registerSubscription(urlText: url) }
               result(self.refreshMap(try await store.refresh(id: id, explicitImport: true), id: id))
             } else {
               guard let id = arguments["id"] as? String else { throw SubscriptionError.notFound }
@@ -498,6 +526,7 @@ final class TunnelMethodChannel {
           let concurrentProbe = call.method == "pingNode" &&
             (call.arguments as? [String: Any])?["protocol"] as? String != "icmp"
           try await self.commands.perform(intent: intent, concurrent: concurrentProbe, readOnly: readOnly,
+                                          change: Self.changeMethods.contains(call.method),
                                           admit: call.method == "connect" ? self.requireProtectionAllowsSelected : nil) {
             if !["disconnect", "restoreCatalogBackup", "repairTunnel", "resetStorage"].contains(call.method) {
               try await self.reconcileDisconnectedIntent()
@@ -508,7 +537,7 @@ final class TunnelMethodChannel {
             case "automationStatus":
               result(self.automationSnapshot())
             case "tunnelSettings":
-              result(self.settingsStore.current.channelMap)
+              result(self.settingsStore.channelMap)
             case "inboundCredentials":
               result(try self.settingsStore.current.inboundCredentialRef.map { try self.subscriptionStore().inboundCredentials(ref: $0) } ?? [:])
             case "systemInfo":
@@ -550,10 +579,15 @@ final class TunnelMethodChannel {
               let apps = arguments["apps"] as? [String] ?? []
               result(try await SubscriptionFeedFetcher.invokeAsync("checkProcessRules", ["rules": rules, "apps": apps]))
             case "updateTunnelSettings":
-              let settings = try AppTunnelSettings(arguments: Self.arguments(call), base: self.settingsStore.current)
-              let applied = try await self.apply(settings: settings)
+              let previous = self.settingsStore.current
+              let settings = try AppTunnelSettings(arguments: Self.arguments(call), base: previous)
+              _ = try await self.apply(settings: settings)
+              self.settingsStore.userSet(since: previous)
               self.syncHostRecording()
-              result(applied)
+              result(self.settingsStore.channelMap)
+            case "hideResetSettings":
+              try self.settingsStore.hideReset()
+              result(self.settingsStore.channelMap)
             case "updateInboundCredentials":
               let arguments = try Self.arguments(call)
               guard let username = arguments["username"] as? String,
@@ -562,13 +596,15 @@ final class TunnelMethodChannel {
               }
               let store = try self.subscriptionStore()
               let reference = try store.storeInboundCredentials(username: username, password: password)
-              let previous = self.settingsStore.current.inboundCredentialRef
-              var settings = self.settingsStore.current
+              let previous = self.settingsStore.current
+              var settings = previous
               settings.inboundCredentialRef = reference
               settings.inboundAuthEnabled = true
               do {
-                result(try await self.apply(settings: settings))
-                if let previous { store.removeInboundCredentials(ref: previous) }
+                _ = try await self.apply(settings: settings)
+                self.settingsStore.userSet(since: previous)
+                result(self.settingsStore.channelMap)
+                if let old = previous.inboundCredentialRef { store.removeInboundCredentials(ref: old) }
               } catch {
                 if self.settingsStore.current.inboundCredentialRef != reference {
                   store.removeInboundCredentials(ref: reference)
@@ -948,6 +984,9 @@ final class TunnelMethodChannel {
                 throw SubscriptionError.notFound
               }
               result(try self.subscriptionStore().rename(id: id, name: arguments["name"] as? String))
+            case "hideSubscriptionMove":
+              guard let id = try Self.arguments(call)["id"] as? String else { throw SubscriptionError.notFound }
+              result(try self.subscriptionStore().hideMove(id: id))
             case "openProviderLink":
               let arguments = try Self.arguments(call)
               guard let id = arguments["id"] as? String, let action = arguments["action"] as? String else { throw SubscriptionError.notFound }
@@ -1178,9 +1217,12 @@ final class TunnelMethodChannel {
               if state == "connected", self.coreFailover?["reserveGroup"] as? Bool == true,
                  self.coreFailover?["exhausted"] as? Bool == true { liveness = "exhausted" }
               let repairSummary = self.subscriptions?.routing.policyRepairSummary()
+              let trojanMux = liveness == "noTraffic" ? self.trojanMux() : nil
               result(["state": state,
                       "connectionIntent": self.commands.intent?.rawValue ?? "unknown",
                       "liveness": liveness.map { $0 as Any } ?? NSNull(),
+                      "serverUse": (state == "connected" ? metrics?["serverUse"] : nil) ?? NSNull(),
+                      "trojanMux": trojanMux.map { ["nodeId": $0.nodeID, "hidden": $0.hidden] as Any } ?? NSNull(),
                       "usingPreviousConfig": self.policyRepairStatus.usingPreviousConfig,
                       "runningSnapshotDiverged": self.policyRepairStatus.runningSnapshotDiverged,
                       "policyRepairCount": repairSummary?.affectedCount ?? self.policyRepairStatus.affectedCount])
@@ -1378,17 +1420,15 @@ final class TunnelMethodChannel {
         if explicitStopGeneration != stopGeneration { throw CancellationError() }
         let store = try subscriptionStore()
         let input = try store.normalizeClientInput(value)
-        let routing = RoutingDomainDecoder.isRoutingLink(input.text)
         // An unreadable link is refused before the user is asked about it.
-        if routing { _ = try RoutingDomainDecoder.decode(input.text) }
-        guard await confirmLink(routing ? String(localized: "A link wants to import a routing profile.") : String(localized: "A link wants to import a client profile."),
-                                action: String(localized: "Import")) else { continue }
-        if routing {
-          try await commands.perform { _ = try await self.importRoutingContent(input.text) }
+        let question = try await store.importQuestion(value)
+        guard await confirmLink(question.message, title: question.title, action: question.action) else { continue }
+        if RoutingDomainDecoder.isRoutingLink(input.text) || RoutingDomainDecoder.isRoutingInput(input.text) {
+          try await commands.perform(change: true) { _ = try await self.importRoutingContent(input.text) }
         } else {
           defer { scheduleMaintenance() }
           var id = ""
-          try await commands.perform { id = try await store.registerProfiles(value) }
+          try await commands.perform(change: true) { id = try await store.registerProfiles(value) }
           _ = try await store.refresh(id: id, explicitImport: true)
           notice = refreshNotices.removeValue(forKey: id) ?? notice
         }
@@ -1450,11 +1490,11 @@ final class TunnelMethodChannel {
 
   // Links come from web pages and other apps; imports and state changes wait for the user.
   @MainActor
-  private func confirmLink(_ message: String, action: String) async -> Bool {
+  private func confirmLink(_ message: String, title: String = String(localized: "Open Elarni link?"), action: String) async -> Bool {
     if let confirmLinkAction { return await confirmLinkAction(message, action) }
     guard let app = NSApp else { return false }
     let alert = NSAlert()
-    alert.messageText = String(localized: "Open Elarni link?")
+    alert.messageText = title
     alert.informativeText = message
     alert.addButton(withTitle: action)
     alert.addButton(withTitle: String(localized: "Cancel"))
@@ -2091,6 +2131,14 @@ final class TunnelMethodChannel {
     try Task.checkCancellation()
     try commands.requireReadableIntent()
     let name = try storage.reset { _ = try self.subscriptionStore() }
+    try turnRecoveryOff()
+    await reclaimRoutingFiles()
+    return ["setAside": name != nil, "name": name.map { $0 as Any } ?? NSNull(), "state": "disconnected"]
+  }
+
+  /// For a catalog that starts empty: the servers that recovery could use are gone.
+  @MainActor
+  private func turnRecoveryOff() throws {
     let disabled = AutomationConfiguration()
     let disabledData = try JSONEncoder().encode(disabled)
     invalidateAutomation(configuration: true)
@@ -2100,8 +2148,6 @@ final class TunnelMethodChannel {
     automationPaused = false
     automationStatus = "disabled"
     saveEpisode()
-    await reclaimRoutingFiles()
-    return ["setAside": name != nil, "name": name.map { $0 as Any } ?? NSNull(), "state": "disconnected"]
   }
 
   @MainActor
@@ -2185,6 +2231,7 @@ final class TunnelMethodChannel {
       }
     }
     subscriptions = store
+    if store.startedEmpty, automationDefaults.object(forKey: Self.automationKey) != nil { try turnRecoveryOff() }
     // Other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457), nor those of an
     // install whose saved choice was refused.
     // Without a keychain the install keeps unauthenticated listeners rather than failing to open.
@@ -2199,13 +2246,14 @@ final class TunnelMethodChannel {
     }
     store.publishRefresh = { [weak self, weak store] candidate in
       guard let self, let store else { throw CancellationError() }
-      try await self.commands.perform {
+      try await self.commands.perform(change: candidate.interactive) {
         try await self.publishSubscription(candidate, store: store)
       }
     }
     store.routing.publishManaged = { [weak self, weak store] candidate in
       guard let self, let store else { throw CancellationError() }
-      try await self.commands.perform {
+      // Neither the schedule nor a Connect that fetches its missing lists is a change of the user.
+      try await self.commands.perform(change: !Self.automaticPublication && self.connectListDownload == nil) {
         guard !store.publicationRecoveryRequired else { throw SubscriptionError.invalidState }
         try store.routing.requireCandidate(candidate)
         _ = try await self.performRoutingMutation(store) {
@@ -2241,7 +2289,12 @@ final class TunnelMethodChannel {
   /// that here: taking the mark for an interruption stops the tunnel and saves a Stop nobody gave.
   /// The window reads its state every second, also while recovery switches servers.
   @MainActor
-  func publicationRestored() async {
+  func publicationRestored(change: Bool = false) async {
+    guard restoringPublication > 0 else { return }
+    let id = UUID()
+    if change { commands.waitingChanges.insert(id) }
+    // A turn later: a change that now waits for its command's turn is still the same wait.
+    defer { Task { @MainActor in commands.waitingChanges.remove(id) } }
     while restoringPublication > 0 {
       await withCheckedContinuation { restorationWaiters.append($0) }
     }
@@ -2251,11 +2304,11 @@ final class TunnelMethodChannel {
   /// an interrupted publication if its mark remains. Concurrent callers share one reconciliation
   /// task so a waking read cannot cancel a Stop's in-flight reconciliation.
   @MainActor
-  func reconcileInterruptedIfNeeded(stopping: Bool, allowProtectedTeardown: Bool,
+  func reconcileInterruptedIfNeeded(stopping: Bool, allowProtectedTeardown: Bool, change: Bool = false,
                                     admit: (@MainActor () throws -> Void)? = nil) async throws {
     let store = stopping ? try? subscriptionStore() : try subscriptionStore()
     while true {
-      if !stopping { await publicationRestored() }
+      if !stopping { await publicationRestored(change: change) }
       guard store?.runtimeReconciliationRequired == true else { return }
       if !allowProtectedTeardown && activeRollbackDepth > 0 { return }
       if let active = reconcilingPublication {
