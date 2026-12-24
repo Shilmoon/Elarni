@@ -894,9 +894,9 @@ final class SubscriptionStore {
           providerHideURL: metadata.hideURL == true, previousHideURL: old.metadata?.hideURL == true,
           previousFormatLinks: stored.urls, feedFormatLinks: fetched.formatLinks, migratedURL: imported.newSourceURL))
       replacement.record.preferredFormat = imported.newSourceURL == nil ? requestedFormat : "source"
-      if let migrated = imported.newSourceURL,
+      if let migrated = imported.newSourceURL, let left = try? validatedURL(stored.urls["refresh"] ?? sourceText),
          let moved = try? RoutingDomainDecoder.request("subscriptionMove", payload: [
-           "from": stored.urls["refresh"] ?? sourceText, "to": migrated,
+           "from": left.absoluteString, "to": migrated,
          ])["moved"] as? [String: String], let from = moved["from"], let to = moved["to"] {
         replacement.record.moved = SubscriptionMove(from: from, to: to, at: now())
       }

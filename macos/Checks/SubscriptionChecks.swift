@@ -6272,7 +6272,7 @@ struct SubscriptionChecks {
     // The provider moves a subscription to another host: the record holds the two hosts and nothing of the address,
     // stays until the next move, and hides with the user's word, over refreshes and a restart.
     var moving = repaired
-    let movingID = try moving.register(urlText: fixture.appendingPathComponent("feed").absoluteString + "?moving=token")
+    var movingID = try moving.register(urlText: fixture.appendingPathComponent("feed").absoluteString + "?moving=token")
     func moved(_ value: String) async throws -> [String: Any]? {
       try await mode(value)
       var result = try await moving.refresh(id: movingID)
@@ -6311,6 +6311,14 @@ struct SubscriptionChecks {
     let secondMove = try await moved("moved_127.0.0.1")
     try expect(hosts(secondMove) == ["localhost", "127.0.0.1"] && secondMove?["hidden"] as? Bool == false,
       "a second move is not shown: \(String(describing: secondMove))")
+    // A saved link can be a wrapper: the host it moved from is the one of the address inside.
+    for (value, from) in [("migration", nil), ("moved_localhost", "127.0.0.1")] {
+      let address = fixture.appendingPathComponent("feed").absoluteString + "?wrapped=\(value)"
+      movingID = try moving.register(urlText: address)
+      secrets.values["true:subscription.\(movingID).source"] = Data("incy://import/\(Data(address.utf8).base64EncodedString())".utf8)
+      let move = try await moved(value)
+      try expect(hosts(move) == [from, from.map { _ in "localhost" }], "a wrapped link moved from \(String(describing: move))")
+    }
     try await mode("baseline")
     print("PASS a provider's move to another host is recorded once, by its hosts, and stays hidden once hidden")
     return 19
