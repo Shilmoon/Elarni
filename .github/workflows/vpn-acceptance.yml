@@ -165,7 +165,8 @@ jobs:
       - name: Unpack the portable ZIP
         if: inputs.packaged
         run: |
-          unzip -q .build/acceptance/release-candidate/Elarni-*-windows-x64-UNSIGNED.zip -d .build/acceptance/zip
+          # The image's Git Bash has no unzip.
+          python -m zipfile -e .build/acceptance/release-candidate/Elarni-*-windows-x64-UNSIGNED.zip .build/acceptance/zip
           mkdir -p "$(dirname "$BUNDLE")" && mv .build/acceptance/zip/* "$BUNDLE" && test -f "$BUNDLE/elarni-core.exe"
       - name: Build the test peers and the library the Dart suite loads
         run: |
