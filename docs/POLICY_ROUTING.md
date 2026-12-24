@@ -112,8 +112,9 @@ by deterministic CI or simulator runs alone:
 - **Do not use Reset to downgrade a newer catalog.** An older build that cannot read catalog schema
   `version: 2` may report `storage_corrupt` and offer **Reset**, which archives the file and starts
   an empty catalog rather than migrating data.
-- On macOS and iOS, 0.8.0 and older cannot open the encrypted catalog of a newer build either: 0.8.0 reports
-  a newer version, 0.7 and older `storage_corrupt`. The newer build opens it again as long as it was not reset.
+- On macOS and iOS, 0.8.0 and older cannot open the encrypted catalog of a newer build either. On iPhone and
+  iPad 0.8.0 says that a newer version saved the data; on the Mac it only says that the subscriptions could not
+  be loaded. 0.7 and older report `storage_corrupt`. The newer build opens it again as long as it was not reset.
 - To roll back safely from v2 to a v1-compatible build:
   1. Export an encrypted backup from the current build first.
   2. Preview affected rules and explicitly remove or replace v2 server/group targets (or export a

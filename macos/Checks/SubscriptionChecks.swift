@@ -3987,7 +3987,7 @@ struct SubscriptionChecks {
         && keys[0][kSecAttrAccessible] as? String == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String
         && keys[0][kSecAttrSynchronizable] as? Bool == false && keys[0][kSecUseDataProtectionKeychain] as? Bool == true,
         "the catalog key is not a single item that stays on this device")
-      // 0.8.0 decodes these, then refuses the version as a newer one's, and so offers no reset.
+      // 0.8.0 opens the routing file first, takes the version for a newer one's, and so offers no reset.
       for (file, data) in present {
         let top = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         try expect(top?["schemaVersion"] as? Int == 3 && (top?["subscriptions"] as? [Any])?.isEmpty == true
@@ -4004,7 +4004,7 @@ struct SubscriptionChecks {
         try expect(try readable(names, in: root).count == 3 - sealed.count, "the fixture is not plain: \(mask)")
         for round in 1...2 {
           let opened = try open(root, keychain.plainAccess())
-          try expect(servers(opened) == ["HiddenServerName"] && routes(opened) == ["HiddenRouteName"] && !opened.catalogKeyWasMissing,
+          try expect(servers(opened) == ["HiddenServerName"] && routes(opened) == ["HiddenRouteName"] && !opened.startedEmpty,
             "start \(round) after a crash (\(mask)) lost data")
           try expect(try readable(names, in: root).isEmpty, "start \(round) after a crash (\(mask)) left a plain file")
           try expect(!files.fileExists(atPath: root.appendingPathComponent(saved[2]).path), "the journal stayed (\(mask))")
@@ -4075,7 +4075,7 @@ struct SubscriptionChecks {
       let root = try copy(live, "other-device", device, sealed: Set(saved)), before = try bytes(root)
       let other = MemorySecrets()
       let opened = try open(root, other.plainAccess())
-      try expect(servers(opened).isEmpty && routes(opened).isEmpty && opened.catalogKeyWasMissing, "another device's catalog did not start empty")
+      try expect(servers(opened).isEmpty && routes(opened).isEmpty && opened.startedEmpty, "another device's catalog did not start empty")
       try expect(!opened.runtimeReconciliationRequired && opened.selectedNodeID() == nil, "the empty catalog waits for something")
       for file in saved {
         let kept = try aside(root, file)
@@ -4085,13 +4085,40 @@ struct SubscriptionChecks {
       _ = try await opened.refresh(id: next)
       _ = try opened.routing.importContent(#"{"Name":"NewRoute"}"#, selectedSubscriptionID: nil)
       let again = try open(root, other.plainAccess())
-      try expect(servers(again) == ["NewServer"] && routes(again) == ["NewRoute"] && !again.catalogKeyWasMissing,
+      try expect(servers(again) == ["NewServer"] && routes(again) == ["NewRoute"] && !again.startedEmpty,
         "the new device's catalog did not open again")
       // Only some files had moved when the first start there was cut off, and a new key exists by then.
       let halfway = try copy(live, "other-device-halfway", device, sealed: Set(saved)), third = MemorySecrets()
       _ = try RoutingStore(directory: halfway.appendingPathComponent("routing"), secretAccess: third.plainAccess())
       let resumed = try open(halfway, third.plainAccess())
-      try expect(servers(resumed).isEmpty && resumed.catalogKeyWasMissing, "a cut first start on another device did not go on")
+      try expect(servers(resumed).isEmpty && resumed.startedEmpty, "a cut first start on another device did not go on")
+    }
+
+    try await check("a plain journal beside another device's catalog is kept, not replayed") {
+      // The backup was made after a first start with the encryption that was cut off before it came to the journal.
+      let root = try copy(live, "other-device-plain-journal", device, sealed: [saved[0], saved[1]]), before = try bytes(root)
+      let other = MemorySecrets()
+      for round in 1...2 {
+        let opened = try open(root, other.plainAccess())
+        try expect(servers(opened).isEmpty && routes(opened).isEmpty && !opened.runtimeReconciliationRequired,
+          "start \(round) brought another device's servers back from the journal")
+        try expect(try readable(names, in: root).isEmpty, "start \(round) left the journal plain")
+      }
+      let catalogs = try aside(root, saved[1]), journals = try aside(root, saved[2])
+      try expect(try catalogs.count == 1 && Data(contentsOf: catalogs[0]) == before[saved[1]], "another device's catalog was not kept")
+      try expect(try journals.count == 1 && CatalogSeal(other.plainAccess()).read(journals[0])?.data == before[saved[2]],
+        "the journal beside another device's catalog was not kept")
+    }
+
+    try await check("plain copies set aside are sealed by one start also where no file is left beside them") {
+      let root = directory.appendingPathComponent("only-copies"), text = Data("{ cut HiddenServerName".utf8)
+      try files.createDirectory(at: root.appendingPathComponent("routing"), withIntermediateDirectories: true)
+      let copies = saved.map { root.appendingPathComponent($0.replacingOccurrences(of: ".json", with: ".unreadable-20261101T000000Z.json")) }
+      for file in copies { try text.write(to: file) }
+      let keychain = MemorySecrets()
+      _ = try open(root, keychain.plainAccess())
+      try expect(try readable(names, in: root).isEmpty, "plain copies stayed: \(try readable(names, in: root))")
+      try expect(try copies.allSatisfy { try CatalogSeal(keychain.plainAccess()).read($0)?.data == text }, "a copy set aside changed")
     }
 
     try await check("a damaged file is reported, kept, and costs only itself") {
@@ -4114,7 +4141,7 @@ struct SubscriptionChecks {
           try expect(try saved.map { try aside(root, $0).count } == saved.map { $0 == file ? 1 : 0 }
             || file == saved[1], "a reset set aside more than \(file)")
           let opened = try open(root, device.plainAccess())
-          try expect(!opened.catalogKeyWasMissing && (file == saved[1] || servers(opened) == ["HiddenServerName"]),
+          try expect(!opened.startedEmpty && (file == saved[1] || servers(opened) == ["HiddenServerName"]),
             "a damaged \(file) cost the servers")
           try expect(try readable(names, in: root).isEmpty, "a reset left a plain file")
         }

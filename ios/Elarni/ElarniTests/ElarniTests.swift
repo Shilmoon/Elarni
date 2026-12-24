@@ -8154,7 +8154,12 @@ final class ElarniTests: XCTestCase {
   }
 
   /// A backup restored on another iPhone brings the files without their key.
-  func testCatalogOfAnotherDeviceStartsEmptyAndSaysNothing() async throws {
+  func testCatalogOfAnotherDeviceStartsEmptyAndSaysNothing() async throws { try await catalogOfAnotherDevice(cut: false) }
+
+  /// The same when the app ended after it had set the files aside and before it changed recovery.
+  func testCutFirstStartWithTheCatalogOfAnotherDeviceSaysNothing() async throws { try await catalogOfAnotherDevice(cut: true) }
+
+  private func catalogOfAnotherDevice(cut: Bool) async throws {
     let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
     let (old, new) = (try CatalogFixture(), try CatalogFixture()); defer { old.remove(); new.remove() }
     func open(_ device: CatalogFixture) async -> IOSAppModel {
@@ -8171,6 +8176,10 @@ final class ElarniTests: XCTestCase {
       targets: [.init(id: "a", url: "https://a.invalid/204", expectedStatus: 204, expectedBody: "")])
     try seed.savePreferences(recovery)
     let before = try Self.catalogFiles.map { try Data(contentsOf: fixture.dir.appendingPathComponent($0)) }
+    if cut {
+      _ = try SubscriptionStore(directory: fixture.dir, routing: RoutingStore(directory: fixture.dir.appendingPathComponent("Routing"),
+        secretAccess: new.access()), secretAccess: new.access())
+    }
     let model = await open(new)
     XCTAssertTrue(model.loaded)
     XCTAssertNil(model.storageFailure)

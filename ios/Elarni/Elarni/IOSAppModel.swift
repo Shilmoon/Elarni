@@ -473,8 +473,8 @@ final class IOSAppModel {
       store = catalog
       storageOpened = true
       storageFailure = nil
-      if catalog.catalogKeyWasMissing, preferences.automation != AutomationConfiguration() {
-        // The servers that recovery could use did not come with this device's backup, so none was removed.
+      if catalog.startedEmpty, preferences.automation != AutomationConfiguration() {
+        // The servers that recovery could use did not come with another device's backup: the user removed none.
         var next = preferences; next.automation = AutomationConfiguration()
         try write(next, name: "ios-preferences.json")
         preferences = next

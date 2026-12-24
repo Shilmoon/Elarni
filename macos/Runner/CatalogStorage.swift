@@ -50,8 +50,8 @@ final class CatalogSeal {
   private struct KeyMissing: Error {}
 
   private struct Envelope: Codable {
-    /// Above every version that a plain file has. An app from before the encryption reads it, beside the lists its
-    /// own files always hold, and says that a newer version saved the file instead of offering to reset it.
+    /// Above every version that a plain file has. An app from before the encryption opens the routing file first, reads
+    /// this beside the lists it expects there, and takes the file for a newer version's, which it offers no reset for.
     static let version = 3
     var schemaVersion = Envelope.version
     var subscriptions: [String]? = []
@@ -85,11 +85,14 @@ final class CatalogSeal {
     return (data, true)
   }
 
-  /// `read` for a start: a file without its key moves aside, never deleted, and the app starts without it.
-  func open(_ url: URL) throws -> (data: Data, sealed: Bool)? {
+  /// `read` for a start: a file without its key moves aside, never deleted, and the app starts without it. Its
+  /// `journal` moves first, sealed or not: replayed, now or at a later start, it would bring back what the file held.
+  func open(_ url: URL, journal: URL? = nil) throws -> (data: Data, sealed: Bool)? {
     do { return try read(url) } catch is KeyMissing {
       let folder = url.deletingLastPathComponent()
-      _ = try CatalogStorage(directory: folder, routingDirectory: folder, secretAccess: access).setAside(url)
+      let storage = CatalogStorage(directory: folder, routingDirectory: folder, secretAccess: access)
+      if let journal, FileManager.default.fileExists(atPath: journal.path) { _ = try storage.setAside(journal) }
+      _ = try storage.setAside(url)
       return nil
     }
   }

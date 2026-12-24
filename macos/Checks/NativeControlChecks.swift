@@ -6570,6 +6570,7 @@ struct NativeControlChecks {
         .compactMap { $0["id"] as? String }
       guard reset["setAside"] as? Bool == true, stamped(name, "routing-v1"),
             try savedCatalog(routing.routingDirectory.appendingPathComponent(name)) == routingBytes,
+            try Data(contentsOf: routing.routingDirectory.appendingPathComponent(name)) != routingBytes,
             aside(routing.directory, "subscriptions-v1").isEmpty, aside(routing.directory, "refresh-transaction-v1").isEmpty,
             try Data(contentsOf: catalogURL) == catalogBefore, listed == [id] else {
         throw Failure(message: "a reset of the routing file touched the subscriptions: \(reset), \(listed), \(listing(routing))")
@@ -6719,33 +6720,39 @@ struct NativeControlChecks {
     print("PASS storage_corrupt offers Reset, which keeps only what does not open under a new name and starts empty")
 
     // 9. The files came from another Mac, whose key stayed there: the catalog starts empty without an error or a
-    // Reset, recovery no longer names the servers that are gone, and the other Mac's files stay under new names.
-    let moved = storage("moved")
-    let (old, new) = (FixtureKeychain(), FixtureKeychain())
-    func open(_ keychain: FixtureKeychain) throws -> SubscriptionStore {
-      try keychainStore(moved.directory, group: "TEST.com.elarni.storage-reset-checks", keychain: keychain, ownCatalogKey: true).store
-    }
-    let source = try open(old)
-    let movedID = try await source.registerProfiles("socks://127.0.0.1:1080#Old")
-    _ = try await source.refresh(id: movedID)
-    let node = ((source.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]])?.first?["id"] as? String ?? ""
-    let movedBytes = try Data(contentsOf: moved.directory.appendingPathComponent("subscriptions-v1.json"))
-    let recovery = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: movedID, nodeIDs: [node],
-      targets: AutomationConfiguration.builtInTargets)
-    defaults.set(try JSONEncoder().encode(recovery), forKey: TunnelMethodChannel.automationKey)
-    defaults.removeObject(forKey: intentKey)
-    for round in ["first", "second"] {
-      let messenger = ControlMessenger()
-      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-        makeSubscriptions: { try open(new) }, storageFolders: { moved }, loadPreferences: { [] })
-      defer { withExtendedLifetime(controller) {} }
-      let listed = try await messenger.call("subscriptions")["subscriptions"] as? [Any]
-      let automation = try await messenger.call("automationStatus")["configuration"] as? [String: Any]
-      let kept = aside(moved.directory, "subscriptions-v1")
-      guard listed?.isEmpty == true, try await status(messenger) == "null false", automation?["enabled"] as? Bool == false,
-            kept.count == 1, try Data(contentsOf: moved.directory.appendingPathComponent(kept[0])) == movedBytes else {
-        throw Failure(message: "\(round) start with another Mac's files: \(listed?.count ?? -1) subscriptions, " +
-          "recovery \(automation?["enabled"] ?? "nil"), \(listing(moved))")
+    // Reset, recovery no longer names the servers that are gone, and the other Mac's files stay under new names. So
+    // it is too when the app ended (`cut`) between the first start's renames and its change of recovery.
+    for cut in [false, true] {
+      let moved = storage("moved-\(cut)")
+      let (old, new) = (FixtureKeychain(), FixtureKeychain())
+      func open(_ keychain: FixtureKeychain) throws -> SubscriptionStore {
+        try keychainStore(moved.directory, group: "TEST.com.elarni.storage-reset-checks", keychain: keychain, ownCatalogKey: true).store
+      }
+      let source = try open(old)
+      let movedID = try await source.registerProfiles("socks://127.0.0.1:1080#Old")
+      _ = try await source.refresh(id: movedID)
+      let node = ((source.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]])?.first?["id"] as? String ?? ""
+      let movedBytes = try Data(contentsOf: moved.directory.appendingPathComponent("subscriptions-v1.json"))
+      let recovery = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: movedID, nodeIDs: [node],
+        targets: AutomationConfiguration.builtInTargets)
+      defaults.set(try JSONEncoder().encode(recovery), forKey: TunnelMethodChannel.automationKey)
+      defaults.removeObject(forKey: intentKey)
+      if cut { _ = try open(new) }
+      for round in ["first", "second"] {
+        let messenger = ControlMessenger()
+        let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+          makeSubscriptions: { try open(new) }, storageFolders: { moved }, loadPreferences: { [] })
+        defer { withExtendedLifetime(controller) {} }
+        let listed = try await messenger.call("subscriptions")["subscriptions"] as? [Any]
+        // What the next start loads, not only what this one holds.
+        let saved = try defaults.data(forKey: TunnelMethodChannel.automationKey)
+          .map { try JSONDecoder().decode(AutomationConfiguration.self, from: $0) }
+        let kept = aside(moved.directory, "subscriptions-v1")
+        guard listed?.isEmpty == true, try await status(messenger) == "null false", saved == AutomationConfiguration(),
+              kept.count == 1, try Data(contentsOf: moved.directory.appendingPathComponent(kept[0])) == movedBytes else {
+          throw Failure(message: "\(round) start with another Mac's files (cut: \(cut)): \(listed?.count ?? -1) subscriptions, " +
+            "saved recovery \(saved?.enabled == true ? "on" : "off"), \(listing(moved))")
+        }
       }
     }
     print("PASS a catalog of another Mac starts empty, without an error, and turns recovery off")

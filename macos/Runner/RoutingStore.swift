@@ -481,6 +481,7 @@ final class RoutingStore {
     } else {
       catalog = RoutingCatalog(schemaVersion: 1, profiles: [], assignments: [:])
       try save()
+      seal.migrate(catalogURL, nil)
     }
   }
 

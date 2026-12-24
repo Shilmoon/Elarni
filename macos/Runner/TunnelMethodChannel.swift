@@ -2191,7 +2191,7 @@ final class TunnelMethodChannel {
       }
     }
     subscriptions = store
-    if store.catalogKeyWasMissing { try turnRecoveryOff() }
+    if store.startedEmpty, automationDefaults.object(forKey: Self.automationKey) != nil { try turnRecoveryOff() }
     // Other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457), nor those of an
     // install whose saved choice was refused.
     // Without a keychain the install keeps unauthenticated listeners rather than failing to open.

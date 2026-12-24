@@ -360,8 +360,8 @@ final class SubscriptionStore {
   private let challengeVault = SubscriptionApprovalChallengeVault()
   private let secretAccess: SubscriptionSecretAccess
   private let seal: CatalogSeal
-  /// The saved catalog came from another device's backup, without its key, and this start is a first one.
-  let catalogKeyWasMissing: Bool
+  /// This start found no catalog that it could open: a first one, also with the backup of another device.
+  let startedEmpty: Bool
   let routing: RoutingStore
 
   init(directory suppliedDirectory: URL? = nil, routing suppliedRouting: RoutingStore? = nil,
@@ -424,9 +424,8 @@ final class SubscriptionStore {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     catalogURL = directory.appendingPathComponent("subscriptions-v1.json")
     transactionURL = directory.appendingPathComponent("refresh-transaction-v1.json")
-    let hadCatalog = FileManager.default.fileExists(atPath: catalogURL.path)
-    let savedJournal = try seal.open(transactionURL), savedCatalog = try seal.open(catalogURL)
-    catalogKeyWasMissing = hadCatalog && savedCatalog == nil
+    let savedCatalog = try seal.open(catalogURL, journal: transactionURL), savedJournal = try seal.open(transactionURL)
+    startedEmpty = savedCatalog == nil && savedJournal == nil
     let recovery = try savedJournal.map { try JSONDecoder().decode(RefreshTransaction.self, from: $0.data) }
     let onDiskCatalog: SubscriptionCatalog?
     if let savedCatalog {
