@@ -49,7 +49,8 @@ final class IOSAppModel {
   var notice: String?
   var approval: SubscriptionSafetyWarning?
   @ObservationIgnored private var approvalFormats: [String: String] = [:]
-  var incomingText: String?
+  /// A link or a file that waits for the answer to its question.
+  var incoming: (text: String, question: ImportQuestion)?
   var linkConnectRequested = false
   var linkStopRequested = false
   var selectedTab = 0
@@ -953,10 +954,12 @@ final class IOSAppModel {
   func importInput(_ content: String) async throws {
     let store = try catalog()
     guard content.utf8.count <= 4 * 1024 * 1024 else { throw IOSAppError.invalidFile }
-    if RoutingDomainDecoder.isRoutingLink(content.trimmingCharacters(in: .whitespacesAndNewlines)) ||
-       RoutingDomainDecoder.isRoutingInput(content) {
+    // A routing link may come inside another one, as the question about it reads it.
+    let routing = (try? store.normalizeClientInput(content))?.text ?? content
+    if RoutingDomainDecoder.isRoutingLink(routing.trimmingCharacters(in: .whitespacesAndNewlines)) ||
+       RoutingDomainDecoder.isRoutingInput(routing) {
       let known = Set((store.routing.snapshot()["profiles"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String })
-      try await editRouting { _ = try $0.importContent(content, selectedSubscriptionID: store.selectedSubscriptionID()) }
+      try await editRouting { _ = try $0.importContent(routing, selectedSubscriptionID: store.selectedSubscriptionID()) }
       // The Routing tab opens on the profile just imported.
       routingViewedID = (store.routing.snapshot()["profiles"] as? [[String: Any]])?
         .compactMap { $0["id"] as? String }.first { !known.contains($0) } ?? routingViewedID
@@ -3495,9 +3498,12 @@ final class IOSAppModel {
         case "toggle": if vpn.active { linkStopRequested = true } else { linkConnectRequested = true }
         default: selectedTab = 0
         }
-    } else if url.isFileURL {
-      do { incomingText = try IOSImport.readText(url) } catch { show(error) }
-    } else { incomingText = url.absoluteString }
+    } else {
+      do {
+        let text = url.isFileURL ? try IOSImport.readText(url) : url.absoluteString
+        incoming = (text, try await catalog().importQuestion(text))
+      } catch { show(error) }
+    }
     }
   }
 

@@ -1239,16 +1239,6 @@
         }
       }
     },
-    "A link or file wants to add profiles to Elarni." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ссылка или файл хочет добавить профили в Elarni."
-          }
-        }
-      }
-    },
     "A list downloaded from %@ (%@)." : {
       "localizations" : {
         "en" : {
@@ -5699,12 +5689,76 @@
         }
       }
     },
-    "Import this link?" : {
+    "Add this subscription?" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Импортировать эту ссылку?"
+            "value" : "Добавить подписку?"
+          }
+        }
+      }
+    },
+    "Add this server?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавить сервер?"
+          }
+        }
+      }
+    },
+    "Add %lld servers?" : {
+      "localizations" : {
+        "ru" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Добавить %lld сервер?"
+                }
+              },
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Добавить %lld сервера?"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Добавить %lld серверов?"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Добавить %lld сервера?"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Import this routing profile?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Импортировать профиль маршрутизации?"
+          }
+        }
+      }
+    },
+    "Looks like “%@” but is a different address." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выглядит как «%@», но это другой адрес."
           }
         }
       }

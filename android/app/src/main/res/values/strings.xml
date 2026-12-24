@@ -366,8 +366,15 @@
     <string name="disconnect_elarni">Disconnect Elarni?</string>
     <string name="a_link_asks_elarni_to_disconnect">A link asks Elarni to disconnect.</string>
     <string name="import_action">Import</string>
-    <string name="import_this_link">Import this link?</string>
-    <string name="a_link_wants_to_add_profiles">A link wants to add profiles to Elarni.</string>
+    <string name="add_this_subscription">Add this subscription?</string>
+    <string name="add_this_server">Add this server?</string>
+    <plurals name="add_servers_question">
+        <item quantity="one">Add %1$d server?</item>
+        <item quantity="other">Add %1$d servers?</item>
+    </plurals>
+    <string name="import_this_routing_profile">Import this routing profile?</string>
+    <string name="lookalike_address">Lookalike address</string>
+    <string name="looks_like_address">Looks like “%1$s” but is a different address.</string>
     <string name="automation_apps">For automation apps (Tasker and others)</string>
     <string name="automation_apps_footer">Needs “Let other apps control the connection” in General. Send the control key as the string extra “key”.</string>
     <string name="package_name">Package</string>

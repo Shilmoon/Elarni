@@ -867,25 +867,27 @@ void main() {
     expect(loads, 1);
   });
 
-  Map<String, Object?> nonCommandDomain(String operation, Map<String, Object?> _) {
-    expect(operation, 'classifyLinkAction');
-    return {'schemaVersion': 1, 'kind': 'nonCommand', 'action': null};
-  }
+  Map<String, Object?> importDomain(String operation, Map<String, Object?> _) =>
+      switch (operation) {
+        'classifyLinkAction' => {'schemaVersion': 1, 'kind': 'nonCommand', 'action': null},
+        'importQuestion' => {'kind': 'routing'},
+        _ => throw UnsupportedError(operation),
+      };
 
   // The window words the code in its language.
   test('a client link that cannot be imported is reported by code', () async {
     final notices = <String?>[];
-    var classifyCalls = 0;
+    final asked = <String>[];
     final proxy = DesktopProxy(
       corePath: 'unused-core',
       domainPath: 'unused-domain',
       domainSync: (operation, payload) {
-        classifyCalls++;
-        return nonCommandDomain(operation, payload);
+        asked.add(operation);
+        return importDomain(operation, payload);
       },
       catalogIO: (_, _) async => throw PlatformException(code: 'storage_busy'),
       platformIO: (_, _) async => {},
-      confirmLink: (_) async => true,
+      confirmImport: (_) async => true,
     );
     addTearDown(proxy.dispose);
     proxy.control.setImportListener(notices.add);
@@ -893,21 +895,21 @@ void main() {
       'vless://00000000-0000-4000-8000-000000000001@127.0.0.1:443#Fixture',
     ]);
     expect(notices, ['links_failed']);
-    expect(classifyCalls, 1);
+    expect(asked, ['classifyLinkAction', 'importQuestion']);
   });
 
   // Both ShadowQUIC schemes the system hands over are offered for import, as
   // the other client links are; a scheme Elarni does not take is not.
   test('ShadowQUIC links from the system are offered for import', () async {
-    final asked = <String>[];
+    var asked = 0;
     final proxy = DesktopProxy(
       corePath: 'unused-core',
       domainPath: 'unused-domain',
-      domainSync: nonCommandDomain,
+      domainSync: importDomain,
       catalogIO: (_, _) async => throw PlatformException(code: 'storage_busy'),
       platformIO: (_, _) async => {},
-      confirmLink: (prompt) async {
-        asked.add(prompt);
+      confirmImport: (_) async {
+        asked++;
         return false;
       },
     );
@@ -917,7 +919,7 @@ void main() {
       'SHADOWQUIC://user:secret@127.0.0.1:443?sni=fixture.example#Two',
       'unknown://user:secret@127.0.0.1:443#Three',
     ]);
-    expect(asked, ['importClient', 'importClient']);
+    expect(asked, 2);
   });
 
   test(

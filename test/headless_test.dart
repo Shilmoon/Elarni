@@ -543,7 +543,7 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
             : {'revision': '2'},
         platformIO: (_, _) async => {},
         // Accepted, so the link's import runs and fails without a core.
-        confirmLink: (_) async => true,
+        confirmImport: (_) async => true,
       );
     });
     tearDown(() async {

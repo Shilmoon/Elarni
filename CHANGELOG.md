@@ -12,6 +12,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   sends everything else directly, also before you connect.
 - When a provider moves a subscription to another host, Home names both hosts until you hide the notice, and the subscription's details
   keep the last move.
+- The question before a link adds something says what it adds and from which address, on a line of its own and never cut: a
+  subscription's address, a server's address, protocol and name, how many servers, or the routing profile. The name a
+  subscription link gives itself is not shown. An address that mixes alphabets, such as a Latin name with a Cyrillic letter, is
+  shown in its network form (xn--) with a warning. A link that adds nothing is refused without a question.
+- iPhone: this question is an ordinary alert with Cancel in sight.
 - For contributors: no merge and no release waits for a Mac of GitHub any more while the owner's Mac is online. It has had too few of them since
   November 2026 and dropped about half of our jobs after 15 minutes. The macOS checks queue on the owner's Mac, and the newest server cores run
   on macOS in `supply-chain.yml`, daily and on every `main` commit.
@@ -34,6 +39,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   now encrypts the files that hold them with a key that never leaves the device; saved ones are encrypted at the first start.
   On a new device restored from a backup the server list starts empty: the servers' own keys never came along either. An
   older Elarni cannot open the encrypted files.
+- A subscription address in other letters, such as Cyrillic ones, is looked up in DNS under the same network name (xn--) the download
+  then uses.
+- iPhone: a routing profile's link inside an import link (`incy://import/…`) is imported instead of refused.
 
 ## 0.8.0 - 2026-12-24
 

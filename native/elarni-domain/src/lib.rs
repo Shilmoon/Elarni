@@ -9,6 +9,7 @@ mod dns_names;
 mod failover;
 mod ffi;
 mod geodata;
+mod import_question;
 mod link_action;
 mod model;
 mod outbound_registry;
@@ -31,6 +32,7 @@ mod rule_sets;
 mod server_location;
 mod server_use;
 mod settings;
+mod shown_host;
 mod strict_json;
 mod subscription;
 mod xdns_policy;
@@ -70,6 +72,9 @@ mod cidr_tests;
 
 #[cfg(test)]
 mod client_input_tests;
+
+#[cfg(test)]
+mod import_question_tests;
 
 #[cfg(test)]
 mod direct_sources_tests;

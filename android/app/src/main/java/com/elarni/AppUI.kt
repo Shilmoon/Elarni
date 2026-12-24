@@ -778,8 +778,11 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
             dismissButton = { TextButton({ confirmation = null }) { Text(tr(R.string.cancel)) } }) }
         SubscriptionURLDialog(activity)
         NewServerDialog(activity)
-        activity.interaction.linkImport?.let { link -> AlertDialog(onDismissRequest = { activity.interaction.linkImport = null }, title = { Text(tr(R.string.import_this_link)) }, text = { Text(tr(R.string.a_link_wants_to_add_profiles)) },
-            confirmButton = { TextButton({ activity.interaction.linkImport = null; activity.interaction.incoming = link }) { Text(tr(R.string.import_action)) } }, dismissButton = { TextButton({ activity.interaction.linkImport = null }) { Text(tr(R.string.cancel)) } }) }
+        activity.interaction.linkImport?.let { (link, question) ->
+            ImportQuestionDialog(question, cancel = { activity.interaction.linkImport = null }) {
+                activity.interaction.linkImport = null; activity.interaction.incoming = link
+            }
+        }
         if (activity.interaction.linkConnect) AlertDialog(onDismissRequest = { activity.interaction.linkConnect = false }, title = { Text(tr(R.string.connect_elarni)) }, text = { Text(tr(R.string.a_link_asks_elarni_to_connect)) },
             confirmButton = { TextButton({ activity.interaction.linkConnect = false; activity.connect() }) { Text(tr(R.string.connect)) } }, dismissButton = { TextButton({ activity.interaction.linkConnect = false }) { Text(tr(R.string.cancel)) } })
         if (activity.interaction.linkStop) AlertDialog(onDismissRequest = { activity.interaction.linkStop = false }, title = { Text(tr(R.string.disconnect_elarni)) }, text = { Text(tr(R.string.a_link_asks_elarni_to_disconnect)) },
@@ -800,6 +803,40 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
 @Composable internal fun WaitingLine() = Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
     Text(tr(R.string.waiting), Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     LinearProgressIndicator(Modifier.fillMaxWidth().clearAndSetSemantics { })
+}
+
+/** Asks before a link adds something: what, and from which address, each address whole on lines of its own. */
+@Composable private fun ImportQuestionDialog(question: ImportQuestion, cancel: () -> Unit, add: () -> Unit) {
+    val servers = question as? ImportQuestion.Servers
+    val addresses = when (question) {
+        is ImportQuestion.Subscription -> listOf(question.address)
+        is ImportQuestion.Servers -> question.addresses
+        is ImportQuestion.Routing -> listOfNotNull(question.name?.let { ImportAddress(it, null, null) })
+    }
+    val beside = listOfNotNull(servers?.detail, servers?.more?.takeIf { it > 0 }?.let { trPlural(R.plurals.overlap_more, it) },
+        servers?.routing?.let { listOfNotNull(tr(R.string.routing_profile), it.name).joinToString(" · ") })
+    // A routing profile without a name has nothing below the title.
+    AlertDialog(onDismissRequest = cancel, title = { Text(when (question) {
+        is ImportQuestion.Subscription -> tr(R.string.add_this_subscription)
+        is ImportQuestion.Servers -> if (question.count == 1) tr(R.string.add_this_server) else trPlural(R.plurals.add_servers_question, question.count)
+        is ImportQuestion.Routing -> tr(R.string.import_this_routing_profile)
+    }) }, text = if (addresses.isEmpty()) null else ({ Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            addresses.forEach { address ->
+                Text(address.text, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                address.network?.let { Text(it) }
+            }
+            beside.forEach { Text(it) }
+        }
+        addresses.firstNotNullOfOrNull { it.looksLike }?.let { name ->
+            val ink = Palette.warning.current
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Palette.warningBackground.current).padding(horizontal = 16.dp, vertical = 12.dp)) {
+                Text(tr(R.string.lookalike_address), style = MaterialTheme.typography.titleSmall, color = ink)
+                Text(tr(R.string.looks_like_address, name), style = MaterialTheme.typography.bodyMedium, color = ink)
+            }
+        }
+    } }), confirmButton = { TextButton(add) { Text(tr(if (question is ImportQuestion.Routing) R.string.import_action else R.string.add_action)) } },
+        dismissButton = { TextButton(cancel) { Text(tr(R.string.cancel)) } })
 }
 
 // Compact, so the server list starts on the first screen; Troubleshooting and recovery live in Settings.

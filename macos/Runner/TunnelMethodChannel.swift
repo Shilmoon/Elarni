@@ -1420,12 +1420,10 @@ final class TunnelMethodChannel {
         if explicitStopGeneration != stopGeneration { throw CancellationError() }
         let store = try subscriptionStore()
         let input = try store.normalizeClientInput(value)
-        let routing = RoutingDomainDecoder.isRoutingLink(input.text)
         // An unreadable link is refused before the user is asked about it.
-        if routing { _ = try RoutingDomainDecoder.decode(input.text) }
-        guard await confirmLink(routing ? String(localized: "A link wants to import a routing profile.") : String(localized: "A link wants to import a client profile."),
-                                action: String(localized: "Import")) else { continue }
-        if routing {
+        let question = try await store.importQuestion(value)
+        guard await confirmLink(question.message, title: question.title, action: question.action) else { continue }
+        if RoutingDomainDecoder.isRoutingLink(input.text) {
           try await commands.perform(change: true) { _ = try await self.importRoutingContent(input.text) }
         } else {
           defer { scheduleMaintenance() }
@@ -1492,11 +1490,11 @@ final class TunnelMethodChannel {
 
   // Links come from web pages and other apps; imports and state changes wait for the user.
   @MainActor
-  private func confirmLink(_ message: String, action: String) async -> Bool {
+  private func confirmLink(_ message: String, title: String = String(localized: "Open Elarni link?"), action: String) async -> Bool {
     if let confirmLinkAction { return await confirmLinkAction(message, action) }
     guard let app = NSApp else { return false }
     let alert = NSAlert()
-    alert.messageText = String(localized: "Open Elarni link?")
+    alert.messageText = title
     alert.informativeText = message
     alert.addButton(withTitle: action)
     alert.addButton(withTitle: String(localized: "Cancel"))

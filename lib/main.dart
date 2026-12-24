@@ -11,6 +11,7 @@ import 'desktop_integration.dart' show DesktopIntegration;
 import 'desktop_proxy.dart';
 import 'desktop_camera.dart';
 import 'headless.dart';
+import 'import_question_dialog.dart';
 import 'system_proxy.dart';
 import 'strings.dart';
 import 'tunnel_channel.dart' show NativeTunnelControl;
@@ -37,6 +38,10 @@ Future<void> main(List<String> arguments) async {
           confirmLink: headless
               ? null
               : (prompt) => _confirmLink(navigator, prompt),
+          confirmImport: headless
+              ? null
+              : (question) =>
+                    _askUser(navigator, (_) => ImportQuestionDialog(question)),
           transferTargets: DesktopProxy.defaultTransferTargets,
           corePath: File(Platform.resolvedExecutable).parent.uri
               .resolve(Platform.isLinux ? 'elarni-core' : 'elarni-core.exe')
@@ -354,42 +359,45 @@ String relaunchTarget(
       : executable;
 }
 
-Future<bool> _confirmLink(
+Future<bool> _confirmLink(GlobalKey<NavigatorState> navigator, String prompt) {
+  final stop = prompt == 'disconnect';
+  final action = Text(stop ? l10n.disconnect : l10n.connect);
+  return _askUser(
+    navigator,
+    (context) => AlertDialog(
+      title: Text(l10n.openElarniLink),
+      content: Text(stop ? l10n.linkAsksDisconnect : l10n.linkAsksConnect),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () => Navigator.pop(context, false),
+          child: Text(l10n.cancel),
+        ),
+        if (stop)
+          ElarniDangerButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: action,
+          )
+        else
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: action,
+          ),
+      ],
+    ),
+  );
+}
+
+Future<bool> _askUser(
   GlobalKey<NavigatorState> navigator,
-  String prompt,
+  WidgetBuilder dialog,
 ) async {
-  final (message, action) = switch (prompt) {
-    'connect' => (l10n.linkAsksConnect, l10n.connect),
-    'disconnect' => (l10n.linkAsksDisconnect, l10n.disconnect),
-    'importRouting' => (l10n.linkImportsRoutingProfile, l10n.importAction),
-    _ => (l10n.linkImportsClientProfile, l10n.importAction),
-  };
   // Links passed at launch arrive before the first frame builds the navigator.
   while (navigator.currentContext == null) {
     await WidgetsBinding.instance.endOfFrame;
   }
   return await showDialog<bool>(
         context: navigator.currentContext!,
-        builder: (context) => AlertDialog(
-          title: Text(l10n.openElarniLink),
-          content: Text(message),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: Text(l10n.cancel),
-            ),
-            if (prompt == 'disconnect')
-              ElarniDangerButton(
-                onPressed: () => Navigator.pop(context, true),
-                child: Text(action),
-              )
-            else
-              FilledButton(
-                onPressed: () => Navigator.pop(context, true),
-                child: Text(action),
-              ),
-          ],
-        ),
+        builder: dialog,
       ) ==
       true;
 }

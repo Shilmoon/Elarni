@@ -880,6 +880,7 @@ struct NativeControlChecks {
     await record("oversizedPlanCapCheck") { try await oversizedPlanCapCheck(defaults: defaults) }
     await record("routingExplainCheck") { try await routingExplainCheck(defaults: defaults) }
     await record("directSourcesCheck") { try await directSourcesCheck(defaults: defaults) }
+    await record("importQuestionCheck") { try await importQuestionCheck(defaults: defaults) }
     await record("directSourcesFreshInstallCheck") { try await directSourcesFreshInstallCheck() }
     await record("idlePerformanceAndCachingCheck") { try await idlePerformanceAndCachingCheck(defaults: defaults) }
     await record("storageResetCheck") { try await storageResetCheck(defaults: defaults) }
@@ -2744,6 +2745,38 @@ struct NativeControlChecks {
       } catch let failure as Failure where failure.message == "\(method): \(expectedCode)" {}
     }
     print("PASS macOS routing explain channel runs all nine elarni-domain operations without catalog and maps errors")
+  }
+
+  // A link is asked about by what it adds and from where; Cancel adds nothing, Add adds it once, and a link that adds
+  // nothing is refused without a question.
+  static func importQuestionCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-import-question-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.import-question-checks")
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    manager.fixtureSession.fixtureStatus = .disconnected
+    let (messenger, controller) = channel(defaults, store, manager)
+    defer { withExtendedLifetime((controller, keychain)) {} }
+    var asked: [(message: String, action: String)] = [], answer = false
+    controller.confirmLinkAction = { message, action in asked.append((message, action)); return answer }
+    func names() -> [String] {
+      (store.snapshot()["subscriptions"] as! [[String: Any]]).flatMap { $0["nodes"] as! [[String: Any]] }.map { $0["name"] as! String }
+    }
+    let link = "socks://127.0.0.1:1080#Asked"
+    await controller.processDeepLinks([link])
+    guard asked.count == 1, asked[0].action == "Add",
+          asked[0].message == "127.0.0.1\nSOCKS · Asked" else {
+      throw Failure(message: "a server's link was asked about as \(asked)")
+    }
+    guard (store.snapshot()["subscriptions"] as! [[String: Any]]).isEmpty else { throw Failure(message: "Cancel added \(names())") }
+    answer = true
+    await controller.processDeepLinks([link])
+    guard asked.count == 2, names() == ["Asked"] else { throw Failure(message: "Add added \(names()) after \(asked.count) questions") }
+    await controller.processDeepLinks(["elarni://connect?x=1"])
+    guard asked.count == 2, messenger.notices.last?.hasPrefix("One or more client links could not be handled.") == true else {
+      throw Failure(message: "a link that adds nothing was asked about, or not reported: \(asked), \(messenger.notices)")
+    }
+    print("PASS a link is asked about by what it adds and from where, and adds it once")
   }
 
   // directSources answers for the selected server under the saved settings and the routing of its subscription,

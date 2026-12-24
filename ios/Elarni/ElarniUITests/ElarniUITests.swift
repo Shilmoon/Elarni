@@ -193,12 +193,36 @@ final class ElarniUITests: XCTestCase {
     app.launchArguments = ["--ui-testing", UUID().uuidString, "--privacy-notice"]
     app.launch()
     XCTAssertTrue(app.staticTexts["privacy.title"].waitForExistence(timeout: 10))
-    app.open(URL(string: "elarni://import/https://127.0.0.1:9/sub")!)
+    app.open(URL(string: "incy://import/https://127.0.0.1:9/sub")!)
     XCTAssertTrue(app.buttons["privacy.continue"].waitForExistence(timeout: 10))
     sleep(2)
-    XCTAssertFalse(app.staticTexts["Import this link?"].exists)
+    XCTAssertFalse(app.alerts.firstMatch.exists)
     app.buttons["privacy.continue"].tap()
-    XCTAssertTrue(app.staticTexts["Import this link?"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.alerts["Add this subscription?"].waitForExistence(timeout: 10))
+  }
+
+  // A link is asked about by what it adds and from where, with both answers in sight; Cancel adds nothing, Add adds it once.
+  @MainActor
+  func testALinkIsAskedAboutBeforeItAddsAnything() throws {
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString]
+    app.launch()
+    XCTAssertTrue(app.buttons["import"].waitForExistence(timeout: 10))
+    let link = URL(string: "incy://import/socks://127.0.0.1:1080#Asked")!
+    let alert = app.alerts["Add this server?"]
+    app.open(link)
+    XCTAssertTrue(alert.waitForExistence(timeout: 10))
+    XCTAssertTrue(alert.staticTexts["127.0.0.1\nSOCKS · Asked"].exists, alert.debugDescription)
+    XCTAssertTrue(alert.buttons["Cancel"].isHittable)
+    alert.buttons["Cancel"].tap()
+    XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+    XCTAssertFalse(app.buttons["selectedServer"].waitForExistence(timeout: 2))
+    app.open(link)
+    XCTAssertTrue(alert.waitForExistence(timeout: 10))
+    alert.buttons["Add"].tap()
+    XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 10))
+    XCTAssertEqual(app.buttons["selectedServer"].label, "Asked")
+    XCTAssertFalse(app.alerts.firstMatch.exists)
   }
 
   // Home's toolbar refreshes every subscription with a link, beside Import; the user's own servers have none to refresh.

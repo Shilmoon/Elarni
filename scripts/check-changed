@@ -37,6 +37,7 @@ PACKAGED_ROOT_NOTICES = ('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES')
 SHARED_RUST_GO_FIXTURES = (
     'Vendor/libXray/share/provider_policy_lists.json',
     'Vendor/libXray/share/testdata/client_input_cases.json',
+    'Vendor/libXray/share/testdata/import_question_cases.json',
     'Vendor/libXray/share/testdata/provider_policy_cases.json',
     'Vendor/libXray/share/testdata/xdns_cases.json',
     'Vendor/libXray/share/testdata/xdns_capacity_cases.json',
@@ -91,6 +92,9 @@ def select(paths):
             hits |= {'go', 'windows', 'swift', 'ios'}
             if path == 'Vendor/libXray/share/testdata/compose_server_cases.json':
                 hits.add('flutter')
+            # Every platform's tests ask about these links.
+            if path == 'Vendor/libXray/share/testdata/import_question_cases.json':
+                hits |= {'flutter', 'android'}
             if path in SHARED_RUST_GO_FIXTURES:
                 hits.add('rust')
         if path.startswith(('native/', 'Vendor/tun2proxy/', 'Vendor/shadowquic/')) or path in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'):

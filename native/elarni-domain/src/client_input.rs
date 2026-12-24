@@ -334,6 +334,20 @@ struct Url {
     fragment: Vec<u8>,
 }
 
+/// The scheme, the host without brackets and the port of an http(s) URL without user information,
+/// each read as Go reads it. None too when its port is no number up to 65535.
+pub(crate) fn http_origin(input: &str) -> Option<(String, String, Option<u16>)> {
+    let url = parse_url(input.as_bytes()).filter(|url| !url.has_user)?;
+    let hostname = url.hostname();
+    let bracketed = if url.host.starts_with(b"[") { 2 } else { 0 };
+    let port = match &url.host[hostname.len() + bracketed..] {
+        b"" | b":" => None,
+        port => Some(std::str::from_utf8(&port[1..]).ok()?.parse().ok()?),
+    };
+    let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).ok();
+    Some((text(&url.scheme)?, text(hostname)?, port))
+}
+
 /// Check the original HTTP authority before URL normalization can discard an empty user
 /// or infer a missing host from the path.
 pub(crate) fn has_http_host_without_user(input: &str) -> bool {

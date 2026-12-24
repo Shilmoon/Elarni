@@ -94,7 +94,7 @@ object Native {
         code.startsWith("policy_") || code == PolicyRouting.ERR_EXPORT_NOT_REPRESENTABLE || code == "invalid_backup" -> code
         status == 4 -> "response_too_large"
         // A merge whose every server the compiler refused (7) fails as the refused servers do.
-        operation == "compileProfile" || operation == "subscriptionMerge" && status == 7 -> "unsupported_profile"
+        operation == "compileProfile" || operation == "importQuestion" || operation == "subscriptionMerge" && status == 7 -> "unsupported_profile"
         else -> "invalid_input"
     }
 
