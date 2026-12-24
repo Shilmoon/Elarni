@@ -24,11 +24,11 @@ CHECKS = [
     {'job': 'apple', 'os': 'macos-26', 'part': 'swift and ios', 'swift': True, 'ios': True},
 ]
 # Upstream :latest server-core compatibility checks always run on ephemeral GitHub-hosted runners, never on privileged
-# persistent self-hosted runners.
+# persistent self-hosted runners. That leaves macOS to supply-chain.yml, which blocks nothing: since November 2026 GitHub
+# has too few Macs and dropped 69 of 140 of these jobs after 15 minutes without a machine.
 SERVER_CORES = [
     {'job': 'linux', 'os': 'ubuntu-latest'},
     {'job': 'windows', 'os': 'windows-2022'},
-    {'job': 'macos-release', 'os': 'macos-15'},
 ]
 
 
@@ -116,17 +116,15 @@ def plan(event, ref, jobs, runners, queue, external):
     if standing(runners, 'elarni-linux-native') == 'idle':
         linux = ['self-hosted', 'elarni-linux-native']
 
-    # On every event the Swift and iPhone part and the macOS release build go to the Mac's runner (label elarni-mac)
-    # while it is online, busy or not: they queue there behind its current job, which beats hosted macOS runners, where a
-    # job can queue for 20 minutes and then be dropped, and the iPhone part with its UI tests takes 45 to 55 minutes. The
-    # macOS checks go to the Mac only when it is idle; a busy Mac leaves them to a hosted runner. An offline or
-    # unregistered Mac, or no runner list, sends all three to hosted runners. The parts run one after another on the Mac.
-    mac = standing(runners, 'elarni-mac')
-    on_mac = {'idle': ('macos', 'macos-release', 'apple'), 'busy': ('macos-release', 'apple')}.get(mac, ())
+    # On every event the three Apple parts go to the Mac's runner (label elarni-mac) while it is online, busy or not:
+    # they queue there behind its current job, which beats hosted macOS runners, where about half of the jobs are dropped
+    # after 15 minutes, and the iPhone part with its UI tests takes 45 to 55 minutes. An offline or unregistered Mac, or
+    # no runner list, sends all three to hosted runners. The parts run one after another on the Mac.
+    on_mac = ('macos', 'macos-release', 'apple') if standing(runners, 'elarni-mac') in ('idle', 'busy') else ()
     # GitHub runs five hosted macOS jobs at a time: with some already waiting there, the Mac's queue is shorter.
     if not crowded(runners, queue, 2, 'macos-15', 'macos-26'):
-        limits = {'macos-release': 4, 'apple': 7}
-        on_mac = [job for job in on_mac if job not in limits or not crowded(runners, queue, limits[job], 'elarni-mac')]
+        limits = {'macos': 4, 'macos-release': 4, 'apple': 7}
+        on_mac = [job for job in on_mac if not crowded(runners, queue, limits[job], 'elarni-mac')]
     windows, desktop = windows_runners(event, runners, queue)
     matrix = []
     for row in CHECKS:

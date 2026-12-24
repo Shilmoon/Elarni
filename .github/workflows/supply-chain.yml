@@ -1,7 +1,7 @@
 name: Supply chain
 
-# Known vulnerabilities in the Go core and Rust crates, and a tampered Gradle wrapper. GitHub-hosted runners,
-# a few minutes; the daily run on main catches advisories published after the last change.
+# Known vulnerabilities in the Go core and Rust crates, a tampered Gradle wrapper, and on macOS the newest server cores.
+# GitHub-hosted runners, a few minutes; the daily run on main catches what was published after the last change.
 on:
   push:
     branches: [main]
@@ -49,9 +49,11 @@ jobs:
           - goos: windows
             os: ubuntu-24.04
             cgo: '0'
-          # Darwin builds enable cgo (linked_cgo.go, cgo_bridge), which requires a native macOS toolchain.
+          # Darwin builds enable cgo (linked_cgo.go, cgo_bridge), which requires a native macOS toolchain. An Intel Mac:
+          # GitHub has too few of the others.
           - goos: darwin
-            os: macos-15
+            goarch: arm64
+            os: macos-15-intel
             cgo: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,8 +71,30 @@ jobs:
         working-directory: Vendor/libXray
         env:
           GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: ${{ matrix.cgo }}
         run: '"$RUNNER_TEMP/bin/govulncheck" ./...'
+
+  server-cores:
+    # The macOS part of the checks' "server cores": here it blocks no merge and no release while GitHub has no Mac.
+    # The downloaded servers run on GitHub's machines only, and without the token (see checks.yml).
+    name: macos server cores
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: 2026.9.8
+          install_args: go
+      - name: Download and verify newest server cores
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/check-server-cores --download-only
+      - name: Run server core compatibility tests
+        run: python3 scripts/check-server-cores --cached
 
   cargo-audit:
     name: rust advisories

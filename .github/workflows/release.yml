@@ -60,7 +60,6 @@ jobs:
             "macos-26 swift and ios"
             "ubuntu-latest server cores"
             "windows-2022 server cores"
-            "macos-15 server cores"
           )
           runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/checks.yml/runs?head_sha=$GITHUB_SHA&per_page=100" \
             --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success" and ((.event == "push" and .head_branch == "main") or .event == "workflow_dispatch"))] | sort_by(.updated_at) | reverse | .[] | "\(.id) \(.run_attempt)"')
