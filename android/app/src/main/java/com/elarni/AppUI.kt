@@ -799,14 +799,16 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
         is ImportQuestion.Subscription -> listOf(question.address)
         is ImportQuestion.Servers -> question.addresses
         is ImportQuestion.Routing -> listOfNotNull(question.name?.let { ImportAddress(it, null, null) })
+        ImportQuestion.RoutingOff -> emptyList()
     }
     val beside = listOfNotNull(servers?.detail, servers?.more?.takeIf { it > 0 }?.let { trPlural(R.plurals.overlap_more, it) },
         servers?.routing?.let { listOfNotNull(tr(R.string.routing_profile), it.name).joinToString(" · ") })
-    // A routing profile without a name has nothing below the title.
+    // Without a routing profile's name nothing is below the title.
     AlertDialog(onDismissRequest = cancel, title = { Text(when (question) {
         is ImportQuestion.Subscription -> tr(R.string.add_this_subscription)
         is ImportQuestion.Servers -> if (question.count == 1) tr(R.string.add_this_server) else trPlural(R.plurals.add_servers_question, question.count)
         is ImportQuestion.Routing -> tr(R.string.import_this_routing_profile)
+        ImportQuestion.RoutingOff -> tr(R.string.turn_off_the_routing_profile)
     }) }, text = if (addresses.isEmpty()) null else ({ Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             addresses.forEach { address ->
@@ -822,7 +824,11 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                 Text(tr(R.string.looks_like_address, name), style = MaterialTheme.typography.bodyMedium, color = ink)
             }
         }
-    } }), confirmButton = { TextButton(add) { Text(tr(if (question is ImportQuestion.Routing) R.string.import_action else R.string.add_action)) } },
+    } }), confirmButton = { TextButton(add) { Text(tr(when (question) {
+        is ImportQuestion.Routing -> R.string.import_action
+        ImportQuestion.RoutingOff -> R.string.turn_off_action
+        else -> R.string.add_action
+    })) } },
         dismissButton = { TextButton(cancel) { Text(tr(R.string.cancel)) } })
 }
 

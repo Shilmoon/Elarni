@@ -1061,7 +1061,9 @@
     <string name="profile_off">Выключен</string>
     <string name="other_profiles">Другие профили</string>
     <string name="turn_on_profile">Включить профиль</string>
+    <string name="turn_off_action">Выключить</string>
     <string name="turn_off_profile">Выключить профиль</string>
+    <string name="turn_off_the_routing_profile">Выключить профиль маршрутизации?</string>
     <string name="routing_viewing">Вы смотрите «%1$s». Для «%2$s» сейчас работает «%3$s».</string>
     <string name="routing_viewing_off">Вы смотрите «%1$s». Для «%2$s» выбран «%3$s», но он выключен.</string>
     <string name="routing_viewing_none">Вы смотрите «%1$s». У «%2$s» сейчас нет своей маршрутизации.</string>

@@ -188,6 +188,8 @@
   "addServerQuestion": "Добавить сервер?",
   "addServersQuestion": "{count, plural, one{Добавить {count} сервер?} few{Добавить {count} сервера?} many{Добавить {count} серверов?} other{Добавить {count} сервера?}}",
   "importRoutingQuestion": "Импортировать профиль маршрутизации?",
+  "turnOffRoutingQuestion": "Выключить профиль маршрутизации?",
+  "turnOffAction": "Выключить",
   "lookalikeAddress": "Похожий адрес",
   "looksLikeAddress": "Выглядит как «{address}», но это другой адрес.",
   "disconnect": "Отключить",

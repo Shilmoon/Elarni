@@ -1005,7 +1005,9 @@
     <string name="profile_off">Off</string>
     <string name="other_profiles">Other profiles</string>
     <string name="turn_on_profile">Turn on profile</string>
+    <string name="turn_off_action">Turn off</string>
     <string name="turn_off_profile">Turn off profile</string>
+    <string name="turn_off_the_routing_profile">Turn off the routing profile?</string>
     <string name="routing_viewing">You are looking at “%1$s”. %2$s runs “%3$s” now.</string>
     <string name="routing_viewing_off">You are looking at “%1$s”. %2$s has “%3$s”, which is turned off.</string>
     <string name="routing_viewing_none">You are looking at “%1$s”. %2$s has no routing profile now.</string>

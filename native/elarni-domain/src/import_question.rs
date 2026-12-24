@@ -70,6 +70,8 @@ pub(crate) enum ImportQuestion {
         routing: Option<RoutingName>,
     },
     Routing(RoutingName),
+    /// The link turns the routing profile off.
+    RoutingOff,
 }
 
 /// A routing profile by its own name, when it has one.
@@ -84,7 +86,10 @@ pub(crate) struct RoutingName {
 pub(crate) fn import_question(request: &ImportQuestionRequest) -> Option<ImportQuestion> {
     let input = normalize_client_input(&request.text).ok()?;
     if let Ok(routing) = decode_routing(&input.text) {
-        return Some(ImportQuestion::Routing(RoutingName::of(&routing)));
+        return Some(match routing {
+            RoutingImport::Off => ImportQuestion::RoutingOff,
+            routing => ImportQuestion::Routing(RoutingName::of(&routing)),
+        });
     }
     if input.kind == ClientInputKind::Subscription {
         return Some(ImportQuestion::Subscription {

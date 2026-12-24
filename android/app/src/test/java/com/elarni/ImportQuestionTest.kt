@@ -18,6 +18,7 @@ class ImportQuestionTest {
             question.detail?.let { put("detail", it) }; question.routing?.let { put("routing", name(it)) }
         }
         is ImportQuestion.Routing -> name(question).put("kind", "routing")
+        ImportQuestion.RoutingOff -> obj("kind" to "routingOff")
     }
 
     /** The links every platform is asked about, with the core as the table has it: it reads servers and nothing else. */

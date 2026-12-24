@@ -86,6 +86,7 @@ CatalogMap _spelled(ImportQuestion question) {
         if (routing != null) 'routing': {'name': ?routing.name},
       },
     RoutingQuestion(:final name) => {'kind': 'routing', 'name': ?name},
+    RoutingOffQuestion() => {'kind': 'routingOff'},
   };
 }
 
@@ -350,6 +351,14 @@ void main() {
 
       await show(tester, 'routing profile without a name');
       expect(find.text('Import this routing profile?'), findsOneWidget);
+      expect(
+        tester.widget<AlertDialog>(find.byType(AlertDialog)).content,
+        isNull,
+      );
+
+      await show(tester, 'routing off, happ');
+      expect(find.text('Turn off the routing profile?'), findsOneWidget);
+      expect(find.widgetWithText(FilledButton, 'Turn off'), findsOneWidget);
       expect(
         tester.widget<AlertDialog>(find.byType(AlertDialog)).content,
         isNull,

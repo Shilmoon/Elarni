@@ -317,6 +317,8 @@
     }
   },
   "importRoutingQuestion": "Import this routing profile?",
+  "turnOffRoutingQuestion": "Turn off the routing profile?",
+  "turnOffAction": "Turn off",
   "lookalikeAddress": "Lookalike address",
   "looksLikeAddress": "Looks like “{address}” but is a different address.",
   "@looksLikeAddress": {

@@ -9,7 +9,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - The question before a link adds something says what it adds and from which address, on a line of its own and never cut: a
   subscription's address, a server's address, protocol and name, how many servers, or the routing profile. The name a
   subscription link gives itself is not shown. An address that mixes alphabets, such as a Latin name with a Cyrillic letter, is
-  shown in its network form (xn--) with a warning. A link that adds nothing is refused without a question.
+  shown in its network form (xn--) with a warning. A link that adds nothing is refused without a question. A link that turns the
+  routing profile off asks about that.
 - iPhone: this question is an ordinary alert with Cancel in sight.
 - For contributors: no merge and no release waits for a Mac of GitHub any more while the owner's Mac is online. It has had too few of them since
   November 2026 and dropped about half of our jobs after 15 minutes. The macOS checks queue on the owner's Mac, and the newest server cores run

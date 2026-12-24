@@ -1381,11 +1381,13 @@ struct SubscriptionChecks {
           lines += ["", "Looks like “\(lookalike)” but is a different address."]
         }
         try expect(question.message == lines.joined(separator: "\n"), "\(name): \(question)")
-        let count = want["count"] as? Int
-        try expect(question.title == (want["kind"] as? String == "subscription" ? "Add this subscription?" :
-          want["kind"] as? String == "routing" ? "Import this routing profile?" : count == 1 ? "Add this server?" : "Add \(count!) servers?"),
-          "\(name): \(question)")
-        try expect(question.action == (want["kind"] as? String == "routing" ? "Import" : "Add"), "\(name): \(question)")
+        let (title, action) = switch want["kind"] as? String {
+        case "subscription": ("Add this subscription?", "Add")
+        case "routing": ("Import this routing profile?", "Import")
+        case "routingOff": ("Turn off the routing profile?", "Turn Off")
+        default: (want["count"] as? Int == 1 ? "Add this server?" : "Add \(want["count"]!) servers?", "Add")
+        }
+        try expect(question.title == title && question.action == action, "\(name): \(question)")
       }
       try expect(before.isEqual(localStore.snapshot()), "a question changed the catalog")
     }
