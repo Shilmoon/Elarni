@@ -3334,6 +3334,7 @@ struct NativeControlChecks {
     await record("extensionVersionCheck") { try await extensionVersionCheck(store: store, defaults: defaults, plan: candidate) }
     await record("perAppTargetUnresolvedCheck") { try await perAppTargetUnresolvedCheck(store: store, defaults: defaults, plan: candidate) }
     await record("stateDuringAutomaticWorkCheck") { try await stateDuringAutomaticWorkCheck(store: store, defaults: defaults, plan: candidate) }
+    await record("waitingChangeCheck") { try await waitingChangeCheck(store: store, defaults: defaults, plan: candidate) }
     await record("stoppedCoreCheck") { try await stoppedCoreCheck(store: store, defaults: defaults, plan: candidate) }
     await record("lostBridgeRecoveryCheck") { try await lostBridgeRecoveryCheck(store: store, defaults: defaults, plan: candidate) }
     await record("bridgeLostSwitchCheck") { try await bridgeLostSwitchCheck(store: store, defaults: defaults, nodes: [first, second]) }
@@ -3362,6 +3363,48 @@ struct NativeControlChecks {
     try await read.value
     guard early == "connected" else { throw Failure(message: "a state read waited for automatic work: \(early ?? "no answer")") }
     print("PASS the window's state read does not wait for a recovery round")
+  }
+
+  // The window is told of a change that waits behind a recovery round, and of nothing else.
+  static func waitingChangeCheck(store: SubscriptionStore, defaults: UserDefaults, plan: Data) async throws {
+    guard let node = store.selectedNodeID() else { throw Failure(message: "waiting change fixture") }
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: plan)
+    let (messenger, controller) = channel(defaults, store, manager)
+    defer { withExtendedLifetime(controller) {} }
+    func favorite(_ value: Bool) async throws {
+      _ = try await messenger.call("setNodeFavorite", arguments: ["nodeId": node, "favorite": value])
+    }
+    // Holds the command queue as a round that measures servers does, while `during` runs.
+    func round(_ during: () async throws -> Void) async throws {
+      var measuring = false, finish: CheckedContinuation<Void, Never>?
+      let round = Task { @MainActor in
+        try await controller.commands.perform(automatic: true) {
+          measuring = true
+          await withCheckedContinuation { finish = $0 }
+        }
+      }
+      while !measuring { await Task.yield() }
+      let outcome: Result<Void, Error>
+      do { outcome = .success(try await during()) } catch { outcome = .failure(error) }
+      finish?.resume()
+      try await round.value
+      try outcome.get()
+    }
+
+    try await favorite(true)
+    guard messenger.waits.isEmpty else { throw Failure(message: "a change that applied at once waited: \(messenger.waits)") }
+    var change: Task<Void, Error>?
+    try await round {
+      _ = try await messenger.call("state")
+      guard messenger.waits.isEmpty else { throw Failure(message: "a state read or the round itself waited: \(messenger.waits)") }
+      change = Task { @MainActor in try await favorite(false) }
+      for _ in 0..<200 where messenger.waits.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+      guard messenger.waits == [true] else { throw Failure(message: "a waiting change was not told: \(messenger.waits)") }
+    }
+    try await change?.value
+    guard messenger.waits == [true, false] else { throw Failure(message: "the wait did not end: \(messenger.waits)") }
+    print("PASS the window hears of a change that waits behind a recovery round, and of its turn")
   }
 
   // A server whose sample failed is out of the round, so its other samples would only hold the round up.
@@ -10788,6 +10831,8 @@ final class ControlMessenger: NSObject, FlutterBinaryMessenger {
   /// Errors the handler showed through subscriptionsChanged.
   var notices: [String] = []
   var subscriptionsChangedCount = 0
+  /// What the handler said about changes that wait for their turn.
+  var waits: [Bool] = []
   /// The last call's error, whose details the thrown failure leaves out.
   var lastError: FlutterError?
   func send(onChannel channel: String, message: Data?) { note(message) }
@@ -10795,6 +10840,7 @@ final class ControlMessenger: NSObject, FlutterBinaryMessenger {
   private func note(_ message: Data?) {
     guard let message else { return }
     let call = FlutterStandardMethodCodec.sharedInstance().decodeMethodCall(message)
+    if call.method == "waitingChanged", let waiting = call.arguments as? Bool { waits.append(waiting) }
     if call.method == "subscriptionsChanged" {
       subscriptionsChangedCount += 1
       if let error = (call.arguments as? [String: Any])?["error"] as? String {

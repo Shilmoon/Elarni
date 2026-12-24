@@ -55,6 +55,11 @@ final class TunnelCommandCoordinator {
   private var concurrentTail = false
   private var automatic: Set<UUID> = []
   private var probes: Set<UUID> = []
+  /// Told when a change of the user starts to wait for its turn, and when the last waiting one got it.
+  @MainActor var waitingChanged: ((Bool) -> Void)?
+  @MainActor private var waitingChanges = 0 {
+    didSet { if (waitingChanges > 0) != (oldValue > 0) { waitingChanged?(waitingChanges > 0) } }
+  }
   var revision: UInt64 { record?.revision ?? 0 }
 
   @MainActor
@@ -125,10 +130,10 @@ final class TunnelCommandCoordinator {
   }
 
   /// `admit` runs when the command's turn comes, before a Connect saves its intent: what it refuses leaves the saved
-  /// intent and its revision as they were.
+  /// intent and its revision as they were. `change` marks what the user changed, whose wait `waitingChanged` tells.
   @MainActor
   func perform(intent requested: Intent? = nil, automatic isAutomatic: Bool = false, concurrent: Bool = false,
-               readOnly: Bool = false, admit: (@MainActor () throws -> Void)? = nil,
+               readOnly: Bool = false, change: Bool = false, admit: (@MainActor () throws -> Void)? = nil,
                _ operation: @escaping @MainActor () async throws -> Void) async throws {
     if requested == .disconnected {
       // Stop supersedes active and queued work before waiting for ownership.
@@ -155,8 +160,11 @@ final class TunnelCommandCoordinator {
     // core of its own, so it still waits for automatic work.
     let predecessor = readOnly ? commandTail : shared ? concurrentPredecessor : tail
     concurrentTail = shared
+    let waits = change && !pending.isEmpty
+    if waits { waitingChanges += 1 }
     let task = Task { @MainActor in
       await predecessor?.value
+      if waits { self.waitingChanges -= 1 }
       try Task.checkCancellation()
       try admit?()
       if requested == .connected { try self.persist(.connected) }

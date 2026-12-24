@@ -270,6 +270,7 @@ struct CoreChecks {
     print("PASS concurrent probes retain command ordering and stop cancellation")
 
     try await checkReadsDuringAutomaticWork()
+    try await checkWaitingChanges()
     passed += 1
     print("PASS a read does not wait for automatic work, and still waits for a command")
 
@@ -3515,6 +3516,67 @@ struct CoreChecks {
     await finish.fire()
     for task in [slow, next] { try await task.value }
     try expect(order == ["read", "round"], "automatic work did not follow the read before it: \(order)")
+  }
+
+  /// The window shows "Waiting…" for a change of the user that waits for its turn, and for nothing else.
+  @MainActor
+  static func checkWaitingChanges() async throws {
+    let suite = "elarni-waiting-changes-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let commands = TunnelCommandCoordinator(defaults: defaults)
+    var waits: [Bool] = []
+    commands.waitingChanged = { waits.append($0) }
+    func settle() async { for _ in 0..<50 { await Task.yield() } }
+    func hold(automatic: Bool = false, change: Bool = false) async -> (Task<Void, Error>, Signal) {
+      let entered = Signal(), release = Signal()
+      let task = Task { @MainActor in
+        try await commands.perform(automatic: automatic, change: change) {
+          await entered.fire()
+          await release.wait()
+          try Task.checkCancellation()
+        }
+      }
+      await entered.wait()
+      return (task, release)
+    }
+
+    // A change that applies at once, and one that runs for long, wait for nothing.
+    try await commands.perform(change: true) {}
+    let (running, ran) = await hold(change: true)
+    await settle()
+    try expect(waits.isEmpty, "a running change was reported as waiting: \(waits)")
+    await ran.fire()
+    try await running.value
+    await settle()
+
+    // Two changes behind a recovery round are one wait, until the second got its turn.
+    let (round, measured) = await hold(automatic: true)
+    let read = Task { @MainActor in try await commands.perform(readOnly: true) {} }
+    let work = Task { @MainActor in try await commands.perform {} }
+    await settle()
+    try expect(waits.isEmpty, "a read or the app's own work was reported as a waiting change: \(waits)")
+    let changes = (0..<2).map { _ in Task { @MainActor in try await commands.perform(change: true) {} } }
+    await settle()
+    try expect(waits == [true], "waiting changes were not reported once: \(waits)")
+    await measured.fire()
+    for task in [round, read, work] + changes { try await task.value }
+    try expect(waits == [true, false], "the wait did not end with the last change's turn: \(waits)")
+
+    // A Stop that ends a waiting change ends its wait too.
+    waits = []
+    let (second, ended) = await hold(automatic: true)
+    let dropped = Task { @MainActor in try await commands.perform(change: true) {} }
+    await settle()
+    try expect(waits == [true], "the change does not wait: \(waits)")
+    let stop = Task { @MainActor in try await commands.perform(intent: .disconnected) {} }
+    await settle()
+    // The fixture's round does not hear its cancellation until it is let go.
+    await ended.fire()
+    _ = await second.result
+    do { try await dropped.value; throw Failure(message: "Stop left the waiting change") } catch is CancellationError {}
+    try await stop.value
+    try expect(waits == [true, false], "the wait outlived its change: \(waits)")
   }
 
   static func checkEndpointRetryCoordinator() async throws {
