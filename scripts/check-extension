@@ -150,22 +150,16 @@ def main(argv=None):
     require(platform.system() == "Darwin" and platform.machine() == "arm64", "build requires Apple Silicon macOS")
     output = ROOT / ".build/macos-acceptance"
     output.mkdir(parents=True, exist_ok=True)
-    options = {"projectPath": str(ROOT / "macos/Runner.xcodeproj"),
-               "scheme": "ExtensionIntegration", "configuration": "Debug"}
     if args.build_only:
-        if shutil.which("xcodebuildmcp") is not None:
-            options.update(derivedDataPath=str(output / "unsigned"), buildForTesting=True, arch="arm64",
-                           extraArgs=["ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "CODE_SIGNING_ALLOWED=NO"])
-            result = subprocess.call(["xcodebuildmcp", "macos", "build", "--json", json.dumps(options)], cwd=ROOT)
-        else:
-            require(shutil.which("xcodebuild") is not None, "missing prerequisite: xcodebuild")
-            result = subprocess.call([
-                "xcodebuild", "-quiet", "-project", str(ROOT / "macos/Runner.xcodeproj"),
-                "-scheme", "ExtensionIntegration", "-configuration", "Debug",
-                "-derivedDataPath", str(output / "unsigned"),
-                "ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "CODE_SIGNING_ALLOWED=NO",
-                "build-for-testing",
-            ], cwd=ROOT)
+        require(shutil.which("xcodebuild") is not None, "missing prerequisite: xcodebuild")
+        # Not xcodebuildmcp: it keeps another copy of every test build, about 0.5 GB, in ~/Library/Developer.
+        result = subprocess.call([
+            "xcodebuild", "-quiet", "-project", str(ROOT / "macos/Runner.xcodeproj"),
+            "-scheme", "ExtensionIntegration", "-configuration", "Debug",
+            "-derivedDataPath", str(output / "unsigned"),
+            "ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "CODE_SIGNING_ALLOWED=NO",
+            "build-for-testing",
+        ], cwd=ROOT)
         if result == 0:
             print("BUILD ONLY: compiled all installed cases; executed 0. Runtime acceptance remains pending.")
         return result
@@ -175,7 +169,8 @@ def main(argv=None):
     run = output / ("run-" + stamp + "-" + uuid.uuid4().hex[:8])
     run.mkdir(mode=0o700)
     result_bundle = run / "TestResults.xcresult"
-    options.update(derivedDataPath=str(run / "build"),
+    options = dict(projectPath=str(ROOT / "macos/Runner.xcodeproj"), scheme="ExtensionIntegration", configuration="Debug",
+                   derivedDataPath=str(run / "build"),
                    testRunnerEnv={"ELARNI_EXTENSION_FIXTURE": str(path), "ELARNI_EXTENSION_TEST_HOST": "1"},
                    extraArgs=["ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "-parallel-testing-enabled", "NO",
                               "-resultBundlePath", str(result_bundle), "-test-timeouts-enabled", "YES",
