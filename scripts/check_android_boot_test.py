@@ -14,7 +14,8 @@ import unittest
 
 SCRIPTS = Path(__file__).resolve().parent
 # FAKE_EMULATOR says, per port, what each start does in turn ("5554=hang,boot"): "boot" is listed by adb, then boots;
-# "hang" never shows up; "stall" is listed but never boots; "exit" ends at once. With FAKE_QEMU set, a start leaves a
+# "hang" never shows up; "stall" is listed but never boots; "exit" ends at once; "boot_after_tests" boots once the tests
+# run on another emulator. With FAKE_QEMU set, a start leaves a
 # child in its own session, as emulator.exe leaves qemu on Windows, and names it as the emulator does. Every event is
 # appended to state/events as "<event> <port> <time> <pid>".
 FAKE_EMULATOR = r'''#!/usr/bin/env python3
@@ -63,6 +64,10 @@ if behavior != 'hang':
     time.sleep(float(os.environ.get('FAKE_LISTED_AFTER', '0.2')))
     (state / f'listed-{port}').write_text(str(os.getpid()))
     note('listed')
+if behavior == 'boot_after_tests':
+    while not list(state.glob('instrument-started-*')):
+        time.sleep(0.02)
+    behavior = 'boot'
 if behavior == 'boot':
     time.sleep(float(os.environ.get('FAKE_BOOTED_AFTER', '0.4')))
     (state / f'booted-{port}').write_text(str(os.getpid()))
@@ -273,9 +278,9 @@ elif 'dumpsys SurfaceFlinger' in command:
 elif 'am instrument' in command:
     if os.environ.get('FAKE_REMOVE_ADB'):
         Path(__file__).unlink()
+    (state / f'instrument-started-{port}').write_text(str(os.getpid()))
     if os.environ.get('FAKE_SLOW_INSTRUMENT'):
         import time
-        (state / f'instrument-started-{port}').write_text(str(os.getpid()))
         time.sleep(float(os.environ['FAKE_SLOW_INSTRUMENT']))
     print('INSTRUMENTATION_STATUS: class=com.elarni.AndroidUIE2E\nINSTRUMENTATION_STATUS: test=slowButton')
     print('INSTRUMENTATION_STATUS_CODE: 0\n\nOK (1 test)\n\nINSTRUMENTATION_CODE: -1')
@@ -449,6 +454,36 @@ class EmulatorStartup(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertGreaterEqual(self.at('launch', 5556), self.at('booted', 5554), output)
         self.assertGreaterEqual(self.at('launch', 5558), self.at('booted', 5556), output)
+
+    def test_tests_start_on_a_ready_emulator_while_the_others_boot(self):
+        for windows in (False, True):
+            with self.subTest(windows=windows):
+                shutil.rmtree(self.directory / 'state')
+                (self.directory / 'state').mkdir()
+                # The other two never boot if the tests wait for them.
+                code, output, _ = self.check('5556=boot_after_tests;5558=boot_after_tests', windows=windows, waits='30,0.05,0.05')
+                self.assertEqual(code, 0, output)
+                self.assertEqual(len(self.events('launch')), 3, output)
+                self.assertIn('Summary: every suite passed', output)
+                self.assertEqual(output.count('exited 0 in'), 3, output)
+
+    def test_an_emulator_that_fails_to_boot_stops_the_tests_that_already_run(self):
+        for windows in (False, True):
+            with self.subTest(windows=windows):
+                shutil.rmtree(self.directory / 'state')
+                (self.directory / 'state').mkdir()
+                code, output, _ = self.check('5556=stall', avds=('Elarni_API_36_16K',) * 2, windows=windows,
+                                             waits='4,0.05,0.05', FAKE_SLOW_INSTRUMENT='60')
+                self.assertNotEqual(code, 0, output)
+                self.assertRegex(output, r'emulator-5556 did not boot in .* after a restart; see')
+                self.assertNotIn('Summary: every suite passed', output)
+                # The tests had started; neither they nor any emulator outlives the run.
+                tests = int((self.directory / 'state/instrument-started-5554').read_text())
+                deadline = time.monotonic() + 5
+                pids = [tests, *(event[3] for event in self.events('launch'))]
+                while time.monotonic() < deadline and any(alive(pid) for pid in pids):
+                    time.sleep(0.1)
+                self.assertEqual([pid for pid in pids if alive(pid)], [], output)
 
     def test_windows_cleanup_keeps_its_own_log(self):
         code, output, _ = self.check('5554=hang,boot', avds=('Elarni_API_36_16K',), windows=True,
