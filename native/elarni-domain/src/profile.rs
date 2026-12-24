@@ -4702,33 +4702,33 @@ pub(crate) fn outbound_dependencies_all(outbound: &Value) -> Vec<&str> {
 /// when the config holds several servers, as nothing here says which of them is in use.
 pub(crate) fn trojan_mux(config: &Value) -> Option<usize> {
     let outbounds = json_array(&config["outbounds"]);
-    let client = |index: &usize| {
-        let protocol = outbounds[*index]["protocol"].as_str();
-        protocol.is_some_and(crate::compiler::is_client_protocol)
-    };
-    let tag = |index: usize| nonempty_tag(outbounds[index].get("tag"));
-    let dialed: BTreeSet<&str> = (outbounds.iter())
-        .flat_map(outbound_dependencies_all)
+    let by_tag: BTreeMap<&str, usize> = (outbounds.iter().enumerate())
+        .filter_map(|(index, outbound)| Some((nonempty_tag(outbound.get("tag"))?, index)))
         .collect();
-    let clients: Vec<usize> = (0..outbounds.len()).filter(client).collect();
-    let mut exits = (clients.iter()).filter(|&&i| tag(i).is_none_or(|tag| !dialed.contains(tag)));
-    let (Some(&exit), None) = (exits.next(), exits.next()) else {
+    let chain = |exit: usize| {
+        let (mut chain, mut next) = (vec![exit], 0);
+        while next < chain.len() {
+            for tag in outbound_dependencies_all(&outbounds[chain[next]]) {
+                if let Some(&hop) = by_tag.get(tag).filter(|hop| !chain.contains(hop)) {
+                    chain.push(hop);
+                }
+            }
+            next += 1;
+        }
+        chain
+    };
+    let clients: Vec<usize> = (0..outbounds.len())
+        .filter(|&index| {
+            let protocol = outbounds[index]["protocol"].as_str();
+            protocol.is_some_and(crate::compiler::is_client_protocol)
+        })
+        .collect();
+    // The server in use is the one whose chain holds all the others, whatever helper dials it.
+    let mut chains = (clients.iter().map(|&exit| chain(exit)))
+        .filter(|chain| clients.iter().all(|index| chain.contains(index)));
+    let (Some(chain), None) = (chains.next(), chains.next()) else {
         return None;
     };
-    let by_tag: BTreeMap<&str, usize> = (0..outbounds.len())
-        .filter_map(|index| Some((tag(index)?, index)))
-        .collect();
-    let (mut chain, mut seen, mut next) = (vec![exit], BTreeSet::from([exit]), 0);
-    while next < chain.len() {
-        let hops = outbound_dependencies_all(&outbounds[chain[next]]).into_iter();
-        chain.extend(
-            hops.filter_map(|tag| by_tag.get(tag).copied().filter(|&hop| seen.insert(hop))),
-        );
-        next += 1;
-    }
-    if !clients.iter().all(|index| seen.contains(index)) {
-        return None;
-    }
     // A negative number of connections leaves TCP outside Mux.
     chain.into_iter().find(|&index| {
         let (outbound, mux) = (&outbounds[index], &outbounds[index]["mux"]);

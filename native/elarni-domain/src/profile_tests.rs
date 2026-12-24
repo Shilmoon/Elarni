@@ -15805,6 +15805,8 @@ fn trojan_with_mux_is_named_only_for_the_server_in_use() {
     let direct = json!({"tag": "direct", "protocol": "freedom"});
     let fragment = json!({"tag": "fragment", "protocol": "freedom",
         "streamSettings": {"sockopt": {"dialerProxy": "hop"}}});
+    let into_proxy = json!({"tag": "out", "protocol": "freedom",
+        "streamSettings": {"sockopt": {"dialerProxy": "proxy"}}});
     let trojan = |mux: &Value| server("proxy", "trojan", mux.clone(), None);
     let cases = [
         ("Mux on", vec![trojan(&on)], Some(0)),
@@ -15856,6 +15858,20 @@ fn trojan_with_mux_is_named_only_for_the_server_in_use() {
             vec![
                 server("proxy", "vless", Value::Null, Some("fragment")),
                 fragment,
+                server("hop", "trojan", on.clone(), None),
+            ],
+            Some(2),
+        ),
+        (
+            "a server that a helper dials",
+            vec![into_proxy.clone(), trojan(&on)],
+            Some(1),
+        ),
+        (
+            "a chain that a helper dials",
+            vec![
+                into_proxy,
+                server("proxy", "vless", Value::Null, Some("hop")),
                 server("hop", "trojan", on.clone(), None),
             ],
             Some(2),
