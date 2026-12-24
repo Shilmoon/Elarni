@@ -1516,12 +1516,12 @@ final class SubscriptionStore {
     return node.ipPreference
   }
 
-  /// What of the server's routing the user chose, for its plan (TunnelChoices): its groups' options, and the routing profile of its
-  /// subscription, which counts only while that profile runs.
+  /// What of the server's routing the user chose, for its plan (TunnelChoices): its groups' options, and the routing
+  /// profile of its subscription when it is their own, which counts only while that profile runs.
   func choices(nodeID: String) throws -> (routing: Bool, groups: [String: String]) {
     let subscription = try subscriptionID(nodeID: nodeID)
     let node = catalog.subscriptions.lazy.flatMap(\.nodes).first { $0.id == nodeID }
-    return (try routing.isManual(subscriptionID: subscription) && routing.runtimeRevision(subscriptionID: subscription) != nil,
+    return (try routing.isOwn(subscriptionID: subscription) && routing.runtimeRevision(subscriptionID: subscription) != nil,
             node?.groupOverrides ?? [:])
   }
 

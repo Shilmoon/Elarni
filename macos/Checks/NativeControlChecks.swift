@@ -6270,6 +6270,29 @@ struct NativeControlChecks {
     guard try routing() == true else { throw Failure(message: "the plan does not say the user assigned the routing profile") }
     _ = try store.routing.assign(subscriptionID: subscription, profileID: nil)
     guard try routing() == false else { throw Failure(message: "choosing no profile was called a routing choice") }
+    // A refresh rewrites the provider's own profile, also one the user assigned by hand: when it turns Direct, that is
+    // not the user's choice until they edit it.
+    let owner = try store.subscriptionID(nodeID: proxied)
+    func use() throws -> String? {
+      let plan = try controller.makePlan(secretRef: store.outboundRef(nodeID: proxied))
+      guard let choices = try JSONDecoder().decode(TunnelPlan.self, from: plan).choices else { throw Failure(message: "the plan has no choices") }
+      var payload: [String: Any] = ["profile": try store.outbound(nodeID: proxied), "socksPort": 10890,
+        "choices": ["routing": choices.routing, "groups": choices.groups] as [String: Any]]
+      payload["routes"] = try store.routing.previewRoutes(subscriptionID: owner)
+      return try RoutingDomainDecoder.request("compileProfile", payload: payload)["serverUse"] as? String
+    }
+    func theirs(proxy: Bool) -> String { #"{"Name":"Theirs","GlobalProxy":"\#(proxy)"}"# }
+    try store.routing.importProvider(theirs(proxy: true), subscriptionID: owner)
+    guard let profiles = store.routing.snapshot()["profiles"] as? [[String: Any]],
+          let provided = profiles.first(where: { $0["providerSubscriptionId"] as? String == owner })?["id"] as? String else {
+      throw Failure(message: "the provider's profile is missing")
+    }
+    _ = try store.routing.assign(subscriptionID: owner, profileID: provided)
+    guard try use() == nil else { throw Failure(message: "a profile that uses the server was called Direct") }
+    try store.routing.importProvider(theirs(proxy: false), subscriptionID: owner)
+    guard try use() == "unused" else { throw Failure(message: "the provider's profile that turned Direct is not said: \(try use() ?? "none")") }
+    _ = try store.routing.update(id: provided, content: theirs(proxy: false))
+    guard try use() == "chosen" else { throw Failure(message: "the user's own edit is called the provider's: \(try use() ?? "none")") }
     _ = try await messenger.call("hideSubscriptionMove", arguments: ["id": subscription])
     print("PASS the window hears whether a server is used, and the plan carries the user's own choices")
   }

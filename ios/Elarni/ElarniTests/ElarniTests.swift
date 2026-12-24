@@ -1070,6 +1070,36 @@ final class ElarniTests: XCTestCase {
     XCTAssertFalse(missing)
   }
 
+  // A refresh rewrites the provider's own routing profile, also one the user assigned by hand: when it turns Direct,
+  // that is not the user's choice until they edit it.
+  func testProviderProfileThatTurnsDirectIsNotTheUsersChoice() async throws {
+    let model = IOSAppModel(); await model.start()
+    let group = try await importLocal(model, #"{"remarks":"Theirs","outbounds":[{"tag":"proxy","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}},{"tag":"direct","protocol":"freedom"}]}"#)
+    let store = try XCTUnwrap(model.store), node = try XCTUnwrap(group.nodes.first).id
+    // What the extension's compile of the plan answers.
+    func use() async throws -> String? {
+      let plan = try await model.makePlan(nodeID: node)
+      let choices = try XCTUnwrap(JSONDecoder().decode(TunnelPlan.self, from: plan).choices)
+      var payload = try model.compilePayload(try store.outbound(nodeID: node), routes: try store.routing.previewRoutes(subscriptionID: group.id),
+                                             preference: nil, port: 10890).payload
+      payload["choices"] = ["routing": choices.routing, "groups": choices.groups]
+      return try RoutingDomainDecoder.request("compileProfile", payload: payload)["serverUse"] as? String
+    }
+    func profile(proxy: Bool) -> String { #"{"Name":"Theirs","GlobalProxy":"\#(proxy)"}"# }
+    try store.routing.importProvider(profile(proxy: true), subscriptionID: group.id)
+    let id = try XCTUnwrap((store.routing.snapshot()["profiles"] as? [[String: Any]])?.first { $0["providerSubscriptionId"] as? String == group.id }?["id"] as? String)
+    _ = try store.routing.assign(subscriptionID: group.id, profileID: id)
+    let through = try await use()
+    XCTAssertNil(through)
+    try store.routing.importProvider(profile(proxy: false), subscriptionID: group.id)
+    let rewritten = try await use()
+    XCTAssertEqual(rewritten, "unused")
+    _ = try store.routing.update(id: id, content: profile(proxy: false))
+    let edited = try await use()
+    XCTAssertEqual(edited, "chosen")
+    try await model.delete(group)
+  }
+
   // Home says that the provider moved a subscription to another host until the user dismisses it, after a restart too.
   func testMovedSubscriptionIsSaidUntilDismissed() async throws {
     let feed = try await serveFeed(); defer { feed.stop() }

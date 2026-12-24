@@ -22,7 +22,8 @@ use crate::profile::outbound_dependencies_all;
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct UserChoices {
-    /// Whether they assigned the routing profile in the request; not the provider.
+    /// Whether the routing profile in the request is theirs: they assigned it, and it is not the
+    /// provider's or they edited it.
     pub(crate) routing: bool,
     /// Their options in the profile's groups, by group.
     pub(crate) groups: BTreeMap<String, String>,

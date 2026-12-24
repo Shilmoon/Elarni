@@ -82,6 +82,25 @@ void main() {
     },
   );
 
+  test(
+    'a provider\'s routing profile that turns Direct is not the user\'s, though they assigned it, until they edit it',
+    () {
+      final server = catalog({
+        'outbounds': [outbound('proxy', 'socks')],
+      });
+      String profile({required bool proxy}) =>
+          jsonEncode({'Name': 'Theirs', 'GlobalProxy': '$proxy'});
+      final id = server.importRouting(profile(proxy: true), provider: 's1')!;
+      server.assignRouting('s1', id);
+      expect(serverUse(server), isNull);
+      // A refresh brings the provider's new version.
+      server.importRouting(profile(proxy: false), provider: 's1');
+      expect(serverUse(server), 'unused');
+      server.importRouting(profile(proxy: false), update: id);
+      expect(serverUse(server), 'chosen');
+    },
+  );
+
   test('Direct is the user\'s once they pick it in the provider\'s group', () {
     CatalogMap grouped(String selected) => {
       'outbounds': [

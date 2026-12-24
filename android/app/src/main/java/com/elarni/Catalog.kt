@@ -1200,8 +1200,11 @@ class Catalog(
             node, routeFor(id), setting, context, setting.getBoolean("xrayTunEnabled"),
             inboundAuth, backups, requireManagedLists = true, revisionOverride = revisionOverride, allowPolicy = allowPolicy, link = link,
         )
-        // What the user chose themselves, for the compiler to tell from what the server's configuration does.
-        val choices = obj("routing" to (routeFor(id) != null && sourceFor(id).optBoolean("manualRouting")), "groups" to node.mapObject("groupOverrides"))
+        // What the user chose themselves, for the compiler to tell from what the server's configuration does. The routing
+        // profile is the user's when they assigned it, and it is not the provider's or they edited it: a refresh rewrites
+        // the provider's own.
+        val own = routeFor(id)?.let { it.string("providerSubscriptionId").isEmpty() || it.optBoolean("edited") } == true
+        val choices = obj("routing" to (own && sourceFor(id).optBoolean("manualRouting")), "groups" to node.mapObject("groupOverrides"))
         request.put("profile", node.getJSONObject("config")).put("choices", choices)
         val reply = domain("compileProfile", request)
         val manifest = if (policyActive) requirePolicyCompileManifest(reply) else null

@@ -1279,17 +1279,23 @@ final class DesktopProxy {
           catalogList(source['nodes']).any((item) => item['id'] == node['id']),
     );
     final routeID = catalog.assignments[source['id']];
+    final route = routeID == null ? null : catalog.route(routeID as String);
     final built = _compileContextWithSlots(
       catalog,
-      routeID == null ? null : catalog.route(routeID as String),
+      route,
       catalog.settings,
       nodeIpPreference: node['ipPreference'] as String?,
       backups: backups,
     );
     // Whose choice it is when the tunnel sends everything Direct: a tunnel
-    // is asked for `serverUse`.
+    // is asked for `serverUse`. The routing profile is the user's when they
+    // assigned it, and it is not the provider's or they edited it: a refresh
+    // rewrites the provider's own.
     final choices = {
-      'routing': routeID != null && source['manualRouting'] == true,
+      'routing':
+          route != null &&
+          source['manualRouting'] == true &&
+          (route['providerSubscriptionId'] == null || route['edited'] == true),
       'groups': node['groupOverrides'] ?? const <String, Object?>{},
     };
     return {

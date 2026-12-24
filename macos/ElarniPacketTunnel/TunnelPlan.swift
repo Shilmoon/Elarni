@@ -502,7 +502,7 @@ struct TunnelPlan: Codable, Sendable {
 /// What of a plan's routing the user chose themselves; the compiler tells by it whether a tunnel that sends
 /// everything Direct is their choice (native/elarni-domain/src/server_use.rs).
 struct TunnelChoices: Codable, Sendable, Equatable {
-  /// Whether they assigned the routing profile the plan runs, and not the provider.
+  /// Whether the routing profile the plan runs is theirs: they assigned it, and it is not the provider's or they edited it.
   let routing: Bool
   /// Their options in the profile's groups, by group.
   let groups: [String: String]

@@ -59,6 +59,19 @@ class ServerUseTest {
         assertFalse("A profile that is off routes nothing, whoever assigned it", choices(own).getBoolean("routing"))
     }
 
+    @Test fun aProvidersProfileThatTurnsDirectIsAWarningThoughTheUserAssignedIt() {
+        val catalog = catalog(node(config(server("proxy"), freedom("direct"))))
+        fun profile(proxy: Boolean) = """{"Name":"Theirs","GlobalProxy":"$proxy"}"""
+        val id = catalog.importRouting(profile(proxy = true), provider = "s")!!
+        catalog.assignRouting("s", id)
+        assertFalse("It goes through the server", unused(catalog))
+        // A refresh brings the provider's new version.
+        catalog.importRouting(profile(proxy = false), provider = "s")
+        assertTrue("The provider turned it Direct", unused(catalog))
+        catalog.importRouting(profile(proxy = false), update = id, own = true)
+        assertFalse("The user's own edit", unused(catalog))
+    }
+
     // Home, the tile, the widget and the notification all show the traffic state.
     @Test fun aTunnelThatUsesNoServerSaysSoBeforeAnyCheckOfTheServer() {
         val connected = AppState(catalog = JSONObject(), connection = "connected", liveness = "ok")
