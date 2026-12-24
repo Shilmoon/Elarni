@@ -2259,8 +2259,9 @@ final class TunnelMethodChannel {
   /// The window reads its state every second, also while recovery switches servers.
   @MainActor
   func publicationRestored(change: Bool = false) async {
+    guard restoringPublication > 0 else { return }
     let id = UUID()
-    if change && restoringPublication > 0 { commands.waitingChanges.insert(id) }
+    if change { commands.waitingChanges.insert(id) }
     // A turn later: a change that now waits for its command's turn is still the same wait.
     defer { Task { @MainActor in commands.waitingChanges.remove(id) } }
     while restoringPublication > 0 {
