@@ -688,7 +688,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                                 "nodeConfig" -> NodeConfigEditor(catalog, id, state.busy, activity) { back() }
                                 "route" -> RoutingRulesEditor(catalog, catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity, navigate = ::navigate)
                                 "routeDNS" -> RoutingRulesEditor(catalog, catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity, initialSection = "dns", navigate = ::navigate)
-                                "policyGroups" -> PolicyGroupsListScreen(catalog, state, state.busy, activity, ::navigate)
+                                "policyGroups" -> PolicyGroupsListScreen(catalog, state, state.busy, ::navigate)
                                 "policyGroup" -> PolicyGroupEditorScreen(catalog, id, state.busy, activity, ::navigate) { back() }
                                 "policyRepair" -> PolicyRepairScreen(catalog, state, state.busy, activity, ::navigate)
                                 "customDNS" -> CustomDnsEditor(catalog, state.busy, activity)
@@ -743,9 +743,6 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                                         routingViewed,
                                         { routingViewed = it },
                                         ::navigate,
-                                        tunnelOpen = state.tunnelOpen,
-                                        tunnelKeepDiscovery = state.keepDiscovery,
-                                        lockdown = state.lockdown,
                                         appState = state,
                                         showConnections = routingConnectionsSheet,
                                         onShowConnections = { routingConnectionsSheet = true },
@@ -1457,15 +1454,11 @@ internal fun transportParts(node: JSONObject, dnsTunnel: String?): List<String> 
     else -> null
 }
 
-@Composable private fun DetailValue(label: String, value: String, caption: String? = null, actions: @Composable RowScope.() -> Unit = {}) {
-    Column {
+@Composable private fun DetailValue(label: String, value: String) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
             Text(value, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.End)
-            actions()
         }
-        if (caption != null) Text(caption, Modifier.fillMaxWidth(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.End)
-    }
 }
 
 // Display-only fallback: fill missing traffic/expiry counters from the live account page without persisting them.

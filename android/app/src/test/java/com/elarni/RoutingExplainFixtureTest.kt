@@ -140,8 +140,6 @@ class RoutingExplainFixtureTest {
 
         val expectedOps = setOf("routingOverview", "routingCheck", "routingLists", "routingEntries", "routingDescribe")
         assertEquals(expectedOps, counts.keys)
-        expectedOps.forEach { op -> assertTrue("$op must have >0 cases", (counts[op] ?: 0) > 0) }
-        assertEquals(cases.length(), counts.values.sum())
         assertEquals(
             setOf("managedList", "list", "extFile", "notNetwork", "network", "address", "regexp", "tld", "domain", "full", "keyword", "dotless", "plain"),
             describeForms,

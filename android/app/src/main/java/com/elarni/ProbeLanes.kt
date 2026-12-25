@@ -16,9 +16,6 @@ internal val PROBE_NON_FAILURE_CODES = setOf(
     "probe_cancelled",
     "probe_network_changed",
     "probe_scheduler_closed",
-    "queue_timeout",
-    "busy",
-    "budget_exhausted",
 )
 
 internal fun isProbeNonFailure(code: String): Boolean = code in PROBE_NON_FAILURE_CODES
@@ -38,8 +35,8 @@ internal data class ProbePermit(
  */
 internal class ProbePermitCoordinator(
     private val sessionProvider: () -> String = { runCatching { Native.activeCoreSessionId() }.getOrDefault("") },
-    private val reserveCall: (JSONObject) -> JSONObject = Native::reserveProbeStart,
-    private val releaseCall: (JSONObject) -> JSONObject = Native::releaseProbeStart,
+    private val reserveCall: (JSONObject) -> JSONObject,
+    private val releaseCall: (JSONObject) -> JSONObject,
 ) {
     fun <T> withPermit(
         outboundTag: String? = null,

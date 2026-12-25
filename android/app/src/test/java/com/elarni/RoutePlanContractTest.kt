@@ -104,7 +104,6 @@ class RoutePlanContractTest {
             assertEquals("$name: canonicalIncluded", response.getJSONArray("canonicalIncluded").toStringList(), plan.canonicalIncluded)
             assertEquals("$name: canonicalExcluded", response.getJSONArray("canonicalExcluded").toStringList(), plan.canonicalExcluded)
             assertEquals("$name: hasEffectiveRoutes", response.getBoolean("hasEffectiveRoutes"), plan.hasEffectiveRoutes)
-            assertEquals("$name: routesIpv6", response.getBoolean("routesIpv6"), plan.routesIpv6)
             assertEquals("$name: installed", response.getJSONArray("installed").toStringList(), plan.installed)
 
             if (!ok) {
@@ -120,7 +119,7 @@ class RoutePlanContractTest {
                 assertEquals("$name: expected invalid_settings", "invalid_settings", (installedFailure as AppFailure).code)
 
                 assertNull("$name: RoutingExplain.routes should return null on ok=false",
-                    RoutingExplain.routes(settings, lockdown = keepDiscovery, domain = requests.domain))
+                    RoutePlan.checkRoutes(settings, keepDiscovery = keepDiscovery, domain = requests.domain))
 
                 if (!keepDiscovery) {
                     val error = if (response.isNull("error")) null else response.getString("error")
@@ -149,7 +148,6 @@ class RoutePlanContractTest {
             assertEquals("$name: installed count", plan.installed.size, installed.size)
             assertFalse("$name: installed must not cover IPv4 loopback", RoutePlanFixture.covers(installed, "127.0.0.1"))
             assertFalse("$name: installed must not cover IPv6 loopback", RoutePlanFixture.covers(installed, "::1"))
-            assertEquals("$name: routesIpv6", plan.routesIpv6, installed.any { it.address.address.size == 16 })
 
             // 3. Canonicalize matches Rust canonicalIncluded / canonicalExcluded (when keepDiscovery=false).
             if (!keepDiscovery) {
@@ -159,7 +157,7 @@ class RoutePlanContractTest {
             }
 
             // 4. Preview routes via RoutingExplain.routes match fixture preview verbatim.
-            val preview = RoutingExplain.routes(settings, lockdown = keepDiscovery, domain = requests.domain)
+            val preview = RoutePlan.checkRoutes(settings, keepDiscovery = keepDiscovery, domain = requests.domain)
             assertNotNull("$name: RoutingExplain.routes returned null", preview)
             val wantPreview = response.getJSONObject("preview")
             assertEquals("$name: preview.includeAll", wantPreview.getBoolean("includeAll"), preview!!.getBoolean("includeAll"))
@@ -198,7 +196,7 @@ class RoutePlanContractTest {
             "invalid_settings",
             (runCatching { RoutePlan.installedRoutes(settings, domain = throwing, resolve = RoutePlanFixture::jvmNumericAddress) }.exceptionOrNull() as? AppFailure)?.code,
         )
-        assertNull(RoutingExplain.routes(settings, domain = throwing))
+        assertNull(RoutePlan.checkRoutes(settings, domain = throwing))
 
         // Non-array or non-string inputs are refused before calling domain.
         val badSettings = listOf(

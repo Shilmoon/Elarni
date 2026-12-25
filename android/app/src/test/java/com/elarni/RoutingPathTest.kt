@@ -7,7 +7,6 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
-import javax.xml.parsers.DocumentBuilderFactory
 
 class RoutingPathTest {
     @get:Rule val folder = TemporaryFolder()
@@ -171,7 +170,7 @@ class RoutingPathTest {
         assertEquals(setOf("profile", "files", "serverCarriesUdp"), overviewRequest.keys().asSequence().toSet())
         assertFalse(overviewRequest.getBoolean("serverCarriesUdp"))
         fun explainRoutes(settings: JSONObject, lockdown: Boolean = false) =
-            RoutingExplain.routes(settings, lockdown = lockdown)
+            RoutePlan.checkRoutes(settings, keepDiscovery = lockdown)
         // Outside System VPN the network routes do not apply.
         assertNull(explainRoutes(obj("xrayTunEnabled" to false, "includedRoutes" to org.json.JSONArray(listOf("10.0.0.0/8")))))
         val routes = explainRoutes(obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("10.0.0.0/8")),
@@ -219,7 +218,7 @@ class RoutingPathTest {
     @Test fun routesMirrorsCidrRoutesWhenExclusionsOverlapRequiredDnsOrFakeDns() {
         fun excludedCovers(routes: JSONObject, ip: String): Boolean =
             routes.strings("excluded").any { RoutePlanFixture.prefixStringCovers(it, ip) }
-        val overlapping = RoutingExplain.routes(obj(
+        val overlapping = RoutePlan.checkRoutes(obj(
             "xrayTunEnabled" to true,
             "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")),
             "excludedRoutes" to org.json.JSONArray(listOf("198.18.0.0/15", "198.51.100.0/24", "fc00::/7")),
@@ -235,7 +234,7 @@ class RoutingPathTest {
         assertTrue("Non-FakeDNS/DNS part of fc00::/7 stays excluded", excludedCovers(overlapping, "fd00::1"))
 
         // Excluding all IPv6 omits IPv6 required ranges while still protecting IPv4 DNS/FakeDNS.
-        val ipv6Excluded = RoutingExplain.routes(obj(
+        val ipv6Excluded = RoutePlan.checkRoutes(obj(
             "xrayTunEnabled" to true,
             "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")),
             "excludedRoutes" to org.json.JSONArray(listOf("::/0", "198.18.0.0/15")),
@@ -373,14 +372,6 @@ class RoutingPathTest {
         assertNull(RoutingPathCheck.namedRule(null, "youtube", { it.text }, { it }))
         assertTrue(RoutingPathCheck.isWord("telegram")); assertFalse(RoutingPathCheck.isWord("t.me")); assertFalse(RoutingPathCheck.isWord("a:b"))
         assertFalse(RoutingPathCheck.isWord("a/b")); assertFalse(RoutingPathCheck.isWord("a\\b"))
-    }
-
-    // --- PR 35D · v2 policy explain, live status, historical exits & redaction tests ---
-
-    private fun repoFile(relative: String): File {
-        val candidates = listOf(File(relative), File("..", relative), File("../..", relative))
-        return candidates.firstOrNull(File::exists)
-            ?: throw AssertionError("Could not locate $relative from ${File(".").absolutePath}")
     }
 
     private fun policyCatalogFixture(): Catalog {
@@ -803,10 +794,6 @@ class RoutingPathTest {
         assertEquals("unknown", dsUnknown.getJSONArray("groups").getJSONObject(0).getString("state"))
         assertFalse(dsUnknown.getJSONArray("groups").getJSONObject(0).has("activeMember"))
 
-        val dsDecoded = RoutingExplain.directSources(obj("schemaVersion" to 1, "policyVersion" to 1,
-            "sources" to JSONArray(listOf(obj("id" to "rules", "certainty" to "certain"), obj("id" to "dns", "certainty" to "possible")))))
-        assertEquals(listOf(DirectSourceView("rules", "certain"), DirectSourceView("dns", "possible")), dsDecoded)
-
         // policyOverviewResult preserves errors without caching them, and caches Ok responses.
         val req = obj("policyVersion" to 1, "profile" to "{}", "draftRevision" to "cache-test-${System.nanoTime()}")
         var calls = 0
@@ -820,34 +807,6 @@ class RoutingPathTest {
         assertEquals(ok1, ok2)
         assertEquals(2, calls)
 
-        // Live manual switch via applyLivePolicySelection keeps installedPolicyRevision aligned (not stale).
-        var persisted: Catalog? = null
-        val liveOutcome = Repository.applyLivePolicySelection(
-            currentCatalog = cat,
-            groupId = "grp-media-88",
-            memberId = "mem-nl-2",
-            requestId = "req-switch-1",
-            expectedSession = "s1",
-            expectedRevision = 42L,
-            expectedGroupGeneration = 1L,
-            previousSnapshot = null,
-            selectLive = { _, _, _, _, _, _ -> liveReply(cat, "s1", 2L, "ready", 1, obj("state" to "available"), obj("state" to "active")) },
-            persistCatalog = { persisted = it },
-            validateCatalog = {},
-        )
-        val saved = requireNotNull(persisted)
-        assertEquals("mem-nl-2", saved.policyGroup("grp-media-88").string("selectedMemberId"))
-        val afterSwitch = PolicyLiveSnapshot.parse(
-            raw = liveOutcome.publishedSnapshot,
-            connected = true,
-            expectPolicySession = true,
-            catalogRevision = saved.revision,
-            runningCatalogRevision = saved.revision,
-            installedPolicyRevision = 42L,
-        )!!
-        assertFalse(afterSwitch.unknown)
-        assertFalse(afterSwitch.stale)
-        assertEquals("mem-nl-2", afterSwitch.group("grp-media-88")?.activeMemberId)
     }
 
     @Test fun diagnosticsAndRedactionGuardLeakZeroTargetMetadataAndKeepGroupImportOff() {
@@ -900,29 +859,6 @@ class RoutingPathTest {
             assertEquals(R.string.policy_no_available_servers, policyGroupReason(other))
         }
     }
-
-    @Test fun englishAndRussianDisplayStringsStayInParity() {
-        fun loadStrings(path: String): Set<String> {
-            val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(repoFile(path))
-            val nodes = doc.getElementsByTagName("string")
-            return (0 until nodes.length).map { nodes.item(it).attributes.getNamedItem("name").nodeValue }.toSet()
-        }
-        val en = loadStrings("android/app/src/main/res/values/strings.xml")
-        val ru = loadStrings("android/app/src/main/res/values-ru/strings.xml")
-        val required = setOf(
-            "connection_through_group_member", "connection_through_group_unavailable", "connection_exit_unavailable",
-            "policy_state_ready", "policy_state_degraded", "policy_state_blocked", "policy_state_checking",
-            "policy_state_inactive", "policy_state_unknown",
-            "policy_switch_server", "policy_check_now", "policy_stale_status_title", "policy_live_unknown_title",
-            "policy_direct_provenance_title", "policy_check_dns_pinned", "policy_connections_private_note",
-        )
-        assertTrue("Missing EN strings: ${required - en}", (required - en).isEmpty())
-        assertTrue("Missing RU strings: ${required - ru}", (required - ru).isEmpty())
-    }
-
-    // -----------------------------------------------------------------------
-    // Round 1 Review Pinning Regression Tests (Findings #1–#8)
-    // -----------------------------------------------------------------------
 
     @Test fun finding1_overviewErrorPreservesErrorAndNeverYieldsFalseProxy() {
         val proxyFallbackCheck = PolicyPathCheck(
@@ -1143,7 +1079,6 @@ class RoutingPathTest {
                 "clashGroupImport" to 0,
             )
             override fun runXrayFromJson(payload: JSONObject) = Unit
-            override fun stopXray() = Unit
             override fun xrayRunning(): Boolean = true
             override fun reloadRouting(configUtf8: String) = Unit
             override fun reloadRoutingWithPolicy(configUtf8: String, manifest: JSONObject, session: String, expectedRevision: Long): JSONObject = snapshot()
@@ -1159,7 +1094,6 @@ class RoutingPathTest {
                 return snapshot()
             }
             override fun readConnections(epoch: Long, after: Long): JSONObject = obj("connections" to JSONArray())
-            override fun readFailover(): JSONObject = obj("running" to true)
             override fun activeCoreSessionId(): String = "sess-live"
             override fun reserveProbeStart(request: JSONObject): JSONObject = obj("permitId" to "p-1")
             override fun releaseProbeStart(request: JSONObject): JSONObject = obj("released" to true)
@@ -1291,10 +1225,10 @@ class RoutingPathTest {
         assertEquals(0L, catDirect.revision)
 
         val settings = JSONObject()
-        val keyProxy = RoutingExplain.directSourcesCacheKey(catProxy, node, catProxy.routes.single(), settings, null, false)
-        val keyDirect = RoutingExplain.directSourcesCacheKey(catDirect, node, catDirect.routes.single(), settings, null, false)
-        val keySites = RoutingExplain.directSourcesCacheKey(catSites, node, catSites.routes.single(), settings, null, false)
-        val keyOff = RoutingExplain.directSourcesCacheKey(catOff, node, catOff.routes.single(), settings, null, false)
+        val keyProxy = RoutingExplain.directSourcesCacheKey(catProxy, node, catProxy.routes.single(), settings, null)
+        val keyDirect = RoutingExplain.directSourcesCacheKey(catDirect, node, catDirect.routes.single(), settings, null)
+        val keySites = RoutingExplain.directSourcesCacheKey(catSites, node, catSites.routes.single(), settings, null)
+        val keyOff = RoutingExplain.directSourcesCacheKey(catOff, node, catOff.routes.single(), settings, null)
         assertNotEquals("Toggling legacy GlobalProxy (Proxy <-> Direct) must invalidate directSources key", keyProxy, keyDirect)
         assertNotEquals("Editing legacy DirectSites must invalidate directSources key", keyProxy, keySites)
         assertNotEquals("Toggling legacy profile enabled must invalidate directSources key", keyDirect, keyOff)

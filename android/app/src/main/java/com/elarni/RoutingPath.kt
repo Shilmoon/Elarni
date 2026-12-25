@@ -230,13 +230,6 @@ object RoutingExplain {
     fun keepDiscovery(tunnelOpen: Boolean, tunnelKeepDiscovery: Boolean, lockdown: Boolean): Boolean =
         if (tunnelOpen) tunnelKeepDiscovery else lockdown
 
-    /** The effective network routes the check applies: none outside System VPN, where they do not apply. */
-    fun routes(
-        settings: JSONObject,
-        lockdown: Boolean = false,
-        domain: (String, JSONObject) -> JSONObject = Native::domain,
-    ): JSONObject? = RoutePlan.checkRoutes(settings, keepDiscovery = lockdown, domain = domain)
-
     // The last overviews, by request: a tab switch or a return from an editor reads the same profile and files again.
     private val overviews = object : LinkedHashMap<String, PathOverview?>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PathOverview?>) = size > 24
@@ -263,8 +256,6 @@ object RoutingExplain {
         if (e.code == PolicyRouting.ERR_RUNTIME_UNSUPPORTED) throw e
         null
     }
-
-    // --- Versioned policy-aware routingOverview & routingCheck (policyVersion: 1, Plan §§3.5, 4.7 PR 35D) ---
 
     private val policyOverviews = object : LinkedHashMap<String, RoutingExplainResult<PolicyPathOverview>>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, RoutingExplainResult<PolicyPathOverview>>) = size > 24
@@ -721,7 +712,6 @@ object RoutingExplain {
         node: JSONObject?,
         serverRouting: Boolean,
         serverCarriesUdp: Boolean,
-        systemDnsUnavailable: Boolean = false,
         liveSnapshot: PolicyLiveSnapshot? = null,
         includeRuntime: Boolean = true,
     ): JSONObject {
@@ -731,7 +721,6 @@ object RoutingExplain {
             "files" to files,
             "defaultProxy" to buildDefaultProxyMeta(catalog, node, serverRouting, serverCarriesUdp),
             "serverCarriesUdp" to serverCarriesUdp,
-            "systemDnsUnavailable" to systemDnsUnavailable,
         )
         route.optJSONObject("policy")?.let { p ->
             (PolicyRouting.stripNullFields(p) as? JSONObject)?.let { payload.put("policy", it) }
@@ -758,7 +747,6 @@ object RoutingExplain {
         node: JSONObject?,
         serverRouting: Boolean,
         serverCarriesUdp: Boolean,
-        systemDnsUnavailable: Boolean = false,
         liveSnapshot: PolicyLiveSnapshot? = null,
         includeRuntime: Boolean = true,
     ): JSONObject {
@@ -768,7 +756,6 @@ object RoutingExplain {
             "target" to target,
             "defaultProxy" to buildDefaultProxyMeta(catalog, node, serverRouting, serverCarriesUdp),
             "serverCarriesUdp" to serverCarriesUdp,
-            "systemDnsUnavailable" to systemDnsUnavailable,
         )
         if (route != null) {
             payload.put("profile", route.mapObject("profile").toString())
@@ -821,7 +808,6 @@ object RoutingExplain {
         route: JSONObject?,
         settings: JSONObject,
         liveSnapshot: PolicyLiveSnapshot?,
-        strictKillSwitch: Boolean,
     ): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
         fun feed(part: String?) {
@@ -847,7 +833,6 @@ object RoutingExplain {
         feed(liveSnapshot?.policySequence?.toString())
         feed(liveSnapshot?.unknown?.toString())
         feed(liveSnapshot?.stale?.toString())
-        feed(strictKillSwitch.toString())
         feed(settings.toString())
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
@@ -1183,8 +1168,6 @@ object PolicyPickerHelper {
     fun serverLabel(catalog: Catalog, subscriptionId: String, nodeId: String): String? =
         serverCandidates(catalog, includeHidden = true).firstOrNull { it.subscriptionId == subscriptionId && it.nodeId == nodeId }?.displayLabel
 }
-
-// --- PR 35D · Versioned v2 explanation, live policy status, historical exit & redaction models ---
 
 sealed interface RoutingExplainResult<out T> {
     data class Ok<T>(val value: T) : RoutingExplainResult<T>

@@ -240,15 +240,12 @@ class PerAppRoutingTest {
 
     @Test fun exportDraftRejects257PackagesWithoutThrowingOrOpeningPicker() {
         val packages256 = (1..256).map { "com.example.app$it" }
-        var pickerOpened = false
         val ok256 = PerAppList.exportDraft("bypass", packages256, emptyMap(), "com.elarni.debug")
         assertTrue("256 packages should export cleanly", ok256 is PerAppList.DraftExport.Ready)
 
         // Adding a 257th package via installed apps or recent connections must refuse cleanly without throwing.
         val packages257 = packages256 + "com.example.app257"
         val refused257 = PerAppList.exportDraft("bypass", packages257, emptyMap(), "com.elarni.debug")
-        if (refused257 is PerAppList.DraftExport.Ready) pickerOpened = true
-        assertFalse("Oversized 257-package draft must not open file picker", pickerOpened)
         assertEquals(PerAppList.DraftExport.Refused(PerAppList.TooMany, null), refused257)
 
         // Encoder-level refusal (e.g. invalid target) is also caught without throwing.

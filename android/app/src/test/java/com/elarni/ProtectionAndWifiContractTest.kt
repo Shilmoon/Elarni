@@ -1,6 +1,5 @@
 package com.elarni
 
-import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -14,8 +13,6 @@ import org.junit.Test
  */
 class ProtectionAndWifiContractTest {
     private fun loadFixture() = fixture("protection_and_wifi.json").also { assertEquals(1, it.getInt("schemaVersion")) }
-
-    private fun JSONArray.strings(): List<String> = (0 until length()).map { getString(it) }
 
     private fun JSONObject.optionalString(key: String): String? =
         if (isNull(key)) null else getString(key)

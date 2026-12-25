@@ -161,12 +161,6 @@ object Native {
 
     fun activeCoreSessionId(): String = LibXray.activeCoreSessionID()
 
-    fun policyCapabilities(): JSONObject = call("policyCapabilities")
-
-    fun readPolicyGroups(): JSONObject = call("readPolicyGroups")
-
-    fun selectPolicyMember(request: JSONObject): JSONObject = call("selectPolicyMember", request)
-
     fun reloadRouting(configUtf8: String) {
         try { LibXray.reloadRouting(configUtf8) }
         catch (error: Exception) { throw mapNativeFailure("reloadRouting", error.message.orEmpty()) }
@@ -179,12 +173,6 @@ object Native {
             "session" to session,
             "expectedRevision" to expectedRevision,
         ))
-
-    fun checkPolicyGroup(request: JSONObject): JSONObject = call("checkPolicyGroup", request)
-
-    fun reserveProbeStart(request: JSONObject): JSONObject = call("reserveProbeStart", request)
-
-    fun releaseProbeStart(request: JSONObject): JSONObject = call("releaseProbeStart", request)
 
     fun cancellable(method: String, payload: JSONObject): JSONObject {
         val kind = if (method == "ping") "Probe" else "Fetch"

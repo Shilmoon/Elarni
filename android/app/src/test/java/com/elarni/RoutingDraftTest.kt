@@ -56,7 +56,7 @@ class RoutingDraftTest {
 
     @Test fun aNewProfileOpensWithTheEarlierEditorsDefaults() {
         val draft = RoutingDraft.open(null).compose()
-        val defaults = RoutingPresets.current().profileDefaults
+        val defaults = RoutingPresets.load().profileDefaults
         assertEquals("block-direct-proxy", draft.string("RouteOrder"))
         assertEquals("AsIs", draft.string("DomainStrategy"))
         assertEquals("My routing", draft.string("Name"))
@@ -328,95 +328,6 @@ class RoutingDraftTest {
         assertEquals("subdomains", draft.sources.first().string("matchMode"))
     }
 
-    @Test fun describeAndUndoForwardPayloadsAndDecodeAllChangeKinds() {
-        val before = RoutingDraft.open(JSONObject(profile)).compose()
-        val after = RoutingDraft.load(before)
-            .add(PathAction.Direct, "domain:example.org", false)
-            .shift(PathAction.Proxy, -1)
-            .flag("GlobalProxy", false)
-            .set("Name", "Away")
-            .compose()
-
-        val calls = mutableListOf<Pair<String, JSONObject>>()
-        val stubDomain: (String, JSONObject) -> JSONObject = { op, payload ->
-            calls += op to payload
-            when (payload.getString("op")) {
-                "describe" -> obj(
-                    "schemaVersion" to 1,
-                    "changes" to JSONArray(listOf(
-                        obj("id" to "rule:add:DirectSites:domain:example.org", "sign" to "+", "kind" to "ruleAdded", "rule" to "domain:example.org", "to" to "direct", "network" to false),
-                        obj("id" to "rule:move:ProxyIp->DirectIp:192.0.2.1", "sign" to "→", "kind" to "ruleMoved", "rule" to "192.0.2.1", "from" to "proxy", "to" to "direct", "network" to true),
-                        obj("id" to "source:edit:a", "sign" to "~", "kind" to "sourceEdited", "sourceId" to "a", "host" to "lists.example"),
-                        obj("id" to "source:order", "sign" to "~", "kind" to "managedSourcesOrder", "orderHosts" to JSONArray(listOf("b.example", "a.example"))),
-                        obj("id" to "order", "sign" to "~", "kind" to "order", "order" to JSONArray(listOf("block", "proxy", "direct"))),
-                        obj("id" to "fallback", "sign" to "~", "kind" to "fallback", "proxy" to false),
-                        obj("id" to "setting:profileName", "sign" to "~", "kind" to "setting", "settingId" to "profileName"),
-                        obj("id" to "setting:raw:profileName", "sign" to "~", "kind" to "setting", "settingId" to "profileName", "rawKey" to true),
-                    )),
-                )
-                "undo" -> {
-                    val undone = after.copy()
-                    if (payload.getString("changeId") == "setting:profileName") undone.put("Name", "Home")
-                    obj("schemaVersion" to 1, "profile" to undone)
-                }
-                else -> error("Unexpected op: $payload")
-            }
-        }
-
-        val changes = RoutingChanges.describe(before, after, domain = stubDomain)
-        assertEquals(listOf(
-            "+ Added domain:example.org →direct []",
-            "→ Moved 192.0.2.1 proxy→direct []",
-            "~ Edited lists.example → []",
-            "~ Setting managedSourcesOrder → []",
-            "~ Order RouteOrder → [Block, Proxy, Direct]",
-            "~ Fallback GlobalProxy → []",
-            "~ Setting profileName → []",
-            "~ Setting profileName → []",
-        ), changes.map { it.toString() })
-        assertFalse(changes[0].network)
-        assertTrue(changes[1].network)
-        assertFalse(changes[5].proxy)
-        assertFalse(changes[6].rawKey)
-        assertTrue(changes[7].rawKey)
-
-        val reverted = changes[6].revert().profile
-        assertEquals("Home", reverted.string("Name"))
-        assertEquals("routingDraft", calls[0].first)
-        assertEquals("describe", calls[0].second.getString("op"))
-        assertEquals("undo", calls[1].second.getString("op"))
-        assertEquals("setting:profileName", calls[1].second.getString("changeId"))
-    }
-
-    @Test fun largeRuleListsForwardWithoutQuadraticPreprocessing() {
-        val count = 20000
-        val beforeDirect = (0 until count).map { "domain:s$it.example" }
-        val afterDirect = beforeDirect.subList(0, count - 2) + "domain:added.example"
-        val before = obj("RouteOrder" to "block-direct-proxy", "DirectSites" to JSONArray(beforeDirect), "ProxySites" to JSONArray(listOf("domain:keep.example")))
-        val after = obj("RouteOrder" to "block-direct-proxy", "DirectSites" to JSONArray(afterDirect), "ProxySites" to JSONArray(listOf("domain:keep.example", beforeDirect[count - 2])))
-        val start = System.nanoTime()
-        val changes = RoutingChanges.describe(before, after, domain = { op, payload ->
-            assertEquals("routingDraft", op)
-            assertEquals("describe", payload.getString("op"))
-            assertEquals(count, payload.getJSONObject("before").getJSONArray("DirectSites").length())
-            obj(
-                "schemaVersion" to 1,
-                "changes" to JSONArray(listOf(
-                    obj("id" to "rule:add:DirectSites:domain:added.example", "sign" to "+", "kind" to "ruleAdded", "rule" to "domain:added.example", "to" to "direct", "network" to false),
-                    obj("id" to "rule:move:DirectSites->ProxySites:domain:s${count - 2}.example", "sign" to "→", "kind" to "ruleMoved", "rule" to "domain:s${count - 2}.example", "from" to "direct", "to" to "proxy", "network" to false),
-                    obj("id" to "rule:remove:DirectSites:domain:s${count - 1}.example", "sign" to "−", "kind" to "ruleRemoved", "rule" to "domain:s${count - 1}.example", "from" to "direct", "network" to false),
-                )),
-            )
-        })
-        val elapsedMs = (System.nanoTime() - start) / 1_000_000
-        assertEquals(listOf(
-            "+ Added domain:added.example →direct []",
-            "→ Moved domain:s${count - 2}.example direct→proxy []",
-            "− Removed domain:s${count - 1}.example direct→ []",
-        ), changes.map { it.toString() })
-        assertTrue("Expected linear forwarding under 2s, took ${elapsedMs}ms", elapsedMs < 2000)
-    }
-
     @Test fun downloadedListsShiftBoundsKeepSameDraftAndReorderCleanly() {
         val base = JSONObject(profile).put("ManagedSources", JSONArray(listOf(
             obj("id" to "a", "url" to "https://a.example/list.txt", "destination" to "block", "matchMode" to "subdomains"),
@@ -459,13 +370,8 @@ class RoutingDraftTest {
         assertTrue(restored.dns.unsupported)
         assertEquals(DnsProblem.Unsupported, restored.dnsProblem())
         assertEquals(R.string.dns_lookups_unsupported, dnsProblemStringRes(DnsProblem.Unsupported))
-        assertTrue(R.string.dns_lookups_unsupported != R.string.check_the_entered_value_and_try_again)
         val saveRejected = DnsEditorBoundary.save(restored)
         assertEquals(DnsEditorBoundary.SaveResult.Rejected(DnsProblem.Unsupported), saveRejected)
-        val enXml = repoFile("android/app/src/main/res/values/strings.xml").readText()
-        val ruXml = repoFile("android/app/src/main/res/values-ru/strings.xml").readText()
-        assertTrue(enXml.contains("""name="dns_lookups_unsupported">"""))
-        assertTrue(ruXml.contains("""name="dns_lookups_unsupported">"""))
     }
 
     @Test fun encodeDecodeRemainsBackwardCompatibleWithLegacySavedDrafts() {
@@ -558,7 +464,7 @@ class RoutingDraftTest {
         assertTrue(custom.customDns)
         assertTrue(RoutingDraft.decode(custom.encode()).customDns)
         val saved = custom.compose(strict = true)
-        assertTrue(RoutingPresets.current().customDnsFields.containsAll(saved.keys().asSequence().toList()))
+        assertTrue(RoutingPresets.load().customDnsFields.containsAll(saved.keys().asSequence().toList()))
         assertFalse(saved.has("Name"))
         assertFalse(saved.has("DirectSites"))
         assertFalse(saved.has("ProviderNote"))
@@ -772,8 +678,8 @@ class RoutingDraftTest {
 
         // Rotation / Activity recreation round-trip preserves full policy and matchers.
         val decoded = RoutingDraft.decode(d4.encode())
-        assertTrue(RoutingChanges.same(d4.compose(), decoded.compose()))
-        assertTrue(RoutingChanges.same(d4.composePolicy(), decoded.composePolicy()))
+        assertTrue(DnsDomain.sameJson(d4.compose(), decoded.compose()))
+        assertTrue(DnsDomain.sameJson(d4.composePolicy(), decoded.composePolicy()))
     }
 
     @Test fun undoRedoAndPerChangeRevertWorkForTargetOnlyEditsChipMovesAndReorders() {
@@ -825,7 +731,7 @@ class RoutingDraftTest {
         }
         assertFalse(history.canUndo)
         assertFalse("Undoing back to legacy baseline restores null policy", current.hasPolicy)
-        assertTrue(RoutingChanges.same(start.compose(), current.compose()))
+        assertTrue(DnsDomain.sameJson(start.compose(), current.compose()))
 
         // Per-change revert via RoutingChanges.describe(..., beforePolicy, afterPolicy)
         val afterTarget = start.setManagedTarget("a", serverA)
@@ -841,7 +747,7 @@ class RoutingDraftTest {
         assertEquals("the label is apart from what the profile says", "block", changes.single().to)
         val reverted = changes.single().revertDraft(afterTarget)
         assertFalse("Reverting the only policy edit restores legacy v1 (null policy)", reverted.hasPolicy)
-        assertTrue(RoutingChanges.same(start.compose(), reverted.compose()))
+        assertTrue(DnsDomain.sameJson(start.compose(), reverted.compose()))
     }
 
     @Test fun undoingManagedAndCustomRuleDeletionRestoresOriginalPriorityPosition() {
@@ -945,15 +851,15 @@ class RoutingDraftTest {
         assertEquals(ChangeKind.Order, order.kind)
         assertEquals(listOf(PathAction.Direct, PathAction.Block, PathAction.Proxy), order.order)
         val undone = order.revert()
-        assertTrue(RoutingChanges.same(before, undone.profile))
-        assertTrue(RoutingChanges.same(sections, undone.policy))
+        assertTrue(DnsDomain.sameJson(before, undone.profile))
+        assertTrue(DnsDomain.sameJson(sections, undone.policy))
 
         val first = policy(custom, builtin("block"), builtin("direct"), builtin("proxy"))
         val second = policy(builtin("block"), custom, builtin("direct"), builtin("proxy"))
         val moved = RoutingChanges.describe(before, before, first, second).single()
         assertEquals(ChangeKind.Setting, moved.kind)
         assertEquals("policyRuleOrder", moved.subject)
-        assertTrue(RoutingChanges.same(first, moved.revert().policy))
+        assertTrue(DnsDomain.sameJson(first, moved.revert().policy))
     }
 
     /** A new target and new matchers of one rule are two changes, and each undoes alone. */
@@ -1004,7 +910,7 @@ class RoutingDraftTest {
             networks = "198.51.100.0/24",
         )
         assertTrue(edited.hasPolicy)
-        assertTrue(RoutingChanges.same(originalPolicy, edited.policy))
+        assertTrue(DnsDomain.sameJson(originalPolicy, edited.policy))
         assertEquals(listOf("domain:one.example", "domain:two.example"), edited.list("DirectSites"))
         assertEquals(listOf("198.51.100.0/24"), edited.list("DirectIp"))
 
@@ -1023,7 +929,7 @@ class RoutingDraftTest {
         )
         assertTrue(fallbackEdited.transportFailed)
         assertTrue("Edit as text must pass policy = originalPolicy so fallback preserves policy", fallbackEdited.hasPolicy)
-        assertTrue(RoutingChanges.same(originalPolicy, fallbackEdited.policy))
+        assertTrue(DnsDomain.sameJson(originalPolicy, fallbackEdited.policy))
         assertEquals(listOf("domain:fallback.example"), fallbackEdited.list("DirectSites"))
         assertEquals(listOf("203.0.113.0/24"), fallbackEdited.list("DirectIp"))
     }

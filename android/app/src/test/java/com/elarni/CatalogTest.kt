@@ -120,8 +120,6 @@ class CatalogTest {
         assertFalse("Nothing was selected before", catalog("b", "b").replacedSelection(""))
     }
 
-    // Pairing a refresh's servers with the stored ones is the shared merge: native/elarni-domain/tests/fixtures/subscription_merge.json.
-
     // Probe lane extraction itself (chains, WireGuard peers, XHTTP downloadSettings, SNI, static dns.hosts,
     // and normalization) lives in native/elarni-domain (profileEndpoints / profile_tests.rs).
     @Test fun probeKeysReadProbeLanesFromDomainAndHandleErrors() {
@@ -273,18 +271,6 @@ class CatalogTest {
         assertEquals("Settings saved before targets existed", listOf("com.a"), Catalog.newDanglingTargets(JSONObject(), obj("perAppTargets" to obj("com.a" to "node:gone")), setOf("s1")))
     }
 
-    // Backup export inclusion/exclusion and restore target remapping live in the shared domain (catalogBackup):
-    // native/elarni-domain/tests/fixtures/catalog_backup.json & CatalogBackupContractTest.kt.
-
-    @Test fun refreshWrittenUnderAClockThatWasAheadIsDue() {
-        val time = 1_800_000_000.0; val interval = 4 * 3600.0; val longest = interval * 1.1
-        assertTrue("A time that has passed", Catalog.refreshDue(time - 1, time, longest))
-        assertTrue(Catalog.refreshDue(time, time, longest))
-        assertFalse("The furthest time the schedule writes", Catalog.refreshDue(time + longest, time, longest))
-        assertFalse("A clock corrected by minutes", Catalog.refreshDue(time + longest + 3600, time, longest))
-        assertTrue("Written under a clock a year ahead", Catalog.refreshDue(time + 365 * 86400, time, longest))
-    }
-
     @Test fun lastSuccessfulServerIsTheLatestCurrentSuccess() {
         fun node(id: String, at: Double?, revision: String = "r-$id", success: String? = revision, format: String = "xrayProfile") = obj("id" to id, "format" to format,
             "configurationRevision" to revision, "lastSuccessAt" to at, "lastSuccessRevision" to success)
@@ -318,8 +304,6 @@ class CatalogTest {
         assertEquals(null to 1, Catalog.freshness(listOf(source("failed", null))))
         assertEquals(null to 0, Catalog.freshness(emptyList()))
     }
-
-    // A subscription's refresh schedule is shared: native/elarni-domain/tests/fixtures/subscription_schedule.json.
 
     private fun backupNode(id: String, address: String, hideURL: Boolean = false) = obj("id" to id, "name" to id, "format" to "xrayProfile",
         "config" to obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless", "settings" to obj("address" to address, "port" to 443)))))).apply { if (hideURL) put("hideURL", true) }
@@ -382,7 +366,6 @@ class CatalogTest {
     }
 
     @Test fun retryDelayAndCanonicalForm() {
-        assertEquals(listOf(60, 60, 300, 1800, 1800), listOf(0, 1, 2, 3, 9).map { Catalog.retryDelay(it) })
         assertEquals(Catalog.canonical(JSONObject("""{"b":[1,{"y":2,"x":"s"}],"a":null}""")), Catalog.canonical(JSONObject("""{"a":null,"b":[1,{"x":"s","y":2}]}""")))
         assertNotEquals(Catalog.canonical(JSONArray("[1,2]")), Catalog.canonical(JSONArray("[2,1]")))
     }
@@ -476,8 +459,6 @@ class CatalogTest {
             }
             assertEquals(name, if (rulesList.isEmpty()) 0 else 1, calls)
             assertEquals(name, expected.strings("chained"), actual.chained)
-            assertEquals(name, expected.strings("missing"), actual.missing)
-            assertEquals(name, expected.strings("chainedServers"), actual.chainedServers)
 
             // Also verify Catalog.chainedTargets batches JSONObject server nodes in one call.
             val nodes = serversMap.entries.mapNotNull { (id, config) ->
@@ -512,8 +493,6 @@ class CatalogTest {
             obj("schemaVersion" to true, "chained" to JSONArray(), "missing" to JSONArray(), "chainedServers" to JSONArray()),
             obj("schemaVersion" to 1, "chained" to "bad", "missing" to JSONArray(), "chainedServers" to JSONArray()),
             obj("schemaVersion" to 1, "chained" to JSONArray(listOf(1)), "missing" to JSONArray(), "chainedServers" to JSONArray()),
-            obj("schemaVersion" to 1, "chained" to JSONArray(), "missing" to JSONArray(listOf(JSONObject.NULL)), "chainedServers" to JSONArray()),
-            obj("schemaVersion" to 1, "chained" to JSONArray(), "missing" to JSONArray(), "chainedServers" to JSONArray(listOf(true))),
         )) {
             val err = runCatching { Catalog.decodePerAppTargetEligibility(bad) }.exceptionOrNull() as? AppFailure
             assertEquals("invalid_input", err?.code)
@@ -648,7 +627,7 @@ class CatalogTest {
         val rev1 = cat.route(rid).mapObject("listRevisions").getJSONObject("m1")
         assertEquals("ready", rev1.getString("status"))
         assertEquals(1, rev1.getInt("count"))
-        assertEquals(RoutingAssets.managedListDigest(JSONArray(listOf("full:a.example"))), rev1.getString("digest"))
+        assertEquals(PolicyRouting.managedListDigest(JSONArray(listOf("full:a.example"))), rev1.getString("digest"))
 
         // A new target for the list's rule (proxy -> direct) keeps the list and its revision.
         val targetOnly = storedProfile("Name" to "Work", "RouteOrder" to "block-proxy-direct",

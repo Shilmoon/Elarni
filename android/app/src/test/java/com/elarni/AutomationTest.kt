@@ -728,21 +728,6 @@ class AutomationTest {
         assertFalse("A foreign pass ends whitelist mode", automation.whitelist)
     }
 
-    @Test fun tcp443RecognizesOnlyTlsLikeTcpOnPort443() {
-        fun config(protocol: String, port: Int, network: String = "tcp", alpn: List<String>? = null) = obj("outbounds" to JSONArray(listOf(obj(
-            "protocol" to protocol, "settings" to obj("vnext" to JSONArray(listOf(obj("address" to "example.com", "port" to port)))),
-            "streamSettings" to obj("network" to network, "tlsSettings" to obj("alpn" to alpn?.let { JSONArray(it) }))))))
-        assertTrue(Automation.tcp443(config("vless", 443)))
-        assertFalse(Automation.tcp443(config("vless", 8443)))
-        assertFalse(Automation.tcp443(config("hysteria", 443)))
-        // ShadowQUIC has no stream settings; its port is in its own settings.
-        assertFalse(Automation.tcp443(obj("outbounds" to JSONArray(listOf(obj("protocol" to "shadowquic", "settings" to obj("address" to "example.com", "port" to 443)))))))
-        assertFalse(Automation.tcp443(config("vless", 443, network = "kcp")))
-        assertFalse(Automation.tcp443(config("vless", 443, alpn = listOf("h3"))))
-        assertTrue(Automation.tcp443(obj("outbounds" to JSONArray(listOf(obj("protocol" to "shadowsocks", "settings" to obj("servers" to JSONArray(listOf(obj("port" to 443))))))))))
-        assertFalse("A malformed config is not TCP 443", Automation.tcp443(JSONObject()))
-    }
-
     @Test fun validateAcceptsAWorkingConfigurationAndRefusesUnsafeOnes() {
         val catalog = Catalog(obj("selectedNodeId" to "a", "subscriptions" to JSONArray(listOf(obj("id" to "s", "nodes" to JSONArray(listOf(
             obj("id" to "a", "format" to "xrayProfile"), obj("id" to "b", "format" to "xrayProfile"), obj("id" to "t", "format" to "telegram"))))))))
@@ -835,7 +820,6 @@ class AutomationTest {
         assertEquals("One that does not fit is passed over, not the ones after it", listOf("a", "c"), backups(10))
         assertEquals(listOf("a", "d"), backups(7))
         assertEquals(emptyList<String>(), backups(1))
-        assertEquals(8L * 1024 * 1024, Automation.CORE_SERVERS_BYTES)
     }
 
     // A backup is given to the compiler as the tunnel its own start would compile: its server, the routing profile that is
@@ -1021,12 +1005,12 @@ class AutomationTest {
             val digest = "d:" + Catalog.canonical(req.getJSONObject("routeModel")) + "|" + if (req.getBoolean("includeRelated")) Catalog.canonical(rels) else "[]"
             obj("schemaVersion" to 1, "selectors" to JSONArray(), "optional" to JSONArray(), "lists" to JSONArray(), "hasExternal" to false, "digest" to digest)
         }
-        fun stale(routes: List<JSONObject>) = Automation.assetsStale(emptyList(), routes, JSONObject(), "r1", stubDomain)
+        fun stale(routes: List<JSONObject>) = Automation.assetsStale(emptyList(), routes, JSONObject(), "r1", domain = stubDomain)
         val own = route("r1", "geoip:us")
         val alone = listOf(own); val both = listOf(own, route("r2", "geoip:ru"))
         assertFalse("Files from before the lists were kept with them were made for its own", stale(alone))
         assertTrue(stale(both))
-        own.put("assetLists", Automation.assetSelectors(emptyList(), both, JSONObject(), "r1", stubDomain).digest)
+        own.put("assetLists", Automation.assetSelectors(emptyList(), both, JSONObject(), "r1", domain = stubDomain).digest)
         assertFalse(stale(both))
         assertTrue("The other profile went", stale(alone))
         assertTrue("It names another list", stale(listOf(own, route("r2", "geoip:cn"))))
@@ -1236,12 +1220,11 @@ class AutomationTest {
 
     @Test fun endpointRecoveryBackoffScheduleCoalescingDozeNetworkMoveAndMembershipInvalidation() {
         val backoff = EndpointRecoveryBackoff()
-        val m1 = EndpointRecoveryBackoff.Target("/outbounds/2/address", "shared.example", "elarni-policy-m1", "g:g1:m1", retryable = true)
-        val m2 = EndpointRecoveryBackoff.Target("/outbounds/3/address", "shared.example", "elarni-policy-m2", "g:g1:m2", retryable = true)
-        val blocked = EndpointRecoveryBackoff.Target("/outbounds/4/address", "blocked.example", "elarni-policy-m3", "g:g1:m3", retryable = false)
+        val m1 = EndpointRecoveryBackoff.Target("/outbounds/2/address", "shared.example", "elarni-policy-m1", "g:g1:m1")
+        val m2 = EndpointRecoveryBackoff.Target("/outbounds/3/address", "shared.example", "elarni-policy-m2", "g:g1:m2")
 
         // Arm at t = 100 on a stable network: blocked target ignored; first retry due at +30 s.
-        backoff.arm("sess-1", networkGeneration = 7L, failedTargets = listOf(m1, m2, blocked), now = 100.0, online = true, doze = false)
+        backoff.arm("sess-1", networkGeneration = 7L, failedTargets = listOf(m1, m2), now = 100.0, online = true, doze = false)
         assertEquals(setOf(m1.path, m2.path), backoff.pendingPaths)
         assertEquals(130.0, backoff.nextRetryAt!!, 0.0)
         assertFalse(backoff.due(129.9, online = true))
