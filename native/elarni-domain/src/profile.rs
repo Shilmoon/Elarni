@@ -1524,7 +1524,6 @@ fn compile_tunnel_internal(
     };
     let scaffold_routes = routes_v2.map(RouteModelV2::dns_scaffold);
     let routes = scaffold_routes.as_ref().or(routes);
-    crate::compiler::reject_ambiguous_keys(&profile)?;
     let imported_plan =
         apply_group_selections_with_version(&mut profile, runtime.policy_group_import_version)?;
     let inherit_dns_settings = reads_profile_dns(runtime, routes);

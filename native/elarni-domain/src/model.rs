@@ -52,7 +52,7 @@ pub enum PreferredIp {
     Automatic,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProfileDnsMode {
     #[default]
@@ -73,7 +73,7 @@ pub enum PerAppMode {
 }
 
 /// The TLS hello of server connections: the one each server's link names, or one for all.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TlsFingerprint {
     #[default]

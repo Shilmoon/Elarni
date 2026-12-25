@@ -4,32 +4,32 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use base64::{Engine as _, engine::general_purpose};
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use percent_encoding::percent_decode_str;
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Map, Value};
 use thiserror::Error;
 use url::Url;
 
-use crate::closed::{closed_struct, closed_tagged, redacted_debug, string_enum};
+use crate::closed::{closed_input, closed_struct, closed_tagged, redacted_debug, string_enum};
 use crate::dns_names::{DnsName, canonical_query_name, parse_dns_name};
 use crate::model::{RouteAction, RouteModel, RouteRule};
 use crate::policy::{
     MAX_POLICY_MATCHER_BYTES, MAX_POLICY_RULES, ManagedSourcesContext, PolicyError,
     PolicyErrorCode, PolicyRule, PolicyTarget, ROUTING_POLICY_VERSION, RoutingPolicy,
-    UniqueJsonValue, ValidationMode, deserialize_unique_map, ensure_limit,
-    materialize_routing_policy, normalize_domain_matcher, normalize_ip_matcher, some_non_null,
-    validate_id, validate_managed_source_id,
+    UniqueJsonValue, ValidationMode, builtin_slot, deserialize_unique_map, ensure_limit,
+    has_unsafe_ext_path, materialize_routing_policy, normalize_custom_matchers,
+    normalize_ip_matcher, some_non_null, validate_id, validate_managed_source_id,
 };
 use crate::routing::{
     DNS_LOOKUPS_VERSION, DnsLookups, DnsType, DomainStrategy, HappRoutingProfile, MAX_DNS_HOSTS,
-    MAX_DNS_LOOKUPS, MAX_MANAGED_SOURCES, MAX_ROUTE_MODEL_BYTES, MAX_ROUTING_INPUT_BYTES,
-    MAX_ROUTING_TARGETS, MAX_SYSTEM_DNS_NAMES, MAX_URL_BYTES, ManagedDestination, ManagedSource,
-    RouteOrder, RoutingError, RoutingImport, decode_routing, deduplicate, dns_policy_target_count,
-    dns_site, encoded_json_len, merge_dns_managed_list, merge_managed_routing,
-    negation_beside_code, preferred_ip, profile_field_names, punycode_site, serialize_text_bool,
-    validate_effective_targets, validate_persisted_managed_domains, without_system_dns,
+    MAX_DNS_LOOKUPS, MAX_MANAGED_SOURCES, MAX_ROUTING_INPUT_BYTES, MAX_ROUTING_TARGETS,
+    MAX_SYSTEM_DNS_NAMES, MAX_URL_BYTES, ManagedDestination, ManagedSource, RouteOrder,
+    RoutingError, RoutingImport, decode_routing, deduplicate, dns_site, encoded_json_len,
+    merge_dns_managed_list, merge_managed_routing, negation_beside_code, preferred_ip,
+    profile_field_names, punycode_site, serialize_text_bool, validate_effective_targets,
+    validate_persisted_managed_domains, without_system_dns,
 };
 
 const MAX_RESTRICTED_URLS: usize = 1_024;
@@ -122,23 +122,6 @@ impl From<HappRoutingProfile> for ExportProfileInput {
             profile,
             stripped_unknown_fields: 0,
         }
-    }
-}
-
-impl Serialize for ExportProfileInput {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let Ok(Value::Object(mut map)) = serde_json::to_value(&self.profile) else {
-            return Err(serde::ser::Error::custom(
-                "profile did not serialize to object",
-            ));
-        };
-        if self.profile.name.is_none() {
-            map.remove("Name");
-        }
-        if self.profile.last_updated.is_none() {
-            map.remove("LastUpdated");
-        }
-        Value::Object(map).serialize(serializer)
     }
 }
 
@@ -242,28 +225,30 @@ fn validate_profile_json_shapes(map: &Map<String, Value>) -> Result<(), &'static
     Ok(())
 }
 
-closed_struct! {
-    /// Request payload for `exportRoutingProfile` (Plan §§3.3, 3.5, 3.8).
-    pub struct ExportRoutingRequest {
-        pub policy_version: u32,
-        pub profile: ExportProfileInput,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
-        pub policy: Option<RoutingPolicy>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "deserialize_unique_map")]
-        pub managed_lists: BTreeMap<String, ExportManagedListState>,
-        pub mode: ExportMode,
-        #[serde(default)]
-        pub format: ExportFormat,
-        #[serde(default)]
-        pub accept_loss: bool,
-        #[serde(default)]
-        pub allow_managed_snapshot: bool,
-        #[serde(default)]
-        pub hide_url: bool,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub restricted_urls: Vec<String>,
-    }
+/// Request payload for `exportRoutingProfile` (Plan §§3.3, 3.5, 3.8).
+#[derive(Clone, Deserialize, Eq, PartialEq)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExportRoutingRequest {
+    pub policy_version: u32,
+    pub profile: ExportProfileInput,
+    #[serde(default, deserialize_with = "some_non_null")]
+    pub policy: Option<RoutingPolicy>,
+    #[serde(default, deserialize_with = "deserialize_unique_map")]
+    pub managed_lists: BTreeMap<String, ExportManagedListState>,
+    pub mode: ExportMode,
+    #[serde(default)]
+    pub format: ExportFormat,
+    #[serde(default)]
+    pub accept_loss: bool,
+    #[serde(default)]
+    pub allow_managed_snapshot: bool,
+    #[serde(default)]
+    pub hide_url: bool,
+    #[serde(default)]
+    pub restricted_urls: Vec<String>,
 }
+
+closed_input!(ExportRoutingRequest);
 
 closed_struct! {
     /// Secret-free summary of projected losses and required consent gates.
@@ -600,7 +585,7 @@ fn project_and_verify(
     // so any portable managed list appearing before it must also snapshot to preserve order.
     let last_static = active_policy.rules.iter().rposition(|rule| match rule {
         PolicyRule::Builtin { action } => {
-            let (d, i) = &builtin_buckets[action_slot(*action)];
+            let (d, i) = &builtin_buckets[builtin_slot(*action)];
             !d.is_empty() || !i.is_empty()
         }
         PolicyRule::Custom { .. } => true,
@@ -612,7 +597,7 @@ fn project_and_verify(
     for (idx, rule) in active_policy.rules.iter().enumerate() {
         match rule {
             PolicyRule::Builtin { action } => {
-                let (domains, ips) = &builtin_buckets[action_slot(*action)];
+                let (domains, ips) = &builtin_buckets[builtin_slot(*action)];
                 if !domains.is_empty() || !ips.is_empty() {
                     segments.push(ProjectedSegment {
                         action: *action,
@@ -726,7 +711,7 @@ fn project_and_verify(
     if let Err(reason) = verify_legacy_round_trip(
         &wire_content,
         &portable,
-        &segments,
+        runs,
         &retained_non_dns,
         &ready_lists,
         &expected_base,
@@ -744,7 +729,7 @@ fn build_portable_profile(
 ) -> PortableHappProfile {
     let mut buckets: [(Vec<String>, Vec<String>); 3] = Default::default();
     for run in runs {
-        buckets[action_slot(run.action)] = (run.domains.clone(), run.ips.clone());
+        buckets[builtin_slot(run.action)] = (run.domains.clone(), run.ips.clone());
     }
     let [
         (block_sites, block_ip),
@@ -843,15 +828,16 @@ struct NormalizedUrlKey {
 }
 
 fn decode_unreserved_percent(input: &str) -> String {
+    let hex = |b: u8| char::from(b).to_digit(16);
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+            && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
         {
-            let b = (hi << 4) | lo;
+            let b = ((hi << 4) | lo) as u8;
             if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
                 out.push(b as char);
             } else {
@@ -867,15 +853,6 @@ fn decode_unreserved_percent(input: &str) -> String {
         i += ch.len_utf8();
     }
     out
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn normalize_url_path(raw_path: &str) -> String {
@@ -943,25 +920,6 @@ fn parse_restricted_urls(raw_urls: &[String]) -> Result<Vec<RestrictedUrl>, Poli
             })
         })
         .collect()
-}
-
-fn percent_decode_lossy(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn is_embedded_boundary_byte(b: u8) -> bool {
@@ -1104,31 +1062,22 @@ fn query_like_has_credentials(raw: &str) -> bool {
 }
 
 fn url_has_credentials(raw: &str, parsed: Option<&Url>) -> bool {
-    if has_authority_at_sign(raw) || raw.contains('\\') {
-        return true;
-    }
-    if let Some(url) = parsed {
-        if !url.username().is_empty() || url.password().is_some() {
-            return true;
+    has_authority_at_sign(raw)
+        || raw.contains('\\')
+        || match parsed {
+            Some(url) => {
+                !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.query_pairs().any(|(k, _)| is_credential_param_name(&k))
+                    || url.query().is_some_and(query_like_has_credentials)
+                    || url
+                        .fragment()
+                        .is_some_and(|f| query_like_has_credentials(f) || has_authority_at_sign(f))
+            }
+            None => raw
+                .split_once('?')
+                .is_some_and(|(_, tail)| query_like_has_credentials(tail)),
         }
-        if url.query_pairs().any(|(k, _)| is_credential_param_name(&k)) {
-            return true;
-        }
-        if url.query().is_some_and(query_like_has_credentials) {
-            return true;
-        }
-        if url
-            .fragment()
-            .is_some_and(|f| query_like_has_credentials(f) || has_authority_at_sign(f))
-        {
-            return true;
-        }
-    } else if let Some((_, tail)) = raw.split_once('?')
-        && query_like_has_credentials(tail)
-    {
-        return true;
-    }
-    false
 }
 
 fn has_authority_at_sign(raw: &str) -> bool {
@@ -1156,20 +1105,13 @@ fn check_single_url_candidate(
     check_nested: bool,
 ) -> bool {
     let parsed = Url::parse(cand).ok();
-    if url_has_credentials(cand, parsed.as_ref()) {
-        return true;
-    }
-    if let Some(url) = parsed.as_ref() {
-        if !restricted.is_empty()
-            && normalized_url_key(url).is_some_and(|key| key_is_restricted(&key, restricted, true))
-        {
-            return true;
-        }
-        if check_nested && url_has_nested_sensitive(url, restricted) {
-            return true;
-        }
-    }
-    false
+    url_has_credentials(cand, parsed.as_ref())
+        || parsed.is_some_and(|url| {
+            !restricted.is_empty()
+                && normalized_url_key(&url)
+                    .is_some_and(|key| key_is_restricted(&key, restricted, true))
+                || check_nested && url_has_nested_sensitive(&url, restricted)
+        })
 }
 
 /// Finds bounded enclosing punctuation cut points (unmatched `)` / `]` after authority/IPv6,
@@ -1312,46 +1254,20 @@ fn check_url_candidate_variants(
 /// Scans decoded path, query keys/values (both `&`- and `;`-delimited, including percent-encoded
 /// inner URLs), and fragment of a parsed URL for nested restricted or credential-bearing URLs.
 fn url_has_nested_sensitive(url: &Url, restricted: &[RestrictedUrl]) -> bool {
-    let check_component = |raw_part: &str, decode_once: bool| -> bool {
-        if raw_part.is_empty() {
-            return false;
-        }
-        if scan_text_for_sensitive_url(raw_part, restricted, false) {
-            return true;
-        }
-        if decode_once && raw_part.contains('%') {
-            let decoded = percent_decode_lossy(raw_part);
-            if decoded != raw_part && scan_text_for_sensitive_url(&decoded, restricted, false) {
-                return true;
-            }
-        }
-        false
+    let scan = |part: &str| scan_text_for_sensitive_url(part, restricted, false);
+    let check = |part: &str| {
+        scan(part) || part.contains('%') && scan(&percent_decode_str(part).decode_utf8_lossy())
     };
-
-    if check_component(url.path(), true) {
-        return true;
-    }
-    for (k, v) in url.query_pairs() {
-        if check_component(&k, true) || check_component(&v, true) {
-            return true;
-        }
-    }
-    if let Some(q) = url.query()
-        && q.contains(';')
-    {
-        for pair in q.split(['&', ';']) {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            if check_component(k, true) || check_component(v, true) {
-                return true;
-            }
-        }
-    }
-    if let Some(frag) = url.fragment()
-        && check_component(frag, true)
-    {
-        return true;
-    }
-    false
+    check(url.path())
+        || url.query_pairs().any(|(k, v)| check(&k) || check(&v))
+        || url.query().is_some_and(|q| {
+            q.contains(';')
+                && q.split(['&', ';']).any(|pair| {
+                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                    check(k) || check(v)
+                })
+        })
+        || url.fragment().is_some_and(check)
 }
 
 fn scan_text_for_sensitive_url(
@@ -1419,7 +1335,7 @@ fn scan_text_for_sensitive_url(
         }
     }
     if allow_nested && text.contains('%') {
-        let decoded = percent_decode_lossy(text);
+        let decoded = percent_decode_str(text).decode_utf8_lossy();
         if decoded != text && scan_text_for_sensitive_url(&decoded, restricted, false) {
             return true;
         }
@@ -1568,31 +1484,19 @@ fn review_profile_urls_and_dns(
     Ok(())
 }
 
-fn has_unsafe_ext_path(target: &str) -> bool {
-    let bare = target.trim_start_matches('!');
-    let Some(rest) = ["ext:", "ext-ip:", "ext-domain:", "ext-site:"]
-        .iter()
-        .find_map(|p| bare.strip_prefix(p))
-    else {
-        return false;
-    };
-    let Some((file, code)) = rest.split_once(':') else {
-        return true;
-    };
-    file.is_empty()
-        || file.starts_with('/')
-        || file.contains('\\')
-        || file.contains("://")
-        || file
-            .split('/')
-            .any(|s| s.is_empty() || s == "." || s == "..")
-        || code.contains(['/', '\\', ':'])
+/// The checks every selector of a profile passes first.
+fn review_value(value: &str, restricted: &[RestrictedUrl]) -> Result<(), ExportRefusalReason> {
+    if value.is_empty() || value.len() > MAX_POLICY_MATCHER_BYTES {
+        return Err(ExportRefusalReason::UnsupportedSelector);
+    }
+    if text_has_sensitive_url(value, restricted) {
+        return Err(ExportRefusalReason::SensitiveUrl);
+    }
+    Ok(())
 }
 
 fn check_site_selector(t: &str) -> Result<(), ExportRefusalReason> {
-    if t.is_empty()
-        || t.len() > MAX_POLICY_MATCHER_BYTES
-        || t.chars().any(|c| c.is_whitespace() || c.is_control())
+    if t.chars().any(|c| c.is_whitespace() || c.is_control())
         || crate::compiler::unreadable_geodata(t)
         || crate::compiler::invalid_regexp(t)
         || has_unsafe_ext_path(t)
@@ -1603,9 +1507,7 @@ fn check_site_selector(t: &str) -> Result<(), ExportRefusalReason> {
 }
 
 fn check_ip_selector(t: &str) -> Result<(), ExportRefusalReason> {
-    if t.is_empty()
-        || t.len() > MAX_POLICY_MATCHER_BYTES
-        || t.chars().any(|c| c.is_whitespace() || c.is_control())
+    if t.chars().any(|c| c.is_whitespace() || c.is_control())
         || crate::compiler::unreadable_geodata(t)
         || has_unsafe_ext_path(t)
         || !crate::compiler::valid_ip_target(t)
@@ -1629,12 +1531,7 @@ fn check_profile_limits_and_selectors(
         .chain(&profile.direct_sites)
         .chain(&profile.proxy_sites)
     {
-        if s.is_empty() || s.len() > MAX_POLICY_MATCHER_BYTES {
-            return Err(ExportRefusalReason::UnsupportedSelector);
-        }
-        if text_has_sensitive_url(s, restricted) {
-            return Err(ExportRefusalReason::SensitiveUrl);
-        }
+        review_value(s, restricted)?;
         check_site_selector(s)?;
     }
     for ip in profile
@@ -1643,22 +1540,12 @@ fn check_profile_limits_and_selectors(
         .chain(&profile.direct_ip)
         .chain(&profile.proxy_ip)
     {
-        if ip.is_empty() || ip.len() > MAX_POLICY_MATCHER_BYTES {
-            return Err(ExportRefusalReason::UnsupportedSelector);
-        }
-        if text_has_sensitive_url(ip, restricted) {
-            return Err(ExportRefusalReason::SensitiveUrl);
-        }
+        review_value(ip, restricted)?;
         check_ip_selector(ip)?;
     }
     let check_dns_list = |domains: &[String]| -> Result<(), ExportRefusalReason> {
         for d in domains {
-            if d.is_empty() || d.len() > MAX_POLICY_MATCHER_BYTES {
-                return Err(ExportRefusalReason::UnsupportedSelector);
-            }
-            if text_has_sensitive_url(d, restricted) {
-                return Err(ExportRefusalReason::SensitiveUrl);
-            }
+            review_value(d, restricted)?;
             if !dns_site(d) {
                 return Err(ExportRefusalReason::UnsupportedSelector);
             }
@@ -1696,12 +1583,7 @@ fn check_profile_limits_and_selectors(
                 return Err(ExportRefusalReason::SizeLimitExceeded);
             }
             for s in system {
-                if s.is_empty() || s.len() > MAX_POLICY_MATCHER_BYTES {
-                    return Err(ExportRefusalReason::UnsupportedSelector);
-                }
-                if text_has_sensitive_url(s, restricted) {
-                    return Err(ExportRefusalReason::SensitiveUrl);
-                }
+                review_value(s, restricted)?;
             }
         }
     }
@@ -1748,7 +1630,7 @@ fn validate_and_normalize_policy(
     for rule in &policy.rules {
         match rule {
             PolicyRule::Builtin { action } => {
-                if std::mem::replace(&mut seen_builtins[action_slot(*action)], true) {
+                if std::mem::replace(&mut seen_builtins[builtin_slot(*action)], true) {
                     return Err(PolicyError::InvalidField("builtin"));
                 }
                 normalized_rules.push(rule.clone());
@@ -1796,14 +1678,14 @@ fn validate_and_normalize_policy(
                     deferred = Some(ExportRefusalReason::SensitiveUrl);
                     continue;
                 }
-                match normalize_export_custom_matchers(domains, ips) {
+                match normalize_custom_matchers(domains, ips) {
                     Ok((domains, ips)) => normalized_rules.push(PolicyRule::Custom {
                         id: id.clone(),
                         domains,
                         ips,
                         target: target.clone(),
                     }),
-                    Err(reason) => deferred = Some(reason),
+                    Err(_) => deferred = Some(ExportRefusalReason::UnsupportedSelector),
                 }
             }
             PolicyRule::Managed { source_id, target } => {
@@ -1840,31 +1722,6 @@ fn validate_and_normalize_policy(
         version: policy.version,
         rules: normalized_rules,
     }))
-}
-
-fn normalize_export_custom_matchers(
-    domains: &[String],
-    ips: &[String],
-) -> Result<(Vec<String>, Vec<String>), ExportRefusalReason> {
-    let (mut norm_d, mut seen_d) = (Vec::with_capacity(domains.len()), BTreeSet::new());
-    for d in domains {
-        let n =
-            normalize_domain_matcher(d).map_err(|_| ExportRefusalReason::UnsupportedSelector)?;
-        if seen_d.insert(n.clone()) {
-            norm_d.push(n);
-        }
-    }
-    let (mut norm_i, mut seen_i) = (Vec::with_capacity(ips.len()), BTreeSet::new());
-    for ip in ips {
-        let n = normalize_ip_matcher(ip).map_err(|_| ExportRefusalReason::UnsupportedSelector)?;
-        if seen_d.contains(&n) {
-            return Err(ExportRefusalReason::UnsupportedSelector);
-        }
-        if seen_i.insert(n.clone()) {
-            norm_i.push(n);
-        }
-    }
-    Ok((norm_d, norm_i))
 }
 
 fn count_downgrades(rules: &[PolicyRule], loss: &mut ExportLossSummary) {
@@ -1936,14 +1793,6 @@ fn action_to_managed_destination(action: RouteAction) -> ManagedDestination {
     }
 }
 
-fn action_slot(action: RouteAction) -> usize {
-    match action {
-        RouteAction::Block => 0,
-        RouteAction::Direct => 1,
-        RouteAction::Proxy => 2,
-    }
-}
-
 fn has_system_dns_overlap(protected: &[&[String]], system_names: &[DnsName]) -> bool {
     let ends_label = |h: &str, s: &str| h.strip_suffix(s).is_some_and(|head| head.ends_with('.'));
     let overlaps = |matcher: &str| {
@@ -2001,34 +1850,16 @@ fn ip_negation_sets(ips: &[String]) -> (BTreeSet<String>, BTreeSet<String>) {
     (neg_custom, neg_geoip)
 }
 
+/// [bare] as a network, spelled one way; a text that is none stays as it is.
 fn canonical_cidr_key(bare: &str) -> String {
-    let (addr_str, prefix_opt) = bare
-        .split_once('/')
-        .map_or((bare, None), |(a, p)| (a, Some(p)));
-    let Ok(parsed) = addr_str.parse::<IpAddr>() else {
+    let Ok(key) = normalize_ip_matcher(bare) else {
         return bare.to_owned();
     };
-    match (parsed, prefix_opt) {
-        (IpAddr::V4(v4), None) => format!("{v4}/32"),
-        (IpAddr::V4(v4), Some(p)) => p.parse::<u8>().ok().filter(|&bits| bits <= 32).map_or_else(
-            || bare.to_owned(),
-            |bits| {
-                let mask = if bits == 0 { 0 } else { !0u32 << (32 - bits) };
-                format!("{}/{bits}", Ipv4Addr::from(u32::from(v4) & mask))
-            },
-        ),
-        (IpAddr::V6(v6), None) => format!("{v6}/128"),
-        (IpAddr::V6(v6), Some(p)) => p
-            .parse::<u8>()
-            .ok()
-            .filter(|&bits| bits <= 128)
-            .map_or_else(
-                || bare.to_owned(),
-                |bits| {
-                    let mask = if bits == 0 { 0 } else { !0u128 << (128 - bits) };
-                    format!("{}/{bits}", Ipv6Addr::from(u128::from(v6) & mask))
-                },
-            ),
+    if key.contains('/') {
+        key
+    } else {
+        let bits = if key.contains(':') { 128 } else { 32 };
+        format!("{key}/{bits}")
     }
 }
 
@@ -2068,7 +1899,7 @@ fn collapse_and_prove_order(
     let mut seen = [false; 3];
     let mut collapsed = Vec::with_capacity(runs.len());
     for (mut run, _, _) in runs {
-        if std::mem::replace(&mut seen[action_slot(run.action)], true) {
+        if std::mem::replace(&mut seen[builtin_slot(run.action)], true) {
             return Err(ExportRefusalReason::UnsafeRuleOrdering);
         }
         run.domains = deduplicate(&run.domains);
@@ -2098,78 +1929,14 @@ fn derive_projected_route_order(runs: &[ProjectedSegment], preferred: RouteOrder
     }
 }
 
-/// Independently verifies that the decoded legacy static rules preserve the exact uncollapsed
-/// projected segment sequence and Xray's per-rule negated IP/GeoIP semantics.
-fn decoded_rules_match_uncollapsed_segments(
-    decoded_rules: &[RouteRule],
-    uncollapsed_segments: &[ProjectedSegment],
-) -> bool {
-    let non_empty: Vec<&ProjectedSegment> = uncollapsed_segments
-        .iter()
-        .filter(|seg| !seg.domains.is_empty() || !seg.ips.is_empty())
-        .collect();
-    let mut groups: Vec<&[&ProjectedSegment]> = Vec::new();
-    let mut start = 0usize;
-    while start < non_empty.len() {
-        let action = non_empty[start].action;
-        let mut end = start + 1;
-        while end < non_empty.len() && non_empty[end].action == action {
-            end += 1;
-        }
-        groups.push(&non_empty[start..end]);
-        start = end;
-    }
-    if decoded_rules.len() != groups.len() {
-        return false;
-    }
-    let mut seen_actions = [false; 3];
-    for (decoded, group) in decoded_rules.iter().zip(groups) {
-        let action = group[0].action;
-        if decoded.action != action
-            || std::mem::replace(&mut seen_actions[action_slot(action)], true)
-        {
-            return false;
-        }
-        let expected_domains = deduplicate(
-            &group
-                .iter()
-                .flat_map(|seg| seg.domains.iter().cloned())
-                .collect::<Vec<_>>(),
-        );
-        let expected_ips = deduplicate(
-            &group
-                .iter()
-                .flat_map(|seg| seg.ips.iter().cloned())
-                .collect::<Vec<_>>(),
-        );
-        if decoded.domains != expected_domains || decoded.ips != expected_ips {
-            return false;
-        }
-        let (decoded_neg_custom, decoded_neg_geoip) = ip_negation_sets(&decoded.ips);
-        for seg in group {
-            let (seg_neg_custom, seg_neg_geoip) = ip_negation_sets(&seg.ips);
-            if (!seg_neg_custom.is_empty() && seg_neg_custom != decoded_neg_custom)
-                || (!seg_neg_geoip.is_empty() && seg_neg_geoip != decoded_neg_geoip)
-            {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 fn verify_legacy_round_trip(
     wire_content: &str,
     portable: &PortableHappProfile,
-    uncollapsed_segments: &[ProjectedSegment],
+    proven_runs: Vec<ProjectedSegment>,
     retained_non_dns: &[ManagedSource],
     ready_lists: &BTreeMap<String, Vec<String>>,
     expected_base: &RouteModel,
 ) -> Result<(), ExportRefusalReason> {
-    // Re-prove equivalence from the uncollapsed projected segments rather than trusting post-
-    // collapse buckets, ensuring negated IP/GeoIP semantics and ordering are verified end-to-end.
-    let proven_runs = collapse_and_prove_order(uncollapsed_segments)
-        .map_err(|_| ExportRefusalReason::RoundTripMismatch)?;
     let expected_static_rules: Vec<RouteRule> = proven_runs
         .into_iter()
         .map(|r| RouteRule {
@@ -2229,19 +1996,7 @@ fn verify_legacy_round_trip(
     )
     .try_fold(0usize, usize::checked_add)
     .ok_or(ExportRefusalReason::SizeLimitExceeded)?;
-    let mut eff_targets = expected_populated_rules
-        .iter()
-        .try_fold(0usize, |acc, r| {
-            acc.checked_add(r.domains.len())?.checked_add(r.ips.len())
-        })
-        .ok_or(ExportRefusalReason::SizeLimitExceeded)?;
-    if let Some(dns) = &expected_populated_dns_policy {
-        eff_targets += dns_policy_target_count(dns);
-    }
-    if raw_targets > MAX_ROUTING_TARGETS
-        || eff_targets > MAX_ROUTING_TARGETS
-        || expected_populated_rules.len() > MAX_POLICY_RULES
-    {
+    if raw_targets > MAX_ROUTING_TARGETS {
         return Err(ExportRefusalReason::SizeLimitExceeded);
     }
 
@@ -2288,11 +2043,7 @@ fn verify_legacy_round_trip(
     } else {
         merge_managed_routing(&decoded_profile, &BTreeMap::new()).map_err(map_err)?
     };
-    if !encoded_json_len(&decoded_fresh).is_ok_and(|len| len <= MAX_ROUTE_MODEL_BYTES) {
-        return Err(ExportRefusalReason::SizeLimitExceeded);
-    }
-    if !decoded_rules_match_uncollapsed_segments(&decoded_fresh.rules, uncollapsed_segments)
-        || decoded_fresh.rules != expected_static_rules
+    if decoded_fresh.rules != expected_static_rules
         || decoded_fresh.fallback_action != expected_base.fallback_action
         || decoded_fresh.domain_strategy != expected_base.domain_strategy
         || decoded_fresh.fake_dns != expected_base.fake_dns
@@ -2308,9 +2059,6 @@ fn verify_legacy_round_trip(
     if !retained_ready.is_empty() {
         let decoded_populated =
             merge_managed_routing(&decoded_profile, &retained_ready).map_err(map_err)?;
-        if !encoded_json_len(&decoded_populated).is_ok_and(|len| len <= MAX_ROUTE_MODEL_BYTES) {
-            return Err(ExportRefusalReason::SizeLimitExceeded);
-        }
         if decoded_populated.rules != expected_populated_rules
             || decoded_populated.dns_policy != expected_populated_dns_policy
         {

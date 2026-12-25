@@ -11781,7 +11781,7 @@ mod policy_group_manifest_tests {
     }
 }
 
-mod endpoint_ownership_readiness_tests {
+pub(crate) mod endpoint_ownership_readiness_tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use serde_json::{Value, json};
@@ -11802,7 +11802,7 @@ mod endpoint_ownership_readiness_tests {
     };
     use crate::test_support::{evaluate_prepare_config, prepare_config_with_manifest};
 
-    fn vless(tag: &str, host: &str, uuid: &str) -> Value {
+    pub(crate) fn vless(tag: &str, host: &str, uuid: &str) -> Value {
         json!({
             "tag": tag,
             "protocol": "vless",

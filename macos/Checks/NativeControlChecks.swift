@@ -1228,7 +1228,7 @@ struct NativeControlChecks {
       throw Failure(message: "deleteNode did not preserve Apple error codes")
     }
     // Mutating the catalog while a refresh candidate awaits publication must discard the stale candidate
-    // via Rust `refreshPlan(outcome: "staleRevision")` even without calling `cancelRefreshes()`.
+    // even without calling `cancelRefreshes()`.
     store.publishRefresh = { [weak store] candidate in
       guard let store else { throw SubscriptionError.invalidState }
       _ = try store.renameNode(id: usableID, name: "Newer Name")

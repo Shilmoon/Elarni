@@ -2447,7 +2447,7 @@ fn catalog_mutation_fixture() {
         "catalogMutation",
         "catalog_mutation_fixture",
     );
-    assert!(fixture["cases"].as_array().unwrap().len() >= 52);
+    assert!(fixture["cases"].as_array().unwrap().len() >= 46);
 }
 
 #[test]
@@ -2475,7 +2475,7 @@ fn catalog_mutation_rejects_malformed_and_positional_payloads() {
         // Non-object top-level payload & missing/non-string/unknown op
         json!(null),
         json!([]),
-        json!(["refreshPlan", "cancelled", 1, 1]),
+        json!(["refreshPlan", "feed", 1, 1]),
         json!("refreshPlan"),
         json!(42),
         json!({}),
@@ -2484,17 +2484,6 @@ fn catalog_mutation_rejects_malformed_and_positional_payloads() {
         json!({"op": ["refreshPlan"]}),
         json!({"op": {"refreshPlan": null}}),
         json!({"op": "unknownOp"}),
-        // refreshPlan: non-string outcome, missing required fields, unknown fields, positional feed/nested arrays
-        json!({"op": "refreshPlan", "outcome": 0, "expectedRevision": 1, "currentRevision": 1}),
-        json!({"op": "refreshPlan", "outcome": {"cancelled": null}, "expectedRevision": 1, "currentRevision": 1}),
-        json!({"op": "refreshPlan", "outcome": "unknown", "expectedRevision": 1, "currentRevision": 1}),
-        json!({"op": "refreshPlan", "outcome": "cancelled", "expectedRevision": 1}),
-        json!({"op": "refreshPlan", "outcome": "cancelled", "currentRevision": 1}),
-        json!({"op": "refreshPlan", "outcome": "cancelled", "expectedRevision": 1, "currentRevision": 1, "extra": true}),
-        json!({"op": "refreshPlan", "outcome": "feed", "expectedRevision": 1, "currentRevision": 1}),
-        json!({"op": "refreshPlan", "outcome": "feed", "expectedRevision": 1, "currentRevision": 1, "feed": null}),
-        json!({"op": "refreshPlan", "outcome": "feed", "expectedRevision": 1, "currentRevision": 1, "feed": []}),
-        json!({"op": "refreshPlan", "outcome": "cancelled", "expectedRevision": 1, "currentRevision": 1, "feed": "bad"}),
         // deleteNodes: positional arrays, missing required fields, unknown fields, duplicate subs/nodes
         json!({"op": "deleteNodes", "subscriptions": [["s1", false, ["n1"], []]], "targetIds": ["n1"], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
         json!({"op": "deleteNodes", "subscriptions": [], "targetIds": ["n1"], "perAppTargets": [], "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
@@ -2518,6 +2507,31 @@ fn catalog_mutation_rejects_malformed_and_positional_payloads() {
         json!({"op": "reconcileCatalog", "subscriptions": [], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
         json!({"op": "reconcileCatalog", "subscriptions": [], "assignments": {}, "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}, "extra": 1}),
     ];
+
+    // refreshPlan: non-string or unknown outcome, missing required fields, unknown fields, malformed feed
+    let bad_refresh = |change: fn(&mut Value)| {
+        let mut request = feed_request(valid_feed.clone());
+        change(&mut request);
+        request
+    };
+    let without = |key: &str| {
+        let mut request = feed_request(valid_feed.clone());
+        request.as_object_mut().unwrap().remove(key).unwrap();
+        request
+    };
+    bad_payloads.extend([
+        bad_refresh(|request| request["outcome"] = json!(0)),
+        bad_refresh(|request| request["outcome"] = json!({"feed": null})),
+        bad_refresh(|request| request["outcome"] = json!("unknown")),
+        without("outcome"),
+        without("currentRevision"),
+        without("expectedRevision"),
+        bad_refresh(|request| request["extra"] = json!(true)),
+        without("feed"),
+        bad_refresh(|request| request["feed"] = json!(null)),
+        bad_refresh(|request| request["feed"] = json!([])),
+        bad_refresh(|request| request["feed"] = json!("bad")),
+    ]);
 
     // Nested feed mutations: positional arrays, non-string action, unknown keys, missing required fields, bad refs
     let bad_feed = |change: fn(&mut Value)| {

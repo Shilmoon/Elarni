@@ -33,8 +33,8 @@ use crate::policy_budget::{
     BudgetDimension, check_failover_config_budget, checked_add_serialized_json_bytes,
 };
 use crate::policy_manifest::{
-    EXACT_SELECTOR_PREFIX, POLICY_MARKER_KEY, PolicyManifestDraft, PolicyManifestError, fold_key,
-    has_duplicate_folded_keys, has_policy_prefix_fold, is_valid_managed_balancer_object,
+    EXACT_SELECTOR_PREFIX, POLICY_MARKER_KEY, PolicyManifestDraft, PolicyManifestError,
+    has_policy_prefix_fold, is_valid_managed_balancer_object,
 };
 use crate::profile::{
     DnsHostViewIndex, FAILOVER_HOSTS_KEY, FAILOVER_SERVERS, OwnRules, POLICY_HOSTS_KEY,
@@ -210,9 +210,7 @@ where
 /// (the checks of `Combined::with` that depend on the server alone).
 pub(crate) fn can_stand_in(server: &Value, policy_group_import_version: u32) -> bool {
     let mut chosen = server_profile(server);
-    if crate::compiler::reject_ambiguous_keys(&chosen).is_err()
-        || apply_group_selections_with_version(&mut chosen, policy_group_import_version).is_err()
-    {
+    if apply_group_selections_with_version(&mut chosen, policy_group_import_version).is_err() {
         return false;
     }
     if standing_outbound(&mut chosen).is_none() {
@@ -276,9 +274,6 @@ impl Combined {
         }
         let profile = server_profile(&candidate.server);
         let mut chosen = profile.clone();
-        if crate::compiler::reject_ambiguous_keys(&chosen).is_err() {
-            return Err("invalid");
-        }
         let Ok(imported_plan) =
             apply_group_selections_with_version(&mut chosen, own.policy_group_import_version)
         else {
@@ -349,8 +344,7 @@ impl Combined {
             return Err("geofiles");
         }
         if own.policy_draft.is_some()
-            && (has_duplicate_folded_keys(&its.config)
-                || crate::compiler::reject_ambiguous_keys(&its.config).is_err())
+            && crate::compiler::reject_ambiguous_keys(&its.config).is_err()
         {
             return Err("invalid");
         }
@@ -401,19 +395,11 @@ impl Combined {
             // Xray's router (`app/router/router.go:241`) rejects duplicate non-empty ruleTags;
             // reject offending backup candidates here so a required rule set can never fail to
             // install at core startup.
-            let mut rule_tag_keys = 0usize;
-            for (key, val) in rule.iter() {
-                if fold_key(key) == "ruletag" {
-                    rule_tag_keys += 1;
-                    if rule_tag_keys > 1 {
-                        return Err("invalid");
-                    }
-                    if let Some(rule_tag) = val.as_str().filter(|tag| !tag.is_empty())
-                        && !seen_rule_tags.insert(rule_tag.to_owned())
-                    {
-                        return Err("invalid");
-                    }
-                }
+            if let Some(rule_tag) = rule.get("ruleTag").and_then(Value::as_str)
+                && !rule_tag.is_empty()
+                && !seen_rule_tags.insert(rule_tag.to_owned())
+            {
+                return Err("invalid");
             }
             // Only admit declared managed policy group balancers; untrusted provider balancers
             // stay refused (`chooses_among_servers`), and undeclared balancers are rejected.
@@ -525,25 +511,20 @@ impl Combined {
             ..
         } = placed;
 
-        if !policy_hosts.is_empty() {
-            let root = next.config.as_object_mut().ok_or("invalid")?;
-            let entry = root
-                .entry(POLICY_HOSTS_KEY)
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .ok_or("invalid")?;
-            for (k, v) in policy_hosts {
-                entry.entry(k).or_insert(v);
+        for (key, held) in [
+            (POLICY_HOSTS_KEY, policy_hosts),
+            (POLICY_STRATEGIES_KEY, policy_strategies),
+        ] {
+            if held.is_empty() {
+                continue;
             }
-        }
-        if !policy_strategies.is_empty() {
             let root = next.config.as_object_mut().ok_or("invalid")?;
             let entry = root
-                .entry(POLICY_STRATEGIES_KEY)
+                .entry(key)
                 .or_insert_with(|| json!({}))
                 .as_object_mut()
                 .ok_or("invalid")?;
-            for (k, v) in policy_strategies {
+            for (k, v) in held {
                 entry.entry(k).or_insert(v);
             }
         }
@@ -705,9 +686,7 @@ impl Combined {
         // Validate strict folded-key uniqueness and the staged policy manifest BEFORE admitting
         // this optional candidate so no optional backup can ever abort primary finalization.
         if let Some(draft) = own.policy_draft {
-            if has_duplicate_folded_keys(&next.config)
-                || crate::compiler::reject_ambiguous_keys(&next.config).is_err()
-            {
+            if crate::compiler::reject_ambiguous_keys(&next.config).is_err() {
                 return Err("invalid");
             }
             let staged_bytes = serde_json::to_vec(&next.config).map_err(|_| "invalid")?;
@@ -807,7 +786,7 @@ fn validate_candidate_policy_compatibility(
     if same_routes {
         let collect_fixed_rules = |config: &Value,
                                    registry: &OutboundRegistry|
-         -> Result<BTreeMap<String, String>, &'static str> {
+         -> Result<BTreeMap<String, _>, &'static str> {
             let rules = config
                 .pointer("/routing/rules")
                 .and_then(Value::as_array)
@@ -824,9 +803,9 @@ fn validate_candidate_policy_compatibility(
                 else {
                     continue;
                 };
-                if registry
+                if let Some(entry) = registry
                     .entry(out_tag)
-                    .is_some_and(|e| e.domain == OwnershipDomain::PolicyFixed)
+                    .filter(|entry| entry.domain == OwnershipDomain::PolicyFixed)
                 {
                     let rule_tag = obj
                         .get("ruleTag")
@@ -834,7 +813,7 @@ fn validate_candidate_policy_compatibility(
                         .filter(|t| !t.is_empty())
                         .ok_or("policy")?;
                     if fixed
-                        .insert(rule_tag.to_owned(), out_tag.to_owned())
+                        .insert(rule_tag.to_owned(), entry.effective.clone())
                         .is_some()
                     {
                         return Err("invalid");
@@ -845,25 +824,8 @@ fn validate_candidate_policy_compatibility(
         };
         let primary_fixed = collect_fixed_rules(primary_config, primary_registry)?;
         let its_fixed = collect_fixed_rules(&its.config, &its.registry)?;
-        if primary_fixed.len() != its_fixed.len() {
+        if primary_fixed != its_fixed {
             return Err("policy");
-        }
-        for (rule_tag, primary_tag) in &primary_fixed {
-            let Some(its_tag) = its_fixed.get(rule_tag) else {
-                return Err("policy");
-            };
-            let Some(p_entry) = primary_registry.entry(primary_tag) else {
-                return Err("policy");
-            };
-            let Some(i_entry) = its.registry.entry(its_tag) else {
-                return Err("policy");
-            };
-            if p_entry.domain != OwnershipDomain::PolicyFixed
-                || i_entry.domain != OwnershipDomain::PolicyFixed
-                || p_entry.effective != i_entry.effective
-            {
-                return Err("policy");
-            }
         }
     }
 

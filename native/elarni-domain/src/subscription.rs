@@ -2389,11 +2389,6 @@ closed_text!(RefreshOutcome, SelectionAction);
 #[serde(remote = "Self", rename_all = "camelCase")]
 enum RefreshOutcome {
     Feed,
-    ApprovalRequired,
-    Cancelled,
-    StaleRevision,
-    AllRefused,
-    EmptyFeed,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -2486,10 +2481,11 @@ struct RefreshFeedInput {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RefreshPlanRequest {
+    #[allow(dead_code)]
     outcome: RefreshOutcome,
     expected_revision: u64,
     current_revision: u64,
-    feed: Option<RefreshFeedInput>,
+    feed: RefreshFeedInput,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -2581,7 +2577,7 @@ struct ReconcileCatalogRequest {
     automation: MutationAutomation,
 }
 
-/// Pure catalog mutation planner around `subscriptionMerge`: refresh planning & outcome guards,
+/// Pure catalog mutation planner around `subscriptionMerge`: refresh planning,
 /// all-or-none hide/delete, unhide, and catalog reconciliation.
 pub fn catalog_mutation(payload: Value) -> Result<Value, SubscriptionError> {
     let mut map = match payload {
@@ -2637,57 +2633,15 @@ fn summarized_skipped(skipped: &StrictSkipped) -> (Option<u64>, Option<String>) 
 }
 
 fn refresh_plan(request: RefreshPlanRequest) -> Result<Value, SubscriptionError> {
-    if let Some(feed) = request.feed.as_ref() {
-        validate_refresh_feed_semantics(feed)?;
-    } else if request.outcome == RefreshOutcome::Feed {
-        return Err(SubscriptionError::Invalid("feed"));
-    }
-
-    if request.outcome == RefreshOutcome::Cancelled {
-        return Ok(json!({
-            "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
-            "action": "discardCancelled",
-            "apply": false,
-        }));
-    }
-    if request.outcome == RefreshOutcome::StaleRevision
-        || request.expected_revision != request.current_revision
-    {
+    let feed = request.feed;
+    validate_refresh_feed_semantics(&feed)?;
+    if request.expected_revision != request.current_revision {
         return Ok(json!({
             "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
             "action": "discardStale",
             "apply": false,
         }));
     }
-    match request.outcome {
-        RefreshOutcome::ApprovalRequired => {
-            return Ok(json!({
-                "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
-                "action": "awaitApproval",
-                "apply": false,
-            }));
-        }
-        RefreshOutcome::AllRefused => {
-            return Ok(json!({
-                "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
-                "action": "rejectAllRefused",
-                "apply": false,
-                "error": "unsupported_profile",
-            }));
-        }
-        RefreshOutcome::EmptyFeed => {
-            return Ok(json!({
-                "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
-                "action": "rejectEmpty",
-                "apply": false,
-                "error": "unsupported_profile",
-            }));
-        }
-        RefreshOutcome::Feed => {}
-        RefreshOutcome::Cancelled | RefreshOutcome::StaleRevision => unreachable!(),
-    }
-
-    let feed = request.feed.expect("validated above for Feed");
     if feed.merged_nodes.is_empty() && feed.notices.is_empty() {
         let action = if feed.imported_count > 0 {
             "rejectAllRefused"
