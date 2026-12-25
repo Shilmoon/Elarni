@@ -142,8 +142,6 @@ Future<void> _save(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
-RoutingDraftState draft(Map<String, Object?> profile) => (profile: profile, policy: null);
-
 void main() {
   test('formatRoutingDraftChanges formats all Rust change kinds and disambiguates site vs IP rules', () {
     String nameOf(String rule, {bool network = false}) =>
@@ -895,43 +893,6 @@ void main() {
     expect(editor.saved, isNull);
   });
 
-  test('routingDraft client replays golden setting changes and independent undo', () async {
-    final client = RoutingExplainClient(
-      StandaloneFakeRoutingExplain(),
-    );
-    final before = {
-      'Name': 'A',
-      'RemoteDNSIP': '1.1.1.1',
-      'RemoteDNSType': 'DoU',
-      'DnsHosts': {'a.example': '192.0.2.1'},
-    };
-    final after = {
-      'Name': 'B',
-      'RemoteDNSIP': '9.9.9.9',
-      'RemoteDNSType': 'DoH',
-      'DnsHosts': {'a.example': '192.0.2.1'},
-    };
-    final described = await client.routingDraftDescribe(before: draft(before), after: draft(after));
-    final changes = formatRoutingDraftChanges(described.changes);
-    expect(changes.map((change) => '$change'), [
-      '~ Profile name changed',
-      '~ Remote DNS changed',
-    ]);
-    expect(
-      (await client.routingDraftDescribe(before: draft(before), after: draft(before))).changes,
-      isEmpty,
-    );
-    // Each undoes alone, every key its name covers.
-    expect(
-      (await client.routingDraftUndo(before: draft(before), after: draft(after), changeId: changes[0].id)).profile,
-      {...after, 'Name': 'A'},
-    );
-    expect(
-      (await client.routingDraftUndo(before: draft(before), after: draft(after), changeId: changes[1].id)).profile,
-      {...after, 'RemoteDNSIP': '1.1.1.1', 'RemoteDNSType': 'DoU'},
-    );
-  });
-
   testWidgets('a network rule stays a network rule when moved or removed', (
     tester,
   ) async {
@@ -1045,40 +1006,6 @@ void main() {
     expect(
       find.text('Used when the first fails or takes over 2 s'),
       findsNothing,
-    );
-  });
-
-  test('routingDraft client handles multi-group rules, IP moves, and group order changes', () async {
-    final client = RoutingExplainClient(
-      StandaloneFakeRoutingExplain(),
-    );
-    final before = {
-      'BlockSites': ['geosite:ads'],
-      'ProxySites': ['geosite:whitelist'],
-    };
-    final after = {
-      'BlockSites': ['geosite:ads', 'geosite:whitelist'],
-      'ProxySites': ['geosite:whitelist'],
-    };
-    String nameOf(String rule, {bool network = false}) =>
-        rule == 'geosite:whitelist' ? 'whitelist · sites' : rule;
-    final changes = formatRoutingDraftChanges(
-      (await client.routingDraftDescribe(before: draft(before), after: draft(after))).changes,
-      nameOf,
-    );
-    expect(changes.map((change) => '$change'), ['+ whitelist · sites, in Block']);
-    expect(
-      (await client.routingDraftUndo(before: draft(before), after: draft(after), changeId: changes.single.id)).profile,
-      before,
-    );
-    final back = formatRoutingDraftChanges(
-      (await client.routingDraftDescribe(before: draft(after), after: draft(before))).changes,
-      nameOf,
-    );
-    expect(back.map((change) => '$change'), ['− whitelist · sites, from Block']);
-    expect(
-      (await client.routingDraftUndo(before: draft(after), after: draft(before), changeId: back.single.id)).profile,
-      after,
     );
   });
 
@@ -1978,9 +1905,21 @@ void main() {
       strategy: 'fallback',
       members: [],
     );
+    const blockedSelectGroup = PolicyGroup(
+      id: 'g-blocked-nonempty',
+      name: 'Blocked Manual Group',
+      strategy: 'select',
+      members: [
+        PolicyGroupMember(
+          id: 'm2',
+          server: ServerRef(subscriptionId: 'sub-1', nodeId: 'n1'),
+        ),
+      ],
+      blockedReason: 'missing',
+    );
 
     testWidgets(
-      'destination picker lists Block, Direct, Default proxy first, then Server and Server group, rejecting empty groups and unavailable targets',
+      'destination picker lists Block, Direct, Default proxy first, then Server and Server group, rejecting repair-blocked and empty groups and unavailable targets',
       (tester) async {
         PolicyTarget? picked;
         await tester.pumpWidget(
@@ -1992,7 +1931,11 @@ void main() {
                     picked = await showPolicyDestinationPicker(
                       context,
                       servers: sampleServers,
-                      groups: const [healthyGroup, emptyGroup],
+                      groups: const [
+                        blockedSelectGroup,
+                        emptyGroup,
+                        healthyGroup,
+                      ],
                     );
                   },
                   child: const Text('Dest'),
@@ -2015,13 +1958,33 @@ void main() {
         expect(yServer, lessThan(yGroup));
         expect(find.text('Unavailable'), findsNothing);
 
-        // Selecting Server group offers healthy groups only; empty groups are disabled.
+        // Selecting Server group offers healthy groups only; repair-blocked and empty groups are disabled.
         await tester.tap(find.byKey(const Key('policy-dest:group')));
         await tester.pumpAndSettle();
-        final emptyTile = tester.widget<ListTile>(
-          find.byKey(const ValueKey('policy-group-choice:g-empty')),
+        for (final blockedId in const ['g-blocked-nonempty', 'g-empty']) {
+          final tileFinder = find.byKey(
+            ValueKey('policy-group-choice:$blockedId'),
+          );
+          final tile = tester.widget<ListTile>(tileFinder);
+          expect(tile.enabled, isFalse, reason: blockedId);
+          expect(tile.onTap, isNull, reason: blockedId);
+          await tester.tap(tileFinder);
+          await tester.pumpAndSettle();
+          expect(picked, isNull, reason: blockedId);
+          expect(
+            find.byKey(const Key('policy-group-picker-dialog')),
+            findsOneWidget,
+            reason: blockedId,
+          );
+        }
+        expect(
+          tester
+              .widget<ListTile>(
+                find.byKey(const ValueKey('policy-group-choice:g-media')),
+              )
+              .enabled,
+          isTrue,
         );
-        expect(emptyTile.enabled, isFalse);
         await tester.tap(find.byKey(const ValueKey('policy-group-choice:g-media')));
         await tester.pumpAndSettle();
         expect(picked, const PolicyTarget(kind: 'group', groupId: 'g-media'));
@@ -2437,98 +2400,6 @@ void main() {
         expect(find.text('Группы серверов'), findsWidgets);
         expect(find.textContaining('Ручной выбор'), findsOneWidget);
         expect(tester.takeException(), isNull);
-      },
-    );
-
-    testWidgets(
-      'destination picker disables non-empty repair-blocked select groups and empty groups',
-      (tester) async {
-        const blockedSelectGroup = PolicyGroup(
-          id: 'g-blocked-nonempty',
-          name: 'Blocked Manual Group',
-          strategy: 'select',
-          members: [
-            PolicyGroupMember(
-              id: 'm2',
-              server: ServerRef(subscriptionId: 'sub-1', nodeId: 'n1'),
-            ),
-          ],
-          blockedReason: 'missing',
-        );
-        const emptyBlockedGroup = PolicyGroup(
-          id: 'g-empty',
-          name: 'Empty Fallback Group',
-          strategy: 'fallback',
-          members: [],
-          blockedReason: 'missing',
-        );
-        expect(blockedSelectGroup.isRepairBlocked, isTrue);
-        expect(emptyBlockedGroup.isRepairBlocked, isTrue);
-
-        PolicyTarget? picked;
-        await tester.pumpWidget(
-          MaterialApp(
-            locale: const Locale('en'),
-            localizationsDelegates: AppLocalizations.localizationsDelegates,
-            supportedLocales: AppLocalizations.supportedLocales,
-            localeListResolutionCallback: resolveAppLocale,
-            home: Scaffold(
-              body: Builder(
-                builder: (context) => ElevatedButton(
-                  onPressed: () async {
-                    picked = await showPolicyDestinationPicker(
-                      context,
-                      current: PolicyTarget.proxy,
-                      servers: sampleServers,
-                      groups: const [
-                        blockedSelectGroup,
-                        emptyBlockedGroup,
-                        healthyGroup,
-                      ],
-                    );
-                  },
-                  child: const Text('Pick Destination'),
-                ),
-              ),
-            ),
-          ),
-        );
-
-        await tester.tap(find.text('Pick Destination'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('policy-dest:group')));
-        await tester.pumpAndSettle();
-
-        // Both the non-empty repair-blocked select group and the empty group
-        // must be disabled and non-selectable.
-        for (final blockedId in const ['g-blocked-nonempty', 'g-empty']) {
-          final tileFinder = find.byKey(
-            ValueKey('policy-group-choice:$blockedId'),
-          );
-          expect(tileFinder, findsOneWidget);
-          final tile = tester.widget<ListTile>(tileFinder);
-          expect(tile.enabled, isFalse);
-          expect(tile.onTap, isNull);
-          await tester.tap(tileFinder);
-          await tester.pumpAndSettle();
-          expect(picked, isNull);
-          expect(
-            find.byKey(const Key('policy-group-picker-dialog')),
-            findsOneWidget,
-          );
-        }
-
-        // Healthy group remains enabled and selectable.
-        final healthyTile = find.byKey(
-          const ValueKey('policy-group-choice:g-media'),
-        );
-        expect(tester.widget<ListTile>(healthyTile).enabled, isTrue);
-        await tester.tap(healthyTile);
-        await tester.pumpAndSettle();
-        expect(
-          picked,
-          const PolicyTarget(kind: 'group', groupId: 'g-media'),
-        );
       },
     );
   });

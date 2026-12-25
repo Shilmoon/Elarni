@@ -97,16 +97,11 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
     return accountInfo;
   }
 
-  final checkedRules = <List<String>>[];
-  ProcessRuleChecks ruleChecks = const ProcessRuleChecks({});
   @override
   Future<ProcessRuleChecks> checkProcessRules(
     List<String> rules, {
     List<String> apps = const [],
-  }) async {
-    checkedRules.add(rules);
-    return ruleChecks;
-  }
+  }) async => const ProcessRuleChecks({});
 
   /// What directSources answers: null when it is not known.
   List<DirectSource>? directSourceReply;
@@ -257,20 +252,15 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
     return snapshot;
   }
 
-  /// The desktop core's storage replies: by default a catalog that loaded.
-  Map<String, Object?> storageStatusValue = const {
-    'code': null,
-    'resettable': false,
-  };
-  int storageStatusCalls = 0;
   int resetStorageCalls = 0;
   Object? resetStorageError;
 
+  /// The desktop core's storage reply for a catalog that loaded.
   @override
-  Future<Map<String, Object?>> storageStatus() async {
-    storageStatusCalls++;
-    return storageStatusValue;
-  }
+  Future<Map<String, Object?>> storageStatus() async => const {
+    'code': null,
+    'resettable': false,
+  };
 
   /// The desktop core's reading of the joined Wi-Fi network: none by default.
   Future<Map<String, Object?>> Function() currentWiFiReply = () async => const {
@@ -289,7 +279,6 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   Future<Map<String, Object?>> resetStorage() async {
     resetStorageCalls++;
     if (resetStorageError case final Object error) throw error;
-    storageStatusValue = const {'code': null, 'resettable': false};
     return {'setAside': true, 'name': null, 'state': phase};
   }
 
@@ -566,22 +555,19 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   }
 
   /// The core's list: entries with a seq after the read's are returned.
-  int connectionsEpoch = 0;
   final connections = <Map<String, Object?>>[];
-  final connectionReads = <(int, int)>[];
   @override
   Future<RecentConnections> readConnections({
     int epoch = 0,
     int after = 0,
   }) async {
-    connectionReads.add((epoch, after));
-    final since = epoch == connectionsEpoch ? after : 0;
+    final since = epoch == 0 ? after : 0;
     final entries = [
       for (final entry in connections)
         if ((entry['seq']! as int) > since) entry,
     ];
     return RecentConnections.fromMap({
-      'epoch': connectionsEpoch,
+      'epoch': 0,
       'seq': connections.fold<int>(
         0,
         (seq, entry) => entry['seq']! as int > seq ? entry['seq']! as int : seq,
@@ -658,9 +644,7 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   Map<String, Object?> checkUpdateValue = const {};
   Object? checkUpdateError;
   final checkedFeeds = <({String url, String? held})>[];
-  Future<void> Function()? onCheckUpdate;
   Map<String, Object?> updateStatusValue = const {'kind': ''};
-  Object? updateStatusError;
   int updateStatusCalls = 0;
   Future<void> Function()? onUpdateStatus;
   Map<String, Object?> downloadUpdateValue = const {};
@@ -679,13 +663,11 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   String? fetchProxyValue;
   bool idleUpdateReserved = false;
   int reserveIdleUpdateCalls = 0;
-  int releaseIdleUpdateCalls = 0;
   Future<bool> Function()? onReserveIdleUpdate;
 
   @override
   Future<Map<String, Object?>> checkUpdate(String url, {String? held}) async {
     checkedFeeds.add((url: url, held: held));
-    await onCheckUpdate?.call();
     if (checkUpdateError case final Object error) throw error;
     return checkUpdateValue;
   }
@@ -694,7 +676,6 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   Future<Map<String, Object?>> updateStatus() async {
     updateStatusCalls++;
     await onUpdateStatus?.call();
-    if (updateStatusError case final Object error) throw error;
     return updateStatusValue;
   }
 
@@ -740,10 +721,7 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   }
 
   @override
-  Future<void> releaseIdleUpdate() async {
-    releaseIdleUpdateCalls++;
-    idleUpdateReserved = false;
-  }
+  Future<void> releaseIdleUpdate() async => idleUpdateReserved = false;
 
   @override
   Future<void> openTelegramProxy(String id) async {

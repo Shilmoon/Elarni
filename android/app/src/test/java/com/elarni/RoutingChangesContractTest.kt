@@ -74,8 +74,8 @@ class RoutingChangesContractTest {
     }
 
     @Test
-    fun fixtureCoversAll38CasesAcrossAllFourOperations() {
-        assertEquals(39, cases.size)
+    fun fixtureCoversAll42CasesAcrossAllFourOperations() {
+        assertEquals(42, cases.size)
         val ops = cases.map { it.getJSONObject("payload").getString("op") }.toSet()
         assertEquals(setOf("normalize", "describe", "undo", "matchPending"), ops)
     }

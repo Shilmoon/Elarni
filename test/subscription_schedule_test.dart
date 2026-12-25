@@ -6,6 +6,25 @@ import 'package:elarni/desktop_catalog.dart';
 import 'support/live_domain.dart';
 import 'support/subscription_domain.dart';
 
+CatalogMap _managedDomain(String operation, CatalogMap payload) =>
+    switch (operation) {
+      'parseManagedDomains' => {
+        'domains': ['full:${payload['text']}'],
+      },
+      'mergeManagedRouting' => {
+        'routeModel': {'lists': payload['lists']},
+      },
+      'managedRefreshSchedule' => liveDomain(operation, payload),
+      _ => throw StateError(operation),
+    };
+
+CatalogMap _source(String id) => {
+  'id': id,
+  'url': 'https://$id.example/list',
+  'destination': 'proxy',
+  'matchMode': 'exact',
+};
+
 void main() {
   test(
     'managed lists refresh independently and keep the last good download',
@@ -20,28 +39,13 @@ void main() {
             throw PlatformException(code: 'fetch_failed');
           return {'body': host};
         },
-        (operation, payload) => switch (operation) {
-          'parseManagedDomains' => {
-            'domains': ['full:${payload['text']}'],
-          },
-          'mergeManagedRouting' => {
-            'routeModel': {'lists': payload['lists']},
-          },
-          'managedRefreshSchedule' => liveDomain('managedRefreshSchedule', payload),
-          _ => throw StateError(operation),
-        },
+        _managedDomain,
         clock: () => now,
       );
-      CatalogMap source(String id) => {
-        'id': id,
-        'url': 'https://$id.example/list',
-        'destination': 'proxy',
-        'matchMode': 'exact',
-      };
       catalog.putRoute({
         'id': 'route',
         'profile': {
-          'ManagedSources': [source('broken'), source('fresh')],
+          'ManagedSources': [_source('broken'), _source('fresh')],
         },
         'lists': {
           'broken': ['full:kept.example'],
@@ -111,29 +115,14 @@ void main() {
           if (!reachable) throw PlatformException(code: 'fetch_failed');
           return {'body': host};
         },
-        (operation, payload) => switch (operation) {
-          'parseManagedDomains' => {
-            'domains': ['full:${payload['text']}'],
-          },
-          'mergeManagedRouting' => {
-            'routeModel': {'lists': payload['lists']},
-          },
-          'managedRefreshSchedule' => liveDomain('managedRefreshSchedule', payload),
-          _ => throw StateError(operation),
-        },
+        _managedDomain,
         clock: () => now,
       );
-      CatalogMap source(String id) => {
-        'id': id,
-        'url': 'https://$id.example/list',
-        'destination': 'proxy',
-        'matchMode': 'exact',
-      };
       final scheduled = catalog.now + 5000;
       catalog.putRoute({
         'id': 'route',
         'profile': {
-          'ManagedSources': [source('first'), source('second')],
+          'ManagedSources': [_source('first'), _source('second')],
         },
         'lists': {
           'first': ['full:old-first.example'],
@@ -198,9 +187,7 @@ void main() {
     final catalog = DesktopCatalog(
       DesktopCatalog.empty(),
       (_, _) async => {},
-      (operation, payload) => operation == 'managedRefreshSchedule'
-          ? liveDomain('managedRefreshSchedule', payload)
-          : throw StateError(operation),
+      _managedDomain,
       clock: () => now,
     );
     final written = catalog.now + 86400;
@@ -223,9 +210,7 @@ void main() {
     final catalog = DesktopCatalog(
       DesktopCatalog.empty(),
       (_, _) async => {},
-      (operation, payload) => operation == 'managedRefreshSchedule'
-          ? liveDomain('managedRefreshSchedule', payload)
-          : throw StateError(operation),
+      _managedDomain,
       clock: () => now,
     );
     catalog.putRoute({
@@ -356,11 +341,7 @@ void main() {
             'profile': profile(payload['content']! as String),
           },
         },
-        'mergeManagedRouting' => {
-          'routeModel': {'lists': payload['lists']},
-        },
-        'managedRefreshSchedule' => liveDomain('managedRefreshSchedule', payload),
-        _ => throw StateError(operation),
+        _ => _managedDomain(operation, payload),
       },
       clock: () => now,
     );
