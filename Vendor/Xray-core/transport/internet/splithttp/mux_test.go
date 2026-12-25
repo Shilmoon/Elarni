@@ -185,6 +185,50 @@ func TestRetiredClientStaysUsableForTheSessionThatGotIt(t *testing.T) {
 	}
 }
 
+// The last session of a connection can end while XMUX takes the connection out of use. It closes the
+// connection and forgets it as soon as NotUsed is set, so the connection must be tracked by then.
+func TestRetiringTracksAClientBeforeItsLastSessionCanCloseIt(t *testing.T) {
+	for name, tc := range map[string]struct {
+		config *XmuxConfig
+		retire func(*XmuxManager)
+	}{
+		"path change": {&XmuxConfig{}, func(m *XmuxManager) { closeUnused(m.retire()) }},
+		"reuse limit": {&XmuxConfig{CMaxReuseTimes: &RangeConfig{From: 1, To: 1}},
+			func(m *XmuxManager) { m.GetExistingXmuxClient(context.Background()) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn := &closableXmuxConn{}
+			m := NewXmuxManager(tc.config, func() XmuxConn { return conn })
+			client := m.GetXmuxClient(context.Background())
+			client.AddRunning()
+
+			m.retiredMu.Lock() // keeps retire from tracking the client
+			retired := make(chan struct{})
+			go func() {
+				defer close(retired)
+				tc.retire(m)
+			}()
+			early := false
+			for end := time.Now().Add(50 * time.Millisecond); !early && time.Now().Before(end); time.Sleep(time.Millisecond) {
+				early = client.NotUsed.Load()
+			}
+			m.retiredMu.Unlock()
+			if early {
+				t.Error("the last session could close the connection before it was tracked")
+			}
+
+			client.DoneRunning()
+			<-retired
+			if !conn.closed.Load() {
+				t.Error("the retired connection stayed open after its last session")
+			}
+			if len(m.takeRetired()) != 0 {
+				t.Error("a closed connection is still tracked as retired")
+			}
+		})
+	}
+}
+
 func TestGetExistingXmuxClient(t *testing.T) {
 	xmuxConfig := &XmuxConfig{
 		MaxConnections: &RangeConfig{From: 2, To: 2},
