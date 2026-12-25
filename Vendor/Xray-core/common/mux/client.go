@@ -93,9 +93,7 @@ func (p *IncrementalWorkerPicker) retireWorkers() {
 	defer p.access.Unlock()
 
 	for _, w := range p.workers {
-		if w.dialed {
-			w.sessionManager.Retire()
-		}
+		w.sessionManager.Retire()
 	}
 	p.cleanup()
 }
@@ -124,7 +122,7 @@ func (p *IncrementalWorkerPicker) cleanup() {
 
 func (p *IncrementalWorkerPicker) findAvailable(owner routing.FlowOwnerKey) int {
 	for idx, w := range p.workers {
-		if !w.IsFull() && !w.probe && w.owner == owner {
+		if !w.IsFull() && w.owner == owner {
 			return idx
 		}
 	}
@@ -232,9 +230,7 @@ func (f *DialingWorkerFactory) CreateFor(flow context.Context) (*ClientWorker, e
 	}
 	owner, hasOwner := routing.FlowOwnerFromContext(flow)
 	isProbe := session.IsProbe(flow)
-	c.dialed = true // Elarni: a network change retires it, the picker dials its replacement
 	c.owner = owner
-	c.probe = isProbe
 
 	go func(p proxy.Outbound, d internet.Dialer, c common.Closable) {
 		outbounds := []*session.Outbound{{
@@ -257,16 +253,10 @@ func (f *DialingWorkerFactory) CreateFor(flow context.Context) (*ClientWorker, e
 			ctx = internet.ContextWithSystemDialerFeatures(ctx, features)
 		}
 		ctx, cancel := context.WithCancel(ctx)
-		var stopProbe func() bool
+		defer cancel()
 		if isProbe {
-			stopProbe = context.AfterFunc(flow, cancel)
+			defer context.AfterFunc(flow, cancel)()
 		}
-		defer func() {
-			if stopProbe != nil {
-				stopProbe()
-			}
-			cancel()
-		}()
 
 		defer common.Close(downlinkWriter)
 		if errP := p.Process(ctx, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter}, d); errP != nil {
@@ -292,12 +282,7 @@ type ClientWorker struct {
 	done           *done.Instance
 	timer          *time.Ticker
 	strategy       ClientStrategy
-	// Elarni: opened by DialingWorkerFactory, so a network change may retire it. A reverse portal's
-	// worker is not: its picker cannot open another. owner and probe partition worker reuse so
-	// incompatible owners and probes never share a carrier.
-	dialed bool
-	owner  routing.FlowOwnerKey
-	probe  bool
+	owner          routing.FlowOwnerKey // Elarni: flows of different owners never share a carrier
 }
 
 var (

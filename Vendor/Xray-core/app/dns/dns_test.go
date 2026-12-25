@@ -5,26 +5,10 @@ import (
 	"testing"
 
 	"github.com/xtls/xray-core/common"
-	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 )
-
-// idleDispatcher is the routing.Dispatcher of name servers that are built and never asked.
-type idleDispatcher struct{}
-
-func (idleDispatcher) Type() interface{} { return routing.DispatcherType() }
-func (idleDispatcher) Start() error      { return nil }
-func (idleDispatcher) Close() error      { return nil }
-func (idleDispatcher) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
-	return nil, errors.New("not dispatched")
-}
-func (idleDispatcher) DispatchLink(context.Context, net.Destination, *transport.Link) error {
-	return errors.New("not dispatched")
-}
 
 func nameServer(address string, port uint32, domains ...string) *NameServer {
 	rules, err := geodata.ParseDomainRules(domains, geodata.Domain_Substr)
@@ -41,7 +25,7 @@ func nameServer(address string, port uint32, domains ...string) *NameServer {
 func TestServerForIsThePlainEndpointOfTheServerTheDomainRulesName(t *testing.T) {
 	instance, err := core.New(&core.Config{})
 	common.Must(err)
-	common.Must(instance.AddFeature(idleDispatcher{}))
+	common.Must(instance.AddFeature(newF5TestDispatcher(nil)))
 	withTag := func(ns *NameServer, tag string) *NameServer {
 		ns.Tag = tag
 		return ns

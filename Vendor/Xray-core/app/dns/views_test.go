@@ -160,10 +160,9 @@ func waitStored(t *testing.T, client *DNS, key routing.DNSContextKey, name strin
 	t.Helper()
 	clients := client.clients
 	if key != (routing.DNSContextKey{}) {
-		pool := client.contextPool()
-		pool.mu.Lock()
-		held := pool.active[key]
-		pool.mu.Unlock()
+		client.pool.mu.Lock()
+		held := client.pool.active[key]
+		client.pool.mu.Unlock()
 		if held == nil {
 			t.Fatalf("no DNS context for %+v", key)
 		}
@@ -297,8 +296,8 @@ func TestALookupForAServerThatStandsByIsNoAnswerToAnApp(t *testing.T) {
 func TestADNSToldOfAnotherServerRetiresItsNameServerConnections(t *testing.T) {
 	shortPathChangeTimers(t, time.Hour, 20*time.Millisecond)
 	own, other := countingRetirer{retired: make(chan time.Duration, 4)}, countingRetirer{retired: make(chan time.Duration, 4)}
-	parent := &DNS{clients: []*Client{{server: own}}}
-	view := &DNS{clients: []*Client{{server: other}}, parent: parent}
+	parent := &DNS{clients: []*Client{{server: own}}, pool: newContextPool()}
+	view := &DNS{clients: []*Client{{server: other}}, parent: parent, pool: parent.pool}
 	parent.views = map[string]*DNS{"other": view}
 	var told dns.PathMover = view
 	told.PathMoved()

@@ -158,24 +158,7 @@ func TestAMoveToAServerWithOtherRulesRoutesByItsRulesAndItsDNS(t *testing.T) {
 // send a connection where neither server's rules send it.
 func TestADecisionKeepsTheServerRulesAndDNSItBeganWith(t *testing.T) {
 	sets := newTwoSets(t)
-	began, resume := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	decisionPinned = func() {
-		once.Do(func() {
-			close(began)
-			<-resume
-		})
-	}
-	defer func() { decisionPinned = nil }()
-	decided := make(chan string, 1)
-	go func() {
-		route, err := sets.router.PickRoute(siteTest())
-		if err != nil {
-			decided <- err.Error()
-			return
-		}
-		decided <- route.GetOutboundTag()
-	}()
+	began, release, decided := pauseOneDecision(t, sets.router, "site.test")
 	<-began
 	// To a server with other rules, and on to another server of the first rules.
 	if _, err := sets.router.Select("servers", "b1", "other"); err != nil {
@@ -184,8 +167,8 @@ func TestADecisionKeepsTheServerRulesAndDNSItBeganWith(t *testing.T) {
 	if _, err := sets.router.Select("servers", "a2", ""); err != nil {
 		t.Fatal(err)
 	}
-	close(resume)
-	if got := <-decided; got != "a1" {
+	release()
+	if got := (<-decided).GetOutboundTag(); got != "a1" {
 		t.Fatalf("a decision that began on \"a1\" ended on %q", got)
 	}
 	if sets.other.lookups() != 0 {
@@ -200,29 +183,12 @@ func TestADecisionKeepsTheServerRulesAndDNSItBeganWith(t *testing.T) {
 // balancer after the rules matched.
 func TestADecisionKeepsItsServerThroughAMoveInsideOneRuleSet(t *testing.T) {
 	sets := newTwoSets(t)
-	began, resume := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	decisionPinned = func() {
-		once.Do(func() {
-			close(began)
-			<-resume
-		})
-	}
-	defer func() { decisionPinned = nil }()
-	decided := make(chan string, 1)
-	go func() {
-		route, err := sets.router.PickRoute(siteTest())
-		if err != nil {
-			decided <- err.Error()
-			return
-		}
-		decided <- route.GetOutboundTag()
-	}()
+	began, release, decided := pauseOneDecision(t, sets.router, "site.test")
 	<-began
 	// As failover in the core moves today.
 	common.Must(sets.router.SetOverrideTarget("servers", "a2"))
-	close(resume)
-	if got := <-decided; got != "a1" {
+	release()
+	if got := (<-decided).GetOutboundTag(); got != "a1" {
 		t.Fatalf("a decision that began on \"a1\" ended on %q", got)
 	}
 	if got := sets.route(t); got != "a2" {

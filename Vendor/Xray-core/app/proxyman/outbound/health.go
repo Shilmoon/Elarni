@@ -34,13 +34,21 @@ func PolicyGroupHealthOwner(balancer string) routing.FlowOwnerKey {
 // ownerHealth keeps per-logical-owner counters so two owners sharing an outbound tag (for example
 // two policy groups sharing one client handler) never leak health or stall signals across owners.
 type ownerHealth struct {
-	heard    atomic.Int64
-	used     atomic.Int64
-	gaveUp   atomic.Pointer[givenUp]
-	failures int   // under Health.mu
-	failedAt int64 // under Health.mu
+	// When the server last sent bytes, on any connection, in Unix nanoseconds; 0 before the first.
+	heard atomic.Int64
+	// When the server was last used: a connection that is no probe was given to it (Dispatch), or
+	// received bytes.
+	used atomic.Int64
+	// The longest wait that was given up since the server was last heard: a dial its connection
+	// abandoned, or a connection closed while it waited; nil without one. Written under Health.mu and
+	// cleared without it, so it is one value: its two parts are never read apart.
+	gaveUp atomic.Pointer[givenUp]
+	// The dials that failed in a row, and when the first of them failed. Under Health.mu.
+	failures int
+	failedAt int64
 }
 
+// left notes a wait that was given up, under Health.mu.
 func (o *ownerHealth) left(began int64) {
 	if waited, longest := healthNow()-began, o.gaveUp.Load(); longest == nil || waited > longest.waited {
 		o.gaveUp.Store(&givenUp{asked: began, waited: waited})
@@ -49,25 +57,12 @@ func (o *ownerHealth) left(began int64) {
 
 // Health is what an outbound's connections to its server say about the server.
 type Health struct {
-	// When the server last sent bytes, on any connection, in Unix nanoseconds; 0 before the first.
-	heard atomic.Int64
-	// When the server was last used: a connection that is no probe was given to it (Dispatch), or
-	// received bytes.
-	used atomic.Int64
-	// The longest wait that was given up since the server was last heard: a dial its connection
-	// abandoned, or a connection closed while it waited; nil without one. Written under mu and
-	// cleared without it, so it is one value: its two parts are never read apart.
-	gaveUp atomic.Pointer[givenUp]
-
 	mu sync.Mutex
 	// The dials in flight and the open connections; none of a probe.
 	dialing map[uint64]dialInFlight
 	next    uint64
 	open    map[*watched]struct{}
 	owners  map[routing.FlowOwnerKey]*ownerHealth
-	// The dials that failed in a row, and when the first of them failed.
-	failures int
-	failedAt int64
 }
 
 // dialInFlight is a dial in flight: when it began, its logical owner, and what ends it.
@@ -86,7 +81,6 @@ type watched struct {
 	owner      routing.FlowOwnerKey
 	ownerState *ownerHealth
 	connection stat.Connection
-	probe      bool
 	// Protects waiting and readSeq so a write completion that runs after the peer's reply has
 	// already been read cannot leave waiting stuck non-zero.
 	mu      sync.Mutex
@@ -144,42 +138,10 @@ func moment(ticks int64) time.Time {
 	return healthEpoch.Add(time.Duration(ticks - healthBase))
 }
 
-// View reads the account. A wait that began at or before after is left out: the caller has seen
-// the server answer since, and what still hangs from before says nothing new.
-func (h *Health) View(after time.Time) HealthView {
-	var seen, asked int64
-	if !after.IsZero() {
-		seen = healthTicks(after)
-	}
-	oldest := func(began int64) {
-		if began != 0 && began > seen && (asked == 0 || began < asked) {
-			asked = began
-		}
-	}
-	h.mu.Lock()
-	for _, dial := range h.dialing {
-		oldest(dial.began)
-	}
-	for connection := range h.open {
-		if waiting := connection.waitingTicks(); waiting != 0 {
-			oldest(waiting)
-		}
-	}
-	view := HealthView{DialFailures: h.failures, FailedAt: moment(h.failedAt)}
-	if left := h.gaveUp.Load(); left != nil && left.asked != 0 && left.asked > seen {
-		view.Left, view.LeftFor = moment(left.asked), time.Duration(left.waited)
-	}
-	h.mu.Unlock()
-	view.Asked, view.Heard, view.Used = moment(asked), moment(h.heard.Load()), moment(h.used.Load())
-	return view
-}
-
-// ViewOwner reads the account scoped strictly to observations attributed to filter. When filter is
-// zero it returns the handler-wide View.
+// ViewOwner reads the account scoped strictly to observations attributed to filter; a zero filter
+// takes every owner's. A wait that began at or before after is left out: the caller has seen the
+// server answer since, and what still hangs from before says nothing new.
 func (h *Health) ViewOwner(filter routing.FlowOwnerKey, after time.Time) HealthView {
-	if filter.IsZero() {
-		return h.View(after)
-	}
 	var seen, asked, failedAt, heard, used int64
 	var dialFailures int
 	var bestLeft *givenUp
@@ -239,27 +201,10 @@ func (h *Health) ViewOwner(filter routing.FlowOwnerKey, after time.Time) HealthV
 	return view
 }
 
-// CloseStalled closes the open connections that wait for an answer since before since and, with
-// idle set, those that received nothing since, and ends the dials in flight since before since.
-// It returns how many.
-func (h *Health) CloseStalled(since time.Time, idle bool) int {
-	return h.closeStalledCutoff(routing.FlowOwnerKey{}, healthTicks(since), idle)
-}
-
-// CloseStalledOlderThan closes open connections waiting or idle longer than olderThan relative
-// to now, and ends the dials in flight that long, keeping the comparison on the monotonic clock
-// even when now-olderThan precedes boot.
-func (h *Health) CloseStalledOlderThan(now time.Time, olderThan time.Duration, idle bool) int {
-	return h.closeStalledCutoff(routing.FlowOwnerKey{}, healthTicks(now)-int64(olderThan), idle)
-}
-
-// CloseStalledForOwner closes stalled (and optionally idle) open connections attributed strictly
-// to filter, leaving connections owned by any other logical owner untouched.
-func (h *Health) CloseStalledForOwner(filter routing.FlowOwnerKey, since time.Time, idle bool) int {
-	return h.closeStalledCutoff(filter, healthTicks(since), idle)
-}
-
-// CloseStalledOlderThanForOwner is CloseStalledOlderThan scoped strictly to filter.
+// CloseStalledOlderThanForOwner closes open connections waiting or, with idle set, idle longer than
+// olderThan relative to now, and ends the dials in flight that long, keeping the comparison on the
+// monotonic clock even when now-olderThan precedes boot. Only what is attributed to filter is
+// touched; a zero filter takes every owner's. It returns how many it ended.
 func (h *Health) CloseStalledOlderThanForOwner(filter routing.FlowOwnerKey, now time.Time, olderThan time.Duration, idle bool) int {
 	return h.closeStalledCutoff(filter, healthTicks(now)-int64(olderThan), idle)
 }
@@ -317,7 +262,6 @@ func (h *Health) noteDispatch(ctx context.Context) {
 		return
 	}
 	now := healthNow()
-	h.used.Store(now)
 	owner, _ := routing.FlowOwnerFromContext(ctx)
 	h.mu.Lock()
 	os := h.ownerStateLocked(owner)
@@ -325,19 +269,9 @@ func (h *Health) noteDispatch(ctx context.Context) {
 	os.used.Store(now)
 }
 
-// left notes a wait that was given up, under mu.
-func (h *Health) left(began int64) {
-	if waited, longest := healthNow()-began, h.gaveUp.Load(); longest == nil || waited > longest.waited {
-		h.gaveUp.Store(&givenUp{asked: began, waited: waited})
-	}
-}
-
 // dialBegan puts a dial of ctx's logical owner among the ones in flight, with what ends it, and
-// returns its name there; 0 for a probe's, which is not put there.
-func (h *Health) dialBegan(ctx context.Context, probe bool, cancel context.CancelFunc) uint64 {
-	if probe {
-		return 0
-	}
+// returns its name there.
+func (h *Health) dialBegan(ctx context.Context, cancel context.CancelFunc) uint64 {
 	owner, _ := routing.FlowOwnerFromContext(ctx)
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -356,81 +290,44 @@ func (h *Health) dialEnded(dial uint64, said, connected bool) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	inFlight, found := h.dialing[dial]
-	if dial != 0 && !found {
+	if !found {
 		return false
 	}
-	began := inFlight.began // 0 for a probe's
 	delete(h.dialing, dial)
-	// Active probes never mutate passive per-owner health observations (ViewOwner).
-	var os *ownerHealth
-	if dial != 0 {
-		os = h.ownerStateLocked(inFlight.owner)
-	}
+	os := h.ownerStateLocked(inFlight.owner)
 	switch {
 	case !said:
-		if began != 0 {
-			h.left(began)
-			if os != nil {
-				os.left(began)
-			}
-		}
+		os.left(inFlight.began)
 	case connected:
-		h.failures, h.failedAt = 0, 0
-		if os != nil {
-			os.failures, os.failedAt = 0, 0
-		}
+		os.failures, os.failedAt = 0, 0
 	default:
-		now := healthNow()
-		if h.failures == 0 {
-			h.failedAt = now
+		if os.failures == 0 {
+			os.failedAt = healthNow()
 		}
-		h.failures++
-		if os != nil {
-			if os.failures == 0 {
-				os.failedAt = now
-			}
-			os.failures++
-		}
+		os.failures++
 	}
 	return true
 }
 
 // watch counts a connection's bytes into the account, and into the handler's own counters after
 // it. The result is the type the raw copy of proxy.CopyRawConnIfExist looks through, with its
-// counters. For a probe, the physical connection is also bound to ctx so an expiring probe closes
-// a stalled outbound handshake (such as an HTTP CONNECT that never replies). ended, when set, is
-// called once the connection is closed.
-func (h *Health) watch(ctx context.Context, connection stat.Connection, downlink, uplink stats.Counter, probe bool, ended func()) stat.Connection {
+// counters. ended, when set, is called once the connection is closed.
+func (h *Health) watch(ctx context.Context, connection stat.Connection, downlink, uplink stats.Counter, ended func()) stat.Connection {
 	owner, _ := routing.FlowOwnerFromContext(ctx)
 	h.mu.Lock()
-	var os *ownerHealth
-	if !probe {
-		os = h.ownerStateLocked(owner)
-	}
-	state := &watched{health: h, owner: owner, ownerState: os, connection: connection, probe: probe}
+	state := &watched{health: h, owner: owner, ownerState: h.ownerStateLocked(owner), connection: connection}
 	state.heard.Store(healthNow())
-	if !probe {
-		if h.open == nil {
-			h.open = map[*watched]struct{}{}
-		}
-		h.open[state] = struct{}{}
+	if h.open == nil {
+		h.open = map[*watched]struct{}{}
 	}
+	h.open[state] = struct{}{}
 	h.mu.Unlock()
-	var release func() bool
-	if probe {
-		release = context.AfterFunc(ctx, func() { _ = connection.Close() })
-	}
 	return &stat.CounterConnection{
 		Connection:   connection,
-		ReadCounter:  heardCounter{connection: state, next: downlink},
-		WriteCounter: askedCounter{connection: state, next: uplink},
+		ReadCounter:  heardCounter{optionalCounter{downlink}, state},
+		WriteCounter: askedCounter{optionalCounter{uplink}, state},
 		Closed: func() {
-			if release != nil {
-				release()
-			}
-			if !probe {
-				state.closed()
-			}
+			state.closed()
 			if ended != nil {
 				ended()
 			}
@@ -448,17 +345,38 @@ func (w *watched) closed() {
 	}
 	delete(h.open, w)
 	if waiting := w.waitingTicks(); waiting != 0 {
-		h.left(waiting)
-		if w.ownerState != nil {
-			w.ownerState.left(waiting)
-		}
+		w.ownerState.left(waiting)
 	}
+}
+
+// optionalCounter is the handler's own counter behind the account's, nil when it has none.
+type optionalCounter struct{ next stats.Counter }
+
+func (c optionalCounter) Value() int64 {
+	if c.next == nil {
+		return 0
+	}
+	return c.next.Value()
+}
+
+func (c optionalCounter) Set(value int64) int64 {
+	if c.next == nil {
+		return 0
+	}
+	return c.next.Set(value)
+}
+
+func (c optionalCounter) Add(bytes int64) int64 {
+	if c.next == nil {
+		return 0
+	}
+	return c.next.Add(bytes)
 }
 
 // heardCounter notes that the server sent bytes on a connection: it owes this one nothing more.
 type heardCounter struct {
+	optionalCounter
 	connection *watched
-	next       stats.Counter
 }
 
 // EachRead keeps the raw copy (proxy.CopyRawConnIfExist) from splicing the connection: the kernel
@@ -466,69 +384,27 @@ type heardCounter struct {
 // a server that sends for an hour would have been silent for that hour.
 func (heardCounter) EachRead() {}
 
-func (c heardCounter) Value() int64 {
-	if c.next == nil {
-		return 0
-	}
-	return c.next.Value()
-}
-
-func (c heardCounter) Set(value int64) int64 {
-	if c.next == nil {
-		return 0
-	}
-	return c.next.Set(value)
-}
-
 func (c heardCounter) Add(bytes int64) int64 {
 	if bytes > 0 {
-		now, health := healthNow(), c.connection.health
+		now, os := healthNow(), c.connection.ownerState
 		c.connection.heard.Store(now)
 		c.connection.mu.Lock()
 		c.connection.readSeq++
 		c.connection.waiting = 0
 		c.connection.mu.Unlock()
-		health.heard.Store(now)
-		if !c.connection.probe {
-			health.used.Store(now)
-		}
-		if health.gaveUp.Load() != nil {
-			health.gaveUp.Store(nil)
-		}
-		if !c.connection.probe {
-			if os := c.connection.ownerState; os != nil {
-				os.heard.Store(now)
-				os.used.Store(now)
-				if os.gaveUp.Load() != nil {
-					os.gaveUp.Store(nil)
-				}
-			}
+		os.heard.Store(now)
+		os.used.Store(now)
+		if os.gaveUp.Load() != nil {
+			os.gaveUp.Store(nil)
 		}
 	}
-	if c.next == nil {
-		return 0
-	}
-	return c.next.Add(bytes)
+	return c.optionalCounter.Add(bytes)
 }
 
 // askedCounter notes the first bytes a connection sent since it last received any.
 type askedCounter struct {
+	optionalCounter
 	connection *watched
-	next       stats.Counter
-}
-
-func (c askedCounter) Value() int64 {
-	if c.next == nil {
-		return 0
-	}
-	return c.next.Value()
-}
-
-func (c askedCounter) Set(value int64) int64 {
-	if c.next == nil {
-		return 0
-	}
-	return c.next.Set(value)
 }
 
 func (c askedCounter) BeginWrite() uint64 {
@@ -539,12 +415,12 @@ func (c askedCounter) BeginWrite() uint64 {
 
 func (c askedCounter) AddAfter(seq uint64, bytes int64) int64 {
 	c.UncountedAfter(seq, bytes)
-	if c.next == nil {
-		return 0
-	}
-	return c.next.Add(bytes)
+	return c.optionalCounter.Add(bytes)
 }
 
+// UncountedAfter notes bytes that were sent past the traffic count: a proxy's header and the first of
+// an app's bytes, which buf.BufferedWriter flushes that way. A TLS hello or a small request is
+// sent whole in them, and the server owes an answer to it as to any other.
 func (c askedCounter) UncountedAfter(seq uint64, bytes int64) {
 	if bytes <= 0 {
 		return
@@ -556,24 +432,4 @@ func (c askedCounter) UncountedAfter(seq uint64, bytes int64) {
 	c.connection.mu.Unlock()
 }
 
-func (c askedCounter) Add(bytes int64) int64 {
-	c.Uncounted(bytes)
-	if c.next == nil {
-		return 0
-	}
-	return c.next.Add(bytes)
-}
-
-// Uncounted notes bytes that were sent past the traffic count: a proxy's header and the first of
-// an app's bytes, which buf.BufferedWriter flushes that way. A TLS hello or a small request is
-// sent whole in them, and the server owes an answer to it as to any other.
-func (c askedCounter) Uncounted(bytes int64) {
-	if bytes <= 0 {
-		return
-	}
-	c.connection.mu.Lock()
-	if c.connection.waiting == 0 {
-		c.connection.waiting = healthNow()
-	}
-	c.connection.mu.Unlock()
-}
+func (c askedCounter) Add(bytes int64) int64 { return c.AddAfter(c.BeginWrite(), bytes) }

@@ -75,6 +75,27 @@ func domainContext(host string, pinned any) *routingsession.Context {
 	}
 }
 
+func fullDomain(host string) []*geodata.DomainRule {
+	return common.Must2(geodata.ParseDomainRules([]string{host}, geodata.Domain_Full))
+}
+
+// policyManager holds a recording handler for each tag; the first is the default handler.
+func policyManager(tags ...string) *outbound.Manager {
+	ohm := common.Must2(outbound.New(context.Background(), nil))
+	for _, tag := range tags {
+		common.Must(ohm.AddHandler(context.Background(), &recordingOutboundHandler{tag: tag}))
+	}
+	return ohm
+}
+
+func initRouter(t *testing.T, config *Config, resolver dns.Client, ohm featoutbound.Manager) *Router {
+	t.Helper()
+	r := new(Router)
+	common.Must(r.Init(context.Background(), config, resolver, ohm, nil))
+	t.Cleanup(func() { _ = r.Close() })
+	return r
+}
+
 func policySetConfig(t *testing.T, proxiedCIDR, direct string, extraGroups ...string) *Config {
 	t.Helper()
 	serversIP, err := geodata.ParseIPRules([]string{proxiedCIDR})
@@ -83,12 +104,10 @@ func policySetConfig(t *testing.T, proxiedCIDR, direct string, extraGroups ...st
 	balancers := []*BalancingRule{{Tag: "servers", OutboundSelector: []string{"none"}}}
 	rules := make([]*RoutingRule, 0, len(groups)+2)
 	for _, group := range groups {
-		dom, err := geodata.ParseDomainRules([]string{group + ".test"}, geodata.Domain_Full)
-		common.Must(err)
 		balancers = append(balancers, &BalancingRule{Tag: group, OutboundSelector: []string{"none"}})
 		rules = append(rules, &RoutingRule{
 			RuleTag:   "rule-" + group,
-			Domain:    dom,
+			Domain:    fullDomain(group + ".test"),
 			TargetTag: &RoutingRule_BalancingTag{BalancingTag: group},
 		})
 	}
@@ -101,18 +120,12 @@ func policySetConfig(t *testing.T, proxiedCIDR, direct string, extraGroups ...st
 
 func newPolicyRouter(t *testing.T, withSecondSet bool, extraGroups ...string) (*Router, *setDNS, *setDNS) {
 	t.Helper()
-	ohm, err := outbound.New(context.Background(), nil)
-	common.Must(err)
-	for _, tag := range []string{"elarni-policy-block", "a1", "a2", "b1", "b2", "m0", "m1", "m2", "m3", "m4", "m5", "k0", "k1", "k2", "k3", "k4", "z1"} {
-		common.Must(ohm.AddHandler(context.Background(), &recordingOutboundHandler{tag: tag}))
-	}
+	ohm := policyManager("elarni-policy-block", "a1", "a2", "b1", "b2", "m0", "m1", "m2", "m3", "m4", "m5", "k0", "k1", "k2", "k3", "k4", "z1")
 	own, other := &setDNS{answer: "10.0.0.1"}, &setDNS{answer: "192.0.2.1"}
-	r := new(Router)
-	common.Must(r.Init(context.Background(), policySetConfig(t, "10.0.0.0/8", "own-direct", extraGroups...), own, ohm, nil))
+	r := initRouter(t, policySetConfig(t, "10.0.0.0/8", "own-direct", extraGroups...), own, ohm)
 	if withSecondSet {
 		common.Must(r.InstallRuleSet("other", policySetConfig(t, "192.0.2.0/24", "other-direct", extraGroups...), other))
 	}
-	t.Cleanup(func() { _ = r.Close() })
 	return r, own, other
 }
 
@@ -126,7 +139,8 @@ func assertRoutes(t *testing.T, r *Router, pinned any, want map[string]string) {
 	}
 }
 
-func pauseOneDecision(t *testing.T, r *Router, host string) (began <-chan struct{}, release func(), done <-chan routing.Route) {
+// pauseNextDecision holds the next decision where it has read the snapshot in use, until release.
+func pauseNextDecision(t *testing.T) (began <-chan struct{}, release func()) {
 	t.Helper()
 	b, rel := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -134,6 +148,12 @@ func pauseOneDecision(t *testing.T, r *Router, host string) (began <-chan struct
 		once.Do(func() { close(b); <-rel })
 	}
 	t.Cleanup(func() { decisionPinned = nil })
+	return b, func() { close(rel) }
+}
+
+func pauseOneDecision(t *testing.T, r *Router, host string) (began <-chan struct{}, release func(), done <-chan routing.Route) {
+	t.Helper()
+	began, release = pauseNextDecision(t)
 	res := make(chan routing.Route, 1)
 	go func() {
 		route, err := r.PickRoute(domainContext(host, nil))
@@ -144,7 +164,7 @@ func pauseOneDecision(t *testing.T, r *Router, host string) (began <-chan struct
 		}
 		res <- route
 	}()
-	return b, func() { close(rel) }, res
+	return began, release, res
 }
 
 func TestPolicyOnlySessionGetsNonNilPinAndKeepsPinnedChoiceThroughSwitch(t *testing.T) {
@@ -278,9 +298,7 @@ func TestFailClosedManagedPolicyGroupWithRealDispatcherAndFreedomFirst(t *testin
 		t.Fatalf("default handler = %v, want freedom", def)
 	}
 
-	r := new(Router)
-	common.Must(r.Init(context.Background(), policySetConfig(t, "10.0.0.0/8", "freedom", "g-empty", "g-empty-slice", "g-missing"), &setDNS{answer: "10.0.0.1"}, ohm, nil))
-	t.Cleanup(func() { _ = r.Close() })
+	r := initRouter(t, policySetConfig(t, "10.0.0.0/8", "freedom", "g-empty", "g-empty-slice", "g-missing"), &setDNS{answer: "10.0.0.1"}, ohm)
 
 	disp := new(dispatcher.DefaultDispatcher)
 	common.Must(disp.Init(&dispatcher.Config{}, ohm, r, nil, nil))
@@ -789,14 +807,8 @@ func TestLegacyNonPolicyRouterKeepsF5CountersAligned(t *testing.T) {
 // rules (site.test -> g2) with rev 1 selections (g2 -> B). MatchRoute preserves open_connections.go
 // recheck semantics by evaluating the rule set's current rules.
 func TestReloadDoesNotMixOldSelectionsWithNewRulesOnPausedDispatch(t *testing.T) {
-	ohm, err := outbound.New(context.Background(), nil)
-	common.Must(err)
-	for _, tag := range []string{"elarni-policy-block", "A", "B", "C", "direct-1", "direct-2"} {
-		common.Must(ohm.AddHandler(context.Background(), &recordingOutboundHandler{tag: tag}))
-	}
+	ohm := policyManager("elarni-policy-block", "A", "B", "C", "direct-1", "direct-2")
 	makeCfg := func(siteTarget, fallback string) *Config {
-		siteDom, err := geodata.ParseDomainRules([]string{"site.test"}, geodata.Domain_Full)
-		common.Must(err)
 		return &Config{
 			DomainStrategy: Config_AsIs,
 			BalancingRule: []*BalancingRule{
@@ -804,14 +816,12 @@ func TestReloadDoesNotMixOldSelectionsWithNewRulesOnPausedDispatch(t *testing.T)
 				{Tag: "g2", OutboundSelector: []string{"elarni-exact:elarni-policy-block"}},
 			},
 			Rule: []*RoutingRule{
-				{RuleTag: "site", Domain: siteDom, TargetTag: &RoutingRule_BalancingTag{BalancingTag: siteTarget}},
+				{RuleTag: "site", Domain: fullDomain("site.test"), TargetTag: &RoutingRule_BalancingTag{BalancingTag: siteTarget}},
 				{RuleTag: "rest", Networks: []net.Network{net.Network_TCP}, TargetTag: &RoutingRule_Tag{Tag: fallback}},
 			},
 		}
 	}
-	r := new(Router)
-	common.Must(r.Init(context.Background(), makeCfg("g1", "direct-1"), &setDNS{answer: "10.0.0.1"}, ohm, nil))
-	t.Cleanup(func() { _ = r.Close() })
+	r := initRouter(t, makeCfg("g1", "direct-1"), &setDNS{answer: "10.0.0.1"}, ohm)
 
 	common.Must2(r.InstallPolicyGroups(PolicyConfig{
 		Revision: 1, BlockTag: "elarni-policy-block",
@@ -871,15 +881,7 @@ func TestFirstRecoverySelectDoesNotMutatePinnedPolicyOnlyFlow(t *testing.T) {
 			name = "SetOverrideTarget"
 		}
 		t.Run(name, func(t *testing.T) {
-			ohm, err := outbound.New(context.Background(), nil)
-			common.Must(err)
-			for _, tag := range []string{"elarni-policy-block", "A", "B", "m1"} {
-				common.Must(ohm.AddHandler(context.Background(), &recordingOutboundHandler{tag: tag}))
-			}
-			siteDom, err := geodata.ParseDomainRules([]string{"site.test"}, geodata.Domain_Full)
-			common.Must(err)
-			g1Dom, err := geodata.ParseDomainRules([]string{"g1.test"}, geodata.Domain_Full)
-			common.Must(err)
+			ohm := policyManager("elarni-policy-block", "A", "B", "m1")
 			cfg := &Config{
 				DomainStrategy: Config_AsIs,
 				BalancingRule: []*BalancingRule{
@@ -887,13 +889,11 @@ func TestFirstRecoverySelectDoesNotMutatePinnedPolicyOnlyFlow(t *testing.T) {
 					{Tag: "g1", OutboundSelector: []string{"elarni-exact:elarni-policy-block"}},
 				},
 				Rule: []*RoutingRule{
-					{RuleTag: "g1", Domain: g1Dom, TargetTag: &RoutingRule_BalancingTag{BalancingTag: "g1"}},
-					{RuleTag: "default", Domain: siteDom, TargetTag: &RoutingRule_BalancingTag{BalancingTag: "servers"}},
+					{RuleTag: "g1", Domain: fullDomain("g1.test"), TargetTag: &RoutingRule_BalancingTag{BalancingTag: "g1"}},
+					{RuleTag: "default", Domain: fullDomain("site.test"), TargetTag: &RoutingRule_BalancingTag{BalancingTag: "servers"}},
 				},
 			}
-			r := new(Router)
-			common.Must(r.Init(context.Background(), cfg, &setDNS{answer: "10.0.0.1"}, ohm, nil))
-			t.Cleanup(func() { _ = r.Close() })
+			r := initRouter(t, cfg, &setDNS{answer: "10.0.0.1"}, ohm)
 
 			common.Must2(r.InstallPolicyGroups(PolicyConfig{
 				Revision: 1, BlockTag: "elarni-policy-block",
@@ -931,9 +931,7 @@ func TestPolicyAvailabilityTransitionsAdvanceF5CountersAndStayCoherent(t *testin
 	// missing and must fail closed to blockTag; adding the handler automatically restores it.
 	emptyOhm, err := outbound.New(context.Background(), nil)
 	common.Must(err)
-	emptyRouter := new(Router)
-	common.Must(emptyRouter.Init(context.Background(), policySetConfig(t, "10.0.0.0/8", "direct"), &setDNS{answer: "10.0.0.1"}, emptyOhm, nil))
-	t.Cleanup(func() { _ = emptyRouter.Close() })
+	emptyRouter := initRouter(t, policySetConfig(t, "10.0.0.0/8", "direct"), &setDNS{answer: "10.0.0.1"}, emptyOhm)
 	common.Must2(emptyRouter.InstallPolicyGroups(PolicyConfig{
 		Revision: 1, BlockTag: "elarni-policy-block",
 		Groups: []PolicyGroupConfig{{Balancer: "g1", Member: "node-a", Members: []string{"node-a"}}},
@@ -952,15 +950,9 @@ func TestPolicyAvailabilityTransitionsAdvanceF5CountersAndStayCoherent(t *testin
 
 	// Availability loss + re-addition + Close lifecycle on a populated outbound.Manager, verified
 	// immediately after each outbound.Manager call WITHOUT any manual ReconcilePolicyAvailability().
-	ohm, err := outbound.New(context.Background(), nil)
-	common.Must(err)
-	for _, tag := range []string{"freedom", "elarni-policy-block", "node-a", "node-b", "k1"} {
-		common.Must(ohm.AddHandler(context.Background(), &recordingOutboundHandler{tag: tag}))
-	}
+	ohm := policyManager("freedom", "elarni-policy-block", "node-a", "node-b", "k1")
 	own := &setDNS{answer: "10.0.0.1"}
-	r := new(Router)
-	common.Must(r.Init(context.Background(), policySetConfig(t, "10.0.0.0/8", "freedom"), own, ohm, nil))
-	t.Cleanup(func() { _ = r.Close() })
+	r := initRouter(t, policySetConfig(t, "10.0.0.0/8", "freedom"), own, ohm)
 
 	common.Must2(r.InstallPolicyGroups(PolicyConfig{
 		Revision: 1, BlockTag: "elarni-policy-block",
@@ -1065,11 +1057,7 @@ func TestPolicyAvailabilityTransitionsAdvanceF5CountersAndStayCoherent(t *testin
 	}
 
 	// Router.Close unregisters its handler listener from outbound.Manager.
-	ohm2, err := outbound.New(context.Background(), nil)
-	common.Must(err)
-	for _, tag := range []string{"elarni-policy-block", "node-b"} {
-		common.Must(ohm2.AddHandler(context.Background(), &recordingOutboundHandler{tag: tag}))
-	}
+	ohm2 := policyManager("elarni-policy-block", "node-b")
 	r2 := new(Router)
 	common.Must(r2.Init(context.Background(), policySetConfig(t, "10.0.0.0/8", "elarni-policy-block"), &setDNS{answer: "10.0.0.1"}, ohm2, nil))
 	common.Must2(r2.InstallPolicyGroups(PolicyConfig{
@@ -1200,11 +1188,7 @@ func TestSingleAtomicPublicationKeepsRouteGenAndRuleSetRepinCoherent(t *testing.
 // authoritative empty rule slice in pinned snapshots; reloading to populate rules and update
 // policy selections must NOT cause a paused or pinned PickRoute to fall back to the new rules.
 func TestPinnedEmptyRuleSetDoesNotFallBackToPostReloadRules(t *testing.T) {
-	ohm, err := outbound.New(context.Background(), nil)
-	common.Must(err)
-	for _, tag := range []string{"elarni-policy-block", "m1", "m2"} {
-		common.Must(ohm.AddHandler(context.Background(), &recordingOutboundHandler{tag: tag}))
-	}
+	ohm := policyManager("elarni-policy-block", "m1", "m2")
 	emptyConfig := &Config{
 		DomainStrategy: Config_AsIs,
 		BalancingRule: []*BalancingRule{
@@ -1213,9 +1197,7 @@ func TestPinnedEmptyRuleSetDoesNotFallBackToPostReloadRules(t *testing.T) {
 		},
 		Rule: nil,
 	}
-	r := new(Router)
-	common.Must(r.Init(context.Background(), emptyConfig, &setDNS{answer: "10.0.0.1"}, ohm, nil))
-	t.Cleanup(func() { _ = r.Close() })
+	r := initRouter(t, emptyConfig, &setDNS{answer: "10.0.0.1"}, ohm)
 
 	// Policy-only pin on the empty rule set: g1 -> m1, zero rules.
 	common.Must2(r.InstallPolicyGroups(PolicyConfig{
@@ -1228,10 +1210,7 @@ func TestPinnedEmptyRuleSetDoesNotFallBackToPostReloadRules(t *testing.T) {
 	}
 
 	// Pause a PickRoute that has pinned the empty rule set right before rule evaluation.
-	began, release := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	decisionPinned = func() { once.Do(func() { close(began); <-release }) }
-	t.Cleanup(func() { decisionPinned = nil })
+	began, release := pauseNextDecision(t)
 
 	type routeResult struct {
 		route routing.Route
@@ -1245,8 +1224,6 @@ func TestPinnedEmptyRuleSetDoesNotFallBackToPostReloadRules(t *testing.T) {
 	<-began
 
 	// Reload while paused: populate a rule g1.test -> g1 and switch g1 from m1 to m2.
-	dom, err := geodata.ParseDomainRules([]string{"g1.test"}, geodata.Domain_Full)
-	common.Must(err)
 	populatedConfig := &Config{
 		DomainStrategy: Config_AsIs,
 		BalancingRule: []*BalancingRule{
@@ -1255,7 +1232,7 @@ func TestPinnedEmptyRuleSetDoesNotFallBackToPostReloadRules(t *testing.T) {
 		},
 		Rule: []*RoutingRule{{
 			RuleTag:   "rule-g1",
-			Domain:    dom,
+			Domain:    fullDomain("g1.test"),
 			TargetTag: &RoutingRule_BalancingTag{BalancingTag: "g1"},
 		}},
 	}
@@ -1266,7 +1243,7 @@ func TestPinnedEmptyRuleSetDoesNotFallBackToPostReloadRules(t *testing.T) {
 
 	// Release paused PickRoute: must evaluate the pinned empty rule set (ErrNoClue), never mixing
 	// the new g1.test -> g1 rule with the old m1 selection.
-	close(release)
+	release()
 	res := <-pausedDone
 	if res.err != common.ErrNoClue || res.route != nil {
 		t.Fatalf("paused PickRoute on pinned empty rule set = (%v, %v), want (nil, ErrNoClue)", res.route, res.err)
@@ -1332,19 +1309,13 @@ func (m *incarnationOnlyOHM) TagIncarnation(tag string) (uint64, bool) {
 // RemoveHandler publishes blockTag at G+1 and AddHandler publishes node-b at G+2; per-tag
 // incarnations additionally ensure ReconcilePolicyAvailability always detects a replaced handler.
 func TestConcurrentRemoveAndAddHandlerPublishesBothF5Transitions(t *testing.T) {
-	ohm, err := outbound.New(context.Background(), nil)
-	common.Must(err)
-	for _, tag := range []string{"freedom", "elarni-policy-block", "node-a", "node-b", "k1"} {
-		common.Must(ohm.AddHandler(context.Background(), &recordingOutboundHandler{tag: tag}))
-	}
+	ohm := policyManager("freedom", "elarni-policy-block", "node-a", "node-b", "k1")
 	incBefore, ok := ohm.TagIncarnation("node-b")
 	if !ok || incBefore == 0 {
 		t.Fatalf("initial TagIncarnation(node-b) = (%d, %v), want (>0, true)", incBefore, ok)
 	}
 	own := &setDNS{answer: "10.0.0.1"}
-	r := new(Router)
-	common.Must(r.Init(context.Background(), policySetConfig(t, "10.0.0.0/8", "freedom"), own, ohm, nil))
-	t.Cleanup(func() { _ = r.Close() })
+	r := initRouter(t, policySetConfig(t, "10.0.0.0/8", "freedom"), own, ohm)
 
 	common.Must2(r.InstallPolicyGroups(PolicyConfig{
 		Revision: 1, BlockTag: "elarni-policy-block",
@@ -1532,9 +1503,7 @@ func TestConcurrentRemoveAndAddHandlerPublishesBothF5Transitions(t *testing.T) {
 	for _, tag := range []string{"elarni-policy-block", "node-b"} {
 		common.Must(manualOHM.AddHandler(context.Background(), &recordingOutboundHandler{tag: tag}))
 	}
-	rManual := new(Router)
-	common.Must(rManual.Init(context.Background(), policySetConfig(t, "10.0.0.0/8", "elarni-policy-block"), &setDNS{answer: "10.0.0.1"}, manualOHM, nil))
-	t.Cleanup(func() { _ = rManual.Close() })
+	rManual := initRouter(t, policySetConfig(t, "10.0.0.0/8", "elarni-policy-block"), &setDNS{answer: "10.0.0.1"}, manualOHM)
 	common.Must2(rManual.InstallPolicyGroups(PolicyConfig{
 		Revision: 1, BlockTag: "elarni-policy-block",
 		Groups: []PolicyGroupConfig{{Balancer: "g1", Member: "node-b", Members: []string{"node-b"}}},
@@ -1561,17 +1530,9 @@ func TestConcurrentRemoveAndAddHandlerPublishesBothF5Transitions(t *testing.T) {
 }
 
 func TestPickRouteHandlerRetryCoherenceAcrossReloadPublishingWithPolicy(t *testing.T) {
-	ohm, err := outbound.New(context.Background(), nil)
-	common.Must(err)
+	ohm := policyManager("elarni-policy-block", "A", "B", "old-out", "srv-1", "srv-standby")
 	common.Must(ohm.Start())
-	for _, tag := range []string{"elarni-policy-block", "A", "B", "old-out", "srv-1", "srv-standby"} {
-		common.Must(ohm.AddHandler(context.Background(), &recordingOutboundHandler{tag: tag}))
-	}
 	makeCfg := func(siteTarget, extraTarget string) *Config {
-		siteDom, err := geodata.ParseDomainRules([]string{"site.test"}, geodata.Domain_Full)
-		common.Must(err)
-		extraDom, err := geodata.ParseDomainRules([]string{"extra.test"}, geodata.Domain_Full)
-		common.Must(err)
 		return &Config{
 			DomainStrategy: Config_AsIs,
 			BalancingRule: []*BalancingRule{
@@ -1580,15 +1541,13 @@ func TestPickRouteHandlerRetryCoherenceAcrossReloadPublishingWithPolicy(t *testi
 				{Tag: "servers", OutboundSelector: []string{"elarni-exact:srv-1"}},
 			},
 			Rule: []*RoutingRule{
-				{RuleTag: "site", Domain: siteDom, TargetTag: &RoutingRule_BalancingTag{BalancingTag: siteTarget}},
-				{RuleTag: "extra", Domain: extraDom, TargetTag: &RoutingRule_Tag{Tag: extraTarget}},
+				{RuleTag: "site", Domain: fullDomain("site.test"), TargetTag: &RoutingRule_BalancingTag{BalancingTag: siteTarget}},
+				{RuleTag: "extra", Domain: fullDomain("extra.test"), TargetTag: &RoutingRule_Tag{Tag: extraTarget}},
 				{RuleTag: "rest", Networks: []net.Network{net.Network_TCP}, TargetTag: &RoutingRule_BalancingTag{BalancingTag: "servers"}},
 			},
 		}
 	}
-	r := new(Router)
-	common.Must(r.Init(context.Background(), makeCfg("g1", "old-out"), &setDNS{answer: "10.0.0.1"}, ohm, nil))
-	t.Cleanup(func() { _ = r.Close() })
+	r := initRouter(t, makeCfg("g1", "old-out"), &setDNS{answer: "10.0.0.1"}, ohm)
 
 	common.Must2(r.InstallPolicyGroups(PolicyConfig{
 		Revision: 1, BlockTag: "elarni-policy-block",
@@ -1603,16 +1562,7 @@ func TestPickRouteHandlerRetryCoherenceAcrossReloadPublishingWithPolicy(t *testi
 
 	// Pause PickRouteHandler on attempt 1, then run ReloadPublishingWithPolicy that atomically
 	// adds handlerD, removes old-out, redirects site.test -> g2, and updates g2 to select handlerD.
-	began := make(chan struct{})
-	release := make(chan struct{})
-	var pausedOnce sync.Once
-	decisionPinned = func() {
-		pausedOnce.Do(func() {
-			close(began)
-			<-release
-		})
-	}
-	t.Cleanup(func() { decisionPinned = nil })
+	began, release := pauseNextDecision(t)
 
 	type pickResult struct {
 		route   routing.Route
@@ -1644,10 +1594,9 @@ func TestPickRouteHandlerRetryCoherenceAcrossReloadPublishingWithPolicy(t *testi
 			common.Must(rErr)
 		},
 	))
-	close(release)
+	release()
 
 	res := <-resCh
-	decisionPinned = nil
 	if res.err != nil {
 		t.Fatalf("PickRouteHandler retry failed: %v", res.err)
 	}
@@ -1667,15 +1616,7 @@ func TestPickRouteHandlerRetryCoherenceAcrossReloadPublishingWithPolicy(t *testi
 	// ReloadPublishingWithPolicy retry.
 	standbyCtx, err := r.PinTo(context.Background(), "servers", "srv-standby", "")
 	common.Must(err)
-	began2 := make(chan struct{})
-	release2 := make(chan struct{})
-	var pausedOnce2 sync.Once
-	decisionPinned = func() {
-		pausedOnce2.Do(func() {
-			close(began2)
-			<-release2
-		})
-	}
+	began2, release2 := pauseNextDecision(t)
 	resCh2 := make(chan pickResult, 1)
 	go func() {
 		rt, h, err := r.PickRouteHandler(domainContext("fallback.test", routing.PinnedFromContext(standbyCtx)))
@@ -1698,10 +1639,9 @@ func TestPickRouteHandlerRetryCoherenceAcrossReloadPublishingWithPolicy(t *testi
 			common.Must(rErr)
 		},
 	))
-	close(release2)
+	release2()
 
 	res2 := <-resCh2
-	decisionPinned = nil
 	if res2.err != nil || res2.route.GetOutboundTag() != "srv-standby" || res2.handler == nil || res2.handler.Tag() != "srv-standby" {
 		t.Fatalf("PinTo PickRouteHandler retry = (%v, %#v, %v), want srv-standby", res2.route, res2.handler, res2.err)
 	}

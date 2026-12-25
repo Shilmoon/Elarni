@@ -199,24 +199,17 @@ func (m *SessionManager) takeOpenStreamsLocked() []*Session {
 }
 
 func (m *SessionManager) Close() error {
-	m.Lock()
-	if m.closed {
-		m.Unlock()
-		return nil
-	}
-	m.closed = true
-	streams := m.takeOpenStreamsLocked()
-	m.Unlock()
-
-	for _, s := range streams {
-		s.finishStreamEnd(false)
-	}
+	m.endAll(false)
 	return nil
 }
 
 // Interrupt ends the sessions of a carrier that ended under them (Elarni): their replies were cut, so
 // their outputs are interrupted rather than closed as replies that ended.
 func (m *SessionManager) Interrupt() {
+	m.endAll(true)
+}
+
+func (m *SessionManager) endAll(interrupted bool) {
 	m.Lock()
 	if m.closed {
 		m.Unlock()
@@ -227,7 +220,7 @@ func (m *SessionManager) Interrupt() {
 	m.Unlock()
 
 	for _, s := range streams {
-		s.finishStreamEnd(true)
+		s.finishStreamEnd(interrupted)
 	}
 }
 

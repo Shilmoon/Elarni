@@ -1863,7 +1863,7 @@ func TestFailoverReapClosesSilentConnectionsAtSameClockTick(t *testing.T) {
 	if heldEqual.server != "a" {
 		t.Fatalf("expected heldEqual on a, got %q", heldEqual.server)
 	}
-	heardEqual := healthA.View(time.Time{}).Heard
+	heardEqual := healthA.ViewOwner(routing.FlowOwnerKey{}, time.Time{}).Heard
 	if heardEqual.IsZero() {
 		t.Fatal("expected non-zero Heard after c.hold")
 	}
@@ -1887,7 +1887,7 @@ func TestFailoverReapClosesSilentConnectionsAtSameClockTick(t *testing.T) {
 	if heldAfter.server != "a" {
 		t.Fatalf("expected heldAfter on a, got %q", heldAfter.server)
 	}
-	heardAfter := healthA.View(time.Time{}).Heard
+	heardAfter := healthA.ViewOwner(routing.FlowOwnerKey{}, time.Time{}).Heard
 	doubtedBefore := heardAfter.Add(-time.Millisecond)
 	fAfter := &failover{
 		timings: timings,

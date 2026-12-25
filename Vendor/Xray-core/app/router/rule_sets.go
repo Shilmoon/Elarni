@@ -119,9 +119,7 @@ type selection struct {
 	explicitPin bool
 
 	// Immutable rule slice and non-policy balancer overrides captured when this snapshot was built.
-	// hasRules distinguishes an explicitly captured empty rule set from an unset slice.
 	rules     []*Rule
-	hasRules  bool
 	overrides map[string]string
 
 	hasPolicies      bool
@@ -170,10 +168,7 @@ func (st *routerState) latestOf(name string) *selection {
 		if st.current == nil || st.current.set == nil {
 			return st.current
 		}
-		if st.ownPinned != nil {
-			return st.ownPinned
-		}
-		return &selection{rules: st.ownRules, hasRules: true, routeGen: st.routeGen}
+		return st.ownPinned
 	}
 	entry := st.sets[name]
 	if entry == nil {
@@ -182,10 +177,7 @@ func (st *routerState) latestOf(name string) *selection {
 	if entry.latest != nil {
 		return entry.latest
 	}
-	if entry.pinned != nil {
-		return entry.pinned
-	}
-	return &selection{set: entry.set, rules: entry.rules, hasRules: true, routeGen: st.routeGen}
+	return entry.pinned
 }
 
 func (s *selection) copyPolicyFrom(src *selection) {
@@ -231,7 +223,7 @@ func snapshotOverrides(balancers map[string]*Balancer, policies map[string]polic
 }
 
 func makeSelection(set *ruleSet, rules []*Rule, balancers map[string]*Balancer, global, pol *selection, routeGen uint64) *selection {
-	s := &selection{set: set, rules: rules, hasRules: true, routeGen: routeGen}
+	s := &selection{set: set, rules: rules, routeGen: routeGen}
 	if global != nil {
 		s.recoverySeq = global.recoverySeq
 		s.balancer = global.balancer
@@ -247,26 +239,20 @@ func makeSelection(set *ruleSet, rules []*Rule, balancers map[string]*Balancer, 
 // combine new rules with old selections; when currentRules is true (MatchRoute), the rule set's
 // current rules in st are evaluated instead (app/dispatcher/open_connections.go).
 func (r *Router) content(st *routerState, chosen *selection, currentRules bool) ([]*Rule, Config_DomainStrategy, dns.Client) {
-	var rules []*Rule
-	if !currentRules && chosen != nil && chosen.hasRules {
-		rules = chosen.rules
-	} else {
-		var set *ruleSet
-		if chosen != nil {
-			set = chosen.set
-		}
-		rules = st.rulesOf(set)
+	if chosen == nil {
+		return st.ownRules, r.domainStrategy, r.dns
 	}
-	if chosen == nil || chosen.set == nil {
-		if chosen != nil && chosen.standby != nil {
-			return rules, r.domainStrategy, chosen.standby
-		}
-		return rules, r.domainStrategy, r.dns
+	rules, strategy, client := chosen.rules, r.domainStrategy, r.dns
+	if currentRules {
+		rules = st.rulesOf(chosen.set)
+	}
+	if chosen.set != nil {
+		strategy, client = chosen.set.strategy, chosen.set.dns
 	}
 	if chosen.standby != nil {
-		return rules, chosen.set.strategy, chosen.standby
+		client = chosen.standby
 	}
-	return rules, chosen.set.strategy, chosen.set.dns
+	return rules, strategy, client
 }
 
 // policyMemberState reports whether member is currently registered in r.ohm (when r.ohm is
@@ -358,35 +344,21 @@ func (r *Router) buildNextStateLocked(prev *routerState, ownRules []*Rule, setRu
 		}
 		return fallback
 	}
-	if !hasCurrent {
-		var nextSets map[string]*ruleSetState
-		if len(prev.sets) > 0 {
-			nextSets = make(map[string]*ruleSetState, len(prev.sets))
-			for name, oldEntry := range prev.sets {
-				rules := rulesFor(name, oldEntry.rules)
-				bal := *oldEntry.set.balancers.Load()
-				nextSets[name] = &ruleSetState{
-					set:    oldEntry.set,
-					rules:  rules,
-					pinned: makeSelection(oldEntry.set, rules, bal, nil, nil, routeGen),
-				}
-			}
-		}
-		return &routerState{routeGen: routeGen, ownRules: ownRules, sets: nextSets}
-	}
-
+	var current *selection
 	var activeSet *ruleSet
-	if currentGlobal != nil {
-		activeSet = currentGlobal.set
+	if hasCurrent {
+		if currentGlobal != nil {
+			activeSet = currentGlobal.set
+		}
+		activeRules := ownRules
+		if activeSet != nil {
+			activeRules = rulesFor(activeSet.name, prev.sets[activeSet.name].rules)
+		}
+		current = makeSelection(activeSet, activeRules, r.balancersOf(activeSet), currentGlobal, pol, routeGen)
 	}
-	activeRules := ownRules
-	if activeSet != nil {
-		activeRules = rulesFor(activeSet.name, prev.sets[activeSet.name].rules)
-	}
-	current := makeSelection(activeSet, activeRules, r.balancersOf(activeSet), currentGlobal, pol, routeGen)
 
 	var ownLatest *selection
-	if activeSet == nil && current.balancer != "" {
+	if current != nil && activeSet == nil && current.balancer != "" {
 		ownLatest = current
 	} else if prev.ownLatest != nil {
 		ownLatest = makeSelection(nil, ownRules, ownBalancers, prev.ownLatest, pol, routeGen)
@@ -729,26 +701,18 @@ func (r *Router) buildPolicyStateLocked(st *routerState, config PolicyConfig, ba
 		if !balancerExistsIn(balancers, group.Balancer) {
 			return nil, nil, errors.New("cannot find policy balancer ", group.Balancer)
 		}
-		var members []string
-		seen := make(map[string]struct{}, len(group.Members))
-		if len(group.Members) > 0 {
-			members = make([]string, 0, len(group.Members))
-			for _, m := range group.Members {
-				if m == "" {
-					return nil, nil, errors.New("policy group ", group.Balancer, " contains an empty member tag")
-				}
-				if _, dup := seen[m]; dup {
-					return nil, nil, errors.New("policy group ", group.Balancer, " contains duplicate member ", m)
-				}
-				seen[m] = struct{}{}
-				members = append(members, m)
+		members := slices.Clone(group.Members)
+		for i, m := range members {
+			if m == "" {
+				return nil, nil, errors.New("policy group ", group.Balancer, " contains an empty member tag")
+			}
+			if slices.Contains(members[:i], m) {
+				return nil, nil, errors.New("policy group ", group.Balancer, " contains duplicate member ", m)
 			}
 		}
 		// Empty/nil Members means zero allowed members: only "" (blocked) is permitted.
-		if group.Member != "" {
-			if _, ok := seen[group.Member]; !ok {
-				return nil, nil, errors.New("initial member ", group.Member, " is not declared in policy group ", group.Balancer)
-			}
+		if group.Member != "" && !slices.Contains(members, group.Member) {
+			return nil, nil, errors.New("initial member ", group.Member, " is not declared in policy group ", group.Balancer)
 		}
 		avail, inc, gen := r.resolvePolicyMemberStateLocked(prev, group.Balancer, group.Member, blockTag)
 		policies[group.Balancer] = policyChoice{
@@ -825,54 +789,45 @@ func (r *Router) UpdatePolicySelections(updates []PolicySelectionUpdate) (routin
 		r.mu.Unlock()
 		return cur, nil
 	}
-	type memberState struct {
-		avail bool
-		inc   uint64
-	}
 	seen := make(map[string]struct{}, len(updates))
-	states := make([]memberState, len(updates))
-	changed := false
-	for i, upd := range updates {
+	var nextPolicies map[string]policyChoice
+	var notices []policyDNSNotice
+	for _, upd := range updates {
 		if _, dup := seen[upd.Balancer]; dup {
 			r.mu.Unlock()
 			return nil, errors.New("duplicate update for policy group ", upd.Balancer)
 		}
 		seen[upd.Balancer] = struct{}{}
-		old, ok := cur.policies[upd.Balancer]
+		choice, ok := cur.policies[upd.Balancer]
 		if !ok {
 			r.mu.Unlock()
 			return nil, errors.New("cannot find policy group ", upd.Balancer)
 		}
-		if upd.ExpectedGeneration != 0 && old.generation != upd.ExpectedGeneration {
+		if upd.ExpectedGeneration != 0 && choice.generation != upd.ExpectedGeneration {
 			r.mu.Unlock()
 			return nil, errors.New("stale generation for policy group ", upd.Balancer)
 		}
-		if !old.allows(upd.Member) {
+		if !choice.allows(upd.Member) {
 			r.mu.Unlock()
 			return nil, errors.New("member ", upd.Member, " is not allowed in policy group ", upd.Balancer)
 		}
 		avail, inc := r.policyMemberState(upd.Member)
-		states[i] = memberState{avail: avail, inc: inc}
-		if old.member != upd.Member || old.available != avail || old.incarnation != inc {
-			changed = true
+		if choice.member == upd.Member && choice.available == avail && choice.incarnation == inc {
+			continue
 		}
+		if nextPolicies == nil {
+			nextPolicies = maps.Clone(cur.policies)
+		}
+		choice.member = upd.Member
+		choice.available = avail
+		choice.incarnation = inc
+		choice.generation++
+		nextPolicies[upd.Balancer] = choice
+		notices = append(notices, policyDNSNotice{group: upd.Balancer, beforeGen: choice.generation})
 	}
-	if !changed {
+	if nextPolicies == nil {
 		r.mu.Unlock()
 		return cur, nil
-	}
-	nextPolicies := maps.Clone(cur.policies)
-	var notices []policyDNSNotice
-	for i, upd := range updates {
-		choice := nextPolicies[upd.Balancer]
-		if choice.member != upd.Member || choice.available != states[i].avail || choice.incarnation != states[i].inc {
-			choice.member = upd.Member
-			choice.available = states[i].avail
-			choice.incarnation = states[i].inc
-			choice.generation++
-			nextPolicies[upd.Balancer] = choice
-			notices = append(notices, policyDNSNotice{group: upd.Balancer, beforeGen: choice.generation})
-		}
 	}
 	retirers := r.policyDNSRetirersLocked()
 	snap := r.commitPolicyStateLocked(prev, prev.ownRules, nil, cur.manifestRevision, cur.blockTag, nextPolicies, cur.invalidated)
@@ -1050,18 +1005,7 @@ func (r *Router) ReloadPublishingWithPolicy(base *Config, sets map[string]*Confi
 	}()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if publish != nil {
-		apply := publish
-		publish = func() {
-			r.publication.Add(1)
-			apply()
-		}
-		defer func() {
-			if r.publication.Load()&1 != 0 {
-				r.publication.Add(1)
-			}
-		}()
-	}
+	defer r.endPublication()
 	var err error
 	notices, retirers, err = r.reloadRuleSets(base, sets, policy, publish)
 	return err

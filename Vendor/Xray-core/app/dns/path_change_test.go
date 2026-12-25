@@ -16,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/net/cnc"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/pipe"
@@ -30,7 +31,7 @@ func shortPathChangeTimers(t *testing.T, settle, grace time.Duration) {
 }
 
 func startedDNS(t *testing.T, server Server) {
-	d := &DNS{clients: []*Client{{server: server}}}
+	d := &DNS{clients: []*Client{{server: server}}, pool: newContextPool()}
 	common.Must(d.Start())
 	t.Cleanup(func() { d.Close() })
 }
@@ -73,14 +74,14 @@ func startDoHServer(t *testing.T, serve func(conn int, query []byte) []byte) *do
 	return s
 }
 
-func receive(t *testing.T, c chan int, what string) int {
+func receive[T any](t *testing.T, c <-chan T, what string) T {
 	t.Helper()
 	select {
 	case v := <-c:
 		return v
 	case <-time.After(5 * time.Second):
 		t.Fatalf("no %s", what)
-		return 0
+		panic("unreachable")
 	}
 }
 
@@ -155,7 +156,7 @@ func (r countingRetirer) retire(grace time.Duration) { r.retired <- grace }
 func TestPathChangeBurstsRetireConnectionsAtMostTwice(t *testing.T) {
 	shortPathChangeTimers(t, 50*time.Millisecond, time.Second)
 	server := countingRetirer{retired: make(chan time.Duration, 16)}
-	d := &DNS{clients: []*Client{{server: server}}}
+	d := &DNS{clients: []*Client{{server: server}}, pool: newContextPool()}
 	common.Must(d.Start())
 	for range 5 {
 		internet.SocketPathChanged()
@@ -176,16 +177,10 @@ func TestPathChangeBurstsRetireConnectionsAtMostTwice(t *testing.T) {
 
 // udpFlows is a routing.Dispatcher whose every Dispatch opens a flow that answer serves.
 type udpFlows struct {
+	routing.Dispatcher
 	opened atomic.Int32
 	answer func(flow int, query []byte) []byte
 	ended  chan int
-}
-
-func (*udpFlows) Type() interface{} { return nil }
-func (*udpFlows) Start() error      { return nil }
-func (*udpFlows) Close() error      { return nil }
-func (*udpFlows) DispatchLink(context.Context, net.Destination, *transport.Link) error {
-	return nil
 }
 
 func (f *udpFlows) Dispatch(_ context.Context, dest net.Destination) (*transport.Link, error) {
@@ -322,15 +317,9 @@ func TestALookupAskedAfterAskAnewDoesNotJoinAQuerySentBefore(t *testing.T) {
 
 // dohLinks is a routing.Dispatcher that hands each dial's far end to serve, as a proxy outbound would.
 type dohLinks struct {
+	routing.Dispatcher
 	dials atomic.Int32
 	serve func(dial int, conn gonet.Conn)
-}
-
-func (*dohLinks) Type() interface{} { return nil }
-func (*dohLinks) Start() error      { return nil }
-func (*dohLinks) Close() error      { return nil }
-func (*dohLinks) DispatchLink(context.Context, net.Destination, *transport.Link) error {
-	return nil
 }
 
 func (d *dohLinks) Dispatch(context.Context, net.Destination) (*transport.Link, error) {

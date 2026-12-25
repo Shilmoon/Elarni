@@ -252,13 +252,9 @@ func (s *DNS) Start() error {
 	s.system.start()
 	// Elarni: name server connections left on the old path after a network change stalled every query on them.
 	s.stopRetiring = onSocketPathChange(func(grace time.Duration) {
-		for _, client := range s.clients {
-			if server, ok := client.server.(interface{ retire(time.Duration) }); ok {
-				server.retire(grace)
-			}
-		}
+		retireClients(s.clients, grace)
 		if s.parent == nil {
-			s.retireOnPathChange(grace)
+			s.pool.retireOnPathChange(grace)
 		}
 	})
 	// Elarni: and the DNS of every other rule set, each with its own connections to retire.
@@ -278,16 +274,13 @@ func (s *DNS) Close() error {
 	// Elarni: with the DNS of every other rule set and every isolated F5 context.
 	s.Lock()
 	views := s.views
-	pool := s.pool
 	parent := s.parent
 	s.views, s.closed = nil, true
 	s.Unlock()
-	if pool != nil {
-		if parent == nil {
-			pool.closeAll()
-		} else {
-			pool.closeView(s)
-		}
+	if parent == nil {
+		s.pool.closeAll()
+	} else {
+		s.pool.closeView(s)
 	}
 	for _, view := range views {
 		view.Close()
