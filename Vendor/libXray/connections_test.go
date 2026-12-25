@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -22,14 +23,63 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-func freeTCPPort(t *testing.T) int {
+// startPerAppCore starts a core whose one per-app rule, for process, sends connections to an echo
+// server and blocks all others. It returns the port the core listens on.
+func startPerAppCore(t *testing.T, process string) int {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	echo, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
-	return listener.Addr().(*net.TCPAddr).Port
+	t.Cleanup(func() { echo.Close() })
+	go func() {
+		for {
+			connection, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer connection.Close(); _, _ = io.Copy(connection, connection) }()
+		}
+	}()
+	inbound := freePort(t)
+	// The lookup matches the socket to the routed target, as a TUN flow's is: the inbound routes
+	// to its own address, and the direct outbound dials the echo server instead.
+	config := map[string]any{
+		"inbounds": []any{map[string]any{"tag": "elarni-tun", "listen": "127.0.0.1", "port": inbound, "protocol": "dokodemo-door",
+			"settings": map[string]any{"network": "tcp"}}},
+		"outbounds": []any{
+			map[string]any{"tag": "elarni-direct", "protocol": "freedom",
+				"settings": map[string]any{"redirect": echo.Addr().String()}},
+			map[string]any{"tag": "elarni-apps-0", "protocol": "loopback", "settings": map[string]any{"inboundTag": "elarni-apps-0"}},
+			map[string]any{"tag": "elarni-block", "protocol": "blackhole"},
+		},
+		"routing": map[string]any{"rules": []any{
+			map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "process": []string{process},
+				"outboundTag": "elarni-apps-0", "ruleTag": "elarni-per-app-listed-0"},
+			map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "outboundTag": "elarni-block", "ruleTag": "elarni-per-app-other"},
+			map[string]any{"type": "field", "inboundTag": []string{"elarni-apps-0"}, "outboundTag": "elarni-direct"},
+		}},
+	}
+	raw, _ := json.Marshal(config)
+	if err := xray.RunXrayFromJSON(string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = xray.StopXray() })
+	return inbound
+}
+
+// readConnections reads the running core's list and its JSON.
+func readConnections(t *testing.T, epoch int64, after uint64) (xray.ConnectionsResult, string) {
+	t.Helper()
+	resp, raw := invokePolicyCall(t, "readConnections", map[string]any{"epoch": epoch, "after": after})
+	if !resp.Success {
+		t.Fatalf("readConnections failed: %+v", resp)
+	}
+	var out xray.ConnectionsResult
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out, string(raw)
 }
 
 // The connections view names the app that per-app routing found and the outbound that took the
@@ -42,60 +92,8 @@ func TestReadConnectionsNamesTheAppAndTheRoute(t *testing.T) {
 	if resolved, err := filepath.EvalSymlinks(executable); err == nil {
 		executable = resolved
 	}
-	echo, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer echo.Close()
-	go func() {
-		for {
-			connection, err := echo.Accept()
-			if err != nil {
-				return
-			}
-			go func() { defer connection.Close(); _, _ = io.Copy(connection, connection) }()
-		}
-	}()
-	target := echo.Addr().(*net.TCPAddr).Port
-	inbound := freeTCPPort(t)
-	// The lookup matches the socket to the routed target, as a TUN flow's is: the inbound routes
-	// to its own address, and the direct outbound dials the echo server instead.
-	config := map[string]any{
-		"inbounds": []any{map[string]any{"tag": "elarni-tun", "listen": "127.0.0.1", "port": inbound, "protocol": "dokodemo-door",
-			"settings": map[string]any{"network": "tcp"}}},
-		"outbounds": []any{
-			map[string]any{"tag": "elarni-direct", "protocol": "freedom",
-				"settings": map[string]any{"redirect": net.JoinHostPort("127.0.0.1", strconv.Itoa(target))}},
-			map[string]any{"tag": "elarni-apps-0", "protocol": "loopback", "settings": map[string]any{"inboundTag": "elarni-apps-0"}},
-			map[string]any{"tag": "elarni-block", "protocol": "blackhole"},
-		},
-		"routing": map[string]any{"rules": []any{
-			map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "process": []string{executable},
-				"outboundTag": "elarni-apps-0", "ruleTag": "elarni-per-app-listed-0"},
-			map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "outboundTag": "elarni-block", "ruleTag": "elarni-per-app-other"},
-			map[string]any{"type": "field", "inboundTag": []string{"elarni-apps-0"}, "outboundTag": "elarni-direct"},
-		}},
-	}
-	raw, _ := json.Marshal(config)
-	if err := xray.RunXrayFromJSON(string(raw)); err != nil {
-		t.Fatal(err)
-	}
-	defer xray.StopXray()
-
-	read := func(epoch int64, after uint64) xray.ConnectionsResult {
-		t.Helper()
-		var reply struct {
-			Success bool                   `json:"success"`
-			Data    xray.ConnectionsResult `json:"data"`
-		}
-		answer := Invoke(`{"apiVersion":1,"method":"readConnections","payload":{"epoch":` + strconv.FormatInt(epoch, 10) +
-			`,"after":` + strconv.FormatUint(after, 10) + `}}`)
-		if err := json.Unmarshal([]byte(answer), &reply); err != nil || !reply.Success {
-			t.Fatalf("readConnections: %s", answer)
-		}
-		return reply.Data
-	}
-	empty := read(0, 0)
+	inbound := startPerAppCore(t, executable)
+	empty, _ := readConnections(t, 0, 0)
 	if empty.Epoch == 0 || len(empty.Connections) != 0 {
 		t.Fatalf("before any connection: %+v", empty)
 	}
@@ -113,7 +111,7 @@ func TestReadConnectionsNamesTheAppAndTheRoute(t *testing.T) {
 		t.Fatalf("the connection was not routed direct: %q", reply)
 	}
 
-	result := read(empty.Epoch, empty.Seq)
+	result, _ := readConnections(t, empty.Epoch, empty.Seq)
 	if len(result.Connections) != 1 {
 		t.Fatalf("connections %+v", result)
 	}
@@ -129,11 +127,11 @@ func TestReadConnectionsNamesTheAppAndTheRoute(t *testing.T) {
 	if entry.Owner != "found" || entry.PID != os.Getpid() || !samePath(path, executable) {
 		t.Fatalf("owner %+v, want pid %d %s", entry, os.Getpid(), executable)
 	}
-	if later := read(result.Epoch, result.Seq); len(later.Connections) != 0 || later.Epoch != result.Epoch {
+	if later, _ := readConnections(t, result.Epoch, result.Seq); len(later.Connections) != 0 || later.Epoch != result.Epoch {
 		t.Fatalf("unchanged list: %+v", later)
 	}
 	// A reader of an older core's list gets this core's list from the start.
-	if again := read(result.Epoch-1, result.Seq); len(again.Connections) != 1 || again.Epoch != result.Epoch {
+	if again, _ := readConnections(t, result.Epoch-1, result.Seq); len(again.Connections) != 1 || again.Epoch != result.Epoch {
 		t.Fatalf("another epoch: %+v", again)
 	}
 }
@@ -146,17 +144,9 @@ func samePath(a, b string) bool {
 }
 
 func TestReadConnectionsNeedsARunningCore(t *testing.T) {
-	answer := Invoke(`{"apiVersion":1,"method":"readConnections","payload":{"epoch":0,"after":0}}`)
-	if !json.Valid([]byte(answer)) || !containsFalse(answer) {
-		t.Fatalf("readConnections without a core: %s", answer)
+	if resp, data := invokePolicyCallRaw(t, `{"apiVersion":1,"method":"readConnections","payload":{"epoch":0,"after":0}}`); resp.Success {
+		t.Fatalf("readConnections without a core: %s", data)
 	}
-}
-
-func containsFalse(answer string) bool {
-	var reply struct {
-		Success bool `json:"success"`
-	}
-	return json.Unmarshal([]byte(answer), &reply) == nil && !reply.Success
 }
 
 func startTestHTTPConnectExit(t *testing.T, name string) int {
@@ -226,27 +216,9 @@ func TestReadConnectionsImmutablePolicyHistoryReloadProbesAndRingWrap(t *testing
 
 	exitA := startTestHTTPConnectExit(t, "exit-a")
 	exitB := startTestHTTPConnectExit(t, "exit-b")
-	directLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = directLn.Close() })
-	go func() {
-		for {
-			c, err := directLn.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				if _, err := http.ReadRequest(bufio.NewReader(conn)); err != nil {
-					return
-				}
-				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndirect")
-			}(c)
-		}
-	}()
-	socksPort := freeTCPPort(t)
+	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "direct") }))
+	t.Cleanup(direct.Close)
+	socksPort := freePort(t)
 
 	build := func(rev uint64, swapRuleSlots bool) (string, map[string]any) {
 		cfg := map[string]any{
@@ -259,7 +231,7 @@ func TestReadConnectionsImmutablePolicyHistoryReloadProbesAndRingWrap(t *testing
 			"outbounds": []any{
 				map[string]any{"tag": "rec-a", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitA}},
 				map[string]any{"tag": "rec-b", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitB}},
-				map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{"redirect": directLn.Addr().String()}},
+				map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{"redirect": direct.Listener.Addr().String()}},
 				map[string]any{"tag": "elarni-apps-0", "protocol": "loopback", "settings": map[string]any{"inboundTag": "elarni-apps-0"}},
 				map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole", "settings": map[string]any{}},
 				map[string]any{"tag": "elarni-policy-client-a", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitA}},
@@ -320,19 +292,6 @@ func TestReadConnectionsImmutablePolicyHistoryReloadProbesAndRingWrap(t *testing
 			},
 		}
 		return string(cfgBytes), manifest
-	}
-
-	readConns := func(epoch int64, after uint64) (xray.ConnectionsResult, string) {
-		t.Helper()
-		resp, raw := invokePolicyCall(t, "readConnections", map[string]any{"epoch": epoch, "after": after})
-		if !resp.Success {
-			t.Fatalf("readConnections failed: %+v", resp)
-		}
-		var out xray.ConnectionsResult
-		if err := json.Unmarshal(raw, &out); err != nil {
-			t.Fatal(err)
-		}
-		return out, string(raw)
 	}
 
 	cfg42, manifest42 := build(42, false)
@@ -415,7 +374,7 @@ func TestReadConnectionsImmutablePolicyHistoryReloadProbesAndRingWrap(t *testing
 	// Read full history and verify immutable dispatch-time attribution, ZERO raw internal
 	// policy/rule/client/balancer tags in JSON, probe exclusion, loopback merge, and rev 42 vs
 	// rev 43 rule-slot preservation!
-	hist, rawJSON := readConns(0, 0)
+	hist, rawJSON := readConnections(t, 0, 0)
 	for _, forbidden := range []string{
 		"elarni-policy-g1", "elarni-policy-g2", "elarni-policy-client-a", "elarni-policy-client-b",
 		"elarni-policy-block", `"r-g1"`, `"r-g2"`, "probe-excluded.test",
@@ -509,7 +468,7 @@ func TestReadConnectionsImmutablePolicyHistoryReloadProbesAndRingWrap(t *testing
 	}
 	wg.Wait()
 
-	wrapped, _ := readConns(0, 0)
+	wrapped, _ := readConnections(t, 0, 0)
 	if len(wrapped.Connections) != 500 {
 		t.Fatalf("ring capacity = %d, want 500", len(wrapped.Connections))
 	}
@@ -522,13 +481,13 @@ func TestReadConnectionsImmutablePolicyHistoryReloadProbesAndRingWrap(t *testing
 			t.Fatalf("ring entry[%d].Seq = %d, want %d", i, c.Seq, wantSeq)
 		}
 	}
-	if inc, _ := readConns(wrapped.Epoch, wrapped.Seq-5); len(inc.Connections) != 5 || inc.Connections[0].Seq != wrapped.Seq-4 || inc.Connections[4].Seq != wrapped.Seq {
+	if inc, _ := readConnections(t, wrapped.Epoch, wrapped.Seq-5); len(inc.Connections) != 5 || inc.Connections[0].Seq != wrapped.Seq-4 || inc.Connections[4].Seq != wrapped.Seq {
 		t.Fatalf("incremental paging after wrap = %d entries (seq=%d)", len(inc.Connections), inc.Seq)
 	}
-	if none, _ := readConns(wrapped.Epoch, wrapped.Seq); len(none.Connections) != 0 {
+	if none, _ := readConnections(t, wrapped.Epoch, wrapped.Seq); len(none.Connections) != 0 {
 		t.Fatalf("caught-up paging returned %d entries, want 0", len(none.Connections))
 	}
-	if resync, _ := readConns(wrapped.Epoch-1, wrapped.Seq); len(resync.Connections) != 500 || resync.Epoch != wrapped.Epoch {
+	if resync, _ := readConnections(t, wrapped.Epoch-1, wrapped.Seq); len(resync.Connections) != 500 || resync.Epoch != wrapped.Epoch {
 		t.Fatalf("epoch-mismatch resync returned %d entries (epoch=%d)", len(resync.Connections), resync.Epoch)
 	}
 }
@@ -540,7 +499,7 @@ func TestReadConnectionsLegacyMultiRuleSetPreservesWireShape(t *testing.T) {
 
 	exitA := startTestHTTPConnectExit(t, "legacy-a")
 	exitB := startTestHTTPConnectExit(t, "legacy-b")
-	socksPort := freeTCPPort(t)
+	socksPort := freePort(t)
 
 	cfg := map[string]any{
 		"log":    map[string]any{"loglevel": "none"},
@@ -584,11 +543,7 @@ func TestReadConnectionsLegacyMultiRuleSetPreservesWireShape(t *testing.T) {
 		t.Fatalf("legacy multi-rule-set dial = (%q, %v), want legacy-b", body, err)
 	}
 
-	resp, raw := invokePolicyCall(t, "readConnections", map[string]any{"epoch": 0, "after": 0})
-	if !resp.Success {
-		t.Fatalf("readConnections failed: %+v", resp)
-	}
-	rawJSON := string(raw)
+	out, rawJSON := readConnections(t, 0, 0)
 	for _, forbidden := range []string{
 		`"ruleSet"`, `"policyRevision"`, `"policyGroupSlot"`, `"policyMemberSlot"`,
 		`"policyRuleSlot"`, `"policyGroupGeneration"`, `"policyRouteGeneration"`,
@@ -596,10 +551,6 @@ func TestReadConnectionsLegacyMultiRuleSetPreservesWireShape(t *testing.T) {
 		if strings.Contains(rawJSON, forbidden) {
 			t.Fatalf("legacy non-policy readConnections unexpectedly emitted %s:\n%s", forbidden, rawJSON)
 		}
-	}
-	var out xray.ConnectionsResult
-	if err := json.Unmarshal(raw, &out); err != nil {
-		t.Fatal(err)
 	}
 	if len(out.Connections) != 1 || out.Connections[0].Outbound != "b" || out.Connections[0].RuleSet != "" {
 		t.Fatalf("unexpected legacy connection entry: %+v", out.Connections)
@@ -613,30 +564,12 @@ func TestReadConnectionsSanitizesInternalRuleTagsInOutbound(t *testing.T) {
 	withPolicyReleaseStage(t, "groups")
 	t.Cleanup(func() { _ = xray.StopXray() })
 
-	directLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = directLn.Close() })
-	go func() {
-		for {
-			c, err := directLn.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				if _, err := http.ReadRequest(bufio.NewReader(conn)); err != nil {
-					return
-				}
-				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-			}(c)
-		}
-	}()
+	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") }))
+	t.Cleanup(direct.Close)
 
 	t.Run("policy_session", func(t *testing.T) {
 		exitA := startTestHTTPConnectExit(t, "exit-a")
-		socksPort := freeTCPPort(t)
+		socksPort := freePort(t)
 		cfg := map[string]any{
 			"log":          map[string]any{"loglevel": "none"},
 			"elarniPolicy": map[string]any{"version": 1, "revision": 5, "blockTag": "elarni-policy-block"},
@@ -645,9 +578,9 @@ func TestReadConnectionsSanitizesInternalRuleTagsInOutbound(t *testing.T) {
 				map[string]any{"tag": "in", "listen": "127.0.0.1", "port": socksPort, "protocol": "socks", "settings": map[string]any{"auth": "noauth"}},
 			},
 			"outbounds": []any{
-				map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{"redirect": directLn.Addr().String()}},
-				map[string]any{"tag": "outer_ElArNi-RuLe-privateLabel", "protocol": "freedom", "settings": map[string]any{"redirect": directLn.Addr().String()}},
-				map[string]any{"tag": "r-g1", "protocol": "freedom", "settings": map[string]any{"redirect": directLn.Addr().String()}},
+				map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{"redirect": direct.Listener.Addr().String()}},
+				map[string]any{"tag": "outer_ElArNi-RuLe-privateLabel", "protocol": "freedom", "settings": map[string]any{"redirect": direct.Listener.Addr().String()}},
+				map[string]any{"tag": "r-g1", "protocol": "freedom", "settings": map[string]any{"redirect": direct.Listener.Addr().String()}},
 				map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole", "settings": map[string]any{}},
 				map[string]any{"tag": "elarni-policy-client-a", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitA}},
 			},
@@ -693,21 +626,13 @@ func TestReadConnectionsSanitizesInternalRuleTagsInOutbound(t *testing.T) {
 			t.Fatalf("dial g1.test = (%q, %v), want exit-a", body, err)
 		}
 
-		resp, raw := invokePolicyCall(t, "readConnections", map[string]any{"epoch": 0, "after": 0})
-		if !resp.Success {
-			t.Fatalf("readConnections failed: %+v", resp)
-		}
-		rawJSON := string(raw)
+		out, rawJSON := readConnections(t, 0, 0)
 		for _, forbidden := range []string{
 			"outer_ElArNi", "RuLe-privateLabel", "privateLabel", `"r-g1"`, "elarni-policy-",
 		} {
 			if strings.Contains(rawJSON, forbidden) {
 				t.Fatalf("policy readConnections leaked %q:\n%s", forbidden, rawJSON)
 			}
-		}
-		var out xray.ConnectionsResult
-		if err := json.Unmarshal(raw, &out); err != nil {
-			t.Fatal(err)
 		}
 		if len(out.Connections) != 4 {
 			t.Fatalf("expected 4 connections, got %d: %+v", len(out.Connections), out.Connections)
@@ -718,7 +643,7 @@ func TestReadConnectionsSanitizesInternalRuleTagsInOutbound(t *testing.T) {
 	})
 
 	t.Run("legacy_session_sanitizes_embedded_rule_outbound_and_keeps_v1_shape", func(t *testing.T) {
-		socksPort := freeTCPPort(t)
+		socksPort := freePort(t)
 		cfg := map[string]any{
 			"log":    map[string]any{"loglevel": "none"},
 			"policy": map[string]any{"levels": map[string]any{"0": map[string]any{"downlinkOnly": 0}}},
@@ -726,7 +651,7 @@ func TestReadConnectionsSanitizesInternalRuleTagsInOutbound(t *testing.T) {
 				map[string]any{"tag": "in", "listen": "127.0.0.1", "port": socksPort, "protocol": "socks", "settings": map[string]any{"auth": "noauth"}},
 			},
 			"outbounds": []any{
-				map[string]any{"tag": "outer_ElArNi-RuLe-privateLabel", "protocol": "freedom", "settings": map[string]any{"redirect": directLn.Addr().String()}},
+				map[string]any{"tag": "outer_ElArNi-RuLe-privateLabel", "protocol": "freedom", "settings": map[string]any{"redirect": direct.Listener.Addr().String()}},
 			},
 		}
 		cfgBytes, err := json.Marshal(cfg)
@@ -741,19 +666,11 @@ func TestReadConnectionsSanitizesInternalRuleTagsInOutbound(t *testing.T) {
 		if body, err := dialSOCKSHTTP(socksPort, "legacy-rule.test", 3*time.Second); err != nil || body != "ok" {
 			t.Fatalf("legacy dial = (%q, %v), want ok", body, err)
 		}
-		resp, raw := invokePolicyCall(t, "readConnections", map[string]any{"epoch": 0, "after": 0})
-		if !resp.Success {
-			t.Fatalf("readConnections failed: %+v", resp)
-		}
-		rawJSON := string(raw)
+		out, rawJSON := readConnections(t, 0, 0)
 		for _, forbidden := range []string{"outer_ElArNi", "privateLabel", `"ruleSet"`, `"policyRevision"`} {
 			if strings.Contains(rawJSON, forbidden) {
 				t.Fatalf("legacy readConnections leaked %q:\n%s", forbidden, rawJSON)
 			}
-		}
-		var out xray.ConnectionsResult
-		if err := json.Unmarshal(raw, &out); err != nil {
-			t.Fatal(err)
 		}
 		if len(out.Connections) != 1 || out.Connections[0].Outbound != "" {
 			t.Fatalf("unexpected legacy connection entry: %+v", out.Connections)

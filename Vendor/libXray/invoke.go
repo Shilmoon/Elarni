@@ -636,20 +636,20 @@ func invokePing(payload json.RawMessage) string {
 	if err := ctx.Err(); err != nil {
 		return encodeInvokeResponse(nil, errors.New(probe.Code(err)))
 	}
+	if request.RunningCore && (request.ConfigJSON != "" || request.Proxy != "" || request.PacketPath) {
+		return encodeInvokeResponse(nil, errors.New("invalid_running_core_probe"))
+	}
+	if request.PacketPath && (request.ConfigJSON != "" || request.Proxy != "") {
+		return encodeInvokeResponse(nil, errors.New("invalid_packet_probe"))
+	}
 	if request.Transfer {
 		return invokeTransfer(ctx, request)
 	}
 	if request.RunningCore {
-		if request.ConfigJSON != "" || request.Proxy != "" || request.PacketPath {
-			return encodeInvokeResponse(nil, errors.New("invalid_running_core_probe"))
-		}
 		delay, delays, err := xray.PingRunningCore(ctx, request.OutboundTag, request.Timeout, request.URL, request.Method, request.Samples, expected)
 		return encodeInvokeResponse(&PingResponse{Delay: delay, Exit: exit(err), Delays: delays}, err)
 	}
 	if request.PacketPath {
-		if request.ConfigJSON != "" || request.Proxy != "" {
-			return encodeInvokeResponse(nil, errors.New("invalid_packet_probe"))
-		}
 		ctx, recorder := probe.New(ctx, "")
 		probe.Emit(ctx, "request_begin", nil, 0)
 		delay, delays, err := nodep.MeasureContext(ctx, request.Timeout, request.URL, "", request.Method, request.Mode, request.Samples, expected)
@@ -693,16 +693,10 @@ func invokeTransfer(ctx context.Context, request PingRequest) string {
 			Verdict: result.Verdict, TransferBytes: result.Bytes}, err)
 	}
 	if request.RunningCore {
-		if request.ConfigJSON != "" || request.Proxy != "" || request.PacketPath {
-			return encodeInvokeResponse(nil, errors.New("invalid_running_core_probe"))
-		}
 		result, err := xray.TransferRunningCore(ctx, request.OutboundTag, request.URL, limits)
 		return respond(result, nil, err)
 	}
 	if request.PacketPath {
-		if request.ConfigJSON != "" || request.Proxy != "" {
-			return encodeInvokeResponse(nil, errors.New("invalid_packet_probe"))
-		}
 		return respond(nodep.MeasureTransferContext(ctx, request.URL, "", limits), nil, nil)
 	}
 	result, diagnostic, err := xray.TransferJSONWithPreparation(ctx, request.ConfigJSON,

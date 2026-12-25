@@ -1,7 +1,6 @@
 package libXray
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -34,6 +33,24 @@ func invokePolicyCall(t *testing.T, method string, payload any) (invokeResponse,
 		t.Fatal(err)
 	}
 	return invokePolicyCallRaw(t, string(body))
+}
+
+// invokeMap calls a method whose reply is read as a map; the map is nil for a reply without data.
+func invokeMap(t *testing.T, method string, payload any) (bool, map[string]any) {
+	t.Helper()
+	resp, raw := invokePolicyCall(t, method, payload)
+	var data map[string]any
+	if len(raw) != 0 {
+		if err := json.Unmarshal(raw, &data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return resp.Success, data
+}
+
+// paddedManifest fills a manifest with spaces before its closing brace, up to size bytes.
+func paddedManifest(manifest []byte, size int) string {
+	return string(manifest[:len(manifest)-1]) + strings.Repeat(" ", size-len(manifest)) + "}"
 }
 
 func makeInvokePolicyFixture(rev uint64, extraOutbounds []any, extraRules []any) (string, []byte) {
@@ -344,44 +361,21 @@ func TestInvokeReloadRoutingWithPolicyManifestSizeBoundary(t *testing.T) {
 	}
 
 	cfg11, baseManifest := makeInvokePolicyFixture(11, nil, nil)
-	padManifest := func(targetLen int) []byte {
-		pad := targetLen - len(baseManifest)
-		if pad < 0 {
-			t.Fatalf("base manifest %d exceeds targetLen %d", len(baseManifest), targetLen)
-		}
-		out := make([]byte, 0, targetLen)
-		out = append(out, baseManifest[:len(baseManifest)-1]...)
-		out = append(out, bytes.Repeat([]byte(" "), pad)...)
-		out = append(out, '}')
-		return out
+	buildPayload := func(size int) string {
+		return fmt.Sprintf(`{"configJSON":%q,"policyManifest":%s,"session":%q,"expectedRevision":10}`, cfg11, paddedManifest(baseManifest, size), sess.SessionID())
 	}
-	buildPayload := func(manifest []byte) []byte {
-		cfgQuoted, _ := json.Marshal(cfg11)
-		sessQuoted, _ := json.Marshal(sess.SessionID())
-		var buf bytes.Buffer
-		buf.Grow(len(cfgQuoted) + len(manifest) + 96)
-		buf.WriteString(`{"configJSON":`)
-		buf.Write(cfgQuoted)
-		buf.WriteString(`,"policyManifest":`)
-		buf.Write(manifest)
-		buf.WriteString(`,"session":`)
-		buf.Write(sessQuoted)
-		buf.WriteString(`,"expectedRevision":10}`)
-		return buf.Bytes()
-	}
-
-	reload := func(payload []byte) invokeResponse {
-		resp, _ := invokePolicyCallRaw(t, `{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":`+string(payload)+`}`)
+	reload := func(payload string) invokeResponse {
+		resp, _ := invokePolicyCallRaw(t, `{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":`+payload+`}`)
 		return resp
 	}
-	if resp := reload(buildPayload(padManifest(xray.MaxPolicyManifestBytes))); !resp.Success {
+	if resp := reload(buildPayload(xray.MaxPolicyManifestBytes)); !resp.Success {
 		t.Fatalf("exact MaxPolicyManifestBytes reload failed: %+v", resp)
 	}
 	pad4MiB := strings.Repeat("a", 4*1024*1024)
-	for name, payload := range map[string][]byte{
-		"one byte over":        buildPayload(padManifest(xray.MaxPolicyManifestBytes + 1)),
-		"4 MiB manifest first": []byte(`{"policyManifest":{"version":1,"pad":"` + pad4MiB + `"},"configJSON":"{}","session":"s","expectedRevision":11}`),
-		"4 MiB manifest last":  []byte(`{"configJSON":"{}","session":"s","expectedRevision":11,"policyManifest":{"version":1,"pad":"` + pad4MiB + `"}}`),
+	for name, payload := range map[string]string{
+		"one byte over":        buildPayload(xray.MaxPolicyManifestBytes + 1),
+		"4 MiB manifest first": `{"policyManifest":{"version":1,"pad":"` + pad4MiB + `"},"configJSON":"{}","session":"s","expectedRevision":11}`,
+		"4 MiB manifest last":  `{"configJSON":"{}","session":"s","expectedRevision":11,"policyManifest":{"version":1,"pad":"` + pad4MiB + `"}}`,
 	} {
 		if resp := reload(payload); resp.Success || !strings.Contains(resp.Err, "policy_manifest_oversized") {
 			t.Fatalf("%s = %+v, want policy_manifest_oversized", name, resp)

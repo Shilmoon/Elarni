@@ -68,7 +68,8 @@ type ProcessRuleCheckResponse struct {
 
 func invokeCheckProcessRules(payload json.RawMessage) string {
 	request, err := decodePayload[ProcessRuleCheckRequest](payload)
-	if err != nil || !validProcessRules(request.Rules, 256) || len(request.Apps) > 4096 {
+	if err != nil || len(request.Rules) > 256 || len(request.Apps) > 4096 ||
+		slices.ContainsFunc(request.Rules, func(rule string) bool { return !validProcessRule(rule) }) {
 		return encodeInvokeResponse(nil, errors.New("invalid_rules"))
 	}
 	response := checkProcessRules(request.Rules)
@@ -95,20 +96,7 @@ func sameProcessRules(rules, apps []string) map[string]string {
 	return same
 }
 
-// The same bounds as per-app settings: 256 rules of 1024 bytes without control characters. An
-// app list is longer.
-func validProcessRules(rules []string, most int) bool {
-	if len(rules) > most {
-		return false
-	}
-	for _, rule := range rules {
-		if !validProcessRule(rule) {
-			return false
-		}
-	}
-	return true
-}
-
+// The same bounds as per-app settings: 256 rules of 1024 bytes without control characters.
 func validProcessRule(rule string) bool {
 	return rule != "" && len(rule) <= 1024 && strings.TrimSpace(rule) == rule &&
 		strings.IndexFunc(rule, unicode.IsControl) < 0

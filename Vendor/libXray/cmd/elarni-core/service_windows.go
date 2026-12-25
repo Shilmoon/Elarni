@@ -15,6 +15,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/xtls/libxray/update"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
@@ -513,7 +514,7 @@ func answerServiceRequest(handle windows.Handle, users []string, hooks vpnServic
 		return reply, child, release
 	case "update":
 		// The helper trusts nothing in the directory but the release key's signature.
-		if hooks.update == nil || !updateArgument(request.Directory) {
+		if hooks.update == nil || !update.ValidLocalDirectory(request.Directory) {
 			return rejected, 0, nil
 		}
 		commit, release, ok := limiter.reserveUpdate()

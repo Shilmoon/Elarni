@@ -277,26 +277,16 @@ func TestPreparedAssetsTrimAGeofileOverTheCoreLimit(t *testing.T) {
 	if file.Bytes != int64(len(small)) || file.OriginalBytes != int64(len(original)+filler) {
 		t.Fatalf("sizes %+v", file)
 	}
+	// The stored original is trimmed again without a download.
+	request.Previous = value.AssetRevision
+	if _, err := Prepare(context.Background(), root, request, bodies(func(string) ([]byte, error) { return nil, errors.New("fetch_failed") })); err != nil {
+		t.Fatalf("stored original: %v", err)
+	}
+	request.Previous = ""
 	// The core would load the complete file whole.
 	request.Reduce = false
 	if _, err := Prepare(context.Background(), root, request, fetch); err == nil || err.Error() != "input_too_large" {
 		t.Fatalf("complete file: %v, want input_too_large", err)
-	}
-}
-
-// Elarni: runetfreedom's RU geosite.dat passed 64 MiB and still prepares via streaming reduction.
-func TestGeofilesLargerThan64MiBArePrepared(t *testing.T) {
-	root := t.TempDir()
-	original := testSite(testSiteEntry("TEST", "example.com"),
-		&geodata.GeoSite{Code: "BIG", Domain: []*geodata.Domain{{Value: string(bytes.Repeat([]byte("a"), 82<<20)), Type: geodata.Domain_Substr}}})
-	request := PrepareRequest{Files: map[string]string{"geosite": "https://example.invalid/geosite.dat"}, Selectors: []string{"geosite:test"}, Reduce: true}
-	value, err := Prepare(context.Background(), root, request, bodies(func(string) ([]byte, error) { return original, nil }))
-	if err != nil {
-		t.Fatalf("download of a %d MiB geosite: %v", len(original)>>20, err)
-	}
-	request.Previous = value.AssetRevision
-	if _, err := Prepare(context.Background(), root, request, bodies(func(string) ([]byte, error) { return nil, errors.New("fetch_failed") })); err != nil {
-		t.Fatalf("stored %d MiB geosite: %v", len(original)>>20, err)
 	}
 }
 
@@ -667,42 +657,52 @@ func TestPrepareRebuildsWhenPreviousCountJSONIsMissingOrTruncated(t *testing.T) 
 	}
 }
 
-func TestReusedOriginalSharesInode(t *testing.T) {
-	root := t.TempDir()
-	original := testSite(testSiteEntry("TEST", "example.com"), testSiteEntry("OTHER", "other.example"))
-	request := PrepareRequest{
-		Files:     map[string]string{"geosite": "https://example.invalid/geosite.dat"},
-		Selectors: []string{"geosite:test"},
-		Reduce:    true,
-	}
-	first, err := Prepare(context.Background(), root, request, bodies(func(string) ([]byte, error) { return original, nil }))
-	if err != nil {
-		t.Fatal(err)
-	}
-	firstOrig := filepath.Join(root, first.AssetRevision, "geosite.original.dat")
-	firstInfo, err := os.Stat(firstOrig)
-	if err != nil {
-		t.Fatal(err)
-	}
+// reusedOriginal is a geofile prepared twice, the second time for other selectors.
+type reusedOriginal struct {
+	root                  string
+	request               PrepareRequest
+	original              []byte
+	first, second         *Prepared
+	firstPath, secondPath string
+	sameInode             bool
+}
 
+func prepareReusedOriginal(t *testing.T) reusedOriginal {
+	t.Helper()
+	r := reusedOriginal{
+		root:     t.TempDir(),
+		original: testSite(testSiteEntry("TEST", "example.com"), testSiteEntry("OTHER", "other.example")),
+		request:  PrepareRequest{Files: map[string]string{"geosite": "https://example.invalid/geosite.dat"}, Selectors: []string{"geosite:test"}, Reduce: true},
+	}
+	var err error
+	if r.first, err = Prepare(context.Background(), r.root, r.request, bodies(func(string) ([]byte, error) { return r.original, nil })); err != nil {
+		t.Fatal(err)
+	}
+	r.request.Previous, r.request.Selectors = r.first.AssetRevision, []string{"geosite:other"}
+	if r.second, err = Prepare(context.Background(), r.root, r.request, bodies(func(string) ([]byte, error) { return nil, errors.New("should_not_fetch") })); err != nil {
+		t.Fatal(err)
+	}
+	if r.second.AssetRevision == r.first.AssetRevision || r.second.Geofiles[0].Downloaded {
+		t.Fatalf("expected new revision reusing original, got %+v", r.second)
+	}
+	r.firstPath = filepath.Join(r.root, r.first.AssetRevision, "geosite.original.dat")
+	r.secondPath = filepath.Join(r.root, r.second.AssetRevision, "geosite.original.dat")
+	firstInfo, err := os.Stat(r.firstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondInfo, err := os.Stat(r.secondPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.sameInode = os.SameFile(firstInfo, secondInfo)
+	return r
+}
+
+func TestReusedOriginalSharesInode(t *testing.T) {
 	// Editing selectors produces a new revision whose original hard-links the previous one.
-	request.Previous = first.AssetRevision
-	request.Selectors = []string{"geosite:other"}
-	second, err := Prepare(context.Background(), root, request, bodies(func(string) ([]byte, error) {
-		return nil, errors.New("should_not_fetch")
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if second.AssetRevision == first.AssetRevision || second.Geofiles[0].Downloaded {
-		t.Fatalf("expected new revision reusing original, got %+v", second)
-	}
-	secondOrig := filepath.Join(root, second.AssetRevision, "geosite.original.dat")
-	secondInfo, err := os.Stat(secondOrig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !os.SameFile(firstInfo, secondInfo) {
+	r := prepareReusedOriginal(t)
+	if !r.sameInode {
 		t.Fatal("reused original does not share an inode with previous original")
 	}
 
@@ -711,7 +711,7 @@ func TestReusedOriginalSharesInode(t *testing.T) {
 	prevChunkHook := sameFileChunkHook
 	sameFileChunkHook = func() { chunksRead++ }
 	t.Cleanup(func() { sameFileChunkHook = prevChunkHook })
-	same, err := sameFile(context.Background(), firstOrig, secondOrig)
+	same, err := sameFile(context.Background(), r.firstPath, r.secondPath)
 	if err != nil || !same {
 		t.Fatalf("sameFile for hard-linked originals: same=%v err=%v", same, err)
 	}
@@ -721,41 +721,24 @@ func TestReusedOriginalSharesInode(t *testing.T) {
 	sameFileChunkHook = prevChunkHook
 
 	// Re-preparing with identical selectors hits sameFile's SameFile shortcut and keeps the revision.
-	request.Previous = second.AssetRevision
-	retained, err := Prepare(context.Background(), root, request, bodies(func(string) ([]byte, error) {
+	r.request.Previous = r.second.AssetRevision
+	retained, err := Prepare(context.Background(), r.root, r.request, bodies(func(string) ([]byte, error) {
 		return nil, errors.New("should_not_fetch")
 	}))
-	if err != nil || retained.AssetRevision != second.AssetRevision {
+	if err != nil || retained.AssetRevision != r.second.AssetRevision {
 		t.Fatalf("retained prepare: %+v %v", retained, err)
 	}
 
 	// Retiring the previous revision unlinks its entry while leaving the new revision's original intact.
-	if err := Retire(root, []string{second.AssetRevision}, false); err != nil {
+	if err := Retire(r.root, []string{r.second.AssetRevision}, false); err != nil {
 		t.Fatal(err)
 	}
-	if body, err := os.ReadFile(secondOrig); err != nil || !bytes.Equal(body, original) {
+	if body, err := os.ReadFile(r.secondPath); err != nil || !bytes.Equal(body, r.original) {
 		t.Fatalf("new revision original damaged after retiring previous: err=%v", err)
 	}
 }
 
 func TestReusedOriginalFallsBackToCopyWhenLinkFails(t *testing.T) {
-	root := t.TempDir()
-	original := testSite(testSiteEntry("TEST", "example.com"), testSiteEntry("OTHER", "other.example"))
-	request := PrepareRequest{
-		Files:     map[string]string{"geosite": "https://example.invalid/geosite.dat"},
-		Selectors: []string{"geosite:test"},
-		Reduce:    true,
-	}
-	first, err := Prepare(context.Background(), root, request, bodies(func(string) ([]byte, error) { return original, nil }))
-	if err != nil {
-		t.Fatal(err)
-	}
-	firstOrig := filepath.Join(root, first.AssetRevision, "geosite.original.dat")
-	firstInfo, err := os.Stat(firstOrig)
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	prevLink := linkAssetFile
 	linkCalls := 0
 	linkAssetFile = func(string, string) error {
@@ -764,35 +747,20 @@ func TestReusedOriginalFallsBackToCopyWhenLinkFails(t *testing.T) {
 	}
 	t.Cleanup(func() { linkAssetFile = prevLink })
 
-	request.Previous = first.AssetRevision
-	request.Selectors = []string{"geosite:other"}
-	second, err := Prepare(context.Background(), root, request, bodies(func(string) ([]byte, error) {
-		return nil, errors.New("should_not_fetch")
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
+	r := prepareReusedOriginal(t)
 	if linkCalls != 1 {
 		t.Fatalf("linkCalls = %d, want 1", linkCalls)
 	}
-	if second.AssetRevision == first.AssetRevision || second.Geofiles[0].Downloaded {
-		t.Fatalf("expected new revision from copy fallback, got %+v", second)
-	}
-	secondOrig := filepath.Join(root, second.AssetRevision, "geosite.original.dat")
-	secondInfo, err := os.Stat(secondOrig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if os.SameFile(firstInfo, secondInfo) {
+	if r.sameInode {
 		t.Fatal("fallback copy unexpectedly shares an inode")
 	}
-	if body, err := os.ReadFile(secondOrig); err != nil || !bytes.Equal(body, original) {
+	if body, err := os.ReadFile(r.secondPath); err != nil || !bytes.Equal(body, r.original) {
 		t.Fatalf("fallback copy content mismatch: err=%v", err)
 	}
-	if second.Geofiles[0].OriginalSha256 != first.Geofiles[0].OriginalSha256 {
-		t.Fatalf("sha256 mismatch: %s vs %s", second.Geofiles[0].OriginalSha256, first.Geofiles[0].OriginalSha256)
+	if r.second.Geofiles[0].OriginalSha256 != r.first.Geofiles[0].OriginalSha256 {
+		t.Fatalf("sha256 mismatch: %s vs %s", r.second.Geofiles[0].OriginalSha256, r.first.Geofiles[0].OriginalSha256)
 	}
-	same, err := sameFile(context.Background(), firstOrig, secondOrig)
+	same, err := sameFile(context.Background(), r.firstPath, r.secondPath)
 	if err != nil || !same {
 		t.Fatalf("sameFile for identical copied originals: same=%v err=%v", same, err)
 	}

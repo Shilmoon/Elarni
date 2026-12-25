@@ -8881,7 +8881,6 @@
     "geoipBase64": "Cg4KAlJVEggKBE1YAAAQEg==",
     "geositeBase64": "CjUKB1lPVVRVQkUSDwgCEgt5b3V0dWJlLmNvbRIOCAISCnlvdXR1YmUucnUSCQgDEgV5dC5iZQ==",
     "main": {
-      "blockedBalancer": "elarni-policy-group-2",
       "cases": [
         {
           "alsoMatchCount": 0,

@@ -22,6 +22,20 @@ import (
 	"github.com/xtls/xray-core/features/stats"
 )
 
+// compiledConfig returns the Xray config the Rust library compiles for the operation.
+func compiledConfig(t *testing.T, operation string, payload map[string]any) map[string]any {
+	t.Helper()
+	compiled, err := compileElarniFFI(operation, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config map[string]any
+	if err := json.Unmarshal(compiled, &config); err != nil {
+		t.Fatal(err)
+	}
+	return config
+}
+
 func TestCompiledProviderXHTTPFragmentationCarriesTraffic(t *testing.T) {
 	type object = map[string]any
 	const id = "00000000-0000-4000-8000-000000000001"
@@ -80,16 +94,9 @@ func TestCompiledProviderXHTTPFragmentationCarriesTraffic(t *testing.T) {
 					t.Fatal(err)
 				}
 				for _, enabled := range []bool{true, false} {
-					compiled, err := compileElarniFFI("compileProfile", object{
+					config := compiledConfig(t, "compileProfile", object{
 						"profile": imported.Profiles[0].Config, "socksPort": trafficPort(t),
 						"runtime": object{"fragmentationEnabled": enabled}})
-					if err != nil {
-						t.Fatal(err)
-					}
-					var config object
-					if err := json.Unmarshal(compiled, &config); err != nil {
-						t.Fatal(err)
-					}
 					client, stopClient := startTrafficCore(t, config)
 					for _, address := range []string{"127.0.0.1", "::1"} {
 						for _, network := range []string{"tcp", "udp"} {
@@ -128,14 +135,7 @@ func TestCompiledProviderRoutingListsMatchIndependently(t *testing.T) {
 			} else {
 				payload["profile"] = object{"outbounds": []any{outbound}}
 			}
-			raw, err := compileElarniFFI(operation, payload)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var config object
-			if err := json.Unmarshal(raw, &config); err != nil {
-				t.Fatal(err)
-			}
+			config := compiledConfig(t, operation, payload)
 			// Exercise both ingress tags in the actual router without opening an OS TUN.
 			config["inbounds"] = []any{}
 			client, stop := startTrafficCore(t, config)
@@ -204,14 +204,7 @@ func TestCompiledProviderDNSAndBalancerCarryTraffic(t *testing.T) {
 			// The direct outbound must also use the synthetic core DNS hosts.
 			for _, family := range []struct{ preference, address, host string }{{"ipv4", "127.0.0.1", "fixture4.test"}, {"ipv6", "::1", "fixture6.test"}} {
 				payload["preferredIp"] = family.preference
-				compiled, err := compileElarniFFI("compileProfile", payload)
-				if err != nil {
-					t.Fatal(err)
-				}
-				var config object
-				if err := json.Unmarshal(compiled, &config); err != nil {
-					t.Fatal(err)
-				}
+				config := compiledConfig(t, "compileProfile", payload)
 				client, stopClient := startTrafficCore(t, config)
 				for _, network := range []string{"tcp", "udp"} {
 					trafficRoundTripFromInbound(t, client, network, family.address, "elarni-socks", family.host)
@@ -233,14 +226,7 @@ func TestCompiledProviderDNSAndBalancerCarryTraffic(t *testing.T) {
 		t.Fatal(err)
 	}
 	for cycle := 0; cycle < 2; cycle++ {
-		compiled, err := compileElarniProfileFFI(imported.Profiles[0].Config, trafficPort(t))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var config object
-		if err := json.Unmarshal(compiled, &config); err != nil {
-			t.Fatal(err)
-		}
+		config := compiledConfig(t, "compileProfile", object{"profile": imported.Profiles[0].Config, "socksPort": trafficPort(t)})
 		client, stopClient := startTrafficCore(t, config)
 		for _, network := range []string{"tcp", "udp"} {
 			trafficRoundTrip(t, client, network, "127.0.0.1", "fixture4.test")
@@ -287,14 +273,7 @@ func TestCompiledProviderChainsTraverseBothHops(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			compiled, err := compileElarniProfileFFI(imported.Profiles[0].Config, trafficPort(t))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var config object
-			if err := json.Unmarshal(compiled, &config); err != nil {
-				t.Fatal(err)
-			}
+			config := compiledConfig(t, "compileProfile", object{"profile": imported.Profiles[0].Config, "socksPort": trafficPort(t)})
 			client, stopClient := startTrafficCore(t, config)
 			for _, network := range []string{"tcp", "udp"} {
 				trafficRoundTrip(t, client, network, "127.0.0.1")
@@ -344,18 +323,11 @@ rules:
 	// The outbound a connection no rule names leaves by, as its protocol and port.
 	carriedBy := func() string {
 		t.Helper()
-		compiled, err := compileElarniFFI("compileProfile", object{"profile": profile, "socksPort": trafficPort(t)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		var config object
-		if err := json.Unmarshal(compiled, &config); err != nil {
-			t.Fatal(err)
-		}
+		config := compiledConfig(t, "compileProfile", object{"profile": profile, "socksPort": trafficPort(t)})
 		config["inbounds"] = []any{}
 		instance, stop := startTrafficCore(t, config)
 		defer stop()
-		tag := pickCompiledRoute(t, instance.GetFeature(routing.RouterType()).(routing.Router), "elarni-socks", net.DomainAddress("anywhere.test"))
+		tag := pickCompiledRoute(t, instance.GetFeature(routing.RouterType()).(routing.Router), "elarni-socks", net.TCPDestination(net.DomainAddress("anywhere.test"), 443))
 		for _, outbound := range config["outbounds"].([]any) {
 			if outbound := outbound.(object); outbound["tag"] == tag {
 				settings, _ := json.Marshal(outbound["settings"])
@@ -545,13 +517,13 @@ rules:
 	}
 	// Before selecting a member on AUTO, local-auto.test routes to localMemTag, while unmatched
 	// ingress traffic hops through elarni-proxy -> elarni-provider and fails closed to blockTag.
-	if got := pickCompiledRoute(t, r, "elarni-socks", net.DomainAddress("local-auto.test")); got != localMemTag {
+	if got := pickCompiledRoute(t, r, "elarni-socks", net.TCPDestination(net.DomainAddress("local-auto.test"), 443)); got != localMemTag {
 		t.Fatalf("local-auto.test routed to %q, want %q", got, localMemTag)
 	}
-	if got := pickCompiledRoute(t, r, "elarni-socks", net.DomainAddress("anywhere.test")); got != "elarni-proxy" {
+	if got := pickCompiledRoute(t, r, "elarni-socks", net.TCPDestination(net.DomainAddress("anywhere.test"), 443)); got != "elarni-proxy" {
 		t.Fatalf("ingress catch-all routed to %q, want elarni-proxy", got)
 	}
-	if got := pickCompiledRoute(t, r, "elarni-provider", net.DomainAddress("anywhere.test")); got != blockTag {
+	if got := pickCompiledRoute(t, r, "elarni-provider", net.TCPDestination(net.DomainAddress("anywhere.test"), 443)); got != blockTag {
 		t.Fatalf("unselected AUTO on elarni-provider routed to %q, want fail-closed %q", got, blockTag)
 	}
 	beforeLocal := (*mgrLocal).GetCounter("inbound>>>local>>>traffic>>>uplink").Value()
@@ -718,10 +690,10 @@ rules:
 	}); err != nil {
 		t.Fatalf("InstallPolicyGroups(IPIfNonMatch) failed: %v", err)
 	}
-	if got := pickCompiledRoute(t, ipRouter, "elarni-socks", net.DomainAddress("ip-rule.test")); got != "DIRECT" {
+	if got := pickCompiledRoute(t, ipRouter, "elarni-socks", net.TCPDestination(net.DomainAddress("ip-rule.test"), 443)); got != "DIRECT" {
 		t.Fatalf("IPIfNonMatch ip-rule.test routed to %q, want DIRECT via pass-2 IP rule", got)
 	}
-	if got := pickCompiledRoute(t, ipRouter, "elarni-socks", net.DomainAddress("anywhere.test")); got != ipBlockTag {
+	if got := pickCompiledRoute(t, ipRouter, "elarni-socks", net.TCPDestination(net.DomainAddress("anywhere.test"), 443)); got != ipBlockTag {
 		t.Fatalf("IPIfNonMatch unselected fallback routed to %q, want fail-closed %q", got, ipBlockTag)
 	}
 	if _, err := ipRouter.UpdatePolicySelections([]router.PolicySelectionUpdate{
@@ -729,7 +701,7 @@ rules:
 	}); err != nil {
 		t.Fatalf("UpdatePolicySelections(IPIfNonMatch) failed: %v", err)
 	}
-	if got := pickCompiledRoute(t, ipRouter, "elarni-socks", net.DomainAddress("anywhere.test")); got != ipMem0 {
+	if got := pickCompiledRoute(t, ipRouter, "elarni-socks", net.TCPDestination(net.DomainAddress("anywhere.test"), 443)); got != ipMem0 {
 		t.Fatalf("IPIfNonMatch selected fallback routed to %q, want %q", got, ipMem0)
 	}
 }

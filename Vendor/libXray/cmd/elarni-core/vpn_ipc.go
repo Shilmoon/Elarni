@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
+	"time"
 
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/xray"
@@ -55,6 +57,43 @@ type vpnReplyBase struct {
 	Data    json.RawMessage            `json:"data,omitempty"`
 	// The reply of a switch that took place: the core of another server runs the tunnel (switch.go).
 	Switched bool `json:"switched,omitempty"`
+}
+
+// vpnReplyError is the error of a refused request. Typed stage and policy codes from the
+// elevated helper never carry config or paths; any other text stays here.
+func vpnReplyError(text string) error {
+	if code := policyErrorFromText(text); code != "" {
+		return errors.New(code)
+	}
+	if text == "invalid_vpn_config" || strings.HasPrefix(text, "vpn_") && len(text) < 96 {
+		return errors.New(text)
+	}
+	return errors.New("vpn_failed")
+}
+
+// vpnStartResult is the app's answer to a start that worked.
+func vpnStartResult(reply vpnReplyBase, pid any) map[string]any {
+	result := map[string]any{"adapter": reply.Adapter, "helperPid": pid}
+	if reply.Session != "" {
+		result["session"] = reply.Session
+	}
+	if reply.Policy != nil {
+		relayPolicy(reply.Policy)
+		result["policy"] = reply.Policy
+	}
+	return result
+}
+
+// controlWait is how long a control command's answer may take. A broker's margin is longer than
+// the supervisor's, which answers it.
+func controlWait(method string, margin time.Duration) time.Duration {
+	switch method {
+	case "reserveProbeStart":
+		return xray.MaxExternalQueueWait + margin
+	case "checkPolicyGroup":
+		return reloadWait
+	}
+	return 3*time.Second + margin
 }
 
 // errInvalidIPCFrame marks an empty, oversized, unmarshalable, or strictly undecodable IPC frame

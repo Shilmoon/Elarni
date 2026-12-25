@@ -4,7 +4,6 @@ package libXray
 
 import (
 	"bufio"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -45,42 +44,7 @@ func TestHelperChildDials(t *testing.T) {
 // env set. It returns the program and the one connection the core lists.
 func dialThroughTheCore(t *testing.T, process, program string, env ...string) (*exec.Cmd, dispatcher.RecentConnection) {
 	t.Helper()
-	echo, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { echo.Close() })
-	go func() {
-		for {
-			connection, err := echo.Accept()
-			if err != nil {
-				return
-			}
-			go func() { defer connection.Close(); _, _ = io.Copy(connection, connection) }()
-		}
-	}()
-	inbound := freeTCPPort(t)
-	config := map[string]any{
-		"inbounds": []any{map[string]any{"tag": "elarni-tun", "listen": "127.0.0.1", "port": inbound, "protocol": "dokodemo-door",
-			"settings": map[string]any{"network": "tcp"}}},
-		"outbounds": []any{
-			map[string]any{"tag": "elarni-direct", "protocol": "freedom",
-				"settings": map[string]any{"redirect": echo.Addr().String()}},
-			map[string]any{"tag": "elarni-apps-0", "protocol": "loopback", "settings": map[string]any{"inboundTag": "elarni-apps-0"}},
-			map[string]any{"tag": "elarni-block", "protocol": "blackhole"},
-		},
-		"routing": map[string]any{"rules": []any{
-			map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "process": []string{process},
-				"outboundTag": "elarni-apps-0", "ruleTag": "elarni-per-app-listed-0"},
-			map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "outboundTag": "elarni-block", "ruleTag": "elarni-per-app-other"},
-			map[string]any{"type": "field", "inboundTag": []string{"elarni-apps-0"}, "outboundTag": "elarni-direct"},
-		}},
-	}
-	raw, _ := json.Marshal(config)
-	if err := xray.RunXrayFromJSON(string(raw)); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = xray.StopXray() })
+	inbound := startPerAppCore(t, process)
 	before, err := xray.ReadConnections(0, 0)
 	if err != nil {
 		t.Fatal(err)
