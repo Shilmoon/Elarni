@@ -416,7 +416,8 @@ final class RoutingStore {
   // without this backoff maintenance re-downloads the geofiles in a tight loop.
   private var geofileRetryAfter: [String: Date] = [:]
   private var pendingAssetRevisions: [UUID: Set<String>] = [:]
-  private var managedTasks: [String: Task<Void, Error>] = [:]
+  private var managedTasks: [String: (sourceID: String, task: Task<Void, Error>)] = [:]
+  private var managedStops = 0
   var publishManaged: ((ManagedCandidate) async throws -> Void)?
   var now: () -> Date = Date.init
   var jitter: () -> Double = { Double.random(in: -1...1) }
@@ -2503,16 +2504,26 @@ final class RoutingStore {
   }
 
   func cancelManagedRefreshes() {
-    managedTasks.values.forEach { $0.cancel() }
+    managedStops += 1
+    managedTasks.values.forEach { $0.task.cancel() }
     // Advance generations so even a dependency ignoring cancellation cannot publish.
     for index in catalog.profiles.indices { catalog.profiles[index].publicationGeneration = UUID() }
   }
 
   func refreshManaged(id: String, sourceID: String) async throws {
-    if let task = managedTasks[id] { return try await task.value }
-    let task = Task { @MainActor in try await self.prepareManaged(id: id, sourceID: sourceID) }
-    managedTasks[id] = task
-    defer { managedTasks.removeValue(forKey: id) }
+    let stops = managedStops
+    while let running = managedTasks[id] {
+      if running.sourceID == sourceID { return try await running.task.value }
+      _ = await running.task.result
+      try Task.checkCancellation()
+      guard managedStops == stops else { throw CancellationError() }
+    }
+    let task = Task { @MainActor in
+      // Gone before anyone who waits for this list goes on.
+      defer { self.managedTasks.removeValue(forKey: id) }
+      try await self.prepareManaged(id: id, sourceID: sourceID)
+    }
+    managedTasks[id] = (sourceID, task)
     try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
   }
 

@@ -2198,23 +2198,24 @@ final class IOSAppModel {
       let isConnected = vpn.connected
       let isWaiting = onDemandWaiting
       let currentPlan = vpn.savedPlan ?? previousPlan
-      if isConnected { try await vpn.disconnect() }
-      if willArmUntrustedWiFi { commands.armUntrustedWiFi() }
+      var attemptedPlan: Data?
       do {
+        if isConnected { try await vpn.disconnect() }
+        if willArmUntrustedWiFi { commands.armUntrustedWiFi() }
         settings = next
-        if isConnected, let nextPlan { try await vpn.connect(nextPlan, settings: next) }
+        if isConnected, let nextPlan { attemptedPlan = nextPlan; try await vpn.connect(nextPlan, settings: next) }
         else if onDemandWaiting, let nextPlan {
           try await vpn.persist(nextPlan, settings: next, allowOnDemand: commands.intent == .connected)
         } else { try await vpn.clearSavedPlan() }
         try writeSettings(next, changedFrom: previous)
         recovery.invalidate(configuration: true)
       } catch {
-        if let nextPlan, isConnected { noteRolledBackPlan(nextPlan, restored: currentPlan) }
+        if let attemptedPlan { noteRolledBackPlan(attemptedPlan, restored: currentPlan) }
         settings = previous
         try Task.checkCancellation()
         if isConnected, let currentPlan {
           do {
-            try await vpn.replacePlan(currentPlan, settings: previous, running: nextPlan)
+            try await vpn.replacePlan(currentPlan, settings: previous, running: attemptedPlan)
             try await vpn.persist(currentPlan, settings: previous, allowOnDemand: commands.intent == .connected)
           } catch { throw IOSAppError.switchRestoreFailed }
         } else if isWaiting, let currentPlan {

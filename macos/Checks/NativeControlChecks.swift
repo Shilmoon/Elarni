@@ -834,12 +834,14 @@ struct NativeControlChecks {
     await record("perAppTargetRestoreCheck") { try await perAppTargetRestoreCheck(defaults: defaults) }
     await record("perAppTargetRestoreFallbackCheck") { try await perAppTargetRestoreFallbackCheck(defaults: defaults) }
     await record("perAppTargetRestoreHiddenCheck") { try await perAppTargetRestoreHiddenCheck(defaults: defaults) }
+    await record("connectedBackupRestoreCheck") { try await connectedBackupRestoreCheck(defaults: defaults) }
     await record("catalogBackupContractCheck") { try await catalogBackupContractCheck(defaults: defaults) }
     await record("serverUseCheck") { try await serverUseCheck(defaults: defaults) }
     await record("perAppTargetRefreshCheck") { try await perAppTargetRefreshCheck(defaults: defaults) }
     await record("missingTargetSettingsCheck") { try await missingTargetSettingsCheck(defaults: defaults) }
     await record("replacedTargetSettingsCheck") { try await replacedTargetSettingsCheck(defaults: defaults) }
     await record("reassertingSettingsCheck") { try await reassertingSettingsCheck(defaults: defaults) }
+    await record("lateDisconnectCheck") { try await lateDisconnectCheck(defaults: defaults) }
     await record("settlingSettingsCheck") { try await settlingSettingsCheck(defaults: defaults) }
     await record("settlingOnDemandCheck") { try await settlingOnDemandCheck(defaults: defaults) }
     await record("protectionLevelSettingsCheck") { try await protectionLevelSettingsCheck(defaults: defaults) }
@@ -893,6 +895,7 @@ struct NativeControlChecks {
     await record("desktopTrayAndExpiryContractCheck") { try await desktopTrayAndExpiryContractCheck() }
     await record("perAppRoutingFixtureCheck") { try await perAppRoutingFixtureCheck() }
     await record("catalogMutationContractCheck") { try await catalogMutationContractCheck() }
+    await record("otherSubscriptionRefreshCheck") { try await otherSubscriptionRefreshCheck() }
 
     currentCheck = "icmpProbeChecks"
 
@@ -1981,6 +1984,48 @@ struct NativeControlChecks {
       }
     }
     print("PASS MainFlutterWindow setStatus and showExpiryReminder contracts preserve native fallbacks and accept localized labels/plurals")
+  }
+
+  // What another subscription stores while a refresh waits for its publication does not discard that refresh, and
+  // is still there after it. An edit of the refreshed subscription's own server discards it.
+  static func otherSubscriptionRefreshCheck() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-other-refresh-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, mine, other) = try await twoSubscriptions(directory)
+    func group(_ id: String) -> [String: Any] {
+      (store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id } ?? [:]
+    }
+    func node(_ id: String) -> [String: Any] { (group(id)["nodes"] as? [[String: Any]])?.first ?? [:] }
+    var meanwhile: (() async throws -> Void)?
+    store.publishRefresh = { [weak store] candidate in
+      guard let store else { throw SubscriptionError.invalidState }
+      if candidate.subscriptionID == mine.subscription, let work = meanwhile { meanwhile = nil; try await work() }
+      _ = try store.beginPublication(candidate)
+      try store.finishPublication(candidate)
+    }
+    let edits: [(String, () async throws -> Void, () -> Bool)] = [
+      ("published a refresh", { _ = try await store.refresh(id: other.subscription) }, { group(other.subscription)["status"] as? String == "ready" }),
+      ("recorded a success", { try store.recordSuccess(nodeID: other.node, revision: store.configurationRevision(nodeID: other.node), session: "s") },
+        { node(other.subscription)["lastSuccessAt"] != nil }),
+      ("renamed a server", { _ = try store.renameNode(id: other.node, name: "Meanwhile") },
+        { node(other.subscription)["name"] as? String == "Meanwhile" }),
+    ]
+    var failures: [String] = []
+    for (name, edit, survives) in edits {
+      meanwhile = edit
+      do {
+        _ = try await store.refresh(id: mine.subscription)
+        if !survives() { failures.append("what another subscription wrote was lost when it \(name)") }
+        if store.selectedNodeID() != mine.node { failures.append("the selection was lost when another subscription \(name)") }
+      } catch { failures.append("a refresh was discarded because another subscription \(name): \(error)") }
+    }
+    meanwhile = { try store.recordSuccess(nodeID: mine.node, revision: store.configurationRevision(nodeID: mine.node), session: "own") }
+    do {
+      _ = try await store.refresh(id: mine.subscription)
+      failures.append("a success recorded for the subscription's own server did not discard its older refresh")
+    } catch is CancellationError {}
+    guard failures.isEmpty else { throw Failure(message: failures.joined(separator: "; ")) }
+    print("PASS a refresh is discarded for an edit of its own subscription only")
   }
 
   private static func makeFixtureStore(in directory: URL) throws -> SubscriptionStore {
@@ -7887,6 +7932,62 @@ struct NativeControlChecks {
     print("PASS a change that replaces an app's deleted server restarts the tunnel once on the new plan")
   }
 
+  // A tunnel the system stops later than the app first waits for has lost its Connect rule, so what stopped it
+  // starts it again: a settings change and an ICMP test on what ran before, a restart of the provider as asked.
+  static func lateDisconnectCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-late-disconnect-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1"].map { ($0, defaults.object(forKey: $0)) }
+    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
+    let (store, selected, _) = try await twoSubscriptions(directory)
+    var settings = AppTunnelSettings.defaults
+    settings.includeAllNetworks = false
+    settings.protectOnFailure = false
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    var failures: [String] = []
+    for (name, code) in [("settings", "updateTunnelSettings: disconnect_timed_out"), ("icmp", "pingNode: icmp_failed_restored"),
+                         ("restart", nil), ("connect", nil)] as [(String, String?)] {
+      defaults.set(try JSONEncoder().encode(settings), forKey: "ElarniTunnelSettingsV1")
+      let before = storedSettings(defaults)
+      let manager = SwitchManager(plan: Data("{}".utf8))
+      let session = manager.fixtureSession
+      session.startable = true
+      session.ignoreStop = true
+      let (messenger, controller) = channel(defaults, store, manager)
+      defer { withExtendedLifetime(controller) {} }
+      var waits = 0
+      controller.automationSleep = { _ in
+        guard session.stops > 0, session.starts == 0 else { return }
+        waits += 1
+        if waits == 150 { session.fixtureStatus = .disconnected }
+      }
+      var answer: String?
+      do {
+        switch name {
+        case "settings":
+          _ = try await messenger.call("updateTunnelSettings", arguments: ["muxEnabled": !before.muxEnabled])
+        case "icmp":
+          _ = try await messenger.call("pingNode", arguments: [
+            "nodeId": selected.node, "protocol": "icmp", "method": "GET", "mode": "default",
+            "timeout": 5, "url": "https://probe.invalid/",
+          ])
+        case "restart": try await controller.fullRestartProvider(manager)
+        default:
+          session.fixtureStatus = .reasserting
+          session.providerState = "protectedFailure"
+          session.bridgeLost = true
+          try await controller.connect(automatic: false)
+        }
+      } catch let failure as Failure { answer = failure.message } catch { answer = "\(error)" }
+      if answer != code || session.starts != 1 || session.fixtureStatus != .connected || storedSettings(defaults) != before {
+        failures.append("\(name): \(answer ?? "no error"), \(session.starts) starts, status \(session.fixtureStatus.rawValue)" +
+          (storedSettings(defaults) == before ? "" : ", new settings kept"))
+      }
+    }
+    guard failures.isEmpty else { throw Failure(message: "a tunnel that stopped late: " + failures.joined(separator: "; ")) }
+    print("PASS a tunnel that stops later than the app first waits for is started again")
+  }
+
   // A tunnel that is reconnecting after a network change reads its plan only when it starts, so a settings
   // change restarts it on the new plan. It waits for the restart as for a connected tunnel's: a new plan that
   // fails to start used to stay saved, and the tunnel stayed down on it; now the old settings come back.
@@ -10365,6 +10466,19 @@ struct NativeControlChecks {
       "id": id, "content": content("Stale"), "expectedRevision": opened,
     ])
 
+    // The question the editor asks about rules the new JSON leaves without a list: "discard the local rules" drops them all.
+    _ = try await messenger.call("updateRoutingProfile", arguments: [
+      "id": id, "content": content("Listed", list: "a"), "expectedRevision": store.coordinatedRevision,
+      "policy": policy([custom("one", server(0)), list(server(0))]),
+    ])
+    try await refused("policy_reference_missing", "updateRoutingProfile", [
+      "id": id, "content": content("Unlisted"), "expectedRevision": store.coordinatedRevision,
+    ])
+    _ = try await messenger.call("updateRoutingProfile", arguments: [
+      "id": id, "content": content("Unlisted"), "expectedRevision": store.coordinatedRevision, "discardPolicy": true,
+    ])
+    try expect(store.routing.profilePolicy(id: id) == nil, "a confirmed discard kept local rules")
+
     // 128 rules are the most: a list may take the place of one, not come on top.
     let full = (0..<125).map { custom("c\($0)", ["kind": "direct"]) }
     _ = try await messenger.call("updateRoutingProfile", arguments: [
@@ -10440,6 +10554,42 @@ struct NativeControlChecks {
     ])
     try expect(target("one", of: id) == .block, "a deleted subscription's rule was not blocked")
     _ = try await messenger.call("deleteRoutingProfile", arguments: ["id": id])
+  }
+
+  // A restore while connected is refused before it takes Stop's intent, whatever its password.
+  static func connectedBackupRestoreCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-connected-restore-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let intent = defaults.object(forKey: "ElarniConnectionIntentV1")
+    defer { defaults.set(intent, forKey: "ElarniConnectionIntentV1") }
+    let (store, _, _) = try await twoSubscriptions(directory)
+    // The last is a tunnel whose core stopped: the window calls it failed and lets the user restore.
+    for (status, state, refused) in [(.connected, nil, true), (.connecting, nil, true), (.disconnecting, nil, true),
+                                     (.reasserting, "connected", true), (.disconnected, nil, false),
+                                     (.reasserting, "protectedFailure", false)] as [(NEVPNStatus, String?, Bool)] {
+      try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+      let manager = SwitchManager(plan: Data("{}".utf8)), session = manager.fixtureSession
+      session.fixtureStatus = status
+      session.providerState = state
+      let (messenger, controller) = channel(defaults, store, manager)
+      defer { withExtendedLifetime(controller) {} }
+      let backup = try await messenger.call("exportCatalogBackup", arguments: ["password": "fixture password", "headless": true])
+      guard let text = backup["text"] as? String else { throw Failure(message: "no backup text: \(backup.keys.sorted())") }
+      var answer: String?
+      do {
+        _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": "wrong password", "content": text, "headless": true])
+      } catch let failure as Failure { answer = failure.message }
+      guard let answer, (answer == "restoreCatalogBackup: busy") == refused else {
+        throw Failure(message: "a restore with status \(status.rawValue) \(state ?? "") gave \(answer ?? "no error")")
+      }
+      if refused {
+        guard session.stops == 0, session.fixtureStatus == status, TunnelCommandCoordinator(defaults: defaults).intent == .connected else {
+          throw Failure(message: "a refused restore with status \(status.rawValue) \(state ?? "") left \(session.stops) stops, " +
+            "status \(session.fixtureStatus.rawValue) and intent \(String(describing: TunnelCommandCoordinator(defaults: defaults).intent))")
+        }
+      }
+    }
+    print("PASS a restore while connected is refused and leaves the tunnel and its intent")
   }
 
   /// PR 35E macOS channel parity check: flat & nested policyGroup CRUD, filtered show/list,
@@ -10528,6 +10678,38 @@ struct NativeControlChecks {
         ],
       ],
     ])
+    for (method, arguments) in [("routingPolicy", ["id": "missing"]), ("deleteRoutingProfile", ["id": "missing"]),
+                                ("selectNode", ["id": "missing"])] {
+      do {
+        _ = try await messenger.call(method, arguments: arguments)
+        throw Failure(message: "\(method) accepted an unknown id")
+      } catch let failure as Failure where failure.message == "\(method): not_found" {}
+    }
+    // A subscription's own profile can be reset; the user is told first what goes.
+    try store.routing.importProvider(#"{"Name":"Provided","GlobalProxy":"true","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#, subscriptionID: subID)
+    guard let provided = (store.routing.snapshot()["profiles"] as? [[String: Any]])?
+      .first(where: { $0["name"] as? String == "Provided" })?["id"] as? String else { throw Failure(message: "no provided profile") }
+    let clean = try await messenger.call("resetRoutingProfilePreview", arguments: ["id": provided])
+    guard clean as NSDictionary == ["id": provided, "hasPolicy": false, "removedCustomRuleCount": 0,
+                                    "removedManagedBindingCount": 0, "referencedGroupIds": [String]()] as NSDictionary else {
+      throw Failure(message: "resetRoutingProfilePreview without rules: \(clean)")
+    }
+    let revProvided = (try await messenger.call("routingPolicy", arguments: ["id": provided])["revision"] as? NSNumber)?.uint64Value ?? 0
+    _ = try await messenger.call("updateRoutingPolicy", arguments: [
+      "id": provided, "expectedRevision": revProvided,
+      "policy": ["version": 1, "rules": ["block", "proxy", "direct"].map { ["kind": "builtin", "action": $0] as [String: Any] } + [
+        ["kind": "custom", "id": "r-reset", "domains": ["domain:reset.example.invalid"], "ips": [String](),
+         "target": ["kind": "group", "groupId": groupID]],
+      ]] as [String: Any],
+    ])
+    let ruled = try await messenger.call("resetRoutingProfilePreview", arguments: ["id": provided])
+    guard ruled as NSDictionary == ["id": provided, "hasPolicy": true, "removedCustomRuleCount": 1,
+                                    "removedManagedBindingCount": 0, "referencedGroupIds": [groupID]] as NSDictionary else {
+      throw Failure(message: "resetRoutingProfilePreview with a rule: \(ruled)")
+    }
+    _ = try await messenger.call("resetRoutingProfile", arguments: ["id": provided])
+    _ = try await messenger.call("assignRoutingProfile", arguments: ["subscriptionId": subID, "profileId": profileID])
+    guard store.routing.profilePolicy(id: provided) == nil else { throw Failure(message: "a reset kept the local rules") }
     let validated = try await messenger.call("validateRoutingPolicy", arguments: ["id": profileID])
     guard validated["valid"] as? Bool == true, validated["id"] as? String == profileID else {
       throw Failure(message: "validateRoutingPolicy stored failed: \(validated)")

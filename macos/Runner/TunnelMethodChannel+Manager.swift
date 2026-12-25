@@ -71,7 +71,8 @@ extension TunnelMethodChannel {
         // The state Connect cannot start from: the caller retries later or leaves it to the user, as for a
         // tunnel still stopping.
         guard !automatic || allowsAutomaticProviderRestart(selected) else { throw RunnerTunnelError.invalidState }
-        try await stopForRestart(selected)
+        do { try await stopForRestart(selected) }
+        catch RunnerTunnelError.disconnectTimedOut { try await waitForLateDisconnect() }
       }
     }
     if [.connected, .connecting, .reasserting].contains(selected.connection.status) {
@@ -853,6 +854,18 @@ extension TunnelMethodChannel {
     try await setOnDemand(selected, enabled: false)
     try await disconnectAndWait()
   }
+  /// Up to 15 s more for a stop that disconnectAndWait gave up on. Its Connect rule is gone, so once the system
+  /// finishes it nothing but its caller starts the tunnel again.
+  @MainActor
+  func waitForLateDisconnect() async throws {
+    let selected = try await loadManager()
+    for _ in 0..<300 {
+      try Task.checkCancellation()
+      if selected.connection.status == .disconnected { return }
+      try await automationSleep(0.05)
+    }
+    throw RunnerTunnelError.disconnectTimedOut
+  }
   /// Whether stopping and starting the provider automatically is safe: under failure protection (Include all
   /// networks, the kill switch, or protectOnFailure in settings, or Include all networks on the installed profile)
   /// stopping the failed provider would drop its routes and leak traffic, so the failed tunnel stays blocking until
@@ -889,7 +902,8 @@ extension TunnelMethodChannel {
     try settingsStore.current.validate()
     providerRestartDepth += 1
     defer { providerRestartDepth -= 1 }
-    try await stopForRestart(selected)
+    do { try await stopForRestart(selected) }
+    catch RunnerTunnelError.disconnectTimedOut { try await waitForLateDisconnect() }
     if let plan { try await persistPlan(plan) }
     // Every caller decided on this restart; the provider is stopped and its Connect rule removed.
     try await connect(automatic: false)

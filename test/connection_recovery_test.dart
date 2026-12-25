@@ -283,6 +283,8 @@ void main() {
       'per_app_target_missing',
       'assets_missing',
       'missing_geodata',
+      'route_model_too_large',
+      'invalid_route_enforcement',
     ];
     for (final code in worded) {
       expect(ConnectionIssue.forCode(code).code, code, reason: code);

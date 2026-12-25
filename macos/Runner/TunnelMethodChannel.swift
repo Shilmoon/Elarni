@@ -191,6 +191,7 @@ final class TunnelMethodChannel {
     "nodeConfig", "qrCode", "shareLinks", "subscriptionDeviceID", "composeServer",
     "policyGroups", "readPolicyGroups", "policyGroupStatus", "policyRepairState", "policyCapabilities",
     "routingPolicy", "validateRoutingPolicy", "routingPolicyImpact", "exportRoutingProfile",
+    "resetRoutingProfilePreview",
   ]
   /// What the user changes, for the window's "Waiting…" while it waits for its turn.
   private static let changeMethods: Set<String> = [
@@ -390,6 +391,7 @@ final class TunnelMethodChannel {
           }
           // Refused before it takes Stop's intent, which would stop a running tunnel.
           if call.method == "resetStorage", !self.storageResettable() { throw RunnerTunnelError.busy }
+          if call.method == "restoreCatalogBackup", !(try await self.backupRestorable()) { throw RunnerTunnelError.busy }
           // Stop, and the reset of a catalog that does not open, must remain available.
           let stopping = ["disconnect", "repairTunnel", "resetStorage"].contains(call.method)
           let explicitStop = stopping || call.method == "restoreCatalogBackup"
@@ -889,6 +891,18 @@ final class TunnelMethodChannel {
               result(try await self.performRoutingMutation(store) {
                 try store.routing.reset(id: id)
               })
+            case "resetRoutingProfilePreview":
+              let arguments = try Self.arguments(call)
+              guard let id = arguments["id"] as? String else { throw RoutingStoreError.notFound }
+              let store = try self.subscriptionStore()
+              let preview = try store.routing.resetPreview(id: id)
+              result([
+                "id": id,
+                "hasPolicy": preview["hasPolicy"] as? Bool ?? false,
+                "removedCustomRuleCount": preview["removedCustomRules"] as? Int ?? 0,
+                "removedManagedBindingCount": preview["removedManagedBindings"] as? Int ?? 0,
+                "referencedGroupIds": (store.routing.profilePolicy(id: id)?.referencedGroupIDs ?? []).sorted(),
+              ] as [String: Any])
             case "setRoutingProfileEnabled":
               let arguments = try Self.arguments(call)
               guard let id = arguments["id"] as? String,
@@ -1311,6 +1325,8 @@ final class TunnelMethodChannel {
           result(Self.flutterError(liveError.errorCode))
         } catch RoutingStoreError.unsupportedSchemaVersion, SubscriptionError.unsupportedSchemaVersion {
           result(Self.flutterError(StorageFailure.unsupportedVersion))
+        } catch RoutingStoreError.notFound, SubscriptionError.notFound {
+          result(Self.flutterError("not_found"))
         } catch let refusal as NodeConfigRefusal {
           result(Self.flutterError(refusal.rawValue))
         } catch FileSaveFailure.invalidRequest {
@@ -1934,11 +1950,12 @@ final class TunnelMethodChannel {
     guard expected == store.coordinatedRevision else {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
     }
-    let discardRemoved = arguments["discardRemovedPolicyRules"] as? Bool ?? false
     let policy = try Self.routingPolicy(arguments)
+    // The user agreed to lose the local rules the new JSON conflicts with: all of them go, as on Windows and Linux.
+    let discards = arguments["discardPolicy"] as? Bool == true
     let staged = try await store.stageProfileSave(
-      profileID: creates ? nil : id, content: content, policy: policy, applyPolicyUpdate: policy != nil, jsonChanged: true,
-      expectedRevision: expected, discardRemovedPolicyRules: discardRemoved
+      profileID: creates ? nil : id, content: content, policy: policy, applyPolicyUpdate: policy != nil || discards, jsonChanged: true,
+      expectedRevision: expected
     )
     var snapshot = try await performRoutingMutation(store, checkpoint: store.routing.checkpoint(), expectedRevision: expected) {
       try store.routing.restore(staged.stagedRouting)
@@ -2116,6 +2133,18 @@ final class TunnelMethodChannel {
   @MainActor
   func storageResettable() -> Bool {
     (try? subscriptionStore()) == nil && storageFailure?.resettable == true
+  }
+
+  /// Whether the tunnel is disconnected, not set up or failed, as the window asks before it offers a restore.
+  @MainActor
+  private func backupRestorable() async throws -> Bool {
+    let selected: NETunnelProviderManager
+    do { selected = try await loadManager() } catch RunnerTunnelError.notPrepared { return true }
+    switch selected.connection.status {
+    case .disconnected, .invalid: return true
+    case .reasserting: return (try? await runtimeMetrics()).map(CoreRestartBudget.coreFailed) == true
+    default: return false
+    }
   }
 
   /// The desktop core's resetStorage: sets aside what cannot be read again (CatalogStorage.reset) and

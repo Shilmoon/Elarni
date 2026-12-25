@@ -3004,6 +3004,22 @@ final class ElarniTests: XCTestCase {
     })
   }
 
+  /// A settings change whose stop reports an error still took the tunnel down, without its On Demand rule: the tunnel
+  /// comes back on the settings it had.
+  func testSettingsChangeWhoseStopFailsReconnectsOnTheOldSettings() async throws {
+    let model = IOSAppModel()
+    let (_, _, tunnel, _) = try await crashedCoreFixture(model, "FailedStop") { 1_000 }
+    let previous = model.settings
+    tunnel.onDemandRules = [NEOnDemandRuleConnect()]; tunnel.isOnDemandEnabled = true
+    tunnel.failNextSave = true
+    let starts = tunnel.session.starts
+    var next = previous; next.muxEnabled.toggle()
+    do { try await model.saveSettings(next); XCTFail("a settings change whose stop failed was accepted") } catch IOSAppError.providerUnavailable {}
+    XCTAssertEqual(model.settings, previous)
+    XCTAssertEqual(tunnel.session.starts, starts + 1, "the tunnel stayed down")
+    XCTAssertTrue(model.vpn.connected)
+  }
+
   // #6: Crashed core (reasserting + protectedFailure, !bridgeLost) live-restarts up to 2x/10m when Recovery is off
   // (including under Kill Switch), skips quarantined/bridgeLost/reconciliation/Recovery-on, and connect() recovers it.
   func testStoppedCoreLiveRestartsWithinBudgetAndConnectRecoversFailedProvider() async throws {
