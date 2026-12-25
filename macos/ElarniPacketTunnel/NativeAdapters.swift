@@ -635,7 +635,7 @@ private enum ElarniDomainCompiler {
         operationPayload["routes"] = routes
       }
     } else {
-      throw NativeAdapterError.invalidResponse
+      throw NativeAdapterError.operationFailed
     }
     if let choices = plan.choices { operationPayload["choices"] = ["routing": choices.routing, "groups": choices.groups] }
     let response = try reply?(plan) ?? request(operation, payload: operationPayload)
