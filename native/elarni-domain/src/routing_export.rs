@@ -16,8 +16,8 @@ use crate::closed::{closed_struct, closed_tagged, redacted_debug, string_enum};
 use crate::dns_names::{DnsName, canonical_query_name, parse_dns_name};
 use crate::model::{RouteAction, RouteModel, RouteRule};
 use crate::policy::{
-    MAX_POLICY_MATCHER_BYTES, MAX_POLICY_RULES, ManagedListState, ManagedSourcesContext,
-    PolicyError, PolicyErrorCode, PolicyRule, PolicyTarget, ROUTING_POLICY_VERSION, RoutingPolicy,
+    MAX_POLICY_MATCHER_BYTES, MAX_POLICY_RULES, ManagedSourcesContext, PolicyError,
+    PolicyErrorCode, PolicyRule, PolicyTarget, ROUTING_POLICY_VERSION, RoutingPolicy,
     UniqueJsonValue, ValidationMode, deserialize_unique_map, ensure_limit,
     materialize_routing_policy, normalize_domain_matcher, normalize_ip_matcher, some_non_null,
     validate_id, validate_managed_source_id,
@@ -94,33 +94,6 @@ impl fmt::Debug for ExportManagedListState {
                 write!(f, "ExportManagedListState::Ready(len={})", domains.len())
             }
             Self::Missing => f.write_str("ExportManagedListState::Missing"),
-        }
-    }
-}
-
-impl From<ManagedListState> for ExportManagedListState {
-    fn from(v: ManagedListState) -> Self {
-        match v {
-            ManagedListState::Ready(domains) => Self::Ready { domains },
-            ManagedListState::Missing => Self::Missing,
-        }
-    }
-}
-
-impl From<&ManagedListState> for ExportManagedListState {
-    fn from(v: &ManagedListState) -> Self {
-        match v {
-            ManagedListState::Ready(d) => Self::Ready { domains: d.clone() },
-            ManagedListState::Missing => Self::Missing,
-        }
-    }
-}
-
-impl From<ExportManagedListState> for ManagedListState {
-    fn from(v: ExportManagedListState) -> Self {
-        match v {
-            ExportManagedListState::Ready { domains } => Self::Ready(domains),
-            ExportManagedListState::Missing => Self::Missing,
         }
     }
 }

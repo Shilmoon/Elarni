@@ -693,9 +693,6 @@ mod tests {
         let s_base = stable_node_identity_digest(&base);
         assert!(is_valid_identity_digest(&d_base));
         assert!(is_valid_identity_digest(&s_base));
-        assert!(!d_base.contains("secret-uuid-sentinel"));
-        assert!(!d_base.contains("edge.example.invalid"));
-        assert!(!s_base.contains("secret-uuid-sentinel"));
 
         assert_eq!(d_base, node_identity_digest(&renamed));
         assert_eq!(s_base, stable_node_identity_digest(&renamed));

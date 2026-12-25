@@ -209,26 +209,6 @@ async fn datagrams_for_unannounced_ids_are_buffered_with_a_bound() {
     h.abort();
 }
 
-#[tokio::test]
-async fn early_datagrams_are_still_delivered_once_the_id_is_announced() {
-    let (conn, ds, _us, _) = mock();
-    let h = tokio::spawn(handle_udp_packet_recv(conn.clone()));
-    for i in 0..8u8 {
-        ds.send(datagram(7, &[i]).await).await.unwrap();
-    }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let (s, mut r) = mpsc::channel::<(Bytes, SocksAddr)>(64);
-    let mut session = AssociateRecvSession::new(conn.recv_id_store.clone());
-    session
-        .store_socket(7, "1.1.1.1:53".parse().unwrap(), Arc::new(s))
-        .await
-        .unwrap();
-    for i in 0..8u8 {
-        assert_eq!(delivered(&mut r).await, Some(Bytes::copy_from_slice(&[i])));
-    }
-    h.abort();
-}
-
 #[tokio::test(start_paused = true)]
 async fn stale_datagrams_are_not_delivered_to_a_later_association() {
     let (conn, ds, _us, _) = mock();

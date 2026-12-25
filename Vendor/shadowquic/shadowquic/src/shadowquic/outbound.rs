@@ -63,7 +63,7 @@ impl ShadowQuicClient {
         Self {
             quic_conn: Arc::new(Mutex::new(None)),
             connect_in_flight: Arc::new(Mutex::new(None)),
-            quic_end: Arc::new(ClientEndpoint::new()),
+            quic_end: Arc::new(ClientEndpoint::default()),
             socket_factory: Arc::new(UdpSocketFactory {
                 addr: cfg.addr.clone(),
                 interface: cfg.socket_opt.bind_interface.clone(),

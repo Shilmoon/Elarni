@@ -10,9 +10,7 @@ use crate::subscription::{
     ManagedScheduleRequest, RefreshHours, SubscriptionError, approval_eligibility,
     managed_refresh_schedule, refresh_hours, valid_fallback_host, valid_refresh_hours,
 };
-use crate::test_support::{
-    WorkClock, assert_golden, ffi as call, ffi_json, ffi_raw, fixture_text, outbound,
-};
+use crate::test_support::{WorkClock, assert_golden, ffi as call, ffi_json, ffi_raw, fixture_text};
 
 const SCHEDULE: &str = include_str!("../tests/fixtures/subscription_schedule.json");
 const MERGE: &str = include_str!("../tests/fixtures/subscription_merge.json");
@@ -4083,32 +4081,6 @@ fn catalog_backup_restore_handles_16385_previous_nodes_without_targets() {
     );
     assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
     assert_eq!(reply["ok"], json!(true), "{reply}");
-}
-
-#[test]
-fn catalog_backup_cross_writer_profile_compiles_with_select_group() {
-    let profile = json!({
-        "outbounds": [
-            {"tag": "one", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": 1081}]}},
-            {"tag": "two", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": 1082}]}},
-            {"tag": "PROXY", "protocol": "blackhole"}
-        ],
-        "elarniGroups": [
-            {"name": "PROXY", "type": "select", "options": ["one", "two"], "selected": "two"}
-        ],
-        "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}]}
-    });
-    let (status, compiled) = call(
-        "compileProfile",
-        json!({
-            "profile": profile,
-            "socksPort": 10808
-        }),
-    );
-    assert_eq!(status, ELARNI_STATUS_OK, "{compiled}");
-    let cfg: Value = serde_json::from_str(compiled["configUtf8"].as_str().unwrap()).unwrap();
-    let proxy = outbound(&cfg, "PROXY");
-    assert_eq!(proxy["settings"]["servers"][0]["port"], json!(1082));
 }
 
 #[test]

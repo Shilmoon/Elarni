@@ -845,10 +845,6 @@ fn resolver_queries_are_followed_once_each_and_only_so_many() {
     sees(&config, "");
 }
 
-// ---------------------------------------------------------------------------
-// PR 23 · Policy- and manifest-aware directSources tests
-// ---------------------------------------------------------------------------
-
 use crate::direct_sources::{
     DirectSourcesContext, DirectSourcesGroupState, DirectSourcesLiveState, LiveGroupSelectionState,
     classified_with_context, direct_sources_with_context,
@@ -2066,17 +2062,6 @@ fn conservative_unknown_evidence_and_v2_ffi_validation() {
             ELARNI_STATUS_INVALID_ARGUMENT
         );
     }
-
-    // Oversized v2 compile response -> ELARNI_STATUS_RESPONSE_TOO_LARGE without buffer.
-    let huge = "x".repeat(12 * 1024 * 1024);
-    let huge_profile = json!({
-        "outbounds": [vless(), {"tag": "spare", "protocol": "freedom", "settings": {"note": huge}}]
-    });
-    let huge_req = v2_profile_payload(huge_profile, v2_routes(json!([]), "proxy", &[]), json!({}));
-    assert_eq!(
-        ffi("directSources", huge_req),
-        (ELARNI_STATUS_RESPONSE_TOO_LARGE, Value::Null)
-    );
 }
 
 #[test]

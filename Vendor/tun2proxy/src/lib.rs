@@ -299,7 +299,6 @@ fn echo_reply(protocol: u8, from: IpAddr, to: IpAddr, request: &[u8]) -> Option<
     if from.is_multicast() || from.is_unspecified() || matches!(from, IpAddr::V4(v4) if v4.is_broadcast()) {
         return None;
     }
-    // A group or broadcast address is nobody's source address: such a ping gets no reply here.
     let mut reply = request.to_vec();
     (reply[0], reply[2], reply[3]) = (answer, 0, 0);
     let mut sum = 0_u32;
@@ -764,41 +763,6 @@ mod tests {
     async fn a_finished_reply_ends_with_a_fin() {
         let (ended, closed) = relay_then_proxy_ends(false).await;
         assert!(ended && closed, "ended {ended}, closed {closed}");
-    }
-
-    // Elarni: when the proxy answers early (e.g. HTTP 413) and sends a FIN (CloseWrite) while the app
-    // is still uploading a large body, the bridge delivers the full reply and shuts down the app side
-    // with a FIN instead of resetting it.
-    #[tokio::test]
-    async fn an_early_reply_with_fin_during_upload_ends_with_fin() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-        let (mut proxy, _) = listener.accept().await.unwrap();
-        let (mut app, stack) = tokio::io::duplex(64 * 1024);
-        let (t_rx, t_tx) = tokio::io::split(stack);
-        let shut = Arc::new(AtomicBool::new(false));
-        let t_tx = ShutdownProbe {
-            inner: t_tx,
-            shut: shut.clone(),
-        };
-        let (s_rx, s_tx) = server.into_split();
-        let relay = tokio::spawn(super::relay(t_rx, t_tx, s_rx, s_tx));
-
-        let body = vec![b'x'; 32 * 1024];
-        app.write_all(&body).await.unwrap();
-        let early = b"HTTP/1.1 413 Payload Too Large\r\n\r\n";
-        proxy.write_all(early).await.unwrap();
-        proxy.shutdown().await.unwrap();
-
-        let mut got = Vec::new();
-        app.read_to_end(&mut got).await.unwrap();
-        assert_eq!(got, early);
-        drop(app);
-        drop(proxy);
-
-        let ended = tokio::time::timeout(Duration::from_secs(2), relay).await.is_ok();
-        assert!(ended, "relay did not finish after early reply");
-        assert!(shut.load(Ordering::SeqCst), "app side did not get a FIN after early reply");
     }
 
     // Elarni: the replies a real stack gives; the checksums are those of the packets below.

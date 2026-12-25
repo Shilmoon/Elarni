@@ -550,9 +550,6 @@ fn reply(operation: &str, payload: Value, raw: &[u8]) -> Result<ExecuteBody, Ref
         "catalogIdentity" => {
             json!({"identity": crate::catalog::node_identity(payload).to_string()})
         }
-        "catalogStableIdentity" => {
-            json!({"identity": crate::catalog::stable_node_identity(payload).to_string()})
-        }
         "serverLocation" => {
             let error = json!({"error": "invalid server location payload"});
             crate::server_location::handle_request(&decode(payload, error)?)

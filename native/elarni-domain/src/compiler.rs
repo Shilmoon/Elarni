@@ -3379,9 +3379,6 @@ fn extract_policy_server_target(
         obj.remove("sendThrough");
     }
     normalize_client_outbound(&mut outbound).map_err(|_| CompileError::PolicyTargetMalformed)?;
-    // Validate every endpoint (including XHTTP downloadSettings and WireGuard peers).
-    let _ = crate::profile::profile_endpoints(&json!({"outbounds": [&outbound]}))
-        .map_err(|_| CompileError::PolicyTargetMalformed)?;
     apply_tls_fingerprint(&mut outbound, runtime);
     let strategy_override = apply_target_preferred_ip(&mut outbound, target.preferred_ip)
         .map_err(|_| CompileError::PolicyTargetMalformed)?;

@@ -99,16 +99,6 @@ impl Shutdown {
     }
 }
 
-impl std::fmt::Display for Shutdown {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Shutdown::None => write!(f, "None"),
-            Shutdown::Pending(_) => write!(f, "Pending"),
-            Shutdown::Ready => write!(f, "Ready"),
-        }
-    }
-}
-
 static SESSION_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 type TcbPtr = std::sync::Arc<std::sync::Mutex<Tcb>>;
@@ -638,8 +628,6 @@ async fn tcp_main_logic_loop(
     }
 
     loop {
-        let exit_notifier = exit_notifier.clone();
-
         let deadline = {
             let tcb = tcb.lock().unwrap();
             // Elarni: an ACK deferred for a queued segment goes out before the task waits for more.

@@ -1036,12 +1036,6 @@ pub struct GeodataFiles {
 /// The files every request reads through.
 pub static GEODATA: GeodataFiles = GeodataFiles::new();
 
-impl Default for GeodataFiles {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl GeodataFiles {
     // How many files stay read: a profile's two, and another's.
     const KEEP: usize = 4;

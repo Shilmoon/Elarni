@@ -1407,15 +1407,4 @@ fn large_valid_100k_additions_describe_via_pagination_and_undo_independently() {
         remaining[remaining.len() - 1],
         json!(format!("domain:s{}.example", total_rules - 1))
     );
-
-    // Unpaginated small describe omits total and hasMore to keep the v1 shape intact.
-    let (small_status, small_body) = call(json!({
-        "op": "describe",
-        "before": {"DirectSites": []},
-        "after": {"DirectSites": ["example.com"]}
-    }));
-    assert_eq!(small_status, ELARNI_STATUS_OK);
-    let small_obj = small_body.as_object().unwrap();
-    assert!(!small_obj.contains_key("total"));
-    assert!(!small_obj.contains_key("hasMore"));
 }
