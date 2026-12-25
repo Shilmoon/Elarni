@@ -18,8 +18,6 @@ import shutil
 import subprocess
 import sys
 
-from script_loader import load_script
-
 root = Path(__file__).resolve().parent.parent
 MOST_RERUNS = 10
 # Seconds of tests in the files whose size does not tell it; the others take about one per BYTES_PER_SECOND. The slowest
@@ -32,6 +30,8 @@ SLOW = {
     'desktop_integration_test.dart': 14, 'server_list_test.dart': 14,
 }
 BYTES_PER_SECOND = 7000
+# flutter runs one file per two CPUs. One per CPU would save 12 of 90 s when the tests run alone (16 CPUs) and nothing
+# beside the other checks, for 3.5 GB more; several flutter processes that shared the files took as long as one.
 
 
 def flutter_test(arguments):
@@ -54,15 +54,6 @@ def flutter_test(arguments):
 def emit(text):
     sys.stdout.write(text)
     sys.stdout.flush()
-
-
-def concurrency():
-    """How many files run at once: one per CPU, where flutter runs one per two. One process with these took as long as four
-    or six that shared them (84 s on 16 CPUs) and less memory: the time goes into the tests, not into compiling them."""
-    checks = load_script('check-changed')
-    cap = checks.memory_cap()
-    # Other checks run beside this one in the Linux container's 8 GB: flutter's own number there.
-    return [] if cap is not None and cap < checks.ROOMY else [f'--concurrency={os.cpu_count() or 1}']
 
 
 def seconds(file):
@@ -145,7 +136,7 @@ def main(argv):
     flags = [argument for argument in argv if argument.startswith('-')]
     files = [Path(argument).as_posix() for argument in argv if not argument.startswith('-')] or \
         sorted(path.as_posix() for path in Path('test').rglob('*_test.dart'))
-    results, broken = run([*flags, *concurrency()], sorted(files, key=seconds, reverse=True))
+    results, broken = run(flags, sorted(files, key=seconds, reverse=True))
     failed = list(dict.fromkeys((file, name) for file, name, result in results if result == 'failed'))
     counts = Counter(result for _, _, result in results)
     if broken:

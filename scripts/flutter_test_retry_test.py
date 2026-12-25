@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import re
 import sys
-import tempfile
 import unittest
 from unittest import mock
 
@@ -40,7 +39,6 @@ def file_events(number, path, *tests, loads=True):
 class FlutterTestRetry(unittest.TestCase):
     def setUp(self):
         self.module = load_script('flutter-test-retry')
-        self.module.concurrency = lambda: ['--concurrency=4']
         self.module.flutter_test = self.flutter_test
         self.calls, self.runs = [], []
         directory = os.getcwd()
@@ -67,7 +65,7 @@ class FlutterTestRetry(unittest.TestCase):
         self.runs = [passing]
         code, output = self.run_main('--dart-define=X=1', A, B)
         self.assertEqual(code, 0)
-        self.assertEqual(self.calls, [['--dart-define=X=1', '--concurrency=4', *sorted([A, B], key=self.module.seconds, reverse=True)]])
+        self.assertEqual(self.calls, [['--dart-define=X=1', *sorted([A, B], key=self.module.seconds, reverse=True)]])
         self.assertIn(f'{A}: 1 passed, 1 skipped\n', output)
         self.assertIn(f'{B}: 1 passed\n', output)
         self.assertNotIn('chatter', output)
@@ -163,21 +161,11 @@ class FlutterTestRetry(unittest.TestCase):
         self.runs = [([file_events(number, file, ('one', 'success')) for number, file in enumerate(everything, 1)], 0)]
         code, output = self.run_main()
         self.assertEqual(code, 0)
-        files = self.calls[0][1:]
+        files = self.calls[0]
         self.assertEqual(sorted(files), everything)
         self.assertEqual(files[0], 'test/elarni_app_test.dart')
         # A slow file that was renamed or removed leaves the table.
         self.assertLessEqual({*self.module.SLOW}, {os.path.basename(file) for file in everything})
-
-    def test_a_small_memory_cap_keeps_flutters_own_concurrency(self):
-        concurrency = load_script('flutter-test-retry').concurrency
-        with tempfile.NamedTemporaryFile('w', suffix='.max', delete=False) as cap:
-            cap.write(str(8 << 30))
-        self.addCleanup(os.unlink, cap.name)
-        with mock.patch.dict(os.environ, ELARNI_MEMORY_MAX_FILE=cap.name):
-            self.assertEqual(concurrency(), [])
-        with mock.patch.dict(os.environ, ELARNI_MEMORY_MAX_FILE=cap.name + '.none'):
-            self.assertEqual(concurrency(), [f'--concurrency={os.cpu_count()}'])
 
 
 if __name__ == '__main__':

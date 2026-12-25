@@ -22,8 +22,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   November 2026 and dropped about half of our jobs after 15 minutes. The macOS checks queue on the owner's Mac, and the newest server cores run
   on macOS in `supply-chain.yml`, daily and on every `main` commit.
 - For contributors: the checks are faster. A pull request runs only the checks its files can affect, and `main` does not repeat
-  those that passed on the same files in the pull request. `scripts/check-tests` runs its suites over several processes: Go in
-  94 s instead of 113 s, race in 110 s instead of 265 s, Flutter in 84 s instead of 148 s (16 CPUs), Swift in 76 s instead of 285 s
+  those that passed on the same files in the pull request. `scripts/check-tests` ends sooner: Go in
+  94 s instead of 113 s, race in 110 s instead of 265 s, Flutter in 90 s instead of 148 s (16 CPUs), Swift in 76 s instead of 285 s
   (M-series Mac), and the script tests (`scripts/check-tests scripts`) in under a minute instead of four. A Rust, Flutter or
   desktop-flow test that failed runs once more, alone, and is reported as `FLAKY` when it then passes, as in Go. The iPhone UI
   tests run in six even classes, on three simulator clones when the Mac has 10 GB of memory available (10 minutes instead of 14).
