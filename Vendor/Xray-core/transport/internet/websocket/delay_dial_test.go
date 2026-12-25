@@ -112,7 +112,7 @@ func TestWebSocketConnectionHeartbeatStopsOnClose(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Huge uint32 heartbeatPeriod must be capped safely (no int64 overflow) and exit on Close().
+	// The largest heartbeatPeriod must not overflow the timer, and its goroutine must exit on Close().
 	conn := NewConnection(wsConn, wsConn.RemoteAddr(), nil, 0xFFFFFFFF)
 	if err := conn.Close(); err != nil {
 		t.Fatalf("Close returned error: %v", err)
