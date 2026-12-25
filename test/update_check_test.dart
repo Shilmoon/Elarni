@@ -626,6 +626,27 @@ void main() {
       },
     );
 
+    // The Windows helper cannot tell the app it ended for the install that another installer was
+    // running. The app it starts again finds the package still there.
+    test('an Install that did not go through is not repeated by itself', () async {
+      control
+        ..phase = 'connected'
+        ..updateStatusValue = {'kind': 'msi', 'silent': true, 'ready': '0.7.0'}
+        ..installUpdateValue = const {'exit': true};
+      final before = await start();
+      control.phase = 'disconnected';
+      await before.installUpdate(reconnect: false);
+      expect(control.installRelaunches, [true]);
+      expect(quits, [false]);
+
+      final after = await start();
+      expect(control.installRelaunches, [true]);
+      expect(quits, [false]);
+      expect(after.updateStage, UpdateStage.ready);
+      await after.installUpdate(reconnect: false);
+      expect(control.installRelaunches, [true, true]);
+    });
+
     // N3-69: Not now hid the notice, and the next start installed the release.
     test(
       'Not now keeps a downloaded release from installing by itself',

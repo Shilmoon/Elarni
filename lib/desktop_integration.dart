@@ -1187,7 +1187,16 @@ final class DesktopIntegration extends ChangeNotifier {
 
     updateStage = UpdateStage.installing;
     notifyListeners();
-    if (reconnect) await _store(reconnectAfterUpdate: true);
+    // The Windows helper ends this app, so only the next start sees that the install did not go
+    // through. That start must not end the app once more to try it again.
+    final attempted = user && updateSupport?.kind == 'msi'
+        ? updateVersion
+        : null;
+    if (reconnect || attempted != null)
+      await _store(
+        reconnectAfterUpdate: reconnect ? true : null,
+        updateAttempted: attempted,
+      );
     if (_closed) {
       await releaseReservation();
       return;
