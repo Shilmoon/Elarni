@@ -69,39 +69,19 @@ static MALLOC_CONF: Option<&'static std::ffi::c_char> =
     // SAFETY: The NUL-terminated configuration has static storage duration.
     Some(unsafe { &*c"prof:true,prof_active:true".as_ptr() });
 
-#[cfg(feature = "restful-api")]
-pub mod api;
 pub mod config;
 pub mod direct;
 pub mod dns;
 mod drop_outbound;
 pub mod error;
-#[cfg(feature = "mixed")]
-pub mod http;
-#[cfg(feature = "mixed")]
-pub mod mixed;
 pub mod msgs;
 mod observe;
-#[cfg(feature = "plugin")]
-pub mod plugin;
 pub mod quic;
 pub mod selector;
 pub mod shadowquic;
 pub mod socks;
 pub mod squic;
 pub mod sunnyquic;
-#[cfg(all(feature = "tproxy", target_os = "linux"))]
-pub mod tproxy;
-#[cfg(all(
-    feature = "tun",
-    any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "windows",
-        target_os = "android"
-    )
-))]
-pub mod tun;
 pub mod utils;
 
 pub use msgs::SDecode;

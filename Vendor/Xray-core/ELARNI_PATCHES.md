@@ -3,7 +3,10 @@
 Upstream: github.com/XTLS/Xray-core at commit 676eaf66f8f05d4d558ee7a74b4736623d3feeb9, the revision
 `third_party/modifications.json` names. The folder holds the core as a library: upstream's
 workflows, README files, main program, code generators and most of its tests are not copied, and
-neither is the MASQUE proxy (inbound and outbound). `third_party/modifications.json` lists the files
+neither is the MASQUE proxy (inbound and outbound). Nor are the parts no Elarni configuration can
+reach: the commands of the xray program with the file, TOML and YAML loaders, the gRPC API services,
+the metrics server, the version check, the geodata updater, the XDRIVE transport, and the files for
+systems Elarni does not build for. `third_party/modifications.json` lists the files
 changed or added here, and `docs/VENDORING.md` says how to update the copy. "Elarni" in a code
 comment marks a change.
 
@@ -58,10 +61,8 @@ and a path that ends with `/` for the whole folder.
   - the dialer's choice of dial function is reworked and golang.org/x/net/proxy is imported instead
     of a bundled copy (1d54655, 70bf509); Xray sets no Dialer.Proxy;
   - go.mod, ioutil, test and README changes (227456c, ac1b326, a70cea5, 688592e, efaec3c, f78ed9f).
-- `main/distro/all/all.go`: registers the TUIC and ShadowQUIC outbounds. The MASQUE proxy, which is
-  not copied, and the XDRIVE transport, which is disabled, are not registered.
-- `main/commands/all/api/inbound_user_add.go`: the case for the MASQUE inbound is gone with that
-  proxy.
+- `main/distro/all/all.go`: registers the TUIC and ShadowQUIC outbounds. The MASQUE proxy and the
+  XDRIVE transport, which are not copied, are not registered.
 
 ## Core lifecycle and embedding
 
@@ -85,8 +86,6 @@ and a path that ends with `/` for the whole folder.
   neither it nor the handler wants are not built.
 - `common/utils/access_field.go`: `AccessField` checks the object, the field and its type and
   returns nil when one is wrong, instead of a panic.
-- `app/router/command/command.go`: the timeout context of a call is cancelled when it ends, which
-  `go vet` asks for.
 - `common/session/{context,session}.go`: markers a connection carries through the core: the inbound
   it first came in by, a client that stayed silent while its first bytes were waited for, and a dial
   that is a probe of the server.
@@ -409,7 +408,7 @@ and a path that ends with `/` for the whole folder.
   `proxy/tun/{handler,stack}_test.go`.
 - `proxy/tun/stack.go`: closing the stack ends the wait of its reader and closes every UDP flow,
   whose readers would otherwise wait out the idle timeout. Test: `proxy/tun/stack_test.go`.
-- `proxy/tun/stack.go`, `proxy/tun/stack_gone_{linux,unix,windows,other}.go`: the reader ends on
+- `proxy/tun/stack.go`, `proxy/tun/stack_gone_{linux,unix,windows}.go`: the reader ends on
   EBADF, EBADFD, ENXIO and ENODEV, and on Windows on a corrupt ring. Any other read error is read
   past after a wait that doubles, and a repeating one is warned of once a minute with a count.
   Upstream ends the reading on any error, and with it every connection. Test:
@@ -570,7 +569,7 @@ code does the same, so nothing of them is left to carry over:
 
 ## Direct outbound
 
-- `proxy/freedom/freedom.go`, `common/buf/packet_from{,_unix,_windows,_other}.go`: a direct UDP flow
+- `proxy/freedom/freedom.go`, `common/buf/packet_from{,_unix,_windows}.go`: a direct UDP flow
   waits for a datagram without a buffer and borrows a pooled 64 KiB one to read it whole, on Unix
   and Windows. Each waiting flow held 64 KiB. Test: `common/buf/packet_from_test.go`,
   `proxy/freedom/udp_read_test.go`.
@@ -626,7 +625,7 @@ code does the same, so nothing of them is left to carry over:
 - `transport/internet/system_dialer.go`: an embedder reports through `internet.SocketPathChanged`
   that its required binding moved. Whatever holds long-lived sockets registers with
   `OnSocketPathChange` and opens them again there.
-- `transport/internet/path_sockets{,_darwin,_linux,_unix,_windows,_other}.go`: after a network
+- `transport/internet/path_sockets{,_darwin,_linux,_unix,_windows}.go`: after a network
   change the TCP sockets whose source address is gone end at once; they would otherwise wait for a
   timeout of up to 15 minutes. A socket on an address that remains is checked for a dead peer and
   then gets its own settings back. The check does not end a live server that is slow or stops
@@ -823,9 +822,9 @@ code does the same, so nothing of them is left to carry over:
   `transport/internet/kcp/xdns_orphan_test.go`.
 - `transport/internet/stat/connection.go`: the counting connection tells the health account of each
   server about its writes and when it closes.
-- `transport/internet/masque/dialer.go`, `transport/internet/xdrive/client.go`: the packet
-  connection closes before the QUIC transport, which waits for its read loop. The packet connection
-  of a `dialerProxy` ends that loop only by closing.
+- `transport/internet/masque/dialer.go`: the packet connection closes before the QUIC transport,
+  which waits for its read loop. The packet connection of a `dialerProxy` ends that loop only by
+  closing.
 
 ## FinalMask and XDNS
 
@@ -1038,7 +1037,7 @@ code does the same, so nothing of them is left to carry over:
   socket buffers, as wireguard-go's own does, forced on Linux when permitted. The defaults
   overflowed under several streams, and 8 downloads at 40 ms round trip ran slower than one. Test:
   `proxy/wireguard/sockopt_{unix,windows}_test.go`.
-- `proxy/wireguard/bind.go`, `proxy/wireguard/recv_errors_{unix,windows,other}.go`: the bind waits
+- `proxy/wireguard/bind.go`, `proxy/wireguard/recv_errors_{unix,windows}.go`: the bind waits
   between reads of a socket that keeps failing (none after the first error, then 5 ms doubling up to
   1 s, limits a test can set) but reads again at once after an error that answers one datagram,
   ECONNREFUSED or WSAECONNRESET. Test: `proxy/wireguard/bind_test.go`.
@@ -1243,7 +1242,7 @@ code does the same, so nothing of them is left to carry over:
 - `infra/conf/dns.go`, `infra/conf/{fakedns,http,hysteria}.go`: null entries and missing addresses
   are errors instead of a panic. Test: `infra/conf/dns_nil_test.go`.
 - `infra/conf/transport_internet.go`, `infra/conf/transport_method.go`: the XDRIVE transport is
-  disabled, and a configuration that names it is refused. Test:
+  not copied, and a configuration that names it is refused. Test:
   `infra/conf/r2_config_security_test.go`.
 - `infra/conf/{transport_security,transport_finalmask,freedom,observatory,router_strategy,vless}.go`:
   limits for values from untrusted profiles: REALITY's `spiderX`, the ranges and workers of

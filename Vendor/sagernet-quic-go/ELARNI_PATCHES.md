@@ -39,7 +39,7 @@ taken on top (below), without the commits between them.
   learns the connection dialed over it, which sing-quic's TUIC client keeps private; Xray-core
   checks it after a network change. Tests: `client_unconnected_test.go`; end to end in
   Xray-core's `proxy/tuic/path_test.go`.
-- `send_queue.go` (`sendErrors`), `connection.go`, `sys_conn_netchange_{unix,windows,other}.go`:
+- `send_queue.go` (`sendErrors`), `connection.go`, `sys_conn_netchange_{unix,windows}.go`:
   a send that fails with ENETUNREACH, EHOSTUNREACH, EADDRNOTAVAIL or ENETDOWN (the interface,
   route or local address gone while the device moves between Wi-Fi and cellular; WSAE* on
   Windows, and the Win32 codes ERROR_NETWORK_UNREACHABLE and ERROR_HOST_UNREACHABLE an
