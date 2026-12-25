@@ -8,14 +8,10 @@ use serde_json::{Value, json};
 
 use crate::closed::Strict;
 use crate::compiler::{
-    CompileError, CompiledPolicyConfig, compile_xray_config, compile_xray_config_v2_with_manifest,
-    compile_xray_outbound_config_v2_with_manifest, compile_xray_outbound_config_with_options,
+    CompileError, CompiledPolicyConfig, compile_xray_outbound_config_v2_with_manifest,
+    compile_xray_outbound_config_with_options,
 };
-use crate::model::{
-    CompileRequest, PacketBackend, PreferredIp, RouteModel, RouteModelV2, RuntimeOptions,
-    SecretMaterial, SecretRef,
-};
-use crate::parser::parse_hy2_uri;
+use crate::model::{PacketBackend, PreferredIp, RouteModel, RouteModelV2, RuntimeOptions};
 use crate::policy::{PolicyError, PolicyErrorCode, ROUTING_POLICY_VERSION, UniqueJsonValue};
 use crate::policy_manifest::{PolicyBudgetReport, PolicyManifest, PolicyManifestError};
 use crate::profile::{CompiledProfile, ProfileFailover};
@@ -288,28 +284,8 @@ fn routes_required(policy_version: Option<u32>, invalid_payload: &str) -> Refuse
     }
 }
 
-const INVALID_URI_PAYLOAD: &str = "invalid compile URI payload";
 const INVALID_OUTBOUND_PAYLOAD: &str = "invalid outbound compile payload";
 const INVALID_PROFILE_PAYLOAD: &str = "invalid profile compile payload";
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CompileUriRequest {
-    uri: String,
-    authentication_ref: SecretRef,
-    obfuscation_ref: Option<SecretRef>,
-    routes: Option<RouteModel>,
-    routes_v2: Option<RouteModelV2>,
-    socks_port: u16,
-    #[serde(default)]
-    packet_backend: PacketBackend,
-    #[serde(default = "default_tun_mtu")]
-    tun_mtu: u16,
-    #[serde(default)]
-    runtime: RuntimeOptions,
-    policy_version: Option<u32>,
-    choices: Option<UserChoices>,
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -812,12 +788,6 @@ fn reply(operation: &str, payload: Value, raw: &[u8]) -> Result<ExecuteBody, Ref
             return explained(crate::routing_explain::routing_describe(&request));
         }
         "routingDraft" => return routing_draft(payload),
-        "compileHy2Uri" => {
-            let mut request: CompileUriRequest =
-                compile_request(raw, payload, INVALID_URI_PAYLOAD)?;
-            let choices = request.choices.take();
-            request.compile()?.answer(choices.as_ref())
-        }
         "compileProfile" => {
             if !payload_requests_policy_compilation(&payload) {
                 let refused = invalid(json!({"error": INVALID_PROFILE_PAYLOAD}));
@@ -1553,7 +1523,7 @@ fn add_server_use(
     }
 }
 
-/// One server compiled by `compileOutbound` or `compileHy2Uri`.
+/// One server compiled by `compileOutbound`.
 struct CompiledOutbound {
     config: Vec<u8>,
     policy_version: Option<u32>,
@@ -1605,58 +1575,6 @@ impl CompiledOutbound {
             });
         }
         response
-    }
-}
-
-impl CompileUriRequest {
-    fn compile(self) -> Result<CompiledOutbound, Refused> {
-        let policy_version = self.policy_version;
-        if self.routes.is_none() && self.routes_v2.is_none() {
-            return Err(routes_required(policy_version, INVALID_URI_PAYLOAD));
-        }
-        check_routes(self.routes.as_ref(), self.routes_v2.as_ref(), &self.runtime)?;
-        let parsed = parse_hy2_uri(&self.uri, self.authentication_ref, self.obfuscation_ref)
-            .map_err(|error| (ELARNI_STATUS_PARSE_ERROR, invalid_error(error).1))?;
-        let authentication = SecretMaterial {
-            secret_ref: parsed.endpoint.secret_ref.clone(),
-            value: parsed.authentication,
-        };
-        let obfuscation_password = parsed.obfuscation_password.map(|value| SecretMaterial {
-            secret_ref: parsed
-                .endpoint
-                .obfuscation
-                .as_ref()
-                .expect("parser requires obfuscation metadata")
-                .password_ref
-                .clone(),
-            value,
-        });
-        match (self.routes, self.routes_v2) {
-            (None, None) => return Err(routes_required(policy_version, INVALID_URI_PAYLOAD)),
-            (Some(routes), _) => compile_xray_config(&CompileRequest {
-                endpoint: parsed.endpoint,
-                authentication,
-                obfuscation_password,
-                routes,
-                socks_port: self.socks_port,
-                packet_backend: self.packet_backend,
-                tun_mtu: self.tun_mtu,
-                runtime: self.runtime,
-            })
-            .map(|config| CompiledOutbound::v1(config, policy_version)),
-            (None, Some(routes)) => compile_xray_config_v2_with_manifest(
-                &parsed.endpoint,
-                &authentication,
-                obfuscation_password.as_ref(),
-                &routes,
-                self.socks_port,
-                self.packet_backend,
-                self.tun_mtu,
-                &self.runtime,
-            )
-            .map(|compiled| CompiledOutbound::v2(compiled, policy_version)),
-        }
-        .map_err(|error| compile_refused_for(policy_version, error))
     }
 }
 

@@ -13,7 +13,6 @@ mod import_question;
 mod link_action;
 mod model;
 mod outbound_registry;
-mod parser;
 mod per_app;
 mod policy;
 mod policy_budget;

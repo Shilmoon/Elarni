@@ -210,27 +210,6 @@ fn new_bridge(
     max_packet_bytes: usize,
     udp_timeout: u64,
 ) -> *mut ElarniPacketBridge {
-    create_bridge(
-        proxy,
-        mtu,
-        tcp_max_sessions,
-        udp_max_sessions,
-        queue_packets,
-        max_packet_bytes,
-        udp_timeout,
-    )
-    .map_or(ptr::null_mut(), Box::into_raw)
-}
-
-fn create_bridge(
-    proxy: ArgProxy,
-    mtu: u16,
-    tcp_max_sessions: usize,
-    udp_max_sessions: usize,
-    queue_packets: usize,
-    max_packet_bytes: usize,
-    udp_timeout: u64,
-) -> Option<Box<ElarniPacketBridge>> {
     if proxy.addr.port() == 0
         || !(1..=600).contains(&udp_timeout)
         || usize::from(mtu) < MIN_PACKET_BYTES
@@ -243,7 +222,7 @@ fn create_bridge(
         || queue_packets > MAX_QUEUE_PACKETS
         || !(MIN_PACKET_BYTES..=MAX_PACKET_BYTES).contains(&max_packet_bytes)
     {
-        return None;
+        return ptr::null_mut();
     }
 
     let (sender, receiver) = mpsc::channel(queue_packets);
@@ -311,10 +290,10 @@ fn create_bridge(
             thread_output_ready.notify_all();
         });
     let Ok(worker) = worker else {
-        return None;
+        return ptr::null_mut();
     };
 
-    Some(Box::new(ElarniPacketBridge {
+    Box::into_raw(Box::new(ElarniPacketBridge {
         input: sender,
         input_room,
         submit_wait: SUBMIT_WAIT,

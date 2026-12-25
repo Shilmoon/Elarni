@@ -6,19 +6,13 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::model::{
-    CanonicalHy2Endpoint, CompileRequest, DeviceClass, EffectiveRuleV2, EffectiveTarget,
-    PacketBackend, PolicyRoutingRuntime, PolicyServerTarget, PreferredIp, RouteAction,
-    RouteDomainStrategy, RouteModel, RouteModelV2, RouteRule, RuntimeOptions, SecretMaterial,
+    DeviceClass, EffectiveRuleV2, EffectiveTarget, PacketBackend, PolicyRoutingRuntime,
+    PolicyServerTarget, PreferredIp, RouteAction, RouteDomainStrategy, RouteModel, RouteModelV2,
+    RouteRule, RuntimeOptions,
 };
 
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum CompileError {
-    #[error("schema version is unsupported")]
-    SchemaVersion,
-    #[error("secret reference mismatch")]
-    SecretReference,
-    #[error("secret is empty")]
-    EmptySecret,
     #[error("SOCKS port must be non-zero")]
     InvalidSocksPort,
     #[error("listener ports or credentials are invalid; LAN access requires authentication")]
@@ -31,8 +25,6 @@ pub enum CompileError {
     InvalidDns,
     #[error("static host mapping is invalid")]
     InvalidStaticHost,
-    #[error("obfuscation secret is missing or mismatched")]
-    ObfuscationSecret,
     #[error("selected outbound is invalid")]
     InvalidOutbound,
     #[error("a per-app target server is chained through another server")]
@@ -182,108 +174,6 @@ pub(crate) fn budget_error_to_compile(err: crate::policy_budget::BudgetError) ->
     }
 }
 
-fn build_hy2_proxy_outbound(
-    endpoint: &CanonicalHy2Endpoint,
-    authentication: &SecretMaterial,
-    obfuscation_password: Option<&SecretMaterial>,
-) -> Result<Value, CompileError> {
-    if endpoint.schema_version != 1 {
-        return Err(CompileError::SchemaVersion);
-    }
-    endpoint
-        .secret_ref
-        .validate()
-        .map_err(|_| CompileError::SecretReference)?;
-    if authentication.secret_ref != endpoint.secret_ref {
-        return Err(CompileError::SecretReference);
-    }
-    if authentication.value.is_empty() {
-        return Err(CompileError::EmptySecret);
-    }
-
-    let mut stream_settings = json!({
-        "network": "hysteria",
-        "security": "tls",
-        "tlsSettings": {
-            "allowInsecure": false
-        },
-        "hysteriaSettings": {
-            "version": 2,
-            "auth": authentication.value
-        }
-    });
-    let stream = stream_settings.as_object_mut().expect("JSON object");
-    let tls = stream
-        .get_mut("tlsSettings")
-        .and_then(Value::as_object_mut)
-        .expect("TLS object");
-    if let Some(server_name) = &endpoint.server_name {
-        tls.insert("serverName".to_owned(), json!(server_name));
-    }
-    if !endpoint.alpn.is_empty() {
-        tls.insert("alpn".to_owned(), json!(endpoint.alpn));
-    }
-    if let Some(fingerprint) = &endpoint.fingerprint {
-        tls.insert("fingerprint".to_owned(), json!(fingerprint));
-    }
-
-    if endpoint.port_hop.is_some()
-        || endpoint.bandwidth.upload.is_some()
-        || endpoint.bandwidth.download.is_some()
-        || endpoint.obfuscation.is_some()
-    {
-        let mut final_mask = serde_json::Map::new();
-        if endpoint.bandwidth.upload.is_some() || endpoint.bandwidth.download.is_some() {
-            let mut quic = serde_json::Map::new();
-            quic.insert("congestion".to_owned(), json!("brutal"));
-            if let Some(upload) = &endpoint.bandwidth.upload {
-                quic.insert("brutalUp".to_owned(), json!(upload));
-            }
-            if let Some(download) = &endpoint.bandwidth.download {
-                quic.insert("brutalDown".to_owned(), json!(download));
-            }
-            final_mask.insert("quicParams".to_owned(), Value::Object(quic));
-        }
-        let mut udp_masks = Vec::new();
-        if let Some(obfuscation) = &endpoint.obfuscation {
-            let secret = obfuscation_password
-                .filter(|secret| secret.secret_ref == obfuscation.password_ref)
-                .filter(|secret| !secret.value.is_empty())
-                .ok_or(CompileError::ObfuscationSecret)?;
-            udp_masks.push(json!({
-                "type": "salamander",
-                "settings": {"password": secret.value}
-            }));
-        }
-        if let Some(hop) = &endpoint.port_hop {
-            // Hysteria hops from a new local socket too. The mask dials, and Xray
-            // applies masks last to first with only the first allowed to dial.
-            let mut settings = serde_json::Map::new();
-            settings.insert("mode".to_owned(), json!("intervalLocal,intervalRemote"));
-            if let Some(interval) = hop.interval_seconds {
-                settings.insert("interval".to_owned(), json!(interval));
-            }
-            settings.insert("remotePorts".to_owned(), json!(hop.ports));
-            udp_masks.push(json!({"type": "udphop", "settings": settings}));
-        }
-        if !udp_masks.is_empty() {
-            final_mask.insert("udp".to_owned(), json!(udp_masks));
-        }
-        stream.insert("finalmask".to_owned(), Value::Object(final_mask));
-    }
-
-    Ok(json!({
-        "tag": "elarni-proxy",
-        "protocol": "hysteria",
-        "settings": {
-            "version": 2,
-            "address": endpoint.host,
-            "port": endpoint.port
-        },
-        "streamSettings": stream_settings
-    }))
-}
-
 /// Structured warning emitted when a `SystemDomains` entry is suppressed because a definitely
 /// protected policy rule takes precedence over local system DNS (Plan §2.5 F6, PR 21).
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -301,67 +191,6 @@ pub struct CompiledPolicyConfig {
     pub config: Vec<u8>,
     pub policy_manifest: crate::policy_manifest::PolicyManifest,
     pub budget: crate::policy_manifest::PolicyBudgetReport,
-}
-
-pub fn compile_xray_config(request: &CompileRequest) -> Result<Vec<u8>, CompileError> {
-    if request.endpoint.schema_version != 1 {
-        return Err(CompileError::SchemaVersion);
-    }
-    if request.socks_port == 0 {
-        return Err(CompileError::InvalidSocksPort);
-    }
-    let proxy_outbound = build_hy2_proxy_outbound(
-        &request.endpoint,
-        &request.authentication,
-        request.obfuscation_password.as_ref(),
-    )?;
-    compile_server_config(
-        proxy_outbound,
-        &request.routes,
-        None,
-        request.socks_port,
-        request.packet_backend,
-        request.tun_mtu,
-        &request.runtime,
-    )
-    .map(|(config, _, _)| config)
-}
-
-/// Compiles a standalone Hysteria2 endpoint under a compiled v2 route model, returning the
-/// finalized [`PolicyManifest`] and [`PolicyBudgetReport`] alongside the exact compiled Xray JSON bytes.
-#[allow(clippy::too_many_arguments)]
-pub fn compile_xray_config_v2_with_manifest(
-    endpoint: &CanonicalHy2Endpoint,
-    authentication: &SecretMaterial,
-    obfuscation_password: Option<&SecretMaterial>,
-    routes_v2: &RouteModelV2,
-    socks_port: u16,
-    packet_backend: PacketBackend,
-    tun_mtu: u16,
-    runtime: &RuntimeOptions,
-) -> Result<CompiledPolicyConfig, CompileError> {
-    if endpoint.schema_version != 1 {
-        return Err(CompileError::SchemaVersion);
-    }
-    if socks_port == 0 {
-        return Err(CompileError::InvalidSocksPort);
-    }
-    let proxy_outbound = build_hy2_proxy_outbound(endpoint, authentication, obfuscation_password)?;
-    let scaffold = routes_v2.dns_scaffold();
-    let (config, policy_manifest, budget) = compile_server_config(
-        proxy_outbound,
-        &scaffold,
-        Some(routes_v2),
-        socks_port,
-        packet_backend,
-        tun_mtu,
-        runtime,
-    )?;
-    Ok(CompiledPolicyConfig {
-        config,
-        policy_manifest: policy_manifest.ok_or(CompileError::InvalidPolicy("policyManifest"))?,
-        budget: budget.ok_or(CompileError::InvalidPolicy("policyManifest"))?,
-    })
 }
 
 /// One server's config. Fragmentation is best effort, as in `compile_profile`: a server that

@@ -13,11 +13,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
-use crate::compiler::{compile_xray_config, compile_xray_outbound_config_with_options};
-use crate::model::{
-    CompileRequest, PacketBackend, RouteModel, RuntimeOptions, SecretMaterial, SecretRef,
-};
-use crate::parser::parse_hy2_uri;
+use crate::compiler::compile_xray_outbound_config_with_options;
+use crate::model::{PacketBackend, RouteModel, RuntimeOptions};
 use crate::profile::{compile_profile, prepare_config, profile_endpoints};
 use crate::routing::{ManagedMatchMode, decode_routing, parse_managed_domains};
 
@@ -354,62 +351,6 @@ fn routes() -> RouteModel {
         "dnsServers": ["192.0.2.53"], "staticHosts": {"pinned.test": ["203.0.113.9"]},
         "fallbackAction": "proxy", "domainStrategy": "IPIfNonMatch"}))
     .expect("fixture routes")
-}
-
-fn reference(id: &str) -> SecretRef {
-    SecretRef { id: id.to_owned() }
-}
-
-#[test]
-fn fuzz_hy2_uri_parser_and_compiler() {
-    let mut seeds = BTreeSet::new();
-    for source in SOURCES {
-        for scheme in ["\"hy2://", "\"hysteria2://"] {
-            for (start, _) in source.match_indices(scheme) {
-                let literal = &source[start + 1..];
-                if let Some(end) = literal.find('"') {
-                    seeds.insert(literal[..end].to_owned());
-                }
-            }
-        }
-    }
-    let routes = routes();
-    Fuzzer::new().run("hy2", seeds.into_iter().collect(), mutate_text, |uri| {
-        let _ = parse_hy2_uri(uri, reference("fuzz.auth"), None);
-        let Ok(parsed) = parse_hy2_uri(uri, reference("fuzz.auth"), Some(reference("fuzz.obfs")))
-        else {
-            return false;
-        };
-        let endpoint = &parsed.endpoint;
-        assert!(
-            !endpoint.host.is_empty() && endpoint.port != 0 && !parsed.authentication.is_empty()
-        );
-        // ffi.rs expects the obfuscation metadata whenever a password comes back.
-        assert_eq!(
-            parsed.obfuscation_password.is_some(),
-            endpoint.obfuscation.is_some()
-        );
-        let request = CompileRequest {
-            endpoint: parsed.endpoint,
-            authentication: SecretMaterial {
-                secret_ref: reference("fuzz.auth"),
-                value: parsed.authentication,
-            },
-            obfuscation_password: parsed.obfuscation_password.map(|value| SecretMaterial {
-                secret_ref: reference("fuzz.obfs"),
-                value,
-            }),
-            routes: routes.clone(),
-            socks_port: 1080,
-            packet_backend: PacketBackend::NativeTun2Proxy,
-            tun_mtu: 1500,
-            runtime: RuntimeOptions::default(),
-        };
-        if let Ok(config) = compile_xray_config(&request) {
-            serde_json::from_slice::<Value>(&config).expect("compiled config is JSON");
-        }
-        true
-    });
 }
 
 #[test]

@@ -401,11 +401,6 @@ fn a_compile_answers_only_what_it_is_asked() {
     );
     asked.as_object_mut().unwrap().remove("choices");
     assert_eq!(ffi("compileProfile", asked).1, with);
-    // A hysteria2 link compiles from its text.
-    let link = json!({"uri": "hy2://fixture-auth@proxy.example.com:443",
-        "authenticationRef": {"id": "profile.auth"}, "socksPort": 10808,
-        "routes": routes(json!([]), "direct"), "choices": own_routing()});
-    assert_eq!(ok("compileHy2Uri", link)["serverUse"], "chosen");
 }
 
 #[test]
