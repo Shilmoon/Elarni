@@ -758,7 +758,7 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
             {
               'id': 'source',
               'name': 'Fixture',
-              'status': 'needsApproval',
+              'status': 'approval_required',
               'url': 'secret-url',
               'nodes': [
                 {

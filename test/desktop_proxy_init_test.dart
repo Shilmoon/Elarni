@@ -2878,6 +2878,7 @@ void main() {
 
       Completer<void>? holdSave;
       final saveEntered = Completer<void>();
+      final feedChecks = <Map>[];
       final proxy = TunGuardFixture(
         tunnel: false,
         socksPort: socksPort,
@@ -2899,6 +2900,8 @@ void main() {
               );
               return jsonEncode({'success': true, 'data': {}});
             }
+            if (request['method'] == 'checkUpdate')
+              feedChecks.add(request['payload']! as Map);
             return jsonEncode({'success': true, 'data': {}});
           },
           closeAfter: (request) => request['method'] != 'runXrayFromJson',
@@ -2924,22 +2927,23 @@ void main() {
       expect(await connecting, 'connected');
 
       // 2. While connected in Local-Proxy mode (no TUN, no System proxy),
-      //    fetchProxy returns the active SOCKS5 listener (with credentials if enabled)
-      //    and reserveIdleUpdate is refused.
-      final proxyUrl = await proxy.control.fetchProxy();
-      expect(proxyUrl, isNotNull);
-      final parsedProxy = Uri.parse(proxyUrl!);
+      //    a feed check goes through the active SOCKS5 listener (with credentials
+      //    if enabled) and reserveIdleUpdate is refused.
+      await proxy.control.checkUpdate('https://mirror.example/feed.json');
+      final parsedProxy = Uri.parse(feedChecks.single['proxy']! as String);
       expect(parsedProxy.scheme, 'socks5');
       expect(parsedProxy.host, '127.0.0.1');
       expect(parsedProxy.port, socksPort);
       expect(await proxy.control.reserveIdleUpdate(), isFalse);
 
-      // 3. After disconnect, fetchProxy is null; acquiring reserveIdleUpdate
+      // 3. After disconnect, a feed check has no proxy; acquiring reserveIdleUpdate
       //    blocks any concurrent Connect with busy until released.
       expect(await proxy.control.disconnect(), 'disconnected');
       await socksServer?.close();
       socksServer = null;
-      expect(await proxy.control.fetchProxy(), isNull);
+      await proxy.control.checkUpdate('https://mirror.example/feed.json');
+      expect(feedChecks, hasLength(2));
+      expect(feedChecks.last['proxy'], isNull);
       expect(await proxy.control.reserveIdleUpdate(), isTrue);
       await expectLater(
         proxy.control.connect(),

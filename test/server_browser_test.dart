@@ -216,13 +216,9 @@ void main() {
   }
 
   test(
-    'location reads Rust snapshot metadata and cache without re-parsing in Dart',
+    'location reads Rust snapshot metadata without re-parsing in Dart',
     () {
-      addTearDown(() {
-        ServerLocation.clearCache();
-        appLocale = const Locale('en');
-      });
-      ServerLocation.clearCache();
+      addTearDown(() => appLocale = const Locale('en'));
       // Nodes without domain-parsed location metadata never invoke a Dart fallback parser.
       final unparsedNl = server('nl', '🇳🇱 Amsterdam 01', 'VLESS');
       final unparsedRu = server('ru', '🇷🇺 Moscow relay', 'VLESS');
@@ -233,7 +229,7 @@ void main() {
       expect(ServerLocation.isRussianEntry(unparsedRu), isFalse);
       expect(ServerLocation.isRussianEntry(server('ru-de', '🇷🇺 → 🇩🇪', 'VLESS')), isFalse);
 
-      // Direct node metadata and cached parses resolve localized country names and flags.
+      // Direct node metadata resolves localized country names and flags.
       final parsedNl = server('nl2', '🇳🇱 Amsterdam 01', 'VLESS', location: const ParsedServerLocation(code: 'NL', displayName: 'Amsterdam 01'));
       final flagOnlyEu = server('eu', '🇪🇺', 'VLESS', location: const ParsedServerLocation(code: 'EU'));
       final ruChain = server('chain', '🇷🇺 → 🇩🇪', 'VLESS', location: const ParsedServerLocation(russianEntry: true, displayName: '🇷🇺 → 🇩🇪'));
@@ -247,12 +243,10 @@ void main() {
       expect(ServerLocation.displayNameOf(ruChain), '🇷🇺 → 🇩🇪');
       expect(ServerLocation.isRussianEntry(ruChain), isTrue);
 
-      // Remembered parses back nodes omitting inline location.
-      ParsedServerLocation.remember('🇺🇸 New York', const ParsedServerLocation(code: 'US', displayName: 'New York'));
-      final rememberedUs = server('us', '🇺🇸 New York', 'VLESS');
-      expect(ServerLocation.of(rememberedUs)?.code, 'US');
-      expect(ServerLocation.of(rememberedUs)?.name, 'United States');
-      expect(ServerLocation.displayNameOf(rememberedUs), 'New York');
+      final parsedUs = server('us', '🇺🇸 New York', 'VLESS', location: const ParsedServerLocation(code: 'US', displayName: 'New York'));
+      expect(ServerLocation.of(parsedUs)?.code, 'US');
+      expect(ServerLocation.of(parsedUs)?.name, 'United States');
+      expect(ServerLocation.displayNameOf(parsedUs), 'New York');
       expect(ServerLocation.fromCode('EU')?.name, 'European Union');
       appLocale = const Locale('ru');
       expect(ServerLocation.of(parsedNl)?.name, 'Нидерланды');
@@ -264,11 +258,7 @@ void main() {
   test(
     'desktop snapshots batch serverLocation through domain and populate ServerLocation',
     () {
-      addTearDown(() {
-        ServerLocation.clearCache();
-        appLocale = const Locale('en');
-      });
-      ServerLocation.clearCache();
+      addTearDown(() => appLocale = const Locale('en'));
       final calls = <List<Object?>>[];
       final catalog = DesktopCatalog(
         DesktopCatalog.empty(),
@@ -332,10 +322,8 @@ void main() {
       catalog.snapshot();
       expect(calls, hasLength(1));
       // UI lookups read the domain-parsed metadata instead of re-parsing in Dart.
-      expect(snap.subscriptions.first.nodes.first.location?.code, 'JP');
-      // A node of the same name without its own metadata reads the remembered parse.
-      final custom = server('custom', 'Custom label', 'VLESS');
-      final flagOnly = server('flag', '🇪🇺', 'VLESS');
+      final [custom, flagOnly] = snap.subscriptions.first.nodes;
+      expect(custom.location?.code, 'JP');
       expect(ServerLocation.of(custom)?.code, 'JP');
       expect(ServerLocation.isRussianEntry(custom), isTrue);
       expect(ServerLocation.displayNameOf(custom), 'Tokyo edge');
@@ -353,13 +341,10 @@ void main() {
       await tester.binding.setSurfaceSize(const Size(1280, 900));
       addTearDown(() {
         tester.binding.setSurfaceSize(null);
-        ServerLocation.clearCache();
         appLocale = const Locale('en');
       });
-      ServerLocation.clearCache();
-      // Confirm uncached names return null until snapshot metadata arrives.
+      // Without snapshot metadata a name has no location.
       expect(ServerLocation.of(server('tr', 'Türkiye Istanbul', 'VLESS')), isNull);
-      ServerLocation.clearCache();
       final batchSizes = <int>[];
       final catalog = DesktopCatalog(
         DesktopCatalog.empty(),
@@ -414,7 +399,7 @@ void main() {
       expect(last.location, isNotNull);
       expect(ServerLocation.of(first)?.code, 'TR');
       expect(ServerLocation.displayNameOf(first), 'Türkiye Istanbul');
-      // Group the snapshot in Home UI even after the global name cache evicted node #0.
+      // Group the snapshot in Home UI even after the catalog's name cache evicted node #0.
       final control = NoticeControl()..snapshot = snapshot;
       await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
       await tester.pumpAndSettle();

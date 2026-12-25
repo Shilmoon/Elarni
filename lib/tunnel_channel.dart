@@ -215,10 +215,6 @@ abstract interface class TunnelControl implements RoutingExplain {
   /// build runs once the app starts again.
   Future<Map<String, Object?>> installUpdate({required bool relaunch});
 
-  /// Desktop core only: returns the active local tunnel listener proxy URL
-  /// (e.g. `socks5://127.0.0.1:<port>`) while connected, or null when idle.
-  Future<String?> fetchProxy();
-
   /// Desktop core only: atomically reserves an idle tunnel slot for a silent
   /// startup update so a concurrent Connect cannot race installer handoff.
   Future<bool> reserveIdleUpdate();
@@ -806,13 +802,6 @@ final class NativeTunnelControl
   @override
   Future<Map<String, Object?>> installUpdate({required bool relaunch}) =>
       _mapResult('installUpdate', <String, Object?>{'relaunch': relaunch});
-
-  @override
-  Future<String?> fetchProxy() async {
-    final result = await _mapResult('fetchProxy', <String, Object?>{});
-    final proxy = result['proxy'];
-    return proxy is String && proxy.isNotEmpty ? proxy : null;
-  }
 
   @override
   Future<bool> reserveIdleUpdate() async =>
@@ -3103,8 +3092,8 @@ const subscriptionFailures = <String, (String, String)>{
 };
 
 /// Normalizes a desktop subscription status to the canonical wire vocabulary.
-/// Legacy Windows/Linux status words (`needsApproval`, `failed` + `refreshError`)
-/// are accepted for backwards compatibility with older snapshots and fixtures.
+/// The Windows/Linux catalog stores its own words (`needsApproval`, `failed` +
+/// `refreshError`).
 String canonicalDesktopSubscriptionStatus(
   String status, [
   Object? refreshError,
@@ -3159,10 +3148,7 @@ final class SubscriptionGroup {
     return SubscriptionGroup(
       id: value['id']! as String,
       name: value['name']! as String,
-      status: canonicalDesktopSubscriptionStatus(
-        value['status']! as String,
-        value['refreshError'],
-      ),
+      status: value['status']! as String,
       risks: (value['riskCodes'] as List<Object?>? ?? const <Object?>[])
           .map(_subscriptionRisk)
           .toList(growable: false),
@@ -3250,18 +3236,6 @@ final class ParsedServerLocation {
         displayName: value['displayName'] as String?,
       );
 
-  static final _cache = <String, ParsedServerLocation>{};
-
-  static ParsedServerLocation? lookup(String name) => _cache[name];
-
-  static void remember(String name, ParsedServerLocation parsed) {
-    // shortcut: drops the whole cache at a cap, enough for provider lists.
-    if (_cache.length >= 8192) _cache.clear();
-    _cache[name] = parsed;
-  }
-
-  static void clearCache() => _cache.clear();
-
   final String? code;
   final bool russianEntry;
   final String? displayName;
@@ -3290,15 +3264,10 @@ final class SubscriptionNode {
   });
 
   factory SubscriptionNode.fromMap(Map<String, Object?> value) {
-    final name = value['name']! as String;
     final rawLocation = value['location'];
-    final location = rawLocation is Map
-        ? ParsedServerLocation.fromMap(Map<String, Object?>.from(rawLocation))
-        : null;
-    if (location != null) ParsedServerLocation.remember(name, location);
     return SubscriptionNode(
       id: value['id']! as String,
-      name: name,
+      name: value['name']! as String,
       protocol: value['protocol']! as String,
       transport: value['transport']! as String,
       security: value['security']! as String,
@@ -3321,7 +3290,9 @@ final class SubscriptionNode {
             ),
           )
           .toList(),
-      location: location,
+      location: rawLocation is Map
+          ? ParsedServerLocation.fromMap(Map<String, Object?>.from(rawLocation))
+          : null,
       eligibility: value['eligibility'] as String?,
       dnsTunnel: value['dnsTunnel'] == true,
     );
@@ -3431,18 +3402,6 @@ final class RoutingSnapshot {
   final List<PolicyGroup> policyGroups;
 }
 
-/// Per-list status of a routing profile's managed domain source.
-typedef ManagedSourceStatus = ({
-  String id,
-  double? lastSuccessfulFetch,
-  String? error,
-});
-
-const desktopManagedApprovalMessage =
-    'This source needs approval before it can be contacted.';
-const desktopManagedFetchFailedMessage =
-    'The download failed. Check this device’s network, then retry.';
-
 /// Normalizes a desktop routing profile origin to `'subscription'` or `'manual'`.
 String canonicalDesktopRoutingSource(
   Object? source, {
@@ -3453,56 +3412,6 @@ String canonicalDesktopRoutingSource(
             source == 'provider'
         ? 'subscription'
         : 'manual';
-
-List<ManagedSourceStatus> parseDesktopManagedStatus(Object? raw) => [
-  for (final item in raw as List? ?? const [])
-    if (item case {'id': final String id})
-      (
-        id: id,
-        lastSuccessfulFetch: (item['lastSuccessfulFetch'] as num?)?.toDouble(),
-        error: item['error'] is String && (item['error']! as String).isNotEmpty
-            ? item['error']! as String
-            : null,
-      ),
-];
-
-/// Resolves canonical managed-list error code and summary text, falling back to
-/// per-list `managedStatus` categories for older macOS snapshots.
-({String? code, String? message}) canonicalDesktopManagedError({
-  Object? code,
-  Object? message,
-  List<ManagedSourceStatus> managedStatus = const [],
-}) {
-  final text = message is String && message.isNotEmpty ? message : null;
-  final errorCode = code is String && code.isNotEmpty ? code : null;
-  if (text != null) {
-    return (code: errorCode, message: text);
-  }
-  if (errorCode != null) {
-    return (
-      code: errorCode,
-      message: switch (errorCode) {
-        'approval_required' => desktopManagedApprovalMessage,
-        'fetch_failed' => desktopManagedFetchFailedMessage,
-        _ =>
-          subscriptionFailures[errorCode]?.$2 ??
-              desktopManagedFetchFailedMessage,
-      },
-    );
-  }
-  final category = managedStatus
-      .map((item) => item.error)
-      .whereType<String>()
-      .firstOrNull;
-  return switch (category) {
-    null => (code: null, message: null),
-    'authorization' => (
-      code: 'approval_required',
-      message: desktopManagedApprovalMessage,
-    ),
-    _ => (code: 'fetch_failed', message: desktopManagedFetchFailedMessage),
-  };
-}
 
 final class RoutingProfile {
   const RoutingProfile({
@@ -3519,7 +3428,6 @@ final class RoutingProfile {
     this.reductionStatus = 'disabled',
     this.skippedGeodata = const [],
     this.providerSubscriptionId,
-    this.managedStatus = const [],
     this.managedError,
     this.managedErrorCode,
     this.managedLists = const {},
@@ -3527,23 +3435,13 @@ final class RoutingProfile {
     this.policy,
   });
 
-  bool get fromSubscription =>
-      canonicalDesktopRoutingSource(source) == 'subscription';
+  bool get fromSubscription => source == 'subscription';
 
   factory RoutingProfile.fromMap(Map<String, Object?> value) {
-    final managedStatus = parseDesktopManagedStatus(value['managedStatus']);
-    final managed = canonicalDesktopManagedError(
-      code: value['managedErrorCode'],
-      message: value['managedError'],
-      managedStatus: managedStatus,
-    );
     return RoutingProfile(
       id: value['id']! as String,
       name: value['name']! as String,
-      source: canonicalDesktopRoutingSource(
-        value['source'],
-        providerSubscriptionId: value['providerSubscriptionId'],
-      ),
+      source: value['source']! as String,
       edited: value['edited']! as bool,
       enabled: value['enabled']! as bool,
       geofileStatus: value['geofileStatus']! as String,
@@ -3558,9 +3456,8 @@ final class RoutingProfile {
         value['skippedGeodata'] as List? ?? const [],
       ),
       providerSubscriptionId: value['providerSubscriptionId'] as String?,
-      managedStatus: managedStatus,
-      managedError: managed.message,
-      managedErrorCode: managed.code,
+      managedError: value['managedError'] as String?,
+      managedErrorCode: value['managedErrorCode'] as String?,
       managedLists: _parseManagedLists(value['managedLists'] ?? value['lists']),
       managedRevisions: _parseManagedRevisions(
         value['managedRevisions'],
@@ -3640,7 +3537,6 @@ final class RoutingProfile {
   // Codes the geofiles lack, which Direct, Block and domestic DNS rules skip.
   final List<String> skippedGeodata;
   final String? providerSubscriptionId;
-  final List<ManagedSourceStatus> managedStatus;
   // Why the last managed list refresh failed; the lists in use are kept.
   final String? managedError;
   final String? managedErrorCode;
