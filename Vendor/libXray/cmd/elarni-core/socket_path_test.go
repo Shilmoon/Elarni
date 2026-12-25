@@ -397,11 +397,7 @@ func TestPathLossIsToldBeforeTheSettledMove(t *testing.T) {
 	stop := observePath(pathSource[testRoute]{read: path.read, scope: testRouteScope, subscriptions: []pathSubscribe{path.subscription}},
 		timing, func() { moves <- struct{}{} })
 	defer stop()
-	for deadline := time.Now().Add(3 * time.Second); !path.subscribed(); time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("not subscribed")
-		}
-	}
+	waitSubscribed(t, path)
 	path.change(pathChange{loss: true, interfaces: []uint32{7}})
 	path.event(false)
 	if n := told.Load(); n != 0 {

@@ -324,7 +324,7 @@ and a path that ends with `/` for the whole folder.
   read strictly, checked against the configuration and installed with it in one step, for each rule
   set. Hosts read the state of the groups by number, never by tag or address, and may pick another
   server of a group live. `getXrayState` says which of this the build supports, by the stage it was
-  built with. Test: `xray/{policy,policy_reasons,reload}_test.go`, `android_policy_test.go`,
+  built with. Test: `xray/{policy,policy_reasons,reload}_test.go`,
   `invoke_policy_test.go`.
 - `xray/policy_command.go`: every host sends the live commands for groups and checks through this
   one function.
@@ -569,9 +569,9 @@ or owns a tunnel through a privileged copy of itself.
   physical network. A default route that moved to another interface, gateway or address is reported,
   so WireGuard leaves the old adapter. Dials keep the last good snapshot while one refresh runs
   beside them. Test: `cmd/elarni-core/{routes_windows,adapter_move_windows}_test.go`.
-- `cmd/elarni-core/platform_windows.go`: a local proxy without a tunnel tells its core that the
+- `cmd/elarni-core/{path_watch_windows,main}.go`: a local proxy without a tunnel tells its core that the
   network moved or the PC woke, so the failover does not go on counting failures of a network that
-  is gone. Test: `cmd/elarni-core/proxy_path_windows_test.go`.
+  is gone. Test: `cmd/elarni-core/{routes_windows,main}_test.go`.
 - `cmd/elarni-core/{windows_system_dns,system_dns_windows,vpn_windows,main}.go`, `dns/system.go`:
   System DNS in the VPN worker asks Windows' own resolver with `DnsQueryRaw` pinned to the physical
   interface, so its DoH, DoT and name rules apply. The network's own servers are asked over the
@@ -624,8 +624,8 @@ or owns a tunnel through a privileged copy of itself.
   from sorted, stable addresses of the link. Temporary (RFC 4941), deprecated, tentative, DAD-failed
   and link-local addresses count neither for the signature nor as a lost address. Test:
   `cmd/elarni-core/path_watch_linux_test.go`.
-- `cmd/elarni-core/proxy_path_linux.go`: a local proxy without a tunnel tells its core that the
-  network moved. Test: `cmd/elarni-core/proxy_path_linux_test.go`.
+- `cmd/elarni-core/{path_watch_linux,main}.go`: a local proxy without a tunnel tells its core that
+  the network moved. Test: `cmd/elarni-core/{path_watch_linux,main}_test.go`.
 - `cmd/elarni-core/{linux_resolver,vpn_linux}.go`, `dns/system.go`: the tunnel's DNS redirect works
   beside systemd-resolved and other VPNs, whose names go to their own resolvers. System DNS uses the
   operating system's resolver. Test: `cmd/elarni-core/linux_resolver_test.go`.
@@ -669,11 +669,6 @@ or owns a tunnel through a privileged copy of itself.
 
 ## Tests and tooling
 
-- `cmd/elarni-core/{benchmark,benchmark_darwin,benchmark_linux,benchmark_windows}.go`: a standalone
-  benchmark build that is never installed with the app. Its sockets are bound to a physical
-  interface and it ends when that fails, so a datagram cannot leave another way. On Windows the
-  binding reads the socket family before bind and rejects unknown interface indexes. Test:
-  `cmd/elarni-core/{benchmark,benchmark_windows}_test.go`.
 - `share/client_traffic_test.go`, `share/client_profile_traffic_test.go`,
   `share/reality_mlkem_test.go`: imported servers carry TCP and UDP through paired cores, for every
   protocol with TLS, REALITY, ECH and VLESS encryption, and whole profiles route through the FFI.

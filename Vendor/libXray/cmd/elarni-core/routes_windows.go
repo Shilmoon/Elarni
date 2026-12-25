@@ -57,14 +57,8 @@ var getBestRoute2 = windows.NewLazySystemDLL("iphlpapi.dll").NewProc("GetBestRou
 // its best route, which leaves out an excluded route, a local network and another VPN's own.
 func routedInto(luid winipcfg.LUID) func(netip.Addr) bool {
 	return func(address netip.Addr) bool {
-		var destination, source winipcfg.RawSockaddrInet
-		if destination.SetAddr(address.Unmap()) != nil {
-			return false
-		}
-		var route winipcfg.MibIPforwardRow2
-		failed, _, _ := getBestRoute2.Call(0, 0, 0, uintptr(unsafe.Pointer(&destination)), 0,
-			uintptr(unsafe.Pointer(&route)), uintptr(unsafe.Pointer(&source)))
-		return failed == 0 && route.InterfaceLUID == luid
+		route, ok := windowsBestRoute(address.Unmap())
+		return ok && route.InterfaceLUID == luid
 	}
 }
 

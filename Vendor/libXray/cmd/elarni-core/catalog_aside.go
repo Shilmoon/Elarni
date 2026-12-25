@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,9 +17,7 @@ func setAsideRevision(payload json.RawMessage) (string, error) {
 	var request struct {
 		Revision string `json:"revision"`
 	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&request) != nil {
+	if decodeStrictJSON(payload, &request) != nil {
 		return "", errors.New("invalid_request")
 	}
 	return request.Revision, nil

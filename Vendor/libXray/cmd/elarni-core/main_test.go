@@ -129,20 +129,6 @@ func TestDispatchOnlyAcceptsSafeOperationsAndRedactsErrors(t *testing.T) {
 	}
 }
 
-// An import failure is one fixed code, except those the apps treat apart.
-func TestImportFailureNamesAnUnencryptedServerAndDisabledGroups(t *testing.T) {
-	for link, code := range map[string]string{
-		"vless://00000000-0000-4000-8000-000000000001@8.8.8.8:443?encryption=none&security=none": "unencrypted_server",
-		"vless://broken": "unsupported_profile",
-		"proxies: []\nproxy-groups:\n  - {name: private-secret, type: url-test, proxies: [private-secret]}\n": "policy_group_import_disabled",
-	} {
-		request, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": "importClientProfiles", "payload": map[string]any{"text": link}})
-		if result := dispatch(string(request)); result.text != `{"success":false,"error":"`+code+`"}` {
-			t.Fatalf("%s: %s", link, result.text)
-		}
-	}
-}
-
 // A server's share link takes its name from the outbound tag; an outbound with no link is one fixed code.
 func TestShareLinkConversionNamesTheServer(t *testing.T) {
 	convert := func(protocol string) response {
@@ -184,6 +170,19 @@ func corePipes(t *testing.T) (input *io.PipeReader, parent *io.PipeWriter, outpu
 		input.Close()
 	})
 	return input, parent, output, child
+}
+
+// waitExit waits for serve's exit code; message says what it means that the core went on.
+func waitExit(t *testing.T, done <-chan int, want int, message string) {
+	t.Helper()
+	select {
+	case code := <-done:
+		if code != want {
+			t.Fatalf("exit %d, want %d", code, want)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal(message)
+	}
 }
 
 // A quit asks for the stop and closes the input without waiting for an answer, also while a start still runs:
@@ -322,11 +321,7 @@ func TestParentEOFAfterReadinessStopsCore(t *testing.T) {
 		t.Fatal("missing readiness response")
 	}
 	_ = parent.Close()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("core survived parent EOF")
-	}
+	waitExit(t, done, 0, "core survived parent EOF")
 	<-stopped
 }
 
@@ -362,11 +357,7 @@ func TestLocalProxyCoreTakesRestoresOnly(t *testing.T) {
 		t.Fatal("the restore was not taken")
 	}
 	_, _ = io.WriteString(parent, `{"apiVersion":1,"method":"stopXray"}`+"\n")
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("another command did not end the core")
-	}
+	waitExit(t, done, 1, "another command did not end the core")
 }
 
 type failedWriter struct{}
@@ -406,11 +397,7 @@ func TestParentEOFWhileOutputIsBlockedStopsCore(t *testing.T) {
 	_, _ = io.WriteString(parent, "{}\n")
 	<-writer.started
 	_ = parent.Close()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("EOF waited for a blocked output pipe")
-	}
+	waitExit(t, done, 0, "EOF waited for a blocked output pipe")
 }
 
 func TestVPNSessionReconnectAndOwnerEOF(t *testing.T) {
@@ -440,14 +427,7 @@ func TestVPNSessionReconnectAndOwnerEOF(t *testing.T) {
 		}
 	}
 	_ = parent.Close()
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("exit %d", code)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("idle session survived owner EOF")
-	}
+	waitExit(t, done, 0, "idle session survived owner EOF")
 	<-stopped
 }
 
@@ -531,14 +511,7 @@ func TestVPNSessionOwnerOutlivesFailedStartsAndLostTunnels(t *testing.T) {
 	command("runVPN", `{"success":true}`)
 	command("stopVPN", `{"success":true}`)
 	alive.Store(false) // An owner that went ends the session.
-	select {
-	case code := <-done:
-		if code != 1 {
-			t.Fatalf("exit %d", code)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("the session outlived its owner")
-	}
+	waitExit(t, done, 1, "the session outlived its owner")
 	_ = child.Close()
 	for line := range lines {
 		t.Fatalf("unexpected output %q", line)
@@ -588,25 +561,13 @@ func TestVPNSessionReloadsTheRunningTunnel(t *testing.T) {
 		t.Fatalf("%d reloads reached the runtime", reloads.Load())
 	}
 	_ = parent.Close()
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("exit %d", code)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("the session survived its owner")
-	}
+	waitExit(t, done, 0, "the session survived its owner")
 }
 
 // A switch to another server keeps the session's tunnel when it took place or was refused; one that
 // ended the tunnel leaves none, and the next switch is refused without reaching the runtime.
 func TestVPNSessionSwitchKeepsTheTunnelUnlessItEnded(t *testing.T) {
-	input, parent := io.Pipe()
-	output, child := io.Pipe()
-	defer input.Close()
-	defer parent.Close()
-	defer output.Close()
-	defer child.Close()
+	input, parent, output, child := corePipes(t)
 	answers := []string{`{"success":true,"data":{}}`, `{"success":false,"error":"vpn_reload_restart"}`, `{"success":false,"error":"vpn_start_failed"}`}
 	var switches atomic.Int32
 	done := make(chan int, 1)
@@ -645,14 +606,7 @@ func TestVPNSessionSwitchKeepsTheTunnelUnlessItEnded(t *testing.T) {
 		t.Fatalf("%d switches reached the runtime", switches.Load())
 	}
 	_ = parent.Close()
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("exit %d", code)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("the session survived its owner")
-	}
+	waitExit(t, done, 0, "the session survived its owner")
 }
 
 func TestVPNSessionRejectsUnrelatedCommandsAndCancelsRestart(t *testing.T) {
@@ -677,11 +631,7 @@ func TestVPNSessionRejectsUnrelatedCommandsAndCancelsRestart(t *testing.T) {
 	}()
 	<-started
 	close(closed)
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("session cancellation waited for command")
-	}
+	waitExit(t, done, 0, "session cancellation waited for command")
 }
 
 func TestCatalogLeaseServesStorageUntilOwnerEOF(t *testing.T) {
@@ -725,14 +675,7 @@ func TestCatalogLeaseServesStorageUntilOwnerEOF(t *testing.T) {
 		}
 	}
 	_ = parent.Close()
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("exit %d", code)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("lease survived owner EOF")
-	}
+	waitExit(t, done, 0, "lease survived owner EOF")
 	if strings.Join(invoked, ",") != "acquireCatalog,loadCatalog,saveCatalog,staleVPNGuard,otherVPNNames,otherVPNs,setAsideCatalog,saveCatalog" {
 		t.Fatal("unexpected lease commands", invoked)
 	}
@@ -863,8 +806,8 @@ func TestCoreStreamsItsNewRedactedLogLines(t *testing.T) {
 	}
 }
 
-// readPathEvent reads the core's lines up to its next path report and returns the generation in it.
-func readPathEvent(t *testing.T, reader *bufio.Reader) uint64 {
+// readEvent reads the core's lines up to its next event of this name and returns a field of its data.
+func readEvent[T any](t *testing.T, reader *bufio.Reader, name, field string) T {
 	t.Helper()
 	lines := make(chan string, 1)
 	for {
@@ -879,22 +822,21 @@ func readPathEvent(t *testing.T, reader *bufio.Reader) uint64 {
 		select {
 		case line = <-lines:
 		case <-time.After(5 * time.Second):
-			t.Fatal("no path report")
+			t.Fatalf("no %s report", name)
 		}
 		var event struct {
-			Event string `json:"event"`
-			Data  struct {
-				Generation *uint64 `json:"generation"`
-			} `json:"data"`
+			Event string                     `json:"event"`
+			Data  map[string]json.RawMessage `json:"data"`
 		}
 		if line == "" || json.Unmarshal([]byte(line), &event) != nil {
 			t.Fatalf("the core wrote %q", line)
 		}
-		if event.Event == "path" {
-			if event.Data.Generation == nil {
-				t.Fatalf("a path report without its generation: %q", line)
+		if event.Event == name {
+			var value *T
+			if json.Unmarshal(event.Data[field], &value) != nil || value == nil {
+				t.Fatalf("a %s report without its %s: %q", name, field, line)
 			}
-			return *event.Data.Generation
+			return *value
 		}
 	}
 }
@@ -924,22 +866,18 @@ func TestProxyCoreHearsAPathChangeUntilItStops(t *testing.T) {
 	if line, err := reader.ReadString('\n'); err != nil || line != "{\"success\":true}\n" {
 		t.Fatal("missing readiness response", line, err)
 	}
-	first := readPathEvent(t, reader)
+	first := readEvent[uint64](t, reader, "path", "generation")
 	if !watching.Load() {
 		t.Fatal("the proxy core watches no path")
 	}
 	waitSubscribed(t, path)
 	path.set(testRoute{2, "192.0.2.254", "192.0.2.10"})
 	path.event(false)
-	if next := readPathEvent(t, reader); next <= first {
+	if next := readEvent[uint64](t, reader, "path", "generation"); next <= first {
 		t.Fatalf("a gateway change left the path generation at %d (started on %d)", next, first)
 	}
 	_ = parent.Close()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("the core survived its owner")
-	}
+	waitExit(t, done, 0, "the core survived its owner")
 	if !stopped.Load() {
 		t.Fatal("the path observer outlived the core")
 	}
@@ -980,11 +918,7 @@ func TestProxyCoreHearsAPathChangeDuringItsStart(t *testing.T) {
 		t.Fatal("the start did not hear the network change", line, err)
 	}
 	_ = parent.Close()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("the core survived its owner")
-	}
+	waitExit(t, done, 0, "the core survived its owner")
 }
 
 // A tunnel's path observer runs before the selector starts, and is handed back to stop either way.
@@ -1026,11 +960,11 @@ func TestVPNSessionReportsTheTunnelsPathGeneration(t *testing.T) {
 	if line, err := reader.ReadString('\n'); err != nil || line != "{\"success\":true}\n" {
 		t.Fatal("missing start response", line, err)
 	}
-	if got := readPathEvent(t, reader); got != 7 {
+	if got := readEvent[uint64](t, reader, "path", "generation"); got != 7 {
 		t.Fatalf("the session reported generation %d, want 7", got)
 	}
 	generation.Store(8)
-	if got := readPathEvent(t, reader); got != 8 {
+	if got := readEvent[uint64](t, reader, "path", "generation"); got != 8 {
 		t.Fatalf("the session reported generation %d, want 8", got)
 	}
 	_ = parent.Close()
@@ -1038,43 +972,6 @@ func TestVPNSessionReportsTheTunnelsPathGeneration(t *testing.T) {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("the session survived its owner")
-	}
-}
-
-// readSystemDNSEvent reads the core's lines up to its next System DNS report and returns why it is
-// unavailable ("" when it is available).
-func readSystemDNSEvent(t *testing.T, reader *bufio.Reader) string {
-	t.Helper()
-	lines := make(chan string, 1)
-	for {
-		go func() {
-			line, err := reader.ReadString('\n')
-			if err != nil {
-				line = ""
-			}
-			lines <- line
-		}()
-		var line string
-		select {
-		case line = <-lines:
-		case <-time.After(5 * time.Second):
-			t.Fatal("no System DNS report")
-		}
-		var event struct {
-			Event string `json:"event"`
-			Data  struct {
-				Unavailable *string `json:"unavailable"`
-			} `json:"data"`
-		}
-		if line == "" || json.Unmarshal([]byte(line), &event) != nil {
-			t.Fatalf("the core wrote %q", line)
-		}
-		if event.Event == "systemDNS" {
-			if event.Data.Unavailable == nil {
-				t.Fatalf("a System DNS report without its state: %q", line)
-			}
-			return *event.Data.Unavailable
-		}
 	}
 }
 
@@ -1098,11 +995,11 @@ func TestVPNSessionReportsWhySystemDNSIsUnavailable(t *testing.T) {
 	if line, err := reader.ReadString('\n'); err != nil || line != "{\"success\":true}\n" {
 		t.Fatal("missing start response", line, err)
 	}
-	if got := readSystemDNSEvent(t, reader); got != "encrypted_protected" {
+	if got := readEvent[string](t, reader, "systemDNS", "unavailable"); got != "encrypted_protected" {
 		t.Fatalf("the session reported %q, want encrypted_protected", got)
 	}
 	reason.Store("")
-	if got := readSystemDNSEvent(t, reader); got != "" {
+	if got := readEvent[string](t, reader, "systemDNS", "unavailable"); got != "" {
 		t.Fatalf("the session reported %q once System DNS became available", got)
 	}
 	_ = parent.Close()
@@ -1120,6 +1017,7 @@ func TestImportRefusalCategories(t *testing.T) {
 		"proxies:\n  - {name: a, type: ss, server: 127.0.0.1, port: 1, cipher: aes-128-gcm, password: x}\nmode: weird\n": `{"success":false,"error":"unsupported_profile","category":"clash"}`,
 		"[Interface]\nPrivateKey = invalid\n[Peer]\n":                                                                    `{"success":false,"error":"unsupported_profile","category":"wireguard"}`,
 		"not a configuration": `{"success":false,"error":"unsupported_profile"}`,
+		"proxies: []\nproxy-groups:\n  - {name: private-secret, type: url-test, proxies: [private-secret]}\n": `{"success":false,"error":"policy_group_import_disabled"}`,
 	} {
 		raw, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": "importClientProfiles", "payload": map[string]string{"text": text}})
 		if got := dispatch(string(raw)).text; got != want {
@@ -1292,12 +1190,7 @@ func TestLongLivedProxyPolicyIPCAndReload(t *testing.T) {
 	}
 
 	// 3. Long-lived proxy session over stdin/stdout pipe.
-	input, parent := io.Pipe()
-	output, child := io.Pipe()
-	defer input.Close()
-	defer parent.Close()
-	defer output.Close()
-	defer child.Close()
+	input, parent, output, child := corePipes(t)
 	done := make(chan int, 1)
 	go func() {
 		done <- serve(input, child, dispatch, xray.StopXray, xray.GetXrayState, nil)
@@ -1464,12 +1357,7 @@ func TestLongLivedProxyPolicyIPCAndReload(t *testing.T) {
 }
 
 func TestVPNSessionControlMethodsAndInactiveReplies(t *testing.T) {
-	input, parent := io.Pipe()
-	output, child := io.Pipe()
-	defer input.Close()
-	defer parent.Close()
-	defer output.Close()
-	defer child.Close()
+	input, parent, output, child := corePipes(t)
 	var active atomic.Bool
 	active.Store(false)
 	done := make(chan int, 1)
@@ -1494,19 +1382,23 @@ func TestVPNSessionControlMethodsAndInactiveReplies(t *testing.T) {
 		}, func() error { return nil }, func() bool { return true }, active.Load)
 	}()
 	reader := bufio.NewReader(output)
-	send := func(method string, payload string) string {
+	ask := func(request string) string {
 		t.Helper()
-		_, _ = io.WriteString(parent, fmt.Sprintf(`{"apiVersion":1,"method":%q,"payload":%s}`+"\n", method, payload))
+		_, _ = io.WriteString(parent, request+"\n")
 		for {
 			line, err := reader.ReadString('\n')
 			if err != nil {
-				t.Fatalf("%s read: %v", method, err)
+				t.Fatalf("%s read: %v", request, err)
 			}
 			if strings.Contains(line, `"event":`) {
 				continue
 			}
 			return line
 		}
+	}
+	send := func(method string, payload string) string {
+		t.Helper()
+		return ask(fmt.Sprintf(`{"apiVersion":1,"method":%q,"payload":%s}`, method, payload))
 	}
 	if line := send("runVPN", `{"reuseSession":true}`); !strings.Contains(line, `"success":true`) {
 		t.Fatalf("runVPN: %s", line)
@@ -1515,19 +1407,8 @@ func TestVPNSessionControlMethodsAndInactiveReplies(t *testing.T) {
 		t.Fatalf("active readPolicyGroups: %s", line)
 	}
 	// Request correlation IDs are echoed on active and inactive VPN session control replies.
-	_, _ = io.WriteString(parent, `{"apiVersion":1,"id":"req-active","method":"readPolicyGroups","payload":{}}`+"\n")
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			t.Fatalf("read correlated active reply: %v", err)
-		}
-		if strings.Contains(line, `"event":`) {
-			continue
-		}
-		if !strings.Contains(line, `"id":"req-active"`) || !strings.Contains(line, `"session":"sess-1"`) {
-			t.Fatalf("correlated active reply = %s", line)
-		}
-		break
+	if line := ask(`{"apiVersion":1,"id":"req-active","method":"readPolicyGroups","payload":{}}`); !strings.Contains(line, `"id":"req-active"`) || !strings.Contains(line, `"session":"sess-1"`) {
+		t.Fatalf("correlated active reply = %s", line)
 	}
 	if line := send("stopVPN", `{}`); !strings.Contains(line, `"success":true`) {
 		t.Fatalf("stopVPN: %s", line)
@@ -1536,32 +1417,14 @@ func TestVPNSessionControlMethodsAndInactiveReplies(t *testing.T) {
 	if line := send("readPolicyGroups", `{}`); !strings.Contains(line, `"policy_session_changed"`) {
 		t.Fatalf("inactive readPolicyGroups: %s", line)
 	}
-	_, _ = io.WriteString(parent, `{"apiVersion":1,"id":"req-inactive","method":"readPolicyGroups","payload":{}}`+"\n")
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			t.Fatalf("read correlated inactive reply: %v", err)
-		}
-		if strings.Contains(line, `"event":`) {
-			continue
-		}
-		if !strings.Contains(line, `"id":"req-inactive"`) || !strings.Contains(line, `"policy_session_changed"`) {
-			t.Fatalf("correlated inactive reply = %s", line)
-		}
-		break
+	if line := ask(`{"apiVersion":1,"id":"req-inactive","method":"readPolicyGroups","payload":{}}`); !strings.Contains(line, `"id":"req-inactive"`) || !strings.Contains(line, `"policy_session_changed"`) {
+		t.Fatalf("correlated inactive reply = %s", line)
 	}
 	if line := send("readConnections", `{}`); !strings.Contains(line, `"success":true`) {
 		t.Fatalf("inactive readConnections: %s", line)
 	}
 	_ = parent.Close()
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("exit = %d, want 0", code)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("serveVPNSession hung on EOF")
-	}
+	waitExit(t, done, 0, "serveVPNSession hung on EOF")
 }
 
 func TestPrepareTunnelConfigWithPolicyRebindsDigestAndBudgetError(t *testing.T) {

@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/netip"
 	"time"
 
@@ -25,13 +23,7 @@ func parsePingEndpointRequest(payload json.RawMessage) (pingEndpointRequest, err
 		Port    int    `json:"port"`
 		Timeout int    `json:"timeout"`
 	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&request) != nil {
-		return pingEndpointRequest{}, errors.New("invalid_request")
-	}
-	var extra any
-	if decoder.Decode(&extra) != io.EOF {
+	if decodeStrictJSON(payload, &request) != nil {
 		return pingEndpointRequest{}, errors.New("invalid_request")
 	}
 	if request.Port < 1 || request.Port > 65535 || request.Timeout < 1 || request.Timeout > 15 {

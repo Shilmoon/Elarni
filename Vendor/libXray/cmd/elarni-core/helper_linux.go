@@ -41,15 +41,10 @@ func linuxTrusted(path string) bool {
 	}
 }
 
-// linuxHelper returns the binary pkexec may start: a root-owned install (the
+// installedLinuxHelper returns the binary pkexec may start: a root-owned install (the
 // .deb) as is, otherwise this build's protected copy, installed first behind
-// its own authentication when the build is new to this machine.
-func linuxHelper(executable string) (string, error) {
-	helper, _, err := installedLinuxHelper(executable)
-	return helper, err
-}
-
-// installedLinuxHelper is linuxHelper that also says whether it installed the helper just now.
+// its own authentication when the build is new to this machine. It also says
+// whether it installed the helper just now.
 func installedLinuxHelper(executable string) (string, bool, error) {
 	if linuxTrusted(executable) {
 		return executable, false, nil
