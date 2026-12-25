@@ -8883,10 +8883,7 @@
     "main": {
       "cases": [
         {
-          "alsoMatchCount": 0,
           "blocked": false,
-          "defaultProxyKind": null,
-          "firstAlsoKind": null,
           "groupId": "g-media",
           "isIp": false,
           "name": "geosite-youtube",
@@ -8895,10 +8892,7 @@
           "xrayTarget": "www.youtube.com"
         },
         {
-          "alsoMatchCount": 1,
           "blocked": false,
-          "defaultProxyKind": null,
-          "firstAlsoKind": "shadowed",
           "groupId": null,
           "isIp": false,
           "name": "alternate-match-youtube-ru",
@@ -8907,10 +8901,7 @@
           "xrayTarget": "youtube.ru"
         },
         {
-          "alsoMatchCount": 0,
           "blocked": false,
-          "defaultProxyKind": null,
-          "firstAlsoKind": null,
           "groupId": null,
           "isIp": true,
           "name": "cidr-ipv4-fixed",
@@ -8919,10 +8910,7 @@
           "xrayTarget": "203.0.113.42"
         },
         {
-          "alsoMatchCount": 0,
           "blocked": false,
-          "defaultProxyKind": null,
-          "firstAlsoKind": null,
           "groupId": null,
           "isIp": true,
           "name": "cidr-ipv6-fixed",
@@ -8931,10 +8919,7 @@
           "xrayTarget": "2001:db8:1::9"
         },
         {
-          "alsoMatchCount": 0,
           "blocked": false,
-          "defaultProxyKind": null,
-          "firstAlsoKind": null,
           "groupId": null,
           "isIp": true,
           "name": "geoip-ru-direct",
@@ -8943,10 +8928,7 @@
           "xrayTarget": "77.88.8.8"
         },
         {
-          "alsoMatchCount": 0,
           "blocked": false,
-          "defaultProxyKind": null,
-          "firstAlsoKind": null,
           "groupId": null,
           "isIp": false,
           "name": "idn-punycode-fixed",
@@ -8955,10 +8937,7 @@
           "xrayTarget": "xn--e1afmkfd.xn--p1ai"
         },
         {
-          "alsoMatchCount": 1,
           "blocked": false,
-          "defaultProxyKind": null,
-          "firstAlsoKind": "identicalTextDifferentTarget",
           "groupId": null,
           "isIp": false,
           "name": "equal-text-conflict",
@@ -8967,10 +8946,7 @@
           "xrayTarget": "conflict.test"
         },
         {
-          "alsoMatchCount": 0,
           "blocked": false,
-          "defaultProxyKind": null,
-          "firstAlsoKind": null,
           "groupId": "g-work",
           "isIp": false,
           "name": "shared-member-work-group",
@@ -8979,10 +8955,7 @@
           "xrayTarget": "work-shared.test"
         },
         {
-          "alsoMatchCount": 0,
           "blocked": false,
-          "defaultProxyKind": null,
-          "firstAlsoKind": null,
           "groupId": "g-media",
           "isIp": false,
           "name": "managed-list-group",
@@ -8991,10 +8964,7 @@
           "xrayTarget": "sub.managed-media.test"
         },
         {
-          "alsoMatchCount": 0,
           "blocked": true,
-          "defaultProxyKind": null,
-          "firstAlsoKind": null,
           "groupId": "g-blocked",
           "isIp": false,
           "name": "blocked-group",
@@ -9003,10 +8973,7 @@
           "xrayTarget": "blocked-group.test"
         },
         {
-          "alsoMatchCount": 0,
           "blocked": true,
-          "defaultProxyKind": null,
-          "firstAlsoKind": null,
           "groupId": null,
           "isIp": false,
           "name": "unavailable-target",
@@ -9015,10 +8982,7 @@
           "xrayTarget": "unavailable.test"
         },
         {
-          "alsoMatchCount": 0,
           "blocked": false,
-          "defaultProxyKind": "providerProfile",
-          "firstAlsoKind": null,
           "groupId": null,
           "isIp": false,
           "name": "provider-default-proxy",
@@ -9027,10 +8991,7 @@
           "xrayTarget": "provider-only.test"
         },
         {
-          "alsoMatchCount": 0,
           "blocked": false,
-          "defaultProxyKind": "providerProfile",
-          "firstAlsoKind": null,
           "groupId": null,
           "isIp": false,
           "name": "default-proxy-fallback",
@@ -10429,9 +10390,7 @@
         },
         "stats": {}
       },
-      "fixedTag": "elarni-policy-fixed-38b376ac6edd318f",
-      "rustNote": "addressFirst",
-      "rustUncertain": true
+      "fixedTag": "elarni-policy-fixed-38b376ac6edd318f"
     }
   },
   "policy-fakedns-inherited-dual-stack": {

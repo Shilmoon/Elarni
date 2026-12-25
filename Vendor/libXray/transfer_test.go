@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"strconv"
@@ -156,17 +157,13 @@ func TestTransferCheckSeesAServerWhosePathFreezes(t *testing.T) {
 	}
 	latency := func(path map[string]any, url string) pingReply {
 		request := map[string]any{"url": url, "method": "GET", "mode": "default", "timeout": 3, "expectedStatus": 204, "expectedBody": ""}
-		for key, value := range path {
-			request[key] = value
-		}
+		maps.Copy(request, path)
 		return invokePingJSON(t, request)
 	}
 	transfer := func(path map[string]any, url string) pingReply {
 		// Tests do not wait out the 4 s idle limit.
 		request := map[string]any{"transfer": true, "url": url, "method": "GET", "timeout": 3, "transferIdleMs": 300}
-		for key, value := range path {
-			request[key] = value
-		}
+		maps.Copy(request, path)
 		return invokePingJSON(t, request)
 	}
 	expectVerdict := func(name string, reply pingReply, verdict string) {
@@ -218,9 +215,7 @@ func TestTransferCheckSeesAServerWhosePathFreezes(t *testing.T) {
 	// A transfer check is a GET with a bounded idle limit.
 	for _, bad := range []map[string]any{{"method": "HEAD"}, {"trace": true}, {"transferIdleMs": 50}, {"transferIdleMs": 3000}} {
 		request := map[string]any{"transfer": true, "url": local + "/big", "method": "GET", "timeout": 3, "packetPath": true}
-		for key, value := range bad {
-			request[key] = value
-		}
+		maps.Copy(request, bad)
 		if reply := invokePingJSON(t, request); reply.Success || reply.Error != "invalid_transfer_check" {
 			t.Fatalf("%v was accepted: %+v", bad, reply)
 		}

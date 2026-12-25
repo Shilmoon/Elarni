@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -27,7 +26,6 @@ import (
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common/flightrecorder"
-	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
@@ -2103,34 +2101,15 @@ func probePolicyMember(ctx context.Context, schedOverride *ProbeScheduler, req P
 
 	owner := proxyman.PolicyGroupHealthOwner(expectedBalancer)
 	dialClient := func(check context.Context, heard *atomic.Bool, dialObs session.ProbeDialObserver) *http.Client {
-		return &http.Client{
-			Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(dialParent context.Context, network, address string) (net.Conn, error) {
-				destination, err := xnet.ParseDestination(network + ":" + address)
-				if err != nil {
-					return nil, err
-				}
-				dialCtx, dialCancel := context.WithCancel(check)
-				stopTransport := context.AfterFunc(dialParent, dialCancel)
-				defer stopTransport()
-				dialCtx = session.ContextWithContent(dialCtx, &session.Content{SkipDNSResolve: true})
-				dialCtx = session.SetForcedOutboundTagToContext(dialCtx, expectedTag)
-				dialCtx = routing.ContextWithFlowOwner(dialCtx, owner)
-				if dialObs != nil {
-					dialCtx = session.ContextWithProbeDialObserver(dialCtx, dialObs)
-				}
-				connection, err := core.Dial(session.ContextWithProbe(dialCtx), server, destination)
-				if err != nil {
-					dialCancel()
-					return nil, err
-				}
-				return &checkConnection{Conn: connection, heard: heard, cancel: dialCancel,
-					release: context.AfterFunc(check, func() {
-						dialCancel()
-						_ = connection.Close()
-					})}, nil
-			}},
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		}
+		return coreCheckClient(check, server, heard, func(dialCtx context.Context) (context.Context, error) {
+			dialCtx = session.ContextWithContent(dialCtx, &session.Content{SkipDNSResolve: true})
+			dialCtx = session.SetForcedOutboundTagToContext(dialCtx, expectedTag)
+			dialCtx = routing.ContextWithFlowOwner(dialCtx, owner)
+			if dialObs != nil {
+				dialCtx = session.ContextWithProbeDialObserver(dialCtx, dialObs)
+			}
+			return session.ContextWithProbe(dialCtx), nil
+		})
 	}
 
 	res := sched.Run(ctx, probeReq, func(dialCtx context.Context, adm ProbeAdmission) ProbeRunResult {
@@ -2140,15 +2119,7 @@ func probePolicyMember(ctx context.Context, schedOverride *ProbeScheduler, req P
 		var runRes ProbeRunResult
 		switch req.ProbeType {
 		case ProbeTypeTransfer:
-			tr := nodep.TransferHTTPRequestWithHeaderTimeout(dialCtx, dialClient(dialCtx, nil, adm.DialObserver()), req.TargetURL, headerTimeout, limits)
-			switch tr.Verdict {
-			case nodep.TransferOK:
-				runRes = ProbeRunResult{Outcome: ProbeOutcomeSuccess, TransferVerdict: tr.Verdict}
-			case nodep.TransferStalled:
-				runRes = ProbeRunResult{Outcome: ProbeOutcomeStalled, TransferVerdict: tr.Verdict}
-			default:
-				runRes = ProbeRunResult{Outcome: ProbeOutcomeInconclusive, TransferVerdict: tr.Verdict, Err: tr.Err}
-			}
+			runRes = transferRun(nodep.TransferHTTPRequestWithHeaderTimeout(dialCtx, dialClient(dialCtx, nil, adm.DialObserver()), req.TargetURL, headerTimeout, limits))
 		case ProbeTypeLatency:
 			httpReq, err := http.NewRequestWithContext(dialCtx, http.MethodGet, req.TargetURL, nil)
 			if err != nil {

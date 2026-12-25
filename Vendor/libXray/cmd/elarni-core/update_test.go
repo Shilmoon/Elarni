@@ -152,7 +152,7 @@ func TestResolveUpdateDirectoryResolvesSymlinkedCacheAncestors(t *testing.T) {
 	if !update.ValidLocalDirectory(want) {
 		t.Fatalf("resolved path %q failed ValidLocalDirectory", want)
 	}
-	if _, _, err := update.Stage(want, filepath.Join(t.TempDir(), "staged"), update.Deb, "0.6.1"); err == nil || err.Error() != "update_signature_invalid" {
+	if _, _, err := update.StageWith(want, filepath.Join(t.TempDir(), "staged"), update.Deb, "0.6.1", nil); err == nil || err.Error() != "update_signature_invalid" {
 		t.Fatalf("Stage on resolved symlinked cache returned %v, want update_signature_invalid", err)
 	}
 }

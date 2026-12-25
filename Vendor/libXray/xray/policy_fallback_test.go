@@ -19,6 +19,7 @@ import (
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/net/proxy"
 )
 
@@ -1257,7 +1258,7 @@ func TestPolicyFallbackIsolationReapingAndF5Counters(t *testing.T) {
 	}
 }
 
-// 8. Network change (FailoverNetworkChanged), live ReloadRoutingWithPolicy (unprepared -> prepared
+// 8. Network change (internet.SocketPathChanged), live ReloadRoutingWithPolicy (unprepared -> prepared
 // and active -> unprepared), and StopXray cleanly cancel in-flight probes with zero deadlocks and
 // zero goroutine leaks under -race.
 func TestPolicyFallbackNetworkChangeReloadAndStopZeroDeadlocksZeroLeaks(t *testing.T) {
@@ -1343,7 +1344,7 @@ func TestPolicyFallbackNetworkChangeReloadAndStopZeroDeadlocksZeroLeaks(t *testi
 		return exitA.probe204Hits.Load() >= 1
 	})
 
-	// 2. Fire FailoverNetworkChanged while A has 1 confirmation: must cancel any in-flight probes
+	// 2. Fire internet.SocketPathChanged while A has 1 confirmation: must cancel any in-flight probes
 	// and reset A's confirmation count to 0 so A needs TWO fresh confirmations on the new network!
 	inFlight := make(chan struct{}, 1)
 	releaseGate := make(chan struct{})
@@ -1363,7 +1364,7 @@ func TestPolicyFallbackNetworkChangeReloadAndStopZeroDeadlocksZeroLeaks(t *testi
 	}
 	// Trigger network change while A's 2nd confirmation probe is blocked mid-flight!
 	bHitsBeforeNet := exitB.probe204Hits.Load()
-	FailoverNetworkChanged()
+	internet.SocketPathChanged()
 	close(releaseGate)
 	exitA.setProbeGate(nil, nil)
 
@@ -1431,7 +1432,7 @@ func TestPolicyFallbackNetworkChangeReloadAndStopZeroDeadlocksZeroLeaks(t *testi
 	}()
 	// Concurrently read status and signal network change during shutdown to stress lock order.
 	_, _ = ReadPolicyGroups()
-	FailoverNetworkChanged()
+	internet.SocketPathChanged()
 
 	select {
 	case serr := <-stopDone:
@@ -1673,7 +1674,7 @@ func TestPolicyFallbackMultiTargetMixedNonFailureNotFailureEvidence(t *testing.T
 func TestPolicyFallbackNetworkChangePreservesConfirmedStall(t *testing.T) {
 	t.Cleanup(func() { _ = StopXray() })
 
-	// Part A: higher-priority failback across FailoverNetworkChanged().
+	// Part A: higher-priority failback across internet.SocketPathChanged().
 	exitA := newFallbackTestExit(t, "exit-A")
 	exitB := newFallbackTestExit(t, "exit-B")
 	exitC := newFallbackTestExit(t, "exit-C")
@@ -1710,7 +1711,7 @@ func TestPolicyFallbackNetworkChangePreservesConfirmedStall(t *testing.T) {
 
 	// Trigger network change while A still answers 204 quickly and stalls /big!
 	bBeforeNet := exitB.probe204Hits.Load()
-	FailoverNetworkChanged()
+	internet.SocketPathChanged()
 	waitCondition(t, 3*time.Second, "B re-verified on new network path", func() bool {
 		return exitB.probe204Hits.Load() > bBeforeNet
 	})
@@ -1750,7 +1751,7 @@ func TestPolicyFallbackNetworkChangePreservesConfirmedStall(t *testing.T) {
 		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
 	})
 
-	// Part B: blocked recovery across FailoverNetworkChanged() preserves A's confirmed stall.
+	// Part B: blocked recovery across internet.SocketPathChanged() preserves A's confirmed stall.
 	exitB.refuse()
 	exitC.refuse()
 	exitA.hangTraffic.Store(true)
@@ -1765,7 +1766,7 @@ func TestPolicyFallbackNetworkChangePreservesConfirmedStall(t *testing.T) {
 
 	// Network change triggers immediate sweep; A still returns 204 quickly and stalls /big -> MUST stay blocked!
 	trBeforeBlockedNet := exitA.transferHits.Load()
-	FailoverNetworkChanged()
+	internet.SocketPathChanged()
 	waitCondition(t, 3*time.Second, "blocked post-net-change sweep ran transfer on stalled A", func() bool {
 		return exitA.transferHits.Load() > trBeforeBlockedNet
 	})
@@ -1838,7 +1839,7 @@ func TestPolicyFallbackBlockedRecoveryPreservesPostStallTransferRequirement(t *t
 
 	// Network change MUST preserve requireTransferOnRecovery so B still cannot activate on 204 alone!
 	bTrBeforeNet := exitB.transferHits.Load()
-	FailoverNetworkChanged()
+	internet.SocketPathChanged()
 	waitCondition(t, 3*time.Second, "post-net-change recovery ran transfer check on B", func() bool {
 		return exitB.transferHits.Load() > bTrBeforeNet
 	})
@@ -1918,7 +1919,7 @@ func TestPolicyFallbackStaleEpochCommitRejectedAcrossNetworkChange(t *testing.T)
 		t.Fatal("snapshotEpoch failed")
 	}
 	gateOn.Store(true)
-	FailoverNetworkChanged()
+	internet.SocketPathChanged()
 
 	// Stale-epoch commitSelection to member B MUST return false and leave A active + g.unchecked intact!
 	beforeSnap, _ := ReadPolicyGroups()
@@ -2498,7 +2499,7 @@ func TestPolicyFallbackNetworkChangeDuringStallFailoverKeepsTransferRequirement(
 	mu.Lock()
 	phase = "after_net_change"
 	mu.Unlock()
-	FailoverNetworkChanged()
+	internet.SocketPathChanged()
 
 	// Group MUST require transfer on B (bTransferCalls > 0) and fail closed to blocked rather than
 	// activating B on 204 alone!
@@ -2580,7 +2581,7 @@ func TestPolicyFallbackNetworkResetReasonChangeAdvancesPolicySequenceDuringCheck
 		t.Fatalf("unexpected pre-reset snapshot: %+v", beforeSnap.Groups[0])
 	}
 
-	FailoverNetworkChanged()
+	internet.SocketPathChanged()
 
 	afterSnap, err := ReadPolicyGroups()
 	if err != nil {

@@ -240,112 +240,38 @@ func TestWindowsElevationRefusesEveryExternalGeodataForm(t *testing.T) {
 // Xray's DNS answers only A and AAAA itself. SRV, MX, TXT and other lookups made
 // through the TUN must still reach a resolver instead of getting an empty answer.
 func TestWindowsTunnelDNSForwardsOtherQueryTypes(t *testing.T) {
-	upstream, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer upstream.Close()
-	var mu sync.Mutex
-	asked := map[dnsmessage.Type]int{}
-	go func() {
-		packet := make([]byte, 2048)
-		for {
-			n, peer, err := upstream.ReadFrom(packet)
-			if err != nil {
-				return
-			}
-			var query dnsmessage.Message
-			if query.Unpack(packet[:n]) != nil || len(query.Questions) != 1 {
-				continue
-			}
-			question := query.Questions[0]
-			mu.Lock()
-			asked[question.Type]++
-			mu.Unlock()
-			header := dnsmessage.ResourceHeader{Name: question.Name, Type: question.Type, Class: dnsmessage.ClassINET, TTL: 60}
-			reply := dnsmessage.Message{Header: dnsmessage.Header{ID: query.ID, Response: true, RecursionAvailable: true}, Questions: query.Questions}
-			switch question.Type {
-			case dnsmessage.TypeA:
-				reply.Answers = []dnsmessage.Resource{{Header: header, Body: &dnsmessage.AResource{A: [4]byte{192, 0, 2, 7}}}}
-			case dnsmessage.TypeTXT:
-				reply.Answers = []dnsmessage.Resource{{Header: header, Body: &dnsmessage.TXTResource{TXT: []string{"upstream"}}}}
-			case dnsmessage.TypeSRV:
-				reply.Answers = []dnsmessage.Resource{{Header: header, Body: &dnsmessage.SRVResource{Port: 5222, Target: dnsmessage.MustNewName("xmpp.example.")}}}
-			case dnsmessage.TypeMX:
-				reply.Answers = []dnsmessage.Resource{{Header: header, Body: &dnsmessage.MXResource{Pref: 10, MX: dnsmessage.MustNewName("mail.example.")}}}
-			}
-			if out, err := reply.Pack(); err == nil {
-				upstream.WriteTo(out, peer)
-			}
+	const name = "_xmpp._tcp.example."
+	upstream := startRecordingResolver(t, func(q dnsmessage.Question) (dnsmessage.RCode, []dnsmessage.Resource) {
+		answer := dnsmessage.Resource{Header: dnsmessage.ResourceHeader{Name: q.Name, Type: q.Type, Class: dnsmessage.ClassINET, TTL: 60}}
+		switch q.Type {
+		case dnsmessage.TypeA:
+			answer.Body = &dnsmessage.AResource{A: [4]byte{192, 0, 2, 7}}
+		case dnsmessage.TypeTXT:
+			answer.Body = &dnsmessage.TXTResource{TXT: []string{"upstream"}}
+		case dnsmessage.TypeSRV:
+			answer.Body = &dnsmessage.SRVResource{Port: 5222, Target: dnsmessage.MustNewName("xmpp.example.")}
+		case dnsmessage.TypeMX:
+			answer.Body = &dnsmessage.MXResource{Pref: 10, MX: dnsmessage.MustNewName("mail.example.")}
+		default:
+			return dnsmessage.RCodeSuccess, nil
 		}
-	}()
-	socksPort, tunPort := trafficPort(t), trafficPort(t)
-	input, err := json.Marshal(map[string]any{
-		"dns": map[string]any{"tag": "elarni-dns-client", "servers": []any{
-			"fakedns", map[string]any{"address": "127.0.0.1", "port": upstream.LocalAddr().(*net.UDPAddr).Port}}},
-		"inbounds":  []any{map[string]any{"protocol": "tun"}, map[string]any{"protocol": "socks", "listen": "127.0.0.1", "port": socksPort}},
-		"outbounds": []any{map[string]any{"protocol": "freedom", "tag": "direct"}},
+		return dnsmessage.RCodeSuccess, []dnsmessage.Resource{answer}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	owned, err := WindowsTunnelConfig(input, "elarni-fixture", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var profile map[string]any
-	if err := json.Unmarshal(owned, &profile); err != nil {
-		t.Fatal(err)
-	}
-	// Creating the adapter needs elevation; a listener with its tag receives what
-	// Windows sends to the adapter's DNS address.
-	profile["inbounds"].([]any)[0] = map[string]any{"tag": "elarni-tun", "protocol": "dokodemo-door", "listen": "127.0.0.1", "port": tunPort,
-		"settings": map[string]any{"address": TunDNS4, "port": 53, "network": "udp"}}
+	profile, tunPort := tunnelBehindListener(t, "udp", "fakedns", map[string]any{"address": "127.0.0.1", "port": upstream.port})
 	delete(profile, "fakeDns")
 	profile["dns"].(map[string]any)["servers"] = profile["dns"].(map[string]any)["servers"].([]any)[1:]
 	_, stop := startTrafficCore(t, profile)
 	defer stop()
-	conn, err := net.Dial("udp", net.JoinHostPort("127.0.0.1", strconv.Itoa(tunPort)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	lookup := func(qType dnsmessage.Type) dnsmessage.Message {
-		t.Helper()
-		query := dnsmessage.Message{Header: dnsmessage.Header{ID: uint16(qType), RecursionDesired: true},
-			Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName("_xmpp._tcp.example."), Type: qType, Class: dnsmessage.ClassINET}}}
-		packet, err := query.Pack()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for range 3 {
-			conn.Write(packet)
-			conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-			reply := make([]byte, 2048)
-			n, err := conn.Read(reply)
-			if err != nil {
-				continue
-			}
-			var answer dnsmessage.Message
-			if answer.Unpack(reply[:n]) == nil && answer.ID == query.ID {
-				return answer
-			}
-		}
-		t.Fatalf("no answer to the %v query", qType)
-		return dnsmessage.Message{}
-	}
 	for _, qType := range []dnsmessage.Type{dnsmessage.TypeTXT, dnsmessage.TypeSRV, dnsmessage.TypeMX, dnsmessage.TypeA} {
-		if answer := lookup(qType); answer.RCode != dnsmessage.RCodeSuccess || len(answer.Answers) != 1 {
-			t.Errorf("%v: rcode %v with %d answers, want the resolver's answer", qType, answer.RCode, len(answer.Answers))
+		if answer, ok := lookupOverUDP(t, tunPort, uint16(qType), name, qType); !ok || answer.RCode != dnsmessage.RCodeSuccess || len(answer.Answers) != 1 {
+			t.Errorf("%v: answered %t with rcode %v and %d answers, want the resolver's answer", qType, ok, answer.RCode, len(answer.Answers))
 		}
 	}
 	// HTTPS records would hand browsers addresses that bypass FakeDNS and A/AAAA policy.
-	if answer := lookup(dnsmessage.Type(65)); len(answer.Answers) != 0 {
-		t.Errorf("HTTPS record answered with %d records, want none", len(answer.Answers))
+	if answer, ok := lookupOverUDP(t, tunPort, 65, name, dnsmessage.Type(65)); !ok || len(answer.Answers) != 0 {
+		t.Errorf("HTTPS record: answered %t with %d records, want none", ok, len(answer.Answers))
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if asked[dnsmessage.Type(65)] != 0 {
+	if upstream.times("", name, dnsmessage.Type(65)) != 0 {
 		t.Error("HTTPS record query reached the resolver")
 	}
 }
@@ -353,82 +279,11 @@ func TestWindowsTunnelDNSForwardsOtherQueryTypes(t *testing.T) {
 // Windows retries a truncated answer over TCP; forwarding that retry over UDP
 // truncates it again, so large answers never resolve.
 func TestWindowsTunnelDNSKeepsTCPQueriesOnTCP(t *testing.T) {
-	// A system-chosen UDP port can have its TCP twin taken; trafficPort finds one free for both.
-	port := trafficPort(t)
-	udp, err := net.ListenPacket("udp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer udp.Close()
-	tcp, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tcp.Close()
-	reply := func(packet []byte, truncated bool) []byte {
-		var query dnsmessage.Message
-		if query.Unpack(packet) != nil || len(query.Questions) != 1 {
-			return nil
-		}
-		answer := dnsmessage.Message{Header: dnsmessage.Header{ID: query.ID, Response: true, Truncated: truncated}, Questions: query.Questions}
-		for i := 0; !truncated && i < 20; i++ {
-			answer.Answers = append(answer.Answers, dnsmessage.Resource{Header: dnsmessage.ResourceHeader{Name: query.Questions[0].Name, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET, TTL: 60},
-				Body: &dnsmessage.TXTResource{TXT: []string{strings.Repeat("x", 200)}}})
-		}
-		out, _ := answer.Pack()
-		return out
-	}
-	go func() {
-		packet := make([]byte, 65535)
-		for {
-			n, peer, err := udp.ReadFrom(packet)
-			if err != nil {
-				return
-			}
-			udp.WriteTo(reply(packet[:n], true), peer)
-		}
-	}()
-	go func() {
-		for {
-			conn, err := tcp.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer conn.Close()
-				var size uint16
-				if binary.Read(conn, binary.BigEndian, &size) != nil {
-					return
-				}
-				packet := make([]byte, size)
-				if _, err := io.ReadFull(conn, packet); err != nil {
-					return
-				}
-				out := reply(packet, false)
-				binary.Write(conn, binary.BigEndian, uint16(len(out)))
-				conn.Write(out)
-			}()
-		}
-	}()
-	socksPort, tunPort := trafficPort(t), trafficPort(t)
-	input, err := json.Marshal(map[string]any{
-		"dns":       map[string]any{"tag": "elarni-dns-client", "servers": []any{map[string]any{"address": "127.0.0.1", "port": port}}},
-		"inbounds":  []any{map[string]any{"protocol": "tun"}, map[string]any{"protocol": "socks", "listen": "127.0.0.1", "port": socksPort}},
-		"outbounds": []any{map[string]any{"protocol": "freedom", "tag": "direct"}},
+	resolver := startRecordingResolver(t, func(q dnsmessage.Question) (dnsmessage.RCode, []dnsmessage.Resource) {
+		return dnsmessage.RCodeSuccess, slices.Repeat([]dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET, TTL: 60},
+			Body: &dnsmessage.TXTResource{TXT: []string{strings.Repeat("x", 200)}}}}, 20)
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	owned, err := WindowsTunnelConfig(input, "elarni-fixture", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var profile map[string]any
-	if err := json.Unmarshal(owned, &profile); err != nil {
-		t.Fatal(err)
-	}
-	profile["inbounds"].([]any)[0] = map[string]any{"tag": "elarni-tun", "protocol": "dokodemo-door", "listen": "127.0.0.1", "port": tunPort,
-		"settings": map[string]any{"address": TunDNS4, "port": 53, "network": "tcp,udp"}}
+	profile, tunPort := tunnelBehindListener(t, "tcp,udp", map[string]any{"address": "127.0.0.1", "port": resolver.port})
 	_, stop := startTrafficCore(t, profile)
 	defer stop()
 	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(tunPort)), 3*time.Second)
@@ -458,6 +313,9 @@ func TestWindowsTunnelDNSKeepsTCPQueriesOnTCP(t *testing.T) {
 	}
 	if answer.Truncated || len(answer.Answers) != 20 {
 		t.Errorf("TCP query answered with TC=%v and %d records, want the full answer", answer.Truncated, len(answer.Answers))
+	}
+	if n := resolver.times("udp", "big.example.", dnsmessage.TypeTXT); n != 0 {
+		t.Errorf("the TCP query reached the resolver over UDP %d times", n)
 	}
 }
 
@@ -597,6 +455,46 @@ func exchangeOverUDP(t *testing.T, conn net.Conn, queries ...dnsmessage.Message)
 	return answers
 }
 
+func dnsQuery(id uint16, name string, qType dnsmessage.Type) dnsmessage.Message {
+	return dnsmessage.Message{Header: dnsmessage.Header{ID: id, RecursionDesired: true},
+		Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName(name), Type: qType, Class: dnsmessage.ClassINET}}}
+}
+
+// lookupOverUDP asks the core at port from a UDP socket of its own, as a stub resolver does.
+func lookupOverUDP(t *testing.T, port int, id uint16, name string, qType dnsmessage.Type) (dnsmessage.Message, bool) {
+	t.Helper()
+	conn, err := net.Dial("udp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	answer, ok := exchangeOverUDP(t, conn, dnsQuery(id, name, qType))[id]
+	return answer, ok
+}
+
+// tunnelBehindListener is the tunnel config of a client with these DNS servers, and the port that
+// stands in for its TUN. Creating the adapter needs elevation; a listener with its tag receives
+// what Windows sends to the adapter's DNS address over network.
+func tunnelBehindListener(t *testing.T, network string, servers ...any) (profile map[string]any, port int) {
+	t.Helper()
+	input := mustMarshal(t, map[string]any{
+		"dns":       map[string]any{"tag": "elarni-dns-client", "servers": servers},
+		"inbounds":  []any{map[string]any{"protocol": "tun"}, map[string]any{"protocol": "socks", "listen": "127.0.0.1", "port": trafficPort(t)}},
+		"outbounds": []any{map[string]any{"protocol": "freedom", "tag": "direct"}},
+	})
+	owned, err := WindowsTunnelConfig(input, "elarni-fixture", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(owned, &profile); err != nil {
+		t.Fatal(err)
+	}
+	port = trafficPort(t)
+	profile["inbounds"].([]any)[0] = map[string]any{"tag": "elarni-tun", "protocol": "dokodemo-door", "listen": "127.0.0.1", "port": port,
+		"settings": map[string]any{"address": TunDNS4, "port": 53, "network": network}}
+	return profile, port
+}
+
 // A resolver that the profile gives some domains (a voice server's own zone, a company's) is the
 // one that knows their SRV, TXT and other records; the default resolver may not know them at all.
 // Xray answers A and AAAA through its DNS, which honours those domains, and forwarded the rest to
@@ -620,45 +518,12 @@ func TestWindowsTunnelDNSForwardsANameToItsOwnResolver(t *testing.T) {
 	fallback := startRecordingResolver(t, func(dnsmessage.Question) (dnsmessage.RCode, []dnsmessage.Resource) {
 		return dnsmessage.RCodeNameError, nil
 	})
-	socksPort, tunPort := trafficPort(t), trafficPort(t)
-	input, err := json.Marshal(map[string]any{
-		"dns": map[string]any{"tag": "elarni-dns-client", "servers": []any{
-			map[string]any{"address": "127.0.0.1", "port": scoped.port, "domains": []string{"domain:voice.test"}, "skipFallback": true},
-			map[string]any{"address": "127.0.0.1", "port": fallback.port}}},
-		"inbounds":  []any{map[string]any{"protocol": "tun"}, map[string]any{"protocol": "socks", "listen": "127.0.0.1", "port": socksPort}},
-		"outbounds": []any{map[string]any{"protocol": "freedom", "tag": "direct"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	owned, err := WindowsTunnelConfig(input, "elarni-fixture", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var profile map[string]any
-	if err := json.Unmarshal(owned, &profile); err != nil {
-		t.Fatal(err)
-	}
-	profile["inbounds"].([]any)[0] = map[string]any{"tag": "elarni-tun", "protocol": "dokodemo-door", "listen": "127.0.0.1", "port": tunPort,
-		"settings": map[string]any{"address": TunDNS4, "port": 53, "network": "tcp,udp"}}
+	profile, tunPort := tunnelBehindListener(t, "tcp,udp",
+		map[string]any{"address": "127.0.0.1", "port": scoped.port, "domains": []string{"domain:voice.test"}, "skipFallback": true},
+		map[string]any{"address": "127.0.0.1", "port": fallback.port})
 	_, stop := startTrafficCore(t, profile)
 	defer stop()
 
-	query := func(id uint16, name string, qType dnsmessage.Type) dnsmessage.Message {
-		return dnsmessage.Message{Header: dnsmessage.Header{ID: id, RecursionDesired: true},
-			Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName(name), Type: qType, Class: dnsmessage.ClassINET}}}
-	}
-	// lookup asks the core from a UDP socket of its own, as a stub resolver does.
-	lookup := func(id uint16, name string, qType dnsmessage.Type) (dnsmessage.Message, bool) {
-		t.Helper()
-		conn, err := net.Dial("udp", net.JoinHostPort("127.0.0.1", strconv.Itoa(tunPort)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		answer, ok := exchangeOverUDP(t, conn, query(id, name, qType))[id]
-		return answer, ok
-	}
 	isScopedSRV := func(answer dnsmessage.Message) bool {
 		if answer.RCode != dnsmessage.RCodeSuccess || len(answer.Answers) != 1 {
 			return false
@@ -667,17 +532,17 @@ func TestWindowsTunnelDNSForwardsANameToItsOwnResolver(t *testing.T) {
 		return ok && record.Port == 9987 && record.Target.String() == "media.voice.test."
 	}
 
-	if answer, ok := lookup(1, service, dnsmessage.TypeSRV); !ok || !isScopedSRV(answer) {
+	if answer, ok := lookupOverUDP(t, tunPort, 1, service, dnsmessage.TypeSRV); !ok || !isScopedSRV(answer) {
 		t.Errorf("SRV %s: answered %t with rcode %v and %d records, want the scoped resolver's record", service, ok, answer.RCode, len(answer.Answers))
 	}
-	if answer, ok := lookup(2, unrelated, dnsmessage.TypeSRV); !ok || answer.RCode != dnsmessage.RCodeNameError {
+	if answer, ok := lookupOverUDP(t, tunPort, 2, unrelated, dnsmessage.TypeSRV); !ok || answer.RCode != dnsmessage.RCodeNameError {
 		t.Errorf("SRV %s: answered %t with rcode %v, want the fallback resolver's NXDOMAIN", unrelated, ok, answer.RCode)
 	}
 	if fallback.times("", unrelated, dnsmessage.TypeSRV) == 0 || scoped.times("", unrelated, dnsmessage.TypeSRV) != 0 {
 		t.Errorf("SRV %s asked the fallback resolver %d times and the scoped one %d times, want only the fallback",
 			unrelated, fallback.times("", unrelated, dnsmessage.TypeSRV), scoped.times("", unrelated, dnsmessage.TypeSRV))
 	}
-	answer, ok := lookup(3, "media.voice.test.", dnsmessage.TypeA)
+	answer, ok := lookupOverUDP(t, tunPort, 3, "media.voice.test.", dnsmessage.TypeA)
 	var address [4]byte
 	if ok && len(answer.Answers) == 1 {
 		if record, isA := answer.Answers[0].Body.(*dnsmessage.AResource); isA {
@@ -694,7 +559,7 @@ func TestWindowsTunnelDNSForwardsANameToItsOwnResolver(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	answers := exchangeOverUDP(t, conn, query(11, service, dnsmessage.TypeSRV), query(12, unrelated, dnsmessage.TypeSRV), query(13, service, dnsmessage.TypeSRV))
+	answers := exchangeOverUDP(t, conn, dnsQuery(11, service, dnsmessage.TypeSRV), dnsQuery(12, unrelated, dnsmessage.TypeSRV), dnsQuery(13, service, dnsmessage.TypeSRV))
 	for _, id := range []uint16{11, 13} {
 		if answer, ok := answers[id]; !ok || !isScopedSRV(answer) {
 			t.Errorf("one socket, query %d for SRV %s: answered %t with rcode %v and %d records, want the scoped resolver's record",
@@ -745,6 +610,7 @@ func TestWindowsTunnelDNSForwardsANameToItsOwnResolver(t *testing.T) {
 func TestWindowsTunnelDNSForwardSkipsDomainOnlyResolvers(t *testing.T) {
 	address, port, _ := dnsForwardTarget([]any{
 		map[string]any{"address": "77.88.8.8", "domains": []any{"domain:ru"}, "skipFallback": true},
+		map[string]any{"address": "192.0.2.1", "SkipFallback": true},
 		"https://1.1.1.1/dns-query",
 	})
 	if address != "1.1.1.1" || port != 53 {
@@ -1106,6 +972,15 @@ func TestWindowsTunnelConfigPolicyAndElevationInvariants(t *testing.T) {
 		t.Fatalf("unexpected elarni-windows-dns settings: %v", winDNSSettings)
 	}
 
+	addBalancer := func(toRuleSet bool, balancer map[string]any) func(map[string]any) {
+		return func(cfg map[string]any) {
+			if toRuleSet {
+				cfg = cfg["elarniRuleSets"].(map[string]any)["sets"].([]any)[0].(map[string]any)
+			}
+			routing := cfg["routing"].(map[string]any)
+			routing["balancers"] = append(routing["balancers"].([]any), balancer)
+		}
+	}
 	// Forged / malformed policy markers, invalid balancers, spoofed tags, and useSystemHosts != false must be rejected.
 	badCases := map[string]func(cfg map[string]any){
 		"boolean elarniPolicy": func(cfg map[string]any) { cfg["elarniPolicy"] = true },
@@ -1184,34 +1059,10 @@ func TestWindowsTunnelConfigPolicyAndElevationInvariants(t *testing.T) {
 			r := cfg["routing"].(map[string]any)["rules"].([]any)
 			cfg["routing"].(map[string]any)["rules"] = append(r, map[string]any{"type": "field", "balancerTag": "other"})
 		},
-		"ordinary balancer exact selector targets elarni-windows-dns": func(cfg map[string]any) {
-			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
-			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
-				"tag":      "other",
-				"selector": []any{"elarni-exact:elarni-windows-dns"},
-			})
-		},
-		"ordinary balancer prefix selector matches elarni-windows-dns": func(cfg map[string]any) {
-			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
-			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
-				"tag":      "other",
-				"selector": []any{"elarni-windows"},
-			})
-		},
-		"ordinary balancer empty prefix selector matches elarni-windows-dns": func(cfg map[string]any) {
-			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
-			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
-				"tag":      "other",
-				"selector": []any{""},
-			})
-		},
-		"ordinary balancer string selector targets elarni-windows-dns-forward": func(cfg map[string]any) {
-			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
-			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
-				"tag":      "other",
-				"selector": "elarni-exact:elarni-windows-dns-forward",
-			})
-		},
+		"ordinary balancer exact selector targets elarni-windows-dns":          addBalancer(false, map[string]any{"tag": "other", "selector": []any{"elarni-exact:elarni-windows-dns"}}),
+		"ordinary balancer prefix selector matches elarni-windows-dns":         addBalancer(false, map[string]any{"tag": "other", "selector": []any{"elarni-windows"}}),
+		"ordinary balancer empty prefix selector matches elarni-windows-dns":   addBalancer(false, map[string]any{"tag": "other", "selector": []any{""}}),
+		"ordinary balancer string selector targets elarni-windows-dns-forward": addBalancer(false, map[string]any{"tag": "other", "selector": "elarni-exact:elarni-windows-dns-forward"}),
 		"ordinary balancer comma-separated string selector targets elarni-windows-dns-forward": func(cfg map[string]any) {
 			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
 			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
@@ -1221,37 +1072,10 @@ func TestWindowsTunnelConfigPolicyAndElevationInvariants(t *testing.T) {
 			r := cfg["routing"].(map[string]any)["rules"].([]any)
 			cfg["routing"].(map[string]any)["rules"] = append(r, map[string]any{"type": "field", "balancerTag": "other"})
 		},
-		"ordinary balancer comma-separated trailing empty selector matches elarni-windows-dns": func(cfg map[string]any) {
-			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
-			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
-				"tag":      "other",
-				"selector": "elarni-exact:elarni-proxy,",
-			})
-		},
-		"rule set ordinary balancer comma-separated string selector targets elarni-windows-dns-forward": func(cfg map[string]any) {
-			set := cfg["elarniRuleSets"].(map[string]any)["sets"].([]any)[0].(map[string]any)
-			bals := set["routing"].(map[string]any)["balancers"].([]any)
-			set["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
-				"tag":      "other",
-				"selector": "unmatched,elarni-exact:elarni-windows-dns-forward",
-			})
-		},
-		"ordinary balancer fallbackTag targets elarni-windows-dns-forward": func(cfg map[string]any) {
-			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
-			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
-				"tag":         "other",
-				"selector":    []any{"elarni-exact:elarni-proxy"},
-				"fallbackTag": "elarni-windows-dns-forward",
-			})
-		},
-		"rule set ordinary balancer targets elarni-windows-dns-forward": func(cfg map[string]any) {
-			set := cfg["elarniRuleSets"].(map[string]any)["sets"].([]any)[0].(map[string]any)
-			bals := set["routing"].(map[string]any)["balancers"].([]any)
-			set["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
-				"tag":      "other",
-				"selector": []any{"elarni-exact:elarni-windows-dns-forward"},
-			})
-		},
+		"ordinary balancer comma-separated trailing empty selector matches elarni-windows-dns":          addBalancer(false, map[string]any{"tag": "other", "selector": "elarni-exact:elarni-proxy,"}),
+		"rule set ordinary balancer comma-separated string selector targets elarni-windows-dns-forward": addBalancer(true, map[string]any{"tag": "other", "selector": "unmatched,elarni-exact:elarni-windows-dns-forward"}),
+		"ordinary balancer fallbackTag targets elarni-windows-dns-forward":                              addBalancer(false, map[string]any{"tag": "other", "selector": []any{"elarni-exact:elarni-proxy"}, "fallbackTag": "elarni-windows-dns-forward"}),
+		"rule set ordinary balancer targets elarni-windows-dns-forward":                                 addBalancer(true, map[string]any{"tag": "other", "selector": []any{"elarni-exact:elarni-windows-dns-forward"}}),
 		"outbound dialerProxy targets elarni-windows-dns-forward": func(cfg map[string]any) {
 			obs := cfg["outbounds"].([]any)
 			obs[0].(map[string]any)["streamSettings"] = map[string]any{
@@ -1367,34 +1191,9 @@ func TestWindowsTunnelConfigPolicyAndElevationInvariants(t *testing.T) {
 		}
 		_, stop := startTrafficCore(t, liveCfg)
 		defer stop()
-		conn, err := net.Dial("udp", net.JoinHostPort("127.0.0.1", strconv.Itoa(tunPort)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		q := dnsmessage.Message{
-			Header:    dnsmessage.Header{ID: 77, RecursionDesired: true},
-			Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName("named-doh.example."), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET}},
-		}
-		pkt, err := q.Pack()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := conn.Write(pkt); err != nil {
-			t.Fatal(err)
-		}
-		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		buf := make([]byte, 2048)
-		n, err := conn.Read(buf)
-		if err != nil {
-			t.Fatalf("TXT over named-DoH-only WindowsTunnelConfig failed: %v", err)
-		}
-		var ans dnsmessage.Message
-		if err := ans.Unpack(buf[:n]); err != nil {
-			t.Fatal(err)
-		}
-		if ans.ID != 77 || ans.RCode != dnsmessage.RCodeSuccess || len(ans.Answers) != 0 {
-			t.Fatalf("TXT reply = id %d rcode %v answers %d, want empty NOERROR", ans.ID, ans.RCode, len(ans.Answers))
+		ans, ok := lookupOverUDP(t, tunPort, 77, "named-doh.example.", dnsmessage.TypeTXT)
+		if !ok || ans.RCode != dnsmessage.RCodeSuccess || len(ans.Answers) != 0 {
+			t.Fatalf("TXT answered %t with rcode %v and %d answers, want empty NOERROR", ok, ans.RCode, len(ans.Answers))
 		}
 	})
 }
@@ -1544,15 +1343,7 @@ func TestWindowsElevationRefusesAnXDNSCarrier(t *testing.T) {
 		t.Fatal("the corpus has no accepted case")
 	}
 
-	var exampleA string
-	for _, c := range xdnsCases(t) {
-		if c.Name == "accept: example A" {
-			exampleA = c.Raw
-		}
-	}
-	if exampleA == "" {
-		t.Fatal("example A is not in the corpus")
-	}
+	exampleA := xdnsExampleA(t)
 	// Each form puts example A's mask back somewhere Xray reads it.
 	for name, place := range map[string]func(config map[string]any, mask map[string]any){
 		"a capitalized key": func(c map[string]any, mask map[string]any) { stream(c["outbounds"].([]any)[0])["FinalMask"] = mask },

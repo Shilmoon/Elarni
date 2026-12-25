@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/xtls/libxray/xray"
+	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/net/proxy"
 )
 
@@ -313,7 +314,7 @@ func TestReadConnectionsImmutablePolicyHistoryReloadProbesAndRingWrap(t *testing
 	}
 
 	// Trigger a real live probe through the running core's dispatcher and wait for it to finish.
-	xray.FailoverNetworkChanged()
+	internet.SocketPathChanged()
 	probeDeadline := time.Now().Add(5 * time.Second)
 	for {
 		if st, ok := xray.ReadFailover(); ok && st.Checks >= 1 {
