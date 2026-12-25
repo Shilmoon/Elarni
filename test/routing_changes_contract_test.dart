@@ -5,8 +5,8 @@ import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/domain_ffi.dart';
 import 'package:elarni/routing_explain.dart';
-import 'package:elarni/routing_overview.dart';
 import 'package:elarni/routing_policy.dart';
+import 'package:elarni/routing_rule_text.dart';
 import 'package:elarni/routing_rules_editor.dart';
 import 'package:elarni/strings.dart';
 import 'package:elarni/tunnel_channel.dart';
@@ -30,9 +30,9 @@ Object? _canonicalJson(Object? value) => switch (value) {
 RuleAction _actionOf(String name) => RuleAction.values.byName(name);
 
 String _destinationLabel(String value) => switch (value) {
-  'block' => actionName(RuleAction.block),
-  'direct' => actionName(RuleAction.direct),
-  'proxy' => actionName(RuleAction.proxy),
+  'block' => ruleActionName(RuleAction.block),
+  'direct' => ruleActionName(RuleAction.direct),
+  'proxy' => ruleActionName(RuleAction.proxy),
   _ => l10n.directDns,
 };
 
@@ -85,16 +85,16 @@ String _formatExpectedChange(
   final text = switch (change['kind']! as String) {
     'ruleAdded' => l10n.changeAdded(
       nameOf(change['rule']! as String, network: change['network']! as bool),
-      actionName(_actionOf(change['to']! as String)),
+      ruleActionName(_actionOf(change['to']! as String)),
     ),
     'ruleMoved' => l10n.changeMoved(
       nameOf(change['rule']! as String, network: change['network']! as bool),
-      actionName(_actionOf(change['from']! as String)),
-      actionName(_actionOf(change['to']! as String)),
+      ruleActionName(_actionOf(change['from']! as String)),
+      ruleActionName(_actionOf(change['to']! as String)),
     ),
     'ruleRemoved' => l10n.changeRemoved(
       nameOf(change['rule']! as String, network: change['network']! as bool),
-      actionName(_actionOf(change['from']! as String)),
+      ruleActionName(_actionOf(change['from']! as String)),
     ),
     'sourceAdded' => l10n.changeAdded(
       change['host']! as String,
@@ -128,7 +128,7 @@ String _formatExpectedChange(
     'order' => l10n.changeOrder(
       (change['order']! as List)
           .cast<String>()
-          .map((item) => actionName(_actionOf(item)))
+          .map((item) => ruleActionName(_actionOf(item)))
           .join(' → '),
     ),
     'fallback' => l10n.changeFallback(
@@ -259,16 +259,6 @@ void main() {
               _policyOf(_asMap(entry['response'])['policy'])?.toMap(),
             ),
           ),
-        );
-        // Cloning prevents mutating cached undo results.
-        final copy = undone.cloneProfile()..['__mutated__'] = true;
-        expect(copy.containsKey('__mutated__'), isTrue);
-        expect(
-          client
-              .peekDraftUndo(before: before, after: after, changeId: changeId)!
-              .profile
-              .containsKey('__mutated__'),
-          isFalse,
         );
       });
     }

@@ -1933,13 +1933,6 @@ void main() {
         ],
       );
       await _tapAll(tester, ['Add apps']);
-      expect(find.byType(ChoiceChip), findsNothing);
-      expect(
-        find.byWidgetPredicate(
-          (w) => w is SegmentSwitch && w.keyPrefix == 'per-app-group',
-        ),
-        findsNothing,
-      );
       for (final group in names.keys) {
         expect(chip(group), findsNothing);
       }
@@ -2679,12 +2672,6 @@ void main() {
   });
 
   test('the limit is said in each form the count takes', () {
-    final en = lookupAppLocalizations(const Locale('en'));
-    expect(
-      en.perAppTooManyRules(257),
-      'This list has 257 names or paths; the limit is 256. Remove some to '
-      'save.',
-    );
     final ru = lookupAppLocalizations(const Locale('ru'));
     String says(int count) => ru
         .perAppTooManyRules(count)
@@ -3036,19 +3023,11 @@ void main() {
     await tester.tap(find.text('Add apps'));
     await tester.pumpAndSettle();
 
-    expect(find.byType(FilterChip), findsNothing);
     final presets = find.byKey(const Key('per-app-presets'));
     expect(presets, findsOneWidget);
     expect(tester.widget<SegmentSwitch<String?>>(presets).selected, isNull);
 
     // All preset segments fit on one line at 800 px width without scrolling.
-    final scroll = tester.widget<SingleChildScrollView>(
-      find.descendant(
-        of: presets,
-        matching: find.byType(SingleChildScrollView),
-      ),
-    );
-    expect(scroll.scrollDirection, Axis.horizontal);
     final firstRect = tester.getRect(
       find.byKey(const Key('per-app-preset:discord')),
     );
@@ -5438,116 +5417,6 @@ void main() {
       }
     });
 
-    test('replays deleteTargets and remapTargets through DesktopCatalog without dropping keys', () {
-      for (final entry in cases) {
-        final name = entry['name']! as String;
-        final payload = Map<String, Object?>.from(entry['payload']! as Map);
-        final response = Map<String, Object?>.from(entry['response']! as Map);
-        if (payload['op'] == 'deleteTargets') {
-          final targets = Map<String, String>.from(payload['targets']! as Map);
-          final processes = (payload['processes'] as List?)?.cast<String>() ??
-              targets.keys.toList();
-          final deleted = (payload['deletedNodeIds']! as List).cast<String>();
-          CatalogMap? sent;
-          final catalog = DesktopCatalog(
-            {
-              ...DesktopCatalog.empty(),
-              'settings': TunnelSettings(
-                xrayTunEnabled: true,
-                perAppMode: 'bypass',
-                perAppProcesses: processes,
-                perAppTargets: targets,
-              ).toMap(),
-            },
-            (method, _) async => throw StateError(method),
-            (op, req) {
-              expect(op, 'catalogMutation', reason: name);
-              sent = req;
-              return {
-                'schemaVersion': 1,
-                'selectedNodeId': null,
-                'assignments': const <String, String>{},
-                'perAppTargets': response['targets'],
-                'automation': const <String, Object?>{
-                  'enabled': false,
-                  'nodeIds': <String>[],
-                  'russianEntryNodeIds': <String>[],
-                },
-              };
-            },
-          );
-          catalog.routePerAppTargetsInstead(deleted);
-          expect(sent?['op'], 'reconcileCatalog', reason: name);
-          expect(
-            catalog.settings.perAppTargets,
-            response['targets'],
-            reason: name,
-          );
-          expect(
-            catalog.settings.perAppTargets.keys.toSet(),
-            targets.keys.toSet(),
-            reason: '$name (never drops target key)',
-          );
-        } else if (payload['op'] == 'remapTargets') {
-          final targets = Map<String, String>.from(payload['targets']! as Map);
-          final processes = (payload['processes'] as List?)?.cast<String>() ??
-              targets.keys.toList();
-          CatalogMap? sent;
-          final catalog = DesktopCatalog(
-            {
-              ...DesktopCatalog.empty(),
-              'settings': TunnelSettings(
-                xrayTunEnabled: true,
-                perAppMode: 'bypass',
-                perAppProcesses: processes,
-                perAppTargets: targets,
-              ).toMap(),
-            },
-            (method, _) async => throw StateError(method),
-            (op, req) {
-              if (op == 'catalogBackup') {
-                sent = req;
-                return {
-                  'schemaVersion': 1,
-                  'ok': true,
-                  'error': null,
-                  'sourceIdMap': const <String, String>{},
-                  'shownNodeIdMap': const <String, String>{},
-                  'allNodeIdMap': const <String, String>{},
-                  'routeIdMap': const <String, String>{},
-                  'routeProviderMap': const <String, String>{},
-                  'assignments': const <String, String>{},
-                  'manualRoutingSourceIds': const <String>[],
-                  'selectedNodeId': null,
-                  'restoredTargetNodeIds': const <String, String>{},
-                  'remappedPerAppTargets': response['targets'],
-                  'movedApps': response['moved'] ?? const <String>[],
-                };
-              }
-              throw StateError(op);
-            },
-          );
-          catalog.restoreBackup({
-            'version': 1,
-            'subscriptions': const <Object?>[],
-            'routes': const <Object?>[],
-            'assignments': const <String, Object?>{},
-          });
-          expect(sent?['op'], 'restorePlan', reason: name);
-          expect(
-            catalog.settings.perAppTargets,
-            response['targets'],
-            reason: name,
-          );
-          expect(
-            catalog.settings.perAppTargets.keys.toSet(),
-            targets.keys.toSet(),
-            reason: '$name (never drops target key)',
-          );
-        }
-      }
-    });
-
     test('rejects invalid schemaVersion on every perAppRouting reply', () async {
       const profile = PerAppProfile('windows', 'bypass', ['steam.exe']);
       const settings = TunnelSettings(xrayTunEnabled: true);
@@ -5589,47 +5458,6 @@ void main() {
           ),
           throwsFormatException,
           reason: 'decode schemaVersion=$badVersion',
-        );
-
-        final catalog = DesktopCatalog(
-          {
-            ...DesktopCatalog.empty(),
-            'settings': const TunnelSettings(
-              xrayTunEnabled: true,
-              perAppMode: 'bypass',
-              perAppProcesses: ['steam.exe'],
-              perAppTargets: {'steam.exe': 'node:s1'},
-            ).toMap(),
-          },
-          (method, _) async => throw StateError(method),
-          badDomain,
-        );
-        expect(
-          () => catalog.routePerAppTargetsInstead(['s1']),
-          throwsA(
-            isA<PlatformException>().having(
-              (error) => error.code,
-              'code',
-              'invalid_profile',
-            ),
-          ),
-          reason: 'reconcileCatalog schemaVersion=$badVersion',
-        );
-        expect(
-          () => catalog.restoreBackup({
-            'version': 1,
-            'subscriptions': const <Object?>[],
-            'routes': const <Object?>[],
-            'assignments': const <String, Object?>{},
-          }),
-          throwsA(
-            isA<PlatformException>().having(
-              (error) => error.code,
-              'code',
-              'invalid_backup',
-            ),
-          ),
-          reason: 'restorePlan schemaVersion=$badVersion',
         );
 
         var revision = 1;

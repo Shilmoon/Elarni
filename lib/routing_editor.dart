@@ -219,16 +219,12 @@ class _RoutingEditorState extends State<RoutingEditor> {
   ];
   bool? _proxyFallback;
   bool _initialNormalized = false;
-  late String _initialRawJson;
-  late Map<String, dynamic> _initialRawProfile;
   late Map<String, String> _initialListTexts;
-  Object? _initialRouteOrder;
-  Object? _initialGlobalProxy;
 
-  late LatestRequest<RoutingOverviewData> _overview =
+  late final LatestRequest<RoutingOverviewData> _overview =
       LatestRequest<RoutingOverviewData>(settle: widget.overviewSettle)
         ..addListener(_onOverviewChanged);
-  late LatestRequest<DnsComposeData> _dnsCompose =
+  late final LatestRequest<DnsComposeData> _dnsCompose =
       LatestRequest<DnsComposeData>(settle: widget.overviewSettle)
         ..addListener(_onDnsComposeChanged);
   late final LatestRequest<RoutingDraftNormalizeData> _draftNormalize =
@@ -304,9 +300,6 @@ class _RoutingEditorState extends State<RoutingEditor> {
   void _initFromSource(String rawJson, RoutingPolicy? initialPolicy) {
     _original = Map<String, dynamic>.from(jsonDecode(rawJson) as Map);
     final profile = _cloneProfile(_original);
-    _initialRawProfile = _cloneProfile(_original);
-    _initialRouteOrder = profile['RouteOrder'];
-    _initialGlobalProxy = profile['GlobalProxy'];
     _initialNormalized = false;
     _normalizedProfile = null;
     _dnsReady = false;
@@ -318,8 +311,8 @@ class _RoutingEditorState extends State<RoutingEditor> {
         if (profile.containsKey(name)) _geofileSaved[name] = profile[name];
       }
     }
-    _baselinePolicy = _clonePolicy(initialPolicy);
-    _policy = _clonePolicy(_baselinePolicy);
+    _baselinePolicy = initialPolicy;
+    _policy = _baselinePolicy;
     _load(profile, initial: true);
     _loadPresets();
     if (_dnsReady) _syncNormalize(_profile, notify: false);
@@ -395,20 +388,6 @@ class _RoutingEditorState extends State<RoutingEditor> {
   @override
   void didUpdateWidget(RoutingEditor oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.overviewSettle != oldWidget.overviewSettle) {
-      _overview
-        ..removeListener(_onOverviewChanged)
-        ..dispose();
-      _overview = LatestRequest<RoutingOverviewData>(
-        settle: widget.overviewSettle,
-      )..addListener(_onOverviewChanged);
-      _dnsCompose
-        ..removeListener(_onDnsComposeChanged)
-        ..dispose();
-      _dnsCompose = LatestRequest<DnsComposeData>(
-        settle: widget.overviewSettle,
-      )..addListener(_onDnsComposeChanged);
-    }
     if (!identical(widget.explain, oldWidget.explain)) {
       _labels.clear();
       _dnsCompose.clear(keepLastGood: true, notify: false);
@@ -431,13 +410,6 @@ class _RoutingEditorState extends State<RoutingEditor> {
         _syncOverview(draftJson, notify: false);
       }
       _syncNormalize(_profile, notify: false);
-    }
-    if (!routingPolicyEquals(widget.initialPolicy, oldWidget.initialPolicy) &&
-        routingPolicyEquals(_policy, _baselinePolicy) &&
-        _dnsReady &&
-        _sameJson(_compose(), _baseline)) {
-      _baselinePolicy = _clonePolicy(widget.initialPolicy);
-      _policy = _clonePolicy(_baselinePolicy);
     }
   }
 
@@ -480,7 +452,6 @@ class _RoutingEditorState extends State<RoutingEditor> {
       };
       _baseline = _composeBase();
       _baselineJson = jsonEncode(_baseline);
-      _initialRawJson = _baselineJson;
     }
     _loadDns(profile, initial: initial, previousPlaced: previousPlaced);
   }
@@ -592,7 +563,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
 
   static bool _sameRow(DnsDraftRow a, DnsDraftRow b) =>
       a.type == b.type && a.url == b.url && a.ip == b.ip &&
-      _sameJson(a.domains, b.domains) && _sameJson(a.lists, b.lists);
+      jsonEquals(a.domains, b.domains) && jsonEquals(a.lists, b.lists);
 
   void _applyDnsDraft(
     DnsDraftData draft, {
@@ -670,7 +641,6 @@ class _RoutingEditorState extends State<RoutingEditor> {
           ? _applyComposed(_composeNormalizedBase(_normalizedProfile!), composed)
           : _applyComposed(_cloneProfile(_baseline), composed);
       _baselineJson = jsonEncode(_baseline);
-      _initialRawJson = _baselineJson;
       _dnsReady = true;
     }
     final built = _composeWith(composed);
@@ -737,7 +707,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     final profile = _cloneProfile(normalized);
     for (final key in _dnsOwnedFields) {
       if (_original.containsKey(key)) {
-        profile[key] = _cloneJsonValue(_original[key]);
+        profile[key] = deepJson(_original[key], key);
       } else {
         profile.remove(key);
       }
@@ -773,10 +743,10 @@ class _RoutingEditorState extends State<RoutingEditor> {
       _initialNormalized = true;
       final normalizedProfile = normalized.cloneProfile();
       _normalizedProfile = normalizedProfile;
-      if (_profile['RouteOrder'] == _initialRouteOrder) {
+      if (_profile['RouteOrder'] == _original['RouteOrder']) {
         _routeOrder = normalized.routeOrder;
       }
-      if (_profile['GlobalProxy'] == _initialGlobalProxy) {
+      if (_profile['GlobalProxy'] == _original['GlobalProxy']) {
         _proxyFallback = normalized.proxyFallback;
       }
       for (final key in _lists) {
@@ -815,7 +785,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
   void _syncNormalize(Map<String, dynamic> profile, {required bool notify}) {
     final client = widget.explain;
     final key = !_initialNormalized
-        ? (client, client.cacheEpoch, 'initial', _initialRawJson)
+        ? (client, client.cacheEpoch, 'initial', _baselineJson)
         : (
             client,
             client.cacheEpoch,
@@ -827,7 +797,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       return;
     }
     final snapshot = _cloneProfile(
-      !_initialNormalized ? _initialRawProfile : profile,
+      !_initialNormalized ? _original : profile,
     );
     final cached = client.peekDraftNormalize(snapshot);
     if (cached != null) {
@@ -880,14 +850,11 @@ class _RoutingEditorState extends State<RoutingEditor> {
   Map<String, dynamic> _compose() =>
       _composeWith(_dnsCompose.value ?? _dnsCompose.lastGood);
 
-  static RoutingPolicy? _clonePolicy(RoutingPolicy? policy) =>
-      policy == null ? null : RoutingPolicy.fromMap(policy.toMap());
-
   ({Map<String, dynamic> profile, RoutingPolicy? policy}) _captureSnapshot() => (
     profile: Map<String, dynamic>.from(
       jsonDecode(jsonEncode(_compose())) as Map,
     ),
-    policy: _clonePolicy(_policy),
+    policy: _policy,
   );
 
   void _pushUndo() {
@@ -906,7 +873,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       jsonDecode(jsonEncode(snapshot.profile)) as Map,
     );
     _load(copy, initial: false, previousPlaced: previousPlaced);
-    _policy = _clonePolicy(snapshot.policy);
+    _policy = snapshot.policy;
     _error = null;
     _staleConflict = false;
   }
@@ -989,7 +956,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
   RoutingPolicy _ensurePolicy() {
     if (_policy case final existing?) return existing;
     final rules = <PolicyRule>[
-      for (final action in _order)
+      for (final action in _routeOrder)
         PolicyRule(kind: 'builtin', action: action.name),
       for (final row in _sources)
         if (RuleAction.values.any((a) => a.name == row.source['destination']))
@@ -1057,24 +1024,6 @@ class _RoutingEditorState extends State<RoutingEditor> {
             .where((l) => l.isNotEmpty && l != rule)
             .toList();
         _fields[key]!.text = lines.join('\n');
-      }
-      final builtIn = switch (target.kind) {
-        'block' => RuleAction.block,
-        'direct' => RuleAction.direct,
-        'proxy' => RuleAction.proxy,
-        _ => null,
-      };
-      if (builtIn != null && _policy == null) {
-        final key =
-            '${ruleKey(builtIn)}${field == RuleField.ips ? 'Ip' : 'Sites'}';
-        final lines = _fields[key]!.text
-            .split(RegExp(r'[\r\n]+'))
-            .map((l) => l.trim())
-            .where((l) => l.isNotEmpty)
-            .toList();
-        if (!lines.contains(rule)) lines.add(rule);
-        _fields[key]!.text = lines.join('\n');
-        return;
       }
       final policy = _ensurePolicy();
       final created = PolicyRule(
@@ -1195,7 +1144,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       return copy;
     }
 
-    return _sameJson(normalize(before), normalize(after));
+    return jsonEquals(normalize(before), normalize(after));
   }
 
   void _onOverviewChanged() {
@@ -1371,7 +1320,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     final profile = Map<String, dynamic>.from(_profile);
     for (final key in _dnsOwnedFields) {
       if (_original.containsKey(key)) {
-        profile[key] = _cloneJsonValue(_original[key]);
+        profile[key] = deepJson(_original[key], key);
       } else {
         profile.remove(key);
       }
@@ -1564,9 +1513,6 @@ class _RoutingEditorState extends State<RoutingEditor> {
     }
   }
 
-  /// The groups in the order the profile checks them, resolved by Rust `routingDraft`.
-  List<RuleAction> get _order => _routeOrder;
-
   /// The geofiles whose link is as saved: an edited link's file is not
   /// downloaded yet.
   List<Map<String, Object?>> get _savedGeofiles => [
@@ -1653,7 +1599,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
         if (error == null &&
             !cancelled &&
             mounted &&
-            !_sameJson(before.profile, _compose())) {
+            !jsonEquals(before.profile, _compose())) {
           _undoStack.add(before);
           if (_undoStack.length > 50) _undoStack.removeAt(0);
           _redoStack.clear();
@@ -1676,7 +1622,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     overview: overview,
     unreadable: unreadable,
     fields: _fields,
-    order: _order,
+    order: _routeOrder,
     onOrder: (order) {
       _pushUndo();
       setState(() {
@@ -1776,9 +1722,9 @@ class _RoutingEditorState extends State<RoutingEditor> {
       if (dnsComposeCurrent) return _placedRows;
       final unchanged = Iterable<int>.generate(_dnsRows.length).every((i) {
         final row = _dnsRows[i], placed = _placedRows[i];
-        return (row.domains == null || _sameJson(row.domains, placed.domains)) &&
+        return (row.domains == null || jsonEquals(row.domains, placed.domains)) &&
             !(row.domains == null && placed.domains != null && !_domesticDomainsAbsent) &&
-            (row.lists.isEmpty || _sameJson(row.lists, placed.lists));
+            (row.lists.isEmpty || jsonEquals(row.lists, placed.lists));
       });
       if (unchanged) return _placedRows;
     }
@@ -2681,7 +2627,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                           keyPrefix: 'routing-source-destination:$index',
                           segments: [
                             for (final action in RuleAction.values)
-                              (value: action.name, label: actionName(action)),
+                              (value: action.name, label: ruleActionName(action)),
                             (value: 'dns', label: l10n.directDns),
                           ],
                           selected: row.source['destination'] as String?,
@@ -2786,7 +2732,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     final dirty =
         _dnsReady &&
         (changes.isNotEmpty ||
-            !_sameJson(draft, _baseline) ||
+            !jsonEquals(draft, _baseline) ||
             !routingPolicyEquals(_policy, _baselinePolicy) ||
             _pendingAdds.isNotEmpty ||
             (dnsComposed == null &&
@@ -3254,24 +3200,3 @@ final class _DnsRow {
 
 Map<String, dynamic> _cloneProfile(Map<String, dynamic> map) =>
     Map<String, dynamic>.from(jsonDecode(jsonEncode(map)) as Map);
-
-Object? _cloneJsonValue(Object? value) => switch (value) {
-  final Map map => <String, dynamic>{
-    for (final MapEntry(:key, :value) in map.entries)
-      '$key': _cloneJsonValue(value),
-  },
-  final List list => [for (final item in list) _cloneJsonValue(item)],
-  _ => value,
-};
-
-/// Whether [a] and [b] hold the same JSON values, whatever the order of
-/// their keys.
-bool _sameJson(Object? a, Object? b) => switch ((a, b)) {
-  (final Map a, final Map b) =>
-    a.length == b.length &&
-        a.keys.every((key) => b.containsKey(key) && _sameJson(a[key], b[key])),
-  (final List a, final List b) =>
-    a.length == b.length &&
-        Iterable<int>.generate(a.length).every((i) => _sameJson(a[i], b[i])),
-  _ => a == b,
-};

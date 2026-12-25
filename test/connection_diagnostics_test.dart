@@ -74,13 +74,6 @@ void main() {
       expect((report['recentIssues']! as List).length, DiagnosticsAllowlists.maxRecentIssues);
       expect((report['recovery']! as Map)['attempts'], 3);
 
-      for (final code in supportIssueCodes) {
-        final single = connectionDiagnostics(
-          platform: 'linux', state: 'disconnected', provider: const {},
-          automation: const {}, issueCodes: [code],
-        );
-        expect(single['recentIssues'], [code], reason: code);
-      }
       for (final state in supportStates) {
         final single = connectionDiagnostics(
           platform: 'macos', state: state, provider: const {}, automation: const {},

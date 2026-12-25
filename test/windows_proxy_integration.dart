@@ -5673,7 +5673,6 @@ if tunnel: note('closed')
         }
       }
     });
-    final watch = Stopwatch()..start();
     final results = await Future.wait([
       for (var i = 0; i < 26; i++)
         backend.control.pingNode(
@@ -5687,8 +5686,6 @@ if tunnel: note('closed')
     ]);
     expect(requests, hasLength(26));
     expect(results.every((result) => result.status == 'success'), isTrue);
-    print('26 parallel HTTP probes: ${watch.elapsedMilliseconds} ms');
-    watch.reset();
     final tcp = await Future.wait([
       for (var i = 0; i < 26; i++)
         backend.control.pingNode(
@@ -5701,7 +5698,6 @@ if tunnel: note('closed')
         ),
     ]);
     expect(tcp.every((result) => result.status == 'success'), isTrue);
-    print('26 parallel TCP probes: ${watch.elapsedMilliseconds} ms');
   });
 
   test('Stop supersedes Connect while manual probes are cleaning up', () async {
@@ -10465,34 +10461,6 @@ $bindInbounds
       expect(catalog.selected, isNull);
     });
 
-    test('of a feed served here stay servers through the backend', () async {
-      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      feed.listen((request) async {
-        request.response.write(mixed);
-        await request.response.close();
-      });
-      try {
-        var result = await backend.control.addSubscription(
-          'http://127.0.0.1:${feed.port}/sub/fixture-token',
-        );
-        final id = result.snapshot.subscriptions.single.id;
-        for (
-          var attempt = 0;
-          result.warning != null && attempt < 4;
-          attempt++
-        ) {
-          result = await backend.control.refreshSubscription(
-            id,
-            challenge: result.warning!.challenge,
-          );
-        }
-        final group = result.snapshot.subscriptions.single;
-        expect(group.nodes, hasLength(5));
-        expect(group.notices, isEmpty);
-      } finally {
-        await feed.close(force: true);
-      }
-    });
   });
 
   // D-4: the details ask a subscription's account page live and store

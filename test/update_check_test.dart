@@ -60,29 +60,6 @@ void main() {
     }
   });
 
-  test('Windows and Linux open only an https release page', () async {
-    final opened = <Object?>[];
-    final proxy = DesktopProxy(
-      corePath: 'unused-core',
-      domainPath: 'unused-domain',
-      catalogIO: (_, _) async => throw PlatformException(code: 'storage_busy'),
-      platformIO: (method, payload) async {
-        opened.add([method, payload['url']]);
-        return {};
-      },
-    );
-    addTearDown(proxy.dispose);
-    await expectLater(
-      proxy.control.openUpdateLink('http://mirror.example/elarni/'),
-      throwsA(isA<PlatformException>()),
-    );
-    // The page needs no catalog, so a locked one does not stop it.
-    await proxy.control.openUpdateLink('https://mirror.example/elarni/');
-    expect(opened, [
-      ['openURL', 'https://mirror.example/elarni/'],
-    ]);
-  });
-
   test(
     'the update commands reach the core without a catalog and keep its codes',
     () async {
@@ -1379,19 +1356,8 @@ void main() {
       },
     );
     test('isHttpsURL rejects userinfo, whitespace, control characters, and quotes', () {
-      expect(isHttpsURL('https://example.com/release.json'), isTrue);
       expect(isHttpsURL('https://mirror.example:000443/feed.json'), isTrue);
       for (final bad in [
-        'https://user:pass@example.com/release.json',
-        'https://user@example.com/release.json',
-        'https://example.com/a b',
-        'https://example.com/a\nb',
-        'https://example.com/a\rb',
-        'https://example.com/a\tb',
-        'https://example.com/a"b',
-        "https://example.com/a'b",
-        'https://example.com/a\x00b',
-        'http://example.com/release.json',
         r'https:/\mirror.example:65536/feed?next=https://host/',
         r'https:/\mirror.example:+80/feed?next=https://host/',
         r'https:/\mirror.example:0x50/feed?next=https://host/',

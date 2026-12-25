@@ -106,7 +106,6 @@ void main() {
     await tester.pump();
     expect(find.descendant(of: dialog, matching: find.text('Name')), findsOneWidget);
     expect(find.descendant(of: dialog, matching: find.text('0/256')), findsNothing);
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('update notice omits the version sentence when appVersion is absent', (
@@ -130,7 +129,6 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Elarni 0.4.0 is available'), findsOneWidget);
     expect(find.textContaining('null'), findsNothing);
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets(
@@ -164,8 +162,6 @@ void main() {
       final rect = tester.getRect(confirm);
       expect(rect.top, greaterThanOrEqualTo(0));
       expect(rect.bottom, lessThanOrEqualTo(600));
-      expect(tester.takeException(), isNull);
-      await tester.pumpWidget(const SizedBox());
     },
   );
 

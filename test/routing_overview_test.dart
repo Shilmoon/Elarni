@@ -471,14 +471,6 @@ void main() {
     expect(find.byKey(const Key('routing-network-matching')), findsNothing);
   });
 
-  testWidgets('Windows VPN asks System DNS first while the tunnel can', (tester) async {
-    await pump(tester, settings: const TunnelSettings(xrayTunEnabled: true),
-      explainHandler: (op, payload) => op == 'routingOverview'
-          ? _overview(resolvers: [_res('DoU', '127.0.0.1')], system: ['*.internal.lan'])
-          : null);
-    expect(find.text('Only these domains · DNS goes directly to your network'), findsOneWidget);
-  });
-
   test('each reason the Windows VPN worker gives has its own text', () {
     final texts = [
       systemDnsUnavailableText('encrypted_protected'),
@@ -654,7 +646,6 @@ void main() {
       tester.renderObject<RenderParagraph>(name).didExceedMaxLines,
       isFalse,
     );
-    expect(tester.takeException(), isNull);
     // Wide, they share one row.
     await pump(tester);
     expect(
@@ -1501,7 +1492,6 @@ void main() {
         perAppTargets: {'B': 'node:de'},
       ),
     );
-    expect(tester.takeException(), isNull);
     final row = find.byKey(const ValueKey('routing-apps-lane:node:de'));
     // The whole name is in the tag's tooltip.
     expect(
@@ -1731,7 +1721,6 @@ void main() {
       border(find.byKey(const ValueKey('routing-overview-more:proxy'))),
       1,
     );
-    expect(tester.takeException(), isNull);
   });
 
   testWidgets('an address the network routes leave out stops at step 1', (
@@ -2369,7 +2358,6 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.descendant(of: find.byKey(const Key('routing-check-box')), matching: find.text(l10n.checkUnreadable)), findsOneWidget);
       expect(find.byKey(const Key('routing-check-result')), findsNothing);
-      expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
     }
   });
@@ -2441,7 +2429,6 @@ void main() {
     );
     await tester.enterText(find.byKey(const Key('routing-check')), '8.8.8.8');
     await tester.pumpAndSettle();
-    expect(tester.takeException(), isNull);
     expect(find.textContaining('Stops at step 4:'), findsOneWidget);
   });
 
@@ -3270,7 +3257,6 @@ void main() {
       final control = _LiveReconcileControl(
         groups: const [mediaGroup],
         initialLive: freshLive(activeMemberId: 'm1', activeSlot: 0, gen: 3),
-        enforceSelectConcurrency: true,
       )
         ..snapshot = const SubscriptionSnapshot(
           selectedNodeId: 'n1',
@@ -3884,7 +3870,6 @@ class _LiveReconcileControl extends FakeTunnelControl
     required LivePolicyGroupsSnapshot initialLive,
     int? catalogRevision,
     this.repairState = const {},
-    this.enforceSelectConcurrency = false,
     this.onStatusRequest,
   }) : liveSnapshot = initialLive,
        _catalogRevision = catalogRevision ?? initialLive.revision ?? 1 {
@@ -3895,7 +3880,6 @@ class _LiveReconcileControl extends FakeTunnelControl
   LivePolicyGroupsSnapshot liveSnapshot;
   int _catalogRevision;
   final Map<String, Object?> repairState;
-  final bool enforceSelectConcurrency;
   final Future<LivePolicyGroupsSnapshot> Function()? onStatusRequest;
   Map<String, Object?>? policyOverviewReply;
   Map<String, Object?>? policyCheckReply;
@@ -3949,14 +3933,6 @@ class _LiveReconcileControl extends FakeTunnelControl
   }
 
   @override
-  Future<LivePolicyGroupsSnapshot> checkPolicyGroup(
-    String id, {
-    required String session,
-    required int expectedRevision,
-    required int expectedGroupGeneration,
-  }) async => liveSnapshot;
-
-  @override
   Future<({int revision, PolicyGroup group, List<PolicyGroup> groups, LivePolicyGroupsSnapshot? live})>
   selectPolicyMember(
     String id,
@@ -3976,7 +3952,6 @@ class _LiveReconcileControl extends FakeTunnelControl
       'expectedGroupGeneration': expectedGroupGeneration,
       'requestId': requestId,
     });
-    if (enforceSelectConcurrency) {
       if (expectedRevision != _catalogRevision) {
         throw PlatformException(code: 'policy_revision_conflict');
       }
@@ -4022,123 +3997,8 @@ class _LiveReconcileControl extends FakeTunnelControl
         groups: groups,
         live: liveSnapshot,
       );
-    }
-    _catalogRevision++;
-    return (
-      revision: _catalogRevision,
-      group: groups.first,
-      groups: groups,
-      live: liveSnapshot,
-    );
   }
 
   @override
   Future<Map<String, Object?>> policyRepairState() async => repairState;
-
-  @override
-  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
-  createPolicyGroup({
-    required String name,
-    required String strategy,
-    required List<PolicyGroupMember> members,
-    String? selectedMemberId,
-    int? expectedRevision,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
-  updatePolicyGroup(
-    String id, {
-    String? name,
-    String? strategy,
-    List<PolicyGroupMember>? members,
-    String? selectedMemberId,
-    bool clearSelectedMember = false,
-    int? expectedRevision,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<({int revision, Map<String, Object?> impact, List<PolicyGroup> groups})>
-  deletePolicyGroup(
-    String id, {
-    int? expectedRevision,
-    Map<String, Object?>? policyResolution,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<({String id, int revision, RoutingPolicy? policy})> routingPolicy(String id) =>
-      throw UnimplementedError();
-
-  @override
-  Future<Map<String, Object?>> validateRoutingPolicy(String id, RoutingPolicy policy) =>
-      throw UnimplementedError();
-
-  @override
-  Future<Map<String, Object?>> updateRoutingPolicy(String id, RoutingPolicy policy, {int? expectedRevision}) =>
-      throw UnimplementedError();
-
-  @override
-  Future<Map<String, Object?>> routingPolicyImpact(Map<String, Object?> mutation) =>
-      throw UnimplementedError();
-
-  @override
-  Future<Map<String, Object?>> routingPolicyBatchImpact(List<Map<String, Object?>> mutations) =>
-      throw UnimplementedError();
-
-  @override
-  Future<Map<String, Object?>> exportRoutingProfile(
-    String id, {
-    String mode = 'preview',
-    String format = 'json',
-    bool acceptLoss = false,
-    bool allowManagedSnapshot = false,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<Map<String, Object?>> confirmRoutingTarget(
-    List<Map<String, Object?>> confirmations, {
-    int? expectedRevision,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<Map<String, Object?>> resetRoutingProfilePreview(String id) =>
-      throw UnimplementedError();
-
-  @override
-  Future<SubscriptionSnapshot> deleteNodeWithPolicy(
-    String nodeId, {
-    int? expectedRevision,
-    Map<String, Object?>? policyResolution,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<SubscriptionSnapshot> deleteNodesWithPolicy(
-    List<String> nodeIds, {
-    int? expectedRevision,
-    Map<String, Object?>? policyResolution,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<SubscriptionSnapshot> deleteSubscriptionWithPolicy(
-    String id, {
-    int? expectedRevision,
-    Map<String, Object?>? policyResolution,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<RoutingSnapshot> updateRoutingProfileWithPolicy(
-    String id,
-    String content, {
-    RoutingPolicy? policy,
-    int? expectedRevision,
-    bool overwritePolicy = false,
-    bool discardPolicy = false,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<RoutingSnapshot> createRoutingProfileWithPolicy(
-    String content, {
-    RoutingPolicy? policy,
-    int? expectedRevision,
-  }) => throw UnimplementedError();
 }

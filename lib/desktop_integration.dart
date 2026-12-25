@@ -12,7 +12,7 @@ import 'update_check.dart';
 import 'strings.dart';
 
 export 'platform_services.dart'
-    show desktopPlatformChannel, desktopPlatformChannelName;
+    show desktopPlatformChannel;
 
 /// The tray icon's look for a status [state] the app sends: grouped as Home
 /// colors the same states, and `off` for anything else.
@@ -92,12 +92,6 @@ final class DesktopIntegration extends ChangeNotifier {
     'quit': strings.trayQuitElarni,
   };
 
-  static AppLocalizations _stringsForLanguage(String languageCode) {
-    final locale = Locale(languageCode);
-    return AppLocalizations.delegate.isSupported(locale)
-        ? lookupAppLocalizations(locale)
-        : l10n;
-  }
   // The order of the Settings menu.
   static final accents = <String, PaletteAccent>{
     for (final name in ['evergreen', 'blue', 'teal', 'purple', 'orange'])
@@ -1357,7 +1351,7 @@ final class DesktopIntegration extends ChangeNotifier {
     _statusSending = true;
     var changed = false;
     try {
-      final strings = _stringsForLanguage(value.language);
+      final strings = l10n;
       await channel.invokeMethod<void>('setStatus', {
         'state': value.state,
         'icon': trayIcon(value.state),

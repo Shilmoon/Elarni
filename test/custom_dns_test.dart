@@ -92,7 +92,6 @@ void main() {
     // No profile is made or assigned for it.
     expect(control.routingActions, isEmpty);
     expect(find.text('9.9.9.9 · UDP, 1.1.1.1 · UDP'), findsOneWidget);
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('Cancel leaves the working DNS as it was', (tester) async {
@@ -101,15 +100,10 @@ void main() {
     await typeRemote(tester, '9.9.9.9');
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
-    if (find.text('Discard').evaluate().isNotEmpty) {
-      await tester.tap(find.text('Discard'));
-      await tester.pumpAndSettle();
-    }
     expect(find.byType(RoutingEditor), findsNothing);
     expect(control.settings.profileDNSMode, 'inherit');
     expect(control.settings.customDNS, isNull);
     expect(find.text('Not set up yet'), findsOneWidget);
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('a refused Custom DNS keeps the editor and the working '
@@ -129,7 +123,6 @@ void main() {
     await save(tester);
     expect(find.byType(RoutingEditor), findsOneWidget);
     expect(control.settings.customDNS, isNull);
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('another DNS choice keeps Custom DNS saved to choose again', (
@@ -152,7 +145,6 @@ void main() {
     expect(find.byType(RoutingEditor), findsNothing);
     expect(control.settings.profileDNSMode, 'custom');
     expect(control.settings.customDNS, _saved);
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('choosing Custom DNS before it is set up opens its editor, '
@@ -166,7 +158,6 @@ void main() {
     await save(tester);
     expect(control.settings.profileDNSMode, 'custom');
     expect(control.settings.customDNS?['RemoteDNSIP'], '1.1.1.1');
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('the Routing page opens Custom DNS without a profile and goes '
@@ -189,7 +180,6 @@ void main() {
       findsOneWidget,
     );
     expect(control.routingActions, isEmpty);
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('opening Custom DNS when routingPresets fails shows an error without opening a broken editor', (
@@ -203,7 +193,6 @@ void main() {
     await openCustomDns(tester);
     expect(find.byType(RoutingEditor), findsNothing);
     expect(find.text(l10n.routingChangeFailed), findsOneWidget);
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets(
@@ -298,7 +287,6 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(RoutingEditor), findsNothing);
       expect(find.byKey(const Key('settings-custom-dns')), findsNothing);
-      await tester.pumpWidget(const SizedBox());
     },
   );
 }

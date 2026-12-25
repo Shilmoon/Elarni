@@ -127,20 +127,11 @@ final class DesktopProxy {
            (policyGroupsEnabled == true
                ? PolicyReleaseCheckpoint.groups
                : hostPolicyReleaseCheckpoint),
-       _fixedTargetsEnabled = releaseCheckpoint != null
-           ? releaseCheckpoint.fixedTargetsEnabled
-           : (policyGroupsEnabled == true || hostFixedTargetsReleaseEnabled),
-       _policyGroupsEnabled =
-           policyGroupsEnabled ??
-           (releaseCheckpoint ?? hostPolicyReleaseCheckpoint)
-               .policyGroupsEnabled,
        _policyGroupImportReleaseCap =
            (releaseCheckpoint ?? hostPolicyReleaseCheckpoint)
                .policyGroupImportReleaseCap;
   final String corePath, domainPath;
   final PolicyReleaseCheckpoint _releaseCheckpoint;
-  final bool _fixedTargetsEnabled;
-  final bool _policyGroupsEnabled;
   final int _policyGroupImportReleaseCap;
   // Links come from web pages and other apps. Imports and stops wait for the
   // user; without a window to ask, they are declined. The prompt is connect
@@ -388,7 +379,7 @@ final class DesktopProxy {
     );
     return PolicyCapabilities(
       manifest: intersected.manifest,
-      selection: _policyGroupsEnabled ? intersected.selection : 0,
+      selection: _releaseCheckpoint.policyGroupsEnabled ? intersected.selection : 0,
       reload: intersected.reload,
       dns: intersected.dns,
       clashGroupImport: intersected.effectivePolicyGroupImportVersion(
@@ -1424,14 +1415,12 @@ final class DesktopProxy {
   static String migrateProbeMode(
     Object? raw,
     DomainRequest domain, {
-    String? platform,
     String fallback = 'tcp',
   }) {
     if (raw is! String) return fallback;
     final reply = settingsPlanRequest(domain, {
       'op': 'validate',
       'platform':
-          platform ??
           (Platform.isMacOS
               ? 'macos'
               : Platform.isLinux
@@ -1460,13 +1449,11 @@ final class DesktopProxy {
     CatalogMap? routing,
     TunnelSettings nodeSettings, {
     String? nodeIpPreference,
-    String? platform,
   }) => _compileContextWithSlots(
     catalog,
     routing,
     nodeSettings,
     nodeIpPreference: nodeIpPreference,
-    platform: platform,
   ).context;
 
   // With the plan of its policies (RoutingPolicyBridge.policyPlan), if it or
@@ -1476,13 +1463,12 @@ final class DesktopProxy {
     CatalogMap? routing,
     TunnelSettings nodeSettings, {
     String? nodeIpPreference,
-    String? platform,
     List<String> backups = const [],
   }) {
     final settings = nodeSettings.listeners;
     final plan = settingsPlanRequest(catalog.domain, {
       'op': 'runtime',
-      'platform': platform ?? (Platform.isLinux ? 'linux' : 'windows'),
+      'platform': Platform.isLinux ? 'linux' : 'windows',
       'settings': settings.portableMap(),
       if (nodeIpPreference != null) 'nodeIpPreference': nodeIpPreference,
     });

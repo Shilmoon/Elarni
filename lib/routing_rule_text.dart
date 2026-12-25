@@ -275,8 +275,7 @@ String policyStrategyLabel(String strategy) => switch (strategy) {
 /// Localized explanation for an unavailable policy target or blocked group.
 String policyUnavailableReasonText(String? reason) => switch (reason) {
   'identityChanged' || 'identity_changed' => l10n.policyReasonIdentityChanged,
-  'unsupportedChain' ||
-  'unsupported_chain' => l10n.policyReasonUnsupportedChain,
+  'unsupportedChain' => l10n.policyReasonUnsupportedChain,
   'excluded' => l10n.policyReasonExcluded,
   _ => l10n.policyReasonMissing,
 };

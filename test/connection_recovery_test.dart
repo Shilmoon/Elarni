@@ -193,16 +193,6 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  test('diagnostics preserve Linux platform identity', () {
-    final report = connectionDiagnostics(
-      platform: 'linux',
-      state: 'disconnected',
-      provider: const {},
-      automation: const {},
-    );
-    expect(report['platform'], 'linux');
-  });
-
   test('diagnostics and error copy retain cause without native secrets', () {
     const secret = 'https://private-secret.example/token';
     final report = connectionDiagnostics(

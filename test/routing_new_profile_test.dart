@@ -91,7 +91,6 @@ void main() {
     expect(find.byType(AlertDialog), findsNothing);
     expect(control.routingActions, ['create', 'create']);
     expect(control.routingSnapshot.profiles.single.name, 'Home lab');
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('New profile asks only for a name, adds the profile and shows '
@@ -150,7 +149,6 @@ void main() {
       control.routingActions.where((action) => action.startsWith('assign')),
       isEmpty,
     );
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('a name longer than the domain takes is not typed', (
@@ -165,7 +163,6 @@ void main() {
     await tester.enterText(name, 'я' * 64);
     await tester.enterText(name, 'я' * 65);
     expect(tester.widget<TextField>(name).controller!.text, 'я' * 64);
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('Rules names a new profile while none is shown, then opens '
@@ -188,7 +185,6 @@ void main() {
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     expect(control.routingSnapshot.profiles, hasLength(1));
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('Rules opens the profile it made, not one a refresh added '
@@ -228,7 +224,6 @@ void main() {
       ),
       findsOneWidget,
     );
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('an empty subscription routing picker offers New profile', (
@@ -247,7 +242,6 @@ void main() {
     // Subscriptions stays, its picker now offering the profile.
     expect(find.byType(RoutingEditor), findsNothing);
     expect(offer, findsNothing);
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('Settings DNS without a profile opens a new one on its DNS', (
@@ -268,7 +262,6 @@ void main() {
     // Save goes back to Settings, which lists the profile to edit its DNS.
     expect(find.byType(RoutingEditor), findsNothing);
     expect(find.text('My routing'), findsOneWidget);
-    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets(
@@ -330,7 +323,6 @@ void main() {
         find.byKey(const ValueKey('routing-field:DirectSites')),
       );
       expect(field.controller!.text, 'example.test\nkept-dirty.test');
-      await tester.pumpWidget(const SizedBox());
     },
   );
 
@@ -382,7 +374,6 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(AlertDialog), findsOneWidget);
       expect(find.byType(RoutingEditor), findsNothing);
-      await tester.pumpWidget(const SizedBox());
     },
   );
 }

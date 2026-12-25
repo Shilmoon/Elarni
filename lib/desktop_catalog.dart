@@ -966,7 +966,6 @@ final class DesktopCatalog {
     return {
       'version': catalogBackupVersionV2,
       'remap': remap,
-      'repair': result['repair'],
       if (budgetPreview != null) 'budget': budgetPreview,
     };
   }
@@ -2959,26 +2958,7 @@ final class DesktopCatalog {
     String? migratedURL,
     int expectedRevision = 0,
     int currentRevision = 0,
-    String outcome = 'feed',
   }) {
-    if (outcome != 'feed') {
-      final plan = planRefreshOutcome(
-        outcome,
-        expectedRevision: expectedRevision,
-        currentRevision: currentRevision,
-      );
-      if (plan['action'] == 'discardCancelled' ||
-          plan['action'] == 'discardStale') {
-        throw desktopError('cancelled');
-      }
-      if (plan['action'] == 'rejectAllRefused' ||
-          plan['action'] == 'rejectEmpty') {
-        throw desktopError(
-          plan['error'] as String? ?? 'unsupported_profile',
-        );
-      }
-      throw desktopError('invalid_profile');
-    }
     final parsed = [
       for (final item in catalogList(imported['profiles']))
         item['format'] == 'telegram' && item['url'] is String
@@ -3070,7 +3050,7 @@ final class DesktopCatalog {
     final skippedReply = catalogMap(reply['skipped']);
     final plan = _catalogMutation({
       'op': 'refreshPlan',
-      'outcome': outcome,
+      'outcome': 'feed',
       'expectedRevision': expectedRevision,
       'currentRevision': currentRevision,
       'feed': {
@@ -3233,39 +3213,6 @@ final class DesktopCatalog {
       formatLinks: catalogMap(plan['formatLinks'] ?? const {}),
       mergeEvidence: mergeEvidence,
     );
-  }
-
-  /// Rewrites per-app server targets naming any of [nodeIds] to follow the
-  /// routing rules instead, so deleted or hidden servers never leave broken
-  /// targets.
-  void routePerAppTargetsInstead(Iterable<String> nodeIds) {
-    final ids = nodeIds.toSet();
-    if (ids.isEmpty) return;
-    final settingsMap = catalogMap(data['settings'] ?? const {});
-    if (settingsMap['perAppTargets'] is! Map) return;
-    final currentTargets = _perAppTargetsInput();
-    if (currentTargets.isEmpty) return;
-    final surviving = <String>{
-      for (final target in currentTargets.values)
-        if (target.startsWith('node:') && !ids.contains(target.substring(5)))
-          target.substring(5),
-    };
-    final plan = _catalogMutation({
-      'op': 'reconcileCatalog',
-      'selectedNodeId': selected,
-      'subscriptions': [
-        {'id': '_surviving', 'nodeIds': surviving.toList()},
-      ],
-      'removedSourceId': null,
-      'assignments': const <String, String>{},
-      'perAppTargets': currentTargets,
-      'automation': _automationInput(),
-    });
-    final updated = catalogMap(plan['perAppTargets']);
-    if (jsonEncode(updated) != jsonEncode(settingsMap['perAppTargets'])) {
-      settingsMap['perAppTargets'] = updated;
-      data['settings'] = settingsMap;
-    }
   }
 
   /// The selected server and a subscription's last one stay. A provider's
@@ -3941,7 +3888,6 @@ final class DesktopCatalog {
     bool explicitImport = false,
     int expectedRevision = 0,
     int currentRevision = 0,
-    String outcome = 'feed',
   }) {
     final current = source(id);
     final feed = catalogMap(fetched['feed']);
@@ -3986,7 +3932,6 @@ final class DesktopCatalog {
       migratedURL: migratedURL,
       expectedRevision: expectedRevision,
       currentRevision: currentRevision,
-      outcome: outcome,
     );
     final usage = catalogMap(provider['usage'] ?? const {});
     final providerNotices = {...?(provider['notices'] as List?)};
@@ -4074,12 +4019,10 @@ final class DesktopCatalog {
         for (final MapEntry(:key, :value) in merged.mergeEvidence.entries)
           ServerRef(subscriptionId: id, nodeId: key): value,
       };
-      lastReconcileSummary = reconcilePolicies(
+      reconcilePolicies(
         mergeEvidenceByServer: mergeEvidenceByServer,
       );
       bumpRevision();
-    } else {
-      lastReconcileSummary = null;
     }
     return merged.selection['ended'] == true;
   }
@@ -4093,9 +4036,6 @@ final class DesktopCatalog {
       return {...catalogMap(moved), 'at': now, 'hidden': false};
     return null;
   }
-
-  /// Most recent policy reconciliation summary produced by [applyFeed].
-  CatalogMap? lastReconcileSummary;
 
   static const _directiveNotice = 'Unsupported provider directives';
 

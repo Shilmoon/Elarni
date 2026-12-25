@@ -16,9 +16,6 @@ import 'tunnel_channel.dart';
 
 export 'routing_explain.dart' show RuleAction;
 
-/// The group's name, as the interface writes it.
-String actionName(RuleAction action) => ruleActionName(action);
-
 /// The group's prefix in a profile's keys: BlockSites, DirectIp.
 String ruleKey(RuleAction action) => switch (action) {
   RuleAction.block => 'Block',
@@ -345,19 +342,6 @@ class _RoutingOverviewState extends State<RoutingOverview> {
   @override
   void didUpdateWidget(RoutingOverview oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.checkSettle != oldWidget.checkSettle) {
-      _checkRequest
-        ..removeListener(_onAsyncChanged)
-        ..dispose();
-      _checkRequest = LatestRequest<RoutingCheckData>(settle: widget.checkSettle)
-        ..addListener(_onAsyncChanged);
-      _policyCheckRequest
-        ..removeListener(_onAsyncChanged)
-        ..dispose();
-      _policyCheckRequest = LatestRequest<PolicyCheckData>(
-        settle: widget.checkSettle,
-      )..addListener(_onAsyncChanged);
-    }
     _syncOverview(notify: false);
     _syncPickerCounts();
     _syncCheck(notify: false);
@@ -1147,7 +1131,6 @@ class _RoutingOverviewState extends State<RoutingOverview> {
       // Policy-aware check details (blocked reason, overlaps, unchecked, DNS).
       if (policyCheck != null && !policyCheck.outsideVpn)
         ..._policyCheckDetails(context, policyCheck, policyOverview, subtle),
-      // Legacy check details.
       if (check != null && !check.outsideVpn) ...[
         if (check.note case final note?)
           Text(
@@ -1715,7 +1698,6 @@ class _RoutingOverviewState extends State<RoutingOverview> {
             ),
           ),
           if (act != null) ...[
-            if (shown.geofileError != null || shown.managedError != null)
               TextButton(
                 style: style,
                 onPressed: enabled
@@ -2222,18 +2204,6 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     PolicyOverviewData? policyOverview,
     _Found? found,
   ) {
-    final shown = _shown;
-    if (shown == null && subscriptionName == null) {
-      return [Text(l10n.routingNoServer, style: _subtle(context))];
-    }
-    if (shown == null) {
-      return [Text(l10n.routingNoProfile, style: _subtle(context))];
-    }
-    if (!shown.enabled) {
-      return [
-        Text(l10n.routingProfileOff(shown.name), style: _subtle(context)),
-      ];
-    }
     if (policyOverview == null) {
       return [
         Text(
@@ -4106,7 +4076,6 @@ class _Chip extends StatelessWidget {
 
 /// Where a rule group, or everything else, sends a connection: a word with
 /// its colour, so the colour is never the only sign.
-/// A pill that says where matching traffic goes.
 class RuleOutcome extends StatelessWidget {
   const RuleOutcome(this.action, {super.key, this.compact = false});
 
@@ -4121,19 +4090,19 @@ class RuleOutcome extends StatelessWidget {
     // The same three colors on every accent and platform.
     final (label, icon, background, foreground) = switch (action) {
       RuleAction.block => (
-        actionName(action),
+        ruleActionName(action),
         CupertinoIcons.nosign,
         ElarniPalette.dangerBackground,
         ElarniPalette.danger,
       ),
       RuleAction.direct => (
-        actionName(action),
+        ruleActionName(action),
         CupertinoIcons.arrow_right,
         ElarniPalette.infoBackground,
         ElarniPalette.info,
       ),
       RuleAction.proxy => (
-        actionName(action),
+        ruleActionName(action),
         CupertinoIcons.lock,
         ElarniPalette.goodBackground,
         ElarniPalette.good,

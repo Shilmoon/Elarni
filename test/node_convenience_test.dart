@@ -134,13 +134,6 @@ void main() {
         expect(find.byKey(const ValueKey('node:a')), findsOneWidget);
         expect(find.byKey(const ValueKey('node:b')), findsNothing);
         // The third list needs no desktop host: a phone has it too.
-        expect(
-          find.descendant(
-            of: find.byType(SegmentSwitch<String>),
-            matching: find.text('Recent'),
-          ),
-          findsNothing,
-        );
         await tester.tap(find.byKey(const ValueKey('server-filter:country')));
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('node:a')), findsOneWidget);

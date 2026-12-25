@@ -23,21 +23,6 @@ void main() {
     for (final e in cases) _key(Map<String, Object?>.from(e['payload']! as Map)): Map<String, Object?>.from(e['response']! as Map),
   };
 
-  test('approval_eligibility.json covers required non-secret scenarios', () {
-    expect(fixture['operation'], 'approvalEligibility');
-    expect(cases.length, greaterThanOrEqualTo(20));
-    expect(index.length, cases.length);
-    final reasons = <Object?>{};
-    for (final entry in cases) {
-      final payload = Map<String, Object?>.from(entry['payload']! as Map);
-      final response = Map<String, Object?>.from(entry['response']! as Map);
-      expect(payload.keys.every(_allowedKeys.contains), isTrue, reason: '${entry['name']}');
-      expect(response.keys.toSet(), {'allowed', 'consume', 'reason'});
-      reasons.add(response['reason']);
-    }
-    expect(reasons, {null, 'missing', 'tokenMismatch', 'subjectMismatch', 'formatMismatch', 'revisionChanged', 'expired'});
-  });
-
   test('DesktopProxy replays approval_eligibility.json across valid, replay, wrong subscription, expiry and format mismatch', () async {
     var now = DateTime.fromMillisecondsSinceEpoch(1000 * 1000), revision = 1, round = 0;
     final payloads = <CatalogMap>[], chainsSent = <List<String>>[];

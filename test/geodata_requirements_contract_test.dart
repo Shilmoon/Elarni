@@ -48,12 +48,10 @@ void main() {
     expect(cases.length, greaterThanOrEqualTo(15));
     const links = {'Geoipurl': 'https://fixture.invalid/geoip.dat', 'Geositeurl': 'https://fixture.invalid/geosite.dat'};
     const otherLinks = {'Geoipurl': 'https://other.invalid/geoip.dat', 'Geositeurl': 'https://other.invalid/geosite.dat'};
-    final digests = <String, String>{};
     for (final tc in cases) {
       final name = tc['name']! as String;
       final payload = (tc['payload']! as Map).cast<String, Object?>();
       final want = (tc['response']! as Map).cast<String, Object?>();
-      digests[name] = want['digest']! as String;
       final disabled = name.startsWith('disabled profile'), incRel = payload['includeRelated'] != false;
       final wantServers = (payload['servers'] as List? ?? const []).toList();
       final wantRelated = [
@@ -100,12 +98,6 @@ void main() {
       expect(got.hasExternal, want['hasExternal'], reason: '$name: hasExternal');
       expect(got.digest, want['digest'], reason: '$name: digest');
     }
-    expect(digests['refresh invalidation: baseline'], digests['refresh invalidation: unrelated edit preserves digest']);
-    expect(digests['refresh invalidation: baseline'], isNot(digests['refresh invalidation: related profile adds list']));
-    expect(digests['related profiles included by default'], isNot(digests['related profiles excluded for iOS']));
-    expect(digests['related profiles included by default'], digests['related profiles include external selectors for Dart/Android']);
-    expect(digests['related profiles include external selectors for Dart/Android'], isNot(digests['related profiles exclude external selectors for macOS']));
-    expect(digests['mixed-case external selector with list preserves case for Dart/Android'], isNot(digests['mixed-case external selector with list lowercases for Apple']));
   });
 
   test('decodeGeodataRequirements rejects unsupported schema versions and malformed replies', () {

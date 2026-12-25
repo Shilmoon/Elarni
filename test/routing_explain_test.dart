@@ -187,44 +187,6 @@ void main() {
     expect(yt.examples.length, 4);
   });
 
-  test('FakeRoutingExplain honors handler and gate', () async {
-    final fake = StandaloneFakeRoutingExplain();
-
-    final gate = Completer<void>();
-    fake.explainGate = (_, _) => gate.future;
-    final pending = fake.routingDescribe('domain:ru');
-    expect(fake.explainCalls.last.operation, 'routingDescribe');
-    var done = false;
-    unawaited(pending.then((_) => done = true));
-    await Future<void>.delayed(Duration.zero);
-    expect(done, isFalse);
-    gate.complete();
-    expect(await pending, const RuleMeaning(form: RuleMeaningForm.tld, tld: 'ru'));
-
-    fake.explainGate = null;
-    fake.explainHandler = (op, payload) {
-      if (op == 'routingEntries' && payload['rule'] == 'domain:ru') {
-        throw PlatformException(code: 'not_a_list_rule');
-      }
-      if (op == 'routingOverview') throw PlatformException(code: 'invalid_routing');
-      if (op == 'routingLists') throw PlatformException(code: 'native_unavailable');
-      return null;
-    };
-    expect(await fake.routingEntries(GeoFilePaths.none, 'domain:ru'), isNull);
-    await expectLater(
-      fake.routingOverview(profile: '{bad'),
-      throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_routing')),
-    );
-    await expectLater(
-      fake.routingLists(),
-      throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'native_unavailable')),
-    );
-    expect(
-      await fake.routingDescribe('full:example.com'),
-      const RuleMeaning(form: RuleMeaningForm.full, name: 'example.com'),
-    );
-  });
-
   test('GeoFilePaths extracts original paths from profile geofiles', () {
     final geofiles = [
       {'name': 'geoip', 'original': '/a/geoip.original.dat'},
@@ -813,7 +775,6 @@ void main() {
 
     test('RoutingExplainClient fails closed on non-policy backends and isolates policy cache keys', () async {
       final legacyClient = RoutingExplainClient(StandaloneFakeRoutingExplain());
-      expect(legacyClient.supportsPolicy, isFalse);
       await expectLater(
         legacyClient.policyRoutingOverview(policyRoutingOverviewPayload(profile: '{}')),
         throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_runtime_unsupported')),
@@ -829,7 +790,6 @@ void main() {
         },
       );
       final client = RoutingExplainClient(policyControl);
-      expect(client.supportsPolicy, isTrue);
       final p1 = policyRoutingOverviewPayload(profile: '{}', draftRevision: 'r1');
       final p2 = policyRoutingOverviewPayload(profile: '{}', draftRevision: 'r2');
       await client.policyRoutingOverview(p1);

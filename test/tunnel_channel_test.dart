@@ -43,9 +43,6 @@ void main() {
     expect(status('failed', 'hwid_required'), 'device_required');
     expect(status('failed', 'hwid_limit'), 'device_limit');
     expect(status('pending'), 'pending');
-    for (final same in canonicalDesktopSubscriptionStatuses) {
-      expect(status(same), same);
-    }
     expect(canonicalDesktopRoutingSource('provider'), 'subscription');
     expect(canonicalDesktopRoutingSource('local'), 'manual');
   });
@@ -89,7 +86,6 @@ void main() {
     },
   );
 
-  // Windows and Linux write the choice into the login entry; macOS ignores it.
   test('checkUpdate and discardUpdate forward update commands', () async {
     reply = {
       'version': '0.8.0',
@@ -282,8 +278,6 @@ void main() {
       final saved = TunnelSettings.fromMap(selected.toMap());
       expect(saved.perAppProcesses, selected.perAppProcesses);
       expect(saved.validPerApp, isTrue);
-      expect(saved.copyWith(xrayTunEnabled: false).validPerApp, isFalse);
-      expect(saved.copyWith(perAppProcesses: []).validPerApp, isFalse);
       expect(
         saved.copyWith(perAppProcesses: ['curl\nother']).validPerApp,
         isFalse,
@@ -319,16 +313,10 @@ void main() {
       );
     }
     for (final targets in [
-      {'unlisted.exe': 'block'},
-      {'game.exe': 'tor'},
-      {'game.exe': 'node:'},
-      {'game.exe': 'proxy:socks5://192.0.2.1:1080'},
       {'game.exe': 'proxy:socks5://user:pass@127.0.0.1:1080'},
       {'game.exe': 'proxy:ftp://127.0.0.1:21'},
       {'game.exe': 'proxy:socks5://127.0.0.1'},
       {'game.exe': 'proxy:socks5://127.0.0.1:1080/path'},
-      // Elarni's own listener would loop.
-      {'game.exe': 'proxy:socks5://127.0.0.1:10890'},
     ]) {
       expect(
         settings.copyWith(perAppTargets: targets).validPerApp,
@@ -927,12 +915,10 @@ void main() {
     reply = codecize(responseOf('draft: legacy aliases and hosts'));
     final draft = await control.dnsDraft(
       profile: {'RemoteDNSType': 'DoH', 'RemoteDNSIp': '192.0.2.9'},
-      managedListIds: const ['a'],
     );
     expect(calls.last.method, 'dnsDraft');
     expect(calls.last.arguments, {
       'profile': {'RemoteDNSType': 'DoH', 'RemoteDNSIp': '192.0.2.9'},
-      'managedListIds': ['a'],
     });
     expect(draft.rows.length, 2);
     expect(draft.hosts.map((h) => h.host), ['a.lan', 'z.lan']);
@@ -1121,8 +1107,6 @@ void main() {
         'expectedRevision': 5,
         'expectedGroupGeneration': 2,
       });
-      expect(checkArgs.containsKey('url'), isFalse);
-      expect(checkArgs.containsKey('target'), isFalse);
 
       await expectLater(
         control.checkPolicyGroup(

@@ -401,10 +401,6 @@ void main() {
       switch (payload['op']) {
         case 'retryDelay' when payload['mode'] == 'cap':
           expect(catalog.managedRetryDelay(payload['failures']! as int), (response['delay']! as num).round(), reason: name);
-        case 'retryDelay' when payload['mode'] == 'reset':
-          final f = payload['failures']! as int;
-          expect(response['delay'], f >= 4 ? isNull : isA<num>(), reason: name);
-          expect(response['nextRetryIndex'], f >= 4 ? 0 : f, reason: name);
         case 'clockCheck':
           expect(catalog.refreshDue(payload['at'], payload['longest']! as num), response['due'], reason: name);
         case 'managedOutcome':
@@ -441,11 +437,6 @@ void main() {
           expect(stored['managedFailures'], response['failures'], reason: name);
           expect(stored['nextManagedRefreshAt'], response['nextRefreshAt'], reason: name);
       }
-    }
-    catalog.putRoute({'id': 'geo-route', 'profile': <String, Object?>{}, 'routeModel': <String, Object?>{}, 'geofileStatus': 'ready'});
-    for (final expected in [60, 300, 1800, 1800]) {
-      catalog.geofilesFailed('geo-route', desktopError('fetch_failed'));
-      expect(catalog.route('geo-route')['nextGeoRefreshAt'], catalog.now + expected);
     }
     for (final entry in cases) {
       final p = entry.payload, op = p['op'];

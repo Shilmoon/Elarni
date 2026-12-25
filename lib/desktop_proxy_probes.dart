@@ -445,21 +445,14 @@ extension _ProxyProbes on DesktopProxy {
     'policy_invalid',
   };
 
-  static bool _isProbeSchedulerNonFailure(String code) =>
-      _probeSchedulerNonFailureCodes.contains(code);
-
   static String? _probeSchedulerNonFailureCode(PlatformException error) {
-    if (_isProbeSchedulerNonFailure(error.code)) return error.code;
+    if (_probeSchedulerNonFailureCodes.contains(error.code)) return error.code;
     final details = error.details;
     if (details is Map) {
-      final detailCode = details['code'];
-      if (detailCode is String && _isProbeSchedulerNonFailure(detailCode)) {
-        return detailCode;
-      }
       final diag = details['diagnostics'];
       if (diag is Map) {
         final diagCode = diag['code'];
-        if (diagCode is String && _isProbeSchedulerNonFailure(diagCode)) {
+        if (diagCode is String && _probeSchedulerNonFailureCodes.contains(diagCode)) {
           return diagCode;
         }
       }

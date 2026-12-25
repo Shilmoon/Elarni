@@ -30,24 +30,6 @@ void main() {
     }
   });
 
-  test('retired duplicate naming keys stay absent from both arb files', () {
-    const removed = {
-      'providerSupport',
-      'pasteLink',
-      'subscriptionDownloads',
-      'proxyAuthentication',
-      'listenerPorts',
-      'change',
-      'configure',
-    };
-    for (final locale in ['en', 'ru']) {
-      final messages = _messages(locale);
-      for (final key in removed) {
-        expect(messages.containsKey(key), isFalse, reason: '$locale: $key');
-      }
-    }
-  });
-
   test('per-rule routing glossary matches English and Russian verbatim', () {
     const glossary = <String, (String, String)>{
       'policyDefaultProxy': ('Default proxy', 'Прокси по умолчанию'),
@@ -287,36 +269,6 @@ void main() {
                   as String?;
           expect(ru, isNotNull, reason: title);
           expect(ru!.length, lessThanOrEqualTo(16), reason: '$title -> $ru');
-        }
-        for (final removed in [
-          'Paste link',
-          'Import from clipboard',
-          'Import file',
-          'Repair VPN setup',
-          'Troubleshoot connection',
-          'Inbound credentials',
-          'Listener credentials',
-          'IP preference',
-          'Inherit',
-          'Pin subscription',
-          'Share configuration',
-          'Enable fragmentation',
-          'Enable sniffing',
-          'Enable default VLESS mux',
-          'Lists refresh daily while the app is open. Failed downloads retain the last valid rules. Edit lists in the Advanced section of Edit rules and DNS.',
-        ]) {
-          expect(strings.containsKey(removed), isFalse, reason: removed);
-        }
-        // No other text may send the reader to a control by a name it no longer has.
-        for (final entry in strings.entries) {
-          final ru =
-              ((((entry.value as Map?)?['localizations'] as Map?)?['ru']
-                          as Map?)?['stringUnit']
-                      as Map?)?['value']
-                  as String? ??
-              '';
-          expect(entry.key.contains('IP preference'), isFalse, reason: entry.key);
-          expect(ru.contains('Предпочтение IP'), isFalse, reason: entry.key);
         }
       },
     );

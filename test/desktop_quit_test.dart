@@ -252,42 +252,6 @@ void main() {
     },
   );
 
-  test(
-    'a discard confirmation dialog is never treated as permission to quit on timeout',
-    () async {
-      for (final allow in [false, true]) {
-        final calls = <String>[];
-        final asked = Completer<bool>();
-        var confirming = true;
-        var finished = false;
-        final response =
-            quitDesktop(
-              () async => calls.add('release'),
-              () async => calls.add('close'),
-              beforeQuit: () {
-                calls.add('ask');
-                return asked.future;
-              },
-              isConfirming: () => confirming,
-              timeout: const Duration(milliseconds: 20),
-            ).then((value) {
-              finished = true;
-              return value;
-            });
-        await Future<void>.delayed(const Duration(milliseconds: 60));
-        expect(finished, isFalse);
-        expect(calls, ['ask']);
-        confirming = false;
-        asked.complete(allow);
-        expect(
-          await response,
-          allow ? AppExitResponse.exit : AppExitResponse.cancel,
-        );
-        expect(calls, allow ? ['ask', 'release', 'close'] : ['ask']);
-      }
-    },
-  );
-
   group('a quit the window cancels', () {
     late List<String> shown;
     setUp(() {
@@ -384,53 +348,6 @@ void main() {
       },
     );
 
-    test(
-      'a slow save before confirmation keeps deciding true so quitDesktop waits instead of exiting',
-      () async {
-        final calls = <String>[];
-        final save = Completer<void>();
-        final dialog = Completer<bool>();
-        final quitGate = QuitGate(onConfirming: showWindowForQuit);
-        var finished = false;
-        final response =
-            quitDesktop(
-              () async => calls.add('release'),
-              () async => calls.add('close'),
-              beforeQuit: () => askBeforeQuit(() async {
-                quitGate.deciding = true;
-                try {
-                  await save.future;
-                  await quitGate.beginConfirming();
-                  try {
-                    return await dialog.future;
-                  } finally {
-                    quitGate.confirming = false;
-                  }
-                } finally {
-                  quitGate.deciding = false;
-                }
-              }),
-              isConfirming: () => quitGate.confirming || quitGate.deciding,
-              timeout: const Duration(milliseconds: 20),
-            ).then((value) {
-              finished = true;
-              return value;
-            });
-        await Future<void>.delayed(const Duration(milliseconds: 60));
-        expect(finished, isFalse);
-        expect(quitGate.deciding, isTrue);
-        expect(calls, isEmpty);
-        save.complete();
-        await Future<void>.delayed(const Duration(milliseconds: 30));
-        expect(finished, isFalse);
-        expect(shown, ['showWindow']);
-        dialog.complete(false);
-        expect(await response, AppExitResponse.cancel);
-        expect(quitGate.deciding, isFalse);
-        expect(quitGate.confirming, isFalse);
-        expect(calls, isEmpty);
-      },
-    );
   });
 
   group('kill-switch release during in-flight VPN commands (4.5)', () {

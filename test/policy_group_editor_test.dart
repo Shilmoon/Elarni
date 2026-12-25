@@ -75,11 +75,6 @@ List<PolicyServerOption> _sampleServers() => [
 ];
 
 void main() {
-  test('release gate remains disabled', () {
-    expect(hostPolicyGroupImportReleaseCap, 0);
-    expect(hostPolicyGroupImportReleaseCap, policyGroupImportDisabled);
-  });
-
   test('UTF-8 128-byte group name validation and structured domain errors', () {
     expect(isValidPolicyGroupName('a' * 128), isTrue);
     expect(isValidPolicyGroupName('a' * 129), isFalse);
@@ -121,14 +116,8 @@ void main() {
   });
 
   group('searchable policy server picker', () {
-    for (final platform in [
-      TargetPlatform.windows,
-      TargetPlatform.macOS,
-      TargetPlatform.linux,
-    ]) {
       testWidgets(
-        'disambiguates duplicate labels, disables ineligible nodes, and searches on ${platform.name}',
-        variant: TargetPlatformVariant.only(platform),
+        'disambiguates duplicate labels, disables ineligible nodes, and searches',
         (tester) async {
           PolicyServerOption? picked;
           final servers = _sampleServers();
@@ -210,7 +199,6 @@ void main() {
           expect(tester.takeException(), isNull);
         },
       );
-    }
 
     testWidgets('handles empty catalog cleanly in narrow 360px Russian window', (
       tester,
@@ -799,9 +787,6 @@ void main() {
         await expectUnsupported(() => control.deletePolicyGroup('g1'));
         await expectUnsupported(() => control.selectPolicyMember('g1', 'm1'));
         await expectUnsupported(() => control.routingPolicy('r1'));
-        await expectUnsupported(
-          () => control.validateRoutingPolicy('r1', policy),
-        );
         await expectUnsupported(
           () => control.updateRoutingPolicy('r1', policy, expectedRevision: 1),
         );

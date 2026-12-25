@@ -117,7 +117,6 @@ Future<PolicyServerOption?> pickPolicyServer(
   ServerRef? selected,
   Set<ServerRef> excluded = const {},
   String? title,
-  bool showHidden = true,
 }) => showDialog<PolicyServerOption>(
   context: context,
   builder: (context) => _PolicyServerPickerDialog(
@@ -125,7 +124,6 @@ Future<PolicyServerOption?> pickPolicyServer(
     servers: servers,
     selected: selected,
     excluded: excluded,
-    showHidden: showHidden,
   ),
 );
 
@@ -135,14 +133,12 @@ class _PolicyServerPickerDialog extends StatefulWidget {
     required this.servers,
     required this.selected,
     required this.excluded,
-    required this.showHidden,
   });
 
   final String title;
   final List<PolicyServerOption> servers;
   final ServerRef? selected;
   final Set<ServerRef> excluded;
-  final bool showHidden;
 
   @override
   State<_PolicyServerPickerDialog> createState() =>
@@ -163,14 +159,10 @@ class _PolicyServerPickerDialogState extends State<_PolicyServerPickerDialog> {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final selectedColors = elarniSelectedColors(context);
-    final visible = [
-      for (final server in widget.servers)
-        if (widget.showHidden || !server.hidden) server,
-    ];
-    final labels = policyServerLabels(visible);
+    final labels = policyServerLabels(widget.servers);
     final query = _search.text.trim().toLowerCase();
     final filtered = [
-      for (final server in visible)
+      for (final server in widget.servers)
         if (query.isEmpty ||
             server.name.toLowerCase().contains(query) ||
             (labels[server.ref] ?? '').toLowerCase().contains(query) ||
@@ -188,7 +180,7 @@ class _PolicyServerPickerDialogState extends State<_PolicyServerPickerDialog> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (visible.isNotEmpty) ...[
+            if (widget.servers.isNotEmpty) ...[
               TextField(
                 key: const Key('policy-server-picker-search'),
                 controller: _search,
@@ -202,7 +194,7 @@ class _PolicyServerPickerDialogState extends State<_PolicyServerPickerDialog> {
               const SizedBox(height: 10),
             ],
             Expanded(
-              child: visible.isEmpty
+              child: widget.servers.isEmpty
                   ? Padding(
                       padding: const EdgeInsets.only(top: 8),
                       child: Text(
@@ -1299,8 +1291,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   _AppGroup _group = _AppGroup.apps;
   // Saved from this editor, with no edit since: the heading says so.
   bool _justSaved = false;
-  bool get toolsExpanded => draft.toolsExpanded;
-  set toolsExpanded(bool value) => draft.toolsExpanded = value;
 
   String get platform => widget.linux
       ? 'linux'
@@ -1349,17 +1339,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   @override
   void didUpdateWidget(covariant PerAppRoutingEditor oldWidget) {
     super.didUpdateWidget(oldWidget);
-    // A page that owns the draft rebases it, which notes changed targets;
-    // the editor's own draft learns them here.
-    if (widget.draft == null) {
-      draft._noteTargets(oldWidget.settings, widget.settings);
-    }
-    if (widget.draft == null &&
-        (oldWidget.settings.perAppMode != widget.settings.perAppMode ||
-            oldWidget.settings.perAppProcesses.join('\n') !=
-                widget.settings.perAppProcesses.join('\n'))) {
-      draft.reset(widget.settings);
-    }
     // The page is built now; an open Details follows after this frame.
     if (oldWidget.enabled != widget.enabled) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1480,9 +1459,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       : _AppGroup.apps;
 
   /// What kind of app a rule names, when its path does not.
-  String? _kind(String rule) => _innerKind(rulePath(rule));
-
-  String? _innerKind(String process) => process.startsWith('flatpak:')
+  String? _kind(String process) => process.startsWith('flatpak:')
       ? 'Flatpak'
       : process.startsWith('appimage:')
       ? 'AppImage'
@@ -2263,7 +2240,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       return l10n.perAppConnectionLocalProxy(_proxyAddress(target));
     }
     if (!target.startsWith('node:')) return null;
-    final name = _serverName(target.substring(5));
+    final name = _serverLabels[target.substring(5)];
     return name == null ? null : l10n.perAppConnectionServer(name);
   }
 
@@ -2523,16 +2500,13 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       _proxyAddress(value),
     ),
     final value when value.startsWith('node:') =>
-      _serverName(value.substring(5)) ?? l10n.targetMissingServer,
+      _serverLabels[value.substring(5)] ?? l10n.targetMissingServer,
     _ => target,
   };
 
   // A proxy target's host and port.
   static String _proxyAddress(String target) =>
       Uri.tryParse(target.substring(6))?.authority ?? target.substring(6);
-
-  // A server's label; null for a server not offered.
-  String? _serverName(String id) => _serverLabels[id];
 
   // The labels of the offered servers by ID, made once for each list of
   // them: the target menus and the connections list ask on every build.
@@ -2836,10 +2810,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     onDiscard: _discard,
     onSave: _save,
   );
-
-  /// A short warning-toned or muted label after an app's name.
-  Widget _tag(String text, {bool warning = true}) =>
-      PerAppTag(text, warning: warning);
 
   /// An app's name with [tag] after it; a tag that does not fit goes under it.
   Widget _tagged(Widget name, Widget? tag) => tag == null
@@ -3232,7 +3202,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     Widget appRow(String process, _RoutingApp app, {required bool narrow}) {
       final was = kept[process];
       // An app the draft adds, or whose rule Details changed, is not saved.
-      final tag = was == process ? null : _tag(l10n.perAppNotSavedTag);
+      final tag = was == process ? null : PerAppTag(l10n.perAppNotSavedTag);
       final targetUnsaved =
           was != null && targets[process] != saved.perAppTargets[was];
       final details = TextButton(
@@ -3643,7 +3613,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                   itemCount: visible.length,
                   itemBuilder: (context, index) {
                     final app = visible[index];
-                    final kind = _kind(app.process);
+                    final kind = _kind(rulePath(app.process));
                     final checked = selected.contains(row(app.process));
                     final unsaved =
                         checked && addedRows.contains(row(app.process));
@@ -3652,11 +3622,11 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                       title: _tagged(
                         Text(app.name),
                         unsaved
-                            ? _tag(l10n.perAppNotSavedTag)
+                            ? PerAppTag(l10n.perAppNotSavedTag)
                             : checked
-                            ? _tag(l10n.perAppInList, warning: false)
+                            ? PerAppTag(l10n.perAppInList, warning: false)
                             : removedRows.contains(row(app.process))
-                            ? _tag(l10n.perAppWillBeRemoved)
+                            ? PerAppTag(l10n.perAppWillBeRemoved)
                             : null,
                       ),
                       subtitle: kind == null ? null : Text(kind),
@@ -3685,8 +3655,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           title: Text(l10n.profileAndExecutableTools),
           tilePadding: EdgeInsets.zero,
           childrenPadding: EdgeInsets.zero,
-          initiallyExpanded: toolsExpanded,
-          onExpansionChanged: (value) => toolsExpanded = value,
+          initiallyExpanded: draft.toolsExpanded,
+          onExpansionChanged: (value) => draft.toolsExpanded = value,
           children: [
             Align(
               alignment: Alignment.centerLeft,

@@ -9,17 +9,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'support/live_domain.dart';
 
-Object? _sortKeys(Object? value) => switch (value) {
-  final Map map => {
-    for (final key in map.keys.map((k) => '$k').toList()..sort())
-      key: _sortKeys(map[key]),
-  },
-  final List list => [for (final item in list) _sortKeys(item)],
-  _ => value,
-};
-
-String _canonical(Object? value) => jsonEncode(_sortKeys(value));
-
 Matcher _throwsCode(String code) =>
     throwsA(isA<PlatformException>().having((e) => e.code, 'code', code));
 
@@ -101,7 +90,7 @@ void main() {
     expect(desktopCases, isNotEmpty);
     final replies = {
       for (final item in desktopCases)
-        _canonical(item['payload']): catalogMap(item['response']),
+        canonicalJsonEncode(item['payload']): catalogMap(item['response']),
     };
 
     const sourceId = 'sub-1';
@@ -167,7 +156,7 @@ void main() {
           return liveDomain(operation, payload);
         }
         if (operation != 'subscriptionFetchOptions') return {};
-        final key = _canonical(payload);
+        final key = canonicalJsonEncode(payload);
         final reply = replies[key];
         if (reply == null) throw StateError('Unexpected payload: $key');
         return copyCatalog(reply);

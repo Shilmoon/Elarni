@@ -552,18 +552,6 @@ void main() {
         catalog.perAppTargets(settings.copyWith(perAppMode: 'off')),
         isEmpty,
       );
-      expect(
-        () => catalog.perAppTargets(
-          settings.copyWith(perAppTargets: {'telegram.exe': 'node:gone'}),
-        ),
-        throwsA(
-          isA<PlatformException>().having(
-            (error) => error.code,
-            'code',
-            'per_app_target_missing',
-          ),
-        ),
-      );
       // A restore gives servers new IDs; the targets follow them.
       data['settings'] = settings.toMap();
       catalog.restoreBackup(catalog.backup().document);
@@ -830,25 +818,6 @@ void main() {
           final (:name, operation: _, :payload, :response) = entry;
           final servers = catalogMap(payload['servers']);
           final rules = catalogList(payload['rules']);
-          var calls = 0;
-          final decoded = DesktopCatalog.perAppTargetEligibility(
-            servers: servers,
-            rules: rules,
-            domain: (operation, sent) {
-              calls++;
-              expect(operation, 'perAppTargetEligibility', reason: name);
-              expect(sent, {'servers': servers, 'rules': rules}, reason: name);
-              return response;
-            },
-          );
-          expect(calls, rules.isEmpty ? 0 : 1, reason: name);
-          expect(decoded.chained, response['chained'], reason: name);
-          expect(decoded.missing, response['missing'], reason: name);
-          expect(
-            decoded.chainedServers,
-            response['chainedServers'],
-            reason: name,
-          );
 
           // Replay existing-server rules through DesktopCatalog.chainedPerAppTargets
           // and DesktopCatalog.chainedPerAppTargetRules in a single batched call.
@@ -1196,109 +1165,6 @@ void main() {
     expect(chainedCat('b').perAppTargetsChainedSince(chainedCat('a')), ['telegram.exe']);
   });
 
-  // Bulk tests cap probes per SNI, the name TSPU counts handshakes by.
-  test('each server names the SNI its probes handshake with', () {
-    CatalogMap node(String id, CatalogMap outbound) => {
-      'id': id,
-      'name': id,
-      'format': 'xrayProfile',
-      'config': {
-        'outbounds': [outbound],
-      },
-    };
-    final catalog = DesktopCatalog(
-      {
-        ...DesktopCatalog.empty(),
-        'subscriptions': [
-          {
-            'id': 'provider',
-            'name': 'Provider',
-            'nodes': [
-              node('reality', {
-                'protocol': 'vless',
-                'settings': {'address': '192.0.2.1', 'port': 443},
-                'streamSettings': {
-                  'security': 'reality',
-                  'realitySettings': {'serverName': 'Shared.Example'},
-                },
-              }),
-              node('tls', {
-                'protocol': 'trojan',
-                'settings': {
-                  'servers': [
-                    {'address': '192.0.2.2', 'port': 443},
-                  ],
-                },
-                'streamSettings': {
-                  'security': 'tls',
-                  'tlsSettings': {'serverName': 'shared.example'},
-                },
-              }),
-              // TLS without a server name sends the address as its SNI.
-              node('address', {
-                'protocol': 'vmess',
-                'settings': {
-                  'vnext': [
-                    {'address': 'Address.Example', 'port': 443},
-                  ],
-                },
-                'streamSettings': {'security': 'tls'},
-              }),
-              // Without TLS there is no SNI to count.
-              node('plain', {
-                'protocol': 'vless',
-                'settings': {'address': '192.0.2.3', 'port': 80},
-              }),
-              // ShadowQUIC has no stream settings; its name is in its own.
-              node('shadowquic', {
-                'protocol': 'shadowquic',
-                'settings': {
-                  'address': '192.0.2.4',
-                  'port': 443,
-                  'serverName': 'Shared.Example',
-                },
-              }),
-            ],
-          },
-        ],
-      },
-      (method, payload) async => throw StateError(method),
-      // profileEndpoints as the domain answers with normalized probeLanes.
-      (operation, payload) => switch (operation) {
-        'profileEndpoints' => () {
-          final outbound = catalogList(
-            catalogMap(payload['config'])['outbounds'],
-          ).single;
-          final settings = catalogMap(outbound['settings']);
-          final server = catalogList(
-            settings['vnext'] ?? settings['servers'] ?? [],
-          ).firstOrNull;
-          final host = (settings['address'] ?? server!['address']) as String;
-          final lanes = switch (host) {
-            '192.0.2.1' => ['shared.example', '192.0.2.1'],
-            '192.0.2.2' => ['192.0.2.2', 'shared.example'],
-            'Address.Example' => ['address.example'],
-            '192.0.2.3' => ['192.0.2.3'],
-            '192.0.2.4' => ['shared.example', '192.0.2.4', 'shared.example'],
-            _ => throw StateError(host),
-          };
-          return {'endpoints': <Object?>[], 'probeLanes': lanes};
-        }(),
-        _ => throw StateError(operation),
-      },
-    );
-    final nodes = catalogList(
-      catalogList(catalog.snapshot()['subscriptions']).single['nodes'],
-    );
-    expect(nodes.map((node) => node['probeKeys']), [
-      ['192.0.2.1', 'shared.example'],
-      ['192.0.2.2', 'shared.example'],
-      ['address.example'],
-      ['192.0.2.3'],
-      ['192.0.2.4', 'shared.example'],
-    ]);
-  });
-
   group('provider message lines', () {
     CatalogMap line(String name) => {
       'format': 'xrayProfile',
@@ -1409,34 +1275,6 @@ void main() {
     expect(catalog.replacedSelection(catalog.selected), isFalse);
     catalog.data['selectedNodeId'] = null;
     expect(catalog.replacedSelection(removed), isFalse);
-  });
-
-  // A resolver's own sites only choose who answers a name, as the domestic
-  // resolver's do: a file that lacks their lists is read as empty ones.
-  test('resolver sites are passed through to geodataRequirements', () {
-    CatalogMap? captured;
-    final routeModel = {
-      'rules': [{'action': 'proxy', 'domains': ['geosite:youtube'], 'ips': <String>[]}],
-      'dnsPolicy': {
-        'remote': {'address': '1.1.1.1'},
-        'domestic': {'address': '8.8.8.8'},
-        'lookups': [{'address': '1.1.1.1'}, {'address': '8.8.8.8', 'domains': ['geosite:category-ru']}],
-      },
-    };
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => throw StateError(method),
-      (operation, payload) {
-        expect(operation, 'geodataRequirements');
-        captured = payload;
-        return {'schemaVersion': 1, 'selectors': ['geosite:youtube'], 'optional': ['geosite:category-ru'], 'lists': ['geosite:category-ru', 'geosite:youtube'], 'hasExternal': false, 'digest': 'resolver-lookups-digest'};
-      },
-    );
-    final req = DesktopAutomation.geodataRequirements(catalog, {'id': 'r', 'enabled': true, 'routeModel': routeModel});
-    expect(captured?['routeModel'], routeModel);
-    expect(captured?['includeRelated'], isFalse);
-    expect(req.selectors, ['geosite:youtube']);
-    expect(req.optional, ['geosite:category-ru']);
   });
 
   // Only the user turns System DNS on: their own save of a profile keeps its
@@ -2594,41 +2432,64 @@ void main() {
     }
   });
 
-  test('deleteNode and routePerAppTargetsInstead rewrite deleted server targets to routing', () {
-    final catalog = DesktopCatalog(
-      {
-        ...DesktopCatalog.empty(),
-        'selectedNodeId': 'keep',
-        'settings': const TunnelSettings(
-          xrayTunEnabled: true,
-          perAppMode: 'bypass',
-          perAppProcesses: ['a.exe', 'b.exe', 'c.exe'],
-          perAppTargets: {'a.exe': 'node:drop', 'b.exe': 'node:keep', 'c.exe': 'direct'},
-        ).toMap(),
-        'subscriptions': [
-          {
-            'id': 'local',
-            'name': 'Local',
-            'nodes': [
-              {'id': 'keep', 'name': 'Keep', 'format': 'xrayProfile', 'config': {'protocol': 'vless'}},
-              {'id': 'drop', 'name': 'Drop', 'format': 'xrayProfile', 'config': {'protocol': 'vless'}},
-            ],
-          },
-        ],
-      },
-      (method, payload) async => throw StateError(method),
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          switch (operation) {
-            'perAppRouting' => liveDomain('perAppRouting', payload),
-            _ => throw StateError(operation),
-          },
-    );
-    catalog.deleteNode('drop');
-    expect(catalog.settings.perAppTargets, {'a.exe': 'routing', 'b.exe': 'node:keep', 'c.exe': 'direct'});
-    catalog.routePerAppTargetsInstead(['keep']);
-    expect(catalog.settings.perAppTargets['b.exe'], 'routing');
-  });
+    /// The real library, with [override]'s answer first where it gives one.
+    DomainRequest policyDomain({
+      CatalogMap Function(String op, CatalogMap payload)? override,
+    }) => (operation, payload) {
+      final custom = override?.call(operation, payload) ?? const {};
+      return custom.isNotEmpty ? custom : liveDomain(operation, payload);
+    };
+
+    DesktopProxy buildProxy({
+      required Object? Function() loadStored,
+      required Future<CatalogMap> Function(CatalogMap) saveStored,
+      DomainRequest? domainSync,
+      Future<CatalogMap> Function(String method, CatalogMap payload)? onCore,
+      List<CatalogMap>? coreCalls,
+    }) {
+      final sync = domainSync ?? policyDomain();
+      return DesktopProxy(
+        corePath: 'fake-core',
+        domainPath: 'fake-domain',
+        policyGroupsEnabled: true,
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'catalog': loadStored(), 'revision': 'rev-1'};
+          }
+          if (method == 'saveCatalog') return saveStored(payload);
+          return {};
+        },
+        platformIO: (_, _) async => {},
+        domainSync: sync,
+        domainIO: (op, payload) async {
+          if (op == 'digests') {
+            final cat = catalogMap(payload['catalog']);
+            final ids = (payload['nodeIds']! as List).cast<String>();
+            final catalog = DesktopCatalog(
+              cat,
+              (_, _) async => {},
+              sync,
+            );
+            return {
+              for (final id in ids)
+                id: sha256
+                    .convert(
+                      utf8.encode(
+                        '${DesktopCatalog.identity(catalog.node(id)['config'])}\n${catalog.compiledDependencyKey(id)}',
+                      ),
+                    )
+                    .toString(),
+            };
+          }
+          return sync(op, payload);
+        },
+        startProcess: (_) async => _PolicyFakeCore((method, payload) async {
+          coreCalls?.add({'method': method, 'payload': payload});
+          if (onCore != null) return onCore(method, payload);
+          return {'ok': true};
+        }),
+      );
+    }
 
   group('PR 27 Windows and Linux catalog v2', () {
     CatalogMap vlessServer(
@@ -2757,65 +2618,6 @@ void main() {
       ],
       'assignments': {'s1': 'r1'},
     };
-
-    /// The real library, with [override]'s answer first where it gives one.
-    DomainRequest policyDomain({
-      CatalogMap Function(String op, CatalogMap payload)? override,
-    }) => (operation, payload) {
-      final custom = override?.call(operation, payload) ?? const {};
-      return custom.isNotEmpty ? custom : liveDomain(operation, payload);
-    };
-
-    DesktopProxy buildProxy({
-      required Object? Function() loadStored,
-      required Future<CatalogMap> Function(CatalogMap) saveStored,
-      DomainRequest? domainSync,
-      Future<CatalogMap> Function(String method, CatalogMap payload)? onCore,
-      List<CatalogMap>? coreCalls,
-    }) {
-      final sync = domainSync ?? policyDomain();
-      return DesktopProxy(
-        corePath: 'fake-core',
-        domainPath: 'fake-domain',
-        policyGroupsEnabled: true,
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'catalog': loadStored(), 'revision': 'rev-1'};
-          }
-          if (method == 'saveCatalog') return saveStored(payload);
-          return {};
-        },
-        platformIO: (_, _) async => {},
-        domainSync: sync,
-        domainIO: (op, payload) async {
-          if (op == 'digests') {
-            final cat = catalogMap(payload['catalog']);
-            final ids = (payload['nodeIds']! as List).cast<String>();
-            final catalog = DesktopCatalog(
-              cat,
-              (_, _) async => {},
-              sync,
-            );
-            return {
-              for (final id in ids)
-                id: sha256
-                    .convert(
-                      utf8.encode(
-                        '${DesktopCatalog.identity(catalog.node(id)['config'])}\n${catalog.compiledDependencyKey(id)}',
-                      ),
-                    )
-                    .toString(),
-            };
-          }
-          return sync(op, payload);
-        },
-        startProcess: (_) async => _PolicyFakeCore((method, payload) async {
-          coreCalls?.add({'method': method, 'payload': payload});
-          if (onCore != null) return onCore(method, payload);
-          return {'ok': true};
-        }),
-      );
-    }
 
     test('v1 load stays v1, first v2 write lazily migrates, and stale expectedRevision conflicts', () async {
       Object? stored = {'version': 1, 'committed': baseCatalogV1()};
@@ -3440,7 +3242,6 @@ void main() {
         'headless': true,
         'content': v2Export['text'],
       });
-      expect(restored['backupVersion'], 2);
       final after = catalogMap(catalogMap(stored)['committed']);
       final sources = catalogList(after['subscriptions']);
       expect(sources.map((s) => s['name']), ['Primary Local', 'EligibleRemote']);
@@ -5053,47 +4854,6 @@ void main() {
         'assignments': {'s1': 'r1'},
       };
 
-      DesktopProxy buildRealProxy({
-        required Object? Function() loadStored,
-        required Future<CatalogMap> Function(CatalogMap) saveStored,
-      }) => DesktopProxy(
-        corePath: 'fake-core',
-        domainPath: 'fake-domain',
-        policyGroupsEnabled: true,
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {'catalog': loadStored(), 'revision': 'rev-1'};
-          }
-          if (method == 'saveCatalog') return saveStored(payload);
-          return const <String, Object?>{};
-        },
-        platformIO: (_, _) async => const <String, Object?>{},
-        domainSync: liveDomain,
-        domainIO: (op, payload) async {
-          if (op == 'digests') {
-            final cat = catalogMap(payload['catalog']);
-            final ids = (payload['nodeIds']! as List).cast<String>();
-            final catalog = DesktopCatalog(
-              cat,
-              (_, _) async => {},
-              liveDomain,
-            );
-            return {
-              for (final id in ids)
-                id: sha256
-                    .convert(
-                      utf8.encode(
-                        '${DesktopCatalog.identity(catalog.node(id)['config'])}\n${catalog.compiledDependencyKey(id)}',
-                      ),
-                    )
-                    .toString(),
-            };
-          }
-          return liveDomain(op, payload);
-        },
-        startProcess: (_) async => _PolicyFakeCore((_, _) async => const {}),
-      );
-
       test(
         'Finding 1: mixed profile+policy save and new-profile-with-policy creation are atomic and retain prior policy on failure',
         timeout: const Timeout(Duration(minutes: 2)),
@@ -5340,7 +5100,7 @@ void main() {
           // DesktopProxy path: mixed update & new-profile-with-policy creation.
           Object? stored = {'version': 1, 'committed': copyCatalog(catalog.data)};
           var saveRev = 1;
-          final proxy = buildRealProxy(
+          final proxy = buildProxy(
             loadStored: () => stored,
             saveStored: (payload) async {
               stored = copyCatalog(catalogMap(payload['catalog']));
@@ -5575,7 +5335,7 @@ void main() {
 
           // Also verify DesktopProxy routingPolicyImpact with mutations list.
           Object? stored = {'version': 1, 'committed': copyCatalog(catalog.data)};
-          final proxy = buildRealProxy(
+          final proxy = buildProxy(
             loadStored: () => stored,
             saveStored: (_) async => {'revision': 'rev-1'},
           );

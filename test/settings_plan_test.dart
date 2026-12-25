@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_integration.dart';
@@ -9,36 +8,8 @@ import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'support/live_domain.dart';
 
-typedef _FixtureCase = ({
-  String name,
-  CatalogMap payload,
-  CatalogMap response,
-});
-
-List<_FixtureCase> _loadFixture() {
-  final decoded =
-      jsonDecode(
-            File(
-              'native/elarni-domain/tests/fixtures/settings_plan.json',
-            ).readAsStringSync(),
-          )
-          as Map<String, Object?>;
-  if (decoded['schemaVersion'] != 1) {
-    throw StateError('Unexpected fixture schemaVersion: ${decoded['schemaVersion']}');
-  }
-  return [
-    for (final item in decoded['cases']! as List<Object?>)
-      if (item! as Map<Object?, Object?> case final raw)
-        (
-          name: raw['name']! as String,
-          payload: catalogMap(raw['payload']),
-          response: catalogMap(raw['response']),
-        ),
-  ];
-}
-
 void main() {
-  final cases = _loadFixture();
+  final cases = fixtureCases('settings_plan.json');
 
   test('replays every settings_plan.json golden case through settingsPlanRequest', () {
     expect(cases.length, greaterThanOrEqualTo(50));
