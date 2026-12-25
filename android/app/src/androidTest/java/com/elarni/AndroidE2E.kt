@@ -1940,8 +1940,10 @@ class AndroidE2E {
             .addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)) }
         try {
             ui.waitUntil(5000) { ui.activity.intent.dataString == "elarni://connect" }
-            val deadline = android.os.SystemClock.elapsedRealtime() + 5000
-            while (android.os.SystemClock.elapsedRealtime() < deadline) { assertEquals("disconnected", repo.state.value.connection); Thread.sleep(100) }
+            ui.waitForIdle()
+            assertFalse(ui.activity.interaction.linkConnect)
+            ui.onNodeWithText("A link asks Elarni to connect.").assertDoesNotExist()
+            assertEquals("disconnected", repo.state.value.connection)
         } finally { ui.runOnUiThread { ui.activity.intent = launchIntent } }
     }
     @Test fun e_assignedRouteKeepsItsSkippedCodes() {

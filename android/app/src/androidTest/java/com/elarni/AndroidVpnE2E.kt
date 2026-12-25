@@ -1182,6 +1182,11 @@ class AndroidVpnE2E {
             runCatching { ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" } }
             assertEquals("Cancel dropped the queued Disconnect", "disconnected", repo.state.value.connection)
             assertFalse(Native.call("getXrayState").getBoolean("running"))
+            // A subscription update's Cancel leaves a connection that is starting alone.
+            runBlocking { repo.requestConnect() }
+            repo.cancelUpdate()
+            runCatching { ui.waitUntil(15_000) { repo.state.value.connection == "connected" } }
+            assertEquals("The update's Cancel ended the start", "connected", repo.state.value.connection)
         } }
     }
 
