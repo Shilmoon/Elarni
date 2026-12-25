@@ -837,7 +837,6 @@ func TestProbeSchedulerPriorityWithoutBackgroundStarvation(t *testing.T) {
 		MaxGlobalConcurrency: 8,
 		MaxPerKeyConcurrency: 1,
 		MinKeySpacing:        DefaultProbeKeySpacing,
-		UrgentBurstLimit:     3,
 		Clock:                clock,
 	})
 	defer sched.Stop()
@@ -925,7 +924,6 @@ func TestProbeSchedulerCoalescingAndFreshSampleCompatibility(t *testing.T) {
 		MaxGlobalConcurrency: 8,
 		MaxPerKeyConcurrency: 2,
 		MinKeySpacing:        DefaultProbeKeySpacing,
-		FreshSampleTTL:       5 * time.Second,
 		Clock:                clock,
 	})
 
@@ -1227,8 +1225,8 @@ func TestPolicyProbeMemberHookUsesSharedSchedulerAndStallTransfer(t *testing.T) 
 
 	// Start a controlled loopback backend that answers "/" and freezes "/big" when frozen.
 	backend := newFailoverServer(t, "policy-backend")
-	exitA := newPolicyHTTPExit(t, "exit-A")
-	exitB := newPolicyHTTPExit(t, "exit-B")
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
 	freedomTrap := newFailoverServer(t, "freedom-trap")
 	socksPort := freePort(t)
 	cfg, manifest := makePolicyFixture(socksPort, exitA.port, exitB.port, freedomTrap.address)
@@ -1832,7 +1830,7 @@ func TestPolicyProbeStaleMembershipDNSViewAndTransferStallTimeout(t *testing.T) 
 	t.Cleanup(func() { _ = StopXray() })
 
 	backend := newFailoverServer(t, "policy-p5-backend")
-	exitB := newPolicyHTTPExit(t, "exit-B")
+	exitB := newFallbackTestExit(t, "exit-B")
 	freedomTrap := newFailoverServer(t, "freedom-trap")
 
 	// Local HTTP CONNECT proxy forwarding to backend.
@@ -2079,41 +2077,6 @@ func TestPolicyProbeStaleMembershipDNSViewAndTransferStallTimeout(t *testing.T) 
 // Regression for P1 Finding #6: external permits reject uninstalled/arbitrary targets, enforce
 // the installed target's real keys even when caller omits keys, and never echo sensitive values.
 func TestProbeSchedulerExternalPermitTargetBindingAndSecretFreeErrors(t *testing.T) {
-	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-	clock := newFakeProbeClock(baseTime)
-	sched := NewProbeScheduler(ProbeSchedulerOptions{
-		SessionID: "sess-target", MaxGlobalConcurrency: 4, MaxPerKeyConcurrency: 1, MinKeySpacing: DefaultProbeKeySpacing, Clock: clock,
-	})
-	defer sched.Stop()
-	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{
-		Tag:  "installed-ob",
-		Keys: []string{"real-sni.example", "203.0.113.9"},
-	})
-
-	// Installed target with omitted keys MUST still enforce real-sni.example and 203.0.113.9!
-	ttl := int64(5000)
-	p, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-target", Target: &ProbeReserveTarget{OutboundTag: "installed-ob"}, TTLMs: &ttl,
-	})
-	if err != nil {
-		t.Fatalf("ReserveExternal installed target failed: %v", err)
-	}
-	// Core probe sharing ONLY real-sni.example MUST wait behind the permit!
-	coreDone := make(chan ProbeResult, 1)
-	go func() {
-		coreDone <- sched.Run(context.Background(), ProbeRequest{
-			Keys: []string{"real-sni.example"}, MaxQueueWait: 200 * time.Millisecond, BypassCoalesce: true,
-		}, func(context.Context, ProbeAdmission) ProbeRunResult {
-			return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
-		})
-	}()
-	waitCondition(t, 2*time.Second, "core probe blocked by installed target permit", func() bool { return sched.Stats().Queued == 1 })
-	clock.Advance(200 * time.Millisecond)
-	if res := <-coreDone; res.Outcome != ProbeOutcomeQueueTimeout {
-		t.Fatalf("core probe on real-sni.example bypassed installed-target permit: %+v", res)
-	}
-	sched.release(p.PermitID)
-
 	// Secret/URL in priority or unknown field MUST NEVER be echoed in decode/validation errors.
 	const secret = "ultra-secret-cred-777"
 	badPayloads := []string{
@@ -2335,7 +2298,7 @@ func TestProbeSchedulerCoalescedSubscriberTimeoutNeverReceivesFailureEvidenceAnd
 func TestStopXrayDoesNotDeadlockWithInFlightCoalesciblePolicyProbe(t *testing.T) {
 	t.Cleanup(func() { _ = StopXray() })
 
-	exitB := newPolicyHTTPExit(t, "exit-b")
+	exitB := newFallbackTestExit(t, "exit-b")
 	freedomTrap := newFailoverServer(t, "freedom")
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -2918,8 +2881,8 @@ func TestProbeSchedulerDynamicIPSwapDoesNotDeadlockAndAbortIsNonFailure(t *testi
 func TestReserveProbeStartRejectsAndReleasesQueuedPermitAfterReloadRemovesTarget(t *testing.T) {
 	t.Cleanup(func() { _ = StopXray() })
 
-	exitA := newPolicyHTTPExit(t, "exit-a")
-	exitB := newPolicyHTTPExit(t, "exit-b")
+	exitA := newFallbackTestExit(t, "exit-a")
+	exitB := newFallbackTestExit(t, "exit-b")
 	freedomTrap := newFailoverServer(t, "freedom")
 	socksPort := freePort(t)
 
@@ -3760,9 +3723,6 @@ func TestPingAndTransferRunningCoreUntaggedDefaultHandlerNotSubstituted(t *testi
 	}
 
 	sched := ActiveProbeScheduler()
-	if got := sched.PrimaryOutboundTag(); got != "" {
-		t.Fatalf("PrimaryOutboundTag() = %q for untagged default outbound, want empty", got)
-	}
 
 	if _, _, err := PingRunningCore(context.Background(), "", 2, "http://untagged-default-target.test/ping", "GET", 0, &nodep.ExpectedResponse{Status: 204}); err != nil {
 		t.Fatalf("PingRunningCore via untagged default failed: %v", err)

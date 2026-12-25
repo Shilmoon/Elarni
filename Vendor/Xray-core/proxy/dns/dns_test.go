@@ -69,7 +69,7 @@ func TestHijackedQueriesAlwaysGetAnAnswer(t *testing.T) {
 	} {
 		messages := make(capturedMessages, 1)
 		timer := signal.CancelAfterInactivity(context.Background(), func() {}, time.Minute)
-		(&Handler{client: c.client}).handleIPQuery(7, c.qType, "example.test.", "", dnsAsker{}, messages, timer, 512)
+		(&Handler{client: c.client}).answerIPQuery(context.Background(), context.Background(), 7, c.qType, "example.test.", "", dnsAsker{}, messages, timer, 512)
 		timer.SetTimeout(0)
 		select {
 		case b := <-messages:
@@ -108,7 +108,7 @@ func TestALookupThatFailedIsMadeAgainOnceTheTrafficMoved(t *testing.T) {
 		t.Helper()
 		messages := make(capturedMessages, 1)
 		timer := signal.CancelAfterInactivity(context.Background(), func() {}, time.Minute)
-		(&Handler{client: client}).handleIPQuery(7, dnsmessage.TypeA, "example.test.", "", dnsAsker{}, messages, timer, 512)
+		(&Handler{client: client}).answerIPQuery(context.Background(), context.Background(), 7, dnsmessage.TypeA, "example.test.", "", dnsAsker{}, messages, timer, 512)
 		timer.SetTimeout(0)
 		var msg dnsmessage.Message
 		select {
@@ -777,9 +777,8 @@ func BenchmarkLocallyAnsweredQueryFlow(b *testing.B) {
 }
 
 type pr21SystemObserverClient struct {
-	localHits   atomic.Int32
-	contextHits atomic.Int32
-	scopedDest  net.Destination
+	localHits  atomic.Int32
+	scopedDest net.Destination
 }
 
 func (*pr21SystemObserverClient) Type() interface{} { return dns.ClientType() }
@@ -792,7 +791,6 @@ func (c *pr21SystemObserverClient) LookupIP(domain string, opt dns.IPOption) ([]
 }
 
 func (c *pr21SystemObserverClient) LookupIPContext(_ context.Context, _ string, opt dns.IPOption) ([]net.IP, uint32, error) {
-	c.contextHits.Add(1)
 	return c.answer(opt), 60, nil
 }
 

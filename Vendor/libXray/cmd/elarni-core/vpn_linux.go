@@ -98,10 +98,6 @@ type linuxReply struct {
 	Service string `json:"service,omitempty"`
 }
 
-func (r linuxReply) MarshalJSON() ([]byte, error) {
-	return r.vpnReplyBase.marshalLinux(r.PID, r.Service)
-}
-
 // linuxChild is a root supervisor: a pkexec process, or a connection to one the VPN service started.
 type linuxChild struct {
 	command    *exec.Cmd     // nil for a service connection
@@ -1552,10 +1548,6 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	followOthers := len(protected) == 0
 	if links, read := readLinuxLinks(); followOthers && read {
 		dns.others = linuxOtherVPNLinks(links, network.Name)
-	}
-	if err := xray.ValidatePolicySpecs(command.Request.PolicyManifest, command.Request.PolicyFallback, command.Request.PolicyLatency); err != nil {
-		_ = linuxWriteFrame(output, linuxReply{vpnReplyBase: vpnReplyBase{Ready: false, Error: tunnelConfigErrorCode(err)}})
-		return 1
 	}
 	config, reboundManifest, err := prepareTunnelConfigWithPolicy(command.Request.Config, command.Request.PolicyManifest, func(raw []byte) ([]byte, error) {
 		return linuxTunnelConfig(raw, network, command.Request.RoutePolicy)

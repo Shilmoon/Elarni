@@ -255,8 +255,6 @@ func prepareGuardRoot(helperRoot string) (string, error) {
 		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
 		return "", err
 	}
-	// Remove any legacy world-readable lock file left directly under helperRoot by older versions.
-	_ = os.Remove(filepath.Join(helperRoot, ".dns-guard-lock"))
 	return guardDir, nil
 }
 
@@ -839,7 +837,6 @@ func protectDNS(luid uint64, others []uint64, protected, named []netip.Prefix) e
 	if err := addGuardFilters(engine, guardFilterKey, guardFilters(len(outside), len(others), protected), luid, others, outside); err != nil {
 		return err
 	}
-	runtime.KeepAlive(outside)
 	// Written first, so a crash right after the commit still leaves it for Repair. It keeps
 	// naming the fallback routes; without them it is empty, as before them.
 	if err := currentGuardMarker().write(named); err != nil {
@@ -951,10 +948,5 @@ func addGuardFilters(engine uintptr, key func(uint32) windows.GUID, filters []gu
 			return err
 		}
 	}
-	runtime.KeepAlive(outside)
-	runtime.KeepAlive(userSD)
-	runtime.KeepAlive(&userBlob)
-	runtime.KeepAlive(serviceSD)
-	runtime.KeepAlive(&serviceBlob)
 	return nil
 }

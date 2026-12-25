@@ -1028,7 +1028,7 @@ func TestLinuxSupervisorRefusesXDNSBeforeItTouchesTheHost(t *testing.T) {
 // broker's request to the worker's tunnel, which takes it as the same session.
 func TestLinuxReloadCarriesTheRestoreToken(t *testing.T) {
 	var request vpnRequest
-	if err := decodeLinuxJSON([]byte(`{"configJSON":"{}","restoreToken":"token"}`), &request); err != nil || request.RestoreToken != "token" {
+	if err := decodeStrictJSON([]byte(`{"configJSON":"{}","restoreToken":"token"}`), &request); err != nil || request.RestoreToken != "token" {
 		t.Fatalf("decoded %+v: %v", request, err)
 	}
 	network := linuxNetwork{Name: "rv000000000001", Table: 12001, Priority: 12001, Mark: 0x52560000 | 12001, DNSPort: 5353}

@@ -745,10 +745,7 @@ func parseObservatoryDuration(val any, minDur, maxDur time.Duration, allowZero b
 		return 0, fmt.Errorf("invalid observatory duration")
 	}
 	if d == 0 {
-		if allowZero {
-			return 0, nil
-		}
-		return 0, fmt.Errorf("observatory duration must be positive")
+		return 0, nil
 	}
 	if d < minDur || d > maxDur {
 		return 0, fmt.Errorf("observatory duration out of range")
@@ -943,10 +940,6 @@ func validateClientPolicy(value any, field string, opts clientPolicyOptions) err
 			}
 			text, _ := child.(string)
 			switch folded {
-			case "elarnigroups":
-				if opts.allowInternalPolicyMarker || opts.nested || key != "elarniGroups" {
-					return fmt.Errorf("%w: invalid elarniGroups placement or casing", ErrInvalidElarniGroups)
-				}
 			case "elarnirulesets":
 				if opts.ignoreTopLevelInbounds || opts.nested {
 					return fmt.Errorf("internal field %q is not allowed", key)
@@ -1384,13 +1377,8 @@ func validateNoForgedCapabilitiesOrNestedGroups(value any, field string, opts cl
 func validateCanonicalElarniGroupProfileKeys(value any, inArbitrary bool) error {
 	switch item := value.(type) {
 	case map[string]any:
-		seen := make(map[string]bool, len(item))
 		for key, child := range item {
 			folded := jsonKey(key)
-			if seen[folded] || (!isASCII(key) && isASCII(folded)) {
-				return fmt.Errorf("%w: ambiguous profile key", ErrInvalidElarniGroups)
-			}
-			seen[folded] = true
 			if !inArbitrary {
 				if canonical, checked := elarniGroupsCanonicalKeys[folded]; checked && key != canonical {
 					return fmt.Errorf("%w: miscased profile key", ErrInvalidElarniGroups)
@@ -1414,9 +1402,6 @@ func validateCanonicalElarniGroupProfileKeys(value any, inArbitrary bool) error 
 // validateElarniGroups gates and validates provider-local elarniGroups DTOs consistently across
 // raw JSON imports, Clash YAML imports, and startup/restore checks (Plan §3.7 F7).
 func validateElarniGroups(rawGroups any, root map[string]any, policyGroupImportVersion int) error {
-	if policyGroupImportVersion != PolicyGroupImportDisabled && policyGroupImportVersion != PolicyGroupImportV1 {
-		return fmt.Errorf("%w: %d", ErrUnsupportedPolicyGroupImport, policyGroupImportVersion)
-	}
 	if err := validateCanonicalElarniGroupProfileKeys(root, false); err != nil {
 		return err
 	}

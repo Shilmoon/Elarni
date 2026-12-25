@@ -180,16 +180,9 @@ func CurrentTunnelGeneration() TunnelGeneration {
 	if coreServer == nil {
 		return TunnelGeneration{}
 	}
-	rules := make([]perAppRule, len(tunnelRules))
-	for i, r := range tunnelRules {
-		rules[i] = perAppRule{
-			processes: slices.Clone(r.processes),
-			tunnel:    r.tunnel,
-		}
-	}
 	return TunnelGeneration{
 		server: coreServer,
-		rules:  rules,
+		rules:  tunnelRules,
 		rest:   tunnelRest,
 	}
 }

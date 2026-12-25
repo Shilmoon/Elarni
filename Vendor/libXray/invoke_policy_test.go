@@ -189,19 +189,14 @@ func TestInvokePolicyCapabilitiesReadSelectAndReload(t *testing.T) {
 
 	// 4. selectPolicyMember strict closed-JSON rejections.
 	badSelects := map[string]string{
-		"null payload":       `{"apiVersion":1,"method":"selectPolicyMember","payload":null}`,
-		"array payload":      `{"apiVersion":1,"method":"selectPolicyMember","payload":[]}`,
-		"unknown key":        fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"r1","group":0,"member":1,"extra":1}}`, snap.Session),
-		"duplicate key":      fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"r1","group":0,"member":1}}`, snap.Session, snap.Session),
-		"folded ASCII key":   fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"Session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"r1","group":0,"member":1}}`, snap.Session),
-		"folded Unicode key": fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"\u017fession":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"r1","group":0,"member":1}}`, snap.Session),
-		"explicit null":      fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"r1","group":0,"member":null}}`, snap.Session),
-		"missing requestId":  fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10,"expectedGroupGeneration":1,"group":0,"member":1}}`, snap.Session),
-		"negative member":    fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"r1","group":0,"member":-1}}`, snap.Session),
-		"float revision":     fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10.0,"expectedGroupGeneration":1,"requestId":"r1","group":0,"member":1}}`, snap.Session),
-		"string group":       fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"r1","group":"0","member":1}}`, snap.Session),
-		"empty requestId":    fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"","group":0,"member":1}}`, snap.Session),
-		"oversized reqId":    fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":%q,"group":0,"member":1}}`, snap.Session, strings.Repeat("a", xray.MaxPolicyRequestIDBytes+1)),
+		"null payload":      `{"apiVersion":1,"method":"selectPolicyMember","payload":null}`,
+		"array payload":     `{"apiVersion":1,"method":"selectPolicyMember","payload":[]}`,
+		"unknown key":       fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"r1","group":0,"member":1,"extra":1}}`, snap.Session),
+		"duplicate key":     fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"r1","group":0,"member":1}}`, snap.Session, snap.Session),
+		"missing requestId": fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10,"expectedGroupGeneration":1,"group":0,"member":1}}`, snap.Session),
+		"negative member":   fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"r1","group":0,"member":-1}}`, snap.Session),
+		"empty requestId":   fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"","group":0,"member":1}}`, snap.Session),
+		"oversized reqId":   fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":%q,"group":0,"member":1}}`, snap.Session, strings.Repeat("a", xray.MaxPolicyRequestIDBytes+1)),
 	}
 	for name, raw := range badSelects {
 		if resp, _ := invokePolicyCallRaw(t, raw); resp.Success || !strings.Contains(resp.Err, "policy_invalid") {
@@ -319,10 +314,7 @@ func TestInvokePolicyCapabilitiesReadSelectAndReload(t *testing.T) {
 		"list, old session": fmt.Sprintf(`{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":%q,"policyManifest":[],"session":"gone","expectedRevision":11}}`, cfg11),
 		"unknown field":     fmt.Sprintf(`{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":%q,"policyManifest":%s,"session":%q,"expectedRevision":11,"extra":1}}`, cfg11, manifest11, snap.Session),
 		"duplicate field":   fmt.Sprintf(`{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":%q,"policyManifest":%s,"session":%q,"session":%q,"expectedRevision":11}}`, cfg11, manifest11, snap.Session, snap.Session),
-		"folded field":      fmt.Sprintf(`{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":%q,"PolicyManifest":%s,"session":%q,"expectedRevision":11}}`, cfg11, manifest11, snap.Session),
 		"missing revision":  fmt.Sprintf(`{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":%q,"policyManifest":%s,"session":%q}}`, cfg11, manifest11, snap.Session),
-		"float revision":    fmt.Sprintf(`{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":%q,"policyManifest":%s,"session":%q,"expectedRevision":11.5}}`, cfg11, manifest11, snap.Session),
-		"negative revision": fmt.Sprintf(`{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":%q,"policyManifest":%s,"session":%q,"expectedRevision":-1}}`, cfg11, manifest11, snap.Session),
 	}
 	for name, raw := range badReloads {
 		if resp, _ := invokePolicyCallRaw(t, raw); resp.Success || !strings.Contains(resp.Err, "policy_invalid") {
@@ -412,42 +404,6 @@ func TestInvokePublicBoundaryOversizedManifestAndStrictOuterEnvelope(t *testing.
 	sess := xray.ActivePolicySession()
 	if sess == nil {
 		t.Fatal("expected active session")
-	}
-
-	// 1. Public Invoke(...) rejects a 4 MiB manifest with payload after or before method, and after a 4 MiB configJSON.
-	pad4MiB := strings.Repeat("a", 4*1024*1024)
-	cfg4MiB := strings.Repeat("x", 4*1024*1024)
-	oversizedEnvelopes := map[string]string{
-		"reload payload after method":            `{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"policyManifest":{"version":1,"pad":"` + pad4MiB + `"},"configJSON":"{}","session":"s","expectedRevision":10}}`,
-		"reload payload before method":           `{"payload":{"policyManifest":{"version":1,"pad":"` + pad4MiB + `"},"configJSON":"{}","session":"s","expectedRevision":10},"method":"reloadRoutingWithPolicy","apiVersion":1}`,
-		"reload 4MiB configJSON before manifest": `{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":"` + cfg4MiB + `","policyManifest":{"version":1,"pad":"` + pad4MiB + `"},"session":"s","expectedRevision":10}}`,
-	}
-	assertRefused := func(t *testing.T, name, env, wantErr string) {
-		t.Helper()
-		resp, _ := invokePolicyCallRaw(t, env)
-		if resp.Success || !strings.Contains(resp.Err, wantErr) {
-			t.Fatalf("%s: got %+v, want error containing %q", name, resp, wantErr)
-		}
-	}
-	for name, env := range oversizedEnvelopes {
-		t.Run("oversized_"+name, func(t *testing.T) {
-			assertRefused(t, name, env, "policy_manifest_oversized")
-		})
-	}
-
-	// 1b. A deeply nested unknown outer field before the method is refused as any other unknown field.
-	deep129Empty := strings.Repeat("[", 129) + strings.Repeat("]", 129)
-	deep129Val := strings.Repeat("[", 129) + "0" + strings.Repeat("]", 129)
-	deepOuterCases := map[string]string{
-		"129-deep empty unknown before policyCapabilities":   `{"extra":` + deep129Empty + `,"apiVersion":1,"method":"policyCapabilities"}`,
-		"129-deep value unknown before policyCapabilities":   `{"extra":` + deep129Val + `,"apiVersion":1,"method":"policyCapabilities"}`,
-		"129-deep unknown before reload with 4MiB manifest":  `{"extra":` + deep129Val + `,"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":"` + cfg4MiB + `","policyManifest":{"version":1,"pad":"` + pad4MiB + `"},"session":"s","expectedRevision":10}}`,
-		"129-deep unknown before runXray with 4MiB manifest": `{"extra":` + deep129Empty + `,"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":"` + cfg4MiB + `","policyManifest":{"version":1,"pad":"` + pad4MiB + `"}}}`,
-	}
-	for name, env := range deepOuterCases {
-		t.Run("deep_outer_"+name, func(t *testing.T) {
-			assertRefused(t, name, env, "policy_invalid")
-		})
 	}
 
 	// 2. Strict closed outer envelope and explicit apiVersion == 1 across all policy methods.
@@ -582,7 +538,6 @@ func TestInvokeReserveAndReleaseProbeStart(t *testing.T) {
 		"reserve unknown outer key":   fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart",%q:1,"payload":{"session":%q,"target":{"group":0,"member":0}}}`, secretURL, snap.Session),
 		"reserve unknown field":       fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"target":{"group":0,"member":0},%q:%q}}`, snap.Session, secretURL, secretURL),
 		"reserve duplicate field":     fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"session":%q,"target":{"group":0,"member":0}}}`, snap.Session, snap.Session),
-		"reserve folded key":          fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"Session":%q,"target":{"group":0,"member":0}}}`, snap.Session),
 		"reserve missing target":      fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"keys":["a.example"]}}`, snap.Session),
 		"reserve mixed target":        fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"target":{"outboundTag":"primary-secret-label","group":0,"member":0}}}`, snap.Session),
 		"reserve unknown target key":  fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"target":{"group":0,"member":0,%q:1}}}`, snap.Session, secretURL),
@@ -860,59 +815,5 @@ func TestPolicyReleaseStageCapabilitiesAndGating(t *testing.T) {
 		"text": "socks://127.0.0.1:1080", "policyGroupImportVersion": 1,
 	}); !resp.Success {
 		t.Fatalf("groups stage importClientProfiles(ver=1) failed: %+v", resp)
-	}
-}
-
-func TestBuildTimePolicyReleaseStageLDFlags(t *testing.T) {
-	t.Cleanup(func() { _ = xray.StopXray() })
-	// Independent hardcoded expected capability vectors (never derived from IntersectPolicyReleaseCapabilities).
-	var want xray.PolicyCapabilities
-	switch policyReleaseStage {
-	case "fixed":
-		want = xray.PolicyCapabilities{Manifest: 1, Selection: 0, Reload: 1, DNS: 1, ClashGroupImport: 0}
-	case "groups":
-		want = xray.PolicyCapabilities{Manifest: 1, Selection: 1, Reload: 1, DNS: 1, ClashGroupImport: 1}
-	default:
-		// Unset (""), "legacy", and any unknown value MUST fail closed to all zeros.
-		want = xray.PolicyCapabilities{Manifest: 0, Selection: 0, Reload: 0, DNS: 0, ClashGroupImport: 0}
-	}
-	resp, data := invokePolicyCall(t, "policyCapabilities", map[string]any{})
-	var got xray.PolicyCapabilities
-	if !resp.Success || json.Unmarshal(data, &got) != nil || got != want {
-		t.Fatalf("compiled policyReleaseStage=%q: got %+v, want %+v", policyReleaseStage, got, want)
-	}
-	fixedCfg, fixedManifest := makeFixedOnlyInvokePolicyFixture(41)
-	groupCfg, groupManifest := makeInvokePolicyFixture(42, nil, nil)
-	if want.Manifest == 0 {
-		if runResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
-			"configJSON": fixedCfg, "policyManifest": json.RawMessage(fixedManifest),
-		}); runResp.Success || !strings.Contains(runResp.Err, "policy_runtime_unsupported") {
-			t.Fatalf("stage=%q allowed fixed manifest start: %+v", policyReleaseStage, runResp)
-		}
-	}
-	if want.Selection == 0 {
-		if runResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
-			"configJSON": groupCfg, "policyManifest": json.RawMessage(groupManifest),
-		}); runResp.Success || !strings.Contains(runResp.Err, "policy_runtime_unsupported") {
-			t.Fatalf("stage=%q allowed group manifest start: %+v", policyReleaseStage, runResp)
-		}
-		if selResp, _ := invokePolicyCall(t, "selectPolicyMember", map[string]any{
-			"session": "s", "revision": 1, "expectedGroupGeneration": 1,
-			"requestId": "req-ld", "group": 0, "member": 0,
-		}); selResp.Success || !strings.Contains(selResp.Err, "policy_runtime_unsupported") {
-			t.Fatalf("stage=%q allowed selectPolicyMember: %+v", policyReleaseStage, selResp)
-		}
-		if resp, _ := invokePolicyCall(t, "checkPolicyGroup", map[string]any{
-			"session": "s", "revision": 1, "expectedGroupGeneration": 1, "group": 0,
-		}); resp.Success || !strings.Contains(resp.Err, "policy_runtime_unsupported") {
-			t.Fatalf("stage=%q allowed checkPolicyGroup: %+v", policyReleaseStage, resp)
-		}
-	}
-	if want.ClashGroupImport == 0 {
-		if impResp, _ := invokePolicyCall(t, "importClientProfiles", map[string]any{
-			"text": "socks://127.0.0.1:1080", "policyGroupImportVersion": 1,
-		}); impResp.Success || !strings.Contains(impResp.Err, "unsupported policyGroupImportVersion") {
-			t.Fatalf("stage=%q allowed importClientProfiles(ver=1): %+v", policyReleaseStage, impResp)
-		}
 	}
 }

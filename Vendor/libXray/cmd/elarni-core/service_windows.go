@@ -126,9 +126,6 @@ func (l *serviceLimiter) reserve(slot *serviceChildSlot, exitWait time.Duration)
 				return nil, nil, false
 			}
 			waitMs := uint32(exitWait.Milliseconds())
-			if waitMs == 0 {
-				waitMs = 1
-			}
 			_, _ = windows.WaitForSingleObject(watch, waitMs)
 			windows.CloseHandle(watch)
 			l.mu.Lock()
@@ -388,13 +385,11 @@ func awaitServiceClient(handle, event, stop windows.Handle) (bool, error) {
 func rejectBusyServiceClient(handle windows.Handle, track func(*os.File) (func(), bool)) {
 	pipe := os.NewFile(uintptr(handle), "elarni-vpn-service")
 	defer pipe.Close()
-	if track != nil {
-		untrack, ok := track(pipe)
-		if !ok {
-			return
-		}
-		defer untrack()
+	untrack, ok := track(pipe)
+	if !ok {
+		return
 	}
+	defer untrack()
 	if pipe.SetDeadline(time.Now().Add(500*time.Millisecond)) != nil {
 		return
 	}
@@ -416,13 +411,11 @@ func rejectBusyServiceClient(handle windows.Handle, track func(*os.File) (func()
 func answerServiceClient(handle windows.Handle, users []string, hooks vpnServiceHooks, limiter *serviceLimiter, track func(*os.File) (func(), bool)) {
 	pipe := os.NewFile(uintptr(handle), "elarni-vpn-service")
 	defer pipe.Close()
-	if track != nil {
-		untrack, ok := track(pipe)
-		if !ok {
-			return
-		}
-		defer untrack()
+	untrack, ok := track(pipe)
+	if !ok {
+		return
 	}
+	defer untrack()
 	// A stalled broker holds up its worker slot only briefly.
 	if pipe.SetDeadline(time.Now().Add(5*time.Second)) != nil {
 		return

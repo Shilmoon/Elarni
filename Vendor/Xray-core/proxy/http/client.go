@@ -430,26 +430,17 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 			_ = pr.Close()
 			_ = pw.Close()
 			wg.Wait()
-			if closeRaw {
-				rawConn.Close()
-			}
 			return nil, isH2ConnectionError(err), err
 		}
 
 		wg.Wait()
 		if pErr != nil {
 			_ = resp.Body.Close()
-			if closeRaw {
-				rawConn.Close()
-			}
 			return nil, isH2ConnectionError(pErr), pErr
 		}
 
 		if resp.StatusCode != http.StatusOK {
 			_ = resp.Body.Close()
-			if closeRaw {
-				rawConn.Close()
-			}
 			return nil, false, errors.New("Proxy responded with non 200 code: " + resp.Status)
 		}
 		return newHTTP2Conn(rawConn, pw, resp.Body, closeRaw), false, nil
@@ -538,9 +529,6 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 // retire the shared cached ClientConn, rather than a per-stream error (such as RST_STREAM /
 // REFUSED_STREAM) or caller context cancellation on an otherwise healthy connection.
 func isH2ConnectionError(err error) bool {
-	if err == nil {
-		return false
-	}
 	if stderrors.Is(err, context.Canceled) || stderrors.Is(err, context.DeadlineExceeded) || stderrors.Is(err, io.ErrClosedPipe) {
 		return false
 	}

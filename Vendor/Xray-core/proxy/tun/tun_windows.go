@@ -155,7 +155,6 @@ func startAdapter(options *Config) (*wintun.Adapter, wintun.Session, error) {
 	if err != nil {
 		return nil, wintun.Session{}, err
 	}
-	// start the interface with ring buffer capacity of 16 MiB
 	session, err := adapter.StartSession(wintunRingCapacity)
 	if err != nil && reused {
 		// Elarni: a parked adapter that was disabled (by the user, or with its tunnel's loss) cannot

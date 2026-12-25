@@ -34,8 +34,6 @@ type fallbackTestExit struct {
 	hangTraffic          atomic.Bool
 	stallTransfer        atomic.Bool
 	transferInconclusive atomic.Bool
-	transferBytes        atomic.Int64
-	stallBytes           atomic.Int64
 	probeDelayMs         atomic.Int64
 
 	totalHits    atomic.Int64
@@ -62,8 +60,6 @@ func newFallbackTestExit(t *testing.T, name string) *fallbackTestExit {
 		address:  ln.Addr().String(),
 		listener: ln,
 	}
-	e.transferBytes.Store(100_000)
-	e.stallBytes.Store(16_384)
 	go e.serve(ln)
 	t.Cleanup(e.close)
 	return e
@@ -246,22 +242,15 @@ func (e *fallbackTestExit) serveTunnel(conn net.Conn, br *bufio.Reader) {
 			_, _ = io.WriteString(conn, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 			return
 		}
-		total := e.transferBytes.Load()
 		if e.stallTransfer.Load() {
-			prefix := e.stallBytes.Load()
-			if prefix > total {
-				prefix = total
-			}
-			_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", total)
-			if prefix > 0 {
-				_, _ = conn.Write(bytesRepeat('x', int(prefix)))
-			}
+			_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", 100000)
+			_, _ = conn.Write(bytesRepeat('x', 16384))
 			// Hold connection open silently past TransferLimits.Idle to trigger TransferStalled.
 			_, _ = io.Copy(io.Discard, br)
 			return
 		}
-		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", total)
-		_, _ = conn.Write(bytesRepeat('x', int(total)))
+		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", 100000)
+		_, _ = conn.Write(bytesRepeat('x', 100000))
 	default:
 		e.trafficHits.Add(1)
 		if e.hangTraffic.Load() || e.silent.Load() {
@@ -990,7 +979,6 @@ func TestPolicyFallbackNonFailureProbeOutcomesSupplyNoFailureEvidence(t *testing
 
 	// Saturate the single global concurrency slot with an external reservation so the fallback
 	// controller's check hits real ProbeOutcomeQueueTimeout!
-	g0, m0 := 0, 0
 	ttlMs := int64(30_000)
 	desc, ok := sched.OutboundDescriptor("elarni-policy-a")
 	if !ok {
@@ -1003,8 +991,6 @@ func TestPolicyFallbackNonFailureProbeOutcomesSupplyNoFailureEvidence(t *testing
 	if err != nil {
 		t.Fatalf("ReserveExternal failed: %v", err)
 	}
-	_ = g0
-	_ = m0
 
 	if err := checkPolicyGroup(0); err != nil {
 		t.Fatal(err)
@@ -1099,7 +1085,6 @@ func TestPolicyFallbackIsolationReapingAndF5Counters(t *testing.T) {
 	directExit := newFallbackTestExit(t, "exit-direct")
 
 	socksPort := freePort(t)
-	selectedZero := 0
 	cfg := map[string]any{
 		"log":          map[string]any{"loglevel": "none"},
 		"elarniPolicy": map[string]any{"version": 1, "revision": 70, "blockTag": "elarni-policy-block"},
@@ -1146,7 +1131,7 @@ func TestPolicyFallbackIsolationReapingAndF5Counters(t *testing.T) {
 				},
 			},
 			map[string]any{
-				"slot": 1, "balancer": "elarni-policy-sel", "strategy": "select", "selected": selectedZero,
+				"slot": 1, "balancer": "elarni-policy-sel", "strategy": "select", "selected": 0,
 				"members": []any{
 					map[string]any{"slot": 0, "tag": "elarni-policy-shared-a", "prepared": true},
 					map[string]any{"slot": 1, "tag": "elarni-policy-shared-b", "prepared": true},
@@ -1188,7 +1173,7 @@ func TestPolicyFallbackIsolationReapingAndF5Counters(t *testing.T) {
 	}
 	coreServerMu.Lock()
 	routes := coreServer.GetFeature(routing.RouterType()).(*router.Router)
-	recSeqBefore := routes.RecoverySequence()
+	recSeqBefore := routes.Moves()
 	coreServerMu.Unlock()
 
 	clock := newFakeProbeClock(time.Date(2026, 12, 16, 16, 0, 0, 0, time.UTC))
@@ -1257,8 +1242,8 @@ func TestPolicyFallbackIsolationReapingAndF5Counters(t *testing.T) {
 	if afterSwitch.Groups[2].Generation != readySnap.Groups[2].Generation || afterSwitch.Groups[2].State != PolicyGroupStateBlocked || afterSwitch.Groups[2].Active != nil {
 		t.Fatalf("G0 failover mutated unrelated url-test group G2: %+v", afterSwitch.Groups[2])
 	}
-	if routes.RecoverySequence() != recSeqBefore {
-		t.Fatalf("G0 failover bumped global recoverySequence: %d -> %d", recSeqBefore, routes.RecoverySequence())
+	if routes.Moves() != recSeqBefore {
+		t.Fatalf("G0 failover bumped global recoverySequence: %d -> %d", recSeqBefore, routes.Moves())
 	}
 	foAfter, _ := ReadFailover()
 	if foAfter.Active != "primary-fo" || foAfter.Switches != 0 || foAfter.Exhausted {

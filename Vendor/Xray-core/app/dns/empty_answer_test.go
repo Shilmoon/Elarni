@@ -98,8 +98,6 @@ func askedTypes(asked chan dnsmessage.Type) []dnsmessage.Type {
 // lookup went on to the next resolver and, when that one did not answer (it often has no IPv6 route
 // either), waited out its timeout before the app got the empty answer it already had (N2-47).
 func TestAnEmptyAAAAAnswerEndsTheLookup(t *testing.T) {
-	ipv6Only := dns.IPOption{IPv6Enable: true, FakeEnable: true}
-	ipv4Only := dns.IPOption{IPv4Enable: true, FakeEnable: true}
 	both := dns.IPOption{IPv4Enable: true, IPv6Enable: true, FakeEnable: true}
 	engine, err := fakedns.NewFakeDNSHolder() // an IPv4 pool only
 	common.Must(err)
@@ -197,8 +195,6 @@ func TestAnEmptyAAAAAnswerEndsTheLookup(t *testing.T) {
 // for the next group, often without an IPv6 route, until its timeout although the first group had
 // answered an AAAA query cleanly without records. The same answer ends it there too.
 func TestAnEmptyAAAAAnswerEndsAParallelLookup(t *testing.T) {
-	ipv6Only := dns.IPOption{IPv6Enable: true, FakeEnable: true}
-	ipv4Only := dns.IPOption{IPv4Enable: true, FakeEnable: true}
 	empty := func(query []byte) []byte { return reply(query, dnsmessage.RCodeSuccess) }
 	for _, c := range []struct {
 		name   string

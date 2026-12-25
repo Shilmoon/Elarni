@@ -527,14 +527,8 @@ func fetchResourceUsing(parent context.Context, request SubscriptionFetchRequest
 	if err := request.ValidateOptions(); err != nil {
 		return nil, err
 	}
-	if len(request.FallbackHosts) > 8 {
-		return nil, errors.New("invalid_target")
-	}
 	targets := []string{request.URL}
 	for _, host := range request.FallbackHosts {
-		if len(host) == 0 || len(host) > 253 {
-			return nil, errors.New("invalid_target")
-		}
 		target, err := SubscriptionMigrationURL(request.URL, nil, map[string]string{"new-domain": host})
 		if err != nil {
 			return nil, errors.New("invalid_target")
@@ -758,7 +752,6 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 		if response.StatusCode == 301 || response.StatusCode == 302 || response.StatusCode == 303 || response.StatusCode == 307 || response.StatusCode == 308 {
 			next, err := response.Location()
 			response.Body.Close()
-			transport.CloseIdleConnections()
 			if err != nil {
 				return nil, errors.New("fetch_failed")
 			}
@@ -772,12 +765,10 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 		}
 		if response.StatusCode == http.StatusNotModified && (request.ETag != "" || request.LastModified != "") {
 			response.Body.Close()
-			transport.CloseIdleConnections()
 			return map[string]any{"notModified": true, "url": u.String(), "approvedChain": chain, "usedOverrides": custom}, nil
 		}
 		if response.StatusCode < 200 || response.StatusCode > 299 {
 			response.Body.Close()
-			transport.CloseIdleConnections()
 			if strings.EqualFold(response.Header.Get("X-Hwid-Limit"), "true") || strings.EqualFold(response.Header.Get("X-Hwid-Max-Devices-Reached"), "true") {
 				return nil, errors.New("hwid_limit")
 			}
@@ -799,7 +790,6 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 		if response.ContentLength > limit {
 			// Elarni: refuse before downloading the limit only to discard it.
 			response.Body.Close()
-			transport.CloseIdleConnections()
 			return nil, errors.New("input_too_large")
 		}
 		var body []byte
@@ -811,7 +801,6 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 			size = int64(len(body))
 		}
 		response.Body.Close()
-		transport.CloseIdleConnections()
 		if errors.Is(err, errSaveFailed) {
 			return nil, errSaveFailed
 		}
@@ -1155,9 +1144,6 @@ func (c *fragmentHelloConn) Write(data []byte) (int, error) {
 		written += n
 		if err != nil {
 			return written, err
-		}
-		if n != size {
-			return written, io.ErrShortWrite
 		}
 		if written < len(data) {
 			delay := time.Duration(c.interval[0]+rand.IntN(c.interval[1]-c.interval[0]+1)) * time.Millisecond

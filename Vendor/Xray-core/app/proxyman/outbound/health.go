@@ -21,18 +21,6 @@ import (
 // through and drops the rest answers new connections while the older ones hang, so bytes on one
 // connection say nothing about the request another still waits for.
 
-// ContextWithProbe marks what is dialed with ctx as a probe of the server, by whoever reads the
-// account: its bytes prove the server alive, and are neither an app's use of the server nor, when
-// it hangs or is given up, an app's evidence against it.
-func ContextWithProbe(ctx context.Context) context.Context {
-	return session.ContextWithProbe(ctx)
-}
-
-// IsProbe reports whether ctx carries the failover probe marker set by ContextWithProbe.
-func IsProbe(ctx context.Context) bool {
-	return session.IsProbe(ctx)
-}
-
 // RecoveryHealthOwner returns the logical health owner key for a global Recovery balancer.
 func RecoveryHealthOwner(balancer string) routing.FlowOwnerKey {
 	return routing.FlowOwnerKey{Role: routing.FlowOwnerRecovery, Balancer: balancer}

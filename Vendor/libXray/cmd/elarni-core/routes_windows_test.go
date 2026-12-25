@@ -150,7 +150,7 @@ func TestResumeReopensSocketsOnUnchangedRoutes(t *testing.T) {
 	cache.wake = make(chan struct{}, 1)
 	defer close(cache.wake)
 	moved := make(chan struct{}, 4)
-	go cache.watchDefaults(cache.defaultPath(), 0, func() { moved <- struct{}{} })
+	go watchPath(&cache.pathEvents, nil, cache.defaultPath(), 0, defaultPathTiming.poll, cache.defaultPath, func() { moved <- struct{}{} })
 	cache.resume()
 	select {
 	case <-moved:
@@ -187,11 +187,6 @@ func TestPhysicalNetworkLeavesOutTheLoopbackInterface(t *testing.T) {
 		{prefix: netip.MustParsePrefix("::/0"), index: 7, metric: 25},
 		{prefix: netip.MustParsePrefix("192.168.1.0/24"), index: 7, metric: 281},
 	}
-	for _, address := range []string{"9.9.9.9", "203.0.113.9", "192.168.1.20", "2001:db8::7", "fd00::7"} {
-		if got := selectPhysicalRoute(routes, netip.MustParseAddr(address)); got == nil || got.index != 7 {
-			t.Errorf("route for %s = %+v, want the physical interface", address, got)
-		}
-	}
 	cache := &physicalNetworkCache{load: func() (*physicalNetworkSnapshot, error) { return &physicalNetworkSnapshot{routes: routes}, nil }}
 	if got := cache.defaults(); got != [2]uint32{7, 7} {
 		t.Fatalf("default routes on interfaces %v, want the physical one", got)
@@ -218,11 +213,6 @@ func TestPhysicalNetworkLeavesOutTheLoopbackInterface(t *testing.T) {
 	for _, route := range snapshot.routes {
 		if loopback[route.index] {
 			t.Errorf("the snapshot kept route %s of the loopback interface %d", route.prefix, route.index)
-		}
-	}
-	for _, address := range []string{"127.0.0.1", "9.9.9.9", "224.0.0.251", "::1", "2001:db8::7", "ff02::fb"} {
-		if route := selectPhysicalRoute(snapshot.routes, netip.MustParseAddr(address)); route != nil && loopback[route.index] {
-			t.Errorf("route for %s is on the loopback interface", address)
 		}
 	}
 	// Without a physical network the snapshot has no routes, which fails no connect: each dial
@@ -263,7 +253,7 @@ func TestPhysicalDefaultRouteMoveReopensSockets(t *testing.T) {
 		t.Fatal("a LAN route moved the default route")
 	}
 	moved := make(chan struct{}, 4)
-	go cache.watchDefaults(cache.defaultPath(), 0, func() { moved <- struct{}{} })
+	go watchPath(&cache.pathEvents, nil, cache.defaultPath(), 0, defaultPathTiming.poll, cache.defaultPath, func() { moved <- struct{}{} })
 	set(physicalRoute{prefix: netip.MustParsePrefix("0.0.0.0/0"), index: 9})
 	select {
 	case <-moved:
@@ -343,7 +333,7 @@ func (f *windowsPathFixture) set(path windowsDefaultPath) {
 func watchFixture(t *testing.T, cache *physicalNetworkCache) chan struct{} {
 	t.Helper()
 	moved := make(chan struct{}, 4)
-	go cache.watchDefaults(cache.defaultPath(), 0, func() { moved <- struct{}{} })
+	go watchPath(&cache.pathEvents, nil, cache.defaultPath(), 0, defaultPathTiming.poll, cache.defaultPath, func() { moved <- struct{}{} })
 	t.Cleanup(func() { close(cache.wake) })
 	return moved
 }

@@ -203,9 +203,6 @@ func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) erro
 				return false, errors.New("existing tag found: " + tag)
 			}
 			m.taggedHandler[tag] = handler
-			if m.tagIncarnations == nil {
-				m.tagIncarnations = make(map[string]uint64)
-			}
 			m.nextIncarnation++
 			m.tagIncarnations[tag] = m.nextIncarnation
 		} else {
@@ -284,9 +281,6 @@ func (m *Manager) ReplaceHandlers(handlers []outbound.Handler, removed ...string
 			}
 		}
 		m.taggedHandler[tag] = handler
-		if m.tagIncarnations == nil {
-			m.tagIncarnations = make(map[string]uint64)
-		}
 		m.nextIncarnation++
 		m.tagIncarnations[tag] = m.nextIncarnation
 		if m.defaultHandler == nil {

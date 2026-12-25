@@ -80,13 +80,6 @@ type latencyGroupMeta struct {
 	minAbsGain      time.Duration
 }
 
-func (c *policyLatencyController) groupSweepInterval(meta *latencyGroupMeta) time.Duration {
-	if meta != nil && meta.sweepInterval > 0 {
-		return meta.sweepInterval
-	}
-	return c.sweepInterval
-}
-
 type latencyProbeOutcome struct {
 	cand           fallbackCandidate
 	res            ProbeResult
@@ -157,9 +150,7 @@ func (t *latencySweepTracker) conclusiveFailures(startIdx int, includeTargetFail
 // (strict lock hierarchy: coreLifecycleMu -> coreServerMu -> mu -> router.mu).
 type policyLatencyController struct {
 	*policyFallbackController
-	sweepInterval time.Duration
 	hold          time.Duration
-	minAbsGain    time.Duration
 	minRelPercent int64
 	meta          map[int]*latencyGroupMeta
 }
@@ -171,28 +162,6 @@ var corePolicyLatency *policyLatencyController
 // PolicyStrategyURLTest groups installed in the active PolicySession.
 func StartPolicyLatency(spec PolicyLatencySpec) error {
 	return startPolicyLatency(spec, defaultPolicyLatencyTimings)
-}
-
-func normalizePolicyLatencyTimings(t policyLatencyTimings) policyLatencyTimings {
-	d := defaultPolicyLatencyTimings
-	t.tick = fallbackDurOr(t.tick, d.tick)
-	t.stall = fallbackDurOr(t.stall, d.stall)
-	t.probe = fallbackDurOr(t.probe, d.probe)
-	t.sweepInterval = fallbackDurOr(t.sweepInterval, d.sweepInterval)
-	t.retryDelay = fallbackDurOr(t.retryDelay, d.retryDelay)
-	t.hold = fallbackDurOr(t.hold, d.hold)
-	t.minAbsGain = fallbackDurOr(t.minAbsGain, d.minAbsGain)
-	t.gap = fallbackDurOr(t.gap, d.gap)
-	t.suspect = fallbackDurOr(t.suspect, d.suspect)
-	t.maxSuspectWait = max(fallbackDurOr(t.maxSuspectWait, d.maxSuspectWait), t.suspect)
-	t.maxQueueWait = fallbackDurOr(t.maxQueueWait, d.maxQueueWait)
-	if t.minRelPercent <= 0 {
-		t.minRelPercent = d.minRelPercent
-	}
-	if t.transfer.Pass <= 0 || t.transfer.Total <= 0 || t.transfer.Idle <= 0 {
-		t.transfer = nodep.DefaultTransferLimits
-	}
-	return t
 }
 
 // latencyImprovesOverActive reports whether a comparable challenger latency strictly improves
@@ -226,7 +195,6 @@ func startPolicyLatency(spec PolicyLatencySpec, timings policyLatencyTimings) er
 	if err := validatePolicyFallbackSpec(spec); err != nil {
 		return err
 	}
-	timings = normalizePolicyLatencyTimings(timings)
 
 	notify := false
 	defer func() {
@@ -243,13 +211,13 @@ func startPolicyLatency(spec PolicyLatencySpec, timings policyLatencyTimings) er
 	if corePolicyLatency != nil {
 		return ErrPolicyLatencyRunning
 	}
-	baseTimings := normalizePolicyFallbackTimings(policyFallbackTimings{
+	baseTimings := policyFallbackTimings{
 		tick: timings.tick, stall: timings.stall, probe: timings.probe,
 		retryDelay: timings.retryDelay, recoveryInterval: timings.hold,
 		gap: timings.gap, suspect: timings.suspect, maxSuspectWait: timings.maxSuspectWait,
 		transfer: timings.transfer, maxQueueWait: timings.maxQueueWait,
 		scheduler: timings.scheduler, clock: timings.clock, healthNow: timings.healthNow, probeFunc: timings.probeFunc,
-	})
+	}
 	base, err := initPolicyControllerBaseLocked(PolicyFallbackSpec{Targets: spec.Targets, Transfers: spec.Transfers}, baseTimings)
 	if err != nil {
 		return err
@@ -257,9 +225,7 @@ func startPolicyLatency(spec PolicyLatencySpec, timings policyLatencyTimings) er
 	base.probeType = ProbeTypeLatency
 	ctrl := &policyLatencyController{
 		policyFallbackController: base,
-		sweepInterval:            timings.sweepInterval,
 		hold:                     timings.hold,
-		minAbsGain:               timings.minAbsGain,
 		minRelPercent:            timings.minRelPercent,
 		meta:                     make(map[int]*latencyGroupMeta),
 	}
@@ -274,16 +240,16 @@ func startPolicyLatency(spec PolicyLatencySpec, timings policyLatencyTimings) er
 		lg := &fallbackGroupState{
 			slot: g.Slot, balancer: g.Balancer,
 			members: make([]*fallbackMemberState, len(g.Members)),
-			active:  -1, wakeCh: make(chan struct{}, 1),
+			active:  -1, wakeCh: make(chan struct{}, 1), recoveryInterval: timings.hold,
 		}
 		for j, m := range g.Members {
 			lg.members[j] = &fallbackMemberState{slot: m.Slot, tag: m.Tag, clearedReal: nowReal}
 		}
-		sweepInterval := ctrl.sweepInterval
+		sweepInterval := timings.sweepInterval
 		if g.IntervalSeconds != nil {
 			sweepInterval = time.Duration(*g.IntervalSeconds) * time.Second
 		}
-		minAbsGain := ctrl.minAbsGain
+		minAbsGain := timings.minAbsGain
 		if g.ToleranceMs != nil {
 			minAbsGain = time.Duration(*g.ToleranceMs) * time.Millisecond
 		}
@@ -321,9 +287,9 @@ func (c *policyLatencyController) stop() {
 	}
 }
 
-func (c *policyLatencyController) overlayForGroup(slot int) (policyGroupOverlay, bool) {
+func (c *policyLatencyController) overlayForGroup(slot int) (policyFallbackGroupOverlay, bool) {
 	if c == nil || c.policyFallbackController == nil {
-		return policyGroupOverlay{}, false
+		return policyFallbackGroupOverlay{}, false
 	}
 	return c.policyFallbackController.overlayForGroup(slot)
 }
@@ -368,7 +334,7 @@ func (c *policyLatencyController) syncLatencyGroupMembersLocked(
 					if anyNewlyPrepared {
 						meta.nextSweepAt = now
 					} else if meta.nextSweepAt.IsZero() {
-						meta.nextSweepAt = now.Add(c.groupSweepInterval(meta))
+						meta.nextSweepAt = now.Add(meta.sweepInterval)
 					}
 					break
 				}
@@ -420,7 +386,7 @@ func (c *policyLatencyController) notifyNetworkChanged(alreadyNotified *ProbeSch
 			g.resetActiveTransient()
 			meta.forceFreshSweep = false
 			if g.active >= 0 {
-				g.unchecked, meta.nextSweepAt = true, now.Add(c.groupSweepInterval(meta))
+				g.unchecked, meta.nextSweepAt = true, now.Add(meta.sweepInterval)
 			} else if anyEligible {
 				if g.exhausted || !g.checking {
 					observableChanged = true
@@ -543,7 +509,7 @@ func (c *policyLatencyController) activateMemberLocked(g *fallbackGroupState, sl
 	g.nextRetryAt = time.Time{}
 	g.resetActiveTransient()
 	meta := c.meta[g.slot]
-	meta.selectedAt, meta.nextSweepAt, meta.forceFreshSweep = now, now.Add(c.groupSweepInterval(meta)), false
+	meta.selectedAt, meta.nextSweepAt, meta.forceFreshSweep = now, now.Add(meta.sweepInterval), false
 }
 
 func (c *policyLatencyController) applySweepOutcomesLocked(
@@ -870,7 +836,7 @@ func (c *policyLatencyController) runPeriodicSweep(g *fallbackGroupState, ep fal
 		return
 	}
 	meta := c.meta[g.slot]
-	meta.nextSweepAt = now.Add(c.groupSweepInterval(meta))
+	meta.nextSweepAt = now.Add(meta.sweepInterval)
 	minAbsGain := meta.minAbsGain
 	forceFresh := meta.forceFreshSweep
 	meta.forceFreshSweep = false

@@ -83,8 +83,8 @@ func TestPolicyCapabilitiesAndReadPolicyGroupsLiveAvailability(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	exitA := newPolicyHTTPExit(t, "exit-A")
-	exitB := newPolicyHTTPExit(t, "exit-B")
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
 	freedomTrap := newFailoverServer(t, "freedom-trap")
 	socksPort := freePort(t)
 	cfg, manifest := makePolicyFixture(socksPort, exitA.port, exitB.port, freedomTrap.address)
@@ -184,8 +184,8 @@ func TestSelectPolicyMemberLiveSwitchReplayEvictionAndRejections(t *testing.T) {
 	SetPolicyListener(func() { policyTold.Add(1) })
 	t.Cleanup(func() { SetPolicyListener(nil) })
 
-	exitA := newPolicyHTTPExit(t, "exit-A")
-	exitB := newPolicyHTTPExit(t, "exit-B")
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
 	freedomTrap := newFailoverServer(t, "freedom-trap")
 	socksPort := freePort(t)
 	cfg, manifest := makePolicyFixture(socksPort, exitA.port, exitB.port, freedomTrap.address)
@@ -234,8 +234,8 @@ func TestSelectPolicyMemberLiveSwitchReplayEvictionAndRejections(t *testing.T) {
 	coreServerMu.Lock()
 	routes := coreServer.GetFeature(routing.RouterType()).(*router.Router)
 	coreServerMu.Unlock()
-	if routes.RecoverySequence() != 0 {
-		t.Fatalf("manual policy switch advanced recoverySequence to %d", routes.RecoverySequence())
+	if routes.Moves() != 0 {
+		t.Fatalf("manual policy switch advanced recoverySequence to %d", routes.Moves())
 	}
 	if got, err := policyDialThroughSOCKS(socksPort, "selected.test", 3*time.Second); err != nil || got != "exit-B" {
 		t.Fatalf("selected.test after switch to B = (%q, %v), want exit-B", got, err)
@@ -371,8 +371,8 @@ func TestSelectPolicyMemberLiveSwitchReplayEvictionAndRejections(t *testing.T) {
 func TestSelectPolicyMemberConcurrentWritersAndStopRace(t *testing.T) {
 	t.Cleanup(func() { _ = StopXray() })
 
-	exitA := newPolicyHTTPExit(t, "exit-A")
-	exitB := newPolicyHTTPExit(t, "exit-B")
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
 	freedomTrap := newFailoverServer(t, "freedom-trap")
 	socksPort := freePort(t)
 	cfg, manifest := makePolicyFixture(socksPort, exitA.port, exitB.port, freedomTrap.address)
@@ -485,8 +485,8 @@ func TestSelectPolicyMemberConcurrentWritersAndStopRace(t *testing.T) {
 func TestPolicyFallbackLeavesSelectAndURLTestUntouched(t *testing.T) {
 	t.Cleanup(func() { _ = StopXray() })
 
-	exitA := newPolicyHTTPExit(t, "exit-A")
-	exitB := newPolicyHTTPExit(t, "exit-B")
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
 	freedomTrap := newFailoverServer(t, "freedom-trap")
 	socksPort := freePort(t)
 	cfg, manifest := makePolicyFixture(socksPort, exitA.port, exitB.port, freedomTrap.address)
@@ -543,8 +543,8 @@ func TestPolicyFallbackLeavesSelectAndURLTestUntouched(t *testing.T) {
 	if snap.Groups[4].Generation != initial.Groups[4].Generation || snap.Groups[4].Reason != "empty_group" {
 		t.Fatalf("empty group 4 mutated: %+v", snap.Groups[4])
 	}
-	if exitB.hits.Load() != 0 || freedomTrap.accepted.Load() != 0 {
-		t.Fatalf("unrelated exits received unexpected hits: exitB=%d freedom=%d", exitB.hits.Load(), freedomTrap.accepted.Load())
+	if exitB.totalHits.Load() != 0 || freedomTrap.accepted.Load() != 0 {
+		t.Fatalf("unrelated exits received unexpected hits: exitB=%d freedom=%d", exitB.totalHits.Load(), freedomTrap.accepted.Load())
 	}
 	// Capabilities reflect PR 21 DNS enablement while ClashGroupImport stays 0.
 	if caps := CurrentPolicyCapabilities(); caps.DNS != 1 || caps.ClashGroupImport != 0 {
@@ -555,8 +555,8 @@ func TestPolicyFallbackLeavesSelectAndURLTestUntouched(t *testing.T) {
 func TestPolicyLatencyLeavesSelectAndFallbackUntouched(t *testing.T) {
 	t.Cleanup(func() { _ = StopXray() })
 
-	exitA := newPolicyHTTPExit(t, "exit-A")
-	exitB := newPolicyHTTPExit(t, "exit-B")
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
 	freedomTrap := newFailoverServer(t, "freedom-trap")
 	socksPort := freePort(t)
 	cfg, manifest := makePolicyFixture(socksPort, exitA.port, exitB.port, freedomTrap.address)
@@ -592,8 +592,8 @@ func TestPolicyLatencyLeavesSelectAndFallbackUntouched(t *testing.T) {
 	if snap.Groups[4].Generation != initial.Groups[4].Generation || snap.Groups[4].Reason != "empty_group" {
 		t.Fatalf("empty group 4 mutated: %+v", snap.Groups[4])
 	}
-	if exitA.hits.Load() != 0 || freedomTrap.accepted.Load() != 0 {
-		t.Fatalf("unrelated exits received unexpected hits: exitA=%d freedom=%d", exitA.hits.Load(), freedomTrap.accepted.Load())
+	if exitA.totalHits.Load() != 0 || freedomTrap.accepted.Load() != 0 {
+		t.Fatalf("unrelated exits received unexpected hits: exitA=%d freedom=%d", exitA.totalHits.Load(), freedomTrap.accepted.Load())
 	}
 	if caps := CurrentPolicyCapabilities(); caps.DNS != 1 || caps.ClashGroupImport != 0 {
 		t.Fatalf("unexpected policy capabilities: %+v", caps)
@@ -688,9 +688,9 @@ func TestPolicyManifestIntervalAndToleranceValidation(t *testing.T) {
 func TestImportedMatchAutoLatencyToleranceIntervalAndFailClosed(t *testing.T) {
 	t.Cleanup(func() { _ = StopXray() })
 
-	exitA := newPolicyHTTPExit(t, "auto-A")
-	exitB := newPolicyHTTPExit(t, "auto-B")
-	localExit := newPolicyHTTPExit(t, "local-C")
+	exitA := newFallbackTestExit(t, "auto-A")
+	exitB := newFallbackTestExit(t, "auto-B")
+	localExit := newFallbackTestExit(t, "local-C")
 	out0Trap := newFailoverServer(t, "out0-trap")
 	freedomTrap := newFailoverServer(t, "freedom-trap")
 	socksPort := freePort(t)
@@ -781,13 +781,12 @@ func TestImportedMatchAutoLatencyToleranceIntervalAndFailClosed(t *testing.T) {
 	// Drive imported url-test (group 1: intervalSeconds=120, toleranceMs=50) and fallback (group 2: intervalSeconds=90)
 	// using a fake clock and deterministic probe latencies.
 	var (
-		probeMu   sync.Mutex
-		latA      = 100 * time.Millisecond
-		latB      = 200 * time.Millisecond
-		failA     = false
-		failB     = false
-		fbFail0   = true // fallback slot 0 (exitB) initially fails so fallback picks slot 1 (exitA)
-		fbSweeps0 atomic.Int32
+		probeMu sync.Mutex
+		latA    = 100 * time.Millisecond
+		latB    = 200 * time.Millisecond
+		failA   = false
+		failB   = false
+		fbFail0 = true // fallback slot 0 (exitB) initially fails so fallback picks slot 1 (exitA)
 	)
 	clock := newFakeProbeClock(time.Date(2026, 12, 16, 19, 0, 0, 0, time.UTC))
 	sched := newFakeFallbackScheduler(t, clock, initial.Session)
@@ -818,7 +817,6 @@ func TestImportedMatchAutoLatencyToleranceIntervalAndFailClosed(t *testing.T) {
 		probeMu.Lock()
 		defer probeMu.Unlock()
 		if memberSlot == 0 {
-			fbSweeps0.Add(1)
 			if fbFail0 {
 				return ProbeResult{Outcome: ProbeOutcomeFailed, CompletedAt: clock.Now()}, nil
 			}

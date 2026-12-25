@@ -54,7 +54,7 @@ func reloadEnvSettings() error {
 
 func init() {
 	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		h := &Handler{ctx: ctx}
+		h := &Handler{}
 		if streamSettings, ok := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig); ok && streamSettings.SocketSettings != nil {
 			h.resolveStrategy = streamSettings.SocketSettings.DomainStrategy
 			h.usesDialerProxy = len(streamSettings.SocketSettings.DialerProxy) > 0
@@ -98,7 +98,6 @@ type FinalRule struct {
 
 // Handler handles Freedom connections.
 type Handler struct {
-	ctx             context.Context
 	policyManager   policy.Manager
 	config          *Config
 	finalRules      []*FinalRule
@@ -679,13 +678,6 @@ type PacketWriter struct {
 	OutGateway      net.Address
 }
 
-func (w *PacketWriter) lookupCtx() context.Context {
-	if w.ctx != nil {
-		return w.ctx
-	}
-	return w.Handler.ctx
-}
-
 func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	for {
 		mb2, b := buf.SplitFirst(mb)
@@ -707,9 +699,8 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 					b.UDP.Address = ip
 				} else {
 					shouldUseSystemResolver := true
-					lookupCtx := w.lookupCtx()
 					if strategy := w.Handler.resolveStrategy; strategy.HasStrategy() {
-						ips, err := internet.LookupForIPContext(lookupCtx, b.UDP.Address.Domain(), strategy, w.OutGateway)
+						ips, err := internet.LookupForIPContext(w.ctx, b.UDP.Address.Domain(), strategy, w.OutGateway)
 						if err != nil {
 							// drop packet if resolve failed when forceIP or on terminal F5 context error
 							if strategy.ForceIP() || dns.IsTerminalContextError(err) {
@@ -722,7 +713,7 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 						}
 					}
 					if shouldUseSystemResolver {
-						ip = hostsAddress(lookupCtx, b.UDP.Address.Domain())
+						ip = hostsAddress(w.ctx, b.UDP.Address.Domain())
 						shouldUseSystemResolver = ip == nil
 					}
 					if shouldUseSystemResolver {

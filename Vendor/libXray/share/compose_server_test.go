@@ -65,23 +65,12 @@ func TestComposeServerMatchesTheImportedLink(t *testing.T) {
 				t.Fatalf("import of %s: %v", test.imported, err)
 			}
 			if typed.Profiles[0].Name != want.Profiles[0].Name || typed.Profiles[0].Format != want.Profiles[0].Format ||
-				!sameJSON(t, typed.Profiles[0].Config, want.Profiles[0].Config) {
+				!bytesEqualJSON(typed.Profiles[0].Config, want.Profiles[0].Config) {
 				t.Fatalf("typed %s\n  %s %s\nimported %s\n  %s %s", composed.Text, typed.Profiles[0].Name, typed.Profiles[0].Config,
 					test.imported, want.Profiles[0].Name, want.Profiles[0].Config)
 			}
 		})
 	}
-}
-
-func sameJSON(t *testing.T, a, b json.RawMessage) bool {
-	t.Helper()
-	var left, right any
-	if json.Unmarshal(a, &left) != nil || json.Unmarshal(b, &right) != nil {
-		t.Fatalf("invalid JSON %s %s", a, b)
-	}
-	first, _ := json.Marshal(left)
-	second, _ := json.Marshal(right)
-	return string(first) == string(second)
 }
 
 // A field that cannot make the server is named, so the form can show it beside the draft.

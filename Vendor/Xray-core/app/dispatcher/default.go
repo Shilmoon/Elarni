@@ -40,13 +40,6 @@ type cachedReader struct {
 	capped     bool
 }
 
-func (r *cachedReader) cacheLen() int32 {
-	r.Lock()
-	n := r.cache.Len()
-	r.Unlock()
-	return n
-}
-
 func (r *cachedReader) sniffCapped() bool {
 	r.Lock()
 	capped := r.capped || r.cache.Len() >= maxSniffCacheBytes
@@ -785,7 +778,6 @@ func buildFlowOwnership(ctx context.Context, route routing.Route, ruleTag string
 	var recoveryBalancer string
 	if pinned := routing.PolicyPinnedFromContext(ctx); pinned != nil {
 		ownership.RuleSet = pinned.RuleSet()
-		ownership.RecoverySequence = pinned.RecoverySequence()
 		ownership.RouteGeneration = pinned.RouteGeneration()
 		if pinned.HasPolicies() {
 			ownership.HasPolicies = true
@@ -794,7 +786,6 @@ func buildFlowOwnership(ctx context.Context, route routing.Route, ruleTag string
 		recoveryBalancer = pinned.RecoveryBalancer()
 	} else if pinned, ok := routing.PinnedFromContext(ctx).(routing.Pinned); ok && pinned != nil {
 		ownership.RuleSet = pinned.RuleSet()
-		ownership.RecoverySequence = pinned.Move()
 	}
 
 	if pr, ok := route.(routing.PolicyRoute); ok && pr != nil {

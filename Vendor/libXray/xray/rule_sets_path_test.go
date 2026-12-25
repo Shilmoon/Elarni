@@ -311,16 +311,6 @@ func (c *pathCore) move(member, set string) {
 	}
 }
 
-// wait waits for what a test set off to get where the test can see it.
-func (c *pathCore) wait(what string, reached func() bool) {
-	c.t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); !reached(); time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			c.t.Fatal(what)
-		}
-	}
-}
-
 func (c *pathCore) get(host string) string {
 	return c.fetch(host, "/", 5*time.Second)
 }
@@ -488,7 +478,7 @@ func TestAMoveTakesTheNamesOfTheAppsToTheNameServerOfTheServerMovedTo(t *testing
 	release := c.own.hold()
 	defer release()
 	late := socket.ask("late."+c.site, dnsmessage.TypeTXT)
-	c.wait("the query that is sent on did not reach the name server", func() bool {
+	waitCondition(t, 5*time.Second, "the query that is sent on did not reach the name server", func() bool {
 		return c.own.count("late."+c.site, dnsmessage.TypeTXT) != 0
 	})
 	c.move("b", "other")
@@ -524,7 +514,7 @@ func TestAMoveLeavesThePeersOfAnOpenSocketOnTheirServer(t *testing.T) {
 	socket.send(old, []byte("one"))
 	socket.echoes("a one")
 	socket.send(old, []byte("late two"))
-	c.wait("the datagram did not reach what the server reaches", func() bool { return c.aEcho.held() != 0 })
+	waitCondition(t, 5*time.Second, "the datagram did not reach what the server reaches", func() bool { return c.aEcho.held() != 0 })
 	c.move("b", "other")
 	socket.send(fresh, []byte("three"))
 	socket.send(old, []byte("four"))

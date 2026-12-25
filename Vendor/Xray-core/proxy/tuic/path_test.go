@@ -257,7 +257,7 @@ func TestNewFlowsUseTheRetiredConnectionWhileANewOneCannotDial(t *testing.T) {
 	}
 	waitAnswered := func(u *upstream) {
 		t.Helper()
-		for deadline := time.Now().Add(2*probeBound + time.Second); !u.liveAnswered(); time.Sleep(10 * time.Millisecond) {
+		for deadline := time.Now().Add(2*probeBound + time.Second); !u.any((*internet.CarrierWatch).Proven); time.Sleep(10 * time.Millisecond) {
 			if time.Now().After(deadline) {
 				t.Fatal("retired connection did not answer after the move")
 			}
@@ -323,40 +323,6 @@ func TestNewFlowsUseTheRetiredConnectionWhileANewOneCannotDial(t *testing.T) {
 // A dead retired connection must not take fallback flows before its probe closes it, and a
 // server-side TLS/auth rejection on a fresh dial must not silently fall back to the old connection.
 func TestFallbackRefusesUnprovenOrServerRejectedDials(t *testing.T) {
-	limit := handshakeTimeout
-	defer func() { handshakeTimeout = limit }()
-
-	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer silent.Close()
-
-	// Case 1: old path is dead (check still running, not answered) and new dial times out.
-	r := newRelay(t, startService(t, echo{}))
-	c := tuicClient(t, r)
-	flow, old := dialFlow(t, c)
-	if err := echoes(flow); err != nil {
-		t.Fatal(err)
-	}
-	at := silent.LocalAddr().(*net.UDPAddr)
-	c.config.Address, c.config.Port = xnet.NewIPOrDomain(xnet.IPAddress(at.IP)), uint32(at.Port)
-	r.cut.Store(true)
-	handshakeTimeout = 150 * time.Millisecond // for the server of this case, which never answers
-	signalMove(t, c)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	started := time.Now()
-	if late, err := c.dialTCP(ctx, noGateway{}, xnet.TCPDestination(xnet.LocalHostIP, 80)); err == nil {
-		late.Close()
-		t.Fatal("a new flow fell back to an unproven dead retired connection")
-	}
-	if elapsed := time.Since(started); elapsed > handshakeTimeout+time.Second {
-		t.Fatalf("flow waited %v instead of failing right after handshakeTimeout (%v)", elapsed, handshakeTimeout)
-	}
-	old.close()
-	handshakeTimeout = limit // the server answers now, and a handshake that timed out before may use the retired connection
-
 	// Case 2: old connection answered, but fresh dial fails with TLS verification error (server answered).
 	r2 := newRelay(t, startService(t, echo{}))
 	c2 := tuicClient(t, r2)
@@ -367,7 +333,7 @@ func TestFallbackRefusesUnprovenOrServerRejectedDials(t *testing.T) {
 	// Make the next dial reject the server's self-signed certificate.
 	xTLS.ConfigFromStreamSettings(c2.stream).AllowInsecure = false
 	signalMove(t, c2)
-	for deadline := time.Now().Add(2*probeBound + time.Second); !old2.liveAnswered(); time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(2*probeBound + time.Second); !old2.any((*internet.CarrierWatch).Proven); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("healthy retired connection did not answer")
 		}

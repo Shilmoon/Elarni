@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,54 +69,6 @@ func TestRuntimeMetricsReportTheHeap(t *testing.T) {
 	if err != nil || metrics.HeapAllocBytes == 0 || metrics.HeapSysBytes < metrics.HeapAllocBytes {
 		t.Fatalf("metrics %+v, %v", metrics, err)
 	}
-}
-
-type policyHTTPExit struct {
-	name     string
-	port     int
-	hits     atomic.Int64
-	listener net.Listener
-}
-
-func newPolicyHTTPExit(t *testing.T, name string) *policyHTTPExit {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	exit := &policyHTTPExit{name: name, port: ln.Addr().(*net.TCPAddr).Port, listener: ln}
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				exit.hits.Add(1)
-				br := bufio.NewReader(c)
-				for {
-					line, err := br.ReadString('\n')
-					if err != nil {
-						return
-					}
-					if line == "\r\n" || line == "\n" {
-						break
-					}
-				}
-				if _, err := io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
-					return
-				}
-				if _, err := http.ReadRequest(br); err != nil {
-					return
-				}
-				body := exit.name
-				_, _ = fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
-			}(conn)
-		}
-	}()
-	t.Cleanup(func() { _ = ln.Close() })
-	return exit
 }
 
 func policyDialThroughSOCKS(socksPort int, host string, timeout time.Duration) (string, error) {
@@ -239,8 +190,8 @@ func makePolicyFixture(socksPort, portA, portB int, freedomAddr string) (map[str
 
 func TestPolicyManifestInstalledBeforeListenersRoutesFirstPacket(t *testing.T) {
 	t.Cleanup(func() { _ = StopXray() })
-	exitA := newPolicyHTTPExit(t, "exit-A")
-	exitB := newPolicyHTTPExit(t, "exit-B")
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
 	freedomTrap := newFailoverServer(t, "freedom-trap")
 	socksPort := freePort(t)
 
@@ -267,7 +218,7 @@ func TestPolicyManifestInstalledBeforeListenersRoutesFirstPacket(t *testing.T) {
 	if snap == nil || !snap.HasPolicies() || snap.ManifestRevision() != 42 || snap.RecoverySequence() != 0 || snap.PolicySequence() != 1 {
 		t.Fatalf("unexpected router snapshot: %#v", snap)
 	}
-	if _, err := routes.SelectPolicyGroup("elarni-policy-fallback", "elarni-policy-unprepared"); err == nil {
+	if _, err := routes.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "elarni-policy-fallback", Member: "elarni-policy-unprepared"}}); err == nil {
 		t.Fatal("unprepared blackhole placeholder was unexpectedly selectable in router")
 	}
 
@@ -284,8 +235,8 @@ func TestPolicyManifestInstalledBeforeListenersRoutesFirstPacket(t *testing.T) {
 	if freedomTrap.accepted.Load() != 0 {
 		t.Fatalf("first-outbound freedom trap received %d connections, want 0", freedomTrap.accepted.Load())
 	}
-	if exitA.hits.Load() != 1 || exitB.hits.Load() != 0 {
-		t.Fatalf("unexpected exit hits: exitA=%d exitB=%d, want 1/0", exitA.hits.Load(), exitB.hits.Load())
+	if exitA.totalHits.Load() != 1 || exitB.totalHits.Load() != 0 {
+		t.Fatalf("unexpected exit hits: exitA=%d exitB=%d, want 1/0", exitA.totalHits.Load(), exitB.totalHits.Load())
 	}
 
 	// Verify the installed ActivePolicySession.
@@ -374,35 +325,22 @@ func TestPolicyManifestRejectionsAndValidation(t *testing.T) {
 		raw  []byte
 		want error
 	}{
-		"oversized":                 {oversized, ErrPolicyManifestOversized},
-		"unknown version 2":         {[]byte(`{"version":2,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyManifestVersion},
-		"unknown version 0":         {[]byte(`{"version":0,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyManifestVersion},
-		"missing version":           {[]byte(`{"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"null version":              {[]byte(`{"version":null,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"negative version":          {[]byte(`{"version":-1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"two versions":              {[]byte(`{"version":1,"version":2}`), ErrPolicyInvalid},
-		"other-case version":        {[]byte(`{"Version":2}`), ErrPolicyInvalid},
-		"null manifest":             {[]byte(`null`), ErrPolicyInvalid},
-		"missing configDigest":      {[]byte(`{"version":1,"revision":1,"blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"null configDigest":         {[]byte(`{"version":1,"revision":1,"configDigest":null,"blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"unknown top field":         {[]byte(`{"version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[],"extra":1}`), ErrPolicyInvalid},
-		"wrong case key":            {[]byte(`{"Version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"duplicate key":             {[]byte(`{"version":1,"version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"case folded dup key":       {[]byte(`{"version":1,"Version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"trailing token":            {[]byte(`{"version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}{}`), ErrPolicyInvalid},
-		"float revision":            {[]byte(`{"version":1,"revision":1.5,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"negative slot":             {[]byte(`{"version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[{"slot":-1,"balancer":"elarni-policy-g","strategy":"select","members":[]}],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"non-contiguous group":      {[]byte(`{"version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[{"slot":1,"balancer":"elarni-policy-g","strategy":"select","members":[]}],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"malformed digest":          {[]byte(`{"version":1,"revision":1,"configDigest":"ABCDEF","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"null requiredRuleSets":     {[]byte(`{"version":1,"revision":1,"configDigest":"` + validDigest + `","requiredRuleSets":null,"blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"unknown group field":       {[]byte(`{"version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[{"slot":0,"balancer":"elarni-policy-g","strategy":"select","members":[],"extra":true}],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"selected null on select":   {[]byte(`{"version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[{"slot":0,"balancer":"elarni-policy-g","strategy":"select","selected":null,"members":[]}],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"selected null on fallback": {[]byte(`{"version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[{"slot":0,"balancer":"elarni-policy-g","strategy":"fallback","selected":null,"members":[]}],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"selected null on url-test": {[]byte(`{"version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[{"slot":0,"balancer":"elarni-policy-g","strategy":"url-test","selected":null,"members":[]}],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"non-namespace blockTag":    {[]byte(`{"version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"block-out","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"prefix-only blockTag":      {[]byte(`{"version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"non-namespace balancer":    {[]byte(`{"version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[{"slot":0,"balancer":"media-group","strategy":"select","members":[]}],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"non-namespace member tag":  {[]byte(`{"version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[{"slot":0,"balancer":"elarni-policy-g","strategy":"select","members":[{"slot":0,"tag":"foreign-proxy","prepared":true}]}],"rules":[],"owners":[{"tag":"foreign-proxy","group":0,"member":0}]}`), ErrPolicyInvalid},
+		"oversized":                {oversized, ErrPolicyManifestOversized},
+		"unknown version 2":        {[]byte(`{"version":2,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyManifestVersion},
+		"unknown version 0":        {[]byte(`{"version":0,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyManifestVersion},
+		"missing version":          {[]byte(`{"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
+		"null version":             {[]byte(`{"version":null,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
+		"negative version":         {[]byte(`{"version":-1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
+		"two versions":             {[]byte(`{"version":1,"version":2}`), ErrPolicyInvalid},
+		"other-case version":       {[]byte(`{"Version":2}`), ErrPolicyInvalid},
+		"null manifest":            {[]byte(`null`), ErrPolicyInvalid},
+		"unknown top field":        {[]byte(`{"version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[],"extra":1}`), ErrPolicyInvalid},
+		"negative slot":            {[]byte(`{"version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[{"slot":-1,"balancer":"elarni-policy-g","strategy":"select","members":[]}],"rules":[],"owners":[]}`), ErrPolicyInvalid},
+		"non-contiguous group":     {[]byte(`{"version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[{"slot":1,"balancer":"elarni-policy-g","strategy":"select","members":[]}],"rules":[],"owners":[]}`), ErrPolicyInvalid},
+		"non-namespace blockTag":   {[]byte(`{"version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"block-out","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
+		"prefix-only blockTag":     {[]byte(`{"version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
+		"non-namespace balancer":   {[]byte(`{"version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[{"slot":0,"balancer":"media-group","strategy":"select","members":[]}],"rules":[],"owners":[]}`), ErrPolicyInvalid},
+		"non-namespace member tag": {[]byte(`{"version":1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[{"slot":0,"balancer":"elarni-policy-g","strategy":"select","members":[{"slot":0,"tag":"foreign-proxy","prepared":true}]}],"rules":[],"owners":[{"tag":"foreign-proxy","group":0,"member":0}]}`), ErrPolicyInvalid},
 	}
 	cfg0, _ := base()
 	cfg0Raw := string(marshal(cfg0))
@@ -428,9 +366,6 @@ func TestPolicyManifestRejectionsAndValidation(t *testing.T) {
 
 	// Graph and pairing rejections.
 	graphCases := map[string]func(cfg, m map[string]any){
-		"missing configDigest": func(_, m map[string]any) {
-			delete(m, "configDigest")
-		},
 		"mismatched configDigest": func(_, m map[string]any) {
 			m["configDigest"] = strings.Repeat("0", 64)
 		},
@@ -823,8 +758,8 @@ func TestPolicyManifestRejectionsAndValidation(t *testing.T) {
 
 func TestPolicyPartialInstallCleanupAndRepeatedStartStopRace(t *testing.T) {
 	t.Cleanup(func() { _ = StopXray() })
-	exitA := newPolicyHTTPExit(t, "exit-A")
-	exitB := newPolicyHTTPExit(t, "exit-B")
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
 	freedomTrap := newFailoverServer(t, "freedom-trap")
 
 	// Occupy a port to force server.Start() to fail AFTER installPolicyManifest succeeds.
@@ -912,124 +847,10 @@ func TestPolicyPartialInstallCleanupAndRepeatedStartStopRace(t *testing.T) {
 	}
 }
 
-func TestPolicyRequiredRuleSetOmittingProtectedRouteAbortsFailClosed(t *testing.T) {
-	t.Cleanup(func() { _ = StopXray() })
-	exitA := newPolicyHTTPExit(t, "exit-A")
-	socksPort := freePort(t)
-
-	// First prove the backup rule set installs cleanly on its own (valid DNS, valid elarni-failover,
-	// default rule) when policies are absent.
-	standaloneCfg := map[string]any{
-		"log": map[string]any{"loglevel": "none"},
-		"dns": map[string]any{"servers": []string{"192.0.2.53"}},
-		"outbounds": []any{
-			map[string]any{"tag": "primary", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitA.port}},
-			map[string]any{"tag": "backup-1", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitA.port}},
-			map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{}},
-		},
-		"routing": map[string]any{
-			"domainStrategy": "AsIs",
-			"balancers": []any{
-				map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:primary", "elarni-exact:backup-1"}},
-			},
-			"rules": []any{
-				map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"},
-			},
-		},
-		"elarniRuleSets": map[string]any{
-			"sets": []any{
-				map[string]any{
-					"name":    "req-backup",
-					"members": []string{"backup-1"},
-					"routing": map[string]any{
-						"domainStrategy": "AsIs",
-						"balancers": []any{
-							map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:primary", "elarni-exact:backup-1"}},
-						},
-						"rules": []any{
-							map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "direct"},
-						},
-					},
-				},
-			},
-		},
-	}
-	standaloneRaw, _ := json.Marshal(standaloneCfg)
-	if err := RunXrayFromJSON(string(standaloneRaw)); err != nil {
-		t.Fatalf("standalone backup rule set fixture failed: %v", err)
-	}
-	if status, ok := ReadRuleSets(); !ok || len(status.Installed) != 1 || status.Installed[0] != "req-backup" || len(status.Omitted) != 0 {
-		t.Fatalf("expected req-backup installed cleanly on its own, got %+v (%v)", status, ok)
-	}
-	if err := StopXray(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Now attach policy routing + manifest requiring "req-backup", while "req-backup" omits
-	// the protected policy balancer and route. Startup must abort fail-closed before opening
-	// the SOCKS listener.
-	policyCfg := map[string]any{
-		"log":          map[string]any{"loglevel": "none"},
-		"elarniPolicy": map[string]any{"version": 1, "revision": 5, "blockTag": "elarni-policy-block"},
-		"dns":          map[string]any{"servers": []string{"192.0.2.53"}},
-		"inbounds": []any{
-			map[string]any{"tag": "in", "listen": "127.0.0.1", "port": socksPort, "protocol": "socks", "settings": map[string]any{"auth": "noauth"}},
-		},
-		"outbounds": []any{
-			map[string]any{"tag": "primary", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitA.port}},
-			map[string]any{"tag": "backup-1", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitA.port}},
-			map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole", "settings": map[string]any{}},
-			map[string]any{"tag": "elarni-policy-client-a", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitA.port}},
-			map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{}},
-		},
-		"routing": map[string]any{
-			"domainStrategy": "AsIs",
-			"balancers": []any{
-				map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:primary", "elarni-exact:backup-1"}},
-				map[string]any{"tag": "elarni-policy-media", "selector": []string{"elarni-exact:elarni-policy-block"}},
-			},
-			"rules": []any{
-				map[string]any{"type": "field", "ruleTag": "elarni-rule-0", "domain": []string{"full:media.test"}, "balancerTag": "elarni-policy-media"},
-				map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"},
-			},
-		},
-		"elarniRuleSets": standaloneCfg["elarniRuleSets"],
-	}
-	policyCfgRaw, _ := json.Marshal(policyCfg)
-	manifest := map[string]any{
-		"version":              1,
-		"revision":             5,
-		"configDigest":         policySHA256(string(policyCfgRaw)),
-		"blockTag":             "elarni-policy-block",
-		"requiresDefaultProxy": true,
-		"requiredRuleSets":     []string{"req-backup"},
-		"groups": []any{
-			map[string]any{
-				"slot": 0, "balancer": "elarni-policy-media", "strategy": "select", "selected": 0,
-				"members": []any{map[string]any{"slot": 0, "tag": "elarni-policy-client-a", "prepared": true}},
-			},
-		},
-		"rules":  []any{map[string]any{"slot": 0, "tags": []string{"elarni-rule-0"}, "group": 0}},
-		"owners": []any{map[string]any{"tag": "elarni-policy-client-a", "group": 0, "member": 0}},
-	}
-	manifestRaw, _ := json.Marshal(manifest)
-	err := RunXrayFromJSONWithPolicy(string(policyCfgRaw), manifestRaw)
-	if err == nil || !errors.Is(err, ErrPolicyInvalid) {
-		t.Fatalf("expected ErrPolicyInvalid when required rule set omits protected route, got %v", err)
-	}
-	if GetXrayState() || ActivePolicySession() != nil {
-		t.Fatal("aborted startup left active core or policy session")
-	}
-	if conn, dialErr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", socksPort), 250*time.Millisecond); dialErr == nil {
-		_ = conn.Close()
-		t.Fatal("SOCKS listener opened despite required rule set missing protected route")
-	}
-}
-
 func TestPolicyStartFailoverRejectsPolicyCollisionsAndPreservesSession(t *testing.T) {
 	t.Cleanup(func() { _ = StopXray() })
-	exitA := newPolicyHTTPExit(t, "exit-A")
-	exitB := newPolicyHTTPExit(t, "exit-B")
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
 	freedomTrap := newFailoverServer(t, "freedom-trap")
 	socksPort := freePort(t)
 

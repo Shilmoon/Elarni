@@ -1328,10 +1328,3 @@ func linuxMarkControl(mark uint32) func(string, string, syscall.RawConn) error {
 		return result
 	}
 }
-
-func decodeLinuxJSON(data []byte, target any) error {
-	if decodeStrictJSON(data, target) != nil {
-		return errors.New("invalid_request")
-	}
-	return nil
-}

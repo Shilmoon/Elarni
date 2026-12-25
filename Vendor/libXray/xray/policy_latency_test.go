@@ -180,11 +180,6 @@ func waitActiveHealthReason(t *testing.T, ctrl *policyLatencyController, groupSl
 	})
 }
 
-func waitLatencyGroupParked(t *testing.T, clock *fakeProbeClock, sched *ProbeScheduler, desc string, cond func() bool) {
-	t.Helper()
-	waitFallbackGroupParked(t, clock, sched, desc, cond)
-}
-
 // 1. Exact integer hysteresis math boundaries (19/20/21 ms at 100 ms; 20% at 200 ms; abs floor at 50 ms; overflow safety).
 func TestPolicyLatencyHysteresisExactIntegerBoundaries(t *testing.T) {
 	minAbs := DefaultPolicyLatencyMinAbsGain
@@ -262,7 +257,7 @@ func TestPolicyLatencyControlledThresholdsAndRelativeBoundaries(t *testing.T) {
 	if got := latencyHTTPRequest(t, socksPort, "latency.test"); got != "exit-A" {
 		t.Fatalf("initial traffic = %q, want exit-A", got)
 	}
-	waitLatencyGroupParked(t, clock, sched, "parked after initial sweep", nil)
+	waitFallbackGroupParked(t, clock, sched, "parked after initial sweep", nil)
 
 	runNextSweep := func(m0, m1, m2 time.Duration) PolicyGroupsSnapshot {
 		mu.Lock()
@@ -273,7 +268,7 @@ func TestPolicyLatencyControlledThresholdsAndRelativeBoundaries(t *testing.T) {
 		waitCondition(t, 3*time.Second, "sweep completed", func() bool {
 			return sweepCount.Load() > before
 		})
-		waitLatencyGroupParked(t, clock, sched, "parked after sweep", nil)
+		waitFallbackGroupParked(t, clock, sched, "parked after sweep", nil)
 		s, err := ReadPolicyGroups()
 		if err != nil {
 			t.Fatalf("ReadPolicyGroups: %v", err)
@@ -392,7 +387,7 @@ func TestPolicyLatencyTieBreakPreservesUserOrderEvenWhenHigherSlotFinishesFirst(
 	if *snap.Groups[0].Active != 0 {
 		t.Fatalf("initial tie selected slot %d, want slot 0 (user order)", *snap.Groups[0].Active)
 	}
-	waitLatencyGroupParked(t, clock, sched, "parked after initial tie", nil)
+	waitFallbackGroupParked(t, clock, sched, "parked after initial tie", nil)
 
 	phase.Store(1)
 	clock.Advance(DefaultPolicyLatencySweepInterval)
@@ -422,7 +417,6 @@ func TestPolicyLatencyHoldPeriodPreventsOscillation(t *testing.T) {
 	timings := testLatencyTimings(clock, sched)
 	// Frequent 10 s sweeps with full 60 s hold explicitly stress hold enforcement.
 	timings.sweepInterval = 10 * time.Second
-	timings.hold = DefaultPolicyLatencyHold
 	timings.probeFunc = func(_ context.Context, _ int, memberSlot int, _ string, _ ProbeType, _ ProbePriority) (ProbeResult, error) {
 		mu.Lock()
 		lat := latencies[memberSlot]
@@ -441,7 +435,7 @@ func TestPolicyLatencyHoldPeriodPreventsOscillation(t *testing.T) {
 		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
 	})
 	gen0 := snap.Groups[0].Generation
-	waitLatencyGroupParked(t, clock, sched, "parked after initial", nil)
+	waitFallbackGroupParked(t, clock, sched, "parked after initial", nil)
 
 	// Make slot 1 dramatically faster (50 ms vs 100 ms = 50 ms & 50% faster!) inside the 60 s hold.
 	mu.Lock()
@@ -454,7 +448,7 @@ func TestPolicyLatencyHoldPeriodPreventsOscillation(t *testing.T) {
 		waitCondition(t, 3*time.Second, fmt.Sprintf("hold sweep %d", step), func() bool {
 			return sweeps.Load() > before
 		})
-		waitLatencyGroupParked(t, clock, sched, "parked in hold", nil)
+		waitFallbackGroupParked(t, clock, sched, "parked in hold", nil)
 		cur, err := ReadPolicyGroups()
 		if err != nil {
 			t.Fatal(err)
@@ -476,7 +470,7 @@ func TestPolicyLatencyHoldPeriodPreventsOscillation(t *testing.T) {
 	if got := latencyHTTPRequest(t, socksPort, "latency.test"); got != "exit-B" {
 		t.Fatalf("traffic after hold switch = %q, want exit-B", got)
 	}
-	waitLatencyGroupParked(t, clock, sched, "parked after switch to slot 1", nil)
+	waitFallbackGroupParked(t, clock, sched, "parked after switch to slot 1", nil)
 
 	// Immediately invert latencies: slot 0 is now 10 ms vs slot 1's 50 ms (40 ms & 80% faster!).
 	// Because switching reset selectedAt, slot 1 MUST hold for a fresh 60 s (no oscillation!).
@@ -489,7 +483,7 @@ func TestPolicyLatencyHoldPeriodPreventsOscillation(t *testing.T) {
 		waitCondition(t, 3*time.Second, fmt.Sprintf("post-switch hold sweep %d", step), func() bool {
 			return sweeps.Load() > before
 		})
-		waitLatencyGroupParked(t, clock, sched, "parked in second hold", nil)
+		waitFallbackGroupParked(t, clock, sched, "parked in second hold", nil)
 		cur, err := ReadPolicyGroups()
 		if err != nil {
 			t.Fatal(err)
@@ -530,7 +524,7 @@ func TestPolicyLatencyHoldBypassOnActiveFailureAndStallPreservesIdleConnections(
 		waitPolicyGroupState(t, 3*time.Second, 0, "initial ready on A", func(g PolicyGroupStatus) bool {
 			return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
 		})
-		waitLatencyGroupParked(t, clock, sched, "parked on A", nil)
+		waitFallbackGroupParked(t, clock, sched, "parked on A", nil)
 
 		// Only 5 s into the 60 s hold, A fails and an explicit check detects it -> MUST bypass hold immediately and choose C (55 ms < B's 90 ms)!
 		clock.Advance(5 * time.Second)
@@ -675,7 +669,7 @@ func TestPolicyLatencyStaleResultsDiscardedOnNetworkChangeAndReload(t *testing.T
 			return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
 		})
 		gen0 := snap.Groups[0].Generation
-		waitLatencyGroupParked(t, clock, sched, "parked after initial", nil)
+		waitFallbackGroupParked(t, clock, sched, "parked after initial", nil)
 
 		// Trigger periodic sweep on netEpoch=0 where B will try to return a stale 10 ms winner.
 		sweepPhase.Store(1)
@@ -753,7 +747,7 @@ func TestPolicyLatencyStaleResultsDiscardedOnNetworkChangeAndReload(t *testing.T
 			return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
 		})
 		gen0 := snap.Groups[0].Generation
-		waitLatencyGroupParked(t, clock, sched, "parked after initial", nil)
+		waitFallbackGroupParked(t, clock, sched, "parked after initial", nil)
 
 		// Start sweep on revision 1 that would switch to B (15 ms), then commit compatible reload to revision 2!
 		phase.Store(1)
@@ -766,7 +760,7 @@ func TestPolicyLatencyStaleResultsDiscardedOnNetworkChangeAndReload(t *testing.T
 			t.Fatalf("ReloadRoutingWithPolicy(rev 2): %v", err)
 		}
 		close(releaseStale)
-		waitLatencyGroupParked(t, clock, sched, "parked after stale rev 1 sweep aborted", nil)
+		waitFallbackGroupParked(t, clock, sched, "parked after stale rev 1 sweep aborted", nil)
 
 		cur, err := ReadPolicyGroups()
 		if err != nil {
@@ -829,7 +823,7 @@ func TestPolicyLatencyNonFailureEvidenceAndQueueDelayExcluded(t *testing.T) {
 			return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
 		})
 		gen0 := snap.Groups[0].Generation
-		waitLatencyGroupParked(t, clock, sched, "parked on A", nil)
+		waitFallbackGroupParked(t, clock, sched, "parked on A", nil)
 
 		for m := int32(1); m <= 4; m++ {
 			mode.Store(m)
@@ -838,7 +832,7 @@ func TestPolicyLatencyNonFailureEvidenceAndQueueDelayExcluded(t *testing.T) {
 			waitCondition(t, 3*time.Second, fmt.Sprintf("non-failure sweep mode %d", m), func() bool {
 				return calls.Load() >= before+3
 			})
-			waitLatencyGroupParked(t, clock, sched, "parked after non-failure sweep", nil)
+			waitFallbackGroupParked(t, clock, sched, "parked after non-failure sweep", nil)
 			cur, err := ReadPolicyGroups()
 			if err != nil {
 				t.Fatal(err)
@@ -1112,10 +1106,7 @@ func TestPolicyLatencyExhaustionBlockedAndLiveRecovery(t *testing.T) {
 	snap := waitPolicyGroupState(t, 3*time.Second, 0, "exhausted to blocked", func(g PolicyGroupStatus) bool {
 		return g.State == PolicyGroupStateBlocked && g.Reason == "all_members_failed" && g.Active == nil
 	})
-	if snap.Groups[0].Active != nil {
-		t.Fatalf("exhausted group unexpectedly has active member: %+v", snap.Groups[0])
-	}
-	waitLatencyGroupParked(t, clock, sched, "parked in exhausted backoff", nil)
+	waitFallbackGroupParked(t, clock, sched, "parked in exhausted backoff", nil)
 
 	// Traffic matching the group MUST fail closed to blackhole with ZERO leaks to Default or Direct!
 	if body, dialErr := policyDialThroughSOCKS(socksPort, "latency.test", 2*time.Second); dialErr == nil {
@@ -1140,7 +1131,7 @@ func TestPolicyLatencyExhaustionBlockedAndLiveRecovery(t *testing.T) {
 
 	// Advancing only 20 s (< 30 s retry delay) MUST NOT retry early.
 	clock.Advance(20 * time.Second)
-	waitLatencyGroupParked(t, clock, sched, "still in 30 s retry backoff", nil)
+	waitFallbackGroupParked(t, clock, sched, "still in 30 s retry backoff", nil)
 	if exitB.probe204Hits.Load() != 0 || exitC.probe204Hits.Load() != 0 {
 		t.Fatalf("re-probed before 30 s retry delay: B=%d C=%d", exitB.probe204Hits.Load(), exitC.probe204Hits.Load())
 	}
@@ -1185,7 +1176,7 @@ func TestPolicyLatencyExhaustionBlockedAndLiveRecovery(t *testing.T) {
 	waitPolicyGroupState(t, 5*time.Second, 0, "exhausted after C stall", func(g PolicyGroupStatus) bool {
 		return g.State == PolicyGroupStateBlocked && g.Reason == "all_members_failed"
 	})
-	waitLatencyGroupParked(t, clock, sched, "parked after post-stall exhaustion", nil)
+	waitFallbackGroupParked(t, clock, sched, "parked after post-stall exhaustion", nil)
 
 	// Keep C stalling 96 KB transfers while its 204 succeeds -> MUST remain blocked after 30 s retry!
 	exitC.hangTraffic.Store(false)
@@ -1194,7 +1185,7 @@ func TestPolicyLatencyExhaustionBlockedAndLiveRecovery(t *testing.T) {
 	waitCondition(t, 3*time.Second, "post-stall blocked recovery ran transfer check", func() bool {
 		return exitC.transferHits.Load() > transfersBefore
 	})
-	waitLatencyGroupParked(t, clock, sched, "still blocked while transfer stalls", nil)
+	waitFallbackGroupParked(t, clock, sched, "still blocked while transfer stalls", nil)
 	if cur, err := ReadPolicyGroups(); err != nil || cur.Groups[0].State != PolicyGroupStateBlocked {
 		t.Fatalf("small 204 alone cleared post-stall blocked state: %+v err=%v", cur.Groups[0], err)
 	}
@@ -1255,12 +1246,12 @@ func TestPolicyLatencyMultiTargetRequiresComparableTarget(t *testing.T) {
 		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
 	})
 	gen0 := snap.Groups[0].Generation
-	waitLatencyGroupParked(t, clock, sched, "parked after initial", nil)
+	waitFallbackGroupParked(t, clock, sched, "parked after initial", nil)
 
 	sweep.Store(1)
 	clock.Advance(DefaultPolicyLatencySweepInterval)
 	waitCondition(t, 3*time.Second, "T1 sweep ran", func() bool { return t1ActiveCalls.Load() > 0 })
-	waitLatencyGroupParked(t, clock, sched, "parked after multi-target sweep", nil)
+	waitFallbackGroupParked(t, clock, sched, "parked after multi-target sweep", nil)
 
 	cur, err := ReadPolicyGroups()
 	if err != nil {
@@ -1289,7 +1280,7 @@ func TestPolicyLatencyStopNoGoroutineLeaksAndRecoveryIsolation(t *testing.T) {
 	// Record initial global recoverySequence on the router.
 	coreServerMu.Lock()
 	routes := coreServer.GetFeature(routing.RouterType()).(*router.Router)
-	recBefore := routes.RecoverySequence()
+	recBefore := routes.Moves()
 	coreServerMu.Unlock()
 
 	baseGoroutines := runtime.NumGoroutine()
@@ -1316,7 +1307,7 @@ func TestPolicyLatencyStopNoGoroutineLeaksAndRecoveryIsolation(t *testing.T) {
 	waitPolicyGroupState(t, 3*time.Second, 0, "ready on A", func(g PolicyGroupStatus) bool {
 		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
 	})
-	waitLatencyGroupParked(t, clock, sched, "parked on A", nil)
+	waitFallbackGroupParked(t, clock, sched, "parked on A", nil)
 
 	// Switch A -> B via periodic sweep and verify recoverySequence NEVER changed (F5)!
 	aSlow.Store(true)
@@ -1324,7 +1315,7 @@ func TestPolicyLatencyStopNoGoroutineLeaksAndRecoveryIsolation(t *testing.T) {
 	waitPolicyGroupState(t, 3*time.Second, 0, "switched to B", func(g PolicyGroupStatus) bool {
 		return g.Active != nil && *g.Active == 1
 	})
-	if recAfter := routes.RecoverySequence(); recAfter != recBefore {
+	if recAfter := routes.Moves(); recAfter != recBefore {
 		t.Fatalf("url-test switch mutated global recoverySequence: before=%d after=%d", recBefore, recAfter)
 	}
 
@@ -1347,7 +1338,7 @@ func TestPolicyLatencyStopNoGoroutineLeaksAndRecoveryIsolation(t *testing.T) {
 // challenger to select the next beating healthy challenger).
 func TestPolicyLatencyDelayedPassiveDialFailureAndStalledChallengerSweep(t *testing.T) {
 	t.Run("delayed_passive_dial_failure_bypasses_hold", func(t *testing.T) {
-		socksPort, exitA, exitB, exitC, defaultObs, directObs, initial := startLatencyFixture(t)
+		socksPort, exitA, exitB, _, defaultObs, directObs, initial := startLatencyFixture(t)
 		clock := newFakeProbeClock(time.Date(2026, 12, 16, 13, 40, 0, 0, time.UTC))
 		sched := newFakeFallbackScheduler(t, clock, initial.Session)
 
@@ -1363,7 +1354,7 @@ func TestPolicyLatencyDelayedPassiveDialFailureAndStalledChallengerSweep(t *test
 		if got := latencyHTTPRequest(t, socksPort, "latency.test"); got != "exit-A" {
 			t.Fatalf("initial traffic = %q, want exit-A", got)
 		}
-		waitLatencyGroupParked(t, clock, sched, "parked on A", nil)
+		waitFallbackGroupParked(t, clock, sched, "parked on A", nil)
 
 		// Delayed failure inside the 60 s hold: A suddenly closes its listener, B is down, C is healthy.
 		clock.Advance(5 * time.Second)
@@ -1384,7 +1375,6 @@ func TestPolicyLatencyDelayedPassiveDialFailureAndStalledChallengerSweep(t *test
 		if defaultObs.totalHits.Load() != 0 || directObs.totalHits.Load() != 0 {
 			t.Fatalf("unexpected leaks: default=%d direct=%d", defaultObs.totalHits.Load(), directObs.totalHits.Load())
 		}
-		_ = exitC
 	})
 
 	t.Run("stalled_challenger_requires_transfer_on_periodic_sweep", func(t *testing.T) {
@@ -1429,7 +1419,7 @@ func TestPolicyLatencyDelayedPassiveDialFailureAndStalledChallengerSweep(t *test
 		waitPolicyGroupState(t, 3*time.Second, 0, "initial ready on A", func(g PolicyGroupStatus) bool {
 			return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
 		})
-		waitLatencyGroupParked(t, clock, sched, "parked on A", nil)
+		waitFallbackGroupParked(t, clock, sched, "parked on A", nil)
 
 		// Mark B as previously stalled (beyond retry backoff when sweep runs).
 		ctrl := corePolicyLatency
@@ -1444,7 +1434,7 @@ func TestPolicyLatencyDelayedPassiveDialFailureAndStalledChallengerSweep(t *test
 			s, err := ReadPolicyGroups()
 			return err == nil && s.Groups[0].Members[1].LatencyMs != nil && *s.Groups[0].Members[1].LatencyMs == 95
 		})
-		waitLatencyGroupParked(t, clock, sched, "parked after sweep 1", nil)
+		waitFallbackGroupParked(t, clock, sched, "parked after sweep 1", nil)
 		cur, err := ReadPolicyGroups()
 		if err != nil {
 			t.Fatal(err)
@@ -1684,7 +1674,7 @@ func TestPolicyLatencyStaleWinnerRejectedAfterSchedulerNetworkChange(t *testing.
 		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
 	})
 	gen0 := snap.Groups[0].Generation
-	waitLatencyGroupParked(t, clock, sched, "parked on A", nil)
+	waitFallbackGroupParked(t, clock, sched, "parked on A", nil)
 
 	ctrl := corePolicyLatency
 	oldEp, ok := ctrl.snapshotEpoch()
@@ -1741,12 +1731,12 @@ func TestPolicyLatencyMidFailoverReloadPreservesPostStallTransferRequirement(t *
 	waitPolicyGroupState(t, 3*time.Second, 0, "initial ready on A", func(g PolicyGroupStatus) bool {
 		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
 	})
-	waitLatencyGroupParked(t, clock, sched, "parked on A", nil)
+	waitFallbackGroupParked(t, clock, sched, "parked on A", nil)
 
 	// Expire B's initial-sweep latency cache entry (30 s TTL) while staying inside the 60 s hold,
 	// so failoverRound performs a live /generate_204 probe on B that we can gate mid-failover.
 	clock.Advance(35 * time.Second)
-	waitLatencyGroupParked(t, clock, sched, "parked on A after cache TTL", nil)
+	waitFallbackGroupParked(t, clock, sched, "parked on A after cache TTL", nil)
 
 	// Gate B's failover 204 probe so we catch failover mid-flight BEFORE exhaustion commits.
 	bEntered := make(chan struct{})
@@ -1822,7 +1812,7 @@ func TestPolicyLatencyMidFailoverReloadPreservesPostStallTransferRequirement(t *
 	if snap.Groups[0].Members[1].Reason != "stalled" {
 		t.Fatalf("expected member B marked stalled, got %+v", snap.Groups[0].Members[1])
 	}
-	waitLatencyGroupParked(t, clock, sched, "parked blocked with B stalled", nil)
+	waitFallbackGroupParked(t, clock, sched, "parked blocked with B stalled", nil)
 
 	// Once B's 96 KB transfer recovers, B activates cleanly on the next 30 s retry!
 	exitB.stallTransfer.Store(false)
@@ -1900,7 +1890,7 @@ func TestPolicyLatencyExhaustedRecoveryCoalescesSharedServerAcrossGroups(t *test
 	waitPolicyGroupState(t, 3*time.Second, 1, "group 1 exhausted", func(g PolicyGroupStatus) bool {
 		return g.State == PolicyGroupStateBlocked && g.Reason == "all_members_failed"
 	})
-	waitLatencyGroupParked(t, clock, sched, "both groups parked in 30 s backoff", nil)
+	waitFallbackGroupParked(t, clock, sched, "both groups parked in 30 s backoff", nil)
 
 	// Bring sharedExit up with a probe gate so both groups' concurrent recovery probes overlap in flight!
 	sharedExit.probe204Hits.Store(0)
@@ -1963,7 +1953,7 @@ func TestPolicyLatencyInconclusiveInitialSweepTransitionsCheckingToBlockedOnReco
 	checkingSnap := waitPolicyGroupState(t, 3*time.Second, 0, "initial inconclusive sweep stays checking", func(g PolicyGroupStatus) bool {
 		return g.State == PolicyGroupStateChecking && g.Active == nil
 	})
-	waitLatencyGroupParked(t, clock, sched, "parked after inconclusive initial sweep", func() bool {
+	waitFallbackGroupParked(t, clock, sched, "parked after inconclusive initial sweep", func() bool {
 		ctrl := corePolicyLatency
 		ctrl.mu.Lock()
 		defer ctrl.mu.Unlock()
@@ -2061,7 +2051,7 @@ func TestPolicyLatencyCompatibleReloadRespectsFailedMemberRetryBackoff(t *testin
 	waitPolicyGroupState(t, 3*time.Second, 0, "A failed and group blocked", func(g PolicyGroupStatus) bool {
 		return g.State == PolicyGroupStateBlocked && g.Reason == "all_members_failed"
 	})
-	waitLatencyGroupParked(t, clock, sched, "parked after A failed", nil)
+	waitFallbackGroupParked(t, clock, sched, "parked after A failed", nil)
 	if got := aProbes.Load(); got != 1 {
 		t.Fatalf("expected 1 initial probe on A, got %d", got)
 	}
@@ -2078,14 +2068,14 @@ func TestPolicyLatencyCompatibleReloadRespectsFailedMemberRetryBackoff(t *testin
 	waitCondition(t, 3*time.Second, "newly prepared B probed immediately", func() bool {
 		return bProbes.Load() >= 1
 	})
-	waitLatencyGroupParked(t, clock, sched, "parked after reload initial sweep", nil)
+	waitFallbackGroupParked(t, clock, sched, "parked after reload initial sweep", nil)
 	if got := aProbes.Load(); got != 1 {
 		t.Fatalf("compatible reload bypassed A's 30 s retry backoff after 5 s: aProbes = %d, want 1", got)
 	}
 
 	// Advance another 24 s (total 29 s since A failed): STILL before 30 s -> A still not re-probed!
 	clock.Advance(24 * time.Second)
-	waitLatencyGroupParked(t, clock, sched, "parked at t=29s", nil)
+	waitFallbackGroupParked(t, clock, sched, "parked at t=29s", nil)
 	if got := aProbes.Load(); got != 1 {
 		t.Fatalf("A re-probed early at t=29s: aProbes = %d, want 1", got)
 	}

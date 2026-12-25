@@ -273,9 +273,6 @@ func (s *ServerSession) DecodeRequestBody(request *protocol.RequestHeader, reade
 			NonceGenerator:          GenerateChunkNonce(s.requestBodyIV[:], uint32(aead.NonceSize())),
 			AdditionalDataGenerator: crypto.GenerateEmptyBytes(),
 		}
-		if request.Option.Has(protocol.RequestOptionAuthenticatedLength) {
-			return nil, errors.New("VMess AuthenticatedLength option is disabled due to AEAD nonce reuse")
-		}
 		return crypto.NewAuthenticationReader(auth, sizeParser, reader, request.Command.TransferType(), padding), nil
 
 	case protocol.SecurityType_CHACHA20_POLY1305:
@@ -285,9 +282,6 @@ func (s *ServerSession) DecodeRequestBody(request *protocol.RequestHeader, reade
 			AEAD:                    aead,
 			NonceGenerator:          GenerateChunkNonce(s.requestBodyIV[:], uint32(aead.NonceSize())),
 			AdditionalDataGenerator: crypto.GenerateEmptyBytes(),
-		}
-		if request.Option.Has(protocol.RequestOptionAuthenticatedLength) {
-			return nil, errors.New("VMess AuthenticatedLength option is disabled due to AEAD nonce reuse")
 		}
 		return crypto.NewAuthenticationReader(auth, sizeParser, reader, request.Command.TransferType(), padding), nil
 
@@ -363,9 +357,6 @@ func (s *ServerSession) EncodeResponseBody(request *protocol.RequestHeader, writ
 			NonceGenerator:          GenerateChunkNonce(s.responseBodyIV[:], uint32(aead.NonceSize())),
 			AdditionalDataGenerator: crypto.GenerateEmptyBytes(),
 		}
-		if request.Option.Has(protocol.RequestOptionAuthenticatedLength) {
-			return nil, errors.New("VMess AuthenticatedLength option is disabled due to AEAD nonce reuse")
-		}
 		return crypto.NewAuthenticationWriter(auth, sizeParser, writer, request.Command.TransferType(), padding), nil
 
 	case protocol.SecurityType_CHACHA20_POLY1305:
@@ -375,9 +366,6 @@ func (s *ServerSession) EncodeResponseBody(request *protocol.RequestHeader, writ
 			AEAD:                    aead,
 			NonceGenerator:          GenerateChunkNonce(s.responseBodyIV[:], uint32(aead.NonceSize())),
 			AdditionalDataGenerator: crypto.GenerateEmptyBytes(),
-		}
-		if request.Option.Has(protocol.RequestOptionAuthenticatedLength) {
-			return nil, errors.New("VMess AuthenticatedLength option is disabled due to AEAD nonce reuse")
 		}
 		return crypto.NewAuthenticationWriter(auth, sizeParser, writer, request.Command.TransferType(), padding), nil
 

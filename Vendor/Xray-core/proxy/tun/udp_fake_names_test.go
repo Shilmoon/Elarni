@@ -90,21 +90,13 @@ type fakeNameCore struct {
 
 // newFakeNameCore starts one; hosts are the names its DNS knows, rules the routing rules.
 func newFakeNameCore(t *testing.T, hosts map[string]string, rules ...*router.RoutingRule) *fakeNameCore {
-	return newFakeNameCoreConfig(t, internet.DomainStrategy_FORCE_IP4, hosts, &router.Config{Rule: rules})
-}
-
-func newFakeNameCoreWith(t *testing.T, hosts map[string]string, rules *router.Config) *fakeNameCore {
-	return newFakeNameCoreConfig(t, internet.DomainStrategy_FORCE_IP4, hosts, rules)
+	return startFakeNameCore(t, internet.DomainStrategy_FORCE_IP4, hosts, &router.Config{Rule: rules}, true)
 }
 
 // newFakeNameCoreWithStrategy starts one whose direct outbounds take strategy, as the app's Preferred IP sets it:
 // ForceIPv4 or ForceIPv6 resolves names in the outbound handler, AsIs leaves them to freedom.
 func newFakeNameCoreWithStrategy(t *testing.T, strategy internet.DomainStrategy, hosts map[string]string, rules ...*router.RoutingRule) *fakeNameCore {
-	return newFakeNameCoreConfig(t, strategy, hosts, &router.Config{Rule: rules})
-}
-
-func newFakeNameCoreConfig(t *testing.T, strategy internet.DomainStrategy, hosts map[string]string, rules *router.Config) *fakeNameCore {
-	return startFakeNameCore(t, strategy, hosts, rules, true)
+	return startFakeNameCore(t, strategy, hosts, &router.Config{Rule: rules}, true)
 }
 
 func startFakeNameCore(t *testing.T, strategy internet.DomainStrategy, hosts map[string]string, rules *router.Config, fakeDNS bool) *fakeNameCore {
@@ -582,7 +574,7 @@ func TestFakeDNSV4AndV6SharedPoolAcrossPolicySelections(t *testing.T) {
 
 	v4A, v6A, snapA := pickAndLookup(memberA)
 	// Switch real policy group selection G1: memberA -> memberB.
-	if _, err := r.SelectPolicyGroup(groupTag, memberB); err != nil {
+	if _, err := r.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: groupTag, Member: memberB}}); err != nil {
 		t.Fatal(err)
 	}
 	v4B, v6B, snapB := pickAndLookup(memberB)

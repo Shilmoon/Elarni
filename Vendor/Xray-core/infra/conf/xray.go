@@ -381,9 +381,6 @@ func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 				return nil, errors.New("IPv4-mapped IPv6 sendThrough CIDR is not supported: ", *c.SendThrough)
 			}
 			address := &Address{Address: net.ParseAddress(addr.String())}
-			if address.Address == nil || !address.Family().IsIP() {
-				return nil, errors.New("invalid sendThrough CIDR: ", *c.SendThrough)
-			}
 			senderSettings.Via = address.Build()
 			senderSettings.ViaCidr = strconv.Itoa(prefix.Bits())
 		} else {

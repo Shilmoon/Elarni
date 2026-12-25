@@ -8,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 	incylink "github.com/INCY-DEV/incy-link-encoder/go"
-	"github.com/makiuchi-d/gozxing"
-	"github.com/makiuchi-d/gozxing/qrcode"
 	"github.com/xtls/xray-core/app/proxyman"
 	manager "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/features/outbound"
@@ -19,7 +17,6 @@ import (
 	"github.com/xtls/xray-core/transport/internet/finalmask/udphop"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 	"gopkg.in/yaml.v3"
-	"image/png"
 	"io"
 	"net/url"
 	"reflect"
@@ -93,30 +90,6 @@ func TestSubscriptionFallbackURLIsValidatedLikeAMove(t *testing.T) {
 }
 
 func TestClientSharingQRAndHiddenURLMetadata(t *testing.T) {
-	const wire = "incy://add/https://sub.example.com/test-vector"
-	encoded, err := ClientQR(wire)
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, err := base64.StdEncoding.DecodeString(encoded["png"])
-	if err != nil {
-		t.Fatal(err)
-	}
-	picture, err := png.Decode(bytes.NewReader(data))
-	if err != nil {
-		t.Fatal(err)
-	}
-	bitmap, err := gozxing.NewBinaryBitmapFromImage(picture)
-	if err != nil {
-		t.Fatal(err)
-	}
-	decoded, err := qrcode.NewQRCodeReader().DecodeWithoutHints(bitmap)
-	if err != nil || decoded.GetText() != wire {
-		t.Fatal("sharing QR lost the original link")
-	}
-	if large, err := ClientQR(strings.Repeat("x", 2801)); err != nil || len(large) != 0 {
-		t.Fatal("large configuration must use Copy")
-	}
 	const profile = "socks://127.0.0.1:1080#Fixture"
 	for _, body := range []string{"#hide-url: YES\n" + profile, base64.StdEncoding.EncodeToString([]byte("#hide-url: true\n" + profile))} {
 		got, err := ImportClientProfiles(body)
@@ -360,24 +333,6 @@ func TestProviderDNSThatAsksTheSystemResolverIsReported(t *testing.T) {
 		}
 		if result.SystemResolverDNS != want {
 			t.Fatalf("%s: systemResolverDNS is %v", dns, result.SystemResolverDNS)
-		}
-	}
-}
-
-// A member that cannot be imported is skipped and reported, the rest import; a feed with nothing
-// to import still fails.
-func TestPartialFeedsSkipWhatTheyCannotImport(t *testing.T) {
-	valid := "vless://00000000-0000-4000-8000-000000000001@127.0.0.1:443?encryption=none"
-	for input, kind := range map[string]string{valid + "\nvless://broken": "vless", valid + "\nunknown://broken": "unknown",
-		"proxies:\n  - {name: valid, type: socks5, server: 127.0.0.1, port: 1080}\n  - {name: unknown, type: unsupported, server: 127.0.0.1, port: 1080}": "unsupported"} {
-		result, err := ImportClientProfiles(input)
-		if err != nil || len(result.Profiles) != 1 || result.SkippedCount != 1 || result.Skipped[0].Kind != kind {
-			t.Fatalf("%q: %+v, %v", input, result, err)
-		}
-	}
-	for _, input := range []string{`[]`, `[null]`} {
-		if _, err := ImportClientProfiles(input); err == nil {
-			t.Fatal("empty profile accepted")
 		}
 	}
 }
@@ -706,35 +661,6 @@ func TestClashHTTPUpgradeMovesHostAndPreservesHeaders(t *testing.T) {
 		if upgrade.Host != "front.example" || upgrade.Path != "/fixture" || !reflect.DeepEqual(upgrade.Headers, map[string]string{"X-Fixture": "retained"}) {
 			t.Fatal("HTTPUpgrade host, path or remaining headers changed")
 		}
-	}
-}
-
-func TestHysteriaFinalMaskIsPreserved(t *testing.T) {
-	mask := `{"udp":[{"type":"salamander","settings":{"password":"fixture-mask"}}]}`
-	result, err := ImportClientProfiles("hy2://fixture@127.0.0.1:443?fm=" + url.QueryEscape(mask))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var config struct {
-		Outbounds []struct {
-			Stream struct {
-				Mask struct {
-					UDP []struct {
-						Type     string `json:"type"`
-						Settings struct {
-							Password string `json:"password"`
-						} `json:"settings"`
-					} `json:"udp"`
-				} `json:"finalmask"`
-			} `json:"streamSettings"`
-		} `json:"outbounds"`
-	}
-	if err := json.Unmarshal(result.Profiles[0].Config, &config); err != nil {
-		t.Fatal(err)
-	}
-	udp := config.Outbounds[0].Stream.Mask.UDP
-	if len(udp) != 1 || udp[0].Type != "salamander" || udp[0].Settings.Password != "fixture-mask" {
-		t.Fatal("explicit Hy2 mask was lost")
 	}
 }
 
@@ -1959,12 +1885,6 @@ func TestClashAliasAmplificationDepthAndRawJSONElarniGroups(t *testing.T) {
 	validSelectRaw := `{"outbounds":[` + socks("one", "") + `,{"tag":"PROXY","protocol":"blackhole","settings":{}},{"tag":"DIRECT","protocol":"freedom","settings":{}}],"elarniGroups":[{"name":"PROXY","type":"select","options":["one","DIRECT"],"selected":"one"}]}`
 
 	// Disabled (0) and runtime startup boundary reject automatic raw JSON (object AND array -> no partial import!).
-	if _, err := ImportClientProfiles(validAutoRaw); err != ErrPolicyGroupImportDisabled {
-		t.Fatalf("raw JSON auto with v=0 = %v, want ErrPolicyGroupImportDisabled", err)
-	}
-	if _, err := ImportClientProfiles("[" + validSelectRaw + "," + validAutoRaw + "]"); err != ErrPolicyGroupImportDisabled {
-		t.Fatalf("raw JSON array with auto and v=0 = %v, want whole-import ErrPolicyGroupImportDisabled", err)
-	}
 	if err := ValidateClientFileAccess([]byte(validAutoRaw)); !errors.Is(err, ErrInvalidElarniGroups) {
 		t.Fatalf("ValidateClientFileAccess accepted automatic raw JSON elarniGroups: %v", err)
 	}

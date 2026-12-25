@@ -190,11 +190,11 @@ func TransferRunningCore(ctx context.Context, outboundTag string, rawURL string,
 			transferResult = nodep.TransferHTTPRequestWithHeaderTimeout(dialCtx, client, rawURL, headerTimeout, limits)
 			switch transferResult.Verdict {
 			case nodep.TransferOK:
-				return ProbeRunResult{Outcome: ProbeOutcomeSuccess, TransferVerdict: transferResult.Verdict, TransferBytes: transferResult.Bytes}
+				return ProbeRunResult{Outcome: ProbeOutcomeSuccess, TransferVerdict: transferResult.Verdict}
 			case nodep.TransferStalled:
-				return ProbeRunResult{Outcome: ProbeOutcomeStalled, TransferVerdict: transferResult.Verdict, TransferBytes: transferResult.Bytes}
+				return ProbeRunResult{Outcome: ProbeOutcomeStalled, TransferVerdict: transferResult.Verdict}
 			default:
-				return ProbeRunResult{Outcome: ProbeOutcomeInconclusive, TransferVerdict: transferResult.Verdict, TransferBytes: transferResult.Bytes, Err: transferResult.Err}
+				return ProbeRunResult{Outcome: ProbeOutcomeInconclusive, TransferVerdict: transferResult.Verdict, Err: transferResult.Err}
 			}
 		})
 		if check.stale() {
@@ -300,9 +300,6 @@ func resolveRunningCoreRouteWithFallback(server *core.Instance, sched *ProbeSche
 			}
 		}
 	}
-	if routeInfo.outboundTag == "" && sched != nil {
-		routeInfo.outboundTag = sched.PrimaryOutboundTag()
-	}
 	return routeInfo
 }
 
@@ -311,9 +308,6 @@ func resolveRunningCoreRouteWithFallback(server *core.Instance, sched *ProbeSche
 // rule webhooks), so running-core probes charge the actual target outbound's hostname/SNI/IP keys
 // and preserve exact passive health ownership when pinning the verified outbound tag on dispatch.
 func resolveRunningCoreRoutedOutbound(server *core.Instance, rawURL string) runningCoreRouteInfo {
-	if server == nil {
-		return runningCoreRouteInfo{}
-	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return runningCoreRouteInfo{}

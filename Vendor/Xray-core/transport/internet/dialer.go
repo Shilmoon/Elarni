@@ -111,10 +111,6 @@ var (
 	obm              outbound.Manager
 )
 
-func LookupForIP(domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
-	return LookupForIPContext(context.Background(), domain, strategy, localAddr)
-}
-
 type systemFeaturesKey struct{}
 
 // Each core supplies its own features, including on detached transport contexts.
@@ -463,9 +459,7 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 			chosen := ips[dice.Roll(len(ips))]
 			if sockopt.HappyEyeballs != nil {
 				ordered := sortIPs(ips, sockopt.HappyEyeballs.PrioritizeIpv6, sockopt.HappyEyeballs.Interleave)
-				if len(ordered) > 0 {
-					chosen = ordered[0]
-				}
+				chosen = ordered[0]
 			}
 			dest.Address = net.IPAddress(chosen)
 			errors.LogInfo(ctx, "replace destination with "+dest.String())
@@ -490,10 +484,6 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 	}
 
 	return effectiveSystemDialer.Dial(ctx, src, dest, sockopt)
-}
-
-func InitSystemDialer(dc dns.Client, om outbound.Manager) {
-	InitSystemDialerOf(nil, dc, om)
 }
 
 // systemFeaturesOwner names the core whose features the system dialer holds (Elarni): a value

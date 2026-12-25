@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"regexp"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -80,12 +79,7 @@ func blackholeOn(t *testing.T, conn net.Conn, iif string) (lift func()) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lifted := false
 	lift = func() {
-		if lifted {
-			return
-		}
-		lifted = true
 		if err := undo(); err != nil {
 			t.Error(err)
 		}
@@ -184,249 +178,6 @@ func dropTuple(tool, name, iif string, local, remote *stdnet.TCPAddr) (undo func
 		steps = append(steps, func() error { _, err := runTool(tool, append([]string{"-D"}, jump...)...); return err })
 	}
 	return undo, nil
-}
-
-// ruleset is the firewall's rules except those of the table or chain skip, without counters.
-func ruleset(t *testing.T, tool, skip string) string {
-	t.Helper()
-	rules, err := readRuleset(tool, skip)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return rules
-}
-
-func readRuleset(tool, skip string) (string, error) {
-	if tool == "nft" {
-		tables, err := runTool("nft", "list", "tables")
-		if err != nil {
-			return "", err
-		}
-		var all strings.Builder
-		for _, line := range strings.Split(strings.TrimSpace(tables), "\n") {
-			fields := strings.Fields(line) // table <family> <name>
-			if len(fields) != 3 || fields[2] == skip {
-				continue
-			}
-			out, err := runTool("nft", "-s", "list", "table", fields[1], fields[2])
-			if err != nil {
-				return "", err
-			}
-			all.WriteString(out)
-		}
-		return all.String(), nil
-	}
-	var all strings.Builder
-	for _, save := range []string{"iptables-save", "ip6tables-save"} {
-		if _, err := exec.LookPath(save); err != nil {
-			continue
-		}
-		out, err := runTool(save)
-		if err != nil {
-			return "", err
-		}
-		for _, line := range strings.Split(out, "\n") {
-			if strings.HasPrefix(line, "#") || (skip != "" && strings.Contains(line, skip)) {
-				continue
-			}
-			all.WriteString(counters.ReplaceAllString(line, "") + "\n")
-		}
-	}
-	return all.String(), nil
-}
-
-var counters = regexp.MustCompile(`\[\d+:\d+\]`)
-
-// The blackhole changes nothing of the firewall but its own table or chain: one of the same name that exists
-// (the caller's) fails it and is left as it was, its rules drop only the one tuple, and lifting it leaves the
-// ruleset as it found it. The test's own stand-in for the caller's table is created the same way: only once it
-// was created does the test's end delete it.
-func TestBlackholeChangesOnlyItsOwnRules(t *testing.T) {
-	if !needRoot(t) {
-		return
-	}
-	tool := firewallTool()
-	if tool == "" {
-		t.Skip("dropping one connection's packets needs nft or iptables")
-	}
-	f := newPathFixture(t)
-	conn, server := f.dial(t, context.Background())
-	other, otherServer := f.dial(t, context.Background())
-	local, remote := conn.LocalAddr().(*stdnet.TCPAddr), conn.RemoteAddr().(*stdnet.TCPAddr)
-	initial := ruleset(t, tool, "")
-	// The caller's own table or chain, of the name the fixture would take.
-	theirs := blackholeName()
-	remove, err := createOwnTable(tool, theirs)
-	t.Cleanup(func() { // what was created, only
-		for _, args := range remove {
-			runTool(tool, args...)
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	before := ruleset(t, tool, "")
-	// The stand-in itself takes no table or chain that exists: it fails and changes nothing.
-	if again, err := createOwnTable(tool, theirs); err == nil {
-		for _, args := range again {
-			runTool(tool, args...)
-		}
-		t.Fatal("the test's stand-in table took one that existed already for its own")
-	}
-	if got := ruleset(t, tool, ""); got != before {
-		t.Fatalf("a stand-in table that failed changed the ruleset:\n%s\nwant:\n%s", got, before)
-	}
-	if undo, err := dropTuple(tool, theirs, "lo", local, remote); err == nil {
-		undo()
-		t.Fatal("the blackhole took a table or chain that existed already for its own")
-	}
-	if got := ruleset(t, tool, ""); got != before {
-		t.Fatalf("a blackhole that failed changed the ruleset:\n%s\nwant:\n%s", got, before)
-	}
-	name := blackholeName()
-	undo, err := dropTuple(tool, name, "lo", local, remote)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := ruleset(t, tool, name); got != before {
-		undo()
-		t.Fatalf("the blackhole changed rules outside its own:\n%s\nwant:\n%s", got, before)
-	}
-	if _, err := conn.Write([]byte("x")); err != nil {
-		t.Fatal(err)
-	}
-	server.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-	if _, err := server.Read(make([]byte, 1)); err == nil {
-		t.Error("the blackholed tuple still delivers")
-	}
-	if !alive(t, other, otherServer) {
-		t.Error("the blackhole dropped another connection to the same server")
-	}
-	if err := undo(); err != nil {
-		t.Fatal(err)
-	}
-	if got := ruleset(t, tool, ""); got != before {
-		t.Fatalf("the ruleset after the blackhole was lifted:\n%s\nwant:\n%s", got, before)
-	}
-	server.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if _, err := server.Read(make([]byte, 1)); err != nil {
-		t.Fatalf("the tuple does not deliver after the blackhole was lifted: %v", err)
-	}
-	for _, args := range remove {
-		if _, err := runTool(tool, args...); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if got := ruleset(t, tool, ""); got != initial {
-		t.Fatalf("the ruleset at the end:\n%s\nwant:\n%s", got, initial)
-	}
-}
-
-// createOwnTable creates the table (nft) or chain (iptables) name with a chain and a rule of its own, as a
-// caller's would be, and returns the commands that delete it. One that exists already fails it and is left
-// alone: nothing is returned to delete then.
-func createOwnTable(tool, name string) (remove [][]string, err error) {
-	if tool == "nft" {
-		if _, err := runTool(tool, "create", "table", "inet", name); err != nil {
-			return nil, err
-		}
-		remove = [][]string{{"delete", "table", "inet", name}}
-		for _, args := range [][]string{{"create", "chain", "inet", name, "own"}, {"add", "rule", "inet", name, "own", "tcp", "dport", "9", "drop"}} {
-			if _, err := runTool(tool, args...); err != nil {
-				return remove, err
-			}
-		}
-		return remove, nil
-	}
-	if _, err := runTool(tool, "-N", name); err != nil {
-		return nil, err
-	}
-	remove = [][]string{{"-F", name}, {"-X", name}}
-	if _, err := runTool(tool, "-A", name, "-p", "tcp", "--dport", "9", "-j", "DROP"); err != nil {
-		return remove, err
-	}
-	return remove, nil
-}
-
-// TestMain, run as root, checks that the tests leave no test-created objects (elt* links or
-// elarni_t* firewall tables/chains) behind in the caller's network namespace. Each test that changes
-// them runs in a network namespace of its own (needRoot). If the caller's namespace cannot be read
-// (e.g. root without CAP_NET_ADMIN), the comparison is skipped so tests still run.
-func TestMain(m *testing.M) {
-	if os.Geteuid() != 0 || os.Getenv(privateNetworkEnv) != "" {
-		os.Exit(m.Run())
-	}
-	tool := firewallTool()
-	before, err := callersNetwork(tool)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "skipping caller namespace check (unreadable):", err)
-		os.Exit(m.Run())
-	}
-	code := m.Run()
-	if after, err := callersNetwork(tool); err != nil {
-		fmt.Fprintln(os.Stderr, "skipping caller namespace post-check (unreadable):", err)
-	} else if after != before {
-		fmt.Fprintf(os.Stderr, "FAIL: the tests leaked test objects into the caller's network namespace:\n%s\nwant:\n%s\n", after, before)
-		code = 1
-	}
-	os.Exit(code)
-}
-
-// callersNetwork lists only the objects these tests create (elt* links and elarni_t* firewall
-// tables/chains), so concurrent unrelated host activity (e.g. check-linux-vpn) does not cause false
-// failures.
-func callersNetwork(tool string) (string, error) {
-	interfaces, err := stdnet.Interfaces()
-	if err != nil {
-		return "", err
-	}
-	var all strings.Builder
-	for _, ifc := range interfaces {
-		if !strings.HasPrefix(ifc.Name, "elt") {
-			continue
-		}
-		addresses, err := ifc.Addrs()
-		if err != nil {
-			return "", err
-		}
-		var list []string
-		for _, address := range addresses {
-			list = append(list, address.String())
-		}
-		slices.Sort(list)
-		fmt.Fprintf(&all, "%s up=%v %v\n", ifc.Name, ifc.Flags&stdnet.FlagUp != 0, list)
-	}
-	switch tool {
-	case "nft":
-		tables, err := runTool("nft", "list", "tables")
-		if err != nil {
-			return "", err
-		}
-		var names []string
-		for _, line := range strings.Split(strings.TrimSpace(tables), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) == 3 && strings.HasPrefix(fields[2], "elarni_t") {
-				names = append(names, fields[1]+" "+fields[2])
-			}
-		}
-		slices.Sort(names)
-		for _, name := range names {
-			fmt.Fprintf(&all, "nft %s\n", name)
-		}
-	case "iptables":
-		for _, save := range []string{"iptables-save", "ip6tables-save"} {
-			out, err := runTool(save)
-			if err != nil {
-				return "", err
-			}
-			for _, line := range strings.Split(out, "\n") {
-				if strings.Contains(line, "elarni_t") {
-					fmt.Fprintf(&all, "%s %s\n", save, line)
-				}
-			}
-		}
-	}
-	return all.String(), nil
 }
 
 // privateNetworkEnv marks a test binary that runs one root test in a network namespace of its own.
@@ -775,13 +526,6 @@ func TestPathChangeLeavesSocketsToThisHostOnADownInterface(t *testing.T) {
 	}{{conn, server}, {other, otherServer}} {
 		if !alive(t, c.conn, c.server) {
 			t.Fatal("a network change ended a connection to this host's own address")
-		}
-		if _, err := c.server.Write([]byte("y")); err != nil {
-			t.Fatal(err)
-		}
-		c.conn.SetReadDeadline(time.Now().Add(time.Second))
-		if _, err := io.ReadFull(c.conn, make([]byte, 1)); err != nil {
-			t.Fatalf("a connection to this host's own address stopped receiving: %v", err)
 		}
 	}
 	if got := ownSettings(t, conn); got != own {

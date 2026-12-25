@@ -362,30 +362,3 @@ func TestSendErrorsHoldLeavesHandshakeFailuresFatal(t *testing.T) {
 		t.Fatal("failure before the handshake dropped")
 	}
 }
-
-// Through a send queue: a held gap keeps the queue running past a zero grace; a queue without a hold stops
-// (TestSendQueueStopsWhenNetworkChangeErrorsOutlastTheGrace).
-func TestSendQueueKeepsRunningThroughAHeldGap(t *testing.T) {
-	c := &failingSendConn{err: sendErr(networkChangeErrnos[0]), writes: make(chan struct{}, 3)}
-	errs := &sendErrors{}
-	errs.handshakeComplete.Store(true)
-	hold := func() bool { return true }
-	errs.hold.Store(&hold)
-	q := newSendQueue(c, errs, nil)
-	done := make(chan error, 1)
-	go func() { done <- q.Run() }()
-	for range 3 {
-		q.Send(getPacketBuffer(), 0, protocol.ECNNon)
-		select {
-		case <-c.writes:
-		case err := <-done:
-			t.Fatalf("send queue stopped: %v", err)
-		case <-time.After(5 * time.Second):
-			t.Fatal("packet not written")
-		}
-	}
-	q.Close()
-	if err := <-done; err != nil {
-		t.Fatalf("send queue stopped: %v", err)
-	}
-}

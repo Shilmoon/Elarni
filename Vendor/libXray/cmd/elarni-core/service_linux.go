@@ -417,7 +417,7 @@ func setVPNService(payload json.RawMessage) (any, error) {
 	var request struct {
 		Enabled bool `json:"enabled"`
 	}
-	if decodeLinuxJSON(payload, &request) != nil {
+	if decodeStrictJSON(payload, &request) != nil {
 		return nil, errors.New("invalid_vpn_request")
 	}
 	if !linuxServiceSupported() {

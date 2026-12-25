@@ -178,7 +178,6 @@ func CurrentPolicyCapabilities() PolicyCapabilities {
 type PolicyGroupState string
 
 const (
-	PolicyGroupStateInactive PolicyGroupState = "inactive"
 	PolicyGroupStateChecking PolicyGroupState = "checking"
 	PolicyGroupStateReady    PolicyGroupState = "ready"
 	PolicyGroupStateDegraded PolicyGroupState = "degraded"
@@ -383,9 +382,6 @@ type policyReplayCache struct {
 }
 
 func newPolicyReplayCache(limit int) *policyReplayCache {
-	if limit <= 0 {
-		limit = maxPolicyReplayEntries
-	}
 	return &policyReplayCache{
 		limit:   limit,
 		order:   make([]string, 0, limit),
@@ -394,9 +390,6 @@ func newPolicyReplayCache(limit int) *policyReplayCache {
 }
 
 func (c *policyReplayCache) lookup(requestID string) (policyReplayEntry, bool) {
-	if c == nil {
-		return policyReplayEntry{}, false
-	}
 	entry, ok := c.entries[requestID]
 	return entry, ok
 }
@@ -482,15 +475,7 @@ func (s *PolicySession) revisionMap(revision uint64) (*policyRevisionMap, bool) 
 // inheritRevisionHistory copies prev's bounded revision history and appends s's own revision map
 // copy-on-write so historical ReadConnections rows resolve against their exact dispatch revision.
 func (s *PolicySession) inheritRevisionHistory(prev *PolicySession) {
-	if s == nil {
-		return
-	}
 	current := buildPolicyRevisionMap(s.manifest)
-	if prev == nil || len(prev.revisions) == 0 {
-		s.revisions = map[uint64]*policyRevisionMap{current.revision: current}
-		s.revisionOrder = []uint64{current.revision}
-		return
-	}
 	revs := maps.Clone(prev.revisions)
 	order := slices.Clone(prev.revisionOrder)
 	if _, existed := revs[current.revision]; !existed {
@@ -630,43 +615,6 @@ func filterPublicRuleTags(rules []string, policyRuleTag string, revMap *policyRe
 	return kept
 }
 
-func (g PolicyGroup) clone() PolicyGroup {
-	out := g
-	out.Members = slices.Clone(g.Members)
-	if g.Selected != nil {
-		v := *g.Selected
-		out.Selected = &v
-	}
-	if g.IntervalSeconds != nil {
-		v := *g.IntervalSeconds
-		out.IntervalSeconds = &v
-	}
-	if g.ToleranceMs != nil {
-		v := *g.ToleranceMs
-		out.ToleranceMs = &v
-	}
-	return out
-}
-
-func (m PolicyManifest) clone() PolicyManifest {
-	out := m
-	out.RequiredRuleSets = slices.Clone(m.RequiredRuleSets)
-	if m.Groups != nil {
-		out.Groups = make([]PolicyGroup, len(m.Groups))
-		for i, g := range m.Groups {
-			out.Groups[i] = g.clone()
-		}
-	}
-	if m.Rules != nil {
-		out.Rules = make([]PolicyRule, len(m.Rules))
-		for i, r := range m.Rules {
-			out.Rules[i] = PolicyRule{Slot: r.Slot, Tags: slices.Clone(r.Tags), Group: r.Group}
-		}
-	}
-	out.Owners = slices.Clone(m.Owners)
-	return out
-}
-
 func newPolicySession(manifest *PolicyManifest) *PolicySession {
 	manualChoices := make(map[string]string, len(manifest.Groups))
 	for _, g := range manifest.Groups {
@@ -678,13 +626,7 @@ func newPolicySession(manifest *PolicyManifest) *PolicySession {
 }
 
 func newPolicySessionWithID(sessionID string, manifest *PolicyManifest, replay *policyReplayCache, manualChoices map[string]string) *PolicySession {
-	cloned := manifest.clone()
-	if replay == nil {
-		replay = newPolicyReplayCache(maxPolicyReplayEntries)
-	}
-	if manualChoices == nil {
-		manualChoices = make(map[string]string, len(cloned.Groups))
-	}
+	cloned := *manifest
 	groupsByBalancer := make(map[string]int, len(cloned.Groups))
 	memberTags := make(map[string]struct{})
 	for _, g := range cloned.Groups {
@@ -752,9 +694,6 @@ func DecodePolicyManifest(raw json.RawMessage) (*PolicyManifest, error) {
 }
 
 func validatePolicyManifestStructure(m *PolicyManifest) error {
-	if !isLowerHexSHA256(m.ConfigDigest) {
-		return fmt.Errorf("%w: configDigest must be a 64-character lowercase hex SHA-256", ErrPolicyInvalid)
-	}
 	if !isValidPolicyOwnedTag(m.BlockTag) {
 		return fmt.Errorf("%w: blockTag %q must use the reserved %q namespace", ErrPolicyInvalid, m.BlockTag, policyManagedPrefix)
 	}
@@ -1424,7 +1363,7 @@ func installPolicyManifest(server *core.Instance, sets *ruleSets, graph *compile
 			initialMember = g.Members[*g.Selected].Tag
 		}
 		routerCfg.Groups = append(routerCfg.Groups, router.PolicyGroupConfig{
-			Balancer: g.Balancer, Member: initialMember, BlockTag: manifest.BlockTag, Members: preparedTags,
+			Balancer: g.Balancer, Member: initialMember, Members: preparedTags,
 		})
 	}
 	if _, err := routes.InstallPolicyGroups(routerCfg); err != nil {
@@ -1631,16 +1570,10 @@ func SelectPolicyMember(req PolicySelectRequest) (PolicyGroupsSnapshot, error) {
 		}
 		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: group %d selection failed", ErrPolicyInvalid, req.Group)
 	}
-	if corePolicy.manualChoices == nil {
-		corePolicy.manualChoices = make(map[string]string, len(corePolicy.manifest.Groups))
-	}
 	corePolicy.manualChoices[group.Balancer] = member.Tag
 	snapshot, err := buildPolicyGroupsSnapshotFromRouter(corePolicy, routerSnap, group.manager)
 	if err != nil {
 		return PolicyGroupsSnapshot{}, err
-	}
-	if corePolicy.replay == nil {
-		corePolicy.replay = newPolicyReplayCache(maxPolicyReplayEntries)
 	}
 	corePolicy.replay.record(req.RequestID, policyReplayEntry{key, snapshot.Groups[req.Group].Generation})
 	notify = routerSnap.PolicySequence() != beforeSeq
@@ -1659,11 +1592,6 @@ func SelectPolicyMember(req PolicySelectRequest) (PolicyGroupsSnapshot, error) {
 	}
 	return snapshot, nil
 }
-
-type (
-	policyGroupOverlay  = policyFallbackGroupOverlay
-	policyMemberOverlay = policyFallbackMemberOverlay
-)
 
 func buildPolicyGroupsSnapshotFromRouter(session *PolicySession, snap routing.PolicyPinned, manager outbound.Manager) (PolicyGroupsSnapshot, error) {
 	if session == nil || snap == nil || !snap.HasPolicies() || manager == nil {
@@ -1699,7 +1627,7 @@ func buildPolicyGroupsSnapshotFromRouter(session *PolicySession, snap routing.Po
 			}
 		}
 		var (
-			overlay    policyGroupOverlay
+			overlay    policyFallbackGroupOverlay
 			hasOverlay bool
 		)
 		switch {
@@ -2010,19 +1938,6 @@ func isPolicySessionID(s string) bool {
 	return isPlainText(s) && len(s) <= maxPolicySessionIDBytes
 }
 
-func isLowerHexSHA256(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
-}
-
 func isValidPolicyOwnedTag(tag string) bool {
 	return strings.HasPrefix(tag, policyManagedPrefix) && len(tag) > len(policyManagedPrefix) && isPlainText(tag)
 }
@@ -2172,17 +2087,6 @@ func probePolicyMember(ctx context.Context, schedOverride *ProbeScheduler, req P
 		if corePolicy.manifest.Revision != expectedRev {
 			return fmt.Errorf("%w: policy revision changed", ErrPolicySessionChanged)
 		}
-		if req.GroupSlot < 0 || req.GroupSlot >= len(corePolicy.manifest.Groups) {
-			return fmt.Errorf("%w: policy group removed", ErrPolicySessionChanged)
-		}
-		curGroup := corePolicy.manifest.Groups[req.GroupSlot]
-		if curGroup.Balancer != expectedBalancer || req.MemberSlot < 0 || req.MemberSlot >= len(curGroup.Members) {
-			return fmt.Errorf("%w: policy membership changed", ErrPolicySessionChanged)
-		}
-		curMember := curGroup.Members[req.MemberSlot]
-		if curMember.Tag != expectedTag || !curMember.Prepared {
-			return fmt.Errorf("%w: policy member no longer prepared", ErrPolicySessionChanged)
-		}
 		curManager, ok := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
 		if !ok || curManager == nil {
 			return fmt.Errorf("%w: outbound manager unavailable", ErrPolicySessionChanged)
@@ -2214,7 +2118,7 @@ func probePolicyMember(ctx context.Context, schedOverride *ProbeScheduler, req P
 				if dialObs != nil {
 					dialCtx = session.ContextWithProbeDialObserver(dialCtx, dialObs)
 				}
-				connection, err := core.Dial(proxyman.ContextWithProbe(dialCtx), server, destination)
+				connection, err := core.Dial(session.ContextWithProbe(dialCtx), server, destination)
 				if err != nil {
 					dialCancel()
 					return nil, err
@@ -2239,11 +2143,11 @@ func probePolicyMember(ctx context.Context, schedOverride *ProbeScheduler, req P
 			tr := nodep.TransferHTTPRequestWithHeaderTimeout(dialCtx, dialClient(dialCtx, nil, adm.DialObserver()), req.TargetURL, headerTimeout, limits)
 			switch tr.Verdict {
 			case nodep.TransferOK:
-				runRes = ProbeRunResult{Outcome: ProbeOutcomeSuccess, TransferVerdict: tr.Verdict, TransferBytes: tr.Bytes}
+				runRes = ProbeRunResult{Outcome: ProbeOutcomeSuccess, TransferVerdict: tr.Verdict}
 			case nodep.TransferStalled:
-				runRes = ProbeRunResult{Outcome: ProbeOutcomeStalled, TransferVerdict: tr.Verdict, TransferBytes: tr.Bytes}
+				runRes = ProbeRunResult{Outcome: ProbeOutcomeStalled, TransferVerdict: tr.Verdict}
 			default:
-				runRes = ProbeRunResult{Outcome: ProbeOutcomeInconclusive, TransferVerdict: tr.Verdict, TransferBytes: tr.Bytes, Err: tr.Err}
+				runRes = ProbeRunResult{Outcome: ProbeOutcomeInconclusive, TransferVerdict: tr.Verdict, Err: tr.Err}
 			}
 		case ProbeTypeLatency:
 			httpReq, err := http.NewRequestWithContext(dialCtx, http.MethodGet, req.TargetURL, nil)

@@ -34,8 +34,6 @@ type openConnection struct {
 	link *routing_session.Context
 	// The outbound that the router gave it.
 	outbound string
-	// The outbound it went on to after it re-entered routing through a loopback outbound, or nil.
-	final atomic.Pointer[string]
 	// A per-app rule gave it that outbound.
 	perApp bool
 	// Immutable dispatch-time logical ownership of the first decision and, after loopback
@@ -55,8 +53,6 @@ type openConnection struct {
 type ownerRevocation struct {
 	seq    uint64
 	filter routing.FlowOwnerFilter
-	tag    string
-	hasTag bool
 	all    bool
 }
 
@@ -117,8 +113,6 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 		if hook := beforePublishTerminal.Load(); hook != nil {
 			(*hook)(ownership)
 		}
-		tag := handler.Tag()
-		kept.final.Store(&tag)
 		finalOwner := ownership
 		kept.finalOwner.Store(&finalOwner)
 		if d.reapSeq.Load() != kept.pinnedReapSeq || d.generation.Load() != kept.pinnedGeneration {
@@ -300,28 +294,6 @@ func (d *DefaultDispatcher) CloseMovedPerAppConnections() int {
 	}
 	if ended > 0 {
 		errors.LogInfo(context.Background(), "the routing change ended ", ended, " open connections that per-app rules now route elsewhere")
-	}
-	return ended
-}
-
-// CloseConnectionsThrough ends each open connection that goes through the outbound, also when it
-// reached it through a loopback outbound, and returns how many it ended.
-func (d *DefaultDispatcher) CloseConnectionsThrough(tag string) int {
-	d.rerouting.Lock()
-	defer d.rerouting.Unlock()
-	d.recordRevocationLocked(ownerRevocation{tag: tag, hasTag: true})
-	ended := 0
-	for _, connection := range d.open.list() {
-		through := connection.outbound
-		if final := connection.final.Load(); final != nil {
-			through = *final
-		}
-		if connection.ended || through != tag {
-			continue
-		}
-		connection.ended = true
-		connection.end()
-		ended++
 	}
 	return ended
 }
@@ -523,9 +495,6 @@ func (d *DefaultDispatcher) recordRevocationLocked(rev ownerRevocation) {
 	} else {
 		kept := d.revocations[:0]
 		for _, existing := range d.revocations {
-			if rev.hasTag && existing.hasTag && existing.tag == rev.tag {
-				continue
-			}
 			if !rev.filter.IsZero() && !existing.filter.IsZero() &&
 				sameRevocationScope(existing.filter, rev.filter) &&
 				dominatesGenerationCap(rev.filter.MaxGroupGeneration, existing.filter.MaxGroupGeneration) &&
@@ -545,9 +514,6 @@ func (d *DefaultDispatcher) matchesRevocationLocked(ownership routing.FlowOwners
 			continue
 		}
 		if rev.all {
-			return true
-		}
-		if rev.hasTag && ownership.SelectedTag == rev.tag {
 			return true
 		}
 		if !rev.filter.IsZero() && rev.filter.Matches(ownership) {

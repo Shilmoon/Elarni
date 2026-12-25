@@ -91,9 +91,8 @@ type ipv6Check struct {
 	routes map[string]*ipv6Route
 	// Elarni F5: isolated per-context IPv6 check state (e.g. policy groups / fixed exits),
 	// scoped by compact routing.DNSContextKey so switching G1 never resets G2 or default.
-	contextRoutes    map[ipv6ContextKey]*ipv6Route
-	contextBySlot    map[ipv6SlotKey]ipv6ContextKey
-	maxContextRoutes int
+	contextRoutes map[ipv6ContextKey]*ipv6Route
+	contextBySlot map[ipv6SlotKey]ipv6ContextKey
 }
 
 const defaultMaxIPv6ContextRoutes = 16
@@ -155,18 +154,17 @@ func noOwnRoute(net.Destination, string) askerRoute { return askerRoute{} }
 
 func newIPv6Check(dial func(context.Context, string, net.Destination) (net.Conn, error), route func(string, net.Destination, string) string, ownRoute func(dnsAsker) func(net.Destination, string) askerRoute, services []ipv6Service) *ipv6Check {
 	c := &ipv6Check{
-		dial:             dial,
-		route:            route,
-		ownRoute:         ownRoute,
-		timeout:          5 * time.Second,
-		unknownFor:       30 * time.Second,
-		deadFor:          10 * time.Minute,
-		aliveFor:         30 * time.Minute,
-		now:              time.Now,
-		routes:           make(map[string]*ipv6Route),
-		contextRoutes:    make(map[ipv6ContextKey]*ipv6Route),
-		contextBySlot:    make(map[ipv6SlotKey]ipv6ContextKey),
-		maxContextRoutes: defaultMaxIPv6ContextRoutes,
+		dial:          dial,
+		route:         route,
+		ownRoute:      ownRoute,
+		timeout:       5 * time.Second,
+		unknownFor:    30 * time.Second,
+		deadFor:       10 * time.Minute,
+		aliveFor:      30 * time.Minute,
+		now:           time.Now,
+		routes:        make(map[string]*ipv6Route),
+		contextRoutes: make(map[ipv6ContextKey]*ipv6Route),
+		contextBySlot: make(map[ipv6SlotKey]ipv6ContextKey),
 	}
 	for _, s := range services {
 		c.v6, c.v4 = append(c.v6, s.v6), append(c.v4, s.v4)
@@ -341,19 +339,6 @@ func ownRouteThrough(router routing.Router, handlers outbound.Manager, find func
 func (c *ipv6Check) close() {
 	c.cancel()
 	c.unwatch()
-	c.mu.Lock()
-	var cancels []context.CancelFunc
-	for _, r := range c.contextRoutes {
-		if r.cancel != nil {
-			cancels = append(cancels, r.cancel)
-		}
-	}
-	c.contextRoutes = nil
-	c.contextBySlot = nil
-	c.mu.Unlock()
-	for _, cancel := range cancels {
-		cancel()
-	}
 }
 
 // forget drops every result (physical network path changed for all exits). A check that is running
@@ -405,7 +390,7 @@ func (c *ipv6Check) reachableContext(now context.Context, tag, domain string, ip
 		return ips
 	}
 	var dead string
-	if useIsolatedIPv6Context(now, key) {
+	if key.PinEgress() {
 		dead = c.deadOutboundContext(tag, key)
 	} else {
 		dead = c.deadOutbound(tag)
@@ -439,13 +424,6 @@ func (c *ipv6Check) reachableContext(now context.Context, tag, domain string, ip
 		kept = append(kept, ip)
 	}
 	return kept
-}
-
-func useIsolatedIPv6Context(now context.Context, key routing.DNSContextKey) bool {
-	if key.IsZero() {
-		return false
-	}
-	return key.PinEgress() || (key.Member != "" && routing.DNSEgressPinnedFromContext(now))
 }
 
 func isStaleDNSContextKey(incoming, existing routing.DNSContextKey) bool {
@@ -527,7 +505,7 @@ func (c *ipv6Check) deadOutbound(tag string) string {
 	}
 	if !r.running && c.ctx.Err() == nil && (r.checked.IsZero() || c.now().Sub(r.checked) >= c.standsFor(r.state)) {
 		r.running = true
-		go c.run(tag, r)
+		go c.runContext(c.ctx, func() {}, tag, routing.DNSContextKey{}, r)
 	}
 	if r.state != ipv6Dead {
 		return ""
@@ -545,13 +523,6 @@ func (c *ipv6Check) standsFor(state ipv6State) time.Duration {
 	return c.unknownFor
 }
 
-func (c *ipv6Check) effectiveMaxContextRoutesLocked() int {
-	if c.maxContextRoutes <= 0 {
-		return defaultMaxIPv6ContextRoutes
-	}
-	return c.maxContextRoutes
-}
-
 // deadOutboundContext returns the confirmed IPv6-dead outbound for (tag, key), starting a
 // context-scoped probe when unknown or stale. Switching one owner supersedes only that owner's
 // slot; other owners and default routes are never reset.
@@ -563,12 +534,6 @@ func (c *ipv6Check) deadOutboundContext(tag string, key routing.DNSContextKey) s
 	if c.ctx.Err() != nil {
 		c.mu.Unlock()
 		return ""
-	}
-	if c.contextRoutes == nil {
-		c.contextRoutes = make(map[ipv6ContextKey]*ipv6Route)
-	}
-	if c.contextBySlot == nil {
-		c.contextBySlot = make(map[ipv6SlotKey]ipv6ContextKey)
 	}
 
 	var cancels []context.CancelFunc
@@ -598,7 +563,7 @@ func (c *ipv6Check) deadOutboundContext(tag string, key routing.DNSContextKey) s
 
 	r := c.contextRoutes[ck]
 	if r == nil {
-		if len(c.contextRoutes) >= c.effectiveMaxContextRoutesLocked() {
+		if len(c.contextRoutes) >= defaultMaxIPv6ContextRoutes {
 			c.mu.Unlock()
 			for _, cancel := range cancels {
 				cancel()
@@ -652,21 +617,6 @@ func (c *ipv6Check) runContext(probeCtx context.Context, probeCancel context.Can
 	}
 }
 
-func (c *ipv6Check) run(tag string, r *ipv6Route) {
-	via := c.probeRoute(tag)
-	state := ipv6Unknown
-	if via != "" {
-		state = c.check(tag)
-	}
-	c.mu.Lock()
-	was := r.state
-	r.state, r.outbound, r.checked, r.running = state, via, c.now(), false
-	c.mu.Unlock()
-	if was != state {
-		errors.LogInfo(context.Background(), "public IPv6 for traffic of inbound ", tag, " through ", via, " is ", state)
-	}
-}
-
 // probeRoute is the outbound that every service's address is routed to from tag, or "". Only
 // answers that come through one outbound speak for it: IPv4 that works elsewhere does not tell a
 // server without IPv6 from a tunnel that is down.
@@ -682,10 +632,6 @@ func (c *ipv6Check) probeRoute(tag string) string {
 		}
 	}
 	return via
-}
-
-func (c *ipv6Check) check(tag string) ipv6State {
-	return c.checkWith(c.ctx, tag)
 }
 
 func (c *ipv6Check) checkWith(baseCtx context.Context, tag string) ipv6State {
@@ -706,10 +652,6 @@ func (c *ipv6Check) checkWith(baseCtx context.Context, tag string) ipv6State {
 }
 
 // answers reports whether one of dests began a TLS handshake in time
-func (c *ipv6Check) answers(tag string, dests []net.Destination) bool {
-	return c.answersWith(c.ctx, tag, dests)
-}
-
 func (c *ipv6Check) answersWith(baseCtx context.Context, tag string, dests []net.Destination) bool {
 	if baseCtx.Err() != nil {
 		return false

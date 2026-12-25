@@ -708,10 +708,11 @@ func TestResolverResetEndsItsExchangesAndLaterLookups(t *testing.T) {
 	failFallback := func(context.Context, string, string) (net.Conn, error) {
 		return nil, errResolverClosed
 	}
-	fallbackDialOverride.Store(&failFallback)
+	installWrapperOnce()
+	previous := fallbackResolver.Swap(&net.Resolver{PreferGo: true, Dial: failFallback})
 	t.Cleanup(func() {
 		resetDNS()
-		fallbackDialOverride.Store(nil)
+		fallbackResolver.Store(previous)
 	})
 	if err := setDNS(silent.address(), nil, time.Hour); err != nil {
 		t.Fatal(err)
@@ -834,10 +835,11 @@ func TestConcurrentDefaultResolverReadsAndSwapsAreRaceFree(t *testing.T) {
 	failFallback := func(context.Context, string, string) (net.Conn, error) {
 		return nil, errResolverClosed
 	}
-	fallbackDialOverride.Store(&failFallback)
+	installWrapperOnce()
+	previous := fallbackResolver.Swap(&net.Resolver{PreferGo: true, Dial: failFallback})
 	t.Cleanup(func() {
 		resetDNS()
-		fallbackDialOverride.Store(nil)
+		fallbackResolver.Store(previous)
 	})
 	if err := setDNS(first.address(), nil, time.Millisecond); err != nil {
 		t.Fatal(err)
@@ -904,12 +906,11 @@ func TestAndroidFallbackResolvesAfterResetDNSAndClearsSingleflight(t *testing.T)
 		t.Fatal(err)
 	}
 
-	prevAndroid := useAndroidFallback.Swap(true)
-	androidFallbackResolver.Store(osResolver)
+	installWrapperOnce()
+	previous := fallbackResolver.Swap(osResolver)
 	t.Cleanup(func() {
 		resetDNS()
-		androidFallbackResolver.Store(nil)
-		useAndroidFallback.Store(prevAndroid)
+		fallbackResolver.Store(previous)
 	})
 
 	if err := setDNS(vpnDNS.address(), nil, time.Millisecond); err != nil {
@@ -1036,12 +1037,11 @@ func TestAndroidFallbackHandlesRecordTypesAndNotFoundWithoutRetry(t *testing.T) 
 		},
 	}
 	vpnDNS := startFakeDNS(t)
-	prevAndroid := useAndroidFallback.Swap(true)
-	androidFallbackResolver.Store(osResolver)
+	installWrapperOnce()
+	previous := fallbackResolver.Swap(osResolver)
 	t.Cleanup(func() {
 		resetDNS()
-		androidFallbackResolver.Store(nil)
-		useAndroidFallback.Store(prevAndroid)
+		fallbackResolver.Store(previous)
 	})
 
 	if err := setDNS(vpnDNS.address(), nil, time.Millisecond); err != nil {
@@ -1113,12 +1113,11 @@ func TestAndroidFallbackUnreachableNonCgoResolverPreservesTransportError(t *test
 		},
 	}
 	vpnDNS := startFakeDNS(t)
-	prevAndroid := useAndroidFallback.Swap(true)
-	androidFallbackResolver.Store(refusedResolver)
+	installWrapperOnce()
+	previous := fallbackResolver.Swap(refusedResolver)
 	t.Cleanup(func() {
 		resetDNS()
-		androidFallbackResolver.Store(nil)
-		useAndroidFallback.Store(prevAndroid)
+		fallbackResolver.Store(previous)
 	})
 
 	if err := setDNS(vpnDNS.address(), nil, time.Millisecond); err != nil {

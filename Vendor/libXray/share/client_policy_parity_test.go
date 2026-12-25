@@ -300,7 +300,7 @@ func TestExecutionBoundaryAcceptsCompiledRoutingFixtures(t *testing.T) {
 		}
 		if isTunnelShapedConfig(raw) {
 			tunnelCount++
-			if out, err := WindowsTunnelConfig(raw, "elarni-fixture"); err != nil {
+			if out, err := WindowsTunnelConfig(raw, "elarni-fixture", nil); err != nil {
 				t.Errorf("WindowsTunnelConfig rejected compiled tunnel fixture %s: %v", name, err)
 			} else if !json.Valid(out) {
 				t.Errorf("WindowsTunnelConfig produced invalid JSON for %s", name)
@@ -320,7 +320,7 @@ func TestExecutionBoundaryRejectsPostCompilationMutations(t *testing.T) {
 	if err := ValidateClientFileAccess(baseRaw); err != nil {
 		t.Fatalf("baseline ValidateClientFileAccess failed: %v", err)
 	}
-	if _, err := WindowsTunnelConfig(baseRaw, "elarni-fixture"); err != nil {
+	if _, err := WindowsTunnelConfig(baseRaw, "elarni-fixture", nil); err != nil {
 		t.Fatalf("baseline WindowsTunnelConfig failed: %v", err)
 	}
 
@@ -435,7 +435,7 @@ func TestExecutionBoundaryRejectsPostCompilationMutations(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				cfg := cloneBase()
 				mutate(cfg)
-				if _, err := WindowsTunnelConfig(marshal(cfg), "elarni-fixture"); err == nil {
+				if _, err := WindowsTunnelConfig(marshal(cfg), "elarni-fixture", nil); err == nil {
 					t.Fatalf("WindowsTunnelConfig unexpectedly accepted %s", name)
 				}
 			})

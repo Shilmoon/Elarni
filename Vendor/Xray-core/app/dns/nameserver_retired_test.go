@@ -126,7 +126,7 @@ func TestF5DNSContextRetireDrainsInFlightAndReclaimsResources(t *testing.T) {
 			ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
 			root, err := New(ctx, makeF5DNSConfig("dns-drain", tc.serverAddr, false))
 			common.Must(err)
-			root.SetContextDrainGrace(150 * time.Millisecond)
+			root.contextPool().drainGrace = 150 * time.Millisecond
 			common.Must(root.Start())
 			t.Cleanup(func() { _ = root.Close() })
 
@@ -307,7 +307,7 @@ func TestRetiredF5DNSContextIsNotHeldByStoppedTimer(t *testing.T) {
 	ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
 	root, err := New(ctx, makeF5DNSConfig("dns-gc", "192.0.2.53", false))
 	common.Must(err)
-	root.SetContextDrainGrace(time.Hour)
+	root.contextPool().drainGrace = time.Hour
 	common.Must(root.Start())
 	defer root.Close()
 
@@ -530,7 +530,7 @@ func TestQUICNameServerRetireAndCloseDoNotBlockOnSilentPeer(t *testing.T) {
 		ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
 		root, err := New(ctx, makeF5DNSConfig("dns-quic", rawURL, false))
 		common.Must(err)
-		root.SetContextDrainGrace(20 * time.Millisecond)
+		root.contextPool().drainGrace = 20 * time.Millisecond
 		common.Must(root.Start())
 		t.Cleanup(func() { _ = root.Close() })
 

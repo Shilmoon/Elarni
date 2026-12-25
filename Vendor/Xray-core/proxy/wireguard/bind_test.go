@@ -8,20 +8,14 @@ import (
 	"os"
 	"runtime"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/retry"
 	"golang.zx2c4.com/wireguard/conn"
 )
-
-type testCounter struct{ atomic.Int64 }
-
-func (c *testCounter) Value() int64      { return c.Load() }
-func (c *testCounter) Set(v int64) int64 { return c.Swap(v) }
-func (c *testCounter) Add(v int64) int64 { return c.Int64.Add(v) - v }
 
 // Linux reads and writes the queued datagrams of a batch in one system call; the
 // counters, reserved bytes and endpoints stay as they were per datagram. The socket is
@@ -36,7 +30,7 @@ func TestBindMovesDatagramBatchesWithReservedBytesAndCounters(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer peer.Close()
-	read, written := &testCounter{}, &testCounter{}
+	read, written := &stats.Counter{}, &stats.Counter{}
 	b := &bind{reserved: []byte{7, 8, 9}, listenFunc: func() (net.PacketConn, bool, error) {
 		return &PacketCounterConnection{PacketConn: socket, ReadCounter: read, WriteCounter: written}, false, nil
 	}}

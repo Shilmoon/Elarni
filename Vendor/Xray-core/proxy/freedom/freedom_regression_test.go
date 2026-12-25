@@ -3,7 +3,6 @@ package freedom
 import (
 	"bytes"
 	"context"
-	"io"
 	gonet "net"
 	"strings"
 	"sync/atomic"
@@ -189,22 +188,6 @@ func TestFreedomRefusesAnEmptyNameWithoutPanic(t *testing.T) {
 	}
 }
 
-func TestFreedomPacketWriterPrefersFlowContext(t *testing.T) {
-	handlerCtx := context.WithValue(context.Background(), struct{}{}, "handler")
-	flowCtx := context.WithValue(context.Background(), struct{}{}, "flow")
-	pw := &PacketWriter{
-		ctx:     flowCtx,
-		Handler: &Handler{ctx: handlerCtx},
-	}
-	if pw.lookupCtx() != flowCtx {
-		t.Fatal("PacketWriter.lookupCtx did not prefer flow context")
-	}
-	pwFallback := &PacketWriter{Handler: &Handler{ctx: handlerCtx}}
-	if pwFallback.lookupCtx() != handlerCtx {
-		t.Fatal("PacketWriter.lookupCtx did not fall back to handler context")
-	}
-}
-
 func TestFreedomFragmentAndRandomBytesGuardBadBounds(t *testing.T) {
 	// GenerateRandomBytes handles <=0 and huge values cleanly without panicking.
 	if b, err := GenerateRandomBytes(0); err != nil || b != nil {
@@ -230,8 +213,6 @@ func TestFreedomFragmentAndRandomBytesGuardBadBounds(t *testing.T) {
 	if !bytes.Equal(out.Bytes(), payload) {
 		t.Fatalf("got %q, want %q", out.Bytes(), payload)
 	}
-	_ = io.Discard
-	_ = buf.Discard
 }
 
 type terminalOnceDNS struct {

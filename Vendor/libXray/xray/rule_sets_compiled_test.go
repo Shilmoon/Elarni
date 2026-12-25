@@ -179,7 +179,7 @@ func TestCompiledRuleSetsRouteAsEachServersOwnTunnel(t *testing.T) {
 		// As the Windows and Linux helpers start it: past the elevation boundary, which answers
 		// the TUN's DNS with an outbound of its own.
 		{"windows", func(config []byte) []byte {
-			converted, err := share.WindowsTunnelConfig(config, "Elarni")
+			converted, err := share.WindowsTunnelConfig(config, "Elarni", nil)
 			if err != nil {
 				t.Fatal(err)
 			}

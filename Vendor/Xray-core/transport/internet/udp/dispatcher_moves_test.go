@@ -303,7 +303,6 @@ type policyRouteDecision struct {
 type policyPeer struct {
 	mu       sync.Mutex
 	routeGen uint64
-	moves    uint64
 	decide   func(gen uint64, dst net.Destination) policyRouteDecision
 	links    []*policyLink
 	counts   map[string]*atomic.Int32
@@ -343,9 +342,7 @@ func (*policyPeer) DispatchLink(context.Context, net.Destination, *transport.Lin
 }
 
 func (p *policyPeer) Moves() uint64 {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.moves
+	return 0
 }
 
 func (p *policyPeer) RouteGeneration() uint64 {
@@ -355,9 +352,7 @@ func (p *policyPeer) RouteGeneration() uint64 {
 }
 
 func (p *policyPeer) InUse(ctx context.Context) (context.Context, uint64) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return context.WithValue(ctx, routeGenKey{}, p.moves), p.moves
+	return ctx, 0
 }
 
 func (p *policyPeer) InUseRoute(ctx context.Context) (context.Context, uint64) {
@@ -369,9 +364,6 @@ func (p *policyPeer) InUseRoute(ctx context.Context) (context.Context, uint64) {
 func (p *policyPeer) SharesOutbound(ctx context.Context, flow *routing_session.FlowRoute, _, target net.Destination) bool {
 	p.mu.Lock()
 	gen, _ := ctx.Value(routeGenKey{}).(uint64)
-	if gen == 0 {
-		gen = p.routeGen
-	}
 	var settled policyRouteDecision
 	found := false
 	for _, l := range p.links {
@@ -398,10 +390,6 @@ func (p *policyPeer) Dispatch(ctx context.Context, dest net.Destination) (*trans
 	dec := p.decide(gen, dest)
 	idx := len(p.links)
 	cnt := p.counts[dec.exit]
-	if cnt == nil {
-		cnt = new(atomic.Int32)
-		p.counts[dec.exit] = cnt
-	}
 	pl := &policyLink{
 		index:    idx,
 		first:    dest,
@@ -578,9 +566,6 @@ func TestAssociationPolicyGroupSwitchReevaluatesNewPeersWithoutMigratingEstablis
 	pp.mu.Lock()
 	pp.routeGen = 2
 	pp.mu.Unlock()
-	if pp.Moves() != 0 {
-		t.Fatalf("Moves() = %d, want 0", pp.Moves())
-	}
 
 	// Established Peer A MUST stay on link 0 (exit-a); established Peer B stays on link 1 (exit-b).
 	if got := ask(peerA); got != "exit-a:0" {

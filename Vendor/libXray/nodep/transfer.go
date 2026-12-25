@@ -48,10 +48,7 @@ type TransferResult struct {
 // MeasureTransferContext fetches url over one connection, through proxy when it is set (like
 // "socks5://127.0.0.1:1080"), and counts the body bytes.
 func MeasureTransferContext(ctx context.Context, url, proxy string, limits TransferLimits) TransferResult {
-	c, err := coreHTTPClient(0, proxy, false)
-	if err != nil {
-		return TransferResult{Verdict: TransferInconclusive, Err: err}
-	}
+	c := coreHTTPClient(0, proxy, false)
 	defer c.CloseIdleConnections()
 	return TransferHTTPRequestContext(ctx, c, url, limits)
 }

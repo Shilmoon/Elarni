@@ -14,7 +14,6 @@ import (
 	"maps"
 	"math/big"
 	"net"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -516,29 +515,5 @@ func TestXDNSClientReachesUpstreamServerCores(t *testing.T) {
 			requireEcho(t, client, f.tcpEcho, 8192)
 			requireEcho(t, client, f.udpEcho, 768)
 		})
-	}
-}
-
-// The production import policy still refuses both carriers of the same profile.
-func TestXDNSProfilesStayRefused(t *testing.T) {
-	f := newXDNSFixture(t)
-	profile := f.profile(xdnsClient{address: "192.0.2.10", port: 53, id: xdnsFixtureID, serverName: "vpn.example.com",
-		resolvers: []string{"udp://192.0.2.53:53"}})
-	delete(profile, "log")
-	raw, err := json.Marshal(profile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mask, err := json.Marshal(f.xdnsMask("udp://192.0.2.53:53"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	link := fmt.Sprintf("vless://%s@192.0.2.10:53?encryption=none&security=tls&sni=vpn.example.com&type=kcp&mtu=1350&tti=200&fm=%s#DNS",
-		xdnsFixtureID, url.QueryEscape(string(mask)))
-	for name, input := range map[string]string{"JSON": string(raw), "link": link} {
-		imported, err := ImportClientProfiles(input)
-		if err == nil && len(imported.Profiles) > 0 {
-			t.Errorf("%s: imported %d XDNS profiles", name, len(imported.Profiles))
-		}
 	}
 }

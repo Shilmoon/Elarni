@@ -488,9 +488,6 @@ func ImportFeedProfiles(text, sourceURL string) (*ClientImport, error) {
 
 // ImportFeedProfilesWithOptions runs ImportFeedProfiles with trusted caller-supplied F7 options.
 func ImportFeedProfilesWithOptions(text, sourceURL string, opts ClientImportOptions) (*ClientImport, error) {
-	if err := opts.validate(); err != nil {
-		return nil, err
-	}
 	result, err := ImportClientProfilesWithOptions(text, opts)
 	if err != nil {
 		return result, err
@@ -632,9 +629,6 @@ func importClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 			// An unnamed profile is named by its protocol, transport and security (cleanServerName),
 			// not its place in the feed, which a provider may change.
 			result.Profiles = append(result.Profiles, ClientProfile{Format: "xrayProfile", Name: name, Config: raw, notice: notice})
-			if len(result.Profiles) > maxImportedProfiles {
-				return nil, fmt.Errorf("expected 1 to 1024 client profiles")
-			}
 		}
 	} else if hasTopLevelClashProxiesKey(text) {
 		return importClashProfilesWithOptions(text, opts)
@@ -655,9 +649,6 @@ func importClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 			}
 			if telegramURL, ok := TelegramProxyURL(line); ok {
 				result.Profiles = append(result.Profiles, ClientProfile{Format: "telegram", Name: "Telegram proxy", URL: telegramURL})
-				if len(result.Profiles) > maxImportedProfiles {
-					return nil, fmt.Errorf("expected 1 to 1024 client profiles")
-				}
 				continue
 			}
 			if strings.HasPrefix(line, "vpn://") || strings.HasPrefix(line, "wireguard://") {
@@ -670,9 +661,6 @@ func importClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 					continue
 				}
 				result.Profiles = append(result.Profiles, profile)
-				if len(result.Profiles) > maxImportedProfiles {
-					return nil, fmt.Errorf("expected 1 to 1024 client profiles")
-				}
 				continue
 			}
 			u, err := parseClientLink(line)
@@ -717,9 +705,6 @@ func importClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 				continue
 			}
 			result.Profiles = append(result.Profiles, ClientProfile{Format: "xrayProfile", Name: name, Config: raw, notice: notice})
-			if len(result.Profiles) > maxImportedProfiles {
-				return nil, fmt.Errorf("expected 1 to 1024 client profiles")
-			}
 		}
 	}
 	if len(result.Profiles) == 0 && skipped.first != nil {
@@ -744,9 +729,6 @@ func checkClientProfile(raw json.RawMessage) (notice bool, err error) {
 }
 
 func checkClientProfileWithOptions(raw json.RawMessage, opts ClientImportOptions) (notice bool, err error) {
-	if err := opts.validate(); err != nil {
-		return false, err
-	}
 	if err := validateImportClientPolicyWithOptions(raw, opts); err != nil {
 		return false, err
 	}
@@ -797,9 +779,6 @@ func validateImportClientPolicy(raw []byte) error {
 }
 
 func validateImportClientPolicyWithOptions(raw []byte, opts ClientImportOptions) error {
-	if err := opts.validate(); err != nil {
-		return err
-	}
 	value, err := DecodeStrictJSONNumbers(raw)
 	if err != nil {
 		if rawJSONMentionsElarniGroupsOrCapabilities(raw) {

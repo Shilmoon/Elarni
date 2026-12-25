@@ -356,7 +356,7 @@ func TestOnlyProcessRulesToLoopbackProxiesCarryTheGuard(t *testing.T) {
 	r := ownProxyRouter(t, config, nil, newTestServers().serves, &testClock{})
 	check := func(when string) {
 		t.Helper()
-		for i, rule := range *r.rules.Load() {
+		for i, rule := range r.loadState().ownRules {
 			if guarded := rule.skip != nil; guarded != want[i] {
 				t.Errorf("%s: %s guarded: %t, want %t", when, names[i], guarded, want[i])
 			}
@@ -399,13 +399,13 @@ func TestTheGuardIsSettledWhenTheRouterStarts(t *testing.T) {
 	t.Cleanup(func() { r.Close() })
 	r.ownProxies.serves = newTestServers().serves
 	r.ownProxies.now = (&testClock{now: time.Unix(1_700_000_000, 0)}).Now
-	loaded := *r.rules.Load()
+	loaded := r.loadState().ownRules
 	if loaded[0].skip != nil {
 		t.Fatal("the process rule is guarded before its outbound exists")
 	}
 	maps.Copy(handlers, ownProxyHandlers())
 	common.Must(r.Start())
-	if (*r.rules.Load())[0].skip == nil {
+	if (r.loadState().ownRules)[0].skip == nil {
 		t.Fatal("the process rule is not guarded once the router started")
 	}
 	if loaded[0].skip != nil {

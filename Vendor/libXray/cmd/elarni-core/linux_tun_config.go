@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/xtls/libxray/share"
 )
@@ -26,32 +25,6 @@ func isReservedLinuxDNSTag(tag string) bool {
 	return tag == "elarni-linux-dns" || tag == "elarni-linux-dns0" || tag == "elarni-linux-dns1"
 }
 
-// linuxJSONKey matches share.jsonKey / Go encoding/json key-folding so alternate
-// casing (e.g. "Selector", "FallbackTag", "OutboundTag") cannot bypass Linux validation.
-func linuxJSONKey(key string) string {
-	return strings.ToLower(strings.Map(func(r rune) rune {
-		for {
-			next := unicode.SimpleFold(r)
-			if next <= r {
-				return next
-			}
-			r = next
-		}
-	}, key))
-}
-
-func linuxFoldedField(obj map[string]any, canonical string) (val any, exists bool, dup bool) {
-	for k, v := range obj {
-		if linuxJSONKey(k) == canonical {
-			if exists {
-				return nil, true, true
-			}
-			val, exists = v, true
-		}
-	}
-	return val, exists, false
-}
-
 // selectorTargetsReservedLinuxDNS mirrors share.selectorTargetsReservedWindowsDNS and Xray's
 // outbound.Manager.Select so no balancer (ordinary or managed) can match the elevated Linux DNS
 // outbound via exact or prefix selectors.
@@ -68,14 +41,14 @@ func validateLinuxRoutingRules(rules []any) bool {
 		if !ok {
 			continue
 		}
-		if rawOut, hasOut, dup := linuxFoldedField(rule, "outboundtag"); dup {
+		if rawOut, _, hasOut, dup := share.FoldedField(rule, "outboundtag"); dup {
 			return false
 		} else if hasOut && rawOut != nil {
 			if tag, ok := rawOut.(string); !ok || isReservedLinuxDNSTag(tag) {
 				return false
 			}
 		}
-		if rawBal, hasBal, dup := linuxFoldedField(rule, "balancertag"); dup {
+		if rawBal, _, hasBal, dup := share.FoldedField(rule, "balancertag"); dup {
 			return false
 		} else if hasBal && rawBal != nil {
 			if tag, ok := rawBal.(string); !ok || isReservedLinuxDNSTag(tag) {
@@ -87,7 +60,7 @@ func validateLinuxRoutingRules(rules []any) bool {
 }
 
 func validateLinuxRoutingBalancers(routing map[string]any) bool {
-	rawBalancers, exists, dup := linuxFoldedField(routing, "balancers")
+	rawBalancers, _, exists, dup := share.FoldedField(routing, "balancers")
 	if dup {
 		return false
 	}
@@ -103,7 +76,7 @@ func validateLinuxRoutingBalancers(routing map[string]any) bool {
 		if !ok {
 			return false
 		}
-		if rawTag, hasTag, dup := linuxFoldedField(b, "tag"); dup {
+		if rawTag, _, hasTag, dup := share.FoldedField(b, "tag"); dup {
 			return false
 		} else if hasTag && rawTag != nil {
 			tag, ok := rawTag.(string)
@@ -111,7 +84,7 @@ func validateLinuxRoutingBalancers(routing map[string]any) bool {
 				return false
 			}
 		}
-		if rawFB, hasFB, dup := linuxFoldedField(b, "fallbacktag"); dup {
+		if rawFB, _, hasFB, dup := share.FoldedField(b, "fallbacktag"); dup {
 			return false
 		} else if hasFB && rawFB != nil {
 			fb, ok := rawFB.(string)
@@ -119,7 +92,7 @@ func validateLinuxRoutingBalancers(routing map[string]any) bool {
 				return false
 			}
 		}
-		if rawSel, hasSel, dup := linuxFoldedField(b, "selector"); dup {
+		if rawSel, _, hasSel, dup := share.FoldedField(b, "selector"); dup {
 			return false
 		} else if hasSel && rawSel != nil {
 			switch sel := rawSel.(type) {
@@ -153,7 +126,7 @@ func rejectCallerReservedLinuxInbounds(raw []byte) error {
 	if json.Unmarshal(raw, &parsed) != nil || parsed == nil {
 		return nil // share.WindowsTunnelConfig rejects malformed JSON strictly.
 	}
-	rawInbounds, exists, dup := linuxFoldedField(parsed, "inbounds")
+	rawInbounds, _, exists, dup := share.FoldedField(parsed, "inbounds")
 	if dup {
 		return errors.New("invalid_vpn_config")
 	}
@@ -169,7 +142,7 @@ func rejectCallerReservedLinuxInbounds(raw []byte) error {
 		if !ok {
 			continue
 		}
-		rawTag, hasTag, dup := linuxFoldedField(inbound, "tag")
+		rawTag, _, hasTag, dup := share.FoldedField(inbound, "tag")
 		if dup {
 			return errors.New("invalid_vpn_config")
 		}
@@ -213,12 +186,12 @@ func buildLinuxTunnelConfig(raw []byte, adapter string, dnsPort int, noIPv6 bool
 		return nil, errors.New("invalid_vpn_config")
 	}
 	hasPolicy := false
-	if rawPolicy, exists, dup := linuxFoldedField(config, "elarnipolicy"); dup {
+	if rawPolicy, _, exists, dup := share.FoldedField(config, "elarnipolicy"); dup {
 		return nil, errors.New("invalid_vpn_config")
 	} else if exists && rawPolicy != nil {
 		hasPolicy = true
 		if pm, _ := rawPolicy.(map[string]any); pm != nil {
-			if btVal, hasBT, btDup := linuxFoldedField(pm, "blocktag"); btDup {
+			if btVal, _, hasBT, btDup := share.FoldedField(pm, "blocktag"); btDup {
 				return nil, errors.New("invalid_vpn_config")
 			} else if hasBT && btVal != nil {
 				if bt, ok := btVal.(string); !ok || isReservedLinuxDNSTag(bt) {
@@ -230,18 +203,18 @@ func buildLinuxTunnelConfig(raw []byte, adapter string, dnsPort int, noIPv6 bool
 	outbounds := config["outbounds"].([]any)
 	for i, entry := range outbounds {
 		outbound := entry.(map[string]any)
-		if tagVal, hasTag, dup := linuxFoldedField(outbound, "tag"); dup {
+		if tagVal, _, hasTag, dup := share.FoldedField(outbound, "tag"); dup {
 			return nil, errors.New("invalid_vpn_config")
 		} else if hasTag && tagVal != nil {
 			if tag, ok := tagVal.(string); !ok || isReservedLinuxDNSTag(tag) {
 				return nil, errors.New("invalid_vpn_config")
 			}
 		}
-		if psVal, hasPS, dup := linuxFoldedField(outbound, "proxysettings"); dup {
+		if psVal, _, hasPS, dup := share.FoldedField(outbound, "proxysettings"); dup {
 			return nil, errors.New("invalid_vpn_config")
 		} else if hasPS && psVal != nil {
 			if ps, ok := psVal.(map[string]any); ok {
-				if ptVal, hasPT, ptDup := linuxFoldedField(ps, "tag"); ptDup {
+				if ptVal, _, hasPT, ptDup := share.FoldedField(ps, "tag"); ptDup {
 					return nil, errors.New("invalid_vpn_config")
 				} else if hasPT && ptVal != nil {
 					if pt, ok := ptVal.(string); !ok || isReservedLinuxDNSTag(pt) {
@@ -250,15 +223,15 @@ func buildLinuxTunnelConfig(raw []byte, adapter string, dnsPort int, noIPv6 bool
 				}
 			}
 		}
-		if ssVal, hasSS, dup := linuxFoldedField(outbound, "streamsettings"); dup {
+		if ssVal, _, hasSS, dup := share.FoldedField(outbound, "streamsettings"); dup {
 			return nil, errors.New("invalid_vpn_config")
 		} else if hasSS && ssVal != nil {
 			if ss, ok := ssVal.(map[string]any); ok {
-				if soVal, hasSO, soDup := linuxFoldedField(ss, "sockopt"); soDup {
+				if soVal, _, hasSO, soDup := share.FoldedField(ss, "sockopt"); soDup {
 					return nil, errors.New("invalid_vpn_config")
 				} else if hasSO && soVal != nil {
 					if so, ok := soVal.(map[string]any); ok {
-						if dpVal, hasDP, dpDup := linuxFoldedField(so, "dialerproxy"); dpDup {
+						if dpVal, _, hasDP, dpDup := share.FoldedField(so, "dialerproxy"); dpDup {
 							return nil, errors.New("invalid_vpn_config")
 						} else if hasDP && dpVal != nil {
 							if dp, ok := dpVal.(string); !ok || isReservedLinuxDNSTag(dp) {
@@ -274,17 +247,6 @@ func buildLinuxTunnelConfig(raw []byte, adapter string, dnsPort int, noIPv6 bool
 		}
 	}
 	inbounds := config["inbounds"].([]any)
-	for _, entry := range inbounds {
-		if inbound, _ := entry.(map[string]any); inbound != nil {
-			if tagVal, hasTag, dup := linuxFoldedField(inbound, "tag"); dup {
-				return nil, errors.New("invalid_vpn_config")
-			} else if hasTag && tagVal != nil {
-				if tag, ok := tagVal.(string); !ok || isReservedLinuxDNSTag(tag) {
-					return nil, errors.New("invalid_vpn_config")
-				}
-			}
-		}
-	}
 	settings := inbounds[0].(map[string]any)["settings"].(map[string]any)
 	settings["autoSystemRoutingTable"] = []string{} // Only the owned policy table captures traffic.
 	dnsAddresses := []string{"127.0.0.1", "::1"}

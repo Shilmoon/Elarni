@@ -268,13 +268,13 @@ func TestAReloadOfEveryRuleSetKeepsTheServerInUse(t *testing.T) {
 	wider.Rule = append([]*RoutingRule{{RuleTag: "added", Ip: everything, TargetTag: &RoutingRule_Tag{Tag: "added"}}}, wider.Rule...)
 	broken := setRules(t, "10.0.0.0/8", "own-direct-2")
 	broken.Rule[0].TargetTag = &RoutingRule_BalancingTag{BalancingTag: "no-such-balancer"}
-	if err := sets.router.ReloadRuleSets(broken, map[string]*Config{"other": wider}); err == nil {
+	if err := sets.router.ReloadPublishingWithPolicy(broken, map[string]*Config{"other": wider}, nil, nil); err == nil {
 		t.Fatal("a reload with a rule set that cannot be built was made")
 	}
 	if got := sets.route(t); got != "b1" {
 		t.Fatalf("after a reload that failed the name went to %q, the server in use is \"b1\"", got)
 	}
-	if err := sets.router.ReloadRuleSets(setRules(t, "10.0.0.0/8", "own-direct-2"), map[string]*Config{"other": wider}); err != nil {
+	if err := sets.router.ReloadPublishingWithPolicy(setRules(t, "10.0.0.0/8", "own-direct-2"), map[string]*Config{"other": wider}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if seq, set, _, member := sets.router.Selected(); set != "other" || member != "b1" || seq != moved {
@@ -294,11 +294,11 @@ func TestAReloadOfEveryRuleSetKeepsTheServerInUse(t *testing.T) {
 		t.Fatalf("under the reloaded own rules an address outside the servers' went to %q", got)
 	}
 	// A reload names every set the router holds, and no other.
-	if err := sets.router.ReloadRuleSets(setRules(t, "10.0.0.0/8", "own-direct-3"), nil); err == nil {
+	if err := sets.router.ReloadPublishingWithPolicy(setRules(t, "10.0.0.0/8", "own-direct-3"), nil, nil, nil); err == nil {
 		t.Fatal("a reload that left a rule set out was made")
 	}
-	if err := sets.router.ReloadRuleSets(setRules(t, "10.0.0.0/8", "own-direct-3"),
-		map[string]*Config{"other": wider, "third": wider}); err == nil {
+	if err := sets.router.ReloadPublishingWithPolicy(setRules(t, "10.0.0.0/8", "own-direct-3"),
+		map[string]*Config{"other": wider, "third": wider}, nil, nil); err == nil {
 		t.Fatal("a reload with a rule set the router does not hold was made")
 	}
 }

@@ -35,14 +35,7 @@ const (
 	maxClashGroupToleranceMs     = 60_000
 )
 
-func importClashProfiles(text string) (*ClientImport, error) {
-	return importClashProfilesWithOptions(text, ClientImportOptions{})
-}
-
 func importClashProfilesWithOptions(text string, opts ClientImportOptions) (*ClientImport, error) {
-	if err := opts.validate(); err != nil {
-		return nil, err
-	}
 	var doc yaml.Node
 	if yaml.Unmarshal([]byte(text), &doc) != nil {
 		return nil, fmt.Errorf("invalid Clash profile")

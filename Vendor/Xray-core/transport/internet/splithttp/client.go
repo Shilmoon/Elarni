@@ -310,10 +310,6 @@ type WaitReadCloser struct {
 }
 
 func (w *WaitReadCloser) Set(rc io.ReadCloser) {
-	if rc == nil {
-		_ = w.Close()
-		return
-	}
 	w.mu.Lock()
 	if w.closed || w.ReadCloser != nil {
 		w.mu.Unlock()
@@ -331,10 +327,7 @@ func (w *WaitReadCloser) Read(b []byte) (int, error) {
 	rc, closed, err := w.ReadCloser, w.closed, w.err
 	w.mu.Unlock()
 	if closed || rc == nil {
-		if err != nil {
-			return 0, err
-		}
-		return 0, io.ErrClosedPipe
+		return 0, err
 	}
 	return rc.Read(b)
 }

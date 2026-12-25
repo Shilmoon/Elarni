@@ -2,12 +2,10 @@ package dns
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"net"
 	"net/netip"
 	"reflect"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,25 +18,16 @@ import (
 )
 
 var (
-	resolverMu              sync.Mutex
-	installOnce             sync.Once
-	installed               *net.Resolver
-	fallbackResolver        *net.Resolver
-	fallbackDialer          *net.Dialer
-	activeConfig            atomic.Pointer[resolverConfig]
-	useAndroidFallback      atomic.Bool
-	fallbackDialOverride    atomic.Pointer[func(ctx context.Context, network, address string) (net.Conn, error)]
-	androidFallbackResolver atomic.Pointer[net.Resolver]
+	resolverMu       sync.Mutex
+	installOnce      sync.Once
+	installed        *net.Resolver
+	fallbackResolver atomic.Pointer[net.Resolver]
+	activeConfig     atomic.Pointer[resolverConfig]
 )
-
-func init() {
-	useAndroidFallback.Store(runtime.GOOS == "android")
-}
 
 func installWrapperOnce() {
 	installOnce.Do(func() {
-		fallbackResolver = net.DefaultResolver
-		fallbackDialer = &net.Dialer{Timeout: resolverTimeout, Resolver: fallbackResolver}
+		fallbackResolver.Store(net.DefaultResolver)
 		installed = &net.Resolver{
 			PreferGo: true,
 			Dial:     dispatchDial,
@@ -53,24 +42,11 @@ func dispatchDial(ctx context.Context, network, address string) (net.Conn, error
 	if cfg := activeConfig.Load(); cfg != nil {
 		return cfg.dial(ctx, network, address)
 	}
-	if override := fallbackDialOverride.Load(); override != nil {
-		return (*override)(ctx, network, address)
-	}
-	if useAndroidFallback.Load() {
-		r := androidFallbackResolver.Load()
-		if r == nil {
-			r = fallbackResolver
-		}
-		// streamConn does not implement net.PacketConn, so Go's pure-Go resolver frames both
-		// "udp" and "tcp" exchanges with the 2-byte RFC 1035/7766 length prefix streamConn expects.
-		return &streamConn{ctx: ctx, exchange: func(ctx context.Context, query []byte, key question, id uint16) ([]byte, error) {
-			return resolveViaFallback(ctx, r, query, key, id)
-		}}, nil
-	}
-	if fallbackResolver != nil && fallbackResolver.Dial != nil {
-		return fallbackResolver.Dial(ctx, network, address)
-	}
-	return fallbackDialer.DialContext(ctx, network, address)
+	// streamConn does not implement net.PacketConn, so Go's pure-Go resolver frames both
+	// "udp" and "tcp" exchanges with the 2-byte RFC 1035/7766 length prefix streamConn expects.
+	return &streamConn{ctx: ctx, exchange: func(ctx context.Context, query []byte, key question, id uint16) ([]byte, error) {
+		return resolveViaFallback(ctx, fallbackResolver.Load(), query, key, id)
+	}}, nil
 }
 
 // setDNS installs the immutable wrapper resolver once and swaps its active server list atomically.
@@ -227,9 +203,6 @@ func buildFallbackReply(id uint16, name dnsmessage.Name, key question, rcode dns
 	reply, err := b.Finish()
 	if err != nil {
 		return nil, err
-	}
-	if len(reply) >= 2 {
-		binary.BigEndian.PutUint16(reply[:2], id)
 	}
 	return reply, nil
 }

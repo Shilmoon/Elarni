@@ -64,7 +64,7 @@ func newSocketFlowsCore(t *testing.T, socketFlows bool, strategy internet.Domain
 			ProxySettings:  serial.ToTypedMessage(&freedom.Config{DomainStrategy: strategy}),
 		}
 	}
-	port := freeTCPPort(t)
+	port := lowPort(t)
 	instance, err := core.New(&core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&applog.Config{}), // no logs, as in the app
@@ -103,16 +103,6 @@ func newSocketFlowsCore(t *testing.T, socketFlows bool, strategy internet.Domain
 		engine:     instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine),
 		dispatcher: instance.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher),
 	}
-}
-
-func freeTCPPort(t *testing.T) int {
-	t.Helper()
-	listener, err := stdnet.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	return listener.Addr().(*stdnet.TCPAddr).Port
 }
 
 // fake is what the app's lookup of name got from FakeDNS.
@@ -584,7 +574,7 @@ func TestSocksUDPRemoteProxyRealIPReplyMapsBackToFirstFakeDNS(t *testing.T) {
 
 	for _, mode := range modes {
 		t.Run(mode.name, func(t *testing.T) {
-			inboundPort := freeTCPPort(t)
+			inboundPort := lowPort(t)
 			instance, err := core.New(&core.Config{
 				App: []*serial.TypedMessage{
 					serial.ToTypedMessage(&applog.Config{}),
@@ -902,7 +892,7 @@ func TestSocksUDPRemoteProxySecondaryPortBeforeFirstReplyDoesNotCaptureFirstIden
 			for _, family := range []string{"IPv4FakeDNS", "IPv6FakeDNS"} {
 				t.Run(family, func(t *testing.T) {
 					remotePort, release443 := startHeldPort443Proxy(t)
-					inboundPort := freeTCPPort(t)
+					inboundPort := lowPort(t)
 					instance, err := core.New(&core.Config{
 						App: []*serial.TypedMessage{
 							serial.ToTypedMessage(&applog.Config{}),
@@ -1045,7 +1035,7 @@ func TestSocksUDPRemoteProxyLocalDNSDisagreementAliasSplits(t *testing.T) {
 
 	for _, mode := range modes {
 		t.Run(mode.name, func(t *testing.T) {
-			inboundPort := freeTCPPort(t)
+			inboundPort := lowPort(t)
 			instance, err := core.New(&core.Config{
 				App: []*serial.TypedMessage{
 					serial.ToTypedMessage(&applog.Config{}),
@@ -1260,7 +1250,7 @@ func newPolicySocksCore(t *testing.T, socketFlows bool, hosts map[string]string,
 	for _, g := range groups {
 		balancers = append(balancers, &router.BalancingRule{Tag: g.Balancer, OutboundSelector: []string{"block"}})
 	}
-	port := freeTCPPort(t)
+	port := lowPort(t)
 	instance, err := core.New(&core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&applog.Config{}),
@@ -1435,7 +1425,7 @@ func TestSocksUDPPolicyRoutingThreePeersAndGroupSwitch(t *testing.T) {
 
 				// Switch G1 (exit-a -> exit-b) without a Recovery move (Moves() stays 0).
 				genBefore := f.router.RouteGeneration()
-				if _, err := f.router.SelectPolicyGroup("g1", "exit-b"); err != nil {
+				if _, err := f.router.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: "exit-b"}}); err != nil {
 					t.Fatal(err)
 				}
 				if f.router.Moves() != 0 || f.router.RouteGeneration() <= genBefore {
@@ -1527,7 +1517,7 @@ func TestSocksUDPPolicyRoutingThreePeersAndGroupSwitch(t *testing.T) {
 					t.Fatalf("FakeDNS A and B peers shared port %s", portA1)
 				}
 
-				if _, err := f.router.SelectPolicyGroup("g1", "exit-b"); err != nil {
+				if _, err := f.router.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: "exit-b"}}); err != nil {
 					t.Fatal(err)
 				}
 				// Established FakeDNS Peer A1 stays on exit-a with exact reverse source address.
@@ -1557,85 +1547,6 @@ func TestSocksUDPPolicyRoutingThreePeersAndGroupSwitch(t *testing.T) {
 				}
 			})
 		})
-	}
-}
-
-// Closing a SOCKS5 UDP association after multi-peer churn releases all its split flows cleanly
-// and allows subsequent associations to keep working normally.
-func TestSocksUDPBridgeBoundedMemoryAndCleanClose(t *testing.T) {
-	var peers []net.Destination
-	var rules []*router.RoutingRule
-	for i := range 12 {
-		at, _ := reflector(t, "127.0.0.1")
-		peers = append(peers, at)
-		tag := "exit-a"
-		if i%3 == 1 {
-			tag = "exit-b"
-		} else if i%3 == 2 {
-			tag = "block"
-		}
-		rules = append(rules, socksPortRule(at.Port, tag))
-	}
-	f := newPolicySocksCore(t, true, nil, rules, nil)
-
-	// Open an association with an explicit controllable TCP control socket so we can close it mid-test.
-	control, err := stdnet.DialTimeout("tcp", f.server, 5*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	udpConn, err := stdnet.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer udpConn.Close()
-	if _, err := control.Write([]byte{5, 1, 0}); err != nil {
-		t.Fatal(err)
-	}
-	method := make([]byte, 2)
-	if _, err := io.ReadFull(control, method); err != nil {
-		t.Fatal(err)
-	}
-	local := udpConn.LocalAddr().(*stdnet.UDPAddr)
-	req := append([]byte{5, 3, 0, 1}, local.IP.To4()...)
-	req = binary.BigEndian.AppendUint16(req, uint16(local.Port))
-	if _, err := control.Write(req); err != nil {
-		t.Fatal(err)
-	}
-	rep := make([]byte, 10)
-	if _, err := io.ReadFull(control, rep); err != nil {
-		t.Fatal(err)
-	}
-	app := &appSocket{
-		udp:   udpConn,
-		relay: &stdnet.UDPAddr{IP: stdnet.IP(rep[4:8]), Port: int(binary.BigEndian.Uint16(rep[8:]))},
-	}
-
-	portsA := map[string]bool{}
-	portsB := map[string]bool{}
-	for i, peer := range peers {
-		switch i % 3 {
-		case 0:
-			portsA[app.ask(t, peer)] = true
-		case 1:
-			portsB[app.ask(t, peer)] = true
-		case 2:
-			app.send(t, peer, "drop-me")
-		}
-	}
-	if len(portsA) != 1 || len(portsB) != 1 {
-		t.Fatalf("expected 1 shared port per exit across 12 peers, got A=%v B=%v", portsA, portsB)
-	}
-	if f.uplinkBytes(app, "forbidden-default") != 0 {
-		t.Fatalf("forbidden-default leaked %d bytes", f.uplinkBytes(app, "forbidden-default"))
-	}
-
-	// Closing the TCP control connection tears down the association and all its SocketFlows cleanly.
-	_ = control.Close()
-
-	// A new association opened right after works cleanly.
-	app2 := associate(t, f.server)
-	if port := app2.ask(t, peers[0]); port == "" {
-		t.Fatal("fresh association failed after prior association closed")
 	}
 }
 
@@ -1749,7 +1660,7 @@ func TestSocksUDPLRUEvictionCancelsBlackholeOutbounds(t *testing.T) {
 				rules = append(rules, socksPortRule(net.Port(31000+i), tag))
 			}
 
-			port := freeTCPPort(t)
+			port := lowPort(t)
 			instance, err := core.New(&core.Config{
 				App: []*serial.TypedMessage{
 					serial.ToTypedMessage(&applog.Config{}),

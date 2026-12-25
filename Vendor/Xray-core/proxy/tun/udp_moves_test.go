@@ -244,7 +244,7 @@ func TestUDPAfterAMoveAFakeNameIsRoutedAndLookedUpByWhatIsInUse(t *testing.T) {
 func newTwoSetCore(t *testing.T, hosts, otherHosts map[string]string, other ...*router.RoutingRule) *fakeNameCore {
 	servers := &router.BalancingRule{Tag: "servers", OutboundSelector: []string{"none"}}
 	never := &router.RoutingRule{InboundTag: []string{"never"}, TargetTag: &router.RoutingRule_BalancingTag{BalancingTag: "servers"}}
-	f := newFakeNameCoreWith(t, hosts, &router.Config{Rule: []*router.RoutingRule{never}, BalancingRule: []*router.BalancingRule{servers}})
+	f := startFakeNameCore(t, internet.DomainStrategy_FORCE_IP4, hosts, &router.Config{Rule: []*router.RoutingRule{never}, BalancingRule: []*router.BalancingRule{servers}}, true)
 	var records []*dnsapp.Config_HostMapping
 	for name, address := range otherHosts {
 		rule, err := geodata.ParseDomainRule(name, geodata.Domain_Full)
@@ -966,7 +966,7 @@ func TestTUNUDPPolicyGroupSwitchReevaluatesNewPeersWithoutMigratingEstablished(t
 	}
 
 	genBefore := p.router.RouteGeneration()
-	if _, err := p.router.SelectPolicyGroup("g1", "exit-b"); err != nil {
+	if _, err := p.router.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: "exit-b"}}); err != nil {
 		t.Fatal(err)
 	}
 	if p.router.Moves() != 0 {

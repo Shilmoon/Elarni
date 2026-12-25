@@ -724,7 +724,6 @@ func (c *Client) discard(up *upstream) {
 }
 
 // Close stops every client: the one of new flows and, Elarni, those that still carried flows after a change.
-// A start under way holds the lock, so its client is among them.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	if c.closed {

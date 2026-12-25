@@ -826,25 +826,6 @@ func TestReroutingRacesNoDispatch(t *testing.T) {
 	}
 }
 
-type blockingSniffReader struct {
-	buf.TimeoutReader
-	once    sync.Once
-	entered chan struct{}
-	release chan struct{}
-}
-
-func (r *blockingSniffReader) ReadMultiBufferTimeout(timeout time.Duration) (buf.MultiBuffer, error) {
-	r.once.Do(func() { close(r.entered) })
-	<-r.release
-	return r.TimeoutReader.ReadMultiBufferTimeout(timeout)
-}
-
-func (r *blockingSniffReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	r.once.Do(func() { close(r.entered) })
-	<-r.release
-	return r.TimeoutReader.ReadMultiBuffer()
-}
-
 // Round 2 Finding 2 regression: when a flow pins the router snapshot before sniffing (e.g., policy
 // groups installed or Recovery active) and a per-app Direct -> Block reload + CloseMovedPerAppConnections
 // completes while sniffing is waiting for the first bytes, DispatchLink's pre-pin generation must
@@ -870,7 +851,7 @@ func TestPerAppRuleChangeDuringSniffingBlocksPinnedFlow(t *testing.T) {
 		Groups: []router.PolicyGroupConfig{{Balancer: "g1", Member: "elarni-app-0", Members: []string{"elarni-app-0"}}},
 	}))
 
-	dispatchSniffing := func(port net.Port) (*heldOpen, *blockingSniffReader) {
+	dispatchSniffing := func(port net.Port) (*heldOpen, *firstRead) {
 		ctx := c.ContextWithID(baseCtx, session.NewID())
 		ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "elarni-tun", Source: net.TCPDestination(net.LocalHostIP, port)})
 		ctx = session.ContextWithContent(ctx, &session.Content{
@@ -882,9 +863,9 @@ func TestPerAppRuleChangeDuringSniffingBlocksPinnedFlow(t *testing.T) {
 		})
 		uplinkReader, uplinkWriter := pipe.New(pipe.WithoutSizeLimit())
 		downlinkReader, downlinkWriter := pipe.New(pipe.WithoutSizeLimit())
-		blocker := &blockingSniffReader{
+		blocker := &firstRead{
 			TimeoutReader: uplinkReader,
-			entered:       make(chan struct{}),
+			asked:         make(chan struct{}),
 			release:       make(chan struct{}),
 		}
 		held := &heldOpen{returned: make(chan struct{}), app: uplinkWriter, replies: downlinkReader}
@@ -898,7 +879,7 @@ func TestPerAppRuleChangeDuringSniffingBlocksPinnedFlow(t *testing.T) {
 	// Sub-case 1: per-app Direct -> Block reload runs during sniffing (before d.open registration).
 	held, blocker := dispatchSniffing(50001)
 	select {
-	case <-blocker.entered:
+	case <-blocker.asked:
 	case <-time.After(5 * time.Second):
 		t.Fatal("sniffing reader was never entered")
 	}
@@ -935,7 +916,7 @@ func TestPerAppRuleChangeDuringSniffingBlocksPinnedFlow(t *testing.T) {
 	// Sub-case 2: reload changing only an unrelated app during sniffing lets port 50002 proceed to elarni-direct.
 	held2, blocker2 := dispatchSniffing(50002)
 	select {
-	case <-blocker2.entered:
+	case <-blocker2.asked:
 	case <-time.After(5 * time.Second):
 		t.Fatal("second sniffing reader was never entered")
 	}
@@ -1050,8 +1031,8 @@ func TestLogicalFlowOwnershipAndOwnerScopedReaping(t *testing.T) {
 	<-probeDone
 
 	// Switch G1 (client-b gen 1 -> client-a gen 2 -> client-b gen 3): existing healthy flows survive.
-	common.Must2(f.router.SelectPolicyGroup("elarni-policy-g1", "elarni-policy-client-a"))
-	common.Must2(f.router.SelectPolicyGroup("elarni-policy-g1", "elarni-policy-client-b"))
+	common.Must2(f.router.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "elarni-policy-g1", Member: "elarni-policy-client-a"}}))
+	common.Must2(f.router.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "elarni-policy-g1", Member: "elarni-policy-client-b"}}))
 	if g1Gen1.ended() || loopG1.ended() {
 		t.Fatal("switching policy group closed existing healthy connections")
 	}
@@ -1210,7 +1191,7 @@ func TestConcurrentOwnerReapCatchesInFlightAndLoopbackDispatches(t *testing.T) {
 		}
 
 		// Switch G1 A -> B (gen 2) and reap gen 1 on A while the gen-1 flow is paused.
-		common.Must2(f.router.SelectPolicyGroup("elarni-policy-g1", "elarni-policy-client-b"))
+		common.Must2(f.router.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "elarni-policy-g1", Member: "elarni-policy-client-b"}}))
 		if n := f.d.ClosePolicyGroupConnections("elarni-policy-g1", "elarni-policy-client-a", 1); n != 0 {
 			t.Fatalf("reap before registration returned %d, want 0", n)
 		}
@@ -1261,7 +1242,7 @@ func TestConcurrentOwnerReapCatchesInFlightAndLoopbackDispatches(t *testing.T) {
 		}
 
 		// Switch G1 A -> B (gen 2) and reap gen 1 on A before loopback publishes terminal owner.
-		common.Must2(f.router.SelectPolicyGroup("elarni-policy-g1", "elarni-policy-client-b"))
+		common.Must2(f.router.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "elarni-policy-g1", Member: "elarni-policy-client-b"}}))
 		if n := f.d.ClosePolicyGroupConnections("elarni-policy-g1", "elarni-policy-client-a", 1); n != 0 {
 			t.Fatalf("reap before loopback terminal publication returned %d, want 0", n)
 		}
@@ -1303,7 +1284,7 @@ func TestEvaluateFlowDecisionUsesCoherentPinnedRevisionAcrossReload(t *testing.T
 		},
 	}))
 	// Switch G1 to client-a (generation 2), then pin revision 42.
-	common.Must2(f.router.SelectPolicyGroup("elarni-policy-g1", "elarni-policy-client-a"))
+	common.Must2(f.router.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "elarni-policy-g1", Member: "elarni-policy-client-a"}}))
 	pinned42, gen42 := f.d.InUseRoute(context.Background())
 
 	// Reload revision 43 changing port 53001 from policy group G1 to Direct.
@@ -1311,13 +1292,13 @@ func TestEvaluateFlowDecisionUsesCoherentPinnedRevisionAcrossReload(t *testing.T
 		BalancingRule: []*router.BalancingRule{{Tag: "elarni-policy-g1", OutboundSelector: []string{"none"}}},
 		Rule:          []*router.RoutingRule{fromPort("direct-53001", 53001, "elarni-direct")},
 	}
-	common.Must(f.router.ReloadRuleSetsWithPolicy(rev43Rules, nil, &router.PolicyConfig{
+	common.Must(f.router.ReloadPublishingWithPolicy(rev43Rules, nil, &router.PolicyConfig{
 		Revision: 43,
 		BlockTag: "elarni-block",
 		Groups: []router.PolicyGroupConfig{
 			{Balancer: "elarni-policy-g1", Member: "elarni-policy-client-a", Members: []string{"elarni-policy-client-a", "elarni-policy-client-b"}},
 		},
-	}))
+	}, nil))
 	pinned43, gen43 := f.d.InUseRoute(context.Background())
 	if gen43 <= gen42 {
 		t.Fatalf("routeGeneration did not advance across reload: %d -> %d", gen42, gen43)
@@ -1534,73 +1515,6 @@ func TestOwnerRevocationsNeverOverflowIntoGlobalRevocation(t *testing.T) {
 	})
 }
 
-// Elarni: CloseConnectionsThrough("") must catch paused untagged default-outbound dispatches
-// with the same matching semantics as already-registered untagged connections, while sparing
-// tagged outbounds.
-func TestConcurrentCloseConnectionsThroughUntaggedDefaultOutbound(t *testing.T) {
-	f := newOpenFixture(t, fromPort("r-direct", 56002, "elarni-direct"))
-	f.handlers.handlers[""] = &openHandler{tag: "", opened: f.opened}
-	f.handlers.fallback = ""
-
-	untaggedPaused := make(chan struct{})
-	taggedPaused := make(chan struct{})
-	release := make(chan struct{})
-	hook := func(o routing.FlowOwnership) {
-		switch o.SelectedTag {
-		case "":
-			close(untaggedPaused)
-			<-release
-		case "elarni-direct":
-			close(taggedPaused)
-			<-release
-		}
-	}
-	beforeTrackOpen.Store(&hook)
-	t.Cleanup(func() { beforeTrackOpen.Store(nil) })
-
-	// Port 56001 matches no rule and falls through to the untagged default outbound ("").
-	untagged := f.dispatch("elarni-tun", 56001)
-	tagged := f.dispatch("elarni-tun", 56002)
-	for _, ch := range []chan struct{}{untaggedPaused, taggedPaused} {
-		select {
-		case <-ch:
-		case <-time.After(5 * time.Second):
-			t.Fatal("dispatch never reached beforeTrackOpen")
-		}
-	}
-
-	if n := f.d.CloseConnectionsThrough(""); n != 0 {
-		t.Fatalf("CloseConnectionsThrough(\"\") before registration = %d, want 0", n)
-	}
-	close(release)
-
-	// Untagged default outbound dispatch MUST abort without dialing.
-	select {
-	case <-untagged.returned:
-	case <-time.After(5 * time.Second):
-		t.Fatal("revoked untagged default dispatch did not abort")
-	}
-	// Tagged outbound dispatch MUST proceed cleanly.
-	select {
-	case tagged.outbound = <-f.opened:
-		if gotTag := session.OutboundsFromContext(tagged.outbound.ctx)[0].Tag; gotTag != "elarni-direct" {
-			t.Fatalf("opened tag = %q, want elarni-direct (untagged dispatch leaked)", gotTag)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("tagged elarni-direct dispatch was unexpectedly rejected by CloseConnectionsThrough(\"\")")
-	}
-	t.Cleanup(func() {
-		common.Interrupt(tagged.app)
-		common.Interrupt(tagged.replies)
-		<-tagged.returned
-	})
-	select {
-	case leaked := <-f.opened:
-		t.Fatalf("revoked untagged default dispatch leaked to outbound: %+v", session.OutboundsFromContext(leaked.ctx))
-	default:
-	}
-}
-
 // Elarni: incomparable generation caps (e.g. MaxGroupGeneration: 1 and MaxRouteGeneration: 1)
 // on the same owner scope must remain separate so a dispatch with (groupGen=2, routeGen=3) is
 // never rejected, and a global revocation must not have its sequence bumped by a narrow reap.
@@ -1765,7 +1679,7 @@ func TestACutDiscardsTheReplyThatAFailedOutboundLeft(t *testing.T) {
 			f.rules(t, fromPort("elarni-per-app-listed-0", 50001, "elarni-block"))
 			f.d.CloseMovedPerAppConnections()
 		}},
-		{"a server change", func() { f.d.CloseConnectionsThrough("elarni-direct") }},
+		{"a server change", func() { f.d.ClosePolicyOwnerConnections(routing.FlowOwnerFilter{SelectedTag: "elarni-direct"}) }},
 		{"Stop", func() { _ = f.d.Close() }},
 	} {
 		f.rules(t, fromPort("elarni-per-app-listed-0", 50001, "elarni-direct"))

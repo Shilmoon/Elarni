@@ -13,7 +13,6 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
@@ -198,7 +197,7 @@ func TestRecentConnectionsCapturePolicyOwnershipAndExcludeProbes(t *testing.T) {
 	// Flow 1: loopback re-entry into G1 (gen 1 -> client-a), then switch G1 -> client-b (gen 2),
 	// then Flow 2 (G1 gen 2), Flow 3 (blocked G2), and a probe (must be excluded).
 	dispatchOne(52001, false)
-	common.Must2(f.router.SelectPolicyGroup("elarni-policy-g1-secret", "elarni-policy-client-b"))
+	common.Must2(f.router.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "elarni-policy-g1-secret", Member: "elarni-policy-client-b"}}))
 	dispatchOne(52001, false)
 	dispatchOne(52002, false)
 	dispatchOne(52001, true) // probe: excluded!
@@ -210,7 +209,7 @@ func TestRecentConnectionsCapturePolicyOwnershipAndExcludeProbes(t *testing.T) {
 	first, second, blocked := entries[0], entries[1], entries[2]
 	if first.Outbound != "elarni-policy-client-a" || first.PolicyGroup != "elarni-policy-g1-secret" ||
 		first.PolicyGroupGeneration != 1 || first.PolicyRevision != 42 || first.PolicyRuleTag != "r-g1-reentry" ||
-		first.FlowRole != routing.FlowOwnerPolicyGroup || len(first.Rules) != 2 ||
+		len(first.Rules) != 2 ||
 		first.Rules[0] != "elarni-per-app-listed-0" || first.Rules[1] != "r-g1-reentry" {
 		t.Fatalf("first entry lost immutable dispatch ownership: %+v", first)
 	}

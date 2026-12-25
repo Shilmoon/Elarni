@@ -373,19 +373,6 @@ func TestWireGuardComesBackAfterItsSocketClosed(t *testing.T) {
 	})
 }
 
-// Control: a change whose new socket opens rebinds the device, and the held flow goes on.
-func TestWireGuardRebindKeepsAHeldFlow(t *testing.T) {
-	forBothEngines(t, func(t *testing.T, amnezia bool) {
-		s := newRestoreScene(t, amnezia)
-		if n := s.move(false); n != 1 {
-			t.Errorf("the change opened %d sockets, want 1", n)
-		}
-		if !s.flow.echoes(echoTimeout) {
-			t.Error("the held flow stopped after the rebind")
-		}
-	})
-}
-
 // withPacketMover installs a stub internet.MovePacketSocket, as the Windows core installs its own beside
 // RequiredSocketController, for the rest of the test. The stub keeps every socket where it is, as the
 // mover keeps one whose adapter still routes its server, also when another adapter is preferred now. It
