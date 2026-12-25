@@ -100,7 +100,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   if (!window.Create(L"Elarni", origin, size)) {
     return EXIT_FAILURE;
   }
-  window.SetQuitOnClose(true);
   if (daemon) EndWithConsole(window.GetHandle());
 
   ::MSG msg;

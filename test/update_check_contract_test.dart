@@ -213,7 +213,7 @@ void main() {
     );
 
     test(
-      'native Windows and Linux C++ openURL guards match shared fixture browserOpenUpdateNative',
+      'the C++ openURL guard of Windows and Linux matches shared fixture browserOpenUpdateNative',
       () async {
         final cases =
             (fixture['urlCases']! as List).cast<Map<String, Object?>>();
@@ -229,8 +229,7 @@ void main() {
         harness.writeAsStringSync('''
 #include <iostream>
 #include <string>
-#include "windows/runner/open_url_guard.h"
-#include "linux/runner/open_url_guard.h"
+#include "native/shared/open_url_guard.h"
 
 namespace {
 int hexVal(char c) {
@@ -258,8 +257,7 @@ int main() {
   while (std::getline(std::cin, line)) {
     if (!line.empty() && line.back() == '\\r') line.pop_back();
     const std::string url = decodeHex(line);
-    std::cout << (elarni::IsValidWindowsOpenURL(url) ? '1' : '0')
-              << (desktop_host_valid_open_url(url) ? '1' : '0') << '\\n';
+    std::cout << (elarni::IsValidOpenURL(url) ? '1' : '0') << '\\n';
   }
   return 0;
 }
@@ -319,36 +317,32 @@ target_include_directories(check_guards PRIVATE "$repoRoot")
           expect(build.exitCode, 0, reason: 'compile failed: ${build.stderr}');
         }
 
-        final probeUrls = <(String, String, bool, bool)>[
+        final probeUrls = <(String, String, bool)>[
           for (final tc in nativeCases)
             (
               tc['name']! as String,
               _resolveCaseUrl(tc),
               tc['browserOpenUpdateNative']! as bool,
-              tc['browserOpenUpdateNative']! as bool,
             ),
           (
-            'lowercase https accepted by both native guards',
+            'lowercase https accepted by the native guard',
             'https://mirror.example/feed.json',
             true,
-            true,
           ),
           (
-            'telegram proxy accepted by both native guards',
+            'telegram proxy accepted by the native guard',
             'tg://proxy?server=198.51.100.1&port=443&secret=dd00000000000000000000000000000000',
             true,
-            true,
           ),
           (
-            'non-proxy telegram rejected by both native guards',
+            'non-proxy telegram rejected by the native guard',
             'tg://resolve?domain=elarni',
-            false,
             false,
           ),
         ];
 
         final proc = await Process.start(binary, const []);
-        for (final (_, url, _, _) in probeUrls) {
+        for (final (_, url, _) in probeUrls) {
           final bytes = utf8.encode(url);
           final hex = StringBuffer();
           for (final b in bytes) {
@@ -364,11 +358,11 @@ target_include_directories(check_guards PRIVATE "$repoRoot")
         expect(await proc.exitCode, 0);
         expect(out.length, probeUrls.length);
         for (var i = 0; i < probeUrls.length; i++) {
-          final (name, _, wantWin, wantLinux) = probeUrls[i];
+          final (name, _, want) = probeUrls[i];
           expect(
             out[i],
-            '${wantWin ? '1' : '0'}${wantLinux ? '1' : '0'}',
-            reason: 'Windows/Linux native openURL guard mismatch [$name]',
+            want ? '1' : '0',
+            reason: 'native openURL guard mismatch [$name]',
           );
         }
       },

@@ -40,10 +40,7 @@ class TrayIconsTest(unittest.TestCase):
             self.assertIn(f'"${{CMAKE_CURRENT_SOURCE_DIR}}/elarni-tray-{look}.png"', cmake)
 
     def test_tile_colors_are_the_palette_colors_they_are_named_after(self):
-        palette = ROOT / 'design/palette.json'
-        if not palette.is_file():
-            self.skipTest('design/palette.json is not on this branch')
-        values = json.loads(palette.read_text())
+        values = json.loads((ROOT / 'design/palette.json').read_text())
         for look, (key, color) in load_script('export-brand-icons').TRAY_TILES.items():
             value = values
             for part in key.split('.'):

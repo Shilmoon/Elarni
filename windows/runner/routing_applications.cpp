@@ -28,8 +28,9 @@
 #include <vector>
 
 namespace {
-std::string RoutingUTF8(const wchar_t* text) {
-  return winrt::to_string(std::wstring_view(text));
+std::wstring Lowered(std::wstring text) {
+  CharLowerBuffW(text.data(), static_cast<DWORD>(text.size()));
+  return text;
 }
 
 bool LocalApplicationPath(const std::wstring& path) {
@@ -97,8 +98,7 @@ constexpr wchar_t kPackageName[] = L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq
 
 // The bounds of the folder directly below a WindowsApps folder in path.
 bool PackageFolder(const std::wstring& path, size_t& start, size_t& end) {
-  std::wstring lower = path;
-  CharLowerBuffW(lower.data(), static_cast<DWORD>(lower.size()));
+  const auto lower = Lowered(path);
   constexpr wchar_t parent[] = L"\\windowsapps\\";
   const auto found = lower.find(parent);
   if (found == std::wstring::npos) return false;
@@ -115,8 +115,7 @@ std::wstring PackageRule(const std::wstring& path) {
   if (!PackageFolder(path, start, end)) return {};
   const auto parts = Split(path.substr(start, end - start), L'_');
   if (parts.size() != 5) return {};
-  auto arch = parts[2];
-  CharLowerBuffW(arch.data(), static_cast<DWORD>(arch.size()));
+  const auto arch = Lowered(parts[2]);
   const auto version = Split(parts[1], L'.');
   const wchar_t* arches[] = {L"x86", L"x64", L"arm", L"arm64", L"neutral", L"x86a64"};
   if (!OnlyOf(parts[0], kPackageName) || version.size() != 4 ||
@@ -199,10 +198,10 @@ flutter::EncodableMap RoutingApplication(const std::wstring& path, bool running,
   // A folder rule has no file name; Dart names it after the folder, unless it is a Store package.
   auto name = process.substr(process.find_last_of(L"\\/") + 1);
   if (name.empty()) name = PackageAppName(process);
-  flutter::EncodableMap app = {{EncodableValue("name"), EncodableValue(RoutingUTF8(name.c_str()))},
-      {EncodableValue("process"), EncodableValue(RoutingUTF8(process.c_str()))}};
+  flutter::EncodableMap app = {{EncodableValue("name"), EncodableValue(winrt::to_string(name))},
+      {EncodableValue("process"), EncodableValue(winrt::to_string(process))}};
   // The icon is read later, only when a row asks for it.
-  if (running && LocalApplicationPath(path)) app[EncodableValue(kRoutingIconSource)] = EncodableValue(RoutingUTF8(path.c_str()));
+  if (running && LocalApplicationPath(path)) app[EncodableValue(kRoutingIconSource)] = EncodableValue(winrt::to_string(path));
   return app;
 }
 
@@ -242,8 +241,8 @@ std::map<DWORD, std::vector<RunningService>> RunningServices() {
 // Vendor/Xray-core/app/router matches "service:<name>" in the process that runs the service.
 flutter::EncodableMap ServiceApplication(const RunningService& service) {
   using flutter::EncodableValue;
-  return {{EncodableValue("name"), EncodableValue(RoutingUTF8(service.display.c_str()))},
-      {EncodableValue("process"), EncodableValue(RoutingUTF8((L"service:" + service.name).c_str()))}};
+  return {{EncodableValue("name"), EncodableValue(winrt::to_string(service.display))},
+      {EncodableValue("process"), EncodableValue(winrt::to_string(L"service:" + service.name))}};
 }
 }
 
@@ -265,9 +264,7 @@ flutter::EncodableList RunningApplications() {
     const auto hosted = _wcsicmp(entry.szExeFile, L"svchost.exe") == 0 ? services.find(entry.th32ProcessID) : services.end();
     if (hosted != services.end()) {
       for (const auto& service : hosted->second) {
-        std::wstring key = L"service:" + service.name;
-        CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
-        if (service.name.size() <= 256 && seen.insert(key).second) apps.emplace_back(ServiceApplication(service));
+        if (service.name.size() <= 256 && seen.insert(Lowered(L"service:" + service.name)).second) apps.emplace_back(ServiceApplication(service));
       }
       continue;
     }
@@ -280,21 +277,14 @@ flutter::EncodableList RunningApplications() {
     if (!found) continue;
     // Windows reports the path that started the program, which may hold short 8.3 names.
     const std::wstring program = LocalApplicationPath(path) ? LongPath(path) : std::wstring(path);
-    if (RoutingUTF8(program.c_str()).size() > 1024) continue;
+    if (winrt::to_string(program).size() > 1024) continue;
     const auto rule = ExecutableRule(program);
-    std::wstring key(rule);
-    CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
-    if (seen.insert(key).second) apps.emplace_back(RoutingApplication(program, true, rule));
+    if (seen.insert(Lowered(rule)).second) apps.emplace_back(RoutingApplication(program, true, rule));
   } while (Process32NextW(snapshot, &entry));
   return apps;
 }
 
 namespace {
-std::wstring Lowered(std::wstring text) {
-  CharLowerBuffW(text.data(), static_cast<DWORD>(text.size()));
-  return text;
-}
-
 bool EndsWith(const std::wstring& text, const wchar_t* suffix) {
   const size_t length = wcslen(suffix);
   return text.size() > length && _wcsicmp(text.c_str() + text.size() - length, suffix) == 0;
@@ -374,13 +364,13 @@ flutter::EncodableList ShortcutApplications(const std::vector<std::wstring>& fol
     auto target = ShortcutTarget(shortcut);
     if (LocalApplicationPath(target)) target = LongPath(target);  // as a running program is listed
     if (InstallerName(name) || !EndsWith(target, L".exe") || !LocalApplicationPath(target) ||
-        InstallerName(target.substr(target.find_last_of(L"\\/") + 1)) || RoutingUTF8(target.c_str()).size() > 1024) continue;
+        InstallerName(target.substr(target.find_last_of(L"\\/") + 1)) || winrt::to_string(target).size() > 1024) continue;
     const auto attributes = GetFileAttributesW(target.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
     const auto rule = ExecutableRule(target);
     if (!seen.insert(Lowered(rule)).second) continue;
     auto app = RoutingApplication(target, true, rule);
-    app[EncodableValue("name")] = EncodableValue(RoutingUTF8(name.c_str()));  // as the Start menu names it
+    app[EncodableValue("name")] = EncodableValue(winrt::to_string(name));  // as the Start menu names it
     apps.emplace_back(std::move(app));
   }
   return apps;
@@ -405,14 +395,14 @@ flutter::EncodableList PackagedApplications(std::set<std::wstring>& seen) {
     try {
       if (package.IsFramework() || package.IsResourcePackage() || package.SignatureKind() == PackageSignatureKind::System) continue;
       const auto rule = PackageRule(std::wstring(package.InstalledLocation().Path()) + L"\\");
-      if (rule.empty() || RoutingUTF8(rule.c_str()).size() > 1024) continue;
+      if (rule.empty() || winrt::to_string(rule).size() > 1024) continue;
       const auto entries = package.GetAppListEntriesAsync().get();
       if (entries.Size() == 0 || !seen.insert(Lowered(rule)).second) continue;
       std::wstring name(entries.GetAt(0).DisplayInfo().DisplayName());
       if (name.empty()) name = package.DisplayName();
       if (name.empty()) name = PackageAppName(rule);
-      flutter::EncodableMap app = {{EncodableValue("name"), EncodableValue(RoutingUTF8(name.c_str()))},
-          {EncodableValue("process"), EncodableValue(RoutingUTF8(rule.c_str()))}};
+      flutter::EncodableMap app = {{EncodableValue("name"), EncodableValue(winrt::to_string(name))},
+          {EncodableValue("process"), EncodableValue(winrt::to_string(rule))}};
       try {
         auto logo = PackageLogo(entries.GetAt(0));
         if (!logo.empty()) app[EncodableValue("iconPng")] = EncodableValue(std::move(logo));
@@ -541,28 +531,21 @@ class RoutingIconReader {
 
   // Stops accepting work and accounts for a thread that may remain hung in a shell icon handler.
   void Retire() {
-    std::deque<std::shared_ptr<Job>> left;
     {
       std::lock_guard lock(mutex_);
       if (!retired_ && !exited_) {
         retired_ = true;
         ++cache_->stuck_readers;
       }
-      stopping_ = true;
-      left.swap(jobs_);
-      SetEvent(wake_.get());
     }
-    for (const auto& job : left) SetEvent(job->done.get());
+    Stop();
   }
 
  private:
   void Run() {
     const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    if (FAILED(apartment)) {
-      // No icon is read outside the apartment the shell asks for; every job ends without icons.
-      std::lock_guard lock(mutex_);
-      stopping_ = true;
-    }
+    // No icon is read outside the apartment the shell asks for; every job ends without icons.
+    if (FAILED(apartment)) Stop();
     for (;;) {
       std::shared_ptr<Job> job;
       {
@@ -600,15 +583,12 @@ class RoutingIconReader {
       }
       SetEvent(job->done.get());
     }
-    std::deque<std::shared_ptr<Job>> left;
     bool was_retired = false;
     {
       std::lock_guard lock(mutex_);
-      left.swap(jobs_);
       exited_ = true;
       was_retired = retired_;
     }
-    for (const auto& job : left) SetEvent(job->done.get());
     if (was_retired) --cache_->stuck_readers;
     if (SUCCEEDED(apartment)) CoUninitialize();
   }
@@ -705,9 +685,7 @@ winrt::fire_and_forget RoutingApplicationLookup::Load(flutter::EncodableList sel
     for (auto& app : RunningApplications()) {
       auto& map = std::get<flutter::EncodableMap>(app);
       const auto& process = std::get<std::string>(map.at(EncodableValue("process")));
-      auto key = std::wstring(winrt::to_hstring(process));
-      CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
-      if (!seen.insert(key).second) continue;
+      if (!seen.insert(Lowered(std::wstring(winrt::to_hstring(process)))).second) continue;
       if (process.rfind("service:", 0) != 0) map[EncodableValue("running")] = EncodableValue(true);
       apps.emplace_back(std::move(app));
     }
@@ -717,15 +695,13 @@ winrt::fire_and_forget RoutingApplicationLookup::Load(flutter::EncodableList sel
       // A service that is not running is named by Dart.
       if (path->rfind("service:", 0) == 0) continue;
       const auto wide = std::wstring(winrt::to_hstring(*path));
-      auto key = wide;
-      CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
       // A routing match is not permission to access that file. Reuse metadata
       // only for already enumerated processes; all other selections are names.
       // A local rule's folders are read to offer one that survives updates.
-      if (!seen.insert(key).second) continue;
+      if (!seen.insert(Lowered(wide)).second) continue;
       auto app = RoutingApplication(wide);
       const auto suggested = UpdateProofRule(wide);
-      if (!suggested.empty()) app[EncodableValue("suggested")] = EncodableValue(RoutingUTF8(suggested.c_str()));
+      if (!suggested.empty()) app[EncodableValue("suggested")] = EncodableValue(winrt::to_string(suggested));
       apps.emplace_back(std::move(app));
     }
     // Each listed program's icon file gets an id; Icons reads the files that rows ask for.
@@ -846,5 +822,5 @@ winrt::fire_and_forget RoutingApplicationLookup::Rule(std::wstring path,
   try { co_await foreground; } catch (...) { co_return; }
   if (shutdown_ || !reply->result) co_return;
   if (suggested.empty()) reply->result->Success();
-  else reply->result->Success(flutter::EncodableValue(RoutingUTF8(suggested.c_str())));
+  else reply->result->Success(flutter::EncodableValue(winrt::to_string(suggested)));
 }

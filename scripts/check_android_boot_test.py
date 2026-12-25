@@ -132,39 +132,25 @@ elif '===BOOT===' in command:
     mode = rplan[min(attempt, len(rplan) - 1)]
     if mode == 'hang_probe':
         time.sleep(5)
-    ready_now = True
     anr = False
-    locked = False
     sysui_ok = True
     focus = 'mCurrentFocus=Window{1234 u0 com.google.android.apps.nexuslauncher/com.google.android.apps.nexuslauncher.NexusLauncherActivity}'
     if mode == 'stalled_sysui':
-        ready_now = False
         sysui_ok = False
         focus = 'mCurrentFocus=null'
     elif mode == 'anr':
-        ready_now = False
         anr = True
         focus = 'mCurrentFocus=Window{5468758 u0 Application Not Responding: com.android.systemui}'
     elif mode == 'ready_then_pre_anr' and probe_count >= 2:
-        ready_now = False
         anr = True
         focus = 'mCurrentFocus=Window{5468758 u0 Application Not Responding: com.android.systemui}'
     elif mode == 'ready_then_pre_policy_missing' and probe_count >= 2:
         mode = 'policy_empty'
     elif mode == 'ready_then_pre_truncated' and probe_count >= 2:
         mode = 'truncated'
-    elif mode == 'locked':
-        ready_now = False
-        locked = True
-        focus = 'mCurrentFocus=Window{99 u0 NotificationShade}'
-    elif mode == 'keyguard_showing':
-        ready_now = False
-        locked = True
-        focus = 'mCurrentFocus=Window{1234 u0 com.google.android.apps.nexuslauncher/com.google.android.apps.nexuslauncher.NexusLauncherActivity}'
     elif mode.startswith('slow:'):
         need = int(mode.split(':', 1)[1])
         if probe_count <= need:
-            ready_now = False
             sysui_ok = False
             focus = 'mCurrentFocus=null'
     print('===BOOT===')
@@ -202,8 +188,8 @@ elif '===BOOT===' in command:
         print('        mInputRestricted=false')
     else:
         print('rc=0')
-        print(f'mShowingLockscreen={"true" if locked else "false"}')
-        print(f'isStatusBarKeyguard={"true" if locked else "false"}')
+        print('mShowingLockscreen=false')
+        print('isStatusBarKeyguard=false')
         print('      showing=false')
         print('      occluded=false')
     print('===ANR===')
@@ -370,8 +356,15 @@ class EmulatorStartup(unittest.TestCase):
         """The seconds from each start of this emulator to the decision that it failed, before its diagnostics."""
         return [float(at) for at in re.findall(rf'stage=boot-failed serial=emulator-{port} .* elapsed=([\d.]+)s', output)]
 
-    def check(self, plan, avds=('Elarni_API_36_16K',) * 3, windows=False, waits='60,0.05,0.05', report=None, disk='0', **fake):
-        """Run check-android on fake emulators; return its exit code, output and run time.
+    def assert_stopped(self, kind, output):
+        """The processes that these events name are gone within 5 s."""
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and any(alive(event[3]) for event in self.events(kind)):
+            time.sleep(0.1)
+        self.assertEqual([event for event in self.events(kind) if alive(event[3])], [], output)
+
+    def prepare(self, plan, avds=('Elarni_API_36_16K',) * 3, windows=False, waits='60,0.05,0.05', report=None, disk='0', **fake):
+        """Write the fakes; return the check-android command and its environment.
 
         A start gets a minute by default, which no good start needs even on a busy machine. Only a test in which a start
         has to run out of its time sets less."""
@@ -392,6 +385,11 @@ class EmulatorStartup(unittest.TestCase):
                    '--emulator-disk-gb', disk]
         for avd in avds:
             command += ['--avd', avd]
+        return command, env
+
+    def check(self, plan, **options):
+        """Run check-android as prepare() sets it up; return its exit code, output and run time."""
+        command, env = self.prepare(plan, **options)
         started = time.monotonic()
         result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=120)
         return result.returncode, result.stdout + result.stderr, time.monotonic() - started
@@ -430,10 +428,7 @@ class EmulatorStartup(unittest.TestCase):
         self.assertIn('emulator-5556 did not boot in', output)
         self.assertIn('after a restart; see', output)
         self.assertEqual(len([event for event in self.events('launch') if event[1] == 5556]), 2, output)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and any(alive(event[3]) for event in self.events('launch')):
-            time.sleep(0.1)
-        self.assertEqual([event for event in self.events('launch') if alive(event[3])], [], output)
+        self.assert_stopped('launch', output)
 
     def test_other_hosts_start_every_emulator_at_once(self):
         code, output, _ = self.check('', FAKE_LISTED_AFTER='1')
@@ -549,26 +544,6 @@ class EmulatorStartup(unittest.TestCase):
         self.assertNotIn(f'PID eq {second}', (self.directory / 'state/taskkill').read_text())
         self.assertGreaterEqual(self.at('launch', 5556), self.at('booted', 5554), output)
 
-    def test_windows_boot_complete_with_stalled_systemui_restarts_once_and_preserves_diagnostics(self):
-        code, output, _ = self.check('5554=boot', avds=('Elarni_API_36_16K',), windows=True,
-                                     waits='4,0.05,0.05', FAKE_QEMU='1',
-                                     FAKE_READINESS='5554=stalled_sysui,ready',
-                                     ELARNI_SECRET_CANARY='top-secret-token-123')
-        self.assertEqual(code, 0, output)
-        self.assertEqual(len(self.events('launch')), 2, output)
-        self.assertIn('stage=boot-failed', output)
-        self.assertIn('failed_stage=readiness', output)
-        self.assertIn('stage=boot-ready', output)
-        self.assertIn('renderer=', output)
-        self.assertIn('SystemUIBootTiming', output)
-        self.assertNotIn('top-secret-token-123', output)
-        self.assertNotIn('user typed secret password', output)
-        diag_dir = self.report_dir / 'android-diagnostics'
-        self.assertFalse((diag_dir / 'emulator-5554-attempt-1.log').exists())
-        self.assertTrue((diag_dir / 'emulator-5554-attempt-1-diagnostics.txt').is_file())
-        first_qemu = self.events('qemu')[0][3]
-        self.assertFalse(alive(first_qemu), output)
-
     def test_windows_transient_slow_readiness_is_admitted_without_restart(self):
         code, output, _ = self.check('5554=boot', avds=('Elarni_API_36_16K',), windows=True,
                                      FAKE_READINESS='5554=slow:3')
@@ -622,10 +597,7 @@ class EmulatorStartup(unittest.TestCase):
         self.assertEqual(len([e for e in self.events('launch') if e[1] == 5554]), 2, output)
         self.assertIn('failed_stage=pre-dispatch', output)
         self.assertIn('after a restart', output)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and any(alive(event[3]) for event in self.events('qemu')):
-            time.sleep(0.1)
-        self.assertEqual([event for event in self.events('qemu') if alive(event[3])], [], output)
+        self.assert_stopped('qemu', output)
 
     def test_windows_bounded_readiness_probe_cannot_extend_launch_allowance(self):
         # The start boots 1.6 s after its launch, so at most 4.4 s of its allowance are left for a probe that answers
@@ -637,18 +609,8 @@ class EmulatorStartup(unittest.TestCase):
         self.assertIn('did not become ready in 0.1 minutes (readiness probe timed out); restarting it once', output)
 
     def test_windows_sigterm_during_tests_stops_children_and_owned_qemu(self):
-        sdk, system = self.directory / 'windows/sdk', self.directory / 'windows/system32'
-        self.write(sdk / 'platform-tools/adb.exe', FAKE_ADB)
-        self.write(sdk / 'emulator/emulator.exe', FAKE_EMULATOR)
-        self.write(system / 'taskkill.exe', FAKE_TASKKILL)
-        self.write(self.directory / 'bin/wslpath', FAKE_WSLPATH)
-        env = dict(os.environ, FAKE_STATE=str(self.directory / 'state'), FAKE_EMULATOR='5554=boot;5556=boot',
-                   ELARNI_CHECK_REPORT=str(self.report_dir), FAKE_QEMU='1', FAKE_SLOW_INSTRUMENT='30',
-                   ELARNI_ANDROID_WINDOWS_SDK=str(sdk), FAKE_WINDOWS=str(system),
-                   PATH=f"{self.directory / 'bin'}:{os.environ['PATH']}")
-        command = [sys.executable, str(self.root / 'scripts/check-android'), '--skip-build', '--case', 'ui',
-                   '--test-method', 'slowButton', '--startup-waits', '60,0.05,0.05',
-                   '--avd', 'Elarni_API_36_16K', '--avd', 'Elarni_API_36_16K']
+        command, env = self.prepare('5554=boot;5556=boot', avds=('Elarni_API_36_16K',) * 2, windows=True,
+                                    FAKE_QEMU='1', FAKE_SLOW_INSTRUMENT='30')
         proc = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline and not (self.directory / 'state/instrument-started-5554').exists():
@@ -657,10 +619,7 @@ class EmulatorStartup(unittest.TestCase):
         proc.send_signal(signal.SIGTERM)
         out, _ = proc.communicate(timeout=20)
         self.assertNotEqual(proc.returncode, 0, out)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and any(alive(event[3]) for event in self.events('qemu')):
-            time.sleep(0.1)
-        self.assertEqual([event for event in self.events('qemu') if alive(event[3])], [], out)
+        self.assert_stopped('qemu', out)
 
     def test_windows_uses_host_vulkan_gpu_and_falls_back_to_software_on_retry(self):
         code, output, _ = self.check('5554=exit,boot', avds=('Elarni_API_36_16K',), windows=True)
@@ -727,8 +686,13 @@ class EmulatorStartup(unittest.TestCase):
         code, output, _ = self.check('5554=boot', avds=('Elarni_API_36_16K',), windows=True,
                                      waits='4,0.05,0.05', FAKE_QEMU='1',
                                      FAKE_READINESS='5554=stalled_sysui,ready',
-                                     FAKE_UNRELATED_EMU_LOG='1', FAKE_UNRELATED_DIAG='1')
+                                     FAKE_UNRELATED_EMU_LOG='1', FAKE_UNRELATED_DIAG='1',
+                                     ELARNI_SECRET_CANARY='top-secret-token-123')
         self.assertEqual(code, 0, output)
+        self.assertEqual(len(self.events('launch')), 2, output)
+        for line in ('stage=boot-failed', 'failed_stage=readiness', 'stage=boot-ready', 'renderer=', 'SystemUIBootTiming'):
+            self.assertIn(line, output)
+        self.assertFalse(alive(self.events('qemu')[0][3]), output)
         diag_dir = self.report_dir / 'android-diagnostics'
         self.assertFalse((diag_dir / 'emulator-5554-attempt-1.log').exists())
         diag_file = diag_dir / 'emulator-5554-attempt-1-diagnostics.txt'
@@ -740,7 +704,7 @@ class EmulatorStartup(unittest.TestCase):
         self.assertIn('DEBUG: Abort message:', diag_file.read_text())
         self.assertNotIn('exception-canary', combined)
         self.assertNotIn('abort-canary', combined)
-        for leaked in ('192.0.2.99', 'emu-secret-canary-1', 'emu-tail-secret-2', 'boot-secret-3', 'win-secret-4',
+        for leaked in ('top-secret-token-123', 'user typed secret password', '192.0.2.99', 'emu-secret-canary-1', 'emu-tail-secret-2', 'boot-secret-3', 'win-secret-4',
                        'logcat-secret-5', 'logcat-secret-6', 'logcat-secret-7', 'logcat-secret-8', 'logcat-secret-9'):
             self.assertNotIn(leaked, combined)
 

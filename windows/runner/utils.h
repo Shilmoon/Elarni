@@ -48,13 +48,4 @@ inline const wchar_t* Localized(const wchar_t* english, const wchar_t* russian) 
   return RussianInterface() ? russian : english;
 }
 
-// The Russian form for a count: 0 for one (1, 21), 1 for few (2-4, 22-24), 2 for many.
-constexpr int RussianPluralForm(int count) {
-  return count % 10 == 1 && count % 100 != 11 ? 0
-      : count % 10 >= 2 && count % 10 <= 4 && (count % 100 < 12 || count % 100 > 14) ? 1 : 2;
-}
-static_assert(RussianPluralForm(1) == 0 && RussianPluralForm(21) == 0 && RussianPluralForm(11) == 2 &&
-    RussianPluralForm(3) == 1 && RussianPluralForm(13) == 2 && RussianPluralForm(1024) == 1 && RussianPluralForm(5) == 2,
-    "Russian plural forms");
-
 #endif  // RUNNER_UTILS_H_

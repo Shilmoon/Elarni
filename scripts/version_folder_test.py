@@ -168,7 +168,7 @@ class VersionFolderHeaderTest(unittest.TestCase):
         self.assertGreater(len(fixture['folderRuleCases']), 0)
         compilers = find_compilers()
         if not compilers and os.name == 'nt':
-            self.skipTest('no C++ compiler on PATH on Windows (covered by cmake elarni_routing_checks)')
+            self.skipTest('no C++ compiler on PATH on Windows (the Linux and macOS runs cover it)')
         self.assertTrue(compilers, 'expected a C++14 compiler (clang++, g++, or c++) on PATH')
         source = build_harness_source(fixture)
         with tempfile.TemporaryDirectory(prefix='elarni-version-folder-') as tmp:

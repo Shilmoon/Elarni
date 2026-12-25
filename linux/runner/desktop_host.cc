@@ -1,7 +1,7 @@
 #include "desktop_host.h"
 #include "elarni_camera.h"
+#include "../../native/shared/open_url_guard.h"
 #include "../../native/shared/version_folder.h"
-#include "open_url_guard.h"
 
 #include <libayatana-appindicator/app-indicator.h>
 #include <gmodule.h>
@@ -969,7 +969,7 @@ void platform_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     g_autoptr(FlValue) info = system_info(); success(call, info);
   } else if (method == "openURL") {
     const char* url = text_field(args, "url", 16384);
-    if (!url || !desktop_host_valid_open_url(url)) { fail(call, "invalid_url"); return; }
+    if (!url || !elarni::IsValidOpenURL(url)) { fail(call, "invalid_url"); return; }
     if (!gtk_show_uri_on_window(host->window, url, GDK_CURRENT_TIME, nullptr)) fail(call, "open_failed");
     else { g_autoptr(FlValue) result = fl_value_new_map(); success(call, result); }
   } else fl_method_call_respond_not_implemented(call, nullptr);
