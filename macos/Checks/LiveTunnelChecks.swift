@@ -8,12 +8,14 @@ struct LiveTunnelChecks {
 
   static func main() async {
     setbuf(stdout, nil)
-    // Includes one real 60-second fragment-expiry observation.
+    // The fragment-expiry run includes one real 60-second observation.
     DispatchQueue.global().asyncAfter(deadline: .now() + 120) {
       fputs("FAIL live tunnel check timed out\n", stderr)
       exit(1)
     }
-    do { try await run() }
+    // scripts/check-live-tunnel runs the expiry check in a second process beside the main run, which its wait would hold up.
+    let expiry = CommandLine.arguments.contains("--fragment-expiry")
+    do { if expiry { try await fragmentExpiry() } else { try await run() } }
     catch let error as Failure { fputs("FAIL \(error.message)\n", stderr); exit(1) }
     catch { fputs("FAIL live tunnel check: \(error)\n", stderr); exit(1) }
   }
@@ -40,12 +42,53 @@ struct LiveTunnelChecks {
     try require(host?["addresses"] as? [String] == ["192.0.2.8"], "core DNS bootstrap matcher FFI")
     print("PASS provider DNS bootstrap matcher through native FFI")
     try coreLogFiles()
-    let socks = try boundSocket(SOCK_STREAM)
-    let server = try boundSocket(SOCK_STREAM)
     let echo = try boundSocket(SOCK_DGRAM)
     let echo6 = try boundSocket(SOCK_DGRAM, ipv6: true)
     defer { Darwin.close(echo.fd) }
     defer { Darwin.close(echo6.fd) }
+    let (configJSON, socksPort, outbound) = try loopbackTunnel()
+    defer { _ = try? invoke("stopXray") }
+
+    let adapter = NativePacketBridge()
+    for cycle in 1...2 {
+      _ = try invoke("runXrayFromJson", ["configJSON": configJSON])
+      let state = try invoke("getXrayState") as! [String: Any]
+      try require(state["running"] as? Bool == true, "Xray did not start")
+      try tcpRoundTrip(socksPort: socksPort)
+      print("PASS live VLESS TCP round trip \(cycle)")
+      try packetRoundTrip(socksPort: socksPort, echo: echo, cycle: cycle)
+      try await adapterRoundTrip(adapter, socksPort: socksPort, echo: echo, cycle: cycle)
+      if cycle == 1 { try await coreSwitchDatagram(adapter, socksPort: socksPort, echo: echo, configJSON: configJSON) }
+      try await oneSocketTwoHosts(adapter, socksPort: socksPort, echo: echo, cycle: cycle)
+      try await largeDatagramReplies(adapter, socksPort: socksPort, echo: echo)
+      try await largeDatagramReplies(adapter, socksPort: socksPort, echo: echo6, ipv6: true)
+      try await fragmentedDatagramRequests(adapter, socksPort: socksPort, echo: echo)
+      try await fragmentedDatagramRequests(adapter, socksPort: socksPort, echo: echo6, ipv6: true)
+      if cycle == 1 {
+        try await fragmentBounds(adapter, socksPort: socksPort, echo: echo)
+        try await fragmentBounds(adapter, socksPort: socksPort, echo: echo6, ipv6: true)
+      }
+      if cycle == 1 { try liveness(socksPort: socksPort, outbound: outbound) }
+      _ = try invoke("stopXray")
+      let stopped = try invoke("getXrayState") as! [String: Any]
+      try require(stopped["running"] as? Bool == false, "Xray did not stop")
+    }
+    print("PASS tunnel stop/restart with real TCP and UDP traffic")
+  }
+
+  static func fragmentExpiry() async throws {
+    let echo = try boundSocket(SOCK_DGRAM)
+    defer { Darwin.close(echo.fd) }
+    let (configJSON, socksPort, _) = try loopbackTunnel()
+    defer { _ = try? invoke("stopXray") }
+    _ = try invoke("runXrayFromJson", ["configJSON": configJSON])
+    try await fragmentBounds(NativePacketBridge(), socksPort: socksPort, echo: echo, checkExpiry: true)
+  }
+
+  /// A core configuration with a VLESS outbound and the server it reaches, both on this machine.
+  static func loopbackTunnel() throws -> (configJSON: String, socksPort: UInt16, outbound: [String: Any]) {
+    let socks = try boundSocket(SOCK_STREAM)
+    let server = try boundSocket(SOCK_STREAM)
     let uri = "vless://00000000-0000-4000-8000-000000000001@127.0.0.1:\(server.port)?encryption=none&security=none&type=tcp#Live-test"
     let converted = try invoke("convertShareLinksToXrayJson", ["text": uri]) as! [String: Any]
     let outbound = (converted["outbounds"] as! [[String: Any]])[0]
@@ -73,33 +116,7 @@ struct LiveTunnelChecks {
     config["routing"] = routing
     let configJSON = String(decoding: try JSONSerialization.data(withJSONObject: config), as: UTF8.self)
     Darwin.close(socks.fd); Darwin.close(server.fd)
-    defer { _ = try? invoke("stopXray") }
-
-    let adapter = NativePacketBridge()
-    for cycle in 1...2 {
-      _ = try invoke("runXrayFromJson", ["configJSON": configJSON])
-      let state = try invoke("getXrayState") as! [String: Any]
-      try require(state["running"] as? Bool == true, "Xray did not start")
-      try tcpRoundTrip(socksPort: socks.port)
-      print("PASS live VLESS TCP round trip \(cycle)")
-      try packetRoundTrip(socksPort: socks.port, echo: echo, cycle: cycle)
-      try await adapterRoundTrip(adapter, socksPort: socks.port, echo: echo, cycle: cycle)
-      if cycle == 1 { try await coreSwitchDatagram(adapter, socksPort: socks.port, echo: echo, configJSON: configJSON) }
-      try await oneSocketTwoHosts(adapter, socksPort: socks.port, echo: echo, cycle: cycle)
-      try await largeDatagramReplies(adapter, socksPort: socks.port, echo: echo)
-      try await largeDatagramReplies(adapter, socksPort: socks.port, echo: echo6, ipv6: true)
-      try await fragmentedDatagramRequests(adapter, socksPort: socks.port, echo: echo)
-      try await fragmentedDatagramRequests(adapter, socksPort: socks.port, echo: echo6, ipv6: true)
-      if cycle == 1 {
-        try await fragmentBounds(adapter, socksPort: socks.port, echo: echo, checkExpiry: true)
-        try await fragmentBounds(adapter, socksPort: socks.port, echo: echo6, ipv6: true)
-      }
-      if cycle == 1 { try liveness(socksPort: socks.port, outbound: outbound) }
-      _ = try invoke("stopXray")
-      let stopped = try invoke("getXrayState") as! [String: Any]
-      try require(stopped["running"] as? Bool == false, "Xray did not stop")
-    }
-    print("PASS tunnel stop/restart with real TCP and UDP traffic")
+    return (configJSON, socks.port, outbound)
   }
 
   // The provider checks a server with a request through the running core,

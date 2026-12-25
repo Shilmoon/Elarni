@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Run flutter test, and once more only the tests that failed: a test that then passes is reported FLAKY.
+
+Usage: flutter-test-retry [flutter test flags...] [files...]   (flags as --name=value; without files, all of test/)
+
+Prints, from `flutter test --reporter json`, each failed test's output and one line per file (none with
+ELARNI_FLUTTER_REPORTER=failures-only), then the count of tests. A failed test is run again alone, by its file and full
+name. A file that did not load or reported no test, a flutter test that died, or more than MOST_RERUNS failures, is not run
+again: that is a breakage, not a timing slip. Each test that passes on its rerun prints `FLAKY <test>: ...`, which CI turns
+into a warning and scripts/flaky-report ranks; a test that fails or skips on its rerun fails the run, and both results
+stay in the log.
+"""
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+root = Path(__file__).resolve().parent.parent
+MOST_RERUNS = 10
+# Seconds of tests in the files whose size does not tell it; the others take about one per BYTES_PER_SECOND. The slowest
+# start first, or the run waits for one that started last; a file missing here, or a stale time, costs only that.
+SLOW = {
+    'elarni_app_test.dart': 50, 'routing_editor_test.dart': 37, 'desktop_proxy_init_test.dart': 37,
+    'desktop_proxy_reconnect_test.dart': 31, 'desktop_proxy_xdns_test.dart': 31, 'desktop_proxy_probes_test.dart': 30,
+    'editor_transactions_test.dart': 29, 'interface_cleanup_test.dart': 22, 'dns_editor_contract_test.dart': 20,
+    'dns_tunnel_presentation_test.dart': 19, 'routing_rules_editor_test.dart': 16, 'server_browser_test.dart': 16,
+    'desktop_integration_test.dart': 14, 'server_list_test.dart': 14,
+}
+BYTES_PER_SECOND = 7000
+# flutter runs one file per two CPUs. One per CPU would save 12 of 90 s when the tests run alone (16 CPUs) and nothing
+# beside the other checks, for 3.5 GB more; several flutter processes that shared the files took as long as one.
+
+
+def flutter_test(arguments):
+    """The events of `flutter test --reporter json`, as dictionaries; other lines (flutter's own errors) as text; last
+    the exit status."""
+    windows = os.name == 'nt'
+    flutter = root / '.toolchains/flutter/bin' / ('flutter.bat' if windows else 'flutter')
+    process = subprocess.Popen([flutter if flutter.is_file() else shutil.which('flutter') or 'flutter',
+                                'test', '--no-pub', '--reporter', 'json', *arguments],
+                               stdout=subprocess.PIPE, text=True, encoding='utf-8', errors='replace')
+    for line in process.stdout:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            event = None
+        yield event if isinstance(event, dict) else line
+    yield process.wait()
+
+
+def emit(text):
+    sys.stdout.write(text)
+    sys.stdout.flush()
+
+
+def seconds(file):
+    return SLOW.get(os.path.basename(file)) or os.path.getsize(file) / BYTES_PER_SECOND
+
+
+def run(arguments, files):
+    """Run these files; return each test's file, name and result (passed, skipped or failed), and why a
+    rerun would hide a breakage: a file that did not load or has no test, a flutter test that died."""
+    suites, tests, held = {}, {}, {}  # held: test id -> its output, printed only if it fails
+    results, broken, ended, status = {}, [], False, None
+
+    def fail(test):
+        file, name, loading = tests[test]
+        if loading:
+            broken.append(f'{file} did not load')
+        else:
+            results[test] = (file, name, 'failed')
+        # The line flutter test prints for a failure, which scripts/flaky-report reads.
+        counts = Counter(result for _, _, result in results.values())
+        emit(f'+{counts["passed"]} -{counts["failed"]}: {file}: {name} [E]\n' + ''.join(held.pop(test, [])))
+
+    for event in flutter_test([*arguments, *files]):
+        if isinstance(event, int):
+            status = event
+            continue
+        if isinstance(event, str):
+            emit(event)
+            continue
+        kind, test = event.get('type'), event.get('testID')
+        if kind == 'suite':
+            suites[event['suite']['id']] = os.path.relpath(event['suite']['path'], root).replace(os.sep, '/')
+        elif kind == 'testStart':
+            about = event['test']
+            # Loading a file is reported as a test too, the only kind outside every group.
+            tests[about['id']] = (suites[about['suiteID']], about['name'], not about['groupIDs'])
+        elif kind == 'print':
+            held.setdefault(test, []).append(event['message'] + '\n')
+        elif kind == 'error':
+            held.setdefault(test, []).append(f"{event['error']}\n{event['stackTrace']}\n")
+            if test in results:  # an error after the test had ended fails it
+                fail(test)
+        elif kind == 'testDone':
+            if event['result'] != 'success':
+                fail(test)
+            else:
+                held.pop(test, None)
+                if not event['hidden']:
+                    results[test] = (*tests[test][:2], 'skipped' if event['skipped'] else 'passed')
+        elif kind == 'done':
+            ended = True
+    if not ended or status not in (0, 1):
+        broken.append(f'flutter test ended with status {status}')
+    elif status and not broken and not any(result == 'failed' for _, _, result in results.values()):
+        broken.append(f'flutter test ended with status {status} and no failed test')
+    if broken:  # the output of the tests that never ended
+        for test, lines in held.items():
+            emit(f'{tests[test][0]}: {tests[test][1]}\n' + ''.join(lines))
+    per_file = {file: Counter() for file in files}
+    for file, _, result in results.values():
+        per_file.setdefault(file, Counter())[result] += 1
+    broken += [f'no result from {file}' for file, counts in per_file.items() if not counts]
+    if os.environ.get('ELARNI_FLUTTER_REPORTER') != 'failures-only':
+        emit(''.join(f"{file}: {', '.join(f'{count} {result}' for result, count in counts.items())}\n"
+                     for file, counts in per_file.items() if counts))
+    return list(results.values()), broken
+
+
+def exactly(name):
+    """A pattern for flutter test --name that matches only this name. Every character but letters, digits and spaces is
+    written as its code: cmd.exe, which runs flutter.bat, would change quotes and percent signs."""
+    units = name.encode('utf-16-be')
+    characters = [chr(int.from_bytes(units[index:index + 2], 'big')) for index in range(0, len(units), 2)]
+    return '^' + ''.join(character if character == ' ' or character.isascii() and character.isalnum()
+                         else f'\\u{ord(character):04x}' for character in characters) + '$'
+
+
+def main(argv):
+    os.chdir(root)
+    flags = [argument for argument in argv if argument.startswith('-')]
+    files = [Path(argument).as_posix() for argument in argv if not argument.startswith('-')] or \
+        sorted(path.as_posix() for path in Path('test').rglob('*_test.dart'))
+    results, broken = run(flags, sorted(files, key=seconds, reverse=True))
+    failed = list(dict.fromkeys((file, name) for file, name, result in results if result == 'failed'))
+    counts = Counter(result for _, _, result in results)
+    if broken:
+        emit(f"not rerun: {', '.join(broken)}\n")
+    elif len(failed) > MOST_RERUNS:
+        emit(f'{len(failed)} failed tests: a breakage, not rerun\n')
+    else:
+        for file, name in failed:
+            emit(f'--- rerunning {name} in {file}\n')
+            again, broken_again = run([*flags, f'--name={exactly(name)}'], [file])
+            again = [result for _, test, result in again if test == name]
+            if broken_again or {*again} != {'passed'}:
+                emit(f'failed again: {name}\n')
+                continue
+            emit(f'FLAKY {name}: failed in {file}, then passed when rerun\n')
+            counts['failed'] -= len(again)
+            counts['passed'] += len(again)
+    emit(f"{sum(counts.values())} tests: {counts['passed']} passed, {counts['skipped']} skipped, {counts['failed']} failed\n")
+    return 1 if broken or counts['failed'] else 0
+
+
+if __name__ == '__main__':
+    sys.stdout.reconfigure(encoding='utf-8')  # as flutter writes it; a Windows code page lacks some test names' letters
+    sys.exit(main(sys.argv[1:]))

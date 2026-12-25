@@ -5,6 +5,8 @@ Passing checks print one line; failing checks print the tail of their output.
 Each check still writes its own .build/check-results report.
 """
 import argparse
+import ctypes
+import json
 import os
 from pathlib import Path
 import signal
@@ -23,7 +25,7 @@ COMMANDS = {
     # Compiles the iPhone app, its extensions and its tests; scripts/check-ios <simulator> runs them.
     'ios': ['sh', 'scripts/check-ios', '--build'],
     'windows': [python, 'scripts/check-windows'],
-    'scripts': [python, 'scripts/check_report.py', '--', python, '-m', 'unittest', 'discover', '-s', 'scripts', '-p', '*_test.py'],
+    'scripts': ['sh', 'scripts/check-tests', 'scripts'],
     'lint': ['sh', 'scripts/check-tests', 'lint'],
     'race': ['sh', 'scripts/check-tests', 'race'],
     # The JVM tests ask the real elarni-domain library, built for this machine first.
@@ -33,10 +35,15 @@ COMMANDS = {
 QUIET = ('.md', '.txt', '.gitignore', '.gitattributes')
 PACKAGED_LINUX_DOCS = ('linux/README.md', 'linux/HEADLESS.md', 'docs/HEADLESS.md')
 PACKAGED_ROOT_NOTICES = ('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES')
+# The suites of `scripts/check-tests swift` and what only they and the Swift builds use.
+SWIFT_SUITES = tuple(f'scripts/{name}' for name in (
+    'check-core', 'check-subscriptions', 'check-macos-control', 'check-live-tunnel', 'check-macos-harness',
+    'native-build', 'side_by_side.py', 'build-libxray-macos.sh', 'build-rust-macos.sh'))
 # Shared JSON sources and parity corpora compiled into both Vendor/libXray (Go) and native/elarni-domain (Rust).
 SHARED_RUST_GO_FIXTURES = (
     'Vendor/libXray/share/provider_policy_lists.json',
     'Vendor/libXray/share/testdata/client_input_cases.json',
+    'Vendor/libXray/share/testdata/compiled_routing.json',
     'Vendor/libXray/share/testdata/import_question_cases.json',
     'Vendor/libXray/share/testdata/provider_policy_cases.json',
     'Vendor/libXray/share/testdata/xdns_cases.json',
@@ -55,25 +62,38 @@ def is_quiet(path):
     return (path.endswith(QUIET) or path.startswith('docs/')
             or path.startswith('.') and not path.startswith('.github/'))
 # Go's timing tests (TestRealtimeFlowSkipsDownloadQueues) miss their bounds while other suites load the CPU,
-# so go (about 30 s) runs alone before the rest start.
+# so go runs alone before the rest start.
 ALONE_FIRST = 'go'
 # Under a memory cap these do not fit together: the Flutter tests' processes (about 2 GB), the Go race tests with their
 # linker (about 2 GB) and the desktop flow's shards as they start (six alive, about 0.8 GB each) filled the Linux
 # container's 8 GB, and the kernel killed a race test ("signal: killed"). The Rust tests and clippy, which start with
 # them, can outlast both (rustc and its linker after a Cargo.lock or toolchain change), and the shards would start
 # beside their builds. There the desktop flow starts once the other four have ended; with ROOMY or more, or no cap,
-# they all run together.
+# they all run together. A Windows or macOS machine with less (CI's Windows VM has 8 GB), or with fewer than MANY_CPUS
+# (GitHub's have 3 or 4, where the desktop flow beside the others missed its 5 s bounds), runs one check at a time.
 AFTER = {'windows': ('flutter', 'race', 'rust', 'lint')}
 ROOMY = 12 << 30
+MANY_CPUS = 8
 
 
 def memory_cap():
-    """The memory limit of this process's cgroup in bytes; None without one."""
+    """The bytes of memory this run can count on: its cgroup's limit, or on Windows and macOS what the machine has; None
+    when nothing limits it."""
     try:
         text = Path(os.environ.get('ELARNI_MEMORY_MAX_FILE', '/sys/fs/cgroup/memory.max')).read_text().strip()
     except OSError:
+        if sys.platform == 'darwin':
+            return os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')
+        if os.name == 'nt':
+            kilobytes = ctypes.c_ulonglong(0)  # stays 0, the careful answer, when Windows does not know
+            ctypes.windll.kernel32.GetPhysicallyInstalledSystemMemory(ctypes.byref(kilobytes))
+            return kilobytes.value << 10
         return None
     return int(text) if text.isdigit() else None
+
+
+def one_at_a_time(cap):
+    return not sys.platform.startswith('linux') and (cap is not None and cap < ROOMY or (os.cpu_count() or 1) < MANY_CPUS)
 
 
 def changed(base):
@@ -84,13 +104,17 @@ def changed(base):
                   set(git('ls-files', '--others', '--exclude-standard', '-z')))
 
 
-def select(paths):
+def select(paths, platform=sys.platform):
+    """The checks that the paths can affect on the platform, and the paths no local check covers."""
     selected, unmapped = set(), []
     for path in paths:
         hits = set()
         if path.startswith(('Vendor/Xray-core/', 'Vendor/libXray/', 'Vendor/quic-go/', 'Vendor/sagernet-quic-go/', 'Vendor/wireguard-go/')) or path in ('go.work', 'go.work.sum'):
             hits |= {'go', 'windows', 'swift', 'ios'}
-            if path == 'Vendor/libXray/share/testdata/compose_server_cases.json':
+            # The second is compiled into the Rust library, which the Flutter and Android JVM tests load.
+            if path in ('Vendor/libXray/share/testdata/compose_server_cases.json', 'Vendor/libXray/share/provider_policy_lists.json'):
+                hits |= {'flutter', 'android'}
+            if path == 'Vendor/libXray/cmd/elarni-core/testdata/rpc_contract.json':
                 hits.add('flutter')
             # Every platform's tests ask about these links.
             if path == 'Vendor/libXray/share/testdata/import_question_cases.json':
@@ -100,7 +124,7 @@ def select(paths):
         if path.startswith(('native/', 'Vendor/tun2proxy/', 'Vendor/shadowquic/')) or path in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'):
             hits |= {'rust', 'swift', 'ios'}
             # The Go outbound's tests carry traffic through the ShadowQUIC client built from these.
-            if path.startswith(('native/elarni-shadowquic/', 'Vendor/shadowquic/')):
+            if path.startswith(('native/elarni-shadowquic/', 'Vendor/shadowquic/')) or path in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'):
                 hits.add('go')
             # Replayed by Go, Flutter, Apple, and Android JVM contract tests.
             if path in (
@@ -109,6 +133,8 @@ def select(paths):
                 'native/elarni-domain/tests/fixtures/route_plans.json',
                 'native/elarni-domain/tests/fixtures/subscription_fetch_options.json',
                 'native/elarni-domain/tests/fixtures/catalog_backup.json',
+                'native/elarni-domain/tests/fixtures/geodata_requirements.json',
+                'native/elarni-domain/tests/fixtures/policy_backup.json',
             ):
                 hits |= {'go', 'flutter', 'android'}
             if path.startswith('native/elarni-domain/tests/fixtures/') and path != 'native/elarni-domain/tests/fixtures/version_folder_cases.json':
@@ -123,6 +149,12 @@ def select(paths):
                 hits.add('scripts')
         if path.startswith(('lib/', 'bin/')) or path in ('pubspec.yaml', 'pubspec.lock', 'analysis_options.yaml', 'l10n.yaml'):
             hits |= {'flutter', 'windows'}
+            # The core's tests and the packaging tests read the version from it.
+            if path == 'pubspec.yaml':
+                hits |= {'go', 'scripts'}
+            # The core's tests read the app's storage methods from it.
+            if path == 'lib/desktop_proxy_runtime.dart':
+                hits.add('go')
         if path == 'test/fixtures/desktop_snapshot_contract.json':
             hits |= {'flutter', 'windows', 'swift'}
         elif path.startswith('test/'):
@@ -131,7 +163,7 @@ def select(paths):
             if desktop:
                 hits |= {'flutter', 'windows'}
             elif path == 'test/fixtures/server_list_and_traffic.json':
-                hits |= {'flutter', 'swift', 'ios'}
+                hits |= {'flutter', 'swift', 'ios', 'android'}
             elif path.endswith('.dart'):
                 hits.add('flutter')
         # The iPhone app links the macOS sources (ios/Elarni/*/Shared); the macOS suites compile nothing of ios/.
@@ -151,6 +183,8 @@ def select(paths):
             'ios/Elarni/Elarni/Shared/DiagnosticsAllowlists.generated.swift',
         ):
             hits |= {'scripts', 'flutter', 'swift', 'ios'}
+            if path.startswith('design/'):
+                hits |= {'go', 'android'}
         # The JVM tests and what else their library is built from (scripts/build-android-native --host).
         if path.startswith('android/app/src/test/') or path in (
             'android/app/src/main/cpp/domain_jni.c',
@@ -159,53 +193,146 @@ def select(paths):
             'Vendor/libXray/share/provider_policy_lists.json',
         ):
             hits.add('android')
+        # The script tests also check the files generated from design/ and the list of changes to vendored code.
+        if path.startswith(('scripts/', 'design/')) or path == 'third_party/modifications.json':
+            hits.add('scripts')
         if path == 'scripts/check-tests':
             hits |= {'go', 'rust', 'flutter', 'swift'}
         elif path == 'scripts/check-windows':
             hits.add('windows')
-        elif path.startswith(('scripts/', 'design/')):
-            # scripts/palette_test.py checks the files generated from design/palette.json.
-            hits.add('scripts')
+        elif path == 'scripts/go-test-retry':
+            hits.add('go')
+        elif path == 'scripts/cargo-test-retry':
+            hits.add('rust')
+        elif path == 'scripts/flutter-test-retry':
+            hits |= {'flutter', 'windows'}
+        elif path == 'design/url_schemes.json':
+            hits.add('flutter')
+        elif path in SWIFT_SUITES:
+            hits.add('swift')
+        elif path == 'scripts/check-ios':
+            hits.add('ios')
         # CI runs the desktop flow off macOS and the Swift checks only on macOS.
-        hits -= {'windows'} if sys.platform == 'darwin' else {'swift', 'ios'}
+        hits -= {'windows'} if platform == 'darwin' else {'swift', 'ios'}
         if hits:
             selected |= hits
         elif not is_quiet(path):
             unmapped.append(path)
+            # The script tests read the workflows; only a CI run checks one.
+            if path.startswith('.github/workflows/'):
+                selected.add('scripts')
     # CI's static checks (rustfmt, clippy, gofmt) run only on Linux.
-    if sys.platform.startswith('linux') and selected & {'go', 'rust'}:
+    if platform.startswith('linux') and selected & {'go', 'rust'}:
         selected.add('lint')
     return sorted(selected), unmapped
 
 
-# The jobs of .github/workflows/checks.yml, and the ones a change inside a platform's own folder needs. Its own build
-# is not all: the Flutter suite reads the Android, iPhone and macOS translations (test/l10n_test.dart), the script
-# tests name files of each folder in the source package, the iPhone app links macOS sources, and both the Linux and
-# macOS builds install license files from windows/. Any other code runs every job.
-CI_JOBS = ('linux', 'windows', 'macos', 'macos-release', 'apple')
-PLATFORM_JOBS = {'android/': {'linux'}, 'ios/': {'macos', 'apple'}, 'macos/': {'macos', 'macos-release', 'apple'},
-                 'windows/': {'linux', 'windows'}, 'linux/': {'linux'}}
+# The jobs of .github/workflows/checks.yml and what each can run: checks of COMMANDS, "release" for a job's release builds
+# and packages, "ios-ui" for the iPhone UI tests, and the systems of the server cores. "windows" is the desktop flow.
+CI_CHECKS = {
+    'linux': {'flutter', 'go', 'lint', 'race', 'rust', 'scripts', 'windows'},
+    'linux-release': {'release'},
+    'windows': {'flutter', 'go', 'release', 'rust', 'scripts', 'windows'},
+    'macos': {'flutter', 'go', 'rust', 'scripts'},
+    'macos-release': {'release'},
+    'apple': {'ios', 'ios-ui', 'swift'},
+    'server-cores': {'linux', 'windows'},
+}
+# Left to main and manual runs: the iPhone UI tests are long, and Linux and Windows run the same Dart tests as macOS.
+MAIN_ONLY = {'apple': {'ios-ui'}, 'macos': {'flutter'}}
+# What a change inside a platform's own folder needs beside the script and Flutter tests on Linux, which read the
+# colors, texts and names of files of every folder. The iPhone app links macOS sources, and the Linux package and the
+# source package carry files of windows/. The Android release build and its JVM tests are in the Linux release job.
+PLATFORM_CHECKS = {
+    'android/': {'linux-release': {'release'}},
+    'ios/': {'macos': {'scripts'}, 'apple': {'ios'}},
+    'macos/': {'macos': {'scripts'}, 'macos-release': {'release'}, 'apple': {'ios', 'swift'}},
+    'windows/': {'windows': {'flutter', 'release', 'scripts'}, 'linux-release': {'release'}},
+    'linux/': {'linux-release': {'release'}},
+}
+# Scripts that one part of CI runs, or none of checks.yml; their tests are script tests. Any other script that is not a
+# test counts as every check.
+SCRIPT_CHECKS = {
+    **{path: {'apple': {'swift'}} for path in SWIFT_SUITES},
+    # The macOS app's Xcode project runs these too.
+    **{f'scripts/{name}': {'apple': {'swift'}, 'macos-release': {'release'}} for name in (
+        'native-build', 'build-libxray-macos.sh', 'build-rust-macos.sh')},
+    'scripts/check-ios': {'apple': {'ios'}},
+    'scripts/check-extension': {'macos-release': {'release'}},
+    'scripts/check-windows': {'linux': {'scripts', 'windows'}, 'windows': {'windows'}},
+    'scripts/check-windows-console': {'windows': {'release'}},
+    'scripts/check-windows-diagnostics': {'windows': {'release'}},
+    'scripts/check-server-cores': {'server-cores': CI_CHECKS['server-cores']},
+    **{f'scripts/{name}': {'linux-release': {'release'}} for name in (
+        'check-android', 'check-android-release', 'check_android_offload.py', 'prepare-android-linux', 'prepare-android-windows-host.ps1')},
+    **{f'scripts/{name}': {} for name in (
+        'check-headless', 'check-linux-desktop', 'check-linux-elevation', 'check-linux-storage', 'check-linux-vpn', 'check-windows-vpn',
+        'check-mac', 'ci-wait', 'flaky-report', 'palette', 'diagnostics-allowlists')},
+}
 
 
-def ci_jobs(paths, every):
-    jobs = set()
+def only_tests(path):
+    """Whether no build of an app holds the file: the release builds do not need it."""
+    return (path.startswith(('test/', 'macos/Checks/', 'design/')) or path.endswith(('_test.go', '_test.py', '_tests.rs'))
+            or '/testdata/' in path or path.startswith('native/') and '/tests/' in path or path == 'third_party/modifications.json')
+
+
+def ci_needs(path):
+    """What one changed path of a pull request needs of each job in CI_CHECKS; None when that is everything."""
+    linux = {'linux': {'scripts'}}
+    if path in PACKAGED_LINUX_DOCS:
+        return {**linux, 'linux-release': {'release'}}
+    if path in PACKAGED_ROOT_NOTICES:
+        # Bundled into Linux/Android packages, Windows packages, macOS app, and iOS app (via symlinks).
+        return {**linux, 'linux-release': {'release'}, 'windows': {'release'}, 'macos-release': {'release'}, 'apple': {'ios'}}
+    # Documentation, as the workflow has always told it from code.
+    if path.endswith('.md') or path.startswith('docs/'):
+        return {}
+    if path.startswith('windows/') and path.endswith('_LICENSE.txt'):
+        return {**linux, 'linux-release': {'release'}, 'windows': {'release'}, 'macos-release': {'release'}}
+    if path in SCRIPT_CHECKS:
+        return {**linux, **SCRIPT_CHECKS[path]}
+    own = next((needs for folder, needs in PLATFORM_CHECKS.items() if path.startswith(folder)), None)
+    if own is not None:
+        return {'linux': {'flutter', 'scripts'}, **own}
+    if path.startswith('.github/workflows/') and path != '.github/workflows/checks.yml':
+        return linux
+    checks = {platform: set(select([path], platform)[0]) for platform in ('linux', 'win32', 'darwin')}
+    script = path.startswith('scripts/')
+    # The C header of the Rust library is part of every app, more than the checks select() names for it.
+    if not checks['linux'] | checks['darwin'] or path.startswith(('.github/', 'include/')) or script and not path.endswith('_test.py'):
+        return None
+    needs = {'linux': checks['linux'] - {'android'} | {'scripts'} | ({'race'} if 'go' in checks['linux'] else set()),
+             'windows': checks['win32'] - {'android'}, 'macos': checks['darwin'] & CI_CHECKS['macos'], 'apple': checks['darwin'] & CI_CHECKS['apple']}
+    if not script:
+        # What else the script tests read is the same on every system.
+        needs['windows'].discard('scripts')
+        needs['macos'].discard('scripts')
+    if 'go' in checks['linux']:
+        needs['server-cores'] = CI_CHECKS['server-cores']
+    if 'android' in checks['linux']:
+        needs['linux-release'] = {'release'}
+    if path == 'native/elarni-domain/tests/fixtures/version_folder_cases.json':
+        # The release jobs also run the runners' native tests, which read it.
+        needs |= {job: needs.get(job, set()) | {'release'} for job in ('linux-release', 'windows')}
+    if not (script or only_tests(path)):
+        needs |= {job: needs.get(job, set()) | {'release'} for job in ('linux-release', 'windows', 'macos-release')}
+    return needs
+
+
+def ci_checks(paths, every):
+    """The checks each job of the workflow has to run: {job: checks}, without the jobs that have none.
+
+    A pull request gets the checks its paths can affect; with every, any code gets all of them.
+    """
+    needed = {job: set() for job in CI_CHECKS}
     for path in paths:
-        if path in PACKAGED_LINUX_DOCS:
-            jobs |= set(CI_JOBS) if every else {'linux'}
-            continue
-        if path in PACKAGED_ROOT_NOTICES:
-            # Bundled into Linux/Android packages, Windows packages, macOS app, and iOS app (via symlinks).
-            jobs |= set(CI_JOBS) if every else {'linux', 'windows', 'macos-release', 'apple'}
-            continue
-        # Documentation, as the workflow has always told it from code.
-        if path.endswith('.md') or path.startswith('docs/'):
-            continue
-        if path.startswith('windows/') and path.endswith('_LICENSE.txt'):
-            jobs |= set(CI_JOBS) if every else {'linux', 'windows', 'macos-release'}
-            continue
-        own = next((needed for folder, needed in PLATFORM_JOBS.items() if path.startswith(folder)), None)
-        jobs |= set(CI_JOBS) if every or own is None else own
-    return [job for job in CI_JOBS if job in jobs]
+        needs = ci_needs(path)
+        if needs is None or every and needs:
+            needs = CI_CHECKS
+        for job, checks in needs.items():
+            needed[job] |= checks if every else checks - MAIN_ONLY.get(job, set())
+    return {job: sorted(checks) for job, checks in needed.items() if checks}
 
 
 def everything():
@@ -228,14 +355,20 @@ def main():
     parser.add_argument('--base', default='HEAD', help='compare against this commit (default: HEAD)')
     parser.add_argument('--all', action='store_true', help='run every check CI runs on this OS, changed or not')
     parser.add_argument('--dry-run', action='store_true', help='print the selected checks without running them')
-    parser.add_argument('--ci-jobs', action='store_true',
-                        help='print the jobs of the checks workflow that the changed paths on standard input need; '
-                             'with --all, every job unless the paths are documentation')
+    parser.add_argument('--only', metavar='CHECK,CHECK', help='run these checks, changed or not')
+    parser.add_argument('--ci-checks', action='store_true',
+                        help='print, as JSON, the checks that the changed paths on standard input need of each job of the '
+                             'checks workflow; with --all, every check unless the paths are documentation')
     arguments = parser.parse_args()
-    if arguments.ci_jobs:
-        print(*ci_jobs(sys.stdin.read().splitlines(), arguments.all))
+    if arguments.ci_checks:
+        print(json.dumps(ci_checks(sys.stdin.read().splitlines(), arguments.all)))
         return 0
-    selected, unmapped = (everything(), []) if arguments.all else select(changed(arguments.base))
+    if arguments.only is not None:
+        selected, unmapped = sorted(set(arguments.only.split(','))), []
+        if unknown := set(selected) - set(COMMANDS):
+            parser.error('no such check: ' + ', '.join(sorted(unknown)))
+    else:
+        selected, unmapped = (everything(), []) if arguments.all else select(changed(arguments.base))
     if unmapped:
         print('No local check covers: ' + ', '.join(unmapped), file=sys.stderr)
     if arguments.dry_run:
@@ -250,7 +383,7 @@ def main():
         print('UNCHECKED: only CI covers these changes' if unmapped or left_out else 'Nothing to check.')
         return 1 if unmapped or left_out else 0
     # One slot for the whole run: the checks below run side by side inside it. Imported here: CI picks its jobs
-    # with --ci-jobs from a checkout that holds only this file and scripts/ci_plan.py.
+    # with --ci-checks from a checkout that holds only this file and scripts/ci_plan.py.
     import check_slots
     with check_slots.held('check-changed ' + ' '.join(selected)):
         return run(selected, unmapped)
@@ -296,7 +429,12 @@ def run(selected, unmapped):
     environment.pop('ELARNI_CHECK_REPORT', None)
     started = time.monotonic()
     cap = memory_cap()
-    after = AFTER if cap is not None and cap < ROOMY else {}
+    after = {}
+    if one_at_a_time(cap):
+        order = sorted(selected, key=lambda name: name != ALONE_FIRST)
+        after = {name: order[:index] for index, name in enumerate(order)}
+    elif cap is not None and cap < ROOMY:
+        after = AFTER
     waiting, pending = list(selected), {}
     failed = []
     interrupted_signal = None

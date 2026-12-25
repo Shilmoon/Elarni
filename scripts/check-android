@@ -29,13 +29,13 @@ parser.add_argument('--serial', action='append', default=[],
                     help='Emulator serial; repeat it to test several AVDs at once after one build.')
 parser.add_argument('--avd', action='append', default=[], choices=['Elarni_API_30', 'Elarni_API_36_16K'],
                     help='Boot a disposable read-only instance of this AVD for the run and stop it after; repeat it, '
-                         'also with the same name: instances of one AVD split its catalog, ui and vpn tests between them.')
+                         'also with the same name: instances of one AVD take pieces of its suites from one queue.')
 parser.add_argument('--case', choices=['all', 'native', 'catalog', 'vpn', 'ui'], default='all')
 parser.add_argument('--skip-build', action='store_true', help='Use artifacts already built against unchanged source; reports this limitation.')
 parser.add_argument('--test-method', help='Run one instrumentation method in the selected catalog, ui, or vpn suite.')
 parser.add_argument('--sleep-minutes', type=float, default=0.25,
                     help='How long the vpn suite leaves the screen off in Doze; release acceptance uses 10.')
-parser.add_argument('--shard', help=argparse.SUPPRESS)  # INDEX/COUNT, set by the parent run for instances of one AVD
+parser.add_argument('--queue', help=argparse.SUPPRESS)  # the folder of fill_queue(), set by the parent run for instances of one AVD
 # Seconds an emulator start may take to boot, between checks, and before a restart; tests shorten them.
 parser.add_argument('--startup-waits', default='300,2,5', help=argparse.SUPPRESS)
 # Free space each emulator needs on a Windows host's drive: what a run writes to its disks reached 1.7 GB there.
@@ -45,6 +45,8 @@ if not args.serial and not args.avd:
     parser.error('name an emulator with --serial or boot one with --avd')
 if args.test_method and (args.case not in ('catalog', 'ui', 'vpn') or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', args.test_method)):
     parser.error('--test-method needs --case catalog, ui, or vpn and a Kotlin method name')
+if len(set(args.serial)) != len(args.serial):
+    parser.error('duplicate emulator serial: each worker needs its own emulator')
 # Started on its own while this machine's check slots are all taken, it may run on the Linux server instead.
 if not os.environ.get('ELARNI_CHECK_REPORT'):
     from check_android_offload import run_or_return
@@ -92,8 +94,16 @@ def fixture_mtu():
     return None
 RUNNER = 'com.elarni.debug.test/androidx.test.runner.AndroidJUnitRunner'
 # Tests per class (the catalog's without its large-geofile test, with the one that runs apart before the restart tests);
-# shards of one AVD must add up to them.
+# the pieces that instances of one AVD take must add up to them.
 EXPECTED = {'com.elarni.AndroidE2E': 87, 'com.elarni.AndroidUIE2E': 71, 'com.elarni.AndroidVpnE2E': 38}
+# Instances of one AVD take their work from a queue, piece by piece, so that one with slow tests takes fewer. Each suite
+# is cut by a hash of the test's name into this many pieces per emulator. A piece costs about 1.5 s more than its tests.
+PIECES_PER_EMULATOR = 3
+# The vpn suite comes last, so its longest pieces go first and the emulators end close together. Seconds of its pieces
+# by their count, for two and three emulators, and of the process-death chain, measured on 3x Elarni_API_30 on the Linux
+# server; for another count the pieces go in order. Stale numbers only cost balance.
+VPN_PIECE_SECONDS = {6: (198, 68, 135, 53, 146, 163), 9: (38, 87, 75, 81, 34, 126, 132, 94, 97)}
+VPN_DEATH_SECONDS = 65
 out = ROOT / '.build/android-development'
 native_env = env.copy()
 host = 'darwin-x86_64' if sys.platform == 'darwin' else 'linux-x86_64'
@@ -413,6 +423,52 @@ def run(*command, capture=False, timeout=240):
         raise RuntimeError(f'Command exited {result.returncode}: {command[0]}')
     return result.stdout
 
+def run_timed(*command, timeout):
+    """run() for an instrumentation: return its output lines as (monotonic time it arrived, line)."""
+    lines, deadline = [], time.monotonic() + timeout
+    process = subprocess.Popen([str(value) for value in command], cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True, errors='replace')
+    def read():
+        for line in process.stdout:
+            lines.append((time.monotonic(), line))
+    # A thread reads, as a killed adb may leave a child that keeps the pipe open.
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    try:
+        reader.join(timeout)
+        if reader.is_alive():
+            raise subprocess.TimeoutExpired(command, timeout)
+        code = process.wait(timeout=max(1, deadline - time.monotonic()))
+    except BaseException:
+        process.kill()
+        process.wait()
+        raise
+    finally:
+        print(''.join(line for _, line in lines), end='', flush=True)
+    if code:
+        raise RuntimeError(f'Command exited {code}: {command[0]}')
+    return lines
+
+def fill_queue(emulators):
+    """A temporary folder with one file per piece of this run, "<order>.<stage>.<index>-<count>.todo".
+
+    An emulator takes a piece by renaming its file, which only one can do, to end in its own serial, and to end in
+    "done" after it: a piece with another ending once every child has ended was not run."""
+    folder = tempfile.TemporaryDirectory(prefix='elarni-android-queue-')
+    split = PIECES_PER_EMULATOR * emulators if emulators > 1 else 1
+    def pieces(stage):
+        return [(stage, index, split) for index in range(split)]
+    # catalog_extras stays behind the catalog's pieces: none of them follows the restart sequence on its emulator.
+    suites = {'native': [('native', 0, 1)], 'catalog': [*pieces('catalog'), ('catalog_extras', 0, 1)], 'ui': pieces('ui'),
+              'vpn': [*pieces('vpn'), ('vpn_death', 0, 1)]}
+    if (seconds := VPN_PIECE_SECONDS.get(split)):
+        suites['vpn'].sort(key=lambda piece: -(VPN_DEATH_SECONDS if piece[0] == 'vpn_death' else seconds[piece[1]]))
+    # One test method has no ordered chain after it.
+    todo = [piece for case, suite in suites.items() if args.case in ('all', case) for piece in suite if not args.test_method or piece[0] == case]
+    for order, (stage, index, count) in enumerate(todo):
+        (Path(folder.name) / f'{order:03}.{stage}.{index}-{count}.todo').touch()
+    return folder
+
 def build():
     build_start = time.monotonic()
     parts = []
@@ -440,8 +496,10 @@ def build():
     print(f'{elapsed_tag()} stage=build {" ".join(parts)} total={total:.1f}s', flush=True)
     return total
 
-def boot(avds):
-    """Start each AVD read-only (so one AVD can run several times) on a free port; return (serials, shutdown_fn).
+def boot(avds, on_ready=lambda serial, avd: None):
+    """Start each AVD read-only (so one AVD can run several times) on a free port; return (serials, shutdown_fn, seconds).
+
+    on_ready runs for each emulator as soon as it may be used, while others still boot.
 
     Each start has the whole allowance from its own launch; one that exits, does not boot, or fails Windows readiness
     or pre-dispatch verification is restarted at most once in total. On a Windows host, cold starts beside other
@@ -639,100 +697,101 @@ def boot(avds):
         waiting.insert(0, serial)
         time.sleep(pause)
 
+    def pre_dispatch_problem(serial):
+        """Why this emulator, which was ready a moment ago, must not get its tests; None if it may."""
+        info = starts[serial]
+        pre_start = time.monotonic()
+        if info['process'].poll() is not None:
+            return f'exited with code {info["process"].returncode} before dispatch'
+        scan_attempt_log(serial, info, max_bytes=EMU_POLL_SCAN_LIMIT)
+        emu_text = '\n'.join(info['emu_lines'])
+        status, reason, renderer = probe_readiness(serial, min(allowance, 8), emu_log_text=emu_text)
+        if renderer != 'unknown':
+            info['renderer'] = renderer
+        if status == 'not_ready':
+            time.sleep(poll)
+            status, reason, renderer = probe_readiness(serial, min(allowance, 8), emu_log_text=emu_text)
+            if renderer != 'unknown':
+                info['renderer'] = renderer
+        if status != 'ready':
+            return f'failed pre-dispatch readiness ({reason})'
+        print(f'{elapsed_tag()} stage=pre-dispatch-ready serial={serial} '
+              f'elapsed={time.monotonic() - pre_start:.1f}s retries={len(restarted)}', flush=True)
+        return None
+
     try:
-        while True:
-            while waiting or starting:
-                while waiting and not (windows_host and starting):
-                    starting.append(waiting.pop(0))
-                    launch(starting[-1])
-                time.sleep(poll)
-                min_remaining = min((starts[s]['launched'] + allowance - time.monotonic() for s in starting), default=0)
-                states = adb_states(min(min_remaining, 5)) if any(starts[s]['adb_visible'] is None for s in starting) else {}
-                for serial in list(starting):
-                    info = starts[serial]
-                    process, launched = info['process'], info['launched']
-                    remaining = launched + allowance - time.monotonic()
-                    if info['adb_visible'] is None and serial in states:
-                        info['adb_visible'] = time.monotonic()
-                    if process.poll() is not None:
-                        fail_or_restart(serial, 'launch', f'exited with code {process.returncode} before it booted')
-                        continue
-                    if info['boot_completed'] is None:
-                        if booted_prop(serial, remaining):
-                            now_t = time.monotonic()
-                            info['boot_completed'] = now_t
-                            if info['adb_visible'] is None:
-                                info['adb_visible'] = now_t
-                        elif time.monotonic() - launched > allowance:
-                            stage = 'adb' if info['adb_visible'] is None else 'boot'
-                            fail_or_restart(serial, stage, f'did not boot in {allowance / 60:g} minutes')
-                            continue
-                        else:
-                            continue
-                    if windows_host:
-                        remaining = launched + allowance - time.monotonic()
-                        scan_attempt_log(serial, info, max_bytes=EMU_POLL_SCAN_LIMIT)
-                        emu_text = '\n'.join(info['emu_lines'])
-                        status, reason, renderer = probe_readiness(serial, remaining, emu_log_text=emu_text)
-                        if renderer != 'unknown':
-                            info['renderer'] = renderer
-                        if status == 'ready':
-                            info['anr_hits'] = 0
-                            info['ready_at'] = time.monotonic()
-                        elif status == 'anr':
-                            info['anr_hits'] += 1
-                            info['last_reason'] = reason
-                            if info['anr_hits'] >= 2 or time.monotonic() - launched > allowance:
-                                fail_or_restart(serial, 'readiness', f'failed readiness ({reason})')
-                            continue
-                        else:
-                            info['anr_hits'] = 0
-                            if reason not in ('launch deadline reached', 'readiness probe timed out') or not info['last_reason']:
-                                info['last_reason'] = reason
-                            if time.monotonic() - launched > allowance:
-                                fail_or_restart(serial, 'readiness', f'did not become ready in {allowance / 60:g} minutes ({info["last_reason"]})')
-                            continue
-                    else:
-                        info['ready_at'] = info['boot_completed']
-                        scan_attempt_log(serial, info, max_bytes=EMU_POLL_SCAN_LIMIT)
-                        info['renderer'] = parse_renderer(emu_log_text='\n'.join(info['emu_lines']))
-                    adb_s = info['adb_visible'] - launched
-                    boot_s = info['boot_completed'] - launched
-                    ready_s = info['ready_at'] - launched
-                    print(f'{elapsed_tag()} stage=boot-ready serial={serial} avd={avd_of[serial]} attempt={info["attempt"]} '
-                          f'adb={adb_s:.1f}s boot={boot_s:.1f}s ready={ready_s:.1f}s renderer={info["renderer"]} '
-                          f'mode={info["mode"]} retries={info["attempt"] - 1}', flush=True)
-                    starting.remove(serial)
-            if not windows_host:
-                break
-            pre_start = time.monotonic()
-            unhealthy = None
-            for serial in avd_of:
+        while waiting or starting:
+            while waiting and not (windows_host and starting):
+                starting.append(waiting.pop(0))
+                launch(starting[-1])
+            time.sleep(poll)
+            min_remaining = min((starts[s]['launched'] + allowance - time.monotonic() for s in starting), default=0)
+            states = adb_states(min(min_remaining, 5)) if any(starts[s]['adb_visible'] is None for s in starting) else {}
+            for serial in list(starting):
                 info = starts[serial]
-                if info['process'].poll() is not None:
-                    unhealthy = (serial, f'exited with code {info["process"].returncode} before dispatch')
-                    break
-                scan_attempt_log(serial, info, max_bytes=EMU_POLL_SCAN_LIMIT)
-                emu_text = '\n'.join(info['emu_lines'])
-                status, reason, renderer = probe_readiness(serial, min(allowance, 8), emu_log_text=emu_text)
-                if renderer != 'unknown':
-                    info['renderer'] = renderer
-                if status == 'not_ready':
-                    time.sleep(poll)
-                    status, reason, renderer = probe_readiness(serial, min(allowance, 8), emu_log_text=emu_text)
+                process, launched = info['process'], info['launched']
+                remaining = launched + allowance - time.monotonic()
+                if info['adb_visible'] is None and serial in states:
+                    info['adb_visible'] = time.monotonic()
+                if process.poll() is not None:
+                    fail_or_restart(serial, 'launch', f'exited with code {process.returncode} before it booted')
+                    continue
+                if info['boot_completed'] is None:
+                    if booted_prop(serial, remaining):
+                        now_t = time.monotonic()
+                        info['boot_completed'] = now_t
+                        if info['adb_visible'] is None:
+                            info['adb_visible'] = now_t
+                    elif time.monotonic() - launched > allowance:
+                        stage = 'adb' if info['adb_visible'] is None else 'boot'
+                        fail_or_restart(serial, stage, f'did not boot in {allowance / 60:g} minutes')
+                        continue
+                    else:
+                        continue
+                if windows_host:
+                    remaining = launched + allowance - time.monotonic()
+                    scan_attempt_log(serial, info, max_bytes=EMU_POLL_SCAN_LIMIT)
+                    emu_text = '\n'.join(info['emu_lines'])
+                    status, reason, renderer = probe_readiness(serial, remaining, emu_log_text=emu_text)
                     if renderer != 'unknown':
                         info['renderer'] = renderer
-                if status != 'ready':
-                    unhealthy = (serial, f'failed pre-dispatch readiness ({reason})')
-                    break
-            if unhealthy is None:
-                print(f'{elapsed_tag()} stage=pre-dispatch-ready serials={",".join(avd_of)} '
-                      f'elapsed={time.monotonic() - pre_start:.1f}s retries={len(restarted)}', flush=True)
-                break
-            fail_or_restart(unhealthy[0], 'pre-dispatch', unhealthy[1])
+                    if status == 'ready':
+                        info['anr_hits'] = 0
+                        info['ready_at'] = time.monotonic()
+                    elif status == 'anr':
+                        info['anr_hits'] += 1
+                        info['last_reason'] = reason
+                        if info['anr_hits'] >= 2 or time.monotonic() - launched > allowance:
+                            fail_or_restart(serial, 'readiness', f'failed readiness ({reason})')
+                        continue
+                    else:
+                        info['anr_hits'] = 0
+                        if reason not in ('launch deadline reached', 'readiness probe timed out') or not info['last_reason']:
+                            info['last_reason'] = reason
+                        if time.monotonic() - launched > allowance:
+                            fail_or_restart(serial, 'readiness', f'did not become ready in {allowance / 60:g} minutes ({info["last_reason"]})')
+                        continue
+                else:
+                    info['ready_at'] = info['boot_completed']
+                    scan_attempt_log(serial, info, max_bytes=EMU_POLL_SCAN_LIMIT)
+                    info['renderer'] = parse_renderer(emu_log_text='\n'.join(info['emu_lines']))
+                adb_s = info['adb_visible'] - launched
+                boot_s = info['boot_completed'] - launched
+                ready_s = info['ready_at'] - launched
+                print(f'{elapsed_tag()} stage=boot-ready serial={serial} avd={avd_of[serial]} attempt={info["attempt"]} '
+                      f'adb={adb_s:.1f}s boot={boot_s:.1f}s ready={ready_s:.1f}s renderer={info["renderer"]} '
+                      f'mode={info["mode"]} retries={info["attempt"] - 1}', flush=True)
+                if windows_host and (problem := pre_dispatch_problem(serial)):
+                    fail_or_restart(serial, 'pre-dispatch', problem)
+                    continue
+                starting.remove(serial)
+                on_ready(serial, avd_of[serial])
     except BaseException:
         # Nothing stops these emulators once this run ends without them.
-        shutdown_all(force=True)
+        try:
+            stop_children()
+        finally:
+            shutdown_all(force=True)
         raise
     print(f'Booted {", ".join(f"{avd} as {serial}" for serial, avd in avd_of.items())}', flush=True)
     return list(avd_of), shutdown_all, time.monotonic() - boot_start
@@ -751,7 +810,7 @@ def _handle_termination(signum, _frame):
         raise KeyboardInterrupt
     raise SystemExit(128 + signum)
 
-def _cleanup_all():
+def stop_children():
     # Interrupt every worker first so attached guests run their VPN finally blocks
     # within the report wrapper's grace period, even when a sibling hangs.
     for _serial, process, log, _waiter in active_children:
@@ -773,6 +832,9 @@ def _cleanup_all():
                 process.wait()
         if not log.closed:
             log.close()
+
+def _cleanup_all():
+    stop_children()
     clean = shutdown_owned(force=interrupted)
     atexit.unregister(_cleanup_all)
     return clean
@@ -781,41 +843,44 @@ if args.avd or len(args.serial) > 1:
     signal.signal(signal.SIGTERM, _handle_termination)
     signal.signal(signal.SIGINT, _handle_termination)
 
-built = bool(args.avd) and not args.skip_build
+several = len(args.serial) + len(args.avd) > 1
+# One shared build, then each emulator replays in its own child; outputs print whole, in the order the children started.
+names, queues, child_done = {}, {}, {}
+tests_start = None
+
+def start_child(serial, avd):
+    """Start the tests of one emulator that is ready; others may still boot."""
+    global tests_start
+    launched = time.monotonic()
+    tests_start = tests_start or launched
+    names[serial] = avd
+    command = [sys.executable, __file__, '--serial', serial, '--skip-build', '--case', args.case, '--sleep-minutes', str(args.sleep_minutes),
+               *(['--test-method', args.test_method] if args.test_method else []), *(['--queue', queues[avd].name] if avd in queues else [])]
+    log = tempfile.TemporaryFile()
+    process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    def _wait_child():
+        code = process.wait()
+        child_done[serial] = (code, time.monotonic() - launched)
+    waiter = threading.Thread(target=_wait_child, daemon=True)
+    waiter.start()
+    active_children.append((serial, process, log, waiter))
+
+built = bool(args.avd or several) and not args.skip_build
 if built:
     build_seconds = build()
-if args.avd:
-    booted, shutdown_owned, boot_seconds = boot(args.avd)
-else:
-    booted = []
-# Booted emulators stop when this run ends, however it ends.
+# Booted emulators and children stop when this run ends, however it ends.
 atexit.register(_cleanup_all)
-args.serial += booted
-if len(set(args.serial)) != len(args.serial):
-    parser.error('duplicate emulator serial: each worker needs its own emulator')
-if len(args.serial) > 1:
-    # One shared build, then each AVD replays in its own child; outputs print whole, in order.
-    if not args.skip_build and not built:
-        build_seconds = build()
-    tests_start = time.monotonic()
-    forwarded = ['--skip-build', '--case', args.case, '--sleep-minutes', str(args.sleep_minutes),
-                 *(['--test-method', args.test_method] if args.test_method else [])]
-    names = {serial: run(adb, '-s', serial, 'emu', 'avd', 'name', capture=True).splitlines()[0].strip() for serial in args.serial}
-    groups = {name: [serial for serial in args.serial if names[serial] == name] for name in names.values()}
-    child_done = {}
-    for serial in args.serial:
-        group = groups[names[serial]]
-        shard = ['--shard', f'{group.index(serial)}/{len(group)}'] if len(group) > 1 and not args.test_method else []
-        log = tempfile.TemporaryFile()
-        launched = time.monotonic()
-        process = subprocess.Popen([sys.executable, __file__, '--serial', serial, *forwarded, *shard], cwd=ROOT, env=env,
-                                   stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        def _wait_child(serial=serial, process=process, launched=launched):
-            code = process.wait()
-            child_done[serial] = (code, time.monotonic() - launched)
-        waiter = threading.Thread(target=_wait_child, daemon=True)
-        waiter.start()
-        active_children.append((serial, process, log, waiter))
+if several:
+    attached = {serial: run(adb, '-s', serial, 'emu', 'avd', 'name', capture=True).splitlines()[0].strip() for serial in args.serial}
+    instances = [*attached.values(), *args.avd]
+    if not args.test_method:
+        queues = {avd: fill_queue(instances.count(avd)) for avd in instances if instances.count(avd) > 1}
+    for serial, avd in attached.items():
+        start_child(serial, avd)
+if args.avd:
+    booted, shutdown_owned, boot_seconds = boot(args.avd, *([start_child] if several else []))
+    args.serial += booted
+if several:
     failed, summary, totals = 0, [], {}
     for serial, process, log, waiter in active_children:
         waiter.join()
@@ -831,12 +896,19 @@ if len(args.serial) > 1:
         summary += [f'{names[serial]} {serial}: {line}' for line in re.findall(r'^((?:FAILED|FLAKY|INCOMPLETE) .*)$', text, re.M)]
         for name, count in re.findall(r'^elarni-ran (\S+)=(\d+)$', text, re.M):
             totals[names[serial], name] = totals.get((names[serial], name), 0) + int(count)
-    if not args.test_method:
-        # Shards pick tests by hash; together they must still run every test once.
-        for (avd, name), count in sorted(totals.items()):
-            if name in EXPECTED and count != EXPECTED[name] and len(groups[avd]) > 1:
+    for avd, queue in queues.items():
+        # A child that died took its piece with it, and with no child left the rest was never taken.
+        for piece in sorted(Path(queue.name).iterdir()):
+            _, stage, part, state = piece.name.split('.')
+            if state != 'done':
                 failed += 1
-                summary.append(f'{avd}: INCOMPLETE {name} ran {count} of {EXPECTED[name]} tests across its shards')
+                summary.append(f'{avd}: INCOMPLETE {stage} piece {part}: ' +
+                               ('no emulator was left to run it' if state == 'todo' else f'{state} ended before it was done'))
+        # Pieces pick tests by hash; together they must still run every test once.
+        for name, expected in EXPECTED.items():
+            if (avd, name) in totals and totals[avd, name] != expected:
+                failed += 1
+                summary.append(f'{avd}: INCOMPLETE {name} ran {totals[avd, name]} of {expected} tests across its pieces')
     flaky = sum(' FLAKY ' in line for line in summary)
     tests_seconds = time.monotonic() - tests_start
     total_seconds = time.monotonic() - RUN_START
@@ -914,24 +986,27 @@ elif not built:
     stage_timings.append(('build', build_seconds))
 
 counts, measurements, failures = [], [], []
-shard_index, shard_count = map(int, args.shard.split('/')) if args.shard else (0, 1)
-first_shard = shard_index == 0
-# Measured on 3x Elarni_API_36_16K on the Windows host: swapping catalog/ui shards 1<->2 and running the intact
-# process-death chain on worker 1 balances the three workers without splitting any ordered restart/death chain.
-WINDOWS_THREE_SHARD_MAP = {
-    'com.elarni.AndroidE2E': (0, 2, 1),
-    'com.elarni.AndroidUIE2E': (0, 2, 1),
-    'com.elarni.AndroidVpnE2E': (0, 1, 2),
-}
+own_queue = None if args.queue else fill_queue(1)
+queue = Path(args.queue or own_queue.name)
 
+def stage_of(piece):
+    return piece.name.split('.')[1]
 
-def suite_shard_index(class_name):
-    if windows_host and shard_count == 3 and class_name in WINDOWS_THREE_SHARD_MAP:
-        return WINDOWS_THREE_SHARD_MAP[class_name][shard_index]
-    return shard_index
+def take(*stages):
+    """The next piece of these stages, now this emulator's, or None when none is left."""
+    for piece in sorted(queue.glob('*.todo')):
+        if stage_of(piece) not in stages:
+            continue
+        try:
+            return piece.rename(piece.with_suffix('.' + args.serial))
+        except FileNotFoundError:
+            pass  # another emulator took it
+    return None
 
+def done(piece):
+    piece.rename(piece.with_suffix('.done'))
 
-vpn_death_shard = 1 if windows_host and shard_count == 3 else 0
+test_seconds = {}  # class: [(seconds, test)]
 reruns_left = 5  # a broken build fails everything; rerunning all of it would only double the wait
 
 def attempt(label, action):
@@ -944,7 +1019,7 @@ def attempt(label, action):
         print(f'FAILED {label}: {error}', flush=True)
         return False
 
-if args.case in ('all', 'native') and first_shard:
+if (piece := take('native')):
     native_start = time.monotonic()
     def native():
         shell('mkdir', '-p', remote)
@@ -961,6 +1036,7 @@ if args.case in ('all', 'native') and first_shard:
                 print(f'{elapsed_tag()} child={args.serial} stage=native name={binary} elapsed={time.monotonic() - t0:.1f}s count={count}', flush=True)
             attempt(f'native {binary}', go_binary)
     stage_timings.append(('native', time.monotonic() - native_start))
+    done(piece)
 
 def failed_tests(output):
     """(class#method, code) for every test the raw instrumentation output reports as failed, errored or skipped."""
@@ -974,19 +1050,35 @@ def failed_tests(output):
             test = {}
     return found
 
+def time_tests(lines):
+    """Add the seconds of each test in these (time, line) pairs of raw instrumentation output to test_seconds."""
+    test, started = {}, {}
+    for at, line in lines:
+        if (field := re.match(r'INSTRUMENTATION_STATUS: (class|test)=(.*)', line)):
+            test[field.group(1)] = field.group(2).strip()
+        elif (code := re.match(r'INSTRUMENTATION_STATUS_CODE: (-?\d+)', line)):
+            key = test.get('class'), test.get('test')
+            if code.group(1) == '1':
+                started[key] = at
+            elif key in started:
+                test_seconds.setdefault(key[0], []).append((at - started.pop(key), key[1]))
+            test = {}
+
 # An unsharded catalog or ui suite on software-rendered Linux emulators runs past 4 minutes.
-def instrumentation(class_name, expected=None, options=(), timeout=600, sharded=False):
+def instrumentation(class_name, expected=None, options=(), timeout=600, piece=None):
     """Run a class (or one method); a failed test is rerun once alone and labelled FLAKY or FAILED."""
     global reruns_left
     expected = expected or EXPECTED[class_name]
     if args.test_method:
         class_name += '#' + args.test_method
-        expected, sharded = 1, False
-    suite_shard = suite_shard_index(class_name)
-    shard = ('-e', 'numShards', str(shard_count), '-e', 'shardIndex', str(suite_shard)) if sharded and shard_count > 1 else ()
-    shard_tag = f' shard={suite_shard}/{shard_count}' if shard else ''
+        expected, piece = 1, None
+    index, count = piece.name.split('.')[2].split('-') if piece else ('0', '1')
+    shard = ('-e', 'numShards', count, '-e', 'shardIndex', index) if count != '1' else ()
+    shard_tag = f' shard={index}/{count}' if shard else ''
     def instrument(target, extra=()):
-        return shell('am', 'instrument', '-w', '-r', '-e', 'class', target, *options, *extra, RUNNER, timeout=timeout)
+        lines = run_timed(*device, 'shell', shlex.join(['am', 'instrument', '-w', '-r', '-e', 'class', target, *options, *extra, RUNNER]), timeout=timeout)
+        time_tests(lines)
+        return ''.join(line for _, line in lines)
     suite_start = time.monotonic()
     try:
         output = instrument(class_name, shard)
@@ -1035,6 +1127,20 @@ def instrumentation(class_name, expected=None, options=(), timeout=600, sharded=
         print(failures[-1], flush=True)
     return ran
 
+def process_deaths(peers):
+    # The first phase of each pair kills its own process; the second is the next process start.
+    for killed, marker, restarted in [('a_connectedProcessIsKilled', 'killed-while-connected', 'b_vpnReturnsWithoutTheUser'),
+                                      ('c_processWithoutTheServiceIsKilled', 'killed-without-service', 'd_vpnStaysDownWithoutItsService'),
+                                      ('e_processPausedForSleepIsKilled', 'killed-while-paused', 'f_vpnStaysPausedUntilTheScreenTurnsOn'),
+                                      ('g_connectedProcessCrashes', 'crashed-while-connected', 'h_vpnReturnsAfterACrash'),
+                                      ('i_restoredProcessCrashesAgain', 'crashed-again', 'j_secondCrashSoonStaysDown')]:
+        def kill(killed=killed, marker=marker):
+            died = shell('am', 'instrument', '-w', '-r', '-e', 'class', f'com.elarni.AndroidProcessDeathE2E#{killed}', *peers, RUNNER)
+            if f'elarni={marker}' not in died or 'Process crashed' not in died:
+                raise RuntimeError('the process was not killed as planned')
+        if attempt(f'com.elarni.AndroidProcessDeathE2E#{killed}', kill):
+            instrumentation(f'com.elarni.AndroidProcessDeathE2E#{restarted}', 1, peers)
+
 if args.case != 'native':
     install_start = time.monotonic()
     run(*device, 'install', '-r', 'android/app/build/outputs/apk/debug/app-debug.apk')
@@ -1045,19 +1151,21 @@ if args.case != 'native':
         # Its fixture serves a 70 MiB geofile from the app process's heap. It runs alone, as its 64 MiB predecessor did:
         # that one drove the process near 1.1 GB, and sharing the process ran API 30 (2 GB) out of memory later on.
         large = 'com.elarni.AndroidE2E#e_geofileOverTheCoreLimitIsReducedOrRefused'
-        # The restart sequence reads what this test leaves, so with shards it runs last on the first one.
+        # The restart sequence reads what this test leaves, so one emulator runs both, after the suite's other pieces.
         leave = 'com.elarni.AndroidE2E#f_leaveEncryptedCatalogForProcessRestart'
         # It runs apart and last: a failed test is rerun alone, in a new process that starts from an empty catalog,
         # and a rerun after this test wiped what it left, so the restart tests failed with it.
         excluded = ','.join([large, leave])
         # Unsharded on the Linux x86_64 API 30 emulator, beside the API 36 one, the catalog suite takes about 11 minutes.
-        instrumentation('com.elarni.AndroidE2E', EXPECTED['com.elarni.AndroidE2E'] - 1,
-                        options=() if args.test_method else ('-e', 'notClass', excluded), timeout=1500, sharded=True)
+        while (piece := take('catalog')):
+            instrumentation('com.elarni.AndroidE2E', EXPECTED['com.elarni.AndroidE2E'] - 1,
+                            options=() if args.test_method else ('-e', 'notClass', excluded), timeout=1500, piece=piece)
+            done(piece)
         stage_timings.append(('catalog', time.monotonic() - catalog_start))
-        if not args.test_method and first_shard:
+        if (piece := take('catalog_extras')):
             extras_start = time.monotonic()
             leave_ran = instrumentation(leave, 1)
-            if shard_count > 1 and leave_ran == 1:
+            if args.queue and leave_ran == 1:
                 print('elarni-ran com.elarni.AndroidE2E=1', flush=True)
             shell('am', 'force-stop', 'com.elarni.debug')
             instrumentation('com.elarni.AndroidRestartE2E', 1)
@@ -1067,11 +1175,14 @@ if args.case != 'native':
             shell('am', 'force-stop', 'com.elarni.debug')
             instrumentation(large, 1)
             stage_timings.append(('catalog_extras', time.monotonic() - extras_start))
+            done(piece)
 
     if args.case in ('all', 'ui'):
         ui_start = time.monotonic()
         # Unsharded on API 36 beside two API 30 emulators it takes 9 to 10 minutes on the Linux server.
-        instrumentation('com.elarni.AndroidUIE2E', timeout=1000, sharded=True)
+        while (piece := take('ui')):
+            instrumentation('com.elarni.AndroidUIE2E', timeout=1000, piece=piece)
+            done(piece)
         stage_timings.append(('ui', time.monotonic() - ui_start))
 
     if args.case in ('all', 'vpn'):
@@ -1124,25 +1235,17 @@ if args.case != 'native':
                     peers = ('-e', 'httpPort', str(http_peer.server_port), '-e', 'udpPort', str(udp.server_address[1]),
                              '-e', 'tuicPort', str(tuic_port), '-e', 'tuicCertificate', certificate,
                              '-e', 'shadowquicPort', str(shadowquic_port), *(('-e', 'hostAddress', fixture_host) if fixture_host else ()))
-                    vpn_start = time.monotonic()
-                    instrumentation('com.elarni.AndroidVpnE2E', options=(*peers, '-e', 'sleepMinutes', str(args.sleep_minutes)),
-                                    timeout=1000 + 60 * args.sleep_minutes, sharded=True)
-                    stage_timings.append(('vpn', time.monotonic() - vpn_start))
-                    if not args.test_method and shard_index == vpn_death_shard:
-                        death_start = time.monotonic()
-                        # The first phase of each pair kills its own process; the second is the next process start.
-                        for killed, marker, restarted in [('a_connectedProcessIsKilled', 'killed-while-connected', 'b_vpnReturnsWithoutTheUser'),
-                                                          ('c_processWithoutTheServiceIsKilled', 'killed-without-service', 'd_vpnStaysDownWithoutItsService'),
-                                                          ('e_processPausedForSleepIsKilled', 'killed-while-paused', 'f_vpnStaysPausedUntilTheScreenTurnsOn'),
-                                                          ('g_connectedProcessCrashes', 'crashed-while-connected', 'h_vpnReturnsAfterACrash'),
-                                                          ('i_restoredProcessCrashesAgain', 'crashed-again', 'j_secondCrashSoonStaysDown')]:
-                            def kill(killed=killed, marker=marker):
-                                died = shell('am', 'instrument', '-w', '-r', '-e', 'class', f'com.elarni.AndroidProcessDeathE2E#{killed}', *peers, RUNNER)
-                                if f'elarni={marker}' not in died or 'Process crashed' not in died:
-                                    raise RuntimeError('the process was not killed as planned')
-                            if attempt(f'com.elarni.AndroidProcessDeathE2E#{killed}', kill):
-                                instrumentation(f'com.elarni.AndroidProcessDeathE2E#{restarted}', 1, peers)
-                        stage_timings.append(('vpn_death', time.monotonic() - death_start))
+                    vpn_seconds = {}
+                    while (piece := take('vpn', 'vpn_death')):
+                        piece_start = time.monotonic()
+                        if stage_of(piece) == 'vpn':
+                            instrumentation('com.elarni.AndroidVpnE2E', options=(*peers, '-e', 'sleepMinutes', str(args.sleep_minutes)),
+                                            timeout=1000 + 60 * args.sleep_minutes, piece=piece)
+                        else:
+                            process_deaths(peers)
+                        vpn_seconds[stage_of(piece)] = vpn_seconds.get(stage_of(piece), 0) + time.monotonic() - piece_start
+                        done(piece)
+                    stage_timings.extend(vpn_seconds.items())
                 if len(failures) > failed_before:
                     # A TUIC request came back empty in CI six times, with no cause found. The failed test's message says
                     # when its request began; only the whole log covers that moment: later tests write its last lines.
@@ -1165,10 +1268,11 @@ if args.case != 'native':
                         server.shutdown()
 for measurement in measurements:
     print('Measured: ' + measurement, flush=True)
-shard_note = f' (shard {shard_index + 1} of {shard_count})' if shard_count > 1 else ''
+for class_name, tests in test_seconds.items():
+    print(f'Slowest of {class_name}: ' + ', '.join(f'{test}={seconds:.1f}s' for seconds, test in sorted(tests, reverse=True)[:10]), flush=True)
 child_total = time.monotonic() - child_start
 timing_parts = ' '.join(f'{label}={seconds:.1f}s' for label, seconds in stage_timings)
-print(f'Child timing ({args.serial}{shard_note}): {timing_parts} total={child_total:.1f}s renderer={guest_renderer}', flush=True)
+print(f'Child timing ({args.serial}): {timing_parts} total={child_total:.1f}s renderer={guest_renderer}', flush=True)
 if args.avd:
     print(f'Timing summary: build={f"{build_seconds:.1f}s" if build_seconds is not None else "skipped"} '
           f'boot={f"{boot_seconds:.1f}s" if boot_seconds is not None else "0.0s"} '
@@ -1178,10 +1282,10 @@ if args.avd:
 # in the suite fails the run so order-dependent regressions cannot be masked.
 if failures:
     capture_child_failure(f'{len(failures)} failure(s)')
-    print(f'Android acceptance failed on {name}{shard_note}:', flush=True)
+    print(f'Android acceptance failed on {name}:', flush=True)
     for failure in failures:
         print('  ' + failure, flush=True)
     raise SystemExit(1)
 if not _cleanup_all():
     raise SystemExit('FAILED emulator cleanup')
-print(f'Android acceptance passed on {name}{shard_note}: ' + ', '.join(f'{name}={count}' for name, count in counts) + '; no test skips.', flush=True)
+print(f'Android acceptance passed on {name}: ' + ', '.join(f'{name}={count}' for name, count in counts) + '; no test skips.', flush=True)

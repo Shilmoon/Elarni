@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Run cargo test, and once more only the tests that failed: a test that then passes is reported FLAKY.
+
+Usage: cargo-test-retry [cargo test arguments...]
+
+Runs `cargo test --no-fail-fast` with the arguments and prints what it prints. The failed tests of each test program
+run again by exact name, in the package and target cargo names for it. A build failure, a failed doctest, a test
+process that crashed, a cargo that died, or more than MOST_RERUNS failures, is not run again: that is a breakage, not
+a timing slip. Each test that passes on its rerun prints `FLAKY <test>: ...`, which CI turns into a warning and
+scripts/flaky-report ranks; a test that fails or does not run on its rerun fails the run, and both results stay in the
+log.
+"""
+import os
+import re
+import subprocess
+import sys
+
+MOST_RERUNS = 10
+FAILED_TARGET = re.compile(r'^error: (\w+) failed, to rerun pass `(.+)`$', re.M)
+# The list that ends a test program's output; CARGO_TERM_QUIET, which check-changed sets, leaves it as it is.
+FAILED_TESTS = re.compile(r'^failures:\n((?:    \S.*\n)+)\ntest result: FAILED\. \d+ passed; (\d+) failed;', re.M)
+PASSED = re.compile(r'^test result: \w+\. (\d+) passed;', re.M)
+
+
+def emit(text):
+    sys.stdout.write(text)
+    sys.stdout.flush()
+
+
+def cargo_test(arguments):
+    """Run cargo test, printing its output; return its status and the output."""
+    # One pipe for both streams: cargo names a failed target on stderr, right after its tests on stdout. Colors, which
+    # a CI action can turn on, would split the lines read here.
+    process = subprocess.Popen(['cargo', 'test', '--no-fail-fast', *arguments], stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace',
+                               env=dict(os.environ, CARGO_TERM_COLOR='never'))
+    lines = []
+    for line in process.stdout:
+        emit(line)
+        lines.append(line)
+    return process.wait(), ''.join(lines)
+
+
+def failures(status, text):
+    """The failed tests of each target, and why a rerun would hide a breakage."""
+    failed, broken, start = {}, [], 0
+    for match in FAILED_TARGET.finditer(text):
+        kind, target = match.groups()
+        reports = FAILED_TESTS.findall(text, start, match.start())
+        start = match.end()
+        names = reports[-1][0].split() if reports else []
+        if kind != 'test':
+            broken.append(f'a failed {kind} in {target}')
+        # Cargo gives a cause when the process ended in any way other than libtest's own after a failed test.
+        elif not names or len(names) != int(reports[-1][1]) or text.startswith('\n\nCaused by:', start):
+            broken.append(f'a crashed test process in {target}')
+        else:
+            failed[target] = names
+    if status != 101:
+        broken.append(f'cargo test ended with status {status}')
+    elif not failed and not broken:
+        broken.append('a build failure')
+    return failed, broken
+
+
+def without_selection(arguments):
+    """The arguments without the packages and targets they choose, as scripts/check-tests writes them."""
+    kept, rest = [], iter(arguments)
+    for argument in rest:
+        if argument == '-p':
+            next(rest)
+        elif argument not in ('--workspace', '--lib'):
+            kept.append(argument)
+    return kept
+
+
+def main(argv):
+    status, text = cargo_test(argv)
+    if status == 0:
+        return 0
+    failed, broken = failures(status, text)
+    if broken:
+        emit(f"not rerun: {', '.join(broken)}\n")
+        return status
+    count = sum(map(len, failed.values()))
+    if count > MOST_RERUNS:
+        emit(f'{count} failed tests: a breakage, not rerun\n')
+        return 1
+    cut = argv.index('--') if '--' in argv else len(argv)
+    status = 0
+    for target, tests in failed.items():
+        package = target.split()[1] if target.startswith('-p ') else target
+        emit(f"--- rerunning {' '.join(tests)} in {target}\n")
+        code, text = cargo_test([*without_selection(argv[:cut]), *target.split(), '--', *argv[cut + 1:], '--exact', *tests])
+        again, broken = failures(code, text) if code else ({}, [])
+        passed = [test for test in tests if test not in sum(again.values(), [])]
+        # A test that the rerun ignored or did not find has not passed.
+        if broken or sum(map(int, PASSED.findall(text))) != len(passed):
+            passed = []
+        if len(passed) < len(tests):
+            emit(f'failed again: {package}\n')
+            status = 1
+        for test in passed:
+            emit(f'FLAKY {test}: failed in {package}, then passed when rerun\n')
+    return status
+
+
+if __name__ == '__main__':
+    # Windows gives a pipe the ANSI code page: a character it lacks must not end the run.
+    sys.stdout.reconfigure(errors='backslashreplace')
+    sys.exit(main(sys.argv[1:]))

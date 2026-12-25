@@ -122,7 +122,9 @@ struct SubscriptionChecks {
           request: { _, _, _, out in trace.add("req"); out = bytes.map(alloc) ?? DomainBridge.OutputBuffer(); return status },
           bufferFree: { trace.add("bfree"); if let p = $0.data { p.initialize(repeating: 0x58, count: max($0.capacity, 1)); p.deallocate() } }
         ))
-        try expect(reply.status == status && reply.data == bytes.map(Data.init) && (reply.jsonObject()?["code"] as? String) == expectCode && trace.snapshot == ["new", "req", "bfree", "hfree"], "bridge reply")
+        // Two statements: Xcode 26's compiler fails on all of it in one.
+        let sent = bytes.map { Data($0) }, code = reply.jsonObject()?["code"] as? String
+        try expect(reply.status == status && reply.data == sent && code == expectCode && trace.snapshot == ["new", "req", "bfree", "hfree"], "bridge reply")
       }
       let hex = String(repeating: "0123456789abcdef", count: 4), uuid = "01234567-89ab-cdef-0123-456789abcdef"
       try expect(RoutingStore.isHexAssetRevision(hex) && RoutingStore.isLegacyUUIDAssetRevision(uuid) && !RoutingStore.isValidAssetRevision(hex.uppercased()) && !RoutingStore.isValidAssetRevision(""), "routing asset revision")

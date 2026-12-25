@@ -28,8 +28,8 @@ class ReleaseGate(unittest.TestCase):
     def test_no_required_job_needs_a_mac_of_github(self):
         # GitHub drops about half of them after 15 minutes without a machine: one of those would hold up every release.
         online = [{'name': 'elarni-mac', 'status': 'online', 'busy': True, 'labels': [{'name': 'self-hosted'}, {'name': 'elarni-mac'}]}]
-        jobs = {entry['job'] for entry in ci_plan.CHECKS}
-        outputs = ci_plan.plan('push', 'refs/heads/main', jobs, online, None, False)
+        needed = {entry['job']: ['release'] for entry in ci_plan.CHECKS}
+        outputs = ci_plan.plan('push', 'refs/heads/main', needed, online, None, False)
         self.assertNotIn('macos', json.dumps([entry['runner'] for entry in json.loads(outputs['matrix'])]))
         self.assertNotIn('macos', outputs['server_cores'])
 
@@ -37,6 +37,13 @@ class ReleaseGate(unittest.TestCase):
         text = (WORKFLOWS / 'checks.yml').read_text()
         self.assertIn('    name: ${{ matrix.os }} ${{ matrix.part }}\n', text)
         self.assertIn('    name: ${{ matrix.os }} server cores\n', text)
+
+    def test_a_job_main_does_not_repeat_reports_under_the_name_the_gate_requires(self):
+        needed = {'linux': ['go'], **{entry['job']: ['go'] for entry in ci_plan.CHECKS}}
+        left, reused = ci_plan.without_passed(needed, {(job, 'go'): 1 for job in needed})
+        self.assertEqual(left, {})
+        self.assertEqual({row['name'] for row in reused} - check_job_names(), set())
+        self.assertEqual(len(reused), len(needed))
 
 
 class SignatureCheck(unittest.TestCase):

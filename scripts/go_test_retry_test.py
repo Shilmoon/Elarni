@@ -1,9 +1,13 @@
-"""Rerun the Go tests that failed, once, through a stand-in for `go test -json`."""
+"""Rerun the Go tests that failed, once, through a stand-in for `go test -json`; split a package with the real go."""
 import contextlib
 import io
+import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from script_loader import load_script  # noqa: E402
@@ -25,6 +29,7 @@ class GoTestRetry(unittest.TestCase):
         self.module = load_script('go-test-retry')
         self.calls, self.runs = [], []
         self.module.go_test = self.go_test
+        self.module.SPLIT = {}
 
     def go_test(self, arguments):
         self.calls.append(arguments)
@@ -169,6 +174,199 @@ class GoTestRetry(unittest.TestCase):
         code, output = self.run_main('./Vendor/libXray/xray')
         self.assertEqual(code, 1)
         self.assertNotIn('FLAKY', output)
+
+
+# A package whose tests do what $BREAK names. "once" fails only while the file $BROKEN_ONCE is missing, and creates it.
+TESTS = """package slow
+
+import (
+	"fmt"
+	"log"
+	"os"
+	"testing"
+)
+
+func broken(t *testing.T, how string) {
+	if os.Getenv("BREAK") != how {
+		return
+	}
+	switch how {
+	case "once":
+		if _, err := os.Stat(os.Getenv("BROKEN_ONCE")); err != nil {
+			os.WriteFile(os.Getenv("BROKEN_ONCE"), nil, 0o600)
+			t.Fatal("late")
+		}
+	case "always":
+		t.Fatal("wrong")
+	case "race":
+		fmt.Println("WARNING: DATA RACE")
+		t.Fail()
+	case "panic":
+		panic("out of order")
+	case "exit":
+		os.Exit(0)
+	case "fatal":
+		log.Fatal("no way on")
+	}
+}
+
+func TestOnce(t *testing.T)   { broken(t, "once") }
+func TestAlways(t *testing.T) { broken(t, "always") }
+func TestRace(t *testing.T)   { broken(t, "race") }
+func TestPanic(t *testing.T)  { broken(t, "panic") }
+func TestExit(t *testing.T)   { broken(t, "exit") }
+func TestFatal(t *testing.T)  { broken(t, "fatal") }
+func TestSkips(t *testing.T)  { t.Skip("not here") }
+func TestFolder(t *testing.T) {
+	if _, err := os.Stat("slow_test.go"); err != nil {
+		t.Fatal(err)
+	}
+}
+func FuzzSeed(f *testing.F) { f.Add(1); f.Fuzz(func(*testing.T, int) {}) }
+func Example()              { fmt.Println("said"); /* Output: said */ }
+func Example_silent()       { fmt.Println("no output is expected, so it does not run") }
+func BenchmarkIdle(b *testing.B) {}
+"""
+
+
+class SplitPackages(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Outside the repository a mise shim named go has no version to run, so the tests name its program.
+        root = subprocess.run(['go', 'env', 'GOROOT'], cwd=Path(__file__).resolve().parent, check=True, stdout=subprocess.PIPE,
+                              text=True).stdout.strip()
+        cls.go = str(Path(root, 'bin', 'go.exe' if os.name == 'nt' else 'go'))
+        temporary = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(temporary.cleanup)
+        cls.folder = Path(temporary.name)
+        for name, text in {'go.mod': 'module example.test\n\ngo 1.24\n', 'slow/slow_test.go': TESTS,
+                           'slow/deep/deep_test.go': 'package deep\n\nimport "testing"\n\nfunc TestDeep(t *testing.T) {}\n',
+                           'broken/broken_test.go': 'package broken\n\nfunc TestTypo( {}\n',
+                           'wrong/wrong_test.go': 'package wrong\n\nvar word int = "text"\n'}.items():
+            (cls.folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (cls.folder / name).write_text(text)
+
+    def run_main(self, *argv, how='', cpus=16, **patches):
+        module = load_script('go-test-retry')
+        module.SPLIT = {'slow': 3, 'broken': 2, 'wrong': 2}
+        for name, value in patches.items():
+            setattr(module, name, value(getattr(module, name)))
+        # GOWORK and GOFLAGS of the caller belong to its own module.
+        environment = {'BREAK': how, 'BROKEN_ONCE': str(self.folder / self.id()), 'GOWORK': 'off', 'GOFLAGS': '',
+                       'ELARNI_GO': self.go}
+        self.calls, go_test = [], module.go_test
+        module.go_test = lambda arguments: (self.calls.append(arguments), go_test(arguments))[1]
+        output = io.StringIO()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.folder)
+        with contextlib.redirect_stdout(output), mock.patch.dict(os.environ, environment), \
+                mock.patch.object(os, 'cpu_count', lambda: cpus):
+            code = module.main(list(argv))
+        os.chdir(self.folder.parent)  # Windows cannot remove a folder a process stands in.
+        return code, output.getvalue()
+
+    def test_a_split_package_prints_one_line_beside_the_others(self):
+        code, output = self.run_main('-count=1', './slow', './slow/deep')
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.calls, [['-count=1', './slow/deep']])
+        self.assertRegex(output, r'(?m)^ok  \texample\.test/slow\t[\d.]+s\t\(3 processes\)$')
+        self.assertRegex(output, r'(?m)^ok  \texample\.test/slow/deep\t[\d.]+s$')
+        self.assertEqual(len(output.splitlines()), 2, output)
+
+    def test_only_the_failed_test_of_a_split_package_reruns(self):
+        code, output = self.run_main('./slow', how='once')
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.calls, [['-count=1', '-run=^(TestOnce)$', 'example.test/slow']])
+        self.assertIn('slow_test.go:18: late\n--- FAIL: TestOnce', output)
+        self.assertRegex(output, r'(?m)^FAIL\texample\.test/slow\t[\d.]+s\t\(3 processes\)$')
+        self.assertIn('FLAKY TestOnce: failed in example.test/slow, then passed when rerun\n', output)
+
+    def test_a_split_test_that_fails_again_fails_the_run(self):
+        code, output = self.run_main('./slow', how='always')
+        self.assertEqual(code, 1, output)
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn('failed again: example.test/slow', output)
+        self.assertNotIn('FLAKY', output)
+
+    def test_a_data_race_in_one_process_is_not_rerun(self):
+        code, output = self.run_main('./slow', how='race')
+        self.assertEqual(code, 1, output)
+        self.assertEqual(self.calls, [])
+        self.assertIn('not rerun: a data race', output)
+
+    def test_a_process_that_panics_or_exits_reruns_the_package_whole(self):
+        for how, reason in ('panic', 'panic: out of order'), ('exit', 'panic: unexpected call to os.Exit(0) during test'), \
+                ('fatal', 'no way on'):
+            with self.subTest(how):
+                code, output = self.run_main('./slow', how=how)
+                self.assertEqual(code, 1, output)
+                self.assertEqual(self.calls, [['-count=1', 'example.test/slow']], output)
+                self.assertIn(reason, output)
+                self.assertNotIn('FLAKY', output)
+
+    def test_a_listed_test_without_a_result_fails_the_run(self):
+        def losing(json_events):
+            def events(command, **options):
+                return (yield from json_events([word.replace('TestFolder', 'TestGone') for word in map(str, command)], **options))
+            return events
+        code, output = self.run_main('./slow', json_events=losing)
+        self.assertEqual(code, 1, output)
+        self.assertEqual(self.calls, [])
+        self.assertIn('no result from example.test/slow for TestFolder\n', output)
+
+    def test_a_process_that_ends_before_its_tests_beside_a_failed_test_reruns_the_package_whole(self):
+        def ending(json_events):
+            def events(command, **options):
+                if 'TestAlways' in command[-1]:
+                    yield from ({'Action': action, 'Package': 'example.test/slow'} for action in ('start', 'fail'))
+                    return 1
+                return (yield from json_events(command, **options))
+            return events
+        code, output = self.run_main('./slow', how='once', json_events=ending)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.calls, [['-count=1', 'example.test/slow']])
+        self.assertIn('FLAKY TestOnce: failed in example.test/slow, then passed when rerun\n', output)
+
+    def test_a_process_killed_without_a_result_fails_the_run(self):
+        def killed(json_events):
+            def events(command, **options):
+                for event in json_events(command, **options):
+                    if 'TestOnce' not in command[-1] or event['Action'] == 'start':
+                        yield event
+                return -9
+            return events
+        code, output = self.run_main('./slow', json_events=killed)
+        self.assertEqual(code, 1, output)
+        self.assertEqual(self.calls, [])
+        self.assertIn('not rerun: no result from example.test/slow\n', output)
+
+    def test_a_package_that_does_not_build_fails_the_run(self):
+        # go list refuses the first, so go test reports it; only the build finds the second.
+        for package in './broken', './wrong':
+            with self.subTest(package):
+                code, output = self.run_main(package, './slow/deep')
+                self.assertEqual(code, 1, output)
+                self.assertEqual(len(self.calls), 1)
+                self.assertIn(f'{package[2:]}_test.go:3', output)
+                self.assertRegex(output, r'not rerun: .*example\.test/' + package[2:])
+
+    def test_a_selection_or_a_small_machine_runs_the_package_in_one_go_test(self):
+        for argv, cpus in (['-run=^TestFolder$', './slow'], 16), (['./slow'], 4):
+            with self.subTest(argv):
+                code, output = self.run_main(*argv, cpus=cpus)
+                self.assertEqual(code, 0, output)
+                self.assertEqual(self.calls, [argv])
+                self.assertNotIn('processes', output)
+
+    def test_only_whole_folder_names_select_a_package(self):
+        split = load_script('go-test-retry')
+        with mock.patch.object(os, 'cpu_count', lambda: 16), mock.patch.dict(os.environ, {'GOFLAGS': ''}), \
+                mock.patch.object(split.subprocess, 'run', side_effect=lambda command, **_: mock.Mock(returncode=0, stdout=f'{command[-1]}\tx\n')):
+            chosen, others = split.packages_to_split(['-race'], ['./Vendor/libXray', './Vendor/libXray/dns', './Vendor/Xray-core/proxy/hysteria',
+                                                          './Vendor/Xray-core/transport/internet/hysteria/congestion'])
+        self.assertEqual([*chosen], ['./Vendor/libXray'])
+        self.assertEqual(len(others), 3)
+
 
 if __name__ == '__main__':
     unittest.main()

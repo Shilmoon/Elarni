@@ -39,12 +39,22 @@ if [ "$unit_only" -eq 1 ]; then
     -only-testing:ElarniTests \
     CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test || test_status=$?
 else
-  # Xcode gives whole test classes to two clones of the simulator, booted for the run and deleted after it
-  # (the simulator itself runs no test); the two UI test classes take about 9 minutes each. GitHub's hosted
-  # Macs run them one after another on the simulator itself, as before.
-  parallel='-parallel-testing-enabled YES -parallel-testing-worker-count 2'
+  # Xcode gives whole test classes to clones of the simulator, booted for the run and deleted after it (the
+  # simulator itself runs no test). The six UI test classes take about 4 minutes each: two rounds on three clones,
+  # three on two (585 and 849 s for the test run on the self-hosted Mac). Three clones hold about 9 GB, which the
+  # owner's apps may need, so the third one runs only when that and 1 GB more is available.
+  # GitHub's hosted Macs run the classes one after another on the simulator itself, as before.
   if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
     parallel='-parallel-testing-enabled NO'
+  else
+    third_clone_mb=10240
+    available_mb=$(vm_stat | awk '/page size of/ { size = $8 }
+      /^Pages (free|inactive|speculative|purgeable):/ { pages += $NF }
+      END { printf "%d", pages * size / 1048576 }')
+    clones=2
+    if [ "$available_mb" -ge "$third_clone_mb" ]; then clones=3; fi
+    echo "iOS: $clones simulator clones ($available_mb MB of memory available, a third clone needs $third_clone_mb MB)"
+    parallel="-parallel-testing-enabled YES -parallel-testing-worker-count $clones"
   fi
   # shellcheck disable=SC2086 # $parallel is a list of plain options.
   xcodebuild -quiet -project ios/Elarni/Elarni.xcodeproj -scheme Elarni \

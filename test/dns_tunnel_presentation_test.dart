@@ -227,7 +227,7 @@ void main() {
             liveness: 'ok',
             // What these platforms report for a DNS tunnel after a passing
             // check, which names no outbound: healthy, but no healthNodeID
-            // (desktop_proxy_reconnect_test.dart).
+            // (desktop_proxy_xdns_test.dart).
             automation: {
               'enabled': true,
               'policySupported': true,

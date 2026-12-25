@@ -6,56 +6,76 @@ cd "$ROOT"
 if [ -z "${ELARNI_CHECK_REPORT:-}" ]; then
   exec python3 scripts/check_report.py -- sh "$ROOT/scripts/check-live-tunnel" "$@"
 fi
-# A fixture process is stopped with stop(), never waited for with waitUntilExit() (see launch in the checks).
-if grep -nE '\.waitUntilExit\(' macos/Checks/LiveTunnelChecks.swift; then
-  echo "FAIL live tunnel checks wait with waitUntilExit(); use launch and stop" >&2
-  exit 1
-fi
-python3 scripts/native-build rust --release
-# Explicit build-time groups stage for live policy-group & fixed-target loopback qualification (Plan §5.1).
-ELARNI_POLICY_RELEASE=groups python3 scripts/native-build go
-mkdir -p .build/checks
-swiftc -swift-version 5 -parse-as-library \
-  macos/Runner/ProbeProcess.swift macos/Checks/ProbeChecks.swift \
-  -o .build/checks/probes
-.build/checks/probes .build/libxray-macos-arm64/elarni-core
-# The Rust library is named here, not in a "#cgo LDFLAGS" line: since Go 1.27.4 the go command
-# refuses a library from such a line when it has LTO sections, and Rust's standard library
-# has them. A library the environment names is the builder's own, and is not checked.
-CGO_LDFLAGS="-L$ROOT/.build/rust-macos/current -lelarni_domain" \
-  go test -v -tags=elarni_integration ./Vendor/libXray/share -run '^TestCompiledProvider' -count=1 -timeout=60s
-swiftc -swift-version 5 -parse-as-library \
-  -import-objc-header macos/ElarniPacketTunnel/ElarniNativeBridge.h \
-  -I .build/libxray-macos-arm64 -I include \
-  macos/ElarniPacketTunnel/ProviderLifecycleCoordinator.swift \
-  macos/ElarniPacketTunnel/ProviderLifecycleRuntime.swift \
-  macos/ElarniPacketTunnel/ProviderBoundaryFailureLatch.swift \
-  macos/ElarniPacketTunnel/ProviderBoundaryEvidence.swift \
-  macos/ElarniPacketTunnel/DiagnosticLog.swift \
-  macos/ElarniPacketTunnel/KeychainSecretStore.swift \
-  macos/ElarniPacketTunnel/DomainBridge.swift \
-  macos/ElarniPacketTunnel/AssetRevision.swift \
-  macos/ElarniPacketTunnel/TunnelPlan.swift \
-  macos/ElarniPacketTunnel/TunnelSettingsFactory.swift \
-  macos/ElarniPacketTunnel/TunnelComponents.swift \
-  macos/ElarniPacketTunnel/UtunDescriptorResolver.swift \
-  macos/ElarniPacketTunnel/NativeAdapters.swift \
-  macos/Checks/LiveTunnelChecks.swift \
-  .build/libxray-macos-arm64/libXray.a \
-  .build/rust-macos/current/libelarni_domain.a \
-  .build/rust-macos/current/libelarni_packet_bridge.a \
-  .build/rust-macos/current/libelarni_shadowquic.a \
-  -framework SystemConfiguration -lresolv -o .build/checks/live-tunnel
-# The core failover check runs its servers as processes of the desktop core.
-.build/checks/live-tunnel .build/libxray-macos-arm64/elarni-core
-# Verify Apple compile-time release checkpoint flags (Plan §5.1) compile cleanly without runtime overrides.
-for stage_flag in ELARNI_POLICY_RELEASE_FIXED ELARNI_POLICY_RELEASE_GROUPS; do
-  swiftc -swift-version 5 -typecheck -D "$stage_flag" \
-    -import-objc-header macos/Runner/ElarniRunnerBridge.h \
-    macos/ElarniPacketTunnel/DomainBridge.swift macos/ElarniPacketTunnel/AssetRevision.swift \
-    macos/Runner/SubscriptionStore.swift macos/Runner/SubscriptionSafety.swift \
-    macos/Runner/RoutingStore.swift macos/Runner/SubscriptionFeedFetcher.swift \
-    macos/Runner/CatalogImportPanels.swift macos/Runner/CatalogStorage.swift macos/Runner/ProbeProcess.swift \
-    macos/Runner/ProfileTitle.swift macos/Runner/ImportQuestion.swift
-done
-echo "PASS Apple build-time release checkpoints typechecked (FIXED and GROUPS)"
+GO_BUILD=.build/libxray-macos-arm64-live-checks
+# Without an argument this builds the libraries and starts the three parts below side by side.
+case "${1:-}" in
+  "")
+    # A fixture process is stopped with stop(), never waited for with waitUntilExit() (see launch in the checks).
+    if grep -nE '\.waitUntilExit\(' macos/Checks/LiveTunnelChecks.swift; then
+      echo "FAIL live tunnel checks wait with waitUntilExit(); use launch and stop" >&2
+      exit 1
+    fi
+    python3 scripts/native-build rust --release
+    # Explicit build-time groups stage for live policy-group & fixed-target loopback qualification (Plan §5.1).
+    python3 scripts/native-build go --live-checks
+    mkdir -p .build/checks
+    exec python3 scripts/side_by_side.py \
+      'probes and provider=sh scripts/check-live-tunnel provider' \
+      'tunnel=sh scripts/check-live-tunnel tunnel' \
+      'release checkpoints=sh scripts/check-live-tunnel checkpoints'
+    ;;
+  provider)
+    swiftc -swift-version 5 -parse-as-library \
+      macos/Runner/ProbeProcess.swift macos/Checks/ProbeChecks.swift \
+      -o .build/checks/probes
+    .build/checks/probes "$GO_BUILD/elarni-core"
+    # The Rust library is named here, not in a "#cgo LDFLAGS" line: since Go 1.27.4 the go command
+    # refuses a library from such a line when it has LTO sections, and Rust's standard library
+    # has them. A library the environment names is the builder's own, and is not checked.
+    CGO_LDFLAGS="-L$ROOT/.build/rust-macos/current -lelarni_domain" \
+      go test -v -tags=elarni_integration ./Vendor/libXray/share -run '^TestCompiledProvider' -count=1 -timeout=60s
+    ;;
+  tunnel)
+    swiftc -swift-version 5 -parse-as-library \
+      -import-objc-header macos/ElarniPacketTunnel/ElarniNativeBridge.h \
+      -I "$GO_BUILD" -I include \
+      macos/ElarniPacketTunnel/ProviderLifecycleCoordinator.swift \
+      macos/ElarniPacketTunnel/ProviderLifecycleRuntime.swift \
+      macos/ElarniPacketTunnel/ProviderBoundaryFailureLatch.swift \
+      macos/ElarniPacketTunnel/ProviderBoundaryEvidence.swift \
+      macos/ElarniPacketTunnel/DiagnosticLog.swift \
+      macos/ElarniPacketTunnel/KeychainSecretStore.swift \
+      macos/ElarniPacketTunnel/DomainBridge.swift \
+      macos/ElarniPacketTunnel/AssetRevision.swift \
+      macos/ElarniPacketTunnel/TunnelPlan.swift \
+      macos/ElarniPacketTunnel/TunnelSettingsFactory.swift \
+      macos/ElarniPacketTunnel/TunnelComponents.swift \
+      macos/ElarniPacketTunnel/UtunDescriptorResolver.swift \
+      macos/ElarniPacketTunnel/NativeAdapters.swift \
+      macos/Checks/LiveTunnelChecks.swift \
+      "$GO_BUILD/libXray.a" \
+      .build/rust-macos/current/libelarni_domain.a \
+      .build/rust-macos/current/libelarni_packet_bridge.a \
+      .build/rust-macos/current/libelarni_shadowquic.a \
+      -framework SystemConfiguration -lresolv -o .build/checks/live-tunnel
+    # The core failover check runs its servers as processes of the desktop core.
+    # The fragment expiry check waits 61 s, so it is a run of its own.
+    exec python3 scripts/side_by_side.py \
+      "live tunnel=.build/checks/live-tunnel $GO_BUILD/elarni-core" \
+      'fragment expiry=.build/checks/live-tunnel --fragment-expiry'
+    ;;
+  checkpoints)
+    # Verify Apple compile-time release checkpoint flags (Plan §5.1) compile cleanly without runtime overrides.
+    for stage_flag in ELARNI_POLICY_RELEASE_FIXED ELARNI_POLICY_RELEASE_GROUPS; do
+      swiftc -swift-version 5 -typecheck -D "$stage_flag" \
+        -import-objc-header macos/Runner/ElarniRunnerBridge.h \
+        macos/ElarniPacketTunnel/DomainBridge.swift macos/ElarniPacketTunnel/AssetRevision.swift \
+        macos/Runner/SubscriptionStore.swift macos/Runner/SubscriptionSafety.swift \
+        macos/Runner/RoutingStore.swift macos/Runner/SubscriptionFeedFetcher.swift \
+        macos/Runner/CatalogImportPanels.swift macos/Runner/CatalogStorage.swift macos/Runner/ProbeProcess.swift \
+        macos/Runner/ProfileTitle.swift macos/Runner/ImportQuestion.swift
+    done
+    echo "PASS Apple build-time release checkpoints typechecked (FIXED and GROUPS)"
+    ;;
+  *) echo "usage: scripts/check-live-tunnel" >&2; exit 2 ;;
+esac
