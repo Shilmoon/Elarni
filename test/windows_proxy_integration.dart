@@ -18,8 +18,22 @@ import 'package:elarni/headless.dart';
 import 'package:elarni/system_proxy.dart';
 import 'package:elarni/wifi_network.dart';
 
+import 'support/fake_system_proxy.dart';
+
 const userID = '00000000-0000-4000-8000-000000000001';
 const body = 'elarni-windows-loopback-fixture';
+
+// The DNS of a routing profile in a test about something else.
+const plainDNS = {
+  'RemoteDNSType': 'DoU',
+  'RemoteDNSIP': '1.1.1.1',
+  'DomesticDNSType': 'DoU',
+  'DomesticDNSIP': '8.8.8.8',
+};
+
+/// A backend error with [code].
+Matcher throwsCode(String code) =>
+    throwsA(isA<PlatformException>().having((e) => e.code, 'code', code));
 
 /// A VLESS outbound to [address]:[port] for the user [id].
 CatalogMap vlessOutbound(
@@ -43,6 +57,17 @@ CatalogMap vlessOutbound(
       },
     ],
   },
+};
+
+/// A routing policy of [custom] rules beside the three built-in ones.
+CatalogMap policyWith(List<CatalogMap> custom) => {
+  'version': 1,
+  'rules': [
+    {'kind': 'builtin', 'action': 'block'},
+    {'kind': 'builtin', 'action': 'direct'},
+    {'kind': 'builtin', 'action': 'proxy'},
+    ...custom,
+  ],
 };
 
 // scripts/check-windows runs at most 8 shards, each a process of its own.
@@ -244,6 +269,36 @@ Future<void> checkSocks(
   }
 }
 
+/// The page through the HTTP inbound, as [checkSocks] asks it through SOCKS.
+Future<void> checkHTTP(
+  int proxyPort,
+  int targetPort, {
+  String? username,
+  String? password,
+}) async {
+  final client = HttpClient()..findProxy = (_) => 'PROXY 127.0.0.1:$proxyPort';
+  if (username != null) {
+    client.authenticateProxy = (host, port, scheme, realm) async {
+      client.addProxyCredentials(
+        host,
+        port,
+        realm ?? '',
+        HttpClientBasicCredentials(username, password!),
+      );
+      return true;
+    };
+  }
+  try {
+    final response = await (await client.getUrl(
+      Uri.parse('http://127.0.0.1:$targetPort/fixture'),
+    )).close();
+    expect(response.statusCode, 200);
+    expect(await utf8.decoder.bind(response).join(), body);
+  } finally {
+    client.close(force: true);
+  }
+}
+
 Future<void> checkHTTPRejected(int proxyPort, int targetPort) async {
   final client = HttpClient()..findProxy = (_) => 'PROXY 127.0.0.1:$proxyPort';
   client.connectionTimeout = const Duration(seconds: 2);
@@ -261,38 +316,6 @@ Future<void> checkHTTPRejected(int proxyPort, int targetPort) async {
   } finally {
     client.close(force: true);
   }
-}
-
-// The OS proxy setting, kept in memory: the user's own, or Elarni's port.
-final class FakeSystemProxy implements SystemProxy {
-  ProxySettings current = {'user': 'pac'};
-  // Each setting written back, and the next read while a test waits for one.
-  final writes = <ProxySettings>[];
-  Completer<void>? reading;
-
-  @override
-  Future<ProxySettings> read() async {
-    reading?.complete();
-    reading = null;
-    return {...current};
-  }
-
-  @override
-  Future<void> point(int port, List<String> direct) async =>
-      current = {'port': port};
-
-  @override
-  Future<void> write(ProxySettings settings) async {
-    writes.add(settings);
-    current = {...settings};
-  }
-
-  @override
-  bool pointsAt(ProxySettings settings, int port) => settings['port'] == port;
-
-  @override
-  bool matchesPoint(ProxySettings settings, int port, List<String> direct) =>
-      settings['port'] == port;
 }
 
 // A core that hands each request line to [record], so a test can count what
@@ -612,10 +635,12 @@ void main() {
     bool coreFailover = false,
     PolicyReleaseCheckpoint? releaseCheckpoint,
     bool? policyGroupsEnabled,
+    bool unattended = false,
   }) {
     final created = DesktopProxy(
       corePath: corePath,
       coreFailover: coreFailover,
+      unattended: unattended,
       domainPath: domainPath,
       releaseCheckpoint: releaseCheckpoint,
       policyGroupsEnabled:
@@ -756,15 +781,120 @@ void main() {
     await backend.dispose();
   });
 
-  Future<void> prepare() async {
+  /// Imports the fixture's server, or one on [port] in its place, and selects it.
+  Future<void> prepare({int? port}) async {
     final imported = await backend.control.importClientProfiles(
-      content: profile,
+      content: port == null
+          ? profile
+          : Uri.parse(profile).replace(port: port).toString(),
     );
     expect(imported.snapshot.subscriptions.single.nodes.single.name, 'Fixture');
     await backend.control.selectNode(
       imported.snapshot.subscriptions.single.nodes.single.id,
     );
   }
+
+  /// Imports the fixture's server under [name] with [host] for its address.
+  /// Returns its ID.
+  Future<String> importNamed(String host, String name) async =>
+      (await backend.control.importClientProfiles(
+            content: profile
+                .replaceFirst('127.0.0.1', host)
+                .replaceFirst('#Fixture', '#$name'),
+          )).snapshot.subscriptions
+          .expand((source) => source.nodes)
+          .singleWhere((node) => node.name == name)
+          .id;
+
+  /// The fixture's link under [name], with [port] for its server's.
+  String server(int port, String name) =>
+      Uri.parse(profile).replace(port: port, fragment: name).toString();
+
+  /// Imports [links], selects the first server and lets recovery use them all,
+  /// in their order. Returns the lookup of a server's ID by its name.
+  Future<String Function(String)> failover(
+    List<String> links, {
+    AutomationSelectionPolicy policy = AutomationSelectionPolicy.orderedFallback,
+  }) async {
+    final group = (await backend.control.importClientProfiles(
+      content: links.join('\n'),
+    )).snapshot.subscriptions.single;
+    await backend.control.selectNode(group.nodes.first.id);
+    await backend.control.configureAutomation(
+      AutomationConfiguration(
+        enabled: true,
+        policy: policy,
+        subscriptionId: group.id,
+        nodeIds: [for (final node in group.nodes) node.id],
+        targets: [fixtureTarget()],
+      ),
+    );
+    return (name) => group.nodes.singleWhere((node) => node.name == name).id;
+  }
+
+  /// Waits up to 20 seconds for the connection's [state].
+  Future<void> until(String state) async {
+    for (var i = 0; i < 400 && await backend.control.state() != state; i++)
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(await backend.control.state(), state);
+  }
+
+  /// Waits until the server [id] is selected and connected, [tries] times 0.1 s
+  /// at most.
+  Future<void> waitSelected(String id, {int tries = 600}) async {
+    for (var i = 0; i < tries; i++) {
+      if ((await backend.control.subscriptions()).selectedNodeId == id &&
+          await backend.control.state() == 'connected')
+        break;
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    expect((await backend.control.subscriptions()).selectedNodeId, id);
+    expect(await backend.control.state(), 'connected');
+  }
+
+  /// The page through the SOCKS inbound of the running tunnel.
+  Future<void> checkTunnel() async => checkSocks(
+    (await backend.control.tunnelSettings()).socksPort,
+    target.port,
+  );
+
+  /// Tests the server [id] over [protocol]; TCP and ICMP do not ask [url].
+  Future<PingResult> pingServer(String id, String protocol, {String url = ''}) =>
+      backend.control.pingNode(
+        id,
+        protocol: protocol,
+        method: 'GET',
+        mode: 'default',
+        timeout: 5,
+        url: url,
+      );
+
+  /// A subscription feed that answers each request with [text] as it is then,
+  /// until the test ends.
+  Future<HttpServer> serveFeed(String Function() text) async {
+    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => feed.close(force: true));
+    feed.listen((request) async {
+      request.response.write(text());
+      await request.response.close();
+    });
+    return feed;
+  }
+
+  /// Approves what [result] warns about, and returns the subscription added last.
+  Future<SubscriptionGroup> approve(SubscriptionOperationResult result) async {
+    for (var attempt = 0; result.warning != null && attempt < 4; attempt++) {
+      result = await backend.control.refreshSubscription(
+        result.warning!.subscriptionId,
+        challenge: result.warning!.challenge,
+      );
+    }
+    return result.snapshot.subscriptions.last;
+  }
+
+  /// Adds the subscription at [url] and approves its loopback address.
+  Future<SubscriptionGroup> addApproved(String url) async =>
+      approve(await backend.control.addSubscription(url));
 
   /// Joins [client] to the fixture's server, keeping both in [peers]. The
   /// server's bytes go back to [client] unless [back] is false, for a caller
@@ -820,6 +950,90 @@ void main() {
         for inbound in config['inbounds']:
             if inbound['protocol'] in ('socks', 'http'):
                 listeners.append(socket.create_server(('127.0.0.1', inbound['port']), backlog=32))''';
+
+  // The end of a one-request stub that may be asked to run the core: `line`
+  // goes to the real core, whose replies come out on the stub's own stdout, and
+  // so does all that follows, until the controller closes this pipe.
+  final passOnRuntime =
+      '''
+child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+child.stdin.write(line.encode())
+child.stdin.flush()
+def forward():
+    for line in sys.stdin:
+        child.stdin.write(line.encode())
+        child.stdin.flush()
+    child.stdin.close()
+threading.Thread(target=forward, daemon=True).start()
+sys.exit(child.wait())''';
+
+  // A VPN helper for [useStub]: runVPN listens on the configuration's inbounds,
+  // stopVPN closes them, and the real core answers the other methods. Stub
+  // lines, indented for their place: [onRequest] runs for each request, [onRun]
+  // in runVPN once `config` is read, and [cases] answers further methods.
+  String vpnStub({String onRequest = '', String onRun = '', String cases = ''}) =>
+      '''
+import json, os, socket, subprocess, sys, time
+listeners = []
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+$onRequest
+    if method == 'runVPN':
+        config = json.loads(request['payload']['configJSON'])
+$onRun
+$bindInbounds
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+    elif method == 'stopVPN':
+        for listener in listeners: listener.close()
+        listeners.clear()
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+$cases
+    else:
+$passOnLast
+''';
+
+  // For a stub that prints with say() under its output lock: the "core" moves to
+  // the one of its members whose index the test writes to [move], and says so;
+  // and the end of the request loop as in [passOnLast], under that lock.
+  String watchMoves(File move) =>
+      '''
+def watch():
+    seq = 0
+    while True:
+        time.sleep(0.02)
+        try:
+            with open(${jsonEncode(move.path)}) as file: active = int(file.read())
+            os.remove(${jsonEncode(move.path)})
+        except (OSError, ValueError):
+            continue
+        seq += 1
+        say({'event': 'failover', 'data': {'seq': seq, 'active': members[active], 'since': 1000 + seq,
+            'switches': seq - 1, 'checks': 0, 'transfers': 0, 'exhausted': False,
+            'members': [{'tag': tag, 'state': 'active' if index == active else 'standby'} for index, tag in enumerate(members)]}})
+threading.Thread(target=watch, daemon=True).start()''';
+  final passOnLocked =
+      '''
+        $popenCore
+        child.stdin.write(line)
+        child.stdin.flush()
+        with output: print(child.stdout.readline(), end='', flush=True)
+        child.stdin.close()
+        child.wait(timeout=10)
+        break''';
+
+  // Moves that core to its member [index], the server [id]; the app follows.
+  Future<void> moveCore(File move, int index, String id) async {
+    await move.writeAsString('$index');
+    for (var i = 0; i < 200; i++) {
+      final core = (await backend.control.automationStatus())['core'];
+      if (catalogMap(core ?? const {})['activeNodeID'] == id &&
+          (await backend.control.subscriptions()).selectedNodeId == id)
+        return;
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    fail('the app did not follow the core to its member $index');
+  }
 
   // A core whose DNS guard clear is declined at the consent prompt. It fails
   // every other command and logs each method to the returned file.
@@ -994,13 +1208,7 @@ rules:
           HeadlessControl(backend.request).call('exportRecording', {
             'destination': '${temporary.path}/empty.zip',
           }),
-          throwsA(
-            isA<PlatformException>().having(
-              (error) => error.code,
-              'code',
-              'unsupported_method',
-            ),
-          ),
+          throwsCode('unsupported_method'),
         );
         return;
       }
@@ -1012,13 +1220,7 @@ rules:
         HeadlessControl(backend.request).call('exportRecording', {
           'destination': '${temporary.path}/empty.zip',
         }),
-        throwsA(
-          isA<PlatformException>().having(
-            (error) => error.code,
-            'code',
-            'recording_empty',
-          ),
-        ),
+        throwsCode('recording_empty'),
       );
       await backend.control.updateTunnelSettings(
         settings.copyWith(recordDiagnostics: true),
@@ -1142,13 +1344,7 @@ rules:
     backend = createBackend();
     await expectLater(
       backend.control.exportCatalogBackup('synthetic backup password'),
-      throwsA(
-        isA<PlatformException>().having(
-          (e) => e.code,
-          'code',
-          'backup_unsupported',
-        ),
-      ),
+      throwsCode('backup_unsupported'),
     );
     expect(savedBackup, isNull);
   });
@@ -1161,13 +1357,7 @@ rules:
       );
       await expectLater(
         backend.control.exportCatalogBackup('synthetic backup password'),
-        throwsA(
-          isA<PlatformException>().having(
-            (e) => e.code,
-            'code',
-            'sharing_disabled',
-          ),
-        ),
+        throwsCode('sharing_disabled'),
       );
       expect(savedBackup, isNull);
       await backend.control.deleteSubscription(
@@ -1178,13 +1368,7 @@ rules:
       );
       await expectLater(
         backend.control.exportCatalogBackup('synthetic backup password'),
-        throwsA(
-          isA<PlatformException>().having(
-            (e) => e.code,
-            'code',
-            'sharing_refresh_required',
-          ),
-        ),
+        throwsCode('sharing_refresh_required'),
       );
       expect(savedBackup, isNull);
     },
@@ -1210,17 +1394,13 @@ rules:
           'password': password,
           'content': sealed['text'],
         }),
-        throwsA(
-          isA<PlatformException>().having((e) => e.code, 'code', 'cancelled'),
-        ),
+        throwsCode('cancelled'),
       );
       await launchEntered!.future;
       try {
         await expectLater(
           backend.control.renameSubscription(source.id, 'Concurrent edit'),
-          throwsA(
-            isA<PlatformException>().having((e) => e.code, 'code', 'busy'),
-          ),
+          throwsCode('busy'),
         );
       } finally {
         final stopping = backend.control.disconnect();
@@ -1239,13 +1419,7 @@ rules:
       expect(initialSettings.httpInboundEnabled, isFalse);
       final saved = await backend.control.tunnelSettings();
       await backend.dispose();
-      backend = DesktopProxy(
-        corePath: corePath,
-        startProcess: startCore,
-        domainPath: domainPath,
-        catalogIO: storage,
-        platformIO: (_, _) async => {},
-      );
+      backend = createBackend();
       expect((await backend.control.tunnelSettings()).toMap(), saved.toMap());
       expect(saved.xrayTunEnabled, isFalse);
       expect(saved.httpInboundEnabled, isTrue);
@@ -1285,13 +1459,7 @@ rules:
         expect(await backend.control.state(), 'connected');
       }
       await backend.dispose();
-      backend = DesktopProxy(
-        corePath: corePath,
-        startProcess: startCore,
-        domainPath: domainPath,
-        catalogIO: storage,
-        platformIO: (_, _) async => {},
-      );
+      backend = createBackend();
       final restored = await backend.control.tunnelSettings();
       expect(restored.fragmentationEnabled, isTrue);
       expect(restored.fragmentLength, '50-150');
@@ -1371,12 +1539,6 @@ rules:
           trustedWiFiNetworks: ['Home', 'Caf\u00e9 5G'],
         ),
       );
-      Future<void> until(String state) async {
-        for (var i = 0; i < 200 && await backend.control.state() != state; i++)
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-        expect(await backend.control.state(), state);
-      }
-
       // Turning it on while joined to an untrusted network counts as joining.
       await until('connected');
       await checkSocks(settings.socksPort, target.port);
@@ -1535,14 +1697,7 @@ rules:
         .single
         .nodes
         .single;
-    Future<PingResult> direct() => backend.control.pingNode(
-      node.id,
-      protocol: 'tcp',
-      method: 'GET',
-      mode: 'default',
-      timeout: 5,
-      url: '',
-    );
+    Future<PingResult> direct() => pingServer(node.id, 'tcp');
     expect((await direct()).status, 'success');
     final text = await backend.control.nodeConfig(node.id);
     final unused = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
@@ -1556,13 +1711,7 @@ rules:
     );
     await expectLater(
       direct(),
-      throwsA(
-        isA<PlatformException>().having(
-          (error) => error.code,
-          'code',
-          'ping_failed',
-        ),
-      ),
+      throwsCode('ping_failed'),
     );
     await backend.control.updateNodeConfig(node.id, text);
     expect((await direct()).status, 'success');
@@ -1638,23 +1787,11 @@ rules:
       final hiddenID = hidden.snapshot.subscriptions.last.nodes.single.id;
       await expectLater(
         backend.control.nodeConfig(hiddenID),
-        throwsA(
-          isA<PlatformException>().having(
-            (error) => error.code,
-            'code',
-            'sharing_disabled',
-          ),
-        ),
+        throwsCode('sharing_disabled'),
       );
       await expectLater(
         backend.control.updateNodeConfig(hiddenID, text),
-        throwsA(
-          isA<PlatformException>().having(
-            (error) => error.code,
-            'code',
-            'sharing_disabled',
-          ),
-        ),
+        throwsCode('sharing_disabled'),
       );
     },
   );
@@ -1701,36 +1838,16 @@ $passOnLast
       final owner = lastProcess!;
       final id = (await backend.control.subscriptions()).selectedNodeId!;
       // Settings hide the test URL for TCP and ICMP, so it may be empty.
-      await backend.control.pingNode(
-        id,
-        protocol: 'tcp',
-        method: 'GET',
-        mode: 'default',
-        timeout: 5,
-        url: '',
-      );
+      await pingServer(id, 'tcp');
       expect(await backend.control.state(), 'connected');
       expect(await events.readAsLines(), ['runVPN']);
-      final icmp = backend.control.pingNode(
-        id,
-        protocol: 'icmp',
-        method: 'GET',
-        mode: 'default',
-        timeout: 5,
-        url: '',
-      );
+      final icmp = pingServer(id, 'icmp');
       if (Platform.isWindows || Platform.isLinux) {
         expect((await icmp).status, 'success');
       } else {
         await expectLater(
           icmp,
-          throwsA(
-            isA<PlatformException>().having(
-              (e) => e.code,
-              'code',
-              'icmp_failed_restored',
-            ),
-          ),
+          throwsCode('icmp_failed_restored'),
         );
       }
       expect(await backend.control.state(), 'connected');
@@ -1738,17 +1855,8 @@ $passOnLast
       expect((await owners.readAsLines()).toSet(), {owner.pid.toString()});
       await stopGate.writeAsString('hold stop acknowledgement');
       final cancelled = expectLater(
-        backend.control.pingNode(
-          id,
-          protocol: 'icmp',
-          method: 'GET',
-          mode: 'default',
-          timeout: 5,
-          url: 'https://example.com/',
-        ),
-        throwsA(
-          isA<PlatformException>().having((e) => e.code, 'code', 'cancelled'),
-        ),
+        pingServer(id, 'icmp', url: 'https://example.com/'),
+        throwsCode('cancelled'),
       );
       Future<String>? stopping;
       try {
@@ -1758,17 +1866,8 @@ $passOnLast
         }
         expect((await events.readAsLines()).length, 4);
         await expectLater(
-          backend.control.pingNode(
-            id,
-            protocol: 'tcp',
-            method: 'GET',
-            mode: 'default',
-            timeout: 5,
-            url: 'https://example.com/',
-          ),
-          throwsA(
-            isA<PlatformException>().having((e) => e.code, 'code', 'busy'),
-          ),
+          pingServer(id, 'tcp', url: 'https://example.com/'),
+          throwsCode('busy'),
         );
         stopping = backend.control.disconnect();
       } finally {
@@ -1783,21 +1882,8 @@ $passOnLast
       expect(await backend.control.state(), 'connected');
       await failStart.writeAsString('refuse restoration');
       await expectLater(
-        backend.control.pingNode(
-          id,
-          protocol: 'icmp',
-          method: 'GET',
-          mode: 'default',
-          timeout: 5,
-          url: 'https://example.com/',
-        ),
-        throwsA(
-          isA<PlatformException>().having(
-            (e) => e.code,
-            'code',
-            'icmp_restore_failed',
-          ),
-        ),
+        pingServer(id, 'icmp', url: 'https://example.com/'),
+        throwsCode('icmp_restore_failed'),
       );
       expect(await backend.control.state(), 'failed');
       await expectClosed(settings.socksPort);
@@ -1837,45 +1923,14 @@ $passOnLast
         settings.copyWith(xrayTunEnabled: true),
       );
       final lookups = File.fromUri(temporary.uri.resolve('vpn-lookups'));
-      await useStub('''
-import json, socket, subprocess, sys
-listeners = []
-for line in sys.stdin:
-    request = json.loads(line)
-    method = request['method']
-    if method == 'runVPN':
-        config = json.loads(request['payload']['configJSON'])
-$bindInbounds
-        print(json.dumps({'success': True, 'data': {}}), flush=True)
-    elif method == 'stopVPN':
-        for listener in listeners: listener.close()
-        listeners.clear()
-        print(json.dumps({'success': True, 'data': {}}), flush=True)
+      await useStub(vpnStub(cases: '''
     elif method == 'lookupHost':
         with open(${jsonEncode(lookups.path)}, 'a') as log: print(request['payload']['host'], file=log)
         print(json.dumps({'success': True, 'data': {'addresses': ['127.0.0.1']}}), flush=True)
-        break
-    else:
-$passOnLast
-''');
+        break'''));
       await backend.control.connect();
-      final imported = await backend.control.importClientProfiles(
-        content: profile
-            .replaceFirst('127.0.0.1', 'server.invalid')
-            .replaceFirst('#Fixture', '#Named'),
-      );
-      final named = imported.snapshot.subscriptions
-          .expand((source) => source.nodes)
-          .singleWhere((node) => node.name == 'Named')
-          .id;
-      final result = await backend.control.pingNode(
-        named,
-        protocol: 'tcp',
-        method: 'GET',
-        mode: 'default',
-        timeout: 5,
-        url: '',
-      );
+      final named = await importNamed('server.invalid', 'Named');
+      final result = await pingServer(named, 'tcp');
       expect(result.status, 'success');
       expect(await lookups.readAsLines(), ['server.invalid']);
       expect(await backend.control.state(), 'connected');
@@ -1894,26 +1949,13 @@ $passOnLast
         settings.copyWith(xrayTunEnabled: true),
       );
       final events = File.fromUri(temporary.uri.resolve('vpn-switch-events'));
-      await useStub('''
-import json, socket, subprocess, sys
-listeners = []
-for line in sys.stdin:
-    request = json.loads(line)
-    method = request['method']
-    with open(${jsonEncode(events.path)}, 'a') as events: print(method, file=events)
-    if method == 'runVPN':
-        config = json.loads(request['payload']['configJSON'])
-$bindInbounds
-        print(json.dumps({'success': True, 'data': {}}), flush=True)
-    elif method == 'stopVPN':
-        for listener in listeners: listener.close()
-        listeners.clear()
-        print(json.dumps({'success': True, 'data': {}}), flush=True)
+      await useStub(vpnStub(
+        onRequest: '''
+    with open(${jsonEncode(events.path)}, 'a') as events: print(method, file=events)''',
+        cases: '''
     elif method == 'switchVPN':
-        print(json.dumps({'success': False, 'error': 'vpn_reload_restart'}), flush=True)
-    else:
-$passOnLast
-''');
+        print(json.dumps({'success': False, 'error': 'vpn_reload_restart'}), flush=True)''',
+      ));
       await backend.control.connect();
       final port = Uri.parse(profile).port;
       final imported = await backend.control.importClientProfiles(
@@ -1988,20 +2030,13 @@ $bindInbounds
     else:
 $passOnLast
 ''');
-    Future<String> named(String host, String name) async =>
-        (await backend.control.importClientProfiles(
-              content: profile
-                  .replaceFirst('127.0.0.1', host)
-                  .replaceFirst('#Fixture', '#$name'),
-            )).snapshot.subscriptions
-            .expand((source) => source.nodes)
-            .singleWhere((node) => node.name == name)
-            .id;
     final fixture = (await backend.control.subscriptions()).selectedNodeId!;
     await backend.control.connect();
     // Nothing resolves under the kept kill switch, so the next server's name
     // is looked up through the running tunnel before it stops.
-    await backend.control.selectNode(await named('server.invalid', 'Named'));
+    await backend.control.selectNode(
+      await importNamed('server.invalid', 'Named'),
+    );
     expect(await backend.control.state(), 'connected');
     expect(await events.readAsLines(), [
       'runVPN',
@@ -2058,7 +2093,7 @@ $passOnLast
     // A label over 63 characters is no DNS name, so this lookup fails by
     // itself, also on a network whose resolver answers every name.
     final unresolvable = '${'u' * 64}.invalid';
-    final unknown = await named(unresolvable, 'Unknown');
+    final unknown = await importNamed(unresolvable, 'Unknown');
     await expectLater(
       backend.control.selectNode(unknown),
       throwsA(isA<PlatformException>()),
@@ -2134,15 +2169,7 @@ $passOnLast
 ''');
       // A server by name: the reload must keep the address the tunnel started
       // with, and not look the name up again.
-      final named =
-          (await backend.control.importClientProfiles(
-                content: profile
-                    .replaceFirst('127.0.0.1', 'server.invalid')
-                    .replaceFirst('#Fixture', '#Named'),
-              )).snapshot.subscriptions
-              .expand((source) => source.nodes)
-              .singleWhere((node) => node.name == 'Named')
-              .id;
+      final named = await importNamed('server.invalid', 'Named');
       await backend.control.connect();
       await backend.control.selectNode(named);
       expect(await events.readAsLines(), [
@@ -2260,17 +2287,14 @@ $passOnLast
           .replaceFirst('#Fixture', '#Pinned');
       var listed = true;
       final remaining = replaced ? 'Replacement' : 'Fixture';
-      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      addTearDown(() => feed.close(force: true));
-      feed.listen((request) async {
-        final replacement = profile
-            .replaceFirst(userID, '00000000-0000-4000-8000-000000000003')
-            .replaceFirst('#Fixture', '#Replacement');
-        request.response.write(
-          listed ? '$profile\n$pinnedProfile' : replaced ? replacement : profile,
-        );
-        await request.response.close();
-      });
+      final replacement = profile
+          .replaceFirst(userID, '00000000-0000-4000-8000-000000000003')
+          .replaceFirst('#Fixture', '#Replacement');
+      final feed = await serveFeed(
+        () => listed
+            ? '$profile\n$pinnedProfile'
+            : replaced ? replacement : profile,
+      );
       final added = await backend.control.addSubscription(
         'http://127.0.0.1:${feed.port}/feed',
       );
@@ -2290,29 +2314,17 @@ $passOnLast
       );
       await backend.control.updateTunnelSettings(settings);
       final events = File.fromUri(temporary.uri.resolve('vpn-pinned-events-$replaced'));
-      await useStub('''
-import json, socket, subprocess, sys
-listeners = []
-for line in sys.stdin:
-    request = json.loads(line)
-    method = request['method']
+      await useStub(vpnStub(
+        onRequest: '''
     if method in ('runVPN', 'reloadVPN', 'stopVPN'):
-        with open(${jsonEncode(events.path)}, 'a') as events: print(method, file=events)
-    if method == 'runVPN':
-        config = json.loads(request['payload']['configJSON'])
-$bindInbounds
-        print(json.dumps({'success': True, 'data': {}}), flush=True)
+        with open(${jsonEncode(events.path)}, 'a') as events: print(method, file=events)''',
+        cases: '''
     elif method == 'ping':
         print(json.dumps({'success': True, 'data': {'delay': 1}}), flush=True)
         break
-    elif method in ('reloadVPN', 'stopVPN'):
-        if method == 'stopVPN':
-            for listener in listeners: listener.close()
-            listeners.clear()
-        print(json.dumps({'success': True, 'data': {}}), flush=True)
-    else:
-$passOnLast
-''');
+    elif method == 'reloadVPN':
+        print(json.dumps({'success': True, 'data': {}}), flush=True)''',
+      ));
       final notices = <String>[];
       final noticed = Completer<String>();
       backend.control.setImportListener((notice) {
@@ -2356,21 +2368,11 @@ $passOnLast
         expect(await events.readAsLines(), ['runVPN']);
         // A direct ICMP test, whose server no longer compiles, leaves it so.
         await expectLater(
-          backend.control.pingNode(
+          pingServer(
             (await backend.control.subscriptions()).selectedNodeId!,
-            protocol: 'icmp',
-            method: 'GET',
-            mode: 'default',
-            timeout: 5,
-            url: '',
+            'icmp',
           ),
-          throwsA(
-            isA<PlatformException>().having(
-              (error) => error.code,
-              'code',
-              'ping_failed',
-            ),
-          ),
+          throwsCode('ping_failed'),
         );
         expect(await backend.control.state(), 'connected');
         expect(await events.readAsLines(), ['runVPN']);
@@ -2381,13 +2383,7 @@ $passOnLast
           backend.control.updateTunnelSettings(
             settings.copyWith(excludedRoutes: ['203.0.113.0/24']),
           ),
-          throwsA(
-            isA<PlatformException>().having(
-              (error) => error.code,
-              'code',
-              'per_app_target_missing',
-            ),
-          ),
+          throwsCode('per_app_target_missing'),
         );
         expect(await backend.control.state(), 'connected');
         expect(await events.readAsLines(), ['runVPN']);
@@ -2410,14 +2406,7 @@ $passOnLast
           expect((await backend.control.runtimeMetrics())['liveness'], isNull);
           for (final method in ['proxy', 'activeProxy']) {
             await expectLater(
-              backend.control.pingNode(
-                replacement.id,
-                protocol: method,
-                method: 'GET',
-                mode: 'default',
-                timeout: 5,
-                url: 'http://127.0.0.1:1/',
-              ),
+              pingServer(replacement.id, method, url: 'http://127.0.0.1:1/'),
               throwsA(isA<PlatformException>()
                   .having((error) => error.code, 'code', 'stale_probe')),
             );
@@ -2459,12 +2448,7 @@ $passOnLast
           .replaceFirst(userID, '00000000-0000-4000-8000-000000000002')
           .replaceFirst('#Fixture', '#Pinned');
       var listed = true;
-      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      addTearDown(() => feed.close(force: true));
-      feed.listen((request) async {
-        request.response.write(listed ? '$profile\n$pinnedProfile' : profile);
-        await request.response.close();
-      });
+      final feed = await serveFeed(() => listed ? '$profile\n$pinnedProfile' : profile);
       final added = await backend.control.addSubscription(
         'http://127.0.0.1:${feed.port}/feed',
       );
@@ -2545,15 +2529,7 @@ $passOnLast
       // A label over 63 characters is no DNS name, so its lookup fails also on
       // a network whose resolver answers every name.
       final unresolvable = '${'u' * 64}.invalid';
-      final named =
-          (await backend.control.importClientProfiles(
-                content: profile
-                    .replaceFirst('127.0.0.1', unresolvable)
-                    .replaceFirst('#Fixture', '#Named'),
-              )).snapshot.subscriptions
-              .expand((source) => source.nodes)
-              .singleWhere((node) => node.name == 'Named')
-              .id;
+      final named = await importNamed(unresolvable, 'Named');
       await backend.control.updateTunnelSettings(
         (await backend.control.tunnelSettings()).copyWith(
           xrayTunEnabled: true,
@@ -2563,25 +2539,9 @@ $passOnLast
         ),
       );
       final started = File.fromUri(temporary.uri.resolve('vpn-unresolved'));
-      await useStub('''
-import json, socket, subprocess, sys
-listeners = []
-for line in sys.stdin:
-    request = json.loads(line)
-    method = request['method']
-    if method == 'runVPN':
-        config = json.loads(request['payload']['configJSON'])
+      await useStub(vpnStub(onRun: '''
         with open(${jsonEncode(started.path)}, 'w') as started:
-            json.dump([[outbound.get('tag'), outbound['protocol']] for outbound in config['outbounds']], started)
-$bindInbounds
-        print(json.dumps({'success': True, 'data': {}}), flush=True)
-    elif method == 'stopVPN':
-        for listener in listeners: listener.close()
-        listeners.clear()
-        print(json.dumps({'success': True, 'data': {}}), flush=True)
-    else:
-$passOnLast
-''');
+            json.dump([[outbound.get('tag'), outbound['protocol']] for outbound in config['outbounds']], started)'''));
       final notices = <String>[];
       backend.control.setImportListener((notice) {
         if (notice != null) notices.add(notice);
@@ -2730,30 +2690,14 @@ $passOnLast
       await backend.control.updateTunnelSettings(both2);
       notices.clear();
       final events = File.fromUri(temporary.uri.resolve('vpn-chained-refresh-events'));
-      await useStub('''
-import json, socket, subprocess, sys
-listeners = []
-for line in sys.stdin:
-    request = json.loads(line)
-    method = request['method']
+      await useStub(vpnStub(
+        onRequest: '''
     if method in ('runVPN', 'reloadVPN', 'stopVPN'):
-        with open(${jsonEncode(events.path)}, 'a') as events: print(method, file=events)
-    if method == 'runVPN':
-        for inbound in json.loads(request['payload']['configJSON'])['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listeners.append(socket.create_server(('127.0.0.1', inbound['port']), backlog=32))
-        print(json.dumps({'success': True, 'data': {}}), flush=True)
-    elif method in ('reloadVPN', 'stopVPN'):
-        if method == 'stopVPN':
-            for s in listeners: s.close()
-            listeners.clear()
-        print(json.dumps({'success': True, 'data': {}}), flush=True)
-    else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line); child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close(); child.wait(timeout=10); break
-''');
+        with open(${jsonEncode(events.path)}, 'a') as events: print(method, file=events)''',
+        cases: '''
+    elif method == 'reloadVPN':
+        print(json.dumps({'success': True, 'data': {}}), flush=True)''',
+      ));
       await backend.control.connect();
       expect(await events.readAsLines(), ['runVPN']);
       chained = true;
@@ -2818,12 +2762,7 @@ for line in sys.stdin:
     }
     expect(ids(await backend.control.subscriptions()), before);
     expect((await backend.control.routingProfiles()).profiles, hasLength(routes));
-    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    addTearDown(() => feed.close(force: true));
-    feed.listen((request) async {
-      request.response.write('socks://127.0.0.1:1085#Typed');
-      await request.response.close();
-    });
+    final feed = await serveFeed(() => 'socks://127.0.0.1:1085#Typed');
     // Typed with spaces around it, and again: one subscription.
     final added = await backend.control.addSubscription('  http://127.0.0.1:${feed.port}/feed  ');
     final id = added.snapshot.subscriptions.singleWhere((group) => !before.contains(group.id)).id;
@@ -2836,12 +2775,7 @@ for line in sys.stdin:
 
   test('headless deleteNode, deleteNodes and deleteSubscription rewrite per-app targets to routing', () async {
     await prepare();
-    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    addTearDown(() => feed.close(force: true));
-    feed.listen((request) async {
-      request.response.write('socks://127.0.0.1:1085#Other');
-      await request.response.close();
-    });
+    final feed = await serveFeed(() => 'socks://127.0.0.1:1085#Other');
     final added = await backend.control.addSubscription('http://127.0.0.1:${feed.port}/feed');
     final subBId = added.snapshot.subscriptions.firstWhere((g) => !g.isLocal).id;
     final subB = (await backend.control.refreshSubscription(
@@ -2914,31 +2848,15 @@ for line in sys.stdin:
         ),
       );
       final events = File.fromUri(temporary.uri.resolve('vpn-stale-events'));
-      await useStub('''
-import json, socket, subprocess, sys
-listeners = []
-def note(entry):
-    with open(${jsonEncode(events.path)}, 'a') as events: print(entry, file=events)
-for line in sys.stdin:
-    request = json.loads(line)
-    method = request['method']
-    if method == 'runVPN':
-        note(method)
-        config = json.loads(request['payload']['configJSON'])
-$bindInbounds
-        print(json.dumps({'success': True, 'data': {}}), flush=True)
-    elif method == 'stopVPN':
-        note(method)
-        for listener in listeners: listener.close()
-        listeners.clear()
-        print(json.dumps({'success': True, 'data': {}}), flush=True)
+      await useStub(vpnStub(
+        onRequest: '''
+    if method in ('runVPN', 'stopVPN', 'clearVPNGuard'):
+        with open(${jsonEncode(events.path)}, 'a') as events: print(method, file=events)''',
+        cases: '''
     elif method == 'clearVPNGuard':
-        note(method)
         print(json.dumps({'success': True, 'data': {}}), flush=True)
-        break
-    else:
-$passOnLast
-''');
+        break''',
+      ));
       staleGuard = true;
       await backend.control.connect();
       await backend.control.disconnect();
@@ -2947,14 +2865,7 @@ $passOnLast
       // has it cleared first, as every connect did.
       await events.delete();
       await backend.control.selectNode(
-        (await backend.control.importClientProfiles(
-              content: profile
-                  .replaceFirst('127.0.0.1', 'localhost')
-                  .replaceFirst('#Fixture', '#Named'),
-            )).snapshot.subscriptions
-            .expand((source) => source.nodes)
-            .singleWhere((node) => node.name == 'Named')
-            .id,
+        await importNamed('localhost', 'Named'),
       );
       await backend.control.connect();
       await backend.control.disconnect();
@@ -2981,37 +2892,14 @@ $passOnLast
         final events = File.fromUri(temporary.uri.resolve('vpn-sleep-events'));
         final gate = File.fromUri(temporary.uri.resolve('vpn-sleep-gate'));
         if (await events.exists()) await events.delete();
-        await useStub('''
-import json, os, socket, subprocess, sys, time
-listeners = []
-for line in sys.stdin:
-    request = json.loads(line)
-    method = request['method']
+        await useStub(vpnStub(onRequest: '''
     if method in ('runVPN', 'stopVPN'):
         with open(${jsonEncode(events.path)}, 'a') as events: print(method, file=events)
-        while method == ${jsonEncode(gated)} and os.path.exists(${jsonEncode(gate.path)}): time.sleep(0.01)
-    if method == 'runVPN':
-        config = json.loads(request['payload']['configJSON'])
-$bindInbounds
-        print(json.dumps({'success': True, 'data': {}}), flush=True)
-    elif method == 'stopVPN':
-        for listener in listeners: listener.close()
-        listeners.clear()
-        print(json.dumps({'success': True, 'data': {}}), flush=True)
-    else:
-$passOnLast
-''');
+        while method == ${jsonEncode(gated)} and os.path.exists(${jsonEncode(gate.path)}): time.sleep(0.01)'''));
         await backend.control.connect();
         final id = (await backend.control.subscriptions()).selectedNodeId!;
         await gate.writeAsString('hold $gated');
-        final ping = backend.control.pingNode(
-          id,
-          protocol: 'icmp',
-          method: 'GET',
-          mode: 'default',
-          timeout: 5,
-          url: '',
-        );
+        final ping = pingServer(id, 'icmp');
         final reached = gated == 'stopVPN' ? 2 : 3;
         for (var i = 0; i < 500; i++) {
           if ((await events.readAsLines()).length == reached) break;
@@ -3022,9 +2910,7 @@ $passOnLast
         // listens first, or the error would be uncaught.
         final cancelled = expectLater(
           ping,
-          throwsA(
-            isA<PlatformException>().having((e) => e.code, 'code', 'cancelled'),
-          ),
+          throwsCode('cancelled'),
         );
         await backend.handleSleep(true);
         await gate.delete();
@@ -3043,13 +2929,7 @@ $passOnLast
         content:
             'vless://00000000-0000-4000-8000-000000000001@8.8.8.8:443?encryption=none&type=tcp&security=none#Plain',
       ),
-      throwsA(
-        isA<PlatformException>().having(
-          (e) => e.code,
-          'code',
-          'unencrypted_server',
-        ),
-      ),
+      throwsCode('unencrypted_server'),
     );
   });
 
@@ -3127,9 +3007,7 @@ $passOnLast
       pickedPath = null;
       await expectLater(
         backend.control.importClientProfiles(source: 'file'),
-        throwsA(
-          isA<PlatformException>().having((e) => e.code, 'code', 'cancelled'),
-        ),
+        throwsCode('cancelled'),
       );
       expect(
         (await backend.control.subscriptions())
@@ -3237,13 +3115,7 @@ $passOnLast
       );
       await backend.control.renameSubscription(id, 'My VPN');
       await backend.dispose();
-      backend = DesktopProxy(
-        corePath: corePath,
-        startProcess: startCore,
-        domainPath: domainPath,
-        catalogIO: storage,
-        platformIO: (method, payload) async => {},
-      );
+      backend = createBackend();
       providerTitle = 'Updated provider';
       final refreshed = await backend.control.refreshSubscription(id);
       expect(refreshed.snapshot.subscriptions.single.name, 'My VPN');
@@ -3311,12 +3183,7 @@ $passOnLast
   test(
     'server IP choices survive refresh and relaunch without changing other servers',
     () async {
-      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      addTearDown(() => feed.close(force: true));
-      feed.listen((request) async {
-        request.response.write(profile);
-        await request.response.close();
-      });
+      final feed = await serveFeed(() => profile);
       final added = await backend.control.addSubscription(
         'http://127.0.0.1:${feed.port}/fixture',
       );
@@ -3345,13 +3212,7 @@ $passOnLast
       rejectNextCommit = true;
       await expectLater(
         backend.control.setNodeIPPreference(b, 'ipv4'),
-        throwsA(
-          isA<PlatformException>().having(
-            (error) => error.code,
-            'code',
-            'storage_unavailable',
-          ),
-        ),
+        throwsCode('storage_unavailable'),
       );
       expect(
         (await backend.control.subscriptions())
@@ -3383,13 +3244,7 @@ $passOnLast
         settings.toMap(),
       );
       await backend.dispose();
-      backend = DesktopProxy(
-        corePath: corePath,
-        startProcess: startCore,
-        domainPath: domainPath,
-        catalogIO: storage,
-        platformIO: (_, _) async => {},
-      );
+      backend = createBackend();
       final restored = await backend.control.subscriptions();
       expect(restored.selectedNodeId, b);
       expect(restored.subscriptions.map((s) => s.nodes.single.ipPreference), [
@@ -3494,13 +3349,7 @@ rules:
         try {
           await expectLater(
             other.control.subscriptions(),
-            throwsA(
-              isA<PlatformException>().having(
-                (e) => e.code,
-                'code',
-                'storage_busy',
-              ),
-            ),
+            throwsCode('storage_busy'),
           );
         } finally {
           await other.dispose();
@@ -3561,13 +3410,7 @@ rules:
         // stops at invalid_profile; a lease that refused the check would end.
         await expectLater(
           first.control.connect(),
-          throwsA(
-            isA<PlatformException>().having(
-              (e) => e.code,
-              'code',
-              'invalid_profile',
-            ),
-          ),
+          throwsCode('invalid_profile'),
         );
         await first.control.disconnect();
         expect(launches, before);
@@ -3608,13 +3451,7 @@ rules:
           second.control.updateTunnelSettings(
             settings.copyWith(memoryLimitMB: 256),
           ),
-          throwsA(
-            isA<PlatformException>().having(
-              (e) => e.code,
-              'code',
-              'storage_conflict',
-            ),
-          ),
+          throwsCode('storage_conflict'),
         );
         // A rejected save is a reply: the lease, and the storage, stay usable.
         expect((await second.control.tunnelSettings()).memoryLimitMB, 128);
@@ -3785,17 +3622,7 @@ rules:
         settings.socksPort,
         target.port,
       ).timeout(const Duration(seconds: 10));
-      final client = HttpClient()
-        ..findProxy = (_) => 'PROXY 127.0.0.1:${settings.httpPort}';
-      try {
-        final response = await (await client.getUrl(
-          Uri.parse('http://127.0.0.1:${target.port}/fixture'),
-        )).close();
-        expect(response.statusCode, 200);
-        expect(await utf8.decoder.bind(response).join(), body);
-      } finally {
-        client.close(force: true);
-      }
+      await checkHTTP(settings.httpPort, target.port);
       expect(targetRequests, before + 2);
       expect(await backend.control.disconnect(), 'disconnected');
       await expectClosed(settings.socksPort);
@@ -3835,17 +3662,7 @@ rules:
       expect(os.current, {'user': 'pac'}, reason: 'only a connection sets it');
       expect(await backend.control.connect(), 'connected');
       expect(os.current, {'port': settings.httpPort});
-      final client = HttpClient()
-        ..findProxy = (_) => 'PROXY 127.0.0.1:${settings.httpPort}';
-      try {
-        final response = await (await client.getUrl(
-          Uri.parse('http://127.0.0.1:${target.port}/fixture'),
-        )).close();
-        expect(response.statusCode, 200);
-        expect(await utf8.decoder.bind(response).join(), body);
-      } finally {
-        client.close(force: true);
-      }
+      await checkHTTP(settings.httpPort, target.port);
       expect(await backend.control.disconnect(), 'disconnected');
       expect(os.current, {'user': 'pac'});
       expect(await backup.exists(), isFalse);
@@ -3936,13 +3753,7 @@ rules:
       try {
         await expectLater(
           backend.control.connect(),
-          throwsA(
-            isA<PlatformException>().having(
-              (e) => e.code,
-              'code',
-              'listener_unavailable',
-            ),
-          ),
+          throwsCode('listener_unavailable'),
         );
         expect(await backend.control.state(), 'failed');
         expect(os.current, {'user': 'pac'});
@@ -4064,13 +3875,7 @@ rules:
       try {
         await expectLater(
           backend.control.connect(),
-          throwsA(
-            isA<PlatformException>().having(
-              (e) => e.code,
-              'code',
-              'listener_unavailable',
-            ),
-          ),
+          throwsCode('listener_unavailable'),
         );
         expect(launches, before, reason: 'the port is checked before launch');
         expect(await backend.control.state(), 'failed');
@@ -4115,6 +3920,25 @@ rules:
     return release;
   }
 
+  // The log's lines about [port], as level and text, and the one a failed start
+  // leaves about a port that another program holds.
+  Future<List<Object?>> portLines(int port) async => [
+    for (final line in (await backend.control.readLogs())['entries']! as List)
+      if ((catalogMap(line)['text']! as String).contains('$port'))
+        [catalogMap(line)['level'], catalogMap(line)['text']],
+  ];
+  List<Object?> heldPortLine(int port) {
+    final code = Platform.isWindows
+        ? 10048
+        : Platform.isLinux
+        ? 98
+        : 48;
+    return [
+      'error',
+      'Local proxy port $port cannot be used: taken (OS error $code).',
+    ];
+  }
+
   // F-26: Windows had reserved the default ports for Hyper-V, WSL or Docker.
   // Connect failed with a code alone and the log stayed empty.
   for (final http in [false, true]) {
@@ -4139,25 +3963,7 @@ rules:
         expect(launches, before, reason: 'the port is checked before launch');
         expect(await backend.control.state(), 'failed');
         // One line per failed start, with the OS error.
-        final code = Platform.isWindows
-            ? 10048
-            : Platform.isLinux
-            ? 98
-            : 48;
-        expect(
-          [
-            for (final line
-                in (await backend.control.readLogs())['entries']! as List)
-              if ((catalogMap(line)['text']! as String).contains('$port'))
-                [catalogMap(line)['level'], catalogMap(line)['text']],
-          ],
-          [
-            [
-              'error',
-              'Local proxy port $port cannot be used: taken (OS error $code).',
-            ],
-          ],
-        );
+        expect(await portLines(port), [heldPortLine(port)]);
         await release();
         expect(await backend.control.connect(), 'connected');
         await checkSocks(settings.socksPort, target.port);
@@ -4205,13 +4011,7 @@ rules:
       final release = await holdPort(settings.httpPort);
       await expectLater(
         backend.control.connect(),
-        throwsA(
-          isA<PlatformException>().having(
-            (e) => e.code,
-            'code',
-            'listener_unavailable',
-          ),
-        ),
+        throwsCode('listener_unavailable'),
       );
       expect(await backend.control.state(), 'failed');
       expect(os.current, {'user': 'pac'});
@@ -4233,13 +4033,7 @@ rules:
       await release();
       await expectLater(
         backend.control.connect(),
-        throwsA(
-          isA<PlatformException>().having(
-            (e) => e.code,
-            'code',
-            'connection_failed',
-          ),
-        ),
+        throwsCode('connection_failed'),
       );
       expect(await backend.control.state(), 'failed');
       expect(os.current, {'port': settings.httpPort});
@@ -4266,49 +4060,28 @@ rules:
       );
       await backend.control.updateTunnelSettings(settings);
       final port = settings.socksPort;
-      final code = Platform.isWindows
-          ? 10048
-          : Platform.isLinux
-          ? 98
-          : 48;
-      final line = [
-        'error',
-        'Local proxy port $port cannot be used: taken (OS error $code).',
-      ];
-      Future<List<Object?>> lines() async => [
-        for (final entry
-            in (await backend.control.readLogs())['entries']! as List)
-          if ((catalogMap(entry)['text']! as String).contains('$port'))
-            [catalogMap(entry)['level'], catalogMap(entry)['text']],
-      ];
       Future<void> failsOnPort() => expectLater(
         backend.control.connect(),
-        throwsA(
-          isA<PlatformException>().having(
-            (e) => e.code,
-            'code',
-            'listener_unavailable',
-          ),
-        ),
+        throwsCode('listener_unavailable'),
       );
 
       final release = await holdPort(port);
       await failsOnPort();
-      expect(await lines(), isEmpty, reason: 'None keeps no line');
+      expect(await portLines(port), isEmpty, reason: 'None keeps no line');
 
       await backend.control.updateTunnelSettings(
         settings.copyWith(logLevel: 'error'),
       );
       await failsOnPort();
-      expect(await lines(), [line]);
+      expect(await portLines(port), [heldPortLine(port)]);
       // A retry that fails the same way adds none.
       await failsOnPort();
-      expect(await lines(), [line]);
+      expect(await portLines(port), [heldPortLine(port)]);
 
       // Disconnect ends the streak: the next failure is logged again.
       expect(await backend.control.disconnect(), 'disconnected');
       await failsOnPort();
-      expect(await lines(), [line, line]);
+      expect(await portLines(port), List.filled(2, heldPortLine(port)));
 
       await release();
       expect(await backend.control.connect(), 'connected');
@@ -4387,40 +4160,16 @@ rules:
       });
       expect(await backend.control.state(), 'failed');
       expect((await backend.control.subscriptions()).selectedNodeId, primary);
-      final code = Platform.isWindows
-          ? 10048
-          : Platform.isLinux
-          ? 98
-          : 48;
       expect(
-        [
-          for (final line
-              in (await backend.control.readLogs())['entries']! as List)
-            if ((catalogMap(line)['text']! as String).contains(
-              '${settings.socksPort}',
-            ))
-              [catalogMap(line)['level'], catalogMap(line)['text']],
-        ],
-        [
-          [
-            'error',
-            'Local proxy port ${settings.socksPort} cannot be used: taken '
-                '(OS error $code).',
-          ],
-        ],
+        await portLines(settings.socksPort),
+        [heldPortLine(settings.socksPort)],
         reason: 'one line for the streak, not one per attempt',
       );
 
       // The program holding it exits, and the next attempt connects.
       await release();
       await statusOnce((status) => !status.containsKey('listener'));
-      for (
-        var i = 0;
-        i < 150 && await backend.control.state() != 'connected';
-        i++
-      )
-        await Future<void>.delayed(const Duration(milliseconds: 100));
-      expect(await backend.control.state(), 'connected');
+      await until('connected');
       await checkSocks(settings.socksPort, target.port);
       expect((await backend.control.subscriptions()).selectedNodeId, primary);
     },
@@ -4557,11 +4306,7 @@ for line in sys.stdin:
     expect(await backend.control.connect(), 'connected');
     final owner = lastProcess!;
     await lose.writeAsString('end the tunnel');
-    for (var i = 0; i < 200; i++) {
-      if (await backend.control.state() == 'failed') break;
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-    }
-    expect(await backend.control.state(), 'failed');
+    await until('failed');
     expect(messages, ['connection_stopped_repair']);
     await expectClosed(settings.socksPort);
     expect(await backend.control.connect(), 'connected');
@@ -4649,14 +4394,6 @@ if tunnel: note('closed')
     return (events: events, lose: lose, decline: decline, messages: messages);
   }
 
-  Future<void> untilFailed() async {
-    for (var i = 0; i < 200; i++) {
-      if (await backend.control.state() == 'failed') break;
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-    }
-    expect(await backend.control.state(), 'failed');
-  }
-
   // Regression: with Block traffic without VPN, Disconnect after a tunnel that
   // ended by itself showed Disconnected while the helper kept the block, so the
   // device stayed offline until Connect, Repair VPN setup or a restart.
@@ -4664,7 +4401,7 @@ if tunnel: note('closed')
     final (:events, :lose, decline: _, :messages) = await useBlockingHelper();
     expect(await backend.control.connect(), 'connected');
     await lose.writeAsString('end the tunnel');
-    await untilFailed();
+    await until('failed');
     expect(messages, ['connection_stopped_blocked']);
     expect(await backend.control.disconnect(), 'disconnected');
     // Nothing is left to lift, so another Disconnect sends nothing.
@@ -4685,7 +4422,7 @@ if tunnel: note('closed')
       expect(await backend.control.connect(), 'connected');
       lastProcess!.kill();
       await lastProcess!.exitCode;
-      await untilFailed();
+      await until('failed');
       staleGuard = true;
     }
 
@@ -4718,7 +4455,7 @@ if tunnel: note('closed')
       final helper = lastProcess!;
       if (lost) {
         await lose.writeAsString('end the tunnel');
-        await untilFailed();
+        await until('failed');
       }
       await backend.dispose(keepBlock: keepBlock);
       expect(await helper.exitCode.timeout(const Duration(seconds: 10)), 0);
@@ -4744,14 +4481,7 @@ if tunnel: note('closed')
       final helperStub = stub;
       stub = null;
       await backend.control.selectNode(
-        (await backend.control.importClientProfiles(
-              content: profile
-                  .replaceFirst('127.0.0.1', 'localhost')
-                  .replaceFirst('#Fixture', '#Named'),
-            )).snapshot.subscriptions
-            .expand((source) => source.nodes)
-            .singleWhere((node) => node.name == 'Named')
-            .id,
+        await importNamed('localhost', 'Named'),
       );
       stub = helperStub;
       Future<void> quit({required bool keepBlock}) async {
@@ -4766,11 +4496,7 @@ if tunnel: note('closed')
       expect(await backend.control.connect(), 'connected');
       await quit(keepBlock: true);
       // The saved connection comes back by itself, under the block.
-      for (var i = 0; i < 500; i++) {
-        if (await backend.control.state() == 'connected') break;
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-      }
-      expect(await backend.control.state(), 'connected');
+      await until('connected');
       expect(await events.readAsLines(), ['runVPN']);
       // Its tunnel's own block replaced the one that was left.
       staleGuard = false;
@@ -4794,13 +4520,7 @@ if tunnel: note('closed')
       launchEntered = Completer<void>();
       final cancelled = expectLater(
         backend.control.connect(),
-        throwsA(
-          isA<PlatformException>().having(
-            (error) => error.code,
-            'code',
-            'cancelled',
-          ),
-        ),
+        throwsCode('cancelled'),
       );
       await launchEntered!.future.timeout(const Duration(seconds: 5));
       await backend.handleSleep(true);
@@ -4839,13 +4559,7 @@ if tunnel: note('closed')
       final connecting = backend.control.connect();
       final cancelled = expectLater(
         connecting,
-        throwsA(
-          isA<PlatformException>().having(
-            (error) => error.code,
-            'code',
-            'cancelled',
-          ),
-        ),
+        throwsCode('cancelled'),
       );
       await Future<void>.delayed(const Duration(milliseconds: 50));
       final stopping = backend.control.disconnect();
@@ -4917,9 +4631,7 @@ if tunnel: note('closed')
         (await backend.control.subscriptions()).subscriptions.single.id,
         'Cancelled rename',
       ),
-      throwsA(
-        isA<PlatformException>().having((e) => e.code, 'code', 'cancelled'),
-      ),
+      throwsCode('cancelled'),
     );
     await commitEntered!.future;
     final connecting = backend.handleLinks(['elarni://connect']);
@@ -5001,13 +4713,7 @@ if tunnel: note('closed')
       await backend.dispose();
       staleGuard = true;
       final requests = await declineGuardClear();
-      backend = DesktopProxy(
-        corePath: corePath,
-        domainPath: domainPath,
-        catalogIO: storage,
-        platformIO: (_, _) async => {},
-        startProcess: (_) => Process.start(python, [stub!]),
-      );
+      backend = createBackend();
       // A declined repair leaves the app usable; the next Connect asks again.
       expect(await backend.control.state(), 'disconnected');
       expect(await requests.readAsLines(), contains('clearVPNGuard'));
@@ -5069,13 +4775,7 @@ if tunnel: note('closed')
       try {
         await expectLater(
           missing.control.importClientProfiles(content: profile),
-          throwsA(
-            isA<PlatformException>().having(
-              (error) => error.code,
-              'code',
-              'native_unavailable',
-            ),
-          ),
+          throwsCode('native_unavailable'),
         );
         expect((await missing.control.subscriptions()).subscriptions, isEmpty);
       } finally {
@@ -5091,13 +4791,7 @@ if tunnel: note('closed')
       try {
         await expectLater(
           missingDomain.control.importClientProfiles(content: profile),
-          throwsA(
-            isA<PlatformException>().having(
-              (error) => error.code,
-              'code',
-              'native_unavailable',
-            ),
-          ),
+          throwsCode('native_unavailable'),
         );
         expect(
           (await missingDomain.control.subscriptions()).subscriptions,
@@ -5117,13 +4811,7 @@ if tunnel: note('closed')
       final settings = await backend.control.tunnelSettings();
       await backend.dispose();
       storedCatalog!['pending'] = DesktopCatalog.empty();
-      backend = DesktopProxy(
-        corePath: corePath,
-        startProcess: startCore,
-        domainPath: domainPath,
-        catalogIO: storage,
-        platformIO: (_, _) async => {},
-      );
+      backend = createBackend();
       expect((await backend.control.subscriptions()).selectedNodeId, selected);
       expect(storedCatalog!.containsKey('pending'), isFalse);
       expect(await backend.control.connect(), 'connected');
@@ -5134,13 +4822,7 @@ if tunnel: note('closed')
         backend.control.updateTunnelSettings(
           settings.copyWith(socksPort: changedPort),
         ),
-        throwsA(
-          isA<PlatformException>().having(
-            (e) => e.code,
-            'code',
-            'storage_unavailable',
-          ),
-        ),
+        throwsCode('storage_unavailable'),
       );
       expect(jsonEncode(storedCatalog), before);
       expect(await backend.control.state(), 'connected');
@@ -5179,13 +4861,7 @@ if tunnel: note('closed')
         if (pendingConnect) {
           connected = expectLater(
             backend.control.connect(),
-            throwsA(
-              isA<PlatformException>().having(
-                (e) => e.code,
-                'code',
-                'cancelled',
-              ),
-            ),
+            throwsCode('cancelled'),
           );
           await loading.future;
         }
@@ -5212,19 +4888,8 @@ if tunnel: note('closed')
       ...catalogMap(storedCatalog!['committed']),
       'connectionIntent': true,
     };
-    backend = DesktopProxy(
-      corePath: corePath,
-      startProcess: startCore,
-      domainPath: domainPath,
-      unattended: true,
-      catalogIO: storage,
-      platformIO: (_, _) async => {},
-    );
-    final deadline = DateTime.now().add(const Duration(seconds: 20));
-    while (await backend.control.state() != 'connected') {
-      expect(DateTime.now().isBefore(deadline), true);
-      await Future<void>.delayed(const Duration(milliseconds: 250));
-    }
+    backend = createBackend(unattended: true);
+    await until('connected');
     await checkSocks(settings.socksPort, target.port);
     expect(await backend.control.disconnect(), 'disconnected');
   });
@@ -5238,14 +4903,7 @@ if tunnel: note('closed')
       ...catalogMap(storedCatalog!['committed']),
       'connectionIntent': true,
     };
-    backend = DesktopProxy(
-      corePath: corePath,
-      startProcess: startCore,
-      domainPath: domainPath,
-      unattended: true,
-      catalogIO: storage,
-      platformIO: (_, _) async => {},
-    );
+    backend = createBackend(unattended: true);
     expect(await backend.control.state(), 'disconnected');
     final revision = storageRevision;
     // The first retries come after one and two seconds.
@@ -5290,9 +4948,7 @@ if tunnel: note('closed')
       );
       final assertion = expectLater(
         change,
-        throwsA(
-          isA<PlatformException>().having((e) => e.code, 'code', 'cancelled'),
-        ),
+        throwsCode('cancelled'),
       );
       await commitEntered!.future;
       final stopped = backend.control.disconnect();
@@ -5409,38 +5065,18 @@ if tunnel: note('closed')
         username: 'fixture-user',
         password: 'fixture-password',
       );
-      final allowed = HttpClient()
-        ..findProxy = (_) => 'PROXY 127.0.0.1:${settings.httpPort}';
-      allowed.authenticateProxy = (host, port, scheme, realm) async {
-        allowed.addProxyCredentials(
-          host,
-          port,
-          realm ?? '',
-          HttpClientBasicCredentials('fixture-user', 'fixture-password'),
-        );
-        return true;
-      };
-      try {
-        final response = await (await allowed.getUrl(
-          Uri.parse('http://127.0.0.1:${target.port}/fixture'),
-        )).close();
-        expect(response.statusCode, 200);
-        expect(await utf8.decoder.bind(response).join(), body);
-      } finally {
-        allowed.close(force: true);
-      }
+      await checkHTTP(
+        settings.httpPort,
+        target.port,
+        username: 'fixture-user',
+        password: 'fixture-password',
+      );
       expect(
         jsonEncode((await backend.control.tunnelSettings()).toMap()),
         isNot(contains('fixture-password')),
       );
       await backend.dispose();
-      backend = DesktopProxy(
-        corePath: corePath,
-        startProcess: startCore,
-        domainPath: domainPath,
-        catalogIO: storage,
-        platformIO: (_, _) async => {},
-      );
+      backend = createBackend();
       expect(
         (await backend.control.tunnelSettings()).inboundCredentialsConfigured,
         true,
@@ -5644,13 +5280,7 @@ if tunnel: note('closed')
             timeout: 5,
             url: 'http://127.0.0.1:${target.port}/fixture',
           ),
-          throwsA(
-            isA<PlatformException>().having(
-              (error) => error.code,
-              'code',
-              'unsupported_ping_method',
-            ),
-          ),
+          throwsCode('unsupported_ping_method'),
         );
       }
       expect(connections, 0);
@@ -5706,9 +5336,7 @@ if tunnel: note('closed')
     final settings = await backend.control.tunnelSettings();
     launchEntered = Completer<void>();
     launchGate = Completer<void>();
-    final cancelled = throwsA(
-      isA<PlatformException>().having((e) => e.code, 'code', 'cancelled'),
-    );
+    final cancelled = throwsCode('cancelled');
     final probe = expectLater(
       backend.control.pingNode(
         id,
@@ -5794,9 +5422,7 @@ if tunnel: note('closed')
           timeout: 7,
           url: 'http://127.0.0.1:${responder.port}/fixture',
         ),
-        throwsA(
-          isA<PlatformException>().having((e) => e.code, 'code', 'cancelled'),
-        ),
+        throwsCode('cancelled'),
       );
       await reconnectProbe.future.timeout(const Duration(seconds: 5));
       await backend.control.connect().timeout(const Duration(seconds: 3));
@@ -6017,13 +5643,7 @@ if tunnel: note('closed')
       final qr = await backend.control.importClientProfiles(source: 'qrImage');
       expect(qr.snapshot.subscriptions.last.nodes.single.protocol, 'TUIC');
       await backend.dispose();
-      backend = DesktopProxy(
-        corePath: corePath,
-        startProcess: startCore,
-        domainPath: domainPath,
-        catalogIO: storage,
-        platformIO: (method, payload) async => {},
-      );
+      backend = createBackend();
       final reopened = await backend.control.subscriptions();
       expect(reopened.selectedNodeId, node.id);
       expect(
@@ -6089,13 +5709,7 @@ if tunnel: note('closed')
         'ShadowQUIC',
       );
       await backend.dispose();
-      backend = DesktopProxy(
-        corePath: corePath,
-        startProcess: startCore,
-        domainPath: domainPath,
-        catalogIO: storage,
-        platformIO: (method, payload) async => {},
-      );
+      backend = createBackend();
       final reopened = await backend.control.subscriptions();
       expect(reopened.selectedNodeId, node.id);
       expect(
@@ -6128,11 +5742,7 @@ if tunnel: note('closed')
       running.kill();
       await running.exitCode;
       Future<void> recovered() async {
-        for (var i = 0; i < 80; i++) {
-          if (await backend.control.state() == 'connected') break;
-          await Future<void>.delayed(const Duration(milliseconds: 100));
-        }
-        expect(await backend.control.state(), 'connected');
+        await until('connected');
         await checkSocks(settings.socksPort, target.port);
       }
 
@@ -6155,6 +5765,34 @@ if tunnel: note('closed')
       );
     },
   );
+
+  /// Sends traffic through the SOCKS inbound that a dead server leaves without a
+  /// reply, on a connection it adds to [peers].
+  Future<void> sendUnanswered(Set<Socket> peers) async {
+    final client = await Socket.connect(
+      InternetAddress.loopbackIPv4,
+      (await backend.control.tunnelSettings()).socksPort,
+    );
+    peers.add(client);
+    // The core resets it when the session ends before a reply (a restart, a
+    // disconnect): no test failure.
+    unawaited(client.done.catchError((Object _) => client));
+    client.add([
+      ...[5, 1, 0],
+      ...[5, 1, 0, 1, 127, 0, 0, 1, target.port >> 8, target.port & 255],
+      ...List.filled(4096, 0x16),
+    ]);
+  }
+
+  /// The runtime metrics once they are [done], or after 60 seconds as they are.
+  Future<CatalogMap> metrics(bool Function(CatalogMap) done) async {
+    for (var i = 0; i < 240; i++) {
+      final value = await backend.control.runtimeMetrics();
+      if (done(value)) return value;
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+    }
+    return backend.control.runtimeMetrics();
+  }
 
   test('a connection to a dead server says it passes no traffic', () async {
     // Connected means only that the local core answers.
@@ -6182,12 +5820,7 @@ if tunnel: note('closed')
     }
 
     try {
-      final imported = await backend.control.importClientProfiles(
-        content: Uri.parse(profile).replace(port: relay.port).toString(),
-      );
-      await backend.control.selectNode(
-        imported.snapshot.subscriptions.single.nodes.single.id,
-      );
+      await prepare(port: relay.port);
       expect(await backend.control.connect(), 'connected');
       expect(await liveness('noTraffic'), 'noTraffic');
       expect(await backend.control.state(), 'connected');
@@ -6198,30 +5831,7 @@ if tunnel: note('closed')
       // routes) keep the downlink moving, so they cannot keep it 'ok'.
       reachable = false;
       for (final peer in peers) peer.destroy();
-      final client = await Socket.connect(
-        InternetAddress.loopbackIPv4,
-        (await backend.control.tunnelSettings()).socksPort,
-      );
-      peers.add(client);
-      // The core resets it when the session ends before a reply (the
-      // restart, the disconnect): no test failure.
-      unawaited(client.done.catchError((Object _) => client));
-      client.add([
-        5,
-        1,
-        0,
-        5,
-        1,
-        0,
-        1,
-        127,
-        0,
-        0,
-        1,
-        target.port >> 8,
-        target.port & 255,
-        ...List.filled(4096, 0x16),
-      ]);
+      await sendUnanswered(peers);
       expect(await liveness('noTraffic'), 'noTraffic');
       await backend.control.disconnect();
       expect((await backend.control.runtimeMetrics())['liveness'], isNull);
@@ -6339,22 +5949,8 @@ if tunnel: note('closed')
       if (!reachable) return;
       await joinServer(client, peers);
     });
-    Future<CatalogMap> metrics(bool Function(CatalogMap) done) async {
-      for (var i = 0; i < 120; i++) {
-        final value = await backend.control.runtimeMetrics();
-        if (done(value)) return value;
-        await Future<void>.delayed(const Duration(milliseconds: 250));
-      }
-      return backend.control.runtimeMetrics();
-    }
-
     try {
-      final imported = await backend.control.importClientProfiles(
-        content: Uri.parse(profile).replace(port: relay.port).toString(),
-      );
-      await backend.control.selectNode(
-        imported.snapshot.subscriptions.single.nodes.single.id,
-      );
+      await prepare(port: relay.port);
       expect(await backend.control.connect(), 'connected');
       final first = await metrics((m) => m['liveness'] == 'noTraffic');
       expect(first['liveness'], 'noTraffic');
@@ -6367,29 +5963,7 @@ if tunnel: note('closed')
       reachable = false;
       for (final peer in peers) peer.destroy();
       // Traffic that leaves makes liveness check again.
-      final client = await Socket.connect(
-        InternetAddress.loopbackIPv4,
-        (await backend.control.tunnelSettings()).socksPort,
-      );
-      peers.add(client);
-      // The restart resets it: its session ends before a reply.
-      unawaited(client.done.catchError((Object _) => client));
-      client.add([
-        5,
-        1,
-        0,
-        5,
-        1,
-        0,
-        1,
-        127,
-        0,
-        0,
-        1,
-        target.port >> 8,
-        target.port & 255,
-        ...List.filled(4096, 0x16),
-      ]);
+      await sendUnanswered(peers);
       final restarted = await metrics(
         (m) =>
             m['connectedSince'] != null &&
@@ -6425,15 +5999,6 @@ if tunnel: note('closed')
     void Function(PathProcess)? probeStarted;
     late CatalogMap first;
 
-    Future<CatalogMap> metrics(bool Function(CatalogMap) done) async {
-      for (var i = 0; i < 240; i++) {
-        final value = await backend.control.runtimeMetrics();
-        if (done(value)) return value;
-        await Future<void>.delayed(const Duration(milliseconds: 250));
-      }
-      return backend.control.runtimeMetrics();
-    }
-
     setUp(() async {
       reachable = false;
       peers.clear();
@@ -6465,12 +6030,7 @@ if tunnel: note('closed')
         if (!reachable) return;
         await joinServer(client, peers);
       });
-      final imported = await backend.control.importClientProfiles(
-        content: Uri.parse(profile).replace(port: relay.port).toString(),
-      );
-      await backend.control.selectNode(
-        imported.snapshot.subscriptions.single.nodes.single.id,
-      );
+      await prepare(port: relay.port);
       reachable = true;
       expect(await backend.control.connect(), 'connected');
       // The path the core starts on.
@@ -6481,29 +6041,7 @@ if tunnel: note('closed')
       reachable = false;
       for (final peer in peers) peer.destroy();
       probes = 0;
-      final client = await Socket.connect(
-        InternetAddress.loopbackIPv4,
-        (await backend.control.tunnelSettings()).socksPort,
-      );
-      peers.add(client);
-      // The restart resets it: its session ends before a reply.
-      unawaited(client.done.catchError((Object _) => client));
-      client.add([
-        5,
-        1,
-        0,
-        5,
-        1,
-        0,
-        1,
-        127,
-        0,
-        0,
-        1,
-        target.port >> 8,
-        target.port & 255,
-        ...List.filled(4096, 0x16),
-      ]);
+      await sendUnanswered(peers);
     });
 
     tearDown(() async {
@@ -6999,12 +6537,7 @@ if tunnel: note('closed')
           final first = nodes.singleWhere((node) => node.name == 'Primary').id;
           var fallback = '';
           if (across) {
-            final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-            addTearDown(() => feed.close(force: true));
-            feed.listen((request) async {
-              request.response.write(profile);
-              await request.response.close();
-            });
+            final feed = await serveFeed(() => profile);
             final added = await backend.control.addSubscription(
               'http://127.0.0.1:${feed.port}/fixture',
             );
@@ -7134,47 +6667,16 @@ if tunnel: note('closed')
         }
       });
       try {
-        final primary = Uri.parse(
-          profile,
-        ).replace(port: relay.port, fragment: 'Primary').toString();
-        final imported = await backend.control.importClientProfiles(
-          content: '$primary\n$profile',
-        );
-        final nodes = imported.snapshot.subscriptions.single.nodes;
-        final first = nodes.singleWhere((node) => node.name == 'Primary').id;
-        final fallback = nodes.singleWhere((node) => node.name == 'Fixture').id;
-        await backend.control.selectNode(first);
-        await backend.control.configureAutomation(
-          AutomationConfiguration(
-            enabled: true,
-            policy: AutomationSelectionPolicy.orderedFallback,
-            subscriptionId: imported.snapshot.subscriptions.single.id,
-            nodeIds: [first, fallback],
-            targets: [fixtureTarget()],
-          ),
-        );
+        final id = await failover([server(relay.port, 'Primary'), profile]);
         await backend.control.connect();
         final runtime = lastProcess!;
         reachable = false;
         for (final peer in peers) {
           peer.destroy();
         }
-        for (var i = 0; i < 1500; i++) {
-          if ((await backend.control.subscriptions()).selectedNodeId ==
-                  fallback &&
-              await backend.control.state() == 'connected')
-            break;
-          await Future<void>.delayed(const Duration(milliseconds: 100));
-        }
-        expect(
-          (await backend.control.subscriptions()).selectedNodeId,
-          fallback,
-        );
+        await waitSelected(id('Fixture'), tries: 1500);
         expect(lastProcess!.pid, isNot(runtime.pid));
-        await checkSocks(
-          (await backend.control.tunnelSettings()).socksPort,
-          target.port,
-        );
+        await checkTunnel();
       } finally {
         await backend.control.disconnect();
         await relay.close();
@@ -7203,48 +6705,18 @@ if tunnel: note('closed')
       final peers = <Socket>{};
       relay.listen(peers.add);
       try {
-        String server(int port, String name) =>
-            Uri.parse(profile).replace(port: port, fragment: name).toString();
         // Nothing listens on ports 1 and 2.
-        final imported = await backend.control.importClientProfiles(
-          content: [
-            server(relay.port, 'Primary'),
-            server(1, 'Dead 1'),
-            server(2, 'Dead 2'),
-            profile,
-          ].join('\n'),
-        );
-        final group = imported.snapshot.subscriptions.single;
-        String id(String name) =>
-            group.nodes.singleWhere((node) => node.name == name).id;
-        await backend.control.selectNode(id('Primary'));
-        await backend.control.configureAutomation(
-          AutomationConfiguration(
-            enabled: true,
-            policy: AutomationSelectionPolicy.orderedFallback,
-            subscriptionId: group.id,
-            nodeIds: [
-              for (final name in ['Primary', 'Dead 1', 'Dead 2', 'Fixture'])
-                id(name),
-            ],
-            targets: [fixtureTarget()],
-          ),
-        );
+        final id = await failover([
+          server(relay.port, 'Primary'),
+          server(1, 'Dead 1'),
+          server(2, 'Dead 2'),
+          profile,
+        ]);
         expect(await backend.control.connect(), 'connected');
         // From here only the failed checks and failover start cores or save.
         coreMethods = [];
         savedDocuments = [];
-        for (var i = 0; i < 600; i++) {
-          if ((await backend.control.subscriptions()).selectedNodeId ==
-                  id('Fixture') &&
-              await backend.control.state() == 'connected')
-            break;
-          await Future<void>.delayed(const Duration(milliseconds: 100));
-        }
-        expect(
-          (await backend.control.subscriptions()).selectedNodeId,
-          id('Fixture'),
-        );
+        await waitSelected(id('Fixture'));
         expect(
           coreMethods!.where((method) => method == 'runXrayFromJson'),
           hasLength(3),
@@ -7260,10 +6732,7 @@ if tunnel: note('closed')
           catalogMap(storedCatalog!['committed'])['selectedNodeId'],
           id('Fixture'),
         );
-        await checkSocks(
-          (await backend.control.tunnelSettings()).socksPort,
-          target.port,
-        );
+        await checkTunnel();
       } finally {
         await backend.control.disconnect();
         await relay.close();
@@ -7293,31 +6762,14 @@ if tunnel: note('closed')
       final peers = <Socket>{};
       relay.listen(peers.add);
       try {
-        String server(int port, String name) =>
-            Uri.parse(profile).replace(port: port, fragment: name).toString();
-        // Nothing listens on ports 1 and 2.
-        final imported = await backend.control.importClientProfiles(
-          content: [
-            server(relay.port, 'Primary'),
-            server(1, 'Dead 1'),
-            server(2, 'Dead 2'),
-            profile,
-          ].join('\n'),
-        );
-        final group = imported.snapshot.subscriptions.single;
-        String id(String name) =>
-            group.nodes.singleWhere((node) => node.name == name).id;
         const names = ['Primary', 'Dead 1', 'Dead 2', 'Fixture'];
-        await backend.control.selectNode(id('Primary'));
-        await backend.control.configureAutomation(
-          AutomationConfiguration(
-            enabled: true,
-            policy: AutomationSelectionPolicy.orderedFallback,
-            subscriptionId: group.id,
-            nodeIds: [for (final name in names) id(name)],
-            targets: [fixtureTarget()],
-          ),
-        );
+        // Nothing listens on ports 1 and 2.
+        final id = await failover([
+          server(relay.port, 'Primary'),
+          server(1, 'Dead 1'),
+          server(2, 'Dead 2'),
+          profile,
+        ]);
         expect(await backend.control.connect(), 'connected');
         final since = (await backend.control
             .runtimeMetrics())['connectedSince'];
@@ -7385,10 +6837,7 @@ if tunnel: note('closed')
         // would learn of the server half a minute later, from its own probe
         // of a server nothing was heard from.
         expect(members.first['reason'], 'silent');
-        await checkSocks(
-          (await backend.control.tunnelSettings()).socksPort,
-          target.port,
-        );
+        await checkTunnel();
       } finally {
         await backend.control.disconnect();
         await relay.close();
@@ -7503,20 +6952,7 @@ def frame(payload):
     rest = {key: value for key, value in payload.items() if key not in ('configJSON', 'reuseSession')}
     return json.dumps([rest, config, outbounds[0]], sort_keys=True), len(rules), len(outbounds)
 # The "core" moves to the member the test names, and says so.
-def watch():
-    seq = 0
-    while True:
-        time.sleep(0.02)
-        try:
-            with open(${jsonEncode(move.path)}) as file: active = int(file.read())
-            os.remove(${jsonEncode(move.path)})
-        except (OSError, ValueError):
-            continue
-        seq += 1
-        say({'event': 'failover', 'data': {'seq': seq, 'active': members[active], 'since': 1000 + seq,
-            'switches': seq - 1, 'checks': 0, 'transfers': 0, 'exhausted': False,
-            'members': [{'tag': tag, 'state': 'active' if index == active else 'standby'} for index, tag in enumerate(members)]}})
-threading.Thread(target=watch, daemon=True).start()
+${watchMoves(move)}
 for line in sys.stdin:
     request = json.loads(line)
     method = request['method']
@@ -7539,27 +6975,11 @@ $bindInbounds
         listeners.clear()
         say({'success': True, 'data': {}})
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        with output: print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLocked
 ''');
       // The stand-in's core moves to its member [index]; the app follows.
-      Future<void> moved(int index, String name) async {
-        await move.writeAsString('$index');
-        for (var i = 0; i < 200; i++) {
-          final core = (await backend.control.automationStatus())['core'];
-          if (catalogMap(core ?? const {})['activeNodeID'] == id(name) &&
-              (await backend.control.subscriptions()).selectedNodeId ==
-                  id(name))
-            return;
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-        }
-        fail('the app did not follow the core to $name');
-      }
+      Future<void> moved(int index, String name) =>
+          moveCore(move, index, id(name));
 
       Future<bool> verified(String name) async =>
           (await backend.control.subscriptions()).subscriptions
@@ -7708,14 +7128,9 @@ $bindInbounds
       },
       'outbounds': [vlessOutbound('node.backup.test', port, tag: 'proxy')],
     });
-    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    addTearDown(() => feed.close(force: true));
-    feed.listen((request) async {
-      request.response.write(
-        server('Fixture', Uri.parse(profile).port, '127.0.0.1'),
-      );
-      await request.response.close();
-    });
+    final feed = await serveFeed(
+      () => server('Fixture', Uri.parse(profile).port, '127.0.0.1'),
+    );
     final local = (await backend.control.importClientProfiles(
       content: server('Primary', await freePort(), '127.0.0.2'),
     )).snapshot.subscriptions.single;
@@ -7744,10 +7159,7 @@ $bindInbounds
     }) async => (await backend.control.importRouting(
       jsonEncode({
         'Name': name,
-        'RemoteDNSType': 'DoU',
-        'RemoteDNSIP': '1.1.1.1',
-        'DomesticDNSType': 'DoU',
-        'DomesticDNSIP': '8.8.8.8',
+        ...plainDNS,
         'DnsHosts': {direct: '127.0.0.1'},
         'DirectSites': ['full:$direct'],
         'BlockSites': ['full:$blocked'],
@@ -7879,20 +7291,7 @@ def frame(payload):
     rest = {key: value for key, value in payload.items() if key not in ('configJSON', 'reuseSession')}
     return json.dumps([rest, config, outbounds[0]], sort_keys=True), told
 # The "core" moves to the member the test names, and says so.
-def watch():
-    seq = 0
-    while True:
-        time.sleep(0.02)
-        try:
-            with open(${jsonEncode(move.path)}) as file: active = int(file.read())
-            os.remove(${jsonEncode(move.path)})
-        except (OSError, ValueError):
-            continue
-        seq += 1
-        say({'event': 'failover', 'data': {'seq': seq, 'active': members[active], 'since': 1000 + seq,
-            'switches': seq - 1, 'checks': 0, 'transfers': 0, 'exhausted': False,
-            'members': [{'tag': tag, 'state': 'active' if index == active else 'standby'} for index, tag in enumerate(members)]}})
-threading.Thread(target=watch, daemon=True).start()
+${watchMoves(move)}
 for line in sys.stdin:
     request = json.loads(line)
     method = request['method']
@@ -7919,13 +7318,7 @@ $bindInbounds
         say({'success': True, 'data': {'assetRevision': revision, 'geofileStatus': 'ready', 'reductionStatus': 'ready', 'geofiles': []}})
         break
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        with output: print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLocked
 ''');
       String server(int number) => Uri.parse(
         profile.replaceFirst(
@@ -7934,12 +7327,7 @@ $bindInbounds
           '${number.toRadixString(16).padLeft(2, '0')}',
         ),
       ).replace(fragment: 'S$number').toString();
-      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      addTearDown(() => feed.close(force: true));
-      feed.listen((request) async {
-        request.response.write([server(1), server(2)].join('\n'));
-        await request.response.close();
-      });
+      final feed = await serveFeed(() => [server(1), server(2)].join('\n'));
       await prepare();
       final local =
           (await backend.control.subscriptions()).subscriptions.single;
@@ -7963,10 +7351,7 @@ $bindInbounds
       // Two profiles with other rules, each over geofiles of its own links.
       CatalogMap profileOf(String name, String site) => {
         'Name': name,
-        'RemoteDNSType': 'DoU',
-        'RemoteDNSIP': '1.1.1.1',
-        'DomesticDNSType': 'DoU',
-        'DomesticDNSIP': '8.8.8.8',
+        ...plainDNS,
         'DirectSites': ['full:$site'],
         'Geositeurl': 'https://fixture.invalid/$name/geosite.dat',
         'UseChunkFiles': 'true',
@@ -8006,18 +7391,8 @@ $bindInbounds
       // The rule sets a request had: the servers and the rules of each.
       List<Object?> sets(CatalogMap entry) => entry['sets']! as List;
       // The stand-in's core moves to its member [index]; the app follows.
-      Future<void> moved(int index, String name) async {
-        await move.writeAsString('$index');
-        for (var i = 0; i < 200; i++) {
-          final core = (await backend.control.automationStatus())['core'];
-          if (catalogMap(core ?? const {})['activeNodeID'] == id(name) &&
-              (await backend.control.subscriptions()).selectedNodeId ==
-                  id(name))
-            return;
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-        }
-        fail('the app did not follow the core to $name');
-      }
+      Future<void> moved(int index, String name) =>
+          moveCore(move, index, id(name));
 
       try {
         expect(await backend.control.connect(), 'connected');
@@ -8118,10 +7493,7 @@ else:
     }) async => (await backend.control.importRouting(
       jsonEncode({
         'Name': name,
-        'RemoteDNSType': 'DoU',
-        'RemoteDNSIP': '1.1.1.1',
-        'DomesticDNSType': 'DoU',
-        'DomesticDNSIP': '8.8.8.8',
+        ...plainDNS,
         'ProxySites': proxy,
         'DirectSites': direct,
         'BlockSites': block,
@@ -8176,6 +7548,55 @@ else:
     asked('geosite:one', ['geosite:one'], ['geosite:mine']);
   });
 
+  // Imports a server and two backups: BadBackup, whose own DNS section names
+  // geodata that is not there, and GoodBackup at [good].
+  Future<SubscriptionGroup> importFailedBackup(String good) async {
+    CatalogMap entry(String name, String address, int port, [CatalogMap? dns]) =>
+        {
+          'remarks': name,
+          if (dns != null) 'dns': dns,
+          'outbounds': [
+            vlessOutbound(
+              address,
+              port,
+              tag: 'proxy',
+              streamSettings: {'network': 'tcp', 'security': 'none'},
+            ),
+          ],
+        };
+    return (await backend.control.importClientProfiles(
+      content: jsonEncode([
+        entry('Primary', '127.0.0.1', 443, {
+          'hosts': {'primary.elarni.test': '127.0.0.1'},
+        }),
+        entry('BadBackup', 'never-lookup-failed-backup.elarni.test', 444, {
+          'hosts': {'geosite:missing': '127.0.0.9'},
+          'servers': ['9.9.9.9'],
+        }),
+        entry('GoodBackup', good, 445),
+      ]),
+    )).snapshot.subscriptions.single;
+  }
+
+  // Lets recovery use the servers of [group] in their order.
+  Future<void> automateFailedBackup(SubscriptionGroup group) =>
+      backend.control.configureAutomation(
+        AutomationConfiguration(
+          enabled: true,
+          policy: AutomationSelectionPolicy.orderedFallback,
+          subscriptionId: group.id,
+          nodeIds: [for (final node in group.nodes) node.id],
+          targets: const [
+            AutomationTarget(
+              id: 'probe',
+              url: 'http://127.0.0.1:9/',
+              expectedStatus: 204,
+              expectedBody: '',
+            ),
+          ],
+        ),
+      );
+
   // A backup whose dns.hosts matcher fails (for instance, a missing geosite
   // list) must be isolated and dropped rather than aborting primary startup,
   // and profileHostMappings must receive the selected routing asset revision.
@@ -8192,58 +7613,7 @@ else:
       useDNSFromJSON: true,
     );
     await backend.control.updateTunnelSettings(settings);
-    final primaryProfile = jsonEncode({
-      'remarks': 'Primary',
-      'dns': {
-        'hosts': {'primary.elarni.test': '127.0.0.1'},
-      },
-      'outbounds': [
-        vlessOutbound(
-          '127.0.0.1',
-          443,
-          tag: 'proxy',
-          streamSettings: {'network': 'tcp', 'security': 'none'},
-        ),
-      ],
-    });
-    final badBackupProfile = jsonEncode({
-      'remarks': 'BadBackup',
-      'dns': {
-        'hosts': {'geosite:missing': '127.0.0.9'},
-        'servers': ['9.9.9.9'],
-      },
-      'outbounds': [
-        vlessOutbound(
-          'bad-backup.elarni.test',
-          444,
-          tag: 'proxy',
-          streamSettings: {'network': 'tcp', 'security': 'none'},
-        ),
-      ],
-    });
-    final goodBackupProfile = jsonEncode({
-      'remarks': 'GoodBackup',
-      'outbounds': [
-        vlessOutbound(
-          '127.0.0.2',
-          445,
-          tag: 'proxy',
-          streamSettings: {'network': 'tcp', 'security': 'none'},
-        ),
-      ],
-    });
-    final sub = (await backend.control.importClientProfiles(
-      content: jsonEncode([
-        jsonDecode(primaryProfile),
-        jsonDecode(badBackupProfile),
-        jsonDecode(goodBackupProfile),
-      ]),
-    )).snapshot.subscriptions.single;
-    String nodeId(String name) =>
-        sub.nodes.singleWhere((n) => n.name == name).id;
-    final primaryId = nodeId('Primary');
-    final badBackupId = nodeId('BadBackup');
-    final goodBackupId = nodeId('GoodBackup');
+    final sub = await importFailedBackup('127.0.0.2');
     await useStub('''
 import json, socket, sys
 listeners = []
@@ -8287,10 +7657,7 @@ $bindInbounds
     final routing = await backend.control.importRouting(
       jsonEncode({
         'Name': 'Primary Route',
-        'RemoteDNSType': 'DoU',
-        'RemoteDNSIP': '1.1.1.1',
-        'DomesticDNSType': 'DoU',
-        'DomesticDNSIP': '8.8.8.8',
+        ...plainDNS,
         'DirectSites': ['full:example.com'],
         'Geositeurl': 'https://fixture.invalid/geosite.dat',
         'UseChunkFiles': 'true',
@@ -8298,23 +7665,8 @@ $bindInbounds
     );
     final routeId = routing.profiles.single.id;
     await backend.control.assignRoutingProfile(sub.id, routeId);
-    await backend.control.selectNode(primaryId);
-    await backend.control.configureAutomation(
-      AutomationConfiguration(
-        enabled: true,
-        policy: AutomationSelectionPolicy.orderedFallback,
-        subscriptionId: sub.id,
-        nodeIds: [primaryId, badBackupId, goodBackupId],
-        targets: const [
-          AutomationTarget(
-            id: 'probe',
-            url: 'http://127.0.0.1:9/',
-            expectedStatus: 204,
-            expectedBody: '',
-          ),
-        ],
-      ),
-    );
+    await backend.control.selectNode(sub.nodes.first.id);
+    await automateFailedBackup(sub);
     await backend.control.connect();
     expect(await backend.control.state(), 'connected');
     final mapRequests = [
@@ -8352,55 +7704,7 @@ $bindInbounds
     await backend.dispose();
     backend = createBackend(coreFailover: true);
     final lookups = File.fromUri(temporary.uri.resolve('remember-lookups'));
-    final primaryProfile = jsonEncode({
-      'remarks': 'Primary',
-      'outbounds': [
-        vlessOutbound(
-          '127.0.0.1',
-          443,
-          tag: 'proxy',
-          streamSettings: {'network': 'tcp', 'security': 'none'},
-        ),
-      ],
-    });
-    final badBackupProfile = jsonEncode({
-      'remarks': 'BadBackup',
-      'dns': {
-        'hosts': {'geosite:missing': '127.0.0.9'},
-        'servers': ['9.9.9.9'],
-      },
-      'outbounds': [
-        vlessOutbound(
-          'never-lookup-failed-backup.elarni.test',
-          444,
-          tag: 'proxy',
-          streamSettings: {'network': 'tcp', 'security': 'none'},
-        ),
-      ],
-    });
-    final goodBackupProfile = jsonEncode({
-      'remarks': 'GoodBackup',
-      'outbounds': [
-        vlessOutbound(
-          'good-backup.elarni.test',
-          445,
-          tag: 'proxy',
-          streamSettings: {'network': 'tcp', 'security': 'none'},
-        ),
-      ],
-    });
-    final sub = (await backend.control.importClientProfiles(
-      content: jsonEncode([
-        jsonDecode(primaryProfile),
-        jsonDecode(badBackupProfile),
-        jsonDecode(goodBackupProfile),
-      ]),
-    )).snapshot.subscriptions.single;
-    String nodeId(String name) =>
-        sub.nodes.singleWhere((n) => n.name == name).id;
-    final primaryId = nodeId('Primary');
-    final badBackupId = nodeId('BadBackup');
-    final goodBackupId = nodeId('GoodBackup');
+    final sub = await importFailedBackup('good-backup.elarni.test');
     await useStub('''
 import json, socket, sys
 listeners = []
@@ -8436,7 +7740,7 @@ $bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
         break
 ''');
-    await backend.control.selectNode(primaryId);
+    await backend.control.selectNode(sub.nodes.first.id);
     final settings = (await backend.control.tunnelSettings()).copyWith(
       xrayTunEnabled: true,
       blockWithoutVPN: true,
@@ -8444,22 +7748,7 @@ $bindInbounds
       useDNSFromJSON: true,
     );
     await backend.control.updateTunnelSettings(settings);
-    await backend.control.configureAutomation(
-      AutomationConfiguration(
-        enabled: true,
-        policy: AutomationSelectionPolicy.orderedFallback,
-        subscriptionId: sub.id,
-        nodeIds: [primaryId, badBackupId, goodBackupId],
-        targets: const [
-          AutomationTarget(
-            id: 'probe',
-            url: 'http://127.0.0.1:9/',
-            expectedStatus: 204,
-            expectedBody: '',
-          ),
-        ],
-      ),
-    );
+    await automateFailedBackup(sub);
     await backend.control.connect();
     expect(await backend.control.state(), 'connected');
     // Trigger a kill-switch-preserving restart (e.g. toggling sniffing) so
@@ -8490,30 +7779,11 @@ $bindInbounds
       final peers = <Socket>{};
       relay.listen(peers.add);
       try {
-        String server(int port, String name) =>
-            Uri.parse(profile).replace(port: port, fragment: name).toString();
-        final imported = await backend.control.importClientProfiles(
-          content: [
-            server(relay.port, 'Primary'),
-            server(1, 'Dead 1'),
-            server(2, 'Dead 2'),
-          ].join('\n'),
-        );
-        final group = imported.snapshot.subscriptions.single;
-        String id(String name) =>
-            group.nodes.singleWhere((node) => node.name == name).id;
-        await backend.control.selectNode(id('Primary'));
-        await backend.control.configureAutomation(
-          AutomationConfiguration(
-            enabled: true,
-            policy: AutomationSelectionPolicy.orderedFallback,
-            subscriptionId: group.id,
-            nodeIds: [
-              for (final name in ['Primary', 'Dead 1', 'Dead 2']) id(name),
-            ],
-            targets: [fixtureTarget()],
-          ),
-        );
+        final id = await failover([
+          server(relay.port, 'Primary'),
+          server(1, 'Dead 1'),
+          server(2, 'Dead 2'),
+        ]);
         expect(await backend.control.connect(), 'connected');
         coreMethods = [];
         savedDocuments = [];
@@ -8622,30 +7892,11 @@ $bindInbounds
 
       final primary = await freezing(), backup = await freezing();
       try {
-        String server(int port, String name) =>
-            Uri.parse(profile).replace(port: port, fragment: name).toString();
-        final imported = await backend.control.importClientProfiles(
-          content: [
-            server(primary.port, 'Primary'),
-            server(backup.port, 'Backup'),
-            profile,
-          ].join('\n'),
-        );
-        final group = imported.snapshot.subscriptions.single;
-        String id(String name) =>
-            group.nodes.singleWhere((node) => node.name == name).id;
-        await backend.control.selectNode(id('Primary'));
-        await backend.control.configureAutomation(
-          AutomationConfiguration(
-            enabled: true,
-            policy: AutomationSelectionPolicy.orderedFallback,
-            subscriptionId: group.id,
-            nodeIds: [
-              for (final name in ['Primary', 'Backup', 'Fixture']) id(name),
-            ],
-            targets: [fixtureTarget()],
-          ),
-        );
+        final id = await failover([
+          server(primary.port, 'Primary'),
+          server(backup.port, 'Backup'),
+          profile,
+        ]);
         expect(await backend.control.connect(), 'connected');
         final seen = <Object?>{};
         final statuses = <Object?>{};
@@ -8688,10 +7939,7 @@ $bindInbounds
           (await backend.control.runtimeMetrics())['liveness'],
           isNot('stalled'),
         );
-        await checkSocks(
-          (await backend.control.tunnelSettings()).socksPort,
-          target.port,
-        );
+        await checkTunnel();
       } finally {
         await backend.control.disconnect();
         await primary.close();
@@ -8763,23 +8011,9 @@ $bindInbounds
         );
       });
       try {
-        final imported = await backend.control.importClientProfiles(
-          content: Uri.parse(
-            profile,
-          ).replace(port: relay.port, fragment: 'Frozen').toString(),
-        );
-        final group = imported.snapshot.subscriptions.single;
-        final id = group.nodes.single.id;
-        await backend.control.selectNode(id);
-        await backend.control.configureAutomation(
-          AutomationConfiguration(
-            enabled: true,
-            policy: AutomationSelectionPolicy.fixed,
-            subscriptionId: group.id,
-            nodeIds: [id],
-            targets: [fixtureTarget()],
-          ),
-        );
+        await failover([
+          server(relay.port, 'Frozen'),
+        ], policy: AutomationSelectionPolicy.fixed);
         expect(await backend.control.connect(), 'connected');
         // Each core the session ran, by the time it came up.
         final starts = <Object?>{};
@@ -8819,10 +8053,7 @@ $bindInbounds
         expect(metrics['liveness'], isNot('stalled'));
         expect(metrics['state'], 'connected');
         expect(starts, contains(metrics['connectedSince']));
-        await checkSocks(
-          (await backend.control.tunnelSettings()).socksPort,
-          target.port,
-        );
+        await checkTunnel();
       } finally {
         await backend.control.disconnect();
         await relay.close();
@@ -8854,27 +8085,7 @@ $bindInbounds
       });
       var open = true;
       try {
-        final imported = await backend.control.importClientProfiles(
-          content: [
-            Uri.parse(
-              profile,
-            ).replace(port: relay.port, fragment: 'Primary').toString(),
-            profile,
-          ].join('\n'),
-        );
-        final group = imported.snapshot.subscriptions.single;
-        String id(String name) =>
-            group.nodes.singleWhere((node) => node.name == name).id;
-        await backend.control.selectNode(id('Primary'));
-        await backend.control.configureAutomation(
-          AutomationConfiguration(
-            enabled: true,
-            policy: AutomationSelectionPolicy.orderedFallback,
-            subscriptionId: group.id,
-            nodeIds: [id('Primary'), id('Fixture')],
-            targets: [fixtureTarget()],
-          ),
-        );
+        final id = await failover([server(relay.port, 'Primary'), profile]);
         expect(await backend.control.connect(), 'connected');
         for (var i = 0; i < 300; i++) {
           if ((await backend.control.automationStatus())['healthNodeID'] ==
@@ -8890,18 +8101,7 @@ $bindInbounds
         open = false;
         await relay.close();
         for (final peer in peers) peer.destroy();
-        for (var i = 0; i < 900; i++) {
-          if ((await backend.control.subscriptions()).selectedNodeId ==
-                  id('Fixture') &&
-              await backend.control.state() == 'connected')
-            break;
-          await Future<void>.delayed(const Duration(milliseconds: 100));
-        }
-        expect(
-          (await backend.control.subscriptions()).selectedNodeId,
-          id('Fixture'),
-        );
-        expect(await backend.control.state(), 'connected');
+        await waitSelected(id('Fixture'), tries: 900);
         final settings = await backend.control.tunnelSettings();
         await checkSocks(settings.socksPort, target.port);
       } finally {
@@ -8926,41 +8126,13 @@ $bindInbounds
         livenessInterval: const Duration(minutes: 5),
       );
       try {
-        final imported = await backend.control.importClientProfiles(
-          content: [
-            Uri.parse(
-              profile,
-            ).replace(port: await freePort(), fragment: 'Primary').toString(),
-            profile,
-          ].join('\n'),
-        );
-        final group = imported.snapshot.subscriptions.single;
-        String id(String name) =>
-            group.nodes.singleWhere((node) => node.name == name).id;
-        await backend.control.selectNode(id('Primary'));
-        await backend.control.configureAutomation(
-          AutomationConfiguration(
-            enabled: true,
-            policy: AutomationSelectionPolicy.orderedFallback,
-            subscriptionId: group.id,
-            nodeIds: [id('Primary'), id('Fixture')],
-            targets: [fixtureTarget()],
-          ),
-        );
+        final id = await failover([
+          server(await freePort(), 'Primary'),
+          profile,
+        ]);
         // The core starts whether or not its server answers.
         expect(await backend.control.connect(), 'connected');
-        for (var i = 0; i < 900; i++) {
-          if ((await backend.control.subscriptions()).selectedNodeId ==
-                  id('Fixture') &&
-              await backend.control.state() == 'connected')
-            break;
-          await Future<void>.delayed(const Duration(milliseconds: 100));
-        }
-        expect(
-          (await backend.control.subscriptions()).selectedNodeId,
-          id('Fixture'),
-        );
-        expect(await backend.control.state(), 'connected');
+        await waitSelected(id('Fixture'), tries: 900);
         final settings = await backend.control.tunnelSettings();
         await checkSocks(settings.socksPort, target.port);
       } finally {
@@ -8993,22 +8165,7 @@ $bindInbounds
         livenessInterval: const Duration(minutes: 5),
       );
       try {
-        final imported = await backend.control.importClientProfiles(
-          content: Uri.parse(
-            profile,
-          ).replace(port: await freePort(), fragment: 'Primary').toString(),
-        );
-        final group = imported.snapshot.subscriptions.single;
-        await backend.control.selectNode(group.nodes.single.id);
-        await backend.control.configureAutomation(
-          AutomationConfiguration(
-            enabled: true,
-            policy: policy,
-            subscriptionId: group.id,
-            nodeIds: [group.nodes.single.id],
-            targets: [fixtureTarget()],
-          ),
-        );
+        await failover([server(await freePort(), 'Primary')], policy: policy);
         expect(await backend.control.connect(), 'connected');
         final since = (await backend.control
             .runtimeMetrics())['connectedSince'];
@@ -9076,22 +8233,8 @@ $bindInbounds
       }
       try {
         // The replacement runs while its health check decides; the selection follows it.
-        for (var i = 0; i < 600; i++) {
-          if ((await backend.control.subscriptions()).selectedNodeId ==
-                  fallback &&
-              await backend.control.state() == 'connected')
-            break;
-          await Future<void>.delayed(const Duration(milliseconds: 100));
-        }
-        expect(await backend.control.state(), 'connected');
-        expect(
-          (await backend.control.subscriptions()).selectedNodeId,
-          fallback,
-        );
-        await checkSocks(
-          (await backend.control.tunnelSettings()).socksPort,
-          target.port,
-        );
+        await waitSelected(fallback);
+        await checkTunnel();
       } finally {
         await backend.control.disconnect();
       }
@@ -9160,13 +8303,7 @@ $bindInbounds
       await feed.close(force: true);
       await expectLater(
         backend.control.refreshSubscription(id),
-        throwsA(
-          isA<PlatformException>().having(
-            (e) => e.code,
-            'code',
-            'provider_unreachable',
-          ),
-        ),
+        throwsCode('provider_unreachable'),
       );
     } finally {
       await feed.close(force: true);
@@ -9304,10 +8441,7 @@ $bindInbounds
       var routingHeader =
           'happ://routing/onadd/${base64Encode(utf8.encode(jsonEncode({
             'Name': 'Provider route',
-            'RemoteDNSType': 'DoU',
-            'RemoteDNSIP': '1.1.1.1',
-            'DomesticDNSType': 'DoU',
-            'DomesticDNSIP': '8.8.8.8',
+            ...plainDNS,
             'DirectSites': ['full:example.com'],
           })))}';
       var hideURL = false;
@@ -9398,31 +8532,41 @@ $bindInbounds
     },
   );
 
+  // A list whose one server the compiler refuses, and one with another server
+  // beside it.
+  (String, String) refusedProfiles() {
+    final server = vlessOutbound(
+      '127.0.0.1',
+      Uri.parse(profile).port,
+      tag: 'proxy',
+    );
+    // Two outbounds with one tag: the importer reads each, the compiler refuses the pair.
+    final refused = {
+      'remarks': 'Refused',
+      'outbounds': [
+        server,
+        {'tag': 'proxy', 'protocol': 'freedom'},
+      ],
+    };
+    return (
+      jsonEncode([refused]),
+      jsonEncode([
+        {
+          'remarks': 'Kept',
+          'outbounds': [server],
+        },
+        refused,
+      ]),
+    );
+  }
+
   // A download the importer reads but the compiler refuses is a failed
   // refresh like any other: recorded on the subscription, servers kept. It
   // used to fail only when the change was published, which recorded nothing.
   test(
     'a refresh the compiler refuses is recorded on the subscription',
     () async {
-      // Two outbounds with one tag: the importer reads each, the compiler refuses the pair.
-      final refused = jsonEncode([
-        {
-          'remarks': 'Refused',
-          'outbounds': [
-            vlessOutbound('127.0.0.1', Uri.parse(profile).port, tag: 'proxy'),
-            {'tag': 'proxy', 'protocol': 'freedom'},
-          ],
-        },
-      ]);
-      final refusedMember =
-          (jsonDecode(refused) as List).single as Map<String, Object?>;
-      final mixed = jsonEncode([
-        {
-          'remarks': 'Kept',
-          'outbounds': [(refusedMember['outbounds']! as List).first],
-        },
-        refusedMember,
-      ]);
+      final (refused, mixed) = refusedProfiles();
       var served = profile;
       final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       feed.listen((request) async {
@@ -9438,13 +8582,6 @@ $bindInbounds
             (await backend.control.subscriptions()).subscriptions.singleWhere(
               (s) => s.id == id,
             );
-        Matcher refusedProfile() => throwsA(
-          isA<PlatformException>().having(
-            (e) => e.code,
-            'code',
-            'unsupported_profile',
-          ),
-        );
         final added = await backend.control.importClientProfiles(
           content: 'http://127.0.0.1:${feed.port}/synthetic-token',
         );
@@ -9459,7 +8596,7 @@ $bindInbounds
         served = refused;
         await expectLater(
           backend.control.refreshSubscription(id),
-          refusedProfile(),
+          throwsCode('unsupported_profile'),
         );
         final kept = await group(id);
         expect(kept.status, 'refresh_failed');
@@ -9484,7 +8621,7 @@ $bindInbounds
             freshID,
             challenge: fresh.warning!.challenge,
           ),
-          refusedProfile(),
+          throwsCode('unsupported_profile'),
         );
         final failed = await group(freshID);
         expect(failed.status, 'refresh_failed');
@@ -9535,54 +8672,35 @@ $bindInbounds
       ],
     };
     var served = jsonEncode([server('A', userID), server('B', other)]);
-    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    feed.listen((request) async {
-      request.response.write(served);
-      await request.response.close();
-    });
-    try {
-      final added = await backend.control.addSubscription(
-        'http://127.0.0.1:${feed.port}/hidden',
-      );
-      final id = added.snapshot.subscriptions.single.id;
-      final nodes = (await backend.control.refreshSubscription(
-        id,
-        challenge: added.warning!.challenge,
-      )).snapshot.subscriptions.single.nodes;
-      expect([for (final node in nodes) node.name], ['A', 'B']);
-      await backend.control.selectNode(nodes.last.id);
-      await backend.control.deleteNode(nodes.first.id);
-      served = jsonEncode([server('A', userID, refused: true)]);
-      await expectLater(
-        backend.control.refreshSubscription(id),
-        throwsA(
-          isA<PlatformException>().having(
-            (e) => e.code,
-            'code',
-            'unsupported_profile',
-          ),
-        ),
-      );
-      final kept = await backend.control.subscriptions();
-      expect(kept.selectedNodeId, nodes.last.id);
-      expect(
-        [for (final node in kept.subscriptions.single.nodes) node.name],
-        ['B'],
-      );
-      expect(kept.subscriptions.single.status, 'refresh_failed');
-      final stored = catalogList(
-        catalogMap(storedCatalog!['committed'])['subscriptions'],
-      ).single;
-      expect(stored['refreshError'], 'unsupported_profile');
-      final hidden = catalogList(stored['hiddenNodes']).single;
-      expect(hidden['id'], nodes.first.id);
-      expect(
-        catalogList(catalogMap(hidden['config'])['outbounds']),
-        hasLength(1),
-      );
-    } finally {
-      await feed.close(force: true);
-    }
+    final feed = await serveFeed(() => served);
+    final SubscriptionGroup(:id, :nodes) = await addApproved(
+      'http://127.0.0.1:${feed.port}/hidden',
+    );
+    expect([for (final node in nodes) node.name], ['A', 'B']);
+    await backend.control.selectNode(nodes.last.id);
+    await backend.control.deleteNode(nodes.first.id);
+    served = jsonEncode([server('A', userID, refused: true)]);
+    await expectLater(
+      backend.control.refreshSubscription(id),
+      throwsCode('unsupported_profile'),
+    );
+    final kept = await backend.control.subscriptions();
+    expect(kept.selectedNodeId, nodes.last.id);
+    expect(
+      [for (final node in kept.subscriptions.single.nodes) node.name],
+      ['B'],
+    );
+    expect(kept.subscriptions.single.status, 'refresh_failed');
+    final stored = catalogList(
+      catalogMap(storedCatalog!['committed'])['subscriptions'],
+    ).single;
+    expect(stored['refreshError'], 'unsupported_profile');
+    final hidden = catalogList(stored['hiddenNodes']).single;
+    expect(hidden['id'], nodes.first.id);
+    expect(
+      catalogList(catalogMap(hidden['config'])['outbounds']),
+      hasLength(1),
+    );
   });
 
   // D-9f (review #5): a feed that compiled but whose publication failed (here
@@ -9590,49 +8708,30 @@ $bindInbounds
   // subscription like any other, so its retry schedule outlives a relaunch.
   test('a refresh whose publication fails is recorded on it', () async {
     var served = profile;
-    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    feed.listen((request) async {
-      request.response.write(served);
-      await request.response.close();
-    });
-    try {
-      final added = await backend.control.addSubscription(
-        'http://127.0.0.1:${feed.port}/published',
-      );
-      final id = added.snapshot.subscriptions.single.id;
-      await backend.control.refreshSubscription(
-        id,
-        challenge: added.warning!.challenge,
-      );
-      served = profile.replaceFirst('#Fixture', '#Renamed');
-      rejectNextCommit = true;
-      await expectLater(
-        backend.control.refreshSubscription(id),
-        throwsA(
-          isA<PlatformException>().having(
-            (e) => e.code,
-            'code',
-            'storage_unavailable',
-          ),
-        ),
-      );
-      final stored = catalogList(
-        catalogMap(storedCatalog!['committed'])['subscriptions'],
-      ).single;
-      expect(stored['refreshError'], 'storage_unavailable');
-      expect(stored['status'], 'failed');
-      expect(stored['nextRefreshAt'], isA<num>());
-      expect(catalogList(stored['nodes']).single['name'], 'Fixture');
-      // The next refresh publishes and clears it.
-      await backend.control.refreshSubscription(id);
-      final published = catalogList(
-        catalogMap(storedCatalog!['committed'])['subscriptions'],
-      ).single;
-      expect(published['refreshError'], isNull);
-      expect(catalogList(published['nodes']).single['name'], 'Renamed');
-    } finally {
-      await feed.close(force: true);
-    }
+    final feed = await serveFeed(() => served);
+    final id = (await addApproved(
+      'http://127.0.0.1:${feed.port}/published',
+    )).id;
+    served = profile.replaceFirst('#Fixture', '#Renamed');
+    rejectNextCommit = true;
+    await expectLater(
+      backend.control.refreshSubscription(id),
+      throwsCode('storage_unavailable'),
+    );
+    final stored = catalogList(
+      catalogMap(storedCatalog!['committed'])['subscriptions'],
+    ).single;
+    expect(stored['refreshError'], 'storage_unavailable');
+    expect(stored['status'], 'failed');
+    expect(stored['nextRefreshAt'], isA<num>());
+    expect(catalogList(stored['nodes']).single['name'], 'Fixture');
+    // The next refresh publishes and clears it.
+    await backend.control.refreshSubscription(id);
+    final published = catalogList(
+      catalogMap(storedCatalog!['committed'])['subscriptions'],
+    ).single;
+    expect(published['refreshError'], isNull);
+    expect(catalogList(published['nodes']).single['name'], 'Renamed');
   });
 
   // D-5 (review #4): a refresh that removes the selected server and leaves
@@ -9645,49 +8744,36 @@ $bindInbounds
       final hiddenServer =
           'vless://$userID@127.0.0.1:1?encryption=none&security=none&type=tcp#A';
       var served = '$hiddenServer\n${profile.replaceFirst('#Fixture', '#B')}';
-      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      feed.listen((request) async {
-        request.response.write(served);
-        await request.response.close();
-      });
-      try {
-        final added = await backend.control.addSubscription(
-          'http://127.0.0.1:${feed.port}/intent',
-        );
-        final id = added.snapshot.subscriptions.single.id;
-        final nodes = (await backend.control.refreshSubscription(
-          id,
-          challenge: added.warning!.challenge,
-        )).snapshot.subscriptions.single.nodes;
-        expect([for (final node in nodes) node.name], ['A', 'B']);
-        await backend.control.selectNode(nodes.last.id);
-        await backend.control.deleteNode(nodes.first.id);
-        expect(await backend.control.connect(), 'connected');
-        expect(
-          catalogMap(storedCatalog!['committed'])['connectionIntent'],
-          true,
-        );
-        // Only the server the user hid is left.
-        served = hiddenServer;
-        final refreshed = await backend.control.refreshSubscription(id);
-        expect(refreshed.snapshot.selectedNodeId, isNull);
-        expect(refreshed.snapshot.subscriptions.single.nodes, isEmpty);
-        expect(await backend.control.state(), 'disconnected');
-        expect(
-          catalogMap(storedCatalog!['committed'])['connectionIntent'],
-          false,
-        );
-        // A relaunch has nothing to return to either.
-        await backend.dispose();
-        backend = createBackend();
-        expect(await backend.control.state(), 'disconnected');
-        expect(
-          catalogMap(storedCatalog!['committed'])['connectionIntent'],
-          false,
-        );
-      } finally {
-        await feed.close(force: true);
-      }
+      final feed = await serveFeed(() => served);
+      final SubscriptionGroup(:id, :nodes) = await addApproved(
+        'http://127.0.0.1:${feed.port}/intent',
+      );
+      expect([for (final node in nodes) node.name], ['A', 'B']);
+      await backend.control.selectNode(nodes.last.id);
+      await backend.control.deleteNode(nodes.first.id);
+      expect(await backend.control.connect(), 'connected');
+      expect(
+        catalogMap(storedCatalog!['committed'])['connectionIntent'],
+        true,
+      );
+      // Only the server the user hid is left.
+      served = hiddenServer;
+      final refreshed = await backend.control.refreshSubscription(id);
+      expect(refreshed.snapshot.selectedNodeId, isNull);
+      expect(refreshed.snapshot.subscriptions.single.nodes, isEmpty);
+      expect(await backend.control.state(), 'disconnected');
+      expect(
+        catalogMap(storedCatalog!['committed'])['connectionIntent'],
+        false,
+      );
+      // A relaunch has nothing to return to either.
+      await backend.dispose();
+      backend = createBackend();
+      expect(await backend.control.state(), 'disconnected');
+      expect(
+        catalogMap(storedCatalog!['committed'])['connectionIntent'],
+        false,
+      );
     },
   );
 
@@ -9695,54 +8781,46 @@ $bindInbounds
   // add's approval selects its first server (D-6); a refresh of a restored
   // subscription, which has no last success, selects nothing once approved.
   test('an approval finishes the refresh that asked for it', () async {
-    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    feed.listen((request) async {
-      request.response.write(profile);
-      await request.response.close();
-    });
-    try {
-      final added = await backend.control.addSubscription(
-        'http://127.0.0.1:${feed.port}/approval',
-      );
-      final id = added.snapshot.subscriptions.single.id;
-      final approved = await backend.control.refreshSubscription(
-        id,
-        challenge: added.warning!.challenge,
-      );
-      expect(
-        approved.snapshot.selectedNodeId,
-        approved.snapshot.subscriptions.single.nodes.single.id,
-      );
-      // As a restore leaves it: nothing selected, no approval, no success.
-      await backend.dispose();
-      final committed = catalogMap(storedCatalog!['committed']);
-      storedCatalog = {
-        ...storedCatalog!,
-        'committed': {
-          ...committed,
-          'selectedNodeId': null,
-          'subscriptions': [
-            for (final source in catalogList(committed['subscriptions']))
-              {
-                ...source,
-                'approvedChain': <Object?>[],
-                'status': 'needsApproval',
-              }..remove('lastSuccessfulFetch'),
-          ],
-        },
-      };
-      backend = createBackend();
-      final warned = await backend.control.refreshSubscription(id);
-      expect(warned.warning, isNotNull);
-      final refreshed = await backend.control.refreshSubscription(
-        id,
-        challenge: warned.warning!.challenge,
-      );
-      expect(refreshed.snapshot.subscriptions.single.nodes, hasLength(1));
-      expect(refreshed.snapshot.selectedNodeId, isNull);
-    } finally {
-      await feed.close(force: true);
-    }
+    final feed = await serveFeed(() => profile);
+    final added = await backend.control.addSubscription(
+      'http://127.0.0.1:${feed.port}/approval',
+    );
+    final id = added.snapshot.subscriptions.single.id;
+    final approved = await backend.control.refreshSubscription(
+      id,
+      challenge: added.warning!.challenge,
+    );
+    expect(
+      approved.snapshot.selectedNodeId,
+      approved.snapshot.subscriptions.single.nodes.single.id,
+    );
+    // As a restore leaves it: nothing selected, no approval, no success.
+    await backend.dispose();
+    final committed = catalogMap(storedCatalog!['committed']);
+    storedCatalog = {
+      ...storedCatalog!,
+      'committed': {
+        ...committed,
+        'selectedNodeId': null,
+        'subscriptions': [
+          for (final source in catalogList(committed['subscriptions']))
+            {
+              ...source,
+              'approvedChain': <Object?>[],
+              'status': 'needsApproval',
+            }..remove('lastSuccessfulFetch'),
+        ],
+      },
+    };
+    backend = createBackend();
+    final warned = await backend.control.refreshSubscription(id);
+    expect(warned.warning, isNotNull);
+    final refreshed = await backend.control.refreshSubscription(
+      id,
+      challenge: warned.warning!.challenge,
+    );
+    expect(refreshed.snapshot.subscriptions.single.nodes, hasLength(1));
+    expect(refreshed.snapshot.selectedNodeId, isNull);
   });
 
   // D-6 (review #16): pasting a server into a catalog with nothing selected
@@ -9794,8 +8872,6 @@ $bindInbounds
         'outbounds': [vlessOutbound('127.0.0.1', 1, id: user)],
       },
     };
-    Matcher fails(String code) =>
-        throwsA(isA<PlatformException>().having((e) => e.code, 'code', code));
     final shown = {...server('A', userID), 'id': 'same'};
     final hidden = {
       ...server('B', '00000000-0000-4000-8000-000000000002'),
@@ -9809,7 +8885,7 @@ $bindInbounds
         [shown, hidden],
         hidden: {'same'},
       ),
-      fails('invalid_profile'),
+      throwsCode('invalid_profile'),
     );
     expect(
       failures.last,
@@ -9823,7 +8899,7 @@ $bindInbounds
         [shown],
         refused: {0},
       ),
-      fails('unsupported_profile'),
+      throwsCode('unsupported_profile'),
     );
     expect(
       failures.last,
@@ -9876,25 +8952,7 @@ $bindInbounds
   // A pasted list is as lenient as a download: a server the compiler refuses
   // is left out and counted, and the servers already there stay.
   test('a local import leaves out a server the compiler refuses', () async {
-    // Two outbounds with one tag: the importer reads each, the compiler refuses the pair.
-    final refused = jsonEncode([
-      {
-        'remarks': 'Refused',
-        'outbounds': [
-          vlessOutbound('127.0.0.1', Uri.parse(profile).port, tag: 'proxy'),
-          {'tag': 'proxy', 'protocol': 'freedom'},
-        ],
-      },
-    ]);
-    final refusedMember =
-        (jsonDecode(refused) as List).single as Map<String, Object?>;
-    final mixed = jsonEncode([
-      {
-        'remarks': 'Kept',
-        'outbounds': [(refusedMember['outbounds']! as List).first],
-      },
-      refusedMember,
-    ]);
+    final (refused, mixed) = refusedProfiles();
     final first = (await backend.control.importClientProfiles(
       content: profile,
     )).snapshot.subscriptions.single;
@@ -9916,13 +8974,7 @@ $bindInbounds
     final before = jsonEncode(storedCatalog);
     await expectLater(
       backend.control.importClientProfiles(content: refused),
-      throwsA(
-        isA<PlatformException>().having(
-          (e) => e.code,
-          'code',
-          'unsupported_profile',
-        ),
-      ),
+      throwsCode('unsupported_profile'),
     );
     expect(jsonEncode(storedCatalog), before);
     expect(
@@ -9937,10 +8989,7 @@ $bindInbounds
     const password = 'synthetic backup password';
     Map<String, Object?> route(String name) => {
       'Name': name,
-      'RemoteDNSType': 'DoU',
-      'RemoteDNSIP': '1.1.1.1',
-      'DomesticDNSType': 'DoU',
-      'DomesticDNSIP': '8.8.8.8',
+      ...plainDNS,
     };
     var providerName = 'Provider route';
     final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -9953,14 +9002,7 @@ $bindInbounds
       await request.response.close();
     });
     try {
-      final added = await backend.control.addSubscription(
-        'http://127.0.0.1:${feed.port}/feed',
-      );
-      final id = added.snapshot.subscriptions.single.id;
-      await backend.control.refreshSubscription(
-        id,
-        challenge: added.warning!.challenge,
-      );
+      final id = (await addApproved('http://127.0.0.1:${feed.port}/feed')).id;
       var routes = await backend.control.routingProfiles();
       final provider = routes.profiles.single.id;
       // Adding the subscription applies the provider's profile.
@@ -10192,23 +9234,10 @@ $bindInbounds
       Future<Object?> connectedSince() async =>
           (await backend.control.runtimeMetrics())['connectedSince'];
       try {
-        var result = await backend.control.addSubscription(
+        final SubscriptionGroup(:id, :nodes) = await addApproved(
           'http://127.0.0.1:${feed.port}/feed',
         );
-        final id = result.snapshot.subscriptions.single.id;
-        for (
-          var attempt = 0;
-          result.warning != null && attempt < 4;
-          attempt++
-        ) {
-          result = await backend.control.refreshSubscription(
-            id,
-            challenge: result.warning!.challenge,
-          );
-        }
-        await backend.control.selectNode(
-          result.snapshot.subscriptions.single.nodes.single.id,
-        );
+        await backend.control.selectNode(nodes.single.id);
         expect(await backend.control.connect(), 'connected');
         final started = await connectedSince();
         expect(started, isNotNull);
@@ -10273,24 +9302,10 @@ $bindInbounds
       });
       final events = <String?>[];
       try {
-        var result = await backend.control.addSubscription(
+        final SubscriptionGroup(:id, :nodes) = await addApproved(
           'http://127.0.0.1:${feed.port}/sub/fixture-token',
         );
-        final id = result.snapshot.subscriptions.single.id;
-        for (
-          var attempt = 0;
-          result.warning != null && attempt < 4;
-          attempt++
-        ) {
-          result = await backend.control.refreshSubscription(
-            id,
-            challenge: result.warning!.challenge,
-          );
-        }
-        final ids = [
-          for (final node in result.snapshot.subscriptions.single.nodes)
-            node.id,
-        ];
+        final ids = [for (final node in nodes) node.id];
         expect(ids, hasLength(3));
         await backend.control.setNodeFavorite(ids[0], true);
         await backend.control.renameNode(ids[0], 'My Frankfurt');
@@ -10464,11 +9479,7 @@ $bindInbounds
 
   });
 
-  // D-4: the details ask a subscription's account page live and store
-  // nothing. Approvals name exact URLs, so a provider on this device whose
-  // feed the user approved needs its own approval for the page: the details
-  // show nothing rather than ask (the page itself is tested in
-  // Vendor/libXray/share).
+  // D-4: the details ask a subscription's account page live and store nothing.
   test('a subscription\'s account page is asked live', () async {
     final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final queries = <String>[];
@@ -10492,17 +9503,10 @@ $bindInbounds
       await request.response.close();
     });
     try {
-      var result = await backend.control.addSubscription(
+      final SubscriptionGroup(:id, :nodes) = await addApproved(
         'http://127.0.0.1:${feed.port}/sub/fixture-token?lang=en',
       );
-      final id = result.snapshot.subscriptions.single.id;
-      for (var attempt = 0; result.warning != null && attempt < 4; attempt++) {
-        result = await backend.control.refreshSubscription(
-          id,
-          challenge: result.warning!.challenge,
-        );
-      }
-      expect(result.snapshot.subscriptions.single.nodes, hasLength(1));
+      expect(nodes, hasLength(1));
       final before = jsonEncode(storedCatalog);
       final refreshes = queries.length;
       // Same-origin approval covers ?format=info; a plain feed answer maps to null without altering the catalog.
@@ -10528,54 +9532,37 @@ $bindInbounds
   });
 
   test('a renamed server keeps its name and a deleted one is gone', () async {
-    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    feed.listen((request) async {
-      request.response.write(
-        'socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second\nsocks://127.0.0.1:1082#Third\n',
-      );
-      await request.response.close();
-    });
-    try {
-      var result = await backend.control.addSubscription(
-        'http://127.0.0.1:${feed.port}/servers',
-      );
-      final id = result.snapshot.subscriptions.single.id;
-      for (var attempt = 0; result.warning != null && attempt < 4; attempt++) {
-        result = await backend.control.refreshSubscription(
-          id,
-          challenge: result.warning!.challenge,
-        );
-      }
-      final ids = [
-        for (final node in result.snapshot.subscriptions.single.nodes) node.id,
-      ];
-      await backend.control.selectNode(ids[0]);
-      await backend.control.renameNode(ids[1], ' Mine ');
-      await backend.control.refreshSubscription(id);
-      Future<List<SubscriptionNode>> nodes() async =>
-          (await backend.control.subscriptions()).subscriptions.single.nodes;
-      expect(
-        [for (final node in await nodes()) node.name],
-        ['First', 'Mine', 'Third'],
-      );
-      final shared = await backend.control.shareClient(ids[1]);
-      expect(jsonDecode(shared['text']! as String)['remarks'], 'Mine');
-      await backend.control.renameNode(ids[1], '');
-      expect((await nodes())[1].name, 'Second');
-      await expectLater(
-        backend.control.deleteNode(ids[0]),
-        throwsA(isA<PlatformException>()),
-      );
-      await backend.control.deleteNode(ids[2]);
-      await backend.control.deleteNode(ids[1]);
-      expect([for (final node in await nodes()) node.id], [ids[0]]);
-      await expectLater(
-        backend.control.deleteNode(ids[0]),
-        throwsA(isA<PlatformException>()),
-      );
-    } finally {
-      await feed.close(force: true);
-    }
+    final feed = await serveFeed(
+      () =>
+          'socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second\nsocks://127.0.0.1:1082#Third\n',
+    );
+    final source = await addApproved('http://127.0.0.1:${feed.port}/servers');
+    final id = source.id;
+    final ids = [for (final node in source.nodes) node.id];
+    await backend.control.selectNode(ids[0]);
+    await backend.control.renameNode(ids[1], ' Mine ');
+    await backend.control.refreshSubscription(id);
+    Future<List<SubscriptionNode>> nodes() async =>
+        (await backend.control.subscriptions()).subscriptions.single.nodes;
+    expect(
+      [for (final node in await nodes()) node.name],
+      ['First', 'Mine', 'Third'],
+    );
+    final shared = await backend.control.shareClient(ids[1]);
+    expect(jsonDecode(shared['text']! as String)['remarks'], 'Mine');
+    await backend.control.renameNode(ids[1], '');
+    expect((await nodes())[1].name, 'Second');
+    await expectLater(
+      backend.control.deleteNode(ids[0]),
+      throwsA(isA<PlatformException>()),
+    );
+    await backend.control.deleteNode(ids[2]);
+    await backend.control.deleteNode(ids[1]);
+    expect([for (final node in await nodes()) node.id], [ids[0]]);
+    await expectLater(
+      backend.control.deleteNode(ids[0]),
+      throwsA(isA<PlatformException>()),
+    );
   });
 
   // The per-app editor asks the core which rules match running programs: the
@@ -10607,22 +9594,8 @@ $bindInbounds
         );
         await request.response.close();
       });
-      Future<String> add(String path) async {
-        var result = await backend.control.addSubscription(
-          'http://127.0.0.1:${feed.port}$path',
-        );
-        for (
-          var attempt = 0;
-          result.warning != null && attempt < 4;
-          attempt++
-        ) {
-          result = await backend.control.refreshSubscription(
-            result.warning!.subscriptionId,
-            challenge: result.warning!.challenge,
-          );
-        }
-        return result.snapshot.subscriptions.last.id;
-      }
+      Future<String> add(String path) async =>
+          (await addApproved('http://127.0.0.1:${feed.port}$path')).id;
 
       try {
         final first = await add('/first'), second = await add('/second');
@@ -10648,144 +9621,103 @@ $bindInbounds
   test(
     'a hidden server stays hidden across refreshes and a restore, which keeps renames and favorites',
     () async {
-      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      feed.listen((request) async {
-        request.response.write(
-          'socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second\nsocks://127.0.0.1:1082#Third\n',
-        );
-        await request.response.close();
-      });
+      final feed = await serveFeed(
+        () =>
+            'socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second\nsocks://127.0.0.1:1082#Third\n',
+      );
       const password = 'synthetic backup password';
-      Future<SubscriptionGroup> approve(
-        SubscriptionOperationResult result,
-      ) async {
-        for (
-          var attempt = 0;
-          result.warning != null && attempt < 4;
-          attempt++
-        ) {
-          result = await backend.control.refreshSubscription(
-            result.snapshot.subscriptions.single.id,
-            challenge: result.warning!.challenge,
-          );
-        }
-        return result.snapshot.subscriptions.single;
-      }
-
       Future<SubscriptionGroup> group() async =>
           (await backend.control.subscriptions()).subscriptions.single;
-      try {
-        var source = await approve(
-          await backend.control.addSubscription(
-            'http://127.0.0.1:${feed.port}/servers',
-          ),
-        );
-        final ids = [for (final node in source.nodes) node.id];
-        await backend.control.selectNode(ids[0]);
-        await backend.control.renameNode(ids[1], 'Mine');
-        await backend.control.setNodeFavorite(ids[1], true);
-        await backend.control.deleteNode(ids[2]);
-        await backend.control.refreshSubscription(source.id);
-        source = await group();
-        expect([for (final node in source.nodes) node.name], ['First', 'Mine']);
-        expect(source.hiddenNodes, [(id: ids[2], name: 'Third')]);
+      var source = await addApproved('http://127.0.0.1:${feed.port}/servers');
+      final ids = [for (final node in source.nodes) node.id];
+      await backend.control.selectNode(ids[0]);
+      await backend.control.renameNode(ids[1], 'Mine');
+      await backend.control.setNodeFavorite(ids[1], true);
+      await backend.control.deleteNode(ids[2]);
+      await backend.control.refreshSubscription(source.id);
+      source = await group();
+      expect([for (final node in source.nodes) node.name], ['First', 'Mine']);
+      expect(source.hiddenNodes, [(id: ids[2], name: 'Third')]);
 
-        await backend.control.exportCatalogBackup(password);
-        final file = File.fromUri(temporary.uri.resolve('hidden backup.json'));
-        await file.writeAsString(savedBackup!);
-        pickedPath = file.path;
-        await backend.control.restoreCatalogBackup(password);
-        final restored = await group();
-        await approve(await backend.control.refreshSubscription(restored.id));
-        source = await group();
-        expect([for (final node in source.nodes) node.name], ['First', 'Mine']);
-        expect(source.nodes[1].favorite, isTrue);
-        expect([for (final node in source.hiddenNodes) node.name], ['Third']);
-        // The restored rename still knows the provider's name.
-        await backend.control.renameNode(source.nodes[1].id, '');
-        expect((await group()).nodes[1].name, 'Second');
+      await backend.control.exportCatalogBackup(password);
+      final file = File.fromUri(temporary.uri.resolve('hidden backup.json'));
+      await file.writeAsString(savedBackup!);
+      pickedPath = file.path;
+      await backend.control.restoreCatalogBackup(password);
+      final restored = await group();
+      await approve(await backend.control.refreshSubscription(restored.id));
+      source = await group();
+      expect([for (final node in source.nodes) node.name], ['First', 'Mine']);
+      expect(source.nodes[1].favorite, isTrue);
+      expect([for (final node in source.hiddenNodes) node.name], ['Third']);
+      // The restored rename still knows the provider's name.
+      await backend.control.renameNode(source.nodes[1].id, '');
+      expect((await group()).nodes[1].name, 'Second');
 
-        await backend.control.showNode(source.hiddenNodes.single.id);
-        await backend.control.refreshSubscription(source.id);
-        source = await group();
-        expect(
-          [for (final node in source.nodes) node.name],
-          ['First', 'Second', 'Third'],
-        );
-        expect(source.hiddenNodes, isEmpty);
-      } finally {
-        await feed.close(force: true);
-      }
+      await backend.control.showNode(source.hiddenNodes.single.id);
+      await backend.control.refreshSubscription(source.id);
+      source = await group();
+      expect(
+        [for (final node in source.nodes) node.name],
+        ['First', 'Second', 'Third'],
+      );
+      expect(source.hiddenNodes, isEmpty);
     },
   );
 
   test(
     'hiding servers together keeps them out of refreshes, deletes local ones and refuses the selected',
     () async {
-      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      feed.listen((request) async {
-        request.response.write(
-          'socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second\nsocks://127.0.0.1:1082#Third\n',
-        );
-        await request.response.close();
-      });
+      final feed = await serveFeed(
+        () =>
+            'socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second\nsocks://127.0.0.1:1082#Third\n',
+      );
       Future<SubscriptionGroup> group(String id) async =>
           (await backend.control.subscriptions()).subscriptions.singleWhere(
             (group) => group.id == id,
           );
-      try {
-        var added = await backend.control.addSubscription(
-          'http://127.0.0.1:${feed.port}/servers',
+      final remote = await addApproved(
+        'http://127.0.0.1:${feed.port}/servers',
+      );
+      final ids = [for (final node in remote.nodes) node.id];
+      await backend.control.selectNode(ids[0]);
+      // The selected server refuses the whole batch, as does a subscription's last one.
+      for (final batch in [
+        [ids[1], ids[0]],
+        [ids[1], 'missing'],
+      ]) {
+        await expectLater(
+          backend.control.deleteNodes(batch),
+          throwsA(isA<PlatformException>()),
         );
-        for (var i = 0; added.warning != null && i < 4; i++) {
-          added = await backend.control.refreshSubscription(
-            added.warning!.subscriptionId,
-            challenge: added.warning!.challenge,
-          );
-        }
-        final remote = added.snapshot.subscriptions.single;
-        final ids = [for (final node in remote.nodes) node.id];
-        await backend.control.selectNode(ids[0]);
-        // The selected server refuses the whole batch, as does a subscription's last one.
-        for (final batch in [
-          [ids[1], ids[0]],
-          [ids[1], 'missing'],
-        ]) {
-          await expectLater(
-            backend.control.deleteNodes(batch),
-            throwsA(isA<PlatformException>()),
-          );
-        }
-        expect((await group(remote.id)).nodes, hasLength(3));
-        final hidden = await backend.control.deleteNodes([ids[1], ids[2]]);
-        expect(
-          [for (final node in hidden.subscriptions.single.nodes) node.name],
-          ['First'],
-        );
-        await backend.control.refreshSubscription(remote.id);
-        final refreshed = await group(remote.id);
-        expect([for (final node in refreshed.nodes) node.name], ['First']);
-        expect(
-          [for (final node in refreshed.hiddenNodes) node.name],
-          ['Second', 'Third'],
-        );
-
-        final gone = Uri.parse(profile).replace(port: 9, fragment: 'Gone');
-        final imported = await backend.control.importClientProfiles(
-          content: '$profile\n$gone',
-        );
-        final local = imported.snapshot.subscriptions.singleWhere(
-          (group) => group.isLocal,
-        );
-        await backend.control.deleteNodes([
-          local.nodes.singleWhere((node) => node.name == 'Gone').id,
-        ]);
-        final kept = await group(local.id);
-        expect([for (final node in kept.nodes) node.name], ['Fixture']);
-        expect(kept.hiddenNodes, isEmpty);
-      } finally {
-        await feed.close(force: true);
       }
+      expect((await group(remote.id)).nodes, hasLength(3));
+      final hidden = await backend.control.deleteNodes([ids[1], ids[2]]);
+      expect(
+        [for (final node in hidden.subscriptions.single.nodes) node.name],
+        ['First'],
+      );
+      await backend.control.refreshSubscription(remote.id);
+      final refreshed = await group(remote.id);
+      expect([for (final node in refreshed.nodes) node.name], ['First']);
+      expect(
+        [for (final node in refreshed.hiddenNodes) node.name],
+        ['Second', 'Third'],
+      );
+
+      final gone = Uri.parse(profile).replace(port: 9, fragment: 'Gone');
+      final imported = await backend.control.importClientProfiles(
+        content: '$profile\n$gone',
+      );
+      final local = imported.snapshot.subscriptions.singleWhere(
+        (group) => group.isLocal,
+      );
+      await backend.control.deleteNodes([
+        local.nodes.singleWhere((node) => node.name == 'Gone').id,
+      ]);
+      final kept = await group(local.id);
+      expect([for (final node in kept.nodes) node.name], ['Fixture']);
+      expect(kept.hiddenNodes, isEmpty);
     },
   );
 
@@ -10903,15 +9835,10 @@ $bindInbounds
         await request.response.close();
       });
       try {
-        final added = await backend.control.addSubscription(
+        final SubscriptionGroup(:id, :nodes) = await addApproved(
           'http://127.0.0.1:${feed.port}/feed',
         );
-        final id = added.snapshot.subscriptions.single.id;
-        final imported = await backend.control.refreshSubscription(
-          id,
-          challenge: added.warning!.challenge,
-        );
-        final original = imported.snapshot.subscriptions.single.nodes.single;
+        final original = nodes.single;
         await backend.control.selectNode(original.id);
         var revision = original.configurationRevision;
         for (final host in ['localhost', '127.0.0.1']) {
@@ -10946,95 +9873,63 @@ $bindInbounds
     'subscription duplicates and preferences survive relaunch and background refresh',
     () async {
       var content = profile;
-      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      feed.listen((request) async {
-        request.response.write(content);
-        await request.response.close();
-      });
-      try {
-        final url = 'http://127.0.0.1:${feed.port}/feed';
-        final added = await backend.control.addSubscription('$url#First label');
-        final id = added.snapshot.subscriptions.single.id;
-        final duplicate = await backend.control.addSubscription(
-          '$url#Another label',
-        );
-        expect(duplicate.snapshot.subscriptions.single.id, id);
-        await backend.control.refreshSubscription(
-          id,
-          challenge: duplicate.warning!.challenge,
-        );
-        var node = (await backend.control.subscriptions())
-            .subscriptions
-            .single
-            .nodes
-            .single;
-        final nodeId = node.id;
-        await backend.control.setNodeFavorite(nodeId, true);
-        await backend.control.selectNode(nodeId);
-        await backend.control.connect();
-        node = (await backend.control.subscriptions())
-            .subscriptions
-            .single
-            .nodes
-            .single;
-        expect(node.favorite, true);
-        expect(node.lastSuccessAt, isNotNull);
-        expect(node.lastSuccessCurrent, true);
-        final revision = node.configurationRevision;
-        final success = node.lastSuccessAt;
-        final running = lastProcess;
-        var runtimeExited = false;
-        unawaited(
-          running!.exitCode.then((_) {
-            runtimeExited = true;
-          }),
-        );
-        content = profile.replaceFirst('#Fixture', '#Renamed');
-        await backend.control.refreshSubscription(id);
-        node = (await backend.control.subscriptions())
-            .subscriptions
-            .single
-            .nodes
-            .single;
-        expect(node.id, nodeId);
-        expect(node.configurationRevision, revision);
-        expect(node.favorite, true);
-        expect(node.lastSuccessAt, success);
-        expect(runtimeExited, false);
-        await backend.control.disconnect();
-        await backend.dispose();
-        backend = DesktopProxy(
-          corePath: corePath,
-          startProcess: startCore,
-          domainPath: domainPath,
-          catalogIO: storage,
-          platformIO: (_, _) async => {},
-        );
-        node = (await backend.control.subscriptions())
-            .subscriptions
-            .single
-            .nodes
-            .single;
-        expect(node.favorite, true);
-        expect(node.lastSuccessAt, success);
-        expect(node.lastSuccessCurrent, true);
-        // Background refreshes use the native owner directly and apply at once.
-        content = content.replaceFirst('127.0.0.1:', '127.0.0.2:');
-        await backend.request('refreshSubscription', {'id': id});
-        node = (await backend.control.subscriptions())
-            .subscriptions
-            .single
-            .nodes
-            .single;
-        expect(node.id, nodeId);
-        expect(node.favorite, true);
-        expect(node.configurationRevision, isNot(revision));
-        expect(node.lastSuccessAt, success);
-        expect(node.lastSuccessCurrent, false);
-        expect(await backend.control.state(), 'prepared');
-      } finally {
-        await feed.close(force: true);
-      }
+      final feed = await serveFeed(() => content);
+      final url = 'http://127.0.0.1:${feed.port}/feed';
+      final added = await backend.control.addSubscription('$url#First label');
+      final id = added.snapshot.subscriptions.single.id;
+      final duplicate = await backend.control.addSubscription(
+        '$url#Another label',
+      );
+      expect(duplicate.snapshot.subscriptions.single.id, id);
+      await backend.control.refreshSubscription(
+        id,
+        challenge: duplicate.warning!.challenge,
+      );
+      Future<SubscriptionNode> read() async =>
+          (await backend.control.subscriptions()).subscriptions.single.nodes.single;
+      var node = await read();
+      final nodeId = node.id;
+      await backend.control.setNodeFavorite(nodeId, true);
+      await backend.control.selectNode(nodeId);
+      await backend.control.connect();
+      node = await read();
+      expect(node.favorite, true);
+      expect(node.lastSuccessAt, isNotNull);
+      expect(node.lastSuccessCurrent, true);
+      final revision = node.configurationRevision;
+      final success = node.lastSuccessAt;
+      final running = lastProcess;
+      var runtimeExited = false;
+      unawaited(
+        running!.exitCode.then((_) {
+          runtimeExited = true;
+        }),
+      );
+      content = profile.replaceFirst('#Fixture', '#Renamed');
+      await backend.control.refreshSubscription(id);
+      node = await read();
+      expect(node.id, nodeId);
+      expect(node.configurationRevision, revision);
+      expect(node.favorite, true);
+      expect(node.lastSuccessAt, success);
+      expect(runtimeExited, false);
+      await backend.control.disconnect();
+      await backend.dispose();
+      backend = createBackend();
+      node = await read();
+      expect(node.favorite, true);
+      expect(node.lastSuccessAt, success);
+      expect(node.lastSuccessCurrent, true);
+      // Background refreshes use the native owner directly and apply at once.
+      content = content.replaceFirst('127.0.0.1:', '127.0.0.2:');
+      await backend.request('refreshSubscription', {'id': id});
+      node = await read();
+      expect(node.id, nodeId);
+      expect(node.favorite, true);
+      expect(node.configurationRevision, isNot(revision));
+      expect(node.lastSuccessAt, success);
+      expect(node.lastSuccessCurrent, false);
+      expect(await backend.control.state(), 'prepared');
     },
   );
 
@@ -11044,43 +9939,29 @@ $bindInbounds
       const trojan =
           'trojan://synthetic@192.0.2.2:443?security=tls&sni=example.com#Fixture';
       var content = '$profile\n$trojan';
-      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      feed.listen((request) async {
-        request.response.write(content);
-        await request.response.close();
-      });
-      try {
-        final added = await backend.control.addSubscription(
-          'http://127.0.0.1:${feed.port}/feed',
-        );
-        final id = added.snapshot.subscriptions.single.id;
-        final fetched = await backend.control.refreshSubscription(
-          id,
-          challenge: added.warning!.challenge,
-        );
-        final original = fetched.snapshot.subscriptions.single.nodes;
-        final vless = original.singleWhere((node) => node.protocol == 'VLESS');
-        final unchanged = original.singleWhere(
-          (node) => node.protocol == 'Trojan',
-        );
-        await backend.control.setNodeFavorite(vless.id, true);
-        content =
-            '$trojan\n${profile.replaceFirst('127.0.0.1:', '127.0.0.2:')}';
-        final refreshed = await backend.control.refreshSubscription(id);
-        final nodes = refreshed.snapshot.subscriptions.single.nodes;
-        expect(nodes.map((node) => node.id), [unchanged.id, vless.id]);
-        expect(nodes.last.favorite, true);
-        expect(
-          nodes.last.configurationRevision,
-          isNot(vless.configurationRevision),
-        );
-        expect(
-          nodes.first.configurationRevision,
-          unchanged.configurationRevision,
-        );
-      } finally {
-        await feed.close(force: true);
-      }
+      final feed = await serveFeed(() => content);
+      final SubscriptionGroup(:id, nodes: original) = await addApproved(
+        'http://127.0.0.1:${feed.port}/feed',
+      );
+      final vless = original.singleWhere((node) => node.protocol == 'VLESS');
+      final unchanged = original.singleWhere(
+        (node) => node.protocol == 'Trojan',
+      );
+      await backend.control.setNodeFavorite(vless.id, true);
+      content =
+          '$trojan\n${profile.replaceFirst('127.0.0.1:', '127.0.0.2:')}';
+      final refreshed = await backend.control.refreshSubscription(id);
+      final nodes = refreshed.snapshot.subscriptions.single.nodes;
+      expect(nodes.map((node) => node.id), [unchanged.id, vless.id]);
+      expect(nodes.last.favorite, true);
+      expect(
+        nodes.last.configurationRevision,
+        isNot(vless.configurationRevision),
+      );
+      expect(
+        nodes.first.configurationRevision,
+        unchanged.configurationRevision,
+      );
     },
   );
 
@@ -11094,10 +9975,7 @@ $bindInbounds
       ];
       Map<String, Object?> route(List<String> direct) => {
         'Name': 'Large route',
-        'RemoteDNSType': 'DoU',
-        'RemoteDNSIP': '1.1.1.1',
-        'DomesticDNSType': 'DoU',
-        'DomesticDNSIP': '8.8.8.8',
+        ...plainDNS,
         'DirectSites': direct,
       };
       final imported = await backend.control.importClientProfiles(
@@ -11141,10 +10019,7 @@ $bindInbounds
       final routeId = (await backend.control.importRouting(
         jsonEncode({
           'Name': 'Huge route',
-          'RemoteDNSType': 'DoU',
-          'RemoteDNSIP': '1.1.1.1',
-          'DomesticDNSType': 'DoU',
-          'DomesticDNSIP': '8.8.8.8',
+          ...plainDNS,
           'DirectSites': [
             for (var i = 0; i < 40000; i++) 'full:${'x' * 48}-$i.example',
           ],
@@ -11179,10 +10054,7 @@ $passOn
     await prepare();
     final route = {
       'Name': 'Asset revision',
-      'RemoteDNSType': 'DoU',
-      'RemoteDNSIP': '1.1.1.1',
-      'DomesticDNSType': 'DoU',
-      'DomesticDNSIP': '8.8.8.8',
+      ...plainDNS,
       'Geositeurl': 'https://fixture.invalid/first.dat',
     };
     final routeId = (await backend.control.importRouting(
@@ -11231,24 +10103,13 @@ if request['method'] == 'prepareRoutingAssets':
     os.makedirs(os.path.join(${jsonEncode(assets)}, revision))
     print(json.dumps({'success': True, 'data': {'assetRevision': revision, 'geofileStatus': 'ready', 'reductionStatus': 'ready', 'geofiles': []}}), flush=True)
     sys.exit()
-child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
-child.stdin.write(line.encode())
-child.stdin.flush()
-# The core answers on this stdout; a runtime lasts until the controller closes this pipe.
-def forward_eof():
-    sys.stdin.read()
-    child.stdin.close()
-threading.Thread(target=forward_eof, daemon=True).start()
-sys.exit(child.wait())
+$passOnRuntime
 ''');
     await prepare();
     final routeId = (await backend.control.importRouting(
       jsonEncode({
         'Name': 'Lost geofiles',
-        'RemoteDNSType': 'DoU',
-        'RemoteDNSIP': '1.1.1.1',
-        'DomesticDNSType': 'DoU',
-        'DomesticDNSIP': '8.8.8.8',
+        ...plainDNS,
         'DirectSites': ['full:example.com'],
         'Geositeurl': 'https://fixture.invalid/geosite.dat',
       }),
@@ -11284,10 +10145,7 @@ sys.exit(child.wait())
     expect(Directory('$assets/${revision()}').existsSync(), isTrue);
     // One preparation per connect, each from the lost revision.
     expect((await preparations.readAsLines()).sublist(prepared), [lost, lost]);
-    await checkSocks(
-      (await backend.control.tunnelSettings()).socksPort,
-      target.port,
-    );
+    await checkTunnel();
   });
 
   test(
@@ -11330,14 +10188,7 @@ if request['method'] == 'prepareRoutingAssets':
         out.write(geosite_test())
     print(json.dumps({'success': True, 'data': {'assetRevision': revision, 'geofileStatus': 'ready', 'reductionStatus': 'ready', 'geofiles': []}}), flush=True)
     sys.exit()
-child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
-child.stdin.write(line.encode())
-child.stdin.flush()
-def forward_eof():
-    sys.stdin.read()
-    child.stdin.close()
-threading.Thread(target=forward_eof, daemon=True).start()
-sys.exit(child.wait())
+$passOnRuntime
 ''');
       await prepare();
       final settings = (await backend.control.tunnelSettings()).copyWith(
@@ -11345,28 +10196,15 @@ sys.exit(child.wait())
         blockWithoutVPN: true,
       );
       await backend.control.updateTunnelSettings(settings);
-      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      addTearDown(feed.close);
-      feed.listen((request) async {
-        request.response.write(profile);
-        await request.response.close();
-      });
-      final added = await backend.control.addSubscription(
+      final feed = await serveFeed(() => profile);
+      final remoteId = (await addApproved(
         'http://127.0.0.1:${feed.port}/feed',
-      );
-      final remoteId = added.snapshot.subscriptions.last.id;
-      await backend.control.refreshSubscription(
-        remoteId,
-        challenge: added.warning!.challenge,
-      );
+      )).id;
       final localId =
           (await backend.control.subscriptions()).subscriptions.first.id;
       CatalogMap geoRoute(String name, String path) => {
         'Name': name,
-        'RemoteDNSType': 'DoU',
-        'RemoteDNSIP': '1.1.1.1',
-        'DomesticDNSType': 'DoU',
-        'DomesticDNSIP': '8.8.8.8',
+        ...plainDNS,
         'DirectSites': ['geosite:test'],
         'Geositeurl': 'https://fixture.invalid/$path.dat',
         'UseChunkFiles': 'true',
@@ -11414,9 +10252,7 @@ sys.exit(child.wait())
       await offline.create();
       await expectLater(
         backend.control.connect(),
-        throwsA(
-          isA<PlatformException>().having((e) => e.code, 'code', 'assets_missing'),
-        ),
+        throwsCode('assets_missing'),
       );
       expect(await backend.control.state(), 'failed');
       expect(os.current, {'port': settings.httpPort});
@@ -11436,25 +10272,17 @@ sys.exit(child.wait())
             .geofileStatus,
         'ready',
       );
-      await checkSocks(
-        (await backend.control.tunnelSettings()).socksPort,
-        target.port,
-      );
+      await checkTunnel();
       // Switching while connected to another restored server whose route still
       // has pending geofiles: offline refuses with assets_missing without
       // dropping the working tunnel; online prepares and switches.
       await offline.create();
       await expectLater(
         backend.control.selectNode(restoredRemoteNode),
-        throwsA(
-          isA<PlatformException>().having((e) => e.code, 'code', 'assets_missing'),
-        ),
+        throwsCode('assets_missing'),
       );
       expect(await backend.control.state(), 'connected');
-      await checkSocks(
-        (await backend.control.tunnelSettings()).socksPort,
-        target.port,
-      );
+      await checkTunnel();
       await offline.delete();
       final switched = await backend.control.selectNode(restoredRemoteNode);
       expect(switched.state, 'connected');
@@ -11464,10 +10292,7 @@ sys.exit(child.wait())
             .geofileStatus,
         'ready',
       );
-      await checkSocks(
-        (await backend.control.tunnelSettings()).socksPort,
-        target.port,
-      );
+      await checkTunnel();
     },
   );
 
@@ -11487,16 +10312,7 @@ request = json.loads(line)
 if request['method'] == 'prepareRoutingAssets':
     print(json.dumps({'success': False, 'error': 'fetch_failed'}), flush=True)
     sys.exit()
-child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
-child.stdin.write(line.encode())
-child.stdin.flush()
-def forward():
-    for line in sys.stdin:
-        child.stdin.write(line.encode())
-        child.stdin.flush()
-    child.stdin.close()
-threading.Thread(target=forward, daemon=True).start()
-sys.exit(child.wait())
+$passOnRuntime
 ''');
       await prepare();
       final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -11509,20 +10325,8 @@ sys.exit(child.wait())
         await request.response.close();
       });
       Future<({String source, String node})> addFeed(String name) async {
-        final added = await backend.control.addSubscription(
-          'http://127.0.0.1:${feed.port}/$name',
-        );
-        final sourceId = added.snapshot.subscriptions.last.id;
-        final refreshed = await backend.control.refreshSubscription(
-          sourceId,
-          challenge: added.warning!.challenge,
-        );
-        final nodeId = refreshed.snapshot.subscriptions
-            .singleWhere((s) => s.id == sourceId)
-            .nodes
-            .single
-            .id;
-        return (source: sourceId, node: nodeId);
+        final group = await addApproved('http://127.0.0.1:${feed.port}/$name');
+        return (source: group.id, node: group.nodes.single.id);
       }
 
       final readyBackup = (await backend.control.subscriptions())
@@ -11535,10 +10339,7 @@ sys.exit(child.wait())
       final skippedBackup = await addFeed('SkippedBackup');
       CatalogMap offlineRoute(String name) => {
         'Name': name,
-        'RemoteDNSType': 'DoU',
-        'RemoteDNSIP': '1.1.1.1',
-        'DomesticDNSType': 'DoU',
-        'DomesticDNSIP': '8.8.8.8',
+        ...plainDNS,
         'DirectSites': ['geosite:test'],
         'Geositeurl': 'https://fixture.invalid/$name.dat',
         'UseChunkFiles': 'true',
@@ -11571,23 +10372,8 @@ sys.exit(child.wait())
         automationRetrySeconds: 1,
         coreFailover: false,
       );
-      for (var i = 0; i < 150; i++) {
-        if (await backend.control.state() == 'connected' &&
-            (await backend.control.subscriptions()).selectedNodeId ==
-                readyBackup) {
-          break;
-        }
-        await Future<void>.delayed(const Duration(milliseconds: 100));
-      }
-      expect(await backend.control.state(), 'connected');
-      expect(
-        (await backend.control.subscriptions()).selectedNodeId,
-        readyBackup,
-      );
-      await checkSocks(
-        (await backend.control.tunnelSettings()).socksPort,
-        target.port,
-      );
+      await waitSelected(readyBackup, tries: 150);
+      await checkTunnel();
     },
   );
 
@@ -11631,10 +10417,7 @@ $passOnLast
     final routeId = (await backend.control.importRouting(
       jsonEncode({
         'Name': 'Geofiles over the VPN',
-        'RemoteDNSType': 'DoU',
-        'RemoteDNSIP': '1.1.1.1',
-        'DomesticDNSType': 'DoU',
-        'DomesticDNSIP': '8.8.8.8',
+        ...plainDNS,
         'FakeDNS': 'true',
         'Geositeurl': 'https://fixture.invalid/geosite.dat',
       }),
@@ -11670,10 +10453,7 @@ else:
 ''');
       final route = {
         'Name': 'Missing codes',
-        'RemoteDNSType': 'DoU',
-        'RemoteDNSIP': '1.1.1.1',
-        'DomesticDNSType': 'DoU',
-        'DomesticDNSIP': '8.8.8.8',
+        ...plainDNS,
         'DomesticDNSDomains': ['geosite:domestic'],
         'DirectIp': ['geoip:ru', 'geoip:!cn'],
         'BlockSites': ['geosite:ads'],
@@ -11735,10 +10515,7 @@ else:
     await backend.control.importRouting(
       jsonEncode({
         'Name': 'External codes',
-        'RemoteDNSType': 'DoU',
-        'RemoteDNSIP': '1.1.1.1',
-        'DomesticDNSType': 'DoU',
-        'DomesticDNSIP': '8.8.8.8',
+        ...plainDNS,
         'ProxySites': ['ext-site:geosite.dat:cn', 'geosite:google'],
         'DirectSites': ['ext-domain:geosite.dat:private'],
         'Geositeurl': 'https://fixture.invalid/geosite.dat',
@@ -11799,10 +10576,7 @@ $passOn
       final routeId = (await backend.control.importRouting(
         jsonEncode({
           'Name': 'Negated codes',
-          'RemoteDNSType': 'DoU',
-          'RemoteDNSIP': '1.1.1.1',
-          'DomesticDNSType': 'DoU',
-          'DomesticDNSIP': '8.8.8.8',
+          ...plainDNS,
           'ProxyIp': ['geoip:us'],
           'Geoipurl': 'https://fixture.invalid/geoip.dat',
           'UseChunkFiles': 'true',
@@ -11900,10 +10674,7 @@ $passOn
       String routingDirective() =>
           'happ://routing/onadd/${base64Encode(utf8.encode(jsonEncode({
             'Name': routingName,
-            'RemoteDNSType': 'DoU',
-            'RemoteDNSIP': '1.1.1.1',
-            'DomesticDNSType': 'DoU',
-            'DomesticDNSIP': '8.8.8.8',
+            ...plainDNS,
             'DirectSites': ['full:example.com'],
             'Geositeurl': 'https://fixture.invalid/geosite.dat',
             'UseChunkFiles': 'true',
@@ -11982,13 +10753,7 @@ $passOn
             });
             await expectLater(
               backend.control.refreshSubscription(selectedSource),
-              throwsA(
-                isA<PlatformException>().having(
-                  (e) => e.code,
-                  'code',
-                  'invalid_configuration',
-                ),
-              ),
+              throwsCode('invalid_configuration'),
             );
             expect(await backend.control.state(), 'connected');
             expect(
@@ -12008,10 +10773,7 @@ $passOn
     () async {
       final route = {
         'Name': 'Provider route',
-        'RemoteDNSType': 'DoU',
-        'RemoteDNSIP': '1.1.1.1',
-        'DomesticDNSType': 'DoU',
-        'DomesticDNSIP': '8.8.8.8',
+        ...plainDNS,
         'DirectSites': ['full:example.com'],
       };
       String directive(CatalogMap value) =>
@@ -12158,10 +10920,7 @@ $passOn
             (await backend.control.subscriptions()).subscriptions.single;
         expect(retained.nodes.single.id, nodeID);
         expect(retained.nodes.single.name, 'Renamed');
-        await checkSocks(
-          (await backend.control.tunnelSettings()).socksPort,
-          target.port,
-        );
+        await checkTunnel();
         await expectLater(
           backend.control.refreshSubscription(
             id,
@@ -12202,10 +10961,7 @@ print(json.dumps({'success': False, 'error': 'connection_failed'}), flush=True)
     await backend.control.importRouting(
       jsonEncode({
         'Name': 'Managed route',
-        'RemoteDNSType': 'DoU',
-        'RemoteDNSIP': '1.1.1.1',
-        'DomesticDNSType': 'DoU',
-        'DomesticDNSIP': '8.8.8.8',
+        ...plainDNS,
         'ManagedSources': [
           for (final id in ['first', 'second'])
             {
@@ -12256,10 +11012,7 @@ $passOn
       final imported = await backend.control.importRouting(
         jsonEncode({
           'Name': 'Managed route',
-          'RemoteDNSType': 'DoU',
-          'RemoteDNSIP': '1.1.1.1',
-          'DomesticDNSType': 'DoU',
-          'DomesticDNSIP': '8.8.8.8',
+          ...plainDNS,
           'ManagedSources': [
             for (final id in ['fresh', 'broken'])
               {
@@ -12279,13 +11032,7 @@ $passOn
       ).singleWhere((route) => route['id'] == id);
       await expectLater(
         backend.control.refreshManagedLists(id),
-        throwsA(
-          isA<PlatformException>().having(
-            (error) => error.code,
-            'code',
-            'fetch_failed',
-          ),
-        ),
+        throwsCode('fetch_failed'),
       );
       expect(fetched().toSet(), {
         'https://fresh.example/list',
@@ -12336,15 +11083,7 @@ if method == 'fetchSubscription':
     else:
         print(json.dumps({'success': True, 'data': {'body': url.split('/')[2] + '\\n'}}), flush=True)
     sys.exit()
-child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
-child.stdin.write(line.encode())
-child.stdin.flush()
-# The core answers on this stdout; a runtime lasts until the controller closes this pipe.
-def forward_eof():
-    sys.stdin.read()
-    child.stdin.close()
-threading.Thread(target=forward_eof, daemon=True).start()
-sys.exit(child.wait())
+$passOnRuntime
 ''');
     return log;
   }
@@ -12354,10 +11093,7 @@ sys.exit(child.wait())
     final routeId = (await backend.control.importRouting(
       jsonEncode({
         'Name': 'Managed route',
-        'RemoteDNSType': 'DoU',
-        'RemoteDNSIP': '1.1.1.1',
-        'DomesticDNSType': 'DoU',
-        'DomesticDNSIP': '8.8.8.8',
+        ...plainDNS,
         'ManagedSources': [
           for (final id in lists)
             {
@@ -12409,10 +11145,7 @@ sys.exit(child.wait())
       route['nextManagedRefreshAt']! as num,
       greaterThan(nowSeconds() + 3600),
     );
-    await checkSocks(
-      (await backend.control.tunnelSettings()).socksPort,
-      target.port,
-    );
+    await checkTunnel();
   });
 
   // Connect waits for the lists at most its bound in total. One it could not
@@ -12451,10 +11184,7 @@ sys.exit(child.wait())
         route['nextManagedRefreshAt']! as num,
         lessThanOrEqualTo(nowSeconds()),
       );
-      await checkSocks(
-        (await backend.control.tunnelSettings()).socksPort,
-        target.port,
-      );
+      await checkTunnel();
     },
   );
 
@@ -12543,10 +11273,8 @@ if request['method'] == 'prepareRoutingAssets':
 elif request['method'] == 'retireRoutingAssets':
     print(json.dumps({'success': True, 'data': {}}), flush=True)
     sys.exit()
-child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-child.stdin.write(line); child.stdin.flush()
-print(child.stdout.readline(), end='', flush=True)
-child.stdin.close(); child.wait(timeout=10)
+else:
+$passOn
 ''');
       await prepare();
       String routeJson(String geoip, List<String> sites) => jsonEncode({
@@ -12593,13 +11321,7 @@ child.stdin.close(); child.wait(timeout=10)
     await importManagedRoute(['hang']);
     final cancelled = expectLater(
       backend.control.connect(),
-      throwsA(
-        isA<PlatformException>().having(
-          (error) => error.code,
-          'code',
-          'cancelled',
-        ),
-      ),
+      throwsCode('cancelled'),
     );
     for (var i = 0; !log.existsSync() || log.readAsLinesSync().isEmpty; i++) {
       expect(i, lessThan(100), reason: 'the list download did not start');
@@ -12637,33 +11359,34 @@ child.stdin.close(); child.wait(timeout=10)
         if (message == 'scheduled_refresh_failed') failures.add(null);
       });
       try {
-        final added = await backend.control.addSubscription(
-          'http://127.0.0.1:${feed.port}/feed',
-        );
-        final id = added.snapshot.subscriptions.single.id;
-        await backend.control.refreshSubscription(
-          id,
-          challenge: added.warning!.challenge,
-        );
+        final id = (await addApproved('http://127.0.0.1:${feed.port}/feed')).id;
         failing = true;
         CatalogMap source() => catalogList(
           catalogMap(storedCatalog!['committed'])['subscriptions'],
         ).single;
-        // Pass the regular interval, then each retry the catalog schedules.
-        var failed = 0;
-        for (final (wait, retry) in [(5 * 3600, 60), (61, 300), (301, 1800)]) {
+        Future<void> expectFailure(int wait, int count, int retry) async {
           final attempt = failures.stream.first;
           now = now.add(Duration(seconds: wait));
           await attempt.timeout(
             const Duration(seconds: 10),
             onTimeout: () => fail('No scheduled refresh ${wait}s later'),
           );
-          expect(source()['failures'], ++failed);
+          expect(source()['failures'], count);
           expect(
             source()['nextRefreshAt'],
             now.millisecondsSinceEpoch / 1000 + retry,
           );
         }
+
+        // Pass the regular interval, then each retry the catalog schedules.
+        await expectFailure(5 * 3600, 1, 60);
+        await expectFailure(61, 2, 300);
+        await expectFailure(301, 3, 1800);
+        // A refresh the user runs ends the backoff: the next failure counts as the first.
+        failing = false;
+        await backend.control.refreshSubscription(id);
+        failing = true;
+        await expectFailure(5 * 3600, 1, 60);
       } finally {
         backend.control.setImportListener(null);
         await failures.close();
@@ -12789,24 +11512,11 @@ child.stdin.close(); child.wait(timeout=10)
       ).single;
       double at() => now.millisecondsSinceEpoch / 1000;
       try {
-        final added = await backend.control.addSubscription(
-          'http://127.0.0.1:${feed.port}/feed',
-        );
-        final id = added.snapshot.subscriptions.single.id;
-        await backend.control.refreshSubscription(
-          id,
-          challenge: added.warning!.challenge,
-        );
+        final id = (await addApproved('http://127.0.0.1:${feed.port}/feed')).id;
         limited = await backend.control.subscriptionDeviceID(id);
         await expectLater(
           backend.control.refreshSubscription(id),
-          throwsA(
-            isA<PlatformException>().having(
-              (error) => error.code,
-              'code',
-              'hwid_limit',
-            ),
-          ),
+          throwsCode('hwid_limit'),
         );
         expect(source()['refreshError'], 'hwid_limit');
         expect(source()['nextRefreshAt'], at() + 4 * 3600);
@@ -12830,60 +11540,6 @@ child.stdin.close(); child.wait(timeout=10)
       }
     },
   );
-
-  test('a refresh the user runs ends the scheduled refresh backoff', () async {
-    var now = DateTime.now();
-    await backend.dispose();
-    backend = createBackend(
-      clock: () => now,
-      refreshInterval: const Duration(milliseconds: 50),
-    );
-    var failing = false;
-    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    feed.listen((request) async {
-      if (failing) {
-        request.response.statusCode = HttpStatus.internalServerError;
-      } else {
-        request.response.write(profile);
-      }
-      await request.response.close();
-    });
-    final failures = StreamController<void>.broadcast();
-    backend.control.setImportListener((message) {
-      if (message == 'scheduled_refresh_failed') failures.add(null);
-    });
-    Future<void> scheduled(int wait) async {
-      final attempt = failures.stream.first;
-      now = now.add(Duration(seconds: wait));
-      await attempt.timeout(
-        const Duration(seconds: 10),
-        onTimeout: () => fail('No scheduled refresh ${wait}s later'),
-      );
-    }
-
-    try {
-      final added = await backend.control.addSubscription(
-        'http://127.0.0.1:${feed.port}/feed',
-      );
-      final id = added.snapshot.subscriptions.single.id;
-      await backend.control.refreshSubscription(
-        id,
-        challenge: added.warning!.challenge,
-      );
-      failing = true;
-      await scheduled(5 * 3600);
-      failing = false;
-      await backend.control.refreshSubscription(id);
-      failing = true;
-      await scheduled(5 * 3600);
-      // The catalog counts one failure since the user's refresh, so it retries in 60 s.
-      await scheduled(61);
-    } finally {
-      backend.control.setImportListener(null);
-      await failures.close();
-      await feed.close(force: true);
-    }
-  });
 
   test(
     'a refresh that drops the selected server says so once, manual or scheduled',
@@ -12911,14 +11567,9 @@ child.stdin.close(); child.wait(timeout=10)
         if (message == 'selected_server_replaced') replaced.add(null);
       });
       try {
-        final added = await backend.control.addSubscription(
+        final SubscriptionGroup(:id, nodes: first) = await addApproved(
           'http://127.0.0.1:${feed.port}/feed',
         );
-        final id = added.snapshot.subscriptions.single.id;
-        final first = (await backend.control.refreshSubscription(
-          id,
-          challenge: added.warning!.challenge,
-        )).snapshot.subscriptions.single.nodes;
         expect(first.map((node) => node.name), [
           'Server1',
           'Server2',
@@ -12972,13 +11623,7 @@ child.stdin.close(); child.wait(timeout=10)
       await request.response.close();
     });
     try {
-      final added = await backend.control.addSubscription(
-        'http://127.0.0.1:${feed.port}/feed',
-      );
-      await backend.control.refreshSubscription(
-        added.snapshot.subscriptions.single.id,
-        challenge: added.warning!.challenge,
-      );
+      await addApproved('http://127.0.0.1:${feed.port}/feed');
       hold = true;
       now = now.add(const Duration(seconds: 5 * 3600));
       await requested.future.timeout(
@@ -13076,47 +11721,25 @@ child.stdin.close(); child.wait(timeout=10)
     expect(routePlan.canonicalExcluded, const ['10.1.0.0/16']);
     expect(routePlan.preview!.included, const ['10.0.0.0/8', '198.18.0.0/15', '198.51.100.252/30']);
 
-    Matcher codeIs(String code) => throwsA(isA<PlatformException>().having((e) => e.code, 'code', code));
-    await expectLater(fresh.control.routingOverview(profile: '{bad'), codeIs('invalid_routing'));
-    await expectLater(fresh.control.routingCheck(profile: '{bad', target: 'example.com'), codeIs('invalid_routing'));
-    await expectLater(fresh.request('routingEntries', {'rule': 'domain:ru'}), codeIs('not_a_list_rule'));
-    await expectLater(fresh.request('routingOverview', {'unknownField': 1}), codeIs('native_unavailable'));
-    await expectLater(fresh.request('routePlan', {'unknownField': 1}), codeIs('native_unavailable'));
+    await expectLater(fresh.control.routingOverview(profile: '{bad'), throwsCode('invalid_routing'));
+    await expectLater(fresh.control.routingCheck(profile: '{bad', target: 'example.com'), throwsCode('invalid_routing'));
+    await expectLater(fresh.request('routingEntries', {'rule': 'domain:ru'}), throwsCode('not_a_list_rule'));
+    await expectLater(fresh.request('routingOverview', {'unknownField': 1}), throwsCode('native_unavailable'));
+    await expectLater(fresh.request('routePlan', {'unknownField': 1}), throwsCode('native_unavailable'));
 
     final missingLib = DesktopProxy(
       corePath: corePath, domainPath: '${temporary.path}/missing-elarni-domain',
       catalogIO: (method, _) => throw StateError('catalogIO must not run: $method'),
     );
     addTearDown(missingLib.dispose);
-    await expectLater(missingLib.control.routingLists(), codeIs('native_unavailable'));
+    await expectLater(missingLib.control.routingLists(), throwsCode('native_unavailable'));
   });
 
   test('long-lived proxy policy IPC switches live manual group without core restart and survives helper crash', () async {
     final port = Uri.parse(profile).port;
     Future<ServerSocket> startTcpRelay() async {
       final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      unawaited(
-        relay.forEach((client) async {
-          try {
-            final upstreamSocket = await Socket.connect(
-              InternetAddress.loopbackIPv4,
-              port,
-            );
-            client.listen(
-              upstreamSocket.add,
-              onDone: upstreamSocket.close,
-              onError: (Object _) => upstreamSocket.destroy(),
-            );
-            upstreamSocket.listen(
-              client.add,
-              onDone: client.close,
-              onError: (Object _) => client.destroy(),
-            );
-          } on Object {
-            client.destroy();
-          }
-        }).catchError((Object _) {}),
-      );
+      relay.listen((client) => joinServer(client, {}));
       return relay;
     }
 
@@ -13153,29 +11776,20 @@ child.stdin.close(); child.wait(timeout=10)
       jsonEncode({
         'Name': 'Live Policy',
         'RouteOrder': 'block-direct-proxy',
-        'RemoteDNSType': 'DoU',
-        'RemoteDNSIP': '1.1.1.1',
-        'DomesticDNSType': 'DoU',
-        'DomesticDNSIP': '8.8.8.8',
+        ...plainDNS,
       }),
     );
     final routeId = routes.profiles.single.id;
     await backend.request('updateRoutingPolicy', {
       'id': routeId,
-      'policy': {
-        'version': 1,
-        'rules': [
-          {'kind': 'builtin', 'action': 'block'},
-          {'kind': 'builtin', 'action': 'direct'},
-          {'kind': 'builtin', 'action': 'proxy'},
-          {
-            'kind': 'custom',
-            'id': 'rule-live',
-            'domains': ['full:policy.example'],
-            'target': {'kind': 'group', 'groupId': groupId},
-          },
-        ],
-      },
+      'policy': policyWith([
+        {
+          'kind': 'custom',
+          'id': 'rule-live',
+          'domains': ['full:policy.example'],
+          'target': {'kind': 'group', 'groupId': groupId},
+        },
+      ]),
     });
     await backend.control.assignRoutingProfile(sub.id, routeId);
 
@@ -13230,18 +11844,10 @@ child.stdin.close(); child.wait(timeout=10)
     var relayBHits = 0;
     final relayB = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(relayB.close);
-    unawaited(
-      relayB.forEach((client) async {
-        relayBHits++;
-        try {
-          final upstream = await Socket.connect(InternetAddress.loopbackIPv4, port);
-          client.listen(upstream.add, onDone: upstream.close, onError: (Object _) => upstream.destroy());
-          upstream.listen(client.add, onDone: client.close, onError: (Object _) => client.destroy());
-        } on Object {
-          client.destroy();
-        }
-      }).catchError((Object _) {}),
-    );
+    relayB.listen((client) {
+      relayBHits++;
+      joinServer(client, {});
+    });
     final subA =
         'vless://$userID@127.0.0.1:$port?encryption=none&security=none&type=tcp#ExitA\n'
         'vless://$userID@127.0.0.1:${relayB.port}?encryption=none&security=none&type=tcp#ExitB';
@@ -13323,20 +11929,14 @@ rules:
     final seedRouteId = (await groupsSeeder.control.importRouting(routeJson)).profiles.single.id;
     await groupsSeeder.request('updateRoutingPolicy', {
       'id': seedRouteId,
-      'policy': {
-        'version': 1,
-        'rules': [
-          {'kind': 'builtin', 'action': 'block'},
-          {'kind': 'builtin', 'action': 'direct'},
-          {'kind': 'builtin', 'action': 'proxy'},
-          {
-            'kind': 'custom',
-            'id': 'r-grp',
-            'domains': ['full:group.example'],
-            'target': {'kind': 'group', 'groupId': seedGroupId},
-          },
-        ],
-      },
+      'policy': policyWith([
+        {
+          'kind': 'custom',
+          'id': 'r-grp',
+          'domains': ['full:group.example'],
+          'target': {'kind': 'group', 'groupId': seedGroupId},
+        },
+      ]),
     });
     await groupsSeeder.control.assignRoutingProfile(seedSub.id, seedRouteId);
     const backupPw = 'qual-backup-password-123';
@@ -13364,23 +11964,17 @@ rules:
     // Fixed-target rule succeeds and lazily upgrades catalog to v2.
     await fixedProxy.request('updateRoutingPolicy', {
       'id': fixedRouteId,
-      'policy': {
-        'version': 1,
-        'rules': [
-          {'kind': 'builtin', 'action': 'block'},
-          {'kind': 'builtin', 'action': 'direct'},
-          {'kind': 'builtin', 'action': 'proxy'},
-          {
-            'kind': 'custom',
-            'id': 'r-fixed',
-            'domains': ['full:fixed.example'],
-            'target': {
-              'kind': 'server',
-              'server': {'subscriptionId': fixedSub.id, 'nodeId': fixedSub.nodes[1].id},
-            },
+      'policy': policyWith([
+        {
+          'kind': 'custom',
+          'id': 'r-fixed',
+          'domains': ['full:fixed.example'],
+          'target': {
+            'kind': 'server',
+            'server': {'subscriptionId': fixedSub.id, 'nodeId': fixedSub.nodes[1].id},
           },
-        ],
-      },
+        },
+      ]),
     });
     await fixedProxy.control.assignRoutingProfile(fixedSub.id, fixedRouteId);
     final revBeforeRefusals = storageRevision;
@@ -13389,21 +11983,14 @@ rules:
     // Fixed-only rejects group creation, live selection, checkPolicyGroup, group rule,
     // combined createRoutingProfile/updateRoutingProfile with group policy, automatic YAML,
     // raw group JSON, and group backup without mutating catalog.
-    Matcher unsupported(String code) => throwsA(isA<PlatformException>().having((e) => e.code, 'code', code));
-    final deniedGroupPolicy = {
-      'version': 1,
-      'rules': [
-        {'kind': 'builtin', 'action': 'block'},
-        {'kind': 'builtin', 'action': 'direct'},
-        {'kind': 'builtin', 'action': 'proxy'},
-        {
-          'kind': 'custom',
-          'id': 'r-g',
-          'domains': ['full:g.example'],
-          'target': {'kind': 'group', 'groupId': 'g1'},
-        },
-      ],
-    };
+    final deniedGroupPolicy = policyWith([
+      {
+        'kind': 'custom',
+        'id': 'r-g',
+        'domains': ['full:g.example'],
+        'target': {'kind': 'group', 'groupId': 'g1'},
+      },
+    ]);
     await expectLater(
       fixedProxy.request('createPolicyGroup', {
         'name': 'Denied',
@@ -13412,29 +11999,29 @@ rules:
           {'id': 'm1', 'server': {'subscriptionId': fixedSub.id, 'nodeId': fixedSub.nodes[0].id}},
         ],
       }),
-      unsupported('policy_runtime_unsupported'),
+      throwsCode('policy_runtime_unsupported'),
     );
     await expectLater(
       fixedProxy.request('selectPolicyMember', {'id': 'g1', 'memberId': 'm1'}),
-      unsupported('policy_runtime_unsupported'),
+      throwsCode('policy_runtime_unsupported'),
     );
     await expectLater(
       fixedProxy.request('checkPolicyGroup', {'id': 'g1'}),
-      unsupported('policy_runtime_unsupported'),
+      throwsCode('policy_runtime_unsupported'),
     );
     await expectLater(
       fixedProxy.request('updateRoutingPolicy', {
         'id': fixedRouteId,
         'policy': deniedGroupPolicy,
       }),
-      unsupported('policy_runtime_unsupported'),
+      throwsCode('policy_runtime_unsupported'),
     );
     await expectLater(
       fixedProxy.request('createRoutingProfile', {
         'content': routeJson,
         'policy': deniedGroupPolicy,
       }),
-      unsupported('policy_runtime_unsupported'),
+      throwsCode('policy_runtime_unsupported'),
     );
     await expectLater(
       fixedProxy.request('updateRoutingProfile', {
@@ -13442,15 +12029,15 @@ rules:
         'content': routeJson,
         'policy': deniedGroupPolicy,
       }),
-      unsupported('policy_runtime_unsupported'),
+      throwsCode('policy_runtime_unsupported'),
     );
     await expectLater(
       fixedProxy.control.importClientProfiles(content: clashAutoYaml),
-      unsupported('policy_group_import_disabled'),
+      throwsCode('policy_group_import_disabled'),
     );
     await expectLater(
       fixedProxy.control.importClientProfiles(content: rawAutoJson),
-      unsupported('policy_group_import_disabled'),
+      throwsCode('policy_group_import_disabled'),
     );
     await expectLater(
       fixedProxy.request('restoreCatalogBackup', {
@@ -13458,7 +12045,7 @@ rules:
         'content': groupBackupText,
         'password': backupPw,
       }),
-      unsupported('policy_runtime_unsupported'),
+      throwsCode('policy_runtime_unsupported'),
     );
     expect(storageRevision, revBeforeRefusals);
     expect(jsonEncode(catalogMap(storedCatalog)['committed']), committedBeforeRefusals);
@@ -13468,49 +12055,50 @@ rules:
       final prodProxy = DesktopProxy(
         corePath: corePath,
         domainPath: domainPath,
-        catalogIO: (method, args) async => switch (method) {
-          'loadCatalog' => {'catalog': storedCatalog, 'revision': '$storageRevision'},
-          'saveCatalog' => () {
-              storedCatalog = copyCatalog(catalogMap(args['catalog']));
-              return {'revision': '${++storageRevision}'};
-            }(),
-          _ => {},
-        },
+        catalogIO: storage,
         platformIO: (_, _) async => {},
         startProcess: startCore,
       );
       addTearDown(prodProxy.dispose);
-      final fixedRulePolicy = {
-        'version': 1,
-        'rules': [
-          {'kind': 'builtin', 'action': 'block'},
-          {'kind': 'builtin', 'action': 'direct'},
-          {'kind': 'builtin', 'action': 'proxy'},
-          {
-            'kind': 'custom',
-            'id': 'r-prod-fixed',
-            'domains': ['full:prod-fixed.example'],
-            'target': {
-              'kind': 'server',
-              'server': {'subscriptionId': fixedSub.id, 'nodeId': fixedSub.nodes[1].id},
-            },
+      final fixedRulePolicy = policyWith([
+        {
+          'kind': 'custom',
+          'id': 'r-prod-fixed',
+          'domains': ['full:prod-fixed.example'],
+          'target': {
+            'kind': 'server',
+            'server': {'subscriptionId': fixedSub.id, 'nodeId': fixedSub.nodes[1].id},
           },
-        ],
-      };
+        },
+      ]);
       await expectLater(
         prodProxy.request('createRoutingProfile', {'content': routeJson, 'policy': fixedRulePolicy}),
-        unsupported('policy_runtime_unsupported'),
+        throwsCode('policy_runtime_unsupported'),
       );
       await expectLater(
         prodProxy.request('updateRoutingProfile', {'id': fixedRouteId, 'content': routeJson, 'policy': fixedRulePolicy}),
-        unsupported('policy_runtime_unsupported'),
+        throwsCode('policy_runtime_unsupported'),
       );
       expect(storageRevision, revBeforeRefusals);
       expect(jsonEncode(catalogMap(storedCatalog)['committed']), committedBeforeRefusals);
     }
 
-    // Groups checkpoint with an old helper (ClashGroupImport == 0) keeps automatic YAML closed!
-    await useStub('''
+    // Groups checkpoint keeps automatic YAML closed with an old helper (ClashGroupImport == 0), and with one
+    // that advertises an unknown future manifest version: both must fail closed on BOTH public capabilities
+    // and internal catalog/backup import!
+    for (final (patch, expected, reason) in [
+      (
+        {'clashGroupImport': 0},
+        {'releaseCheckpoint': 'groups', 'policyGroupsEnabled': true, 'clashGroupImport': 0},
+        'Old helper ClashGroupImport == 0 must stay closed even in groups release',
+      ),
+      (
+        {'manifest': 2, 'clashGroupImport': 1},
+        {'manifest': 0, 'clashGroupImport': 0},
+        'Unknown helper manifest version 2 must fail closed',
+      ),
+    ]) {
+      await useStub('''
 import json, subprocess, sys
 req_line = sys.stdin.readline()
 req = json.loads(req_line)
@@ -13523,62 +12111,27 @@ proc.wait()
 if req.get('method') == 'policyCapabilities':
     reply = json.loads(reply_line)
     if reply.get('success') and isinstance(reply.get('data'), dict):
-        reply['data']['clashGroupImport'] = 0
+        reply['data'].update(${jsonEncode(patch)})
     print(json.dumps(reply), flush=True)
 else:
     sys.stdout.write(reply_line)
     sys.stdout.flush()
 ''');
-    final groupsWithOldHelper = createBackend(releaseCheckpoint: PolicyReleaseCheckpoint.groups);
-    addTearDown(() async {
+      final helper = createBackend(releaseCheckpoint: PolicyReleaseCheckpoint.groups);
+      addTearDown(() async {
+        stub = null;
+        await helper.dispose();
+      });
+      final capabilities = await helper.request('policyCapabilities');
+      for (final MapEntry(:key, :value) in expected.entries) {
+        expect(capabilities[key], value, reason: '$key: $reason');
+      }
+      await expectLater(
+        helper.control.importClientProfiles(content: clashAutoYaml),
+        throwsCode('policy_group_import_disabled'),
+      );
       stub = null;
-      await groupsWithOldHelper.dispose();
-    });
-    final oldHelperCaps = await groupsWithOldHelper.request('policyCapabilities');
-    expect(oldHelperCaps['releaseCheckpoint'], 'groups');
-    expect(oldHelperCaps['policyGroupsEnabled'], isTrue);
-    expect(oldHelperCaps['clashGroupImport'], 0, reason: 'Old helper ClashGroupImport == 0 must stay closed even in groups release');
-    await expectLater(
-      groupsWithOldHelper.control.importClientProfiles(content: clashAutoYaml),
-      unsupported('policy_group_import_disabled'),
-    );
-    stub = null;
-
-    // Groups checkpoint with a helper advertising an unknown future manifest version (`manifest: 2`,
-    // `clashGroupImport: 1`) must fail closed on BOTH public capabilities and internal catalog/backup import!
-    await useStub('''
-import json, subprocess, sys
-req_line = sys.stdin.readline()
-req = json.loads(req_line)
-proc = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, text=True)
-proc.stdin.write(req_line)
-proc.stdin.flush()
-reply_line = proc.stdout.readline()
-proc.stdin.close()
-proc.wait()
-if req.get('method') == 'policyCapabilities':
-    reply = json.loads(reply_line)
-    if reply.get('success') and isinstance(reply.get('data'), dict):
-        reply['data']['manifest'] = 2
-        reply['data']['clashGroupImport'] = 1
-    print(json.dumps(reply), flush=True)
-else:
-    sys.stdout.write(reply_line)
-    sys.stdout.flush()
-''');
-    final groupsWithFutureManifest = createBackend(releaseCheckpoint: PolicyReleaseCheckpoint.groups);
-    addTearDown(() async {
-      stub = null;
-      await groupsWithFutureManifest.dispose();
-    });
-    final futureManifestCaps = await groupsWithFutureManifest.request('policyCapabilities');
-    expect(futureManifestCaps['manifest'], 0, reason: 'Unknown helper manifest version 2 must fail closed');
-    expect(futureManifestCaps['clashGroupImport'], 0, reason: 'Unknown helper manifest version 2 must close clashGroupImport');
-    await expectLater(
-      groupsWithFutureManifest.control.importClientProfiles(content: clashAutoYaml),
-      unsupported('policy_group_import_disabled'),
-    );
-    stub = null;
+    }
 
     // Groups checkpoint with the real F7-capable groups helper (ClashGroupImport == 1) passes automatic Clash YAML & raw group JSON import.
     storedCatalog = null;
@@ -13640,26 +12193,20 @@ else:
     final liveRouteId = (await liveGroups.control.importRouting(routeJson)).profiles.single.id;
     await liveGroups.request('updateRoutingPolicy', {
       'id': liveRouteId,
-      'policy': {
-        'version': 1,
-        'rules': [
-          {'kind': 'builtin', 'action': 'block'},
-          {'kind': 'builtin', 'action': 'direct'},
-          {'kind': 'builtin', 'action': 'proxy'},
-          {
-            'kind': 'custom',
-            'id': 'r-live',
-            'ips': ['127.0.0.1/32'],
-            'target': {'kind': 'group', 'groupId': liveGrpId},
-          },
-          {
-            'kind': 'custom',
-            'id': 'r-blocked',
-            'domains': ['full:blocked-qual.example'],
-            'target': {'kind': 'group', 'groupId': deadGrpId},
-          },
-        ],
-      },
+      'policy': policyWith([
+        {
+          'kind': 'custom',
+          'id': 'r-live',
+          'ips': ['127.0.0.1/32'],
+          'target': {'kind': 'group', 'groupId': liveGrpId},
+        },
+        {
+          'kind': 'custom',
+          'id': 'r-blocked',
+          'domains': ['full:blocked-qual.example'],
+          'target': {'kind': 'group', 'groupId': deadGrpId},
+        },
+      ]),
     });
     await liveGroups.control.assignRoutingProfile(liveSub.id, liveRouteId);
     // Deleting the referenced group with policyResolution: block marks r-blocked fail-closed!
@@ -13723,7 +12270,7 @@ else:
     final futureSnapshot = jsonEncode(storedCatalog);
     final oldReader = createBackend(releaseCheckpoint: PolicyReleaseCheckpoint.legacy);
     addTearDown(oldReader.dispose);
-    await expectLater(oldReader.request('state'), unsupported('storage_corrupt'));
+    await expectLater(oldReader.request('state'), throwsCode('storage_corrupt'));
     expect(jsonEncode(storedCatalog), futureSnapshot);
   });
 }
