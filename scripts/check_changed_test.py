@@ -107,7 +107,7 @@ class CheckChangedSelection(unittest.TestCase):
             # os.ReadFile(filepath.Join("..", "..", "lib", "app.dart")) or os.ReadFile("../../lib/app.dart")
             for written in re.findall(r'"\.\.(?:/|", ")[^\n)]*"', text):
                 path = Path(os.path.normpath(test.parent / '/'.join(re.findall(r'[^",/ ]+', written))))
-                if path.is_file():
+                if path.is_file() and not path.is_relative_to(repository / 'build'):  # a finished build's wintun.dll
                     found.add(path)
         self.assertGreater(len(found), 8)
         for path in sorted(path.relative_to(repository).as_posix() for path in found):
