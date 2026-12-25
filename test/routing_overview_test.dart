@@ -2803,7 +2803,6 @@ void main() {
         LivePolicyGroupsSnapshot? liveSnap,
         List<DirectSource>? directSources,
         TunnelSettings? settings,
-        VoidCallback? onSwitchToStandard,
       }) async {
         await tester.binding.setSurfaceSize(const Size(1300, 1600));
         addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -2835,7 +2834,6 @@ void main() {
                   livePolicyGroups: liveSnap ?? live,
                   runningSnapshotDiverged: diverged,
                   directSources: directSources,
-                  onSwitchToStandard: onSwitchToStandard,
                   onSelectPolicyMember: (groupId, memberId, {
                     required session,
                     required expectedRevision,
@@ -2994,24 +2992,11 @@ void main() {
       );
       expect(find.byKey(const ValueKey('routing-live-active:g-auto')), findsOneWidget);
 
-      // Direct-source warnings: Strict vs Standard distinguishing user rules, profile-owned, and possible loopback re-entry.
-      var switched = false;
+      // The Standard notice names the user's rules, the profile's own and a possible loopback re-entry.
       const directFindings = [
         DirectSource(DirectSourceId.rules, DirectCertainty.certain),
         DirectSource(DirectSourceId.profileOwn, DirectCertainty.possible),
       ];
-      await pumpPolicy(
-        settings: const TunnelSettings(xrayTunEnabled: true, includeAllNetworks: true),
-        directSources: directFindings,
-        onSwitchToStandard: () => switched = true,
-      );
-      expect(find.byKey(const Key('routing-direct-sources-strict')), findsOneWidget);
-      expect(find.byKey(const Key('direct-sources-user')), findsOneWidget);
-      expect(find.byKey(const Key('direct-sources-profile-own')), findsOneWidget);
-      expect(find.byKey(const Key('direct-sources-possible-note')), findsOneWidget);
-      await tester.tap(find.byKey(const Key('routing-direct-switch-standard')));
-      expect(switched, isTrue);
-
       await pumpPolicy(
         settings: const TunnelSettings(xrayTunEnabled: true, protectOnFailure: true),
         directSources: directFindings,

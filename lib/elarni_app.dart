@@ -15,7 +15,6 @@ import 'desktop_integration.dart';
 import 'per_app_routing.dart';
 import 'routing_explain.dart'
     show
-        DirectCertainty,
         DirectSource,
         DirectSourceId,
         GeoFilePaths,
@@ -27,7 +26,11 @@ import 'routing_overview.dart'
 import 'policy_group_editor.dart';
 import 'routing_policy.dart';
 import 'routing_rule_text.dart'
-    show policyErrorMessage, policyGroupReasonText, systemDnsUnavailableText;
+    show
+        directSourceNames,
+        policyErrorMessage,
+        policyGroupReasonText,
+        systemDnsUnavailableText;
 import 'update_check.dart' show isHttpsURL;
 import 'logs_view.dart';
 import 'elarni_widgets.dart';
@@ -324,24 +327,6 @@ class _ElarniAppState extends State<ElarniApp> {
   }
 }
 
-/// Names the places [sources] go Direct from, in their order.
-String directSourceNames(List<DirectSource> sources) => [
-  for (final source in sources)
-    switch ((
-      switch (source.id) {
-        DirectSourceId.rules => l10n.directSourceRules,
-        DirectSourceId.defaultRoute => l10n.directSourceDefaultRoute,
-        DirectSourceId.dns => 'DNS',
-        DirectSourceId.perApp => l10n.directSourcePerApp,
-        DirectSourceId.profileOwn => l10n.directSourceProfileOwn,
-      },
-      source.certainty,
-    )) {
-      (final name, DirectCertainty.possible) => l10n.directSourcePossibly(name),
-      (final name, DirectCertainty.certain) => name,
-    },
-].join(', ');
-
 /// Words a [TunnelSettings.routeEnforcementError] code.
 String routeEnforcementText(String code) => switch (code) {
   'includeAllNetworks' => l10n.routeEnforcementWithIncludeAll,
@@ -440,13 +425,9 @@ PingFailure? pingFailureFor(
 bool pingUnreachable({
   required PingResult? result,
   required PingFailure? failure,
-  required String? revision,
   required DateTime now,
 }) {
-  if (result != null) {
-    return (result.status != 'success' || result.latencyMs < 0) &&
-        probeFresh(result, revision, now);
-  }
+  if (result != null) return false;
   if (failure == null || !failure.unreachable) return false;
   final age = now.difference(failure.at);
   return !age.isNegative && age < probeFreshness;
@@ -1151,8 +1132,6 @@ class _ElarniHomeState extends State<ElarniHome> {
       livePolicyGroups: _livePolicyGroups,
       runningSnapshotDiverged: _policyRepair['runningSnapshotDiverged'] == true,
       directSources: _directSources,
-      strictKillSwitch: _settings.killSwitchLevel == KillSwitchLevel.strict,
-      onSwitchToStandard: () => _saveKillSwitchLevel(KillSwitchLevel.standard),
       onSelectPolicyMember: _policyControl == null || _policyUnsupported
           ? null
           : _selectPolicyMemberLive,

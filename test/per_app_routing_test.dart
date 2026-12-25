@@ -5131,7 +5131,7 @@ void main() {
       });
     });
 
-    test('replays validateProxy cases across sync and domain-backed helpers', () {
+    test('replays validateProxy cases', () {
       final proxyCases = cases
           .where((entry) => (entry['payload']! as Map)['op'] == 'validateProxy')
           .toList();
@@ -5152,21 +5152,8 @@ void main() {
         expect(
           TunnelSettings.perAppProxyError(text, settings),
           expected,
-          reason: '$name (sync)',
+          reason: name,
         );
-        CatalogMap? sent;
-        final actual = PerAppProfile.validateProxy(
-          text,
-          settings,
-          domain: (op, req) {
-            expect(op, 'perAppRouting', reason: name);
-            sent = req;
-            return response;
-          },
-        );
-        expect(actual, expected, reason: '$name (domain)');
-        expect(sent?['op'], 'validateProxy', reason: name);
-        expect(sent?['text'], text, reason: name);
       }
     });
 
@@ -5199,36 +5186,33 @@ void main() {
             : null;
         final profile = PerAppProfile(platform, mode, processes, targets);
 
-        // Domain-backed validation matches the fixture response.
-        final domainError = profile.validationErrorFor(
-          settings,
-          edited: edited,
-          domain: (op, req) {
-            expect(op, 'perAppRouting', reason: name);
-            expect(req['op'], 'validateSettings', reason: name);
-            return response;
-          },
-        );
-        if (response['ok'] == true) {
-          expect(domainError, isNull, reason: name);
-        } else {
-          expect(domainError, isNotNull, reason: name);
-        }
-
-        // Sync parity for non-Android-cleaning active-TUN cases.
+        // The Dart check gives the message of the cause that Rust names, for
+        // non-Android-cleaning active-TUN cases.
         if (xrayTun &&
             payload['clean'] != true &&
             payload['selfPackage'] == null) {
-          final syncError = profile.validationErrorFor(
-            settings,
-            edited: edited,
-          );
+          final text = lookupAppLocalizations(const Locale('en'));
+          final label = PerAppProfile.platformLabel(platform);
           expect(
-            syncError == null,
-            response['ok'] == true,
-            reason: '$name (sync parity)',
+            profile.validationErrorFor(settings, edited: edited),
+            response['ok'] == true
+                ? isNull
+                : switch (response['cause']) {
+                    'platform' => text.perAppUnsupportedPlatform,
+                    'needsApp' => text.perAppNeedsOneApp,
+                    'ownPort' => text.perAppTargetOwnPort(
+                      response['rule']! as String,
+                    ),
+                    'linuxRule' => text.perAppLinuxRulesElsewhere(label),
+                    'serviceRule' => text.perAppServiceRulesElsewhere(label),
+                    'androidPackages' => text.perAppAndroidPackages,
+                    'windowsPath' => text.perAppWindowsPathsElsewhere(label),
+                    'macBundle' => text.perAppMacBundlesOnLinux,
+                    'unixPath' => text.perAppUnixPathsOnWindows,
+                    _ => text.perAppInvalidProfile,
+                  },
+            reason: name,
           );
-          expect(syncError, domainError, reason: '$name (sync message)');
         }
 
         // DesktopProxy._validateSettings routes through Rust validateSettings.
@@ -5317,7 +5301,7 @@ void main() {
       }
     });
 
-    test('replays encodeProfile and decodeProfile cases across sync and domain', () {
+    test('replays encodeProfile and decodeProfile cases', () {
       for (final entry in cases) {
         final name = entry['name']! as String;
         final payload = Map<String, Object?>.from(entry['payload']! as Map);
@@ -5330,32 +5314,16 @@ void main() {
             Map<String, String>.from(payload['targets']! as Map),
           );
           if (response['ok'] == true) {
-            final viaDomain = profile.encode(
-              domain: (op, req) {
-                expect(op, 'perAppRouting', reason: name);
-                expect(req['op'], 'encodeProfile', reason: name);
-                return response;
-              },
-            );
-            expect(viaDomain, response['text'], reason: name);
             expect(
               jsonDecode(profile.encode()),
-              jsonDecode(viaDomain),
-              reason: '$name (sync parity)',
+              jsonDecode(response['text']! as String),
+              reason: name,
             );
           } else {
-            expect(
-              () => profile.encode(domain: (_, _) => response),
-              throwsFormatException,
-              reason: '$name (domain)',
-            );
-            expect(
-              profile.encode,
-              throwsFormatException,
-              reason: '$name (sync)',
-            );
+            expect(profile.encode, throwsFormatException, reason: name);
           }
-        } else if (payload['op'] == 'decodeProfile') {
+        } else if (payload['op'] == 'decodeProfile' &&
+            payload['clean'] != true) {
           final text = payload['text']! as String;
           final platform = payload['platform']! as String;
           final settings = payload.containsKey('socksPort')
@@ -5366,60 +5334,25 @@ void main() {
                       payload['httpInboundEnabled'] as bool? ?? false,
                 )
               : null;
+          PerAppProfile decode() => PerAppProfile.decode(
+            text,
+            platform: platform,
+            settings: settings,
+          );
           if (response['ok'] == true) {
-            final viaDomain = PerAppProfile.decode(
-              text,
-              platform: platform,
-              settings: settings,
-              domain: (op, req) {
-                expect(op, 'perAppRouting', reason: name);
-                expect(req['op'], 'decodeProfile', reason: name);
-                return response;
-              },
-            );
-            expect(viaDomain.platform, response['platform'], reason: name);
-            expect(viaDomain.mode, response['mode'], reason: name);
-            expect(viaDomain.processes, response['processes'], reason: name);
-            expect(viaDomain.targets, response['targets'], reason: name);
-            if (payload['clean'] != true) {
-              final viaSync = PerAppProfile.decode(
-                text,
-                platform: platform,
-                settings: settings,
-              );
-              expect(viaSync.processes, viaDomain.processes, reason: name);
-              expect(viaSync.targets, viaDomain.targets, reason: name);
-            }
+            final decoded = decode();
+            expect(decoded.platform, response['platform'], reason: name);
+            expect(decoded.mode, response['mode'], reason: name);
+            expect(decoded.processes, response['processes'], reason: name);
+            expect(decoded.targets, response['targets'], reason: name);
           } else {
-            expect(
-              () => PerAppProfile.decode(
-                text,
-                platform: platform,
-                settings: settings,
-                domain: (_, _) => response,
-              ),
-              throwsFormatException,
-              reason: '$name (domain)',
-            );
-            if (payload['clean'] != true) {
-              expect(
-                () => PerAppProfile.decode(
-                  text,
-                  platform: platform,
-                  settings: settings,
-                ),
-                throwsFormatException,
-                reason: '$name (sync)',
-              );
-            }
+            expect(decode, throwsFormatException, reason: name);
           }
         }
       }
     });
 
     test('rejects invalid schemaVersion on every perAppRouting reply', () async {
-      const profile = PerAppProfile('windows', 'bypass', ['steam.exe']);
-      const settings = TunnelSettings(xrayTunEnabled: true);
       for (final badVersion in [null, 0, 2, '1', true, 1.5]) {
         CatalogMap badDomain(String op, CatalogMap req) => {
           'schemaVersion': badVersion,
@@ -5431,34 +5364,6 @@ void main() {
           'mode': 'bypass',
           'processes': ['steam.exe'],
         };
-        expect(
-          () => PerAppProfile.validateProxy(
-            'socks5://127.0.0.1:1080',
-            settings,
-            domain: badDomain,
-          ),
-          throwsFormatException,
-          reason: 'validateProxy schemaVersion=$badVersion',
-        );
-        expect(
-          () => profile.validationErrorFor(settings, domain: badDomain),
-          throwsFormatException,
-          reason: 'validationErrorFor schemaVersion=$badVersion',
-        );
-        expect(
-          () => profile.encode(domain: badDomain),
-          throwsFormatException,
-          reason: 'encode schemaVersion=$badVersion',
-        );
-        expect(
-          () => PerAppProfile.decode(
-            profile.encode(),
-            platform: 'windows',
-            domain: badDomain,
-          ),
-          throwsFormatException,
-          reason: 'decode schemaVersion=$badVersion',
-        );
 
         var revision = 1;
         final proxy = DesktopProxy(

@@ -360,9 +360,8 @@ void main() {
       expect(defaultBeforeQuitTimeout, lessThan(defaultQuitDesktopTimeout));
     });
 
-    for (final limit in [null, const Duration(milliseconds: 25)])
     testWidgets(
-      'quitDesktop bounds beforeQuit independently of the close timeout, its limit ${limit ?? 'left out'}',
+      'quitDesktop bounds beforeQuit independently of the close timeout',
       (tester) async {
         final calls = <String>[];
         AppExitResponse? response;
@@ -377,11 +376,10 @@ void main() {
               calls.add('ask');
               return Completer<bool>().future;
             },
-            beforeQuitTimeout: limit,
           ).then((value) => response = value),
         );
         const last = Duration(milliseconds: 1);
-        await tester.pump((limit ?? defaultBeforeQuitTimeout) - last);
+        await tester.pump(defaultBeforeQuitTimeout - last);
         expect(calls, ['ask']);
         await tester.pump(last);
         expect(calls, ['ask', 'release', 'close']);

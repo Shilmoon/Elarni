@@ -382,8 +382,9 @@ final class DesktopProxy {
       selection: _releaseCheckpoint.policyGroupsEnabled ? intersected.selection : 0,
       reload: intersected.reload,
       dns: intersected.dns,
-      clashGroupImport: intersected.effectivePolicyGroupImportVersion(
-        releaseGate: _policyGroupImportReleaseCap,
+      clashGroupImport: min(
+        intersected.clashGroupImport,
+        _policyGroupImportReleaseCap,
       ),
     );
   }

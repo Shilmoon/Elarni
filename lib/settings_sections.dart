@@ -1013,7 +1013,7 @@ final class AdvancedSettings {
     tiles.numberSetting(
       l10n.xrayMemoryLimit,
       settings.memoryLimitMB,
-      (<int>{
+      <int>[
         0,
         if (desktopCore) ...[40, 45, 50],
         64,
@@ -1022,8 +1022,7 @@ final class AdvancedSettings {
         512,
         1024,
         4096,
-        settings.memoryLimitMB,
-      }.toList()..sort()),
+      ],
       (value) => settings.copyWith(memoryLimitMB: value),
     ),
     tiles.numberSetting(
@@ -1355,9 +1354,7 @@ final class PingSettings {
             DropdownMenuItem(value: 'GET', child: Text(l10n.proxyGet)),
             DropdownMenuItem(value: 'HEAD', child: Text(l10n.proxyHead)),
           ],
-          onChanged: disabled || protocol != 'proxy'
-              ? null
-              : (value) => onMethod(value!),
+          onChanged: disabled ? null : (value) => onMethod(value!),
         ),
       ),
       ElarniSelectTile(
@@ -1372,9 +1369,7 @@ final class PingSettings {
             DropdownMenuItem(value: 'double', child: Text(l10n.testModeDouble)),
             DropdownMenuItem(value: 'keepalive', child: Text('Keep-alive')),
           ],
-          onChanged: disabled || protocol != 'proxy'
-              ? null
-              : (value) => onMode(value!),
+          onChanged: disabled ? null : (value) => onMode(value!),
         ),
       ),
     ],

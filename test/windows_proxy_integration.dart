@@ -12046,7 +12046,7 @@ rules:
     expect(jsonEncode(catalogMap(storedCatalog)['committed']), committedBeforeRefusals);
 
     // Production default DesktopProxy (no checkpoint override) enforces compiled legacy on combined profile saves.
-    if (!hostFixedTargetsReleaseEnabled) {
+    if (!hostPolicyReleaseCheckpoint.fixedTargetsEnabled) {
       final prodProxy = DesktopProxy(
         corePath: corePath,
         domainPath: domainPath,

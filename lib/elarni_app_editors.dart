@@ -2980,8 +2980,7 @@ extension _HomeEditors on _ElarniHomeState {
       return;
     }
     if (!mounted || _policyUnsupported) return;
-    await showPolicyRepairDialog(
-      context,
+    final dialog = PolicyRepairDialog(
       repairState: initial,
       servers: policyServerOptionsFromSnapshot(_subscriptions),
       groups: _effectivePolicyGroups,
@@ -3048,6 +3047,11 @@ extension _HomeEditors on _ElarniHomeState {
         return repairStateWithGroups();
       },
       onReload: repairStateWithGroups,
+    );
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => dialog,
     );
   }
 

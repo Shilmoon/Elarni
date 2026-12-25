@@ -116,8 +116,14 @@ void main() {
       expect(supported.supportsManifest, isTrue);
       expect(supported.clashGroupImport, 1);
       // Host release cap keeps F7 disabled (0) even when helper advertises 1.
-      expect(hostPolicyGroupImportReleaseCap, 0);
-      expect(supported.effectivePolicyGroupImportVersion(), 0);
+      expect(hostPolicyReleaseCheckpoint.policyGroupImportReleaseCap, 0);
+      expect(
+        intersectReleasePolicyCapabilities(
+          checkpoint: hostPolicyReleaseCheckpoint,
+          helper: supported,
+        ).clashGroupImport,
+        0,
+      );
 
       for (final code in const [
         'invalid_request',
