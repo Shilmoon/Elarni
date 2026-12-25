@@ -769,6 +769,9 @@ code does the same, so nothing of them is left to carry over:
 - `transport/internet/splithttp/dialer.go`: after a network change a connection that does not answer
   is closed, one without any route waits, and a burst of changes is handled once. Test:
   `transport/internet/splithttp/{path_change,setup_path_change,gap}_test.go`.
+- `transport/internet/splithttp/dialer.go`: a REALITY handshake that the cover site answered leaves
+  the socket to the spider, as RAW and gRPC do, instead of closing it at once; a disconnect still
+  closes it. Test: `transport/internet/splithttp/reality_spider_test.go`.
 - `transport/internet/splithttp/dialer.go`: redirects are not followed. Test:
   `transport/internet/splithttp/redirect_test.go`.
 - `transport/internet/splithttp/hub.go`: the HTTP/3 server allows 1,024 streams, as Hysteria's does.

@@ -24,6 +24,9 @@ and mock directories are left out.
   `TestXHTTP3CanceledFirstFlowKeepsTheSharedDial`.
 - `connection.go`: `Conn.Ping` queues a PING, which the peer acknowledges at once; XHTTP/3
   checks its connections this way after a network change (`TestPathChangeKeepsAnsweringConnections`).
+  `Conn.PingSent` also tells when the PING was written. One the socket refused is queued again after
+  50 ms (`pingRetryDelay`): at once, the refused packets filled the congestion window, and nothing
+  new went out when the network was back. Tests: `ping_sent_test.go`, `ping_tracking_test.go`.
 - `send_queue.go` (`sendErrors`), `connection.go`, `sys_conn_nobufs_{unix,windows,other}.go`,
   `sys_conn_netchange_{unix,windows,other}.go`: a send that fails with ENOBUFS (a full socket or
   interface queue, common on macOS and iOS) drops that packet instead of closing the connection.
