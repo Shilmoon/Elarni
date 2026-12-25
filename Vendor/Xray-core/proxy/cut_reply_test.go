@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/xtls/xray-core/internal/coretest"
 )
 
 // cutting forwards one connection to server, and resets the client's side once cut is closed.
@@ -62,14 +64,14 @@ func TestACutReplyIsNotAWholeOneWithoutTimeForTheUpload(t *testing.T) {
 				_, _ = conn.Write([]byte("part"))
 				_, _ = io.Copy(io.Discard, conn)
 			}()
-			serverPort := freePort(t)
-			startCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},
+			serverPort := coretest.FreePort(t)
+			coretest.Start(t, fmt.Sprintf(`{"log":{"loglevel":"none"},
 				"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"vless","settings":{"clients":[{"id":"%s"}],"decryption":"none"}}],
 				"outbounds":[{"protocol":"freedom","settings":{"redirect":"%s","finalRules":[{"action":"allow"}]}}]}`, serverPort, id, target.Addr()))
 			cut := make(chan struct{})
 			relay := cutting(t, fmt.Sprintf("127.0.0.1:%d", serverPort), cut)
-			proxyPort := freePort(t)
-			startCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"policy":{"levels":{"0":{"uplinkOnly":0}}},
+			proxyPort := coretest.FreePort(t)
+			coretest.Start(t, fmt.Sprintf(`{"log":{"loglevel":"none"},"policy":{"levels":{"0":{"uplinkOnly":0}}},
 				"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"%s"}],
 				"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":"%s","encryption":"none"}]}]}}]}`,
 				proxyPort, name, relay, id))

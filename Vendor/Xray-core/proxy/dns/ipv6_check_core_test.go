@@ -5,14 +5,12 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	gonet "net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +21,7 @@ import (
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/infra/conf/serial"
+	"github.com/xtls/xray-core/internal/coretest"
 	_ "github.com/xtls/xray-core/main/distro/all"
 	dns_proxy "github.com/xtls/xray-core/proxy/dns"
 	"golang.org/x/net/dns/dnsmessage"
@@ -74,30 +73,6 @@ func aaaaResolver(t *testing.T, records map[string]string) int {
 		}
 	}()
 	return conn.LocalAddr().(*gonet.UDPAddr).Port
-}
-
-// freePort picks a port below the ephemeral ranges (Linux 32768 and up, Windows and macOS 49152 and
-// up), free for TCP and UDP, as the splithttp tests do: a port the system handed out and this test freed
-// could go to another test process's outgoing connection before the core binds it ("bind: address
-// already in use" under CI load, 2026-12-04).
-func freePort(t *testing.T) int {
-	t.Helper()
-	for range 64 {
-		port := 20000 + rand.IntN(12000)
-		address := gonet.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-		tcp, err := gonet.Listen("tcp", address)
-		if err != nil {
-			continue
-		}
-		udp, err := gonet.ListenPacket("udp", address)
-		tcp.Close()
-		if err == nil {
-			udp.Close()
-			return port
-		}
-	}
-	t.Fatal("no free port below the ephemeral range")
-	return 0
 }
 
 // lookup asks the core for the AAAA records of name as an app behind the inbound with this tag
@@ -156,7 +131,7 @@ func lookupFrom(t *testing.T, instance *core.Instance, inbound *session.Inbound,
 // they were.
 func TestAAAAAnswersOfACoreFollowTheRouteOfEachName(t *testing.T) {
 	v6, v4 := tlsService(t), tlsService(t)
-	server := freePort(t)
+	server := coretest.FreePort(t)
 	resolver := aaaaResolver(t, map[string]string{"dual.example.test.": "2a00:1450:4001::7", "direct.example.test.": "2a00:1450:4001::9"})
 
 	config, err := serial.DecodeJSONConfig(strings.NewReader(fmt.Sprintf(`{
@@ -368,7 +343,7 @@ func TestAListedProgramKeepsTheIPv6ThatItsOwnTargetCarries(t *testing.T) {
 	} {
 		t.Run(layout.name, func(t *testing.T) {
 			v6, v4 := tlsService(t), tlsService(t)
-			server := freePort(t)
+			server := coretest.FreePort(t)
 			resolver := aaaaResolver(t, map[string]string{"mixed.example.test.": "2a00:1450:4001::7"})
 			rules := fmt.Sprintf(layout.rules, filepath.Base(exe), "second-server-asker"+filepath.Ext(exe))
 			config, err := serial.DecodeJSONConfig(strings.NewReader(fmt.Sprintf(`{

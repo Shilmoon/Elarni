@@ -189,7 +189,7 @@ func (d *DefaultDispatcher) EvaluateFlowDecision(ctx context.Context, link *rout
 // the rules it routes nothing: no rule's webhook is told, and the process rules see the program
 // the first decision looked up.
 func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing_session.FlowRoute, original, target net.Destination) bool {
-	link, ended, settledOwner, hasOwner, ok := flow.WaitOwnership()
+	link, ended, settledOwner, ok := flow.WaitOwnership()
 	if !ok {
 		return false
 	}
@@ -206,10 +206,7 @@ func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing_se
 	if !ok || candidate.SelectedTag != ended {
 		return false
 	}
-	if hasOwner {
-		return candidate.SameOwner(settledOwner)
-	}
-	return true
+	return candidate.SameOwner(settledOwner)
 }
 
 // pinnedRouteMatcher is a router that evaluates a flow's pinned snapshot coherently (both pinned

@@ -157,29 +157,15 @@ func (o FlowOwnership) SameOwner(other FlowOwnership) bool {
 // An empty filter matches nothing to prevent accidental global reaping.
 type FlowOwnerFilter struct {
 	Role               FlowOwnerRole
-	RuleSet            string
-	HasRuleSet         bool // when true, requires exact match on RuleSet (including "")
 	PolicyGroup        string
 	Balancer           string
 	SelectedTag        string
-	RuleTag            string
-	ManifestRevision   uint64
 	MaxGroupGeneration uint64
-	MaxRouteGeneration uint64
 }
 
 // IsZero reports whether no filter constraint was specified.
 func (f FlowOwnerFilter) IsZero() bool {
-	return f.Role == FlowOwnerUnknown &&
-		!f.HasRuleSet &&
-		f.RuleSet == "" &&
-		f.PolicyGroup == "" &&
-		f.Balancer == "" &&
-		f.SelectedTag == "" &&
-		f.RuleTag == "" &&
-		f.ManifestRevision == 0 &&
-		f.MaxGroupGeneration == 0 &&
-		f.MaxRouteGeneration == 0
+	return f == (FlowOwnerFilter{})
 }
 
 // Matches reports whether owner satisfies all non-zero constraints of f.
@@ -188,13 +174,6 @@ func (f FlowOwnerFilter) Matches(owner FlowOwnership) bool {
 		return false
 	}
 	if f.Role != FlowOwnerUnknown && owner.Role != f.Role {
-		return false
-	}
-	if f.HasRuleSet {
-		if owner.RuleSet != f.RuleSet {
-			return false
-		}
-	} else if f.RuleSet != "" && owner.RuleSet != f.RuleSet {
 		return false
 	}
 	if f.PolicyGroup != "" && owner.PolicyGroup != f.PolicyGroup {
@@ -206,16 +185,7 @@ func (f FlowOwnerFilter) Matches(owner FlowOwnership) bool {
 	if f.SelectedTag != "" && owner.SelectedTag != f.SelectedTag {
 		return false
 	}
-	if f.RuleTag != "" && owner.RuleTag != f.RuleTag {
-		return false
-	}
-	if f.ManifestRevision != 0 && owner.ManifestRevision != f.ManifestRevision {
-		return false
-	}
 	if f.MaxGroupGeneration != 0 && (owner.GroupGeneration == 0 || owner.GroupGeneration > f.MaxGroupGeneration) {
-		return false
-	}
-	if f.MaxRouteGeneration != 0 && (owner.RouteGeneration == 0 || owner.RouteGeneration > f.MaxRouteGeneration) {
 		return false
 	}
 	return true
@@ -245,12 +215,7 @@ type DNSContextKey struct {
 
 // IsZero reports whether k carries no F5 DNS context identity.
 func (k DNSContextKey) IsZero() bool {
-	return k.View == "" &&
-		k.RuleSet == "" &&
-		k.Owner.IsZero() &&
-		k.Member == "" &&
-		k.OwnerGeneration == 0 &&
-		k.NetworkGeneration == 0
+	return k == (DNSContextKey{})
 }
 
 // OwnerSlot returns the logical owner slot k belongs to.

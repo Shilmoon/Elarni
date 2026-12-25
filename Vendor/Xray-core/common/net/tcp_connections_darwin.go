@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 
 	"golang.org/x/sys/unix"
 
@@ -44,13 +45,7 @@ func darwinHasForeignPID(connections []TCPConnection, self int) bool {
 func darwinMergeTCPConnections(base, extra []TCPConnection) []TCPConnection {
 	seen := make(map[TCPConnection]struct{}, len(base)+len(extra))
 	merged := make([]TCPConnection, 0, len(base)+len(extra))
-	for _, c := range base {
-		if _, ok := seen[c]; !ok {
-			seen[c] = struct{}{}
-			merged = append(merged, c)
-		}
-	}
-	for _, c := range extra {
+	for _, c := range slices.Concat(base, extra) {
 		if _, ok := seen[c]; !ok {
 			seen[c] = struct{}{}
 			merged = append(merged, c)

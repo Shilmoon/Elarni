@@ -274,7 +274,7 @@ func TestAQuestionAboutAPeerIsAnsweredByWhatItsContextIsPinnedTo(t *testing.T) {
 	flow.Read(func() *routing_session.Context {
 		return &routing_session.Context{Inbound: &session.Inbound{Tag: "again"}}
 	})
-	flow.Settle("a1")
+	flow.SettleWithOwnership("a1", routing.FlowOwnership{Role: routing.FlowOwnerRecovery, Balancer: "servers"})
 	site := siteDestination()
 	before, began := sets.dispatcher.InUse(sets.ctx)
 	if began == 0 || began != sets.dispatcher.Moves() {

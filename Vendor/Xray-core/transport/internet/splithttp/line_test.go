@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"math/rand/v2"
 	gonet "net"
 	"slices"
 	"strconv"
@@ -15,6 +14,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/infra/conf"
+	"github.com/xtls/xray-core/internal/coretest"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -324,29 +324,9 @@ func xhttpTransport(t *testing.T, l *line, name, settings string) transport {
 	}}
 }
 
-// freePort is needed because the Xray listeners treat port 0 as a unix socket. It picks a port
-// below the ephemeral ranges (Linux 32768 and up, Windows and macOS 49152 and up): a port the
-// system handed out could go to another test's outgoing connection before the listener binds it.
-// The port is free for TCP and UDP, which XHTTP/3 listens on.
-func freePort(t *testing.T) net.Port {
-	t.Helper()
-	for range 64 {
-		port := 20000 + rand.IntN(12000)
-		address := gonet.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-		tcp, err := gonet.Listen("tcp", address)
-		if err != nil {
-			continue
-		}
-		udp, err := gonet.ListenPacket("udp", address)
-		tcp.Close()
-		if err == nil {
-			udp.Close()
-			return net.Port(port)
-		}
-	}
-	t.Fatal("no free port below the ephemeral range")
-	return 0
-}
+// freePort is needed because the Xray listeners treat port 0 as a unix socket. The port is free for TCP and
+// UDP, which XHTTP/3 listens on.
+func freePort(t *testing.T) net.Port { return net.Port(coretest.FreePort(t)) }
 
 func destination(t *testing.T, addr string) net.Destination {
 	host, port, err := gonet.SplitHostPort(addr)

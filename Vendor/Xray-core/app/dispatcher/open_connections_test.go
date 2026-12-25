@@ -1414,13 +1414,12 @@ func TestOwnerRevocationsNeverOverflowIntoGlobalRevocation(t *testing.T) {
 	})
 }
 
-// Elarni: incomparable generation caps (e.g. MaxGroupGeneration: 1 and MaxRouteGeneration: 1)
-// on the same owner scope must remain separate so a dispatch with (groupGen=2, routeGen=3) is
-// never rejected, and a global revocation must not have its sequence bumped by a narrow reap.
+// Elarni: a reap of a group's first generation must not reject a dispatch of its second, and a
+// global revocation must not have its sequence bumped by a narrow reap.
 func TestIncomparableGenerationCapsAndGlobalSeqRemainExact(t *testing.T) {
 	d := new(DefaultDispatcher)
 
-	// Start an in-flight dispatch before both incomparable reaps.
+	// Start an in-flight dispatch before the reap.
 	seq1, done1 := d.beginInFlightDispatch()
 	defer done1()
 
@@ -1429,12 +1428,6 @@ func TestIncomparableGenerationCapsAndGlobalSeqRemainExact(t *testing.T) {
 		PolicyGroup:        "elarni-policy-g1",
 		SelectedTag:        "elarni-policy-client-a",
 		MaxGroupGeneration: 1,
-	})
-	d.ClosePolicyOwnerConnections(routing.FlowOwnerFilter{
-		Role:               routing.FlowOwnerPolicyGroup,
-		PolicyGroup:        "elarni-policy-g1",
-		SelectedTag:        "elarni-policy-client-a",
-		MaxRouteGeneration: 1,
 	})
 
 	unmatched := routing.FlowOwnership{
@@ -1451,31 +1444,20 @@ func TestIncomparableGenerationCapsAndGlobalSeqRemainExact(t *testing.T) {
 		GroupGeneration: 1,
 		RouteGeneration: 3,
 	}
-	matchedByRoute := routing.FlowOwnership{
-		Role:            routing.FlowOwnerPolicyGroup,
-		PolicyGroup:     "elarni-policy-g1",
-		SelectedTag:     "elarni-policy-client-a",
-		GroupGeneration: 2,
-		RouteGeneration: 1,
-	}
 
 	d.rerouting.Lock()
 	if d.matchesRevocationLocked(unmatched, seq1) {
 		d.rerouting.Unlock()
-		t.Fatal("incomparable MaxGroupGeneration=1 and MaxRouteGeneration=1 were combined and rejected (group=2, route=3)")
+		t.Fatal("MaxGroupGeneration=1 rejected (group=2, route=3)")
 	}
 	if !d.matchesRevocationLocked(matchedByGroup, seq1) {
 		d.rerouting.Unlock()
 		t.Fatal("MaxGroupGeneration=1 failed to match (group=1, route=3)")
 	}
-	if !d.matchesRevocationLocked(matchedByRoute, seq1) {
-		d.rerouting.Unlock()
-		t.Fatal("MaxRouteGeneration=1 failed to match (group=2, route=1)")
-	}
-	if len(d.revocations) != 2 {
+	if len(d.revocations) != 1 {
 		n := len(d.revocations)
 		d.rerouting.Unlock()
-		t.Fatalf("expected 2 separate incomparable revocations, got %d", n)
+		t.Fatalf("expected 1 revocation, got %d", n)
 	}
 	d.rerouting.Unlock()
 

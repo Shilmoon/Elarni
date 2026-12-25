@@ -194,7 +194,7 @@ func TestFlowRouteFakeDNSEvaluationAndNonTranslatingGuard(t *testing.T) {
 		<-returned
 	})
 
-	link, _, ok := flow.Wait()
+	link, _, _, ok := flow.WaitOwnership()
 	if !ok {
 		t.Fatal("flow did not settle")
 	}

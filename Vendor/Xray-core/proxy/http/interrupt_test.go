@@ -58,27 +58,8 @@ func connectThrough(t *testing.T, dispatcher routing.Dispatcher) *stdnet.TCPConn
 // connectServed is connectThrough that closes served once the inbound's worker has closed its socket.
 func connectServed(t *testing.T, dispatcher routing.Dispatcher, served chan struct{}) *stdnet.TCPConn {
 	t.Helper()
-	listener, err := stdnet.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { listener.Close() })
-	client, err := stdnet.Dial("tcp4", listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
+	client := serve(t, dispatcher, served)
 	t.Cleanup(func() { client.Close() })
-	conn, err := listener.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := &Server{config: &ServerConfig{}, policyManager: policy.DefaultManager{}}
-	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{})
-	go func() {
-		server.Process(ctx, net.Network_TCP, conn, dispatcher)
-		conn.Close() // as the inbound's worker does
-		close(served)
-	}()
 	client.SetDeadline(time.Now().Add(2 * time.Second))
 	if _, err := client.Write([]byte("CONNECT 127.0.0.1:80 HTTP/1.1\r\nHost: 127.0.0.1:80\r\n\r\n")); err != nil {
 		t.Fatal(err)
@@ -87,7 +68,7 @@ func connectServed(t *testing.T, dispatcher routing.Dispatcher, served chan stru
 	if _, err := io.ReadFull(client, reply); err != nil || string(reply) != established {
 		t.Fatalf("read %q, %v; want the CONNECT answer", reply, err)
 	}
-	return client.(*stdnet.TCPConn)
+	return client
 }
 
 // readAfterCut reads the part the outbound sent through the tunnel, lets the outbound end, and returns
