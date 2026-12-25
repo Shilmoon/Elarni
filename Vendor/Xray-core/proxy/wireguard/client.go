@@ -222,6 +222,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 
 	if newCtx != nil {
 		ctx = newCtx
+		diagnosticCtx = context.WithoutCancel(diagnosticCtx) // the names of later datagrams are looked up under it
 	}
 
 	var reader buf.Reader
@@ -635,7 +636,7 @@ func (h *Handler) resolveRemote(ctx context.Context, host string) (ip net.IP, re
 		}()
 	}
 	return resolveDomain(host, h.conf.DomainStrategy, func(host string) ([]net.IP, error) {
-		addrs, err := h.tnet.LookupHost(host)
+		addrs, err := h.tnet.LookupContextHost(ctx, host)
 		if err != nil {
 			return nil, err
 		}
