@@ -393,6 +393,7 @@ void main() {
 
         var saveAttempts = 0;
         var reloads = 0;
+        final deletes = <(int, String)>[];
         final initial = PolicyGroup(
           id: 'g-solo',
           name: 'Solo',
@@ -453,6 +454,10 @@ void main() {
                       ),
                     );
                   },
+                  onDelete: (revision, name) async {
+                    deletes.add((revision, name));
+                    return false;
+                  },
                 ),
                 child: const Text('Open'),
               ),
@@ -487,6 +492,13 @@ void main() {
         await tester.pumpAndSettle();
         expect(reloads, 2);
         expect(find.text('Renamed'), findsOneWidget);
+
+        // Delete asks about the group as it was read again.
+        final delete = find.byKey(const Key('policy-group-dialog-delete'));
+        await tester.ensureVisible(delete);
+        await tester.tap(delete);
+        await tester.pumpAndSettle();
+        expect(deletes, [(5, 'Renamed')]);
 
         // Retry after reload succeeds with updated revision 5.
         await tester.tap(find.byKey(const Key('policy-group-save')));

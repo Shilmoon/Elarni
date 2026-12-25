@@ -616,6 +616,61 @@ void main() {
     expect(profile(), after);
   });
 
+  for (final (rule, added) in [
+    ('fe80::1%1', false),
+    ('domain:late.example', true),
+  ])
+    testWidgets('Undo goes back in order when $rule is read late', (
+      tester,
+    ) async {
+      Completer<void>? describing;
+      await _open(tester, null, const Size(1300, 1100), null, (op, _) async {
+        if (op == 'routingDescribe') await describing?.future;
+      });
+      Object? profile() => jsonDecode(
+        tester
+            .widget<RuleCheckPanel>(
+              find.byKey(const Key('routing-check-panel')),
+            )
+            .profileJson,
+      );
+      final states = [profile()];
+      describing = Completer<void>();
+      await tester.enterText(
+        find.byKey(const ValueKey('routing-add:block')),
+        rule,
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('routing-add-button:block')));
+      await tester.pump();
+      await tester.tap(_tab('Advanced'));
+      await tester.pumpAndSettle();
+      final strategy = find.byKey(
+        const ValueKey('routing-strategy:IPOnDemand'),
+      );
+      await tester.ensureVisible(strategy);
+      await tester.tap(strategy);
+      await tester.pumpAndSettle();
+      states.add(profile());
+      await tester.enterText(
+        find.byKey(const ValueKey('routing-field:Name')),
+        'Renamed',
+      );
+      await tester.pumpAndSettle();
+      states.add(profile());
+      describing.complete();
+      await tester.pumpAndSettle();
+      expect(profile(), added ? isNot(states.last) : states.last);
+      final undo = find.byKey(const Key('routing-undo-action'));
+      if (!added) states.removeLast();
+      for (final state in states.reversed) {
+        await tester.tap(undo);
+        await tester.pumpAndSettle();
+        expect(profile(), state);
+      }
+      expect(tester.widget<TextButton>(undo).onPressed, isNull);
+    });
+
   testWidgets('Undo keeps a DNS change made just before the last one', (
     tester,
   ) async {
@@ -2133,8 +2188,18 @@ void main() {
       },
     );
 
-    for (final pattern in [r'regexp:^\S+\.example$', r'regexp:^a{1,3}\.com$'])
-      testWidgets('a custom rule keeps $pattern as typed', (tester) async {
+    for (final (typed, domains) in [
+      (r'regexp:^\S+\.example$', [r'regexp:^\S+\.example$']),
+      (r'regexp:^a{1,3}\.com$', [r'regexp:^a{1,3}\.com$']),
+      ('full:a.example,full:b.example', ['full:a.example', 'full:b.example']),
+      (
+        r'full:a.example,,!regexp:^a{1,3}\.com$',
+        ['full:a.example', r'!regexp:^a{1,3}\.com$'],
+      ),
+    ])
+      testWidgets('a custom rule splits $typed only between matchers', (
+        tester,
+      ) async {
         await tester.binding.setSurfaceSize(const Size(1200, 900));
         addTearDown(() => tester.binding.setSurfaceSize(null));
         RoutingPolicy? savedPolicy;
@@ -2161,7 +2226,7 @@ void main() {
         await tester.pumpAndSettle();
         await tester.enterText(
           find.byKey(const Key('policy-custom-rule-matchers')),
-          pattern,
+          typed,
         );
         await tester.tap(find.byKey(const Key('policy-custom-rule-save')));
         await tester.pumpAndSettle();
@@ -2169,7 +2234,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(
           savedPolicy!.rules.singleWhere((r) => r.kind == 'custom').domains,
-          [pattern],
+          domains,
         );
       });
 

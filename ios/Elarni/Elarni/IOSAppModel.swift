@@ -2913,6 +2913,8 @@ final class IOSAppModel {
               self.hasActiveLivePolicyContext,
               self.livePolicy.epoch == capEpoch,
               self.livePolicy.snapshot?.session == expectedSession else { return }
+        // Two requests can run for one session; a late failure must not replace the answer it already has.
+        guard self.capabilitiesAnswered.map({ $0 != (capEpoch, expectedSession) }) ?? true else { return }
         if reply?["code"] as? String == "ok" { self.capabilitiesAnswered = (capEpoch, expectedSession) }
         if let reply,
            reply["code"] as? String == "ok",

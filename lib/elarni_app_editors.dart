@@ -2799,8 +2799,9 @@ extension _HomeEditors on _ElarniHomeState {
             .firstOrNull;
         return (revision: reply.revision, group: updated);
       },
-      onDelete: (expectedRevision) => _deletePolicyGroup(
+      onDelete: (expectedRevision, name) => _deletePolicyGroup(
         currentGroup,
+        name: name,
         expectedRevision: expectedRevision,
         rethrowErrors: true,
       ),
@@ -2811,8 +2812,10 @@ extension _HomeEditors on _ElarniHomeState {
     }
   }
 
+  /// [name]: the group's, when it was read again since [group].
   Future<bool> _deletePolicyGroup(
     PolicyGroup group, {
+    String? name,
     int? expectedRevision,
     bool rethrowErrors = false,
   }) async {
@@ -2825,7 +2828,7 @@ extension _HomeEditors on _ElarniHomeState {
     final shownRevision = expectedRevision ?? _effectivePolicyRevision;
     final impactResult = await _confirmPolicyDeleteImpact(
       title: l10n.delete,
-      question: l10n.deleteNamedQuestion(group.name),
+      question: l10n.deleteNamedQuestion(name ?? group.name),
       confirmLabel: l10n.delete,
       mutations: [
         {'kind': 'deleteGroup', 'groupId': group.id},
@@ -2839,7 +2842,7 @@ extension _HomeEditors on _ElarniHomeState {
     if (impactResult == null) {
       final ok = await _confirmRouting(
         l10n.delete,
-        l10n.deleteNamedQuestion(group.name),
+        l10n.deleteNamedQuestion(name ?? group.name),
         l10n.delete,
       );
       if (!ok || !mounted) return false;

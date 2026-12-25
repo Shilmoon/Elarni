@@ -604,6 +604,33 @@ final class RoutingExplainTests: XCTestCase {
     XCTAssertNotNil(cache.policyOverview(key)?.data, "the cancelled load removed the overview")
   }
 
+  // A full cache makes room before a load, not after it: by then another profile may be on the screen.
+  @MainActor
+  func testALoadThatEndsLateKeepsTheOverviewOnTheScreen() async {
+    let cache = RoutingExplainCache()
+    func load(_ id: Int) async -> RoutingExplainCache.PolicyKey {
+      let profileJSON = #"{"Name":"\#(id)","GlobalProxy":"true","RouteOrder":"block-direct-proxy","BlockSites":["domain:blocked.test"]}"#
+      let key = RoutingExplainCache.PolicyKey(
+        profileID: "p\(id)", profileJSON: profileJSON, files: RoutingFiles(), isViewedOnly: false,
+        catalogRevision: 1, coordinatedRevision: 1, selectedID: nil, serverCarriesUdp: true,
+        serverRouting: false, systemDNSUnavailable: false, liveSession: nil, liveRevision: nil,
+        livePolicySequence: nil, liveUnknown: false, usingPreviousConfig: false
+      )
+      await cache.loadPolicy(key, profileJSON: profileJSON) {
+        ["policyVersion": 1, "profile": profileJSON, "files": RoutingFiles().payload]
+      }
+      return key
+    }
+    for id in 0..<24 { _ = await load(id) }
+    let late = Task { await load(24) }
+    while !cache.policyOverviews.values.contains(.loading) { await Task.yield() }
+    let shown = await load(0)
+    XCTAssertNotNil(cache.policyOverview(shown)?.data)
+    let other = await late.value
+    XCTAssertNotNil(cache.policyOverview(other)?.data)
+    XCTAssertNotNil(cache.policyOverview(shown)?.data, "the late load removed the overview on the screen")
+  }
+
   /// - Unsupported Overview fails closed to `.unavailable` (never falling back to `nil` profile / Default Proxy).
   /// - Exact Go wire reason codes map to localized group/degraded/member copy without falsely marking
   ///   individual member failures as whole-group traffic blocks.
