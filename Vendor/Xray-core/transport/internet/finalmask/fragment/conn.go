@@ -44,43 +44,21 @@ func (c *fragmentConn) Splice() bool {
 }
 
 // lengthForSegment returns the length range (min, max) for the given segment index (0-based).
-// Clamps to the last entry when the index exceeds the list length.
 func (c *fragmentConn) lengthForSegment(segIdx int) (int64, int64) {
-	if len(c.config.LengthsMin) == 0 || len(c.config.LengthsMax) == 0 {
-		return 0, 0
-	}
-	if segIdx < 0 {
-		segIdx = 0
-	}
-	minIdx := segIdx
-	if minIdx >= len(c.config.LengthsMin) {
-		minIdx = len(c.config.LengthsMin) - 1
-	}
-	maxIdx := segIdx
-	if maxIdx >= len(c.config.LengthsMax) {
-		maxIdx = len(c.config.LengthsMax) - 1
-	}
-	return c.config.LengthsMin[minIdx], c.config.LengthsMax[maxIdx]
+	return rangeAt(c.config.LengthsMin, c.config.LengthsMax, segIdx)
 }
 
 // delayForSegment returns the delay range (min, max) for the given segment index (0-based).
-// Clamps to the last entry when the index exceeds the list length.
 func (c *fragmentConn) delayForSegment(segIdx int) (int64, int64) {
-	if len(c.config.DelaysMin) == 0 || len(c.config.DelaysMax) == 0 {
+	return rangeAt(c.config.DelaysMin, c.config.DelaysMax, segIdx)
+}
+
+// rangeAt clamps to the last entry when i exceeds the list length.
+func rangeAt(mins, maxs []int64, i int) (int64, int64) {
+	if len(mins) == 0 || len(maxs) == 0 {
 		return 0, 0
 	}
-	if segIdx < 0 {
-		segIdx = 0
-	}
-	minIdx := segIdx
-	if minIdx >= len(c.config.DelaysMin) {
-		minIdx = len(c.config.DelaysMin) - 1
-	}
-	maxIdx := segIdx
-	if maxIdx >= len(c.config.DelaysMax) {
-		maxIdx = len(c.config.DelaysMax) - 1
-	}
-	return c.config.DelaysMin[minIdx], c.config.DelaysMax[maxIdx]
+	return mins[min(i, len(mins)-1)], maxs[min(i, len(maxs)-1)]
 }
 
 // mergeTlsHelloSegments returns true only when delays has exactly one zero entry.
@@ -132,9 +110,7 @@ func (c *fragmentConn) Write(p []byte) (n int, err error) {
 				delayMin, delayMax := c.delayForSegment(int(splitNum))
 				_, err := c.Conn.Write(buff[:5+l])
 				if delayMax > 0 {
-					if d := crypto.RandBetween(delayMin, delayMax); d > 0 {
-						time.Sleep(time.Duration(d) * time.Millisecond)
-					}
+					time.Sleep(time.Duration(crypto.RandBetween(delayMin, delayMax)) * time.Millisecond)
 				}
 				if err != nil {
 					return 0, err
@@ -180,9 +156,7 @@ func (c *fragmentConn) Write(p []byte) (n int, err error) {
 		}
 		delayMin, delayMax := c.delayForSegment(int(splitNum))
 		if delayMax > 0 {
-			if d := crypto.RandBetween(delayMin, delayMax); d > 0 {
-				time.Sleep(time.Duration(d) * time.Millisecond)
-			}
+			time.Sleep(time.Duration(crypto.RandBetween(delayMin, delayMax)) * time.Millisecond)
 		}
 		splitNum++
 		if from >= len(p) {

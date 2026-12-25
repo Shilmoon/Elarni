@@ -10,7 +10,6 @@ import (
 
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
 )
@@ -39,33 +38,13 @@ func TestXDNSStreamOwnsItsCountsAndHidesItsServer(t *testing.T) {
 	}, func() log.Severity { return log.Severity_Debug })
 	t.Cleanup(func() { log.SetTap(nil, nil) })
 	roomForClosingClients(t)
-	resolver, err := gonet.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resolver.Close()
-	mask := serial.ToTypedMessage(&xdns.Config{
-		Domains:   []*xdns.DomainProto{{Name: "t.example.com", LenLimit: 255, LabelLimit: 63, Types: []int32{16}, Edns0: 1232}},
-		Resolvers: []*xdns.ResolverProto{{Type: "udp", Addr: resolver.LocalAddr().String()}},
-	})
-	stream := func(masks ...*serial.TypedMessage) *internet.MemoryStreamConfig {
-		mss, err := internet.ToMemoryStreamConfig(&internet.StreamConfig{ProtocolName: ProtocolName, Udpmasks: masks})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return mss
-	}
+	resolver := silentResolver(t)
 	counts := func(mss *internet.MemoryStreamConfig) (c xdns.Counters) {
 		xdns.AddCounters(&c, mss.FinalMask.UDPMasks())
 		return c
 	}
-	dialed, other := stream(mask), stream(mask)
-	if m := dialed.FinalMask.UDPMasks()[0]; m == other.FinalMask.UDPMasks()[0] {
-		t.Fatal("two stream configs share their XDNS mask")
-	} else if _, ok := m.(interface{ HandleDial() }); !ok {
-		t.Fatal("the XDNS mask of a stream config lost HandleDial")
-	}
-	conn, err := DialKCP(context.Background(), net.TCPDestination(net.DomainAddress("vpn.invalid"), 443), dialed)
+	dialed, other := xdnsStream(t, "t.example.com", resolver), xdnsStream(t, "t.example.com", resolver)
+	conn, err := dialXDNS(dialed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +66,11 @@ func TestXDNSStreamOwnsItsCountsAndHidesItsServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ordinary.Close()
-	plain, err := DialKCP(context.Background(), net.DestinationFromAddr(ordinary.LocalAddr()), stream())
+	unmasked, err := internet.ToMemoryStreamConfig(&internet.StreamConfig{ProtocolName: ProtocolName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := DialKCP(context.Background(), net.DestinationFromAddr(ordinary.LocalAddr()), unmasked)
 	if err != nil {
 		t.Fatal(err)
 	}

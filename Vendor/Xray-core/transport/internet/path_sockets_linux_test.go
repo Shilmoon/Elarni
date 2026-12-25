@@ -24,9 +24,7 @@ import (
 // A live server that stops reading keeps its window shut and answers each window probe: the dead-peer check
 // must not take it for a dead one. TCP_USER_TIMEOUT would end it since Linux 5.11.
 func TestDeadPeerCheckKeepsLivePeerThatStopsReading(t *testing.T) {
-	timeout, window := deadPeerTimeout, deadPeerWindow
-	deadPeerTimeout, deadPeerWindow = 500*time.Millisecond, 10*time.Second
-	t.Cleanup(func() { deadPeerTimeout, deadPeerWindow = timeout, window })
+	shortCheck(t, 500*time.Millisecond, 10*time.Second)
 	f := newPathFixture(t)
 	conn, server := f.dial(t, context.Background())
 	network(t, localAddresses{listed: true, up: map[string]bool{"127.0.0.1": true}}, false, stdnet.IPv4(192, 0, 2, 7))
@@ -358,9 +356,7 @@ func TestSameSourceCheckKeepsAConnectionThatWasOfflineAndCameBack(t *testing.T) 
 	if !needRoot(t) {
 		return
 	}
-	timeout, window := deadPeerTimeout, deadPeerWindow
-	deadPeerTimeout, deadPeerWindow = 500*time.Millisecond, 3*time.Second
-	t.Cleanup(func() { deadPeerTimeout, deadPeerWindow = timeout, window })
+	shortCheck(t, 500*time.Millisecond, 3*time.Second)
 	f := newPathFixture(t)
 	conn, server := f.dial(t, context.Background())
 	own := ownSettings(t, conn)
@@ -417,9 +413,7 @@ func TestSameSourceCheckEndsABackedOffSenderAndKeepsOneThatRecovers(t *testing.T
 	if !needRoot(t) {
 		return
 	}
-	timeout, window := deadPeerTimeout, deadPeerWindow
-	deadPeerTimeout, deadPeerWindow = 500*time.Millisecond, 2*time.Second
-	t.Cleanup(func() { deadPeerTimeout, deadPeerWindow = timeout, window })
+	shortCheck(t, 500*time.Millisecond, 2*time.Second)
 	f := newPathFixture(t)
 	dead, _ := f.dial(t, context.Background())
 	recovering, server := f.dial(t, context.Background())
@@ -494,9 +488,7 @@ func TestPathChangeLeavesSocketsToThisHostOnADownInterface(t *testing.T) {
 	if !needRoot(t) {
 		return
 	}
-	window := deadPeerWindow
-	deadPeerWindow = 500 * time.Millisecond
-	t.Cleanup(func() { deadPeerWindow = window })
+	shortCheck(t, deadPeerTimeout, 500*time.Millisecond)
 	name, address := hostInterface(t)
 	local := newPathFixtureOn(t, stdnet.JoinHostPort(address.String(), "0"))
 	local.onHost = true
@@ -620,9 +612,7 @@ func TestPathChangeJudgesASourceOnADownInterfaceByEvidence(t *testing.T) {
 			t.Skip("another host in a namespace of its own needs ", tool)
 		}
 	}
-	timeout, window := deadPeerTimeout, deadPeerWindow
-	deadPeerTimeout, deadPeerWindow = 500*time.Millisecond, 5*time.Second
-	t.Cleanup(func() { deadPeerTimeout, deadPeerWindow = timeout, window })
+	shortCheck(t, 500*time.Millisecond, 5*time.Second)
 	name, source := hostInterface(t)
 	peer := peerNamespace(t)
 	if _, err := runTool("ip", "link", "add", "eltv0", "type", "veth", "peer", "name", "eltv1"); err != nil {
@@ -706,9 +696,7 @@ func TestSecondChangeStartsTheEvidenceAfresh(t *testing.T) {
 	if !needRoot(t) {
 		return
 	}
-	timeout, window := deadPeerTimeout, deadPeerWindow
-	deadPeerTimeout, deadPeerWindow = 500*time.Millisecond, 5*time.Second
-	t.Cleanup(func() { deadPeerTimeout, deadPeerWindow = timeout, window })
+	shortCheck(t, 500*time.Millisecond, 5*time.Second)
 	f := newPathFixture(t)
 	conn, server := f.dial(t, context.Background())
 	own := ownSettings(t, conn)

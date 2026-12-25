@@ -130,32 +130,15 @@ func TestStackWindowSizerCappingAndFullMSSPartsPacking(t *testing.T) {
 		t.Fatalf("window = %d, want %d", s.window, 2<<20)
 	}
 
-	src, dst := netip.MustParseAddrPort("198.51.100.2:40000"), netip.MustParseAddrPort("44.31.250.1:5201")
-	makeSeg := func(seq, ack uint32, flags byte, win uint16, opts []byte) []byte {
-		var b [ipv4HeaderSize + tcpHeaderSize + 12]byte
-		n := putIPHeader(b[:], protoTCP, src.Addr(), dst.Addr())
-		tc := b[n : n+tcpHeaderSize+len(opts)]
-		binary.BigEndian.PutUint16(tc, src.Port())
-		binary.BigEndian.PutUint16(tc[2:], dst.Port())
-		binary.BigEndian.PutUint32(tc[4:], seq)
-		binary.BigEndian.PutUint32(tc[8:], ack)
-		tc[12] = byte(len(tc)/4) << 4
-		tc[13] = flags
-		binary.BigEndian.PutUint16(tc[14:], win)
-		copy(tc[tcpHeaderSize:], opts)
-		setIPLength(b[:n], n+len(tc))
-		binary.BigEndian.PutUint16(tc[16:], transportChecksum(b[:n], protoTCP, tc, nil))
-		return append([]byte(nil), b[:n+len(tc)]...)
-	}
-
+	app := &peer{src: netip.MustParseAddrPort("198.51.100.2:40000"), dst: netip.MustParseAddrPort("44.31.250.1:5201"), window: 0xffff}
 	// Complete 3-way handshake with MSS=8960 and window scale=8.
-	s.Input(makeSeg(100, 0, tcpSyn, 0xffff, []byte{2, 4, 0x23, 0x00, 1, 3, 3, 8}))
+	s.Input(app.bytes(100, tcpSyn, []byte{2, 4, 0x23, 0x00, 1, 3, 3, 8}, nil))
 	dev.mu.Lock()
 	synAck := dev.packets[0]
 	dev.packets = nil
 	dev.mu.Unlock()
-	serverSeq := binary.BigEndian.Uint32(synAck[ipv4HeaderSize+4:])
-	s.Input(makeSeg(101, serverSeq+1, tcpAck, 0xffff, nil))
+	app.ack = binary.BigEndian.Uint32(synAck[ipv4HeaderSize+4:]) + 1
+	s.Input(app.bytes(101, tcpAck, nil, nil))
 	c := (<-conns).(*tcpConn)
 	defer c.Close()
 

@@ -122,6 +122,15 @@ func roomy() Limits {
 		InFlight: 1 << 20, EndpointInFlight: 1 << 20, Clients: 1 << 10, MaxWait: time.Second}
 }
 
+func testDomain(t *testing.T) *Domain {
+	t.Helper()
+	domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return domain
+}
+
 // newTestClient is a client of the account over the resolvers, each its own endpoint.
 func newTestClient(a *account, domain *Domain, extraPoll int32, resolvers ...Resolver) *xdnsClient {
 	a.admit()

@@ -15,10 +15,7 @@ taken on top (below), without the commits between them.
   `SetCongestionControl` (sing-quic's BBR for TUIC links that ask for it; sing-box#4538 reports
   upload at about 60% of a fresh connection's after downloads on the same connection), and the
   cubic pacer no longer spends its budget on ACK-only packets. None changes the public
-  `congestion` package, so sing-quic v0.7.1 stays. Xray-core's
-  `proxy/tuic/bbr_upload_test.go` (`BenchmarkBBRUploadAfterDownload`) follows the issue's
-  reproduction over a loopback relay shaped to 100 Mbit/s and 5 ms each way; it does not show
-  the drop there, before or after these commits, so it does not demonstrate the fix.
+  `congestion` package, so sing-quic v0.7.1 stays.
 
 - `flow_controller_connection.go`: the `Vendor/quic-go` change (received stream
   bytes count as read for the connection window, up to twice its maximum size),

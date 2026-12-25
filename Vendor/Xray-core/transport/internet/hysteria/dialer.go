@@ -658,9 +658,7 @@ type dialerConf struct {
 
 type clientManager struct {
 	sync.RWMutex
-	m            map[dialerConf]*client
-	watchMu      sync.Mutex
-	watchPending int
+	m map[dialerConf]*client
 }
 
 func (m *clientManager) clean() {
@@ -684,45 +682,22 @@ func (m *clientManager) clean() {
 	}
 }
 
-// watchPath retires every client's connection when the socket path changes. A burst of
-// signals while the checks run coalesces into one more pass.
-func (m *clientManager) watchPath(moves <-chan struct{}) {
-	for range moves {
-		m.RLock()
-		clients := make([]*client, 0, len(m.m))
-		for _, c := range m.m {
-			clients = append(clients, c)
-		}
-		m.RUnlock()
-		for _, c := range clients {
-			c.moved()
-		}
-		time.Sleep(probeBound)
-		m.watchMu.Lock()
-		m.watchPending--
-		m.watchMu.Unlock()
+// moved retires every client's connection after the socket path changed.
+func (m *clientManager) moved() {
+	m.RLock()
+	clients := make([]*client, 0, len(m.m))
+	for _, c := range m.m {
+		clients = append(clients, c)
+	}
+	m.RUnlock()
+	for _, c := range clients {
+		c.moved()
 	}
 }
 
-func (m *clientManager) watchPathPending() bool {
-	m.watchMu.Lock()
-	defer m.watchMu.Unlock()
-	return m.watchPending > 0
-}
-
 func (m *clientManager) start() {
-	moves := make(chan struct{}, 1)
-	internet.OnSocketPathChange(func() {
-		m.watchMu.Lock()
-		select {
-		case moves <- struct{}{}:
-			m.watchPending++
-		default:
-		}
-		m.watchMu.Unlock()
-	})
 	go m.clean()
-	go m.watchPath(moves)
+	internet.WatchSocketPath(probeBound, m.moved)
 }
 
 var (

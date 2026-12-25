@@ -8,12 +8,12 @@ import (
 	"os"
 	"runtime"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/retry"
+	"github.com/xtls/xray-core/internal/udptest"
 	"golang.zx2c4.com/wireguard/conn"
 )
 
@@ -125,7 +125,7 @@ func TestBindEnlargesTheSocketBuffers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defaultSize := receiveBuffer(t, fresh)
+	defaultSize := udptest.ReceiveBuffer(t, fresh)
 	fresh.Close()
 	socket, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -136,23 +136,9 @@ func TestBindEnlargesTheSocketBuffers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer b.Close()
-	if size := receiveBuffer(t, socket); size <= defaultSize {
+	if size := udptest.ReceiveBuffer(t, socket); size <= defaultSize {
 		t.Fatalf("receive buffer %d, default %d", size, defaultSize)
 	}
-}
-
-func receiveBuffer(t *testing.T, conn syscall.Conn) int {
-	t.Helper()
-	raw, err := conn.SyscallConn()
-	if err != nil {
-		t.Fatal(err)
-	}
-	size := 0
-	raw.Control(func(fd uintptr) { size, err = getReceiveBuffer(fd) })
-	if err != nil {
-		t.Fatal(err)
-	}
-	return size
 }
 
 // Every received datagram allocated an endpoint, though the one peer rarely changes address.

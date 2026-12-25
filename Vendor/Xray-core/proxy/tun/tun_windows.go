@@ -925,19 +925,7 @@ func (t *WindowsTun) allocateSendPacket(size int) ([]byte, error) {
 
 // WritePacket implements Tun: the two parts are copied into the ring of Wintun
 func (t *WindowsTun) WritePacket(header, payload []byte) error {
-	size := len(header) + len(payload)
-	packet, err := t.allocateSendPacket(size)
-	if err != nil {
-		return err
-	}
-	copy(packet[copy(packet, header):], payload)
-	t.session.SendPacket(packet)
-	t.writeMu.RUnlock()
-	if t.diagnosticStop != nil {
-		t.packetsWritten.Add(1)
-		t.bytesWritten.Add(int64(size))
-	}
-	return nil
+	return t.WritePacketParts(header, [][]byte{payload})
 }
 
 // WritePacketParts implements partsWriter: header and payload slices are copied directly into the Wintun ring.

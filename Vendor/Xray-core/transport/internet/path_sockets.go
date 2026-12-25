@@ -2,8 +2,10 @@ package internet
 
 import (
 	"context"
+	"maps"
 	stdnet "net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -87,13 +89,97 @@ const (
 	checkSameSource
 )
 
-var pathSockets struct {
+// socketSet holds the open sockets of the system dialer; under its lock.
+type socketSet[S interface {
+	comparable
+	isOpen() bool
+}] struct {
 	sync.Mutex
-	all     map[*pathSocket]struct{}
-	byTuple map[socketTuple]*pathSocket
-	swept   int         // sockets left by the last sweep
-	sweeper *time.Timer // the next timed sweep while the set is not empty
+	interval *time.Duration // between two timed sweeps
+	all      map[S]struct{}
+	swept    int         // sockets left by the last sweep
+	sweeper  *time.Timer // the next timed sweep while the set is not empty
+	dropped  func(S)     // told of each socket that leaves, or nil
 }
+
+func (t *socketSet[S]) addLocked(s S) {
+	if t.all == nil {
+		t.all = map[S]struct{}{}
+	}
+	t.all[s] = struct{}{}
+	// A sweep each time the set doubled: a constant cost per socket.
+	if len(t.all) >= 2*t.swept+64 {
+		t.sweepLocked()
+	}
+	if t.sweeper == nil {
+		t.sweeper = time.AfterFunc(*t.interval, t.sweep)
+	}
+}
+
+func (t *socketSet[S]) removeLocked(s S) bool {
+	_, ok := t.all[s]
+	delete(t.all, s)
+	if ok && t.dropped != nil {
+		t.dropped(s)
+	}
+	return ok
+}
+
+// sweepLocked drops the closed sockets.
+func (t *socketSet[S]) sweepLocked() {
+	for s := range t.all {
+		if !s.isOpen() {
+			t.removeLocked(s)
+		}
+	}
+	t.swept = len(t.all)
+}
+
+func (t *socketSet[S]) sweep() {
+	t.Lock()
+	defer t.Unlock()
+	t.sweepLocked()
+	if len(t.all) == 0 {
+		t.sweeper = nil
+		return
+	}
+	t.sweeper.Reset(*t.interval)
+}
+
+// forget takes the socket out of the set and reports whether it was there: of a change and a dial that
+// reconcile it together, one ends it.
+func (t *socketSet[S]) forget(s S) bool {
+	t.Lock()
+	defer t.Unlock()
+	return t.removeLocked(s)
+}
+
+func (t *socketSet[S]) snapshot() []S {
+	t.Lock()
+	defer t.Unlock()
+	return slices.Collect(maps.Keys(t.all))
+}
+
+// openConn returns the socket's connection while it is open.
+func openConn[T any, C interface {
+	*T
+	syscall.Conn
+}](weakly weak.Pointer[T]) C {
+	conn := C(weakly.Value())
+	if conn == nil {
+		return nil
+	}
+	raw, err := conn.SyscallConn()
+	if err != nil || raw.Control(func(uintptr) {}) != nil {
+		return nil
+	}
+	return conn
+}
+
+var pathSockets = struct {
+	socketSet[*pathSocket]
+	byTuple map[socketTuple]*pathSocket
+}{socketSet: socketSet[*pathSocket]{interval: &pathSweepInterval}}
 
 // pathGeneration counts the network changes, so that a socket whose dial overlapped one is checked too.
 var pathGeneration atomic.Uint64
@@ -166,21 +252,18 @@ func trackPathSocket(ctx context.Context, conn stdnet.Conn, dialer *stdnet.Diale
 		s.bound = &stdnet.UDPAddr{IP: bound.IP, Zone: bound.Zone}
 	}
 	pathSockets.Lock()
-	if pathSockets.all == nil {
-		pathSockets.all = map[*pathSocket]struct{}{}
+	if pathSockets.byTuple == nil {
 		pathSockets.byTuple = map[socketTuple]*pathSocket{}
+		pathSockets.dropped = func(s *pathSocket) {
+			if s.hasTuple && pathSockets.byTuple[s.tuple] == s {
+				delete(pathSockets.byTuple, s.tuple)
+			}
+		}
 	}
-	pathSockets.all[s] = struct{}{}
 	if s.hasTuple {
 		pathSockets.byTuple[s.tuple] = s
 	}
-	// A sweep each time the set doubled: a constant cost per socket.
-	if len(pathSockets.all) >= 2*pathSockets.swept+64 {
-		sweepLocked()
-	}
-	if pathSockets.sweeper == nil {
-		pathSockets.sweeper = time.AfterFunc(pathSweepInterval, sweepPathSockets)
-	}
+	pathSockets.addLocked(s)
 	pathSockets.Unlock()
 	// The dial may have connected on the path a change since left: the check of that change may have
 	// missed it.
@@ -189,54 +272,8 @@ func trackPathSocket(ctx context.Context, conn stdnet.Conn, dialer *stdnet.Diale
 	}
 }
 
-func removePathSocketLocked(s *pathSocket) {
-	delete(pathSockets.all, s)
-	if s.hasTuple && pathSockets.byTuple[s.tuple] == s {
-		delete(pathSockets.byTuple, s.tuple)
-	}
-}
-
-// sweepLocked drops the closed sockets; under pathSockets.
-func sweepLocked() {
-	for other := range pathSockets.all {
-		if other.open() == nil {
-			removePathSocketLocked(other)
-		}
-	}
-	pathSockets.swept = len(pathSockets.all)
-}
-
-func sweepPathSockets() {
-	pathSockets.Lock()
-	defer pathSockets.Unlock()
-	sweepLocked()
-	if len(pathSockets.all) == 0 {
-		pathSockets.sweeper = nil
-		return
-	}
-	pathSockets.sweeper.Reset(pathSweepInterval)
-}
-
-// open returns the socket's connection while it is open.
-func (s *pathSocket) open() *stdnet.TCPConn {
-	conn := s.conn.Value()
-	if conn == nil {
-		return nil
-	}
-	raw, err := conn.SyscallConn()
-	if err != nil || raw.Control(func(uintptr) {}) != nil {
-		return nil
-	}
-	return conn
-}
-
-func (s *pathSocket) forget() bool {
-	pathSockets.Lock()
-	_, ok := pathSockets.all[s]
-	removePathSocketLocked(s)
-	pathSockets.Unlock()
-	return ok
-}
+func (s *pathSocket) open() *stdnet.TCPConn { return openConn(s.conn) }
+func (s *pathSocket) isOpen() bool          { return s.open() != nil }
 
 // localAddresses tells which local addresses still carry traffic.
 type localAddresses struct {
@@ -367,12 +404,7 @@ func runPathChecks() {
 		}
 		pathChecks.Unlock()
 		if all {
-			pathSockets.Lock()
-			sockets = make([]*pathSocket, 0, len(pathSockets.all))
-			for s := range pathSockets.all {
-				sockets = append(sockets, s)
-			}
-			pathSockets.Unlock()
+			sockets = pathSockets.snapshot()
 		}
 		checkPathSockets(sockets)
 	}
@@ -404,7 +436,7 @@ func checkPathSockets(sockets []*pathSocket) {
 	for _, s := range sockets {
 		conn := s.open()
 		if conn == nil {
-			s.forget()
+			pathSockets.forget(s)
 			continue
 		}
 		// Elarni: a socket to this host's own address never leaves the host: neither its interface going down
@@ -462,7 +494,7 @@ func checkPathSockets(sockets []*pathSocket) {
 // cut ends a socket whose path is gone. Its session learns first, so the app gets a reset rather than the
 // FIN the end of the outbound would give it; the close is abortive also when the session makes it.
 func (s *pathSocket) cut(conn *stdnet.TCPConn) bool {
-	if !s.forget() {
+	if !pathSockets.forget(s) {
 		return false
 	}
 	conn.SetLinger(0) // nothing will acknowledge a FIN: the system need not keep the socket for it

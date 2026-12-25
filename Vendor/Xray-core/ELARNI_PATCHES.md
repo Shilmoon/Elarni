@@ -968,7 +968,7 @@ code does the same, so nothing of them is left to carry over:
   behind the wrapper that owns the socket, and starts with a 16 MiB connection window, so two
   stalled downloads do not block new streams. Another test pins stalled downloads against the
   patched SagerNet quic-go. Test:
-  `proxy/tuic/{sockopt_unix,sockopt_windows,stalled_streams,bbr_upload}_test.go`.
+  `proxy/tuic/{client,stalled_streams}_test.go`.
 - `proxy/tuic/client.go`: the client races the addresses of its server name (`udp_candidates.go`),
   and its lookup of the name is admitted as probe work. Test: `proxy/tuic/next_address_test.go`.
 - `proxy/tuic/client.go`: `RedialBackoff` spaces the handshakes, one for each TUIC upstream. Each
@@ -1036,7 +1036,7 @@ code does the same, so nothing of them is left to carry over:
 - `proxy/wireguard/bind.go`, `transport/internet/udp_buffers.go`: the bind asks for 7 MiB UDP
   socket buffers, as wireguard-go's own does, forced on Linux when permitted. The defaults
   overflowed under several streams, and 8 downloads at 40 ms round trip ran slower than one. Test:
-  `proxy/wireguard/sockopt_{unix,windows}_test.go`.
+  `proxy/wireguard/bind_test.go`.
 - `proxy/wireguard/bind.go`, `proxy/wireguard/recv_errors_{unix,windows}.go`: the bind waits
   between reads of a socket that keeps failing (none after the first error, then 5 ms doubling up to
   1 s, limits a test can set) but reads again at once after an error that answers one datagram,
@@ -1269,3 +1269,6 @@ code does the same, so nothing of them is left to carry over:
   tests of their packages.
 - `internal/coretest/coretest.go`: a free port below the ephemeral range, and a whole core from JSON, for
   the tests of several packages.
+- `internal/udptest/{udptest,sockopt_unix,sockopt_windows}.go`: silent UDP sockets, names of loopback
+  addresses, a log of dials and the receive buffer of a socket, for the tests of the QUIC and WireGuard
+  clients.

@@ -193,28 +193,6 @@ func TestPathChangeClosesAConnectionThatStoppedAnswering(t *testing.T) {
 	}
 }
 
-// Platforms report a network change as a burst of signals; each must not cost another dial.
-func TestBurstOfPathChangesRetiresOnceMore(t *testing.T) {
-	moves := make(chan struct{}, 1)
-	var passes atomic.Int32
-	defer close(moves)
-	go coalesce(moves, func() { passes.Add(1) })
-	// Signals spread over most of one check, as a path monitor reports a change. A loaded runner
-	// oversleeps each step; one sent after the check would rightly start a third pass.
-	signals := 0
-	for start := time.Now(); time.Since(start) < probeBound*9/10; signals++ {
-		select {
-		case moves <- struct{}{}:
-		default:
-		}
-		time.Sleep(probeBound / 10)
-	}
-	time.Sleep(3 * probeBound)
-	if n := passes.Load(); n < 1 || n > 2 {
-		t.Fatalf("a burst of %d signals ran %d passes, want 1 or 2", signals, n)
-	}
-}
-
 // Elarni (1.5): releaseClients (core Stop) must also close gRPC connections that were retired
 // by a prior socket path change while still carrying active streams.
 func TestReleaseClientsClosesRetiredConnections(t *testing.T) {
