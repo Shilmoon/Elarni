@@ -127,18 +127,12 @@ func ensureFQDN(name string) string {
 }
 
 func splitTXTChunks(text string) []string {
-	if len(text) == 0 {
-		return []string{""}
-	}
-	chunks := make([]string, 0, (len(text)+254)/255)
+	var chunks []string
 	for len(text) > 255 {
 		chunks = append(chunks, text[:255])
 		text = text[255:]
 	}
-	if len(text) > 0 {
-		chunks = append(chunks, text)
-	}
-	return chunks
+	return append(chunks, text)
 }
 
 // reversePTRToIP converts an in-addr.arpa. or ip6.arpa. PTR query name back to its IP string
@@ -231,6 +225,12 @@ func resolveHost(ctx context.Context, r *net.Resolver, key question, id uint16, 
 		return nil, err
 	}
 	hdr := dnsmessage.ResourceHeader{Name: name, Type: key.qtype, Class: key.class, TTL: 60}
+	failed := func(err error) ([]byte, error) {
+		if isNotFoundDNSError(err) {
+			return buildFallbackReply(id, name, key, dnsmessage.RCodeNameError, nil)
+		}
+		return nil, err
+	}
 	switch key.qtype {
 	case dnsmessage.TypeA, dnsmessage.TypeAAAA:
 		network := "ip4"
@@ -239,10 +239,7 @@ func resolveHost(ctx context.Context, r *net.Resolver, key question, id uint16, 
 		}
 		ips, err := r.LookupNetIP(ctx, network, host)
 		if err != nil {
-			if isNotFoundDNSError(err) {
-				return buildFallbackReply(id, name, key, dnsmessage.RCodeNameError, nil)
-			}
-			return nil, err
+			return failed(err)
 		}
 		return buildFallbackReply(id, name, key, dnsmessage.RCodeSuccess, func(b *dnsmessage.Builder) error {
 			for _, ip := range ips {
@@ -262,10 +259,7 @@ func resolveHost(ctx context.Context, r *net.Resolver, key question, id uint16, 
 	case dnsmessage.TypeTXT:
 		records, err := r.LookupTXT(ctx, host)
 		if err != nil {
-			if isNotFoundDNSError(err) {
-				return buildFallbackReply(id, name, key, dnsmessage.RCodeNameError, nil)
-			}
-			return nil, err
+			return failed(err)
 		}
 		return buildFallbackReply(id, name, key, dnsmessage.RCodeSuccess, func(b *dnsmessage.Builder) error {
 			for _, record := range records {
@@ -278,10 +272,7 @@ func resolveHost(ctx context.Context, r *net.Resolver, key question, id uint16, 
 	case dnsmessage.TypeSRV:
 		_, records, err := r.LookupSRV(ctx, "", "", host)
 		if err != nil {
-			if isNotFoundDNSError(err) {
-				return buildFallbackReply(id, name, key, dnsmessage.RCodeNameError, nil)
-			}
-			return nil, err
+			return failed(err)
 		}
 		return buildFallbackReply(id, name, key, dnsmessage.RCodeSuccess, func(b *dnsmessage.Builder) error {
 			for _, record := range records {
@@ -303,10 +294,7 @@ func resolveHost(ctx context.Context, r *net.Resolver, key question, id uint16, 
 	case dnsmessage.TypeMX:
 		records, err := r.LookupMX(ctx, host)
 		if err != nil {
-			if isNotFoundDNSError(err) {
-				return buildFallbackReply(id, name, key, dnsmessage.RCodeNameError, nil)
-			}
-			return nil, err
+			return failed(err)
 		}
 		return buildFallbackReply(id, name, key, dnsmessage.RCodeSuccess, func(b *dnsmessage.Builder) error {
 			for _, record := range records {
@@ -323,10 +311,7 @@ func resolveHost(ctx context.Context, r *net.Resolver, key question, id uint16, 
 	case dnsmessage.TypeNS:
 		records, err := r.LookupNS(ctx, host)
 		if err != nil {
-			if isNotFoundDNSError(err) {
-				return buildFallbackReply(id, name, key, dnsmessage.RCodeNameError, nil)
-			}
-			return nil, err
+			return failed(err)
 		}
 		return buildFallbackReply(id, name, key, dnsmessage.RCodeSuccess, func(b *dnsmessage.Builder) error {
 			for _, record := range records {
@@ -343,10 +328,7 @@ func resolveHost(ctx context.Context, r *net.Resolver, key question, id uint16, 
 	case dnsmessage.TypeCNAME:
 		cname, err := r.LookupCNAME(ctx, host)
 		if err != nil {
-			if isNotFoundDNSError(err) {
-				return buildFallbackReply(id, name, key, dnsmessage.RCodeNameError, nil)
-			}
-			return nil, err
+			return failed(err)
 		}
 		fqdn := ensureFQDN(cname)
 		return buildFallbackReply(id, name, key, dnsmessage.RCodeSuccess, func(b *dnsmessage.Builder) error {
@@ -366,10 +348,7 @@ func resolveHost(ctx context.Context, r *net.Resolver, key question, id uint16, 
 		}
 		names, err := r.LookupAddr(ctx, ip)
 		if err != nil {
-			if isNotFoundDNSError(err) {
-				return buildFallbackReply(id, name, key, dnsmessage.RCodeNameError, nil)
-			}
-			return nil, err
+			return failed(err)
 		}
 		return buildFallbackReply(id, name, key, dnsmessage.RCodeSuccess, func(b *dnsmessage.Builder) error {
 			for _, ptr := range names {

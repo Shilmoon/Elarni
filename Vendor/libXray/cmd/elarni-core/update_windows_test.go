@@ -114,8 +114,8 @@ func TestUpdateArgumentRejectsUNCDirectoriesAndDevicePaths(t *testing.T) {
 		`C:\Users\test\..\other`,
 		`C:/Users/test/update`,
 	} {
-		if updateArgument(bad) {
-			t.Errorf("updateArgument accepted %q", bad)
+		if update.ValidLocalDirectory(bad) {
+			t.Errorf("ValidLocalDirectory accepted %q", bad)
 		}
 	}
 }

@@ -29,6 +29,12 @@ func newFakeNetwork() *fakeNetwork {
 	return &fakeNetwork{asked: map[int64][]byte{}, notify: make(chan int64, 16)}
 }
 
+// useNetwork makes network System DNS's until the test ends.
+func useNetwork(t *testing.T, network SystemDNSNetwork) {
+	SetSystemDNSNetwork(network)
+	t.Cleanup(func() { SetSystemDNSNetwork(nil) })
+}
+
 func (n *fakeNetwork) Ask(id int64, query []byte) {
 	n.mu.Lock()
 	n.asked[id] = query
@@ -122,7 +128,7 @@ func waitExchanged(t *testing.T, done chan exchanged) exchanged {
 // it, is the exchange's answer.
 func TestTheNetworksResolverAnswersAWholeQuery(t *testing.T) {
 	network := newFakeNetwork()
-	t.Cleanup(SetSystemDNSNetwork(network))
+	useNetwork(t, network)
 	resolver := systemResolver(t)
 	query := aQuery("nas.home.arpa.", 0x4242)
 	done := exchangeAsync(resolver, context.Background(), query)
@@ -147,7 +153,7 @@ func TestTheNetworksResolverAnswersAWholeQuery(t *testing.T) {
 // The network keeps the query it was given: a buffer the caller reuses changes nothing it was asked.
 func TestTheNetworkIsAskedACopy(t *testing.T) {
 	network := newFakeNetwork()
-	t.Cleanup(SetSystemDNSNetwork(network))
+	useNetwork(t, network)
 	query := aQuery("nas.home.arpa.", 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := exchangeAsync(systemResolver(t), ctx, query)
@@ -163,7 +169,7 @@ func TestTheNetworkIsAskedACopy(t *testing.T) {
 // Row 4: a failure the network reports ends the exchange at once, as an error.
 func TestAFailureOfTheNetworkEndsTheExchange(t *testing.T) {
 	network := newFakeNetwork()
-	t.Cleanup(SetSystemDNSNetwork(network))
+	useNetwork(t, network)
 	done := exchangeAsync(systemResolver(t), context.Background(), aQuery("nas.home.arpa.", 1))
 	id, _ := network.next(t)
 	SystemDNSFailed(id)
@@ -176,7 +182,7 @@ func TestAFailureOfTheNetworkEndsTheExchange(t *testing.T) {
 func TestAnAnswerGivenWhileAskingIsTaken(t *testing.T) {
 	network := newFakeNetwork()
 	network.onAsk = func(id int64, query []byte) { SystemDNSAnswer(id, aReply(t, query, [4]byte{10, 1, 0, 9})) }
-	t.Cleanup(SetSystemDNSNetwork(network))
+	useNetwork(t, network)
 	r := waitExchanged(t, exchangeAsync(systemResolver(t), context.Background(), aQuery("nas.home.arpa.", 1)))
 	if r.err != nil {
 		t.Fatal(r.err)
@@ -190,7 +196,7 @@ func TestAnAnswerGivenWhileAskingIsTaken(t *testing.T) {
 // answer that comes after is dropped.
 func TestTheCallersTimeEndsAQuestionTheNetworkNeverAnswers(t *testing.T) {
 	network := newFakeNetwork()
-	t.Cleanup(SetSystemDNSNetwork(network))
+	useNetwork(t, network)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	started := time.Now()
@@ -216,7 +222,7 @@ func TestTheCallersTimeEndsAQuestionTheNetworkNeverAnswers(t *testing.T) {
 // answers are dropped; nil leaves System DNS without a resolver.
 func TestReplacingTheNetworkEndsItsQuestions(t *testing.T) {
 	before := newFakeNetwork()
-	t.Cleanup(SetSystemDNSNetwork(before))
+	useNetwork(t, before)
 	old := systemResolver(t)
 	_, generation := features_dns.CurrentSystemResolver()
 	done := exchangeAsync(old, context.Background(), aQuery("nas.home.arpa.", 1))
@@ -266,34 +272,15 @@ func TestReplacingTheNetworkEndsItsQuestions(t *testing.T) {
 	}
 }
 
-// The remove function of a network that was replaced leaves the newer one in place.
-func TestRemovingAReplacedNetworkKeepsTheNewOne(t *testing.T) {
-	remove := SetSystemDNSNetwork(newFakeNetwork())
-	t.Cleanup(SetSystemDNSNetwork(newFakeNetwork()))
-	remove()
-	if resolver, _ := features_dns.CurrentSystemResolver(); resolver == nil {
-		t.Fatal("removing the replaced network removed the new one")
-	}
-}
-
 // What is not one DNS question never reaches the network.
 func TestAQueryThatIsNoQuestionIsNotAsked(t *testing.T) {
 	network := newFakeNetwork()
-	t.Cleanup(SetSystemDNSNetwork(network))
+	useNetwork(t, network)
 	if _, err := systemResolver(t).Exchange(context.Background(), []byte{1, 2, 3}); err == nil {
 		t.Fatal("answered a query that is no DNS message")
 	}
 	if network.count() != 0 {
 		t.Fatal("the network was asked")
-	}
-}
-
-// ResetDNS, as when the core stops, leaves System DNS without its network too.
-func TestResetDNSRemovesTheNetwork(t *testing.T) {
-	SetSystemDNSNetwork(newFakeNetwork())
-	resetSystemDNSNetwork()
-	if resolver, _ := features_dns.CurrentSystemResolver(); resolver != nil {
-		t.Fatal("the network stayed after the reset")
 	}
 }
 
@@ -315,7 +302,7 @@ func (n *lockingNetwork) Cancel(id int64) {
 func TestReplacingTheNetworkWhileItAnswersEnds(t *testing.T) {
 	for range 50 {
 		network := &lockingNetwork{fakeNetwork: *newFakeNetwork()}
-		remove := SetSystemDNSNetwork(network)
+		SetSystemDNSNetwork(network)
 		done := exchangeAsync(systemResolver(t), context.Background(), aQuery("nas.home.arpa.", 1))
 		id, asked := network.next(t)
 		answered := make(chan struct{})
@@ -338,7 +325,6 @@ func TestReplacingTheNetworkWhileItAnswersEnds(t *testing.T) {
 			}
 		}
 		waitExchanged(t, done)
-		remove()
 		SetSystemDNSNetwork(nil)
 	}
 }

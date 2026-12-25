@@ -156,14 +156,7 @@ func TestServerFirstAfterClientHalfClose(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			imported, err := ImportClientProfiles(string(input))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var profile object
-			if err := json.Unmarshal(imported.Profiles[0].Config, &profile); err != nil {
-				t.Fatal(err)
-			}
+			profile := importedTrafficProfile(t, string(input))
 			socksPort := trafficPort(t)
 			profile["inbounds"] = []any{object{"listen": "127.0.0.1", "port": socksPort, "protocol": "socks", "settings": object{"auth": "noauth"}}}
 			_, stopClient := startTrafficCore(t, profile)
@@ -666,15 +659,7 @@ func tuicTrafficFixture(t *testing.T, host, mode string, expiry ...time.Time) ma
 		"streamSettings": map[string]any{"security": "tls", "tlsSettings": map[string]any{"serverName": "tuic-fixture.example", "alpn": []string{"h3"}, "disableSystemRoot": true,
 			"certificates": []any{map[string]any{"usage": "verify", "certificate": strings.Split(string(certPEM), "\n")}}}}}}}
 	raw, _ := json.Marshal(profile)
-	imported, err := ImportClientProfiles(string(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(imported.Profiles[0].Config, &profile); err != nil {
-		t.Fatal(err)
-	}
-	profile["log"] = map[string]any{"loglevel": "none"}
-	return profile
+	return importedTrafficProfile(t, string(raw))
 }
 
 type tuicServerTLS struct{ config *tls.Config }

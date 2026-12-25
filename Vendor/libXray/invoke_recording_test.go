@@ -58,7 +58,7 @@ func TestPolicyRecordingAndLogsRedactSensitiveSentinels(t *testing.T) {
 
 	exitA := startTestHTTPConnectExit(t, "exit-a")
 	exitB := startTestHTTPConnectExit(t, "exit-b")
-	socksPort := freeTCPPort(t)
+	socksPort := freePort(t)
 
 	// Embed distinct high-entropy sentinels across domain, IP, embedded mixed-case rule tags,
 	// punctuated policy outbound tags, UUID, URL/token, and proxy credentials; NONE may appear in

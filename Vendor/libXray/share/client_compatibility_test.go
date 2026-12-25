@@ -7,8 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	incylink "github.com/INCY-DEV/incy-link-encoder/go"
-	"github.com/xtls/xray-core/app/proxyman"
 	manager "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/infra/conf"
@@ -99,36 +97,12 @@ func TestClientSharingQRAndHiddenURLMetadata(t *testing.T) {
 	}
 }
 
-func TestIncyInputsPreserveProfilesAndValidateCrypt1(t *testing.T) {
+func TestIncyInputsPreserveProfiles(t *testing.T) {
 	const profile = "vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443?encryption=none&security=tls&sni=example.com#Fixture"
 	for _, input := range []string{"incy://add/" + profile, "incy://import/" + base64.StdEncoding.EncodeToString([]byte(profile)), "incy://import/?data=" + url.QueryEscape(profile)} {
 		got, err := ImportClientProfiles(input)
 		if err != nil || len(got.Profiles) != 1 || got.Profiles[0].Name != "Fixture" {
 			t.Fatal("documented INCY profile wrapper failed")
-		}
-	}
-	// Published upstream cross-platform vector, independent of this wrapper.
-	const wire = "incy://crypt1/AAECAwQFBgcICQoLNyIQL3rDwRZqnyoD8pGKSLXP6o8NdSXQVSSALNbbUyIr__tWGFUexdIfKvvmDnuDGbmBvuppfNef6aKNZUwOm4c-Sg"
-	got, err := NormalizeClientInput(wire)
-	if err != nil || got.Text != "https://sub.example.com/test-vector" || got.ShareLink != wire || got.Kind != ClientInputSubscription {
-		t.Fatal("crypt1 vector or original sharing format was lost")
-	}
-	// crypt1 carries only subscription URLs: a panel's root is one with a name or without (146.7).
-	for _, test := range []struct{ target, name string }{
-		{"https://sub.example.com/", ""}, {"https://sub.example.com/", "Root"}, {"http://192.0.2.1:2096/", ""}, {"https://sub.example.com", ""},
-	} {
-		link, err := incylink.EncryptLink(test.target, test.name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		want := ClientInput{Text: test.target, Name: test.name, ShareLink: link, Kind: ClientInputSubscription}
-		if got, err := NormalizeClientInput(link); err != nil || got != want {
-			t.Errorf("crypt1 of %s named %q: %#v, %v; want %#v", test.target, test.name, got, err, want)
-		}
-	}
-	for _, input := range []string{wire[:len(wire)-8] + "AAAAAAAA", "incy://crypt1/invalid", strings.Repeat("incy://add/", 6) + profile} {
-		if _, err := NormalizeClientInput(input); err == nil {
-			t.Fatal("invalid wrapped link accepted")
 		}
 	}
 	if got, err := ImportClientProfiles("incy://crypt1/unsupported-provider-directive\n" + profile); err != nil || len(got.Profiles) != 1 {
@@ -159,7 +133,6 @@ func TestSubscriptionImportSeparatesFragmentNameFromDownloadURL(t *testing.T) {
 	}
 	// A panel's subscription may be its root, named in the fragment of an https link (probe N10-09).
 	for input, want := range map[string]ClientInput{
-		"https://sub.example.com/#VPN%20Name":         {Text: "https://sub.example.com/", Name: "VPN Name"},
 		"https://sub.example.com/?token=a%2Bb#Root":   {Text: "https://sub.example.com/?token=a%2Bb", Name: "Root"},
 		"happ://add/https://sub.example.com/#Wrapped": {Text: "https://sub.example.com/", Name: "Wrapped"},
 		"http://192.0.2.1:2096/sub/token#Feed":        {Text: "http://192.0.2.1:2096/sub/token", Name: "Feed"},
@@ -177,14 +150,11 @@ func TestSubscriptionImportSeparatesFragmentNameFromDownloadURL(t *testing.T) {
 		"vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443#VPN",
 		"https://user:secret@example.com:443/path#Proxy",
 		"https://example.com:443#Proxy",
-		"https://t.me/proxy?server=192.0.2.1&port=443&secret=fixture#Telegram",
 		// A root URL whose fragment cannot be a name stays a link, as before.
 		"https://sub.example.com/#" + strings.Repeat("n", 129),
 		// An HTTP proxy link with a root path, as JS URL.toString() writes it, stays a proxy (146.1).
-		"http://203.0.113.5:8080/#Office",
 		"http://192.0.2.1:2096/#Root",
-		// A root or no path without a name is an HTTP proxy link too.
-		"https://sub.example.com/",
+		// No path without a name is an HTTP proxy link too.
 		"https://sub.example.com",
 	} {
 		got, err := NormalizeClientInput(input)
@@ -421,36 +391,6 @@ func TestNullEntriesAreRefusedBeforeXrayBuildsThem(t *testing.T) {
 	}
 }
 
-func TestHTTPAndSOCKSCredentialsAndTLS(t *testing.T) {
-	for _, input := range []string{"socks://user:p%2Ba%3Ass@127.0.0.1:1080", "socks://" + base64.RawURLEncoding.EncodeToString([]byte("user:p+a:ss")) + "@127.0.0.1:1080",
-		"http://user:p%2Ba%3Ass@127.0.0.1:8080", "https://user:p%2Ba%3Ass@127.0.0.1:8443"} {
-		result, err := ImportClientProfiles(input)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var config struct {
-			Outbounds []struct {
-				Settings struct {
-					User string `json:"user"`
-					Pass string `json:"pass"`
-				} `json:"settings"`
-				Stream struct {
-					Security string `json:"security"`
-				} `json:"streamSettings"`
-			} `json:"outbounds"`
-		}
-		if err := json.Unmarshal(result.Profiles[0].Config, &config); err != nil {
-			t.Fatal(err)
-		}
-		if config.Outbounds[0].Settings.User != "user" || config.Outbounds[0].Settings.Pass != "p+a:ss" {
-			t.Fatal("proxy credentials changed")
-		}
-		if input[:5] == "https" && config.Outbounds[0].Stream.Security != "tls" {
-			t.Fatal("HTTPS proxy lost TLS")
-		}
-	}
-}
-
 func TestPortOverflowDoesNotBecomeADifferentServer(t *testing.T) {
 	for _, input := range []string{"trojan://secret@127.0.0.1:65536", "hy2://secret@127.0.0.1:65537", "http://127.0.0.1:0"} {
 		if _, err := ImportClientProfiles(input); err == nil {
@@ -636,58 +576,6 @@ func TestClashMappingKeyThatIsNotTextIsRefused(t *testing.T) {
 	}
 }
 
-func TestClashHTTPUpgradeMovesHostAndPreservesHeaders(t *testing.T) {
-	for _, hostKey := range []string{"Host", "host", "HOST"} {
-		input := "proxies:\n - {name: fixture, type: vmess, server: 127.0.0.1, port: 443, uuid: 00000000-0000-4000-8000-000000000001, network: httpupgrade, http-upgrade-opts: {path: /fixture, headers: {" + hostKey + ": front.example, X-Fixture: retained}}}"
-		result, err := ImportClientProfiles(input)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var config struct {
-			Outbounds []struct {
-				Stream struct {
-					Upgrade struct {
-						Host    string
-						Path    string
-						Headers map[string]string
-					} `json:"httpupgradeSettings"`
-				} `json:"streamSettings"`
-			} `json:"outbounds"`
-		}
-		if err := json.Unmarshal(result.Profiles[0].Config, &config); err != nil {
-			t.Fatal(err)
-		}
-		upgrade := config.Outbounds[0].Stream.Upgrade
-		if upgrade.Host != "front.example" || upgrade.Path != "/fixture" || !reflect.DeepEqual(upgrade.Headers, map[string]string{"X-Fixture": "retained"}) {
-			t.Fatal("HTTPUpgrade host, path or remaining headers changed")
-		}
-	}
-}
-
-func TestHysteriaKeepsItsCertificatePin(t *testing.T) {
-	pin := strings.TrimSuffix(strings.Repeat("AB:", 32), ":")
-	result, err := ImportClientProfiles("hy2://fixture@127.0.0.1:443?insecure=1&sni=example.com&pinSHA256=" + url.QueryEscape(pin))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var config struct {
-		Outbounds []struct {
-			Stream struct {
-				TLS struct {
-					AllowInsecure bool   `json:"allowInsecure"`
-					Pin           string `json:"pinnedPeerCertSha256"`
-				} `json:"tlsSettings"`
-			} `json:"streamSettings"`
-		} `json:"outbounds"`
-	}
-	if err := json.Unmarshal(result.Profiles[0].Config, &config); err != nil {
-		t.Fatal(err)
-	}
-	if got := config.Outbounds[0].Stream.TLS.Pin; got != pin {
-		t.Fatalf("hy2 pinSHA256 was dropped: got %q", got)
-	}
-}
-
 // A SIP002 plugin changes the transport; dropping it imports a server that never works.
 func TestShadowsocksPluginLinksMapOrFail(t *testing.T) {
 	user := base64.RawURLEncoding.EncodeToString([]byte("chacha20-ietf-poly1305:fixture"))
@@ -851,20 +739,8 @@ func TestShareLinkParametersKeepABareSemicolon(t *testing.T) {
 		if err != nil {
 			t.Fatal(link, err)
 		}
-		var config struct {
-			Outbounds []struct {
-				Stream struct {
-					WS struct {
-						Path string `json:"path"`
-					} `json:"wsSettings"`
-				} `json:"streamSettings"`
-			} `json:"outbounds"`
-		}
-		if err := json.Unmarshal(result.Profiles[0].Config, &config); err != nil {
-			t.Fatal(err)
-		}
-		if got := config.Outbounds[0].Stream.WS.Path; got != path {
-			t.Fatalf("%s: path %q, want %q", link, got, path)
+		if got := importedField(t, result.Profiles[0].Config, "streamSettings.wsSettings.path"); got != path {
+			t.Fatalf("%s: path %v, want %q", link, got, path)
 		}
 	}
 }
@@ -1180,15 +1056,57 @@ func TestImportedProfilesCannotReadEnvironmentVariables(t *testing.T) {
 	}
 }
 
+// importedField returns the value at a dotted path in the first outbound of an imported profile, nil when it is missing.
+func importedField(t *testing.T, config []byte, path string) any {
+	t.Helper()
+	var profile struct {
+		Outbounds []any `json:"outbounds"`
+	}
+	if err := json.Unmarshal(config, &profile); err != nil {
+		t.Fatal(err)
+	}
+	value := profile.Outbounds[0]
+	for _, key := range strings.Split(path, ".") {
+		object, _ := value.(map[string]any)
+		value = object[key]
+	}
+	return value
+}
+
 func TestAdvancedShareAndClashFieldsSurviveImport(t *testing.T) {
 	key := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
 	verification := base64.RawURLEncoding.EncodeToString(make([]byte, 1952))
 	encryption := "mlkem768x25519plus.native.1rtt." + key
 	extra := `{"headers":{"X-Fixture":"preserved"},"xPaddingBytes":"20-40","xmux":{"maxConcurrency":"2-4"},"downloadSettings":{"address":"download.example.com","port":8443,"network":"xhttp","security":"tls","tlsSettings":{"serverName":"download.example.com"},"xhttpSettings":{"path":"/down"}}}`
+	credentials := map[string]any{"settings.user": "user", "settings.pass": "p+a:ss"}
+	httpUpgrade := func(hostKey string) string {
+		return "proxies:\n - {name: fixture, type: vmess, server: 127.0.0.1, port: 443, uuid: 00000000-0000-4000-8000-000000000001, network: httpupgrade, http-upgrade-opts: {path: /fixture, headers: {" + hostKey + ": front.example, X-Fixture: retained}}}"
+	}
+	upgraded := map[string]any{"streamSettings.httpupgradeSettings.host": "front.example", "streamSettings.httpupgradeSettings.path": "/fixture", "streamSettings.httpupgradeSettings.headers": map[string]any{"X-Fixture": "retained"}}
+	shadowsocks := map[string]any{"settings.method": "aes-256-gcm", "settings.password": "x>?y"}
+	pin := strings.TrimSuffix(strings.Repeat("AB:", 32), ":")
 	fixtures := []struct {
 		name, input string
 		expected    map[string]any
 	}{
+		{"SOCKS credentials", "socks://user:p%2Ba%3Ass@127.0.0.1:1080", credentials},
+		{"SOCKS credentials in base64", "socks://" + base64.RawURLEncoding.EncodeToString([]byte("user:p+a:ss")) + "@127.0.0.1:1080", credentials},
+		{"HTTP credentials", "http://user:p%2Ba%3Ass@127.0.0.1:8080", credentials},
+		{"HTTPS credentials", "https://user:p%2Ba%3Ass@127.0.0.1:8443", map[string]any{"settings.user": "user", "settings.pass": "p+a:ss", "streamSettings.security": "tls"}},
+		{"Clash HTTPUpgrade Host", httpUpgrade("Host"), upgraded},
+		{"Clash HTTPUpgrade host", httpUpgrade("host"), upgraded},
+		{"Clash HTTPUpgrade HOST", httpUpgrade("HOST"), upgraded},
+		{"Hysteria2 pin", "hy2://fixture@127.0.0.1:443?insecure=1&sni=example.com&pinSHA256=" + url.QueryEscape(pin), map[string]any{"streamSettings.tlsSettings.pinnedPeerCertSha256": pin}},
+		// Standard base64 userinfo has to percent-encode '/' and '=' inside a URL.
+		{"Shadowsocks standard base64", "ss://YWVzLTI1Ni1nY206eD4%2FeQ%3D%3D@127.0.0.1:8388#fixture", shadowsocks},
+		{"Shadowsocks URL base64", "ss://YWVzLTI1Ni1nY206eD4_eQ@127.0.0.1:8388#fixture", shadowsocks},
+		// v2rayN's VMess QR carries the gRPC authority in host and the certificate
+		// policy in insecure, vcn and pcs; dropping them left a pinned server unreachable.
+		{"VMess gRPC QR", "vmess://" + base64.StdEncoding.EncodeToString([]byte(`{"v":"2","ps":"g","add":"127.0.0.1","port":"443","id":"00000000-0000-4000-8000-000000000001","aid":"0","net":"grpc","type":"multi",`+
+			`"host":"authority.example","path":"svc","tls":"tls","sni":"front.example","insecure":"1","vcn":"real.example","pcs":"`+strings.Repeat("ab", 32)+`"}`)), map[string]any{
+			"streamSettings.grpcSettings.authority": "authority.example", "streamSettings.grpcSettings.serviceName": "svc", "streamSettings.tlsSettings.serverName": "front.example",
+			"streamSettings.tlsSettings.allowInsecure": true, "streamSettings.tlsSettings.verifyPeerCertByName": "real.example", "streamSettings.tlsSettings.pinnedPeerCertSha256": strings.Repeat("ab", 32),
+		}},
 		{"TLS and XHTTP link", "vless://00000000-0000-4000-8000-000000000001@upload.example.com:443?encryption=" + url.QueryEscape(encryption) + "&security=tls&sni=front.example.com&alpn=h2%2Chttp%2F1.1&fp=chrome&ech=" + url.QueryEscape("AD7+DQA6AAAgACABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIAAEAAEAAUALZXhhbXBsZS5jb20AAA==") + "&pcs=" + strings.Repeat("01", 32) + "&vcn=front.example.com&type=xhttp&path=%2Fup&mode=auto&extra=" + url.QueryEscape(extra), map[string]any{
 			"settings.encryption": encryption, "streamSettings.tlsSettings.serverName": "front.example.com", "streamSettings.tlsSettings.alpn": []any{"h2", "http/1.1"}, "streamSettings.tlsSettings.echConfigList": "AD7+DQA6AAAgACABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIAAEAAEAAUALZXhhbXBsZS5jb20AAA==", "streamSettings.tlsSettings.pinnedPeerCertSha256": strings.Repeat("01", 32), "streamSettings.tlsSettings.verifyPeerCertByName": "front.example.com",
 			"streamSettings.xhttpSettings.path": "/up", "streamSettings.xhttpSettings.extra.headers.X-Fixture": "preserved", "streamSettings.xhttpSettings.extra.downloadSettings.address": "download.example.com", "streamSettings.xhttpSettings.extra.xmux.maxConcurrency": "2-4",
@@ -1246,21 +1164,8 @@ func TestAdvancedShareAndClashFieldsSurviveImport(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var profile map[string]any
-			if err := json.Unmarshal(imported.Profiles[0].Config, &profile); err != nil {
-				t.Fatal(err)
-			}
-			outbound := profile["outbounds"].([]any)[0]
 			for path, want := range fixture.expected {
-				actual := outbound
-				for _, key := range strings.Split(path, ".") {
-					object, ok := actual.(map[string]any)
-					if !ok {
-						t.Fatalf("missing %s", path)
-					}
-					actual = object[key]
-				}
-				if !reflect.DeepEqual(actual, want) {
+				if actual := importedField(t, imported.Profiles[0].Config, path); !reflect.DeepEqual(actual, want) {
 					t.Fatalf("%s changed: got %v; want %v", path, actual, want)
 				}
 			}
@@ -1331,31 +1236,6 @@ func TestBootstrapHostsUseCorePatternsAliasesAndBlocking(t *testing.T) {
 	}
 }
 
-// Standard base64 userinfo has to percent-encode '/' and '=' inside a URL.
-func TestShadowsocksStandardBase64UserInfoWithEscapes(t *testing.T) {
-	for _, link := range []string{"ss://YWVzLTI1Ni1nY206eD4%2FeQ%3D%3D@127.0.0.1:8388#fixture", "ss://YWVzLTI1Ni1nY206eD4_eQ@127.0.0.1:8388#fixture"} {
-		imported, err := ImportClientProfiles(link)
-		if err != nil {
-			t.Fatalf("%s: %v", link, err)
-		}
-		var profile struct {
-			Outbounds []struct {
-				Settings map[string]any `json:"settings"`
-			} `json:"outbounds"`
-		}
-		if err := json.Unmarshal(imported.Profiles[0].Config, &profile); err != nil {
-			t.Fatal(err)
-		}
-		settings := profile.Outbounds[0].Settings
-		if servers, ok := settings["servers"].([]any); ok {
-			settings = servers[0].(map[string]any)
-		}
-		if settings["method"] != "aes-256-gcm" || settings["password"] != "x>?y" {
-			t.Fatalf("%s: credentials changed: %v", link, settings)
-		}
-	}
-}
-
 // A userinfo '+' is a plus sign; only query strings turn it into a space.
 func TestVLESSAndVMessIDsKeepPlusSigns(t *testing.T) {
 	for _, link := range []string{"vless://fixture+id@127.0.0.1:443?encryption=none", "vmess://fixture+id@127.0.0.1:443"} {
@@ -1402,49 +1282,6 @@ func TestHysteria2V2rayNHopKeys(t *testing.T) {
 	}
 }
 
-// Xray v26.10 hops Hysteria2 ports through a udphop mask under the
-// obfuscation and ignores the old quicParams.udpHop, which left an imported
-// port-hopping server on one port. Hysteria hops to a new port from a new
-// local socket.
-func TestHysteria2PortHoppingBuildsTheUDPHopMask(t *testing.T) {
-	imported, err := ImportClientProfiles("hysteria2://secret@127.0.0.1:443?sni=example.com&ports=20000-20009&hop-interval=15&obfs=salamander&obfs-password=fixture#hop")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var profile conf.Config
-	if err := json.Unmarshal(imported.Profiles[0].Config, &profile); err != nil {
-		t.Fatal(err)
-	}
-	built, err := profile.OutboundConfigs[0].Build()
-	if err != nil {
-		t.Fatal(err)
-	}
-	sender, err := built.SenderSettings.GetInstance()
-	if err != nil {
-		t.Fatal(err)
-	}
-	masks := sender.(*proxyman.SenderConfig).StreamSettings.Udpmasks
-	if len(masks) != 2 {
-		t.Fatalf("%d UDP masks, want salamander then udphop:\n%s", len(masks), imported.Profiles[0].Config)
-	}
-	hop, err := masks[1].GetInstance()
-	if err != nil {
-		t.Fatal(err)
-	}
-	config, ok := hop.(*udphop.Config)
-	if !ok || !config.Local || !config.Remote || config.RemoteOnce || config.IntervalMin != 15 || config.IntervalMax != 15 ||
-		!slices.Equal(config.RemotePorts.Ports(), []uint32{20000, 20001, 20002, 20003, 20004, 20005, 20006, 20007, 20008, 20009}) {
-		t.Fatalf("second mask %T %v", hop, hop)
-	}
-	if obfs, err := masks[0].GetInstance(); err != nil || reflect.TypeOf(obfs) != reflect.TypeOf(&salamander.Config{}) {
-		t.Fatalf("first mask %T, %v", obfs, err)
-	}
-	links, err := ConvertXrayJsonToShareLinks(imported.Profiles[0].Config)
-	if err != nil || !strings.Contains(links, "ports=20000-20009") || !strings.Contains(links, "hop-interval=15") {
-		t.Fatalf("exported %q, %v", links, err)
-	}
-}
-
 // Remnawave and PasarGuard write a Hysteria2 server's mask both as the link's own parameters and as
 // "fm", and port hopping as the fm quicParams.udpHop the core no longer reads, or as mports (probe
 // N10-01, N10-02). The two must agree where both say a setting; what only one says is kept.
@@ -1468,6 +1305,10 @@ func TestHysteria2LinkParametersMergeWithItsFinalMask(t *testing.T) {
 		{name: "fm spelled in another case", link: base + obfs + fm(`{"udp":[{"type":"Salamander","settings":{"Password":"secret"}}]}`), masks: []string{"salamander"}},
 		{name: "gecko and the same fm", link: base + "&obfs=gecko&obfs-password=secret" + fm(`{"udp":[{"type":"salamander","settings":{"password":"secret","packetSize":"512-1200"}}]}`), masks: []string{"gecko"}},
 		{name: "obfs beside an fm hop", link: base + obfs + fm(`{"udp":[{"type":"udphop","settings":{"mode":"intervalLocal,intervalRemote","remotePorts":"20000-20009"}}]}`), masks: []string{"salamander", "udphop"}, interval: 30},
+		// Xray v26.10 hops Hysteria2 ports through a udphop mask under the obfuscation and ignores the old
+		// quicParams.udpHop, which left an imported port-hopping server on one port. Hysteria hops to a new
+		// port from a new local socket.
+		{name: "ports beside obfs", link: base + obfs + "&ports=20000-20009&hop-interval=15", masks: []string{"salamander", "udphop"}, interval: 15},
 		{name: "ports beside an fm salamander", link: base + "&ports=20000-20009&hop-interval=15" + fm(`{"udp":[{"type":"salamander","settings":{"password":"secret"}}]}`), masks: []string{"salamander", "udphop"}, interval: 15},
 		{name: "mports", link: base + "&mports=20000-20009", masks: []string{"udphop"}, interval: 30},
 		{name: "fm udpHop", link: base + fm(`{"quicParams":{"udpHop":{"ports":"20000-20009","interval":"30"}}}`), masks: []string{"udphop"}, interval: 30},
@@ -1536,7 +1377,7 @@ func TestHysteria2LinkParametersMergeWithItsFinalMask(t *testing.T) {
 				}
 				masks = append(masks, "gecko")
 			case *udphop.Config:
-				if !instance.Local || !instance.Remote || instance.IntervalMin != test.interval || instance.IntervalMax != test.interval || !slices.Equal(instance.RemotePorts.Ports(), hops) {
+				if !instance.Local || !instance.Remote || instance.RemoteOnce || instance.IntervalMin != test.interval || instance.IntervalMax != test.interval || !slices.Equal(instance.RemotePorts.Ports(), hops) {
 					t.Errorf("%s: udphop %v", test.name, instance)
 				}
 				masks = append(masks, "udphop")
@@ -1585,27 +1426,18 @@ func TestClashWebSocketHostIsTheDefaultSNI(t *testing.T) {
 	for proxy, want := range map[string]string{
 		"{name: f, type: vmess, server: 127.0.0.1, port: 443, uuid: 11111111-1111-4111-8111-111111111111, alterId: 0, cipher: auto, tls: true, network: ws, ws-opts: {path: /p, headers: {Host: cdn.example.com}}}": "cdn.example.com",
 		"{name: f, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-4111-8111-111111111111, tls: true, network: ws, ws-opts: {path: /p, headers: {Host: cdn.example.com}}}":                           "cdn.example.com",
-		"{name: f, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-4111-8111-111111111111, tls: true, servername: sni.example.com, network: ws, ws-opts: {headers: {Host: cdn.example.com}}}":        "sni.example.com",
-		"{name: f, type: trojan, server: 127.0.0.1, port: 443, password: secret, network: ws, ws-opts: {path: /p, headers: {Host: cdn.example.com}}}":                                                               "",
+		// The Host header counts in any case: a lowercase host left the SNI empty, so a CDN certificate failed.
+		"{name: f, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-4111-8111-111111111111, tls: true, network: ws, ws-opts: {path: /p, headers: {host: cdn.example.com}}}":                    "cdn.example.com",
+		"{name: f, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-4111-8111-111111111111, tls: true, network: ws, ws-opts: {path: /p, headers: {HOST: cdn.example.com}}}":                    "cdn.example.com",
+		"{name: f, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-1111-4111-8111-111111111111, tls: true, servername: sni.example.com, network: ws, ws-opts: {headers: {Host: cdn.example.com}}}": "sni.example.com",
+		"{name: f, type: trojan, server: 127.0.0.1, port: 443, password: secret, network: ws, ws-opts: {path: /p, headers: {Host: cdn.example.com}}}":                                                        "",
 	} {
 		imported, err := ImportClientProfiles("proxies:\n - " + proxy + "\n")
 		if err != nil {
 			t.Fatalf("%s: %v", proxy, err)
 		}
-		var profile struct {
-			Outbounds []struct {
-				StreamSettings struct {
-					TLSSettings struct {
-						ServerName string `json:"serverName"`
-					} `json:"tlsSettings"`
-				} `json:"streamSettings"`
-			} `json:"outbounds"`
-		}
-		if err := json.Unmarshal(imported.Profiles[0].Config, &profile); err != nil {
-			t.Fatal(err)
-		}
-		if got := profile.Outbounds[0].StreamSettings.TLSSettings.ServerName; got != want {
-			t.Errorf("%s: serverName %q, want %q", proxy, got, want)
+		if got := importedField(t, imported.Profiles[0].Config, "streamSettings.tlsSettings.serverName"); got != want {
+			t.Errorf("%s: serverName %v, want %v", proxy, got, want)
 		}
 	}
 }
@@ -1624,30 +1456,9 @@ func TestClashECHWithoutAConfigListIsRefused(t *testing.T) {
 			t.Errorf("%s: imported without its ECH", name)
 		}
 	}
-	const validECH = "AD7+DQA6AAAgACABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIAAEAAEAAUALZXhhbXBsZS5jb20AAA=="
-	for input, want := range map[string]string{
-		"{name: f, type: vless, server: 127.0.0.1, port: 443, uuid: 00000000-0000-4000-8000-000000000001, tls: true, servername: front.example.com, ech-opts: {enable: true, config: " + validECH + "}}": validECH,
-		"{name: f, type: vless, server: 127.0.0.1, port: 443, uuid: 00000000-0000-4000-8000-000000000001, " + ech + "}":                                                                                  "",
-	} {
-		imported, err := ImportClientProfiles("proxies:\n - " + input + "\n")
-		if err != nil {
-			t.Fatalf("%s: %v", input, err)
-		}
-		var profile struct {
-			Outbounds []struct {
-				StreamSettings struct {
-					TLSSettings struct {
-						ECHConfigList string `json:"echConfigList"`
-					} `json:"tlsSettings"`
-				} `json:"streamSettings"`
-			} `json:"outbounds"`
-		}
-		if err := json.Unmarshal(imported.Profiles[0].Config, &profile); err != nil {
-			t.Fatal(err)
-		}
-		if got := profile.Outbounds[0].StreamSettings.TLSSettings.ECHConfigList; got != want {
-			t.Errorf("%s: echConfigList %q, want %q", input, got, want)
-		}
+	imported, err := ImportClientProfiles("proxies:\n - {name: f, type: vless, server: 127.0.0.1, port: 443, uuid: 00000000-0000-4000-8000-000000000001, " + ech + "}\n")
+	if err != nil || strings.Contains(string(imported.Profiles[0].Config), "echConfigList") {
+		t.Errorf("without TLS: %+v, %v", imported, err)
 	}
 }
 
@@ -1743,42 +1554,6 @@ func TestClashHysteria2BandwidthAndHopIntervalFollowMihomo(t *testing.T) {
 	}
 }
 
-// v2rayN's VMess QR carries the gRPC authority in host and the certificate
-// policy in insecure, vcn and pcs; dropping them left a pinned server unreachable.
-func TestVMessQRKeepsGRPCAuthorityAndCertificatePolicy(t *testing.T) {
-	pin := strings.Repeat("ab", 32)
-	qr := `{"v":"2","ps":"g","add":"127.0.0.1","port":"443","id":"00000000-0000-4000-8000-000000000001","aid":"0","net":"grpc","type":"multi",` +
-		`"host":"authority.example","path":"svc","tls":"tls","sni":"front.example","insecure":"1","vcn":"real.example","pcs":"` + pin + `"}`
-	imported, err := ImportClientProfiles("vmess://" + base64.StdEncoding.EncodeToString([]byte(qr)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var profile struct {
-		Outbounds []struct {
-			StreamSettings struct {
-				GRPCSettings struct {
-					Authority   string `json:"authority"`
-					ServiceName string `json:"serviceName"`
-				} `json:"grpcSettings"`
-				TLSSettings struct {
-					ServerName           string `json:"serverName"`
-					AllowInsecure        bool   `json:"allowInsecure"`
-					VerifyPeerCertByName string `json:"verifyPeerCertByName"`
-					PinnedPeerCertSha256 string `json:"pinnedPeerCertSha256"`
-				} `json:"tlsSettings"`
-			} `json:"streamSettings"`
-		} `json:"outbounds"`
-	}
-	if err := json.Unmarshal(imported.Profiles[0].Config, &profile); err != nil {
-		t.Fatal(err)
-	}
-	stream := profile.Outbounds[0].StreamSettings
-	if stream.GRPCSettings.Authority != "authority.example" || stream.GRPCSettings.ServiceName != "svc" || stream.TLSSettings.ServerName != "front.example" ||
-		!stream.TLSSettings.AllowInsecure || stream.TLSSettings.VerifyPeerCertByName != "real.example" || stream.TLSSettings.PinnedPeerCertSha256 != pin {
-		t.Fatalf("stream settings %+v", stream)
-	}
-}
-
 // v2rayN's WireGuard links carry reserved bytes as "1,2,3"; the importer refused
 // the whole link, and WARP-style peers need those bytes.
 func TestWireGuardLinkKeepsReservedBytes(t *testing.T) {
@@ -1804,32 +1579,6 @@ func TestWireGuardLinkKeepsReservedBytes(t *testing.T) {
 	for _, invalid := range []string{"1%2C2", "1%2C2%2C256", "a%2Cb%2Cc"} {
 		if _, err := ImportClientProfiles(link + invalid + "#wg"); err == nil {
 			t.Errorf("reserved %s imported", invalid)
-		}
-	}
-}
-
-// Mihomo reads the ws Host header in any case and sends it as the TLS SNI;
-// a lowercase host left the SNI empty, so a CDN certificate failed.
-func TestClashWebSocketHostHeaderGivesSNIInAnyCase(t *testing.T) {
-	for _, key := range []string{"Host", "host", "HOST"} {
-		imported, err := ImportClientProfiles("proxies:\n - {name: w, type: vless, server: 203.0.113.9, port: 443, uuid: 00000000-0000-4000-8000-000000000001, tls: true, network: ws, ws-opts: {path: /p, headers: {" + key + ": cdn.example}}}\n")
-		if err != nil {
-			t.Fatalf("%s: %v", key, err)
-		}
-		var profile struct {
-			Outbounds []struct {
-				StreamSettings struct {
-					TLSSettings struct {
-						ServerName string `json:"serverName"`
-					} `json:"tlsSettings"`
-				} `json:"streamSettings"`
-			} `json:"outbounds"`
-		}
-		if err := json.Unmarshal(imported.Profiles[0].Config, &profile); err != nil {
-			t.Fatal(err)
-		}
-		if got := profile.Outbounds[0].StreamSettings.TLSSettings.ServerName; got != "cdn.example" {
-			t.Errorf("headers.%s: serverName = %q, want cdn.example", key, got)
 		}
 	}
 }

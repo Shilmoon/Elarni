@@ -91,6 +91,7 @@ func clientInputSpecs() []clientInputSpec {
 		{name: "pinned crypt1 vector with a slash", input: pinnedCrypt1 + "/"},
 		{name: "crypt1 with a name", crypt1URL: "https://sub.example.com/", crypt1Name: "Root"},
 		{name: "crypt1 of a host without a path", crypt1URL: "https://sub.example.com"},
+		{name: "crypt1 of an http URL", crypt1URL: "http://192.0.2.1:2096/"},
 		{name: "crypt1 with a fragment name", crypt1URL: "https://sub.example.com/feed#Frag%20Name"},
 		{name: "crypt1 name over a fragment", crypt1URL: "https://sub.example.com/feed#Ignored", crypt1Name: "Crypt Name"},
 		{name: "crypt1 name with a control character", crypt1URL: "https://sub.example.com/feed#Fragment", crypt1Name: "A\u0085B"},
@@ -99,6 +100,7 @@ func clientInputSpecs() []clientInputSpec {
 		{name: "crypt1 with a control character", crypt1URL: "https://sub.example.com/feed\n"},
 		{name: "crypt1 of an escaped ASCII host", crypt1URL: "https://%65xample.test/feed"},
 		{name: "crypt1 with uppercase URL and N fields", input: "incy://crypt1/K9MWROlY0BcoEy76Cb8LwqTBM8X81Fqb5GQvYFMuJGAOkqDxGkZ7IqTiSn3oN2W0iKMR4fs-jdf7sZiN4nkYMNnzmPn28nOPKV57Q3U"},
+		{name: "crypt1 too short", input: "incy://crypt1/invalid"},
 		{name: "crypt1 tampered", input: pinnedCrypt1[:len(pinnedCrypt1)-8] + "AAAAAAAA"},
 	}
 }

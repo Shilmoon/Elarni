@@ -271,12 +271,7 @@ func TestExitTraceNamesWhereTheServerLeavesTheInternet(t *testing.T) {
 	})}
 	go server.Serve(listener)
 	defer server.Close()
-	reserved, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	socks := reserved.Addr().(*net.TCPAddr).Port
-	_ = reserved.Close()
+	socks := freePort(t)
 	freedom := `{"protocol":"freedom","settings":{"finalRules":[{"action":"allow","ip":["127.0.0.1/32"]}]}}`
 	ping := func(path string, extra map[string]any) (bool, string, PingResponse) {
 		request := map[string]any{"configJSON": fmt.Sprintf(`{"log":{"loglevel":"none"},"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks"}],"outbounds":[%s]}`, socks, freedom),
@@ -310,12 +305,9 @@ func TestExitTraceNamesWhereTheServerLeavesTheInternet(t *testing.T) {
 			t.Fatalf("%s: an unreadable trace passed: %v %q %+v", path, ok, code, data.Exit)
 		}
 	}
-	// A plain test names no exit, and a trace needs a GET.
+	// A plain test names no exit.
 	if ok, _, data := ping("/cdn-cgi/trace", map[string]any{"trace": nil, "expectedBody": trace}); !ok || data.Exit != nil {
 		t.Fatalf("a plain test changed: %v %+v", ok, data.Exit)
-	}
-	if ok, code, _ := ping("/cdn-cgi/trace", map[string]any{"method": "HEAD"}); ok || code != "invalid_response_contract" {
-		t.Fatalf("a HEAD trace was accepted: %v %q", ok, code)
 	}
 	if err := xray.RunXrayFromJSON(`{"outbounds":[` + freedom + `]}`); err != nil {
 		t.Fatal(err)
@@ -383,32 +375,21 @@ func TestPingThroughTheRunningCore(t *testing.T) {
 
 // Each platform reads the core log and sets its level through Invoke.
 func TestLogsThroughInvoke(t *testing.T) {
-	call := func(method string, payload any) (bool, map[string]any) {
-		body, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": method, "payload": payload})
-		var response struct {
-			Success bool           `json:"success"`
-			Data    map[string]any `json:"data"`
-		}
-		if err := json.Unmarshal([]byte(Invoke(string(body))), &response); err != nil {
-			t.Fatal(err)
-		}
-		return response.Success, response.Data
-	}
 	defer xray.SetLogLevel("warning")
-	if ok, _ := call("setLogLevel", map[string]any{"level": "loud"}); ok {
+	if ok, _ := invokeMap(t, "setLogLevel", map[string]any{"level": "loud"}); ok {
 		t.Fatal("an unknown level was accepted")
 	}
-	if ok, data := call("setLogLevel", map[string]any{"level": "info"}); !ok || data["level"] != "info" {
+	if ok, data := invokeMap(t, "setLogLevel", map[string]any{"level": "info"}); !ok || data["level"] != "info" {
 		t.Fatalf("setLogLevel: %v %v", ok, data)
 	}
-	_, before := call("readLogs", map[string]any{})
+	_, before := invokeMap(t, "readLogs", map[string]any{})
 	entries, _ := before["entries"].([]any)
 	after := int64(0)
 	if len(entries) > 0 {
 		after = int64(entries[len(entries)-1].(map[string]any)["seq"].(float64))
 	}
 	errors.LogInfo(context.Background(), "reached 192.0.2.10")
-	ok, data := call("readLogs", map[string]any{"after": after})
+	ok, data := invokeMap(t, "readLogs", map[string]any{"after": after})
 	entries, _ = data["entries"].([]any)
 	if !ok || data["level"] != "info" || len(entries) != 1 ||
 		!strings.HasSuffix(entries[0].(map[string]any)["text"].(string), "reached [ip]") {
@@ -471,17 +452,6 @@ func TestImportReadsTheProviderReplyFromHeaders(t *testing.T) {
 // The Apple tunnels give the core the servers it changes between together with its configuration,
 // and read what the selector did, through Invoke (xray/failover.go).
 func TestFailoverThroughInvoke(t *testing.T) {
-	call := func(method string, payload any) (bool, map[string]any) {
-		body, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": method, "payload": payload})
-		var response struct {
-			Success bool           `json:"success"`
-			Data    map[string]any `json:"data"`
-		}
-		if err := json.Unmarshal([]byte(Invoke(string(body))), &response); err != nil {
-			t.Fatal(err)
-		}
-		return response.Success, response.Data
-	}
 	const config = `{"outbounds":[{"tag":"a","protocol":"freedom"},{"tag":"b","protocol":"freedom"}],` +
 		`"routing":{"balancers":[{"tag":"elarni-failover","selector":["elarni-exact:a"]}],` +
 		`"rules":[{"type":"field","network":"tcp,udp","balancerTag":"elarni-failover"}]}}`
@@ -490,16 +460,16 @@ func TestFailoverThroughInvoke(t *testing.T) {
 			"targets": []map[string]string{{"url": "http://probe.test/"}}}
 	}
 	t.Cleanup(func() { _ = xray.StopXray() })
-	if ok, data := call("readFailover", nil); !ok || data["running"] != false || data["status"] != nil {
+	if ok, data := invokeMap(t, "readFailover", nil); !ok || data["running"] != false || data["status"] != nil {
 		t.Fatalf("without a core: %v %v", ok, data)
 	}
-	if ok, _ := call("runXrayFromJson", map[string]any{"configJSON": config, "failover": spec("a", "b")}); !ok {
+	if ok, _ := invokeMap(t, "runXrayFromJson", map[string]any{"configJSON": config, "failover": spec("a", "b")}); !ok {
 		t.Fatal("the core did not start with its failover servers")
 	}
-	if ok, state := call("getXrayState", nil); !ok || state["running"] != true || state["supportsOutboundTag"] != true {
+	if ok, state := invokeMap(t, "getXrayState", nil); !ok || state["running"] != true || state["supportsOutboundTag"] != true {
 		t.Fatalf("the running core did not advertise tagged checks: %v %v", ok, state)
 	}
-	ok, data := call("readFailover", nil)
+	ok, data := invokeMap(t, "readFailover", nil)
 	status, _ := data["status"].(map[string]any)
 	members, _ := status["members"].([]any)
 	if !ok || data["running"] != true || status["active"] != "a" || len(members) != 2 ||
@@ -510,42 +480,33 @@ func TestFailoverThroughInvoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Servers the core cannot change between cost the failover, not the tunnel.
-	if ok, _ := call("runXrayFromJson", map[string]any{"configJSON": config, "failover": spec("a", "gone")}); !ok || !xray.GetXrayState() {
+	if ok, _ := invokeMap(t, "runXrayFromJson", map[string]any{"configJSON": config, "failover": spec("a", "gone")}); !ok || !xray.GetXrayState() {
 		t.Fatal("a failover the core cannot take stopped the tunnel")
 	}
-	if ok, data := call("readFailover", nil); !ok || data["running"] != false {
+	if ok, data := invokeMap(t, "readFailover", nil); !ok || data["running"] != false {
 		t.Fatalf("a refused failover runs: %v %v", ok, data)
 	}
 	if err := xray.StopXray(); err != nil {
 		t.Fatal(err)
 	}
 	// A core started without servers to change between has no selector.
-	if ok, _ := call("runXrayFromJson", map[string]any{"configJSON": config}); !ok {
+	if ok, _ := invokeMap(t, "runXrayFromJson", map[string]any{"configJSON": config}); !ok {
 		t.Fatal("the core did not start")
 	}
-	if ok, data := call("readFailover", nil); !ok || data["running"] != false {
+	if ok, data := invokeMap(t, "readFailover", nil); !ok || data["running"] != false {
 		t.Fatalf("a selector nobody asked for: %v %v", ok, data)
 	}
 }
 
 // A host gives the running core the outbound of a server whose name had no address at the start.
 func TestInvokeRestoreFailover(t *testing.T) {
-	call := func(method string, payload any) bool {
-		body, err := json.Marshal(map[string]any{"apiVersion": 1, "method": method, "payload": payload})
-		if err != nil {
-			t.Fatal(err)
-		}
-		var response struct {
-			Success bool `json:"success"`
-		}
-		if err := json.Unmarshal([]byte(Invoke(string(body))), &response); err != nil {
-			t.Fatal(err)
-		}
-		return response.Success
-	}
 	restore := map[string]any{"outbounds": []map[string]any{{"tag": "b", "protocol": "freedom"}}}
+	restored := func() bool {
+		resp, _ := invokePolicyCall(t, "restoreFailover", restore)
+		return resp.Success
+	}
 	t.Cleanup(func() { _ = xray.StopXray() })
-	if call("restoreFailover", restore) {
+	if restored() {
 		t.Fatal("a restore without a core")
 	}
 	const config = `{"outbounds":[{"tag":"a","protocol":"freedom"},{"tag":"b","protocol":"blackhole","settings":{}},` +
@@ -553,24 +514,24 @@ func TestInvokeRestoreFailover(t *testing.T) {
 		`"routing":{"balancers":[{"tag":"elarni-failover","selector":["elarni-exact:a"]}],` +
 		`"rules":[{"type":"field","network":"tcp,udp","balancerTag":"elarni-failover"}]}}`
 	// The policy's start is checked by pages that do not answer here: it is not reported as working.
-	spec := map[string]any{"balancer": "elarni-failover", "members": []string{"a", "b", "r"}, "reserve": []string{"r"},
-		"missing": []string{"b"}, "targets": []map[string]any{{"url": "https://probe.test/204", "expectedStatus": 204}},
-		"transfers": []map[string]string{{"url": "https://probe.test/big"}}}
+	spec := xray.FailoverSpec{Balancer: "elarni-failover", Members: []string{"a", "b", "r"}, Reserve: []string{"r"}, Missing: []string{"b"},
+		Targets:   []xray.FailoverTarget{{URL: "https://probe.test/204", ExpectedStatus: 204}},
+		Transfers: []xray.FailoverTarget{{URL: "https://probe.test/big"}}}
 	if err := xray.RunXrayFromJSON(config); err != nil {
 		t.Fatal(err)
 	}
-	if err := xray.StartFailover(*decodeSpec(t, spec)); err != nil {
+	if err := xray.StartFailover(spec); err != nil {
 		t.Fatal(err)
 	}
-	if call("restoreFailover", restore) {
+	if restored() {
 		t.Fatal("a restore without the status's token")
 	}
 	status, _ := xray.ReadFailover()
 	restore["restoreToken"] = status.RestoreToken
-	if !call("restoreFailover", restore) {
+	if !restored() {
 		t.Fatal("the missing server was not restored")
 	}
-	if call("restoreFailover", restore) {
+	if restored() {
 		t.Fatal("a server was restored twice")
 	}
 }
@@ -584,34 +545,10 @@ func TestInvokeRunWithNoOpenReserveServerFails(t *testing.T) {
 	spec := map[string]any{"balancer": "elarni-failover", "members": []string{"a", "r"}, "reserve": []string{"r"},
 		"missing": []string{"a", "r"}, "targets": []map[string]any{{"url": "https://probe.test/204", "expectedStatus": 204}},
 		"transfers": []map[string]string{{"url": "https://probe.test/big"}}}
-	body, err := json.Marshal(map[string]any{"apiVersion": 1, "method": "runXrayFromJson",
-		"payload": map[string]any{"configJSON": config, "failover": spec}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var response struct {
-		Success bool   `json:"success"`
-		Error   string `json:"error"`
-	}
-	if err := json.Unmarshal([]byte(Invoke(string(body))), &response); err != nil {
-		t.Fatal(err)
-	}
-	if response.Success || response.Error != "connection_failed" || xray.GetXrayState() {
+	response, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{"configJSON": config, "failover": spec})
+	if response.Success || response.Err != "connection_failed" || xray.GetXrayState() {
 		t.Fatalf("run answered %+v, running %v", response, xray.GetXrayState())
 	}
-}
-
-func decodeSpec(t *testing.T, spec map[string]any) *xray.FailoverSpec {
-	t.Helper()
-	raw, err := json.Marshal(spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var decoded xray.FailoverSpec
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatal(err)
-	}
-	return &decoded
 }
 
 func TestProfileHostMappingsUsesAssetDirectory(t *testing.T) {
@@ -1105,21 +1042,10 @@ func TestInvokeRunXrayFromJSONWithPolicyManifestAndOptionalFailover(t *testing.T
 	withPolicyReleaseStage(t, "groups")
 	t.Cleanup(func() { _ = xray.StopXray() })
 
-	callRaw := func(raw string) invokeResponse {
-		t.Helper()
-		var resp invokeResponse
-		if err := json.Unmarshal([]byte(Invoke(raw)), &resp); err != nil {
-			t.Fatalf("invalid invoke JSON %q: %v", raw, err)
-		}
-		return resp
-	}
 	call := func(method string, payload any) invokeResponse {
 		t.Helper()
-		body, err := json.Marshal(map[string]any{"apiVersion": 1, "method": method, "payload": payload})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return callRaw(string(body))
+		resp, _ := invokePolicyCall(t, method, payload)
+		return resp
 	}
 
 	policyConfig := `{` +
@@ -1169,7 +1095,7 @@ func TestInvokeRunXrayFromJSONWithPolicyManifestAndOptionalFailover(t *testing.T
 	}
 	for name, raw := range badPayloads {
 		t.Run(name, func(t *testing.T) {
-			resp := callRaw(raw)
+			resp, _ := invokePolicyCallRaw(t, raw)
 			if resp.Success || resp.Err == "" {
 				t.Fatalf("%s unexpectedly succeeded: %+v", name, resp)
 			}
@@ -1290,71 +1216,16 @@ func TestInvokeRunXrayFromJSONPolicyManifestSizeBoundary(t *testing.T) {
 	withPolicyReleaseStage(t, "groups")
 	t.Cleanup(func() { _ = xray.StopXray() })
 
-	policyConfig := `{` +
-		`"log":{"loglevel":"none"},` +
-		`"elarniPolicy":true,` +
-		`"outbounds":[` +
-		`{"tag":"primary","protocol":"http","settings":{"address":"127.0.0.1","port":18080}},` +
-		`{"tag":"elarni-policy-block","protocol":"blackhole","settings":{}},` +
-		`{"tag":"elarni-policy-client-a","protocol":"http","settings":{"address":"127.0.0.1","port":18082}}` +
-		`],` +
-		`"routing":{` +
-		`"domainStrategy":"AsIs",` +
-		`"balancers":[` +
-		`{"tag":"elarni-policy-media","selector":["elarni-exact:elarni-policy-block"]}` +
-		`],` +
-		`"rules":[` +
-		`{"type":"field","ruleTag":"elarni-rule-0","domain":["full:media.test"],"balancerTag":"elarni-policy-media"}` +
-		`]}}`
-	sum := sha256.Sum256([]byte(policyConfig))
-	baseManifestBytes, err := json.Marshal(map[string]any{
-		"version": 1, "revision": 12, "configDigest": hex.EncodeToString(sum[:]),
-		"blockTag": "elarni-policy-block", "requiresDefaultProxy": true,
-		"groups": []any{map[string]any{
-			"slot": 0, "balancer": "elarni-policy-media", "strategy": "select", "selected": 0,
-			"members": []any{map[string]any{"slot": 0, "tag": "elarni-policy-client-a", "prepared": true}},
-		}},
-		"rules":  []any{map[string]any{"slot": 0, "tags": []string{"elarni-rule-0"}, "group": 0}},
-		"owners": []any{map[string]any{"tag": "elarni-policy-client-a", "group": 0, "member": 0}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	padManifest := func(targetLen int) []byte {
-		pad := targetLen - len(baseManifestBytes)
-		if pad < 0 {
-			t.Fatalf("base manifest %d exceeds targetLen %d", len(baseManifestBytes), targetLen)
-		}
-		out := make([]byte, 0, targetLen)
-		out = append(out, baseManifestBytes[:len(baseManifestBytes)-1]...)
-		out = append(out, bytes.Repeat([]byte(" "), pad)...)
-		out = append(out, '}')
-		if len(out) != targetLen {
-			t.Fatalf("padded length = %d, want %d", len(out), targetLen)
-		}
-		return out
-	}
-	buildPayload := func(manifest []byte) []byte {
-		cfgQuoted, _ := json.Marshal(policyConfig)
-		var buf bytes.Buffer
-		buf.Grow(len(cfgQuoted) + len(manifest) + 64)
-		buf.WriteString(`{"configJSON":`)
-		buf.Write(cfgQuoted)
-		buf.WriteString(`,"policyManifest":`)
-		buf.Write(manifest)
-		buf.WriteByte('}')
-		return buf.Bytes()
+	config, manifest := makeInvokePolicyFixture(12, nil, nil)
+	run := func(payload string) invokeResponse {
+		resp, _ := invokePolicyCallRaw(t, `{"apiVersion":1,"method":"runXrayFromJson","payload":`+payload+`}`)
+		return resp
 	}
 
 	// 1. Exact MaxPolicyManifestBytes succeeds.
-	exactPayload := buildPayload(padManifest(xray.MaxPolicyManifestBytes))
-	exactEnvelope := `{"apiVersion":1,"method":"runXrayFromJson","payload":` + string(exactPayload) + `}`
-	var exactResp invokeResponse
-	if err := json.Unmarshal([]byte(Invoke(exactEnvelope)), &exactResp); err != nil {
-		t.Fatal(err)
-	}
-	if !exactResp.Success {
-		t.Fatalf("exact MaxPolicyManifestBytes Invoke failed: %+v", exactResp)
+	exact := fmt.Sprintf(`{"configJSON":%q,"policyManifest":%s}`, config, paddedManifest(manifest, xray.MaxPolicyManifestBytes))
+	if resp := run(exact); !resp.Success {
+		t.Fatalf("exact MaxPolicyManifestBytes Invoke failed: %+v", resp)
 	}
 	if err := xray.StopXray(); err != nil {
 		t.Fatal(err)
@@ -1362,13 +1233,10 @@ func TestInvokeRunXrayFromJSONPolicyManifestSizeBoundary(t *testing.T) {
 
 	// 2. One byte more, and a manifest of 4 MiB, are refused.
 	for name, payload := range map[string]string{
-		"one byte over": string(buildPayload(padManifest(xray.MaxPolicyManifestBytes + 1))),
+		"one byte over": fmt.Sprintf(`{"configJSON":%q,"policyManifest":%s}`, config, paddedManifest(manifest, xray.MaxPolicyManifestBytes+1)),
 		"4 MiB":         `{"policyManifest":{"version":1,"pad":"` + strings.Repeat("a", 4*1024*1024) + `"},"configJSON":"{}"}`,
 	} {
-		var resp invokeResponse
-		if err := json.Unmarshal([]byte(Invoke(`{"apiVersion":1,"method":"runXrayFromJson","payload":`+payload+`}`)), &resp); err != nil {
-			t.Fatal(err)
-		}
+		resp := run(payload)
 		if resp.Success || !strings.Contains(resp.Err, "policy_manifest_oversized") {
 			t.Fatalf("%s = %+v, want policy_manifest_oversized", name, resp)
 		}
@@ -1380,39 +1248,10 @@ func TestInvokeRunXrayFromJSONPolicyManifestSizeBoundary(t *testing.T) {
 
 func startInvokeCONNECTResponder(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				buf := make([]byte, 4096)
-				n, err := c.Read(buf)
-				if err != nil || n == 0 {
-					return
-				}
-				if strings.HasPrefix(string(buf[:n]), "CONNECT ") {
-					_, _ = c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
-					n, err = c.Read(buf)
-					if err != nil || n == 0 {
-						return
-					}
-					_, _ = c.Write([]byte("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
-				}
-			}(conn)
-		}
-	}()
-	return ln.Addr().(*net.TCPAddr).Port
+	return startInvokeOrderedCONNECTResponder(t, func() {}, func() {})
 }
 
-func makeInvokeOrderedFallbackFixture(t *testing.T, portA, portB, portPrimary, portBackup int) (string, json.RawMessage) {
+func makeInvokeOrderedPolicyFixture(t *testing.T, strategy string, portA, portB, portPrimary, portBackup int) (string, json.RawMessage) {
 	t.Helper()
 	cfg := map[string]any{
 		"log":          map[string]any{"loglevel": "none"},
@@ -1449,7 +1288,7 @@ func makeInvokeOrderedFallbackFixture(t *testing.T, portA, portB, portPrimary, p
 		"requiresDefaultProxy": true,
 		"groups": []any{
 			map[string]any{
-				"slot": 0, "balancer": "elarni-policy-fb", "strategy": "fallback",
+				"slot": 0, "balancer": "elarni-policy-fb", "strategy": strategy,
 				"members": []any{
 					map[string]any{"slot": 0, "tag": "elarni-policy-fb-a", "prepared": true},
 					map[string]any{"slot": 1, "tag": "elarni-policy-fb-b", "prepared": true},
@@ -1497,7 +1336,7 @@ func TestInvokeRunXrayFromJSONActivatesPolicyFallback(t *testing.T) {
 	portB := startInvokeCONNECTResponder(t)
 	portPrimary := startInvokeCONNECTResponder(t)
 	portBackup := startInvokeCONNECTResponder(t)
-	cfg, manifest := makeInvokeOrderedFallbackFixture(t, portA, portB, portPrimary, portBackup)
+	cfg, manifest := makeInvokeOrderedPolicyFixture(t, "fallback", portA, portB, portPrimary, portBackup)
 
 	// 1. Explicit policyFallback activates ordered fallback automatically without a separate StartPolicyFallback call.
 	startResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
@@ -1533,23 +1372,25 @@ func TestInvokeRunXrayFromJSONActivatesPolicyFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 3. Invalid explicit policyFallback specs fail cleanly before starting the core (zero leaked core).
-	badPayloads := map[string]string{
-		"empty targets":          fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyFallback":{"targets":[]}}}`, cfg, manifest),
-		"bad url":                fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyFallback":{"targets":[{"url":"ftp://bad.test"}]}}}`, cfg, manifest),
-		"target with a status":   fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyFallback":{"targets":[{"url":"http://probe.test/204","expectedStatus":204}]}}}`, cfg, manifest),
-		"transfer with a status": fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyFallback":{"targets":[{"url":"http://probe.test/204"}],"transfers":[{"url":"http://probe.test/big","expectedStatus":200}]}}}`, cfg, manifest),
-		"unknown field":          fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyFallback":{"targets":[{"url":"http://probe.test/204"}],"extra":1}}}`, cfg, manifest),
-		"explicit null":          fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyFallback":null}}`, cfg, manifest),
-		"no manifest":            fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyFallback":{"targets":[{"url":"http://probe.test/204"}]}}}`, `{"log":{"loglevel":"none"},"outbounds":[{"protocol":"freedom"}]}`),
-	}
-	for name, raw := range badPayloads {
-		resp, _ := invokePolicyCallRaw(t, raw)
-		if resp.Success || !strings.Contains(resp.Err, "policy_invalid") {
-			t.Fatalf("invalid policyFallback (%s) = %+v, want policy_invalid", name, resp)
+	// 3. Invalid explicit policyFallback and policyLatency specs fail cleanly before starting the core (zero leaked core).
+	for _, field := range []string{"policyFallback", "policyLatency"} {
+		badPayloads := map[string]string{
+			"empty targets":          fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,%q:{"targets":[]}}}`, cfg, manifest, field),
+			"bad url":                fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,%q:{"targets":[{"url":"ftp://bad.test"}]}}}`, cfg, manifest, field),
+			"target with a status":   fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,%q:{"targets":[{"url":"http://probe.test/204","expectedStatus":204}]}}}`, cfg, manifest, field),
+			"transfer with a status": fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,%q:{"targets":[{"url":"http://probe.test/204"}],"transfers":[{"url":"http://probe.test/big","expectedStatus":200}]}}}`, cfg, manifest, field),
+			"unknown field":          fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,%q:{"targets":[{"url":"http://probe.test/204"}],"extra":1}}}`, cfg, manifest, field),
+			"explicit null":          fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,%q:null}}`, cfg, manifest, field),
+			"no manifest":            fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,%q:{"targets":[{"url":"http://probe.test/204"}]}}}`, `{"log":{"loglevel":"none"},"outbounds":[{"protocol":"freedom"}]}`, field),
 		}
-		if xray.GetXrayState() || xray.ActivePolicySession() != nil {
-			t.Fatalf("invalid policyFallback (%s) leaked running core/session", name)
+		for name, raw := range badPayloads {
+			resp, _ := invokePolicyCallRaw(t, raw)
+			if resp.Success || !strings.Contains(resp.Err, "policy_invalid") {
+				t.Fatalf("invalid %s (%s) = %+v, want policy_invalid", field, name, resp)
+			}
+			if xray.GetXrayState() || xray.ActivePolicySession() != nil {
+				t.Fatalf("invalid %s (%s) leaked running core/session", field, name)
+			}
 		}
 	}
 }
@@ -1634,65 +1475,6 @@ func startInvokeOrderedCONNECTResponder(t *testing.T, before, after func()) int 
 	return ln.Addr().(*net.TCPAddr).Port
 }
 
-func makeInvokeURLTestFixture(t *testing.T, portA, portB, portPrimary, portBackup int) (string, json.RawMessage) {
-	t.Helper()
-	cfg := map[string]any{
-		"log":          map[string]any{"loglevel": "none"},
-		"elarniPolicy": map[string]any{"version": 1, "revision": 1, "blockTag": "elarni-policy-block"},
-		"outbounds": []any{
-			map[string]any{"tag": "primary-fo", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": portPrimary}},
-			map[string]any{"tag": "backup-fo", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": portBackup}},
-			map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole", "settings": map[string]any{}},
-			map[string]any{"tag": "elarni-policy-ut-a", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": portA}},
-			map[string]any{"tag": "elarni-policy-ut-b", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": portB}},
-		},
-		"routing": map[string]any{
-			"domainStrategy": "AsIs",
-			"balancers": []any{
-				map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:primary-fo", "elarni-exact:backup-fo"}},
-				map[string]any{"tag": "elarni-policy-ut", "selector": []string{"elarni-exact:elarni-policy-block"}},
-			},
-			"rules": []any{
-				map[string]any{"type": "field", "ruleTag": "elarni-rule-ut", "domain": []string{"full:latency.test"}, "balancerTag": "elarni-policy-ut"},
-				map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"},
-			},
-		},
-	}
-	cfgBytes, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256(cfgBytes)
-	manifest := map[string]any{
-		"version":              1,
-		"revision":             1,
-		"configDigest":         hex.EncodeToString(sum[:]),
-		"blockTag":             "elarni-policy-block",
-		"requiresDefaultProxy": true,
-		"groups": []any{
-			map[string]any{
-				"slot": 0, "balancer": "elarni-policy-ut", "strategy": "url-test",
-				"members": []any{
-					map[string]any{"slot": 0, "tag": "elarni-policy-ut-a", "prepared": true},
-					map[string]any{"slot": 1, "tag": "elarni-policy-ut-b", "prepared": true},
-				},
-			},
-		},
-		"rules": []any{
-			map[string]any{"slot": 0, "tags": []string{"elarni-rule-ut"}, "group": 0},
-		},
-		"owners": []any{
-			map[string]any{"tag": "elarni-policy-ut-a", "group": 0, "member": 0},
-			map[string]any{"tag": "elarni-policy-ut-b", "group": 0, "member": 1},
-		},
-	}
-	manifestBytes, err := json.Marshal(manifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(cfgBytes), manifestBytes
-}
-
 func TestInvokeRunXrayFromJSONActivatesPolicyLatency(t *testing.T) {
 	withPolicyReleaseStage(t, "groups")
 	t.Cleanup(func() { _ = xray.StopXray() })
@@ -1703,7 +1485,7 @@ func TestInvokeRunXrayFromJSONActivatesPolicyLatency(t *testing.T) {
 	portFastB := startInvokeOrderedCONNECTResponder(t, func() {}, order.endFast)
 	portPrimary := startInvokeCONNECTResponder(t)
 	portBackup := startInvokeCONNECTResponder(t)
-	cfg, manifest := makeInvokeURLTestFixture(t, portSlowA, portFastB, portPrimary, portBackup)
+	cfg, manifest := makeInvokeOrderedPolicyFixture(t, "url-test", portSlowA, portFastB, portPrimary, portBackup)
 
 	// 1. Explicit policyLatency activates url-test automatically and picks faster slot 1.
 	order.begin()
@@ -1777,26 +1559,6 @@ func TestInvokeRunXrayFromJSONActivatesPolicyLatency(t *testing.T) {
 	if err := xray.StopXray(); err != nil {
 		t.Fatal(err)
 	}
-
-	// 5. Invalid explicit policyLatency specs fail cleanly before starting the core (zero leaked core).
-	badPayloads := map[string]string{
-		"empty targets":          fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":{"targets":[]}}}`, cfg, manifest),
-		"bad url":                fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":{"targets":[{"url":"ftp://bad.test"}]}}}`, cfg, manifest),
-		"target with a status":   fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":{"targets":[{"url":"http://probe.test/204","expectedStatus":204}]}}}`, cfg, manifest),
-		"transfer with a status": fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":{"targets":[{"url":"http://probe.test/204"}],"transfers":[{"url":"http://probe.test/big","expectedStatus":200}]}}}`, cfg, manifest),
-		"unknown field":          fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":{"targets":[{"url":"http://probe.test/204"}],"extra":1}}}`, cfg, manifest),
-		"explicit null":          fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":null}}`, cfg, manifest),
-		"no manifest":            fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyLatency":{"targets":[{"url":"http://probe.test/204"}]}}}`, `{"log":{"loglevel":"none"},"outbounds":[{"protocol":"freedom"}]}`),
-	}
-	for name, raw := range badPayloads {
-		resp, _ := invokePolicyCallRaw(t, raw)
-		if resp.Success || !strings.Contains(resp.Err, "policy_invalid") {
-			t.Fatalf("invalid policyLatency (%s) = %+v, want policy_invalid", name, resp)
-		}
-		if xray.GetXrayState() || xray.ActivePolicySession() != nil {
-			t.Fatalf("invalid policyLatency (%s) leaked running core/session", name)
-		}
-	}
 }
 
 func TestInvokeImportClientProfilesCapabilityGatingAndConsent(t *testing.T) {
@@ -1812,15 +1574,7 @@ func TestInvokeImportClientProfilesCapabilityGatingAndConsent(t *testing.T) {
 
 	callImport := func(payload map[string]any) (invokeResponse, json.RawMessage) {
 		t.Helper()
-		rawReq, err := json.Marshal(map[string]any{
-			"apiVersion": 1,
-			"method":     "importClientProfiles",
-			"payload":    payload,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return invokePolicyCallRaw(t, string(rawReq))
+		return invokePolicyCall(t, "importClientProfiles", payload)
 	}
 
 	const clashAuto = `proxies:

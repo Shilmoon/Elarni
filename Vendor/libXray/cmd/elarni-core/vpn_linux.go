@@ -321,21 +321,16 @@ func (child *linuxChild) stop() error {
 			// No process here: the root supervisor read the end of its input and cleans up by
 			// itself. Closing the connection ends the reader.
 			child.connection.Close()
-			select {
-			case <-child.done:
-			case <-time.After(3 * time.Second):
-			}
-			return errors.New("vpn_cleanup_failed")
+		} else {
+			// Only the root supervisor can kill its root worker. An unelevated launcher
+			// closes both ownership pipes; the supervisor then reaps the worker itself.
+			_ = child.command.Process.Kill()
 		}
-		// Only the root supervisor can kill its root worker. An unelevated launcher
-		// closes both ownership pipes; the supervisor then reaps the worker itself.
-		_ = child.command.Process.Kill()
 		select {
 		case <-child.done:
-			return errors.New("vpn_cleanup_failed")
 		case <-time.After(3 * time.Second):
-			return errors.New("vpn_cleanup_failed")
 		}
+		return errors.New("vpn_cleanup_failed")
 	}
 }
 
@@ -387,17 +382,7 @@ func (child *linuxChild) request(command linuxCommand, timeout time.Duration) (l
 				return linuxReply{}, errors.New("vpn_failed")
 			}
 			if !reply.Ready {
-				// Typed stage and policy codes from the root helper never carry config or paths.
-				if code := policyErrorFromText(reply.Error); code != "" {
-					return reply, errors.New(code)
-				}
-				if reply.Error == "invalid_vpn_config" {
-					return reply, errors.New(reply.Error)
-				}
-				if strings.HasPrefix(reply.Error, "vpn_") && len(reply.Error) < 96 {
-					return reply, errors.New(reply.Error)
-				}
-				return reply, errors.New("vpn_failed")
+				return reply, vpnReplyError(reply.Error)
 			}
 			return reply, nil
 		case <-expired:
@@ -513,17 +498,7 @@ func startVPN(payload json.RawMessage) (any, error) {
 		}
 		return nil, err
 	}
-	if reply.Policy != nil {
-		relayPolicy(reply.Policy)
-	}
-	result := map[string]any{"adapter": reply.Adapter, "helperPid": reply.PID}
-	if reply.Session != "" {
-		result["session"] = reply.Session
-	}
-	if reply.Policy != nil {
-		result["policy"] = reply.Policy
-	}
-	return result, nil
+	return vpnStartResult(reply.vpnReplyBase, reply.PID), nil
 }
 
 // linuxBrokerEvent keeps what the supervisor says by itself for the app's session, and forgets the old core's
@@ -627,14 +602,7 @@ func controlVPN(method string, payload json.RawMessage) (any, error) {
 	if child == nil || !child.up.Load() {
 		return nil, errors.New("policy_session_changed")
 	}
-	wait := 8 * time.Second
-	switch method {
-	case "reserveProbeStart":
-		wait = xray.MaxExternalQueueWait + 5*time.Second
-	case "checkPolicyGroup":
-		wait = reloadWait
-	}
-	reply, err := child.request(linuxCommand{Action: "control", Method: method, Payload: payload}, wait)
+	reply, err := child.request(linuxCommand{Action: "control", Method: method, Payload: payload}, controlWait(method, 5*time.Second))
 	if err != nil {
 		if code := policyErrorFromText(err.Error()); code != "" {
 			return nil, errors.New(code)
@@ -1214,14 +1182,7 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, in
 				reply := linuxReply{vpnReplyBase: vpnReplyBase{Error: "policy_session_changed"}}
 				if worker != nil {
 					reply = linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: network.Name}, PID: os.Getpid()}
-					wait := 6 * time.Second
-					switch command.Method {
-					case "reserveProbeStart":
-						wait = xray.MaxExternalQueueWait + 3*time.Second
-					case "checkPolicyGroup":
-						wait = reloadWait
-					}
-					if answer, err := worker.request(linuxCommand{Action: "control", Method: command.Method, Payload: command.Payload}, wait); err != nil {
+					if answer, err := worker.request(linuxCommand{Action: "control", Method: command.Method, Payload: command.Payload}, controlWait(command.Method, 3*time.Second)); err != nil {
 						if code := policyErrorFromText(err.Error()); code != "" {
 							reply.Error = code
 						} else {

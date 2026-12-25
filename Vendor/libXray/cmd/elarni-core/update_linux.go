@@ -133,7 +133,7 @@ func replaceAppImage(source, image string, staged update.Package) error {
 // installStagedUpdate runs as root behind pkexec. directory is its caller's and may hold
 // anything: only the release key's signature on the copies made here lets the package install.
 func installStagedUpdate(directory string) error {
-	return installStagedUpdateWith(updateStagingRoot, directory, stageUpdate(update.Deb), func(path string) error {
+	return installStagedUpdateWith(updateStagingRoot, directory, stageUpdateWith(update.Deb, nil), func(path string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
 		// apt-get also installs what a new release starts to depend on; its sandbox user reads the file.

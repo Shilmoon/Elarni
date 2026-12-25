@@ -16,6 +16,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"maps"
 	mathrand "math/rand/v2"
 	"net"
 	"net/http"
@@ -95,30 +96,8 @@ func TestCoreStopClosesAcceptedSocksConnections(t *testing.T) {
 					return err == nil && bytes.Equal(reply, payload)
 				}
 			} else {
-				echo, err := net.ListenPacket("udp4", "127.0.0.1:0")
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer echo.Close()
-				go func() {
-					p := make([]byte, 2048)
-					for {
-						n, peer, err := echo.ReadFrom(p)
-						if err != nil {
-							return
-						}
-						echo.WriteTo(p[:n], peer)
-					}
-				}()
-				relay, err := socks.ClientHandshake(&protocol.RequestHeader{Command: protocol.RequestCommandUDP}, control, control)
-				if err != nil {
-					t.Fatal(err)
-				}
-				udp, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: relay.Address.IP(), Port: int(relay.Port)})
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer udp.Close()
+				echo := udpEcho(t)
+				udp := socksUDP(t, control)
 				dest := xnet.DestinationFromAddr(echo.LocalAddr())
 				exchange = func() bool {
 					payload := []byte("owned UDP session")
@@ -181,36 +160,14 @@ func TestAsIsFreedomDialsStaticHostsPins(t *testing.T) {
 	trafficRoundTrip(t, instance, "tcp", "127.0.0.1", "localhost")
 
 	// A SOCKS UDP client names the destination of each datagram.
-	echo, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer echo.Close()
-	go func() {
-		p := make([]byte, 2048)
-		for {
-			n, peer, err := echo.ReadFrom(p)
-			if err != nil {
-				return
-			}
-			echo.WriteTo(p[:n], peer)
-		}
-	}()
+	echo := udpEcho(t)
 	control, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer control.Close()
 	control.SetDeadline(time.Now().Add(5 * time.Second))
-	relay, err := socks.ClientHandshake(&protocol.RequestHeader{Command: protocol.RequestCommandUDP}, control, control)
-	if err != nil {
-		t.Fatal(err)
-	}
-	udp, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: relay.Address.IP(), Port: int(relay.Port)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer udp.Close()
+	udp := socksUDP(t, control)
 	// The first name is the one freedom dials; later names resolve per datagram.
 	for _, name := range []string{pinned, "second." + pinned} {
 		payload := []byte("SOCKS datagram to " + name)
@@ -543,15 +500,7 @@ func TestSocksLargeDatagramsCarryExactMessages(t *testing.T) {
 							}
 							defer control.Close()
 							control.SetDeadline(time.Now().Add(5 * time.Second))
-							relay, err := socks.ClientHandshake(&protocol.RequestHeader{Command: protocol.RequestCommandUDP}, control, control)
-							if err != nil {
-								t.Fatal(err)
-							}
-							udp, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: relay.Address.IP(), Port: int(relay.Port)})
-							if err != nil {
-								t.Fatal(err)
-							}
-							defer udp.Close()
+							udp := socksUDP(t, control)
 							if err := udp.SetWriteBuffer(65535); err != nil {
 								t.Fatal(err)
 							}
@@ -668,10 +617,7 @@ func TestImportedClientsCarryLoopbackTraffic(t *testing.T) {
 					serverAddress = "::1"
 				}
 				port := trafficPort(t, serverAddress)
-				serverSettings := object{}
-				for key, value := range fixture.server {
-					serverSettings[key] = value
-				}
+				serverSettings := maps.Clone(fixture.server)
 				if fixture.protocol == "socks" {
 					serverSettings["ip"] = serverAddress
 				}
@@ -680,12 +626,8 @@ func TestImportedClientsCarryLoopbackTraffic(t *testing.T) {
 				}
 				serverStream, clientStream := object{"network": fixture.network}, object{"network": fixture.network}
 				if fixture.tls {
-					for k, v := range serverTLS {
-						serverStream[k] = v
-					}
-					for k, v := range clientTLS {
-						clientStream[k] = v
-					}
+					maps.Copy(serverStream, serverTLS)
+					maps.Copy(clientStream, clientTLS)
 				}
 				if fixture.network == "hysteria" {
 					serverStream["hysteriaSettings"] = object{"version": 2}
@@ -695,27 +637,16 @@ func TestImportedClientsCarryLoopbackTraffic(t *testing.T) {
 					serverStream["xhttpSettings"] = object{"path": "/fixture"}
 					clientStream["xhttpSettings"] = object{"path": "/fixture", "mode": "stream-up"}
 				}
-				server, stopServer := startTrafficCore(t, object{"log": object{"loglevel": "none"},
+				_, stopServer := startTrafficCore(t, object{"log": object{"loglevel": "none"},
 					"inbounds":  []any{object{"listen": serverAddress, "port": port, "protocol": fixture.protocol, "settings": serverSettings, "streamSettings": serverStream}},
 					"outbounds": []any{object{"protocol": "freedom", "settings": object{"finalRules": []any{object{"action": "allow", "ip": []string{"127.0.0.1/32", "::1/128"}}}}}}})
-				_ = server
 				settings := object{"address": serverAddress, "port": port}
-				for k, v := range fixture.client {
-					settings[k] = v
-				}
+				maps.Copy(settings, fixture.client)
 				input, err := json.Marshal(object{"outbounds": []any{object{"tag": "proxy", "protocol": fixture.protocol, "settings": settings, "streamSettings": clientStream}}})
 				if err != nil {
 					t.Fatal(err)
 				}
-				imported, err := ImportClientProfiles(string(input))
-				if err != nil {
-					t.Fatal(err)
-				}
-				var profile object
-				if err := json.Unmarshal(imported.Profiles[0].Config, &profile); err != nil {
-					t.Fatal(err)
-				}
-				profile["log"] = object{"loglevel": "none"}
+				profile := importedTrafficProfile(t, string(input))
 				client, stopClient := startTrafficCore(t, profile)
 				for _, address := range []string{"127.0.0.1", "::1"} {
 					trafficRoundTrip(t, client, "tcp", address)
@@ -796,15 +727,7 @@ func TestImportedAdvancedSecurityCarriesTraffic(t *testing.T) {
 				}
 				clientSettings["address"], clientSettings["port"] = "127.0.0.1", port
 				raw, _ := json.Marshal(object{"outbounds": []any{object{"protocol": "vless", "settings": clientSettings, "streamSettings": clientStream}}})
-				imported, err := ImportClientProfiles(string(raw))
-				if err != nil {
-					t.Fatal(err)
-				}
-				var profile object
-				if err := json.Unmarshal(imported.Profiles[0].Config, &profile); err != nil {
-					t.Fatal(err)
-				}
-				profile["log"] = object{"loglevel": "none"}
+				profile := importedTrafficProfile(t, string(raw))
 				client, stopClient := startTrafficCore(t, profile)
 				for _, address := range []string{"127.0.0.1", "::1"} {
 					trafficRoundTrip(t, client, "tcp", address)
@@ -827,21 +750,11 @@ func TestHysteria2ObfuscatedHoppingLinkCarriesTraffic(t *testing.T) {
 	port := trafficPort(t)
 	stream := object{"network": "hysteria", "hysteriaSettings": object{"version": 2},
 		"finalmask": object{"udp": []any{object{"type": "salamander", "settings": object{"password": "fixture-obfs"}}}}}
-	for k, v := range serverTLS {
-		stream[k] = v
-	}
+	maps.Copy(stream, serverTLS)
 	startTrafficCore(t, object{"log": object{"loglevel": "none"},
 		"inbounds":  []any{object{"listen": "127.0.0.1", "port": port, "protocol": "hysteria", "settings": object{"version": 2, "clients": []any{object{"auth": password}}}, "streamSettings": stream}},
 		"outbounds": []any{object{"protocol": "freedom", "settings": object{"finalRules": []any{object{"action": "allow", "ip": []string{"127.0.0.1/32"}}}}}}})
-	imported, err := ImportClientProfiles(fmt.Sprintf("hysteria2://%s@127.0.0.1:%d?sni=example.com&pinSHA256=%s&obfs=salamander&obfs-password=fixture-obfs&ports=%d#hop", password, port, pin, port))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var profile object
-	if err := json.Unmarshal(imported.Profiles[0].Config, &profile); err != nil {
-		t.Fatal(err)
-	}
-	profile["log"] = object{"loglevel": "none"}
+	profile := importedTrafficProfile(t, fmt.Sprintf("hysteria2://%s@127.0.0.1:%d?sni=example.com&pinSHA256=%s&obfs=salamander&obfs-password=fixture-obfs&ports=%d#hop", password, port, pin, port))
 	client, _ := startTrafficCore(t, profile)
 	trafficRoundTrip(t, client, "tcp", "127.0.0.1")
 	trafficRoundTrip(t, client, "udp", "127.0.0.1")
@@ -895,6 +808,57 @@ func realityCoverTarget(t *testing.T) *httptest.Server {
 	certificate.Certificate = [][]byte{encoded}
 	target.TLS = &tls.Config{Certificates: []tls.Certificate{certificate}, CurvePreferences: []tls.CurveID{tls.X25519}, MinVersion: tls.VersionTLS13}
 	return target
+}
+
+// udpEcho answers every datagram with its own bytes until the test ends.
+func udpEcho(t *testing.T) net.PacketConn {
+	t.Helper()
+	echo, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { echo.Close() })
+	go func() {
+		p := make([]byte, 2048)
+		for {
+			n, peer, err := echo.ReadFrom(p)
+			if err != nil {
+				return
+			}
+			echo.WriteTo(p[:n], peer)
+		}
+	}()
+	return echo
+}
+
+// socksUDP asks for a UDP association on a SOCKS control connection and dials its relay.
+func socksUDP(t *testing.T, control net.Conn) *net.UDPConn {
+	t.Helper()
+	relay, err := socks.ClientHandshake(&protocol.RequestHeader{Command: protocol.RequestCommandUDP}, control, control)
+	if err != nil {
+		t.Fatal(err)
+	}
+	udp, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: relay.Address.IP(), Port: int(relay.Port)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { udp.Close() })
+	return udp
+}
+
+// importedTrafficProfile imports the input's first profile for startTrafficCore, with its log silenced.
+func importedTrafficProfile(t *testing.T, input string) map[string]any {
+	t.Helper()
+	imported, err := ImportClientProfiles(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var profile map[string]any
+	if err := json.Unmarshal(imported.Profiles[0].Config, &profile); err != nil {
+		t.Fatal(err)
+	}
+	profile["log"] = map[string]any{"loglevel": "none"}
+	return profile
 }
 
 func startTrafficCore(t *testing.T, profile map[string]any) (*core.Instance, func()) {

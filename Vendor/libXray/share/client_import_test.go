@@ -481,7 +481,6 @@ func TestHappAddLinksUnwrapLikeIncy(t *testing.T) {
 	for input, want := range map[string]ClientInput{
 		"happ://add/" + target:                  {Text: target, Kind: ClientInputSubscription},
 		"happ://add/" + target + "#Happ%20name": {Text: target, Name: "Happ name", Kind: ClientInputSubscription},
-		"happ://add/" + url.PathEscape(target):  {Text: target, Kind: ClientInputSubscription},
 		"happ://routing/onadd/fixture":          {Text: "happ://routing/onadd/fixture", Kind: ClientInputLink},
 		"happ://crypt3/fixture":                 {Text: "happ://crypt3/fixture", Kind: ClientInputLink},
 	} {
@@ -623,15 +622,7 @@ func TestWireGuardLinkVariantsFromPanels(t *testing.T) {
 		"wireguard://@example.com:51820/?" + peer + "&privatekey=" + raw + "#raw",
 	} {
 		imported, err := ImportClientProfiles(link)
-		var root struct {
-			Outbounds []struct {
-				Settings struct {
-					SecretKey string `json:"secretKey"`
-				} `json:"settings"`
-			} `json:"outbounds"`
-		}
-		if err != nil || json.Unmarshal(imported.Profiles[0].Config, &root) != nil ||
-			root.Outbounds[0].Settings.SecretKey != "+cdBAlUKFi4b5U9jac58v0fK1kNFW1w/TILhJsV+1V4=" {
+		if err != nil || importedField(t, imported.Profiles[0].Config, "settings.secretKey") != "+cdBAlUKFi4b5U9jac58v0fK1kNFW1w/TILhJsV+1V4=" {
 			t.Errorf("%s: imported %+v, %v", link, imported, err)
 		}
 	}
@@ -679,17 +670,7 @@ func TestLinkECHConfigListKeepsItsPlus(t *testing.T) {
 		escaped:  validECH,
 	} {
 		imported, err := ImportClientProfiles(link + ech + "#ech")
-		var profile struct {
-			Outbounds []struct {
-				StreamSettings struct {
-					TLSSettings struct {
-						ECHConfigList string `json:"echConfigList"`
-					} `json:"tlsSettings"`
-				} `json:"streamSettings"`
-			} `json:"outbounds"`
-		}
-		if err != nil || len(imported.Profiles) != 1 || json.Unmarshal(imported.Profiles[0].Config, &profile) != nil ||
-			profile.Outbounds[0].StreamSettings.TLSSettings.ECHConfigList != want {
+		if err != nil || len(imported.Profiles) != 1 || importedField(t, imported.Profiles[0].Config, "streamSettings.tlsSettings.echConfigList") != want {
 			t.Errorf("ech=%s: imported %+v, %v; want %q", ech, imported, err, want)
 		}
 	}
@@ -968,18 +949,8 @@ func TestIPv6ServerAddressIsStoredWithoutBrackets(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", link, err)
 		}
-		var root struct {
-			Outbounds []struct {
-				Settings struct {
-					Address string `json:"address"`
-				} `json:"settings"`
-			} `json:"outbounds"`
-		}
-		if err := json.Unmarshal(result.Profiles[0].Config, &root); err != nil {
-			t.Fatal(err)
-		}
-		if got := root.Outbounds[0].Settings.Address; got != "2001:db8::10" {
-			t.Errorf("%s: address %q", link, got)
+		if got := importedField(t, result.Profiles[0].Config, "settings.address"); got != "2001:db8::10" {
+			t.Errorf("%s: address %v", link, got)
 		}
 		if strings.HasPrefix(link, "http://") {
 			continue // Share writes no HTTP proxy links

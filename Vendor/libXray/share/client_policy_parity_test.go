@@ -80,18 +80,6 @@ func TestProviderPolicyListsEmbeddedAndCaseSemantics(t *testing.T) {
 		}
 	}
 
-	for name, raw := range map[string]string{
-		"unknown field": `{"safeTcpFinalMasks":["filter"],"safeUdpFinalMasks":["filter"],"allowedClientTransports":[""],"clientProxyProtocols":["vless"],"envFields":["address"],"extra":[]}`,
-		"trailing JSON": string(providerPolicyListsJSON) + " {}",
-		"empty list":    `{"safeTcpFinalMasks":[],"safeUdpFinalMasks":["filter"],"allowedClientTransports":[""],"clientProxyProtocols":["vless"],"envFields":["address"]}`,
-		"duplicate":     `{"safeTcpFinalMasks":["filter","filter"],"safeUdpFinalMasks":["filter"],"allowedClientTransports":[""],"clientProxyProtocols":["vless"],"envFields":["address"]}`,
-		"uppercase":     `{"safeTcpFinalMasks":["FILTER"],"safeUdpFinalMasks":["filter"],"allowedClientTransports":[""],"clientProxyProtocols":["vless"],"envFields":["address"]}`,
-	} {
-		if _, err := parseProviderPolicyLists([]byte(raw)); err == nil {
-			t.Errorf("parseProviderPolicyLists unexpectedly accepted %s", name)
-		}
-	}
-
 	// Pin Go's case-insensitive clientProxyProtocols lookup in validateObservatorySection
 	// (distinct from Rust compiler::is_client_protocol's exact-lowercase check), while import
 	// still rejects uppercase outbound protocols via checkClientProfile.

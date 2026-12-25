@@ -23,7 +23,7 @@ func TestUpdateArgumentAdmitsOnlyAPlainAbsoluteDirectory(t *testing.T) {
 		absolute + "\n":                      false,
 		absolute + strings.Repeat("a", 1024): false,
 	} {
-		if got := updateArgument(directory); got != want {
+		if got := update.ValidLocalDirectory(directory); got != want {
 			t.Errorf("%q: %v", directory, got)
 		}
 	}
@@ -130,8 +130,8 @@ func TestResolveUpdateDirectoryResolvesSymlinkedCacheAncestors(t *testing.T) {
 	if got := resolveUpdateDirectory(symlinked); got != want {
 		t.Fatalf("resolveUpdateDirectory(nonexistent leaf) = %q, want %q", got, want)
 	}
-	if !updateArgument(want) {
-		t.Fatalf("resolved path %q was rejected by updateArgument", want)
+	if !update.ValidLocalDirectory(want) {
+		t.Fatalf("resolved path %q was rejected by ValidLocalDirectory", want)
 	}
 
 	// After creating the download directory through the symlink, the unresolved

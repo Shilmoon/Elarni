@@ -1,6 +1,7 @@
 package share
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,7 +9,6 @@ import (
 	"net"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode"
 
@@ -189,34 +189,15 @@ func importClashProfilesWithOptions(text string, opts ClientImportOptions) (*Cli
 	}
 
 	groups := pruneClashGroups(sourceGroups, dropped, names)
-	groupOptions := make(map[string][]string, len(groups))
 	postGroupByName := make(map[string]clashGroup, len(groups))
 	for i := range groups {
 		group := &groups[i]
-		for _, option := range group.Options {
-			if !names[option] {
-				return nil, fmt.Errorf("Clash group refers to a missing proxy")
-			}
-			if group.Type != "select" && !clientProxies[option] {
-				return nil, fmt.Errorf("Clash automatic group can only include terminal client proxies")
-			}
+		if group.Type == "select" && group.Selected == "" {
+			group.Selected = group.Options[0]
 		}
-		if group.Type == "select" {
-			if group.Selected == "" {
-				group.Selected = group.Options[0]
-			} else if !slices.Contains(group.Options, group.Selected) {
-				return nil, fmt.Errorf("Clash group selected member is not in proxies")
-			}
-		} else if group.Selected != "" {
-			return nil, fmt.Errorf("Clash automatic group does not support selected")
-		}
-		groupOptions[group.Name] = group.Options
 		postGroupByName[group.Name] = *group
 		// Group aliases are resolved from the selected member by the profile compiler.
 		outbounds = append(outbounds, map[string]any{"tag": group.Name, "protocol": "blackhole", "settings": map[string]any{}})
-	}
-	if err := validateClashGroupCycles(groupOptions); err != nil {
-		return nil, err
 	}
 	postResolvesDirect := resolveClashSelectDirectTargets(groups, postGroupByName)
 	for _, group := range groups {
@@ -373,30 +354,7 @@ func parseStrictClashYAMLInt(node *yaml.Node) (int, bool) {
 	if node == nil || node.Kind != yaml.ScalarNode || node.Tag != "!!int" {
 		return 0, false
 	}
-	raw := node.Value
-	if raw == "" {
-		return 0, false
-	}
-	start := 0
-	if raw[0] == '-' {
-		start = 1
-		if len(raw) == 1 || raw[1] == '0' {
-			return 0, false
-		}
-	}
-	if len(raw)-start > 1 && raw[start] == '0' {
-		return 0, false
-	}
-	for i := start; i < len(raw); i++ {
-		if raw[i] < '0' || raw[i] > '9' {
-			return 0, false
-		}
-	}
-	val, err := strconv.ParseInt(raw, 10, 32)
-	if err != nil {
-		return 0, false
-	}
-	return int(val), true
+	return strictInt(node.Value)
 }
 
 // decodeClashYAMLScalarString decodes a non-null YAML scalar (including unquoted numbers,
@@ -550,27 +508,11 @@ func parseClashProxyGroups(node yaml.Node, opts ClientImportOptions) ([]clashGro
 func resolveClashSelectDirectTargets(groups []clashGroup, byName map[string]clashGroup) map[string]bool {
 	direct := make(map[string]bool, len(groups))
 	for _, group := range groups {
-		if group.Type != "select" || len(group.Options) == 0 {
-			continue
+		target := group.Name
+		for next, ok := byName[target]; ok && next.Type == "select"; next, ok = byName[target] {
+			target = cmp.Or(next.Selected, next.Options[0])
 		}
-		target := group.Selected
-		if target == "" {
-			target = group.Options[0]
-		}
-		for steps := 0; steps <= len(groups); steps++ {
-			next, isGroup := byName[target]
-			if !isGroup || next.Type != "select" || len(next.Options) == 0 {
-				break
-			}
-			if next.Selected != "" {
-				target = next.Selected
-			} else {
-				target = next.Options[0]
-			}
-		}
-		if target == "DIRECT" {
-			direct[group.Name] = true
-		}
+		direct[group.Name] = target == "DIRECT"
 	}
 	return direct
 }
@@ -674,100 +616,59 @@ func clashKeyComparisons(node *yaml.Node) int {
 }
 
 type clashYAMLFrame struct {
-	node  *yaml.Node
-	depth int
+	node    *yaml.Node
+	depth   int
+	aliased bool // reached through an alias
 }
 
 // validateClashYAMLTree bounds YAML AST depth, key comparisons, total nodes, and alias-expanded nodes separately
 // so large alias-free Clash profiles are accepted while deeply nested YAML or alias bombs are
 // rejected in bounded memory.
 func validateClashYAMLTree(root *yaml.Node) error {
-	totalBudget := maxClashTotalNodes
+	exceeds := func(aliased bool, limit string) error {
+		if aliased {
+			return fmt.Errorf("invalid Clash profile: aliases expand too far")
+		}
+		return fmt.Errorf("invalid Clash profile: YAML exceeds %s limit", limit)
+	}
+	totalBudget := maxClashTotalNodes - 1 // the root
 	aliasBudget := maxClashExpandedNodes
 	keyBudget := maxClashKeyComparisons
-	pending := []clashYAMLFrame{{node: root, depth: 0}}
+	pending := []clashYAMLFrame{{node: root}}
 	for len(pending) > 0 {
 		frame := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
-		if frame.depth > maxClashYAMLDepth {
-			return fmt.Errorf("invalid Clash profile: YAML exceeds depth limit")
-		}
-		if totalBudget--; totalBudget < 0 {
-			return fmt.Errorf("invalid Clash profile: YAML exceeds node limit")
-		}
 		node := frame.node
 		if keyBudget -= clashKeyComparisons(node); keyBudget < 0 {
-			return fmt.Errorf("invalid Clash profile: YAML exceeds key limit")
+			return exceeds(frame.aliased, "key")
 		}
+		children, aliased := node.Content, frame.aliased
 		if node.Kind == yaml.AliasNode && node.Alias != nil {
-			if err := clashAliasNodesWithin(node.Alias, frame.depth+1, &aliasBudget, &totalBudget, &keyBudget); err != nil {
-				return err
+			children, aliased = []*yaml.Node{node.Alias}, true
+		}
+		if len(children) == 0 {
+			continue
+		}
+		if frame.depth+1 > maxClashYAMLDepth {
+			return exceeds(aliased, "depth")
+		}
+		// Charged before they are queued, so the budgets bound the queue too.
+		if aliased {
+			if aliasBudget -= len(children); aliasBudget < 0 {
+				return exceeds(true, "")
 			}
 		}
-		if len(node.Content) > 0 {
-			if frame.depth+1 > maxClashYAMLDepth {
-				return fmt.Errorf("invalid Clash profile: YAML exceeds depth limit")
-			}
-			if len(pending)+len(node.Content) > totalBudget {
-				return fmt.Errorf("invalid Clash profile: YAML exceeds node limit")
-			}
-			for i, child := range node.Content {
-				// No Clash key is a list or a mapping, and yaml.v3 panics on one beside a "<<" merge.
-				if node.Kind == yaml.MappingNode && i%2 == 0 {
-					if key := derefClashYAMLNode(child); key == nil || key.Kind != yaml.ScalarNode {
-						return fmt.Errorf("invalid Clash profile: a key is not text")
-					}
+		if totalBudget -= len(children); totalBudget < 0 {
+			return exceeds(false, "node")
+		}
+		for i, child := range children {
+			// No Clash key is a list or a mapping, and yaml.v3 panics on one beside a "<<" merge.
+			if !aliased && node.Kind == yaml.MappingNode && i%2 == 0 {
+				if key := derefClashYAMLNode(child); key == nil || key.Kind != yaml.ScalarNode {
+					return fmt.Errorf("invalid Clash profile: a key is not text")
 				}
-				pending = append(pending, clashYAMLFrame{node: child, depth: frame.depth + 1})
 			}
-		}
-	}
-	return nil
-}
-
-func clashAliasNodesWithin(start *yaml.Node, startDepth int, aliasBudget, totalBudget, keyBudget *int) error {
-	pending := []clashYAMLFrame{{node: start, depth: startDepth}}
-	for len(pending) > 0 {
-		frame := pending[len(pending)-1]
-		pending = pending[:len(pending)-1]
-		if frame.depth > maxClashYAMLDepth {
-			return fmt.Errorf("invalid Clash profile: aliases expand too far")
-		}
-		if *aliasBudget--; *aliasBudget < 0 {
-			return fmt.Errorf("invalid Clash profile: aliases expand too far")
-		}
-		if *totalBudget--; *totalBudget < 0 {
-			return fmt.Errorf("invalid Clash profile: YAML exceeds node limit")
-		}
-		node := frame.node
-		if *keyBudget -= clashKeyComparisons(node); *keyBudget < 0 {
-			return fmt.Errorf("invalid Clash profile: aliases expand too far")
-		}
-		if node.Kind == yaml.AliasNode && node.Alias != nil {
-			if frame.depth+1 > maxClashYAMLDepth {
-				return fmt.Errorf("invalid Clash profile: aliases expand too far")
-			}
-			if len(pending)+1 > *aliasBudget {
-				return fmt.Errorf("invalid Clash profile: aliases expand too far")
-			}
-			if len(pending)+1 > *totalBudget {
-				return fmt.Errorf("invalid Clash profile: YAML exceeds node limit")
-			}
-			pending = append(pending, clashYAMLFrame{node: node.Alias, depth: frame.depth + 1})
-		}
-		if len(node.Content) > 0 {
-			if frame.depth+1 > maxClashYAMLDepth {
-				return fmt.Errorf("invalid Clash profile: aliases expand too far")
-			}
-			if len(pending)+len(node.Content) > *aliasBudget {
-				return fmt.Errorf("invalid Clash profile: aliases expand too far")
-			}
-			if len(pending)+len(node.Content) > *totalBudget {
-				return fmt.Errorf("invalid Clash profile: YAML exceeds node limit")
-			}
-			for _, child := range node.Content {
-				pending = append(pending, clashYAMLFrame{node: child, depth: frame.depth + 1})
-			}
+			pending = append(pending, clashYAMLFrame{node: child, depth: frame.depth + 1, aliased: aliased})
 		}
 	}
 	return nil

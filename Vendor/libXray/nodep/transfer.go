@@ -50,20 +50,14 @@ type TransferResult struct {
 func MeasureTransferContext(ctx context.Context, url, proxy string, limits TransferLimits) TransferResult {
 	c := coreHTTPClient(0, proxy, false)
 	defer c.CloseIdleConnections()
-	return TransferHTTPRequestContext(ctx, c, url, limits)
-}
-
-// TransferHTTPRequestContext runs one transfer check with the caller's client, such as one that dials through a
-// running core. The client must not follow redirects or reuse connections.
-func TransferHTTPRequestContext(parent context.Context, c *http.Client, url string, limits TransferLimits) TransferResult {
-	return TransferHTTPRequestWithHeaderTimeout(parent, c, url, 0, limits)
+	return TransferHTTPRequestWithHeaderTimeout(ctx, c, url, 0, limits)
 }
 
 // TransferHTTPRequestWithHeaderTimeout runs one transfer check with an optional headerTimeout that
 // bounds only dialing and waiting for HTTP response headers. Once headers arrive, headerTimeout is
 // disarmed and limits.Total and limits.Idle govern the body download independently. Any parent
 // cancellation returns TransferInconclusive rather than TransferStalled, and the idle watchdog
-// goroutine always exits before returning.
+// goroutine always exits before returning. The client must not follow redirects or reuse connections.
 func TransferHTTPRequestWithHeaderTimeout(parent context.Context, c *http.Client, url string, headerTimeout time.Duration, limits TransferLimits) TransferResult {
 	start := time.Now()
 	result := func(verdict string, bytes int64, err error) TransferResult {

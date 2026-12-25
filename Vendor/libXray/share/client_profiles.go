@@ -792,17 +792,6 @@ func validateImportClientPolicyWithOptions(raw []byte, opts ClientImportOptions)
 	})
 }
 
-// envField returns the envFields name key decodes into, or "". Xray's JSON decoder
-// matches names by Unicode case folding, so "addreſs" fills Address too.
-func envField(key string) string {
-	for name := range envFields {
-		if strings.EqualFold(key, name) {
-			return name
-		}
-	}
-	return ""
-}
-
 // Telegram links are data until the user explicitly activates the handoff.
 func TelegramProxyURL(text string) (string, bool) {
 	u, err := url.Parse(text)

@@ -110,15 +110,7 @@ func TestRealityPresetsReachAnMLKEMOnlyServer(t *testing.T) {
 			raw, _ := json.Marshal(object{"outbounds": []any{object{"protocol": "vless",
 				"settings":       object{"id": id, "encryption": "none", "flow": "xtls-rprx-vision", "address": "127.0.0.1", "port": gate},
 				"streamSettings": object{"security": "reality", "realitySettings": reality}}}})
-			imported, err := ImportClientProfiles(string(raw))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var profile object
-			if err := json.Unmarshal(imported.Profiles[0].Config, &profile); err != nil {
-				t.Fatal(err)
-			}
-			profile["log"] = object{"loglevel": "none"}
+			profile := importedTrafficProfile(t, string(raw))
 			client, _ := startTrafficCore(t, profile)
 			trafficRoundTrip(t, client, "tcp", "127.0.0.1")
 		})

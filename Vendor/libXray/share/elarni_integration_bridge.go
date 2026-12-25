@@ -21,10 +21,6 @@ import (
 	"unsafe"
 )
 
-func compileElarniProfileFFI(profile json.RawMessage, socksPort int) ([]byte, error) {
-	return compileElarniFFI("compileProfile", map[string]any{"profile": profile, "socksPort": socksPort})
-}
-
 func callElarniFFIRaw(operation string, payload map[string]any) ([]byte, error) {
 	request, err := json.Marshal(map[string]any{"schemaVersion": 1, "operation": operation, "payload": payload})
 	if err != nil {

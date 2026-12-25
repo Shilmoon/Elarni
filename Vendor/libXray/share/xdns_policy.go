@@ -1,7 +1,6 @@
 package share
 
 import (
-	"bytes"
 	"encoding/json"
 	"math"
 	"net/netip"
@@ -68,9 +67,7 @@ func validateXDNSCandidate(raw []byte) error {
 	if err != nil {
 		return xdnsRefuse(xdnsCategoryJSON, "not strict JSON")
 	}
-	literal := json.NewDecoder(bytes.NewReader(raw))
-	literal.UseNumber()
-	value, err := decodeStrictJSONFrom(literal)
+	value, err := DecodeStrictJSONNumbers(raw)
 	if err != nil {
 		return xdnsRefuse(xdnsCategoryJSON, "not strict JSON")
 	}

@@ -1216,7 +1216,6 @@ fn policy_explain_parity_fixture() -> Value {
         .to_owned();
     let g_media_slot = resolved_main.slots.group_slot("g-media").unwrap() as usize;
     let g_work_slot = resolved_main.slots.group_slot("g-work").unwrap() as usize;
-    let g_blocked_slot = resolved_main.slots.group_slot("g-blocked").unwrap() as usize;
     let media_member_a_tag = main_manifest.groups[g_media_slot].members[0].tag.clone();
     let media_shared_tag = main_manifest.groups[g_media_slot].members[1].tag.clone();
     let work_shared_tag = main_manifest.groups[g_work_slot].members[0].tag.clone();
@@ -1525,7 +1524,6 @@ fn policy_explain_parity_fixture() -> Value {
             "manifest": serde_json::to_value(&main_manifest).unwrap(),
             "mediaBalancer": main_manifest.groups[g_media_slot].balancer,
             "workBalancer": main_manifest.groups[g_work_slot].balancer,
-            "blockedBalancer": main_manifest.groups[g_blocked_slot].balancer,
             "mediaMemberATag": media_member_a_tag,
             "sharedMemberTag": media_shared_tag,
             "cases": main_cases,
