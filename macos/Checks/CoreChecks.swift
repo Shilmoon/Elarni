@@ -2873,6 +2873,8 @@ struct CoreChecks {
       // PreparedXray.restoring rebinds policyManifest.configDigest to SHA256(config), drops restored paths
       // from retryableOptionalPaths, updates pathOutcomes/preparationDigest, and samePolicyManifestIgnoringConfigDigest
       // ignores only configDigest.
+      let restoredConfigJSON = "{\"outbounds\":[{\"tag\":\"proxy\"},{\"tag\":\"elarni-failover-1\"},{\"tag\":\"elarni-failover-2\"},{\"tag\":\"elarni-policy-fixed-a\"}]}"
+      let expectedRestoredDigest = SHA256.hash(data: Data(restoredConfigJSON.utf8)).map { String(format: "%02x", $0) }.joined()
       let manifestBefore = try JSONSerialization.data(withJSONObject: [
         "version": 1, "revision": 12, "blockTag": "elarni-policy-block",
         "configDigest": String(repeating: "1", count: 64),
@@ -2880,7 +2882,7 @@ struct CoreChecks {
       ], options: [.sortedKeys])
       let manifestCandidate = try JSONSerialization.data(withJSONObject: [
         "version": 1, "revision": 12, "blockTag": "elarni-policy-block",
-        "configDigest": String(repeating: "2", count: 64),
+        "configDigest": expectedRestoredDigest,
         "owners": [["tag": "elarni-policy-g0-m0", "group": 0, "member": 0]],
       ], options: [.sortedKeys])
       let manifestDifferentRev = try JSONSerialization.data(withJSONObject: [
@@ -2911,8 +2913,6 @@ struct CoreChecks {
         physical: true, ownerKind: "policyFixed", groupSlots: [], memberSlots: [], status: "failed",
         reason: "resolutionFailed", resolvedAddress: nil, pinned: false, domainStrategy: "UseIPv4", staticAddresses: nil
       )
-      let restoredConfigJSON = "{\"outbounds\":[{\"tag\":\"proxy\"},{\"tag\":\"elarni-failover-1\"},{\"tag\":\"elarni-failover-2\"},{\"tag\":\"elarni-policy-fixed-a\"}]}"
-      let expectedRestoredDigest = SHA256.hash(data: Data(restoredConfigJSON.utf8)).map { String(format: "%02x", $0) }.joined()
       let v2Running = PreparedXray(
         config: "{}", addresses: [reserve], memoryLimitBytes: 0, failover: missing,
         addressesByTag: ["elarni-failover-2": [reserve]], standbyTags: standby,
@@ -2932,6 +2932,11 @@ struct CoreChecks {
       let restoredManifestObj = try JSONSerialization.jsonObject(with: v2Restored.policyManifest!) as! [String: Any]
       try expect(restoredManifestObj["configDigest"] as? String == expectedRestoredDigest,
         "PreparedXray.restoring did not rebind policyManifest.configDigest to SHA256(config)")
+      var behind = v2Next
+      behind.failover = missing
+      let partManifest = v2Running.restoring(["elarni-failover-1"], config: restoredConfigJSON, from: behind).policyManifest!
+      try expect((try JSONSerialization.jsonObject(with: partManifest) as! [String: Any])["configDigest"] as? String == expectedRestoredDigest,
+        "a core that did not catch up kept the digest of its old config")
       try expect(v2Restored.retryableOptionalPaths == [optionalPolicyPath],
         "PreparedXray.restoring did not drop restored tag path from retryableOptionalPaths: \(v2Restored.retryableOptionalPaths)")
       try expect(v2Restored.pathOutcomes == [outcomeMissingReady, outcomePolicyFailed],
