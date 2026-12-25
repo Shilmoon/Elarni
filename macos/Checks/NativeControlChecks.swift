@@ -2104,6 +2104,28 @@ struct NativeControlChecks {
       }
     }
 
+    // A kill switch turned on while the log out reads the profile wins, whether its rule is already there or comes next.
+    for installed in [true, false] {
+      var settings = AppTunnelSettings.defaults
+      settings.onDemandEnabled = installed
+      defaults.set(try JSONEncoder().encode(settings), forKey: "ElarniTunnelSettingsV1")
+      let manager = SwitchManager(plan: ownPlan)
+      manager.onDemandRules = installed ? rule : nil
+      manager.isOnDemandEnabled = installed
+      let (_, leaving) = channel(defaults, store, manager)
+      settings.protectOnFailure = true
+      var saved = false
+      manager.onLoad = { saved = (try? leaving.settingsStore.save(settings)) != nil }
+      await leaving.releaseOnDemandForLogout()
+      guard saved, manager.isOnDemandEnabled == installed else {
+        throw Failure(message: "a log out took away a Standard rule turned on meanwhile (saved \(saved))")
+      }
+      try await leaving.setOnDemand(manager, enabled: false, retainingProtection: true)
+      guard manager.isOnDemandEnabled, TunnelCommandCoordinator.sameRules(manager.onDemandRules ?? [], rule) else {
+        throw Failure(message: "a log out kept a Standard kill switch from being turned on")
+      }
+    }
+
     for (label, standard, otherPlan, stopped, blocksAfter, returns) in [
       ("On Demand", false, false, false, false, true),
       ("Standard kill switch", true, false, false, true, true),
@@ -11068,7 +11090,12 @@ final class SwitchManager: NETunnelProviderManager {
     else { completionHandler?(nil) }
   }
   func resumeSave(_ error: Error? = nil) { let callback = pendingSave; pendingSave = nil; callback?(error) }
-  override func loadFromPreferences(completionHandler: @escaping (Error?) -> Void) { completionHandler(nil) }
+  // Runs once, during the next read of the profile.
+  var onLoad: (() -> Void)?
+  override func loadFromPreferences(completionHandler: @escaping (Error?) -> Void) {
+    let during = onLoad; onLoad = nil; during?()
+    completionHandler(nil)
+  }
   var removed: (() -> Void)?
   var removeError: Error?
   override func removeFromPreferences(completionHandler: ((Error?) -> Void)? = nil) {

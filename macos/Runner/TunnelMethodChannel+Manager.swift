@@ -342,7 +342,7 @@ extension TunnelMethodChannel {
   @MainActor
   func releaseOnDemandForLogout() async {
     guard !settingsStore.current.retainsProtection else { return }
-    // Work still running must not put the rule back.
+    // Work still running must not put the rule back, unless it turns a kill switch on.
     loggingOut = true
     guard let selected = try? await loadManager(), (try? await reload(selected)) != nil,
           let tunnel = selected.protocolConfiguration as? NETunnelProviderProtocol, !tunnel.includeAllNetworks,
@@ -353,7 +353,7 @@ extension TunnelMethodChannel {
       loggingOut = false
       return
     }
-    guard selected.isOnDemandEnabled else { return }
+    guard selected.isOnDemandEnabled, !settingsStore.current.retainsProtection else { return }
     automationDefaults.set(Self.installedPlanDigest(selected), forKey: Self.releasedOnDemandKey)
     try? await setOnDemand(selected, enabled: false)
   }
@@ -386,7 +386,7 @@ extension TunnelMethodChannel {
                            configurationChanged: Bool = false,
                            untrustedWiFi: Bool = false) async throws {
     // Retained protection must let the OS replace a dead provider before app retries run.
-    let rules = loggingOut ? [] : AppleProtectionPolicy.onDemandRules(
+    let rules = loggingOut && !retainingProtection ? [] : AppleProtectionPolicy.onDemandRules(
       allowOnDemand: true,
       onDemandEnabled: enabled,
       retainsProtection: retainingProtection,
