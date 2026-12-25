@@ -431,8 +431,12 @@ func TestAccountKeepsTheSlowestRateItAccepts(t *testing.T) {
 
 func TestProcessAccountStartsWithThePlatformLimits(t *testing.T) {
 	mobile := runtime.GOOS == "android" || runtime.GOOS == "ios"
-	if want := DefaultLimits(mobile); process.lim != want || want.Clients != map[bool]int{true: 4, false: 8}[mobile] {
-		t.Fatalf("the process account has %+v, want %+v", process.lim, want)
+	if process.lim != DefaultLimits(mobile) {
+		t.Fatalf("the process account has %+v, want %+v", process.lim, DefaultLimits(mobile))
+	}
+	// A phone gets half the clients of a desktop.
+	if phone, desktop := DefaultLimits(true).Clients, DefaultLimits(false).Clients; phone != 4 || desktop != 8 {
+		t.Fatalf("a phone gets %d clients and a desktop %d, want 4 and 8", phone, desktop)
 	}
 	defer SetLimits(process.lim)
 	for name, change := range map[string]func(*Limits){

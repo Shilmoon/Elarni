@@ -95,7 +95,7 @@ def fixture_mtu():
 RUNNER = 'com.elarni.debug.test/androidx.test.runner.AndroidJUnitRunner'
 # Tests per class (the catalog's without its large-geofile test, with the one that runs apart before the restart tests);
 # the pieces that instances of one AVD take must add up to them.
-EXPECTED = {'com.elarni.AndroidE2E': 85, 'com.elarni.AndroidUIE2E': 71, 'com.elarni.AndroidVpnE2E': 37}
+EXPECTED = {'com.elarni.AndroidE2E': 84, 'com.elarni.AndroidUIE2E': 71, 'com.elarni.AndroidVpnE2E': 37}
 # Instances of one AVD take their work from a queue, piece by piece, so that one with slow tests takes fewer. Each suite
 # is cut by a hash of the test's name into this many pieces per emulator. A piece costs about 1.5 s more than its tests.
 PIECES_PER_EMULATOR = 3

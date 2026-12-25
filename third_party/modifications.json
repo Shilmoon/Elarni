@@ -940,7 +940,6 @@
         "Vendor/libXray/xray/switch_tun_linux_test.go",
         "Vendor/libXray/xray/switch_tun_test.go",
         "Vendor/libXray/xray/switch_tun_windows_test.go",
-        "Vendor/libXray/xray/xdns_limits_test.go",
         "Vendor/libXray/xray/xdns_metrics_test.go",
         "Vendor/libXray/xray/xray.go",
         "Vendor/libXray/xray/xray_test.go"
