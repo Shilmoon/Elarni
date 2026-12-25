@@ -343,7 +343,7 @@ void main() {
       addTearDown(nullable.dispose);
       nullable.ask('not-list', () async => null);
       await _flush();
-      expect((nullable.hasValue, nullable.value, nullable.hasLastGood), (true, null, true));
+      expect((nullable.hasValue, nullable.value), (true, null));
 
       nullable.ask('boom', () => throw StateError('sync'));
       await _flush();

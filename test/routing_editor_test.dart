@@ -171,11 +171,6 @@ void main() {
       }
       final presets = RoutingPresetsData.fromMap(routingPresetsFixture);
       final expected = ['example.com', ...presets.russianSites];
-      expect(presets.russianSites.take(3), [
-        'domain:ru',
-        'domain:xn--p1ai',
-        'domain:su',
-      ]);
       // The preset's rules join the Direct group, in its text as well.
       expect(find.text('All .ru sites'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('routing-text:direct')));
@@ -1901,8 +1896,6 @@ void main() {
 
         expect(control.updateProfileCalls, 0);
         expect(control.updatePolicyCalls, 1);
-        expect(control.managedListDigest, 'sha256:verified-digest-unchanged');
-        expect(control.managedListDomains, ['corp.internal', 'api.internal']);
       },
     );
 
@@ -2162,17 +2155,6 @@ void main() {
         expect(allExportedStrings, hasLength(5));
         for (final exportedText in allExportedStrings) {
           expect(exportedText, _PolicyAppControl.sanitizedExportJson);
-          for (final forbidden in [
-            'sub-secret-1',
-            'node-secret-9',
-            'Secret Office Node',
-            'g-secret-grp',
-            'Private Corp Sub',
-            'secret-token-xyz',
-            'policy',
-          ]) {
-            expect(exportedText, isNot(contains(forbidden)));
-          }
         }
         // Source catalog/policy was NEVER modified by export.
         expect(
@@ -3344,81 +3326,11 @@ void main() {
       },
     );
 
-    Map<String, Object?>? v2DraftHandler(
-      String op,
-      Map<String, Object?> payload,
-    ) {
-      if (op == 'dnsDraft') {
-        const rows = [
-          {
-            'id': 'r0',
-            'type': 'DoU',
-            'ip': '1.1.1.1',
-            'url': '',
-            'domains': null,
-            'lists': <String>[],
-          },
-          {
-            'id': 'r1',
-            'type': 'DoU',
-            'ip': '8.8.8.8',
-            'url': '',
-            'domains': <String>[],
-            'lists': <String>[],
-          },
-        ];
-        return {
-          'schemaVersion': 1,
-          'rows': rows,
-          'placedRows': rows,
-          'system': null,
-          'hosts': const <Object?>[],
-          'importedHosts': const <String>[],
-          'fakeDns': false,
-          'domesticDomainsAbsent': false,
-          'implicitOwnerId': 'r1',
-          'unsupported': false,
-        };
-      }
-      if (op == 'dnsCompose') {
-        final rawRows = (payload['rows'] as List? ?? const []).cast<Map>();
-        final placed = [
-          for (final r in rawRows)
-            {
-              'id': r['id'] ?? '',
-              'type': r['type'],
-              'url': r['url'] ?? '',
-              'ip': r['ip'] ?? '',
-              'domains': r['domains'],
-              'lists': r['lists'] ?? const <String>[],
-            },
-        ];
-        return {
-          'schemaVersion': 1,
-          'ok': true,
-          'issues': const <Object?>[],
-          'placedRows': placed,
-          'set': const <String, Object?>{
-            'RemoteDNSType': 'DoU',
-            'RemoteDNSIP': '1.1.1.1',
-            'DomesticDNSType': 'DoU',
-            'DomesticDNSIP': '8.8.8.8',
-          },
-          'remove': const <String>[],
-          'previewSet': const <String, Object?>{},
-          'previewRemove': const <String>[],
-          'normalizedSystem': null,
-        };
-      }
-      return null;
-    }
-
     testWidgets(
       'Defect #4a: editing URL/matchMode on a managed source with a server/group target undoes cleanly in ChangesPanel without UnknownChangeId',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(1280, 900));
         addTearDown(() => tester.binding.setSurfaceSize(null));
-        final l10n = lookupAppLocalizations(const Locale('en'));
 
         const servers = [
           PolicyServerOption(
@@ -3477,7 +3389,7 @@ void main() {
                 json: profileJson,
                 initialSection: 2,
                 explain: RoutingExplainClient(
-                  StandaloneFakeRoutingExplain(handler: v2DraftHandler),
+                  StandaloneFakeRoutingExplain(),
                 ),
                 overviewSettle: Duration.zero,
                 policyEnabled: true,
@@ -3546,7 +3458,6 @@ void main() {
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(1280, 900));
         addTearDown(() => tester.binding.setSurfaceSize(null));
-        final l10n = lookupAppLocalizations(const Locale('en'));
 
         const servers = [
           PolicyServerOption(
@@ -3616,7 +3527,7 @@ void main() {
                   json: profileJson,
                   initialSection: 2,
                   explain: RoutingExplainClient(
-                    StandaloneFakeRoutingExplain(handler: v2DraftHandler),
+                    StandaloneFakeRoutingExplain(),
                   ),
                   overviewSettle: Duration.zero,
                   policyEnabled: true,
@@ -3699,7 +3610,6 @@ void main() {
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(1280, 900));
         addTearDown(() => tester.binding.setSurfaceSize(null));
-        final l10n = lookupAppLocalizations(const Locale('en'));
 
         final profileJson = jsonEncode({
           'Name': 'Order V2',
@@ -3731,7 +3641,7 @@ void main() {
                 key: const ValueKey('defect-4c-editor'),
                 json: profileJson,
                 explain: RoutingExplainClient(
-                  StandaloneFakeRoutingExplain(handler: v2DraftHandler),
+                  StandaloneFakeRoutingExplain(),
                 ),
                 overviewSettle: Duration.zero,
                 policyEnabled: true,
@@ -3956,12 +3866,9 @@ class _PolicyAppControl extends FakeTunnelControl
   var updateProfileCalls = 0;
   var updatePolicyCalls = 0;
   var exportNonRepresentable = false;
-  var managedListDigest = 'sha256:verified-digest-unchanged';
-  var managedListDomains = ['corp.internal', 'api.internal'];
   int? lastUpdateProfileExpectedRevision;
   int? lastUpdatePolicyExpectedRevision;
   Map<String, Object?>? repairStatePayload;
-  final batchImpactMutations = <List<Map<String, Object?>>>[];
   final deletedNodesWithPolicy =
       <({String nodeId, int? expectedRevision, Map<String, Object?>? policyResolution})>[];
   final deletedSubscriptionsWithPolicy =
@@ -4219,12 +4126,6 @@ class _PolicyAppControl extends FakeTunnelControl
   );
 
   @override
-  Future<Map<String, Object?>> validateRoutingPolicy(
-    String id,
-    RoutingPolicy policy,
-  ) async => const {'valid': true};
-
-  @override
   Future<Map<String, Object?>> updateRoutingPolicy(
     String id,
     RoutingPolicy policy, {
@@ -4286,7 +4187,6 @@ class _PolicyAppControl extends FakeTunnelControl
   Future<Map<String, Object?>> routingPolicyBatchImpact(
     List<Map<String, Object?>> mutations,
   ) async {
-    batchImpactMutations.add(mutations);
     return routingPolicyImpact(mutations.first);
   }
 

@@ -244,11 +244,6 @@ class ElarniApp extends StatefulWidget {
   final TunnelControl? tunnelControl;
   final bool windows, linux;
   bool get desktopCore => windows || linux;
-  String get platformName => linux
-      ? 'Linux'
-      : windows
-      ? 'Windows'
-      : 'macOS';
   final Future<void> Function()? onDispose;
 
   /// Ends the app for an update; with restart, starts it again after it exited.
@@ -610,7 +605,6 @@ class _ElarniHomeState extends State<ElarniHome> {
   Future<bool>? _routeListSave;
   // Why the last route checkbox or list could not be saved as it is.
   String? _routesNotice;
-  // Bumped when a tab change is refused, so the tab bar shows the open tab again.
   TunnelState _state = TunnelState.disconnected;
   TunnelState? _lastKnownState;
   bool _connectFailed = false;
@@ -663,7 +657,6 @@ class _ElarniHomeState extends State<ElarniHome> {
   }
 
   bool get _pingControlsDisabled => _busy || _pinging || _pingCancelled;
-  bool get _profileEditsDisabled => _busy;
   String _search = '';
   // Each subscription's servers as shown, for the frame being built: several
   // parts of a page ask for the same list.

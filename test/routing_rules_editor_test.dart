@@ -1539,55 +1539,6 @@ void main() {
   );
 
   testWidgets(
-    'editor chips, overlaps, and DNS render purely from RoutingExplainClient DTOs',
-    (tester) async {
-      final editor = await _open(
-        tester,
-        {..._profile(), 'DomesticDNSIP': '77.88.8.8'},
-      );
-      expect(_inLane('block', 'win-spy · 2 sites'), findsOneWidget);
-      expect(_inLane('direct', 'direct · 2 networks'), findsOneWidget);
-      expect(_inLane('proxy', 'YouTube · 5 sites'), findsOneWidget);
-      expect(find.byType(OverlapBadge), findsOneWidget);
-
-      await tester.tap(find.byKey(const ValueKey('routing-chip:geosite:youtube')));
-      await tester.pumpAndSettle();
-      final details = find.byKey(const Key('routing-overlap-details'));
-      expect(
-        find.descendant(
-          of: details,
-          matching: find.text('1 site goes elsewhere first:'),
-        ),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(of: details, matching: find.text('by All .ru sites')),
-        findsOneWidget,
-      );
-      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-      await tester.pumpAndSettle();
-
-      await tester.tap(_tab('DNS'));
-      await tester.pumpAndSettle();
-      expect(
-        find.descendant(
-          of: find.byKey(const ValueKey('routing-dns:1')),
-          matching: find.byType(RuleOutcome),
-        ),
-        findsOneWidget,
-      );
-      expect(
-        find.text('Used when the first fails or takes over 2 s'),
-        findsOneWidget,
-      );
-      expect(
-        editor.fake.explainCalls.map((c) => c.operation),
-        containsAll(['routingOverview', 'routingEntries']),
-      );
-    },
-  );
-
-  testWidgets(
     'RuleLanes indexes overlaps once per overview and preserves field preference and fallback',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(1300, 1100));

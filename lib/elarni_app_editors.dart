@@ -594,7 +594,6 @@ extension _HomeEditors on _ElarniHomeState {
         username,
         password,
       );
-      if (mounted)
         _set(() {
           _settings = settings;
           _dropSavedRouteChecks();
@@ -995,7 +994,6 @@ extension _HomeEditors on _ElarniHomeState {
       } else {
         excluded = await widget.tunnelControl.exportCatalogBackup(secret);
       }
-      if (mounted)
         _set(
           () => _message = restore
               ? [
@@ -1028,7 +1026,6 @@ extension _HomeEditors on _ElarniHomeState {
       }
       if (restore) await _load();
     } on Object {
-      if (mounted)
         _set(
           () =>
               _message = restore ? l10n.backupNotRestored : l10n.backupNotSaved,
@@ -1080,7 +1077,6 @@ extension _HomeEditors on _ElarniHomeState {
     );
   }
 
-  /// Shows a routing profile's JSON to copy, the text Android and iOS share,
   RoutingPolicyControl? get _policyControl =>
       widget.tunnelControl is RoutingPolicyControl
       ? widget.tunnelControl as RoutingPolicyControl
@@ -1201,9 +1197,7 @@ extension _HomeEditors on _ElarniHomeState {
     if (status == 'notRepresentable' ||
         preview['refusalCode'] == 'routing_export_not_representable' ||
         (!representable && status != 'consentRequired')) {
-      if (mounted) {
         _set(() => _message = l10n.policyErrorExportNotRepresentable);
-      }
       return null;
     }
     int count(String key) => loss[key] is int ? loss[key]! as int : 0;
@@ -1259,9 +1253,7 @@ extension _HomeEditors on _ElarniHomeState {
         exported['representable'] == false ||
         content is! String ||
         content.isEmpty) {
-      if (mounted) {
         _set(() => _message = l10n.policyErrorExportNotRepresentable);
-      }
       return null;
     }
     return content;
@@ -1879,31 +1871,23 @@ extension _HomeEditors on _ElarniHomeState {
   }
 
   /// Edits [text] in one field, [label] above it, in a dialog titled [title];
-  /// [save] saves what the field holds, and a refusal shows in the dialog. A
-  /// [wide] dialog scrolls, for a field as tall as a document.
+  /// [save] saves what the field holds, and a refusal shows in the dialog.
   Future<void> _editText(
     String title,
     String label,
     String text,
     TextField Function(TextEditingController controller) field,
-    Future<bool> Function(String text) save, {
-    String? action,
-    bool wide = false,
-  }) async {
+    Future<bool> Function(String text) save,
+  ) async {
     final controller = TextEditingController(text: text);
     String? error;
     await _showEditorDialog<void>(
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
-          constraints: wide
-              ? const BoxConstraints(minWidth: 280, maxWidth: 768)
-              : null,
           title: Text(title),
-          // The label above the field leaves it no height limit of its own.
-          scrollable: wide,
           content: SizedBox(
-            width: wide ? 720 : 360,
+            width: 360,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1926,7 +1910,7 @@ extension _HomeEditors on _ElarniHomeState {
                   if (failure != null) update(() => error = failure);
                 }
               },
-              child: Text(action ?? l10n.save),
+              child: Text(l10n.save),
             ),
           ],
         ),
@@ -2012,7 +1996,6 @@ extension _HomeEditors on _ElarniHomeState {
     try {
       config = await widget.tunnelControl.nodeConfig(node.id);
     } on Object catch (error) {
-      if (mounted)
         _set(
           () => _message = _configRefused(
             error,
@@ -2175,7 +2158,6 @@ extension _HomeEditors on _ElarniHomeState {
         await _refreshSettings();
         // After the delete's failure: the apps stay on the routing rules
         // although their server is still there.
-        if (mounted)
           _set(() {
             final kept = l10n.perAppTargetsNotRestored(
               rules.map(perAppRuleName).toSet().join(', '),
@@ -2455,7 +2437,6 @@ extension _HomeEditors on _ElarniHomeState {
         // The links are still there to copy or save.
       }
     } on Object catch (error) {
-      if (mounted)
         _set(
           () => _message = switch (error) {
             PlatformException(
@@ -2918,9 +2899,7 @@ extension _HomeEditors on _ElarniHomeState {
       if (rethrowErrors) {
         throw PlatformException(code: 'policy_revision_conflict');
       }
-      if (mounted) {
         _set(() => _message = l10n.policyErrorRevisionConflict);
-      }
       return;
     }
     final currentGroup = snapshot.groups
@@ -3071,13 +3050,11 @@ extension _HomeEditors on _ElarniHomeState {
     }
     Future<Map<String, Object?>> repairStateWithGroups() async {
       final consistent = await _readConsistentRepairSnapshot(control);
-      if (mounted) {
         _set(() {
           _policyGroupsOverride = consistent.groups;
           _policyRevisionOverride = consistent.revision;
           _policyRepair = consistent.repair;
         });
-      }
       unawaited(_refreshRouting());
       return {...consistent.repair, 'groups': consistent.groups};
     }
@@ -3233,7 +3210,6 @@ extension _HomeEditors on _ElarniHomeState {
             policy: policy,
             expectedRevision: openedRevision,
           );
-          if (mounted) {
             _set(() {
               _setRouting(created);
               if (created.createdId != null) {
@@ -3241,7 +3217,6 @@ extension _HomeEditors on _ElarniHomeState {
               }
               _policyRevisionOverride = created.revision;
             });
-          }
           await _refreshPolicyState();
           await _refreshState();
           return true;
@@ -3280,12 +3255,10 @@ extension _HomeEditors on _ElarniHomeState {
             content,
             expectedRevision: openedRevision,
           );
-          if (mounted) {
             _set(() {
               _setRouting(updated);
               _policyRevisionOverride = updated.revision;
             });
-          }
           await _refreshState();
           return true;
         } on Object catch (error) {
@@ -3333,12 +3306,10 @@ extension _HomeEditors on _ElarniHomeState {
           policy: policy,
           expectedRevision: openedRevision,
         );
-        if (mounted) {
           _set(() {
             _setRouting(updated);
             _policyRevisionOverride = updated.revision;
           });
-        }
       }
       await _refreshPolicyState();
       await _refreshState();
@@ -3346,10 +3317,6 @@ extension _HomeEditors on _ElarniHomeState {
     } on MissingPluginException {
       _markPolicyUnsupported();
       throw PlatformException(code: 'unsupported_operation');
-    } on PlatformException {
-      // Rethrow structured policy/catalog errors so RoutingEditor displays
-      // the exact localized reason and Reload action on revision_conflict.
-      rethrow;
     } finally {
       if (mounted) _set(() => _busy = false);
     }

@@ -460,17 +460,10 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
               Size(_menuWidth, _maxMenuHeight),
             ),
             padding: const WidgetStatePropertyAll(EdgeInsets.all(_menuPadding)),
-            backgroundColor: WidgetStatePropertyAll(scheme.surface),
-            surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
-            elevation: const WidgetStatePropertyAll(2),
             shadowColor: WidgetStatePropertyAll(
               ElarniPalette.shadow
                   .of(Theme.of(context).brightness)
                   .withValues(alpha: .3),
-            ),
-            side: WidgetStatePropertyAll(BorderSide(color: scheme.outline)),
-            shape: WidgetStatePropertyAll(
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
             ),
           ),
           menuChildren: [
@@ -561,12 +554,7 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
                   ),
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   textStyle: textStyle,
-                  foregroundColor: scheme.onSurface,
-                  backgroundColor: scheme.surfaceContainerLow,
                   side: BorderSide(color: widget.borderColor ?? scheme.outline),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8),
-                  ),
                 ),
                 child: Row(
                   children: [
@@ -2164,14 +2152,12 @@ class ProviderNotice extends StatefulWidget {
   const ProviderNotice({
     required this.group,
     required this.onOpenLink,
-    this.initiallyExpanded = false,
     this.compact = false,
     super.key,
   });
 
   final SubscriptionGroup group;
   final VoidCallback? onOpenLink;
-  final bool initiallyExpanded;
   final bool compact;
 
   static List<String> messages(SubscriptionGroup group) => {
@@ -2185,7 +2171,7 @@ class ProviderNotice extends StatefulWidget {
 }
 
 class _ProviderNoticeState extends State<ProviderNotice> {
-  late bool _expanded = widget.initiallyExpanded;
+  bool _expanded = false;
 
   @override
   void didChangeDependencies() {
@@ -2193,7 +2179,7 @@ class _ProviderNoticeState extends State<ProviderNotice> {
     // ExpansionTile restores this same value while building. Mirror it before
     // its callback so restoring an open notice does not rebuild its ancestor.
     final stored = PageStorage.maybeOf(context)?.readState(context);
-    _expanded = stored is bool ? stored : widget.initiallyExpanded;
+    _expanded = stored is bool ? stored : false;
   }
 
   @override
@@ -2205,11 +2191,7 @@ class _ProviderNoticeState extends State<ProviderNotice> {
       constraints: BoxConstraints(
         maxWidth: widget.compact ? double.infinity : 440,
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Material(
+      child: Material(
             // Over the server table it is a card like the table, its edges on
             // the table's edges.
             color: widget.compact
@@ -2223,12 +2205,9 @@ class _ProviderNoticeState extends State<ProviderNotice> {
             clipBehavior: Clip.antiAlias,
             child: ExpansionTile(
               key: ValueKey('provider-notice:${widget.group.id}'),
-              initiallyExpanded: widget.initiallyExpanded,
               onExpansionChanged: (value) {
                 if (value != _expanded) setState(() => _expanded = value);
               },
-              shape: const Border(),
-              collapsedShape: const Border(),
               // In compact, the icon and the text stand where the table's
               // flags and names start.
               tilePadding: EdgeInsets.symmetric(
@@ -2311,13 +2290,10 @@ class _ProviderNoticeState extends State<ProviderNotice> {
                       ),
                     ),
                   ),
+                if (widget.group.actions.contains('banner'))
                 Align(
                   alignment: AlignmentDirectional.centerStart,
-                  child: Wrap(
-                    spacing: 8,
-                    runSpacing: 4,
-                    children: [
-                      if (widget.group.actions.contains('banner'))
+                      child:
                         TextButton.icon(
                           onPressed: widget.onOpenLink,
                           icon: const Icon(
@@ -2330,14 +2306,10 @@ class _ProviderNoticeState extends State<ProviderNotice> {
                                 l10n.openProviderPage,
                           ),
                         ),
-                    ],
-                  ),
                 ),
               ],
             ),
           ),
-        ],
-      ),
     );
   }
 }

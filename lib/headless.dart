@@ -835,13 +835,6 @@ final class HeadlessControl {
             _optionalNonNegativeInt(options, 'expectedRevision') ??
             await _freshCatalogRevision();
         final status = await call('policyGroupStatus');
-        if (status['unknown'] == true) {
-          throw desktopError(
-            status['error'] is String && (status['error']! as String).isNotEmpty
-                ? status['error']! as String
-                : 'policy_session_changed',
-          );
-        }
         String? session = _optionalToken(options, 'session');
         int? expectedLiveRev = _optionalNonNegativeInt(
           options,
@@ -888,17 +881,8 @@ final class HeadlessControl {
         if (status['active'] != true) {
           throw desktopError('policy_session_changed');
         }
-        if (status['unknown'] == true) {
-          throw desktopError(
-            status['error'] is String && (status['error']! as String).isNotEmpty
-                ? status['error']! as String
-                : 'policy_session_changed',
-          );
-        }
         final decoded = LivePolicyGroupsSnapshot.decode(status);
-        if (decoded.isUnknown ||
-            decoded.session == null ||
-            decoded.revision == null) {
+        if (decoded.isUnknown) {
           throw desktopError(decoded.errorCode ?? 'policy_session_changed');
         }
         final liveGroup = decoded.groupById(id);

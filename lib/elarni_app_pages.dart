@@ -1239,7 +1239,6 @@ extension _HomePages on _ElarniHomeState {
   static InputDecoration _searchDecoration() => InputDecoration(
     hintText: l10n.searchServers,
     prefixIcon: const Icon(CupertinoIcons.search, size: 18),
-    prefixIconConstraints: const BoxConstraints(minWidth: 40, minHeight: 40),
   );
 
   Widget _providerNotice(SubscriptionGroup group, {bool compact = false}) =>
@@ -2046,7 +2045,7 @@ extension _HomePages on _ElarniHomeState {
     // Rename any server; remove any but the selected or last one. A
     // provider's server is hidden, so that its refresh keeps it out.
     Future<void> serverMenu(Offset position) async {
-      if (_busy || _profileEditsDisabled) return;
+      if (_busy) return;
       final action = await showMenu<String>(
         context: context,
         position: RelativeRect.fromLTRB(
@@ -2305,7 +2304,7 @@ extension _HomePages on _ElarniHomeState {
                       ),
                       onTap: selecting
                           ? (node.selected ? null : toggleSelected)
-                          : _profileEditsDisabled
+                          : _busy
                           ? null
                           : node.isVPN
                           ? () => _selectNode(node.id)
@@ -2404,7 +2403,7 @@ extension _HomePages on _ElarniHomeState {
                                   minWidth: 28,
                                   minHeight: 32,
                                 ),
-                                onPressed: _busy || _profileEditsDisabled
+                                onPressed: _busy
                                     ? null
                                     : () {
                                         final box =
@@ -3036,7 +3035,7 @@ extension _HomePages on _ElarniHomeState {
       PopupMenuItem(value: 'rename', enabled: !_busy, child: Text(l10n.rename)),
       PopupMenuItem(
         value: 'delete',
-        enabled: !_profileEditsDisabled,
+        enabled: !_busy,
         child: Text(
           l10n.delete,
           style: TextStyle(color: Theme.of(context).colorScheme.error),
@@ -3707,7 +3706,7 @@ extension _HomePages on _ElarniHomeState {
                 message: ServerLocation.displayNameOf(last),
                 child: TextButton.icon(
                   key: const Key('use-last-successful'),
-                  onPressed: _profileEditsDisabled
+                  onPressed: _busy
                       ? null
                       : () => _selectNode(last.id),
                   icon: const Icon(CupertinoIcons.clock, size: 18),

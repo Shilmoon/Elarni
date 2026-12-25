@@ -275,10 +275,6 @@ class _RuleLanesState extends State<RuleLanes> {
   @override
   void didUpdateWidget(RuleLanes oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.describeSettle != oldWidget.describeSettle) {
-      for (final r in _addDescribes.values) { r..removeListener(_onDescribeChanged)..dispose(); }
-      _addDescribes = _createAddDescribes();
-    }
     if (!identical(widget.explain, oldWidget.explain) || widget.files != oldWidget.files) {
       for (final a in RuleAction.values) { _addGen[a] = (_addGen[a] ?? 0) + 1; }
       _adding.clear();
@@ -403,7 +399,7 @@ class _RuleLanesState extends State<RuleLanes> {
       }
     }
     final picked = await _pickListEntry(
-      context, title: l10n.addListTo(actionName(action)), explain: widget.explain, files: widget.files, used: used,
+      context, title: l10n.addListTo(ruleActionName(action)), explain: widget.explain, files: widget.files, used: used,
     );
     if (picked != null && mounted) {
       _addRule(action, picked.rule, network: picked.kind == ListKind.networks);
@@ -1474,7 +1470,7 @@ class _RuleLanesState extends State<RuleLanes> {
                       keyPrefix: 'routing-move',
                       segments: [
                         for (final target in RuleAction.values)
-                          (value: target, label: actionName(target)),
+                          (value: target, label: ruleActionName(target)),
                       ],
                       selected: action,
                       onSelected: move,
@@ -1680,7 +1676,6 @@ class _RuleLanesState extends State<RuleLanes> {
                 ),
                 onChanged: (value) => setState(() {
                   _cancelAdd(action);
-                  _syncAddDescribe(action, value.trim().split(RegExp(r'\s+')).first, notify: false);
                 }),
               ),
             );
@@ -1788,10 +1783,6 @@ class _RuleMeaningSection extends StatefulWidget {
 class _RuleMeaningSectionState extends State<_RuleMeaningSection> {
   late final _request = LatestRequest<_DetailText>(settle: Duration.zero)..addListener(_onChanged);
   @override
-  void initState() { super.initState(); _sync(notify: false); }
-  @override
-  void didUpdateWidget(_RuleMeaningSection oldWidget) { super.didUpdateWidget(oldWidget); _sync(notify: false); }
-  @override
   void dispose() { _request..removeListener(_onChanged)..dispose(); super.dispose(); }
   void _onChanged() { if (mounted) setState(() {}); }
 
@@ -1892,10 +1883,6 @@ class _ListPickerState extends State<_ListPicker> {
   final _search = TextEditingController();
   late final _request = LatestRequest<RoutingListsData>(settle: Duration.zero)..addListener(_onChanged);
   @override
-  void initState() { super.initState(); _sync(notify: false); }
-  @override
-  void didUpdateWidget(_ListPicker oldWidget) { super.didUpdateWidget(oldWidget); _sync(notify: false); }
-  @override
   void dispose() { _request..removeListener(_onChanged)..dispose(); _search.dispose(); super.dispose(); }
   void _onChanged() { if (mounted) setState(() {}); }
 
@@ -1959,7 +1946,7 @@ class _ListPickerState extends State<_ListPicker> {
               TextSpan(
                 children: [
                   if (widget.used[item.rule] case final group?)
-                    TextSpan(text: '${l10n.inGroup(actionName(group))}   '),
+                    TextSpan(text: '${l10n.inGroup(ruleActionName(group))}   '),
                   TextSpan(text: ruleListSize(kind, item.count)),
                 ],
               ),
@@ -2208,17 +2195,6 @@ class _RuleCheckPanelState extends State<RuleCheckPanel> {
   final _input = TextEditingController();
   late var _request = LatestRequest<RoutingCheckData>(settle: widget.settle)..addListener(_onChanged);
   @override
-  void initState() { super.initState(); _sync(notify: false); }
-  @override
-  void didUpdateWidget(RuleCheckPanel oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.settle != oldWidget.settle) {
-      _request..removeListener(_onChanged)..dispose();
-      _request = LatestRequest<RoutingCheckData>(settle: widget.settle)..addListener(_onChanged);
-    }
-    _sync(notify: false);
-  }
-  @override
   void dispose() { _request..removeListener(_onChanged)..dispose(); _input.dispose(); super.dispose(); }
   void _onChanged() { if (mounted) setState(() {}); }
 
@@ -2301,8 +2277,8 @@ class _RuleCheckPanelState extends State<RuleCheckPanel> {
               child: Text(
                 l10n.checkAlso(
                   name(also.rule, group: also.action),
-                  actionName(also.action),
-                  actionName(action),
+                  ruleActionName(also.action),
+                  ruleActionName(action),
                 ),
                 style: subtle,
               ),
@@ -2355,9 +2331,9 @@ final class ChangeLine {
 }
 
 String _destinationLabel(String value) => switch (value) {
-  'block' => actionName(RuleAction.block),
-  'direct' => actionName(RuleAction.direct),
-  'proxy' => actionName(RuleAction.proxy),
+  'block' => ruleActionName(RuleAction.block),
+  'direct' => ruleActionName(RuleAction.direct),
+  'proxy' => ruleActionName(RuleAction.proxy),
   _ => l10n.directDns,
 };
 
@@ -2403,16 +2379,16 @@ ChangeLine formatRoutingDraftChange(
   final text = switch (change.kind) {
     RoutingDraftChangeKind.ruleAdded => l10n.changeAdded(
       nameOf(change.rule!, network: change.network!),
-      actionName(RuleAction.values.byName(change.to!)),
+      ruleActionName(RuleAction.values.byName(change.to!)),
     ),
     RoutingDraftChangeKind.ruleMoved => l10n.changeMoved(
       nameOf(change.rule!, network: change.network!),
-      actionName(RuleAction.values.byName(change.from!)),
-      actionName(RuleAction.values.byName(change.to!)),
+      ruleActionName(RuleAction.values.byName(change.from!)),
+      ruleActionName(RuleAction.values.byName(change.to!)),
     ),
     RoutingDraftChangeKind.ruleRemoved => l10n.changeRemoved(
       nameOf(change.rule!, network: change.network!),
-      actionName(RuleAction.values.byName(change.from!)),
+      ruleActionName(RuleAction.values.byName(change.from!)),
     ),
     RoutingDraftChangeKind.sourceAdded => l10n.changeAdded(change.host!, to()),
     RoutingDraftChangeKind.sourceMoved when policyMove =>
@@ -2444,7 +2420,7 @@ ChangeLine formatRoutingDraftChange(
     ),
     RoutingDraftChangeKind.ruleOrder => l10n.policyChangeRuleOrder,
     RoutingDraftChangeKind.order => l10n.changeOrder(
-      change.order.map(actionName).join(' → '),
+      change.order.map(ruleActionName).join(' → '),
     ),
     RoutingDraftChangeKind.fallback => l10n.changeFallback(
       change.proxy! ? l10n.useProxy : l10n.connectDirectly,
@@ -3000,10 +2976,6 @@ class _CustomRuleDialogState extends State<_CustomRuleDialog> {
     final parsed = _parseMatchers();
     if (parsed == null) {
       setState(() => _error = l10n.policyCustomRuleNeedsMatcher);
-      return;
-    }
-    if (_target.kind == 'unavailable') {
-      setState(() => _error = l10n.policyErrorInvalid);
       return;
     }
     Navigator.pop(

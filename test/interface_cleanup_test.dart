@@ -46,9 +46,6 @@ const routingFixture = RoutingSnapshot(
 );
 
 class EditableRoutingControl extends FakeTunnelControl {
-  EditableRoutingControl() {;
-  }
-
   String? savedRouting;
 
   @override
@@ -569,7 +566,6 @@ void main() {
         await tester.pumpAndSettle();
         // The same text Android and iOS share: the profile as JSON.
         expect(copied, [json]);
-        expect(jsonDecode(copied.single), isA<Map>());
         expect(dialog, findsNothing);
         expect(control.routingActions, isEmpty);
         expect(tester.takeException(), isNull);

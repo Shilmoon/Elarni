@@ -165,7 +165,6 @@ extension _HomeController on _ElarniHomeState {
       await _load();
       if (mounted) _set(() => _message = l10n.elarniWasReset);
     } on Object catch (error) {
-      if (mounted)
         _set(() {
           _busy = false;
           _recordIssue(ConnectionIssue.from(error));
@@ -355,7 +354,6 @@ extension _HomeController on _ElarniHomeState {
       if (error is PlatformException &&
           const {'cancelled', 'operation_cancelled'}.contains(error.code))
         return;
-      if (mounted)
         _set(
           () => _recordIssue(
             ConnectionIssue(
@@ -396,7 +394,6 @@ extension _HomeController on _ElarniHomeState {
     } on Object catch (error) {
       final code = error is PlatformException ? error.code : '';
       if (const {'cancelled', 'operation_cancelled'}.contains(code)) return;
-      if (mounted)
         _set(
           () => _message = code == 'recording_empty'
               ? l10n.recordingEmpty
@@ -718,7 +715,6 @@ extension _HomeController on _ElarniHomeState {
         widget.desktop.appVersion = version is String ? version : null;
       }
     } on PlatformException catch (error) {
-      if (mounted)
         _set(() {
           // Native messages are English: only a code without text shows one.
           _systemError =
@@ -802,7 +798,7 @@ extension _HomeController on _ElarniHomeState {
           _pingUnavailable.remove(nodeId);
         });
       }
-    } on PlatformException catch (error) {
+    } on Object catch (error) {
       if (path != _probePathFor(nodeId) || _obsoleteProbe(error)) return;
       if (mounted && run == _pingRun) {
         _set(() {
@@ -812,7 +808,7 @@ extension _HomeController on _ElarniHomeState {
               case final failure?) {
             _pingUnavailable[nodeId] = failure;
           }
-          _message = switch (error.code) {
+          _message = switch (error is PlatformException ? error.code : null) {
             'unsupported_ping_method' =>
               _findNode(nodeId)?.dnsTunnel == true
                   ? l10n.pingDnsTunnelUnsupported
@@ -823,16 +819,6 @@ extension _HomeController on _ElarniHomeState {
             'icmp_restore_failed' => l10n.pingIcmpRestoreFailed,
             _ => l10n.pingFailedForNode,
           };
-        });
-      }
-    } on Object catch (error) {
-      if (path != _probePathFor(nodeId) || _obsoleteProbe(error)) return;
-      if (mounted && run == _pingRun) {
-        _set(() {
-          if (pingFailureFor(error, DateTime.now()) case final failure?) {
-            _pingUnavailable[nodeId] = failure;
-          }
-          _message = l10n.pingFailedForNode;
         });
       }
     } finally {
@@ -1907,7 +1893,6 @@ extension _HomeController on _ElarniHomeState {
       if (completed) await _refreshRouting();
       await _refreshState();
     } on Object catch (error) {
-      if (mounted) {
         _set(() {
           // Another operation holding the backend is not a failed download.
           if (error is PlatformException && error.code == 'busy') {
@@ -1938,7 +1923,6 @@ extension _HomeController on _ElarniHomeState {
               onPressed: () => _openProviderLink(id, 'support'),
             );
         });
-      }
     } finally {
       if (mounted) _set(() => _busy = false);
     }

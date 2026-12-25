@@ -5,8 +5,8 @@ extension _ProxyCommands on DesktopProxy {
   CatalogMap? _policyToSave(Object? policy) {
     if (policy is! Map) return null;
     final document = catalogMap(policy);
-    if (!_fixedTargetsEnabled ||
-        policyDocumentUsesGroups(document) && !_policyGroupsEnabled) {
+    if (!_releaseCheckpoint.fixedTargetsEnabled ||
+        policyDocumentUsesGroups(document) && !_releaseCheckpoint.policyGroupsEnabled) {
       throw desktopError('policy_runtime_unsupported');
     }
     return document;
@@ -430,19 +430,16 @@ extension _ProxyCommands on DesktopProxy {
                 await _queryPolicyCapabilities();
               }
               if (backupCatalogContainsPolicyGroups(opened) &&
-                  !_policyGroupsEnabled) {
+                  !_releaseCheckpoint.policyGroupsEnabled) {
                 throw desktopError('policy_runtime_unsupported');
               }
               if (backupCatalogContainsFixedPolicy(opened) &&
-                  !_fixedTargetsEnabled) {
+                  !_releaseCheckpoint.fixedTargetsEnabled) {
                 throw desktopError('policy_runtime_unsupported');
               }
               final v2Result = candidate.restoreBackupV2(opened);
               return {
                 ...candidate.snapshot(),
-                'backupVersion': catalogBackupVersionV2,
-                'remap': v2Result['remap'],
-                'repair': v2Result['repair'],
                 if (v2Result['budget'] != null) 'budget': v2Result['budget'],
               };
             }
@@ -500,8 +497,8 @@ extension _ProxyCommands on DesktopProxy {
             releaseGate: _policyGroupImportReleaseCap,
           ),
           'releaseCheckpoint': _releaseCheckpoint.wire,
-          'fixedTargetsEnabled': _fixedTargetsEnabled,
-          'policyGroupsEnabled': _policyGroupsEnabled,
+          'fixedTargetsEnabled': _releaseCheckpoint.fixedTargetsEnabled,
+          'policyGroupsEnabled': _releaseCheckpoint.policyGroupsEnabled,
         };
       case 'policyGroups':
         final groups = _catalog!.policyGroupsSnapshot();
@@ -1425,7 +1422,7 @@ extension _ProxyCommands on DesktopProxy {
           );
           if (failure != null) refreshError = desktopError(failure);
         case 'createPolicyGroup':
-          if (!_policyGroupsEnabled) {
+          if (!_releaseCheckpoint.policyGroupsEnabled) {
             throw desktopError('policy_runtime_unsupported');
           }
           final source = args['group'] is Map ? catalogMap(args['group']) : args;
@@ -1446,7 +1443,7 @@ extension _ProxyCommands on DesktopProxy {
             'groups': candidate.policyGroupsSnapshot(),
           };
         case 'updatePolicyGroup':
-          if (!_policyGroupsEnabled) {
+          if (!_releaseCheckpoint.policyGroupsEnabled) {
             throw desktopError('policy_runtime_unsupported');
           }
           final source = args['group'] is Map ? catalogMap(args['group']) : args;
@@ -1475,7 +1472,7 @@ extension _ProxyCommands on DesktopProxy {
             'groups': candidate.policyGroupsSnapshot(),
           };
         case 'deletePolicyGroup':
-          if (!_policyGroupsEnabled) {
+          if (!_releaseCheckpoint.policyGroupsEnabled) {
             throw desktopError('policy_runtime_unsupported');
           }
           final groupId = args['id'] ?? args['groupId'];
@@ -1492,7 +1489,7 @@ extension _ProxyCommands on DesktopProxy {
             'groups': candidate.policyGroupsSnapshot(),
           };
         case 'selectPolicyMember':
-          if (!_policyGroupsEnabled) {
+          if (!_releaseCheckpoint.policyGroupsEnabled) {
             throw desktopError('policy_runtime_unsupported');
           }
           final groupId = args['id'] ?? args['groupId'];

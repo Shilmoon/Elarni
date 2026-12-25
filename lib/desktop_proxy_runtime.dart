@@ -98,7 +98,7 @@ extension _ProxyRuntime on DesktopProxy {
       if (groupId is! String || groupId.isEmpty) {
         throw desktopError('policy_invalid');
       }
-      if (!_policyGroupsEnabled) {
+      if (!_releaseCheckpoint.policyGroupsEnabled) {
         throw desktopError('policy_runtime_unsupported');
       }
       if (_state != 'connected' ||

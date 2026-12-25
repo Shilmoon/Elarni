@@ -459,11 +459,6 @@ abstract interface class RoutingPolicyControl {
     String id,
   );
 
-  Future<Map<String, Object?>> validateRoutingPolicy(
-    String id,
-    RoutingPolicy policy,
-  );
-
   Future<Map<String, Object?>> updateRoutingPolicy(
     String id,
     RoutingPolicy policy, {
@@ -1142,11 +1137,10 @@ final class NativeTunnelControl
   @override
   Future<DnsDraftData> dnsDraft({
     required Map<String, Object?> profile,
-    List<String>? managedListIds,
   }) async => DnsDraftData.fromMap(
     await _mapResult(
       'dnsDraft',
-      dnsDraftPayload(profile: profile, managedListIds: managedListIds),
+      dnsDraftPayload(profile: profile),
     ),
   );
 
@@ -1679,15 +1673,6 @@ final class NativeTunnelControl
   }
 
   @override
-  Future<Map<String, Object?>> validateRoutingPolicy(
-    String id,
-    RoutingPolicy policy,
-  ) => _policyMapResult('validateRoutingPolicy', <String, Object?>{
-    'id': id,
-    'policy': policy.toMap(),
-  });
-
-  @override
   Future<Map<String, Object?>> updateRoutingPolicy(
     String id,
     RoutingPolicy policy, {
@@ -1966,13 +1951,10 @@ final class RecentConnection {
     this.app = '',
     this.via = '',
     this.before = '',
-    this.ruleSet = '',
     this.policyRevision,
     this.policyGroupSlot,
     this.policyMemberSlot,
     this.policyRuleSlot,
-    this.policyGroupGeneration,
-    this.policyRouteGeneration,
     this.policyGroupLabel,
     this.policyMemberLabel,
     this.policyServerLabel,
@@ -2013,13 +1995,10 @@ final class RecentConnection {
       app: text('app'),
       via: text('via'),
       before: text('before'),
-      ruleSet: text('ruleSet'),
       policyRevision: nonNegativeInt('policyRevision'),
       policyGroupSlot: nonNegativeInt('policyGroupSlot'),
       policyMemberSlot: nonNegativeInt('policyMemberSlot'),
       policyRuleSlot: nonNegativeInt('policyRuleSlot'),
-      policyGroupGeneration: nonNegativeInt('policyGroupGeneration'),
-      policyRouteGeneration: nonNegativeInt('policyRouteGeneration'),
       policyGroupLabel:
           optText('policyGroupLabel') ?? optText('policyGroupName'),
       policyMemberLabel: optText('policyMemberLabel'),
@@ -2055,13 +2034,10 @@ final class RecentConnection {
   final String owner;
 
   /// Dispatch-time policy ownership slots and optional immutable revision labels.
-  final String ruleSet;
   final int? policyRevision;
   final int? policyGroupSlot;
   final int? policyMemberSlot;
   final int? policyRuleSlot;
-  final int? policyGroupGeneration;
-  final int? policyRouteGeneration;
   final String? policyGroupLabel;
   final String? policyMemberLabel;
   final String? policyServerLabel;
@@ -2092,7 +2068,6 @@ final class LivePolicyMemberStatus {
     required this.state,
     this.reason,
     this.latencyMs,
-    this.sampleAgeMs,
   });
 
   LivePolicyMemberStatus._read(Map map)
@@ -2102,7 +2077,6 @@ final class LivePolicyMemberStatus {
         state: map['state'] as String,
         reason: map['reason'] as String?,
         latencyMs: map['latencyMs'] as int?,
-        sampleAgeMs: map['sampleAgeMs'] as int?,
       );
 
   final String? id;
@@ -2110,7 +2084,6 @@ final class LivePolicyMemberStatus {
   final String state; // available | active | unavailable
   final String? reason;
   final int? latencyMs;
-  final int? sampleAgeMs;
 }
 
 final class LivePolicyGroupStatus {
@@ -3215,17 +3188,6 @@ const subscriptionFailures = <String, (String, String)>{
     'Encrypted for another app',
     'The provider encrypted this subscription for another app, such as Happ, and Elarni cannot read it. Ask the provider for a link without encryption.',
   ),
-};
-
-/// Canonical desktop wire statuses emitted by both macOS and Windows/Linux.
-const canonicalDesktopSubscriptionStatuses = <String>{
-  'ready',
-  'refreshing',
-  'pending',
-  'approval_required',
-  'refresh_failed',
-  'device_required',
-  'device_limit',
 };
 
 /// Normalizes a desktop subscription status to the canonical wire vocabulary.

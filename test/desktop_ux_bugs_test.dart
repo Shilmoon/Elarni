@@ -7,7 +7,6 @@ import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/routing_editor.dart';
 import 'package:elarni/routing_explain.dart';
 import 'package:elarni/routing_overview.dart';
-import 'package:elarni/routing_rules_editor.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -388,58 +387,6 @@ void main() {
       },
     );
 
-    test(
-      'routingDraft handles ManagedSources reorder and undo without phantom dirty state',
-      () async {
-        final client = RoutingExplainClient(
-          StandaloneFakeRoutingExplain(),
-        );
-        final before = _managedProfileJson();
-        final reordered = _managedProfileJson();
-        final list = (reordered['ManagedSources'] as List).cast<Map>();
-        reordered['ManagedSources'] = [list[1], list[0]];
-
-        final changes = formatRoutingDraftChanges(
-          (await client.routingDraftDescribe(before: (profile: before, policy: null), after: (profile: reordered, policy: null)))
-              .changes,
-        );
-        expect(changes, hasLength(1));
-        expect(changes.single.toString(), '~ Downloaded lists order changed');
-        final reverted = (await client.routingDraftUndo(
-          before: (profile: before, policy: null),
-          after: (profile: reordered, policy: null),
-          changeId: changes.single.id,
-        )).profile;
-        expect(reverted, equals(before));
-
-        // Adding a source when before had no ManagedSources key: undo removes key.
-        final withoutKey = Map<String, Object?>.from(before)
-          ..remove('ManagedSources');
-        final withOne = Map<String, Object?>.from(withoutKey)
-          ..['ManagedSources'] = [
-            {
-              'id': 'added-1',
-              'url': 'https://lists.example/new.txt',
-              'destination': 'block',
-              'matchMode': 'exact',
-            },
-          ];
-        final addChanges = formatRoutingDraftChanges(
-          (await client.routingDraftDescribe(
-            before: (profile: withoutKey, policy: null),
-            after: (profile: withOne, policy: null),
-          )).changes,
-        );
-        expect(addChanges, hasLength(1));
-        final afterUndo = (await client.routingDraftUndo(
-          before: (profile: withoutKey, policy: null),
-          after: (profile: withOne, policy: null),
-          changeId: addChanges.single.id,
-        )).profile;
-        expect(afterUndo.containsKey('ManagedSources'), isFalse);
-        expect(afterUndo, equals(withoutKey));
-      },
-    );
   });
 
   group('3. Inline errors in 5 modal dialogs', () {

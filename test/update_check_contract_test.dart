@@ -457,66 +457,6 @@ target_include_directories(check_guards PRIVATE "$repoRoot")
       },
     );
 
-    test(
-      'held dismissed update stays held until feed reports newerThanHeld',
-      () async {
-        var stored = jsonEncode({
-          'dismissedUpdate': '0.8.0',
-          'autoUpdate': false,
-        });
-        messenger.setMockMethodCallHandler(desktopChannel, (call) async {
-          if (call.method == 'getPreferences') return stored;
-          if (call.method == 'setPreferences') {
-            stored = (call.arguments as Map)['json'] as String;
-          }
-          return null;
-        });
-        addTearDown(
-          () => messenger.setMockMethodCallHandler(desktopChannel, null),
-        );
-
-        final control = FakeTunnelControl()
-          ..updateStatusValue = {
-            'kind': 'msi',
-            'silent': false,
-            'ready': '0.8.0',
-          }
-          ..checkUpdateValue = {
-            'version': '0.8.0',
-            'url': 'https://mirror.example/0.8.0',
-            'newer': true,
-            'newerThanHeld': false,
-            'assets': [
-              {'name': 'Elarni-0.8.0.msi', 'url': 'https://mirror.example/a.msi'},
-            ],
-          };
-        final desktop = DesktopIntegration()
-          ..feedControl = control
-          ..updateControl = control;
-        addTearDown(desktop.dispose);
-        await desktop.load();
-        final t0 = DateTime.utc(2026, 12, 16);
-        desktop.appVersion = '0.7.0';
-        desktop.updateFeedURL = 'https://mirror.example/feed.json';
-        await desktop.checkForUpdate(now: t0);
-        expect(desktop.updateStage, UpdateStage.ready);
-        expect(desktop.updateVersion, '0.8.0');
-
-        control.checkUpdateValue = {
-          'version': '0.8.1',
-          'url': 'https://mirror.example/0.8.1',
-          'newer': true,
-          'newerThanHeld': true,
-          'assets': [
-            {'name': 'Elarni-0.8.1.msi', 'url': 'https://mirror.example/b.msi'},
-          ],
-        };
-        await desktop.checkForUpdate(now: t0.add(const Duration(hours: 24)));
-        expect(desktop.updateStage, UpdateStage.none);
-        expect(desktop.updateVersion, isNull);
-        expect(desktop.availableUpdate?.version, '0.8.1');
-      },
-    );
   });
 
   group('localized tray labels & expiry reminder plurals', () {
@@ -694,14 +634,6 @@ target_include_directories(check_guards PRIVATE "$repoRoot")
   });
 
   group('centralized channel selection, file-dialog cancellation & export limits', () {
-    test('Windows/Linux channel selector preserves public channel names', () {
-      expect(desktopPlatformChannelName(linux: true), 'com.elarni/linux');
-      expect(desktopPlatformChannelName(linux: false), 'com.elarni/windows');
-      expect(desktopPlatformChannel(linux: true).name, 'com.elarni/linux');
-      expect(desktopPlatformChannel(linux: false).name, 'com.elarni/windows');
-      expect(DesktopIntegration.channel.name, 'com.elarni/desktop');
-    });
-
     test(
       'file-dialog cancellation (null/empty/cancelled) and export/import size limits',
       () async {

@@ -123,9 +123,8 @@ mixin FakeRoutingExplain implements RoutingExplain {
   @override
   Future<DnsDraftData> dnsDraft({
     required Map<String, Object?> profile,
-    List<String>? managedListIds,
   }) async => DnsDraftData.fromMap(
-    await _explain('dnsDraft', dnsDraftPayload(profile: profile, managedListIds: managedListIds)),
+    await _explain('dnsDraft', dnsDraftPayload(profile: profile)),
   );
 
   @override

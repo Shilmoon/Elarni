@@ -7,7 +7,6 @@ import 'desktop_catalog.dart';
 import 'platform_services.dart';
 
 const int routingPolicyVersion = 1;
-const int routeModelV2Version = 2;
 const int catalogVersionV1 = 1;
 const int catalogVersionV2 = 2;
 const int catalogBackupVersionV2 = 2;
@@ -1093,17 +1092,11 @@ abstract final class RoutingPolicyBridge {
     bool hideUrl = false,
     List<String> restrictedUrls = const [],
   }) {
-    final sanitizedManaged = <String, CatalogMap>{
-      for (final MapEntry(:key, :value) in managedLists.entries)
-        key: value['state'] == 'ready' && value['domains'] is List
-            ? {'state': 'ready', 'domains': value['domains']}
-            : const {'state': 'missing'},
-    };
     final reply = domain('exportRoutingProfile', {
       'policyVersion': routingPolicyVersion,
       'profile': sanitizeHappProfileMap(profile),
       if (policy != null) 'policy': policy,
-      if (sanitizedManaged.isNotEmpty) 'managedLists': sanitizedManaged,
+      if (managedLists.isNotEmpty) 'managedLists': managedLists,
       'mode': mode,
       'format': format,
       'acceptLoss': acceptLoss,

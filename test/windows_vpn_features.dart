@@ -887,7 +887,6 @@ Future<Process> _tunnelBroker(List<Process> started) async {
   throw StateError('No process the app started holds a tunnel');
 }
 
-// The elevated processes that run a tunnel's core, by their IDs.
 // The elevated owners of the tunnels that broker started: its PID ends their
 // command line. Another Elarni on the test host keeps an owner of its own.
 Future<String> _tunnelOwners(int broker) async =>

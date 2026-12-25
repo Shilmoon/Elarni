@@ -56,7 +56,6 @@ abstract interface class RoutingExplain {
   });
   Future<DnsDraftData> dnsDraft({
     required Map<String, Object?> profile,
-    List<String>? managedListIds,
   });
   Future<DnsComposeData> dnsCompose(DnsComposeInput input);
   Future<RoutingPresetsData> routingPresets();
@@ -135,10 +134,8 @@ Map<String, Object?> routePlanPayload({
 
 Map<String, Object?> dnsDraftPayload({
   required Map<String, Object?> profile,
-  List<String>? managedListIds,
 }) => {
   'profile': profile,
-  if (managedListIds != null) 'managedListIds': managedListIds,
 };
 
 Map<String, Object?> routingDraftNormalizePayload(Map<String, Object?> profile) =>
@@ -234,7 +231,7 @@ abstract class _Value {
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other.runtimeType == runtimeType && _eq(_props, (other as _Value)._props);
+      other.runtimeType == runtimeType && jsonEquals(_props, (other as _Value)._props);
   @override
   int get hashCode => Object.hash(runtimeType, _hash(_props));
 }
@@ -972,8 +969,8 @@ void applyDnsPatch(
     profile.remove(key);
   }
   for (final MapEntry(:key, :value) in set.entries) {
-    if (profile.containsKey(key) && _eq(profile[key], value)) continue;
-    profile[key] = _cloneJson(value);
+    if (profile.containsKey(key) && jsonEquals(profile[key], value)) continue;
+    profile[key] = deepJson(value, key);
   }
 }
 
@@ -1061,12 +1058,6 @@ final class RoutingDraftNormalizeData extends _Value {
   final bool? proxyFallback;
 
   Map<String, dynamic> cloneProfile() => _deepMap(profile, 'profile');
-
-  RoutingDraftNormalizeData _clone() => RoutingDraftNormalizeData(
-    profile: _deepMap(profile, 'profile'),
-    routeOrder: List<RuleAction>.unmodifiable(routeOrder),
-    proxyFallback: proxyFallback,
-  );
 
   @override
   List<Object?> get _props => [profile, routeOrder, proxyFallback];
@@ -1292,11 +1283,6 @@ final class RoutingDraftUndoData extends _Value {
 
   Map<String, dynamic> cloneProfile() => _deepMap(profile, 'profile');
 
-  RoutingDraftUndoData _clone() => RoutingDraftUndoData(
-    profile: _deepMap(profile, 'profile'),
-    policy: policy,
-  );
-
   @override
   List<Object?> get _props => [profile, policy?.toMap()];
 }
@@ -1457,10 +1443,9 @@ final class RoutingExplainClient implements RoutingExplain {
 
   DnsDraftData? peekDnsDraft({
     required Map<String, Object?> profile,
-    List<String>? managedListIds,
   }) => _peek<DnsDraftData>(
     'dnsDraft',
-    dnsDraftPayload(profile: profile, managedListIds: managedListIds),
+    dnsDraftPayload(profile: profile),
   );
 
   DnsComposeData? peekDnsCompose(DnsComposeInput input) =>
@@ -1468,7 +1453,7 @@ final class RoutingExplainClient implements RoutingExplain {
   RoutingPresetsData? peekPresets() =>
       _peek<RoutingPresetsData>('routingPresets', const {});
   RoutingDraftNormalizeData? peekDraftNormalize(Map<String, Object?> profile) =>
-      _peek<RoutingDraftNormalizeData>('routingDraft', routingDraftNormalizePayload(profile))?._clone();
+      _peek<RoutingDraftNormalizeData>('routingDraft', routingDraftNormalizePayload(profile));
 
   RoutingDraftDescribeData? peekDraftDescribe({
     required RoutingDraftState before,
@@ -1478,15 +1463,6 @@ final class RoutingExplainClient implements RoutingExplain {
     routingDraftDescribePayload(before: before, after: after),
   );
 
-  RoutingDraftUndoData? peekDraftUndo({
-    required RoutingDraftState before,
-    required RoutingDraftState after,
-    required String changeId,
-  }) => _peek<RoutingDraftUndoData>(
-    'routingDraft',
-    routingDraftUndoPayload(before: before, after: after, changeId: changeId),
-  )?._clone();
-
   RoutingDraftMatchPendingData? peekDraftMatchPending({
     required List<PendingResolverRow> previous,
     required List<PendingResolverRow> next,
@@ -1494,9 +1470,6 @@ final class RoutingExplainClient implements RoutingExplain {
     'routingDraft',
     routingDraftMatchPendingPayload(previous: previous, next: next),
   );
-
-  /// Whether the underlying explain backend supports `policyVersion: 1` requests.
-  bool get supportsPolicy => _backend is PolicyRoutingExplain;
 
   PolicyOverviewData? peekPolicyOverview(Map<String, Object?> payload) =>
       _peek<PolicyOverviewData>('policyRoutingOverview', payload);
@@ -1608,11 +1581,10 @@ final class RoutingExplainClient implements RoutingExplain {
   @override
   Future<DnsDraftData> dnsDraft({
     required Map<String, Object?> profile,
-    List<String>? managedListIds,
   }) => _request(
     'dnsDraft',
-    dnsDraftPayload(profile: profile, managedListIds: managedListIds),
-    () => _backend.dnsDraft(profile: profile, managedListIds: managedListIds),
+    dnsDraftPayload(profile: profile),
+    () => _backend.dnsDraft(profile: profile),
   );
 
   @override
@@ -1631,7 +1603,7 @@ final class RoutingExplainClient implements RoutingExplain {
     'routingDraft',
     routingDraftNormalizePayload(profile),
     () => _backend.routingDraftNormalize(profile),
-  ).then((value) => value._clone());
+  );
 
   @override
   Future<RoutingDraftDescribeData> routingDraftDescribe({
@@ -1652,7 +1624,7 @@ final class RoutingExplainClient implements RoutingExplain {
     'routingDraft',
     routingDraftUndoPayload(before: before, after: after, changeId: changeId),
     () => _backend.routingDraftUndo(before: before, after: after, changeId: changeId),
-  ).then((value) => value._clone());
+  );
 
   @override
   Future<RoutingDraftMatchPendingData> routingDraftMatchPending({
@@ -1832,44 +1804,36 @@ DnsType _dnsType(Object? value) => switch (value) {
 };
 
 Map<String, Object?> _deepMap(Map<String, Object?> map, String label) => {
-  for (final MapEntry(:key, :value) in map.entries) key: _deepJson(value, '$label.$key'),
+  for (final MapEntry(:key, :value) in map.entries) key: deepJson(value, '$label.$key'),
 };
 
-Object? _deepJson(Object? value, String label) => switch (value) {
+Object? deepJson(Object? value, String label) => switch (value) {
   final Map map => <String, Object?>{
     for (final MapEntry(:key, :value) in map.entries)
       key is String
           ? key
-          : throw FormatException('Expected string key in $label.'): _deepJson(
+          : throw FormatException('Expected string key in $label.'): deepJson(
         value,
         '$label.$key',
       ),
   },
-  final List list => [for (final item in list) _deepJson(item, '$label[]')],
+  final List list => [for (final item in list) deepJson(item, '$label[]')],
   _ => value,
 };
 
-Object? _cloneJson(Object? value) => switch (value) {
-  final Map map => <String, dynamic>{
-    for (final MapEntry(:key, :value) in map.entries) '$key': _cloneJson(value),
-  },
-  final List list => [for (final item in list) _cloneJson(item)],
-  _ => value,
-};
-
-bool _eq(Object? a, Object? b) {
+bool jsonEquals(Object? a, Object? b) {
   if (identical(a, b)) return true;
   if (a is List && b is List) {
     if (a.length != b.length) return false;
     for (var i = 0; i < a.length; i++) {
-      if (!_eq(a[i], b[i])) return false;
+      if (!jsonEquals(a[i], b[i])) return false;
     }
     return true;
   }
   if (a is Map && b is Map) {
     if (a.length != b.length) return false;
     for (final MapEntry(:key, :value) in a.entries) {
-      if (!b.containsKey(key) || !_eq(value, b[key])) return false;
+      if (!b.containsKey(key) || !jsonEquals(value, b[key])) return false;
     }
     return true;
   }

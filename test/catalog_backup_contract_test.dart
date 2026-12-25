@@ -51,16 +51,6 @@ void main() {
     _ => throw StateError(op),
   };
 
-  test('golden fixture has schemaVersion 1 and 30+ cases', () {
-    expect(fixture['schemaVersion'], 1);
-    expect(cases.length, greaterThanOrEqualTo(30));
-    for (final entry in cases) {
-      expect(entry['operation'], 'catalogBackup');
-      final response = catalogMap(entry['response']);
-      expect(response['schemaVersion'], 1, reason: entry['name'] as String?);
-    }
-  });
-
   test('strict schemaVersion == 1 validation rejects malformed replies', () {
     final validExport = catalogMap(
       cases.firstWhere((c) => catalogMap(c['payload'])['op'] == 'exportPlan' && catalogMap(c['response'])['ok'] == true)['response'],

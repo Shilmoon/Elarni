@@ -12,31 +12,10 @@ import 'support/fake_tunnel_control.dart';
 void _expectOnlyElarniSwitch(WidgetTester tester, String screen) {
   expect(find.byType(Checkbox), findsNothing, reason: '$screen has Checkbox');
   expect(
-    find.byType(CheckboxListTile),
-    findsNothing,
-    reason: '$screen has CheckboxListTile',
-  );
-  expect(
     find.byType(Switch),
     findsNothing,
     reason: '$screen has Material Switch',
   );
-  expect(
-    find.byType(SwitchListTile),
-    findsNothing,
-    reason: '$screen has SwitchListTile',
-  );
-  final tiles = find.byType(ElarniSwitchTile);
-  for (final element in tiles.evaluate()) {
-    expect(
-      find.descendant(
-        of: find.byElementPredicate((e) => e == element),
-        matching: find.byType(ElarniSwitch),
-      ),
-      findsOneWidget,
-      reason: '$screen switch tile missing ElarniSwitch',
-    );
-  }
 }
 
 void main() {

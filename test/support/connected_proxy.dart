@@ -36,7 +36,6 @@ connectedProxy({
   List<Map<String, Object?>> Function(String? nodeId)? endpointsFor,
   bool xrayTunEnabled = false,
   Map<String, Object?>? dns,
-  List<String> probeLanes = const [],
   Duration replyTimeout = const Duration(seconds: 2),
   TunnelSettings Function(TunnelSettings)? settings,
   DomainRequest? domainSync,
@@ -87,7 +86,7 @@ connectedProxy({
     coreFailover: coreFailover, livenessTargets: livenessTargets, livenessInterval: livenessInterval,
     transferTargets: transferTargets, transferDelay: transferDelay, transferRecheck: transferRecheck,
     automationProbeSeconds: automationProbeSeconds, automationRetrySeconds: automationRetrySeconds,
-    systemProxy: systemProxy, tcpDial: tcpDial, confirmImport: confirmImport, domainSync: domainSync ?? (probeLanes.isEmpty ? liveDomain : (op, payload) => op == 'profileEndpoints' ? {'probeLanes': probeLanes} : liveDomain(op, payload)), refreshInterval: refreshInterval,
+    systemProxy: systemProxy, tcpDial: tcpDial, confirmImport: confirmImport, domainSync: domainSync ?? liveDomain, refreshInterval: refreshInterval,
     catalogIO: (method, payload) async {
       if (method == 'loadCatalog') return {'revision': '$revision', 'catalog': {'version': 1, 'committed': copyCatalog(committed)}};
       if (method == 'saveCatalog') {

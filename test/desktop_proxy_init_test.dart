@@ -716,7 +716,6 @@ final class _Failover {
             (payload['catalog'] as Map)['committed'] as Map,
           );
           revision++;
-          return {'revision': '$revision'};
         }
         return {'revision': '$revision'};
       },
@@ -781,15 +780,10 @@ final class _Failover {
                 InternetAddress.loopbackIPv4,
                 socksPort,
               );
-              return jsonEncode({'success': true, 'data': {}});
-            }
-            if (method == 'reloadVPN') {
-              return jsonEncode({'success': true, 'data': {}});
             }
             if (method == 'stopVPN') {
               await socksServer?.close();
               socksServer = null;
-              return jsonEncode({'success': true, 'data': {}});
             }
             return jsonEncode({'success': true, 'data': {}});
           },
@@ -896,30 +890,6 @@ void main() {
     ]);
     expect(notices, ['links_failed']);
     expect(asked, ['classifyLinkAction', 'importQuestion']);
-  });
-
-  // Both ShadowQUIC schemes the system hands over are offered for import, as
-  // the other client links are; a scheme Elarni does not take is not.
-  test('ShadowQUIC links from the system are offered for import', () async {
-    var asked = 0;
-    final proxy = DesktopProxy(
-      corePath: 'unused-core',
-      domainPath: 'unused-domain',
-      domainSync: importDomain,
-      catalogIO: (_, _) async => throw PlatformException(code: 'storage_busy'),
-      platformIO: (_, _) async => {},
-      confirmImport: (_) async {
-        asked++;
-        return false;
-      },
-    );
-    addTearDown(proxy.dispose);
-    await proxy.handleLinks([
-      'sq://user:secret@127.0.0.1:443?sni=fixture.example#One',
-      'SHADOWQUIC://user:secret@127.0.0.1:443?sni=fixture.example#Two',
-      'unknown://user:secret@127.0.0.1:443#Three',
-    ]);
-    expect(asked, 2);
   });
 
   test(
@@ -3622,23 +3592,21 @@ void main() {
 
     test('asks the tunnel for the names, and takes a recent answer for a late or useless one', () async {
       final group = await connected();
-      String? resolved() =>
-          (group.prepared.last['resolved'] as Map)[_ReserveGroup.entryPath] as String?;
       // A Fake DNS placeholder: the answer of the connect.
       group.lookup = () async => ['198.18.0.9'];
       await pick(group, 'node-b');
-      expect((group.switches.length, resolved()), (1, '192.0.2.10'));
+      expect((group.switches.length, resolved(group)), (1, '192.0.2.10'));
       // A fresh answer.
       group.lookup = () async => ['192.0.2.20'];
       await pick(group, 'node-a');
-      expect((group.switches.length, resolved()), (2, '192.0.2.20'));
+      expect((group.switches.length, resolved(group)), (2, '192.0.2.20'));
       // Later than the 1 s a recent answer leaves it.
       group.lookup = () async {
         await Future<void>.delayed(const Duration(milliseconds: 1500));
         return ['192.0.2.30'];
       };
       await pick(group, 'node-b');
-      expect((group.switches.length, resolved()), (3, '192.0.2.20'));
+      expect((group.switches.length, resolved(group)), (3, '192.0.2.20'));
       // No answer, and none from the last 10 minutes: no switch.
       group.now = group.now.add(const Duration(minutes: 11));
       group.lookup = () async => throw const SocketException('no answer');

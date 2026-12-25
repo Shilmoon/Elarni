@@ -414,7 +414,6 @@ void main() {
             final method = request['method'] as String;
             if (method == 'runVPN') {
               socksServer ??= await ServerSocket.bind(InternetAddress.loopbackIPv4, socksPort);
-              return {'success': true, 'data': {}};
             }
             if (method == 'stopVPN') {
               await socksServer?.close();
@@ -483,14 +482,12 @@ void main() {
                 InternetAddress.loopbackIPv4,
                 socksPort,
               );
-              return {'success': true, 'data': {}};
             }
             if (method == 'stopVPN') {
               if (!stopEntered.isCompleted) stopEntered.complete();
               await releaseStop.future;
               await socksServer?.close();
               socksServer = null;
-              return {'success': true, 'data': {}};
             }
             return {'success': true, 'data': {}};
           },

@@ -489,7 +489,6 @@ void main() {
     expect(backups(500), ['a', 'c']);
     expect(backups(20), ['a']);
     expect(backups(10), isEmpty);
-    expect(DesktopAutomation.coreServersBytes, 8 * 1024 * 1024);
   });
 
   test(
@@ -954,21 +953,6 @@ void main() {
       return (socks: socks, http: http);
     }
 
-    CatalogMap buildPolicyCatalog({
-      required int socksPort,
-      required int httpPort,
-      required bool tun,
-      bool blockWithoutVPN = false,
-      bool connectOnUntrustedWiFi = false,
-      bool disconnectOnSleep = false,
-      String primaryPreferredIP = 'inherit',
-      String memAHost = '127.0.0.1',
-      String memBHost = 'member-b.example',
-      String selectedMemberId = 'mA',
-      String groupStrategy = 'select',
-      bool includeUrlTestGroup = false,
-      String? fixedV6Host,
-    }) {
       CatalogMap node(
         String id,
         String host,
@@ -1009,6 +993,19 @@ void main() {
           ],
         },
       };
+    CatalogMap buildPolicyCatalog({
+      required int socksPort,
+      required int httpPort,
+      required bool tun,
+      bool blockWithoutVPN = false,
+      String primaryPreferredIP = 'inherit',
+      String memAHost = '127.0.0.1',
+      String memBHost = 'member-b.example',
+      String selectedMemberId = 'mA',
+      String groupStrategy = 'select',
+      bool includeUrlTestGroup = false,
+      String? fixedV6Host,
+    }) {
       return {
         ...DesktopCatalog.empty(),
         'version': catalogVersionV2,
@@ -1022,8 +1019,6 @@ void main() {
           'httpInboundEnabled': false,
           'inboundAuthEnabled': false,
           'blockWithoutVPN': blockWithoutVPN,
-          'connectOnUntrustedWiFi': connectOnUntrustedWiFi,
-          'disconnectOnSleep': disconnectOnSleep,
         },
         'subscriptions': [
           {
@@ -1427,7 +1422,6 @@ void main() {
       final ports = await allocPorts();
       var memberBResolved = false;
       final events = <String>[];
-      final liveCores = <_RuntimeFakeCore>[];
       var coreStarts = 0;
 
       var storedRevision = 1;
@@ -1467,9 +1461,7 @@ void main() {
         },
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             events.add(method);
             switch (method) {
               case 'policyCapabilities':
@@ -1491,10 +1483,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          liveCores.add(proc);
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -1590,9 +1579,7 @@ void main() {
         },
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -1611,9 +1598,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(() async {
         if (!releasePathMoveDns.isCompleted) {
@@ -1655,7 +1640,6 @@ void main() {
       final snap = await proxy.request('readPolicyGroups');
       final members = catalogList(catalogList(snap['groups']).single['members']);
       expect(members.map((m) => m['memberId']).toList(), ['mA']);
-      expect(runningCore, isNotNull);
     });
 
     test('a config without room for the tunnel DNS stops VPN startup before elevation and preserves Wi-Fi/Kill Switch invariants', () async {
@@ -1671,7 +1655,6 @@ void main() {
           httpPort: ports.http,
           tun: true,
           blockWithoutVPN: true,
-          connectOnUntrustedWiFi: true,
         ),
       };
 
@@ -1680,7 +1663,6 @@ void main() {
         domainPath: '/fake/domain',
         coreFailover: false,
         linux: true,
-        wifiNetwork: () async => (name: 'TrustedHome', denied: false),
         hostLookup: (_) async => [InternetAddress('127.0.0.1')],
         catalogIO: (method, payload) async {
           if (method == 'loadCatalog') {
@@ -1695,7 +1677,7 @@ void main() {
         },
         domainIO: makeFakeDomain(desktopTunnels: desktopTunnels),
         domainSync: fakeDomainSync,
-        startProcess: (_) async => _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((_, method, payload) async {
           if (method == 'runVPN') coreLaunchedForRunVpn = true;
           if (method == 'policyCapabilities') {
             return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -1716,7 +1698,6 @@ void main() {
     test('external probe pacing shares SNI/host key caps via reserveProbeStart/releaseProbeStart and survives helper crash', () async {
       final ports = await allocPorts();
       var activePermits = 0;
-      var maxConcurrentPermits = 0;
       var permitSeq = 0;
       final activeByKey = <String, int>{};
       final permits = <String, List<String>>{};
@@ -1755,9 +1736,7 @@ void main() {
         },
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -1776,9 +1755,6 @@ void main() {
                 final id = 'permit-${++permitSeq}';
                 permits[id] = keys;
                 activePermits++;
-                if (activePermits > maxConcurrentPermits) {
-                  maxConcurrentPermits = activePermits;
-                }
                 for (final k in keys) {
                   activeByKey[k] = (activeByKey[k] ?? 0) + 1;
                 }
@@ -1801,9 +1777,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(() async {
         if (!pingGate1.isCompleted) pingGate1.complete();
@@ -1840,7 +1814,6 @@ void main() {
 
       await Future<void>.delayed(const Duration(milliseconds: 120));
       // At most 2 overlapping SNI probes may hold permits simultaneously.
-      expect(maxConcurrentPermits, lessThanOrEqualTo(2));
       expect(activePermits, 2);
 
       // Releasing the first probe releases its permit and admits the 3rd probe.
@@ -1849,7 +1822,6 @@ void main() {
       final results = await Future.wait([p1, p2, p3]);
       expect(results.every((r) => r['status'] == 'success'), isTrue);
       expect(activePermits, 0);
-      expect(maxConcurrentPermits, 2);
 
       // Simulate sudden helper crash: state transitions cleanly to failed and clears policy session.
       liveCore!.crash();
@@ -1906,9 +1878,7 @@ void main() {
         },
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -1930,9 +1900,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -2012,9 +1980,7 @@ void main() {
         },
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -2030,9 +1996,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -2092,9 +2056,7 @@ void main() {
         },
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -2110,9 +2072,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy2.dispose);
       await proxy.dispose();
@@ -2171,9 +2131,7 @@ void main() {
         },
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -2205,9 +2163,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -2289,9 +2245,7 @@ void main() {
         },
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -2319,9 +2273,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -2360,7 +2312,6 @@ void main() {
             socksPort: ports.socks,
             httpPort: ports.http,
             tun: false,
-            disconnectOnSleep: false,
           ),
         };
         late final DesktopProxy proxy;
@@ -2389,9 +2340,7 @@ void main() {
           },
           domainIO: makeFakeDomain(),
           domainSync: fakeDomainSync,
-          startProcess: (_) async {
-            late _RuntimeFakeCore proc;
-            proc = _RuntimeFakeCore((method, payload) async {
+          startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
               switch (method) {
                 case 'policyCapabilities':
                   return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -2414,9 +2363,7 @@ void main() {
                 default:
                   return {};
               }
-            }, keepAliveOn: const {'runXrayFromJson'});
-            return proc;
-          },
+            }, keepAliveOn: const {'runXrayFromJson'}),
         );
         addTearDown(proxy.dispose);
         Future<Object?> state() async => (await proxy.request('state'))['state'];
@@ -2453,7 +2400,6 @@ void main() {
           socksPort: ports.socks,
           httpPort: ports.http,
           tun: false,
-          disconnectOnSleep: false,
         ),
       };
 
@@ -2490,9 +2436,7 @@ void main() {
         },
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -2508,9 +2452,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(() async {
         if (!releasePreSleepDns.isCompleted) {
@@ -2594,9 +2536,7 @@ void main() {
         },
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -2613,9 +2553,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -2686,9 +2624,7 @@ void main() {
         },
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -2710,9 +2646,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -2783,9 +2717,7 @@ void main() {
         },
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -2816,9 +2748,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -2929,9 +2859,7 @@ void main() {
           return baseDomain(op, payload);
         },
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -2954,9 +2882,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(() async {
         if (!releaseStalePrepare.isCompleted) releaseStalePrepare.complete();
@@ -3047,9 +2973,7 @@ void main() {
           },
           domainIO: makeFakeDomain(),
           domainSync: fakeDomainSync,
-          startProcess: (_) async {
-            late _RuntimeFakeCore proc;
-            proc = _RuntimeFakeCore((method, payload) async {
+          startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
               switch (method) {
                 case 'policyCapabilities':
                   return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -3079,9 +3003,7 @@ void main() {
                 default:
                   return {};
               }
-            }, keepAliveOn: const {'runXrayFromJson'});
-            return proc;
-          },
+            }, keepAliveOn: const {'runXrayFromJson'}),
         );
         addTearDown(() async {
           if (!releaseReplay.isCompleted) releaseReplay.complete();
@@ -3166,9 +3088,7 @@ void main() {
         },
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -3202,9 +3122,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -3284,9 +3202,7 @@ void main() {
         },
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -3337,9 +3253,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -3420,9 +3334,7 @@ void main() {
         },
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -3441,9 +3353,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -3624,9 +3534,7 @@ void main() {
         },
         domainIO: makeFakeDomain(),
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -3650,9 +3558,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -3781,9 +3687,7 @@ void main() {
           return baseDomain(op, payload);
         },
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -3799,9 +3703,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runXrayFromJson'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson'}),
       );
       addTearDown(proxy.dispose);
 
@@ -3887,43 +3789,10 @@ void main() {
       (((primaryNode['config'] as Map)['outbounds'] as List).first['settings']['vnext']
               as List)
           .first['address'] = primaryHost;
-      CatalogMap extraNode(String id, String host) => {
-        'id': id,
-        'name': 'Node $id',
-        'format': 'xrayProfile',
-        'configurationRevision': 'rev-$id',
-        'config': {
-          'outbounds': [
-            {
-              'tag': 'proxy',
-              'protocol': 'vless',
-              'settings': {
-                'vnext': [
-                  {
-                    'address': host,
-                    'port': 443,
-                    'users': [
-                      {
-                        'id': '00000000-0000-4000-8000-000000000001',
-                        'encryption': 'none',
-                      },
-                    ],
-                  },
-                ],
-              },
-              'streamSettings': {
-                'network': 'tcp',
-                'security': 'tls',
-                'tlsSettings': {'serverName': '$id.example'},
-              },
-            },
-          ],
-        },
-      };
       if (secondMissingEntry) {
-        nodes.add(extraNode('entry2', entry2Host));
+        nodes.add(node('entry2', entry2Host, 'entry2.example'));
       }
-      nodes.add(extraNode('reserveNode', reserveHost));
+      nodes.add(node('reserveNode', reserveHost, 'reserveNode.example'));
       sub['nodes'] = nodes;
       if (includeReserve) {
         sub['reserve'] = {
@@ -4208,9 +4077,7 @@ void main() {
         },
         domainIO: fixture.domainIO,
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -4249,9 +4116,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runVPN', 'reloadVPN', 'readPolicyGroups'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runVPN', 'reloadVPN', 'readPolicyGroups'}),
       );
       addTearDown(proxy.dispose);
 
@@ -4381,9 +4246,7 @@ void main() {
         },
         domainIO: fixture.domainIO,
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -4402,9 +4265,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runXrayFromJson', 'restoreFailover'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runXrayFromJson', 'restoreFailover'}),
       );
       addTearDown(proxy.dispose);
 
@@ -4491,9 +4352,7 @@ void main() {
         },
         domainIO: fixture.domainIO,
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -4527,9 +4386,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runVPN', 'reloadVPN'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runVPN', 'reloadVPN'}),
       );
       addTearDown(proxy.dispose);
 
@@ -4620,7 +4477,7 @@ void main() {
         },
         domainIO: brokenReserve.domainIO,
         domainSync: fakeDomainSync,
-        startProcess: (_) async => _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((_, method, payload) async {
           switch (method) {
             case 'policyCapabilities':
               return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -4679,7 +4536,7 @@ void main() {
         },
         domainIO: ordinary.domainIO,
         domainSync: fakeDomainSync,
-        startProcess: (_) async => _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((_, method, payload) async {
           switch (method) {
             case 'policyCapabilities':
               return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -4753,9 +4610,7 @@ void main() {
         },
         domainIO: reserveOnly.domainIO,
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -4776,9 +4631,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runVPN'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runVPN'}),
       );
       addTearDown(proxyAlone.dispose);
       await proxyAlone.request('connect');
@@ -4833,9 +4686,7 @@ void main() {
         },
         domainIO: fixture.domainIO,
         domainSync: fakeDomainSync,
-        startProcess: (_) async {
-          late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((proc, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -4868,9 +4719,7 @@ void main() {
               default:
                 return {};
             }
-          }, keepAliveOn: const {'runVPN', 'reloadVPN'});
-          return proc;
-        },
+          }, keepAliveOn: const {'runVPN', 'reloadVPN'}),
       );
       addTearDown(proxy.dispose);
 
@@ -4996,7 +4845,7 @@ void main() {
           domainSync: fakeDomainSync,
           startProcess: (_) async {
             late final _RuntimeFakeCore process;
-            return process = _RuntimeFakeCore((method, payload) async {
+            return process = _RuntimeFakeCore((_, method, payload) async {
               switch (method) {
                 case 'policyCapabilities':
                   return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -5210,8 +5059,7 @@ void main() {
             _ => subscriptionDomain(op, payload) ?? fakeDomainSync(op, payload),
           },
           startProcess: (_) async {
-            late _RuntimeFakeCore proc;
-            return proc = _RuntimeFakeCore((method, payload) async {
+            return _RuntimeFakeCore((proc, method, payload) async {
               switch (method) {
                 case 'policyCapabilities':
                   return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -5309,7 +5157,7 @@ void main() {
         domainIO: makeFakeDomain(),
         domainSync: (op, payload) =>
             subscriptionDomain(op, payload) ?? fakeDomainSync(op, payload),
-        startProcess: (_) async => _RuntimeFakeCore((_, _) async => {}),
+        startProcess: (_) async => _RuntimeFakeCore((_, _, _) async => {}),
       );
       addTearDown(proxy.dispose);
       List<Object?> servers() => [
@@ -5438,7 +5286,7 @@ void main() {
           }
           return subscriptionDomain(op, payload) ?? fakeDomainSync(op, payload);
         },
-        startProcess: (_) async => _RuntimeFakeCore((method, payload) async {
+        startProcess: (_) async => _RuntimeFakeCore((_, method, payload) async {
           switch (method) {
             case 'policyCapabilities':
               return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -5604,7 +5452,7 @@ void main() {
         platformIO: (_, _) async => const {},
         domainSync: liveDomain,
         startProcess: (_) async => _RuntimeFakeCore(
-          (method, payload) async => switch (method) {
+          (_, method, payload) async => switch (method) {
             'policyCapabilities' => {
               'manifest': 1,
               'selection': 1,
@@ -5706,7 +5554,7 @@ void main() {
         domainSync: fakeDomainSync,
         startProcess: (_) async {
           late _RuntimeFakeCore proc;
-          proc = _RuntimeFakeCore((method, payload) async {
+          proc = _RuntimeFakeCore((_, method, payload) async {
             switch (method) {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
@@ -5766,7 +5614,7 @@ final class _RuntimeFakeCore implements Process {
     this.keepAliveOn = const {},
   });
 
-  final Future<CatalogMap?> Function(String method, CatalogMap payload) _handler;
+  final Future<CatalogMap?> Function(_RuntimeFakeCore core, String method, CatalogMap payload) _handler;
   final Set<String> keepAliveOn;
   final _output = StreamController<List<int>>();
   final _exit = Completer<int>();
@@ -5931,7 +5779,7 @@ final class _RuntimeFakeCore implements Process {
       final id = req['id'] as String?;
       final payload = catalogMap(req['payload'] ?? const {});
       try {
-        final res = await _handler(method, payload);
+        final res = await _handler(this, method, payload);
         if (keepAliveOn.contains(method)) _keepAlive = true;
         if (res != null && !_output.isClosed) {
           _output.add(

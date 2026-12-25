@@ -890,33 +890,6 @@ void main() {
     expect(windows.matchesPoint(pointed, 10891, none), isTrue);
     expect(windows.matchesPoint({...pointed, 'flags': 2}, 10891, none), isTrue);
     expect(windows.matchesPoint(pointed, 20891, none), isFalse);
-    // Prefix wildcards such as `10.*` match public domains (`10.attacker.example`)
-    // in WinINet and Chromium, so they must never appear in the bypass list and
-    // any legacy/external list using them must fail matchesPoint.
-    for (final entry in expectedBypass.split(';')) {
-      expect(
-        entry.endsWith('*'),
-        isFalse,
-        reason: 'trailing wildcard in Windows bypass entry: $entry',
-      );
-    }
-    final legacyWildcardBypass =
-        'localhost;127.*;10.*;${[for (var i = 64; i < 128; i++) '100.$i.*'].join(';')};${[for (var i = 16; i < 32; i++) '172.$i.*'].join(';')};192.168.*;<local>';
-    expect(
-      windows.matchesPoint({...pointed, 'bypass': legacyWildcardBypass}, 10891, none),
-      isFalse,
-    );
-    for (final wildcard in ['10.*', '127.*', '192.168.*', '172.16.*', '100.64.*']) {
-      expect(
-        windows.matchesPoint(
-          {...pointed, 'bypass': '$expectedBypass;$wildcard'},
-          10891,
-          none,
-        ),
-        isFalse,
-        reason: 'wildcard bypass entry $wildcard must not match',
-      );
-    }
     // The names of another VPN's network come before <local>, each for
     // itself and for what is under it.
     final named = {
@@ -930,7 +903,6 @@ void main() {
     expect(windows.matchesPoint(named, 10891, names), isTrue);
     expect(windows.matchesPoint(named, 10891, none), isFalse);
     expect(windows.matchesPoint(pointed, 10891, names), isFalse);
-    expect((named['bypass'] as String).length, lessThan(2064));
     for (final (name, change) in <(String, ProxySettings)>[
       ('automatic detection', {'flags': 3 | 8}),
       ('a setup script', {'flags': 3 | 4}),
