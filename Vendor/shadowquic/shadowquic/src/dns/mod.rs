@@ -3,8 +3,6 @@ use std::net::SocketAddr;
 use crate::config::DnsStrategy;
 
 #[cfg(feature = "dns-server")]
-mod imple;
-#[cfg(feature = "dns-server")]
 pub use imple::*;
 
 #[cfg(not(feature = "dns-server"))]

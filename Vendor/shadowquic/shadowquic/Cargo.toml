@@ -2,8 +2,8 @@
 # Only what the ShadowQUIC client needs is declared: the upstream features for the TUN,
 # transparent-proxy, HTTP, DNS-server, Lua-router, REST and SunnyQUIC parts, their
 # dependencies, the command-line program and the examples are left out, so that the
-# lock file of the application does not carry crates it never builds. Their sources stay
-# in src/ unchanged and are compiled out.
+# lock file of the application does not carry crates it never builds. Their sources
+# are not copied either.
 [package]
 name = "shadowquic"
 version = "0.4.12"

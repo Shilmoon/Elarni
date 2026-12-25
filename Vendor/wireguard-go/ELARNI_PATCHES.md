@@ -1,7 +1,9 @@
 # Elarni patches
 
 Upstream: golang.zx2c4.com/wireguard v0.0.0-20250521234502-f333402bd9cb (the
-version Vendor/Xray-core requires), joined to the build by `go.work`.
+version Vendor/Xray-core requires), joined to the build by `go.work`. The
+wireguard-go program, its Makefile and test script, `tun/netstack` and the files
+for systems Elarni does not build for are not copied.
 
 - `device/queueconstants_default.go`, `device/queueconstants_android.go`:
   `MaxSegmentSize` is 2016 bytes as on Windows, not 64 KiB. The large buffers

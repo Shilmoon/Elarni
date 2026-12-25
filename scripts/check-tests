@@ -22,8 +22,6 @@ case "${1:-}" in
     # splithttp measures latency and throughput over an emulated line: it runs after the other packages, alone. Its
     # tests mostly wait, so even they are dealt over processes.
     "$elarni_python" scripts/go-test-retry ./Vendor/Xray-core/transport/internet/splithttp
-    # vet refuses upstream's copy of a protobuf message here. The test is for Windows.
-    "$elarni_python" scripts/go-test-retry ./Vendor/Xray-core/transport/internet/xdrive
     # Builds made with the connection recording option compile the collector.
     set -- ./Vendor/Xray-core/common/flightrecorder ./Vendor/libXray ./Vendor/libXray/cmd/elarni-core
     go vet -tags=elarni_recording "$@"
