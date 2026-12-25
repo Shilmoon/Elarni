@@ -28,7 +28,9 @@ PRIVATE_SUFFIXES = {'.key', '.pem', '.p12', '.pfx', '.jks', '.keystore', '.mobil
 
 
 def root_owned(info):
-    """Normalize tarball entry ownership and permissions so builder UID/GID are never embedded."""
+    """Normalize tarball entry ownership and permissions so builder UID/GID are never embedded.
+
+    Root may extract the archive, so no entry keeps group/other write either."""
     info.uid = info.gid = 0
     info.uname = info.gname = 'root'
     info.mode &= ~0o022

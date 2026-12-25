@@ -1,6 +1,7 @@
 """Process-level checks of candidate packaging and public source selection."""
 import ctypes
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -526,18 +527,9 @@ class PackageReleaseChecks(unittest.TestCase):
         packager = load_script('package-linux')
         with tempfile.TemporaryDirectory() as temporary:
             fake_root = Path(temporary)
-            class _Response:
-                def __init__(self, payload):
-                    self._payload = payload
-                def __enter__(self):
-                    return self
-                def __exit__(self, *_):
-                    return False
-                def read(self):
-                    return self._payload
             with unittest.mock.patch.object(packager, 'ROOT', fake_root), \
                     unittest.mock.patch.object(packager.urllib.request, 'urlopen',
-                                               return_value=_Response(b'corrupt-payload')):
+                                               return_value=io.BytesIO(b'corrupt-payload')):
                 with self.assertRaises(SystemExit) as refused:
                     packager.appimage_tool('runtime')
             self.assertIn('is not the pinned', str(refused.exception))

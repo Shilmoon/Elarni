@@ -1,5 +1,5 @@
 {
-  "about": "Canonical desktop URL schemes and deep-link transport bounds shared across Flutter desktop, Windows, Linux, and macOS. Edit here and update the five desktop registration sites; scripts/url_schemes_test.py fails on drift.",
+  "about": "Canonical desktop URL schemes and deep-link transport bounds shared across Flutter desktop, Windows, Linux, and macOS. Edit here and update the five desktop registration sites; scripts/url_schemes_test.py or test/desktop_link_bounds_test.dart fails on drift.",
   "schemes": [
     "elarni", "happ", "incy", "vless", "vmess", "trojan", "ss", "socks",
     "socks5", "hy2", "hysteria2", "tuic", "sq", "shadowquic", "vpn", "wireguard"

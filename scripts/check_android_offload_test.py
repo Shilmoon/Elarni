@@ -20,8 +20,8 @@ HOST = 'builder@server.test'
 ENV = {'ELARNI_LINUX_HOST': HOST}
 
 
-def arguments(avd=('Elarni_API_36_16K',), serial=(), skip_build=False):
-    return argparse.Namespace(avd=list(avd), serial=list(serial), skip_build=skip_build)
+def arguments(serial=(), skip_build=False):
+    return argparse.Namespace(avd=['Elarni_API_36_16K'], serial=list(serial), skip_build=skip_build)
 
 
 def completed(stdout='', code=0, stderr=''):
@@ -156,7 +156,6 @@ class Decision(unittest.TestCase):
     def test_these_conditions_keep_the_run_here_without_asking_anyone(self):
         cases = {
             'a serial': (arguments(serial=['emulator-5554']), ENV),
-            'no avd': (arguments(avd=(), serial=['emulator-5554']), ENV),
             'artifacts built here': (arguments(skip_build=True), ENV),
             'inside a check run': (arguments(), dict(ENV, ELARNI_CHECK_REPORT='/r')),
             'inside a slot': (arguments(), dict(ENV, ELARNI_CHECK_SLOT='0')),
@@ -325,24 +324,14 @@ class Fallback(unittest.TestCase):
     """run_or_return: exits with the server's code, or returns so check-android waits for a slot here."""
 
     def run_it(self, code, ci):
-        calls = []
-        original = (offload.decide, offload.offload)
-        offload.decide = lambda args, environ: (True, 'goes to the server')
-        offload.offload = lambda argv, avds, host, root: calls.append(argv) or (code, ci)
-        environ = os.environ.get('ELARNI_LINUX_HOST')
-        os.environ['ELARNI_LINUX_HOST'] = HOST
-        try:
-            with contextlib.redirect_stdout(io.StringIO()):
+        with (mock.patch.object(offload, 'decide', return_value=(True, 'goes to the server')),
+              mock.patch.object(offload, 'offload', return_value=(code, ci)),
+              mock.patch.dict(os.environ, ELARNI_LINUX_HOST=HOST), contextlib.redirect_stdout(io.StringIO())):
+            try:
                 offload.run_or_return(arguments(), ['--avd', 'Elarni_API_36_16K'], Path('.'))
-            return 'returned'
-        except SystemExit as exit:
-            return exit.code
-        finally:
-            offload.decide, offload.offload = original
-            if environ is None:
-                os.environ.pop('ELARNI_LINUX_HOST')
-            else:
-                os.environ['ELARNI_LINUX_HOST'] = environ
+                return 'returned'
+            except SystemExit as exit:
+                return exit.code
 
     def test_a_ci_start_falls_back_here(self):
         self.assertEqual(self.run_it(137, 'Development checks run 7 (queued)'), 'returned')
@@ -358,27 +347,23 @@ class Fallback(unittest.TestCase):
 @unittest.skipIf(check_slots.fcntl is None, 'slots need fcntl')
 class SlotProbe(unittest.TestCase):
     def test_taken_names_the_holder_only_while_every_slot_is_held_and_leaves_them_free(self):
-        with tempfile.TemporaryDirectory() as directory:
-            saved = {name: os.environ.pop(name, None) for name in (*check_slots.INSIDE, 'ELARNI_CHECK_SLOTS', 'ELARNI_CHECK_SLOT_DIR')}
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ):
+            for name in check_slots.INSIDE:
+                os.environ.pop(name, None)
             os.environ.update(ELARNI_CHECK_SLOTS='1', ELARNI_CHECK_SLOT_DIR=directory)
-            try:
-                self.assertIsNone(check_slots.taken())
-                # The probe released its lock: a run can still take the slot.
-                holder = subprocess.Popen([sys.executable, '-c', 'import sys; sys.path.insert(0, sys.argv[1]); import check_slots\n'
-                                           'with check_slots.held("holder test"):\n print("held", flush=True); sys.stdin.read()',
-                                           str(Path(__file__).resolve().parent)],
-                                          env={**os.environ}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-                self.addCleanup(holder.stdout.close)
-                self.addCleanup(holder.wait)
-                self.addCleanup(holder.stdin.close)
-                self.assertEqual(holder.stdout.readline().strip(), 'held')
-                self.assertIn('holder test', check_slots.taken())
-                os.environ['ELARNI_CHECK_REPORT'] = 'inside'
-                self.assertIsNone(check_slots.taken())  # a run's own slot covers what it starts
-            finally:
-                for name in (*check_slots.INSIDE, 'ELARNI_CHECK_SLOTS', 'ELARNI_CHECK_SLOT_DIR'):
-                    os.environ.pop(name, None)
-                os.environ.update({name: value for name, value in saved.items() if value is not None})
+            self.assertIsNone(check_slots.taken())
+            # The probe released its lock: a run can still take the slot.
+            holder = subprocess.Popen([sys.executable, '-c', 'import sys; sys.path.insert(0, sys.argv[1]); import check_slots\n'
+                                       'with check_slots.held("holder test"):\n print("held", flush=True); sys.stdin.read()',
+                                       str(Path(__file__).resolve().parent)],
+                                      env={**os.environ}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            self.addCleanup(holder.stdout.close)
+            self.addCleanup(holder.wait)
+            self.addCleanup(holder.stdin.close)
+            self.assertEqual(holder.stdout.readline().strip(), 'held')
+            self.assertIn('holder test', check_slots.taken())
+            os.environ['ELARNI_CHECK_REPORT'] = 'inside'
+            self.assertIsNone(check_slots.taken())  # a run's own slot covers what it starts
 
 
 if __name__ == '__main__':

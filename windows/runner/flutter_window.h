@@ -6,6 +6,7 @@
 #include <flutter/method_channel.h>
 #include <flutter/encodable_value.h>
 
+#include <array>
 #include <memory>
 #include <shellapi.h>
 
@@ -41,6 +42,9 @@ class FlutterWindow : public Win32Window {
   // The tray icon's look Dart chose; busy alternates the off and connected icons.
   std::string tray_look_;
   bool tray_blink_ = false;
+  // The tray menu's labels in the app's language (open, connect, disconnect, quit); an empty one falls
+  // back to the runner's own, as before Dart starts.
+  std::array<std::wstring, 4> tray_labels_;
   bool headless_ = false;
   bool start_hidden_ = false;
   // Dart was told the window is hidden at a start hidden in the tray; showing it tells Dart again.
