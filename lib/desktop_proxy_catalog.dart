@@ -1737,7 +1737,7 @@ extension _ProxyCatalog on DesktopProxy {
     DesktopCatalog candidate,
     CatalogMap selection,
   ) async {
-    final id = (selection['id'] ?? selection['groupId'])! as String;
+    final id = selection['id']! as String;
     final group = _runningPolicySlotMap[id];
     int? chosen(DesktopCatalog catalog) =>
         group?.memberSlots[catalog.policyGroups

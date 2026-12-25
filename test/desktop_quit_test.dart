@@ -1172,18 +1172,8 @@ void main() {
     () async {
       final temp = await Directory.systemTemp.createTemp('elarni-quit-order-');
       addTearDown(() => temp.delete(recursive: true));
-      final socksProbe = await ServerSocket.bind(
-        InternetAddress.loopbackIPv4,
-        0,
-      );
-      final socksPort = socksProbe.port;
-      await socksProbe.close();
-      final httpProbe = await ServerSocket.bind(
-        InternetAddress.loopbackIPv4,
-        0,
-      );
-      final httpPort = httpProbe.port;
-      await httpProbe.close();
+      final socksPort = await freeLoopbackPort();
+      final httpPort = await freeLoopbackPort();
 
       ServerSocket? socksServer;
       ServerSocket? httpServer;
@@ -1198,97 +1188,14 @@ void main() {
         File('${temp.path}/system-proxy.json'),
       );
 
-      var committed = <String, Object?>{
-        ...DesktopCatalog.empty(),
-        'selectedNodeId': 'node-a',
-        'settings': {
-          ...DesktopCatalog.empty()['settings']! as Map<String, Object?>,
-          'xrayTunEnabled': false,
-          'systemProxyEnabled': true,
-          'httpInboundEnabled': true,
-          'socksPort': socksPort,
-          'httpPort': httpPort,
-          'logLevel': 'none',
-        },
-        'subscriptions': [
-          {
-            'id': 'local',
-            'name': 'Local',
-            'status': 'ready',
-            'format': 'source',
-            'nodes': [
-              {
-                'id': 'node-a',
-                'name': 'Node A',
-                'protocol': 'SOCKS',
-                'transport': 'tcp',
-                'security': 'none',
-                'format': 'xrayProfile',
-                'configurationRevision': 'cfg-a',
-                'config': {
-                  'outbounds': [
-                    {
-                      'tag': 'proxy',
-                      'protocol': 'socks',
-                      'settings': {
-                        'servers': [
-                          {'address': '127.0.0.1', 'port': 1080},
-                        ],
-                      },
-                    },
-                  ],
-                },
-              },
-            ],
-          },
-        ],
-      };
-      var revision = 1;
       var coreKilled = false;
-      final proxy = DesktopProxy(
-        corePath: 'unused-core',
-        domainPath: 'unused-domain',
+      final proxy = TunGuardFixture(
+        tunnel: false,
+        socksPort: socksPort,
+        httpPort: httpPort,
         systemProxy: session,
-        coreFailover: false,
-        replyTimeout: const Duration(seconds: 2),
         helperExitGrace: const Duration(milliseconds: 50),
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {
-              'revision': '$revision',
-              'catalog': {'version': 1, 'committed': committed},
-            };
-          }
-          if (method == 'saveCatalog') {
-            committed = Map<String, Object?>.from(
-              (payload['catalog'] as Map)['committed'] as Map,
-            );
-            revision++;
-            return {'revision': '$revision'};
-          }
-          return {'revision': '$revision'};
-        },
-        platformIO: (_, _) async => {},
         domainSync: liveDomain,
-        domainIO: (operation, payload) async {
-          if (operation == 'compileTunnel' || operation == 'compileProfile') {
-            return {
-              'configUtf8': jsonEncode({
-                'inbounds': <Object?>[],
-                'outbounds': [
-                  {'tag': 'proxy', 'protocol': 'freedom'},
-                ],
-              }),
-            };
-          }
-          if (operation == 'profileEndpoints') {
-            return {'endpoints': <Object?>[]};
-          }
-          if (operation == 'prepareConfig') {
-            return {'config': payload['config']};
-          }
-          return {};
-        },
         startProcess: (_) async => _QuitFakeCore(
           onRun: () async {
             socksServer ??= await ServerSocket.bind(
@@ -1302,7 +1209,7 @@ void main() {
           },
           onKill: () => coreKilled = true,
         ),
-      );
+      ).proxy;
 
       expect(await proxy.control.connect(), 'connected');
       expect(os.pointedPort, httpPort);
