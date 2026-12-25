@@ -424,18 +424,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     val liveSnapshot = remember(
         appState.policyGroupsSnapshot, connected, appState.isPolicySession, catalog.revision,
         appState.runningCatalogRevision, appState.installedPolicyRevision, appState.usingPreviousConfig, appState.policySnapshotError,
-    ) {
-        PolicyLiveSnapshot.parse(
-            raw = appState.policyGroupsSnapshot,
-            connected = connected,
-            expectPolicySession = appState.isPolicySession,
-            catalogRevision = catalog.revision,
-            runningCatalogRevision = appState.runningCatalogRevision,
-            installedPolicyRevision = appState.installedPolicyRevision,
-            usingPreviousConfig = appState.usingPreviousConfig,
-            snapshotError = appState.policySnapshotError,
-        )
-    }
+    ) { appState.livePolicy(catalog) }
     val revisionDiverged = connected && appState.runningCatalogRevision > 0L && appState.pendingCatalogRevision > appState.runningCatalogRevision
     val revLabels = remember(liveSnapshot?.revision, liveSnapshot?.policySequence, catalog.revision, connected) {
         activity.repository.revisionLabelsSnapshot()
@@ -874,8 +863,19 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
         }
     }
     if (showConnections) {
-        RoutingConnectionsSheet(catalog, activity, onDismissConnections)
+        RoutingConnectionsSheet(activity, onDismissConnections)
     }
+}
+
+@Composable internal fun SearchField(query: String, change: (String) -> Unit, hint: String, clearLabel: String, modifier: Modifier,
+    keyboardOptions: KeyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), clearModifier: Modifier = Modifier) {
+    val scheme = MaterialTheme.colorScheme
+    TextField(query, change, Modifier.fillMaxWidth().then(modifier), singleLine = true,
+        placeholder = { Text(hint, maxLines = 1, overflow = TextOverflow.Ellipsis) }, leadingIcon = { RouteIcon("search", color = scheme.onSurfaceVariant, iconSize = 20.dp) },
+        trailingIcon = if (query.isEmpty()) null else {{ IconButton({ change("") }, clearModifier, colors = actionIconColors()) { RouteIcon("close", clearLabel, iconSize = 20.dp) } }},
+        shape = RoundedCornerShape(28.dp), keyboardOptions = keyboardOptions,
+        colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
+            focusedContainerColor = scheme.surfaceContainerHigh, unfocusedContainerColor = scheme.surfaceContainerHigh))
 }
 
 /** The field above the path that checks a site, an address or an app, and the one answer: where the path stops. */
@@ -884,12 +884,8 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     val scheme = MaterialTheme.colorScheme
     val hint = tr(R.string.routing_check_hint_apps)
     Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        TextField(query, change, Modifier.fillMaxWidth().testTag("routing-check").semantics { contentDescription = hint }, singleLine = true,
-            placeholder = { Text(hint, maxLines = 1, overflow = TextOverflow.Ellipsis) }, leadingIcon = { RouteIcon("search", color = scheme.onSurfaceVariant, iconSize = 20.dp) },
-            trailingIcon = if (query.isEmpty()) null else {{ IconButton({ change("") }, Modifier.testTag("routing-check-clear"), colors = actionIconColors()) { RouteIcon("close", tr(R.string.clear_check), iconSize = 20.dp) } }},
-            shape = RoundedCornerShape(28.dp), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
-                focusedContainerColor = scheme.surfaceContainerHigh, unfocusedContainerColor = scheme.surfaceContainerHigh))
+        SearchField(query, change, hint, tr(R.string.clear_check), Modifier.testTag("routing-check").semantics { contentDescription = hint },
+            clearModifier = Modifier.testTag("routing-check-clear"))
         if (found == null) return@Column
         val text = query.trim()
         val subtle = scheme.onSurfaceVariant
@@ -1414,7 +1410,7 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
     onOpenConnections: (() -> Unit)?,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val serverLabels = remember(catalog) { PolicyPickerHelper.serverCandidates(catalog, includeHidden = true).associate { it.ref to it.displayLabel } }
+    val serverLabels = remember(catalog) { PolicyPickerHelper.serverCandidates(catalog).associate { it.ref to it.displayLabel } }
     val activeConnected = vpnConnected && !viewingPreview
     Column(
         Modifier.padding(horizontal = 16.dp).padding(bottom = 12.dp).fillMaxWidth().testTag("routing-live-groups")
@@ -1522,7 +1518,7 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
     val members = group.objects("members")
     val activeConnected = vpnConnected && !viewingPreview
     val live = liveSnapshot?.takeUnless { it.unknown }?.group(gid)
-    val serverLabels = remember(catalog) { PolicyPickerHelper.serverCandidates(catalog, includeHidden = true).associate { it.ref to it.displayLabel } }
+    val serverLabels = remember(catalog) { PolicyPickerHelper.serverCandidates(catalog).associate { it.ref to it.displayLabel } }
     val selectedId = if (activeConnected) live?.activeMemberId else group.string("selectedMemberId").takeIf(String::isNotEmpty)
     val canSelectGroup = PolicyLiveSelectionGuard.canSelect(vpnConnected, viewingPreview, liveSnapshot, gid, usingPreviousConfig)
     val canCheckGroup = PolicyLiveSelectionGuard.canCheck(vpnConnected, viewingPreview, liveSnapshot, gid, usingPreviousConfig)
@@ -1547,11 +1543,7 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
             }
             members.forEach { m ->
                 val mid = m.string("id")
-                val srv = m.optJSONObject("server")
-                val ref = srv?.let { s ->
-                    val sid = s.string("subscriptionId"); val nid = s.string("nodeId")
-                    if (sid.isNotEmpty() && nid.isNotEmpty()) sid to nid else null
-                }
+                val ref = RoutingExplain.parseServerRef(m.optJSONObject("server"))
                 val liveMember = live?.members?.firstOrNull { it.memberId == mid }
                 val label = PolicyLiveDisplayResolver.resolveMemberLabel(
                     groupId = gid,
@@ -1699,11 +1691,11 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
         }
     }
     // A blocked target says why beneath its own rule.
-    val warnings = overview.warnings.filterNot { it.code in setOf(PolicyRouting.ERR_MEMBER_UNAVAILABLE, PolicyRouting.ERR_GROUP_EMPTY, PolicyRouting.ERR_REFERENCE_MISSING) }
+    val warnings = overview.warnings.filterNot { it in setOf(PolicyRouting.ERR_MEMBER_UNAVAILABLE, PolicyRouting.ERR_GROUP_EMPTY, PolicyRouting.ERR_REFERENCE_MISSING) }
     if (warnings.isNotEmpty()) {
         Column(Modifier.padding(top = 6.dp).testTag("routing-overview-warnings"), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             warnings.take(4).forEach { w ->
-                Text(errorMessage(w.code), style = MaterialTheme.typography.bodySmall, color = Palette.warning.current)
+                Text(errorMessage(w), style = MaterialTheme.typography.bodySmall, color = Palette.warning.current)
             }
         }
     }
@@ -1737,7 +1729,7 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
         }
     }
     if (dns.systemSuppressed.isNotEmpty()) {
-        val suppressedDomains = joined(dns.systemSuppressed.map { it.domain }.distinct())
+        val suppressedDomains = joined(dns.systemSuppressed.distinct())
         Text(tr(R.string.policy_dns_system_suppressed, suppressedDomains), Modifier.testTag("routing-dns-system-suppressed"),
             style = MaterialTheme.typography.bodySmall, color = Palette.warning.current)
     }
@@ -1856,12 +1848,8 @@ internal fun policyCheckDnsText(dns: PolicyDnsCheck, view: PolicyPathDns?): Stri
     val scheme = MaterialTheme.colorScheme
     val hint = tr(R.string.routing_check_hint_apps)
     Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        TextField(query, change, Modifier.fillMaxWidth().testTag("routing-check").semantics { contentDescription = hint }, singleLine = true,
-            placeholder = { Text(hint, maxLines = 1, overflow = TextOverflow.Ellipsis) }, leadingIcon = { RouteIcon("search", color = scheme.onSurfaceVariant, iconSize = 20.dp) },
-            trailingIcon = if (query.isEmpty()) null else {{ IconButton({ change("") }, Modifier.testTag("routing-check-clear"), colors = actionIconColors()) { RouteIcon("close", tr(R.string.clear_check), iconSize = 20.dp) } }},
-            shape = RoundedCornerShape(28.dp), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
-                focusedContainerColor = scheme.surfaceContainerHigh, unfocusedContainerColor = scheme.surfaceContainerHigh))
+        SearchField(query, change, hint, tr(R.string.clear_check), Modifier.testTag("routing-check").semantics { contentDescription = hint },
+            clearModifier = Modifier.testTag("routing-check-clear"))
         if (found == null) return@Column
         val text = query.trim()
         val subtle = scheme.onSurfaceVariant
@@ -1922,7 +1910,7 @@ internal fun policyCheckDnsText(dns: PolicyDnsCheck, view: PolicyPathDns?): Stri
                     Line(tr(R.string.policy_check_also_matches, alsoSummary), Palette.warning.current, "routing-check-also")
                 }
                 if (site.unchecked.isNotEmpty()) {
-                    Line(tr(R.string.check_unchecked, site.unchecked.joinToString(", ") { it.matcher }))
+                    Line(tr(R.string.check_unchecked, site.unchecked.joinToString(", ")))
                 }
                 site.dns?.takeIf { it.fixed != null || it.path == "blocked" || (profileDns && (it.resolvers.isNotEmpty() || it.systemSuppressed || it.systemDisabledByStrict)) }?.let { d ->
                     Line(policyCheckDnsText(d, overview?.dns), if (d.path == "blocked") Palette.danger.current else subtle, "routing-check-dns")
@@ -1935,33 +1923,44 @@ internal fun policyCheckDnsText(dns: PolicyDnsCheck, view: PolicyPathDns?): Stri
     }
 }
 
-/** Private in-memory recent connections sheet showing immutable dispatch-time policy exits (never exported). */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun RoutingConnectionsSheet(catalog: Catalog, activity: MainActivity, onDismiss: () -> Unit) {
-    val scheme = MaterialTheme.colorScheme
-    var epoch by remember { mutableLongStateOf(0L) }
+/** The core's recent connections, read again each second while the screen shows. */
+internal class RecentConnections {
+    var epoch by mutableLongStateOf(0L)
+    var read by mutableStateOf(false)
+    var entries by mutableStateOf(mapOf<Long, JSONObject>())
+    var exits by mutableStateOf(mapOf<Long, HistoricalExitView>())
+}
+
+@Composable internal fun rememberRecentConnections(repository: Repository): RecentConnections {
+    val recent = remember { RecentConnections() }
     var seq by remember { mutableLongStateOf(0L) }
-    var read by remember { mutableStateOf(false) }
-    var entries by remember { mutableStateOf(mapOf<Long, JSONObject>()) }
-    var exits by remember { mutableStateOf(mapOf<Long, HistoricalExitView>()) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
-                val result = withContext(Dispatchers.IO) { runCatching { activity.repository.readConnectionsSnapshot(epoch, seq) }.getOrNull() }
-                if (result == null) {
-                    entries = emptyMap(); exits = emptyMap(); epoch = 0L; seq = 0L
-                } else {
-                    val (nextEpoch, nextEntries, nextExits) = ConnectionHistoryResolver.mergePage(
-                        epoch, entries, exits, result, activity.repository.revisionLabelsSnapshot(), catalog,
-                    )
-                    entries = nextEntries; exits = nextExits; epoch = nextEpoch; seq = result.optLong("seq")
+                val page = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val result = repository.readConnectionsSnapshot(recent.epoch, seq)
+                        ConnectionHistoryResolver.mergePage(
+                            recent.epoch, recent.entries, recent.exits, result, repository.revisionLabelsSnapshot(), Catalog(repository.state.value.catalog),
+                        ) to result.optLong("seq")
+                    }.getOrNull()
                 }
-                read = true
+                val (next, nextSeq) = page ?: (Triple(0L, emptyMap<Long, JSONObject>(), emptyMap<Long, HistoricalExitView>()) to 0L)
+                recent.epoch = next.first; recent.entries = next.second; recent.exits = next.third; seq = nextSeq
+                recent.read = true
                 delay(1000)
             }
         }
     }
+    return recent
+}
+
+/** Private in-memory recent connections sheet showing immutable dispatch-time policy exits (never exported). */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun RoutingConnectionsSheet(activity: MainActivity, onDismiss: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val recent = rememberRecentConnections(activity.repository)
     val clock = remember { java.text.DateFormat.getTimeInstance(java.text.DateFormat.MEDIUM) }
     ModalBottomSheet(onDismissRequest = onDismiss, modifier = Modifier.testTag("routing-connections-sheet"),
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
@@ -1972,14 +1971,14 @@ internal fun policyCheckDnsText(dns: PolicyDnsCheck, view: PolicyPathDns?): Stri
             }
             Subtle(tr(R.string.policy_connections_private_note))
             when {
-                !read -> LinearProgressIndicator(Modifier.fillMaxWidth())
-                epoch == 0L -> Text(tr(R.string.connect_to_see_connections), Modifier.testTag("routing-connections-disconnected"))
-                entries.isEmpty() -> Text(tr(R.string.no_connections_yet))
+                !recent.read -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                recent.epoch == 0L -> Text(tr(R.string.connect_to_see_connections), Modifier.testTag("routing-connections-disconnected"))
+                recent.entries.isEmpty() -> Text(tr(R.string.no_connections_yet))
                 else -> LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("routing-connections-list"), contentPadding = PaddingValues(bottom = 24.dp)) {
-                    items(entries.values.sortedByDescending { it.optLong("key") }.take(200), key = { it.optLong("key") }) { entry ->
+                    items(recent.entries.values.sortedByDescending { it.optLong("key") }.take(200), key = { it.optLong("key") }) { entry ->
                         val key = entry.optLong("key")
                         val host = entry.string("host").let { if (':' in it) "[$it]" else it }
-                        val exit = exits[key]
+                        val exit = recent.exits[key]
                         val route = when (entry.string("kind")) {
                             "direct" -> tr(R.string.direct)
                             "block" -> tr(R.string.connection_blocked)

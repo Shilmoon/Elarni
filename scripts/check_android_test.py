@@ -72,7 +72,7 @@ elif 'am instrument' in text:
         si = _re.search(r'shardIndex (\d+)', text)
         num_shards = int(ns.group(1)) if ns else 1
         shard_idx = int(si.group(1)) if si else 0
-        counts = {'com.elarni.AndroidE2E': 86, 'com.elarni.AndroidUIE2E': 71, 'com.elarni.AndroidVpnE2E': 38}
+        counts = {'com.elarni.AndroidE2E': 84, 'com.elarni.AndroidUIE2E': 71, 'com.elarni.AndroidVpnE2E': 37}
         with open(Path(os.environ['FAKE_ADB_STATE']) / 'ran-order.txt', 'a') as logf:
             logf.write(f'{serial} {cls}\n')
         if cls in counts:
@@ -324,7 +324,7 @@ class AcceptanceVerdict(unittest.TestCase):
 
     def test_three_same_avd_workers_run_each_catalog_and_ui_method_once_and_preserve_extras(self):
         for case, expected_methods, expected_extras in (
-            ('catalog', {f'com.elarni.AndroidE2E#m_{i}' for i in range(86)}, [
+            ('catalog', {f'com.elarni.AndroidE2E#m_{i}' for i in range(84)}, [
                 'com.elarni.AndroidE2E#f_leaveEncryptedCatalogForProcessRestart',
                 'com.elarni.AndroidRestartE2E',
                 'com.elarni.AndroidJournalSeedE2E',
@@ -350,7 +350,7 @@ class AcceptanceVerdict(unittest.TestCase):
             self.assertEqual([line.split(' ', 1)[1] for line in extras], expected_extras, output)
             self.assertLessEqual(len({line.split(' ', 1)[0] for line in extras}), 1, output)
         script_text = SCRIPT.read_text()
-        self.assertIn("EXPECTED = {'com.elarni.AndroidE2E': 87, 'com.elarni.AndroidUIE2E': 71, 'com.elarni.AndroidVpnE2E': 38}", script_text)
+        self.assertIn("EXPECTED = {'com.elarni.AndroidE2E': 85, 'com.elarni.AndroidUIE2E': 71, 'com.elarni.AndroidVpnE2E': 37}", script_text)
 
     def _sharded_command(self, case, serials, windows_host=False):
         # VPN peers open per-serial logs under the script's root. Keep real run logs intact.
@@ -447,9 +447,9 @@ class AcceptanceVerdict(unittest.TestCase):
         for serials, windows_host in ((('emulator-5554', 'emulator-5556', 'emulator-5558'), False),
                                       (('emulator-5554', 'emulator-5556', 'emulator-5558'), True),
                                       (('emulator-5554', 'emulator-5556'), True)):
-            for case, cls, count, chain in (('catalog', 'com.elarni.AndroidE2E', 86, self.CATALOG_ORDER),
+            for case, cls, count, chain in (('catalog', 'com.elarni.AndroidE2E', 84, self.CATALOG_ORDER),
                                             ('ui', 'com.elarni.AndroidUIE2E', 71, []),
-                                            ('vpn', 'com.elarni.AndroidVpnE2E', 38, self.DEATH_ORDER)):
+                                            ('vpn', 'com.elarni.AndroidVpnE2E', 37, self.DEATH_ORDER)):
                 with self.subTest(case=case, emulators=len(serials), windows_host=windows_host):
                     methods, extras, pieces, output = self._run_sharded_case(case, serials, windows_host=windows_host)
                     self.assertEqual(len(methods), count, output)

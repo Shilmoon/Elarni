@@ -94,6 +94,21 @@ class AndroidUIE2E {
         ui.waitUntil(5000) { ui.onAllNodesWithTag("routing-new-profile-name").fetchSemanticsNodes().isEmpty() }
         ui.onNodeWithTag("routing-editor").assertDoesNotExist()
     }
+    /** Opens the per-app editor and waits until its list shows [listed] apps. */
+    private fun openPerApp(listed: Int) {
+        ui.onNode(hasText("Settings") and hasClickAction()).performClick()
+        click("Apps & routes")
+        click("Per-app routing")
+        ui.waitUntil(10_000) { ui.onAllNodesWithText("Listed apps · $listed").fetchSemanticsNodes().isNotEmpty() }
+    }
+    private fun openAddApps() {
+        ui.onNodeWithTag("per-app-add").performClick()
+        ui.waitUntil(5_000) { ui.onAllNodesWithTag("per-app-add-sheet").fetchSemanticsNodes().isNotEmpty() }
+    }
+    private fun closeAddApps() {
+        ui.onNodeWithContentDescription("Close").performClick()
+        ui.waitUntil(5_000) { ui.onAllNodesWithTag("per-app-add-sheet").fetchSemanticsNodes().isEmpty() }
+    }
     /** Shows the routing profile [name] on the Routing tab, picked from its sheet; [line] is what the sheet says under the name. */
     private fun viewRouting(name: String, line: String? = null) {
         ui.onNode(hasText("Routing") and hasClickAction()).performClick()
@@ -403,7 +418,6 @@ class AndroidUIE2E {
         assertTrue(notices.contains("Boost Software License - Version 1.0"))
     }
 
-    // The core runs in this process: the screen shows its redacted lines at the saved level and shares them as a file.
     @Test fun aLinkIsAskedAboutByWhatItAddsAndFromWhere() {
         fun shows(text: String) = ui.waitUntil(5000) { ui.onAllNodes(hasText(text) and hasAnyAncestor(isDialog())).fetchSemanticsNodes().isNotEmpty() }
         fun ask(link: String, title: String) {
@@ -442,6 +456,7 @@ class AndroidUIE2E {
         assertNull(ui.activity.interaction.incoming)
     }
 
+    // The core runs in this process: the screen shows its redacted lines at the saved level and shares them as a file.
     @Test fun coreLogFollowsTheChosenLevelAndShares() {
         ui.onNode(hasText("Settings") and hasClickAction()).performClick()
         click("Backup and repair"); click("Logs")
@@ -685,7 +700,6 @@ class AndroidUIE2E {
         ui.onNodeWithContentDescription("Dismiss").performClick()
         ui.runOnIdle { ui.activity.copy(link) }
         ui.onNodeWithContentDescription("Import profiles").performClick()
-        // The first-run button behind the menu has the same text.
         ui.onNode(hasText("Paste from clipboard") and hasAnyAncestor(isPopup())).performClick()
         ui.waitUntil(10_000) { snapshot().nodes.size == 1 }
         ui.activityRule.scenario.recreate()
@@ -1093,19 +1107,16 @@ class AndroidUIE2E {
         ui.onNodeWithContentDescription("${selected.string("name")} icon").assertExists()
         capture("per-app-initial")
         // Ticking inside "Add apps" and dismissing the sheet discards the ticks without changing the draft.
-        ui.onNodeWithTag("per-app-add").performClick()
-        ui.waitUntil(5_000) { ui.onAllNodesWithTag("per-app-add-sheet").fetchSemanticsNodes().isNotEmpty() }
+        openAddApps()
         val installedList = ui.onNodeWithTag("per-app-installed-list")
         installedList.performScrollToNode(hasTestTag("per-app-${next.string("package")}"))
         ui.onNodeWithTag("per-app-${next.string("package")}").performClick()
         ui.onNodeWithTag("per-app-add-confirm").assertIsEnabled()
-        ui.onNodeWithContentDescription("Close").performClick()
-        ui.waitUntil(5_000) { ui.onAllNodesWithTag("per-app-add-sheet").fetchSemanticsNodes().isEmpty() }
+        closeAddApps()
         ui.onNodeWithText("Listed apps · 1").assertExists()
         ui.onNodeWithText("Save").assertDoesNotExist()
         // Reopening "Add apps" starts clean; search filters immediately above the keyboard, and Add confirms the ticks.
-        ui.onNodeWithTag("per-app-add").performClick()
-        ui.waitUntil(5_000) { ui.onAllNodesWithTag("per-app-add-sheet").fetchSemanticsNodes().isNotEmpty() }
+        openAddApps()
         ui.onNodeWithTag("per-app-add-confirm").assertIsNotEnabled()
         capture("per-app-more")
         val search = hasContentDescription("Search installed apps") and hasSetTextAction()
@@ -1144,11 +1155,8 @@ class AndroidUIE2E {
         val installed = call("apps").objects("apps").first().string("package")
         val missing = "com.example.elarni.notinstalled"
         call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(installed, missing)), "xrayTunEnabled" to true)))
-        ui.onNode(hasText("Settings") and hasClickAction()).performClick()
-        click("Apps & routes")
-        click("Per-app routing")
+        openPerApp(2)
         val list = ui.onNodeWithTag("per-app-list")
-        ui.waitUntil(10_000) { ui.onAllNodesWithText("Listed apps · 2").fetchSemanticsNodes().isNotEmpty() }
         list.performScrollToNode(hasTestTag("per-app-missing-$missing"))
         ui.onNodeWithText("Not installed on this device, so this rule matches nothing.").assertIsDisplayed()
         ui.onNodeWithTag("per-app-missing-$missing").performClick()
@@ -1208,8 +1216,7 @@ class AndroidUIE2E {
         ui.onNodeWithTag("per-app-empty").assertIsDisplayed()
         ui.onNode(hasText("Off. Every app follows your routing rules.") and hasAnyAncestor(hasTestTag("per-app-summary"))).assertExists()
         ui.onAllNodes(hasText("Your list is kept for when you turn this on.")).assertCountEquals(0)
-        ui.onNodeWithTag("per-app-add").performClick()
-        ui.waitUntil(5_000) { ui.onAllNodesWithTag("per-app-add-sheet").fetchSemanticsNodes().isNotEmpty() }
+        openAddApps()
         val installedList = ui.onNodeWithTag("per-app-installed-list")
         val note = hasTestTag("per-app-profiles-note") and hasText("Apps in a work profile or Private Space are outside this VPN: Android gives each profile its own.")
         installedList.performScrollToNode(note)
@@ -1222,8 +1229,7 @@ class AndroidUIE2E {
         ui.onNode(noMatch).assertIsDisplayed()
         installedList.performScrollToNode(note)
         ui.onNode(note).assertIsDisplayed()
-        ui.onNodeWithContentDescription("Close").performClick()
-        ui.waitUntil(5_000) { ui.onAllNodesWithTag("per-app-add-sheet").fetchSemanticsNodes().isEmpty() }
+        closeAddApps()
         ui.onNodeWithContentDescription("Back").performClick()
         call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(shared.string("package"), alone.string("package"))), "xrayTunEnabled" to true)))
         click("Per-app routing")
@@ -1237,8 +1243,7 @@ class AndroidUIE2E {
         ui.onNode(aloneRow).assertIsDisplayed()
         ui.onNode(aloneRow and hasText("Shares one rule with", substring = true)).assertDoesNotExist()
         // An app not listed yet says so too: the listed app of its UID takes it in already.
-        ui.onNodeWithTag("per-app-add").performClick()
-        ui.waitUntil(5_000) { ui.onAllNodesWithTag("per-app-add-sheet").fetchSemanticsNodes().isNotEmpty() }
+        openAddApps()
         ui.onNode(search).performTextReplacement(sibling)
         val siblingRow = hasTestTag("per-app-$sibling")
         ui.waitUntil(5_000) { ui.onAllNodes(siblingRow).fetchSemanticsNodes().isNotEmpty() }
@@ -1293,8 +1298,7 @@ class AndroidUIE2E {
         list.performScrollToNode(hasTestTag("per-app-missing-$gone"))
         ui.onAllNodesWithTag("per-app-missing-$gone").assertCountEquals(1)
         // A search ending in a space finds the app.
-        ui.onNodeWithTag("per-app-add").performClick()
-        ui.waitUntil(5_000) { ui.onAllNodesWithTag("per-app-add-sheet").fetchSemanticsNodes().isNotEmpty() }
+        openAddApps()
         val search = hasContentDescription("Search installed apps") and hasSetTextAction()
         ui.onNode(search).performTextReplacement("$installed ")
         ui.waitUntil(5_000) { found { ui.onNodeWithTag("per-app-$installed").assertIsDisplayed() } }
@@ -1352,9 +1356,7 @@ class AndroidUIE2E {
     // The list reads this process's core; without the VPN its lookup names no owner ("-1").
     @Test fun perAppConnectionsListTheCoresRecentConnections() {
         call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(call("apps").objects("apps").first().string("package"))), "xrayTunEnabled" to true)))
-        ui.onNode(hasText("Settings") and hasClickAction()).performClick()
-        click("Apps & routes")
-        click("Per-app routing")
+        openPerApp(1)
         fun openConnections() {
             ui.waitUntil(10_000) { ui.onAllNodesWithText("Listed apps · 1").fetchSemanticsNodes().isNotEmpty() }
             ui.onNodeWithTag("per-app-menu").performClick()
@@ -1362,13 +1364,9 @@ class AndroidUIE2E {
             ui.onNodeWithTag("per-app-connections").performClick()
             ui.waitUntil(5_000) { ui.onAllNodesWithTag("per-app-add-sheet").fetchSemanticsNodes().isNotEmpty() }
         }
-        fun closeConnections() {
-            ui.onNodeWithContentDescription("Close").performClick()
-            ui.waitUntil(5_000) { ui.onAllNodesWithTag("per-app-add-sheet").fetchSemanticsNodes().isEmpty() }
-        }
         openConnections()
         ui.waitUntil(10_000) { ui.onAllNodesWithTag("per-app-connections-disconnected").fetchSemanticsNodes().isNotEmpty() }
-        closeConnections()
+        closeAddApps()
         java.net.ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1")).use { echo ->
             kotlin.concurrent.thread { runCatching { echo.accept().use { it.getOutputStream().write(it.getInputStream().read()) } } }
             val inbound = java.net.ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1")).use { it.localPort }
@@ -1389,7 +1387,7 @@ class AndroidUIE2E {
                 ui.onNodeWithText("Unidentified traffic").assertIsDisplayed()
                 ui.onNodeWithText("Direct · Per-app rule").assertIsDisplayed()
                 ui.onNodeWithText("127.0.0.1:$inbound · TCP", substring = true).assertIsDisplayed()
-                closeConnections()
+                closeAddApps()
             } finally { Native.call("stopXray") }
         }
     }
@@ -1398,10 +1396,7 @@ class AndroidUIE2E {
         call("import", obj("text" to "vless://00000000-0000-4000-8000-000000000001@127.0.0.1:18080?encryption=none#Target%20server"))
         val (first, second) = call("apps").objects("apps").distinctBy { it.getInt("uid") }.take(2).map { it.string("package") }
         call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(first, second)), "xrayTunEnabled" to true)))
-        ui.onNode(hasText("Settings") and hasClickAction()).performClick()
-        click("Apps & routes")
-        click("Per-app routing")
-        ui.waitUntil(10_000) { ui.onAllNodesWithText("Listed apps · 2").fetchSemanticsNodes().isNotEmpty() }
+        openPerApp(2)
         val list = ui.onNodeWithTag("per-app-list")
         fun target(app: String) = hasAnyAncestor(hasTestTag("per-app-target-$app"))
         fun choose(app: String, label: String) {
@@ -1453,10 +1448,7 @@ class AndroidUIE2E {
             val southern = snapshot().sources.single { it.string("name") == "Southwind" }.objects("nodes").single().string("id")
             val app = call("apps").objects("apps").first().string("package")
             call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(app)), "xrayTunEnabled" to true)))
-            ui.onNode(hasText("Settings") and hasClickAction()).performClick()
-            click("Apps & routes")
-            click("Per-app routing")
-            ui.waitUntil(10_000) { ui.onAllNodesWithText("Listed apps · 1").fetchSemanticsNodes().isNotEmpty() }
+            openPerApp(1)
             val target = hasAnyAncestor(hasTestTag("per-app-target-$app"))
             ui.onNodeWithTag("per-app-list").performScrollToNode(hasTestTag("per-app-$app"))
             ui.onNodeWithTag("per-app-$app").performClick()
@@ -1649,12 +1641,8 @@ class AndroidUIE2E {
         russianApps = listOf(apps[0] to "Preset one", "ru.example.missing" to "Preset missing", apps[1] to "Preset listed", apps[2] to "Preset three")
         try {
             call("settings", obj("settings" to obj("perAppMode" to "off", "perAppProcesses" to JSONArray(listOf(apps[1])))))
-            ui.onNode(hasText("Settings") and hasClickAction()).performClick()
-            click("Apps & routes")
-            click("Per-app routing")
-            ui.waitUntil(10_000) { ui.onAllNodesWithText("Listed apps · 1").fetchSemanticsNodes().isNotEmpty() }
-            ui.onNodeWithTag("per-app-add").performClick()
-            ui.waitUntil(5_000) { ui.onAllNodesWithTag("per-app-add-sheet").fetchSemanticsNodes().isNotEmpty() }
+            openPerApp(1)
+            openAddApps()
             ui.onNodeWithTag("per-app-preset-russian").assert(hasText("Russian apps 2")).performClick()
             ui.onNodeWithTag("per-app-preset-russian").assertIsSelected()
             ui.onNodeWithTag("per-app-russian-note").assert(hasText("These apps connect directly but can still see that a VPN is on."))
@@ -1675,11 +1663,9 @@ class AndroidUIE2E {
             click("Per-app routing")
             ui.waitUntil(10_000) { ui.onAllNodes(hasTestTag("per-app-add") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
             ui.onNodeWithTag("per-app-mode:proxyOnly").performClick()
-            ui.onNodeWithTag("per-app-add").performClick()
-            ui.waitUntil(5_000) { ui.onAllNodesWithTag("per-app-add-sheet").fetchSemanticsNodes().isNotEmpty() }
+            openAddApps()
             ui.onAllNodesWithTag("per-app-preset-russian").assertCountEquals(0)
-            ui.onNodeWithContentDescription("Close").performClick()
-            ui.waitUntil(5_000) { ui.onAllNodesWithTag("per-app-add-sheet").fetchSemanticsNodes().isEmpty() }
+            closeAddApps()
             click("Cancel")
         } finally { russianApps = RUSSIAN_APPS }
     }
@@ -1690,12 +1676,8 @@ class AndroidUIE2E {
         appPresets = listOf("browsers" to listOf(apps[0] to "Preset one", "com.example.missing" to "Preset missing", apps[1] to "Preset listed"))
         try {
             call("settings", obj("settings" to obj("xrayTunEnabled" to true, "perAppMode" to "proxyOnly", "perAppProcesses" to JSONArray(listOf(apps[1])))))
-            ui.onNode(hasText("Settings") and hasClickAction()).performClick()
-            click("Apps & routes")
-            click("Per-app routing")
-            ui.waitUntil(10_000) { ui.onAllNodesWithText("Listed apps · 1").fetchSemanticsNodes().isNotEmpty() }
-            ui.onNodeWithTag("per-app-add").performClick()
-            ui.waitUntil(5_000) { ui.onAllNodesWithTag("per-app-add-sheet").fetchSemanticsNodes().isNotEmpty() }
+            openPerApp(1)
+            openAddApps()
             // Only listed apps offers no Russian apps, but the presets of apps to send through the tunnel.
             ui.onAllNodesWithTag("per-app-preset-russian").assertCountEquals(0)
             ui.onNodeWithTag("per-app-preset-browsers").assert(hasText("Browsers")).performClick()
@@ -1953,7 +1935,7 @@ class AndroidUIE2E {
             feed.headers = mapOf("profile-title" to "Northwind", "x-hwid-active" to "1")
             call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
             val id = snapshot().sources.single().string("id")
-            fun shown() = call("deviceID", obj("id" to id)).getString("deviceId")
+            fun shown() = snapshot().deviceID(id)
             fun short(value: String) = "${value.take(8)}…${value.takeLast(4)}"
             val sent = feed.hwids.getValue("/feed")
             ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
@@ -2013,8 +1995,6 @@ class AndroidUIE2E {
     }
     // A refresh that took an app's server said nothing, and Connect then failed naming no app.
     @Test fun perAppTargetWhoseServerLeftIsNamedByTheRefreshAndByConnect() {
-        fun shell(command: String) = android.os.ParcelFileDescriptor.AutoCloseInputStream(InstrumentationRegistry.getInstrumentation().uiAutomation
-            .executeShellCommand(command)).bufferedReader().use { it.readText() }
         HTTPFixture().use { feed ->
             feed.body = "socks://127.0.0.1:18100#Feed%20selected\nsocks://127.0.0.1:18101#Feed%20app%20server"
             feed.headers = mapOf("profile-title" to "Northwind")
@@ -2193,7 +2173,6 @@ class AndroidUIE2E {
             ui.onNode(hasScrollToIndexAction()).performTouchInput { swipeDown() }
             ui.waitUntil(5000) { ui.onAllNodes(updating).fetchSemanticsNodes().isNotEmpty() }
             ui.onNode(strip).assertDoesNotExist()
-            // The line shows before the first download is asked for; Cancel is for one that is held.
             ui.waitUntil(5000) { requests() == before + 1 }
             ui.onNode(cancel).performClick()
             ui.waitUntil(3000) { !repo.state.value.busy }
@@ -2841,7 +2820,6 @@ class AndroidUIE2E {
             }
         }
     }
-    // A save leaves the editor open; setting a field back to the value it opened with is still an edit.
     @Test fun otherAppsControlTheConnectionOnlyWhenAllowed() {
         assertFalse(snapshot().settings.getBoolean("allowExternalControl"))
         ui.onNode(hasText("Settings") and hasClickAction()).performClick()
@@ -2869,8 +2847,6 @@ class AndroidUIE2E {
     }
 
     @Test fun untrustedWiFiKeepsTrustedNamesAndAsksForLocation() {
-        fun shell(command: String) = android.os.ParcelFileDescriptor.AutoCloseInputStream(InstrumentationRegistry.getInstrumentation().uiAutomation
-            .executeShellCommand(command)).bufferedReader().use { it.readText() }
         val name = ui.activity.packageName
         listOf("ACCESS_FINE_LOCATION", "ACCESS_COARSE_LOCATION", "ACCESS_BACKGROUND_LOCATION").forEach { shell("pm grant $name android.permission.$it") }
         shell("cmd location set-location-enabled true")

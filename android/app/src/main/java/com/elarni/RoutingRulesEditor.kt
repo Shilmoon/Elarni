@@ -1048,11 +1048,10 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                     val domains = RoutingDraft.lines(domainsText)
                     val ips = RoutingDraft.lines(ipsText)
                     if (domains.isEmpty() && ips.isEmpty()) { error = tr(R.string.policy_enter_rule_matcher); return@Button }
-                    val badDomain = domains.firstOrNull { !PolicyRouting.validMatcher(it, false) }
-                    if (badDomain != null) { error = tr(R.string.rule_invalid_address, badDomain); return@Button }
-                    val badIp = ips.firstOrNull { !PolicyRouting.validMatcher(it, true) }
-                    if (badIp != null) { error = tr(R.string.rule_invalid_address, badIp); return@Button }
-                    try { onSave(domains, ips, chosen) }
+                    try {
+                        PolicyRouting.refusedMatcher(domains, ips)?.let { error = tr(R.string.rule_invalid_address, it); return@Button }
+                        onSave(domains, ips, chosen)
+                    }
                     catch (failure: AppFailure) { error = errorMessage(failure.code) }
                 }, Modifier.testTag("routing-custom-rule-save"), enabled = !busy, colors = accentButtonColors()) { Text(tr(R.string.save)) }
             }
@@ -1076,12 +1075,8 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
     }
     val result = checked?.takeIf { it.first == key }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        TextField(query, { query = it }, Modifier.fillMaxWidth().testTag("routing-editor-check"), singleLine = true,
-            placeholder = { Text(tr(R.string.check_a_site), maxLines = 1, overflow = TextOverflow.Ellipsis) }, leadingIcon = { RouteIcon("search", color = scheme.onSurfaceVariant, iconSize = 20.dp) },
-            trailingIcon = if (query.isEmpty()) null else {{ IconButton({ query = "" }, colors = actionIconColors()) { RouteIcon("close", tr(R.string.clear_check), iconSize = 20.dp) } }},
-            shape = RoundedCornerShape(28.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Search, autoCorrectEnabled = false),
-            colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
-                focusedContainerColor = scheme.surfaceContainerHigh, unfocusedContainerColor = scheme.surfaceContainerHigh))
+        SearchField(query, { query = it }, tr(R.string.check_a_site), tr(R.string.clear_check), Modifier.testTag("routing-editor-check"),
+            KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Search, autoCorrectEnabled = false))
         if (text.isEmpty()) return@Column
         @Composable fun Line(value: String) = Text(value, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
         Column(Modifier.fillMaxWidth().testTag("routing-editor-check-box").background(scheme.surfaceContainerLow, RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 9.dp),

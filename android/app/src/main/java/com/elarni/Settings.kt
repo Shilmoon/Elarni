@@ -602,9 +602,6 @@ object Settings {
     }
     /** A per-app profile, checked as loaded into [settings] ([PerAppList.profile]). */
     fun perAppProfile(text: String, settings: JSONObject): JSONObject = PerAppList.profile(text, settings, ElarniApplication.instance.packageName)
-    /** A per-app profile. Server targets name servers of this device's catalog, so they stay out. */
-    fun perAppExport(mode: String, processes: List<String>, targets: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): String =
-        PerAppList.encodeProfile(mode, processes, targets, allowEmpty = true, domain = domain)
     fun numericAddress(text: String): InetAddress {
         if (text.isBlank() || !Regex("^[0-9a-fA-F:.]+$").matches(text)) throw AppFailure("invalid_settings")
         // Hex-only names such as abc.de pass the filter; getByName would resolve them instead of failing.

@@ -1694,28 +1694,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     }, confirmButton = { TextButton({ showingHidden = false }) { Text(tr(R.string.close)) } })
     if (renaming) RenameSourceDialog(source, activity, busy) { renaming = false }
     if (sharing) ShareServersSheet(catalog, source, activity, busy, dnsTunnels) { sharing = false }
-    if (deletingSourceImpact) {
-        PolicyImpactDialog(
-            catalog = catalog,
-            title = tr(if (remote) R.string.delete_this_subscription_and_its_servers else R.string.delete_this_group_and_its_servers),
-            baseMessage = remember(catalog, source) { routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, nodes.map { it.string("id") }) },
-            confirmLabel = tr(R.string.delete),
-            destructive = true,
-            mutations = listOf(obj("kind" to "removeSubscription", "subscriptionId" to id)),
-            excludedRefs = (nodes + hidden).mapTo(HashSet()) { id to it.string("id") },
-            busy = busy,
-            activity = activity,
-            onDismiss = { deletingSourceImpact = false },
-            onProceed = { resolution, replacement ->
-                deletingSourceImpact = false
-                val args = obj("id" to id, "expectedRevision" to catalog.revision).apply {
-                    if (resolution != null) put("policyResolution", resolution)
-                    if (replacement != null) put("replacementServer", replacement)
-                }
-                activity.run("deleteSource", args) { navigate("", "") }
-            },
-        )
-    }
+    if (deletingSourceImpact) DeleteSourceImpactDialog(catalog, source, activity, busy, { deletingSourceImpact = false }) { navigate("", "") }
     deletingNodesImpact?.let { ids ->
         val count = trPlural(R.plurals.server_count, ids.size)
         PolicyImpactDialog(
@@ -1729,14 +1708,9 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             busy = busy,
             activity = activity,
             onDismiss = { deletingNodesImpact = null },
-            onProceed = { resolution, replacement ->
-                deletingNodesImpact = null
-                val args = obj("ids" to JSONArray(ids), "expectedRevision" to catalog.revision).apply {
-                    if (resolution != null) put("policyResolution", resolution)
-                    if (replacement != null) put("replacementServer", replacement)
-                }
-                activity.run("deleteNodes", args) { selecting = false; chosen = emptyList() }
-            },
+            command = "deleteNodes",
+            args = obj("ids" to JSONArray(ids)),
+            done = { selecting = false; chosen = emptyList() },
         )
     }
 }
@@ -1781,6 +1755,27 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
     }, dismissButton = { TextButton(dismiss, enabled = !busy) { Text(tr(R.string.cancel)) } })
 }
 
+/** Deleting a subscription or a group whose servers routing rules may name. */
+@Composable private fun DeleteSourceImpactDialog(catalog: Catalog, source: JSONObject, activity: MainActivity, busy: Boolean, dismiss: () -> Unit, done: () -> Unit = {}) {
+    val id = source.string("id")
+    val nodes = source.objects("nodes")
+    PolicyImpactDialog(
+        catalog = catalog,
+        title = tr(if (source.has("url")) R.string.delete_this_subscription_and_its_servers else R.string.delete_this_group_and_its_servers),
+        baseMessage = remember(catalog, source) { routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, nodes.map { it.string("id") }) },
+        confirmLabel = tr(R.string.delete),
+        destructive = true,
+        mutations = listOf(obj("kind" to "removeSubscription", "subscriptionId" to id)),
+        excludedRefs = (nodes + source.objects("hiddenNodes")).mapTo(HashSet()) { id to it.string("id") },
+        busy = busy,
+        activity = activity,
+        onDismiss = dismiss,
+        command = "deleteSource",
+        args = obj("id" to id),
+        done = done,
+    )
+}
+
 // Touch and hold on a subscription, on Subscriptions and on Home: the actions of its page.
 @Composable private fun SourceMenu(catalog: Catalog, source: JSONObject, activity: MainActivity, busy: Boolean, open: Boolean, dnsTunnels: Set<String>, dismiss: () -> Unit) {
     val id = source.string("id")
@@ -1799,29 +1794,8 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
     if (renaming) RenameSourceDialog(source, activity, busy) { renaming = false }
     if (sharing) ShareServersSheet(catalog, source, activity, busy, dnsTunnels) { sharing = false }
     if (deleting) {
-        if (catalog.hasPolicyState) {
-            val allNodes = source.objects("nodes") + source.objects("hiddenNodes")
-            PolicyImpactDialog(
-                catalog = catalog,
-                title = tr(if (remote) R.string.delete_this_subscription_and_its_servers else R.string.delete_this_group_and_its_servers),
-                baseMessage = remember(catalog, source) { routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, source.objects("nodes").map { it.string("id") }) },
-                confirmLabel = tr(R.string.delete),
-                destructive = true,
-                mutations = listOf(obj("kind" to "removeSubscription", "subscriptionId" to id)),
-                excludedRefs = allNodes.mapTo(HashSet()) { id to it.string("id") },
-                busy = busy,
-                activity = activity,
-                onDismiss = { deleting = false },
-                onProceed = { resolution, replacement ->
-                    deleting = false
-                    val args = obj("id" to id, "expectedRevision" to catalog.revision).apply {
-                        if (resolution != null) put("policyResolution", resolution)
-                        if (replacement != null) put("replacementServer", replacement)
-                    }
-                    activity.run("deleteSource", args)
-                },
-            )
-        } else AlertDialog(onDismissRequest = { deleting = false }, title = { Text(tr(if (remote) R.string.delete_this_subscription_and_its_servers else R.string.delete_this_group_and_its_servers)) },
+        if (catalog.hasPolicyState) DeleteSourceImpactDialog(catalog, source, activity, busy, { deleting = false })
+        else AlertDialog(onDismissRequest = { deleting = false }, title = { Text(tr(if (remote) R.string.delete_this_subscription_and_its_servers else R.string.delete_this_group_and_its_servers)) },
             text = { Text(remember(catalog, source) { routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, source.objects("nodes").map { it.string("id") }) }) },
             confirmButton = { TextButton({ deleting = false; activity.run("deleteSource", obj("id" to id)) },
                 colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(tr(R.string.delete)) } },
@@ -1932,14 +1906,9 @@ internal fun shareServersNotice(source: JSONObject, linkableIds: Set<String>): I
             busy = state.busy,
             activity = activity,
             onDismiss = { deletingNodeImpact = false },
-            onProceed = { resolution, replacement ->
-                deletingNodeImpact = false
-                val args = obj("id" to id, "expectedRevision" to catalog.revision).apply {
-                    if (resolution != null) put("policyResolution", resolution)
-                    if (replacement != null) put("replacementServer", replacement)
-                }
-                activity.run("deleteNode", args) { navigate("", "") }
-            },
+            command = "deleteNode",
+            args = obj("id" to id),
+            done = { navigate("", "") },
         )
     }
 }

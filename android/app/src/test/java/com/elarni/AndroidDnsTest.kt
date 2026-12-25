@@ -187,7 +187,6 @@ class AndroidDnsTest {
         // Before install: all callbacks are no-ops.
         state.networkChanged()
         assertFalse(state.linkChanged(7L))
-        state.update()
         assertTrue(applied.isEmpty())
 
         state.install(bootstrap, useDefault = true)
@@ -213,7 +212,6 @@ class AndroidDnsTest {
         assertFalse(state.linkChanged(7L))
         active = 8L
         state.networkChanged()
-        state.update()
         assertEquals(2, applied.size)
     }
 
@@ -231,7 +229,7 @@ class AndroidDnsTest {
         state.install(bootstrap, useDefault = false)
         assertEquals(listOf("192.0.2.9:53,192.0.2.1:53"), applied)
         active = 2L
-        state.update()
+        state.networkChanged()
         assertEquals(listOf("192.0.2.9:53,192.0.2.1:53", "192.0.2.9:53,192.0.2.2:53"), applied)
     }
 
@@ -299,7 +297,7 @@ class AndroidDnsTest {
         state.install(address(9), useDefault = true)
         assertEquals(listOf<Long?>(1L), system)
         // The same network and DNS again: nothing to bind.
-        state.update()
+        state.networkChanged()
         assertEquals(1, system.size)
         // Strict Private DNS: the network's resolver still, which sends the question over TLS.
         active = 2L
@@ -313,7 +311,7 @@ class AndroidDnsTest {
         active = null
         state.networkChanged()
         assertEquals(listOf<Long?>(1L, 2L, 3L, null), system)
-        state.update()
+        state.networkChanged()
         assertEquals("Still none: nothing to bind", 4, system.size)
         // Stopping the core leaves System DNS without a network; later callbacks bind nothing.
         active = 1L
@@ -335,7 +333,7 @@ class AndroidDnsTest {
             apply = {}, clear = {}, applySystem = system::add)
         state.install(address(9), useDefault = true)
         assertEquals(listOf<Long?>(null), system)
-        state.update()
+        state.networkChanged()
         assertEquals(1, system.size)
     }
 

@@ -27,7 +27,6 @@ class RoutingPresetTest {
         assertEquals(38, expected.size)
         val loaded = RoutingPresets.load()
         assertEquals(expected, loaded.russianSites)
-        assertEquals(expected, withSites("", loaded.russianSites).lines())
     }
 
     @Test fun defaultsMatchTheDomainFixtureAndDefensivelyCopy() {
@@ -48,12 +47,9 @@ class RoutingPresetTest {
         val sites = RoutingPresets.load().russianSites
         val input = " domain:example.test \n\n domain:vk.com\r\nfull:a.example"
         val expected = listOf("domain:example.test", "domain:vk.com", "full:a.example") + sites.filter { it != "domain:vk.com" }
-        val once = withSites(input, sites)
-        assertEquals(expected, once.lines())
-        assertEquals("Applying it again adds nothing", once, withSites(once, sites))
         val applied = RoutingDraft.open(null).text(PathAction.Direct, input, "").addRussianSites()
         assertEquals(expected, applied.list("DirectSites"))
-        assertEquals(expected, applied.addRussianSites().list("DirectSites"))
+        assertEquals("Applying it again adds nothing", expected, applied.addRussianSites().list("DirectSites"))
     }
 
     @Test fun decodeRejectsUnsupportedSchemaAndMalformedResponses() {

@@ -214,17 +214,10 @@ class Automation(
         if (time >= rearmAt!!) { val count = exhaustions + 1; rearm(time); exhaustions = count }
     }
     fun healthy(time: Double) {
-        classifyHealth("none", time, healthInterval = healthInterval)
+        classifyHealth("none", time)
     }
-    fun failedHealth(time: Double, failureKind: String = "endpointFailure", failureThreshold: Int = 3): Boolean =
-        classifyHealth(failureKind, time, healthInterval = healthInterval, failureThreshold = failureThreshold)
-    fun classifyHealth(
-        failureKind: String,
-        time: Double,
-        healthInterval: Double = Companion.healthInterval,
-        jitter: Double = 0.0,
-        failureThreshold: Int = 3,
-    ): Boolean {
+    fun failedHealth(time: Double, failureKind: String = "endpointFailure"): Boolean = classifyHealth(failureKind, time)
+    private fun classifyHealth(failureKind: String, time: Double): Boolean {
         val reply = recoveryLifecycle(
             obj(
                 "op" to "classifyHealth",
@@ -232,8 +225,8 @@ class Automation(
                 "failureKind" to failureKind,
                 "now" to time,
                 "healthInterval" to healthInterval,
-                "jitter" to jitter,
-                "failureThreshold" to failureThreshold,
+                "jitter" to 0.0,
+                "failureThreshold" to 3,
             ),
             domain,
         )
@@ -324,21 +317,11 @@ class Automation(
         internal fun recoveryDecision(
             payload: JSONObject,
             domain: (String, JSONObject) -> JSONObject = defaultDomain,
-        ): JSONObject {
-            val reply = domain("recoveryDecision", payload)
-            val version = reply.opt("schemaVersion")
-            if (version !is Int || version != 1) throw AppFailure("invalid_automation")
-            return reply
-        }
+        ): JSONObject = domain("recoveryDecision", payload).apply { requireSchemaV1("invalid_automation") }
         internal fun recoveryLifecycle(
             payload: JSONObject,
             domain: (String, JSONObject) -> JSONObject = defaultDomain,
-        ): JSONObject {
-            val reply = domain("recoveryLifecycle", payload)
-            val version = reply.opt("schemaVersion")
-            if (version !is Int || version != 1) throw AppFailure("invalid_automation")
-            return reply
-        }
+        ): JSONObject = domain("recoveryLifecycle", payload).apply { requireSchemaV1("invalid_automation") }
         private fun editorTarget(target: JSONObject) = obj(
             "id" to target.string("id"),
             "url" to target.string("url"),
@@ -576,14 +559,10 @@ class Automation(
         }
         /** Decodes and validates a v1 `geodataRequirements` domain response. */
         fun decodeGeodataRequirements(reply: JSONObject): GeodataRequirements {
-            if (reply.optInt("schemaVersion", -1) != 1) throw AppFailure("invalid_input")
-            fun list(key: String): List<String> {
-                val array = reply.optJSONArray(key) ?: throw AppFailure("invalid_input")
-                return (0 until array.length()).map { (array.opt(it) as? String) ?: throw AppFailure("invalid_input") }
-            }
-            val hasExternal = reply.opt("hasExternal") as? Boolean ?: throw AppFailure("invalid_input")
+            reply.requireSchemaV1()
             val digest = reply.string("digest").takeIf(String::isNotEmpty) ?: throw AppFailure("invalid_input")
-            return GeodataRequirements(list("selectors"), list("optional"), list("lists"), hasExternal, digest)
+            return GeodataRequirements(reply.strictStringList("selectors"), reply.strictStringList("optional"),
+                reply.strictStringList("lists"), reply.strictBoolean("hasExternal"), digest)
         }
         /** Computes canonical geodata requirements for routing profile [id] via `elarni-domain`. */
         fun geodataRequirements(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, id: String, includeRelated: Boolean = false,
@@ -1176,6 +1155,14 @@ class EndpointRecoveryBackoff {
         return minOf(INITIAL_DELAY_SECONDS * factor.toDouble(), MAX_DELAY_SECONDS)
     }
 
+    /** Keeps [failed] pending and schedules their next retry after [tried] attempts. */
+    private fun settle(failed: List<Target>, tried: Int, now: Double) {
+        pendingTargets.clear()
+        failed.filter { it.host.isNotEmpty() }.associateByTo(pendingTargets) { it.path }
+        attempts = if (pendingTargets.isEmpty()) 0 else tried + 1
+        nextRetryAt = if (pendingTargets.isNotEmpty() && online && !inDoze) now + delayFor(tried) else null
+    }
+
     /** Arms recovery for a started policy/tunnel session with its initially failed retryable endpoints. */
     fun arm(
         sessionId: String,
@@ -1191,15 +1178,7 @@ class EndpointRecoveryBackoff {
         this.online = online
         this.inDoze = doze
         this.inFlightToken = null
-        pendingTargets.clear()
-        failedTargets.filter { it.host.isNotEmpty() }.forEach { pendingTargets[it.path] = it }
-        if (pendingTargets.isEmpty()) {
-            attempts = 0
-            nextRetryAt = null
-        } else {
-            attempts = 1
-            nextRetryAt = if (online && !doze) now + delayFor(0) else null
-        }
+        settle(failedTargets, tried = 0, now)
     }
 
     /** Updates membership after a live reload; removes obsolete members and invalidates stale in-flight lookups. */
@@ -1214,24 +1193,12 @@ class EndpointRecoveryBackoff {
             clear()
             return
         }
-        val removed = pendingTargets.values.any { it.memberKey !in activeMemberKeys }
-        val nextMap = LinkedHashMap<String, Target>()
-        failedTargets.filter { it.host.isNotEmpty() && it.memberKey in activeMemberKeys }
-            .forEach { nextMap[it.path] = it }
-        val changed = removed || nextMap.keys != pendingTargets.keys || nextMap != pendingTargets
-        if (!changed) return
+        val failed = failedTargets.filter { it.host.isNotEmpty() && it.memberKey in activeMemberKeys }
+        if (failed.associateBy { it.path } == pendingTargets) return
         epoch++
         inFlightToken = null
-        pendingTargets.clear()
-        pendingTargets.putAll(nextMap)
         this.online = online
-        if (pendingTargets.isEmpty()) {
-            attempts = 0
-            nextRetryAt = null
-        } else {
-            attempts = 1
-            nextRetryAt = if (online && !inDoze) now + delayFor(0) else null
-        }
+        settle(failed, tried = 0, now)
     }
 
     /** Cancels in-flight retries on network change and schedules an immediate retry when online. */
@@ -1321,20 +1288,7 @@ class EndpointRecoveryBackoff {
         if (!isCurrent(attempt)) return false
         inFlightToken = null
         this.online = online
-        val allowedPaths = pendingTargets.keys
-        val remaining = LinkedHashMap<String, Target>()
-        stillFailed.filter { it.path in allowedPaths && it.host.isNotEmpty() }
-            .forEach { remaining[it.path] = it }
-        pendingTargets.clear()
-        pendingTargets.putAll(remaining)
-        if (pendingTargets.isEmpty()) {
-            attempts = 0
-            nextRetryAt = null
-        } else {
-            val delay = delayFor(attempts)
-            attempts++
-            nextRetryAt = if (online && !inDoze) now + delay else null
-        }
+        settle(stillFailed.filter { it.path in pendingTargets }, tried = attempts, now)
         return true
     }
 

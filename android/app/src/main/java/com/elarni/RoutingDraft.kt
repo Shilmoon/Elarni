@@ -202,23 +202,18 @@ object RoutingPresets {
     @Volatile private var cached: RoutingPresetsData? = null
     @Volatile private var loader: () -> JSONObject = { Native.domain("routingPresets", JSONObject()) }
 
-    private fun JSONObject.strictStrings(key: String): List<String> {
-        val array = opt(key) as? JSONArray ?: throw AppFailure("invalid_input")
-        if (array.length() == 0) throw AppFailure("invalid_input")
-        return List(array.length()) { index ->
-            (array.opt(index) as? String)?.takeIf(String::isNotEmpty) ?: throw AppFailure("invalid_input")
-        }
-    }
+    private fun JSONObject.nonEmptyStrings(key: String): List<String> =
+        strictStringList(key).also { if (it.isEmpty() || "" in it) throw AppFailure("invalid_input") }
 
     /** Strictly decodes a v1 `routingPresets` response from `elarni-domain`. */
     fun decode(response: JSONObject): RoutingPresetsData {
         if (response.opt("schemaVersion") != 1) throw AppFailure("invalid_input")
         val presets = response.opt("presets") as? JSONObject ?: throw AppFailure("invalid_input")
-        val russianSites = presets.strictStrings("russianSites")
+        val russianSites = presets.nonEmptyStrings("russianSites")
         val defaults = response.opt("defaults") as? JSONObject ?: throw AppFailure("invalid_input")
         val profileDefaults = defaults.opt("profile") as? JSONObject ?: throw AppFailure("invalid_input")
         val customDnsDefaults = defaults.opt("customDns") as? JSONObject ?: throw AppFailure("invalid_input")
-        val customDnsFields = defaults.strictStrings("customDnsFields")
+        val customDnsFields = defaults.nonEmptyStrings("customDnsFields")
         return RoutingPresetsData(russianSites, profileDefaults, customDnsDefaults, customDnsFields)
     }
 
@@ -785,11 +780,12 @@ class RoutingDraft private constructor(
         val cleanDomains = domains.map(String::trim).filter(String::isNotEmpty).distinct()
         val cleanIps = ips.map(String::trim).filter(String::isNotEmpty).distinct()
         if (cleanDomains.isEmpty() && cleanIps.isEmpty()) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
-        if (cleanDomains.any { !PolicyRouting.validMatcher(it, false) } || cleanIps.any { !PolicyRouting.validMatcher(it, true) }) {
-            throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
-        }
+        if (PolicyRouting.refusedMatcher(cleanDomains, cleanIps) != null) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
         return cleanDomains to cleanIps
     }
+
+    private fun customRule(id: String, domains: List<String>, ips: List<String>, target: PolicyDestination) =
+        obj("kind" to "custom", "id" to id, "domains" to JSONArray(domains), "ips" to JSONArray(ips), "target" to target.toJson())
 
     /** Adds a custom policy rule with unique [id] and validated domain/IP matchers; materializes local policy on first edit. */
     fun addCustomRule(
@@ -805,15 +801,8 @@ class RoutingDraft private constructor(
         val rules = next.objects("rules").toMutableList()
         if (rules.size >= PolicyRouting.MAX_POLICY_RULES) throw AppFailure(PolicyRouting.ERR_BUDGET_EXCEEDED)
         if (rules.any { it.string("kind") == "custom" && it.string("id") == id }) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
-        val entry = obj(
-            "kind" to "custom",
-            "id" to id,
-            "domains" to JSONArray(cleanDomains),
-            "ips" to JSONArray(cleanIps),
-            "target" to target.toJson(),
-        )
         val defaultPos = rules.indexOfFirst { it.string("kind") == "managed" }.let { if (it < 0) rules.size else it }
-        rules.add((insertAt ?: defaultPos).coerceIn(0, rules.size), entry)
+        rules.add((insertAt ?: defaultPos).coerceIn(0, rules.size), customRule(id, cleanDomains, cleanIps, target))
         next.put("rules", JSONArray(rules))
         return withPolicy(next)
     }
@@ -826,13 +815,7 @@ class RoutingDraft private constructor(
         val rules = current.objects("rules").toMutableList()
         val at = rules.indexOfFirst { it.string("kind") == "custom" && it.string("id") == ruleId }
         if (at < 0) return this
-        rules[at] = obj(
-            "kind" to "custom",
-            "id" to ruleId,
-            "domains" to JSONArray(cleanDomains),
-            "ips" to JSONArray(cleanIps),
-            "target" to target.toJson(),
-        )
+        rules[at] = customRule(ruleId, cleanDomains, cleanIps, target)
         return withPolicy(current.copy().put("rules", JSONArray(rules)))
     }
 
@@ -877,13 +860,7 @@ class RoutingDraft private constructor(
         if (rules.size >= PolicyRouting.MAX_POLICY_RULES) throw AppFailure(PolicyRouting.ERR_BUDGET_EXCEEDED)
         val section = rules.indexOfFirst { it.string("kind") == "builtin" && it.string("action") == from.name.lowercase() }
             .let { if (it < 0) rules.size else it }
-        rules.add(section, obj(
-            "kind" to "custom",
-            "id" to customRuleId,
-            "domains" to JSONArray(cleanDomains),
-            "ips" to JSONArray(cleanIps),
-            "target" to target.toJson(),
-        ))
+        rules.add(section, customRule(customRuleId, cleanDomains, cleanIps, target))
         next.put("rules", JSONArray(rules))
         return withPolicy(next) {
             for (net in listOf(false, true)) {
@@ -964,7 +941,10 @@ class RoutingDraft private constructor(
     fun text(action: PathAction, sites: String, networks: String) = edit { put(key(action, false), JSONArray(lines(sites))); put(key(action, true), JSONArray(lines(networks))) }
     /** Adds the Russian sites preset to Direct: the user's lines stay first and each site is added once. */
     fun addRussianSites(sites: List<String> = RoutingPresets.load().russianSites) =
-        edit { put("DirectSites", JSONArray(lines(withSites(strings("DirectSites").joinToString("\n"), sites)))) }
+        edit {
+            val current = lines(strings("DirectSites").joinToString("\n"))
+            put("DirectSites", JSONArray(current + sites.filter { it !in current }))
+        }
 
     val proxyFallback: Boolean get() = cachedFallback ?: normalizedLazy.proxyFallback ?: true
 

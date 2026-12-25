@@ -101,16 +101,15 @@ object Native {
     // A download, policy, reload, or probe-scheduler failure keeps its bounded class code.
     private val passedThrough = setOf(
         "hwid_required", "hwid_limit", "invalid_target", "fetch_cancelled", "invalid_backup", "invalid_backup_password",
-        "probe_cancelled", "probe_busy", "probe_budget_exhausted", "probe_queue_timeout", "probe_rate_limited", "probe_network_changed",
-        "probe_scheduler_closed", "probe_permit_invalid", "probe_permit_expired", "probe_invalid",
+        "probe_cancelled", "probe_busy", "probe_queue_timeout", "probe_rate_limited", "probe_network_changed",
+        "probe_scheduler_closed",
         "fetch_failed", "dns_failed", "provider_unreachable", "provider_error", "rate_limited", "subscription_denied",
         "subscription_unavailable", "recording_empty", "input_too_large", "unencrypted_server", "encrypted_feed",
         "invalid_assets", "assets_unavailable", "invalid_geodata", "missing_geodata",
         "policy_invalid", "policy_manifest_required", "policy_manifest_oversized", "policy_install_failed",
         "policy_session_changed", "policy_revision_conflict", "policy_strategy_unsupported", "policy_member_unavailable",
         "policy_runtime_unsupported", "policy_budget_exceeded", "policy_group_in_use", "policy_reference_missing",
-        "policy_assets_missing", "policy_fallback_running", "restart_needed", "xray_config_invalid", "xray_reload_failed",
-        "socket_protection_denied",
+        "policy_assets_missing", "policy_fallback_running", "policy_group_import_disabled", "backup_failed", "restart_needed", "xray_config_invalid", "xray_reload_failed",
     )
 
     internal fun canonicalErrorCode(raw: String): String {

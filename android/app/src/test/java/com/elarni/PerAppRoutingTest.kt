@@ -7,7 +7,7 @@ import org.junit.Test
 
 /**
  * Replay of `native/elarni-domain/tests/fixtures/per_app_routing.json`
- * through Android's [PerAppList], [Settings.perAppExport], [Catalog.routeInstead], and
+ * through Android's [PerAppList], [Catalog.routeInstead], and
  * [Catalog.restoreTargets] wrappers, plus strict `schemaVersion == 1` enforcement checks.
  */
 class PerAppRoutingTest {
