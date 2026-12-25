@@ -1637,9 +1637,9 @@ class Repository(private val app: ElarniApplication) {
     }
     fun cancel(): Long { val generation = epoch.incrementAndGet(); Native.cancelOperations(); return generation }
     private val updateEnds = AtomicLong()
-    /** The Cancel of a subscription update: it ends the update and the download it is in, but not a start or restart of
-     *  the connection. */
-    fun cancelUpdate() { updateEnds.incrementAndGet(); Native.cancelOperations("Fetch") }
+    /** The Cancel of a subscription update: it ends the update and the subscription it downloads, but not a start or
+     *  restart of the connection, nor the routing files that waits for. */
+    fun cancelUpdate() { updateEnds.incrementAndGet(); Native.cancelOperations(method = "fetchSubscription") }
     /** Runs [work] as one subscription update, which the state shows from this call until [work] ends. [work] gets a
      *  check that says whether its Cancel has ended the update since. A Connect or a Stop from elsewhere (the tile,
      *  an automation) interrupts only the download in progress, as [cancel] does for any command. */
@@ -2555,8 +2555,8 @@ class Repository(private val app: ElarniApplication) {
             }
         }
         check(generation, ended)
-        awaitApproval(id, warning, generation)
-        check(generation)
+        awaitApproval(id, warning, generation, ended)
+        check(generation, ended)
         // A background refresh records its own wait above without replacing an active challenge already shown
         // to the user (for example a pending new import whose only copy lives in approval).
         if (preservesActiveApproval(manual, approval != null)) return obj("warning" to warning)
@@ -2571,7 +2571,7 @@ class Repository(private val app: ElarniApplication) {
         if (error is ResourceReview) throw error
         // A download that a network change cancelled did not fail; F7 disabled-capability refusals write nothing.
         check(generation, ended); if (!shouldRecordRefreshFailure(error, code(error))) throw error
-        if (recordRefreshFailureToCatalog(catalog, id, code(error), manual, added) { failed, refresh -> apply(failed, generation, refresh = refresh) }) {
+        if (recordRefreshFailureToCatalog(catalog, id, code(error), manual, added) { failed, refresh -> apply(failed, generation, refresh = refresh, ended = ended) }) {
             throw AppFailure(code(error), error, source = id)
         }
         throw error
@@ -2579,11 +2579,11 @@ class Repository(private val app: ElarniApplication) {
     /** A subscription whose refresh needs the user's approval waits for it in the applied catalog too, a restart included: its
      *  next attempt is at most two hours ahead, and it holds back no other subscription (D-2). One an import is adding is not
      *  stored yet. */
-    private fun awaitApproval(id: String, warning: JSONObject?, generation: Long) {
+    private fun awaitApproval(id: String, warning: JSONObject?, generation: Long, ended: () -> Boolean = { false }) {
         if (warning == null || catalog.sources.none { it.string("id") == id }) return
-        check(generation)
+        check(generation, ended)
         val waiting = catalog.copy(); waiting.awaitApproval(id, warning.optJSONArray("riskCodes"))
-        apply(waiting, generation, refresh = true)
+        apply(waiting, generation, refresh = true, ended = ended)
     }
     private fun challenge(candidate: Catalog, warning: JSONObject, explicitImport: Boolean = false): JSONObject {
         val token = newId(); warning.put("token", token)

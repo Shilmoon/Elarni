@@ -1187,6 +1187,23 @@ class AndroidVpnE2E {
             repo.cancelUpdate()
             runCatching { ui.waitUntil(15_000) { repo.state.value.connection == "connected" } }
             assertEquals("The update's Cancel ended the start", "connected", repo.state.value.connection)
+            // Nor the routing files a start downloads; the Cancel of a command ends those too.
+            ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { stalled ->
+                val request = obj("url" to "http://127.0.0.1:${stalled.localPort}/list", "resourceKind" to "domains")
+                request.put("approvedChain", Native.cancellable("fetchResource", request).getJSONObject("warning").getJSONArray("chain"))
+                val download = Executors.newSingleThreadExecutor().submit<String> {
+                    try { Native.cancellable("fetchResource", request); "completed" } catch (error: AppFailure) { error.code }
+                }
+                stalled.soTimeout = 10_000
+                stalled.accept().use {
+                    repo.cancelUpdate()
+                    assertThrows("The update's Cancel ended a list's download", java.util.concurrent.TimeoutException::class.java) {
+                        download.get(1, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    repo.cancel()
+                    assertEquals("fetch_cancelled", download.get(10, java.util.concurrent.TimeUnit.SECONDS))
+                }
+            }
         } }
     }
 
