@@ -744,7 +744,6 @@ final class SubscriptionStore {
       sourceRef: sourceRef,
       finalURLRef: nil,
       lastSuccessfulFetch: nil,
-      contentDigest: nil,
       status: "refreshing",
       riskCodes: nil,
       nodes: [],
@@ -956,7 +955,7 @@ final class SubscriptionStore {
         title: old.isLocal == true ? "Local profiles" : imported.provider?["title"] as? String,
         // A source that never refreshed has a placeholder, not a provider's title.
         previousTitle: old.lastSuccessfulFetch == nil ? nil : old.providerName,
-        finalURL: fetched.finalURL, data: fetched.data, notices: imported.notices,
+        finalURL: fetched.finalURL, notices: imported.notices,
         merge: MergeInput(refused: imported.refused, skippedCount: imported.importSkippedCount,
           skippedKinds: imported.importSkippedKinds, explicitImport: explicit, reserve: imported.reserve,
           providerHideURL: metadata.hideURL == true, previousHideURL: old.metadata?.hideURL == true,
@@ -1199,10 +1198,6 @@ final class SubscriptionStore {
     })
   }
 
-  var protectedSecretRefs: Set<String> {
-    Self.catalogLiveSecretRefs(catalog).union(activeSnapshotSecretRefs())
-  }
-
   func beginPublication(_ candidate: RefreshCandidate) throws -> Bool {
     guard transaction == nil, !runtimeReconciliationRequired else { throw SubscriptionError.invalidState }
     let index = try requireRefresh(candidate.record.id, candidate.generation)
@@ -1237,7 +1232,6 @@ final class SubscriptionStore {
     let targetRevision = coordinatedRevision + 1
     var nextCatalog = catalog
     nextCatalog.subscriptions[index] = record
-    nextCatalog.publishedRevision = record.publishedRevision
     if removed { nextCatalog.selectedNodeID = nil }
     // Before any journal or store is written; a locked Keychain fails closed here.
     let staged = routing.catalogSchemaVersion != 2 ? stagedBase : try stagedRouting(from: stagedBase) {
@@ -1260,7 +1254,6 @@ final class SubscriptionStore {
     do {
       candidate.merge?.removedAtPublication = removed
       catalog.subscriptions[index] = record
-      catalog.publishedRevision = record.publishedRevision
       if removed { catalog.selectedNodeID = nil }
       // A selected automatic entry follows the provider's new one, unless the user picked a server since the merge.
       if !removed, candidate.selection?.action == .anchor, catalog.selectedNodeID == candidate.merge?.selected,
@@ -1273,7 +1266,7 @@ final class SubscriptionStore {
          record.nodes.contains(where: { $0.id == first && $0.format != "telegram" }) {
         catalog.selectedNodeID = first
       }
-      try routing.restore(staged, publishedRevision: record.publishedRevision)
+      try routing.restore(staged)
       try onTransactionPhase?("afterRoutingWrite")
       try writeApprovalChain(candidate.approvedChain, subscriptionID: record.id)
       try saveCatalog(subscriptionID: record.id, coordinatedTarget: targetRevision)
@@ -1463,7 +1456,6 @@ final class SubscriptionStore {
     if routing.hasV2PolicyState {
       try enforceImpactApproval(
         mutations: [.removeSubscription(id)],
-        perAppTargets: perAppTargets,
         expectedRevision: expectedRevision,
         approvedImpact: approvedImpact
       )
@@ -1870,7 +1862,6 @@ final class SubscriptionStore {
     if routing.hasV2PolicyState {
       try enforceImpactApproval(
         mutations: mutations,
-        perAppTargets: [:],
         expectedRevision: expectedRevision,
         approvedImpact: approvedImpact
       )
@@ -3351,7 +3342,6 @@ final class SubscriptionStore {
     title: String?,
     previousTitle: String? = nil,
     finalURL: URL,
-    data: Data,
     notices: [String] = [],
     merge: MergeInput?
   ) throws -> (record: SubscriptionRecord, newSecretRefs: [String], merge: MergeDecision?) {
@@ -3677,7 +3667,6 @@ final class SubscriptionStore {
           sourceRef: old.sourceRef,
           finalURLRef: finalRef,
           lastSuccessfulFetch: Date(),
-          contentDigest: Data(SHA256.hash(data: data)).base64EncodedString(),
           status: "ready",
           riskCodes: nil,
           nodes: nodes,
@@ -3705,7 +3694,7 @@ final class SubscriptionStore {
   private func selectedRoutingContent(_ supplied: [String]) -> (content: String?, refused: Bool) {
     // The last profile the decoder accepts applies (N-4). A profile it refuses is left out and noted: it must not
     // cost the user the servers it came with.
-    let accepted = supplied.filter { RoutingDomainDecoder.canonicalImport($0) != nil }
+    let accepted = supplied.filter(RoutingDomainDecoder.isRoutingInput)
     return (accepted.last, accepted.count != supplied.count)
   }
 
@@ -3725,7 +3714,7 @@ final class SubscriptionStore {
   }
 
   typealias ParsedImport = (nodes: [ParsedNode], directives: [String], hideURL: Bool, newSourceURL: String?,
-    systemResolverDNS: Bool, fallbackURL: String?, skippedCount: Int, skippedKinds: String, notices: [String])
+    fallbackURL: String?, skippedCount: Int, skippedKinds: String, notices: [String])
 
   /// A feed's servers. `sourceURL` names the feed a refresh fetched; the core then returns a public feed's message
   /// lines ("📊 10GB left", "Device limit reached") as `notices` instead of servers. An import without it, such as a
@@ -3749,7 +3738,7 @@ final class SubscriptionStore {
     for kind in imported.importSkippedKinds + imported.refused.map(\.kind) where !kind.isEmpty && !kinds.contains(kind) && kinds.count < 5 {
       kinds.append(kind)
     }
-    return (imported.nodes, imported.directives, imported.hideURL, imported.newSourceURL, imported.systemResolverDNS,
+    return (imported.nodes, imported.directives, imported.hideURL, imported.newSourceURL,
       imported.fallbackURL, imported.importSkippedCount + imported.refused.count, kinds.joined(separator: ", "), imported.notices)
   }
 
@@ -3850,7 +3839,6 @@ final class SubscriptionStore {
       importSkippedKinds: (imported["skipped"] as? [[String: Any]] ?? []).compactMap { $0["kind"] as? String })
     feed.hideURL = imported["hideURL"] as? Bool == true
     feed.newSourceURL = imported["newSourceURL"] as? String
-    feed.systemResolverDNS = imported["systemResolverDNS"] as? Bool == true
     feed.fallbackURL = imported["fallbackURL"] as? String
     feed.notices = imported["notices"] as? [String] ?? []
     feed.provider = imported["provider"] as? [String: Any]
@@ -4003,7 +3991,7 @@ final class SubscriptionStore {
     var replacement = try Self.unwrapCapabilityRefusal {
       try buildReplacement(old: record, parsed: parsed, metadata: record.metadata, links: links,
         title: record.providerName, finalURL: links.urls["source"].flatMap(URL.init(string:)) ?? URL(string: "elarni://local")!,
-        data: try JSONEncoder().encode(parsed.map(\.outbound)), notices: record.notices ?? [], merge: nil)
+        notices: record.notices ?? [], merge: nil)
     }
     replacement.record.refreshSchedule = record.refreshSchedule
     replacement.record.refreshInterval = record.refreshInterval
@@ -4313,44 +4301,6 @@ final class SubscriptionStore {
 
   // MARK: - Coordinated Policy v2, Impact, Reconciliation, Budget & Portable Export
 
-  /// Whether `config`'s first outbound dials through another server, matching
-  /// `native/elarni-domain/src/compiler.rs`. Empty `""` and `null` are unchained.
-  nonisolated static func outboundDialsThrough(_ config: [String: Any]) -> Bool {
-    let outbound = config["outbounds"] == nil ? config : (config["outbounds"] as? [Any])?.first as? [String: Any]
-    guard let stream = outbound?["streamSettings"] as? [String: Any] else { return false }
-    func dialer(_ sockopt: Any?) -> Any? { (sockopt as? [String: Any])?["dialerProxy"] }
-    func invalid(_ value: Any?) -> Bool {
-      guard let value else { return false }
-      return !(value is NSNull) && !(value is String)
-    }
-    func chained(_ value: Any?) -> Bool { (value as? String)?.isEmpty == false }
-    let sockopt = stream["sockopt"] as? [String: Any]
-    let mainDialer = dialer(sockopt)
-    let echDialer = dialer((stream["tlsSettings"] as? [String: Any])?["echSockopt"])
-    let download = downloadSettings(stream)
-    let downloadDialer = dialer(download?["sockopt"])
-    let downloadEchDialer = dialer((download?["tlsSettings"] as? [String: Any])?["echSockopt"])
-    if invalid(mainDialer) || invalid(echDialer) || invalid(downloadDialer) || invalid(downloadEchDialer) {
-      return false
-    }
-    if chained(mainDialer) || chained(echDialer) { return true }
-    let penetrate = (sockopt?["penetrate"] as? NSNumber)
-      .map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } == true
-    return (!penetrate && chained(downloadDialer)) || chained(downloadEchDialer)
-  }
-
-  private nonisolated static func downloadSettings(_ stream: [String: Any]) -> [String: Any]? {
-    let rawMethod = stream["method"].flatMap { $0 is NSNull ? nil : $0 }
-    let rawNetwork = rawMethod ?? stream["network"]
-    let network = (rawNetwork as? String)?.lowercased() ?? "raw"
-    guard network == "xhttp" || network == "splithttp" else { return nil }
-    let key = stream["xhttpSettings"] is [String: Any] ? "xhttpSettings" : "splithttpSettings"
-    guard let transport = stream[key] as? [String: Any] else { return nil }
-    let rawExtra = transport["extra"].flatMap { $0 is NSNull ? nil : $0 }
-    let container = rawExtra != nil ? (rawExtra as? [String: Any]) : transport
-    return container?["downloadSettings"] as? [String: Any]
-  }
-
   /// Asks Rust `policyNodeFacts` about configs, in order.
   private func requestNodeFacts(_ nodes: [(format: String, config: Data)]) throws -> [PolicyNodeFacts] {
     guard !nodes.isEmpty else { return [] }
@@ -4484,7 +4434,7 @@ final class SubscriptionStore {
       payload["confirmations"] = try RoutingDomainDecoder.encodeJSONArray(confirmations)
     }
     if let edit { payload["edit"] = edit }
-    let reply = try RoutingDomainDecoder.reconcilePolicy(payload)
+    let reply = try RoutingDomainDecoder.requestPolicy("reconcileRoutingPolicy", payload: payload)
     func list<T: Decodable>(_ key: String) throws -> [T] {
       try (reply[key] as? [Any] ?? []).map { try RoutingDomainDecoder.decodeJSONObject(T.self, from: $0) }
     }
@@ -4583,14 +4533,13 @@ final class SubscriptionStore {
 
   private func enforceImpactApproval(
     mutations: [PolicyCatalogMutation],
-    perAppTargets: [String: String],
     expectedRevision: UInt64?,
     approvedImpact: Bool
   ) throws {
     if let expectedRevision, expectedRevision != coordinatedRevision {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
     }
-    let report = try policyImpact(mutations: mutations, perAppTargets: perAppTargets)
+    let report = try policyImpact(mutations: mutations)
     let impacted = ["affectedGroups", "affectedProfiles"].contains { !(report[$0] as? [Any] ?? []).isEmpty }
     // A caller that read this revision approves what leaves nothing to resolve: a group with fewer members.
     if impacted && (expectedRevision == nil || !approvedImpact && report["requiresResolution"] as? Bool != false) {
@@ -4643,7 +4592,7 @@ final class SubscriptionStore {
         return ["server": try RoutingDomainDecoder.encodeJSONObject(ref), "bytes": bytes]
       }
     }
-    guard let exceeded = try RoutingDomainDecoder.policyBudget(payload)["exceeded"] as? [[String: Any]] else {
+    guard let exceeded = try RoutingDomainDecoder.requestPolicy("routingPolicyBudget", payload: payload)["exceeded"] as? [[String: Any]] else {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported"))
     }
     if let first = exceeded.first {
@@ -5230,7 +5179,6 @@ private struct SubscriptionCatalog: Codable {
   let schemaVersion: Int
   var subscriptions: [SubscriptionRecord]
   var selectedNodeID: String?
-  var publishedRevision: String?
   var installationID: String?
   var runtimeReconciliationRequired: Bool?
   var catalogRevision: UInt64? = nil
@@ -5244,7 +5192,6 @@ private struct SubscriptionRecord: Codable {
   var sourceRef: String
   var finalURLRef: String?
   var lastSuccessfulFetch: Date?
-  var contentDigest: String?
   var status: String
   var riskCodes: [String]?
   var nodes: [SubscriptionNode]
@@ -5369,7 +5316,6 @@ struct ImportedFeed {
   var refusal: SubscriptionError?
   var hideURL = false
   var newSourceURL: String?
-  var systemResolverDNS = false
   var fallbackURL: String?
   var notices: [String] = []
   /// What the provider said beside its servers (importClientProfiles' `provider`), when the request sent headers.

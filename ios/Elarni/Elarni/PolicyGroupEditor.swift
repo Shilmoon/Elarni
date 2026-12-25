@@ -281,33 +281,23 @@ enum PolicyDeleteResolution: Equatable {
 struct PolicyImpactPreview: Equatable {
   struct AffectedRuleItem: Identifiable, Equatable {
     let id: String
-    let profileID: String
     let profileName: String
     let profileEnabled: Bool
     let ruleKind: String
     let ruleID: String?
-    let sourceID: String?
-    let referenceKind: String
     let consequence: String
-    let requiresDecision: Bool
   }
 
   struct AffectedGroupItem: Identifiable, Equatable {
     let id: String
     let groupName: String
-    let strategy: PolicyGroupStrategy
-    let affectedMemberCount: Int
     let remainingMemberCount: Int
-    let selectedMemberAffected: Bool
     let wouldEmptyGroup: Bool
     let wouldBlockGroup: Bool
-    let consequence: String
   }
 
   let revision: UInt64
   let hasImpact: Bool
-  let requiresResolution: Bool
-  let blockingError: String?
   let affectedRules: [AffectedRuleItem]
   let affectedGroups: [AffectedGroupItem]
   let affectedAssignmentCount: Int
@@ -315,14 +305,11 @@ struct PolicyImpactPreview: Equatable {
 
 struct PolicyPendingIdentityItem: Identifiable, Equatable {
   let id: String
-  let expectedRevision: UInt64
   let locator: PolicyBindingLocator
   let previousLabel: String
   let candidateServer: PolicyServerRef
   let candidateIdentityDigest: String
   let candidateLabel: String
-  let reason: String
-  let detectedRevision: UInt64
 }
 
 struct PolicyUnavailableRuleItem: Identifiable, Equatable {
@@ -416,10 +403,8 @@ struct RoutingExportPreview: Equatable {
   let strippedSystemDNSDomains: Int
   let requiresLossConsent: Bool
   let requiresManagedSnapshotConsent: Bool
-  let refusalCode: String?
   let refusalReason: String?
   let exportedContent: String?
-  let exportedFormat: String?
 }
 
 // MARK: - Localized Copy & Reusable Badges
@@ -747,19 +732,11 @@ struct PolicyGroupsListSheet: View {
   @Environment(\.dismiss) private var dismiss
   @State private var snapshot: PolicyEditingSnapshot
   @State private var editingDraft: GroupEditorRoute?
-  @State private var deletingImpact: GroupDeletePrompt?
-  @State private var conflictMessage: String?
 
   struct GroupEditorRoute: Identifiable {
     let id = UUID()
     let group: PolicyGroup?
     let snapshot: PolicyEditingSnapshot
-  }
-
-  struct GroupDeletePrompt: Identifiable {
-    let id = UUID()
-    let group: PolicyGroup
-    let impact: PolicyImpactPreview
   }
 
   init(snapshot: PolicyEditingSnapshot) {
@@ -771,15 +748,6 @@ struct PolicyGroupsListSheet: View {
   var body: some View {
     NavigationStack {
       AppList {
-        if let conflictMessage {
-          Section {
-            VStack(alignment: .leading, spacing: 8) {
-              Text(conflictMessage).font(.footnote).foregroundStyle(AppPalette.warning)
-              Button("Reload") { reloadAtomically() }
-                .buttonStyle(.bordered).accessibilityIdentifier("policy.groups.reload")
-            }
-          }
-        }
         Section {
           if snapshot.policyGroups.isEmpty {
             AppEmptyState(
@@ -846,23 +814,6 @@ struct PolicyGroupsListSheet: View {
       .sheet(item: $editingDraft, onDismiss: { reloadAtomically() }) { route in
         PolicyGroupEditorView(group: route.group, snapshot: route.snapshot)
       }
-      .sheet(item: $deletingImpact, onDismiss: { reloadAtomically() }) { prompt in
-        PolicyImpactSheet(
-          title: String(localized: "Delete \(prompt.group.name)?"),
-          subjectDescription: String(localized: "Deleting this server group affects the routing profiles below."),
-          impact: prompt.impact,
-          snapshot: snapshot,
-          excludedServers: [],
-          excludedGroupIDs: [prompt.group.id],
-          allowGroupTargetReplacement: true
-        ) { expectedRevision, resolution in
-          try await model.deletePolicyGroupWithResolution(id: prompt.group.id, expectedRevision: expectedRevision, resolution: resolution)
-        } reloadImpact: {
-          let fresh = model.policyEditingSnapshot()
-          let impact = try model.previewPolicyImpact(mutations: [.deleteGroup(prompt.group.id)])
-          return (fresh, impact)
-        }
-      }
       .appErrors()
     }
     .accessibilityIdentifier("policy.groupsList")
@@ -870,7 +821,6 @@ struct PolicyGroupsListSheet: View {
 
   private func reloadAtomically() {
     snapshot = model.policyEditingSnapshot()
-    conflictMessage = nil
   }
 }
 

@@ -397,7 +397,7 @@ final class RoutingExplainTests: XCTestCase {
     XCTAssertEqual(overview.policyVersion, 1)
     XCTAssertFalse(overview.overlapsComplete)
     XCTAssertTrue(overview.overlaps.contains { $0.ruleId == "r-conflict" && $0.kind == "identicalTextDifferentTarget" })
-    XCTAssertTrue(overview.dns.systemSuppressed.contains { $0.domain == "secret.corp.lan" && $0.ruleId == "r-secret" })
+    XCTAssertTrue((overview.dns.systemSuppressed ?? []).contains { $0.domain == "secret.corp.lan" && $0.ruleId == "r-secret" })
     XCTAssertTrue(overview.warnings.contains { $0.code == "policy_dns_conflict" })
 
     // Managed ready list matches cleanly with live group active member Exit B and pinned protected DNS.
@@ -406,7 +406,7 @@ final class RoutingExplainTests: XCTestCase {
     let managedCheck = try await RoutingExplain.policyCheck(checkBase)
     XCTAssertEqual(managedCheck.hit?.ruleId, "managed:ml-ready")
     XCTAssertEqual(managedCheck.uncertain, false)
-    if case .groupMember(_, let gName, let member)? = managedCheck.decision?.actualChoice {
+    if case .groupMember(let gName, let member)? = managedCheck.decision?.actualChoice {
       XCTAssertEqual(gName, "Media")
       XCTAssertEqual(member.label, "Exit B")
     } else {
@@ -430,7 +430,7 @@ final class RoutingExplainTests: XCTestCase {
     checkBase["target"] = "secret.corp.lan"
     let secretCheck = try await RoutingExplain.policyCheck(checkBase)
     XCTAssertEqual(secretCheck.dns?.systemSuppressed, true)
-    XCTAssertTrue(secretCheck.dns?.warnings.contains { $0.code == "policy_dns_conflict" } == true)
+    XCTAssertTrue(secretCheck.dns?.warnings?.contains { $0.code == "policy_dns_conflict" } == true)
     let secretDNSLines = RoutingWords.policyCheckDNS(try XCTUnwrap(secretCheck.dns), overview.dns, systemDNSUnavailable: false)
     XCTAssertTrue(secretDNSLines.contains { $0.contains("HTTP Only") })
     XCTAssertTrue(secretDNSLines.contains { $0.contains("System DNS") })
@@ -577,7 +577,6 @@ final class RoutingExplainTests: XCTestCase {
     XCTAssertNotNil(cache.policyOverview(key)?.data, "the cancelled load removed the overview")
   }
 
-  /// Round 1 Findings 5 & 6:
   /// - Unsupported Overview fails closed to `.unavailable` (never falling back to `nil` profile / Default Proxy).
   /// - Exact Go wire reason codes map to localized group/degraded/member copy without falsely marking
   ///   individual member failures as whole-group traffic blocks.

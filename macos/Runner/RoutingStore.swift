@@ -78,16 +78,11 @@ struct PolicyGroup: Codable, Equatable {
   var members: [PolicyGroupMember]
   var selectedMemberId: String?
   var blockedReason: PolicyUnavailableReason?
-
-  enum CodingKeys: String, CodingKey {
-    case id, name, strategy, members, selectedMemberId, blockedReason
-  }
 }
 
-private func requireClosedKeys(_ decoder: Decoder, allowed: Set<String>, exact: Int? = nil) throws -> KeyedDecodingContainer<AnyCodingKey> {
+private func requireClosedKeys(_ decoder: Decoder, allowed: Set<String>) throws -> KeyedDecodingContainer<AnyCodingKey> {
   let raw = try decoder.container(keyedBy: AnyCodingKey.self)
-  guard raw.allKeys.allSatisfy({ allowed.contains($0.stringValue) }),
-        exact == nil || raw.allKeys.count == exact else {
+  guard raw.allKeys.allSatisfy({ allowed.contains($0.stringValue) }) else {
     throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "unexpected policy field"))
   }
   return raw
@@ -913,7 +908,7 @@ final class RoutingStore {
     let lists = try managedListStates(profileID: id)
     if !lists.isEmpty { payload["managedLists"] = lists }
     if !restrictedURLs.isEmpty { payload["restrictedUrls"] = restrictedURLs }
-    return try RoutingDomainDecoder.exportRoutingProfile(payload)
+    return try RoutingDomainDecoder.requestPolicy("exportRoutingProfile", payload: payload)
   }
 
   func isProfileRestrictedLineage(id: String) -> Bool {
@@ -1169,10 +1164,9 @@ final class RoutingStore {
     return try checkpoint()
   }
 
-  func restore(_ checkpoint: Data, publishedRevision: String? = nil) throws {
+  func restore(_ checkpoint: Data) throws {
     var restored = try JSONDecoder().decode(RoutingCatalog.self, from: checkpoint)
     try Self.validateCatalogSchema(restored)
-    if let publishedRevision { restored.publishedRevision = publishedRevision }
     for index in restored.profiles.indices { restored.profiles[index].publicationGeneration = UUID() }
     let previous = catalog
     let previousRevision = currentRevision
@@ -1255,9 +1249,6 @@ final class RoutingStore {
       catalog.profiles.append(RoutingRecord(
         id: id,
         name: name,
-        providerSubscriptionID: nil,
-        providerProfile: nil,
-        providerRouteModel: nil,
         workingProfile: profileData,
         routeModel: routeData,
         edited: true,
@@ -1266,8 +1257,6 @@ final class RoutingStore {
         geofileStatus: "pending",
         geoipURL: profile["Geoipurl"] as? String,
         geositeURL: profile["Geositeurl"] as? String,
-        lastGeoRefresh: nil,
-        assetRevision: nil,
         reductionStatus: "disabled"
       ))
     }
@@ -1349,8 +1338,6 @@ final class RoutingStore {
           geofileStatus: "pending",
           geoipURL: profile["Geoipurl"] as? String,
           geositeURL: profile["Geositeurl"] as? String,
-          lastGeoRefresh: nil,
-          assetRevision: nil,
           reductionStatus: "disabled"
         ))
       }
@@ -1732,7 +1719,6 @@ final class RoutingStore {
     guard let named = try? RoutingDomainDecoder.geodataRequirements(
       routeModel: Self.decodeRouteModel(its.routeModel, policy: its.policy),
       servers: its.serverGeodata ?? [],
-      includeRelated: false
     ) else { return false }
     // Without lists to read its rules find the same in any files, and in none.
     if !named.hasExternal && named.lists.isEmpty { return true }
@@ -1759,7 +1745,6 @@ final class RoutingStore {
       guard let heldRequirements = try? RoutingDomainDecoder.geodataRequirements(
         routeModel: Self.decodeRouteModel(held.routeModel, policy: held.policy),
         servers: (held.serverGeodata ?? []) + (held.otherGeodata ?? []),
-        includeRelated: false
       ) else { return false }
       if !named.lists.isSubset(of: heldRequirements.lists) { return false }
     }
@@ -1783,7 +1768,6 @@ final class RoutingStore {
             let req = try? RoutingDomainDecoder.geodataRequirements(
               routeModel: model,
               servers: other.serverGeodata ?? [],
-              includeRelated: false
             ) else { continue }
       lists.formUnion(req.lists)
     }
@@ -1836,18 +1820,6 @@ final class RoutingStore {
   private var probePolicies: [String: Bool] = [:]
   private var modelDigests: [String: (model: Data, digest: String)] = [:]
 
-  nonisolated static func isHexAssetRevision(_ value: String) -> Bool {
-    AssetRevision.isHex(value)
-  }
-
-  nonisolated static func isLegacyUUIDAssetRevision(_ value: String) -> Bool {
-    AssetRevision.isLegacyUUID(value)
-  }
-
-  nonisolated static func isValidAssetRevision(_ value: String) -> Bool {
-    AssetRevision.isValid(value)
-  }
-
   nonisolated static func normalizeReductionStatus(_ raw: String?) -> String? {
     switch raw {
     case nil: return "disabled"
@@ -1868,7 +1840,7 @@ final class RoutingStore {
   }
 
   private func assetDirectory(_ revision: String) throws -> String {
-    guard Self.isValidAssetRevision(revision) else { throw RoutingStoreError.invalidCatalog }
+    guard AssetRevision.isValid(revision) else { throw RoutingStoreError.invalidCatalog }
     let url = assetsURL.appendingPathComponent(revision, isDirectory: true)
     var isDirectory: ObjCBool = false
     guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
@@ -1911,7 +1883,7 @@ final class RoutingStore {
   private func originalAssetDirectoryPresent(_ revision: String, requiredFiles: [String]) -> Bool {
     guard let path = try? assetDirectory(revision) else { return false }
     let base = URL(fileURLWithPath: path, isDirectory: true)
-    if Self.isHexAssetRevision(revision) {
+    if AssetRevision.isHex(revision) {
       return requiredFiles.allSatisfy { file in
         let stem = file.hasSuffix(".dat") ? String(file.dropLast(4)) : file
         return FileManager.default.fileExists(atPath: base.appendingPathComponent(stem + ".original.dat").path)
@@ -2011,7 +1983,6 @@ final class RoutingStore {
     return try RoutingDomainDecoder.geodataRequirements(
       routeModel: [:],
       servers: configs,
-      includeRelated: false
     ).selectors
   }
 
@@ -2150,14 +2121,13 @@ final class RoutingStore {
           routeModel: Self.decodeRouteModel(previous.routeModel, policy: previous.policy),
           servers: servers,
           relatedProfiles: related,
-          includeRelated: !others.isEmpty
         )
 
         var previousHex = "", seededLegacy = false
         if let legacyBase = previous.originalAssetRevision ?? previous.assetRevision {
-          if Self.isHexAssetRevision(legacyBase) {
+          if AssetRevision.isHex(legacyBase) {
             previousHex = legacyBase
-          } else if Self.isLegacyUUIDAssetRevision(legacyBase) {
+          } else if AssetRevision.isLegacyUUID(legacyBase) {
             let seedRevision = try Self.randomHexRevision()
             pendingAssetRevisions[job.token, default: []].insert(seedRevision)
             let assets = assetsURL
@@ -2210,7 +2180,7 @@ final class RoutingStore {
           throw CancellationError()
         }
         guard let revision = prepared["assetRevision"] as? String,
-              Self.isHexAssetRevision(revision),
+              AssetRevision.isHex(revision),
               let preparedFiles = prepared["geofiles"] as? [[String: Any]],
               let reductionStatus = prepared["reductionStatus"] as? String,
               ["ready", "disabled", "fullFileFallback"].contains(reductionStatus) else {
@@ -2422,7 +2392,7 @@ final class RoutingStore {
           && ($0.source.destination == source.destination
             || targeted && $0.source.url == source.url && ![$0.source.destination, source.destination].contains("dns"))
       }
-      return ManagedSourceState(source: source, domains: retained?.domains ?? [], revision: retained?.revision,
+      return ManagedSourceState(source: source, domains: retained?.domains ?? [],
         lastSuccessfulFetch: retained?.lastSuccessfulFetch,
         schedule: retained.flatMap { $0.source.url == source.url ? $0.schedule : nil }
           ?? .initial(last: nil, now: now(), interval: Self.managedInterval))
@@ -2548,7 +2518,6 @@ final class RoutingStore {
         throw RoutingStoreError.invalidImport
       }
       candidate.managedSources![sourceIndex].domains = domains
-      candidate.managedSources![sourceIndex].revision = UUID().uuidString.lowercased()
       candidate.managedSources![sourceIndex].lastSuccessfulFetch = now()
       candidate.managedSources![sourceIndex].schedule.succeeded(now: now(), interval: Self.managedInterval, jitter: jitter())
       candidate.routeModel = try effectiveManagedRoute(candidate)
@@ -2594,7 +2563,7 @@ final class RoutingStore {
   /// Resolves the complete original geofile as `<rev>/<name>.original.dat` when present,
   /// falling back to the legacy `<orig>/<name>.dat` layout.
   private func originalAssetURL(for profile: RoutingRecord, name: String) -> URL? {
-    if let rev = profile.assetRevision, Self.isValidAssetRevision(rev) {
+    if let rev = profile.assetRevision, AssetRevision.isValid(rev) {
       let current = assetsURL.appendingPathComponent(rev, isDirectory: true)
         .appendingPathComponent(name + ".original.dat")
       if FileManager.default.fileExists(atPath: current.path) {
@@ -2602,7 +2571,7 @@ final class RoutingStore {
       }
     }
     guard let legacy = profile.originalAssetRevision ?? profile.assetRevision,
-          Self.isValidAssetRevision(legacy) else { return nil }
+          AssetRevision.isValid(legacy) else { return nil }
     return assetsURL.appendingPathComponent(legacy, isDirectory: true)
       .appendingPathComponent(name + ".dat")
   }
@@ -2648,7 +2617,7 @@ final class RoutingStore {
           return (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         }
         let runtimeFile = profile.assetRevision.flatMap {
-          Self.isValidAssetRevision($0)
+          AssetRevision.isValid($0)
             ? assetsURL.appendingPathComponent($0, isDirectory: true).appendingPathComponent(name + ".dat")
             : nil
         }
@@ -2790,13 +2759,12 @@ enum RoutingDomainDecoder {
     routeModel: [String: Any],
     servers: [Any],
     relatedProfiles: [[String: Any]] = [],
-    includeRelated: Bool = false
   ) throws -> GeodataRequirements {
     let payload: [String: Any] = [
       "routeModel": routeModel,
       "servers": servers,
-      "relatedProfiles": includeRelated ? relatedProfiles : [],
-      "includeRelated": includeRelated,
+      "relatedProfiles": relatedProfiles,
+      "includeRelated": !relatedProfiles.isEmpty,
       "includeRelatedExternal": false,
       "preserveExternalCase": false,
     ]
@@ -2929,18 +2897,6 @@ enum RoutingDomainDecoder {
       "catalog": catalog,
       "mutations": mutations,
     ])
-  }
-
-  static func reconcilePolicy(_ payload: [String: Any]) throws -> [String: Any] {
-    try requestPolicy("reconcileRoutingPolicy", payload: payload)
-  }
-
-  static func policyBudget(_ payload: [String: Any]) throws -> [String: Any] {
-    try requestPolicy("routingPolicyBudget", payload: payload)
-  }
-
-  static func exportRoutingProfile(_ payload: [String: Any]) throws -> [String: Any] {
-    try requestPolicy("exportRoutingProfile", payload: payload)
   }
 
   static func sanitizeCatalogBackupV2(catalog: [String: Any], policyGroupImportVersion: Int) throws -> [String: Any] {
@@ -3111,13 +3067,6 @@ enum RoutingDomainDecoder {
   static func catalogBackupRestorePlan(_ payload: [String: Any]) throws -> CatalogBackupRestorePlan {
     try decodeCatalogBackupRestorePlan(try request("catalogBackup", payload: payload))
   }
-
-  static func canonicalImport(_ content: String) -> Data? {
-    guard let decoded = try? decode(content) else { return nil }
-    if decoded.action == "off" { return Data("off".utf8) }
-    guard let profile = decoded.profile else { return nil }
-    return try? JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys])
-  }
 }
 
 /// The Rust `"settingsPlan"` operation shared by the iOS and macOS tunnel settings.
@@ -3250,14 +3199,13 @@ private struct RoutingCatalog: Codable {
   var routingMutationRevision: UInt64?
   var profiles: [RoutingRecord]
   var assignments: [String: String]
-  var publishedRevision: String?
   /// Subscriptions whose routing the user chose; the provider's directives no longer change it.
   var manualAssignments: [String]?
   var policyGroups: [PolicyGroup]?
   var policyBindings: [TrackedPolicyBinding]?
 
   init(schemaVersion: Int, profiles: [RoutingRecord], assignments: [String: String],
-       publishedRevision: String? = nil, manualAssignments: [String]? = nil,
+       manualAssignments: [String]? = nil,
        revision: UInt64? = nil, routingMutationRevision: UInt64? = nil,
        policyGroups: [PolicyGroup]? = nil, policyBindings: [TrackedPolicyBinding]? = nil) {
     self.schemaVersion = schemaVersion
@@ -3265,7 +3213,6 @@ private struct RoutingCatalog: Codable {
     self.routingMutationRevision = routingMutationRevision
     self.profiles = profiles
     self.assignments = assignments
-    self.publishedRevision = publishedRevision
     self.manualAssignments = manualAssignments
     self.policyGroups = policyGroups
     self.policyBindings = policyBindings
@@ -3288,7 +3235,6 @@ private struct RoutingCatalog: Codable {
     }
     profiles = decoded
     assignments = try container.decode([String: String].self, forKey: .assignments)
-    publishedRevision = try container.decodeIfPresent(String.self, forKey: .publishedRevision)
     manualAssignments = try container.decodeIfPresent([String].self, forKey: .manualAssignments)
     policyGroups = try container.decodeIfPresent([PolicyGroup].self, forKey: .policyGroups)
     policyBindings = try container.decodeIfPresent([TrackedPolicyBinding].self, forKey: .policyBindings)
@@ -3303,7 +3249,6 @@ private struct ManagedSourceConfiguration: Codable, Equatable {
 private struct ManagedSourceState: Codable {
   let source: ManagedSourceConfiguration
   var domains: [String]
-  var revision: String?
   var lastSuccessfulFetch: Date?
   var schedule: RefreshSchedule
 }
@@ -3395,14 +3340,6 @@ enum RoutingApplicationRule {
     guard let entry = getpwuid(getuid()), let directory = entry.pointee.pw_dir else { return NSHomeDirectory() }
     return String(cString: directory)
   }()
-
-  static func isVersion(_ name: String) -> Bool {
-    guard let reply = try? RoutingDomainDecoder.request("versionFolderRule", payload: [
-      "action": "isVersionName",
-      "name": name,
-    ]) else { return false }
-    return reply["isVersion"] as? Bool ?? false
-  }
 
   private static func candidateRoot(of path: String) -> String? {
     guard let reply = try? RoutingDomainDecoder.request("versionFolderRule", payload: [

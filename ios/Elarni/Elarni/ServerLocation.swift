@@ -11,7 +11,6 @@ struct ServerLocation: Hashable {
     let russianEntry: Bool
     let displayName: String?
   }
-  private struct SingleReply: Decodable { let location: Parsed }
   private struct BatchReply: Decodable { let locations: [Parsed] }
   private struct CodesReply: Decodable { let codes: [String] }
 
@@ -83,17 +82,8 @@ struct ServerLocation: Hashable {
     return result
   }
 
-  /// Parses all distinct uncached names in batched domain calls so list rebuilds pay no per-row FFI cost.
-  static func preload(_ names: [String]) { _ = resolve(names) }
-
   private static func parsed(_ name: String) -> Parsed {
-    if let saved = cache.object(forKey: name as NSString) { return saved.parsed }
-    if let data = try? requestDomain("serverLocation", ["name": name]),
-       let reply = try? JSONDecoder().decode(SingleReply.self, from: data) {
-      cache.setObject(Cached(reply.location), forKey: name as NSString)
-      return reply.location
-    }
-    return Parsed(code: nil, russianEntry: false, displayName: name)
+    resolve([name])[name] ?? Parsed(code: nil, russianEntry: false, displayName: name)
   }
 
   /// An ISO country code, such as the exit country a trace reports.

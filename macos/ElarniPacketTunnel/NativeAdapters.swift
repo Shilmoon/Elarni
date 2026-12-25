@@ -30,7 +30,6 @@ struct CompiledEndpoint: Sendable {
   /// The compile's "failover" (the balancer and the outbounds of the servers that stand in for the
   /// plan's own) as JSON, and the keychain entries of the servers it was given, in their order.
   var failover: Data? = nil
-  var backups: [String] = []
   /// The keychain entries of the servers it was given as tunnels of their own (the compile's "candidate"), in their order.
   var candidates: [String] = []
   /// Closed v1 `PolicyManifest` JSON from `compileProfile` v2 (paired with unmutated `config`).
@@ -237,7 +236,7 @@ struct CompiledEndpoint: Sendable {
           compiled: compiled,
           config: finalConfigObject,
           selected: plan.secretRef,
-          backups: backups,
+          backups: [],
           candidates: candidates,
           order: asked.servers,
           targets: asked.targets,
@@ -486,7 +485,6 @@ private enum ElarniDomainCompiler {
       requiredInputBytes = try budget.validateCombinedInputBytes(
         primarySecretKey: plan.secretRef,
         primarySecretBytes: endpoint.bytes.count,
-        primaryRouteModelKey: routingDigest,
         primaryRouteModelBytes: loadedV2.data.count,
         extraPolicyServers: extraPolicyInputs
       )
@@ -532,7 +530,6 @@ private enum ElarniDomainCompiler {
     // unreadable is passed over. Backups that share the plan's routing profile and IP preference use `sameRoutes`
     // (avoiding duplicating large route models in the request) while still compiling as rule sets when their own
     // provider DNS or rules differ, and competing for the 8-backup limit in the user's configured order.
-    let backups: [String] = []
     var ruled: [String] = [], candidates: [[String: Any]] = []
     var ruleSetBudget: Int?
     if plan.outboundFormat == .xrayProfile, let failover = plan.failover {
@@ -727,7 +724,6 @@ private enum ElarniDomainCompiler {
       endpoints: endpoints,
       dnsSections: manifest["dnsSections"] as? [String] ?? [],
       failover: failoverData,
-      backups: backups,
       candidates: ruled,
       policyManifest: policyManifestData,
       assetDirectory: assetDirectory,
@@ -1922,13 +1918,5 @@ final class NativePacketBridge: PacketBridge, @unchecked Sendable {
         bridge = nil
       }
     }
-  }
-}
-
-private extension NSLock {
-  func withLock<T>(_ body: () throws -> T) rethrows -> T {
-    lock()
-    defer { unlock() }
-    return try body()
   }
 }

@@ -128,7 +128,7 @@ struct RoutingView: View {
     .textInputAutocapitalization(.never).autocorrectionDisabled()
     .toolbar { toolbar }
     .navigationDestination(item: $details) { RoutingDetailView(profileID: $0) }
-    .navigationDestination(isPresented: $routes) { ConnectionEditor(kind: .routes, initial: model.settings, inline: true) }
+    .navigationDestination(isPresented: $routes) { ConnectionEditor(kind: .routes, initial: model.settings) }
     .navigationDestination(item: $editing) { target in
       RoutingEditor(
         profile: target.profileID.flatMap { id in target.snapshot?.profile(id: id) ?? model.routingProfiles.first { $0.id == id } },
@@ -874,9 +874,9 @@ struct RoutingView: View {
       }
       .accessibilityElement(children: .combine).accessibilityIdentifier("routing.dns.system")
     }
-    if !dns.systemSuppressed.isEmpty {
+    if let suppressed = dns.systemSuppressed {
       dnsRow(String(localized: "Protected DNS")) {
-        Text("System DNS suppressed for protected domains: \(RoutingWords.join(dns.systemSuppressed.map(\.domain))).")
+        Text("System DNS suppressed for protected domains: \(RoutingWords.join(suppressed.map(\.domain))).")
           .font(.caption).foregroundStyle(RoutingColors.caution.foreground)
           .fixedSize(horizontal: false, vertical: true)
       }

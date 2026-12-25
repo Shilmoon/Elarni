@@ -1,11 +1,9 @@
 import CryptoKit
 import AppKit
-import Darwin
 import FlutterMacOS
 import Foundation
 import Network
 import NetworkExtension
-import ServiceManagement
 
 // Automatic recovery, health checks and server selection.
 extension TunnelMethodChannel {
@@ -18,7 +16,6 @@ extension TunnelMethodChannel {
     "refreshRoutingGeofiles", "importRouting", "configureAutomation", "updateNodeConfig", "turnTrojanMuxOff", "refreshManagedLists",
   ]
 
-  @MainActor
   func automationSnapshot() -> [String: Any] {
     // Recovery may be set up where the tunnel's settings admit it (`policySupported`). The app's own
     // traffic checks need more: no routing rules to take them elsewhere (`checksSupported`).
@@ -34,7 +31,6 @@ extension TunnelMethodChannel {
   }
 
   /// The core's own selector by server ID, as the desktop apps report it (DesktopAutomation.coreStatus).
-  @MainActor
   private func coreSnapshot() -> [String: Any]? {
     guard let status = coreFailover, let store = try? subscriptionStore(),
           let active = (status["active"] as? String).flatMap({ try? store.nodeID(secretRef: $0) }) else { return nil }
@@ -51,7 +47,6 @@ extension TunnelMethodChannel {
 
   /// The Trojan server with Mux on that the connection uses. A tunnel kept from before a change of its server names a
   /// secret that no server has any more, so what the app stores now is not blamed for it.
-  @MainActor
   func trojanMux() -> TrojanMuxServer? {
     guard !policyRepairStatus.usingPreviousConfig, let store = subscriptions,
           let saved = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data,
@@ -61,7 +56,6 @@ extension TunnelMethodChannel {
     return store.trojanMux(nodeID: node)
   }
 
-  @MainActor
   private func automationSnapshotBase(policySupported: Bool) -> [String: Any] {
     return ["schemaVersion": 1, "enabled": automationConfiguration.enabled,
      "policy": automationConfiguration.policy.rawValue, "status": automationStatus,
@@ -86,14 +80,12 @@ extension TunnelMethodChannel {
      "diagnostics": healthDiagnostics.suffix(2).map(\.channelMap)]
   }
 
-  @MainActor
   func saveEpisode() {
     if !automationUnreadable, let data = try? JSONEncoder().encode(automation.episode) {
       automationDefaults.set(data, forKey: Self.episodeKey)
     }
   }
 
-  @MainActor
   func configureAutomation(_ arguments: [String: Any]) async throws -> [String: Any] {
     try Task.checkCancellation()
     guard !automationUnreadable else { throw AutomationFailure.invalidConfiguration }
@@ -150,7 +142,6 @@ extension TunnelMethodChannel {
   /// switch, as a change of server is, and the saved plan of one that does not run is replaced, which a
   /// start by the system reads. `configuration`: recovery's, when it is not the current one yet. An
   /// error leaves the plan that was, and is the caller's to report.
-  @MainActor
   func reconcileCorePlan(for configuration: AutomationConfiguration? = nil, automatic: Bool = false,
                          requirePerAppTargetSync: Bool = false) async throws {
     do { try await takeCorePlan(for: configuration, automatic: automatic, requirePerAppTargetSync: requirePerAppTargetSync) }
@@ -166,13 +157,11 @@ extension TunnelMethodChannel {
   /// A change of the servers that is saved already (one deleted, or shown again) is not undone by a tunnel
   /// that does not take its plan now: the change stands, and the plan is offered again by the recovery
   /// rounds until the tunnel has it.
-  @MainActor
   func reconcileCorePlanLater() async {
     do { try await reconcileCorePlan() }
     catch { if automationWork == nil { scheduleAutomation() } }
   }
 
-  @MainActor
   private func takeCorePlan(for configuration: AutomationConfiguration?, automatic: Bool,
                             requirePerAppTargetSync: Bool = false) async throws {
     func failover(_ plan: [String: Any]?) -> NSDictionary? { plan?["failover"] as? NSDictionary }
@@ -238,7 +227,6 @@ extension TunnelMethodChannel {
   /// A read of the provider that shows the core on another server than the selected one makes the next
   /// recovery round due now, which follows it (followCore); once for each such move. A round that runs
   /// may have begun before the move: the first read after it asks.
-  @MainActor
   func coreRead(selected node: String, session: String, store: SubscriptionStore) {
     guard let active = coreFailover?["active"] as? String, active != (try? store.outboundRef(nodeID: node)) else {
       coreMoveSeen = nil
@@ -257,7 +245,6 @@ extension TunnelMethodChannel {
   /// as after a failover by restart, so that the next start begins from a server that works. Nothing
   /// restarts: the provider takes that server's plan for the core it runs (its "adopt"). True when the
   /// selection changed; a provider that refuses keeps the selection and the plan as they were.
-  @MainActor
   func followCore() async throws -> Bool {
     guard automationConfiguration.enabled, automationConfiguration.policy != .fixed, commands.intent == .connected,
           let store = try? subscriptionStore(), let current = store.selectedNodeID(),
@@ -323,7 +310,6 @@ extension TunnelMethodChannel {
     return true
   }
 
-  @MainActor
   func invalidateAutomation(configuration: Bool = false) {
     automationTimer?.cancel()
     automationTimer = nil
@@ -335,7 +321,6 @@ extension TunnelMethodChannel {
     if configuration { automationCandidateFailures.removeAll() }
   }
 
-  @MainActor
   func automationCommandReceived(_ method: String) {
     if ["disconnect", "restoreCatalogBackup", "repairTunnel", "resetStorage"].contains(method) {
       connectListDownload?.cancel()
@@ -353,7 +338,6 @@ extension TunnelMethodChannel {
     }
   }
 
-  @MainActor
   func automationRevision() -> Data? {
     guard automationConfiguration.enabled, let store = try? subscriptionStore() else { return nil }
     var references: [String: String] = [:]
@@ -364,7 +348,6 @@ extension TunnelMethodChannel {
     ], options: [.sortedKeys])
   }
 
-  @MainActor
   func startAutomationObservation() {
     if let object = automationDefaults.object(forKey: Self.automationKey) {
       if let data = object as? Data,
@@ -462,7 +445,6 @@ extension TunnelMethodChannel {
     scheduleMaintenance(force: true)
   }
 
-  @MainActor
   func handleConfigurationChange() {
     invalidateManagerCache()
     if manager?.connection.status == .invalid {
@@ -470,7 +452,6 @@ extension TunnelMethodChannel {
     }
   }
 
-  @MainActor
   func handleProviderStatusChange(_ connection: NEVPNConnection) {
     guard connection === self.manager?.connection else { return }
     guard self.observedProviderStatus != connection.status else { return }
@@ -507,7 +488,6 @@ extension TunnelMethodChannel {
     }
   }
 
-  @MainActor
   private func canRestartProviderWithoutPath() -> Bool {
     // A protected app path can remain unavailable until its provider restarts.
     commands.intent == .connected && settingsStore.current.includeAllNetworks &&
@@ -515,7 +495,6 @@ extension TunnelMethodChannel {
   }
 
   /// Whether a check may be scheduled; when not, the status says why.
-  @MainActor
   private func automationMayRun() -> Bool {
     guard let store = try? subscriptionStore(), !store.runtimeReconciliationRequired else { return false }
     if automationUnreadable { automationStatus = "unreadableConfiguration"; return false }
@@ -540,7 +519,6 @@ extension TunnelMethodChannel {
   }
 
   /// Nothing else asks again while an exhausted episode waits, so a timer ends the wait.
-  @MainActor
   private func scheduleUnattendedRearm() {
     guard automationStatus == "exhausted", let at = automation.unattendedRearmAt, at > automationNow() else {
       automationRearmTimer?.cancel()
@@ -559,7 +537,6 @@ extension TunnelMethodChannel {
     }
   }
 
-  @MainActor
   func scheduleAutomation(immediate: Bool = false) {
     guard observesSystem else { return }
     guard automationMayRun() else {
@@ -623,7 +600,6 @@ extension TunnelMethodChannel {
   /// budget. Only live, behind the routes the provider kept: a restart that fails leaves the
   /// connection failed, never open. A lost packet bridge is routed to a bounded full provider
   /// restart instead (see `restartLostBridge`).
-  @MainActor
   func restartStoppedCore(_ selected: NETunnelProviderManager) {
     guard coreRestartWork == nil, commands.intent == .connected, !automationConfiguration.enabled,
           (try? subscriptionStore().runtimeReconciliationRequired) != true,
@@ -651,7 +627,6 @@ extension TunnelMethodChannel {
   /// Restarts the provider in full after its packet bridge stopped on its own, at most twice in ten
   /// minutes (CoreRestartBudget, persisted across relaunches), with recovery on or off. Skipped when
   /// Include all networks (kill switch) is enabled so the failed tunnel keeps blocking traffic.
-  @MainActor
   func restartLostBridge(_ selected: NETunnelProviderManager) {
     guard bridgeRestartWork == nil, commands.intent == .connected,
           allowsAutomaticProviderRestart(selected),
@@ -730,12 +705,10 @@ extension TunnelMethodChannel {
   }
 
   /// The server a restart for a stall counts for: the node and its configuration revision.
-  @MainActor
   func stallServer(_ node: String) -> String {
     "\(node):\((try? subscriptionStore().configurationRevision(nodeID: node)) ?? "")"
   }
 
-  @MainActor
   func automationContext(nodeID: String) throws -> AutomationContext {
     let store = try subscriptionStore()
     guard automationConfiguration.nodeIDs.contains(nodeID) else {
@@ -748,16 +721,14 @@ extension TunnelMethodChannel {
       plan: try makePlan(secretRef: reference, routingRevision: revision))
   }
 
-  @MainActor
-  private func requireAutomationContext(_ context: AutomationContext, allowOffline: Bool = false, switchCountInEvent: Int = 0) throws {
+  private func requireAutomationContext(_ context: AutomationContext, allowOffline: Bool = false) throws {
     try Task.checkCancellation()
     let verdict = automation.acceptCompletion(
       epoch: context.epoch,
       now: self.automationNow(),
       intent: commands.intent == .connected,
-      switchCountInEvent: switchCountInEvent
     )
-    guard verdict.accepted, (switchCountInEvent == 0 || verdict.allowSwitch),
+    guard verdict.accepted,
           automation.online || (allowOffline && settingsStore.current.includeAllNetworks), !automation.sleeping,
           try automationContext(nodeID: context.nodeID) == context else {
       throw AutomationFailure.staleContext
@@ -767,7 +738,6 @@ extension TunnelMethodChannel {
     }
   }
 
-  @MainActor
   func requireProbePolicy(subscriptionID: String) throws {
     guard try probePolicyHolds(subscriptionID: subscriptionID) else { throw AutomationFailure.unsupportedPolicy }
   }
@@ -831,7 +801,6 @@ extension TunnelMethodChannel {
 
   /// One transfer check over `AutomationConfiguration.transferTargets` on the probe path `payload` names
   /// (the tunnel's packet path or a probe core): "ok", "stalled" or "inconclusive".
-  @MainActor
   func automaticTransfer(_ nodeID: String, payload: [String: Any], keys: Set<String>? = nil,
                          context: AutomationContext? = nil) async throws -> String {
     var verdicts: [String] = []
@@ -861,7 +830,6 @@ extension TunnelMethodChannel {
 
   /// Resolves hashed pacing lanes with zero extra Keychain reads for persisted profiles,
   /// falling back to the outbound for legacy profiles saved before `probeKeys` existed.
-  @MainActor
   func pacingKeys(for nodeID: String, outbound: [String: Any]? = nil, in store: SubscriptionStore) -> Set<String> {
     if let persisted = store.persistedPacingKeys(nodeID: nodeID) { return persisted }
     if let outbound { return probeKeys(outbound: outbound) }
@@ -869,7 +837,6 @@ extension TunnelMethodChannel {
   }
 
   /// Spaces starts sharing any server or SNI lane by at least 500 ms across all probe paths.
-  @MainActor
   func spaceProbe(_ nodeID: String, keys: Set<String>? = nil, outbound: [String: Any]? = nil,
                   context: AutomationContext? = nil, deadline: Double? = nil, budget: Double = 0) async throws {
     let store = try subscriptionStore()
@@ -893,7 +860,6 @@ extension TunnelMethodChannel {
     }
   }
 
-  @MainActor
   func activeHealth(_ context: AutomationContext) async throws -> Double {
     healthDiagnostics = []
     let entered = automationNow()
@@ -1021,12 +987,10 @@ extension TunnelMethodChannel {
     throw AutomationFailure.endpointFailure
   }
 
-  @MainActor
   private func russianEntry(_ nodeID: String) -> Bool {
     automationConfiguration.russianEntryNodeIDs?.contains(nodeID) == true
   }
 
-  @MainActor
   private func recoveryOrder(current: String) throws -> [String] {
     let store = try subscriptionStore()
     let order = automationConfiguration.nodeIDs
@@ -1035,7 +999,6 @@ extension TunnelMethodChannel {
       russianEntry: Set(automationConfiguration.russianEntryNodeIDs ?? []))
   }
 
-  @MainActor
   func runAutomationCycle() async throws {
     // A plan the tunnel did not take when the servers changed is offered again first.
     if corePlanStale {
@@ -1209,7 +1172,6 @@ extension TunnelMethodChannel {
     try await selectAutomatically(current: context, healthy: healthy)
   }
 
-  @MainActor
   func selectAutomatically(current: AutomationContext, healthy: Bool) async throws {
     let store = try subscriptionStore()
     if !healthy {
@@ -1230,15 +1192,13 @@ extension TunnelMethodChannel {
         commands.invalidateAutomatic()
       }
       defer { expiry.cancel() }
-      var switchesInEvent = 0
       for node in candidates {
-        try requireAutomationContext(current, switchCountInEvent: switchesInEvent)
+        try requireAutomationContext(current)
         guard automationNow() + 10 <= deadline else { throw AutomationFailure.deadline }
         do {
           try await spaceProbe(node, context: current, deadline: deadline, budget: 10)
           try await replaceAutomatically(automationContext(nodeID: node), previousHealthy: false, checkTransfer: true)
-          _ = automation.switched(now: automationNow(), intent: commands.intent == .connected, switchCountInEvent: switchesInEvent)
-          switchesInEvent += 1
+          _ = automation.switched(now: automationNow(), intent: commands.intent == .connected)
           verifiedHealth = (node, automationNow(), automation.epoch)
           automation.healthy(now: automationNow(), jitter: automationJitter())
           automationStatus = "selected"
@@ -1386,11 +1346,9 @@ extension TunnelMethodChannel {
       chosen = next
     }
     if chosen != current.nodeID || !healthy {
-      var switchesInEvent = 0
-      try requireAutomationContext(current, switchCountInEvent: switchesInEvent)
+      try requireAutomationContext(current)
       try await replaceAutomatically(automationContext(nodeID: chosen))
-      _ = automation.switched(now: self.automationNow(), intent: commands.intent == .connected, switchCountInEvent: switchesInEvent)
-      switchesInEvent += 1
+      _ = automation.switched(now: self.automationNow(), intent: commands.intent == .connected)
       verifiedHealth = (chosen, automationNow(), automation.epoch)
       automation.healthy(now: self.automationNow(), jitter: self.automationJitter())
       automationStatus = "selected"
@@ -1399,7 +1357,6 @@ extension TunnelMethodChannel {
   }
 
   /// `checkTransfer`: the candidate must pass a transfer check too, as the server a failover round keeps.
-  @MainActor
   func replaceAutomatically(_ candidate: AutomationContext, previousHealthy: Bool = true, checkTransfer: Bool = false,
                             automatic: Bool = true) async throws {
     try requireProbePolicy(subscriptionID: subscriptionStore().subscriptionID(nodeID: candidate.nodeID))

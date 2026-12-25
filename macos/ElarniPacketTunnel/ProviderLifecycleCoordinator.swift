@@ -60,7 +60,7 @@ final class ProviderLifecycleCoordinator: @unchecked Sendable {
   private var bridgeLoss: ProviderLifecycleGeneration?
 
   var state: ProviderLifecycleState {
-    withLock { currentState }
+    lock.withLock { currentState }
   }
 
   /// Latches the loss of `generation`'s packet bridge while that generation still owns it: starting,
@@ -74,7 +74,7 @@ final class ProviderLifecycleCoordinator: @unchecked Sendable {
     _ generation: ProviderLifecycleGeneration,
     onAccepted: (ProviderLifecycleState) -> Void = { _ in }
   ) -> ProviderLifecycleState? {
-    withLock {
+    lock.withLock {
       let found = currentState
       switch found {
       case .starting(generation), .switching(generation), .protectedFailure(generation): break
@@ -88,17 +88,17 @@ final class ProviderLifecycleCoordinator: @unchecked Sendable {
   }
 
   func bridgeLost(_ generation: ProviderLifecycleGeneration) -> Bool {
-    withLock { bridgeLoss == generation }
+    lock.withLock { bridgeLoss == generation }
   }
 
   var currentBridgeLost: Bool {
-    withLock { bridgeLoss != nil && bridgeLoss?.rawValue == currentState.generation }
+    lock.withLock { bridgeLoss != nil && bridgeLoss?.rawValue == currentState.generation }
   }
 
   func beginStart(
     reserving reserve: (ProviderLifecycleGeneration) -> Bool = { _ in true }
   ) -> ProviderLifecycleGeneration? {
-    withLock {
+    lock.withLock {
       guard currentState == .idle else { return nil }
       nextGeneration &+= 1
       if nextGeneration == 0 { nextGeneration = 1 }
@@ -110,14 +110,14 @@ final class ProviderLifecycleCoordinator: @unchecked Sendable {
   }
 
   func isActive(_ generation: ProviderLifecycleGeneration) -> Bool {
-    withLock {
+    lock.withLock {
       currentState == .starting(generation) || currentState == .running(generation)
         || currentState == .switching(generation)
     }
   }
 
   func beginSwitch(requiringRunning: Bool = false) -> ProviderSwitchAdmission {
-    withLock {
+    lock.withLock {
       let generation: ProviderLifecycleGeneration
       switch currentState {
       case .running(let value): generation = value
@@ -142,7 +142,7 @@ final class ProviderLifecycleCoordinator: @unchecked Sendable {
 
   @discardableResult
   func protectFailure(_ generation: ProviderLifecycleGeneration) -> Bool {
-    withLock {
+    lock.withLock {
       guard currentState == .running(generation) else { return false }
       currentState = .protectedFailure(generation)
       return true
@@ -153,7 +153,7 @@ final class ProviderLifecycleCoordinator: @unchecked Sendable {
   @discardableResult
   func finishSwitch(_ generation: ProviderLifecycleGeneration, restored: Bool, started: Bool = false,
                     quarantined: Bool = false) -> Bool {
-    withLock {
+    lock.withLock {
       guard currentState == .switching(generation) else { return false }
       let healthy = bridgeLoss != generation &&
         (started || restored && switchOrigin == .running(generation))
@@ -165,7 +165,7 @@ final class ProviderLifecycleCoordinator: @unchecked Sendable {
 
   @discardableResult
   func markRunning(_ generation: ProviderLifecycleGeneration) -> Bool {
-    withLock {
+    lock.withLock {
       guard currentState == .starting(generation), bridgeLoss != generation else { return false }
       currentState = .running(generation)
       return true
@@ -174,7 +174,7 @@ final class ProviderLifecycleCoordinator: @unchecked Sendable {
 
   @discardableResult
   func beginFailureCleanup(_ generation: ProviderLifecycleGeneration) -> Bool {
-    withLock {
+    lock.withLock {
       guard currentState == .starting(generation) || currentState == .running(generation) else {
         return false
       }
@@ -184,7 +184,7 @@ final class ProviderLifecycleCoordinator: @unchecked Sendable {
   }
 
   func beginStop(expectedGeneration: UInt64? = nil, completion: @escaping () -> Void) -> ProviderLifecycleStopAction {
-    let result: ProviderLifecycleStopAction = withLock {
+    let result: ProviderLifecycleStopAction = lock.withLock {
       if let expectedGeneration, expectedGeneration != (currentState.generation ?? 0) { return .rejected }
       switch currentState {
       case let .starting(generation), let .running(generation),
@@ -204,7 +204,7 @@ final class ProviderLifecycleCoordinator: @unchecked Sendable {
   }
 
   func finishStop(_ generation: ProviderLifecycleGeneration, ownersRemain: Bool) {
-    let completions: [() -> Void] = withLock {
+    let completions: [() -> Void] = lock.withLock {
       guard currentState == .stopping(generation) else { return [] }
       currentState = ownersRemain ? .quarantinedFailClosed(generation) : .idle
       let result = stopCompletions
@@ -212,12 +212,6 @@ final class ProviderLifecycleCoordinator: @unchecked Sendable {
       return result
     }
     completions.forEach { $0() }
-  }
-
-  private func withLock<T>(_ body: () throws -> T) rethrows -> T {
-    lock.lock()
-    defer { lock.unlock() }
-    return try body()
   }
 }
 

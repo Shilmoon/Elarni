@@ -20,18 +20,13 @@ final class ProviderLifecycleRuntime: @unchecked Sendable {
   private var highestReservedGeneration: UInt64 = 0
 
   func reserve(_ generation: ProviderLifecycleGeneration) -> Bool {
-    withLock {
+    lock.withLock {
       guard
         self.generation == nil,
         generation.rawValue > highestReservedGeneration
       else { return false }
       self.generation = generation
       highestReservedGeneration = generation.rawValue
-      attempt = nil
-      startupTask = nil
-      monitorTask = nil
-      pump = nil
-      keychainGeneration = nil
       return true
     }
   }
@@ -41,7 +36,7 @@ final class ProviderLifecycleRuntime: @unchecked Sendable {
     _ attempt: ProviderBoundaryAttempt,
     generation: ProviderLifecycleGeneration
   ) -> Bool {
-    withLock {
+    lock.withLock {
       guard self.generation == generation, self.attempt == nil else { return false }
       self.attempt = attempt
       return true
@@ -52,7 +47,7 @@ final class ProviderLifecycleRuntime: @unchecked Sendable {
     generation: ProviderLifecycleGeneration,
     operation: @escaping @Sendable () async -> Void
   ) -> Bool {
-    withLock {
+    lock.withLock {
       guard self.generation == generation, startupTask == nil else { return false }
       startupTask = Task { await operation() }
       return true
@@ -60,7 +55,7 @@ final class ProviderLifecycleRuntime: @unchecked Sendable {
   }
 
   func pauseMonitor<Snapshot>(_ generation: ProviderLifecycleGeneration, then read: () -> Snapshot) async -> Snapshot {
-    let task: Task<Void, Never>? = withLock {
+    let task: Task<Void, Never>? = lock.withLock {
       guard self.generation == generation else { return nil }
       let task = monitorTask
       monitorTask = nil
@@ -76,7 +71,7 @@ final class ProviderLifecycleRuntime: @unchecked Sendable {
     generation: ProviderLifecycleGeneration,
     operation: @escaping @Sendable () async -> Void
   ) -> Bool {
-    withLock {
+    lock.withLock {
       guard self.generation == generation else { return false }
       monitorTask = Task { await operation() }
       return true
@@ -88,7 +83,7 @@ final class ProviderLifecycleRuntime: @unchecked Sendable {
     _ pump: PacketFlowPump,
     generation: ProviderLifecycleGeneration
   ) -> Bool {
-    withLock {
+    lock.withLock {
       guard self.generation == generation else { return false }
       pump.start()
       self.pump = pump
@@ -97,19 +92,19 @@ final class ProviderLifecycleRuntime: @unchecked Sendable {
   }
 
   func markKeychainResolved(_ generation: ProviderLifecycleGeneration) {
-    withLock {
+    lock.withLock {
       if self.generation == generation { keychainGeneration = generation }
     }
   }
 
   var sharedKeychainResolved: Bool {
-    withLock { generation != nil && keychainGeneration == generation }
+    lock.withLock { generation != nil && keychainGeneration == generation }
   }
 
-  var currentAttempt: ProviderBoundaryAttempt? { withLock { attempt } }
+  var currentAttempt: ProviderBoundaryAttempt? { lock.withLock { attempt } }
 
   func startupFinished(_ finishedGeneration: ProviderLifecycleGeneration) {
-    withLock {
+    lock.withLock {
       if generation == finishedGeneration { startupTask = nil }
     }
   }
@@ -121,7 +116,7 @@ final class ProviderLifecycleRuntime: @unchecked Sendable {
   }
 
   func detach(_ detachedGeneration: ProviderLifecycleGeneration) -> ProviderDetachedResources {
-    withLock {
+    lock.withLock {
       guard generation == detachedGeneration else {
         return ProviderDetachedResources(
           attempt: nil,
@@ -193,12 +188,6 @@ final class ProviderLifecycleRuntime: @unchecked Sendable {
     }
     return work
   }
-
-  private func withLock<T>(_ body: () throws -> T) rethrows -> T {
-    lock.lock()
-    defer { lock.unlock() }
-    return try body()
-  }
 }
 
 private final class ProviderCleanupJoin: @unchecked Sendable {
@@ -214,7 +203,7 @@ private final class ProviderCleanupJoin: @unchecked Sendable {
   }
 
   func operationFinished(confirmed: Bool) {
-    let result: Bool? = withLock {
+    let result: Bool? = lock.withLock {
       guard !completed, remaining > 0 else { return nil }
       if !confirmed { hasUnconfirmedCleanup = true }
       remaining -= 1
@@ -228,7 +217,7 @@ private final class ProviderCleanupJoin: @unchecked Sendable {
   }
 
   func deadlineReached() {
-    let ownersRemain: Bool? = withLock {
+    let ownersRemain: Bool? = lock.withLock {
       guard !completed else { return nil }
       completed = true
       return remaining > 0 || hasUnconfirmedCleanup

@@ -437,7 +437,6 @@ struct AutomationPolicy {
     completionEpoch: UInt64? = nil,
     switchCountInEvent: Int = 0,
     initial: Bool = false,
-    clearRetry: Bool = false,
     preservePendingRetry: Bool = false
   ) -> [String: Any]? {
     var payload: [String: Any] = [
@@ -449,7 +448,6 @@ struct AutomationPolicy {
       "switchCountInEvent": switchCountInEvent,
     ]
     if initial { payload["initial"] = true }
-    if clearRetry { payload["clearRetry"] = true }
     if preservePendingRetry { payload["preservePendingRetry"] = true }
     guard let reply = try? RecoveryLifecycleBridge.call(payload, hooks: domainHooks),
           let state = reply["state"] as? [String: Any],
@@ -535,7 +533,7 @@ struct AutomationPolicy {
 
   mutating func healthy(now: Double, jitter: Double) {
     unattendedRearmAt = nil
-    _ = classifyHealth("none", now: now, healthInterval: 30, jitter: jitter, failureThreshold: 3)
+    _ = classifyHealth("none", now: now, healthInterval: 30, jitter: jitter)
   }
 
   mutating func failedHealth(_ failure: AutomationFailure, stalled: Bool = false) -> Bool {
@@ -544,7 +542,6 @@ struct AutomationPolicy {
       now: 0,
       healthInterval: 0,
       jitter: 0,
-      failureThreshold: 3
     )
   }
 
@@ -553,7 +550,6 @@ struct AutomationPolicy {
     now: Double,
     healthInterval: Double = 30,
     jitter: Double = 0,
-    failureThreshold: Int = 3
   ) -> Bool {
     let payload: [String: Any] = [
       "op": "classifyHealth",
@@ -562,7 +558,7 @@ struct AutomationPolicy {
       "now": now,
       "healthInterval": healthInterval,
       "jitter": jitter,
-      "failureThreshold": failureThreshold,
+      "failureThreshold": 3,
     ]
     guard let reply = try? RecoveryLifecycleBridge.call(payload, hooks: domainHooks),
           let state = reply["state"] as? [String: Any],
@@ -693,11 +689,7 @@ struct AutomationPolicy {
 
   /// DPI cuts UDP transports and unusual ports first; TCP 443 looks like HTTPS.
   static func tcp443(_ outbound: [String: Any]) -> Bool {
-    tcp443(outbound, hooks: .live)
-  }
-
-  static func tcp443(_ outbound: [String: Any], hooks: DomainBridge.Hooks) -> Bool {
-    guard let reply = try? RecoveryDecisionBridge.call(["op": "tcp443", "config": outbound], hooks: hooks),
+    guard let reply = try? RecoveryDecisionBridge.call(["op": "tcp443", "config": outbound]),
           let value = reply["tcp443"] as? Bool else { return false }
     return value
   }

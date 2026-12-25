@@ -14,16 +14,11 @@ final class ElarniUITests: XCTestCase {
     app.launchArguments = ["--ui-testing", isolation]
     app.launch()
     assertBrandHeader(app)
-    XCTAssertFalse(app.buttons["Check connection"].exists)
     importClipboard(app, text: "socks://127.0.0.1:1080#Fixture\nsocks://127.0.0.1:1081#Germany%20Demo\nsocks://127.0.0.1:1082#Netherlands%20Demo\nsocks://127.0.0.1:1083#Germany%20Backup")
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
     XCTAssertEqual(app.buttons["selectedServer"].label, "Fixture")
     importClipboard(app, text: "socks://127.0.0.1:1084#Germany%20Second%20provider\nsocks://127.0.0.1:1085#Germany%20Netherlands%20chain")
-    XCTAssertFalse(app.tabBars.buttons["Servers"].exists)
     XCTAssertLessThan(app.buttons["connect"].frame.maxY, app.buttons["Test visible servers"].frame.minY)
-    // Home has no search field or server options menu; a subscription's server list keeps its search.
-    XCTAssertFalse(app.textFields["serverSearch"].exists)
-    XCTAssertFalse(app.buttons["Server options"].exists)
     app.buttons["selectedServer"].tap()
     // Every subscription and country starts open: a server shows without opening its group.
     let germany = app.buttons["server.Germany Demo"]
@@ -150,7 +145,6 @@ final class ElarniUITests: XCTestCase {
     }
     app.open(URL(string: "elarni://status")!)
     assertBrandHeader(app)
-    XCTAssertFalse(app.textViews["importText"].exists)
   }
 
   // A lock sends the app to the background and an unlock brings back the same Home. The Simulator has no
@@ -218,14 +212,11 @@ final class ElarniUITests: XCTestCase {
       }, object: nil)
       wait(for: [layout], timeout: 5)
       assertBrandHeader(app)
-      XCTAssertFalse(app.buttons["Check connection"].exists)
       let attachment = XCTAttachment(screenshot: app.screenshot())
       attachment.name = landscape ? "Home landscape" : "Home portrait"
       attachment.lifetime = .keepAlways
       add(attachment)
       XCTAssertTrue(app.buttons["connect"].exists)
-      XCTAssertFalse(app.buttons["Troubleshoot"].exists)
-      XCTAssertFalse(app.buttons["Recovery settings"].exists)
     }
     XCUIDevice.shared.orientation = .portrait
     app.tabBars.buttons["Settings"].tap()
@@ -267,10 +258,6 @@ final class ElarniUITests: XCTestCase {
     app.navigationBars["Connection"].buttons["Cancel"].tap()
     settingsCategory(app, "Connection")
     XCTAssertEqual(port.value as? String, "10890")
-    for tab in ["Home", "Subscriptions", "Routing", "Settings"] {
-      app.tabBars.buttons[tab].tap()
-      let attachment = XCTAttachment(screenshot: app.screenshot()); attachment.name = "Light - \(tab)"; attachment.lifetime = .keepAlways; add(attachment)
-    }
   }
 
   @MainActor

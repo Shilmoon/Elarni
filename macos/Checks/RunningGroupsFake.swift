@@ -69,7 +69,6 @@ final class RunningGroupsFake {
     let guards: Set<String> = ["session", "revision", "expectedGroupGeneration", "group"]
     switch operation {
     case "readPolicyGroups" where fields.isEmpty:
-      count["read", default: 0] += 1
       return nil
     case "selectPolicyMember" where Set(fields.keys) == guards.union(["requestId", "member"]): break
     case "checkPolicyGroup" where Set(fields.keys) == guards: break

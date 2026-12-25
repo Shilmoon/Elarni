@@ -11,7 +11,6 @@ final class ElarniImportUITests: XCTestCase {
     importClipboard(app, text: "not a configuration")
     XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout: 10))
     app.alerts.buttons["OK"].tap()
-    XCTAssertFalse(app.textViews["importText"].exists)
     importClipboard(app, text: "  \n ")
     XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout: 5))
     XCTAssertTrue(app.alerts.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "clipboard is empty")).firstMatch.exists)

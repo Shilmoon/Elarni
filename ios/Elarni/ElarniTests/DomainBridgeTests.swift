@@ -102,9 +102,9 @@ final class DomainBridgeTests: XCTestCase {
     let hex = String(repeating: "0123456789abcdef", count: 4)
     let uuid = "01234567-89ab-cdef-0123-456789abcdef"
     XCTAssertTrue(AssetRevision.isHex(hex) && !AssetRevision.isLegacyUUID(hex) && AssetRevision.isValid(hex))
-    XCTAssertTrue(RoutingStore.isHexAssetRevision(hex) && RoutingStore.isValidAssetRevision(hex) && TunnelPlan.validAssetRevision(hex))
+    XCTAssertTrue(AssetRevision.isHex(hex) && AssetRevision.isValid(hex))
     XCTAssertTrue(!AssetRevision.isHex(uuid) && AssetRevision.isLegacyUUID(uuid) && AssetRevision.isValid(uuid))
-    XCTAssertTrue(RoutingStore.isLegacyUUIDAssetRevision(uuid) && RoutingStore.isValidAssetRevision(uuid) && TunnelPlan.validAssetRevision(uuid))
+    XCTAssertTrue(AssetRevision.isLegacyUUID(uuid) && AssetRevision.isValid(uuid))
 
     for bad in [
       "", hex.uppercased(), uuid.uppercased(), String(hex.dropLast()), hex + "0", String(uuid.dropLast()), uuid + "0",
@@ -112,8 +112,7 @@ final class DomainBridgeTests: XCTestCase {
       String(hex.dropLast()) + "g", "01234567-89ab-cdef-0123-456789abcdeg", "../01234567-89ab-cdef-0123-456789abc",
     ] {
       XCTAssertFalse(AssetRevision.isValid(bad), bad)
-      XCTAssertFalse(RoutingStore.isValidAssetRevision(bad), bad)
-      XCTAssertFalse(TunnelPlan.validAssetRevision(bad), bad)
+      XCTAssertFalse(AssetRevision.isValid(bad), bad)
     }
   }
 }

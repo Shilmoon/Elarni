@@ -444,41 +444,7 @@ struct PreparationReadiness: Codable, Equatable, Sendable {
   let requiresDefaultProxy: Bool
   let defaultReady: Bool
   let primaryUsable: Bool
-  let recoveryRequired: Bool
-  let usableRecoveryTags: [String]
   let selectedRecoveryTag: String?
-  let explicitDirectFallback: Bool
-  let preparedPolicyGroups: Int
-  let totalPolicyGroups: Int
-
-  init(
-    requiresDefaultProxy: Bool, defaultReady: Bool, primaryUsable: Bool, recoveryRequired: Bool,
-    usableRecoveryTags: [String], selectedRecoveryTag: String?, explicitDirectFallback: Bool,
-    preparedPolicyGroups: Int, totalPolicyGroups: Int
-  ) {
-    self.requiresDefaultProxy = requiresDefaultProxy
-    self.defaultReady = defaultReady
-    self.primaryUsable = primaryUsable
-    self.recoveryRequired = recoveryRequired
-    self.usableRecoveryTags = usableRecoveryTags
-    self.selectedRecoveryTag = selectedRecoveryTag
-    self.explicitDirectFallback = explicitDirectFallback
-    self.preparedPolicyGroups = preparedPolicyGroups
-    self.totalPolicyGroups = totalPolicyGroups
-  }
-
-  init(from decoder: Decoder) throws {
-    let c = try decoder.container(keyedBy: CodingKeys.self)
-    requiresDefaultProxy = try c.decode(Bool.self, forKey: .requiresDefaultProxy)
-    defaultReady = try c.decode(Bool.self, forKey: .defaultReady)
-    primaryUsable = try c.decode(Bool.self, forKey: .primaryUsable)
-    recoveryRequired = try c.decode(Bool.self, forKey: .recoveryRequired)
-    usableRecoveryTags = try c.decodeIfPresent([String].self, forKey: .usableRecoveryTags) ?? []
-    selectedRecoveryTag = try c.decodeIfPresent(String.self, forKey: .selectedRecoveryTag)
-    explicitDirectFallback = try c.decode(Bool.self, forKey: .explicitDirectFallback)
-    preparedPolicyGroups = try c.decode(Int.self, forKey: .preparedPolicyGroups)
-    totalPolicyGroups = try c.decode(Int.self, forKey: .totalPolicyGroups)
-  }
 }
 
 struct PreparedXray: Sendable {
@@ -570,28 +536,6 @@ struct PreparedXray: Sendable {
       object["configDigest"] = SHA256.hash(data: Data(config.utf8)).map { String(format: "%02x", $0) }.joined()
       return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? manifestData
     }
-    var restoredPaths = Set<String>()
-    for outcome in pathOutcomes where restoredTags.contains(outcome.outboundTag) {
-      restoredPaths.insert(outcome.addressPath)
-    }
-    for outcome in next.pathOutcomes where restoredTags.contains(outcome.outboundTag) {
-      restoredPaths.insert(outcome.addressPath)
-    }
-    if !retryableOptionalPaths.isEmpty,
-       let data = config.data(using: .utf8),
-       let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-       let outbounds = object["outbounds"] as? [Any] {
-      for path in retryableOptionalPaths {
-        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-        if parts.count > 2, parts[0].isEmpty, parts[1] == "outbounds",
-           let index = Int(parts[2]), outbounds.indices.contains(index),
-           let tag = (outbounds[index] as? [String: Any])?["tag"] as? String,
-           restoredTags.contains(tag) {
-          restoredPaths.insert(path)
-        }
-      }
-    }
-    let updatedRetryable = retryableOptionalPaths.filter { !restoredPaths.contains($0) }
     var updatedOutcomes = pathOutcomes
     if !restoredTags.isEmpty, !next.pathOutcomes.isEmpty {
       let nextByPath = Dictionary(
@@ -616,7 +560,7 @@ struct PreparedXray: Sendable {
     } else if nextFailover?.missing == next.failover?.missing,
               byTag == next.addressesByTag,
               updatedOutcomes == next.pathOutcomes,
-              updatedRetryable.sorted() == next.retryableOptionalPaths.sorted() {
+              retryableOptionalPaths.sorted() == next.retryableOptionalPaths.sorted() {
       updatedPreparationDigest = next.preparationDigest
       updatedSource = next.source
       updatedReadiness = next.readiness ?? readiness
@@ -630,7 +574,7 @@ struct PreparedXray: Sendable {
                         perAppTargetUnresolved: perAppTargetUnresolved, checkRoute: checkRoute, resolversOnly: resolversOnly,
                         addressesByTag: byTag, standbyTags: standbyTags,
                         policyManifest: updatedManifest, preparationDigest: updatedPreparationDigest,
-                        readiness: updatedReadiness, pathOutcomes: updatedOutcomes, retryableOptionalPaths: updatedRetryable,
+                        readiness: updatedReadiness, pathOutcomes: updatedOutcomes, retryableOptionalPaths: retryableOptionalPaths,
                         serverUse: serverUse)
   }
 
@@ -2127,13 +2071,5 @@ enum ProviderAtomicReloadCoordinator {
     }
     // Native routing still holds `candidate` (or generation already tore down): keep mutation armed.
     return wasCancelled ? .cancelled(restored: false) : .pathMoved(needsRestartRollback: true)
-  }
-}
-
-private extension NSLock {
-  func withLock<T>(_ body: () throws -> T) rethrows -> T {
-    lock()
-    defer { unlock() }
-    return try body()
   }
 }

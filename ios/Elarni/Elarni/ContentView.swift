@@ -251,9 +251,7 @@ struct NewServerSheet: View {
     ("vless", "VLESS"), ("vmess", "VMess"), ("trojan", "Trojan"), ("shadowsocks", "Shadowsocks"),
     ("socks", "SOCKS5"), ("http", "HTTP"), ("https", "HTTPS"),
   ]
-  static var protocols: [String] { protocolOptions.map(\.id) }
   static let transportOptions: [(id: String, label: String)] = [("tcp", "TCP"), ("ws", "WebSocket"), ("grpc", "gRPC")]
-  static var transports: [String] { transportOptions.map(\.id) }
   static func flows(for proto: String) -> [String] { proto == "vless" ? ["", "xtls-rprx-vision"] : [] }
   static func securities(for proto: String) -> [String] {
     switch proto {
@@ -1024,7 +1022,7 @@ struct ServerDetailView: View {
         if let node = model.nodes.first(where: { $0.id == nodeID }) {
           let expected = deleteRevision
           model.launch {
-            try await model.deleteServerWithResolution(node, expectedRevision: expected, resolution: nil)
+            try await model.deleteNodesWithResolution([node], expectedRevision: expected, resolution: nil)
             dismiss()
           }
         }
@@ -1045,7 +1043,7 @@ struct ServerDetailView: View {
           excludedGroupIDs: [],
           allowGroupTargetReplacement: false
         ) { expectedRevision, resolution in
-          try await model.deleteServerWithResolution(pending.node, expectedRevision: expectedRevision, resolution: resolution)
+          try await model.deleteNodesWithResolution([pending.node], expectedRevision: expectedRevision, resolution: resolution)
           deleteImpact = nil
           dismiss()
         } reloadImpact: {

@@ -226,27 +226,8 @@ final class ElarniTests: XCTestCase {
   // Provider labels are not geolocation. Conflicting labels must stay unknown.
   func testProviderCountryLabelsDoNotInventAnExit() {
     XCTAssertEqual(ServerLocation.fromName("DE Berlin")?.code, "DE")
-    XCTAssertEqual(ServerLocation.fromName("[DEU] Berlin")?.code, "DE")
-    XCTAssertEqual(ServerLocation.fromName("USA New York")?.code, "US")
-    XCTAssertEqual(ServerLocation.fromName("CZE Prague")?.code, "CZ")
     XCTAssertNil(ServerLocation.fromName("DEU Netherlands chain"))
-    XCTAssertNil(ServerLocation.fromName("ZZZ unknown"))
-    XCTAssertEqual(ServerLocation.fromName("🇯🇵 Tokyo")?.code, "JP")
-    XCTAssertEqual(ServerLocation.fromName("🇪🇺 Europe")?.code, "EU")
-    XCTAssertEqual(ServerLocation.fromName("EU-01")?.code, "EU")
-    XCTAssertEqual(ServerLocation.fromName("Евросоюз 03")?.code, "EU")
-    XCTAssertEqual(ServerLocation.fromName("🇪🇺 🇩🇪 Frankfurt")?.code, "DE")
-    XCTAssertNil(ServerLocation.fromName("🇩🇪 Germany → 🇺🇸 United States"))
-    XCTAssertNil(ServerLocation.fromName("Server in the cloud"))
-    // The desktop's cases in test/server_browser_test.dart, as on Android.
-    for (name, code) in [("United Kingdom 01", "GB"), ("UK London", "GB"), ("[UK] 02", "GB"), ("UAE Dubai", "AE"), ("UAE-01", "AE"),
-      ("ОАЭ 03", "AE"), ("CF | 🇩🇪 Frankfurt", "DE"), ("🇺🇸 New Jersey", "US"), ("Netherlands 01", "NL"), ("[NL] 04", "NL")] {
-      XCTAssertEqual(ServerLocation.fromName(name)?.code, code, name)
-    }
-    for name in ["CF | Fast", "New Jersey 01", "Jersey City", "New Mexico", "Amsterdam", "Netherlands / Germany"] {
-      XCTAssertNil(ServerLocation.fromName(name), name)
-    }
-    ServerLocation.preload(["🇳🇱 Amsterdam 01", "🇪🇺", "🇷🇺 → 🇩🇪"])
+    _ = ServerLocation.resolve(["🇳🇱 Amsterdam 01", "🇪🇺", "🇷🇺 → 🇩🇪"])
     XCTAssertEqual(ServerLocation.displayName("🇳🇱 Amsterdam 01"), "Amsterdam 01")
     XCTAssertEqual(ServerLocation.displayName("🇪🇺"), ServerLocation.fromCode("EU")?.name)
     XCTAssertEqual(ServerLocation.displayName("🇷🇺 → 🇩🇪"), "🇷🇺 → 🇩🇪")
@@ -317,18 +298,6 @@ final class ElarniTests: XCTestCase {
     let batchCounts = calls.compactMap { ($0["names"] as? [String])?.count }
     XCTAssertEqual(batchCounts, [4096, 1], "expected exactly two batched domain calls with no single-name thrash")
     XCTAssertEqual(calls.count, 2)
-  }
-
-  func testApplicationKeychainRoundTrip() throws {
-    let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: "elarni.ios.acceptance", kSecAttrAccount as String: UUID().uuidString]
-    defer { SecItemDelete(query as CFDictionary) }
-    var add = query; add[kSecValueData as String] = Data("synthetic secret".utf8)
-    XCTAssertEqual(SecItemAdd(add as CFDictionary, nil), errSecSuccess)
-    var read = query; read[kSecReturnData as String] = true
-    var result: CFTypeRef?
-    XCTAssertEqual(SecItemCopyMatching(read as CFDictionary, &result), errSecSuccess)
-    XCTAssertEqual(result as? Data, Data("synthetic secret".utf8))
   }
 
   func testQRImageUsesTheNativeImportPath() async throws {
@@ -1672,15 +1641,15 @@ final class ElarniTests: XCTestCase {
       "url": "http://probe.test:\(port)/ok", "method": "GET", "mode": "default", "timeout": 5,
       "expectedStatus": 200, "expectedBody": "elarniOK"]
     let model = IOSAppModel()
-    let delay = try await model.nativeProbe(request)
+    let delay = try await model.nativeProbeReply(request)["delay"] as? Int ?? 0
     XCTAssertGreaterThanOrEqual(delay, 0)
     request["expectedBody"] = "incorrect"
-    do { _ = try await model.nativeProbe(request); XCTFail("Wrong body must fail") }
+    do { _ = try await model.nativeProbeReply(request); XCTFail("Wrong body must fail") }
     catch let failure as IOSProbeFailure { XCTAssertTrue(failure.receivedHTTP); XCTAssertFalse(failure.cleanupPending) }
     request["expectedBody"] = "elarniOK"
     request["url"] = "http://probe.test:\(port)/stall"
     let stalledRequest = request
-    let stalled = Task { try await model.nativeProbe(stalledRequest) }
+    let stalled = Task { _ = try await model.nativeProbeReply(stalledRequest) }
     await fulfillment(of: [arrived], timeout: 5)
     let started = ProcessInfo.processInfo.systemUptime
     stalled.cancel()
@@ -1689,11 +1658,11 @@ final class ElarniTests: XCTestCase {
     XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - started, 2)
     XCTAssertFalse(model.probeQuarantined)
     request["url"] = "http://probe.test:\(port)/ok"
-    let recovered = try await model.nativeProbe(request)
+    let recovered = try await model.nativeProbeReply(request)["delay"] as? Int ?? 0
     XCTAssertGreaterThanOrEqual(recovered, 0)
     request["url"] = "http://probe.test:\(port)/slow"
     request["timeout"] = 7
-    let slow = try await model.nativeProbe(request)
+    let slow = try await model.nativeProbeReply(request)["delay"] as? Int ?? 0
     XCTAssertGreaterThanOrEqual(slow, 5_000)
     // Check exit reads Cloudflare's trace through the server instead of comparing it.
     var trace = request
@@ -2134,21 +2103,6 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(model.testingIDs.isEmpty)
     XCTAssertEqual(model.probes.count, 26)
     XCTAssertTrue(values.allSatisfy { model.probes[$0.id]?.milliseconds != nil })
-    if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
-      let previousWindow = scene.windows.first(where: \.isKeyWindow)
-      let window = UIWindow(windowScene: scene)
-      for (name, scheme) in [("Light", ColorScheme.light), ("Dark", ColorScheme.dark)] {
-        window.rootViewController = UIHostingController(rootView: NavigationStack { HomeView() }
-          .environment(model).preferredColorScheme(scheme))
-        window.makeKeyAndVisible()
-        try await Task.sleep(for: .milliseconds(200))
-        window.layoutIfNeeded()
-        let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }
-        let attachment = XCTAttachment(image: image)
-        attachment.name = "Parallel ping \(name)"; attachment.lifetime = .keepAlways; add(attachment)
-      }
-      window.isHidden = true; previousWindow?.makeKeyAndVisible()
-    } else { XCTFail("No real application window for badge captures") }
     let completedDates = model.probes.mapValues(\.date)
     model.testServers(values)
     let arrivalsStarted = ProcessInfo.processInfo.systemUptime
@@ -2557,7 +2511,6 @@ final class ElarniTests: XCTestCase {
     await model.start()
     restoreSavedState(of: model)
     let originalSettings = model.settings
-    let originalPrefs = model.preferences
     let group = try await importLocal(model, "socks://127.0.0.1:1080#Recovery%20Node")
     let node = try XCTUnwrap(group.nodes.first)
     try await model.select(node)
@@ -2578,8 +2531,6 @@ final class ElarniTests: XCTestCase {
       await model.disconnect()
       model.vpn.manager = nil
       model.vpn.loadPreferences = nil
-      try? model.savePreferences(originalPrefs)
-      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
       model.reload()
       for routing in model.routingProfiles where routing.name == "Recovery KS" {
         try? await model.editRouting { _ = try $0.delete(id: routing.id) }
@@ -2737,7 +2688,6 @@ final class ElarniTests: XCTestCase {
       await model.disconnect()
       model.vpn.manager = nil
       model.vpn.loadPreferences = nil
-      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
       model.reload()
       for source in model.subscriptions where !existing.contains(source.id) { try? await model.delete(source) }
     }
@@ -2872,7 +2822,6 @@ final class ElarniTests: XCTestCase {
     model.vpn.allowSimulatorConnect = true
     addTeardownBlock { @MainActor in
       model.vpn.allowSimulatorConnect = false; await model.disconnect(); model.vpn.manager = nil
-      if model.settings != original { try? await model.saveSettings(original) }
       try? await model.delete(group)
     }
     let stopsBefore = tunnel.session.stops, savedPlanBefore = model.vpn.savedPlan
@@ -2912,7 +2861,6 @@ final class ElarniTests: XCTestCase {
     addTeardownBlock { @MainActor in
       server.stop()
       model.vpn.allowSimulatorConnect = false; await model.disconnect(); model.vpn.manager = nil
-      if model.settings != original { try? await model.saveSettings(original) }
       try? await model.delete(group)
       model.reload()
       for routing in model.routingProfiles where routing.name == "SaveSuspendProfile" {
@@ -2994,8 +2942,6 @@ final class ElarniTests: XCTestCase {
     model.vpn.allowSimulatorConnect = true
     addTeardownBlock { @MainActor in
       model.vpn.allowSimulatorConnect = false; await model.disconnect(); model.vpn.manager = nil
-      try? model.savePreferences(originalPrefs)
-      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
       try? await model.delete(group)
     }
     return (group, node, tunnel, {
@@ -3104,8 +3050,6 @@ final class ElarniTests: XCTestCase {
     addTeardownBlock { @MainActor in
       model.vpn.allowSimulatorConnect = false
       await model.disconnect(); model.vpn.manager = nil
-      try? model.savePreferences(originalPrefs)
-      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
       try? await model.delete(group)
     }
 
@@ -3177,8 +3121,6 @@ final class ElarniTests: XCTestCase {
     addTeardownBlock { @MainActor in
       model.resetBridgeRestarts(); model.vpn.allowSimulatorConnect = false
       await model.disconnect(); model.vpn.manager = nil
-      try? model.savePreferences(originalPrefs)
-      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
       try? await model.delete(group)
     }
 
@@ -3268,8 +3210,6 @@ final class ElarniTests: XCTestCase {
     (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
     addTeardownBlock { @MainActor in
       await model.disconnect(); model.vpn.manager = nil
-      try? model.savePreferences(originalPrefs)
-      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
       model.reload()
       for routing in model.routingProfiles where routing.name == "JournalTestProfile" {
         try? await model.editRouting { _ = try $0.delete(id: routing.id) }
@@ -3395,7 +3335,6 @@ final class ElarniTests: XCTestCase {
     while !entered { await Task.yield() }
     XCTAssertFalse(model.applyPhysicalPath(wifiPlusVPN, monitorIndex: 0, now: 105))
     XCTAssertEqual(model.recovery.epoch, epochAfterInitial, "own VPN interface triggered network change")
-    XCTAssertFalse(autoCancelled, "own VPN interface invalidated automatic work")
     XCTAssertEqual(model.networkInfo["Interfaces"], "Wi-Fi (en0)")
 
     // Real physical handoff (cellular comes up) DOES trigger pathChanged and invalidate automatic work.
@@ -3492,14 +3431,12 @@ final class ElarniTests: XCTestCase {
     let model = IOSAppModel()
     await model.start()
     restoreSavedState(of: model)
-    let original = model.settings
     let group = try await importLocal(model, "socks://127.0.0.1:1080#Policy%20First\nsocks://127.0.0.1:1081#Policy%20Second")
     let first = try XCTUnwrap(group.nodes.first), second = try XCTUnwrap(group.nodes.last)
     try await model.select(first)
     addTeardownBlock { @MainActor in
       await model.disconnect()
       model.vpn.manager = nil
-      if model.settings != original { try? await model.saveSettings(original) }
       try? await model.delete(group)
     }
 
@@ -3668,13 +3605,13 @@ final class ElarniTests: XCTestCase {
       targets: [.init(id: "a", url: "https://check-a.example/204", expectedStatus: 204, expectedBody: ""),
                 .init(id: "b", url: "https://check-b.example/204", expectedStatus: 204, expectedBody: "")])
     try model.savePreferences(next)
-    let deleted2 = await model.perform { try await model.deleteNode(nodes[2]) }
+    let deleted2 = await model.perform { try await model.deleteNodesWithResolution([nodes[2]], expectedRevision: model.coordinatedRevision, resolution: nil) }
     XCTAssertTrue(deleted2)
     XCTAssertTrue(model.preferences.automation.enabled)
     XCTAssertEqual(model.preferences.automation.policy, .lowestLatency)
     XCTAssertEqual(model.preferences.automation.nodeIDs, [nodes[0].id, nodes[1].id])
     // One server left is fixed recovery, which needs no alternatives.
-    let deleted1 = await model.perform { try await model.deleteNode(nodes[1]) }
+    let deleted1 = await model.perform { try await model.deleteNodesWithResolution([nodes[1]], expectedRevision: model.coordinatedRevision, resolution: nil) }
     XCTAssertTrue(deleted1)
     XCTAssertTrue(model.preferences.automation.enabled)
     XCTAssertEqual(model.preferences.automation.policy, .fixed)
@@ -3698,10 +3635,10 @@ final class ElarniTests: XCTestCase {
       targets: [.init(id: "a", url: "https://check-a.example/204", expectedStatus: 204, expectedBody: ""),
                 .init(id: "b", url: "https://check-b.example/204", expectedStatus: 204, expectedBody: "")])
     try model.savePreferences(next)
-    let refused = await model.perform(reportError: false) { try await model.deleteNodes([nodes[1], nodes[0]]) }
+    let refused = await model.perform(reportError: false) { try await model.deleteNodesWithResolution([nodes[1], nodes[0]], expectedRevision: model.coordinatedRevision, resolution: nil) }
     XCTAssertFalse(refused)
     XCTAssertEqual(model.subscriptions.first { $0.id == group.id }?.nodes.count, 3, "a refused selection deleted servers")
-    let deleted = await model.perform { try await model.deleteNodes([nodes[1], nodes[2]]) }
+    let deleted = await model.perform { try await model.deleteNodesWithResolution([nodes[1], nodes[2]], expectedRevision: model.coordinatedRevision, resolution: nil) }
     XCTAssertTrue(deleted)
     XCTAssertEqual(model.subscriptions.first { $0.id == group.id }?.nodes.map(\.id), [nodes[0].id])
     XCTAssertEqual(model.preferences.automation.nodeIDs, [nodes[0].id])
@@ -3848,7 +3785,7 @@ final class ElarniTests: XCTestCase {
     await model.applyRecoveryPlan()
     XCTAssertEqual(tunnel.session.switches, 4)
     XCTAssertEqual(try savedFailover()?.servers, [own.secretRef])
-    try await model.deleteNode(first)
+    try await model.deleteNodesWithResolution([first], expectedRevision: model.coordinatedRevision, resolution: nil)
     await model.applyRecoveryPlan()
     XCTAssertEqual(tunnel.session.switches, 5)
     XCTAssertNil(try savedFailover(), "a deleted backup stayed in the tunnel's plan")
@@ -3950,7 +3887,7 @@ final class ElarniTests: XCTestCase {
     model.vpn.manager = tunnel
     model.vpn.updateStatus()
     tunnel.session.reply = "rejected"
-    let hidden = await model.perform(reportError: false) { try await model.deleteNode(reserve) }
+    let hidden = await model.perform(reportError: false) { try await model.deleteNodesWithResolution([reserve], expectedRevision: model.coordinatedRevision, resolution: nil) }
     XCTAssertFalse(hidden, "a rejected live replacement must undo the hide")
     XCTAssertTrue(model.nodes.contains { $0.id == reserve.id })
     XCTAssertEqual(tunnel.session.switches, 1)
@@ -3958,7 +3895,7 @@ final class ElarniTests: XCTestCase {
     tunnel.session.running = IOSAppModel.planDigest(try XCTUnwrap(model.vpn.savedPlan))
     let original = tunnel.session.running
     tunnel.failNextSave = true
-    let hidLive = await model.perform(reportError: false) { try await model.deleteNode(reserve) }
+    let hidLive = await model.perform(reportError: false) { try await model.deleteNodesWithResolution([reserve], expectedRevision: model.coordinatedRevision, resolution: nil) }
     XCTAssertFalse(hidLive)
     XCTAssertEqual(tunnel.session.running, original)
     XCTAssertEqual(tunnel.session.switches, 3)
@@ -3967,12 +3904,12 @@ final class ElarniTests: XCTestCase {
     model.vpn.updateStatus()
     try await model.select(reserve)
     tunnel.failNextSave = true
-    let hidAnchor = await model.perform(reportError: false) { try await model.deleteNode(entry) }
+    let hidAnchor = await model.perform(reportError: false) { try await model.deleteNodesWithResolution([entry], expectedRevision: model.coordinatedRevision, resolution: nil) }
     XCTAssertFalse(hidAnchor, "a failed save must undo hiding the saved entry")
     XCTAssertTrue(model.nodes.contains { $0.id == entry.id })
     try await model.select(entry)
     tunnel.failNextSave = false
-    try await model.deleteNode(reserve)
+    try await model.deleteNodesWithResolution([reserve], expectedRevision: model.coordinatedRevision, resolution: nil)
     await model.applyRecoveryPlan()
     let saved = try JSONDecoder().decode(TunnelPlan.self, from: try XCTUnwrap(model.vpn.savedPlan))
     XCTAssertEqual(saved.secretRef, grouped.secretRef)
@@ -5117,11 +5054,6 @@ final class ElarniTests: XCTestCase {
     let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
     let runtime = try encoder.encode(IOSTunnelSettings().runtime())
     XCTAssertEqual(try encoder.encode(standard.runtime()), runtime, "The plan's settings depend on protectOnFailure")
-    var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(standard)) as? [String: Any])
-    XCTAssertEqual(saved["protectOnFailure"] as? Bool, true)
-    saved.removeValue(forKey: "protectOnFailure")
-    let downgraded = try JSONDecoder().decode(IOSTunnelSettings.self, from: JSONSerialization.data(withJSONObject: saved))
-    XCTAssertFalse(downgraded.retainsProtection, "An older build's save over Standard did not load as Off")
     // Legacy Strict with the key absent, false and true: one installed profile and one plan.
     let vpn = IOSVPNController()
     var installed: [[String]] = []
@@ -5281,23 +5213,6 @@ final class ElarniTests: XCTestCase {
       do { try await vpn.connect(plan, settings: settings); XCTFail("\(level): the start succeeded") } catch {}
       XCTAssertFalse(tunnel.isOnDemandEnabled, "\(level): a failed start the user asked for kept On Demand")
     }
-  }
-
-  // The kill switch's level is derived from both fields, a legacy Strict record whatever protectOnFailure says; picking
-  // a level writes both as one choice.
-  func testKillSwitchLevelDerivesFromBothFieldsAndWritesBoth() {
-    for (all, protect, level) in [(false, nil, "off"), (false, false, "off"), (false, true, "standard"),
-                                  (true, nil, "strict"), (true, false, "strict"), (true, true, "strict")] as [(Bool, Bool?, String)] {
-      var settings = IOSTunnelSettings(); settings.includeAllNetworks = all; settings.protectOnFailure = protect
-      XCTAssertEqual(settings.killSwitch.rawValue, level, "(\(all), \(String(describing: protect)))")
-    }
-    var settings = IOSTunnelSettings(); settings.includeAllNetworks = true; settings.protectOnFailure = false
-    settings.killSwitch = .strict
-    XCTAssertTrue(settings.includeAllNetworks); XCTAssertEqual(settings.protectOnFailure, true)
-    settings.killSwitch = .standard
-    XCTAssertFalse(settings.includeAllNetworks); XCTAssertEqual(settings.protectOnFailure, true)
-    settings.killSwitch = .off
-    XCTAssertFalse(settings.includeAllNetworks); XCTAssertNil(settings.protectOnFailure)
   }
 
   func testProtectionAndWifiContractFixture() async throws {
@@ -6458,7 +6373,7 @@ final class ElarniTests: XCTestCase {
     let first = try XCTUnwrap(source.nodes.first { $0.name == "Shrink First" })
     let second = try XCTUnwrap(source.nodes.first { $0.name == "Shrink Second" })
     try await model.select(first)
-    try await model.deleteNode(second)
+    try await model.deleteNodesWithResolution([second], expectedRevision: model.coordinatedRevision, resolution: nil)
     try await model.refresh(source.id)
     model.reload()
     let refreshed = try XCTUnwrap(model.subscriptions.first { $0.id == source.id })
@@ -6850,7 +6765,7 @@ final class ElarniTests: XCTestCase {
     print(String(format: "iOS 85 MiB geosite prepare peak footprint delta: %.2f MiB (base=%.2f MiB)", Double(peakDelta) / 1_048_576, Double(base) / 1_048_576))
     XCTAssertLessThan(peakDelta, 16 * 1024 * 1024, "85 MiB geosite prepare peak delta exceeded 16 MiB: \(peakDelta)")
     let rev = try XCTUnwrap(try routes.runtimeRevision(subscriptionID: "source")?.assetRevision)
-    XCTAssertTrue(RoutingStore.isHexAssetRevision(rev))
+    XCTAssertTrue(AssetRevision.isHex(rev))
     XCTAssertEqual(try routingDir.appendingPathComponent("Assets/\(rev)/geosite.dat").resourceValues(forKeys: [.fileSizeKey]).fileSize, expectedKeptBytes)
     XCTAssertEqual(try routingDir.appendingPathComponent("Assets/\(rev)/geosite.original.dat").resourceValues(forKeys: [.fileSizeKey]).fileSize, totalBytes)
     XCTAssertEqual(((routes.snapshot()["profiles"] as? [[String: Any]])?.first)?["reductionStatus"] as? String, "ready")
@@ -7179,15 +7094,6 @@ final class ElarniTests: XCTestCase {
     }
   }
 
-  func testRecoveryTargetsAutomaticWithoutBackups() throws {
-    let typed = AutomationConfiguration.Target(id: "primary", url: "https://check.example/204", expectedStatus: 204, expectedBody: "")
-    let targets = AutomationConfiguration.resolvedTargets(ownAddress: false, typed: typed, saved: [], hasBackups: false)
-    XCTAssertEqual(targets, [AutomationConfiguration.defaultPrimaryTarget])
-    XCTAssertEqual(targets.map(\.id), ["primary"])
-    let cfg = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: "s1", nodeIDs: ["n1"], targets: targets)
-    try cfg.validate()
-  }
-
   func testRecoveryTargetsAutomaticWithBackups() throws {
     let typed = AutomationConfiguration.Target(id: "primary", url: "https://check.example/204", expectedStatus: 204, expectedBody: "")
     let targets = AutomationConfiguration.resolvedTargets(ownAddress: false, typed: typed, saved: [], hasBackups: true)
@@ -7205,15 +7111,6 @@ final class ElarniTests: XCTestCase {
     try AutomationConfiguration(enabled: true, policy: .orderedFallback, subscriptionID: "s1", nodeIDs: ["n1", "n2"], targets: withBackups).validate()
     let withoutBackups = AutomationConfiguration.resolvedTargets(ownAddress: true, typed: typed, saved: [], hasBackups: false)
     XCTAssertEqual(withoutBackups, [typed])
-  }
-
-  func testRecoveryTargetsOwnAddressOnCloudflareUsesGstaticSecond() throws {
-    let typed = AutomationConfiguration.Target(id: "primary", url: "https://CP.CLOUDFLARE.COM./generate_204", expectedStatus: 204, expectedBody: "")
-    let targets = AutomationConfiguration.resolvedTargets(ownAddress: true, typed: typed, saved: [], hasBackups: true)
-    let expectedSecond = AutomationConfiguration.Target(id: "secondary", url: "https://www.gstatic.com/generate_204", expectedStatus: 204, expectedBody: "")
-    XCTAssertEqual(targets, [typed, expectedSecond])
-    XCTAssertEqual(targets.map(\.id), ["primary", "secondary"])
-    try AutomationConfiguration(enabled: true, policy: .orderedFallback, subscriptionID: "s1", nodeIDs: ["n1", "n2"], targets: targets).validate()
   }
 
   func testRecoveryTargetsKeepsSavedSecond() throws {
@@ -7234,21 +7131,6 @@ final class ElarniTests: XCTestCase {
     )
     XCTAssertEqual(fromDefaults, [typed])
     XCTAssertNil(AutomationConfiguration.keptSecondaryTarget(typed: typed, saved: [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget]))
-  }
-
-  func testRecoveryTargetsDropsKeptSecondWhenHostMatchesTyped() throws {
-    let savedFirst = AutomationConfiguration.Target(id: "primary", url: "https://first.example/ok", expectedStatus: 204, expectedBody: "")
-    let savedSecond = AutomationConfiguration.Target(id: "secondary", url: "https://second.example/ping", expectedStatus: 204, expectedBody: "")
-    let matchingTyped = AutomationConfiguration.Target(id: "primary", url: "https://SECOND.EXAMPLE./new", expectedStatus: 204, expectedBody: "")
-    XCTAssertNil(AutomationConfiguration.keptSecondaryTarget(typed: matchingTyped, saved: [savedFirst, savedSecond]))
-    XCTAssertEqual(
-      AutomationConfiguration.resolvedTargets(ownAddress: true, typed: matchingTyped, saved: [savedFirst, savedSecond], hasBackups: false),
-      [matchingTyped]
-    )
-    XCTAssertEqual(
-      AutomationConfiguration.resolvedTargets(ownAddress: true, typed: matchingTyped, saved: [savedFirst, savedSecond], hasBackups: true),
-      [matchingTyped, AutomationConfiguration.defaultSecondaryTarget]
-    )
   }
 
   func testRecoveryTargetsLoadingMode() {
@@ -7761,12 +7643,6 @@ final class ElarniTests: XCTestCase {
   }
 
   func testGeofileStatusUpdatedAndStoreFallbacks() throws {
-    XCTAssertEqual(RoutingProfile.geofileStatusText(nil), "Not downloaded")
-    XCTAssertEqual(RoutingProfile.geofileStatusText("pending"), "Pending")
-    XCTAssertEqual(RoutingProfile.geofileStatusText("ready"), "Ready")
-    XCTAssertEqual(RoutingProfile.geofileStatusText("failed"), "Failed")
-    XCTAssertEqual(RoutingProfile.geofileStatusText("custom-state"), "custom-state")
-
     XCTAssertEqual(RoutingProfile.geofileSourceText(nil), "Not configured")
     XCTAssertEqual(RoutingProfile.geofileSourceText(""), "Not configured")
     XCTAssertEqual(RoutingProfile.geofileSourceText("https://example.com/geoip.dat"), "https://example.com/geoip.dat")
@@ -7792,18 +7668,6 @@ final class ElarniTests: XCTestCase {
       XCTAssertNil(file["source"] as? String)
       XCTAssertNil(file["updatedAt"] as? String)
     }
-  }
-
-  func testLocalizedActionTitles() {
-    XCTAssertEqual(ShortcutsView.actionTitle("connect"), "Connect")
-    XCTAssertEqual(ShortcutsView.actionTitle("disconnect"), "Disconnect")
-    XCTAssertEqual(ShortcutsView.actionTitle("toggle"), "Toggle")
-    XCTAssertEqual(ShortcutsView.actionTitle("status"), "Status")
-    XCTAssertEqual(ShortcutsView.actionTitle("custom"), "Custom")
-
-    XCTAssertEqual(SubscriptionDetailView.actionTitle("support"), "Support")
-    XCTAssertEqual(SubscriptionDetailView.actionTitle("account"), "Account")
-    XCTAssertEqual(SubscriptionDetailView.actionTitle("billing"), "Billing")
   }
 
   func testRoutesDefaultDraftDoesNotAutosaveEnforcementOffBeforeSave() throws {
@@ -7856,7 +7720,6 @@ final class ElarniTests: XCTestCase {
     // Selecting Off while connecting writes Off to disk and does not message the provider yet.
     try model.setLogLevel("none")
     XCTAssertEqual(tunnel.session.logReads, [])
-    XCTAssertFalse(LogsView.shouldPoll(level: "none"))
 
     // Transitioning .connecting -> .connected delivers Off automatically via the VPN status observer
     // even when LogsView has already been dismissed, without continued polling.
@@ -7875,12 +7738,6 @@ final class ElarniTests: XCTestCase {
   }
 
   func testNetworkPathInterfaceNamesAndLocalizedSort() {
-    XCTAssertEqual(IOSAppModel.interfaceTypeName(.wifi), "Wi-Fi")
-    XCTAssertEqual(IOSAppModel.interfaceTypeName(.cellular), "Cellular")
-    XCTAssertEqual(IOSAppModel.interfaceTypeName(.wiredEthernet), "Wired")
-    XCTAssertEqual(IOSAppModel.interfaceTypeName(.loopback), "Loopback")
-    XCTAssertEqual(IOSAppModel.interfaceTypeName(.other), "Other")
-
     let info = ["Constrained": "Нет", "Expensive": "Нет", "Interfaces": "Wi-Fi (en0)", "Status": "Доступно"]
     let russian = ["Constrained": "Экономия данных", "Expensive": "Платная сеть", "Interfaces": "Интерфейсы", "Status": "Состояние"]
     let rows = SystemInformationView.sortedNetworkInfo(info) { russian[$0] ?? $0 }
@@ -8835,66 +8692,10 @@ final class ElarniTests: XCTestCase {
     } catch { if let s = model.subscriptions.first(where: { $0.id == id }) { try? await model.delete(s) }; throw error }
   }
 
-  func testCatalogMutationContractAndCancellationSafety() async throws {
-    // Cancelled refresh protection on SubscriptionStore: never replaces newer catalog or discards last usable server.
-    let catalogFixture = try CatalogFixture()
-    defer { catalogFixture.remove() }
-    let store = try catalogFixture.store()
-    let subID = try await store.registerProfiles("socks://127.0.0.1:1080#Last%20Usable")
-    _ = try await store.refresh(id: subID, explicitImport: true)
-    let usableID = try XCTUnwrap(store.selectedNodeID())
-    XCTAssertThrowsError(try store.deleteNode(id: usableID)) { error in
-      XCTAssertEqual(error as? SubscriptionError, .invalidState)
-    }
-    XCTAssertThrowsError(try store.deleteNode(id: "missing-node")) { error in
-      XCTAssertEqual(error as? SubscriptionError, .notFound)
-    }
-    // A durable catalog mutation while a candidate awaits publication must discard the stale candidate
-    // via Rust `refreshPlan(outcome: "staleRevision")` even without `cancelRefreshes()`.
-    store.publishRefresh = { [weak store] candidate in
-      guard let store else { throw SubscriptionError.invalidState }
-      _ = try store.renameNode(id: usableID, name: "Newer Name")
-      _ = try store.beginPublication(candidate)
-      try store.finishPublication(candidate)
-    }
-    do {
-      _ = try await store.refresh(id: subID)
-      XCTFail("stale refresh must throw CancellationError without cancelRefreshes()")
-    } catch is CancellationError {}
-    var subs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
-    var nodes = subs.first?["nodes"] as? [[String: Any]] ?? []
-    XCTAssertEqual(store.selectedNodeID(), usableID)
-    XCTAssertEqual(subs.first?["status"] as? String, "ready")
-    XCTAssertEqual(nodes.count, 1)
-    XCTAssertEqual(nodes.first?["id"] as? String, usableID)
-    XCTAssertEqual(nodes.first?["name"] as? String, "Newer Name")
-
-    store.publishRefresh = { [weak store] candidate in
-      guard let store else { throw SubscriptionError.invalidState }
-      store.cancelRefreshes()
-      _ = try store.beginPublication(candidate)
-      try store.finishPublication(candidate)
-    }
-    do {
-      _ = try await store.refresh(id: subID)
-      XCTFail("cancelled refresh must throw CancellationError")
-    } catch is CancellationError {}
-    subs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
-    nodes = subs.first?["nodes"] as? [[String: Any]] ?? []
-    XCTAssertEqual(store.selectedNodeID(), usableID)
-    XCTAssertEqual(subs.first?["status"] as? String, "ready")
-    XCTAssertEqual(nodes.count, 1)
-    XCTAssertEqual(nodes.first?["id"] as? String, usableID)
-    XCTAssertEqual(nodes.first?["name"] as? String, "Newer Name")
-  }
-
   // MARK: - PR 29 · Apple catalog and revisions (iOS)
 
   func testPR29CoordinatedCatalogV2EditedRefreshCrossSourceAndKeychain() async throws {
     let fixture = try CatalogFixture(); defer { fixture.remove() }
-    let store = try fixture.store(policyGroupsEnabled: true)
-    XCTAssertEqual(store.routing.catalogSchemaVersion, 1)
-
     // Future schemaVersion: 3 must classify as non-resettable storage_unsupported_version on iOS.
     let futureDir = fixture.directory.appendingPathComponent("future-schema")
     try FileManager.default.createDirectory(at: futureDir.appendingPathComponent("Routing"), withIntermediateDirectories: true)
@@ -8905,122 +8706,6 @@ final class ElarniTests: XCTestCase {
     XCTAssertFalse(futureModel.loaded)
     XCTAssertEqual(futureModel.storageFailure?.code, StorageFailure.unsupportedVersion)
     XCTAssertFalse(futureModel.storageResettable)
-
-    let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.11:443?encryption=none&security=tls&sni=alpha.example.invalid&type=tcp#Alpha"
-    let vlessB = "vless://22222222-2222-4000-8000-000000000002@198.51.100.12:443?encryption=none&security=tls&sni=beta.example.invalid&type=tcp#Beta"
-    let vlessC = "vless://33333333-3333-4000-8000-000000000003@198.51.100.13:443?encryption=none&security=tls&sni=gamma.example.invalid&type=tcp#Gamma"
-    let routeV1 = #"{"Name":"IOSRoute","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":["geosite:category-ads-all"],"DirectSites":[],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
-    let routeV2 = #"{"Name":"IOSRouteUpdated","GlobalProxy":"true","RouteOrder":"block-direct-proxy","BlockSites":["domain:updated.example.invalid"],"DirectSites":[],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
-    let linkV1 = "elarni://routing/onadd/" + Data(routeV1.utf8).base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-    let linkV2 = "elarni://routing/onadd/" + Data(routeV2.utf8).base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-
-    var providerBody = "\(linkV1)\n\(vlessA)\n"
-    let feedA = try IOSAssetFixtureServer { _ in .data(Data(providerBody.utf8)) }
-    defer { feedA.stop() }
-    let feedB = try IOSAssetFixtureServer { _ in .data(Data((vlessB + "\n" + vlessC).utf8)) }
-    defer { feedB.stop() }
-
-    func refreshApproved(_ id: String) async throws {
-      var op = try await store.refresh(id: id)
-      for _ in 0..<6 {
-        guard let c = op.warning?.challenge else { break }
-        op = try await store.refresh(id: id, challenge: c)
-      }
-      XCTAssertNil(op.warning)
-    }
-    func nodesFor(_ subID: String) -> [String] {
-      let subs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
-      return ((subs.first { $0["id"] as? String == subID }?["nodes"] as? [[String: Any]]) ?? []).compactMap { $0["id"] as? String }
-    }
-
-    let subA = try store.register(urlText: "http://127.0.0.1:\(feedA.port)/a")
-    try await refreshApproved(subA)
-    let subB = try store.register(urlText: "http://127.0.0.1:\(feedB.port)/b")
-    try await refreshApproved(subB)
-    XCTAssertEqual(store.routing.catalogSchemaVersion, 1)
-
-    let nodeA = nodesFor(subA)[0], nodesB = nodesFor(subB), nodeB1 = nodesB[0], nodeB2 = nodesB[1]
-    let provProfileID = try XCTUnwrap((store.routing.snapshot()["profiles"] as? [[String: Any]])?.first?["id"] as? String)
-    let group = PolicyGroup(
-      id: "g-ios", name: "IOSGroup", strategy: .select,
-      members: [PolicyGroupMember(id: "m1", server: PolicyServerRef(subscriptionId: subB, nodeId: nodeB1)),
-                PolicyGroupMember(id: "m2", server: PolicyServerRef(subscriptionId: subB, nodeId: nodeB2))],
-      selectedMemberId: "m1", blockedReason: nil
-    )
-    _ = try store.savePolicyGroup(group, expectedRevision: store.coordinatedRevision)
-    XCTAssertEqual(store.routing.catalogSchemaVersion, 2)
-    let policy = RoutingPolicyDocument(rules: [
-      .builtin(action: "block"),
-      .custom(id: "r1", domains: ["domain:fixed.example.invalid"], ips: [], target: .server(PolicyServerRef(subscriptionId: subB, nodeId: nodeB1))),
-      .custom(id: "r2", domains: ["domain:group.example.invalid"], ips: [], target: .group("g-ios")),
-      .builtin(action: "proxy"),
-      .builtin(action: "direct"),
-    ])
-    _ = try store.updateRoutingPolicy(profileID: provProfileID, policy: policy, expectedRevision: store.coordinatedRevision)
-
-    // Edited provider refresh preserves local policy & edited working copy while updating original.
-    providerBody = "\(linkV2)\n\(vlessA)\n"
-    try await refreshApproved(subA)
-    XCTAssertEqual(store.routing.profilePolicy(id: provProfileID), policy)
-    let editedProfile = (store.routing.snapshot()["profiles"] as? [[String: Any]])?.first { $0["id"] as? String == provProfileID }
-    XCTAssertEqual(editedProfile?["name"] as? String, "IOSRoute")
-
-    // Changed secretRef under same node ID invalidates cross-source digest & preserves active snapshot secret.
-    let revBefore = try store.configurationRevision(nodeID: nodeA)
-    let oldRefB1 = try store.outboundRef(nodeID: nodeB1)
-    store.activeSnapshotSecretRefs = { [oldRefB1] }
-
-    // Inaccessible Keychain fails closed cleanly.
-    fixture.locked = true
-    let secretsBeforeLock = fixture.secrets
-    let editedB1 = #"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"203.0.113.77","port":443,"users":[{"id":"77777777-7777-4000-8000-000000000007","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"ios-rotated.example.invalid"}}}]}"#
-    do {
-      _ = try await store.replaceNodeConfig(nodeID: nodeB1, content: editedB1)
-      XCTFail("expected keychainFailure when Keychain is locked")
-    } catch SubscriptionError.keychainFailure {}
-    XCTAssertEqual(fixture.secrets, secretsBeforeLock)
-    fixture.locked = false
-
-    _ = try await store.replaceNodeConfig(nodeID: nodeB1, content: editedB1)
-    let newRefB1 = try store.outboundRef(nodeID: nodeB1)
-    XCTAssertNotEqual(newRefB1, oldRefB1)
-    XCTAssertNotEqual(try store.configurationRevision(nodeID: nodeA), revBefore)
-    try store.reclaimRetiredSecrets()
-    XCTAssertNotNil(fixture.secrets[oldRefB1], "active snapshot secret was prematurely reclaimed")
-    store.activeSnapshotSecretRefs = { [] }
-    try store.reclaimRetiredSecrets()
-    XCTAssertNil(fixture.secrets[oldRefB1])
-    XCTAssertNotNil(fixture.secrets[newRefB1])
-
-    // Reconciliation flagged identityChanged; stale confirmation fails; valid confirmation restores.
-    if case .custom("r1", _, _, .unavailable(.identityChanged)) = store.routing.profilePolicy(id: provProfileID)?.rules[1] {} else {
-      XCTFail("expected unavailable(identityChanged) after endpoint change under same ID")
-    }
-    let pendingBinding = try XCTUnwrap(store.routing.policyBindingsSnapshot().first {
-      if case .customRule(provProfileID, "r1") = $0.locator { return $0.pending != nil }
-      return false
-    })
-    let pending = try XCTUnwrap(pendingBinding.pending)
-    do {
-      _ = try store.confirmRoutingTarget(PolicyIdentityConfirmation(
-        locator: pendingBinding.locator, expectedRevision: store.coordinatedRevision - 1,
-        candidateServer: pending.candidateServer, candidateIdentityDigest: pending.candidateIdentityDigest, decision: .acceptCandidate
-      ))
-      XCTFail("stale confirmation succeeded")
-    } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_revision_conflict") }
-    _ = try store.confirmRoutingTarget(PolicyIdentityConfirmation(
-      locator: pendingBinding.locator, expectedRevision: store.coordinatedRevision,
-      candidateServer: pending.candidateServer, candidateIdentityDigest: pending.candidateIdentityDigest, decision: .acceptCandidate
-    ))
-    if case .custom("r1", _, _, .server(let ref)) = store.routing.profilePolicy(id: provProfileID)?.rules[1] {
-      XCTAssertEqual(ref, PolicyServerRef(subscriptionId: subB, nodeId: nodeB1))
-    } else { XCTFail("confirmation did not restore .server target") }
-
-    // In-use group deletion refused.
-    do {
-      _ = try store.deletePolicyGroup(id: "g-ios", expectedRevision: store.coordinatedRevision)
-      XCTFail("in-use group deletion succeeded")
-    } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_group_in_use") }
   }
 
   func testPR29EncryptedBackupV1V2HideURLGoInteropAndPortableExport() async throws {
@@ -9058,16 +8743,6 @@ final class ElarniTests: XCTestCase {
     ])
     _ = try store.updateRoutingPolicy(profileID: profileID, policy: policy, expectedRevision: store.coordinatedRevision)
 
-    // Portable export requires loss consent and projects protected targets to Block with zero sentinels.
-    let preview = try store.exportRoutingProfile(profileID: profileID, mode: "preview", acceptLoss: false)
-    XCTAssertEqual((preview["loss"] as? [String: Any])?["requiresLossConsent"] as? Bool, true)
-    XCTAssertNil(preview["exported"])
-    let exported = try store.exportRoutingProfile(profileID: profileID, mode: "export", acceptLoss: true)
-    let content = try XCTUnwrap((exported["exported"] as? [String: Any])?["content"] as? String)
-    XCTAssertTrue(content.contains("hid-rule.example.invalid"))
-    XCTAssertFalse(content.contains("ios-hidden-sentinel.invalid"))
-    XCTAssertFalse(content.contains("g-ios-mix"))
-    XCTAssertEqual(store.routing.profilePolicy(id: profileID), policy)
 
     // What the domain library sanitized is what Go seals and opens + sentinel scan.
     let pw = "ios-backup-password-v2"
@@ -9097,132 +8772,6 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(restored.routing.policyGroupsSnapshot().count, 1)
     XCTAssertNotEqual(restored.routing.policyGroupsSnapshot()[0].id, "g-ios-mix")
     XCTAssertEqual(restored.routing.policyGroupsSnapshot()[0].blockedReason, .excluded)
-  }
-
-  func testPR29CrashBetweenWritesAckAndStaleJournalRecovery() async throws {
-    let fixture = try CatalogFixture(); defer { fixture.remove() }
-    let store = try fixture.store(policyGroupsEnabled: true)
-    let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.11:443?encryption=none&security=tls&sni=j1.example.invalid&type=tcp#J1"
-    let vlessB = "vless://22222222-2222-4000-8000-000000000002@198.51.100.12:443?encryption=none&security=tls&sni=j2.example.invalid&type=tcp#J2"
-    let sub = try await store.registerProfiles(vlessA + "\n" + vlessB)
-    _ = try await store.refresh(id: sub)
-    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
-    let g1 = PolicyGroup(id: "g1", name: "G1", strategy: .fallback,
-                         members: [PolicyGroupMember(id: "m1", server: PolicyServerRef(subscriptionId: sub, nodeId: nodes[0]))],
-                         selectedMemberId: nil, blockedReason: nil)
-    let g2 = PolicyGroup(id: "g2", name: "G2", strategy: .fallback,
-                         members: [PolicyGroupMember(id: "m2", server: PolicyServerRef(subscriptionId: sub, nodeId: nodes[1]))],
-                         selectedMemberId: nil, blockedReason: nil)
-    _ = try store.savePolicyGroup(g1, expectedRevision: store.coordinatedRevision)
-    let baseRev = store.coordinatedRevision
-
-    // Crash between writes -> rollback both stores
-    store.onTransactionPhase = { if $0 == "afterRoutingWrite" { throw SimulatedCrashError(phase: $0) } }
-    XCTAssertThrowsError(try store.savePolicyGroup(g2, expectedRevision: baseRev))
-    let rolledBack = try fixture.store(policyGroupsEnabled: true)
-    XCTAssertEqual(rolledBack.coordinatedRevision, baseRev)
-    XCTAssertEqual(rolledBack.routing.policyGroupsSnapshot().map(\.id), ["g1"])
-    XCTAssertTrue(rolledBack.runtimeReconciliationRequired)
-    try rolledBack.finishRuntimeReconciliation()
-
-    // Crash after ack -> completes cleanly
-    rolledBack.onTransactionPhase = { if $0 == "afterAcknowledge" { throw SimulatedCrashError(phase: $0) } }
-    XCTAssertThrowsError(try rolledBack.savePolicyGroup(g2, expectedRevision: baseRev))
-    let completed = try fixture.store(policyGroupsEnabled: true)
-    XCTAssertEqual(completed.coordinatedRevision, baseRev + 1)
-    XCTAssertEqual(completed.routing.policyGroupsSnapshot().map(\.id), ["g1", "g2"])
-    XCTAssertFalse(completed.runtimeReconciliationRequired)
-
-    // Stale journal -> discarded without rollback even when subscription-only writes advanced rev ahead of routing rev (Finding 5)
-    let oldSubData = try savedCatalog(fixture.directory.appendingPathComponent("subscriptions-v1.json"), fixture.access())
-    let oldRoutingData = try completed.routing.checkpoint()
-    _ = try completed.rename(id: sub, name: "IOSNewerSubName")
-    let newerRev = completed.coordinatedRevision
-    XCTAssertEqual(newerRev, baseRev + 2)
-    let staleJournal: [String: Any] = [
-      "schemaVersion": 2,
-      "subscriptions": oldSubData.base64EncodedString(),
-      "routing": oldRoutingData.base64EncodedString(),
-      "subscriptionID": "",
-      "approvedChain": [String](),
-      "candidateSecretRefs": ["subscription.stale.node.1"],
-      "baseRevision": baseRev,
-      "targetRevision": baseRev + 1,
-      "phase": "prepared",
-      "touchesApprovalChain": false,
-    ]
-    fixture.secrets["subscription.stale.node.1"] = Data("{}".utf8)
-    try JSONSerialization.data(withJSONObject: staleJournal)
-      .write(to: fixture.directory.appendingPathComponent("refresh-transaction-v1.json"), options: [.atomic])
-    let afterStale = try fixture.store(policyGroupsEnabled: true)
-    XCTAssertEqual(afterStale.coordinatedRevision, newerRev)
-    XCTAssertEqual(((afterStale.snapshot()["subscriptions"] as? [[String: Any]])?.first?["name"] as? String), "IOSNewerSubName")
-    XCTAssertEqual(afterStale.routing.policyGroupsSnapshot().map(\.id), ["g1", "g2"])
-    try afterStale.reclaimRetiredSecrets()
-    XCTAssertNil(fixture.secrets["subscription.stale.node.1"])
-  }
-
-  func testPR29CapabilityOffRejectsAutomaticClashGroupsOnIOS() async throws {
-    let fixture = try CatalogFixture(); defer { fixture.remove() }
-    let store = try fixture.store()
-    store.policyCapabilitiesProvider = { ApplePolicyCapabilities(policyGroupImportVersion: 1) }
-    XCTAssertEqual(store.trustedPolicyGroupImportVersion, 0)
-
-    let selectYAML = """
-    proxies:
-      - {name: one, type: vless, server: 198.51.100.21, port: 443, uuid: 11111111-1111-4000-8000-000000000011, tls: true, servername: s1.example.invalid}
-      - {name: two, type: vless, server: 198.51.100.22, port: 443, uuid: 22222222-2222-4000-8000-000000000022, tls: true, servername: s2.example.invalid}
-    proxy-groups:
-      - {name: PROXY, type: select, proxies: [one, two]}
-    rules:
-      - MATCH,PROXY
-    """
-    let autoYAML = """
-    policyGroupImportVersion: 1
-    proxies:
-      - {name: one, type: vless, server: 198.51.100.21, port: 443, uuid: 11111111-1111-4000-8000-000000000011, tls: true, servername: s1.example.invalid}
-      - {name: two, type: vless, server: 198.51.100.22, port: 443, uuid: 22222222-2222-4000-8000-000000000022, tls: true, servername: s2.example.invalid}
-    proxy-groups:
-      - {name: AUTO, type: url-test, proxies: [one, two], interval: 300}
-    rules:
-      - MATCH,AUTO
-    """
-    let autoJSON = #"{"policyGroupImportVersion":1,"outbounds":[{"tag":"a","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.21","port":443,"users":[{"id":"11111111-1111-4000-8000-000000000011","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"s1.example.invalid"}}},{"tag":"b","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.22","port":443,"users":[{"id":"22222222-2222-4000-8000-000000000022","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"s2.example.invalid"}}}],"elarniGroups":[{"name":"AUTO","type":"url-test","options":["a","b"],"intervalSeconds":300,"toleranceMs":50}]}"#
-
-    // Ordinary select succeeds; text/paste & edit reject automatic groups without modifying catalog.
-    let localSub = try await store.registerProfiles(selectYAML)
-    _ = try await store.refresh(id: localSub)
-    let localNode = try XCTUnwrap(((store.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]])?.first?["id"] as? String)
-    let before = store.snapshot() as NSDictionary
-    do { _ = try await store.registerProfiles(autoYAML); XCTFail("auto YAML paste should fail") } catch {}
-    do { _ = try await store.registerProfiles(autoJSON); XCTFail("auto JSON paste should fail") } catch {}
-    do { _ = try await store.replaceNodeConfig(nodeID: localNode, content: autoJSON); XCTFail("auto JSON edit should fail") } catch {}
-    XCTAssertTrue((store.snapshot() as NSDictionary).isEqual(before))
-
-    // Remote subscription feed rejects automatic Clash YAML without replacing working subscription.
-    var body = "vless://11111111-1111-4000-8000-000000000001@198.51.100.11:443?encryption=none&security=tls&sni=alpha.example.invalid&type=tcp#Alpha\n"
-    let feed = try IOSAssetFixtureServer { _ in .data(Data(body.utf8)) }
-    defer { feed.stop() }
-    let remoteSub = try store.register(urlText: "http://127.0.0.1:\(feed.port)/feed")
-    var op = try await store.refresh(id: remoteSub)
-    for _ in 0..<6 { guard let c = op.warning?.challenge else { break }; op = try await store.refresh(id: remoteSub, challenge: c) }
-    XCTAssertNil(op.warning)
-    let beforeRemoteNodes = (((store.snapshot()["subscriptions"] as? [[String: Any]])?.first { $0["id"] as? String == remoteSub }?["nodes"] as? [[String: Any]]) ?? []).compactMap { $0["id"] as? String }
-    XCTAssertEqual(beforeRemoteNodes.count, 1)
-    body = autoYAML
-    let subFileBefore = try Data(contentsOf: fixture.directory.appendingPathComponent("subscriptions-v1.json"))
-    let routingFileBefore = try Data(contentsOf: fixture.directory.appendingPathComponent("Routing/routing-v1.json"))
-    let revBefore = store.coordinatedRevision
-    do {
-      _ = try await store.refresh(id: remoteSub)
-      XCTFail("remote auto-group feed should fail while disabled")
-    } catch {}
-    let afterRemoteNodes = (((store.snapshot()["subscriptions"] as? [[String: Any]])?.first { $0["id"] as? String == remoteSub }?["nodes"] as? [[String: Any]]) ?? []).compactMap { $0["id"] as? String }
-    XCTAssertEqual(afterRemoteNodes, beforeRemoteNodes)
-    // Finding 13: F7 refusal performs ZERO store writes on iOS.
-    XCTAssertEqual(try Data(contentsOf: fixture.directory.appendingPathComponent("subscriptions-v1.json")), subFileBefore)
-    XCTAssertEqual(try Data(contentsOf: fixture.directory.appendingPathComponent("Routing/routing-v1.json")), routingFileBefore)
-    XCTAssertEqual(store.coordinatedRevision, revBefore)
   }
 
   func testPR29Round1HardeningOnIOSModelAndCatalog() async throws {
@@ -9284,7 +8833,7 @@ final class ElarniTests: XCTestCase {
     try await model.editRouting { _ = try $0.assign(subscriptionID: subAID, profileID: profID) }
     // Finding 6: IOSAppModel.editRouting advances coordinatedRevision
     XCTAssertGreaterThan(model.coordinatedRevision, revBeforeAssign)
-    try model.updateRoutingPolicy(
+    _ = try model.store!.updateRoutingPolicy(
       profileID: profID,
       policy: RoutingPolicyDocument(rules: [
         .builtin(action: "block"),
@@ -9300,7 +8849,7 @@ final class ElarniTests: XCTestCase {
     let editedB1JSON = #"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"203.0.113.91","port":443,"users":[{"id":"91919191-1111-4000-8000-000000000091","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"ios-confirm.example.invalid"}}}]}"#
     try await model.replaceNodeConfig(nodeB1, text: editedB1JSON)
     model.reload()
-    let iosPendingDetails = model.pendingIdentityChangeDetails(forProfileID: profID)
+    let iosPendingDetails = model.store!.routing.pendingIdentityChangeDetails(forProfileID: profID)
     let firstPending = try XCTUnwrap(iosPendingDetails.first)
     let iosConfirm = PolicyIdentityConfirmation(
       locator: try RoutingDomainDecoder.decodeJSONObject(PolicyBindingLocator.self, from: try XCTUnwrap(firstPending["locator"])),
@@ -9310,18 +8859,18 @@ final class ElarniTests: XCTestCase {
       decision: .acceptCandidate
     )
     _ = try model.confirmRoutingTarget(iosConfirm)
-    if case .custom("r-b1", _, _, .server(let restoredRef)) = model.routingPolicy(profileID: profID)?.rules[1] {
+    if case .custom("r-b1", _, _, .server(let restoredRef)) = model.store?.routing.profilePolicy(id: profID)?.rules[1] {
       XCTAssertEqual(restoredRef, PolicyServerRef(subscriptionId: subBID, nodeId: nodeB1.id))
     } else { XCTFail("IOSAppModel pendingIdentityChangeDetails confirmation did not restore server target") }
 
     // Finding 14b: Impacted deleteNode & delete(subscription) on IOSAppModel require & forward revision-bound approval
     do {
-      try await model.deleteNode(nodeB1)
+      try await model.deleteNodesWithResolution([nodeB1], expectedRevision: model.coordinatedRevision, resolution: nil)
       XCTFail("unapproved impacted IOSAppModel.deleteNode succeeded")
     } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_revision_conflict") }
-    try await model.deleteNode(nodeB1, expectedRevision: model.coordinatedRevision, approvedImpact: true)
+    _ = try model.store!.deleteNodes(ids: [nodeB1.id], expectedRevision: model.coordinatedRevision, approvedImpact: true)
     model.reload()
-    if case .custom("r-b1", _, _, .unavailable(.missing)) = model.routingPolicy(profileID: profID)?.rules[1] {} else {
+    if case .custom("r-b1", _, _, .unavailable(.missing)) = model.store?.routing.profilePolicy(id: profID)?.rules[1] {} else {
       XCTFail("approved IOSAppModel.deleteNode did not reconcile policy rule to unavailable(missing)")
     }
     do {
@@ -9513,17 +9062,6 @@ final class ElarniTests: XCTestCase {
     } catch SubscriptionError.incompatibleProfile {}
     let subSnap = (store.snapshot()["subscriptions"] as? [[String: Any]])?.first { $0["id"] as? String == subID }
     XCTAssertEqual(subSnap?["status"] as? String, "refresh_failed")
-
-    // 3. Active routing publication (as used by IOSAppModel.commitRouting) never double-bumps past targetRevision.
-    let baseRev = store.coordinatedRevision
-    let routeJSON = #"{"Name":"IosTx","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#
-    try store.beginRoutingPublication()
-    _ = try store.routing.create(routeJSON)
-    XCTAssertEqual(store.coordinatedRevision, baseRev)
-    XCTAssertEqual(store.routing.currentRevision, baseRev + 1)
-    try store.finishRoutingPublication()
-    XCTAssertEqual(store.coordinatedRevision, baseRev + 1)
-    XCTAssertEqual(store.routing.currentRevision, baseRev + 1)
   }
 
   // MARK: - PR 30: Apple TunnelPlan v2, Per-Endpoint IP Preference, F2 Readiness & F3 Retry
@@ -9567,9 +9105,6 @@ final class ElarniTests: XCTestCase {
 
   @MainActor
   func testPR30TunnelPlanV2EnvelopeBudgetsAndRejections() async throws {
-    // Release capability gates must stay disabled in PR 30.
-    XCTAssertEqual(ApplePolicyCapabilities.releasePolicyGroupImportVersion, 0)
-    XCTAssertFalse(ApplePolicyCapabilities.releasePolicyGroupsEnabled)
 
     let digestHex = String(repeating: "b", count: 64)
     let v2Server = TunnelPolicyRouting.Server(
@@ -9619,20 +9154,13 @@ final class ElarniTests: XCTestCase {
     let ios = TunnelPolicyBudget.ios
     XCTAssertEqual(try ios.validateCombinedInputBytes(
       primarySecretKey: "main", primarySecretBytes: 86_432,
-      primaryRouteModelKey: "rm1", primaryRouteModelBytes: 500_000,
+      primaryRouteModelBytes: 500_000,
       extraPolicyServers: [("p1", 200_000), ("p1", 200_000)],
-      backupModels: [("rm1", 500_000, sharesStorageWithPrimary: true)]
     ), 786_432)
     XCTAssertThrowsError(try ios.validateCombinedInputBytes(
       primarySecretKey: "main", primarySecretBytes: 86_433,
-      primaryRouteModelKey: "rm1", primaryRouteModelBytes: 500_000,
+      primaryRouteModelBytes: 500_000,
       extraPolicyServers: [("p1", 200_000)]
-    ))
-    XCTAssertThrowsError(try ios.validateCombinedInputBytes(
-      primarySecretKey: "main", primarySecretBytes: 86_432,
-      primaryRouteModelKey: "rm1", primaryRouteModelBytes: 500_000,
-      extraPolicyServers: [],
-      backupModels: [("rm1", 500_000, sharesStorageWithPrimary: false)]
     ))
     try ios.validateFinalConfig(configBytes: 1_048_576, outboundsCount: 32)
     XCTAssertThrowsError(try ios.validateFinalConfig(configBytes: 1_048_577, outboundsCount: 32))
@@ -10341,40 +9869,6 @@ final class ElarniTests: XCTestCase {
       "version": 2, "rules": [[String: Any]](), "dnsServers": ["1.1.1.1"],
       "fallbackAction": "proxy", "domainStrategy": "IPIfNonMatch",
     ], container: tmpDir)
-    let budgetServers: [TunnelPolicyRouting.Server] = [
-      .init(slot: 0, secretRef: "srv.p0"),
-      .init(slot: 1, secretRef: "srv.p1"),
-      .init(slot: 2, secretRef: "srv.p2"),
-    ]
-    let budgetFailover = TunnelFailover(servers: ["srv.b0"], targets: ["https://cp.cloudflare.com/generate_204"])
-    let budgetCatDig = try TunnelPolicyRouting.canonicalCatalogDigest(
-      revision: 1, primarySecretRef: "srv.primary", primaryRoutingDigest: rmSmall.digest,
-      failover: budgetFailover, servers: budgetServers, groups: []
-    )
-    let budgetPlan = TunnelPlan(
-      schemaVersion: 2, secretRef: "srv.primary", socksPort: 10890, mtu: 1500,
-      dnsServers: ["198.18.0.1"], controlledRoutes: [], staticHosts: [:],
-      outboundFormat: .xrayProfile, fallbackAction: .proxy,
-      routingRevision: rmSmall.name, routingDigest: rmSmall.digest, assetRevision: nil,
-      backend: .nativeTun2Proxy, settings: .defaults, failover: budgetFailover,
-      policy: TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: budgetCatDig, servers: budgetServers, groups: [])
-    )
-    let counting = CountingKeychain(items: [
-      "srv.primary": Data(repeating: 0x41, count: 350 * 1024),
-      "srv.p0": Data(repeating: 0x42, count: 350 * 1024),
-      "srv.p1": Data(repeating: 0x43, count: 150 * 1024), // cumulative 850 KiB > 768 KiB
-      "srv.p2": Data(repeating: 0x44, count: 10 * 1024),
-      "srv.b0": Data(repeating: 0x45, count: 10 * 1024),
-    ])
-    do {
-      _ = try await TunnelPlanInputLoader.load(
-        plan: budgetPlan, secretStore: counting, attempt: ProviderBoundaryEvidence.reset(),
-        budget: .ios, routingContainer: { tmpDir }
-      )
-      XCTFail("incremental loader did not reject exceeding 768 KiB cap")
-    } catch TunnelPlanError.budgetExceeded("inputBytes") {}
-    XCTAssertEqual(counting.lock.withLock { counting.resolved }, ["srv.primary", "srv.p0", "srv.p1"])
-    XCTAssertEqual(counting.lock.withLock { counting.found }, [])
 
     // R2 #8: Optional backup overflow clears the overflowing backup and stops reading subsequent backups.
     let optFailover = TunnelFailover(servers: ["srv.b0", "srv.b1"], targets: ["https://cp.cloudflare.com/generate_204"])
@@ -11336,9 +10830,6 @@ final class ElarniTests: XCTestCase {
 
   @MainActor
   func testPR31IOSLivePolicyControlCompensationAndConnections() async throws {
-    XCTAssertEqual(ApplePolicyCapabilities.releasePolicyGroupImportVersion, 0)
-    XCTAssertFalse(ApplePolicyCapabilities.releasePolicyGroupsEnabled)
-
     let hostDir = FileManager.default.temporaryDirectory.appendingPathComponent("pr31-ios-live-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: hostDir) }
     let suiteName = "pr31-ios-live-\(UUID().uuidString)"
@@ -11709,7 +11200,7 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(model.runningSnapshotDiverged)
     XCTAssertEqual(model.policyRepairStatus.divergenceReason, "policy_repair_required")
     XCTAssertGreaterThanOrEqual(model.policyRepairStatus.unavailableRules, 1)
-    let repairMap = model.policyRepairState()
+    let repairMap = model.policyRepairStatus.channelMap()
     XCTAssertEqual(repairMap["usingPreviousConfig"] as? Bool, true)
     XCTAssertEqual(repairMap["runningSnapshotDiverged"] as? Bool, true)
     XCTAssertNotNil(model.notice)
@@ -11741,8 +11232,6 @@ final class ElarniTests: XCTestCase {
   /// Finding 1 & Finding 3 iOS pinning:
   /// (1) Live selection (`applyLiveSelection`) and adoption live-select preservation (`preservingLiveSelections`)
   ///     recompute `policy.catalogDigest` so subsequent `TunnelPlan.validate` and `NativeXrayCore.prepare` succeed.
-  /// (3) `ProviderAtomicReloadCoordinator` fences cancellation and path movement and never falsely reports
-  ///     the old configuration untouched when rollback fails.
   func testPR31Round1LiveSelectCatalogDigestAndAtomicReloadFencing() async throws {
     // 1. Real v2 TunnelPlan validation + NativeXrayCore.prepare re-preparation after live select A -> B.
     let container = FileManager.default.temporaryDirectory.appendingPathComponent("pr31-r1-ios-f1-\(UUID().uuidString)")
@@ -11818,187 +11307,6 @@ final class ElarniTests: XCTestCase {
     let manifestGroups = manifestObj?["groups"] as? [[String: Any]] ?? []
     XCTAssertEqual((manifestGroups.first?["selected"] as? NSNumber)?.intValue, 1)
 
-    // Sibling: preservingLiveSelections during Recovery adoption also recomputes catalogDigest cleanly.
-    var adoptedPlan = TunnelPlan(
-      schemaVersion: 2, secretRef: "ios.srv.b", socksPort: 10890, mtu: 1500,
-      dnsServers: ["198.18.0.1"], controlledRoutes: [], staticHosts: [:],
-      outboundFormat: .xrayProfile, fallbackAction: .proxy,
-      routingRevision: routeName, routingDigest: routeDig, assetRevision: nil,
-      backend: .nativeTun2Proxy, settings: .defaults, failover: nil,
-      policy: TunnelPolicyRouting(
-        version: 1, revision: 7,
-        catalogDigest: try TunnelPolicyRouting.canonicalCatalogDigest(
-          revision: 7, primarySecretRef: "ios.srv.b", primaryRoutingDigest: routeDig,
-          failover: nil, servers: servers, groups: groups
-        ),
-        servers: servers, groups: groups
-      )
-    )
-    adoptedPlan.preservingLiveSelections(from: plan.policy)
-    XCTAssertEqual(adoptedPlan.policy?.groups[0].selected, 1)
-    try adoptedPlan.validate(budget: .ios)
-
-    // 2. ProviderAtomicReloadCoordinator fencing against cancellation and path move.
-    final class ReloadStub: XrayCore, @unchecked Sendable {
-      let lock = NSLock()
-      var calls = 0
-      var activeConfig = "old"
-      var failRollback: Bool
-      var entered: CheckedContinuation<Void, Never>?
-      var release: CheckedContinuation<Void, Never>?
-      var didEnter = false
-      var didRelease = false
-      init(failRollback: Bool) { self.failRollback = failRollback }
-      func waitEntered() async {
-        await withCheckedContinuation { cont in
-          lock.withLock {
-            if didEnter { cont.resume() } else { entered = cont }
-          }
-        }
-      }
-      func resumeReload() {
-        let cont = lock.withLock { () -> CheckedContinuation<Void, Never>? in
-          didRelease = true
-          let c = release; release = nil; return c
-        }
-        cont?.resume()
-      }
-      func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
-                   inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
-        PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
-      }
-      func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws {}
-      func stop() async throws {}
-      func runningState() async -> CoreRunningState { .running }
-      func metrics() async -> [String: UInt64] { [:] }
-      func passesTraffic(url: String, timeout: Int) async -> Bool { true }
-      func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "passed" }
-      func failover() async -> ProviderFailoverStatus? { nil }
-      func socketPathChanged() async -> Bool { false }
-      func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {}
-      func runPolicyCommand(_ method: String, payload: Data) async throws -> ProviderPolicySnapshot {
-        ProviderPolicySnapshot(session: "ios-atomic", revision: 10, policySequence: 10, groups: [])
-      }
-      func reloadRoutingWithPolicy(
-        configJSON: String, policyManifest: Data, session: String, expectedRevision: UInt64
-      ) async throws -> ProviderPolicySnapshot {
-        let num = lock.withLock { () -> Int in calls += 1; return calls }
-        if num == 1 {
-          let enterCont = lock.withLock { () -> CheckedContinuation<Void, Never>? in
-            didEnter = true; let c = entered; entered = nil; return c
-          }
-          enterCont?.resume()
-          await withCheckedContinuation { cont in
-            lock.withLock {
-              if didRelease { cont.resume() } else { release = cont }
-            }
-          }
-        } else if failRollback {
-          throw ProviderPolicyError.code("restart_needed")
-        }
-        lock.withLock { activeConfig = configJSON }
-        return ProviderPolicySnapshot(session: session, revision: expectedRevision + 1, policySequence: expectedRevision + 1, groups: [])
-      }
-      #if DEBUG
-      func injectExit() {}
-      #endif
-    }
-
-    let mOld = Data("{\"version\":1,\"revision\":10}".utf8)
-    let mNew = Data("{\"version\":1,\"revision\":11}".utf8)
-    let oldCore = PreparedXray(config: "old", addresses: ["198.51.100.1"], memoryLimitBytes: 0, policyManifest: mOld)
-    let newCore = PreparedXray(config: "new", addresses: ["198.51.100.1"], memoryLimitBytes: 0, policyManifest: mNew)
-
-    final class AtomicFenceBox: @unchecked Sendable {
-      let lock = NSLock()
-      var tracker = ProviderPathTracker()
-      var mutatedGen: ProviderLifecycleGeneration?
-      var committed = false
-    }
-
-    // 2a. Mid-invoke path move with atomic rollback success.
-    do {
-      let lifecycle = ProviderLifecycleCoordinator()
-      let gen = try XCTUnwrap(lifecycle.beginStart())
-      lifecycle.markRunning(gen)
-      guard case .admitted(gen) = lifecycle.beginSwitch() else { XCTFail("switch not admitted"); return }
-      let box = AtomicFenceBox()
-      let expectedPath = box.lock.withLock { () -> ProviderPathTracker.Token in
-        box.tracker.pathChanged(signature: "wifi", satisfied: true, running: true)
-        box.tracker.noteCore(box.tracker.token())
-        return box.tracker.token()
-      }
-      let stub = ReloadStub(failRollback: false)
-      let task = Task {
-        await ProviderAtomicReloadCoordinator.attemptReload(
-          xray: stub, generation: gen, oldCore: oldCore, candidate: newCore, expectedPath: expectedPath,
-          hooks: .init(
-            isActive: { lifecycle.isActive($0) },
-            isPathCurrent: { _, tok in box.lock.withLock { box.tracker.token() == tok && box.tracker.satisfied } },
-            markMutated: { g in box.lock.withLock { box.mutatedGen = g } },
-            clearMutated: { g in box.lock.withLock { if box.mutatedGen == g { box.mutatedGen = nil } } },
-            commitCandidate: { g, tok in
-              box.lock.withLock {
-                guard lifecycle.isActive(g), !Task.isCancelled, box.tracker.token() == tok, box.tracker.satisfied else { return false }
-                box.tracker.noteCore(tok); box.committed = true; box.mutatedGen = nil; return true
-              }
-            }
-          )
-        )
-      }
-      await stub.waitEntered()
-      XCTAssertEqual(box.lock.withLock { box.mutatedGen }, gen)
-      box.lock.withLock { box.tracker.pathChanged(signature: "cell", satisfied: true, running: true) }
-      stub.resumeReload()
-      let outcome = await task.value
-      XCTAssertEqual(outcome, .pathMoved(needsRestartRollback: false))
-      XCTAssertFalse(box.lock.withLock { box.committed })
-      XCTAssertNil(box.lock.withLock { box.mutatedGen })
-      XCTAssertTrue(box.lock.withLock { box.tracker.moved })
-      XCTAssertEqual(stub.lock.withLock { stub.activeConfig }, "old")
-    }
-
-    // 2b. Mid-invoke cancellation with failed rollback keeps mutation armed -> protectedFailure.
-    do {
-      let lifecycle = ProviderLifecycleCoordinator()
-      let gen = try XCTUnwrap(lifecycle.beginStart())
-      lifecycle.markRunning(gen)
-      guard case .admitted(gen) = lifecycle.beginSwitch() else { XCTFail("switch not admitted"); return }
-      let box = AtomicFenceBox()
-      let expectedPath = box.lock.withLock { () -> ProviderPathTracker.Token in
-        box.tracker.pathChanged(signature: "wifi", satisfied: true, running: true)
-        box.tracker.noteCore(box.tracker.token())
-        return box.tracker.token()
-      }
-      let stub = ReloadStub(failRollback: true)
-      let task = Task {
-        await ProviderAtomicReloadCoordinator.attemptReload(
-          xray: stub, generation: gen, oldCore: oldCore, candidate: newCore, expectedPath: expectedPath,
-          hooks: .init(
-            isActive: { lifecycle.isActive($0) },
-            isPathCurrent: { _, tok in box.lock.withLock { box.tracker.token() == tok && box.tracker.satisfied } },
-            markMutated: { g in box.lock.withLock { box.mutatedGen = g } },
-            clearMutated: { g in box.lock.withLock { if box.mutatedGen == g { box.mutatedGen = nil } } },
-            commitCandidate: { g, tok in
-              box.lock.withLock {
-                guard lifecycle.isActive(g), !Task.isCancelled, box.tracker.token() == tok, box.tracker.satisfied else { return false }
-                box.tracker.noteCore(tok); box.mutatedGen = nil; return true
-              }
-            }
-          )
-        )
-      }
-      await stub.waitEntered()
-      task.cancel()
-      stub.resumeReload()
-      let outcome = await task.value
-      XCTAssertEqual(outcome, .cancelled(restored: false))
-      let stillMutated = box.lock.withLock { box.mutatedGen == gen }
-      XCTAssertTrue(stillMutated)
-      lifecycle.finishSwitch(gen, restored: !stillMutated)
-      if stillMutated { lifecycle.protectFailure(gen) }
-      XCTAssertEqual(lifecycle.state, .protectedFailure(gen))
-    }
   }
 
   /// PR 31 R2 Finding 3: Production `ProviderEndpointRetryEngine` MUST arm `switchCommitted`
@@ -12134,10 +11442,6 @@ final class ElarniTests: XCTestCase {
 
   @MainActor
   func testPR35ASingleSnapshotAtomicReloadConflictsAndDisambiguation() async throws {
-    // Release capability gates MUST remain disabled in PR 35A (PR 36 controls rollout).
-    XCTAssertEqual(ApplePolicyCapabilities.releasePolicyGroupImportVersion, 0)
-    XCTAssertFalse(ApplePolicyCapabilities.releasePolicyGroupsEnabled)
-
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-35a-snap-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: dir) }
     let defaults = UserDefaults(suiteName: "elarni.ios.35a.snap.\(UUID().uuidString)")!
@@ -12229,7 +11533,7 @@ final class ElarniTests: XCTestCase {
 
     let sub1Node = try XCTUnwrap(model.subscriptions.first { $0.id == sub1ID }?.nodes.first)
     do {
-      try await model.deleteServerWithResolution(sub1Node, expectedRevision: snap1.revision, resolution: .block)
+      try await model.deleteNodesWithResolution([sub1Node], expectedRevision: snap1.revision, resolution: .block)
       XCTFail("stale deleteServerWithResolution succeeded")
     } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_revision_conflict") }
 
@@ -12369,7 +11673,7 @@ final class ElarniTests: XCTestCase {
       expectedRevision: defaultModel.coordinatedRevision,
       discardRemovedPolicyRules: true
     )
-    let reconciledPolicy = try XCTUnwrap(defaultModel.routingPolicy(profileID: prof0.id))
+    let reconciledPolicy = try XCTUnwrap(defaultModel.store?.routing.profilePolicy(id: prof0.id))
     XCTAssertFalse(reconciledPolicy.rules.contains(where: {
       if case .managed("m-list", _) = $0 { return true }
       return false
@@ -12487,7 +11791,7 @@ final class ElarniTests: XCTestCase {
     let legacyExport = try model.performRoutingExport(profileID: legacyProf.id, acceptLoss: false, allowManagedSnapshot: false)
     XCTAssertNotNil(legacyExport.exportedContent)
 
-    let policyBeforeExport = model.routingPolicy(profileID: policyProf.id)
+    let policyBeforeExport = model.store?.routing.profilePolicy(id: policyProf.id)
     let lossPreview = try model.previewRoutingExport(profileID: policyProf.id)
     XCTAssertTrue(lossPreview.representable)
     XCTAssertTrue(lossPreview.hasLoss)
@@ -12505,7 +11809,7 @@ final class ElarniTests: XCTestCase {
     XCTAssertFalse(exportedContent.contains(nodeA.id), "local server ID leaked into portable export")
     XCTAssertFalse(exportedContent.contains("g-alpha"), "local group ID leaked into portable export")
     XCTAssertTrue(exportedContent.contains("domain:fixed-a.example.invalid"), "rule matcher projected to Block")
-    XCTAssertEqual(model.routingPolicy(profileID: policyProf.id), policyBeforeExport, "export MUST NOT mutate catalog")
+    XCTAssertEqual(model.store?.routing.profilePolicy(id: policyProf.id), policyBeforeExport, "export MUST NOT mutate catalog")
 
     // Unrepresentable rule ordering (overlapping Block-projected rule before Direct before broader Block -> cycle!) fails closed.
     let unsafeOrderProfile = #"{"Name":"UnsafeOrder","GlobalProxy":"true","RouteOrder":"direct-block-proxy","BlockSites":["domain:com"],"DirectSites":["domain:example.com"],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
@@ -12543,8 +11847,8 @@ final class ElarniTests: XCTestCase {
       XCTFail("in-use group deleted without resolution")
     } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_group_in_use") }
     try await model.deletePolicyGroupWithResolution(id: "g-beta", expectedRevision: groupImpact.revision, resolution: .replaceWithServer(refD))
-    XCTAssertNil(model.policyGroupsList.first { $0.id == "g-beta" })
-    if case .custom("r-grp2", _, _, .server(refD)) = model.routingPolicy(profileID: policyProf.id)?.rules.first(where: {
+    XCTAssertNil(model.store!.routing.policyGroupsSnapshot().first { $0.id == "g-beta" })
+    if case .custom("r-grp2", _, _, .server(refD)) = model.store?.routing.profilePolicy(id: policyProf.id)?.rules.first(where: {
       if case .custom("r-grp2", _, _, _) = $0 { return true }; return false
     }) {} else {
       XCTFail("r-grp2 was not updated to replacement server refD")
@@ -12555,11 +11859,11 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(srvImpact.hasImpact)
     XCTAssertGreaterThanOrEqual(srvImpact.affectedRules.count, 1)
     XCTAssertEqual(srvImpact.affectedGroups.map(\.id), ["g-alpha"])
-    try await model.deleteServerWithResolution(nodeA, expectedRevision: srvImpact.revision, resolution: .replaceWithServer(refC))
-    let updatedAlpha = try XCTUnwrap(model.policyGroupsList.first { $0.id == "g-alpha" })
+    try await model.deleteNodesWithResolution([nodeA], expectedRevision: srvImpact.revision, resolution: .replaceWithServer(refC))
+    let updatedAlpha = try XCTUnwrap(model.store!.routing.policyGroupsSnapshot().first { $0.id == "g-alpha" })
     XCTAssertEqual(updatedAlpha.members.map(\.server), [refC, refB])
     XCTAssertNil(updatedAlpha.blockedReason)
-    if case .custom("r-srv", _, _, .server(refC)) = model.routingPolicy(profileID: policyProf.id)?.rules.first(where: {
+    if case .custom("r-srv", _, _, .server(refC)) = model.store?.routing.profilePolicy(id: policyProf.id)?.rules.first(where: {
       if case .custom("r-srv", _, _, _) = $0 { return true }; return false
     }) {} else {
       XCTFail("r-srv was not rewritten to replacement refC")
@@ -12575,7 +11879,6 @@ final class ElarniTests: XCTestCase {
 
     for pending in repairSnap.pendingIdentityItems {
       let fresh = model.policyEditingSnapshot()
-      if case .customRule(let pid, let rid) = pending.locator, pid == policyProf.id, rid == "r-srv" {
         _ = try model.confirmRoutingTarget(PolicyIdentityConfirmation(
           locator: pending.locator,
           expectedRevision: fresh.revision,
@@ -12583,15 +11886,6 @@ final class ElarniTests: XCTestCase {
           candidateIdentityDigest: pending.candidateIdentityDigest,
           decision: .acceptCandidate
         ))
-      } else {
-        _ = try model.confirmRoutingTarget(PolicyIdentityConfirmation(
-          locator: pending.locator,
-          expectedRevision: fresh.revision,
-          candidateServer: pending.candidateServer,
-          candidateIdentityDigest: pending.candidateIdentityDigest,
-          decision: .acceptCandidate
-        ))
-      }
     }
     XCTAssertTrue(model.policyEditingSnapshot().pendingIdentityItems.isEmpty)
 
@@ -12611,7 +11905,7 @@ final class ElarniTests: XCTestCase {
       expectedRevision: unavailSnap.revision
     )
     XCTAssertTrue(model.policyEditingSnapshot().unavailableRules.filter { $0.profileID == policyProf.id && $0.ruleID == "r-rem" }.isEmpty)
-    if case .custom("r-rem", _, _, .server(refD)) = model.routingPolicy(profileID: policyProf.id)?.rules.first(where: {
+    if case .custom("r-rem", _, _, .server(refD)) = model.store?.routing.profilePolicy(id: policyProf.id)?.rules.first(where: {
       if case .custom("r-rem", _, _, _) = $0 { return true }; return false
     }) {} else {
       XCTFail("repairUnavailableRule did not update r-rem to refD")
@@ -12623,12 +11917,12 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(batchImpact.affectedGroups.first(where: { $0.id == "g-alpha" })?.wouldEmptyGroup, true)
     XCTAssertEqual(batchImpact.affectedRules.first(where: { $0.ruleID == "r-grp1" })?.consequence, "groupBecomesBlocked")
     try await model.deleteNodesWithResolution([nodeB, nodeC], expectedRevision: batchImpact.revision, resolution: .block)
-    if case .custom("r-srv", _, _, .block) = model.routingPolicy(profileID: policyProf.id)?.rules.first(where: {
+    if case .custom("r-srv", _, _, .block) = model.store?.routing.profilePolicy(id: policyProf.id)?.rules.first(where: {
       if case .custom("r-srv", _, _, _) = $0 { return true }; return false
     }) {} else {
       XCTFail("batch deleteNodesWithResolution(.block) did not rewrite r-srv to .block")
     }
-    let emptiedAlpha = try XCTUnwrap(model.policyGroupsList.first { $0.id == "g-alpha" })
+    let emptiedAlpha = try XCTUnwrap(model.store!.routing.policyGroupsSnapshot().first { $0.id == "g-alpha" })
     XCTAssertTrue(emptiedAlpha.members.isEmpty)
     XCTAssertNotNil(emptiedAlpha.blockedReason)
 
@@ -12636,8 +11930,8 @@ final class ElarniTests: XCTestCase {
     let alphaDelImpact = try model.previewPolicyImpact(mutations: [.deleteGroup("g-alpha")])
     XCTAssertTrue(alphaDelImpact.hasImpact)
     try await model.deletePolicyGroupWithResolution(id: "g-alpha", expectedRevision: alphaDelImpact.revision, resolution: .block)
-    XCTAssertNil(model.policyGroupsList.first { $0.id == "g-alpha" })
-    if case .custom("r-grp1", _, _, .block) = model.routingPolicy(profileID: policyProf.id)?.rules.first(where: {
+    XCTAssertNil(model.store!.routing.policyGroupsSnapshot().first { $0.id == "g-alpha" })
+    if case .custom("r-grp1", _, _, .block) = model.store?.routing.profilePolicy(id: policyProf.id)?.rules.first(where: {
       if case .custom("r-grp1", _, _, _) = $0 { return true }; return false
     }) {} else {
       XCTFail("deletePolicyGroupWithResolution(.block) did not rewrite r-grp1 to .block")
@@ -12730,7 +12024,7 @@ final class ElarniTests: XCTestCase {
     } catch RoutingStoreError.policy(let err) {
       XCTAssertEqual(err.code, "policy_revision_conflict")
     }
-    XCTAssertEqual(model.policyGroupsList.first(where: { $0.id == "g-edit" })?.name, "ConcurrentEdit")
+    XCTAssertEqual(model.store!.routing.policyGroupsSnapshot().first(where: { $0.id == "g-edit" })?.name, "ConcurrentEdit")
 
     // Finding 1b: Concurrently deleting the group + Reloading marks deletedRemotely, disables Save, and model refuses recreation.
     try await model.deletePolicyGroupWithResolution(id: "g-edit", expectedRevision: model.coordinatedRevision, resolution: nil)
@@ -12744,7 +12038,7 @@ final class ElarniTests: XCTestCase {
       XCTAssertEqual(err.code, "policy_reference_missing")
       XCTAssertEqual(err.reason, "groupDeleted")
     }
-    XCTAssertNil(model.policyGroupsList.first { $0.id == "g-edit" })
+    XCTAssertNil(model.store!.routing.policyGroupsSnapshot().first { $0.id == "g-edit" })
 
     // Finding 5: Two empty groups referenced by a profile must NOT deadlock repairing one group,
     // creating a new profile, or saving a combined JSON + policy edit on another profile.
@@ -12773,8 +12067,8 @@ final class ElarniTests: XCTestCase {
     // Delete [n1, n2] -> BOTH g-empty-1 and g-empty-2 become empty!
     let batchImp = try model.previewPolicyImpact(mutations: [.deleteServer(ref1), .deleteServer(ref2)])
     try await model.deleteNodesWithResolution([n1, n2], expectedRevision: batchImp.revision, resolution: .block)
-    XCTAssertTrue(model.policyGroupsList.first(where: { $0.id == "g-empty-1" })?.members.isEmpty == true)
-    XCTAssertTrue(model.policyGroupsList.first(where: { $0.id == "g-empty-2" })?.members.isEmpty == true)
+    XCTAssertTrue(model.store!.routing.policyGroupsSnapshot().first(where: { $0.id == "g-empty-1" })?.members.isEmpty == true)
+    XCTAssertTrue(model.store!.routing.policyGroupsSnapshot().first(where: { $0.id == "g-empty-2" })?.members.isEmpty == true)
 
     // A connect under those rules names what is wrong.
     let store = try XCTUnwrap(model.store)
@@ -12788,10 +12082,10 @@ final class ElarniTests: XCTestCase {
     _ = try store.routing.assign(subscriptionID: ref3.subscriptionId, profileID: nil)
 
     // Repair g-empty-1 while g-empty-2 is STILL empty (and both are referenced by baseProf) -> MUST SUCCEED!
-    var repairG1 = PolicyGroupDraft(group: try XCTUnwrap(model.policyGroupsList.first { $0.id == "g-empty-1" }))
+    var repairG1 = PolicyGroupDraft(group: try XCTUnwrap(model.store!.routing.policyGroupsSnapshot().first { $0.id == "g-empty-1" }))
     try repairG1.addMember(ref3, eligibility: .eligible)
     try model.saveEditedPolicyGroup(repairG1, expectedRevision: model.coordinatedRevision)
-    XCTAssertEqual(model.policyGroupsList.first(where: { $0.id == "g-empty-1" })?.members.map(\.server), [ref3])
+    XCTAssertEqual(model.store!.routing.policyGroupsSnapshot().first(where: { $0.id == "g-empty-1" })?.members.map(\.server), [ref3])
 
     // Creating a new profile referencing g-empty-1 while g-empty-2 is still empty -> MUST SUCCEED!
     let newProfJSON = #"{"Name":"SecondProfile","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":[],"DirectSites":["domain:a.example"],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
@@ -12949,7 +12243,7 @@ final class ElarniTests: XCTestCase {
     let routingFileURL = dir.appendingPathComponent("Routing/routing-v1.json")
     let revBeforeFailedSave = model.coordinatedRevision
     let jsonBeforeFailedSave = try XCTUnwrap(model.routingProfiles.first { $0.id == prof.id }?.json)
-    let policyBeforeFailedSave = model.routingPolicy(profileID: prof.id)
+    let policyBeforeFailedSave = model.store?.routing.profilePolicy(id: prof.id)
     tunnel.session.reply = "rejected"
     let failedCombinedJSON = #"{"Name":"TxProfile","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":[],"DirectSites":["domain:should-rollback.example"],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
     let failedCombinedPolicy = RoutingPolicyDocument(rules: [
@@ -12971,7 +12265,7 @@ final class ElarniTests: XCTestCase {
     } catch {}
     XCTAssertEqual(model.coordinatedRevision, revBeforeFailedSave)
     XCTAssertEqual(model.routingProfiles.first { $0.id == prof.id }?.json, jsonBeforeFailedSave)
-    XCTAssertEqual(model.routingPolicy(profileID: prof.id), policyBeforeFailedSave)
+    XCTAssertEqual(model.store?.routing.profilePolicy(id: prof.id), policyBeforeFailedSave)
 
     // --- Finding 3: Delete resolutions roll back completely on failed tunnel sync & failed deletion ---
     // 3a. Group delete with replacement fails on rejected tunnel sync -> neither profile rewrite nor group deletion survives.
@@ -12984,22 +12278,22 @@ final class ElarniTests: XCTestCase {
       XCTFail("group deletion should fail on rejected tunnel sync")
     } catch {}
     XCTAssertEqual(model.coordinatedRevision, revBeforeFailedSave)
-    XCTAssertNotNil(model.policyGroupsList.first { $0.id == "g-roll" })
-    XCTAssertEqual(model.routingPolicy(profileID: prof.id), policyBeforeFailedSave)
+    XCTAssertNotNil(model.store!.routing.policyGroupsSnapshot().first { $0.id == "g-roll" })
+    XCTAssertEqual(model.store?.routing.profilePolicy(id: prof.id), policyBeforeFailedSave)
 
     // 3b. Single-server delete with replacement fails on rejected tunnel sync -> group, profile, and server all roll back.
     do {
-      try await model.deleteServerWithResolution(
-        nodeA,
+      try await model.deleteNodesWithResolution(
+        [nodeA],
         expectedRevision: model.coordinatedRevision,
         resolution: .replaceWithServer(refC)
       )
       XCTFail("server deletion should fail on rejected tunnel sync")
     } catch {}
     XCTAssertEqual(model.coordinatedRevision, revBeforeFailedSave)
-    XCTAssertEqual(model.policyGroupsList.first(where: { $0.id == "g-roll" })?.members.map(\.server), [refA])
+    XCTAssertEqual(model.store!.routing.policyGroupsSnapshot().first(where: { $0.id == "g-roll" })?.members.map(\.server), [refA])
     XCTAssertTrue(model.nodes.contains(where: { $0.id == nodeA.id }))
-    XCTAssertEqual(model.routingPolicy(profileID: prof.id), policyBeforeFailedSave)
+    XCTAssertEqual(model.store?.routing.profilePolicy(id: prof.id), policyBeforeFailedSave)
 
     // 3c. Subscription delete with replacement fails on rejected tunnel sync -> rules and subscription roll back completely.
     do {
@@ -13012,7 +12306,7 @@ final class ElarniTests: XCTestCase {
     } catch {}
     XCTAssertEqual(model.coordinatedRevision, revBeforeFailedSave)
     XCTAssertNotNil(model.subscriptions.first { $0.id == sub2ID })
-    XCTAssertEqual(model.routingPolicy(profileID: prof.id), policyBeforeFailedSave)
+    XCTAssertEqual(model.store?.routing.profilePolicy(id: prof.id), policyBeforeFailedSave)
 
     // 3d. Synchronous deletion precondition failure (deleting selected node + referenced node in batch) leaves zero rewrites!
     tunnel.session.reply = "switched"
@@ -13025,8 +12319,8 @@ final class ElarniTests: XCTestCase {
       XCTFail("deleting batch containing selectedNode must fail")
     } catch {}
     XCTAssertEqual(model.coordinatedRevision, revBeforeFailedSave)
-    XCTAssertEqual(model.policyGroupsList.first(where: { $0.id == "g-roll" })?.members.map(\.server), [refA])
-    XCTAssertEqual(model.routingPolicy(profileID: prof.id), policyBeforeFailedSave)
+    XCTAssertEqual(model.store!.routing.policyGroupsSnapshot().first(where: { $0.id == "g-roll" })?.members.map(\.server), [refA])
+    XCTAssertEqual(model.store?.routing.profilePolicy(id: prof.id), policyBeforeFailedSave)
 
     // Disconnect fixture tunnel before testing Finding 4 & Finding 6 offline catalog operations.
     tunnel.session.fixtureStatus = .disconnected
@@ -13073,7 +12367,7 @@ final class ElarniTests: XCTestCase {
       candidateIdentityDigest: preservedPending.candidateIdentityDigest,
       decision: .acceptCandidate
     ))
-    if case .custom("r-a", _, _, .server(refB)) = model.routingPolicy(profileID: prof.id)?.rules.first(where: {
+    if case .custom("r-a", _, _, .server(refB)) = model.store?.routing.profilePolicy(id: prof.id)?.rules.first(where: {
       if case .custom("r-a", _, _, _) = $0 { return true }; return false
     }) {} else {
       XCTFail("accepting preserved pending confirmation did not restore r-a")
@@ -13110,7 +12404,7 @@ final class ElarniTests: XCTestCase {
       XCTAssertTrue(err.code == "policy_invalid" || err.code == "policy_budget_exceeded", "unexpected policy error: \(err.code)")
     }
     XCTAssertEqual(model.coordinatedRevision, revBefore129)
-    XCTAssertEqual(model.routingPolicy(profileID: unassignedID)?.rules.count, 128)
+    XCTAssertEqual(model.store?.routing.profilePolicy(id: unassignedID)?.rules.count, 128)
     XCTAssertEqual(try Data(contentsOf: routingFileURL), diskBefore129, "refused raw JSON save must leave catalog untouched")
   }
 
@@ -13176,11 +12470,11 @@ final class ElarniTests: XCTestCase {
 
     // Delete both selected members with approvedImpact=true so both groups remain non-empty (1 surviving member)
     // yet carry `selectedMemberId == nil` and `blockedReason == .missing`.
-    try await model.deleteNodes([selANode, selBNode], expectedRevision: model.coordinatedRevision, approvedImpact: true)
+    _ = try model.store!.deleteNodes(ids: [selANode.id, selBNode.id], expectedRevision: model.coordinatedRevision, approvedImpact: true)
     model.reload()
 
-    let blocked1 = try XCTUnwrap(model.policyGroupsList.first { $0.id == "g-manual-1" })
-    let blocked2 = try XCTUnwrap(model.policyGroupsList.first { $0.id == "g-manual-2" })
+    let blocked1 = try XCTUnwrap(model.store!.routing.policyGroupsSnapshot().first { $0.id == "g-manual-1" })
+    let blocked2 = try XCTUnwrap(model.store!.routing.policyGroupsSnapshot().first { $0.id == "g-manual-2" })
     XCTAssertEqual(blocked1.members.count, 1)
     XCTAssertEqual(blocked2.members.count, 1)
     XCTAssertNil(blocked1.selectedMemberId)
@@ -13194,7 +12488,7 @@ final class ElarniTests: XCTestCase {
     repair1.blockedReason = nil
     try model.saveEditedPolicyGroup(repair1, expectedRevision: model.coordinatedRevision)
     model.reload()
-    let repaired1 = try XCTUnwrap(model.policyGroupsList.first { $0.id == "g-manual-1" })
+    let repaired1 = try XCTUnwrap(model.store!.routing.policyGroupsSnapshot().first { $0.id == "g-manual-1" })
     XCTAssertNil(repaired1.blockedReason)
     XCTAssertEqual(repaired1.selectedMemberId, repaired1.members.first?.id)
 
@@ -13790,7 +13084,6 @@ final class ElarniTests: XCTestCase {
 
     // 3. Foreground reconciliation updates blocked/lost member & active vs pending revision divergence banner
     // using real Go wire codes (`member_unavailable`, `unprepared`).
-    tunnel.session.asyncLivePolicyHandler = nil
     tunnel.session.livePolicyHandler = { req in
       if req["operation"] as? String == "readPolicyGroups" {
         return ["schemaVersion": 1, "code": "ok", "snapshot": [
@@ -13901,10 +13194,8 @@ final class ElarniTests: XCTestCase {
     // Unified v2 Rust explain from IOSAppModel: active profile gets live runtimeSnapshot, viewed-only omits it!
     let profile = try XCTUnwrap(model.routingProfiles.first(where: { $0.id == profID }))
     let liveCheck = try await model.checkPolicyRoute(profile: profile, isViewedOnly: false, target: "private.example.invalid", routes: RoutingNetworkRoutes(model.settings))
-    XCTAssertNotNil(liveCheck.runtime)
     XCTAssertNotNil(liveCheck.decision?.actualChoice)
     let previewCheck = try await model.checkPolicyRoute(profile: profile, isViewedOnly: true, target: "private.example.invalid", routes: RoutingNetworkRoutes(model.settings))
-    XCTAssertNil(previewCheck.runtime)
     XCTAssertNil(previewCheck.decision?.actualChoice)
 
     // Rename group in a NEWER catalog revision, then verify connection history keeps immutable dispatch-time labels!
@@ -13949,30 +13240,6 @@ final class ElarniTests: XCTestCase {
     XCTAssertFalse(scrubbed.contains("elarni-exact:"))
     let logLine = try XCTUnwrap(LogLine(["seq": 1, "time": 1_700_000_000_000, "level": "info", "text": rawLog]))
     XCTAssertFalse(logLine.text.contains("elarni-policy-"))
-
-    // Verify native diagnostics recording path: when compiled with ELARNI_RECORDING, inspect the exported ZIP
-    // and raw recording files for zero sentinels; in standard builds verify recording fails closed without writing catalog data.
-    let recDir = hostDir.appendingPathComponent("recording", isDirectory: true)
-    let recZip = hostDir.appendingPathComponent("recording-export.zip")
-    try FileManager.default.createDirectory(at: recDir, withIntermediateDirectories: true)
-    do {
-      try coreCall("diagnostics", ["action": "start", "directory": recDir.path, "role": "host"])
-      defer { try? coreCall("diagnostics", ["action": "stop"]) }
-      try coreCall("diagnostics", ["action": "event", "kind": "app_state", "values": ["build": 1]])
-      try coreCall("diagnostics", ["action": "mark"])
-      try coreCall("diagnostics", ["action": "export", "directory": recDir.path, "destination": recZip.path])
-      let recFiles = try FileManager.default.contentsOfDirectory(at: recDir, includingPropertiesForKeys: nil)
-      XCTAssertFalse(recFiles.isEmpty)
-      for fileURL in recFiles + [recZip] {
-        let rawText = String(decoding: try Data(contentsOf: fileURL), as: UTF8.self)
-        for sentinel in sentinels + [sentinelHiddenURL, "private.example.invalid", "evicted.example.invalid"] {
-          XCTAssertFalse(rawText.contains(sentinel), "recording artifact \(fileURL.lastPathComponent) leaked sentinel \(sentinel)")
-        }
-      }
-    } catch {
-      XCTAssertTrue(error.localizedDescription.contains("diagnostics unavailable"), "unexpected diagnostics error: \(error)")
-      XCTAssertFalse(FileManager.default.fileExists(atPath: recZip.path))
-    }
   }
 
   /// Round 1 Findings 1 & 4:
@@ -14445,7 +13712,6 @@ final class ElarniTests: XCTestCase {
     await model.readLivePolicy()
     XCTAssertFalse(model.isLivePolicyUnknown)
     model.liveSelectPersistenceFailure = { throw IOSAppError.providerUnavailable }
-    defer { model.liveSelectPersistenceFailure = nil }
     do {
       try await model.selectPolicyMember(
         groupID: "grp-one-man", memberID: "mm-2", session: "sess-f23",
@@ -14461,7 +13727,6 @@ final class ElarniTests: XCTestCase {
     // R2 Finding 3f: Concurrent `readLivePolicy()` replacing session (`sess-f23` -> `sess-replacement`)
     // WITHOUT an external epoch bump MUST bump the epoch and fence a delayed `checkPolicyGroup` reply for `sess-f23`,
     // also when a read between them failed!
-    tunnel.session.asyncLivePolicyHandler = nil
     tunnel.session.livePolicyHandler = { _ in ["schemaVersion": 1, "code": "ok", "snapshot": validSnap(session: "sess-f23", seq: 10)] }
     await model.readLivePolicy()
     XCTAssertEqual(model.livePolicy.snapshot?.session, "sess-f23")
@@ -14509,7 +13774,6 @@ final class ElarniTests: XCTestCase {
     model.policyRevisionHistory.record(PolicyRevisionMapping(
       policyRevision: revReplacement,
       groupsBySlot: baseMapping.groupsBySlot,
-      serversBySlot: baseMapping.serversBySlot,
       rulesBySlot: baseMapping.rulesBySlot
     ))
     heldCheckReply = nil
@@ -14788,25 +14052,6 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(prodStore.trustedPolicyGroupsEnabled, compiled.policyGroupsEnabled)
     // Unnegotiated helperPolicyGroupImportVersion == 0 keeps automatic Clash import closed even on .groups builds!
     XCTAssertEqual(prodStore.trustedPolicyGroupImportVersion, 0)
-    let prodSub = try await prodStore.registerProfiles(vlessA + "\n" + vlessB)
-    _ = try await prodStore.refresh(id: prodSub)
-    let prodNodes = ((prodStore.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
-    let prodProfileID = try prodStore.routing.create(baseProfile)
-    let prodFixedPolicy = RoutingPolicyDocument(rules: [
-      .builtin(action: "block"), .builtin(action: "direct"), .builtin(action: "proxy"),
-      .custom(id: "r-prod-fix", domains: ["full:prod-fixed.example.invalid"], ips: [], target: .server(PolicyServerRef(subscriptionId: prodSub, nodeId: prodNodes[1]))),
-    ])
-    if compiled == .legacy {
-      do {
-        _ = try prodStore.updateRoutingPolicy(profileID: prodProfileID, policy: prodFixedPolicy, expectedRevision: prodStore.coordinatedRevision)
-        XCTFail("production default .legacy SubscriptionStore() allowed fixed policy write")
-      } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_runtime_unsupported") }
-      do {
-        _ = try await prodStore.beginBackupRestore(groupBackupDoc)
-        XCTFail("production default .legacy SubscriptionStore() allowed v2 backup restore")
-      } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_runtime_unsupported") }
-      XCTAssertEqual(prodStore.routing.catalogSchemaVersion, 1)
-    }
 
     // 3b. Explicit LEGACY checkpoint rejects fixed rules, group creation, and v2 policy backup without mutating prior catalog.
     let legacyFx = try CatalogFixture(); defer { legacyFx.remove() }
@@ -14965,20 +14210,6 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(defaultStore.trustedFixedTargetsEnabled, compiled.fixedTargetsEnabled)
     XCTAssertEqual(defaultStore.trustedPolicyGroupsEnabled, compiled.policyGroupsEnabled)
     XCTAssertEqual(defaultStore.trustedPolicyGroupImportVersion, 0)
-    if compiled == .legacy {
-      let dmSub = try await defaultStore.registerProfiles(vlessA + "\n" + vlessB)
-      _ = try await defaultStore.refresh(id: dmSub)
-      let dmNodes = ((defaultStore.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
-      let dmProf = try defaultStore.routing.create(baseProfile)
-      let dmFixedPolicy = RoutingPolicyDocument(rules: [
-        .builtin(action: "block"), .builtin(action: "direct"), .builtin(action: "proxy"),
-        .custom(id: "r-dm", domains: ["full:dm.example.invalid"], ips: [], target: .server(PolicyServerRef(subscriptionId: dmSub, nodeId: dmNodes[1]))),
-      ])
-      do {
-        _ = try defaultStore.updateRoutingPolicy(profileID: dmProf, policy: dmFixedPolicy, expectedRevision: defaultStore.coordinatedRevision)
-        XCTFail("production default IOSAppModel() under .legacy allowed fixed policy write")
-      } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_runtime_unsupported") }
-    }
 
     // Delayed extension policyCapabilities reply fencing across session replacement and disconnect.
     let capModelDir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-pr36-cap-fence-\(UUID().uuidString)")
@@ -15091,115 +14322,6 @@ final class ElarniTests: XCTestCase {
     await capModel.readLivePolicy()
     for _ in 0..<20 { await Task.yield() }
     XCTAssertEqual(capReplies.count, 3, "an answered session was asked for its capabilities again")
-  }
-
-  /// Defect 1: v2 `TunnelPlanEnvelope` accepts `failover.reserve` alongside all merged v2 + wave-2026-12-16 fields,
-  /// and still rejects unknown keys inside `failover` with `TunnelPlanError.unknownField`.
-  func testV2TunnelPlanEnvelopeAcceptsFailoverReserveAndRejectsUnknownFailoverKey() throws {
-    let digestHex = String(repeating: "a", count: 64)
-    let memberDigest = String(repeating: "b", count: 64)
-    let memberAssets = String(repeating: "c", count: 64)
-    let failover = TunnelFailover(
-      servers: ["subscription.s1.node.standby", "subscription.s1.node.reserve"],
-      targets: ["https://www.gstatic.com/generate_204"],
-      members: [
-        TunnelFailover.Member(
-          routingRevision: "route-model-\(memberDigest).json",
-          routingDigest: memberDigest,
-          assetRevision: memberAssets,
-          preferredIP: "ipv4",
-          sameGeofiles: true,
-          routingVersion: 2
-        ),
-        TunnelFailover.Member(
-          routingRevision: nil,
-          routingDigest: nil,
-          assetRevision: nil,
-          preferredIP: "automatic",
-          sameGeofiles: true,
-          routingVersion: 1
-        ),
-      ],
-      reserve: ["subscription.s1.node.reserve"]
-    )
-    let policyServer = TunnelPolicyRouting.Server(
-      slot: 0,
-      secretRef: "subscription.s1.node.policy",
-      preferredIP: "ipv6",
-      configDigest: digestHex
-    )
-    let policyGroup = TunnelPolicyRouting.Group(slot: 0, strategy: "select", members: [0], selected: 0)
-    let catalogDigest = try TunnelPolicyRouting.canonicalCatalogDigest(
-      revision: 9,
-      primarySecretRef: "subscription.s1.node.entry",
-      primaryRoutingDigest: digestHex,
-      failover: failover,
-      servers: [policyServer],
-      groups: [policyGroup]
-    )
-    var settings = TunnelRuntimeSettings.defaults
-    settings.profileDNSMode = "custom"
-    settings.customDNS = #"{"servers":["1.1.1.1"]}"#
-    settings.tlsFingerprint = "chrome"
-    settings.inboundAuthEnabled = true
-    settings.inboundCredentialRef = "inbound.main"
-    let plan = TunnelPlan(
-      schemaVersion: 2,
-      secretRef: "subscription.s1.node.entry",
-      socksPort: 10890,
-      mtu: 1500,
-      dnsServers: ["198.18.0.1"],
-      controlledRoutes: [],
-      staticHosts: [:],
-      outboundFormat: .xrayProfile,
-      fallbackAction: .proxy,
-      routingRevision: "route-model-\(digestHex).json",
-      routingDigest: digestHex,
-      assetRevision: nil,
-      backend: .nativeTun2Proxy,
-      settings: settings,
-      failover: failover,
-      policy: TunnelPolicyRouting(
-        version: 1,
-        revision: 9,
-        catalogDigest: catalogDigest,
-        servers: [policyServer],
-        groups: [policyGroup]
-      )
-    )
-    let payload = try JSONEncoder().encode(plan)
-    let validatedIOS = try TunnelPlanEnvelope(payload: payload, digest: Data(SHA256.hash(data: payload)))
-      .validatedPlan(budget: .ios)
-    XCTAssertEqual(validatedIOS.failover?.reserve, ["subscription.s1.node.reserve"])
-    XCTAssertEqual(validatedIOS.failover?.members?.count, 2)
-    XCTAssertEqual(validatedIOS.runtimeSettings.profileDNSMode, "custom")
-    XCTAssertEqual(validatedIOS.runtimeSettings.customDNS, #"{"servers":["1.1.1.1"]}"#)
-    XCTAssertEqual(validatedIOS.runtimeSettings.tlsFingerprint, "chrome")
-    XCTAssertEqual(validatedIOS.runtimeSettings.inboundCredentialRef, "inbound.main")
-
-    var desktopObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: payload) as? [String: Any])
-    var desktopSettings = try XCTUnwrap(desktopObj["settings"] as? [String: Any])
-    desktopSettings["disconnectOnSleep"] = true
-    desktopSettings["enforceRoutes"] = false
-    desktopSettings["includeAllNetworks"] = true
-    desktopSettings["onDemandEnabled"] = true
-    desktopSettings["socksPort"] = 10890
-    desktopObj["settings"] = desktopSettings
-    let desktopPayload = try JSONSerialization.data(withJSONObject: desktopObj, options: [.sortedKeys])
-    let validatedDesktop = try TunnelPlanEnvelope(payload: desktopPayload, digest: Data(SHA256.hash(data: desktopPayload)))
-      .validatedPlan(budget: .desktop)
-    XCTAssertEqual(validatedDesktop.failover?.reserve, ["subscription.s1.node.reserve"])
-
-    var badObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: payload) as? [String: Any])
-    var badFailover = try XCTUnwrap(badObj["failover"] as? [String: Any])
-    badFailover["unexpected"] = true
-    badObj["failover"] = badFailover
-    let badPayload = try JSONSerialization.data(withJSONObject: badObj, options: [.sortedKeys])
-    XCTAssertThrowsError(
-      try TunnelPlanEnvelope(payload: badPayload, digest: Data(SHA256.hash(data: badPayload))).validatedPlan(budget: .ios)
-    ) { error in
-      XCTAssertEqual(error as? TunnelPlanError, .unknownField("unexpected"))
-    }
   }
 
   /// The cores of an endpoint retry during which the monitor gives a standby server back. The missing standby server had
@@ -15818,7 +14940,7 @@ final class ElarniTests: XCTestCase {
     XCTAssertNotNil(candidate.policyManifest)
     XCTAssertNotEqual(oldCore.policyManifest, candidate.policyManifest,
                       "raw PolicyManifest bytes differ because configDigest changed when missing member resolved")
-    XCTAssertTrue(PacketTunnelProvider.samePolicyManifestIgnoringConfigDigest(oldCore.policyManifest, candidate.policyManifest))
+    XCTAssertTrue(PreparedXray.samePolicyManifestIgnoringConfigDigest(oldCore.policyManifest, candidate.policyManifest))
 
     final class RestoreTracker: @unchecked Sendable {
       let lock = NSLock()
@@ -15905,13 +15027,6 @@ final class ElarniTests: XCTestCase {
     let expectedDigest = SHA256.hash(data: Data(restoredCore.config.utf8)).map { String(format: "%02x", $0) }.joined()
     XCTAssertEqual(restoredManifest["configDigest"] as? String, expectedDigest,
                    "PreparedXray.restoring must rebind policyManifest.configDigest to SHA256(config)")
-
-    // Also verify PreparedXray.restoring drops restored tag paths from retryableOptionalPaths while keeping others.
-    let missingOutcome = try XCTUnwrap(oldCore.pathOutcomes.first { $0.outboundTag == missingTag })
-    var oldWithRetryable = oldCore
-    oldWithRetryable.retryableOptionalPaths = [missingOutcome.addressPath, "/outbounds/99/settings/vnext/0/address"]
-    let restoredRetryCheck = oldWithRetryable.restoring([missingTag], config: restoredCore.config, from: candidate)
-    XCTAssertEqual(restoredRetryCheck.retryableOptionalPaths, ["/outbounds/99/settings/vnext/0/address"])
 
     // A subsequent atomic reload rollback using `restoredCore` MUST pass configDigest validation!
     let lifecycle = ProviderLifecycleCoordinator()

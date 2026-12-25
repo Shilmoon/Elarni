@@ -1,15 +1,11 @@
 import CryptoKit
-import AppKit
 import Darwin
-import FlutterMacOS
 import Foundation
 import Network
 import NetworkExtension
-import ServiceManagement
 
 // Server latency probes: TCP, ICMP and the libXray HTTP probe.
 extension TunnelMethodChannel {
-  @MainActor
   func pingNode(arguments: [String: Any]) async throws -> [String: Any] {
     guard let nodeID = arguments["nodeId"] as? String,
           let pingProtocol = arguments["protocol"] as? String,
@@ -126,7 +122,7 @@ extension TunnelMethodChannel {
               "expectedStatus": expectedStatus, "expectedBody": expectedBody,
             ]
             if trace { payload["trace"] = true }
-            native = .success(try await Self.invokeManualProbe(payload: payload))
+            native = .success(try await Self.invokeCore(method: "ping", payload: payload))
           } catch { native = .failure(error) }
           try requireContext()
           diagnostic.outcomes[.providerBridge] = .unknown
@@ -210,7 +206,7 @@ extension TunnelMethodChannel {
       ]
       if trace { payload["trace"] = true }
       try await spaceProbe(nodeID, outbound: outbound)
-      let nativeResult = try await Self.invokeManualProbe(payload: payload,
+      let nativeResult = try await Self.invokeCore(method: "ping", payload: payload,
         probeConfiguration: Self.probeConfigurationSummary(outbound: outbound, config: config))
       guard let value = nativeResult["delay"] as? NSNumber else {
         throw RunnerTunnelError.pingFailure
@@ -272,7 +268,6 @@ extension TunnelMethodChannel {
     case .invalid: throw RunnerTunnelError.pingFailure
     }
   }
-  @MainActor
   private func measureICMP(host: String, timeout: Int, preferredIP: String) async throws -> Int {
     let selected = try await loadManager()
     let reconnect = selected.connection.status == .connected
@@ -494,20 +489,6 @@ extension TunnelMethodChannel {
       throw RunnerTunnelError.pingFailure
     }
     return try decodeCoreResponse(response, method: method, probeConfiguration: probeConfiguration)
-  }
-  nonisolated private static func invokeManualProbe(payload: [String: Any], probeConfiguration: [String: Any]? = nil) async throws -> [String: Any] {
-    guard let executable = ProbeProcess.executableURL() else {
-      throw RunnerTunnelError.pingFailure
-    }
-    let response: Data
-    do {
-      response = try await ProbeProcess.run(payload, executable: executable)
-    } catch is CancellationError {
-      throw CancellationError()
-    } catch {
-      throw RunnerTunnelError.pingFailure
-    }
-    return try decodeCoreResponse(response, method: "ping", probeConfiguration: probeConfiguration)
   }
   nonisolated private static func decodeCoreResponse(_ data: Data, method: String, probeConfiguration: [String: Any]?) throws -> [String: Any] {
     guard let response = try JSONSerialization.jsonObject(

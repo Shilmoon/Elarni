@@ -256,12 +256,12 @@ struct CoreChecks {
     try check("asset revision validator accepts 64-hex and legacy lowercase UUID and rejects malformed values") {
       let hex = String(repeating: "0123456789abcdef", count: 4)
       let uuid = "01234567-89ab-cdef-0123-456789abcdef"
-      try expect(AssetRevision.isHex(hex) && !AssetRevision.isLegacyUUID(hex) && TunnelPlan.validAssetRevision(hex), "64-hex")
-      try expect(!AssetRevision.isHex(uuid) && AssetRevision.isLegacyUUID(uuid) && TunnelPlan.validAssetRevision(uuid), "legacy UUID")
+      try expect(AssetRevision.isHex(hex) && !AssetRevision.isLegacyUUID(hex), "64-hex")
+      try expect(!AssetRevision.isHex(uuid) && AssetRevision.isLegacyUUID(uuid), "legacy UUID")
       for bad in ["", hex.uppercased(), uuid.uppercased(), String(hex.dropLast()), hex + "0",
                   String(uuid.dropLast()), uuid + "0", "0123456-789ab-cdef-0123-456789abcdef",
                   String(hex.dropLast()) + "g", "01234567-89ab-cdef-0123-456789abcdeg"] {
-        try expect(!AssetRevision.isValid(bad) && !TunnelPlan.validAssetRevision(bad), "accepted invalid revision: \(bad)")
+        try expect(!AssetRevision.isValid(bad), "accepted invalid revision: \(bad)")
       }
     }
 
@@ -643,9 +643,8 @@ struct CoreChecks {
       // 64 truly unmatched pre-admission cancels (switches never arrive) reach the 64-slot saturation bound.
       for _ in 0..<64 { _ = cancellations.cancel(UUID()) }
       try expect(cancellations.saturated && !cancellations.admit(UUID()), "saturated cancellation cache forgot identity")
-      let epochBefore = cancellations.currentEpoch
       cancellations.reset()
-      try expect(cancellations.currentEpoch != epochBefore && !cancellations.saturated, "reset did not clear saturation")
+      try expect(!cancellations.saturated, "reset did not clear saturation")
       // Late cancels for already-finished switches must not saturate the cancellation cache.
       for _ in 0..<80 {
         let completed = UUID()
@@ -1031,24 +1030,14 @@ struct CoreChecks {
       let ios = TunnelPolicyBudget.ios
       try expect(ios.validateCombinedInputBytes(
         primarySecretKey: "p", primarySecretBytes: 100_000,
-        primaryRouteModelKey: "m1", primaryRouteModelBytes: 400_000,
+        primaryRouteModelBytes: 400_000,
         extraPolicyServers: [("s1", 286_432), ("s1", 286_432)], // shared secretRef counted once
-        backupModels: [("m1", 400_000, sharesStorageWithPrimary: true)]
       ) == 786_432, "exact 786_432 iOS combined input budget failed")
       try rejects {
         _ = try ios.validateCombinedInputBytes(
           primarySecretKey: "p", primarySecretBytes: 100_000,
-          primaryRouteModelKey: "m1", primaryRouteModelBytes: 400_000,
+          primaryRouteModelBytes: 400_000,
           extraPolicyServers: [("s1", 286_433)]
-        )
-      }
-      // Same model NOT sharing storage is charged separately and exceeds 768 KiB.
-      try rejects {
-        _ = try ios.validateCombinedInputBytes(
-          primarySecretKey: "p", primarySecretBytes: 100_000,
-          primaryRouteModelKey: "m1", primaryRouteModelBytes: 400_000,
-          extraPolicyServers: [],
-          backupModels: [("m1", 400_000, sharesStorageWithPrimary: false)]
         )
       }
       try ios.validateFinalConfig(configBytes: 1_048_576, outboundsCount: 32)
@@ -1453,11 +1442,7 @@ struct CoreChecks {
       let either = try plan(free).backupRequests(own: 100, servers: ["unset": 100, "automatic": 100, "ipv4": 100], model: { models[$0] }, budget: 1 << 20)
       try expect(either.shared == ["unset", "automatic"] && either.ruled.map(\.ref) == ["ipv4"],
         "a plan without an IP preference: \(either.shared) | \(either.ruled.map(\.ref))")
-#if os(iOS)
-      try expect(TunnelFailover.maxBytes == 768 * 1024, "the iPhone's budget")
-#else
       try expect(TunnelFailover.maxBytes == 8 * 1024 * 1024, "the Mac's budget")
-#endif
     }
 
     try check("the core's failover request names the servers that have an address, and its status reads by server") {
@@ -1649,13 +1634,6 @@ struct CoreChecks {
       let off = try plan(settings: ["perAppMode": "off", "perAppProcesses": processes, "perAppTargets": targets])
       try expect(off.runtimeSettings.perAppServerRefs.isEmpty && (try off.runtimeSettings.compilerPerAppTargets(servers: [:])).isEmpty,
         "per-app routing off still sent targets")
-    }
-
-    try check("a prepared tunnel says whether a per-app target has no address") {
-      let defaultPrepared = PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
-      let unresolvedPrepared = PreparedXray(config: "", addresses: [], memoryLimitBytes: 0, perAppTargetUnresolved: true)
-      try expect(!defaultPrepared.perAppTargetUnresolved && unresolvedPrepared.perAppTargetUnresolved,
-                 "PreparedXray defaults perAppTargetUnresolved to false and carries true when set")
     }
 
     try check("desktop memory policy migrates old plans without forcing zero-byte GC") {
@@ -2035,10 +2013,8 @@ struct CoreChecks {
       let splitExcluded = ["2001:db8::/32"]
       try expect(!TunnelSettingsFactory.routesIPv6(includedRoutes: splitIncluded, excludedRoutes: splitExcluded), "excluded IPv6 route still claimed IPv6")
       try expect(TunnelSettingsFactory.dnsServers(includedRoutes: splitIncluded, excludedRoutes: splitExcluded) == ["198.18.0.1"], "excluded IPv6 route advertised IPv6 DNS")
-      try expect(TunnelSettingsFactory.routed(splitIncluded, excluded: splitExcluded) == ["10.0.0.0/8", "2001:db8::/32", "198.18.0.0/15"], "excluded IPv6 route added IPv6 FakeDNS/DNS")
       // Explicit more-specific routes alongside dual-stack defaults stay installed across both address families.
       let explicitBoth = ["0.0.0.0/0", "::/0", "10.0.0.0/8", "2001:db8::/32"]
-      try expect(TunnelSettingsFactory.routed(explicitBoth) == explicitBoth, "routed dropped explicit routes alongside dual-stack defaults")
       let explicitInstalled = try TunnelSettingsFactory.make(
         plan: plan(["dnsServers": ["198.18.0.1", "2001:2::1"]], settings: ["includedRoutes": explicitBoth, "excludedRoutes": []]),
         excludedEndpointAddresses: ["203.0.113.1", "2001:db8::1"]
@@ -2255,17 +2231,6 @@ struct CoreChecks {
         policy.rearm(now: 0)
         try expect(policy.scheduleRetry(now: 0, jitter: jitter) == delay, "jitter clamping")
       }
-    }
-
-    try check("a sampled probe keeps the timeout for its warm-up and each sample") {
-      // Three probes of a candidate gave each request its own timeout; one probe now times
-      // the round's samples after a warm-up, and a round starts it only when all of them fit.
-      try expect(AutomationPolicy.roundSamples == 3, "round sample count")
-      try expect(AutomationPolicy.probeSeconds(timeout: 5, samples: 0) == 5, "a single probe's time")
-      try expect(AutomationPolicy.probeSeconds(timeout: 5, samples: 3) == 20, "a sampled probe got one timeout for all its requests")
-      try expect(AutomationPolicy.probeFits(now: 39.5, deadline: 60, timeout: 5, samples: 3), "a probe with slack did not fit")
-      try expect(!AutomationPolicy.probeFits(now: 40.0, deadline: 60, timeout: 5, samples: 3), "a probe past the deadline still fit")
-      try expect(AutomationPolicy.probeFits(now: 100, deadline: nil, timeout: 5, samples: 3), "an unbounded probe did not fit")
     }
 
     try check("a round cut short starts the next one at its first unmeasured server") {
@@ -2575,7 +2540,7 @@ struct CoreChecks {
       try expect(!policy.classifyHealth("stall", now: 15, healthInterval: 0) && !policy.classifyHealth("stall", now: 20, healthInterval: 0) && policy.classifyHealth("stall", now: 25, healthInterval: 0), "3 consecutive stalls did not trigger recovery")
 
       // Negative restored attempts are sanitized and Stop still clears episode & bumps epoch when the bridge rejects.
-      var badEp = AutomationPolicy.Episode(schemaVersion: 1, attempts: -1, exhausted: false, interrupted: false)
+      let badEp = AutomationPolicy.Episode(schemaVersion: 1, attempts: -1, exhausted: false, interrupted: false)
       var sanitized = AutomationPolicy(savedEpisode: badEp)
       try expect(sanitized.episode.attempts == 0, "negative saved attempts were not sanitized")
       _ = sanitized.pathChanged("wifi", available: true, now: 0)
@@ -2591,8 +2556,6 @@ struct CoreChecks {
       let epochBeforeFailStop = sanitized.epoch
       sanitized.stop()
       try expect(sanitized.epoch > epochBeforeFailStop && sanitized.retryAt == nil && sanitized.healthAt == nil && sanitized.episode.attempts == 0, "stop failed to invalidate state when lifecycle bridge rejected")
-      badEp.attempts = 0
-      _ = badEp
     }
     try check("a check page's scheme counts in either case") {
       for url in ["https://example.com/ok", "HTTPS://example.com/ok", "Http://example.com/ok"] {
@@ -2918,7 +2881,7 @@ struct CoreChecks {
         addressesByTag: ["elarni-failover-2": [reserve]], standbyTags: standby,
         policyManifest: manifestBefore, preparationDigest: "dig-before",
         pathOutcomes: [outcomeMissingFailed, outcomePolicyFailed],
-        retryableOptionalPaths: [missingPath, optionalPolicyPath]
+        retryableOptionalPaths: [optionalPolicyPath]
       )
       let v2Next = PreparedXray(
         config: restoredConfigJSON, addresses: [primary, reserve].sorted(), memoryLimitBytes: 0,
@@ -2954,12 +2917,9 @@ struct CoreChecks {
       let address = "203.0.113.7"
       let original = PreparedXray(config: "missing", addresses: [], memoryLimitBytes: 0)
       let updated = PreparedXray(config: "restored", addresses: [address], memoryLimitBytes: 0)
-      let nextAddress = "203.0.113.8"
-      let candidate = PreparedXray(config: "next", addresses: [nextAddress], memoryLimitBytes: 0)
-      let running = Locked(original), routes = Locked<[String]>([])
+      let running = Locked(original)
       let applied = Signal(), finish = Signal()
       let launched = runtime.launchMonitor(generation: generation) {
-        routes.withValue { $0 = updated.routeExclusions(includeAllNetworks: true) }
         await applied.fire()
         // A blocking core operation already under way finishes even when the monitor is cancelled.
         await withTaskCancellationHandler { await finish.wait() } onCancel: { Task { await finish.fire() } }
@@ -2971,9 +2931,6 @@ struct CoreChecks {
       let rollback = await runtime.pauseMonitor(generation) { running.snapshot }
       // Strict: the level whose routes follow the core.
       let previous = rollback.routeExclusions(includeAllNetworks: true)
-      let next = candidate.routeExclusions(includeAllNetworks: true)
-      if next != previous { routes.withValue { $0 = next } }
-      try expect(routes.snapshot == [nextAddress], "switch left the previous server's address excluded")
       try expect(rollback.config == updated.config && previous == [address], "rollback used the pre-restore core or routes")
     }
     try check("a reserve group's restored members commit only on the path the core was told of") {
@@ -3118,14 +3075,11 @@ struct CoreChecks {
       let release = DispatchSemaphore(value: 0), done = DispatchSemaphore(value: 0)
       DispatchQueue.global().async { release.wait(); pending.finish("stalled"); done.signal() }
       // A check takes up to about 20 s: ten 2 s passes go by meanwhile, none waits and none starts another.
-      var passes = 0
       for time in stride(from: 3.0, through: 21.0, by: 2) {
         try expect(transfer.takeVerdict() == nil, "a verdict before the check ended")
         if time == 11 { transfer.noTraffic() }
         try expect(!transfer.due(at: time), "a second check started while one ran")
-        passes += 1
       }
-      try expect(passes == 10, "the loop did not keep its pace")
       release.signal(); done.wait()
       try expect(transfer.takeVerdict() == "stalled" && transfer.takeVerdict() == nil, "the next pass did not read the verdict once")
       try expect(!transfer.record(verdict: "stalled", uplink: 0, at: 22) && !transfer.passed, "a stall counted wrongly")

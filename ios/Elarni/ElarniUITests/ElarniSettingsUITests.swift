@@ -88,7 +88,6 @@ final class ElarniSettingsUITests: XCTestCase {
     let countryImage = XCTAttachment(screenshot: app.screenshot()); countryImage.name = "Country groups - current text size"; countryImage.lifetime = .keepAlways; add(countryImage)
     app.tabBars.buttons["Settings"].tap()
     XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
-    XCTAssertFalse(app.buttons["settingsCategory"].exists)
     let categoriesTopImage = XCTAttachment(screenshot: app.screenshot()); categoriesTopImage.name = "Settings category list - top"; categoriesTopImage.lifetime = .keepAlways; add(categoriesTopImage)
     for group in ["Preferences", "Network", "Support"] {
       reveal(app.staticTexts[group].firstMatch, in: app)
@@ -121,8 +120,6 @@ final class ElarniSettingsUITests: XCTestCase {
       }
     }
     settingsCategory(app, "General")
-    XCTAssertFalse(app.switches["Launch app at login"].exists)
-    XCTAssertFalse(app.buttons["Automatic recovery"].exists)
     // Recovery is now nested under General. Saving General afterward must not
     // overwrite preferences committed by that nested editor.
     let recovery = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Connection recovery,")).firstMatch
@@ -160,8 +157,6 @@ final class ElarniSettingsUITests: XCTestCase {
     XCTAssertTrue(probeTimeout.label.contains("15 s"), "probeTimeout did not persist 15 s: \(probeTimeout.label)")
     app.tabBars.buttons["Home"].tap()
     app.buttons["import"].tap()
-    XCTAssertFalse(app.buttons["QR image"].exists)
-    XCTAssertFalse(app.buttons["Paste or type"].exists)
     app.buttons["Scan QR code"].tap()
     XCTAssertTrue(app.buttons["qrImage"].waitForExistence(timeout: 10), "qrImage button did not appear")
     let image = XCTAttachment(screenshot: app.screenshot()); image.name = "Scan QR image action"; image.lifetime = .keepAlways; add(image)

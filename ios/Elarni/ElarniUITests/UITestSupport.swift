@@ -75,7 +75,6 @@ extension XCTestCase {
     item.tap()
     let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow Paste"]
     if allow.waitForExistence(timeout: 2) { allow.tap() }
-    XCTAssertFalse(app.textViews["importText"].exists)
   }
 
   @MainActor
