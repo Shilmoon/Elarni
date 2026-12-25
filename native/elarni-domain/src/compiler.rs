@@ -612,13 +612,7 @@ pub(crate) fn apply_tls_fingerprint(outbound: &mut Value, runtime: &RuntimeOptio
         let Some(stream) = outbound.pointer_mut(&path).and_then(Value::as_object_mut) else {
             continue;
         };
-        let network = stream
-            .get("method")
-            .filter(|value| !value.is_null())
-            .or_else(|| stream.get("network"))
-            .and_then(Value::as_str)
-            .unwrap_or("tcp")
-            .to_ascii_lowercase();
+        let network = crate::profile::stream_network(stream);
         if !matches!(
             network.as_str(),
             "tcp"
@@ -713,13 +707,7 @@ pub(crate) fn apply_outbound_runtime(
                 .pointer_mut(&path)
                 .and_then(Value::as_object_mut)
                 .ok_or(CompileError::UnsupportedFragmentation)?;
-            let network = stream
-                .get("method")
-                .filter(|value| !value.is_null())
-                .or_else(|| stream.get("network"))
-                .and_then(Value::as_str)
-                .unwrap_or("tcp")
-                .to_ascii_lowercase();
+            let network = crate::profile::stream_network(stream);
             let security = stream
                 .get("security")
                 .and_then(Value::as_str)

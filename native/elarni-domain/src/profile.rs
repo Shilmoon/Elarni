@@ -16,6 +16,7 @@ use crate::dns_names::{DnsName, canonical_query_name, parse_dns_name};
 use crate::model::{
     PacketBackend, PreferredIp, ProfileDnsMode, RouteModel, RouteModelV2, RuntimeOptions,
 };
+use crate::policy_manifest::fold_key;
 
 pub use crate::rule_sets::FailoverLeftOut;
 
@@ -55,7 +56,7 @@ pub struct PolicyGroupMemberRef {
     pub member: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileEndpoint {
     pub host: String,
@@ -102,7 +103,6 @@ pub struct EndpointContext<'a> {
     pub policy_manifest: Option<&'a crate::policy_manifest::PolicyManifest>,
     pub failover: Option<&'a ProfileFailover>,
     pub reserve_failover: Option<(&'a str, &'a BTreeSet<String>)>,
-    pub raw_config_bytes: Option<&'a [u8]>,
 }
 
 /// Per-endpoint preparation status emitted by [`evaluate_prepare_config_with_reserve`] (Plan §2.4 F3, §3.5, §4.3 PR 11).
@@ -155,6 +155,7 @@ pub struct PreparationReadiness {
 /// Optional policy/recovery controls passed to [`evaluate_prepare_config_with_reserve`].
 #[derive(Default)]
 pub struct PrepareOptions<'a> {
+    /// The caller has validated it against the config.
     pub policy_manifest: Option<&'a crate::policy_manifest::PolicyManifest>,
     pub failover: Option<&'a ProfileFailover>,
     /// When `true` and primary Default Proxy fails, promote the first compatible prepared
@@ -162,7 +163,6 @@ pub struct PrepareOptions<'a> {
     /// rule set). Legacy v1 `prepare_config` leaves this `false` unless `elarniRuleSets.start`
     /// or the failover balancer already selects a surviving Recovery member.
     pub allow_recovery_fallback: bool,
-    pub raw_config_bytes: Option<&'a [u8]>,
 }
 
 /// Full F2/F3 preparation result returned by [`evaluate_prepare_config_with_reserve`].
@@ -802,9 +802,7 @@ pub(crate) fn own_rules(profile: &Value, reads_dns: bool) -> OwnRules {
         }
         rules.insert(key.to_ascii_lowercase(), value);
     }
-    let outbounds = profile["outbounds"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
+    let outbounds = json_array(&profile["outbounds"]);
     // What the rules name, where the profile has something that names outbounds: the other
     // outbounds as they are, and the first one's tag.
     if ["routing", "observatory", "burstobservatory"]
@@ -958,24 +956,6 @@ pub(crate) fn lead_to_balancer(
     prefix: &str,
     registry: Option<&crate::outbound_registry::OutboundRegistry>,
 ) -> Result<String, CompileError> {
-    lead_to_balancer_scoped(rules, routing, first, prefix, |_, rule| {
-        crate::outbound_registry::classify_rule_ownership(rule, registry).allows_recovery_rewrite()
-    })
-}
-
-/// Ownership-scoped variant of [`lead_to_balancer`] that rewrites `outboundTag == first` to the
-/// Recovery failover balancer ONLY for rules where `is_default_owned(index, rule)` returns `true`
-/// (F1).
-pub(crate) fn lead_to_balancer_scoped<F>(
-    rules: &mut [Value],
-    routing: &mut serde_json::Map<String, Value>,
-    first: &str,
-    prefix: &str,
-    is_default_owned: F,
-) -> Result<String, CompileError>
-where
-    F: Fn(usize, &Value) -> bool,
-{
     let balancers = routing.entry("balancers").or_insert_with(|| json!([]));
     if balancers.is_null() {
         *balancers = json!([]);
@@ -988,9 +968,10 @@ where
     {
         balancer.push('-');
     }
-    for (index, rule) in rules.iter_mut().enumerate() {
+    for rule in rules {
         if rule["outboundTag"] == first
-            && is_default_owned(index, rule)
+            && crate::outbound_registry::classify_rule_ownership(rule, registry)
+                .allows_recovery_rewrite()
             && let Some(rule) = rule.as_object_mut()
         {
             rule.remove("outboundTag");
@@ -1424,9 +1405,7 @@ fn compile_profile_internal(
             policy_manifest: policy_manifest.as_ref(),
             failover: failover.as_ref(),
             reserve_failover: None,
-            raw_config_bytes: Some(&config_bytes),
         },
-        false,
     )?;
     Ok(CompiledProfileReconciled {
         profile: CompiledProfile {
@@ -1444,7 +1423,6 @@ fn compile_profile_internal(
 
 /// One profile's tunnel, with the servers of `RuntimeOptions::failover_servers` behind its first
 /// outbound; `failover_candidates` are not read here.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn compile_tunnel(
     profile: Value,
     routes: Option<&RouteModel>,
@@ -1454,30 +1432,6 @@ pub(crate) fn compile_tunnel(
     runtime: &RuntimeOptions,
     preferred_ip: Option<PreferredIp>,
 ) -> Result<Tunnel, CompileError> {
-    compile_tunnel_with_retained(
-        profile,
-        routes,
-        socks_port,
-        backend,
-        mtu,
-        runtime,
-        preferred_ip,
-        &[],
-    )
-    .map(|(tunnel, _)| tunnel)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn compile_tunnel_with_retained(
-    profile: Value,
-    routes: Option<&RouteModel>,
-    socks_port: u16,
-    backend: PacketBackend,
-    mtu: u16,
-    runtime: &RuntimeOptions,
-    preferred_ip: Option<PreferredIp>,
-    retained: &[crate::outbound_registry::RetainedOutbound],
-) -> Result<(Tunnel, Vec<crate::outbound_registry::RestartReason>), CompileError> {
     compile_tunnel_internal(
         profile,
         routes,
@@ -1487,8 +1441,9 @@ pub(crate) fn compile_tunnel_with_retained(
         mtu,
         runtime,
         preferred_ip,
-        retained,
+        &[],
     )
+    .map(|(tunnel, _)| tunnel)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2058,14 +2013,8 @@ fn compile_tunnel_internal(
             let key: String = key.chars().flat_map(char::to_lowercase).collect();
             key != "webhook" && key != "fallback"
         });
-        let outbound = rule
-            .get("outboundTag")
-            .and_then(Value::as_str)
-            .filter(|tag| !tag.is_empty());
-        let balancer = rule
-            .get("balancerTag")
-            .and_then(Value::as_str)
-            .filter(|tag| !tag.is_empty());
+        let outbound = nonempty_tag(rule.get("outboundTag"));
+        let balancer = nonempty_tag(rule.get("balancerTag"));
         if !matches!((outbound, balancer), (Some(tag), None) if tags.contains(tag))
             && !matches!((outbound, balancer), (None, Some(tag)) if original_balancer_tags.contains(tag))
         {
@@ -2366,9 +2315,7 @@ fn compile_tunnel_internal(
             }
         }
         if let Some(ref target) = dns_proxy {
-            let effective_dns_tag = owned["dns"]["tag"]
-                .as_str()
-                .filter(|s| !s.is_empty())
+            let effective_dns_tag = nonempty_tag(owned["dns"].get("tag"))
                 .unwrap_or("elarni-dns-client")
                 .to_owned();
             let mut direct_tags: BTreeSet<String> = BTreeSet::from([format!("{prefix}direct")]);
@@ -2590,12 +2537,7 @@ fn compile_tunnel_internal(
         let default_http_tags: Vec<String> = if needs_default_dns {
             let mut tags_http = Vec::new();
             if let Some(obs) = owned["outbounds"].as_array() {
-                let mut ob_by_tag: BTreeMap<&str, &Value> = BTreeMap::new();
-                for ob in obs {
-                    if let Some(tag) = ob["tag"].as_str() {
-                        ob_by_tag.insert(tag, ob);
-                    }
-                }
+                let ob_by_tag = tagged_outbounds(obs);
                 let mut bal_by_tag: BTreeMap<&str, &Value> = BTreeMap::new();
                 if let Some(balancers) = owned["routing"]["balancers"].as_array() {
                     for bal in balancers {
@@ -2681,10 +2623,8 @@ fn compile_tunnel_internal(
                     let Some(ob) = ob_by_tag.get(tag.as_str()) else {
                         continue;
                     };
-                    if let Some(dep) = ob
-                        .pointer("/streamSettings/sockopt/dialerProxy")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
+                    if let Some(dep) =
+                        nonempty_tag(ob.pointer("/streamSettings/sockopt/dialerProxy"))
                     {
                         enqueue_ob(dep, &mut queue, &mut visited_obs);
                     }
@@ -2803,31 +2743,23 @@ fn compile_tunnel_internal(
                             _ => CompileError::InvalidOutbound,
                         })?;
                 }
-                Some(crate::outbound_registry::OwnershipDomain::Provider) => {
-                    let is_client = outbound["protocol"]
-                        .as_str()
-                        .is_some_and(is_client_protocol);
+                Some(
+                    domain @ (crate::outbound_registry::OwnershipDomain::Provider
+                    | crate::outbound_registry::OwnershipDomain::DefaultPrimary),
+                ) => {
+                    let prefers_ip = domain
+                        == crate::outbound_registry::OwnershipDomain::DefaultPrimary
+                        || outbound["protocol"]
+                            .as_str()
+                            .is_some_and(is_client_protocol);
                     let dns_view = final_dns_index.view_for(&final_endpoints, idx);
                     let effective = crate::outbound_registry::EffectiveOutboundConfig::new(
                         outbound.clone(),
-                        if is_client {
+                        if prefers_ip {
                             effective_preferred_ip
                         } else {
                             PreferredIp::Automatic
                         },
-                        dns_view,
-                        BTreeMap::new(),
-                    )
-                    .map_err(|_| CompileError::InvalidOutbound)?;
-                    registry
-                        .update_entry_effective(tag, effective, physical)
-                        .map_err(|_| CompileError::InvalidOutbound)?;
-                }
-                Some(crate::outbound_registry::OwnershipDomain::DefaultPrimary) => {
-                    let dns_view = final_dns_index.view_for(&final_endpoints, idx);
-                    let effective = crate::outbound_registry::EffectiveOutboundConfig::new(
-                        outbound.clone(),
-                        effective_preferred_ip,
                         dns_view,
                         BTreeMap::new(),
                     )
@@ -3027,11 +2959,13 @@ fn validate_no_forged_capabilities_or_nested_groups(
     }
 }
 
-fn collect_outbound_dialer_targets(
-    outbound: &serde_json::Map<String, Value>,
-) -> Result<Vec<&str>, CompileError> {
+fn collect_outbound_dialer_targets(outbound: &Value) -> Result<Vec<&str>, CompileError> {
     let mut targets = Vec::new();
-    if let Some(proxy) = folded_object_value(outbound, "proxysettings").filter(|v| !v.is_null()) {
+    if let Some(proxy) = outbound
+        .as_object()
+        .and_then(|outbound| folded_object_value(outbound, "proxysettings"))
+        .filter(|v| !v.is_null())
+    {
         let proxy_obj = proxy.as_object().ok_or(CompileError::InvalidOutbound)?;
         if let Some(tag_val) = folded_object_value(proxy_obj, "tag").filter(|v| !v.is_null()) {
             let tag = tag_val.as_str().ok_or(CompileError::InvalidOutbound)?;
@@ -3075,20 +3009,7 @@ fn collect_outbound_dialer_targets(
             _ => Ok(()),
         }
     }
-    for (key, child) in outbound {
-        let folded = fold_key(key);
-        if folded == "dialerproxy" {
-            if !child.is_null() {
-                let tag = child.as_str().ok_or(CompileError::InvalidOutbound)?;
-                if !tag.is_empty() {
-                    targets.push(tag);
-                }
-            }
-            continue;
-        }
-        let next_field = if folded == "headers" { "headers" } else { "" };
-        walk(child, next_field, &mut targets)?;
-    }
+    walk(outbound, "", &mut targets)?;
     Ok(targets)
 }
 
@@ -3143,7 +3064,7 @@ pub fn validate_elarni_groups(
         .and_then(Value::as_array)
         .filter(|items| !items.is_empty() && items.len() <= 1024)
         .ok_or(CompileError::InvalidOutbound)?;
-    let mut outbound_by_tag: BTreeMap<&str, &serde_json::Map<String, Value>> = BTreeMap::new();
+    let mut outbound_by_tag: BTreeMap<&str, &Value> = BTreeMap::new();
     let mut outbound_proto: BTreeMap<&str, String> = BTreeMap::new();
     for outbound in outbounds {
         let obj = outbound.as_object().ok_or(CompileError::InvalidOutbound)?;
@@ -3162,7 +3083,7 @@ pub fn validate_elarni_groups(
             .and_then(Value::as_str)
             .filter(|p| !p.is_empty())
             .ok_or(CompileError::InvalidOutbound)?;
-        if outbound_by_tag.insert(tag, obj).is_some() {
+        if outbound_by_tag.insert(tag, outbound).is_some() {
             return Err(CompileError::InvalidOutbound);
         }
         outbound_proto.insert(tag, proto.to_ascii_lowercase());
@@ -3293,33 +3214,7 @@ pub fn validate_elarni_groups(
         });
     }
 
-    fn visit<'a>(
-        name: &'a str,
-        groups: &'a BTreeMap<&'a str, Vec<&'a str>>,
-        stack: &mut BTreeSet<&'a str>,
-        done: &mut BTreeSet<&'a str>,
-    ) -> Result<(), CompileError> {
-        if done.contains(name) {
-            return Ok(());
-        }
-        if !stack.insert(name) {
-            return Err(CompileError::InvalidOutbound);
-        }
-        if let Some(options) = groups.get(name) {
-            for &next in options {
-                if groups.contains_key(next) {
-                    visit(next, groups, stack, done)?;
-                }
-            }
-        }
-        stack.remove(name);
-        done.insert(name);
-        Ok(())
-    }
-    let mut done = BTreeSet::new();
-    for &name in group_options.keys() {
-        visit(name, &group_options, &mut BTreeSet::new(), &mut done)?;
-    }
+    refuse_cycles(&group_options)?;
 
     // Members read already: one may stand in every group.
     let mut unchained = BTreeSet::new();
@@ -3461,37 +3356,15 @@ fn collect_reachable_imported_auto_groups<'a>(
 }
 
 fn rule_tcp_udp_coverage(rule: &Value) -> (bool, bool) {
-    match rule.get("network") {
-        None | Some(Value::Null) => (true, true),
-        Some(Value::String(s)) => {
-            let (mut tcp, mut udp) = (false, false);
-            for part in s.split(',') {
-                match part.to_ascii_lowercase().as_str() {
-                    "tcp" => tcp = true,
-                    "udp" => udp = true,
-                    _ => {}
-                }
-            }
-            (tcp, udp)
-        }
-        Some(Value::Array(arr)) => {
-            if arr.is_empty() {
-                return (true, true);
-            }
-            let (mut tcp, mut udp) = (false, false);
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    match s.to_ascii_lowercase().as_str() {
-                        "tcp" => tcp = true,
-                        "udp" => udp = true,
-                        _ => {}
-                    }
-                }
-            }
-            (tcp, udp)
-        }
-        _ => (false, false),
-    }
+    let parts: Vec<&str> = match rule.get("network") {
+        None | Some(Value::Null) => return (true, true),
+        Some(Value::String(text)) => text.split(',').collect(),
+        Some(Value::Array(items)) if items.is_empty() => return (true, true),
+        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
+        _ => return (false, false),
+    };
+    let covers = |network: &str| parts.iter().any(|part| part.eq_ignore_ascii_case(network));
+    (covers("tcp"), covers("udp"))
 }
 
 fn parse_xray_port_u16(raw: &str) -> Option<u16> {
@@ -3511,44 +3384,26 @@ pub(crate) fn port_value_covers_all_ports(v: &Value, require_zero: bool) -> bool
                 if trimmed.is_empty() {
                     continue;
                 }
-                let (from, to) = if let Some((a, b)) = trimmed.split_once('-') {
-                    let Some(from) = parse_xray_port_u16(a) else {
-                        return false;
-                    };
-                    let Some(to) = parse_xray_port_u16(b) else {
-                        return false;
-                    };
-                    if from > to {
-                        return false;
-                    }
-                    (u32::from(from), u32::from(to))
-                } else {
-                    let Some(port) = parse_xray_port_u16(trimmed) else {
-                        return false;
-                    };
-                    (u32::from(port), u32::from(port))
+                let (from, to) = trimmed.split_once('-').unwrap_or((trimmed, trimmed));
+                let (Some(from), Some(to)) = (parse_xray_port_u16(from), parse_xray_port_u16(to))
+                else {
+                    return false;
                 };
-                ranges.push((from, to));
-            }
-            if ranges.is_empty() {
-                return false;
+                if from > to {
+                    return false;
+                }
+                ranges.push((u32::from(from), u32::from(to)));
             }
             ranges.sort_unstable();
-            let min_port = if require_zero { 0 } else { 1 };
-            let mut cur_start = ranges[0].0;
-            let mut cur_end = ranges[0].1;
-            for (start, end) in ranges.into_iter().skip(1) {
-                if start <= cur_end.saturating_add(1) {
-                    cur_end = cur_end.max(end);
-                } else {
-                    if cur_start <= min_port && cur_end >= 65_535 {
-                        return true;
-                    }
-                    cur_start = start;
-                    cur_end = end;
+            // The lowest port that no range covers yet.
+            let mut next = u32::from(!require_zero);
+            for (from, to) in ranges {
+                if from > next {
+                    return false;
                 }
+                next = next.max(to + 1);
             }
-            cur_start <= min_port && cur_end >= 65_535
+            next > 65_535
         }
         _ => false,
     }
@@ -3561,10 +3416,7 @@ fn provider_default_target_uses_proxy(
     first_tag: &Value,
     imported_plan: &ImportedGroupPlan,
 ) -> bool {
-    let by_tag: BTreeMap<&str, &Value> = provider_outbounds
-        .iter()
-        .filter_map(|ob| ob["tag"].as_str().map(|tag| (tag, ob)))
-        .collect();
+    let by_tag = tagged_outbounds(provider_outbounds);
     let outbound_uses_client = |root_tag: &str| -> bool {
         if imported_plan.tag_to_auto_group.contains_key(root_tag) {
             return true;
@@ -3714,10 +3566,7 @@ fn compile_imported_auto_groups(
         });
     }
 
-    let provider_by_tag: BTreeMap<&str, &Value> = provider_outbounds
-        .iter()
-        .filter_map(|ob| ob["tag"].as_str().map(|tag| (tag, ob)))
-        .collect();
+    let provider_by_tag = tagged_outbounds(provider_outbounds);
     // Many groups can hold the same servers: each is read and placed once.
     let mut seen_options: BTreeSet<&str> = BTreeSet::new();
     let mut options: Vec<&str> = Vec::new();
@@ -3883,11 +3732,7 @@ fn compile_imported_auto_groups(
         {
             rule["balancerTag"] = json!(balancer_tag);
         }
-        if let Some(rt) = rule
-            .get("ruleTag")
-            .and_then(Value::as_str)
-            .filter(|t| !t.is_empty())
-        {
+        if let Some(rt) = nonempty_tag(rule.get("ruleTag")) {
             rule_tags.insert(rt.to_owned());
         }
     }
@@ -4310,10 +4155,7 @@ pub(crate) fn provider_graph_has_client(
     balancers: Option<&Vec<Value>>,
     provider_rules: &[Value],
 ) -> bool {
-    let by_tag: BTreeMap<&str, &Value> = provider_outbounds
-        .iter()
-        .filter_map(|ob| ob["tag"].as_str().map(|tag| (tag, ob)))
-        .collect();
+    let by_tag = tagged_outbounds(provider_outbounds);
     let balancers_by_tag: BTreeMap<&str, &Value> = balancers
         .into_iter()
         .flatten()
@@ -4378,6 +4220,10 @@ fn validate_dependencies(outbounds: &[Value], tags: &BTreeSet<String>) -> Result
         }
         edges.insert(outbound["tag"].as_str().unwrap(), dependencies);
     }
+    refuse_cycles(&edges)
+}
+
+fn refuse_cycles(edges: &BTreeMap<&str, Vec<&str>>) -> Result<(), CompileError> {
     fn visit<'a>(
         tag: &'a str,
         edges: &BTreeMap<&'a str, Vec<&'a str>>,
@@ -4401,7 +4247,7 @@ fn validate_dependencies(outbounds: &[Value], tags: &BTreeSet<String>) -> Result
     }
     let mut done = BTreeSet::new();
     for origin in edges.keys() {
-        visit(origin, &edges, &mut BTreeSet::new(), &mut done)?;
+        visit(origin, edges, &mut BTreeSet::new(), &mut done)?;
     }
     Ok(())
 }
@@ -4516,26 +4362,10 @@ pub(crate) fn per_app_target_eligibility(
 }
 
 pub(crate) fn outbound_dependencies(outbound: &Value) -> Vec<&str> {
-    let mut result = Vec::new();
-    if let Some(tag) = nonempty_tag(outbound.pointer("/streamSettings/sockopt/dialerProxy")) {
-        result.push(tag);
-    }
-    if let Some(tag) =
-        nonempty_tag(outbound.pointer("/streamSettings/tlsSettings/echSockopt/dialerProxy"))
-    {
-        result.push(tag);
-    }
-    if let Some((download, _)) = download_settings(&outbound["streamSettings"], "") {
-        if outbound.pointer("/streamSettings/sockopt/penetrate") != Some(&Value::Bool(true))
-            && let Some(tag) = nonempty_tag(download.pointer("/sockopt/dialerProxy"))
-        {
-            result.push(tag);
-        }
-        if let Some(tag) = nonempty_tag(download.pointer("/tlsSettings/echSockopt/dialerProxy")) {
-            result.push(tag);
-        }
-    }
-    result
+    outbound_dependency_paths(outbound)
+        .iter()
+        .filter_map(|path| nonempty_tag(outbound.pointer(path)))
+        .collect()
 }
 
 /// Returns all outbound dependency edges, including any unmigrated `proxySettings.tag`
@@ -4642,7 +4472,7 @@ fn is_physical_dependency(
 }
 
 pub fn profile_endpoints(config: &Value) -> Result<Vec<ProfileEndpoint>, CompileError> {
-    profile_endpoints_internal(config, false, &EndpointContext::default(), false)
+    profile_endpoints_internal(config, false, &EndpointContext::default())
         .map(|found| found.endpoints)
 }
 
@@ -4650,36 +4480,18 @@ pub fn profile_endpoints(config: &Value) -> Result<Vec<ProfileEndpoint>, Compile
 pub fn profile_endpoints_with_lanes(
     config: &Value,
 ) -> Result<(Vec<ProfileEndpoint>, Vec<String>), CompileError> {
-    profile_endpoints_internal(config, true, &EndpointContext::default(), false)
+    profile_endpoints_internal(config, true, &EndpointContext::default())
         .map(|found| (found.endpoints, found.probe_lanes))
 }
 
 /// Enumerates profile endpoints and probe lanes enriched with authoritative ownership metadata
 /// (outbound tag, owner kind, and policy group/member slots when `context.policy_manifest` is
-/// present). Validates `context.policy_manifest` against `config` when provided.
+/// present). The caller has validated `context.policy_manifest` against `config`.
 pub fn profile_endpoints_with_context(
     config: &Value,
     context: &EndpointContext<'_>,
 ) -> Result<ProfileEndpoints, CompileError> {
-    profile_endpoints_internal(config, true, context, true)
-}
-
-fn validate_context_manifest(
-    config: &Value,
-    manifest: &crate::policy_manifest::PolicyManifest,
-    raw_config_bytes: Option<&[u8]>,
-) -> Result<(), CompileError> {
-    let owned_bytes;
-    let bytes = match raw_config_bytes {
-        Some(raw) => raw,
-        None => {
-            owned_bytes = serde_json::to_vec(config).map_err(|_| CompileError::InvalidOutbound)?;
-            &owned_bytes
-        }
-    };
-    manifest
-        .validate_against_config(bytes)
-        .map_err(|_| CompileError::InvalidPolicy("policyManifest"))
+    profile_endpoints_internal(config, true, context)
 }
 
 fn json_array(value: &Value) -> &[Value] {
@@ -5211,11 +5023,7 @@ fn profile_endpoints_internal(
     config: &Value,
     include_lanes: bool,
     context: &EndpointContext<'_>,
-    validate_manifest: bool,
 ) -> Result<ProfileEndpoints, CompileError> {
-    if validate_manifest && let Some(manifest) = context.policy_manifest {
-        validate_context_manifest(config, manifest, context.raw_config_bytes)?;
-    }
     let ownership = OutboundOwnershipMap::from_config_with_reserve(
         config,
         context.policy_manifest,
@@ -5272,19 +5080,12 @@ fn profile_endpoints_internal(
                     host: address.to_string(),
                     port: 53,
                     address_path: format!("{base}{path}"),
-                    stream_path: None,
                     endpoint_string: true,
                     physical: true,
-                    supports_tcp_probe: false,
                     addresses: vec![address.to_string()],
                     domain_strategy: strategy.unwrap_or("AsIs").to_owned(),
                     role: Some(XDNS_RESOLVER.to_owned()),
-                    outbound_tag: String::new(),
-                    owner_kind: EndpointOwnerKind::DefaultPrimary,
-                    group_slots: Vec::new(),
-                    member_slots: Vec::new(),
-                    optional: false,
-                    dns_section: None,
+                    ..Default::default()
                 });
             }
             continue;
@@ -5294,22 +5095,7 @@ fn profile_endpoints_internal(
             if redirect.starts_with(':') {
                 continue;
             }
-            let url = url::Url::parse(&format!("tcp://{redirect}"))
-                .map_err(|_| CompileError::InvalidOutbound)?;
-            if !url.username().is_empty()
-                || url.password().is_some()
-                || !url.path().is_empty()
-                || url.query().is_some()
-                || url.fragment().is_some()
-            {
-                return Err(CompileError::InvalidOutbound);
-            }
-            let host = url
-                .host_str()
-                .ok_or(CompileError::InvalidOutbound)?
-                .trim_matches(['[', ']'])
-                .to_owned();
-            let port = url.port().ok_or(CompileError::InvalidOutbound)?;
+            let (host, port) = host_and_port(redirect)?;
             endpoints.push(ProfileEndpoint {
                 host,
                 port,
@@ -5317,16 +5103,7 @@ fn profile_endpoints_internal(
                 stream_path: stream_path.clone(),
                 endpoint_string: true,
                 physical,
-                supports_tcp_probe: false,
-                addresses: Vec::new(),
-                domain_strategy: String::new(),
-                role: None,
-                outbound_tag: String::new(),
-                owner_kind: EndpointOwnerKind::DefaultPrimary,
-                group_slots: Vec::new(),
-                member_slots: Vec::new(),
-                optional: false,
-                dns_section: None,
+                ..Default::default()
             });
         } else if matches!(
             outbound["protocol"].as_str(),
@@ -5341,42 +5118,17 @@ fn profile_endpoints_internal(
                 let endpoint = peer["endpoint"]
                     .as_str()
                     .ok_or(CompileError::InvalidOutbound)?;
-                let url = url::Url::parse(&format!("udp://{endpoint}"))
-                    .map_err(|_| CompileError::InvalidOutbound)?;
-                if !url.username().is_empty()
-                    || url.password().is_some()
-                    || !url.path().is_empty()
-                    || url.query().is_some()
-                    || url.fragment().is_some()
-                {
+                let (host, port) = host_and_port(endpoint)?;
+                if port == 0 {
                     return Err(CompileError::InvalidOutbound);
                 }
-                let host = url
-                    .host_str()
-                    .ok_or(CompileError::InvalidOutbound)?
-                    .trim_matches(['[', ']'])
-                    .to_owned();
-                let port = url
-                    .port()
-                    .filter(|port| *port != 0)
-                    .ok_or(CompileError::InvalidOutbound)?;
                 endpoints.push(ProfileEndpoint {
                     host,
                     port,
                     address_path: format!("{base}/settings/peers/{peer_index}/endpoint"),
-                    stream_path: None,
                     endpoint_string: true,
                     physical,
-                    supports_tcp_probe: false,
-                    addresses: Vec::new(),
-                    domain_strategy: String::new(),
-                    role: None,
-                    outbound_tag: String::new(),
-                    owner_kind: EndpointOwnerKind::DefaultPrimary,
-                    group_slots: Vec::new(),
-                    member_slots: Vec::new(),
-                    optional: false,
-                    dns_section: None,
+                    ..Default::default()
                 });
             }
         } else {
@@ -5427,12 +5179,7 @@ fn profile_endpoints_internal(
     }
     let mut chained = BTreeMap::new();
     for endpoint in &mut endpoints {
-        let index = endpoint
-            .address_path
-            .split('/')
-            .nth(2)
-            .and_then(|value| value.parse::<usize>().ok())
-            .ok_or(CompileError::InvalidOutbound)?;
+        let index = outbound_index_from_path(&endpoint.address_path)?;
         let outbound = &outbounds[index];
         let outbound_tag = outbound["tag"].as_str().unwrap_or("");
         endpoint.outbound_tag = outbound_tag.to_owned();
@@ -5453,15 +5200,8 @@ fn profile_endpoints_internal(
             .as_ref()
             .and_then(|path| config.pointer(path));
         let network = stream
-            .and_then(|value| {
-                value
-                    .get("method")
-                    .filter(|method| !method.is_null())
-                    .or_else(|| value.get("network"))
-            })
-            .and_then(Value::as_str)
-            .unwrap_or("raw")
-            .to_ascii_lowercase();
+            .and_then(Value::as_object)
+            .map_or_else(|| "raw".to_owned(), stream_network);
         endpoint.supports_tcp_probe = !matches!(
             outbound["protocol"].as_str(),
             Some("hysteria" | "tuic" | "shadowquic" | "wireguard" | "amneziawg")
@@ -5588,9 +5328,7 @@ fn push_probe_name(
 /// The deduplicated, lowercased lanes a probe of `config` dials: every physical endpoint's host,
 /// static bootstrap addresses, and handshake SNI, sorted deterministically.
 fn compute_probe_lanes(config: &Value, endpoints: &[ProfileEndpoint]) -> Vec<String> {
-    let outbounds = config["outbounds"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
+    let outbounds = json_array(&config["outbounds"]);
     let mut lanes = BTreeSet::new();
     for endpoint in endpoints {
         // A probe dials a server; an XDNS resolver is none.
@@ -5612,11 +5350,8 @@ fn compute_probe_lanes(config: &Value, endpoints: &[ProfileEndpoint]) -> Vec<Str
             .filter(|path| !path.is_empty())
             .and_then(|path| config.pointer(path))
             .and_then(Value::as_object);
-        let outbound = endpoint
-            .address_path
-            .split('/')
-            .nth(2)
-            .and_then(|value| value.parse::<usize>().ok())
+        let outbound = outbound_index_from_path(&endpoint.address_path)
+            .ok()
             .and_then(|index| outbounds.get(index));
         push_probe_name(outbound, stream, &endpoint.host, &mut lanes);
     }
@@ -5680,16 +5415,7 @@ pub fn pin_config(
     config: Value,
     resolved: &BTreeMap<String, String>,
 ) -> Result<Value, CompileError> {
-    pin_selected_config(config, resolved, None)
-}
-
-#[cfg(test)]
-fn pin_selected_config(
-    config: Value,
-    resolved: &BTreeMap<String, String>,
-    only: Option<&BTreeSet<String>>,
-) -> Result<Value, CompileError> {
-    pin_selected_config_tracking(config, resolved, only, false).map(|(config, _)| config)
+    pin_selected_config_tracking(config, resolved, None, false).map(|(config, _)| config)
 }
 
 fn pin_selected_config_tracking(
@@ -5766,13 +5492,7 @@ fn pin_selected_config_tracking(
                     .ok_or(CompileError::InvalidOutbound)?
                     .to_owned();
             }
-            let network = stream
-                .get("method")
-                .filter(|value| !value.is_null())
-                .or_else(|| stream.get("network"))
-                .and_then(Value::as_str)
-                .unwrap_or("raw")
-                .to_ascii_lowercase();
+            let network = stream_network(stream);
             let transport = match network.as_str() {
                 "ws" | "websocket" => Some(("wsSettings", "host")),
                 "httpupgrade" => Some(("httpupgradeSettings", "host")),
@@ -5829,7 +5549,7 @@ fn pin_selected_config_tracking(
     Ok((config, pinned))
 }
 
-fn outbound_index_from_path(address_path: &str) -> Result<usize, CompileError> {
+pub(crate) fn outbound_index_from_path(address_path: &str) -> Result<usize, CompileError> {
     address_path
         .split('/')
         .nth(2)
@@ -6014,10 +5734,7 @@ fn resolve_effective_default_target_for_inbound<'a>(
             if !failed.contains(out_tag)
                 && let Some(ob) = by_tag.get(out_tag)
                 && ob["protocol"] == "loopback"
-                && let Some(reentry) = ob
-                    .pointer("/settings/inboundTag")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+                && let Some(reentry) = nonempty_tag(ob.pointer("/settings/inboundTag"))
                 && seen_hops.insert(reentry)
             {
                 current_inbound = Some(reentry);
@@ -6225,10 +5942,7 @@ fn resolve_effective_proxy_service_targets<'a>(
             && !failed.contains(out_tag)
             && let Some(ob) = by_tag.get(out_tag)
             && ob["protocol"] == "loopback"
-            && let Some(reentry) = ob
-                .pointer("/settings/inboundTag")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+            && let Some(reentry) = nonempty_tag(ob.pointer("/settings/inboundTag"))
         {
             candidate_inbounds.insert(Some(reentry));
         }
@@ -6254,10 +5968,7 @@ fn resolve_effective_proxy_service_targets<'a>(
                 && strip_elarni_namespace(out_tag) == Some("proxy")
                 && let Some(ob) = by_tag.get(out_tag)
                 && ob["protocol"] == "loopback"
-                && let Some(reentry) = ob
-                    .pointer("/settings/inboundTag")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+                && let Some(reentry) = nonempty_tag(ob.pointer("/settings/inboundTag"))
             {
                 let (target, _) = resolve_effective_default_target_for_inbound(
                     &catch_alls,
@@ -6328,22 +6039,13 @@ fn target_reaches_live_default_client<'a>(
                 if let Some(fallback) = nonempty_tag(bal.get("fallbackTag")) {
                     enqueue_default(fallback);
                 }
-                for sel in json_array(&bal["selector"])
-                    .iter()
-                    .filter_map(Value::as_str)
-                {
-                    if let Some(exact) =
-                        sel.strip_prefix(crate::policy_manifest::EXACT_SELECTOR_PREFIX)
-                    {
-                        enqueue_default(exact);
-                    } else {
-                        for &tag in by_tag.range(sel..).map(|(k, _)| k) {
-                            if !tag.starts_with(sel) {
-                                break;
-                            }
-                            enqueue_default(tag);
-                        }
-                    }
+                for tag in selected_tags(
+                    |from| by_tag.range::<str, _>(from).map(|(tag, _)| *tag),
+                    json_array(&bal["selector"])
+                        .iter()
+                        .filter_map(Value::as_str),
+                ) {
+                    enqueue_default(tag);
                 }
             }
         }
@@ -6358,15 +6060,9 @@ fn target_reaches_live_default_client<'a>(
         }
         for dep in outbound_dependencies_all(ob) {
             if failed.contains(dep)
-                || ownership.kind_of(dep).is_some_and(|k| {
-                    matches!(
-                        k,
-                        EndpointOwnerKind::Recovery
-                            | EndpointOwnerKind::PerApp
-                            | EndpointOwnerKind::PolicyFixed
-                            | EndpointOwnerKind::PolicyGroup
-                    )
-                })
+                || ownership
+                    .kind_of(dep)
+                    .is_some_and(EndpointOwnerKind::is_optional)
             {
                 continue;
             }
@@ -6650,9 +6346,6 @@ pub(crate) fn evaluate_prepare_config_with_reserve(
     options: &PrepareOptions<'_>,
     preserve_failover_members: Option<(&str, &BTreeSet<String>)>,
 ) -> Result<PreparedConfigReport, CompileError> {
-    if let Some(manifest) = options.policy_manifest {
-        validate_context_manifest(&config, manifest, options.raw_config_bytes)?;
-    }
     migrate_removed_keys(&mut config)?;
     let ProfileEndpoints { endpoints, .. } = profile_endpoints_internal(
         &config,
@@ -6661,9 +6354,7 @@ pub(crate) fn evaluate_prepare_config_with_reserve(
             policy_manifest: options.policy_manifest,
             failover: options.failover,
             reserve_failover: preserve_failover_members,
-            raw_config_bytes: None,
         },
-        false,
     )?;
     let ownership = OutboundOwnershipMap::from_config_with_reserve(
         &config,
@@ -7052,6 +6743,26 @@ pub(crate) fn evaluate_prepare_config_with_reserve(
     })
 }
 
+fn host_and_port(text: &str) -> Result<(String, u16), CompileError> {
+    let url =
+        url::Url::parse(&format!("tcp://{text}")).map_err(|_| CompileError::InvalidOutbound)?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || !url.path().is_empty()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(CompileError::InvalidOutbound);
+    }
+    let host = url
+        .host_str()
+        .ok_or(CompileError::InvalidOutbound)?
+        .trim_matches(['[', ']'])
+        .to_owned();
+    let port = url.port().ok_or(CompileError::InvalidOutbound)?;
+    Ok((host, port))
+}
+
 fn append_endpoint(
     result: &mut Vec<ProfileEndpoint>,
     server: &Value,
@@ -7076,30 +6787,27 @@ fn append_endpoint(
         port,
         address_path: format!("{path}/address"),
         stream_path,
-        endpoint_string: false,
         physical,
-        supports_tcp_probe: false,
-        addresses: Vec::new(),
-        domain_strategy: String::new(),
-        role: None,
-        outbound_tag: String::new(),
-        owner_kind: EndpointOwnerKind::DefaultPrimary,
-        group_slots: Vec::new(),
-        member_slots: Vec::new(),
-        optional: false,
-        dns_section: None,
+        ..Default::default()
     });
     Ok(())
 }
 
-pub(crate) fn download_settings<'a>(stream: &'a Value, path: &str) -> Option<(&'a Value, String)> {
-    let network = stream
+/// The stream's transport in lowercase: "method" names it before "network" does, and "raw" (the
+/// core's other name for "tcp") is the default.
+pub(crate) fn stream_network(stream: &serde_json::Map<String, Value>) -> String {
+    stream
         .get("method")
         .filter(|value| !value.is_null())
         .or_else(|| stream.get("network"))
         .and_then(Value::as_str)
-        .unwrap_or("raw");
-    if !matches!(network.to_ascii_lowercase().as_str(), "xhttp" | "splithttp") {
+        .unwrap_or("raw")
+        .to_ascii_lowercase()
+}
+
+pub(crate) fn download_settings<'a>(stream: &'a Value, path: &str) -> Option<(&'a Value, String)> {
+    let network = stream.as_object().map(stream_network);
+    if !matches!(network.as_deref(), Some("xhttp" | "splithttp")) {
         return None;
     }
     let key = if stream.get("xhttpSettings").is_some_and(Value::is_object) {
@@ -7117,10 +6825,6 @@ pub(crate) fn download_settings<'a>(stream: &'a Value, path: &str) -> Option<(&'
         .get("downloadSettings")
         .filter(|value| !value.is_null())
         .map(|value| (value, format!("{path}/{key}{suffix}/downloadSettings")))
-}
-
-fn fold_key(key: &str) -> String {
-    crate::policy_manifest::fold_key(key)
 }
 
 fn external_geodata(text: &str) -> bool {
@@ -7256,62 +6960,35 @@ fn validate_ech_config_contents_v13(contents: &[u8]) -> Result<(), CompileError>
 
 fn validate_finalmask(mask: &serde_json::Map<String, Value>) -> Result<(), CompileError> {
     for (key, value) in mask {
-        match fold_key(key).as_str() {
-            "tcp" => {
-                if value.is_null() {
-                    continue;
-                }
-                let items = value.as_array().ok_or(CompileError::InvalidOutbound)?;
-                for item in items {
-                    let obj = item.as_object().ok_or(CompileError::InvalidOutbound)?;
-                    let kind = obj
-                        .iter()
-                        .find(|(k, _)| fold_key(k) == "type")
-                        .and_then(|(_, v)| v.as_str())
-                        .ok_or(CompileError::InvalidOutbound)?;
-                    if !provider_policy_lists()
-                        .safe_tcp_final_masks
-                        .contains(&kind.to_ascii_lowercase())
-                    {
-                        return Err(CompileError::InvalidOutbound);
-                    }
-                }
+        let folded = fold_key(key);
+        let safe_kinds = match folded.as_str() {
+            "tcp" => &provider_policy_lists().safe_tcp_final_masks,
+            "udp" => &provider_policy_lists().safe_udp_final_masks,
+            _ => continue,
+        };
+        if value.is_null() {
+            continue;
+        }
+        let items = value.as_array().ok_or(CompileError::InvalidOutbound)?;
+        for item in items {
+            let obj = item.as_object().ok_or(CompileError::InvalidOutbound)?;
+            let kind = folded_object_value(obj, "type")
+                .and_then(Value::as_str)
+                .ok_or(CompileError::InvalidOutbound)?
+                .to_ascii_lowercase();
+            if !safe_kinds.contains(&kind) {
+                return Err(CompileError::InvalidOutbound);
             }
-            "udp" => {
-                if value.is_null() {
-                    continue;
-                }
-                let items = value.as_array().ok_or(CompileError::InvalidOutbound)?;
-                for item in items {
-                    let obj = item.as_object().ok_or(CompileError::InvalidOutbound)?;
-                    let kind = obj
-                        .iter()
-                        .find(|(k, _)| fold_key(k) == "type")
-                        .and_then(|(_, v)| v.as_str())
-                        .ok_or(CompileError::InvalidOutbound)?;
-                    let lower = kind.to_ascii_lowercase();
-                    if !provider_policy_lists()
-                        .safe_udp_final_masks
-                        .contains(&lower)
-                    {
-                        return Err(CompileError::InvalidOutbound);
-                    }
-                    if lower == "noise"
-                        && let Some(settings) = obj
-                            .iter()
-                            .find(|(k, _)| fold_key(k) == "settings")
-                            .and_then(|(_, v)| v.as_object())
-                        && settings.iter().any(|(k, v)| {
-                            fold_key(k) == "script"
-                                && !v.is_null()
-                                && *v != Value::String(String::new())
-                        })
-                    {
-                        return Err(CompileError::InvalidOutbound);
-                    }
-                }
+            if folded == "udp"
+                && kind == "noise"
+                && let Some(settings) =
+                    folded_object_value(obj, "settings").and_then(Value::as_object)
+                && settings.iter().any(|(k, v)| {
+                    fold_key(k) == "script" && !v.is_null() && *v != Value::String(String::new())
+                })
+            {
+                return Err(CompileError::InvalidOutbound);
             }
-            _ => {}
         }
     }
     Ok(())
@@ -7655,6 +7332,10 @@ pub(crate) fn validate_and_rewrite_observatory(
     const MAX_INTERVAL_NS: i64 = 24 * 3600 * 1_000_000_000;
     const MIN_TIMEOUT_NS: i64 = 1_000_000;
     const MAX_TIMEOUT_NS: i64 = 60 * 1_000_000_000;
+    let duration = |value: Option<&Value>, low, high| {
+        observatory_duration(value.filter(|v| !v.is_null()), low, high)
+            .map_err(|_| CompileError::InvalidRoute)
+    };
 
     let mut protocol_by_tag: BTreeMap<String, String> = BTreeMap::new();
     for outbound in owned["outbounds"].as_array().into_iter().flatten() {
@@ -7678,15 +7359,7 @@ pub(crate) fn validate_and_rewrite_observatory(
                 let text = url.as_str().ok_or(CompileError::InvalidRoute)?;
                 validate_public_observatory_url(text)?;
             }
-            if let Some(interval) = obj.get("probeInterval").filter(|v| !v.is_null()) {
-                let text = interval.as_str().ok_or(CompileError::InvalidRoute)?;
-                if !text.is_empty() {
-                    let ns = parse_go_duration_ns(text).ok_or(CompileError::InvalidRoute)?;
-                    if ns != 0 && !(MIN_INTERVAL_NS..=MAX_INTERVAL_NS).contains(&ns) {
-                        return Err(CompileError::InvalidRoute);
-                    }
-                }
-            }
+            duration(obj.get("probeInterval"), MIN_INTERVAL_NS, MAX_INTERVAL_NS)?;
         } else if let Some(ping) = obj.get("pingConfig").filter(|v| !v.is_null()) {
             let ping = ping.as_object().ok_or(CompileError::InvalidRoute)?;
             if ping
@@ -7705,44 +7378,11 @@ pub(crate) fn validate_and_rewrite_observatory(
                 let text = dest.as_str().ok_or(CompileError::InvalidRoute)?.trim();
                 validate_public_observatory_url(text)?;
             }
-            let interval_ns = match ping.get("interval").filter(|v| !v.is_null()) {
-                None => 60 * 1_000_000_000_i64,
-                Some(val) => {
-                    let text = val.as_str().ok_or(CompileError::InvalidRoute)?;
-                    if text.is_empty() {
-                        60 * 1_000_000_000_i64
-                    } else {
-                        let ns = parse_go_duration_ns(text).ok_or(CompileError::InvalidRoute)?;
-                        if ns == 0 {
-                            60 * 1_000_000_000_i64
-                        } else if !(MIN_INTERVAL_NS..=MAX_INTERVAL_NS).contains(&ns) {
-                            return Err(CompileError::InvalidRoute);
-                        } else {
-                            ns
-                        }
-                    }
-                }
-            };
-            if let Some(timeout) = ping.get("timeout").filter(|v| !v.is_null()) {
-                let text = timeout.as_str().ok_or(CompileError::InvalidRoute)?;
-                if !text.is_empty() {
-                    let ns = parse_go_duration_ns(text).ok_or(CompileError::InvalidRoute)?;
-                    if ns != 0 && !(MIN_TIMEOUT_NS..=MAX_TIMEOUT_NS).contains(&ns) {
-                        return Err(CompileError::InvalidRoute);
-                    }
-                }
-            }
-            let sampling = match ping.get("sampling").filter(|v| !v.is_null()) {
-                None => 10_i64,
-                Some(val) => {
-                    let n = val.as_i64().ok_or(CompileError::InvalidRoute)?;
-                    if !(0..=256).contains(&n) {
-                        return Err(CompileError::InvalidRoute);
-                    }
-                    if n == 0 { 10 } else { n }
-                }
-            };
-            if interval_ns > i64::MAX / 2 / sampling {
+            duration(ping.get("interval"), MIN_INTERVAL_NS, MAX_INTERVAL_NS)?;
+            duration(ping.get("timeout"), MIN_TIMEOUT_NS, MAX_TIMEOUT_NS)?;
+            if let Some(sampling) = ping.get("sampling").filter(|v| !v.is_null())
+                && !sampling.as_i64().is_some_and(|n| (0..=256).contains(&n))
+            {
                 return Err(CompileError::InvalidRoute);
             }
         }
@@ -7777,6 +7417,20 @@ pub(crate) fn validate_and_rewrite_observatory(
     Ok(())
 }
 
+/// Go's parseObservatoryDuration: absent, empty and zero are allowed.
+fn observatory_duration(value: Option<&Value>, low: i64, high: i64) -> Result<(), CompileError> {
+    let text = value
+        .map_or(Some(""), Value::as_str)
+        .ok_or(CompileError::InvalidOutbound)?;
+    if text.is_empty() {
+        return Ok(());
+    }
+    match parse_go_duration_ns(text) {
+        Some(ns) if ns == 0 || (low..=high).contains(&ns) => Ok(()),
+        _ => Err(CompileError::InvalidOutbound),
+    }
+}
+
 /// Go's `validateObservatorySection` without the strict wildcard, for a section below the top
 /// level of a closed XDNS candidate: keys in any case, a null as absent, and `outbounds` those of
 /// the object holding the section. With the interval at most 24 h and at most 256 samples, Go's
@@ -7796,18 +7450,6 @@ fn validate_observatory_as_go(
     }
     fn text<'a>(object: &'a serde_json::Map<String, Value>, want: &str) -> &'a str {
         get(object, want).and_then(Value::as_str).unwrap_or("")
-    }
-    // Go's parseObservatoryDuration: absent, empty and zero are allowed.
-    fn duration(value: Option<&Value>, low: i64, high: i64) -> Result<(), CompileError> {
-        let text = value.map_or(Some(""), Value::as_str).ok_or(INVALID)?;
-        match text {
-            "" => Ok(()),
-            text => match parse_go_duration_ns(text).ok_or(INVALID)? {
-                0 => Ok(()),
-                ns if (low..=high).contains(&ns) => Ok(()),
-                _ => Err(INVALID),
-            },
-        }
     }
     fn probe_url(raw: &str) -> Result<(), CompileError> {
         if raw.is_empty() {
@@ -7834,7 +7476,7 @@ fn validate_observatory_as_go(
         if let Some(url) = get(section, "probeurl") {
             probe_url(url.as_str().ok_or(INVALID)?)?;
         }
-        duration(
+        observatory_duration(
             get(section, "probeinterval"),
             10 * SECOND,
             24 * 3600 * SECOND,
@@ -7852,8 +7494,8 @@ fn validate_observatory_as_go(
         if let Some(destination) = get(ping, "destination") {
             probe_url(destination.as_str().ok_or(INVALID)?.trim())?;
         }
-        duration(get(ping, "interval"), 10 * SECOND, 24 * 3600 * SECOND)?;
-        duration(get(ping, "timeout"), SECOND / 1000, 60 * SECOND)?;
+        observatory_duration(get(ping, "interval"), 10 * SECOND, 24 * 3600 * SECOND)?;
+        observatory_duration(get(ping, "timeout"), SECOND / 1000, 60 * SECOND)?;
         // Go reads the number as a float64.
         if let Some(sampling) = get(ping, "sampling") {
             let samples = sampling.as_f64().ok_or(INVALID)?;
@@ -7968,9 +7610,7 @@ fn effective_dns_proxy_with_imported(
             .iter()
             .find(|b| b["tag"].as_str() == Some(balancer_tag))?;
         let selectors = balancer["selector"].as_array()?;
-        let fallback = balancer["fallbackTag"]
-            .as_str()
-            .filter(|tag| !tag.is_empty());
+        let fallback = nonempty_tag(balancer.get("fallbackTag"));
         let tags: BTreeSet<&str> = (outbounds.iter())
             .filter_map(|outbound| outbound["tag"].as_str())
             .collect();
@@ -8014,11 +7654,7 @@ fn effective_dns_proxy_with_imported(
             if !is_match_all {
                 continue;
             }
-            if let Some(tag) = obj
-                .get("outboundTag")
-                .and_then(Value::as_str)
-                .filter(|t| !t.is_empty())
-            {
+            if let Some(tag) = nonempty_tag(obj.get("outboundTag")) {
                 if let Some(found) = imported_auto_target(tag).or_else(|| {
                     outbounds
                         .iter()
@@ -8029,11 +7665,7 @@ fn effective_dns_proxy_with_imported(
                 }
                 break;
             }
-            if let Some(tag) = obj
-                .get("balancerTag")
-                .and_then(Value::as_str)
-                .filter(|t| !t.is_empty())
-            {
+            if let Some(tag) = nonempty_tag(obj.get("balancerTag")) {
                 if let Some(found) = balancer_client_target(tag) {
                     return Some(found);
                 }

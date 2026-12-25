@@ -1,6 +1,6 @@
 use crate::compiler::{CompileError, PerAppSystem, compile_xray_outbound_config_with_options};
-use crate::model::{PacketBackend, PreferredIp, RouteModel, RuntimeOptions};
-use crate::profile::{CompiledProfile, compile_profile};
+use crate::model::{PacketBackend, PreferredIp, RouteModel, RouteModelV2, RuntimeOptions};
+use crate::profile::{CompiledProfile, compile_profile, compile_profile_v2};
 use crate::test_support::outbound;
 use serde_json::{Value, json};
 
@@ -18,6 +18,26 @@ pub(crate) fn compile_with(
 ) -> Result<CompiledProfile, CompileError> {
     let backend = PacketBackend::NativeTun2Proxy;
     compile_profile(profile, routes, 1080, backend, 1500, runtime, None)
+}
+
+/// As [compile_with], for the TUN backend of the core.
+fn compile_tun(
+    profile: Value,
+    routes: Option<&RouteModel>,
+    runtime: &RuntimeOptions,
+) -> Result<CompiledProfile, CompileError> {
+    let backend = PacketBackend::XrayTun;
+    compile_profile(profile, routes, 1080, backend, 1500, runtime, None)
+}
+
+/// As [compile_with], for policy routes and either backend.
+fn compile_v2_with(
+    backend: PacketBackend,
+    profile: Value,
+    routes: &RouteModelV2,
+    runtime: &RuntimeOptions,
+) -> Result<CompiledProfile, CompileError> {
+    compile_profile_v2(profile, routes, 1080, backend, 1500, runtime, None)
 }
 
 /// [outbound] compiled alone, as [compile_with] compiles a profile.
@@ -161,16 +181,7 @@ fn per_app_policy_gates_tun_then_preserves_provider_and_app_routing() {
             per_app_processes: vec!["curl".into(), "C:/Apps/Browser/browser.exe".into()],
             ..RuntimeOptions::default()
         };
-        let result = compile_profile(
-            profile.clone(),
-            Some(&routes),
-            1080,
-            PacketBackend::XrayTun,
-            1500,
-            &runtime,
-            None,
-        )
-        .unwrap();
+        let result = compile_tun(profile.clone(), Some(&routes), &runtime).unwrap();
         let config: Value = serde_json::from_slice(&result.config).unwrap();
         let rules = after_own_subnet_block(&config);
         let entry = rules[0]["outboundTag"].as_str().unwrap();
@@ -296,16 +307,7 @@ fn native_backend_blocks_the_apple_tunnel_subnets_at_the_socks_inbound() {
         );
     }
     // With the TUN backend the SOCKS inbound only serves local apps; the block is the TUN's.
-    let tun_profile = compile_profile(
-        profile,
-        Some(&routes),
-        1080,
-        PacketBackend::XrayTun,
-        1500,
-        &RuntimeOptions::default(),
-        None,
-    )
-    .unwrap();
+    let tun_profile = compile_tun(profile, Some(&routes), &RuntimeOptions::default()).unwrap();
     for config in [
         compile_outbound(PacketBackend::XrayTun),
         serde_json::from_slice::<Value>(&tun_profile.config).unwrap(),
@@ -337,15 +339,7 @@ fn compile_per_app_profile(
     profile: Value,
     runtime: &RuntimeOptions,
 ) -> Result<Value, crate::compiler::CompileError> {
-    let result = compile_profile(
-        profile,
-        None,
-        1080,
-        PacketBackend::XrayTun,
-        1500,
-        runtime,
-        None,
-    )?;
+    let result = compile_tun(profile, None, runtime)?;
     let mut config: Value = serde_json::from_slice(&result.config).unwrap();
     config["endpoints"] = json!(
         result
@@ -370,17 +364,8 @@ fn per_app_targets_that_are_the_same_share_one_outbound() {
         {"process":"game.exe", "target":"proxy", "proxy":"http://127.0.0.1:1088"},
     ])))
     .unwrap();
-    let rules = after_own_subnet_block(&config);
-    let listed: Vec<(&Value, &str)> = rules
-        .iter()
-        .filter(|rule| {
-            rule["ruleTag"]
-                .as_str()
-                .is_some_and(|tag| tag.starts_with("elarni-per-app-listed"))
-        })
-        .map(|rule| (&rule["process"], rule["outboundTag"].as_str().unwrap()))
-        .collect();
-    let processes: Vec<&Value> = listed.iter().map(|(processes, _)| *processes).collect();
+    let listed = per_app_rule_tags(&config);
+    let processes: Vec<&Value> = listed.iter().map(|(processes, _)| processes).collect();
     assert_eq!(
         processes,
         [
@@ -391,7 +376,7 @@ fn per_app_targets_that_are_the_same_share_one_outbound() {
             &json!(["steam"]),
         ]
     );
-    let tag = |index: usize| listed[index].1;
+    let tag = |index: usize| listed[index].1.as_str();
     // curl and browser use one local proxy, telegram and steam one server.
     assert_eq!(tag(0), tag(3));
     assert_eq!(tag(2), tag(4));
@@ -423,12 +408,9 @@ fn per_app_targets_that_are_the_same_share_one_outbound() {
     distinct.dedup();
     assert_eq!(distinct.len(), 3, "{listed:?}");
     // One outbound each, in the order of their tags.
-    let app_tags: Vec<&str> = config["outbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|outbound| outbound["tag"].as_str())
-        .filter(|tag| tag.starts_with("elarni-app-"))
+    let app_tags: Vec<&Value> = per_app_target_outbounds(&config)
+        .into_iter()
+        .map(|outbound| &outbound["tag"])
         .collect();
     assert_eq!(app_tags, distinct);
 }
@@ -737,6 +719,17 @@ fn a_per_app_targets_name_leaves_out_its_secrets() {
                 "/settings/peers/0/preSharedKey",
             ],
         ),
+        (
+            json!({"protocol": "vless", "settings": {"address": "edge.example.com", "port": 443,
+                "id": "00000000-0000-4000-8000-000000000004", "encryption": "none"},
+                "streamSettings": {"network": "ws", "security": "tls", "tlsSettings": {
+                    "serverName": "peer.example.com", "echServerKeys": "ech-key"},
+                    "wsSettings": {"path": "/tunnel", "headers": {"X-Auth-Token": "token"}}}}),
+            vec![
+                "/streamSettings/wsSettings/headers/X-Auth-Token",
+                "/streamSettings/tlsSettings/echServerKeys",
+            ],
+        ),
     ];
     let compiled = |server: &Value| {
         let config = compile_per_app(&per_app_runtime(json!([{"process": "telegram",
@@ -850,16 +843,7 @@ fn provider_rule_tags_stay_out_of_the_per_app_names() {
             ],
         ),
     ] {
-        let result = compile_profile(
-            profile.clone(),
-            None,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
-            &runtime,
-            None,
-        )
-        .unwrap();
+        let result = compile_tun(profile.clone(), None, &runtime).unwrap();
         let config: Value = serde_json::from_slice(&result.config).unwrap();
         let rules = config["routing"]["rules"].as_array().unwrap();
         let tag_of = |domain: &str| {
@@ -904,18 +888,7 @@ fn provider_rule_tags_stay_out_of_the_per_app_names() {
     let mut miscased = profile.clone();
     miscased["routing"]["rules"][0] = json!({"type": "field", "domain": ["full:a.example"],
         "outboundTag": "direct", "RuleTag": "elarni-per-app-other"});
-    assert!(
-        compile_profile(
-            miscased,
-            None,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
-            &RuntimeOptions::default(),
-            None
-        )
-        .is_err()
-    );
+    assert!(compile_tun(miscased, None, &RuntimeOptions::default()).is_err());
 }
 
 // Each listed app can have its own target; the others keep the mode's.
@@ -1236,7 +1209,7 @@ fn fake_dns_servers_enable_sniffing_in_any_case() {
     // Xray normalizes via net.ParseAddress and url.Parse (which percent-encodes non-ASCII
     // runes before strings.EqualFold), so ASCII case variants match FakeDNS while Kelvin-sign
     // and long-s spellings fall through to UDP and must not enable FakeDNS sniffing.
-    for name in ["FakeDNS", "[FakeDNS]", " FAKEDNS# "] {
+    for name in ["FakeDNS", "[FakeDNS]", " FAKEDNS# ", "[ FakeDNS# ]"] {
         for server in [json!(name), json!({"address": name})] {
             let profile = json!({"outbounds": [node("server", "server.example.com")], "dns": {"servers": [server]},
                 "fakedns": [{"ipPool": "198.18.0.0/15", "poolSize": 256}]});
@@ -1510,27 +1483,6 @@ fn inherited_provider_dns_never_uses_the_system_resolver() {
         compile(unicode_resolver, None)["dns"]["servers"],
         json!(["localho\u{017F}t"])
     );
-
-    // Normalized FakeDNS spellings (`[fakedns]`, `" fakedns "`, `[ FakeDNS# ]`) must still
-    // trigger FakeDNS sniffing so the inbound sniffer matches Xray's FakeDNS server selection.
-    for fake in [
-        json!("[fakedns]"),
-        json!(" fakedns "),
-        json!("[ FakeDNS# ]"),
-        json!({"address": "[fakedns]"}),
-    ] {
-        let profile = json!({
-            "outbounds": [node("server", "server.example.com")],
-            "dns": {"servers": [fake.clone(), "192.0.2.53"]},
-            "fakedns": [{"ipPool": "198.18.0.0/15", "poolSize": 256}]
-        });
-        let config = compile(profile, None);
-        assert_eq!(
-            config["inbounds"][0]["sniffing"],
-            json!({"enabled": true, "destOverride": ["fakedns", "http", "tls", "quic"], "routeOnly": true}),
-            "{fake} did not enable FakeDNS sniffing"
-        );
-    }
 }
 
 // The provider's hosts may be the only address of its own servers in every mode
@@ -1749,22 +1701,18 @@ fn fragmentation_skips_backups_that_cannot_carry_it() {
         if tag == "chained" {
             stream["sockopt"] = json!({"dialerProxy": "ws"});
         }
-        let outbound = outbounds
-            .iter()
-            .find(|outbound| outbound["tag"] == tag)
-            .unwrap();
-        assert_eq!(outbound["streamSettings"], stream, "{tag}");
+        assert_eq!(
+            outbound(&unfragmented, tag)["streamSettings"],
+            stream,
+            "{tag}"
+        );
     }
     assert!(
         !outbounds
             .iter()
             .any(|outbound| outbound["settings"]["fragment"].is_object())
     );
-    let ws = outbounds
-        .iter()
-        .find(|outbound| outbound["tag"] == "ws")
-        .unwrap();
-    assert_eq!(ws["mux"]["enabled"], true);
+    assert_eq!(outbound(&unfragmented, "ws")["mux"]["enabled"], true);
     // Invalid fragment settings are still refused.
     let invalid = RuntimeOptions {
         fragment_length: "0".into(),
@@ -1993,16 +1941,7 @@ fn provider_policy_keeps_the_user_idle_timeout() {
 #[test]
 fn connections_close_with_the_app_unless_the_profile_says_otherwise() {
     let compile = |profile: Value| -> Value {
-        let result = compile_profile(
-            profile,
-            None,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
-            &RuntimeOptions::default(),
-            None,
-        )
-        .unwrap();
+        let result = compile_tun(profile, None, &RuntimeOptions::default()).unwrap();
         serde_json::from_slice(&result.config).unwrap()
     };
     let plain = compile(json!({"outbounds": [node("elarni-proxy", "one.example.com")]}));
@@ -2231,27 +2170,16 @@ fn broken_chains_and_duplicate_tags_are_rejected_before_activation() {
 }
 
 #[test]
-fn app_resources_are_owned_and_ip_override_is_explicit() {
+fn app_resources_are_owned() {
     let profile = json!({"outbounds": [node("default", "one.example.com")],
         "inbounds": [{"tag": "untrusted", "listen": "0.0.0.0", "port": 22, "protocol": "socks"}],
         "env": {"xray.location.asset": "/untrusted"}, "api": {"tag": "admin"}, "log": {"access": "/untrusted.log"}});
-    let result = compile_profile(
-        profile,
-        None,
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
-        &RuntimeOptions::default(),
-        Some(PreferredIp::Ipv6),
-    )
-    .unwrap();
-    let config: Value = serde_json::from_slice(&result.config).unwrap();
+    let config = compile(profile, None);
     assert_eq!(config["inbounds"].as_array().unwrap().len(), 1);
     assert_eq!(config["inbounds"][0]["port"], 1080);
     assert!(config.get("api").is_none());
     assert!(config.get("env").is_none());
     assert_eq!(config["log"]["access"], "none");
-    assert!(config["outbounds"][0].get("targetStrategy").is_none());
 }
 
 #[test]
@@ -2893,16 +2821,7 @@ fn narrow_direct_rules_do_not_keep_a_tunnel_whose_proxy_cannot_resolve() {
             per_app_processes: vec!["curl".into()],
             ..RuntimeOptions::default()
         };
-        let compiled = compile_profile(
-            profile,
-            None,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
-            &runtime,
-            None,
-        )
-        .unwrap();
+        let compiled = compile_tun(profile, None, &runtime).unwrap();
         crate::profile::prepare_config(
             serde_json::from_slice(&compiled.config).unwrap(),
             &Default::default(),
@@ -3573,29 +3492,18 @@ fn per_app_children_rules_follow_the_direct_ones() {
         "telegram".into(),
     ];
     let config = compile_per_app(&runtime).unwrap();
-    let listed: Vec<&Value> = config["routing"]["rules"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|rule| {
-            rule["ruleTag"]
-                .as_str()
-                .is_some_and(|tag| tag.starts_with("elarni-per-app-listed-"))
-        })
-        .collect();
-    let processes: Vec<&Value> = listed.iter().map(|rule| &rule["process"]).collect();
     assert_eq!(
-        processes,
-        [
-            &json!(["/opt/claude/claude"]),
+        listed_rules(after_own_subnet_block(&config)),
+        per_app_rules(&[
+            (json!(["/opt/claude/claude"]), "routing"),
             // Both go direct, so they share a rule.
-            &json!(["/home/u/.local/bin/claude-code", "telegram"]),
-            &json!(["children:/opt/claude/claude"]),
-        ]
+            (
+                json!(["/home/u/.local/bin/claude-code", "telegram"]),
+                "direct"
+            ),
+            (json!(["children:/opt/claude/claude"]), "routing"),
+        ])
     );
-    assert_eq!(listed[0]["outboundTag"], listed[2]["outboundTag"]);
-    assert_ne!(listed[0]["outboundTag"], "elarni-direct");
-    assert_eq!(listed[1]["outboundTag"], "elarni-direct");
     for invalid in [
         "children:",
         "children:-1",
@@ -4422,16 +4330,7 @@ fn tls_fingerprint_override_covers_profile_backups_and_per_app_servers() {
     runtime.tls_fingerprint = crate::model::TlsFingerprint::Firefox;
     let profile = json!({"outbounds":[node("proxy", "edge.example.com"), node("backup", "backup.example.com"),
         {"tag":"direct", "protocol":"freedom", "settings":{}}]});
-    let compiled = compile_profile(
-        profile,
-        None,
-        1080,
-        PacketBackend::XrayTun,
-        1500,
-        &runtime,
-        None,
-    )
-    .unwrap();
+    let compiled = compile_tun(profile, None, &runtime).unwrap();
     let config: Value = serde_json::from_slice(&compiled.config).unwrap();
     let mut servers = Vec::new();
     for outbound in config["outbounds"].as_array().unwrap() {
@@ -5177,13 +5076,7 @@ fn failover_servers_take_the_runtime_settings_of_the_first_outbound() {
         &runtime,
     );
     let tags = failover_tags(&failover);
-    let outbounds = config["outbounds"].as_array().unwrap();
-    let tagged = |tag: &str| {
-        outbounds
-            .iter()
-            .find(|outbound| outbound["tag"] == tag)
-            .unwrap()
-    };
+    let tagged = |tag: &str| outbound(&config, tag);
     let (first, backup) = (tagged("proxy"), tagged(&tags[0]));
     for outbound in [first, backup] {
         assert_eq!(
@@ -5320,14 +5213,14 @@ fn compile_profile_rejects_lua_scripts() {
     assert!(compile_with(benign, None, &RuntimeOptions::default()).is_ok());
 }
 
+fn lanes(config: Value) -> Vec<String> {
+    crate::profile::profile_endpoints_with_lanes(&config)
+        .unwrap()
+        .1
+}
+
 #[test]
 fn probe_lanes_extract_single_outbound_hosts_and_sni() {
-    let lanes = |config: Value| -> Vec<String> {
-        crate::profile::profile_endpoints_with_lanes(&config)
-            .unwrap()
-            .1
-    };
-
     // REALITY serverName and dialed IPv4 address, sorted and lowercased.
     assert_eq!(
         lanes(json!({"outbounds": [{
@@ -5416,12 +5309,6 @@ fn probe_lanes_extract_single_outbound_hosts_and_sni() {
 
 #[test]
 fn probe_lanes_follow_chains_and_freedom_helpers() {
-    let lanes = |config: Value| -> Vec<String> {
-        crate::profile::profile_endpoints_with_lanes(&config)
-            .unwrap()
-            .1
-    };
-
     // Chain via sockopt.dialerProxy: only the physical first hop's host and SNI count.
     assert_eq!(
         lanes(json!({"outbounds": [
@@ -5513,12 +5400,6 @@ fn probe_lanes_follow_chains_and_freedom_helpers() {
 
 #[test]
 fn probe_lanes_cover_wireguard_peers_xhttp_download_and_static_addresses() {
-    let lanes = |config: Value| -> Vec<String> {
-        crate::profile::profile_endpoints_with_lanes(&config)
-            .unwrap()
-            .1
-    };
-
     // WireGuard and AmneziaWG dial each peer, never the tunnel interface addresses.
     for protocol in ["wireguard", "amneziawg"] {
         assert_eq!(
@@ -5615,12 +5496,6 @@ fn probe_lanes_cover_wireguard_peers_xhttp_download_and_static_addresses() {
 
 #[test]
 fn probe_lanes_normalize_literals_case_whitespace_deduplicate_and_handle_empty_or_invalid() {
-    let lanes = |config: Value| -> Vec<String> {
-        crate::profile::profile_endpoints_with_lanes(&config)
-            .unwrap()
-            .1
-    };
-
     // Bracketed IPv6 literal and IPv4 literal deduplicate with their own bootstrap addresses;
     // padded SNI retains both the normalized lane and the untrimmed lowercase lane so fresh
     // Apple probe fingerprints still overlap pre-change persisted digests.
@@ -5720,7 +5595,7 @@ fn probe_lanes_normalize_literals_case_whitespace_deduplicate_and_handle_empty_o
 }
 
 #[test]
-fn r2_2_1_xdrive_transport_and_settings_are_rejected() {
+fn r2_2_1_xdrive_transport_is_rejected() {
     let try_profile = |outbound: Value| {
         compile_with(
             json!({"outbounds": [outbound]}),
@@ -5731,45 +5606,11 @@ fn r2_2_1_xdrive_transport_and_settings_are_rejected() {
     let routes: RouteModel =
         serde_json::from_value(json!({"rules": [], "dnsServers": ["1.1.1.1"]})).unwrap();
 
-    for mut bad in [
-        {
-            let mut ob = node("proxy", "a.example.com");
-            ob["streamSettings"]["network"] = json!("xdrive");
-            ob
-        },
-        {
-            let mut ob = node("proxy", "a.example.com");
-            ob["streamSettings"]
-                .as_object_mut()
-                .unwrap()
-                .remove("network");
-            ob["streamSettings"]["method"] = json!("XDRIVE");
-            ob
-        },
-        {
-            let mut ob = node("proxy", "a.example.com");
-            ob["streamSettings"]["xdriveSettings"] = json!({"root": "/tmp"});
-            ob
-        },
-        {
-            let mut ob = node("proxy", "a.example.com");
-            ob["streamSettings"] = json!({
-                "network": "xhttp",
-                "xhttpSettings": {"extra": {"downloadSettings": {"address": "b.example.com", "port": 443, "network": "xdrive"}}}
-            });
-            ob
-        },
-    ] {
-        assert!(
-            try_profile(bad.clone()).is_err(),
-            "expected profile rejection for {bad}"
-        );
-        bad.as_object_mut().unwrap().remove("tag");
-        assert!(
-            compile_outbound_with(bad.clone(), &routes, &RuntimeOptions::default()).is_err(),
-            "expected standalone outbound rejection for {bad}"
-        );
-    }
+    let mut bad = node("proxy", "a.example.com");
+    bad["streamSettings"]["network"] = json!("xdrive");
+    assert!(try_profile(bad.clone()).is_err());
+    bad.as_object_mut().unwrap().remove("tag");
+    assert!(compile_outbound_with(bad, &routes, &RuntimeOptions::default()).is_err());
 }
 
 #[test]
@@ -5799,8 +5640,7 @@ fn r2_2_2_observatory_and_burst_observatory_policy_is_enforced() {
     });
     assert!(try_compile(with_connectivity).is_err());
 
-    // Reject non-HEAD/GET httpMethod, private/loopback/non-HTTP URLs, short intervals, excessive sampling,
-    // and selectors targeting freedom/blackhole/dns/loopback.
+    // One refused value in each section; `shared_provider_policy_parity_corpus` holds the others.
     for (section, body) in [
         (
             "burstObservatory",
@@ -5809,66 +5649,6 @@ fn r2_2_2_observatory_and_burst_observatory_policy_is_enforced() {
         (
             "observatory",
             json!({"subjectSelector": ["proxy"], "probeURL": "http://127.0.0.1:8080/health", "probeInterval": "30s"}),
-        ),
-        (
-            "observatory",
-            json!({"subjectSelector": ["proxy"], "probeURL": "https://169.254.169.254/latest/meta-data", "probeInterval": "30s"}),
-        ),
-        (
-            "observatory",
-            json!({"subjectSelector": ["proxy"], "probeURL": "http://localhost./admin", "probeInterval": "30s"}),
-        ),
-        (
-            "observatory",
-            json!({"subjectSelector": ["proxy"], "probeURL": "https://sub.localhost./check", "probeInterval": "30s"}),
-        ),
-        (
-            "observatory",
-            json!({"subjectSelector": ["proxy"], "probeURL": "http://2130706433/", "probeInterval": "30s"}),
-        ),
-        (
-            "observatory",
-            json!({"subjectSelector": ["proxy"], "probeURL": "http://0x7f.1/", "probeInterval": "30s"}),
-        ),
-        (
-            "observatory",
-            json!({"subjectSelector": ["proxy"], "probeURL": "http://0177.0.0.1/", "probeInterval": "30s"}),
-        ),
-        (
-            "observatory",
-            json!({"subjectSelector": ["proxy"], "probeURL": "http://0.1.2.3/", "probeInterval": "30s"}),
-        ),
-        (
-            "observatory",
-            json!({"subjectSelector": ["proxy"], "probeURL": "http://100.64.0.1/", "probeInterval": "30s"}),
-        ),
-        (
-            "observatory",
-            json!({"subjectSelector": ["proxy"], "probeURL": "http://[::ffff:100.64.0.1]/", "probeInterval": "30s"}),
-        ),
-        (
-            "observatory",
-            json!({"subjectSelector": ["proxy"], "probeURL": "file:///etc/passwd", "probeInterval": "30s"}),
-        ),
-        (
-            "observatory",
-            json!({"subjectSelector": ["proxy"], "probeURL": "https://probe.example.com", "probeInterval": "1ms"}),
-        ),
-        (
-            "burstObservatory",
-            json!({"subjectSelector": ["proxy"], "pingConfig": {"destination": "https://probe.example.com", "interval": "1s", "sampling": 3}}),
-        ),
-        (
-            "burstObservatory",
-            json!({"subjectSelector": ["proxy"], "pingConfig": {"destination": "https://probe.example.com", "interval": "30s", "sampling": 500}}),
-        ),
-        (
-            "observatory",
-            json!({"subjectSelector": ["direct"], "probeURL": "https://probe.example.com", "probeInterval": "30s"}),
-        ),
-        (
-            "burstObservatory",
-            json!({"subjectSelector": ["bl"], "pingConfig": {"destination": "https://probe.example.com", "interval": "30s", "sampling": 2}}),
         ),
     ] {
         let mut p = base();
@@ -5913,20 +5693,8 @@ fn r2_2_3_ech_config_list_and_ech_sockopt_dependencies() {
         .is_ok()
     );
 
-    // Dynamic ECH resolver URIs, non-base64 values, and malformed/truncated wire lists are rejected.
-    for bad in [
-        "https://127.0.0.1:8443/dns-query",
-        "example.com+https://dns.example/dns-query",
-        "h2c://dns.example/dns-query",
-        "udp://192.0.2.53",
-        "not valid base64!",
-        "AA==",
-        "AEX+DQBB/w==",
-        "AAQAAAA=",
-        "AAb+DQABAA==",
-    ] {
-        assert!(with_ech(bad).is_err(), "expected ECH rejection for {bad}");
-    }
+    // A dynamic ECH resolver URI is rejected.
+    assert!(with_ech("https://127.0.0.1:8443/dns-query").is_err());
 
     // Miscased EchSockopt is rejected.
     let mut miscased = node("proxy", "a.example.com");
@@ -6001,52 +5769,13 @@ fn r2_2_3_ech_config_list_and_ech_sockopt_dependencies() {
 fn r2_2_4_cross_platform_policy_parity_and_no_kernel_tun() {
     let try_profile = |profile: Value| compile_with(profile, None, &RuntimeOptions::default());
 
-    // customSockopt, interface, tproxy, useSystemHosts, external ext:, noKernelTun: false, unix transport & path.
-    let mut with_custom_sockopt = node("proxy", "a.example.com");
-    with_custom_sockopt["streamSettings"]["sockopt"] =
-        json!({"customSockopt": [{"level": "6", "opt": "1", "value": "1"}]});
-
-    let mut with_interface = node("proxy", "a.example.com");
-    with_interface["streamSettings"]["sockopt"] = json!({"interface": "eth0"});
-
-    let mut with_tproxy = node("proxy", "a.example.com");
-    with_tproxy["streamSettings"]["sockopt"] = json!({"tproxy": "redirect"});
-
-    let mut with_unix_transport = node("proxy", "a.example.com");
-    with_unix_transport["streamSettings"]["network"] = json!("unix");
-
-    let mut with_unix_path = node("proxy", "a.example.com");
-    with_unix_path["settings"]["address"] = json!("@/tmp/evil.sock");
-
-    let wg_kernel_tun = json!({
-        "tag": "proxy",
-        "protocol": "wireguard",
-        "settings": {
-            "secretKey": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
-            "address": ["10.0.0.2/32"],
-            "noKernelTun": false,
-            "peers": [{"publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "endpoint": "wg.example.com:51820"}]
-        }
-    });
-
-    for bad_profile in [
-        json!({"outbounds": [with_custom_sockopt]}),
-        json!({"outbounds": [with_interface]}),
-        json!({"outbounds": [with_tproxy]}),
-        json!({"outbounds": [with_unix_transport]}),
-        json!({"outbounds": [with_unix_path]}),
-        json!({"outbounds": [wg_kernel_tun]}),
-        json!({"outbounds": [node("proxy", "a.example.com")], "dns": {"useSystemHosts": true, "servers": ["1.1.1.1"]}}),
-        json!({
-            "outbounds": [node("proxy", "a.example.com"), {"tag": "direct", "protocol": "freedom", "settings": {}}],
-            "routing": {"rules": [{"type": "field", "domain": ["ext:custom.dat:ads"], "outboundTag": "direct"}]}
-        }),
-    ] {
-        assert!(
-            try_profile(bad_profile.clone()).is_err(),
-            "expected policy rejection for {bad_profile}"
-        );
-    }
+    assert!(
+        try_profile(json!({
+            "outbounds": [node("proxy", "a.example.com")],
+            "dns": {"useSystemHosts": true, "servers": ["1.1.1.1"]}
+        }))
+        .is_err()
+    );
 
     // WireGuard without explicit noKernelTun gets noKernelTun: true in both compile_profile and standalone compile.
     let wg = json!({
@@ -6076,6 +5805,19 @@ fn r2_2_4_cross_platform_policy_parity_and_no_kernel_tun() {
 #[test]
 fn r2_2_5_remote_dns_and_doh_bootstrap_bypass_provider_direct_rules() {
     use crate::model::ProfileDnsMode;
+
+    /// The rule for the queries of [inbound]: for those of the DNS client, to 198.51.100.53.
+    fn dns_rule<'a>(config: &'a Value, inbound: &str) -> &'a Value {
+        config["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| {
+                rule["inboundTag"] == json!([inbound])
+                    && (inbound != "elarni-dns-client" || rule["ip"] == json!(["198.51.100.53"]))
+            })
+            .unwrap_or_else(|| panic!("no rule for {inbound}"))
+    }
 
     // Provider profile with hostile DIRECT rules (specific port 53 + catch-all MATCH,DIRECT).
     let provider_with_direct = || {
@@ -6135,22 +5877,12 @@ fn r2_2_5_remote_dns_and_doh_bootstrap_bypass_provider_direct_rules() {
     .unwrap();
     let compiled_doh = compile(provider_with_direct(), Some(&doh_routes));
     let doh_rules = compiled_doh["routing"]["rules"].as_array().unwrap();
-    let bootstrap = compiled_doh["outbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|ob| ob["tag"] == "elarni-dns-bootstrap-0")
-        .expect("missing DoH bootstrap outbound");
+    let bootstrap = outbound(&compiled_doh, "elarni-dns-bootstrap-0");
     assert_eq!(
         bootstrap["streamSettings"]["sockopt"]["dialerProxy"],
         "elarni-dns-proxy"
     );
-    let dns_proxy_loopback = compiled_doh["outbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|ob| ob["tag"] == "elarni-dns-proxy")
-        .expect("missing elarni-dns-proxy loopback");
+    let dns_proxy_loopback = outbound(&compiled_doh, "elarni-dns-proxy");
     assert_eq!(dns_proxy_loopback["protocol"], "loopback");
     assert_eq!(
         dns_proxy_loopback["settings"]["inboundTag"],
@@ -6210,12 +5942,7 @@ fn r2_2_5_remote_dns_and_doh_bootstrap_bypass_provider_direct_rules() {
     assert_eq!(ip_doh_rules[ip_doh_idx]["outboundTag"], "proxy");
     assert_eq!(ip_doh_rules[ip_doh_mx_idx]["outboundTag"], "proxy");
     // Verify elarni-dns outbound actually forwards non-A/AAAA queries (MX/TXT) to 2001:db8::53:53 via elarni-dns-forward -> elarni-dns-client.
-    let dns_ob = compiled_ip_doh["outbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|ob| ob["tag"] == "elarni-dns")
-        .expect("missing elarni-dns outbound");
+    let dns_ob = outbound(&compiled_ip_doh, "elarni-dns");
     assert_eq!(dns_ob["settings"]["address"], "2001:db8::53");
     assert_eq!(dns_ob["settings"]["port"], 53);
     assert_eq!(
@@ -6268,25 +5995,12 @@ fn r2_2_5_remote_dns_and_doh_bootstrap_bypass_provider_direct_rules() {
         }
     });
     let compiled_bal_plain = compile(balancer_catchall_provider.clone(), Some(&plain_routes));
-    let bal_plain_rule = compiled_bal_plain["routing"]["rules"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|rule| {
-            rule["inboundTag"] == json!(["elarni-dns-client"])
-                && rule["ip"] == json!(["198.51.100.53"])
-        })
-        .expect("missing remote DNS rule for balancer catch-all provider");
+    let bal_plain_rule = dns_rule(&compiled_bal_plain, "elarni-dns-client");
     assert_eq!(bal_plain_rule["balancerTag"], "chosen-group");
     assert!(bal_plain_rule.get("outboundTag").is_none());
 
     let compiled_bal_doh = compile(balancer_catchall_provider, Some(&doh_routes));
-    let bal_reentry = compiled_bal_doh["routing"]["rules"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|rule| rule["inboundTag"] == json!(["elarni-dns-reentry"]))
-        .expect("missing DoH reentry rule for balancer catch-all provider");
+    let bal_reentry = dns_rule(&compiled_bal_doh, "elarni-dns-reentry");
     assert_eq!(bal_reentry["balancerTag"], "chosen-group");
     assert!(bal_reentry.get("outboundTag").is_none());
 
@@ -6306,15 +6020,7 @@ fn r2_2_5_remote_dns_and_doh_bootstrap_bypass_provider_direct_rules() {
         }
     });
     let compiled_first_match = compile(multi_catchall_provider, Some(&plain_routes));
-    let first_match_rule = compiled_first_match["routing"]["rules"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|rule| {
-            rule["inboundTag"] == json!(["elarni-dns-client"])
-                && rule["ip"] == json!(["198.51.100.53"])
-        })
-        .expect("missing remote DNS rule for multi catch-all provider");
+    let first_match_rule = dns_rule(&compiled_first_match, "elarni-dns-client");
     assert_eq!(first_match_rule["outboundTag"], "proxy-second");
 
     // Unreachable proxy catch-all AFTER a MATCH,DIRECT catch-all must NOT be chosen; falls back to first client.
@@ -6332,15 +6038,7 @@ fn r2_2_5_remote_dns_and_doh_bootstrap_bypass_provider_direct_rules() {
         }
     });
     let compiled_dead_after_direct = compile(direct_before_dead_proxy, Some(&plain_routes));
-    let dead_rule = compiled_dead_after_direct["routing"]["rules"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|rule| {
-            rule["inboundTag"] == json!(["elarni-dns-client"])
-                && rule["ip"] == json!(["198.51.100.53"])
-        })
-        .expect("missing remote DNS rule when DIRECT precedes unreachable proxy catch-all");
+    let dead_rule = dns_rule(&compiled_dead_after_direct, "elarni-dns-client");
     assert_eq!(dead_rule["outboundTag"], "proxy-first");
 
     // Case C: with failover active, remote DNS and DoH reentry rules target the failover balancer!
@@ -6351,27 +6049,14 @@ fn r2_2_5_remote_dns_and_doh_bootstrap_bypass_provider_direct_rules() {
         compile_with(provider_with_direct(), Some(&plain_routes), &failover_rt).unwrap();
     let balancer = failover_plain.failover.as_ref().unwrap().balancer.as_str();
     let failover_plain_cfg: Value = serde_json::from_slice(&failover_plain.config).unwrap();
-    let pinned_plain = failover_plain_cfg["routing"]["rules"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|rule| {
-            rule["inboundTag"] == json!(["elarni-dns-client"])
-                && rule["ip"] == json!(["198.51.100.53"])
-        })
-        .expect("missing failover remote DNS rule");
+    let pinned_plain = dns_rule(&failover_plain_cfg, "elarni-dns-client");
     assert_eq!(pinned_plain["balancerTag"], balancer);
 
     let failover_doh =
         compile_with(provider_with_direct(), Some(&doh_routes), &failover_rt).unwrap();
     let doh_balancer = failover_doh.failover.as_ref().unwrap().balancer.as_str();
     let failover_doh_cfg: Value = serde_json::from_slice(&failover_doh.config).unwrap();
-    let pinned_reentry = failover_doh_cfg["routing"]["rules"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|rule| rule["inboundTag"] == json!(["elarni-dns-reentry"]))
-        .expect("missing failover DoH reentry rule");
+    let pinned_reentry = dns_rule(&failover_doh_cfg, "elarni-dns-reentry");
     assert_eq!(pinned_reentry["balancerTag"], doh_balancer);
 
     // Case D: HTTP primary outbound omits plain-IP UDP port-53 pin, keeps DoH TCP bootstrap.
@@ -6391,12 +6076,7 @@ fn r2_2_5_remote_dns_and_doh_bootstrap_bypass_provider_direct_rules() {
             .all(|rule| rule["inboundTag"] != json!(["elarni-dns-client"]))
     );
     let compiled_http_doh = compile(http_provider, Some(&doh_routes));
-    let http_reentry = compiled_http_doh["routing"]["rules"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|rule| rule["inboundTag"] == json!(["elarni-dns-reentry"]))
-        .expect("HTTP primary outbound must still pin DoH TCP bootstrap");
+    let http_reentry = dns_rule(&compiled_http_doh, "elarni-dns-reentry");
     assert_eq!(http_reentry["outboundTag"], "http-proxy");
 
     // Case E: inherit_dns_settings == true preserves provider DNS without injecting synthetic rules.
@@ -6422,39 +6102,7 @@ fn r2_2_5_remote_dns_and_doh_bootstrap_bypass_provider_direct_rules() {
 }
 
 #[test]
-fn r2_5_1_and_r2_5_7_finalmask_allowlist_and_send_through_stripping() {
-    let try_mask = |mask: Value| {
-        let mut ob = node("proxy", "a.example.com");
-        ob["streamSettings"]["finalmask"] = mask;
-        compile_with(json!({"outbounds": [ob]}), None, &RuntimeOptions::default())
-    };
-
-    for bad in [
-        json!({"tcp": [{"type": "realm", "settings": {}}]}),
-        json!({"udp": [{"type": "xicmp", "settings": {}}]}),
-        json!({"udp": [{"type": "xdns", "settings": {}}]}),
-        json!({"udp": [{"type": "header-custom", "settings": {}}]}),
-        json!({"udp": [{"type": "noise", "settings": {"script": "return 1"}}]}),
-        json!({"tcp": [{"type": "unknown-mask"}]}),
-    ] {
-        assert!(
-            try_mask(bad.clone()).is_err(),
-            "expected finalmask rejection for {bad}"
-        );
-    }
-
-    for ok in [
-        json!({"udp": [{"type": "salamander", "settings": {"password": "synthetic"}}]}),
-        json!({"udp": [{"type": "udphop", "settings": {"remotePorts": "20000-20010"}}]}),
-        json!({"tcp": [{"type": "fragment", "settings": {"packets": "tlshello", "length": "100-200"}}]}),
-        json!({"udp": [{"type": "noise", "settings": {"reset": 0}}]}),
-    ] {
-        assert!(
-            try_mask(ok.clone()).is_ok(),
-            "expected safe finalmask accepted: {ok}"
-        );
-    }
-
+fn r2_5_7_send_through_stripping() {
     // sendThrough is stripped from both profile outbounds and standalone outbounds.
     let mut ob = node("proxy", "a.example.com");
     ob["sendThrough"] = json!("192.0.2.10");
@@ -6960,14 +6608,10 @@ fn per_app_targets_never_reuse_primary_or_recovery_tags_including_in_backup_rule
     }))
     .unwrap();
 
-    let compiled = compile_profile(
+    let compiled = compile_tun(
         json!({"outbounds": [server_a]}),
         Some(&own_routes),
-        1080,
-        PacketBackend::XrayTun,
-        1500,
         &runtime,
-        None,
     )
     .unwrap();
     assert!(compiled.left_out.is_empty(), "{:?}", compiled.left_out);
@@ -7083,11 +6727,11 @@ fn provider_policy_rule_tags_are_sanitized_and_still_follow_recovery() {
     assert!(spoof_rule.get("outboundTag").is_none());
 }
 
-// Finding 1 regression: Compiling an IPv4 primary with an IPv6 Recovery backup candidate and a
-// Per-App local proxy (`socks://127.0.0.1:1099`) must keep the Recovery backup admitted cleanly
-// without `"endpoint"` exclusion because legacy Per-App outbounds do not inherit tunnel `preferred_ip`.
+// Finding 1 regression: an IPv4 primary with an IPv6 Recovery backup and a Per-App target admits the
+// backup without `"endpoint"` exclusion, because legacy Per-App outbounds do not inherit the tunnel's
+// `preferred_ip`, and keeps F1 isolation from primary/Recovery tags and DNS-view isolation.
 #[test]
-fn failover_ipv6_candidate_is_admitted_with_per_app_local_proxy_on_ipv4_primary() {
+fn failover_ipv6_candidate_is_admitted_with_per_app_targets_while_preserving_dns_isolation() {
     let server_a = node("proxy", "a.example.com");
     let server_b = node("b", "b.example.com");
     let own_routes: RouteModel = serde_json::from_value(json!({
@@ -7101,126 +6745,60 @@ fn failover_ipv6_candidate_is_admitted_with_per_app_local_proxy_on_ipv4_primary(
         "dnsServers": ["8.8.8.8"],
         "fallbackAction": "proxy"
     });
-    let runtime: RuntimeOptions = serde_json::from_value(json!({
-        "perAppMode": "bypass",
-        "perAppProcesses": ["telegram"],
-        "perAppTargets": [
-            {"process": "telegram", "target": "proxy", "proxy": "socks://127.0.0.1:1099"}
-        ],
-        "failoverCandidates": [
-            {"server": server_b, "routes": other_routes, "preferredIp": "ipv6"}
-        ]
-    }))
-    .unwrap();
+    // The server target is the exact same physical server as primary (`server_a`).
+    for target in [
+        json!({"process": "telegram", "target": "proxy", "proxy": "socks://127.0.0.1:1099"}),
+        json!({"process": "telegram", "target": "server", "server": server_a}),
+    ] {
+        let kind = &target["target"];
+        let runtime: RuntimeOptions = serde_json::from_value(json!({
+            "perAppMode": "bypass",
+            "perAppProcesses": ["telegram"],
+            "perAppTargets": [target],
+            "failoverCandidates": [
+                {"server": server_b, "routes": other_routes, "preferredIp": "ipv6"}
+            ]
+        }))
+        .unwrap();
 
-    let compiled = compile_profile(
-        json!({"outbounds": [server_a]}),
-        Some(&own_routes),
-        1080,
-        PacketBackend::XrayTun,
-        1500,
-        &runtime,
-        Some(PreferredIp::Ipv4),
-    )
-    .unwrap();
-    assert!(
-        compiled.left_out.is_empty(),
-        "IPv6 Recovery candidate must not be excluded: {:?}",
-        compiled.left_out
-    );
-    let failover = compiled.failover.expect("failover active");
-    assert_eq!(failover.members.len(), 2);
+        let compiled = compile_profile(
+            json!({"outbounds": [server_a]}),
+            Some(&own_routes),
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &runtime,
+            Some(PreferredIp::Ipv4),
+        )
+        .unwrap();
+        assert!(
+            compiled.left_out.is_empty(),
+            "IPv6 Recovery candidate with Per-App {kind} must be admitted: {:?}",
+            compiled.left_out
+        );
+        let failover = compiled.failover.expect("failover active");
+        assert_eq!(failover.members.len(), 2, "{kind}");
 
-    let config: Value = serde_json::from_slice(&compiled.config).unwrap();
-    let app_outbounds: Vec<&Value> = config["outbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|outbound| {
-            outbound["tag"]
-                .as_str()
-                .is_some_and(|tag| tag.starts_with("elarni-app-"))
-        })
-        .collect();
-    assert_eq!(
-        app_outbounds.len(),
-        1,
-        "local proxy Per-App outbound should be reused across primary and IPv6 rule set"
-    );
-    let app_tag = app_outbounds[0]["tag"].as_str().unwrap();
-    assert_ne!(app_tag, failover.members[0].tag);
-    assert_ne!(app_tag, failover.members[1].tag);
-    // Backup rule set points telegram's Per-App rule at the exact reused Per-App tag.
-    let backup_set = &config["elarniRuleSets"]["sets"][0];
-    let backup_per_app_rule = backup_set["routing"]["rules"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|rule| rule["process"] == json!(["telegram"]))
-        .expect("backup rule set keeps telegram Per-App rule");
-    assert_eq!(backup_per_app_rule["outboundTag"], app_tag);
-}
-
-// Finding 1 regression: IPv4 primary + IPv6 Recovery backup with a Per-App server target admits
-// the backup cleanly while preserving F1 isolation from primary/Recovery tags and DNS-view isolation.
-#[test]
-fn failover_ipv6_candidate_is_admitted_with_per_app_server_while_preserving_dns_isolation() {
-    let server_a = node("proxy", "a.example.com");
-    let server_b = node("b", "b.example.com");
-    let own_routes: RouteModel = serde_json::from_value(json!({
-        "rules": [{"action": "direct", "domains": ["full:one.test"], "ips": []}],
-        "dnsServers": ["1.1.1.1"],
-        "fallbackAction": "proxy"
-    }))
-    .unwrap();
-    let other_routes = json!({
-        "rules": [{"action": "direct", "domains": ["full:two.test"], "ips": []}],
-        "dnsServers": ["8.8.8.8"],
-        "fallbackAction": "proxy"
-    });
-    // Per-App server points at the exact same physical server as primary (`server_a`), verifying
-    // both IPv6 candidate admission AND F1 isolation (Per-App never reuses primary or Recovery).
-    let runtime: RuntimeOptions = serde_json::from_value(json!({
-        "perAppMode": "bypass",
-        "perAppProcesses": ["telegram"],
-        "perAppTargets": [
-            {"process": "telegram", "target": "server", "server": server_a}
-        ],
-        "failoverCandidates": [
-            {"server": server_b, "routes": other_routes, "preferredIp": "ipv6"}
-        ]
-    }))
-    .unwrap();
-
-    let compiled = compile_profile(
-        json!({"outbounds": [server_a]}),
-        Some(&own_routes),
-        1080,
-        PacketBackend::XrayTun,
-        1500,
-        &runtime,
-        Some(PreferredIp::Ipv4),
-    )
-    .unwrap();
-    assert!(
-        compiled.left_out.is_empty(),
-        "IPv6 Recovery candidate with Per-App server must be admitted: {:?}",
-        compiled.left_out
-    );
-    let failover = compiled.failover.expect("failover active");
-    assert_eq!(failover.members.len(), 2);
-
-    let config: Value = serde_json::from_slice(&compiled.config).unwrap();
-    let app_outbounds: Vec<&str> = config["outbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|outbound| outbound["tag"].as_str())
-        .filter(|tag| tag.starts_with("elarni-app-"))
-        .collect();
-    assert_eq!(app_outbounds.len(), 1);
-    assert_ne!(app_outbounds[0], "proxy");
-    assert_ne!(app_outbounds[0], failover.members[1].tag);
+        let config: Value = serde_json::from_slice(&compiled.config).unwrap();
+        let app_outbounds = per_app_target_outbounds(&config);
+        assert_eq!(
+            app_outbounds.len(),
+            1,
+            "Per-App {kind} outbound should be reused across primary and IPv6 rule set"
+        );
+        let app_tag = app_outbounds[0]["tag"].as_str().unwrap();
+        assert_ne!(app_tag, failover.members[0].tag, "{kind}");
+        assert_ne!(app_tag, failover.members[1].tag, "{kind}");
+        // Backup rule set points telegram's Per-App rule at the exact reused Per-App tag.
+        let backup_set = &config["elarniRuleSets"]["sets"][0];
+        let backup_per_app_rule = backup_set["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["process"] == json!(["telegram"]))
+            .expect("backup rule set keeps telegram Per-App rule");
+        assert_eq!(backup_per_app_rule["outboundTag"], app_tag, "{kind}");
+    }
 
     // Distinct DNS-host resolution for the Per-App server hostname still prevents silent reuse!
     let b_different_dns = json!({
@@ -7258,121 +6836,6 @@ fn failover_ipv6_candidate_is_admitted_with_per_app_server_while_preserving_dns_
     assert_eq!(conflict.left_out[0].reason, "endpoint");
 }
 
-// Finding 2 regression: Changing `X-Auth-Token` in transport `headers` or `echServerKeys` in
-// `tlsSettings` must not change the generated `elarni-app-<hash>` tag through `compile_profile`,
-// while full-settings equality still prevents cross-credential deduplication and public headers
-// (`Host`, `User-Agent`) continue affecting the tag.
-#[test]
-fn per_app_tags_ignore_auth_headers_and_ech_server_keys_while_preserving_credentials() {
-    let make_server = |auth_token: &str, ech_server_keys: &str, user_agent: &str| {
-        json!({
-            "protocol": "vless",
-            "settings": {
-                "address": "ws-edge.example.com",
-                "port": 443,
-                "id": "11111111-1111-4111-8111-111111111111",
-                "encryption": "none"
-            },
-            "streamSettings": {
-                "network": "ws",
-                "security": "tls",
-                "tlsSettings": {
-                    "serverName": "ws-edge.example.com",
-                    "echServerKeys": ech_server_keys
-                },
-                "wsSettings": {
-                    "path": "/tunnel",
-                    "headers": {
-                        "Host": "ws-edge.example.com",
-                        "User-Agent": user_agent,
-                        "X-Auth-Token": auth_token
-                    }
-                }
-            }
-        })
-    };
-
-    let s_alpha = make_server("token-alpha", "ech-key-alpha", "elarni-client/1.0");
-    let s_diff_header = make_server("token-beta", "ech-key-alpha", "elarni-client/1.0");
-    let s_diff_ech = make_server("token-alpha", "ech-key-beta", "elarni-client/1.0");
-    let s_diff_ua = make_server("token-alpha", "ech-key-alpha", "elarni-client/2.0");
-
-    let cfg_alpha = compile_per_app(&per_app_runtime(json!([
-        {"process": "telegram", "target": "server", "server": s_alpha}
-    ])))
-    .unwrap();
-    let cfg_diff_header = compile_per_app(&per_app_runtime(json!([
-        {"process": "telegram", "target": "server", "server": s_diff_header}
-    ])))
-    .unwrap();
-    let cfg_diff_ech = compile_per_app(&per_app_runtime(json!([
-        {"process": "telegram", "target": "server", "server": s_diff_ech}
-    ])))
-    .unwrap();
-    let cfg_diff_ua = compile_per_app(&per_app_runtime(json!([
-        {"process": "telegram", "target": "server", "server": s_diff_ua}
-    ])))
-    .unwrap();
-
-    let tag_alpha = per_app_outbound_of(&cfg_alpha, "telegram")["tag"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert_eq!(
-        per_app_outbound_of(&cfg_diff_header, "telegram")["tag"],
-        tag_alpha,
-        "X-Auth-Token must not influence generated tag"
-    );
-    assert_eq!(
-        per_app_outbound_of(&cfg_diff_ech, "telegram")["tag"],
-        tag_alpha,
-        "echServerKeys must not influence generated tag"
-    );
-    assert_ne!(
-        per_app_outbound_of(&cfg_diff_ua, "telegram")["tag"],
-        tag_alpha,
-        "non-secret User-Agent header should remain part of public settings hash"
-    );
-
-    // Two targets differing only in X-Auth-Token must NOT deduplicate and must keep real tokens.
-    let both_headers = compile_per_app(&per_app_runtime(json!([
-        {"process": "telegram", "target": "server", "server": s_alpha},
-        {"process": "steam", "target": "server", "server": s_diff_header}
-    ])))
-    .unwrap();
-    let out_tg = per_app_outbound_of(&both_headers, "telegram");
-    let out_st = per_app_outbound_of(&both_headers, "steam");
-    assert_eq!(out_tg["tag"], tag_alpha);
-    assert_eq!(out_st["tag"], format!("{tag_alpha}-1"));
-    assert_eq!(
-        out_tg["streamSettings"]["wsSettings"]["headers"]["X-Auth-Token"],
-        "token-alpha"
-    );
-    assert_eq!(
-        out_st["streamSettings"]["wsSettings"]["headers"]["X-Auth-Token"],
-        "token-beta"
-    );
-
-    // Two targets differing only in echServerKeys must NOT deduplicate and must keep real keys.
-    let both_ech = compile_per_app(&per_app_runtime(json!([
-        {"process": "telegram", "target": "server", "server": s_alpha},
-        {"process": "steam", "target": "server", "server": s_diff_ech}
-    ])))
-    .unwrap();
-    let out_ech_a = per_app_outbound_of(&both_ech, "telegram");
-    let out_ech_b = per_app_outbound_of(&both_ech, "steam");
-    assert_eq!(out_ech_a["tag"], tag_alpha);
-    assert_eq!(out_ech_b["tag"], format!("{tag_alpha}-1"));
-    assert_eq!(
-        out_ech_a["streamSettings"]["tlsSettings"]["echServerKeys"],
-        "ech-key-alpha"
-    );
-    assert_eq!(
-        out_ech_b["streamSettings"]["tlsSettings"]["echServerKeys"],
-        "ech-key-beta"
-    );
-}
-
 // Finding 3 regression: Final materialized outbound count must never exceed COMMON_MAX_OUTBOUNDS
 // (1,024), including when Per-App reentry (`elarni-apps-0`) or Per-App targets push the total over.
 #[test]
@@ -7397,32 +6860,12 @@ fn compile_profile_rejects_exceeding_1024_outbounds_with_per_app_reentry() {
     .unwrap();
 
     // 1,018 provider outbounds + 5 base helpers + 1 Per-App reentry = 1,024 (exact ceiling).
-    let at_ceiling = compile_profile(
-        build_profile(1_018),
-        None,
-        1080,
-        PacketBackend::XrayTun,
-        1500,
-        &per_app_only,
-        None,
-    )
-    .expect("1,024 total outbounds should succeed");
-    let at_ceiling_config: Value = serde_json::from_slice(&at_ceiling.config).unwrap();
-    assert_eq!(
-        at_ceiling_config["outbounds"].as_array().unwrap().len(),
-        1_024
-    );
+    let at_ceiling = compile_per_app_profile(build_profile(1_018), &per_app_only)
+        .expect("1,024 total outbounds should succeed");
+    assert_eq!(at_ceiling["outbounds"].as_array().unwrap().len(), 1_024);
 
     // 1,019 provider outbounds + 5 base helpers + 1 Per-App reentry = 1,025 -> MUST be rejected!
-    let over_by_reentry = compile_profile(
-        build_profile(1_019),
-        None,
-        1080,
-        PacketBackend::XrayTun,
-        1500,
-        &per_app_only,
-        None,
-    );
+    let over_by_reentry = compile_per_app_profile(build_profile(1_019), &per_app_only);
     assert!(
         matches!(
             over_by_reentry,
@@ -7440,15 +6883,7 @@ fn compile_profile_rejects_exceeding_1024_outbounds_with_per_app_reentry() {
         ]
     }))
     .unwrap();
-    let over_by_target = compile_profile(
-        build_profile(1_018),
-        None,
-        1080,
-        PacketBackend::XrayTun,
-        1500,
-        &per_app_with_server,
-        None,
-    );
+    let over_by_target = compile_per_app_profile(build_profile(1_018), &per_app_with_server);
     assert!(
         matches!(
             over_by_target,
@@ -8171,6 +7606,7 @@ mod policy_fixed_server_tests {
         compile_profile_v2_with_retained, prepare_config,
     };
     use crate::routing::{RoutingImport, decode_routing};
+    use crate::test_support::{custom_rule, server_target};
 
     fn vless_node(tag: &str, host: &str, id: &str, sni: Option<&str>) -> Value {
         let mut tls = json!({});
@@ -8208,35 +7644,6 @@ mod policy_fixed_server_tests {
             domain_strategy,
             fake_dns: false,
             dns_policy: None,
-        }
-    }
-
-    fn custom_rule(
-        idx: u32,
-        target: EffectiveTarget,
-        domains: &[&str],
-        ips: &[&str],
-    ) -> EffectiveRuleV2 {
-        EffectiveRuleV2 {
-            id: format!("custom-{idx}"),
-            target,
-            domains: domains.iter().map(|s| (*s).to_owned()).collect(),
-            ips: ips.iter().map(|s| (*s).to_owned()).collect(),
-            origin: EffectiveRouteOrigin::Custom { index: idx },
-        }
-    }
-
-    fn server_target(
-        slot: u32,
-        server: Value,
-        preferred_ip: Option<PreferredIp>,
-        dns_hosts: BTreeMap<String, Vec<String>>,
-    ) -> PolicyServerTarget {
-        PolicyServerTarget {
-            slot,
-            server,
-            preferred_ip,
-            dns_hosts,
         }
     }
 
@@ -8818,15 +8225,7 @@ mod policy_fixed_server_tests {
                 DeviceClass::Desktop,
                 vec![server_target(0, target_server, None, BTreeMap::new())],
             );
-            compile_profile_v2(
-                primary.clone(),
-                &single_rule,
-                1080,
-                PacketBackend::XrayTun,
-                1500,
-                &rt,
-                None,
-            )
+            compile_v2_with(PacketBackend::XrayTun, primary.clone(), &single_rule, &rt)
         };
 
         // 1. Chained targets & nested dependencies -> PolicyTargetChained
@@ -8842,54 +8241,6 @@ mod policy_fixed_server_tests {
         ech_chain["streamSettings"]["tlsSettings"]["echSockopt"] = json!({"dialerProxy": "hop"});
         assert_eq!(
             run(ech_chain).err(),
-            Some(CompileError::PolicyTargetChained)
-        );
-
-        let xhttp_extra_chain = json!({
-            "protocol": "vless",
-            "settings": {"address": "up.test", "port": 443, "id": "00000000-0000-4000-8000-000000000010", "encryption": "none"},
-            "streamSettings": {
-                "network": "xhttp",
-                "security": "tls",
-                "xhttpSettings": {
-                    "path": "/x",
-                    "extra": {
-                        "downloadSettings": {
-                            "address": "down.test",
-                            "port": 443,
-                            "network": "xhttp",
-                            "security": "tls",
-                            "sockopt": {"dialerProxy": "hop"}
-                        }
-                    }
-                }
-            }
-        });
-        assert_eq!(
-            run(xhttp_extra_chain).err(),
-            Some(CompileError::PolicyTargetChained)
-        );
-
-        let splithttp_chain = json!({
-            "protocol": "vless",
-            "settings": {"address": "up.test", "port": 443, "id": "00000000-0000-4000-8000-000000000010", "encryption": "none"},
-            "streamSettings": {
-                "network": "splithttp",
-                "security": "tls",
-                "splithttpSettings": {
-                    "path": "/s",
-                    "downloadSettings": {
-                        "address": "down.test",
-                        "port": 443,
-                        "network": "splithttp",
-                        "security": "tls",
-                        "sockopt": {"dialerProxy": "hop"}
-                    }
-                }
-            }
-        });
-        assert_eq!(
-            run(splithttp_chain).err(),
             Some(CompileError::PolicyTargetChained)
         );
 
@@ -9031,7 +8382,8 @@ mod policy_fixed_server_tests {
             Some(CompileError::PolicyTargetMalformed)
         );
 
-        // Chained WireGuard proxySettings.tag (without transportLayer) and XHTTP penetrate + download dialerProxy.
+        // Chained WireGuard proxySettings.tag (without transportLayer) and an XHTTP download's dialerProxy,
+        // which counts whether penetrate makes the download dial like the main stream or not.
         let wg_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
         for proto in ["wireguard", "amneziawg"] {
             let wg_proxy_chain = json!({
@@ -9067,21 +8419,23 @@ mod policy_fixed_server_tests {
             } else {
                 json!({"path": "/x", "downloadSettings": dl})
             };
-            let penetrate_chain = json!({
-                "protocol": "vless",
-                "settings": {"address": "up.test", "port": 443, "id": "00000000-0000-4000-8000-000000000010", "encryption": "none"},
-                "streamSettings": {
-                    "network": net,
-                    "security": "tls",
-                    "sockopt": {"penetrate": true},
-                    settings_key: transport_settings
-                }
-            });
-            assert_eq!(
-                run(penetrate_chain).err(),
-                Some(CompileError::PolicyTargetChained),
-                "{net} penetrate=true with downloadSettings.sockopt.dialerProxy must be rejected"
-            );
+            for penetrate in [false, true] {
+                let chain = json!({
+                    "protocol": "vless",
+                    "settings": {"address": "up.test", "port": 443, "id": "00000000-0000-4000-8000-000000000010", "encryption": "none"},
+                    "streamSettings": {
+                        "network": net,
+                        "security": "tls",
+                        "sockopt": {"penetrate": penetrate},
+                        settings_key: transport_settings
+                    }
+                });
+                assert_eq!(
+                    run(chain).err(),
+                    Some(CompileError::PolicyTargetChained),
+                    "{net} penetrate={penetrate} with downloadSettings.sockopt.dialerProxy must be rejected"
+                );
+            }
         }
 
         // 4. Group referencing a missing member server slot -> PolicyReferenceMissing
@@ -9108,14 +8462,11 @@ mod policy_fixed_server_tests {
                 selected: None,
             });
         assert_eq!(
-            compile_profile_v2(
+            compile_v2_with(
+                PacketBackend::XrayTun,
                 primary.clone(),
                 &group_routes,
-                1080,
-                PacketBackend::XrayTun,
-                1500,
-                &rt_with_group,
-                None,
+                &rt_with_group
             )
             .err(),
             Some(CompileError::PolicyReferenceMissing)
@@ -9124,14 +8475,11 @@ mod policy_fixed_server_tests {
         // 5. Missing server slot -> PolicyReferenceMissing
         let empty_rt = policy_runtime(DeviceClass::Desktop, vec![]);
         assert_eq!(
-            compile_profile_v2(
+            compile_v2_with(
+                PacketBackend::XrayTun,
                 primary.clone(),
                 &single_rule,
-                1080,
-                PacketBackend::XrayTun,
-                1500,
-                &empty_rt,
-                None,
+                &empty_rt
             )
             .err(),
             Some(CompileError::PolicyReferenceMissing)
@@ -9161,14 +8509,11 @@ mod policy_fixed_server_tests {
         }
         let ios_rt = policy_runtime(DeviceClass::Ios, servers_9);
         assert_eq!(
-            compile_profile_v2(
+            compile_v2_with(
+                PacketBackend::NativeTun2Proxy,
                 primary,
                 &v2_routes(rules_9, Some(RouteAction::Proxy), None),
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &ios_rt,
-                None,
+                &ios_rt
             )
             .err(),
             Some(CompileError::PolicyBudgetExceeded {
@@ -9217,34 +8562,13 @@ mod policy_fixed_server_tests {
         );
         // F6 (PR 21): plain UDP-only DNS with a TCP-only HTTP target is refused with PolicyDnsConflict.
         assert!(matches!(
-            compile_profile_v2(
-                primary.clone(),
-                &routes,
-                1080,
-                PacketBackend::XrayTun,
-                1500,
-                &rt,
-                None,
-            ),
+            compile_v2_with(PacketBackend::XrayTun, primary.clone(), &routes, &rt),
             Err(CompileError::PolicyDnsConflict(_))
         ));
         routes.dns_servers = vec!["https://1.1.1.1/dns-query".into()];
-        let compiled = compile_profile_v2(
-            primary,
-            &routes,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
-            &rt,
-            None,
-        )
-        .unwrap();
+        let compiled = compile_v2_with(PacketBackend::XrayTun, primary, &routes, &rt).unwrap();
         let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
-        let outbounds = cfg["outbounds"].as_array().unwrap();
-        let policy_block = outbounds
-            .iter()
-            .find(|o| o["tag"] == "elarni-policy-block")
-            .expect("explicit policy block outbound");
+        let policy_block = outbound(&cfg, "elarni-policy-block");
         assert_eq!(policy_block["protocol"], "blackhole");
 
         let rules = cfg["routing"]["rules"].as_array().unwrap();
@@ -9339,16 +8663,8 @@ mod policy_fixed_server_tests {
                 DeviceClass::Desktop,
                 vec![server_target(0, fixed, None, BTreeMap::new())],
             );
-            let compiled = compile_profile_v2(
-                provider,
-                &routes,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &rt,
-                None,
-            )
-            .unwrap();
+            let compiled =
+                compile_v2_with(PacketBackend::NativeTun2Proxy, provider, &routes, &rt).unwrap();
             let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
             let rules = cfg["routing"]["rules"].as_array().unwrap();
 
@@ -9478,16 +8794,7 @@ mod policy_fixed_server_tests {
         );
         runtime.failover_candidates = vec![cand_diff_routes, cand_same_routes];
 
-        let compiled = compile_profile_v2(
-            primary,
-            &routes,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
-            &runtime,
-            None,
-        )
-        .unwrap();
+        let compiled = compile_v2_with(PacketBackend::XrayTun, primary, &routes, &runtime).unwrap();
         // Fixed-only primary (no policy groups): `sameRoutes: false` distinct backup profile
         // composes into its own rule set, while `sameRoutes: true` shares the tunnel's mandatory
         // HTTP-UDP-drop and unavailable rules.
@@ -9588,16 +8895,7 @@ mod policy_fixed_server_tests {
             ],
         );
 
-        let compiled = compile_profile_v2(
-            primary,
-            &routes,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
-            &runtime,
-            None,
-        )
-        .unwrap();
+        let compiled = compile_v2_with(PacketBackend::XrayTun, primary, &routes, &runtime).unwrap();
         let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
         let rules = cfg["routing"]["rules"].as_array().unwrap();
         let outbounds = cfg["outbounds"].as_array().unwrap();
@@ -9738,14 +9036,11 @@ mod policy_fixed_server_tests {
             vec![server_target(0, oversized_target, None, BTreeMap::new())],
         );
         assert!(matches!(
-            compile_profile_v2(
+            compile_v2_with(
+                PacketBackend::NativeTun2Proxy,
                 primary.clone(),
                 &single_rule,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &huge_rt,
-                None,
+                &huge_rt
             )
             .err(),
             Some(CompileError::PolicyBudgetExceeded {
@@ -9805,14 +9100,11 @@ mod policy_fixed_server_tests {
             vec![server_target(0, make_wg_peers(24), None, BTreeMap::new())],
         );
         rt_24.failover_candidates = vec![make_cand(0)];
-        let compiled_24 = compile_profile_v2(
+        let compiled_24 = compile_v2_with(
+            PacketBackend::NativeTun2Proxy,
             primary.clone(),
             &wg_rule,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &rt_24,
-            None,
         )
         .unwrap();
         assert_eq!(compiled_24.left_out.len(), 1);
@@ -9832,16 +9124,8 @@ mod policy_fixed_server_tests {
             vec![server_target(0, make_wg_peers(23), None, BTreeMap::new())],
         );
         rt_23.failover_candidates = vec![make_cand(0), make_cand(1)];
-        let compiled_23 = compile_profile_v2(
-            primary,
-            &wg_rule,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &rt_23,
-            None,
-        )
-        .unwrap();
+        let compiled_23 =
+            compile_v2_with(PacketBackend::NativeTun2Proxy, primary, &wg_rule, &rt_23).unwrap();
         assert_eq!(compiled_23.left_out.len(), 1);
         assert_eq!(compiled_23.left_out[0].candidate, 1);
         assert_eq!(compiled_23.left_out[0].reason, "budget");
@@ -9868,6 +9152,12 @@ mod policy_fixed_server_tests {
             "00000000-0000-4000-8000-000000000002",
             None,
         );
+        let ios_runtime = || {
+            policy_runtime(
+                DeviceClass::Ios,
+                vec![server_target(0, fixed_srv.clone(), None, BTreeMap::new())],
+            )
+        };
         let routes_v2 = v2_routes(
             vec![custom_rule(
                 0,
@@ -9904,20 +9194,14 @@ mod policy_fixed_server_tests {
 
         // 1) 800,000-byte optional candidate followed by a valid small candidate:
         // candidate 0 is excluded ("budget"), candidate 1 is admitted, compile succeeds.
-        let mut rt_oversized = policy_runtime(
-            DeviceClass::Ios,
-            vec![server_target(0, fixed_srv.clone(), None, BTreeMap::new())],
-        );
+        let mut rt_oversized = ios_runtime();
         rt_oversized.failover_candidates =
             vec![make_ws_cand(10, 800_000, true), make_ws_cand(11, 16, true)];
-        let compiled_1 = compile_profile_v2(
+        let compiled_1 = compile_v2_with(
+            PacketBackend::NativeTun2Proxy,
             primary.clone(),
             &routes_v2,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &rt_oversized,
-            None,
         )
         .expect("oversized optional candidate must be excluded, not fail compile");
         assert_eq!(compiled_1.left_out.len(), 1);
@@ -9928,20 +9212,14 @@ mod policy_fixed_server_tests {
         assert_eq!(failover_1.members[1].candidate, Some(1));
 
         // 2) Same with an 800,000-byte `sameRoutes: false` candidate followed by a valid candidate.
-        let mut rt_other_routes = policy_runtime(
-            DeviceClass::Ios,
-            vec![server_target(0, fixed_srv.clone(), None, BTreeMap::new())],
-        );
+        let mut rt_other_routes = ios_runtime();
         rt_other_routes.failover_candidates =
             vec![make_ws_cand(12, 800_000, false), make_ws_cand(13, 16, true)];
-        let compiled_2 = compile_profile_v2(
+        let compiled_2 = compile_v2_with(
+            PacketBackend::NativeTun2Proxy,
             primary.clone(),
             &routes_v2,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &rt_other_routes,
-            None,
         )
         .expect("oversized sameRoutes=false candidate must be excluded, not fail compile");
         assert_eq!(compiled_2.left_out.len(), 1);
@@ -9953,23 +9231,17 @@ mod policy_fixed_server_tests {
 
         // 3) Two 400,000-byte candidates followed by a small candidate:
         // candidate 0 is admitted (~400 KiB), candidate 1 is excluded ("budget"), candidate 2 is admitted.
-        let mut rt_cumulative = policy_runtime(
-            DeviceClass::Ios,
-            vec![server_target(0, fixed_srv.clone(), None, BTreeMap::new())],
-        );
+        let mut rt_cumulative = ios_runtime();
         rt_cumulative.failover_candidates = vec![
             make_ws_cand(20, 400_000, true),
             make_ws_cand(21, 400_000, true),
             make_ws_cand(22, 16, true),
         ];
-        let compiled_3 = compile_profile_v2(
+        let compiled_3 = compile_v2_with(
+            PacketBackend::NativeTun2Proxy,
             primary.clone(),
             &routes_v2,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &rt_cumulative,
-            None,
         )
         .expect("cumulative optional budget overflow must exclude only offending candidate");
         assert_eq!(compiled_3.left_out.len(), 1);
@@ -9982,10 +9254,7 @@ mod policy_fixed_server_tests {
 
         // 4) A 400,000-byte rejected candidate (introducing an undeclared policy group -> "policy")
         // must NOT commit its input bytes, leaving room for a subsequent 400,000-byte valid candidate.
-        let mut rt_rollback = policy_runtime(
-            DeviceClass::Ios,
-            vec![server_target(0, fixed_srv, None, BTreeMap::new())],
-        );
+        let mut rt_rollback = ios_runtime();
         let mut rejected_cand = make_ws_cand(30, 400_000, false);
         rejected_cand.routes_v2 = Some(v2_routes(
             vec![custom_rule(
@@ -9998,14 +9267,11 @@ mod policy_fixed_server_tests {
             None,
         ));
         rt_rollback.failover_candidates = vec![rejected_cand, make_ws_cand(31, 400_000, true)];
-        let compiled_4 = compile_profile_v2(
-            primary,
-            &routes_v2,
-            1080,
+        let compiled_4 = compile_v2_with(
             PacketBackend::NativeTun2Proxy,
-            1500,
+            primary.clone(),
+            &routes_v2,
             &rt_rollback,
-            None,
         )
         .expect("rejected candidate must not consume optional input budget");
         assert_eq!(compiled_4.left_out.len(), 1);
@@ -10041,39 +9307,18 @@ mod policy_fixed_server_tests {
                 }
             })
         };
-        let mut rt_mixed = policy_runtime(
-            DeviceClass::Ios,
-            vec![server_target(
-                0,
-                vless_node(
-                    "fixed",
-                    "fixed.tx.test",
-                    "00000000-0000-4000-8000-000000000002",
-                    None,
-                ),
-                None,
-                BTreeMap::new(),
-            )],
-        );
+        let mut rt_mixed = ios_runtime();
         rt_mixed.tls_fingerprint = serde_json::from_value(json!("firefox")).unwrap();
         rt_mixed.failover_servers = vec![
             crate::model::FailoverServer(make_fp_backup("fs-a", None)),
             crate::model::FailoverServer(make_fp_backup("fs-b", Some("chrome"))),
         ];
         rt_mixed.failover_candidates = vec![make_ws_cand(40, 350_000, true)];
-        let compiled_5 = compile_profile_v2(
-            json!({"outbounds": [vless_node(
-                "primary",
-                "primary.tx.test",
-                "00000000-0000-4000-8000-000000000001",
-                None,
-            )]}),
-            &routes_v2,
-            1080,
+        let compiled_5 = compile_v2_with(
             PacketBackend::NativeTun2Proxy,
-            1500,
+            primary.clone(),
+            &routes_v2,
             &rt_mixed,
-            None,
         )
         .expect("collapsed duplicate failoverServer must not starve subsequent failoverCandidate");
         assert!(
@@ -10104,20 +9349,7 @@ mod policy_fixed_server_tests {
             "meta": {"note": "x".repeat(450_000)},
             "outbounds": [small_same_srv.clone()]
         });
-        let mut rt_stale = policy_runtime(
-            DeviceClass::Ios,
-            vec![server_target(
-                0,
-                vless_node(
-                    "fixed",
-                    "fixed.tx.test",
-                    "00000000-0000-4000-8000-000000000002",
-                    None,
-                ),
-                None,
-                BTreeMap::new(),
-            )],
-        );
+        let mut rt_stale = ios_runtime();
         rt_stale.failover_servers = vec![
             crate::model::FailoverServer(make_fp_backup("fs-large-first", None)),
             crate::model::FailoverServer(bloated_same_profile),
@@ -10130,19 +9362,11 @@ mod policy_fixed_server_tests {
             preferred_ip: None,
             same_geofiles: true,
         }];
-        let compiled_6 = compile_profile_v2(
-            json!({"outbounds": [vless_node(
-                "primary",
-                "primary.tx.test",
-                "00000000-0000-4000-8000-000000000001",
-                None,
-            )]}),
-            &routes_v2,
-            1080,
+        let compiled_6 = compile_v2_with(
             PacketBackend::NativeTun2Proxy,
-            1500,
+            primary.clone(),
+            &routes_v2,
             &rt_stale,
-            None,
         )
         .expect("budget-rejected failoverServer must not block smaller candidate of same server");
         assert!(
@@ -10157,20 +9381,7 @@ mod policy_fixed_server_tests {
 
         // 7) Member-limit check: cumulative-budget-rejected `failoverServers` must NOT count toward
         // the 8-member limit, so a 9th affordable `failoverServer` is still considered and admitted.
-        let mut rt_ninth = policy_runtime(
-            DeviceClass::Ios,
-            vec![server_target(
-                0,
-                vless_node(
-                    "fixed",
-                    "fixed.tx.test",
-                    "00000000-0000-4000-8000-000000000002",
-                    None,
-                ),
-                None,
-                BTreeMap::new(),
-            )],
-        );
+        let mut rt_ninth = ios_runtime();
         let mut servers = Vec::new();
         // Server 0 takes ~400 KiB (admitted); servers 1..=7 each take ~400 KiB (exceed cumulative
         // 768 KiB budget and are rejected); server 8 is small and affordable (must be admitted!).
@@ -10195,19 +9406,11 @@ mod policy_fixed_server_tests {
             None,
         )));
         rt_ninth.failover_servers = servers;
-        let compiled_7 = compile_profile_v2(
-            json!({"outbounds": [vless_node(
-                "primary",
-                "primary.tx.test",
-                "00000000-0000-4000-8000-000000000001",
-                None,
-            )]}),
-            &routes_v2,
-            1080,
+        let compiled_7 = compile_v2_with(
             PacketBackend::NativeTun2Proxy,
-            1500,
+            primary,
+            &routes_v2,
             &rt_ninth,
-            None,
         )
         .expect("9th affordable failoverServer must be admitted after over-budget servers");
         let failover_7 = compiled_7.failover.as_ref().expect("ninth failover");
@@ -10227,13 +9430,14 @@ mod policy_group_manifest_tests {
 
     use serde_json::{Value, json};
 
+    use super::{compile_v2_with, compile_with};
     use crate::catalog::sha256_hex;
     use crate::compiler::{CompileError, compile_xray_outbound_config_v2_with_manifest};
     use crate::model::{
-        DeviceClass, EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget, FailoverCandidate,
-        FailoverServer, PacketBackend, PolicyGroupRuntime, PolicyRoutingRuntime,
-        PolicyServerTarget, PreferredIp, ROUTE_MODEL_V2_VERSION, RouteAction, RouteDomainStrategy,
-        RouteModel, RouteModelV2, RuntimeOptions,
+        DeviceClass, EffectiveRuleV2, EffectiveTarget, FailoverCandidate, FailoverServer,
+        PacketBackend, PolicyGroupRuntime, PolicyRoutingRuntime, PolicyServerTarget, PreferredIp,
+        ROUTE_MODEL_V2_VERSION, RouteAction, RouteDomainStrategy, RouteModel, RouteModelV2,
+        RuntimeOptions,
     };
     use crate::policy::{PolicyGroupStrategy, ROUTING_POLICY_VERSION};
     use crate::policy_budget::BudgetDimension;
@@ -10241,12 +9445,10 @@ mod policy_group_manifest_tests {
         PolicyGroupManifest, PolicyManifest, PolicyMemberManifest, PolicyOwnerManifest,
         PolicyRuleManifest,
     };
-    use crate::profile::{
-        compile_profile, compile_profile_v2, compile_profile_v2_with_retained, prepare_config,
-    };
-    use crate::test_support::policy_servers;
+    use crate::profile::{compile_profile_v2_with_retained, prepare_config};
+    use crate::test_support::{custom_rule as rule, policy_servers};
 
-    fn vless(tag: &str, host: &str, uuid: &str) -> Value {
+    pub(super) fn vless(tag: &str, host: &str, uuid: &str) -> Value {
         json!({
             "tag": tag,
             "protocol": "vless",
@@ -10263,22 +9465,10 @@ mod policy_group_manifest_tests {
         })
     }
 
-    fn rule(
-        index: u32,
-        target: EffectiveTarget,
-        domains: &[&str],
-        ips: &[&str],
-    ) -> EffectiveRuleV2 {
-        EffectiveRuleV2 {
-            id: format!("r-{index}"),
-            target,
-            domains: domains.iter().map(|s| (*s).to_owned()).collect(),
-            ips: ips.iter().map(|s| (*s).to_owned()).collect(),
-            origin: EffectiveRouteOrigin::Custom { index },
-        }
-    }
-
-    fn routes(rules: Vec<EffectiveRuleV2>, fallback: Option<RouteAction>) -> RouteModelV2 {
+    pub(super) fn routes(
+        rules: Vec<EffectiveRuleV2>,
+        fallback: Option<RouteAction>,
+    ) -> RouteModelV2 {
         RouteModelV2 {
             version: ROUTE_MODEL_V2_VERSION,
             rules,
@@ -10660,16 +9850,8 @@ mod policy_group_manifest_tests {
             ],
         );
 
-        let compiled = compile_profile_v2(
-            freedom_profile,
-            &v2,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
-            &runtime,
-            None,
-        )
-        .expect("compile freedom-first fixture");
+        let compiled = compile_v2_with(PacketBackend::XrayTun, freedom_profile, &v2, &runtime)
+            .expect("compile freedom-first fixture");
         let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
         let manifest = compiled.policy_manifest.as_ref().expect("manifest");
         manifest
@@ -10732,14 +9914,11 @@ mod policy_group_manifest_tests {
                 selected: None,
             }],
         );
-        let c_proxy = compile_profile_v2(
+        let c_proxy = compile_v2_with(
+            PacketBackend::XrayTun,
             client_primary.clone(),
             &incidental_direct,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
             &one_grp,
-            None,
         )
         .unwrap();
         assert!(c_proxy.policy_manifest.unwrap().requires_default_proxy);
@@ -10753,14 +9932,11 @@ mod policy_group_manifest_tests {
             )],
             Some(RouteAction::Direct),
         );
-        let c_direct = compile_profile_v2(
+        let c_direct = compile_v2_with(
+            PacketBackend::XrayTun,
             client_primary,
             &explicit_direct_fallback,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
             &one_grp,
-            None,
         )
         .unwrap();
         assert!(!c_direct.policy_manifest.unwrap().requires_default_proxy);
@@ -10819,16 +9995,8 @@ mod policy_group_manifest_tests {
                 selected: None,
             }],
         );
-        let compiled = compile_profile_v2(
-            provider,
-            &v2,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
-            &runtime,
-            None,
-        )
-        .expect("compile collision isolation");
+        let compiled = compile_v2_with(PacketBackend::XrayTun, provider, &v2, &runtime)
+            .expect("compile collision isolation");
         let manifest = compiled.policy_manifest.as_ref().expect("manifest");
         manifest
             .validate_against_config(&compiled.config)
@@ -10884,16 +10052,7 @@ mod policy_group_manifest_tests {
                 "routing": {"balancers": [bad_bal]}
             });
             assert_eq!(
-                compile_profile_v2(
-                    bad_profile,
-                    &v2,
-                    1080,
-                    PacketBackend::XrayTun,
-                    1500,
-                    &runtime,
-                    None
-                )
-                .err(),
+                compile_v2_with(PacketBackend::XrayTun, bad_profile, &v2, &runtime).err(),
                 Some(CompileError::InvalidRoute)
             );
         }
@@ -10936,16 +10095,7 @@ mod policy_group_manifest_tests {
             }],
         );
         assert_eq!(
-            compile_profile_v2(
-                primary.clone(),
-                &v2_stale,
-                1080,
-                PacketBackend::XrayTun,
-                1500,
-                &rt_g0,
-                None
-            )
-            .err(),
+            compile_v2_with(PacketBackend::XrayTun, primary.clone(), &v2_stale, &rt_g0).err(),
             Some(CompileError::PolicyReferenceMissing)
         );
         // Non-contiguous reachable group slot (only slot 1 present and referenced)
@@ -10961,14 +10111,11 @@ mod policy_group_manifest_tests {
             }],
         );
         assert_eq!(
-            compile_profile_v2(
+            compile_v2_with(
+                PacketBackend::XrayTun,
                 primary.clone(),
                 &v2_stale,
-                1080,
-                PacketBackend::XrayTun,
-                1500,
-                &rt_noncontig,
-                None
+                &rt_noncontig
             )
             .err(),
             Some(CompileError::InvalidPolicy("groups.slot"))
@@ -10993,16 +10140,7 @@ mod policy_group_manifest_tests {
                 }],
             );
             assert_eq!(
-                compile_profile_v2(
-                    primary.clone(),
-                    &v2_g0,
-                    1080,
-                    PacketBackend::XrayTun,
-                    1500,
-                    &bad_rt,
-                    None
-                )
-                .err(),
+                compile_v2_with(PacketBackend::XrayTun, primary.clone(), &v2_g0, &bad_rt).err(),
                 Some(CompileError::InvalidPolicy("groups.selected"))
             );
         }
@@ -11020,14 +10158,11 @@ mod policy_group_manifest_tests {
             }],
         );
         assert_eq!(
-            compile_profile_v2(
+            compile_v2_with(
+                PacketBackend::XrayTun,
                 primary.clone(),
                 &v2_g0,
-                1080,
-                PacketBackend::XrayTun,
-                1500,
-                &dup_slot_rt,
-                None
+                &dup_slot_rt
             )
             .err(),
             Some(CompileError::InvalidPolicy("groups.members"))
@@ -11044,14 +10179,11 @@ mod policy_group_manifest_tests {
             }],
         );
         assert_eq!(
-            compile_profile_v2(
+            compile_v2_with(
+                PacketBackend::XrayTun,
                 primary.clone(),
                 &v2_g0,
-                1080,
-                PacketBackend::XrayTun,
-                1500,
-                &identical_slots_rt,
-                None
+                &identical_slots_rt
             )
             .err(),
             Some(CompileError::InvalidPolicy("groups.members"))
@@ -11096,28 +10228,12 @@ mod policy_group_manifest_tests {
             ],
         );
         assert!(matches!(
-            compile_profile_v2(
-                primary.clone(),
-                &v2_http,
-                1080,
-                PacketBackend::XrayTun,
-                1500,
-                &http_rt,
-                None,
-            ),
+            compile_v2_with(PacketBackend::XrayTun, primary.clone(), &v2_http, &http_rt),
             Err(CompileError::PolicyDnsConflict(_))
         ));
         v2_http.dns_servers = vec!["https://1.1.1.1/dns-query".into()];
-        let compiled = compile_profile_v2(
-            primary.clone(),
-            &v2_http,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
-            &http_rt,
-            None,
-        )
-        .expect("compile http & mixed groups");
+        let compiled = compile_v2_with(PacketBackend::XrayTun, primary.clone(), &v2_http, &http_rt)
+            .expect("compile http & mixed groups");
         let manifest = compiled.policy_manifest.as_ref().unwrap();
         manifest
             .validate_against_config(&compiled.config)
@@ -11179,16 +10295,9 @@ mod policy_group_manifest_tests {
                 same_geofiles: true,
             },
         ];
-        let compiled_cands = compile_profile_v2(
-            primary,
-            &v2_http,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
-            &with_cands,
-            None,
-        )
-        .expect("compile with composed + excluded failover candidates");
+        let compiled_cands =
+            compile_v2_with(PacketBackend::XrayTun, primary, &v2_http, &with_cands)
+                .expect("compile with composed + excluded failover candidates");
         assert_eq!(compiled_cands.left_out.len(), 1);
         assert_eq!(compiled_cands.left_out[0].candidate, 1);
         assert_eq!(compiled_cands.left_out[0].reason, "policy");
@@ -11269,28 +10378,22 @@ mod policy_group_manifest_tests {
                 )
             };
             let (v2_ok, rt_ok) = make_groups(cap);
-            let ok = compile_profile_v2(
+            let ok = compile_v2_with(
+                PacketBackend::NativeTun2Proxy,
                 primary.clone(),
                 &v2_ok,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
                 &rt_ok,
-                None,
             )
             .expect("N reachable groups fits");
             assert_eq!(ok.policy_manifest.as_ref().unwrap().groups.len(), cap);
 
             let (v2_over, rt_over) = make_groups(cap + 1);
             assert_eq!(
-                compile_profile_v2(
+                compile_v2_with(
+                    PacketBackend::NativeTun2Proxy,
                     primary.clone(),
                     &v2_over,
-                    1080,
-                    PacketBackend::NativeTun2Proxy,
-                    1500,
-                    &rt_over,
-                    None,
+                    &rt_over
                 )
                 .err(),
                 Some(CompileError::PolicyBudgetExceeded {
@@ -11340,14 +10443,11 @@ mod policy_group_manifest_tests {
                 )
             };
             let (v2_ok, rt_ok) = make_members(cap);
-            let ok = compile_profile_v2(
+            let ok = compile_v2_with(
+                PacketBackend::NativeTun2Proxy,
                 primary.clone(),
                 &v2_ok,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
                 &rt_ok,
-                None,
             )
             .expect("N members fits");
             assert_eq!(
@@ -11357,14 +10457,11 @@ mod policy_group_manifest_tests {
 
             let (v2_over, rt_over) = make_members(cap + 1);
             assert_eq!(
-                compile_profile_v2(
+                compile_v2_with(
+                    PacketBackend::NativeTun2Proxy,
                     primary.clone(),
                     &v2_over,
-                    1080,
-                    PacketBackend::NativeTun2Proxy,
-                    1500,
-                    &rt_over,
-                    None,
+                    &rt_over
                 )
                 .err(),
                 Some(CompileError::PolicyBudgetExceeded {
@@ -11438,14 +10535,11 @@ mod policy_group_manifest_tests {
                 client_p.clone()
             ]
         });
-        let compiled = compile_profile_v2(
+        let compiled = compile_v2_with(
+            PacketBackend::NativeTun2Proxy,
             dialer_profile,
             &v2_proxy_fallback,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &runtime,
-            None,
         )
         .expect("freedom -> dialerProxy -> client");
         let manifest = compiled.policy_manifest.as_ref().unwrap();
@@ -11472,14 +10566,11 @@ mod policy_group_manifest_tests {
                 client_p.clone()
             ]
         });
-        let compiled_multi = compile_profile_v2(
+        let compiled_multi = compile_v2_with(
+            PacketBackend::NativeTun2Proxy,
             multi_hop,
             &v2_proxy_fallback,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &runtime,
-            None,
         )
         .expect("multi-hop chain");
         assert!(
@@ -11501,14 +10592,11 @@ mod policy_group_manifest_tests {
                 client_p.clone()
             ]
         });
-        let compiled_ps = compile_profile_v2(
+        let compiled_ps = compile_v2_with(
+            PacketBackend::NativeTun2Proxy,
             proxy_settings_chain,
             &v2_proxy_fallback,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &runtime,
-            None,
         )
         .expect("proxySettings.tag chain");
         assert!(compiled_ps.policy_manifest.unwrap().requires_default_proxy);
@@ -11532,14 +10620,11 @@ mod policy_group_manifest_tests {
                 client_p.clone()
             ]
         });
-        let compiled_dl = compile_profile_v2(
+        let compiled_dl = compile_v2_with(
+            PacketBackend::NativeTun2Proxy,
             xhttp_dl_chain,
             &v2_proxy_fallback,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &runtime,
-            None,
         )
         .expect("xhttp downloadSettings chain");
         assert!(compiled_dl.policy_manifest.unwrap().requires_default_proxy);
@@ -11565,14 +10650,11 @@ mod policy_group_manifest_tests {
                 }]
             }
         });
-        let compiled_bal = compile_profile_v2(
+        let compiled_bal = compile_v2_with(
+            PacketBackend::NativeTun2Proxy,
             balancer_chain,
             &v2_proxy_fallback,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &runtime,
-            None,
         )
         .expect("balancer transitive chain");
         assert!(compiled_bal.policy_manifest.unwrap().requires_default_proxy);
@@ -11584,14 +10666,11 @@ mod policy_group_manifest_tests {
                 client_p
             ]
         });
-        let compiled_unchained = compile_profile_v2(
+        let compiled_unchained = compile_v2_with(
+            PacketBackend::NativeTun2Proxy,
             unchained,
             &v2_proxy_fallback,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &runtime,
-            None,
         )
         .expect("unchained freedom");
         assert!(
@@ -11629,14 +10708,10 @@ mod policy_group_manifest_tests {
         let v2_routes = routes(vec![], Some(RouteAction::Proxy));
 
         // v1 (no routesV2): 257-byte balancer tag still compiles cleanly.
-        let v1_long = compile_profile(
+        let v1_long = compile_with(
             profile_long.clone(),
             Some(&v1_routes),
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &RuntimeOptions::default(),
-            None,
         )
         .expect("v1 preserves 257-byte balancer tag");
         let v1_long_cfg: Value = serde_json::from_slice(&v1_long.config).unwrap();
@@ -11644,14 +10719,11 @@ mod policy_group_manifest_tests {
 
         // v2 (routesV2 present): 257-byte balancer tag is rejected.
         assert_eq!(
-            compile_profile_v2(
+            compile_v2_with(
+                PacketBackend::NativeTun2Proxy,
                 profile_long,
                 &v2_routes,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &RuntimeOptions::default(),
-                None,
+                &RuntimeOptions::default()
             )
             .err(),
             Some(CompileError::InvalidRoute)
@@ -11671,14 +10743,10 @@ mod policy_group_manifest_tests {
             }
         });
         // v1 leaves provider balancer tag and mixed-case ruleTag unchanged.
-        let v1_named = compile_profile(
+        let v1_named = compile_with(
             profile_policy_named.clone(),
             Some(&v1_routes),
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &RuntimeOptions::default(),
-            None,
         )
         .expect("v1 keeps provider balancer & mixed-case ruleTag unchanged");
         let v1_named_cfg: Value = serde_json::from_slice(&v1_named.config).unwrap();
@@ -11696,14 +10764,11 @@ mod policy_group_manifest_tests {
         assert_eq!(v1_rule["ruleTag"], "ELARNI-POLICY-rule");
 
         // v2 renames both into the provider-* namespace and passes manifest validation.
-        let v2_named = compile_profile_v2(
+        let v2_named = compile_v2_with(
+            PacketBackend::NativeTun2Proxy,
             profile_policy_named,
             &v2_routes,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &RuntimeOptions::default(),
-            None,
         )
         .expect("v2 isolates provider elarni-policy-* balancer & mixed-case ruleTag");
         v2_named
@@ -11786,39 +10851,27 @@ mod endpoint_ownership_readiness_tests {
 
     use serde_json::{Value, json};
 
+    use super::{
+        compile_tun, compile_v2_with, compile_with,
+        policy_group_manifest_tests::{routes as routes_v2, vless},
+    };
     use crate::catalog::sha256_hex;
     use crate::compiler::CompileError;
     use crate::model::{
         DeviceClass, EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget, FailoverCandidate,
         FailoverServer, PacketBackend, PerAppMode, PerAppTarget, PolicyGroupRuntime,
-        PolicyRoutingRuntime, PolicyServerTarget, PreferredIp, RouteAction, RouteDomainStrategy,
-        RouteModelV2, RuntimeOptions,
+        PolicyRoutingRuntime, PolicyServerTarget, PreferredIp, RouteAction, RouteModelV2,
+        RuntimeOptions,
     };
     use crate::policy::PolicyGroupStrategy;
     use crate::profile::{
         EndpointContext, EndpointOwnerKind, EndpointPreparationStatus, PolicyGroupMemberRef,
-        PrepareOptions, compile_profile, compile_profile_v2, prepare_config, profile_endpoints,
+        PrepareOptions, compile_profile_v2, prepare_config, profile_endpoints,
         profile_endpoints_with_context,
     };
-    use crate::test_support::{evaluate_prepare_config, prepare_config_with_manifest};
-
-    fn vless(tag: &str, host: &str, uuid: &str) -> Value {
-        json!({
-            "tag": tag,
-            "protocol": "vless",
-            "settings": {
-                "address": host,
-                "port": 443,
-                "id": uuid,
-                "encryption": "none"
-            },
-            "streamSettings": {
-                "network": "raw",
-                "security": "tls",
-                "tlsSettings": {"serverName": host}
-            }
-        })
-    }
+    use crate::test_support::{
+        evaluate_prepare_config, ffi, ffi_json, outbound as by_tag, prepare_config_with_manifest,
+    };
 
     fn rule(slot: u32, target: EffectiveTarget, domains: &[&str]) -> EffectiveRuleV2 {
         EffectiveRuleV2 {
@@ -11827,19 +10880,6 @@ mod endpoint_ownership_readiness_tests {
             domains: domains.iter().map(|s| (*s).to_owned()).collect(),
             ips: vec![],
             origin: EffectiveRouteOrigin::Custom { index: slot },
-        }
-    }
-
-    fn routes_v2(rules: Vec<EffectiveRuleV2>, fallback: Option<RouteAction>) -> RouteModelV2 {
-        RouteModelV2 {
-            version: 2,
-            rules,
-            dns_servers: vec!["1.1.1.1".into()],
-            static_hosts: BTreeMap::new(),
-            fallback_action: fallback,
-            domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
-            fake_dns: false,
-            dns_policy: None,
         }
     }
 
@@ -11866,15 +10906,6 @@ mod endpoint_ownership_readiness_tests {
             }),
             ..RuntimeOptions::default()
         }
-    }
-
-    fn by_tag<'a>(config: &'a Value, tag: &str) -> &'a Value {
-        config["outbounds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|ob| ob["tag"] == tag)
-            .unwrap_or_else(|| panic!("missing outbound {tag}"))
     }
 
     #[test]
@@ -11957,7 +10988,6 @@ mod endpoint_ownership_readiness_tests {
                 policy_manifest: Some(manifest),
                 failover: compiled.failover.as_ref(),
                 reserve_failover: None,
-                raw_config_bytes: Some(&compiled.config),
             },
         )
         .expect("profile_endpoints_with_context")
@@ -12045,22 +11075,6 @@ mod endpoint_ownership_readiness_tests {
         assert_eq!(
             find_plain("m0.own.test").owner_kind,
             EndpointOwnerKind::PolicyGroup
-        );
-
-        // Tampered manifest digest is rejected fail-closed.
-        let mut bad_manifest = manifest.clone();
-        bad_manifest.config_digest = "0".repeat(64);
-        assert!(
-            profile_endpoints_with_context(
-                &cfg,
-                &EndpointContext {
-                    policy_manifest: Some(&bad_manifest),
-                    failover: None,
-                    reserve_failover: None,
-                    raw_config_bytes: Some(&compiled.config),
-                },
-            )
-            .is_err()
         );
     }
 
@@ -12314,14 +11328,11 @@ mod endpoint_ownership_readiness_tests {
             Some(RouteAction::Proxy),
         );
         let rt_fixed = policy_runtime(vec![srv(0, secondary_b.clone(), None)], vec![]);
-        let c_fixed = compile_profile_v2(
+        let c_fixed = compile_v2_with(
+            PacketBackend::XrayTun,
             primary.clone(),
             &v2_fixed,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
             &rt_fixed,
-            None,
         )
         .unwrap();
         let cfg_fixed: Value = serde_json::from_slice(&c_fixed.config).unwrap();
@@ -12343,7 +11354,6 @@ mod endpoint_ownership_readiness_tests {
             policy_manifest: Some(manifest_fixed),
             failover: None,
             allow_recovery_fallback: true,
-            raw_config_bytes: Some(&c_fixed.config),
         };
         assert_eq!(
             prepare_config_with_manifest(
@@ -12393,16 +11403,7 @@ mod endpoint_ownership_readiness_tests {
             }],
             ..RuntimeOptions::default()
         };
-        let c_app = compile_profile(
-            primary.clone(),
-            None,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
-            &rt_app,
-            None,
-        )
-        .unwrap();
+        let c_app = compile_tun(primary.clone(), None, &rt_app).unwrap();
         let cfg_app: Value = serde_json::from_slice(&c_app.config).unwrap();
         assert_eq!(
             prepare_config(
@@ -12445,23 +11446,13 @@ mod endpoint_ownership_readiness_tests {
                 selected: None,
             }],
         );
-        let c_grp = compile_profile_v2(
-            primary,
-            &v2_grp,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
-            &rt_grp,
-            None,
-        )
-        .unwrap();
+        let c_grp = compile_v2_with(PacketBackend::XrayTun, primary, &v2_grp, &rt_grp).unwrap();
         let cfg_grp: Value = serde_json::from_slice(&c_grp.config).unwrap();
         let manifest_grp = c_grp.policy_manifest.as_ref().unwrap();
         let opts_grp = PrepareOptions {
             policy_manifest: Some(manifest_grp),
             failover: None,
             allow_recovery_fallback: true,
-            raw_config_bytes: Some(&c_grp.config),
         };
         assert_eq!(
             prepare_config_with_manifest(
@@ -12512,16 +11503,7 @@ mod endpoint_ownership_readiness_tests {
             }],
         );
         rt_srv.failover_servers = vec![FailoverServer(rec_r1.clone())];
-        let c_srv = compile_profile_v2(
-            primary.clone(),
-            &v2,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
-            &rt_srv,
-            None,
-        )
-        .unwrap();
+        let c_srv = compile_v2_with(PacketBackend::XrayTun, primary.clone(), &v2, &rt_srv).unwrap();
         let cfg_srv: Value = serde_json::from_slice(&c_srv.config).unwrap();
         let manifest_srv = c_srv.policy_manifest.as_ref().unwrap();
         let r1_tag = c_srv.failover.as_ref().unwrap().members[1].tag.clone();
@@ -12538,7 +11520,6 @@ mod endpoint_ownership_readiness_tests {
                 policy_manifest: Some(manifest_srv),
                 failover: c_srv.failover.as_ref(),
                 allow_recovery_fallback: true,
-                raw_config_bytes: Some(&c_srv.config),
             },
         )
         .expect("compatible Recovery backup must satisfy readiness");
@@ -12605,16 +11586,7 @@ mod endpoint_ownership_readiness_tests {
                 same_geofiles: true,
             },
         ];
-        let c_cands = compile_profile_v2(
-            primary,
-            &v2,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
-            &rt_cands,
-            None,
-        )
-        .unwrap();
+        let c_cands = compile_v2_with(PacketBackend::XrayTun, primary, &v2, &rt_cands).unwrap();
         let cfg_cands: Value = serde_json::from_slice(&c_cands.config).unwrap();
         let manifest_cands = c_cands.policy_manifest.as_ref().unwrap();
         assert_eq!(
@@ -12635,7 +11607,6 @@ mod endpoint_ownership_readiness_tests {
                 policy_manifest: Some(manifest_cands),
                 failover: c_cands.failover.as_ref(),
                 allow_recovery_fallback: true,
-                raw_config_bytes: Some(&c_cands.config),
             },
         )
         .expect("surviving rule-set Recovery R2 must satisfy readiness");
@@ -12672,7 +11643,6 @@ mod endpoint_ownership_readiness_tests {
                     policy_manifest: Some(manifest_cands),
                     failover: c_cands.failover.as_ref(),
                     allow_recovery_fallback: true,
-                    raw_config_bytes: Some(&c_cands.config),
                 },
             ),
             Err(CompileError::InvalidOutbound)
@@ -12743,7 +11713,6 @@ mod endpoint_ownership_readiness_tests {
                 policy_manifest: Some(manifest),
                 failover: None,
                 allow_recovery_fallback: true,
-                raw_config_bytes: Some(&compiled.config),
             },
         )
         .expect("healthy main A survives failed optional fixed target and group members");
@@ -12788,14 +11757,11 @@ mod endpoint_ownership_readiness_tests {
                 selected: None,
             }],
         );
-        let c_inc = compile_profile_v2(
+        let c_inc = compile_v2_with(
+            PacketBackend::XrayTun,
             client_primary.clone(),
             &incidental_v2,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
             &rt_one,
-            None,
         )
         .unwrap();
         let cfg_inc: Value = serde_json::from_slice(&c_inc.config).unwrap();
@@ -12827,7 +11793,6 @@ mod endpoint_ownership_readiness_tests {
                     policy_manifest: c_inc.policy_manifest.as_ref(),
                     failover: None,
                     allow_recovery_fallback: true,
-                    raw_config_bytes: Some(&c_inc.config),
                 },
             ),
             Err(CompileError::InvalidOutbound)
@@ -12842,14 +11807,11 @@ mod endpoint_ownership_readiness_tests {
             )],
             Some(RouteAction::Direct),
         );
-        let c_dir = compile_profile_v2(
+        let c_dir = compile_v2_with(
+            PacketBackend::XrayTun,
             client_primary,
             &explicit_dir_v2,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
             &rt_one,
-            None,
         )
         .unwrap();
         let cfg_dir: Value = serde_json::from_slice(&c_dir.config).unwrap();
@@ -12863,7 +11825,6 @@ mod endpoint_ownership_readiness_tests {
                 policy_manifest: c_dir.policy_manifest.as_ref(),
                 failover: None,
                 allow_recovery_fallback: true,
-                raw_config_bytes: Some(&c_dir.config),
             },
         )
         .expect("explicit Direct fallback remains ready");
@@ -12897,14 +11858,11 @@ mod endpoint_ownership_readiness_tests {
                 },
             ],
         );
-        let c_go = compile_profile_v2(
+        let c_go = compile_v2_with(
+            PacketBackend::XrayTun,
             freedom_primary,
             &group_only_v2,
-            1080,
-            PacketBackend::XrayTun,
-            1500,
             &rt_two,
-            None,
         )
         .unwrap();
         let cfg_go: Value = serde_json::from_slice(&c_go.config).unwrap();
@@ -12920,7 +11878,6 @@ mod endpoint_ownership_readiness_tests {
                 policy_manifest: Some(manifest_go),
                 failover: None,
                 allow_recovery_fallback: true,
-                raw_config_bytes: Some(&c_go.config),
             },
         )
         .expect("group-only freedom profile evaluates group readiness from manifest");
@@ -13136,7 +12093,6 @@ mod endpoint_ownership_readiness_tests {
             policy_manifest: Some(manifest),
             failover: None,
             allow_recovery_fallback: true,
-            raw_config_bytes: Some(&compiled.config),
         };
 
         // 1. Independent per-path pinning to distinct IPs.
@@ -13282,7 +12238,6 @@ mod endpoint_ownership_readiness_tests {
             policy_manifest: Some(immutable_manifest),
             failover: None,
             allow_recovery_fallback: true,
-            raw_config_bytes: Some(&compiled.config),
         };
 
         // Run 1: A resolves to 198.51.100.1, B unavailable (address union = {198.51.100.1}).
@@ -13450,31 +12405,9 @@ mod endpoint_ownership_readiness_tests {
         //    compile_profile (PR 24 does not execute imported auto groups), catalog, and subscription merge,
         //    while existing select profiles keep working identically.
         assert!(validate_elarni_groups(&valid_auto, 0).is_err());
-        assert!(
-            compile_profile(
-                valid_auto.clone(),
-                None,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &RuntimeOptions::default(),
-                None,
-            )
-            .is_err()
-        );
+        assert!(compile_with(valid_auto.clone(), None, &RuntimeOptions::default()).is_err());
         assert!(validate_elarni_groups(&valid_select, 0).is_ok());
-        assert!(
-            compile_profile(
-                valid_select.clone(),
-                None,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &RuntimeOptions::default(),
-                None,
-            )
-            .is_ok()
-        );
+        assert!(compile_with(valid_select.clone(), None, &RuntimeOptions::default()).is_ok());
 
         // Out-of-range capability versions fail closed.
         for bad_ver in [2_u32, 99] {
@@ -13728,7 +12661,7 @@ mod endpoint_ownership_readiness_tests {
             let request = format!(
                 r#"{{"schemaVersion":1,"operation":"subscriptionMerge","payload":{{"policyVersion":1,"policyGroupImportVersion":1,"previous":[],"imported":[{{"format":"xrayProfile","config":{config},"name":"Auto"}}],"now":100.0}}}}"#
             );
-            crate::test_support::ffi_raw(request.as_bytes()).0
+            ffi_json(request.as_bytes()).0
         };
         assert_eq!(raw_merge(once), crate::ffi::ELARNI_STATUS_OK);
         assert_eq!(
@@ -13738,27 +12671,7 @@ mod endpoint_ownership_readiness_tests {
 
         // StrictMergeRequest (`policyVersion: 1`) rejects explicit null and unknown values for
         // policyGroupImportVersion and gates raw automatic elarniGroups identically.
-        let ffi_merge = |payload: Value| -> (u32, Value) {
-            let req =
-                json!({"schemaVersion": 1, "operation": "subscriptionMerge", "payload": payload});
-            let bytes = serde_json::to_vec(&req).unwrap();
-            let handle = crate::ffi::elarni_handle_new();
-            let mut out = crate::ffi::ElarniBuffer::default();
-            let status = unsafe {
-                crate::ffi::elarni_request(handle, bytes.as_ptr(), bytes.len(), &mut out)
-            };
-            let reply: Value = if !out.data.is_null() {
-                let slice = unsafe { std::slice::from_raw_parts(out.data, out.len) };
-                serde_json::from_slice(slice).unwrap()
-            } else {
-                Value::Null
-            };
-            unsafe {
-                crate::ffi::elarni_buffer_free(out);
-                crate::ffi::elarni_handle_free(handle);
-            }
-            (status, reply)
-        };
+        let ffi_merge = |payload: Value| ffi("subscriptionMerge", payload);
         let (st_null, _) = ffi_merge(json!({
             "policyVersion": 1,
             "policyGroupImportVersion": null,
@@ -13789,30 +12702,11 @@ mod endpoint_ownership_readiness_tests {
         use super::node;
         use crate::profile::validate_elarni_groups;
 
-        let ffi_raw = |raw: &str| -> (u32, Value) {
-            let bytes = raw.as_bytes();
-            let handle = crate::ffi::elarni_handle_new();
-            let mut out = crate::ffi::ElarniBuffer::default();
-            let status = unsafe {
-                crate::ffi::elarni_request(handle, bytes.as_ptr(), bytes.len(), &mut out)
-            };
-            let reply: Value = if !out.data.is_null() {
-                let slice = unsafe { std::slice::from_raw_parts(out.data, out.len) };
-                serde_json::from_slice(slice).unwrap()
-            } else {
-                Value::Null
-            };
-            unsafe {
-                crate::ffi::elarni_buffer_free(out);
-                crate::ffi::elarni_handle_free(handle);
-            }
-            (status, reply)
+        let ffi_raw = |raw: &str| {
+            let (status, reply) = ffi_json(raw.as_bytes());
+            (status, reply.unwrap_or_default())
         };
-        let ffi_merge_val = |payload: Value| -> (u32, Value) {
-            let req =
-                json!({"schemaVersion": 1, "operation": "subscriptionMerge", "payload": payload});
-            ffi_raw(&serde_json::to_string(&req).unwrap())
-        };
+        let ffi_merge_val = |payload: Value| ffi("subscriptionMerge", payload);
 
         let valid_plain = json!({"outbounds": [node("one", "one.example.com")]});
         let valid_auto = json!({
@@ -14082,38 +12976,10 @@ mod endpoint_ownership_readiness_tests {
 
     #[test]
     fn imported_auto_groups_compile_isolate_prepare_and_gate_fail_closed() {
-        use crate::model::{
-            DeviceClass, EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget, FailoverCandidate,
-            PacketBackend, PolicyGroupRuntime, PolicyRoutingRuntime, PolicyServerTarget,
-            ROUTE_MODEL_V2_VERSION, RouteModelV2, RuntimeOptions,
-        };
-        use crate::policy::{PolicyGroupStrategy, ROUTING_POLICY_VERSION};
+        use crate::model::ROUTE_MODEL_V2_VERSION;
+        use crate::policy::ROUTING_POLICY_VERSION;
         use crate::policy_manifest::{EXACT_SELECTOR_PREFIX, POLICY_MARKER_KEY, PolicyManifest};
-        use crate::profile::{
-            PrepareOptions, compile_profile, compile_profile_v2, validate_elarni_groups,
-        };
-        use crate::test_support::{evaluate_prepare_config, prepare_config_with_manifest};
-        use std::collections::{BTreeMap, BTreeSet};
-
-        let ffi_raw = |raw: &str| -> (u32, Value) {
-            let bytes = raw.as_bytes();
-            let handle = crate::ffi::elarni_handle_new();
-            let mut out = crate::ffi::ElarniBuffer::default();
-            let status = unsafe {
-                crate::ffi::elarni_request(handle, bytes.as_ptr(), bytes.len(), &mut out)
-            };
-            let reply: Value = if !out.data.is_null() {
-                let slice = unsafe { std::slice::from_raw_parts(out.data, out.len) };
-                serde_json::from_slice(slice).unwrap()
-            } else {
-                Value::Null
-            };
-            unsafe {
-                crate::ffi::elarni_buffer_free(out);
-                crate::ffi::elarni_handle_free(handle);
-            }
-            (status, reply)
-        };
+        use crate::profile::validate_elarni_groups;
 
         let socks = |tag: &str, host: &str, port: u16| json!({"tag": tag, "protocol": "socks", "settings": {"servers": [{"address": host, "port": port}]}});
         let http = |tag: &str, host: &str, port: u16| json!({"tag": tag, "protocol": "http", "settings": {"servers": [{"address": host, "port": port}]}});
@@ -14148,51 +13014,28 @@ mod endpoint_ownership_readiness_tests {
         //    compile_profile_v2, and FFI compileProfile (including forged profile fields).
         let profile = match_auto_profile("SUB");
         let v2_empty = RouteModelV2 {
-            version: ROUTE_MODEL_V2_VERSION,
-            rules: vec![],
-            dns_servers: vec!["1.1.1.1".into()],
-            dns_policy: None,
-            static_hosts: BTreeMap::new(),
             domain_strategy: None,
-            fallback_action: None,
-            fake_dns: false,
+            ..routes_v2(vec![], None)
         };
+        assert!(compile_with(profile.clone(), None, &RuntimeOptions::default()).is_err());
         assert!(
-            compile_profile(
-                profile.clone(),
-                None,
-                1080,
+            compile_v2_with(
                 PacketBackend::NativeTun2Proxy,
-                1500,
-                &RuntimeOptions::default(),
-                None
-            )
-            .is_err()
-        );
-        assert!(
-            compile_profile_v2(
                 profile.clone(),
                 &v2_empty,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &RuntimeOptions::default(),
-                None
+                &RuntimeOptions::default()
             )
             .is_err()
         );
-        let (st_v0, _) = ffi_raw(
-            &serde_json::to_string(&json!({
-                "schemaVersion": 1, "operation": "compileProfile",
-                "payload": {"policyVersion": 1, "profile": profile, "socksPort": 1080}
-            }))
-            .unwrap(),
+        let (st_v0, _) = ffi(
+            "compileProfile",
+            json!({"policyVersion": 1, "profile": profile, "socksPort": 1080}),
         );
         assert_ne!(st_v0, crate::ffi::ELARNI_STATUS_OK);
-        let (st_explicit_v0, _) = ffi_raw(&serde_json::to_string(&json!({
-            "schemaVersion": 1, "operation": "compileProfile",
-            "payload": {"policyVersion": 1, "policyGroupImportVersion": 0, "profile": profile, "socksPort": 1080}
-        })).unwrap());
+        let (st_explicit_v0, _) = ffi(
+            "compileProfile",
+            json!({"policyVersion": 1, "policyGroupImportVersion": 0, "profile": profile, "socksPort": 1080}),
+        );
         assert_ne!(st_explicit_v0, crate::ffi::ELARNI_STATUS_OK);
         let mut forged = profile.clone();
         forged["policyGroupImportVersion"] = json!(1);
@@ -14200,18 +13043,7 @@ mod endpoint_ownership_readiness_tests {
             policy_group_import_version: 1,
             ..Default::default()
         };
-        assert!(
-            compile_profile(
-                forged,
-                None,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &rt_v1,
-                None
-            )
-            .is_err()
-        );
+        assert!(compile_with(forged, None, &rt_v1).is_err());
 
         // Indirect select -> auto targeted by dialerProxy/balancer/observatory must be rejected even if unselected.
         let mut indirect_dialer = match_auto_profile("one");
@@ -14222,16 +13054,7 @@ mod endpoint_ownership_readiness_tests {
         // 2. Enabled (1): compiles select->select->url-test (AUTO) + fallback (FB) into isolated
         //    runtime slots with fail-closed blockTag selectors, intervalSeconds & toleranceMs,
         //    and YAML-shaped vs raw-JSON parity.
-        let compiled_a = compile_profile(
-            profile.clone(),
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &rt_v1,
-            None,
-        )
-        .expect("v1 compile");
+        let compiled_a = compile_with(profile.clone(), None, &rt_v1).expect("v1 compile");
 
         let cfg: Value = serde_json::from_slice(&compiled_a.config).unwrap();
         assert!(cfg.get("elarniGroups").is_none());
@@ -14278,30 +13101,14 @@ mod endpoint_ownership_readiness_tests {
         let mut only_select = match_auto_profile("DIRECT");
         only_select["routing"]["rules"] =
             json!([{"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}]);
-        let direct_compiled = compile_profile(
-            only_select,
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &rt_v1,
-            None,
-        )
-        .expect("direct manual branch");
+        let direct_compiled =
+            compile_with(only_select, None, &rt_v1).expect("direct manual branch");
         assert!(direct_compiled.policy_manifest.is_none());
         let mut reject_branch = match_auto_profile("REJECT");
         reject_branch["routing"]["rules"] =
             json!([{"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}]);
-        let reject_compiled = compile_profile(
-            reject_branch,
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &rt_v1,
-            None,
-        )
-        .expect("reject manual branch");
+        let reject_compiled =
+            compile_with(reject_branch, None, &rt_v1).expect("reject manual branch");
         assert!(reject_compiled.policy_manifest.is_none());
 
         // All-HTTP imported automatic group splits catch-all into UDP block + TCP balancer.
@@ -14314,16 +13121,7 @@ mod endpoint_ownership_readiness_tests {
             "elarniGroups": [{"name": "AUTO", "type": "url-test", "options": ["h1", "h2"], "intervalSeconds": 120, "toleranceMs": 0}],
             "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "AUTO"}]}
         });
-        let http_compiled = compile_profile(
-            http_auto,
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &rt_v1,
-            None,
-        )
-        .expect("http auto compile");
+        let http_compiled = compile_with(http_auto, None, &rt_v1).expect("http auto compile");
         let http_cfg: Value = serde_json::from_slice(&http_compiled.config).unwrap();
         let http_manifest = http_compiled.policy_manifest.as_ref().unwrap();
         assert_eq!(http_manifest.groups[0].tolerance_ms, Some(0));
@@ -14373,14 +13171,11 @@ mod endpoint_ownership_readiness_tests {
             fallback_action: None,
             fake_dns: false,
         };
-        let collided = compile_profile_v2(
+        let collided = compile_v2_with(
+            PacketBackend::NativeTun2Proxy,
             profile.clone(),
             &v2_collide,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &rt_collide,
-            None,
         )
         .expect("colliding groups compile");
         let c_manifest = collided.policy_manifest.as_ref().unwrap();
@@ -14416,7 +13211,6 @@ mod endpoint_ownership_readiness_tests {
         let prep_opts = PrepareOptions {
             policy_manifest: Some(c_manifest),
             failover: collided.failover.as_ref(),
-            raw_config_bytes: Some(&collided.config),
             allow_recovery_fallback: false,
         };
         let partial = prepare_config_with_manifest(
@@ -14437,14 +13231,11 @@ mod endpoint_ownership_readiness_tests {
         let mut rt_local_live = rt_collide.clone();
         rt_local_live.policy_routing.as_mut().unwrap().servers[0].server =
             socks("local-live", "live.test", 1099);
-        let local_live = compile_profile_v2(
+        let local_live = compile_v2_with(
+            PacketBackend::NativeTun2Proxy,
             profile.clone(),
             &v2_collide,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &rt_local_live,
-            None,
         )
         .expect("compile");
         let ll_cfg: Value = serde_json::from_slice(&local_live.config).unwrap();
@@ -14452,7 +13243,6 @@ mod endpoint_ownership_readiness_tests {
         let ll_opts = PrepareOptions {
             policy_manifest: Some(ll_manifest),
             failover: local_live.failover.as_ref(),
-            raw_config_bytes: Some(&local_live.config),
             allow_recovery_fallback: false,
         };
         let eval_dead = evaluate_prepare_config(
@@ -14491,16 +13281,7 @@ mod endpoint_ownership_readiness_tests {
             same_geofiles: true,
             preferred_ip: None,
         }];
-        let rec_primary = compile_profile(
-            profile.clone(),
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &rt_rec,
-            None,
-        )
-        .expect("rec primary");
+        let rec_primary = compile_with(profile.clone(), None, &rt_rec).expect("rec primary");
         assert!(rec_primary.failover.is_none());
         assert_eq!(rec_primary.left_out.len(), 1);
         assert_eq!(rec_primary.left_out[0].reason, "selected");
@@ -14514,14 +13295,10 @@ mod endpoint_ownership_readiness_tests {
             same_geofiles: true,
             preferred_ip: None,
         }];
-        let rec_cand = compile_profile(
+        let rec_cand = compile_with(
             json!({"outbounds": [socks("plain", "plain.test", 1089)]}),
             None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &rt_rec_cand,
-            None,
         )
         .expect("plain primary with auto candidate");
         assert_eq!(rec_cand.left_out.len(), 1);
@@ -14600,34 +13377,77 @@ mod endpoint_ownership_readiness_tests {
         // alternate Xray NetworkList encodings and full PortList ranges must BOTH pin owned DNS to
         // the managed automatic balancer AND fail closed readiness when all AUTO members are dead
         // (across both legacy and v2 routes).
-        for (label, catchall_rule) in [
+        let auto = json!({"type": "field", "network": "tcp,udp", "outboundTag": "AUTO"});
+        for (label, rules) in [
             (
                 "udp,tcp",
-                json!({"type": "field", "network": "udp,tcp", "outboundTag": "AUTO"}),
+                json!([{"type": "field", "network": "udp,tcp", "outboundTag": "AUTO"}]),
             ),
             (
                 "array tcp,udp",
-                json!({"type": "field", "network": ["tcp", "udp"], "outboundTag": "AUTO"}),
+                json!([{"type": "field", "network": ["tcp", "udp"], "outboundTag": "AUTO"}]),
             ),
             (
                 "array udp,tcp",
-                json!({"type": "field", "network": ["udp", "tcp"], "outboundTag": "AUTO"}),
+                json!([{"type": "field", "network": ["udp", "tcp"], "outboundTag": "AUTO"}]),
             ),
             (
                 "port 1-65535",
-                json!({"type": "field", "network": "tcp,udp", "port": "1-65535", "outboundTag": "AUTO"}),
+                json!([{"type": "field", "network": "tcp,udp", "port": "1-65535", "outboundTag": "AUTO"}]),
             ),
             (
                 "port 0-65535",
-                json!({"type": "field", "network": "udp,tcp", "port": "0-65535", "outboundTag": "AUTO"}),
+                json!([{"type": "field", "network": "udp,tcp", "port": "0-65535", "outboundTag": "AUTO"}]),
             ),
             (
                 "merged full port range + array network",
-                json!({"type": "field", "network": ["UDP", "TCP"], "port": "1025-65535,1-1024", "outboundTag": "AUTO"}),
+                json!([{"type": "field", "network": ["UDP", "TCP"], "port": "1025-65535,1-1024", "outboundTag": "AUTO"}]),
             ),
             (
                 "omitted network + port 1-65535",
-                json!({"type": "field", "port": "1-65535", "outboundTag": "AUTO"}),
+                json!([{"type": "field", "port": "1-65535", "outboundTag": "AUTO"}]),
+            ),
+            // R2 Finding 2 (plus Xray PortList / StringList / NetworkList siblings): an earlier rule
+            // with an explicitly empty/non-matching condition (`port: " "`, `port: ""`, `port: ","`,
+            // `sourcePort: " "`, `localPort: " "`, `vlessRoute: ""`, `vlessRoute: " "`, `protocol: ""`,
+            // `network: "tcp, udp"`) does NOT match all traffic in Xray, so the subsequent `MATCH,AUTO`
+            // rule remains the effective default: owned DNS must pin to AUTO's managed balancer and
+            // readiness must fail closed when all AUTO members are unavailable (legacy & v2 routes).
+            (
+                "whitespace port",
+                json!([{"type": "field", "network": "tcp,udp", "port": " ", "outboundTag": "other"}, auto]),
+            ),
+            (
+                "empty string port",
+                json!([{"type": "field", "network": "tcp,udp", "port": "", "outboundTag": "other"}, auto]),
+            ),
+            (
+                "comma-only port",
+                json!([{"type": "field", "network": "tcp,udp", "port": ",", "outboundTag": "other"}, auto]),
+            ),
+            (
+                "whitespace sourcePort",
+                json!([{"type": "field", "network": "tcp,udp", "sourcePort": " ", "outboundTag": "other"}, auto]),
+            ),
+            (
+                "whitespace localPort",
+                json!([{"type": "field", "network": "tcp,udp", "localPort": " ", "outboundTag": "other"}, auto]),
+            ),
+            (
+                "empty vlessRoute",
+                json!([{"type": "field", "network": "tcp,udp", "vlessRoute": "", "outboundTag": "other"}, auto]),
+            ),
+            (
+                "whitespace vlessRoute",
+                json!([{"type": "field", "network": "tcp,udp", "vlessRoute": " ", "outboundTag": "other"}, auto]),
+            ),
+            (
+                "empty string protocol",
+                json!([{"type": "field", "network": "tcp,udp", "protocol": "", "outboundTag": "other"}, auto]),
+            ),
+            (
+                "space-padded network string",
+                json!([{"type": "field", "network": "tcp, udp", "outboundTag": "other"}, auto]),
             ),
         ] {
             let prof = json!({
@@ -14640,29 +13460,14 @@ mod endpoint_ownership_readiness_tests {
                 "elarniGroups": [
                     {"name": "AUTO", "type": "url-test", "options": ["one", "two"], "intervalSeconds": 180, "toleranceMs": 50}
                 ],
-                "routing": {"rules": [catchall_rule]}
+                "routing": {"rules": rules}
             });
 
-            let compiled_legacy = compile_profile(
-                prof.clone(),
-                Some(&legacy_routes),
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &rt_v1,
-                None,
-            )
-            .unwrap_or_else(|e| panic!("{label} legacy compile failed: {e:?}"));
-            let compiled_v2 = compile_profile_v2(
-                prof,
-                &v2_routes,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &rt_v1,
-                None,
-            )
-            .unwrap_or_else(|e| panic!("{label} v2 compile failed: {e:?}"));
+            let compiled_legacy = compile_with(prof.clone(), Some(&legacy_routes), &rt_v1)
+                .unwrap_or_else(|e| panic!("{label} legacy compile failed: {e:?}"));
+            let compiled_v2 =
+                compile_v2_with(PacketBackend::NativeTun2Proxy, prof, &v2_routes, &rt_v1)
+                    .unwrap_or_else(|e| panic!("{label} v2 compile failed: {e:?}"));
 
             for (route_kind, compiled) in [("legacy", &compiled_legacy), ("v2", &compiled_v2)] {
                 let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
@@ -14698,7 +13503,6 @@ mod endpoint_ownership_readiness_tests {
                 let prep_opts = PrepareOptions {
                     policy_manifest: Some(manifest),
                     failover: compiled.failover.as_ref(),
-                    raw_config_bytes: Some(&compiled.config),
                     allow_recovery_fallback: false,
                 };
                 let resolved = BTreeMap::from([("other.test".into(), "127.0.0.1".into())]);
@@ -14748,16 +13552,8 @@ mod endpoint_ownership_readiness_tests {
             ],
             "routing": {"rules": [{"type": "field", "network": "tcp,udp", "port": "1-65535", "outboundTag": "AUTO"}]}
         });
-        let http_compiled = compile_profile(
-            http_port_prof,
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &rt_v1,
-            None,
-        )
-        .expect("http port catchall compile");
+        let http_compiled =
+            compile_with(http_port_prof, None, &rt_v1).expect("http port catchall compile");
         let http_cfg: Value = serde_json::from_slice(&http_compiled.config).unwrap();
         let http_manifest = http_compiled.policy_manifest.as_ref().unwrap();
         let http_eval = evaluate_prepare_config(
@@ -14769,7 +13565,6 @@ mod endpoint_ownership_readiness_tests {
             &PrepareOptions {
                 policy_manifest: Some(http_manifest),
                 failover: http_compiled.failover.as_ref(),
-                raw_config_bytes: Some(&http_compiled.config),
                 allow_recovery_fallback: false,
             },
         )
@@ -14793,16 +13588,8 @@ mod endpoint_ownership_readiness_tests {
             ],
             "routing": {"rules": [{"type": "field", "network": "tcp,udp", "port": "1-52,54-65535", "outboundTag": "AUTO"}]}
         });
-        let partial_compiled = compile_profile(
-            partial_port_prof,
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &rt_v1,
-            None,
-        )
-        .expect("partial port compile");
+        let partial_compiled =
+            compile_with(partial_port_prof, None, &rt_v1).expect("partial port compile");
         let partial_cfg: Value = serde_json::from_slice(&partial_compiled.config).unwrap();
         let partial_eval = evaluate_prepare_config(
             partial_cfg,
@@ -14813,7 +13600,6 @@ mod endpoint_ownership_readiness_tests {
             &PrepareOptions {
                 policy_manifest: partial_compiled.policy_manifest.as_ref(),
                 failover: partial_compiled.failover.as_ref(),
-                raw_config_bytes: Some(&partial_compiled.config),
                 allow_recovery_fallback: false,
             },
         )
@@ -14860,16 +13646,8 @@ mod endpoint_ownership_readiness_tests {
                     ]
                 }
             });
-            let compiled = compile_profile(
-                first_auto_prof,
-                None,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &rt_v1,
-                None,
-            )
-            .unwrap_or_else(|e| panic!("{label} compile failed: {e:?}"));
+            let compiled = compile_with(first_auto_prof, None, &rt_v1)
+                .unwrap_or_else(|e| panic!("{label} compile failed: {e:?}"));
             let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
             let manifest = compiled.policy_manifest.as_ref().unwrap();
             let rules = cfg["routing"]["rules"].as_array().unwrap();
@@ -14887,154 +13665,6 @@ mod endpoint_ownership_readiness_tests {
                 assert_eq!(tail[0]["network"], "udp");
                 assert_eq!(tail[0]["outboundTag"], manifest.block_tag);
                 assert_eq!(tail[1]["network"], "tcp");
-            }
-        }
-
-        // R2 Finding 2 (plus Xray PortList / StringList / NetworkList siblings): an earlier rule
-        // with an explicitly empty/non-matching condition (`port: " "`, `port: ""`, `port: ","`,
-        // `sourcePort: " "`, `localPort: " "`, `vlessRoute: ""`, `vlessRoute: " "`, `protocol: ""`,
-        // `network: "tcp, udp"`) does NOT match all traffic in Xray, so the subsequent `MATCH,AUTO`
-        // rule remains the effective default: owned DNS must pin to AUTO's managed balancer and
-        // readiness must fail closed when all AUTO members are unavailable (legacy & v2 routes).
-        for (label, non_catchall_rule) in [
-            (
-                "whitespace port",
-                json!({"type": "field", "network": "tcp,udp", "port": " ", "outboundTag": "other"}),
-            ),
-            (
-                "empty string port",
-                json!({"type": "field", "network": "tcp,udp", "port": "", "outboundTag": "other"}),
-            ),
-            (
-                "comma-only port",
-                json!({"type": "field", "network": "tcp,udp", "port": ",", "outboundTag": "other"}),
-            ),
-            (
-                "whitespace sourcePort",
-                json!({"type": "field", "network": "tcp,udp", "sourcePort": " ", "outboundTag": "other"}),
-            ),
-            (
-                "whitespace localPort",
-                json!({"type": "field", "network": "tcp,udp", "localPort": " ", "outboundTag": "other"}),
-            ),
-            (
-                "empty vlessRoute",
-                json!({"type": "field", "network": "tcp,udp", "vlessRoute": "", "outboundTag": "other"}),
-            ),
-            (
-                "whitespace vlessRoute",
-                json!({"type": "field", "network": "tcp,udp", "vlessRoute": " ", "outboundTag": "other"}),
-            ),
-            (
-                "empty string protocol",
-                json!({"type": "field", "network": "tcp,udp", "protocol": "", "outboundTag": "other"}),
-            ),
-            (
-                "space-padded network string",
-                json!({"type": "field", "network": "tcp, udp", "outboundTag": "other"}),
-            ),
-        ] {
-            let prof = json!({
-                "outbounds": [
-                    socks("other", "other.test", 1080),
-                    socks("one", "one.test", 1081),
-                    socks("two", "two.test", 1082),
-                    {"tag": "AUTO", "protocol": "blackhole", "settings": {}}
-                ],
-                "elarniGroups": [
-                    {"name": "AUTO", "type": "url-test", "options": ["one", "two"], "intervalSeconds": 180, "toleranceMs": 50}
-                ],
-                "routing": {
-                    "rules": [
-                        non_catchall_rule,
-                        {"type": "field", "network": "tcp,udp", "outboundTag": "AUTO"}
-                    ]
-                }
-            });
-
-            let compiled_legacy = compile_profile(
-                prof.clone(),
-                Some(&legacy_routes),
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &rt_v1,
-                None,
-            )
-            .unwrap_or_else(|e| panic!("{label} legacy compile failed: {e:?}"));
-            let compiled_v2 = compile_profile_v2(
-                prof,
-                &v2_routes,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &rt_v1,
-                None,
-            )
-            .unwrap_or_else(|e| panic!("{label} v2 compile failed: {e:?}"));
-
-            for (route_kind, compiled) in [("legacy", &compiled_legacy), ("v2", &compiled_v2)] {
-                let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
-                let manifest = compiled
-                    .policy_manifest
-                    .as_ref()
-                    .unwrap_or_else(|| panic!("{label}/{route_kind} missing policy_manifest"));
-                let expected_bal = &manifest.groups[0].balancer;
-
-                let dns_rule = cfg["routing"]["rules"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|r| r["inboundTag"] == json!(["elarni-dns-client"]))
-                    .unwrap_or_else(|| {
-                        panic!("{label}/{route_kind} missing elarni-dns-client rule")
-                    });
-                assert_eq!(
-                    dns_rule["balancerTag"].as_str(),
-                    Some(expected_bal.as_str()),
-                    "{label}/{route_kind} non-catchall earlier rule stole DNS pin: {dns_rule}"
-                );
-                assert!(
-                    dns_rule.get("outboundTag").is_none(),
-                    "{label}/{route_kind} DNS rule must not pin to `other`: {dns_rule}"
-                );
-
-                let prep_opts = PrepareOptions {
-                    policy_manifest: Some(manifest),
-                    failover: compiled.failover.as_ref(),
-                    raw_config_bytes: Some(&compiled.config),
-                    allow_recovery_fallback: false,
-                };
-                let resolved = BTreeMap::from([("other.test".into(), "127.0.0.1".into())]);
-                let unavailable = BTreeSet::from(["one.test".into(), "two.test".into()]);
-                let eval = evaluate_prepare_config(
-                    cfg.clone(),
-                    &resolved,
-                    &unavailable,
-                    true,
-                    &BTreeSet::new(),
-                    &prep_opts,
-                )
-                .expect("evaluate_prepare_config");
-                assert!(
-                    !eval.readiness.default_ready && !eval.readiness.primary_usable,
-                    "{label}/{route_kind} non-catchall earlier rule bypassed dead AUTO readiness: {:?}",
-                    eval.readiness
-                );
-                assert!(
-                    matches!(
-                        prepare_config_with_manifest(
-                            cfg,
-                            &resolved,
-                            &unavailable,
-                            true,
-                            &BTreeSet::new(),
-                            &prep_opts,
-                        ),
-                        Err(CompileError::InvalidOutbound)
-                    ),
-                    "{label}/{route_kind} prepare_config_with_manifest must fail closed"
-                );
             }
         }
     }

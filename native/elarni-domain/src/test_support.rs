@@ -10,7 +10,10 @@ use crate::ffi::{
     ELARNI_STATUS_OK, ELARNI_STATUS_RESPONSE_TOO_LARGE, ElarniBuffer, ElarniStatus,
     elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
 };
-use crate::model::{PreferredIp, RouteModelV2, RuntimeOptions};
+use crate::model::{
+    EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget, PolicyServerTarget, PreferredIp,
+    RouteModelV2, RuntimeOptions,
+};
 use crate::outbound_registry::{OutboundRegistry, ProviderNamespace};
 use crate::profile::{PrepareOptions, PreparedConfigReport, evaluate_prepare_config_with_reserve};
 
@@ -212,6 +215,36 @@ pub(crate) fn replay_fixture(path: &str, fields: &[&str], operation: &str, test:
         ffi(operation, case["payload"].clone())
     });
     fixture
+}
+
+/// The policy rule at `index` that a user wrote.
+pub(crate) fn custom_rule(
+    index: u32,
+    target: EffectiveTarget,
+    domains: &[&str],
+    ips: &[&str],
+) -> EffectiveRuleV2 {
+    EffectiveRuleV2 {
+        id: format!("r-{index}"),
+        target,
+        domains: domains.iter().map(|s| (*s).to_owned()).collect(),
+        ips: ips.iter().map(|s| (*s).to_owned()).collect(),
+        origin: EffectiveRouteOrigin::Custom { index },
+    }
+}
+
+pub(crate) fn server_target(
+    slot: u32,
+    server: Value,
+    preferred_ip: Option<PreferredIp>,
+    dns_hosts: BTreeMap<String, Vec<String>>,
+) -> PolicyServerTarget {
+    PolicyServerTarget {
+        slot,
+        server,
+        preferred_ip,
+        dns_hosts,
+    }
 }
 
 /// The one outbound tagged `tag` in a compiled Xray config.
