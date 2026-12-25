@@ -633,6 +633,30 @@ class CatalogTest {
         assertTrue("No list is left that failed", route.isNull("managedError"))
     }
 
+    @Test fun aStartThatFetchesTheMissingListKeepsTheErrorOfACachedOne() {
+        fun source(id: String) = obj("id" to id, "url" to "https://$id.example/list", "destination" to "proxy", "matchMode" to "exact")
+        val route = obj("id" to "r1", "profile" to obj("ManagedSources" to JSONArray(listOf(source("a"), source("b")))),
+            "lists" to obj("a" to JSONArray(listOf("full:cached.example"))), "nextManagedRefreshAt" to 100.0)
+        val catalog = Catalog(obj("profiles" to JSONArray(listOf(route))))
+        val fetched = mutableListOf<String>()
+        fun refresh(time: Double, down: Boolean, onlyMissing: Boolean) = catalog.refreshManaged("r1", onlyMissing = onlyMissing, time = time,
+            fetch = { _, url -> fetched += url; if (down) throw AppFailure("fetch_failed") else "x.example" },
+            parse = { text, _ -> JSONArray(listOf("full:$text")) }, merge = { _, lists -> obj("lists" to lists) })
+        refresh(1000.0, down = true, onlyMissing = false)
+        val next = route.getDouble("nextManagedRefreshAt")
+        assertEquals(1, route.getInt("managedFailures"))
+        fetched.clear()
+        refresh(1010.0, down = false, onlyMissing = true)
+        assertEquals(listOf("https://b.example/list"), fetched)
+        assertEquals("fetch_failed", route.string("managedError"))
+        assertEquals(listOf("a"), route.strings("managedFailedLists"))
+        assertEquals("The retry of the other list stays due", next, route.getDouble("nextManagedRefreshAt"), 0.0)
+        assertEquals(1, route.getInt("managedFailures"))
+        refresh(1020.0, down = false, onlyMissing = false)
+        assertTrue("Both lists are fresh", route.isNull("managedError"))
+        assertEquals(emptyList<String>(), route.strings("managedFailedLists"))
+    }
+
     @Test fun managedListRevisionsReuseOnTargetOnlyChangeAndSameNameImportProtectsLocalPolicy() {
         val cat = Catalog(obj("version" to 1, "installationID" to "b".repeat(64),
             "subscriptions" to JSONArray(listOf(obj("id" to "sub-1", "name" to "Sub", "nodes" to JSONArray(listOf(backupNode("n1", "n1.example")))))),

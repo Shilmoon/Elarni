@@ -1019,7 +1019,13 @@ class Catalog(
                 route.put("managedError", JSONObject.NULL)
             return
         }
-        if (onlyMissing && error == null && waiting.isNotEmpty()) { route.put("managedError", "approval_required"); return }
+        // The lists this left alone keep their failure, its error and its retry.
+        val left = if (onlyMissing) route.strings("managedFailedLists").filter { id -> all.any { it.string("id") == id } } - sources.map { it.string("id") }.toSet() else emptyList()
+        if (error == null && (left.isNotEmpty() || onlyMissing && waiting.isNotEmpty())) {
+            route.put("managedFailedLists", JSONArray(left))
+            if (waiting.isNotEmpty()) route.put("managedError", "approval_required")
+            return
+        }
         val existing = if (route.isNull("nextManagedRefreshAt")) null
             else route.optDouble("nextManagedRefreshAt", Double.NaN).takeIf { it.isFinite() }
         val outcome = managedRefreshSchedule(
@@ -1035,7 +1041,7 @@ class Catalog(
             ),
             domain,
         )
-        route.put("managedError", error ?: JSONObject.NULL).put("managedFailedLists", JSONArray(failed))
+        route.put("managedError", error ?: JSONObject.NULL).put("managedFailedLists", JSONArray(left + failed))
             .put("managedFailures", outcome.getInt("failures"))
             .put("nextManagedRefreshAt", outcome.getDouble("nextRefreshAt"))
     }
