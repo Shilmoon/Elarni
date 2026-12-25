@@ -321,7 +321,6 @@ impl Combined {
             | CompileError::PolicyTargetUnsupportedProtocol
             | CompileError::PolicyTargetMalformed
             | CompileError::PolicyReferenceMissing
-            | CompileError::PolicyGroupUnsupported
             | CompileError::PolicyGroupCycle
             | CompileError::PolicyDnsConflict(_)
             | CompileError::InvalidPolicy(_) => "policy",

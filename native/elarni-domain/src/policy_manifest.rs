@@ -779,28 +779,21 @@ impl PolicyManifest {
     }
 
     /// Resolves a declared managed policy group's active and inactive alternative outbound tags
-    /// against its prepared membership, optional live selection override, failed/unprepared
-    /// overrides, and live outbound table.
+    /// against its prepared membership, optional live selection override, and live outbound table.
     ///
     /// Managed policy groups always fail closed to [`Self::block_tag`] (never `outbounds[0]`).
-    /// Unprepared, failed, or blackholed members are never returned as active or alternative tags.
+    /// Unprepared or blackholed members are never returned as active or alternative tags.
     pub(crate) fn resolve_group_members<'a>(
         &'a self,
         group: &'a PolicyGroupManifest,
         live_choice: Option<PolicyGroupLiveChoice>,
-        failed_outbounds: &BTreeSet<String>,
-        unprepared_members: &BTreeSet<(u32, u32)>,
         is_live_outbound: impl Fn(&str) -> bool,
     ) -> PolicyGroupResolvedMembers<'a> {
         let usable: Vec<&PolicyMemberManifest> = group
             .members
             .iter()
             .filter(|member| {
-                member.prepared
-                    && !unprepared_members.contains(&(group.slot, member.slot))
-                    && !failed_outbounds.contains(&member.tag)
-                    && member.tag != self.block_tag
-                    && is_live_outbound(&member.tag)
+                member.prepared && member.tag != self.block_tag && is_live_outbound(&member.tag)
             })
             .collect();
         if usable.is_empty() {

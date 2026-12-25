@@ -1857,24 +1857,13 @@ impl CompileProfileRequest {
 }
 
 /// `directSources`: the payload of `compileProfile` (with "profile") or of `compileOutbound`, and
-/// optional `files` (`GeoFiles`) on v1, or a versioned (`policyVersion: 1`) compile/prepared-config
-/// payload with `PolicyManifest`, Strict DNS suppression, live selection state, and prepared/failed
-/// member overrides on v2. Answers `{schemaVersion: 1, [policyVersion: 1], sources: [{id, certainty}]}`,
-/// or what the compile operation answers when it refuses the payload.
+/// optional `files` (`GeoFiles`) on v1, or a versioned (`policyVersion: 1`) compile payload with
+/// Strict DNS suppression and live selection state on v2. Answers
+/// `{schemaVersion: 1, [policyVersion: 1], sources: [{id, certainty}]}`, or what the compile
+/// operation answers when it refuses the payload.
 fn direct_sources(raw: &[u8], payload: &Value) -> Result<Value, Refused> {
-    const POLICY_DIRECT_SOURCES_KEYS: [&str; 11] = [
-        "config",
-        "configUtf8",
-        "policyManifest",
-        "strictKillSwitch",
-        "systemDnsUnavailable",
-        "liveState",
-        "failedOutbounds",
-        "unpreparedMembers",
-        "manualGroups",
-        "isProfile",
-        "prefix",
-    ];
+    const POLICY_DIRECT_SOURCES_KEYS: [&str; 3] =
+        ["strictKillSwitch", "systemDnsUnavailable", "liveState"];
     if payload_requests_policy_compilation(payload)
         || has_any_key(payload, &POLICY_DIRECT_SOURCES_KEYS)
     {
@@ -1903,9 +1892,6 @@ fn direct_sources(raw: &[u8], payload: &Value) -> Result<Value, Refused> {
 
 fn policy_direct_sources(raw: &[u8]) -> Result<Value, Refused> {
     let mut payload = policy_compile_payload(raw)?;
-    if payload.contains_key("config") || payload.contains_key("configUtf8") {
-        return prepared_direct_sources(raw);
-    }
     let profile = payload.contains_key("profile");
     if profile && payload.contains_key("outbound") {
         return Err(policy_invalid(
@@ -1931,8 +1917,6 @@ struct DirectSourcesOptions {
     /// Under the Strict kill switch, or as the payload says.
     system_dns_unavailable: bool,
     live_state: Option<crate::direct_sources::DirectSourcesLiveState>,
-    failed_outbounds: std::collections::BTreeSet<String>,
-    unprepared_members: Vec<crate::direct_sources::UnpreparedMemberRef>,
 }
 
 impl DirectSourcesOptions {
@@ -1955,24 +1939,8 @@ impl DirectSourcesOptions {
             files: files.map(|files| files.0).unwrap_or_default(),
             system_dns_unavailable: strict_kill_switch || system_dns_unavailable,
             live_state: option(payload, "liveState")?,
-            failed_outbounds: checked_failed_outbounds(option(payload, "failedOutbounds")?)?,
-            unprepared_members: option(payload, "unpreparedMembers")?.unwrap_or_default(),
         })
     }
-}
-
-fn checked_failed_outbounds(
-    failed: Option<std::collections::BTreeSet<String>>,
-) -> Result<std::collections::BTreeSet<String>, Refused> {
-    let failed = failed.unwrap_or_default();
-    if failed.len() > crate::direct_sources::MAX_DIRECT_SOURCE_GROUPS
-        || failed
-            .iter()
-            .any(|tag| tag.is_empty() || tag.chars().any(char::is_control))
-    {
-        return Err(policy_invalid("invalid failedOutbounds"));
-    }
-    Ok(failed)
 }
 
 /// [config] read back for `directSources`, unless its compile operation could not answer with
@@ -2023,7 +1991,6 @@ fn profile_direct_sources(
         policy_manifest: result.policy_manifest.as_ref(),
         failover: result.failover.as_ref(),
         manual_alternatives,
-        verified_block_tag: None,
         compiled_from: Some(&request),
     }
     .sources(options)
@@ -2045,87 +2012,9 @@ fn outbound_direct_sources(
         policy_manifest: compiled.policy_manifest.as_ref(),
         failover: None,
         manual_alternatives: crate::direct_sources::ManualAlternatives::default(),
-        verified_block_tag: None,
         compiled_from: None,
     }
     .sources(options)
-}
-
-/// `directSources` for a config already compiled, and possibly prepared.
-fn prepared_direct_sources(raw: &[u8]) -> Result<Value, Refused> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct Payload {
-        policy_version: u32,
-        config: Option<Value>,
-        config_utf8: Option<String>,
-        policy_manifest: Option<Value>,
-        failover: Option<ProfileFailover>,
-        prefix: Option<String>,
-        is_profile: Option<bool>,
-        files: Option<crate::routing_explain::GeoFiles>,
-        strict_kill_switch: Option<bool>,
-        system_dns_unavailable: Option<bool>,
-        live_state: Option<crate::direct_sources::DirectSourcesLiveState>,
-        failed_outbounds: Option<std::collections::BTreeSet<String>>,
-        unprepared_members: Option<Vec<crate::direct_sources::UnpreparedMemberRef>>,
-        manual_groups: Option<Vec<crate::direct_sources::ManualGroupSpec>>,
-    }
-    let refused = policy_invalid("invalid prepared direct sources payload");
-    let Strict(request): Strict<Payload> = strict(raw, refused)?;
-    let (config, config_bytes): (Value, Option<Vec<u8>>) =
-        match (request.config, request.config_utf8) {
-            (Some(config), None) => (config, None),
-            (None, Some(text)) => {
-                let UniqueJsonValue(config) = serde_json::from_str(&text)
-                    .map_err(|_| policy_invalid("invalid configUtf8 payload"))?;
-                if !config.is_object() {
-                    return Err(policy_invalid("configUtf8 must decode to a JSON object"));
-                }
-                (config, Some(text.into_bytes()))
-            }
-            _ => return Err(policy_invalid("config or configUtf8 object is required")),
-        };
-    crate::direct_sources::validate_prepared_config(&config).map_err(policy_invalid)?;
-    let manifest = request
-        .policy_manifest
-        .map(|manifest| decode_policy_manifest(&manifest, &config, config_bytes.as_deref()))
-        .transpose()?;
-    let prefix = request
-        .prefix
-        .unwrap_or_else(|| crate::direct_sources::OUTBOUND_PREFIX.to_owned());
-    if prefix.is_empty() || prefix.len() > 64 || prefix.chars().any(char::is_control) {
-        return Err(policy_invalid("invalid prefix"));
-    }
-    let failed_outbounds = checked_failed_outbounds(request.failed_outbounds)?;
-    let block_tag = crate::direct_sources::effective_block_tag(&config, manifest.as_ref());
-    let manual_alternatives = crate::direct_sources::extract_manual_group_specs(
-        &request.manual_groups.unwrap_or_default(),
-        &config,
-        &prefix,
-        manifest.as_ref(),
-        Some(block_tag),
-    )
-    .map_err(policy_invalid)?;
-    DirectSourcesInput {
-        policy_version: Some(request.policy_version),
-        config: &config,
-        prefix: &prefix,
-        is_profile: request.is_profile.unwrap_or(false),
-        policy_manifest: manifest.as_ref(),
-        failover: request.failover.as_ref(),
-        manual_alternatives,
-        verified_block_tag: Some(block_tag),
-        compiled_from: None,
-    }
-    .sources(DirectSourcesOptions {
-        files: request.files.unwrap_or_default(),
-        system_dns_unavailable: request.strict_kill_switch.unwrap_or(false)
-            || request.system_dns_unavailable.unwrap_or(false),
-        live_state: request.live_state,
-        failed_outbounds,
-        unprepared_members: request.unprepared_members.unwrap_or_default(),
-    })
 }
 
 /// A config `directSources` looks through, and what is known of its tags.
@@ -2137,20 +2026,14 @@ struct DirectSourcesInput<'a> {
     policy_manifest: Option<&'a PolicyManifest>,
     failover: Option<&'a ProfileFailover>,
     manual_alternatives: crate::direct_sources::ManualAlternatives,
-    verified_block_tag: Option<Option<&'a str>>,
     /// The request [config] was compiled from, for its failover candidates.
     compiled_from: Option<&'a CompileProfileRequest>,
 }
 
 impl DirectSourcesInput<'_> {
     fn sources(self, options: DirectSourcesOptions) -> Result<Value, Refused> {
-        let unprepared_members = crate::direct_sources::validate_unprepared_members(
-            &options.unprepared_members,
-            self.policy_manifest,
-        )
-        .map_err(policy_invalid)?;
         if let Some(live) = &options.live_state {
-            live.validate(self.policy_manifest, self.config)
+            live.validate(self.policy_manifest)
                 .map_err(policy_invalid)?;
         }
         let lists =
@@ -2160,10 +2043,7 @@ impl DirectSourcesInput<'_> {
             failover: self.failover,
             live_state: options.live_state.as_ref(),
             system_dns_unavailable: options.system_dns_unavailable,
-            failed_outbounds: options.failed_outbounds,
-            unprepared_members,
             manual_alternatives: self.manual_alternatives,
-            verified_block_tag: self.verified_block_tag,
         };
         let mut found = crate::direct_sources::collect_direct_sources_with_context(
             self.config,
@@ -2224,7 +2104,6 @@ fn merge_admitted_candidate_manual_sources(
                 config,
                 &member.tag,
                 member.set.as_deref(),
-                primary_context,
             )
         {
             continue;
@@ -2251,7 +2130,7 @@ fn merge_admitted_candidate_manual_sources(
         let Ok(candidate_config) = serde_json::from_slice::<Value>(&result.config) else {
             continue;
         };
-        // The primary's live groups and unprepared members, where the candidate has the same slots.
+        // The primary's live groups, where the candidate has the same slots.
         let manifest = result.policy_manifest.as_ref();
         let has_slot = |group: u32, member: Option<u32>| {
             manifest
@@ -2270,25 +2149,15 @@ fn merge_admitted_candidate_manual_sources(
                         .filter(|group| has_slot(group.slot, group.active_member))
                         .cloned()
                         .collect(),
-                    active_rule_set: None,
-                    recovery_state_unknown: live.recovery_state_unknown,
                 });
         let context = crate::direct_sources::DirectSourcesContext {
             policy_manifest: manifest,
             failover: None,
             live_state: live_state.as_ref(),
             system_dns_unavailable: primary_context.system_dns_unavailable,
-            failed_outbounds: primary_context.failed_outbounds.clone(),
-            unprepared_members: primary_context
-                .unprepared_members
-                .iter()
-                .copied()
-                .filter(|&(group, member)| has_slot(group, Some(member)))
-                .collect(),
             manual_alternatives: crate::direct_sources::extract_profile_manual_alternatives(
                 &candidate.server,
             ),
-            verified_block_tag: None,
         };
         let sources = crate::direct_sources::collect_direct_sources_with_context(
             &candidate_config,
