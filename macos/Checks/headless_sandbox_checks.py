@@ -1,7 +1,6 @@
 """Signed App Sandbox IPC only; owns a test container, never uses VPN APIs."""
 import fcntl
 import json
-import os
 import pathlib
 import plistlib
 import select
@@ -94,7 +93,4 @@ def check(executable):
 
 
 if __name__ == '__main__':
-    # Every checkout signs its fixture with the same identifier, so all of them share one container: one run at a time.
-    with open(f'/tmp/elarni-control-checks-{os.getuid()}.lock', 'w') as turn:
-        fcntl.flock(turn, fcntl.LOCK_EX)
-        run(pathlib.Path(sys.argv[1]).resolve(strict=True))
+    run(pathlib.Path(sys.argv[1]).resolve(strict=True))

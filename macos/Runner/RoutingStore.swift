@@ -339,22 +339,20 @@ final class RoutingStore {
   }
 
   func previewRoutes(subscriptionID: String) throws -> [String: Any]? {
-    guard let id = catalog.assignments[subscriptionID],
-          let record = catalog.profiles.first(where: { $0.id == id && $0.enabled }) else { return nil }
+    guard let record = enabledProfile(subscriptionID) else { return nil }
     return try JSONSerialization.jsonObject(with: record.routeModel) as? [String: Any]
   }
 
   /// The routes previewRoutes returns, as sorted-key JSON with its digest: what the revisions of a subscription's
   /// servers hash. A route model may be megabytes, so it is parsed and written again only after it changed.
   func previewRouteKey(subscriptionID: String) throws -> (sorted: Data, digest: String) {
-    guard let id = catalog.assignments[subscriptionID],
-          let record = catalog.profiles.first(where: { $0.id == id && $0.enabled }) else { return Self.noRoutes }
-    if let kept = routeKeys[id], kept.model == record.routeModel { return (kept.sorted, kept.digest) }
+    guard let record = enabledProfile(subscriptionID) else { return Self.noRoutes }
+    if let kept = routeKeys[record.id], kept.model == record.routeModel { return (kept.sorted, kept.digest) }
     let routes = try JSONSerialization.jsonObject(with: record.routeModel) as? [String: Any]
     let sorted = try JSONSerialization.data(withJSONObject: routes ?? [:], options: [.sortedKeys])
     let digest = Data(SHA256.hash(data: sorted)).base64EncodedString()
     routeKeys = routeKeys.filter { key, _ in catalog.profiles.contains { $0.id == key } }
-    routeKeys[id] = (record.routeModel, sorted, digest)
+    routeKeys[record.id] = (record.routeModel, sorted, digest)
     return (sorted, digest)
   }
   private var routeKeys: [String: (model: Data, sorted: Data, digest: String)] = [:]
@@ -363,8 +361,7 @@ final class RoutingStore {
   /// The complete original geofiles of the routing previewRoutes returns (each profile's `original` in
   /// snapshot()), as the explain operations and `directSources` take them (`GeoFiles`); empty without one.
   func geoFiles(subscriptionID: String) -> [String: String] {
-    guard let id = catalog.assignments[subscriptionID],
-          let record = catalog.profiles.first(where: { $0.id == id && $0.enabled }) else { return [:] }
+    guard let record = enabledProfile(subscriptionID) else { return [:] }
     var files: [String: String] = [:]
     if let sites = originalAssetURL(for: record, name: "geosite") { files["sites"] = sites.path }
     if let networks = originalAssetURL(for: record, name: "geoip") { files["networks"] = networks.path }
@@ -372,8 +369,7 @@ final class RoutingStore {
   }
 
   func previewAssetRevision(subscriptionID: String) -> String? {
-    guard let id = catalog.assignments[subscriptionID],
-          let record = catalog.profiles.first(where: { $0.id == id && $0.enabled }) else { return nil }
+    guard let record = enabledProfile(subscriptionID) else { return nil }
     return record.assetRevision
   }
 #if os(iOS)
@@ -601,38 +597,11 @@ final class RoutingStore {
   }
 
   /// Computes current catalog policy repair items across pending identity changes, unavailable rules,
-  /// blocked manual groups, and empty groups (optionally scoped to one subscription's active profile).
-  func policyRepairSummary(forSubscriptionID subscriptionID: String? = nil) -> PolicyRepairSummary {
-    let targetProfiles: [RoutingRecord]
-    if let subscriptionID {
-      if let active = enabledProfile(subscriptionID) {
-        targetProfiles = [active]
-      } else {
-        targetProfiles = []
-      }
-    } else {
-      targetProfiles = catalog.profiles
-    }
-    let profileIDs = Set(targetProfiles.map(\.id))
-    let referencedGroups: Set<String>? = subscriptionID == nil ? nil : Set(targetProfiles.flatMap {
-      $0.policy?.referencedGroupIDs ?? []
-    })
-    let pendingDetails = pendingIdentityChangeDetails().filter { item in
-      guard subscriptionID != nil else { return true }
-      guard let locator = item["locator"] as? [String: Any],
-            let kind = locator["kind"] as? String else { return false }
-      switch kind {
-      case "customRule", "managedRule":
-        return (locator["profileId"] as? String).map { profileIDs.contains($0) } ?? false
-      case "groupMember":
-        guard let gid = locator["groupId"] as? String else { return false }
-        return referencedGroups?.contains(gid) ?? true
-      default:
-        return false
-      }
-    }
+  /// blocked manual groups, and empty groups.
+  func policyRepairSummary() -> PolicyRepairSummary {
+    let pendingDetails = pendingIdentityChangeDetails()
     var unavailableRules = 0
-    for record in targetProfiles {
+    for record in catalog.profiles {
       guard let policy = record.policy else { continue }
       for rule in policy.rules {
         switch rule {
@@ -646,7 +615,6 @@ final class RoutingStore {
     var blockedGroups = 0
     var emptyGroups = 0
     for group in catalog.policyGroups ?? [] {
-      if let referencedGroups, !referencedGroups.contains(group.id) { continue }
       if group.members.isEmpty {
         emptyGroups += 1
       } else if group.blockedReason != nil || (group.strategy == .select && group.selectedMemberId == nil) {
@@ -821,6 +789,17 @@ final class RoutingStore {
     ]
   }
 
+  /// Makes one change; when it fails, the catalog and its revision are what they were.
+  private func rollingBack<T>(_ change: () throws -> T) throws -> T {
+    let previous = catalog
+    let previousRevision = currentRevision
+    do { return try change() } catch {
+      catalog = previous
+      currentRevision = previousRevision
+      throw error
+    }
+  }
+
   /// Stores policy groups, the policies of the given profiles (nil takes one away) and their bindings. `edited`: the user
   /// changed them, so a profile whose policy differs is the user's own now.
   func applyPolicyState(
@@ -830,9 +809,7 @@ final class RoutingStore {
     revision: UInt64,
     edited: Bool = false
   ) throws {
-    let previous = catalog
-    let previousRevision = currentRevision
-    do {
+    try rollingBack {
       catalog.policyGroups = groups.isEmpty ? nil : groups
       catalog.policyBindings = bindings.isEmpty ? nil : bindings
       for (profileID, policy) in profilePolicies {
@@ -858,10 +835,6 @@ final class RoutingStore {
         catalog.routingMutationRevision = nil
       }
       try save()
-    } catch {
-      catalog = previous
-      currentRevision = previousRevision
-      throw error
     }
   }
 
@@ -919,15 +892,26 @@ final class RoutingStore {
     excludedSubscriptionIDs: Set<String>,
     validSubscriptionIDs: Set<String>? = nil
   ) -> Bool {
-    catalog.profiles.contains { record in
-      if record.restrictedLineage == true { return true }
-      let derived = profileDerivedSubscriptionIDs(id: record.id)
-      if derived.contains(where: excludedSubscriptionIDs.contains) { return true }
-      if let validSubscriptionIDs, derived.contains(where: { !validSubscriptionIDs.contains($0) }) {
-        return true
-      }
-      return false
+    catalog.profiles.contains { isExcludedFromBackup($0, excluded: excludedSubscriptionIDs, valid: validSubscriptionIDs) }
+  }
+
+  /// Whether a backup leaves a profile out: restricted, or taken from a subscription that is excluded or gone.
+  private func isExcludedFromBackup(_ record: RoutingRecord, excluded: Set<String>, valid: Set<String>?) -> Bool {
+    if record.restrictedLineage == true { return true }
+    let derived = profileDerivedSubscriptionIDs(id: record.id)
+    if derived.contains(where: excluded.contains) { return true }
+    guard let valid else { return false }
+    return derived.contains { !valid.contains($0) }
+  }
+
+  private func backupRoute(_ record: RoutingRecord) throws -> [String: Any] {
+    var result: [String: Any] = ["id": record.id, "enabled": record.enabled, "edited": record.edited,
+      "profile": try JSONSerialization.jsonObject(with: record.workingProfile)]
+    if let source = record.providerSubscriptionID, let original = record.providerProfile {
+      result["providerSubscriptionId"] = source
+      result["providerProfile"] = try JSONSerialization.jsonObject(with: original)
     }
+    return result
   }
 
   func profileDerivedSubscriptionIDs(id: String) -> [String] {
@@ -992,25 +976,11 @@ final class RoutingStore {
     excludedSubscriptionIDs: Set<String> = [],
     validSubscriptionIDs: Set<String>? = nil
   ) throws -> [String: Any] {
-    let keptProfiles = catalog.profiles.filter { record in
-      if record.restrictedLineage == true { return false }
-      let derived = profileDerivedSubscriptionIDs(id: record.id)
-      if derived.contains(where: excludedSubscriptionIDs.contains) { return false }
-      if let validSubscriptionIDs, derived.contains(where: { !validSubscriptionIDs.contains($0) }) {
-        return false
-      }
-      return true
+    let keptProfiles = catalog.profiles.filter {
+      !isExcludedFromBackup($0, excluded: excludedSubscriptionIDs, valid: validSubscriptionIDs)
     }
     let keptIDs = Set(keptProfiles.map(\.id))
-    let routes: [[String: Any]] = try keptProfiles.map { record in
-      var result: [String: Any] = ["id": record.id, "enabled": record.enabled, "edited": record.edited,
-        "profile": try JSONSerialization.jsonObject(with: record.workingProfile)]
-      if let source = record.providerSubscriptionID, let original = record.providerProfile {
-        result["providerSubscriptionId"] = source
-        result["providerProfile"] = try JSONSerialization.jsonObject(with: original)
-      }
-      return result
-    }
+    let routes = try keptProfiles.map(backupRoute)
     let assignments = catalog.assignments.filter {
       !excludedSubscriptionIDs.contains($0.key) && keptIDs.contains($0.value)
     }
@@ -1022,16 +992,7 @@ final class RoutingStore {
     validSubscriptionIDs: Set<String>? = nil
   ) throws -> [String: Any] {
     let routes: [[String: Any]] = try catalog.profiles.map { record in
-      var result: [String: Any] = [
-        "id": record.id,
-        "enabled": record.enabled,
-        "edited": record.edited,
-        "profile": try JSONSerialization.jsonObject(with: record.workingProfile),
-      ]
-      if let source = record.providerSubscriptionID, let original = record.providerProfile {
-        result["providerSubscriptionId"] = source
-        result["providerProfile"] = try JSONSerialization.jsonObject(with: original)
-      }
+      var result = try backupRoute(record)
       if let policy = record.policy {
         result["policy"] = try RoutingDomainDecoder.encodeJSONObject(policy)
       }
@@ -1065,7 +1026,7 @@ final class RoutingStore {
     routes: [[String: Any]],
     assignments: [String: String],
     policyGroups: [PolicyGroup],
-    manual: [String],
+    manual: [String]?,
     revision: UInt64
   ) throws -> Data {
     let previous = catalog
@@ -1077,6 +1038,7 @@ final class RoutingStore {
             let enabled = entry["enabled"] as? Bool,
             let edited = entry["edited"] as? Bool,
             let raw = entry["profile"] as? [String: Any] else { throw RoutingStoreError.invalidImport }
+      // The user's own backup keeps the names its System DNS asks the network for; a provider's original has none.
       let decoded = try RoutingDomainDecoder.decode(
         String(decoding: JSONSerialization.data(withJSONObject: raw), as: UTF8.self),
         keepSystemDns: true
@@ -1115,7 +1077,7 @@ final class RoutingStore {
       try rebuildManaged(index: catalog.profiles.count - 1)
     }
     catalog.assignments = assignments
-    catalog.manualAssignments = manual.isEmpty ? nil : manual
+    catalog.manualAssignments = manual
     catalog.policyGroups = policyGroups.isEmpty ? nil : policyGroups
     currentRevision = revision
     if hasV2PolicyState || catalog.schemaVersion == 2 {
@@ -1131,37 +1093,16 @@ final class RoutingStore {
     assignments: [String: String],
     manualRoutingSourceIDs: [String] = []
   ) throws -> Data {
-    let previous = catalog
-    defer { catalog = previous }
-    catalog = RoutingCatalog(schemaVersion: 1, profiles: [], assignments: [:])
-    for entry in routes {
-      guard let oldID = entry["id"] as? String, let id = routeIDs[oldID],
-            let enabled = entry["enabled"] as? Bool, let edited = entry["edited"] as? Bool,
-            let raw = entry["profile"] as? [String: Any] else { throw RoutingStoreError.invalidImport }
-      // The user's own backup keeps the names its System DNS asks the network for; a provider's original has none.
-      let decoded = try RoutingDomainDecoder.decode(String(decoding: JSONSerialization.data(withJSONObject: raw), as: UTF8.self), keepSystemDns: true)
-      guard let profile = decoded.profile, let model = decoded.routeModel else { throw RoutingStoreError.invalidImport }
-      var originalProfile: Data?, originalModel: Data?
-      if let raw = entry["providerProfile"] as? [String: Any] {
-        let original = try RoutingDomainDecoder.decode(String(decoding: JSONSerialization.data(withJSONObject: raw), as: UTF8.self))
-        guard let profile = original.profile, let model = original.routeModel else { throw RoutingStoreError.invalidImport }
-        originalProfile = try JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys])
-        originalModel = try JSONSerialization.data(withJSONObject: model, options: [.sortedKeys])
-      }
-      let hasGeo = ["Geoipurl", "Geositeurl"].contains { (profile[$0] as? String)?.isEmpty == false }
-      catalog.profiles.append(RoutingRecord(id: id, name: profile["Name"] as? String ?? "Routing Profile",
-        providerSubscriptionID: routeProviderMap[id],
-        providerProfile: originalProfile, providerRouteModel: originalModel,
-        workingProfile: try JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys]),
-        routeModel: try JSONSerialization.data(withJSONObject: model, options: [.sortedKeys]),
-        edited: edited, enabled: enabled, updatedAt: Date(), geofileStatus: hasGeo ? "pending" : "ready",
-        geoipURL: profile["Geoipurl"] as? String, geositeURL: profile["Geositeurl"] as? String,
-        reductionStatus: "disabled"))
-      try rebuildManaged(index: catalog.profiles.count - 1)
+    let mapped = routes.map { entry in
+      let id = (entry["id"] as? String).flatMap { routeIDs[$0] }
+      var route = entry
+      route["id"] = id
+      route["providerSubscriptionId"] = id.flatMap { routeProviderMap[$0] }
+      route["policy"] = nil
+      return route
     }
-    catalog.assignments = assignments
-    catalog.manualAssignments = manualRoutingSourceIDs
-    return try checkpoint()
+    return try stageBackupV2(routes: mapped, assignments: assignments, policyGroups: [],
+      manual: manualRoutingSourceIDs, revision: currentRevision)
   }
 
   func restore(_ checkpoint: Data) throws {
@@ -1200,14 +1141,12 @@ final class RoutingStore {
   /// imported profile cannot bring.
   func importContent(_ content: String, selectedSubscriptionID: String?, asNew: Bool = false) throws -> [String: Any] {
     let decoded = try RoutingDomainDecoder.decode(content, keepSystemDns: asNew)
-    let previousCatalog = catalog
-    let previousRevision = currentRevision
     if decoded.action == "off" {
       guard let selectedSubscriptionID else { throw RoutingStoreError.noSelectedSubscription }
-      assignByUser(selectedSubscriptionID, nil)
-      bumpRevisionForMutation()
-      do { try save(notifyRevision: true) } catch {
-        catalog = previousCatalog; currentRevision = previousRevision; throw error
+      try rollingBack {
+        assignByUser(selectedSubscriptionID, nil)
+        bumpRevisionForMutation()
+        try save(notifyRevision: true)
       }
       return snapshot()
     }
@@ -1232,35 +1171,35 @@ final class RoutingStore {
     }
     let profileData = try JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys])
     let routeData = try JSONSerialization.data(withJSONObject: routeModel, options: [.sortedKeys])
-    let id: String
-    let previous: RoutingRecord?
-    if !asNew, !protectedSameName, let index = catalog.profiles.firstIndex(where: {
-      $0.providerSubscriptionID == nil && $0.name == name && $0.policy == nil
-    }) {
-      previous = catalog.profiles[index]
-      id = catalog.profiles[index].id
-      catalog.profiles[index].workingProfile = profileData
-      catalog.profiles[index].routeModel = routeData
-      catalog.profiles[index].edited = true
-      catalog.profiles[index].updatedAt = Date()
-    } else {
-      previous = nil
-      id = UUID().uuidString.lowercased()
-      catalog.profiles.append(RoutingRecord(
-        id: id,
-        name: name,
-        workingProfile: profileData,
-        routeModel: routeData,
-        edited: true,
-        enabled: true,
-        updatedAt: Date(),
-        geofileStatus: "pending",
-        geoipURL: profile["Geoipurl"] as? String,
-        geositeURL: profile["Geositeurl"] as? String,
-        reductionStatus: "disabled"
-      ))
-    }
-    do {
+    return try rollingBack {
+      let id: String
+      let previous: RoutingRecord?
+      if !asNew, !protectedSameName, let index = catalog.profiles.firstIndex(where: {
+        $0.providerSubscriptionID == nil && $0.name == name && $0.policy == nil
+      }) {
+        previous = catalog.profiles[index]
+        id = catalog.profiles[index].id
+        catalog.profiles[index].workingProfile = profileData
+        catalog.profiles[index].routeModel = routeData
+        catalog.profiles[index].edited = true
+        catalog.profiles[index].updatedAt = Date()
+      } else {
+        previous = nil
+        id = UUID().uuidString.lowercased()
+        catalog.profiles.append(RoutingRecord(
+          id: id,
+          name: name,
+          workingProfile: profileData,
+          routeModel: routeData,
+          edited: true,
+          enabled: true,
+          updatedAt: Date(),
+          geofileStatus: "pending",
+          geoipURL: profile["Geoipurl"] as? String,
+          geositeURL: profile["Geositeurl"] as? String,
+          reductionStatus: "disabled"
+        ))
+      }
       if decoded.activate {
         guard let selectedSubscriptionID else { throw RoutingStoreError.noSelectedSubscription }
         assignByUser(selectedSubscriptionID, id)
@@ -1272,31 +1211,22 @@ final class RoutingStore {
       bumpRevisionForMutation()
       try save(notifyRevision: true)
       return snapshot()
-    } catch {
-      catalog = previousCatalog
-      currentRevision = previousRevision
-      throw error
     }
   }
 
   func importProvider(_ content: String, subscriptionID: String, persist: Bool = true) throws {
     let decoded = try RoutingDomainDecoder.decode(content)
-    let previousCatalog = catalog
-    let previousRevision = currentRevision
     if decoded.action == "off" {
       let assignedHasPolicy = catalog.assignments[subscriptionID]
         .flatMap { assignedID in catalog.profiles.first(where: { $0.id == assignedID }) }?
         .policy != nil
-      if !isManual(subscriptionID: subscriptionID) && !assignedHasPolicy,
-         catalog.assignments.removeValue(forKey: subscriptionID) != nil {
-        if persist {
+      return try rollingBack {
+        if !isManual(subscriptionID: subscriptionID) && !assignedHasPolicy,
+           catalog.assignments.removeValue(forKey: subscriptionID) != nil, persist {
           bumpRevisionForMutation()
-          do { try save(notifyRevision: true) } catch {
-            catalog = previousCatalog; currentRevision = previousRevision; throw error
-          }
+          try save(notifyRevision: true)
         }
       }
-      return
     }
     guard let profile = decoded.profile,
           let routeModel = decoded.routeModel else {
@@ -1306,9 +1236,9 @@ final class RoutingStore {
       ?? "Routing Profile"
     let profileData = try JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys])
     let routeData = try JSONSerialization.data(withJSONObject: routeModel, options: [.sortedKeys])
-    let id: String
-    var previous: RoutingRecord?
-    do {
+    try rollingBack {
+      let id: String
+      var previous: RoutingRecord?
       if let index = catalog.profiles.firstIndex(where: {
         $0.providerSubscriptionID == subscriptionID
       }) {
@@ -1353,10 +1283,6 @@ final class RoutingStore {
         bumpRevisionForMutation()
         try save(notifyRevision: true)
       }
-    } catch {
-      catalog = previousCatalog
-      currentRevision = previousRevision
-      throw error
     }
   }
 
@@ -1375,9 +1301,7 @@ final class RoutingStore {
     let name = (profile["Name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
       ?? "Routing Profile"
     let previous = catalog.profiles[index]
-    let previousCatalog = catalog
-    let previousRevision = currentRevision
-    do {
+    return try rollingBack {
       if !keepsPolicy, var existingPolicy = catalog.profiles[index].policy {
         let rawSources = profile["ManagedSources"] as? [[String: Any]] ?? []
         let nonDNSSourceIDs = rawSources.compactMap { entry -> String? in
@@ -1433,10 +1357,6 @@ final class RoutingStore {
       bumpRevisionForMutation()
       try save(notifyRevision: true)
       return snapshot()
-    } catch {
-      catalog = previousCatalog
-      currentRevision = previousRevision
-      throw error
     }
   }
 
@@ -1572,10 +1492,8 @@ final class RoutingStore {
           let providerRouteModel = catalog.profiles[index].providerRouteModel else {
       throw RoutingStoreError.notFound
     }
-    let previousCatalog = catalog
-    let previousRevision = currentRevision
     let previous = catalog.profiles[index]
-    do {
+    return try rollingBack {
       catalog.profiles[index].workingProfile = providerProfile
       catalog.profiles[index].routeModel = providerRouteModel
       guard let profile = try JSONSerialization.jsonObject(with: providerProfile) as? [String: Any]
@@ -1591,10 +1509,6 @@ final class RoutingStore {
       bumpRevisionForMutation()
       try save(notifyRevision: true)
       return snapshot()
-    } catch {
-      catalog = previousCatalog
-      currentRevision = previousRevision
-      throw error
     }
   }
 
@@ -1645,17 +1559,14 @@ final class RoutingStore {
   }
 
   func runtimeRevision(subscriptionID: String?) throws -> RuntimeRoutingRevision? {
-    guard let subscriptionID,
-          let profileID = catalog.assignments[subscriptionID],
-          let profile = catalog.profiles.first(where: { $0.id == profileID }),
-          profile.enabled else { return nil }
+    guard let subscriptionID, let profile = enabledProfile(subscriptionID) else { return nil }
     guard profile.routeModel.count <= Self.maxRouteModelBytes else { throw RoutingStoreError.routeModelTooLarge }
     // Callers ask on every poll and a model may be megabytes: one is hashed again only after it changed.
     let digest: String
-    if let kept = modelDigests[profileID], kept.model == profile.routeModel { digest = kept.digest } else {
+    if let kept = modelDigests[profile.id], kept.model == profile.routeModel { digest = kept.digest } else {
       digest = SHA256.hash(data: profile.routeModel).map { String(format: "%02x", $0) }.joined()
       modelDigests = modelDigests.filter { key, _ in catalog.profiles.contains { $0.id == key } }
-      modelDigests[profileID] = (profile.routeModel, digest)
+      modelDigests[profile.id] = (profile.routeModel, digest)
     }
     let name = "route-model-\(digest).json"
     let url = revisionsURL.appendingPathComponent(name, isDirectory: false)
@@ -2509,7 +2420,7 @@ final class RoutingStore {
     let source = candidate.managedSources![sourceIndex].source
     do {
       guard let url = URL(string: source.url) else { throw RoutingStoreError.invalidImport }
-      let fetched = try await RoutingResourceFetcher.fetch(url, maxBytes: 4 * 1024 * 1024)
+      let fetched = try await RoutingResourceFetcher.fetch(url)
       try Task.checkCancellation()
       guard catalog.profiles.first(where: { $0.id == id })?.publicationGeneration == generation else { throw CancellationError() }
       guard let text = String(data: fetched, encoding: .utf8),
@@ -2689,10 +2600,7 @@ enum RoutingDomainDecoder {
 
   /// Strictly decodes a v1 `classifyLinkAction` domain reply.
   static func decodeLinkAction(_ response: [String: Any]) -> String? {
-    guard let version = response["schemaVersion"] as? NSNumber,
-          CFGetTypeID(version) != CFBooleanGetTypeID(),
-          !CFNumberIsFloatType(version),
-          version.intValue == 1,
+    guard DomainBridge.int(response["schemaVersion"]) == 1,
           let kind = response["kind"] as? String else { return nil }
     guard kind == "action",
           let action = response["action"] as? String,
@@ -2944,20 +2852,13 @@ enum RoutingDomainDecoder {
   /// Runs a routing explanation operation on the serial explain queue and maps domain statuses to
   /// the channel error codes shared with Windows and Linux.
   static func explain(_ operation: String, payload: [String: Any]) async throws -> [String: Any] {
-    guard JSONSerialization.isValidJSONObject(payload),
-          let payloadData = try? JSONSerialization.data(withJSONObject: payload) else {
-      throw ExplainError.nativeUnavailable
-    }
-    let responseData: Data = try await withCheckedThrowingContinuation { continuation in
+    let request = JSONBox(object: payload)
+    let reply: JSONBox = try await withCheckedThrowingContinuation { continuation in
       explainQueue.async {
         do {
-          guard let decodedPayload = try JSONSerialization.jsonObject(with: payloadData) as? [String: Any] else {
-            throw ExplainError.nativeUnavailable
-          }
-          let reply = try requestStatus(operation, payload: decodedPayload)
-          if reply.status == ELARNI_STATUS_OK, let response = reply.response,
-             JSONSerialization.isValidJSONObject(response) {
-            continuation.resume(returning: try JSONSerialization.data(withJSONObject: response))
+          let reply = try requestStatus(operation, payload: request.object)
+          if reply.status == ELARNI_STATUS_OK, let response = reply.response {
+            continuation.resume(returning: JSONBox(object: response))
             return
           }
           if let refusal = policyRefusal(reply.response) { throw refusal }
@@ -2971,11 +2872,11 @@ enum RoutingDomainDecoder {
         }
       }
     }
-    guard let response = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any] else {
-      throw ExplainError.nativeUnavailable
-    }
-    return response
+    return reply.object
   }
+
+  /// A JSON object on its way to the explain queue or back; nobody changes it meanwhile.
+  private struct JSONBox: @unchecked Sendable { let object: [String: Any] }
 
   static func explainFailure(operation: String, status: ElarniStatus, response: [String: Any]?) -> ExplainError {
     if status == ELARNI_STATUS_RESPONSE_TOO_LARGE && operation == "routingDraft" {
@@ -3014,14 +2915,6 @@ enum RoutingDomainDecoder {
     let manualRoutingSourceIDs, movedApps: [String]
   }
 
-  private static func exactInt(_ value: Any?) -> Int? {
-    guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), !CFNumberIsFloatType(n) else { return nil }
-    return n.intValue
-  }
-  private static func exactBool(_ value: Any?) -> Bool? {
-    guard let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
-    return n.boolValue
-  }
   private static func optionalString(_ dict: [String: Any], _ key: String) throws -> String? {
     guard let value = dict[key], !(value is NSNull) else { return nil }
     guard let text = value as? String else { throw RoutingStoreError.invalidImport }
@@ -3037,7 +2930,7 @@ enum RoutingDomainDecoder {
   }
 
   static func decodeCatalogBackupExportPlan(_ r: [String: Any]) throws -> CatalogBackupExportPlan {
-    guard exactInt(r["schemaVersion"]) == 1, let ok = exactBool(r["ok"]),
+    guard DomainBridge.int(r["schemaVersion"]) == 1, let ok = DomainBridge.bool(r["ok"]),
           let rawExc = r["excluded"] as? [Any] else { throw RoutingStoreError.invalidImport }
     let excluded: [CatalogBackupExcluded] = try rawExc.map {
       guard let o = $0 as? [String: Any], let id = o["id"] as? String,
@@ -3051,7 +2944,7 @@ enum RoutingDomainDecoder {
   }
 
   static func decodeCatalogBackupRestorePlan(_ r: [String: Any]) throws -> CatalogBackupRestorePlan {
-    guard exactInt(r["schemaVersion"]) == 1, let ok = exactBool(r["ok"]) else { throw RoutingStoreError.invalidImport }
+    guard DomainBridge.int(r["schemaVersion"]) == 1, let ok = DomainBridge.bool(r["ok"]) else { throw RoutingStoreError.invalidImport }
     return CatalogBackupRestorePlan(
       ok: ok, error: try optionalString(r, "error"), selectedNodeID: try optionalString(r, "selectedNodeId"),
       sourceIDMap: try stringMap(r, "sourceIdMap"),
@@ -3203,21 +3096,8 @@ private struct RoutingCatalog: Codable {
   var manualAssignments: [String]?
   var policyGroups: [PolicyGroup]?
   var policyBindings: [TrackedPolicyBinding]?
-
-  init(schemaVersion: Int, profiles: [RoutingRecord], assignments: [String: String],
-       manualAssignments: [String]? = nil,
-       revision: UInt64? = nil, routingMutationRevision: UInt64? = nil,
-       policyGroups: [PolicyGroup]? = nil, policyBindings: [TrackedPolicyBinding]? = nil) {
-    self.schemaVersion = schemaVersion
-    self.revision = revision
-    self.routingMutationRevision = routingMutationRevision
-    self.profiles = profiles
-    self.assignments = assignments
-    self.manualAssignments = manualAssignments
-    self.policyGroups = policyGroups
-    self.policyBindings = policyBindings
-  }
-
+}
+extension RoutingCatalog {
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)

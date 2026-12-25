@@ -107,7 +107,6 @@ extension XrayCore {
   var checkRoute: CoreCheckRoute { .routing }
   func clearPreparedCache() {}
   func restoreFailover(_ outbounds: [Data], token: String) async throws {}
-  func moveOpenedConnections() async { await moveOpenedConnections(shouldRun: { true }) }
   func policyCapabilities() async throws -> ProviderPolicyCapabilities {
     throw ProviderPolicyError.code("policy_runtime_unsupported")
   }
@@ -397,29 +396,9 @@ struct EndpointPreparationOutcome: Codable, Equatable, Sendable {
   let pinned: Bool
   let domainStrategy: String
   let staticAddresses: [String]?
+}
 
-  init(
-    addressPath: String, outboundTag: String, host: String, port: UInt16, physical: Bool,
-    ownerKind: String, groupSlots: [UInt32], memberSlots: [MemberSlot], status: String,
-    reason: String?, resolvedAddress: String?, pinned: Bool, domainStrategy: String,
-    staticAddresses: [String]?
-  ) {
-    self.addressPath = addressPath
-    self.outboundTag = outboundTag
-    self.host = host
-    self.port = port
-    self.physical = physical
-    self.ownerKind = ownerKind
-    self.groupSlots = groupSlots
-    self.memberSlots = memberSlots
-    self.status = status
-    self.reason = reason
-    self.resolvedAddress = resolvedAddress
-    self.pinned = pinned
-    self.domainStrategy = domainStrategy
-    self.staticAddresses = staticAddresses
-  }
-
+extension EndpointPreparationOutcome {
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     addressPath = try c.decode(String.self, forKey: .addressPath)
@@ -601,21 +580,12 @@ struct PreparedXray: Sendable {
           perAppTargetUnresolved == other.perAppTargetUnresolved,
           policyManifest == other.policyManifest,
           readiness == other.readiness,
-          retryableOptionalPaths.sorted() == other.retryableOptionalPaths.sorted() else {
+          retryableOptionalPaths.sorted() == other.retryableOptionalPaths.sorted(),
+          preparationDigest == other.preparationDigest,
+          pathOutcomes == other.pathOutcomes else {
       return false
     }
-    if let lhsDigest = preparationDigest, let rhsDigest = other.preparationDigest {
-      guard lhsDigest == rhsDigest else { return false }
-    } else if preparationDigest != other.preparationDigest {
-      return false
-    }
-    if !pathOutcomes.isEmpty || !other.pathOutcomes.isEmpty {
-      guard pathOutcomes == other.pathOutcomes else { return false }
-    }
-    if let lhsSource = source, let rhsSource = other.source {
-      return lhsSource == rhsSource
-    }
-    return source == other.source && config == other.config
+    return source == other.source && (source != nil || config == other.config)
   }
 }
 
@@ -1490,7 +1460,6 @@ final class EndpointRetryCoordinator: @unchecked Sendable {
   private var armedContext: Context?
   private var unresolvedPaths: [String] = []
   private var attempt: Int = 0
-  private var inFlightEpoch: UInt64?
   private var immediateWake: Bool = false
   private var sleepTask: Task<Void, Never>?
   private var loopTask: Task<Void, Never>?
@@ -1507,9 +1476,6 @@ final class EndpointRetryCoordinator: @unchecked Sendable {
   }
 
   var isArmed: Bool { lock.withLock { armedContext != nil } }
-  var isInFlight: Bool { lock.withLock { inFlightEpoch != nil } }
-  var attemptCount: Int { lock.withLock { attempt } }
-  var pendingPaths: [String] { lock.withLock { unresolvedPaths } }
   var currentContext: Context? { lock.withLock { armedContext } }
 
   func nextDelay(forAttempt index: Int) -> Double {
@@ -1638,24 +1604,14 @@ final class EndpointRetryCoordinator: @unchecked Sendable {
       }
       if Task.isCancelled { return }
       let context: Context? = lock.withLock {
-        guard self.epoch == myEpoch, let current = armedContext, !unresolvedPaths.isEmpty, inFlightEpoch != myEpoch else {
+        guard self.epoch == myEpoch, let current = armedContext, !unresolvedPaths.isEmpty else {
           return nil
         }
-        inFlightEpoch = myEpoch
         return current
       }
-      guard let context else {
-        let stillActive = lock.withLock { self.epoch == myEpoch && armedContext != nil }
-        if !stillActive { return }
-        continue
-      }
+      guard let context else { return }
       let result: Result<Outcome, Error>
       do {
-        defer {
-          lock.withLock {
-            if self.inFlightEpoch == myEpoch { self.inFlightEpoch = nil }
-          }
-        }
         result = .success(try await onRetry(context))
       } catch is CancellationError {
         return
@@ -1721,7 +1677,6 @@ enum TunnelPlanInputLoader {
   struct LoadedInputs {
     var endpoint: SecretValue
     var servers: [String: SecretValue]
-    var chargedInputBytes: Int
 
     mutating func clear() {
       endpoint.clear()
@@ -1848,7 +1803,7 @@ enum TunnelPlanInputLoader {
           }
         }
       }
-      return LoadedInputs(endpoint: endpoint, servers: servers, chargedInputBytes: runningBytes)
+      return LoadedInputs(endpoint: endpoint, servers: servers)
     } catch {
       clearAll()
       throw error
@@ -2015,15 +1970,7 @@ enum ProviderAtomicReloadCoordinator {
     guard hooks.isPathCurrent(generation, expectedPath) else {
       return .pathMoved(needsRestartRollback: false)
     }
-    guard let currentPolicy = try? await xray.readPolicyGroups() else {
-      guard hooks.isActive(generation), !Task.isCancelled else {
-        return .cancelled(restored: true)
-      }
-      guard hooks.isPathCurrent(generation, expectedPath) else {
-        return .pathMoved(needsRestartRollback: false)
-      }
-      return .fallbackToRestart
-    }
+    let read = try? await xray.readPolicyGroups()
     // Re-check cancellation and path currency after awaiting `readPolicyGroups()` and BEFORE mutating Go.
     guard hooks.isActive(generation), !Task.isCancelled else {
       return .cancelled(restored: true)
@@ -2031,6 +1978,7 @@ enum ProviderAtomicReloadCoordinator {
     guard hooks.isPathCurrent(generation, expectedPath) else {
       return .pathMoved(needsRestartRollback: false)
     }
+    guard let currentPolicy = read else { return .fallbackToRestart }
 
     // Track native mutation BEFORE the blocking Go invoke so cancellation during the invoke
     // can never falsely claim the old configuration stayed untouched if Go already switched.

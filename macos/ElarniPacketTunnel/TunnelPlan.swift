@@ -430,13 +430,7 @@ struct TunnelPlan: Codable, Sendable {
     return (shared, ruled)
   }
 
-  func runtimeRouteModel(containerURL: () -> URL? = {
-#if os(iOS)
-    IOSPlatform.containerURL
-#else
-    FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.elarni.mac")
-#endif
-  }) throws -> [String: Any]? {
+  func runtimeRouteModel(containerURL: () -> URL?) throws -> [String: Any]? {
     guard let routingRevision, let routingDigest else { return nil }
     guard let container = containerURL() else { throw TunnelPlanError.invalidRoutingRevision }
     return try Self.routeModel(revision: routingRevision, digest: routingDigest, container: container)
@@ -452,11 +446,7 @@ struct TunnelPlan: Codable, Sendable {
 
   static func routeModel(revision: String, digest: String, container: URL, maxBytes: Int? = nil) throws -> [String: Any] {
     let data = try Data(contentsOf: routeModelURL(revision: revision, container: container), options: [.mappedIfSafe])
-#if os(iOS)
-    let limit = maxBytes ?? TunnelPolicyBudget.ios.maxEffectiveRouteModelBytes
-#else
-    let limit = maxBytes ?? TunnelPolicyBudget.desktop.maxEffectiveRouteModelBytes
-#endif
+    let limit = maxBytes ?? TunnelPolicyBudget.current.maxEffectiveRouteModelBytes
     guard data.count <= limit,
           SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == digest,
           let model = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -473,13 +463,7 @@ struct TunnelPlan: Codable, Sendable {
 #endif
   }
 
-  func assetDirectory(containerURL: () -> URL? = {
-#if os(iOS)
-    IOSPlatform.containerURL
-#else
-    FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.elarni.mac")
-#endif
-  }) throws -> String? {
+  func assetDirectory(containerURL: () -> URL?) throws -> String? {
     guard let assetRevision else { return nil }
     guard AssetRevision.isValid(assetRevision) else { throw TunnelPlanError.invalidRoutingRevision }
     guard let container = containerURL() else { throw TunnelPlanError.invalidRoutingRevision }
@@ -835,16 +819,12 @@ struct TunnelPolicyRouting: Codable, Sendable, Equatable {
       ]
     }
     let serverEntries: [[String: Any]] = servers.map { server in
-      var hosts: [String: [String]] = [:]
-      if let rawHosts = server.dnsHosts {
-        for (k, v) in rawHosts { hosts[k] = v }
-      }
       return [
         "slot": server.slot,
         "secretRef": server.secretRef,
         "preferredIP": server.preferredIP ?? "",
         "configDigest": server.configDigest ?? "",
-        "dnsHosts": hosts,
+        "dnsHosts": server.dnsHosts ?? [:],
       ]
     }
     let groupEntries: [[String: Any]] = groups.map { group in

@@ -1206,7 +1206,7 @@ struct CoreChecks {
       _ = policy.pathChanged("path", available: true, now: 0)
       guard let due = policy.scheduleRetry(now: 5, jitter: 0) else { throw Failure(message: "no retry of the failed server") }
       // The core found a backup before that retry came: the selection followed, and nothing reconnects it.
-      policy.followed(now: due)
+      policy.switched(now: due)
       try expect(policy.retryAt == nil && !policy.beginRetry(now: due) && policy.episode.attempts == 0,
         "the failed server's retry was kept for the server the core moved to")
       try expect(policy.healthAt == due, "the server the core moved to is checked now: \(String(describing: policy.healthAt))")
@@ -2394,13 +2394,13 @@ struct CoreChecks {
     }
     try check("recovery_lifecycle.json replays through live Rust FFI, rejects unsupported schemaVersion, and enforces Apple lifecycle invariants") {
       try replay("recovery_lifecycle.json", atLeast: 35, ops: ["scheduleRetry", "beginRetry", "classifyHealth", "transition"], each: 5) {
-        try RecoveryLifecycleBridge.call($0)
+        try RecoveryDecisionBridge.call($0, operation: "recoveryLifecycle")
       }
       for badJSON in [#"{"schemaVersion":2,"state":{}}"#, #"{"schemaVersion":0,"state":{}}"#, #"{"schemaVersion":1.5,"state":{}}"#, #"{"schemaVersion":true,"state":{}}"#, #"{"schemaVersion":"1","state":{}}"#, #"{"state":{}}"#] {
         do {
-          _ = try RecoveryLifecycleBridge.call(["op": "transition"], hooks: answering(badJSON))
+          _ = try RecoveryDecisionBridge.call(["op": "transition"], operation: "recoveryLifecycle", hooks: answering(badJSON))
           throw Failure(message: "accepted invalid lifecycle schemaVersion payload: \(badJSON)")
-        } catch RecoveryLifecycleBridge.Failure.invalidSchemaVersion {}
+        } catch RecoveryDecisionBridge.Failure.invalidSchemaVersion {}
       }
 
       // Replay Stop during reconnect, stale completions, coreSwitch at-most-one-switch, and stalls.
@@ -2417,9 +2417,7 @@ struct CoreChecks {
       let first = policy.acceptCompletion(epoch: liveEpoch, now: 11, switchCountInEvent: 0)
       let second = policy.acceptCompletion(epoch: liveEpoch, now: 11, switchCountInEvent: 1)
       try expect(first.accepted && first.allowSwitch && second.accepted && !second.allowSwitch, "at-most-one-switch violated on completion")
-      try expect(policy.coreSwitch(now: 12, switchCountInEvent: 0) && !policy.coreSwitch(now: 12, switchCountInEvent: 1), "at-most-one-switch violated on coreSwitch")
-      try expect(policy.switched(now: 13, switchCountInEvent: 0) && !policy.switched(now: 13, switchCountInEvent: 1), "switched did not propagate allowSwitch")
-      try expect(policy.followed(now: 14, switchCountInEvent: 0) && !policy.followed(now: 14, switchCountInEvent: 1), "followed did not propagate allowSwitch")
+      try expect(policy.switched(now: 12, switchCountInEvent: 0) && !policy.switched(now: 12, switchCountInEvent: 1), "at-most-one-switch violated on coreSwitch")
       try expect(!policy.classifyHealth("stall", now: 15, healthInterval: 0) && !policy.classifyHealth("stall", now: 20, healthInterval: 0) && policy.classifyHealth("stall", now: 25, healthInterval: 0), "3 consecutive stalls did not trigger recovery")
 
       // Negative restored attempts are sanitized and Stop still clears episode & bumps epoch when the bridge rejects.
@@ -3482,15 +3480,15 @@ struct CoreChecks {
     coordinator.arm(context: ctx, unresolvedPaths: ["/outbounds/4/settings/vnext/0/address"]) { received in
       let count = attempts.withValue { $0 += 1; return $0 }
       if count == 1 { return .stillUnresolved(received, ["/outbounds/4/settings/vnext/0/address"]) }
-      if count == 2 { throw SyntheticRetryError() } // Must release inFlight in defer and keep retrying!
+      if count == 2 { throw SyntheticRetryError() } // Must keep retrying!
       await recovered.fire()
       return .resolved
     }
     await recovered.wait()
-    for _ in 0..<20 where coordinator.isArmed || coordinator.isInFlight {
+    for _ in 0..<20 where coordinator.isArmed {
       try await Task.sleep(for: .milliseconds(2))
     }
-    try expect(attempts.snapshot == 3 && !coordinator.isArmed && !coordinator.isInFlight,
+    try expect(attempts.snapshot == 3 && !coordinator.isArmed,
                "F3 retry did not recover cleanly after thrown error (attempts=\(attempts.snapshot))")
     try expect(sleeps.snapshot == [0.005, 0.01, 0.02], "F3 backoff steps mismatch: \(sleeps.snapshot)")
 
@@ -3516,10 +3514,10 @@ struct CoreChecks {
     }
     await releaseOld.fire()
     await newResolved.wait()
-    for _ in 0..<20 where staleCoordinator.isArmed || staleCoordinator.isInFlight {
+    for _ in 0..<20 where staleCoordinator.isArmed {
       try await Task.sleep(for: .milliseconds(2))
     }
-    try expect(seenGenerations.snapshot.contains(2) && !staleCoordinator.isInFlight,
+    try expect(seenGenerations.snapshot.contains(2) && !staleCoordinator.isArmed,
                "stale generation completion interfered with newer F3 retry")
 
     // 4. Finding #5: joining the tasks of cancelAndCaptureTasks waits for the in-flight retry callback.

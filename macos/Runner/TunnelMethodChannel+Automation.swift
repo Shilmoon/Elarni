@@ -302,8 +302,8 @@ extension TunnelMethodChannel {
     }.value
     try Task.checkCancellation()
     guard try settled.get() else { return false }
-    // The retries that waited were the old server's (AutomationPolicy.followed).
-    _ = automation.followed(now: automationNow(), intent: commands.intent == .connected)
+    // The retries that waited were the old server's (AutomationPolicy.switched).
+    _ = automation.switched(now: automationNow(), intent: commands.intent == .connected)
     saveEpisode()
     automationStatus = "selected"
     channel.invokeMethod("subscriptionsChanged", arguments: nil)
