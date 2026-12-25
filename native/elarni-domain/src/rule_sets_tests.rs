@@ -1463,39 +1463,44 @@ fn failover_candidates_stay_out_of_the_debug_text() {
     }
 }
 
-// Item #6: Two profiles sharing an identical routed freedom helper whose redirect hostname maps
-// to different addresses in their dns.hosts must not share the primary's helper.
+// Item #6 and re-review P1 #5: an identical routed freedom helper whose redirect hostname leads
+// elsewhere in the candidate's dns.hosts (another address, another alias, a blocked answer `#3`)
+// must not share the primary's helper.
 #[test]
-fn a_helper_whose_redirect_hostname_maps_to_another_address_is_not_reused() {
-    let profile_with_redirect = |host: &str, redirect_ip: &str| {
+fn a_helper_whose_redirect_hostname_is_mapped_differently_is_not_reused() {
+    let with_mapping = |host: &str, mapping: &str| {
         json!({
             "outbounds": [
                 node("proxy", host),
                 {"tag": "hop", "protocol": "freedom", "settings": {"redirect": "redirect.example:8443"}}
             ],
-            "dns": {"hosts": {"redirect.example": redirect_ip}},
+            "dns": {"hosts": {"redirect.example": mapping}},
             "routing": {"rules": [{"type": "field", "domain": ["full:site.test"], "outboundTag": "hop"}]}
         })
     };
-    let compiled = compile_with(
-        profile_with_redirect("a.example.com", "192.0.2.1"),
-        None,
-        json!({"failoverCandidates": [{"server": profile_with_redirect("b.example.com", "192.0.2.2")}]}),
-        None,
-    );
-    assert_eq!(
-        compiled.reasons(),
-        BTreeMap::from([(0, "endpoint".to_owned())])
-    );
-    // When both map redirect.example to the same IP, sharing the helper succeeds.
-    let same = compile_with(
-        profile_with_redirect("a.example.com", "192.0.2.1"),
-        None,
-        json!({"failoverCandidates": [{"server": profile_with_redirect("b.example.com", "192.0.2.1")}]}),
-        None,
-    );
-    assert_eq!(same.left_out, json!([]));
-    assert_eq!(same.members().len(), 1);
+    for (own, candidate, shared) in [
+        ("192.0.2.1", "192.0.2.2", false),
+        ("192.0.2.1", "192.0.2.1", true),
+        ("first.example", "other.example", false),
+        ("#3", "other.example", false),
+    ] {
+        let compiled = compile_with(
+            with_mapping("a.example.com", own),
+            None,
+            json!({"failoverCandidates": [{"server": with_mapping("b.example.com", candidate)}]}),
+            None,
+        );
+        if shared {
+            assert_eq!(compiled.left_out, json!([]), "{own} {candidate}");
+            assert_eq!(compiled.members().len(), 1, "{own} {candidate}");
+        } else {
+            assert_eq!(
+                compiled.reasons(),
+                BTreeMap::from([(0, "endpoint".to_owned())]),
+                "{own} {candidate}"
+            );
+        }
+    }
 }
 
 // Item #7: A candidate referencing geodata only inside a routed DNS outbound's rules is rejected
@@ -1776,129 +1781,54 @@ fn same_routes_backup_preserves_dns_alias_and_blocked_answer() {
     assert!(compiled.config.get("elarniFailoverHosts").is_none());
 }
 
-// Re-review P1 #5: A routed physical helper outbound whose hostname maps to a different DNS alias
-// or blocked answer (`#3`) must not be reused across profiles.
+// Re-review P1 #6: Identical outbounds dialing a hostname whose DNS host mappings differ must not
+// collapse as sameServer; the selected server itself still does.
 #[test]
-fn a_helper_with_different_dns_alias_or_block_is_not_reused() {
-    let with_helper_mapping = |host: &str, mapping: Value| {
-        json!({
-            "outbounds": [
-                node("proxy", host),
-                {"tag": "relay", "protocol": "freedom", "settings": {"redirect": "redir.example:8443"}}
-            ],
-            "routing": {"rules": [{"type": "field", "domain": ["full:app.example"], "outboundTag": "relay"}]},
-            "dns": {"hosts": {"redir.example": mapping}}
-        })
-    };
-    let alias_diff = compile_with(
-        with_helper_mapping("192.0.2.1", json!("first.example")),
-        None,
-        json!({"failoverCandidates": [{"server": with_helper_mapping("192.0.2.2", json!("other.example"))}]}),
-        None,
-    );
-    assert_eq!(
-        alias_diff.reasons(),
-        BTreeMap::from([(0, "endpoint".to_owned())])
-    );
-
-    let block_diff = compile_with(
-        with_helper_mapping("192.0.2.1", json!("#3")),
-        None,
-        json!({"failoverCandidates": [{"server": with_helper_mapping("192.0.2.2", json!("other.example"))}]}),
-        None,
-    );
-    assert_eq!(
-        block_diff.reasons(),
-        BTreeMap::from([(0, "endpoint".to_owned())])
-    );
-}
-
-// Re-review P1 #6: Identical outbounds dialing a hostname whose patterned DNS host mappings differ
-// (e.g. `domain:edge.example` -> 127.0.0.1 vs 127.0.0.2) must not collapse as sameServer.
-#[test]
-fn identical_outbounds_with_different_patterned_dns_hosts_are_distinct_servers() {
-    let with_pattern = |ip: &str| {
-        json!({
-            "outbounds": [node("proxy", "edge.example")],
-            "dns": {"hosts": {"domain:edge.example": ip}}
-        })
-    };
-    let compiled = compile_with(
-        with_pattern("127.0.0.1"),
-        None,
-        json!({"failoverCandidates": [
-            {"server": with_pattern("127.0.0.2")},
-            {"server": with_pattern("127.0.0.1")}
-        ]}),
-        None,
-    );
-    assert_eq!(
-        compiled.reasons(),
-        BTreeMap::from([(1, "sameServer".to_owned())])
-    );
-    assert_eq!(compiled.members().len(), 1);
-}
-
-// Final edge case #1: Patterned DNS rules that alias to another hostname must follow that
-// alias chain so differing targets of the alias are captured in OutboundDnsView.
-#[test]
-fn patterned_dns_alias_chain_distinguishes_servers() {
-    let with_chain = |ip: &str| {
-        json!({
-            "outbounds": [node("proxy", "edge.example")],
-            "dns": {"hosts": {"domain:edge.example": "target.test", "target.test": ip}}
-        })
-    };
-    let compiled = compile_with(
-        with_chain("127.0.0.1"),
-        None,
-        json!({"failoverCandidates": [{"server": with_chain("127.0.0.2")}]}),
-        None,
-    );
-    assert_eq!(compiled.left_out, json!([]));
-    assert_eq!(compiled.members().len(), 1);
-}
-
-// Final edge case #2: Case-sensitive pattern keys (e.g. `regexp:^edge\d` vs `regexp:^edge\D`)
-// must not collide when lowercased.
-#[test]
-fn case_sensitive_regexp_pattern_keys_distinguish_servers() {
-    let with_regex = |pattern: &str| {
-        json!({
-            "outbounds": [node("proxy", "edge1.example")],
-            "dns": {"hosts": {pattern: "127.0.0.1"}}
-        })
-    };
-    let compiled = compile_with(
-        with_regex(r"regexp:^edge\d"),
-        None,
-        json!({"failoverCandidates": [{"server": with_regex(r"regexp:^edge\D")}]}),
-        None,
-    );
-    assert_eq!(compiled.left_out, json!([]));
-    assert_eq!(compiled.members().len(), 1);
-}
-
-// Final edge case #3: Trailing dots in configured exact dns.hosts keys are significant in Xray's
-// FullMatcherGroup (`edge.example` != `edge.example.`), so they must not be collapsed.
-#[test]
-fn trailing_dot_in_exact_dns_host_key_is_significant() {
-    let primary = json!({
-        "outbounds": [node("proxy", "edge.example")],
-        "dns": {"hosts": {"edge.example": "127.0.0.1"}}
-    });
-    let with_trailing_dot = json!({
-        "outbounds": [node("proxy", "edge.example")],
-        "dns": {"hosts": {"edge.example.": "127.0.0.1"}}
-    });
-    let compiled = compile_with(
-        primary,
-        None,
-        json!({"failoverCandidates": [{"server": with_trailing_dot}]}),
-        None,
-    );
-    assert_eq!(compiled.left_out, json!([]));
-    assert_eq!(compiled.members().len(), 1);
+fn identical_outbounds_with_different_dns_hosts_are_distinct_servers() {
+    for (host, own, other) in [
+        // Another address behind the same pattern.
+        (
+            "edge.example",
+            json!({"domain:edge.example": "127.0.0.1"}),
+            json!({"domain:edge.example": "127.0.0.2"}),
+        ),
+        // A pattern that aliases to another hostname: the alias chain is followed to its target.
+        (
+            "edge.example",
+            json!({"domain:edge.example": "target.test", "target.test": "127.0.0.1"}),
+            json!({"domain:edge.example": "target.test", "target.test": "127.0.0.2"}),
+        ),
+        // Case-sensitive pattern keys must not collide when lowercased.
+        (
+            "edge1.example",
+            json!({r"regexp:^edge\d": "127.0.0.1"}),
+            json!({r"regexp:^edge\D": "127.0.0.1"}),
+        ),
+        // A trailing dot in an exact key is significant in Xray's FullMatcherGroup.
+        (
+            "edge.example",
+            json!({"edge.example": "127.0.0.1"}),
+            json!({"edge.example.": "127.0.0.1"}),
+        ),
+    ] {
+        let with_hosts =
+            |hosts: &Value| json!({"outbounds": [node("proxy", host)], "dns": {"hosts": hosts}});
+        let compiled = compile_with(
+            with_hosts(&own),
+            None,
+            json!({"failoverCandidates": [
+                {"server": with_hosts(&other)},
+                {"server": with_hosts(&own)}
+            ]}),
+            None,
+        );
+        assert_eq!(
+            compiled.reasons(),
+            BTreeMap::from([(1, "sameServer".to_owned())]),
+            "{other}"
+        );
+        assert_eq!(compiled.members().len(), 1, "{other}");
+    }
 }
 
 // Final edge case #4: Outbounds with more than 64 physical peers (e.g. WireGuard) must check
@@ -2137,25 +2067,8 @@ mod policy_composition_tests {
     use crate::policy::{PolicyGroupStrategy, ROUTING_POLICY_VERSION};
     use crate::policy_manifest::{PolicyManifest, PolicyManifestError};
     use crate::profile::{CompiledProfile, compile_profile_v2};
+    use crate::profile_tests::policy_group_manifest_tests::vless;
     use crate::test_support::{custom_rule, policy_servers, server_target};
-
-    fn vless(tag: &str, host: &str, uuid: &str) -> Value {
-        json!({
-            "tag": tag,
-            "protocol": "vless",
-            "settings": {
-                "address": host,
-                "port": 443,
-                "id": uuid,
-                "encryption": "none"
-            },
-            "streamSettings": {
-                "network": "raw",
-                "security": "tls",
-                "tlsSettings": {"serverName": host}
-            }
-        })
-    }
 
     fn shadowquic(tag: &str, host: &str) -> Value {
         json!({
@@ -2175,7 +2088,6 @@ mod policy_composition_tests {
     fn v2_routes(
         rules: Vec<EffectiveRuleV2>,
         dns_servers: &[&str],
-        fallback_action: Option<RouteAction>,
         fake_dns: bool,
     ) -> RouteModelV2 {
         RouteModelV2 {
@@ -2183,11 +2095,21 @@ mod policy_composition_tests {
             rules,
             dns_servers: dns_servers.iter().map(|s| (*s).to_owned()).collect(),
             static_hosts: BTreeMap::new(),
-            fallback_action,
+            fallback_action: Some(RouteAction::Proxy),
             domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
             fake_dns,
             dns_policy: None,
         }
+    }
+
+    /// A Select group with its first member selected.
+    fn select_group(members: &[u32]) -> Vec<PolicyGroupRuntime> {
+        vec![PolicyGroupRuntime {
+            slot: 0,
+            strategy: PolicyGroupStrategy::Select,
+            members: members.to_vec(),
+            selected: Some(0),
+        }]
     }
 
     fn policy_runtime(
@@ -2307,7 +2229,6 @@ mod policy_composition_tests {
                 custom_rule(2, EffectiveTarget::Direct, &["full:local.test"], &[]),
             ],
             &["1.1.1.1"],
-            Some(RouteAction::Proxy),
             false,
         );
 
@@ -2324,12 +2245,7 @@ mod policy_composition_tests {
                 server_target(1, m1, None, BTreeMap::new()),
                 server_target(2, fx, None, BTreeMap::new()),
             ],
-            vec![PolicyGroupRuntime {
-                slot: 0,
-                strategy: PolicyGroupStrategy::Select,
-                members: vec![0, 1],
-                selected: Some(0),
-            }],
+            select_group(&[0, 1]),
             vec![
                 // 0: identical routing & DNS -> shares primary routing (`set: None`).
                 cand(
@@ -2462,7 +2378,6 @@ mod policy_composition_tests {
                 ),
             ],
             &["1.1.1.1"],
-            Some(RouteAction::Proxy),
             false,
         );
 
@@ -2597,7 +2512,6 @@ mod policy_composition_tests {
                 ),
             ],
             &["1.1.1.1"],
-            Some(RouteAction::Proxy),
             false,
         );
 
@@ -2620,7 +2534,6 @@ mod policy_composition_tests {
                 custom_rule(2, EffectiveTarget::Direct, &["full:backup-only.test"], &[]),
             ],
             &["9.9.9.9"],
-            Some(RouteAction::Proxy),
             false,
         );
         // Missing required Group 1.
@@ -2632,7 +2545,6 @@ mod policy_composition_tests {
                 &["198.51.100.0/24"],
             )],
             &["9.9.9.9"],
-            Some(RouteAction::Proxy),
             false,
         );
         // Missing IP arm of declared protected rule 0.
@@ -2652,7 +2564,6 @@ mod policy_composition_tests {
                 ),
             ],
             &["9.9.9.9"],
-            Some(RouteAction::Proxy),
             false,
         );
         // Swapped groups on declared rule indices (rule 0 targets group 1, rule 1 targets group 0).
@@ -2672,7 +2583,6 @@ mod policy_composition_tests {
                 ),
             ],
             &["9.9.9.9"],
-            Some(RouteAction::Proxy),
             false,
         );
         // Conflicting provider dns.hosts overriding shared policy group member m0's bootstrap IP.
@@ -2792,7 +2702,6 @@ mod policy_composition_tests {
                 &[],
             )],
             &["1.1.1.1"],
-            Some(RouteAction::Proxy),
             false,
         );
         let candidate_introduces_g1 = v2_routes(
@@ -2811,7 +2720,6 @@ mod policy_composition_tests {
                 ),
             ],
             &["9.9.9.9"],
-            Some(RouteAction::Proxy),
             false,
         );
         let rt_extra = policy_runtime(
@@ -2866,7 +2774,6 @@ mod policy_composition_tests {
                 &[],
             )],
             &["1.1.1.1"],
-            Some(RouteAction::Proxy),
             false,
         );
         let cand_v2 = v2_routes(
@@ -2886,7 +2793,6 @@ mod policy_composition_tests {
                 ),
             ],
             &["8.8.8.8"],
-            Some(RouteAction::Proxy),
             false,
         );
         let cand_tries_group = v2_routes(
@@ -2897,7 +2803,6 @@ mod policy_composition_tests {
                 &[],
             )],
             &["8.8.8.8"],
-            Some(RouteAction::Proxy),
             false,
         );
 
@@ -2996,7 +2901,6 @@ mod policy_composition_tests {
                 &[],
             )],
             &["1.1.1.1"],
-            Some(RouteAction::Proxy),
             false,
         );
         let provider_balancer_candidate = json!({
@@ -3017,7 +2921,6 @@ mod policy_composition_tests {
                 &[],
             )],
             &["1.1.1.1"],
-            Some(RouteAction::Proxy),
             true,
         );
         let different_policy_candidate = json!({
@@ -3028,12 +2931,7 @@ mod policy_composition_tests {
         let rt = policy_runtime(
             DeviceClass::Desktop,
             vec![server_target(0, m0.clone(), None, BTreeMap::new())],
-            vec![PolicyGroupRuntime {
-                slot: 0,
-                strategy: PolicyGroupStrategy::Select,
-                members: vec![0],
-                selected: Some(0),
-            }],
+            select_group(&[0]),
             vec![
                 // 0: geodata in policy rule with same_geofiles=false -> "geofiles"
                 cand(
@@ -3092,7 +2990,6 @@ mod policy_composition_tests {
                 &[],
             )],
             &["1.1.1.1"],
-            Some(RouteAction::Proxy),
             true,
         );
         let cand_no_fake_routes = v2_routes(
@@ -3103,18 +3000,12 @@ mod policy_composition_tests {
                 &[],
             )],
             &["1.1.1.1"],
-            Some(RouteAction::Proxy),
             false,
         );
         let rt_fake = policy_runtime(
             DeviceClass::Desktop,
             vec![server_target(0, m0, None, BTreeMap::new())],
-            vec![PolicyGroupRuntime {
-                slot: 0,
-                strategy: PolicyGroupStrategy::Select,
-                members: vec![0],
-                selected: Some(0),
-            }],
+            select_group(&[0]),
             vec![cand(
                 json!({"outbounds": [vless("b-nf", "b-nf.ex.test", "00000000-0000-4000-8000-000000000036")]}),
                 false,
@@ -3172,8 +3063,7 @@ mod policy_composition_tests {
                 )
             })
             .collect();
-        let primary_routes =
-            v2_routes(primary_rules, &["1.1.1.1"], Some(RouteAction::Proxy), false);
+        let primary_routes = v2_routes(primary_rules, &["1.1.1.1"], false);
         let ninth_server_routes = v2_routes(
             vec![custom_rule(
                 0,
@@ -3182,7 +3072,6 @@ mod policy_composition_tests {
                 &[],
             )],
             &["8.8.8.8"],
-            Some(RouteAction::Proxy),
             false,
         );
 
@@ -3255,18 +3144,12 @@ mod policy_composition_tests {
                 &[],
             )],
             &["1.1.1.1"],
-            Some(RouteAction::Proxy),
             false,
         );
         let rt_grp_base = policy_runtime(
             DeviceClass::Desktop,
             vec![server_target(0, m0.clone(), None, BTreeMap::new())],
-            vec![PolicyGroupRuntime {
-                slot: 0,
-                strategy: PolicyGroupStrategy::Select,
-                members: vec![0],
-                selected: Some(0),
-            }],
+            select_group(&[0]),
             vec![],
         );
         let (grp_base_comp, grp_base_cfg, grp_base_manifest) =
@@ -3303,12 +3186,7 @@ mod policy_composition_tests {
             let mut rt_bgt = policy_runtime(
                 DeviceClass::Desktop,
                 vec![server_target(0, m0.clone(), None, BTreeMap::new())],
-                vec![PolicyGroupRuntime {
-                    slot: 0,
-                    strategy: PolicyGroupStrategy::Select,
-                    members: vec![0],
-                    selected: Some(0),
-                }],
+                select_group(&[0]),
                 vec![cand(
                     json!({"outbounds": [vless("b-cap", "b-cap.bgt.test", "00000000-0000-4000-8000-000000000095")]}),
                     true,
@@ -3355,12 +3233,7 @@ mod policy_composition_tests {
         let rt_ios_input = policy_runtime(
             DeviceClass::Ios,
             vec![server_target(0, m0, None, BTreeMap::new())],
-            vec![PolicyGroupRuntime {
-                slot: 0,
-                strategy: PolicyGroupStrategy::Select,
-                members: vec![0],
-                selected: Some(0),
-            }],
+            select_group(&[0]),
             vec![cand(
                 json!({"outbounds": [vless("b-big", "b-big.bgt.test", "00000000-0000-4000-8000-000000000096")]}),
                 false,
@@ -3405,7 +3278,6 @@ mod policy_composition_tests {
                 ),
             ],
             &["1.1.1.1"],
-            Some(RouteAction::Proxy),
             false,
         );
         // Candidate provider profile collides with both `elarni-policy-block` and
@@ -3427,12 +3299,7 @@ mod policy_composition_tests {
         let rt = policy_runtime(
             DeviceClass::Desktop,
             vec![server_target(0, m0, None, BTreeMap::new())],
-            vec![PolicyGroupRuntime {
-                slot: 0,
-                strategy: PolicyGroupStrategy::Select,
-                members: vec![0],
-                selected: Some(0),
-            }],
+            select_group(&[0]),
             vec![cand(colliding_candidate, true, None, None, true)],
         );
 
@@ -3504,136 +3371,85 @@ mod policy_composition_tests {
         });
         let m0 = vless("m0", "m0.test", "00000000-0000-4000-8000-000000000010");
 
-        // Case 1: Fixed-only primary (no active managed group).
-        let fixed_only_routes = v2_routes(
-            vec![custom_rule(
+        // Fixed-only primary, then one with an active managed group as well.
+        for with_group in [false, true] {
+            let mut rules = vec![custom_rule(
                 0,
                 EffectiveTarget::Server { slot: 0 },
                 &["full:pin.test"],
                 &[],
-            )],
-            &["1.1.1.1"],
-            Some(RouteAction::Proxy),
-            false,
-        );
-        let rt_fixed = policy_runtime(
-            DeviceClass::Desktop,
-            vec![server_target(0, fixed_a.clone(), None, BTreeMap::new())],
-            vec![],
-            vec![
-                cand(backup_conflicting_dns.clone(), true, None, None, true),
-                cand(backup_matching_dns.clone(), true, None, None, true),
-            ],
-        );
-        let (comp_fixed, cfg_fixed, manifest_fixed) =
-            compile_v2(primary.clone(), &fixed_only_routes, &rt_fixed, None);
-        assert_eq!(left_out_map(&comp_fixed), BTreeMap::from([(0, "policy")]));
-        assert_eq!(comp_fixed.failover.as_ref().unwrap().members.len(), 2);
-        assert_eq!(
-            comp_fixed.failover.as_ref().unwrap().members[1].candidate,
-            Some(1)
-        );
-        assert_eq!(manifest_fixed.required_rule_sets, vec!["elarni-rules-1"]);
-        assert_eq!(policy_servers(&cfg_fixed), 1);
-
-        let fixed_outbounds: Vec<&str> = cfg_fixed["outbounds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|ob| ob["tag"].as_str())
-            .filter(|tag| tag.starts_with("elarni-policy-fixed-"))
-            .collect();
-        assert_eq!(
-            fixed_outbounds.len(),
-            1,
-            "must not emit a second PolicyFixed outbound: {fixed_outbounds:?}"
-        );
-        let primary_fixed_tag = cfg_fixed["routing"]["rules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["domain"] == json!(["full:pin.test"]))
-            .unwrap()["outboundTag"]
-            .as_str()
-            .unwrap();
-        let set_fixed_tag = cfg_fixed["elarniRuleSets"]["sets"][0]["routing"]["rules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["domain"] == json!(["full:pin.test"]))
-            .unwrap()["outboundTag"]
-            .as_str()
-            .unwrap();
-        assert_eq!(primary_fixed_tag, fixed_outbounds[0]);
-        assert_eq!(set_fixed_tag, primary_fixed_tag);
-        assert_eq!(
-            cfg_fixed["elarniRuleSets"]["sets"][0]["dns"]["hosts"]["a.test"],
-            json!("127.0.0.1")
-        );
-
-        // Case 2: Primary with BOTH an active managed group AND the fixed A rule.
-        let group_and_fixed_routes = v2_routes(
-            vec![
-                custom_rule(
-                    0,
-                    EffectiveTarget::Server { slot: 0 },
-                    &["full:pin.test"],
-                    &[],
-                ),
-                custom_rule(
+            )];
+            let mut servers = vec![server_target(0, fixed_a.clone(), None, BTreeMap::new())];
+            let mut groups = vec![];
+            if with_group {
+                rules.push(custom_rule(
                     1,
                     EffectiveTarget::Group { slot: 0 },
                     &["domain:grp.test"],
                     &[],
-                ),
-            ],
-            &["1.1.1.1"],
-            Some(RouteAction::Proxy),
-            false,
-        );
-        let rt_group = policy_runtime(
-            DeviceClass::Desktop,
-            vec![
-                server_target(0, fixed_a, None, BTreeMap::new()),
-                server_target(1, m0, None, BTreeMap::new()),
-            ],
-            vec![PolicyGroupRuntime {
-                slot: 0,
-                strategy: PolicyGroupStrategy::Select,
-                members: vec![1],
-                selected: Some(0),
-            }],
-            vec![
-                cand(backup_conflicting_dns, true, None, None, true),
-                cand(backup_matching_dns, true, None, None, true),
-            ],
-        );
-        let (comp_grp, cfg_grp, manifest_grp) =
-            compile_v2(primary, &group_and_fixed_routes, &rt_group, None);
-        assert_eq!(left_out_map(&comp_grp), BTreeMap::from([(0, "policy")]));
-        assert_eq!(comp_grp.failover.as_ref().unwrap().members.len(), 2);
-        assert_eq!(
-            comp_grp.failover.as_ref().unwrap().members[1].candidate,
-            Some(1)
-        );
-        assert_eq!(manifest_grp.required_rule_sets, vec!["elarni-rules-1"]);
-        let grp_fixed_outbounds: Vec<&str> = cfg_grp["outbounds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|ob| ob["tag"].as_str())
-            .filter(|tag| tag.starts_with("elarni-policy-fixed-"))
-            .collect();
-        assert_eq!(grp_fixed_outbounds.len(), 1);
-        let set_fixed_tag_grp = cfg_grp["elarniRuleSets"]["sets"][0]["routing"]["rules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["domain"] == json!(["full:pin.test"]))
-            .unwrap()["outboundTag"]
-            .as_str()
-            .unwrap();
-        assert_eq!(set_fixed_tag_grp, grp_fixed_outbounds[0]);
+                ));
+                servers.push(server_target(1, m0.clone(), None, BTreeMap::new()));
+                groups = select_group(&[1]);
+            }
+            let runtime = policy_runtime(
+                DeviceClass::Desktop,
+                servers,
+                groups,
+                vec![
+                    cand(backup_conflicting_dns.clone(), true, None, None, true),
+                    cand(backup_matching_dns.clone(), true, None, None, true),
+                ],
+            );
+            let (compiled, cfg, manifest) = compile_v2(
+                primary.clone(),
+                &v2_routes(rules, &["1.1.1.1"], false),
+                &runtime,
+                None,
+            );
+            assert_eq!(left_out_map(&compiled), BTreeMap::from([(0, "policy")]));
+            assert_eq!(compiled.failover.as_ref().unwrap().members.len(), 2);
+            assert_eq!(
+                compiled.failover.as_ref().unwrap().members[1].candidate,
+                Some(1)
+            );
+            assert_eq!(manifest.required_rule_sets, vec!["elarni-rules-1"]);
+            assert_eq!(policy_servers(&cfg), if with_group { 2 } else { 1 });
+
+            let fixed_outbounds: Vec<&str> = cfg["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|ob| ob["tag"].as_str())
+                .filter(|tag| tag.starts_with("elarni-policy-fixed-"))
+                .collect();
+            assert_eq!(
+                fixed_outbounds.len(),
+                1,
+                "must not emit a second PolicyFixed outbound: {fixed_outbounds:?}"
+            );
+            let primary_fixed_tag = cfg["routing"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["domain"] == json!(["full:pin.test"]))
+                .unwrap()["outboundTag"]
+                .as_str()
+                .unwrap();
+            let set_fixed_tag = cfg["elarniRuleSets"]["sets"][0]["routing"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["domain"] == json!(["full:pin.test"]))
+                .unwrap()["outboundTag"]
+                .as_str()
+                .unwrap();
+            assert_eq!(primary_fixed_tag, fixed_outbounds[0]);
+            assert_eq!(set_fixed_tag, primary_fixed_tag);
+            assert_eq!(
+                cfg["elarniRuleSets"]["sets"][0]["dns"]["hosts"]["a.test"],
+                json!("127.0.0.1")
+            );
+        }
     }
 
     // Round 1 Finding 2 (P1): A backup DNS case-folded key collision (`routesV2.staticHosts["bar.test"]`
@@ -3651,7 +3467,6 @@ mod policy_composition_tests {
                 &[],
             )],
             &["1.1.1.1"],
-            Some(RouteAction::Proxy),
             false,
         );
         let mut colliding_backup_routes = primary_routes.clone();
@@ -3668,12 +3483,7 @@ mod policy_composition_tests {
         let rt = policy_runtime(
             DeviceClass::Desktop,
             vec![server_target(0, m0, None, BTreeMap::new())],
-            vec![PolicyGroupRuntime {
-                slot: 0,
-                strategy: PolicyGroupStrategy::Select,
-                members: vec![0],
-                selected: Some(0),
-            }],
+            select_group(&[0]),
             vec![
                 cand(
                     colliding_backup_server,
@@ -3708,7 +3518,6 @@ mod policy_composition_tests {
                 &[],
             )],
             &["1.1.1.1"],
-            Some(RouteAction::Proxy),
             false,
         );
         let dup_backup = json!({
@@ -3735,12 +3544,7 @@ mod policy_composition_tests {
         let rt = policy_runtime(
             DeviceClass::Desktop,
             vec![server_target(0, m0, None, BTreeMap::new())],
-            vec![PolicyGroupRuntime {
-                slot: 0,
-                strategy: PolicyGroupStrategy::Select,
-                members: vec![0],
-                selected: Some(0),
-            }],
+            select_group(&[0]),
             vec![
                 cand(dup_backup, true, None, None, true),
                 cand(mixed_case_dup_backup, true, None, None, true),
@@ -3801,7 +3605,6 @@ mod policy_composition_tests {
                 &[],
             )],
             &["1.1.1.1"],
-            Some(RouteAction::Proxy),
             false,
         );
         let slot1_routes = v2_routes(
@@ -3812,7 +3615,6 @@ mod policy_composition_tests {
                 &[],
             )],
             &["8.8.8.8"],
-            Some(RouteAction::Proxy),
             false,
         );
         let slot2_routes = v2_routes(
@@ -3823,7 +3625,6 @@ mod policy_composition_tests {
                 &[],
             )],
             &["9.9.9.9"],
-            Some(RouteAction::Proxy),
             false,
         );
 
@@ -3982,7 +3783,6 @@ mod policy_composition_tests {
                 &[],
             )],
             &["8.8.8.8"],
-            Some(RouteAction::Proxy),
             false,
         );
         let medium_s2 = padded_vless(
@@ -4038,7 +3838,6 @@ mod policy_composition_tests {
                 &[],
             )],
             &["8.8.8.8"],
-            Some(RouteAction::Proxy),
             false,
         );
         let slot1_routes = v2_routes(
@@ -4049,7 +3848,6 @@ mod policy_composition_tests {
                 &[],
             )],
             &["8.8.8.8"],
-            Some(RouteAction::Proxy),
             false,
         );
         let b0 = json!({"outbounds": [vless("b0", "b0.dns.test", "00000000-0000-4000-8000-0000000000a3")]});

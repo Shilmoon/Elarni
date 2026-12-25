@@ -9425,7 +9425,7 @@ mod policy_fixed_server_tests {
     }
 }
 
-mod policy_group_manifest_tests {
+pub(crate) mod policy_group_manifest_tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use serde_json::{Value, json};
@@ -9448,7 +9448,7 @@ mod policy_group_manifest_tests {
     use crate::profile::{compile_profile_v2_with_retained, prepare_config};
     use crate::test_support::{custom_rule as rule, policy_servers};
 
-    pub(super) fn vless(tag: &str, host: &str, uuid: &str) -> Value {
+    pub(crate) fn vless(tag: &str, host: &str, uuid: &str) -> Value {
         json!({
             "tag": tag,
             "protocol": "vless",

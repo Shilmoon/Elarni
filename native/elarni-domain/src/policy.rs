@@ -1272,7 +1272,7 @@ pub fn normalize_ip_matcher(target: &str) -> Result<String, PolicyError> {
     Ok(normalized)
 }
 
-fn normalize_custom_matchers(
+pub(crate) fn normalize_custom_matchers(
     domains: &[String],
     ips: &[String],
 ) -> Result<(Vec<String>, Vec<String>), PolicyError> {
@@ -1299,7 +1299,7 @@ fn normalize_custom_matchers(
     Ok((norm_domains, norm_ips))
 }
 
-fn builtin_slot(action: RouteAction) -> usize {
+pub(crate) fn builtin_slot(action: RouteAction) -> usize {
     match action {
         RouteAction::Block => 0,
         RouteAction::Direct => 1,
@@ -1519,7 +1519,7 @@ pub(crate) fn validate_rule_matchers(
     Ok(())
 }
 
-fn has_unsafe_ext_path(target: &str) -> bool {
+pub(crate) fn has_unsafe_ext_path(target: &str) -> bool {
     let bare = target.trim_start_matches('!');
     let Some(rest) = ["ext:", "ext-ip:", "ext-domain:", "ext-site:"]
         .iter()
