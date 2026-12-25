@@ -691,6 +691,24 @@ startOver:
 	return nil
 }
 
+// sessionLost reports whether Wintun's driver has ended the session, or may be ending it (Elarni). The driver closes
+// the handle, takes the adapter down and marks the end of the ring last, and the adapter being down is what ends a
+// connection. So only an adapter that is up has its session for sure; one whose session just began gets wait for it.
+func sessionLost(receive func() error, status func() (winipcfg.IfOperStatus, error), wait time.Duration) bool {
+	for deadline := time.Now().Add(wait); ; time.Sleep(time.Millisecond) {
+		if go_errors.Is(receive(), windows.ERROR_HANDLE_EOF) {
+			return true
+		}
+		oper, err := status()
+		if err == nil && oper == winipcfg.IfOperStatusUp {
+			return false
+		}
+		if time.Now().After(deadline) {
+			return true
+		}
+	}
+}
+
 func (t *WindowsTun) Close() error {
 	t.closing.Store(true)
 	t.readMu.Lock()
@@ -717,13 +735,24 @@ func (t *WindowsTun) Close() error {
 	t.guard.restore()
 	// Ending the session first takes the adapter media-down, so Windows stops
 	// routing into it before its routes, addresses and DNS are removed (Elarni).
+	var lost bool
 	if t.session != (wintun.Session{}) {
 		// ReadPacket may be waiting for a packet
 		_ = windows.SetEvent(t.readWait)
 		// When the adapter is disabled or removed, Wintun's driver ends the session and closes its handle in this
 		// process. End would close that number again, which by then may be another handle's: a thread's of the Go
 		// runtime ends the process. What End frees, the 16 MiB of rings, then stays until the process ends (Elarni).
-		if _, err := t.session.ReceivePacket(); !go_errors.Is(err, windows.ERROR_HANDLE_EOF) {
+		lost = sessionLost(func() error {
+			_, err := t.session.ReceivePacket()
+			return err
+		}, func() (winipcfg.IfOperStatus, error) {
+			row, err := t.luid.Interface()
+			if err != nil {
+				return 0, err
+			}
+			return row.OperStatus, nil
+		}, time.Second)
+		if !lost {
 			t.session.End()
 		}
 	}
@@ -747,7 +776,8 @@ func (t *WindowsTun) Close() error {
 	if !t.beforeStartFailed && (len(t.options.DNS) > 0 || len(t.options.AutoSystemRoutingTable) > 0) {
 		_ = windowsDNSFlusher.flushSync()
 	}
-	if t.adapter != nil && (!t.started || flushed != nil || t.park() != nil) {
+	// Closing the adapter of a session that was not ended here has the driver end it.
+	if t.adapter != nil && (lost || !t.started || flushed != nil || t.park() != nil) {
 		t.adapter.Close()
 	}
 	if t.diagnosticStop != nil {
