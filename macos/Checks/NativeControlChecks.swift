@@ -1221,9 +1221,9 @@ struct NativeControlChecks {
     }
     // Reject deleting the selected / last node via Rust catalogMutation.
     var refusedSelected = false
-    do { _ = try store.deleteNode(id: usableID) } catch SubscriptionError.invalidState { refusedSelected = true }
+    do { _ = try store.deleteNodes(ids: [usableID]) } catch SubscriptionError.invalidState { refusedSelected = true }
     var refusedMissing = false
-    do { _ = try store.deleteNode(id: "missing-node") } catch SubscriptionError.notFound { refusedMissing = true }
+    do { _ = try store.deleteNodes(ids: ["missing-node"]) } catch SubscriptionError.notFound { refusedMissing = true }
     guard refusedSelected && refusedMissing else {
       throw Failure(message: "deleteNode did not preserve Apple error codes")
     }
@@ -1773,7 +1773,7 @@ struct NativeControlChecks {
       throw Failure(message: "pre-startup menu labels changed unexpectedly")
     }
 
-    // Backward-compatible setStatus without stateLabel/labels preserves native fallback.
+    // setStatus without stateLabel/labels shows the state code and the native menu titles.
     _ = try await messenger.callAny("setStatus", arguments: [
       "state": "connected, no traffic",
       "icon": "warning",
@@ -1781,7 +1781,7 @@ struct NativeControlChecks {
       "canDisconnect": true,
       "language": "en",
     ])
-    guard window.statusLabel.title == "Elarni — \(String(localized: "connected, no traffic"))",
+    guard window.statusLabel.title == "Elarni — connected, no traffic",
           !window.connectItem.isEnabled, window.disconnectItem.isEnabled,
           window.showItem.title == String(localized: "Show Elarni") else {
       throw Failure(message: "setStatus fallback behavior mismatch: \(window.statusLabel.title)")
@@ -1829,7 +1829,7 @@ struct NativeControlChecks {
         "quit": "bad\u{007f}quit",
       ],
     ])
-    guard window.statusLabel.title == "Elarni — \(String(localized: "disconnected"))",
+    guard window.statusLabel.title == "Elarni — disconnected",
           window.showItem.title == String(localized: "Show Elarni"),
           window.connectItem.title == String(localized: "Connect"),
           window.disconnectItem.title == String(localized: "Disconnect"),
@@ -1859,7 +1859,7 @@ struct NativeControlChecks {
       } catch let failure as Failure where failure.message == "showExpiryReminder: invalid_request" {}
     }
 
-    // Omitted or invalid title/body falls back to native wording at boundary counts 1 and 1024.
+    // An invalid title or body is left out at boundary counts 1 and 1024.
     for count in [1, 1024] {
       _ = try await messenger.callAny("showExpiryReminder", arguments: [
         "count": count,
@@ -1867,8 +1867,7 @@ struct NativeControlChecks {
         "body": String(repeating: "b", count: 513),
       ])
       guard let last = posted.last?.content,
-            last.title == String(localized: "Subscription expires soon"),
-            last.body == String(localized: "\(count) subscription(s) expire within three days. Open Elarni for details.") else {
+            last.title == "Elarni", last.body.isEmpty else {
         throw Failure(message: "showExpiryReminder fallback mismatch for count \(count)")
       }
     }
@@ -6652,7 +6651,7 @@ struct NativeControlChecks {
 
   // A store over an in-memory keychain whose entries the check reads and replaces.
   static func keychainStore(_ directory: URL, group: String, keychain: FixtureKeychain = FixtureKeychain(),
-                            ownCatalogKey: Bool = false, policyGroupsEnabled: Bool = false,
+                            ownCatalogKey: Bool = false, releaseCheckpoint: ApplePolicyReleaseCheckpoint? = nil,
                             restorePerAppTargets: (([String: String]) throws -> Void)? = nil) throws -> (store: SubscriptionStore, keychain: FixtureKeychain) {
     func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
     let secrets = SubscriptionSecretAccess(add: { query, _ in
@@ -6671,7 +6670,7 @@ struct NativeControlChecks {
     let access = ownCatalogKey ? secrets : secrets.withCatalogKey()
     let store = try SubscriptionStore(directory: directory,
       routing: RoutingStore(directory: directory.appendingPathComponent("routing"), secretAccess: access), secretAccess: access,
-      restorePerAppTargets: restorePerAppTargets, policyGroupsEnabled: policyGroupsEnabled)
+      restorePerAppTargets: restorePerAppTargets, releaseCheckpoint: releaseCheckpoint)
     store.publishRefresh = { candidate in
       _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
     }
@@ -9013,7 +9012,7 @@ struct NativeControlChecks {
     let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
     defer { defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1") }
 
-    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr31-live", policyGroupsEnabled: true)
+    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr31-live", releaseCheckpoint: .groups)
     let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.11:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#ExitA"
     let vlessB = "vless://11111111-1111-4000-8000-000000000002@198.51.100.12:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#ExitB"
     let vlessC = "vless://11111111-1111-4000-8000-000000000003@198.51.100.13:443?encryption=none&security=tls&sni=c.example.invalid&type=tcp#ExitC"
@@ -9271,7 +9270,7 @@ struct NativeControlChecks {
     let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
     defer { defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1") }
 
-    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr31-adopt", policyGroupsEnabled: true)
+    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr31-adopt", releaseCheckpoint: .groups)
     let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.21:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#PrimaryA"
     let vlessB = "vless://11111111-1111-4000-8000-000000000002@198.51.100.22:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#BackupB"
     let subID = try await store.registerProfiles("\(vlessA)\n\(vlessB)")
@@ -9403,7 +9402,7 @@ struct NativeControlChecks {
       "includeAllNetworks": false,
     ]), forKey: "ElarniTunnelSettingsV1")
 
-    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.reserve-direct-sources", policyGroupsEnabled: true)
+    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.reserve-direct-sources", releaseCheckpoint: .groups)
     takeReserveLine(store)
     let policyHeader = try JSONSerialization.data(
       withJSONObject: ["v": 1, "primary": ["Auto", "NL"], "reserve": ["Mobile"]],
@@ -9475,7 +9474,7 @@ struct NativeControlChecks {
       "xrayTunEnabled": false, "includeAllNetworks": true, "onDemandEnabled": true,
     ]), forKey: "ElarniTunnelSettingsV1")
 
-    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.pr31-repair", policyGroupsEnabled: true)
+    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.pr31-repair", releaseCheckpoint: .groups)
     let vlessPrimary = "vless://11111111-1111-4000-8000-000000000001@198.51.100.31:443?encryption=none&security=tls&sni=p.example.invalid&type=tcp#Primary"
     let vlessTarget = "vless://11111111-1111-4000-8000-000000000002@198.51.100.32:443?encryption=none&security=tls&sni=t.example.invalid&type=tcp#PolicyTarget"
     let subID = try await store.registerProfiles("\(vlessPrimary)\n\(vlessTarget)")
@@ -9586,7 +9585,7 @@ struct NativeControlChecks {
       "xrayTunEnabled": true, "includeAllNetworks": true, "onDemandEnabled": true,
     ]), forKey: "ElarniTunnelSettingsV1")
 
-    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr31-lost-xraytun", policyGroupsEnabled: true)
+    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr31-lost-xraytun", releaseCheckpoint: .groups)
     let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.61:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#XrayA"
     let vlessB = "vless://11111111-1111-4000-8000-000000000002@198.51.100.62:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#XrayB"
     let subID = try await store.registerProfiles("\(vlessA)\n\(vlessB)")
@@ -9913,7 +9912,7 @@ struct NativeControlChecks {
   static func headlessPolicyChannelParityCheck(defaults: UserDefaults) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-pr35e-channel-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
-    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr35e-channel", policyGroupsEnabled: true)
+    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr35e-channel", releaseCheckpoint: .groups)
     let vlessA = "vless://11111111-1111-4000-8000-000000000011@198.51.100.71:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#HeadlessA"
     let vlessB = "vless://11111111-1111-4000-8000-000000000012@198.51.100.72:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#HeadlessB"
     let subID = try await store.registerProfiles("\(vlessA)\n\(vlessB)")
@@ -10239,7 +10238,7 @@ struct NativeControlChecks {
     let (batchStore, batchKeychain) = try keychainStore(
       directory.appendingPathComponent("atomic-batch"),
       group: "TEST.com.elarni.pr35e-atomic-batch",
-      policyGroupsEnabled: true
+      releaseCheckpoint: .groups
     )
     let rotSub = try await batchStore.registerProfiles(
       "vless://11111111-1111-4000-8000-000000000031@198.51.100.81:443?encryption=none&security=tls&sni=r1.example.invalid&type=tcp#RotA\n" +
@@ -10341,7 +10340,7 @@ struct NativeControlChecks {
     // must reject selectPolicyMember on existing groups with policy_runtime_unsupported.
     let disabledDir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-pr35e-disabled-sel-\(UUID())")
     defer { try? FileManager.default.removeItem(at: disabledDir) }
-    let (seedStore, seedKeychain) = try keychainStore(disabledDir, group: "TEST.com.elarni.pr35e-disabled-sel", policyGroupsEnabled: true)
+    let (seedStore, seedKeychain) = try keychainStore(disabledDir, group: "TEST.com.elarni.pr35e-disabled-sel", releaseCheckpoint: .groups)
     let seedSub = try await seedStore.registerProfiles(
       "vless://11111111-1111-4000-8000-000000000041@198.51.100.91:443?encryption=none&security=tls&sni=d1.example.invalid&type=tcp#DisA\n" +
       "vless://11111111-1111-4000-8000-000000000042@198.51.100.92:443?encryption=none&security=tls&sni=d2.example.invalid&type=tcp#DisB"
@@ -10365,8 +10364,7 @@ struct NativeControlChecks {
     let (disabledStore, _) = try keychainStore(
       disabledDir,
       group: "TEST.com.elarni.pr35e-disabled-sel",
-      keychain: seedKeychain,
-      policyGroupsEnabled: false
+      keychain: seedKeychain
     )
     let (disabledMessenger, disabledController) = channel(defaults, disabledStore)
     defer { withExtendedLifetime(disabledController) {} }

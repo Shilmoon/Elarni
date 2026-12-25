@@ -104,12 +104,7 @@ final class ProviderDebugFaults: @unchecked Sendable {
   }
 
   static func receiptURL() throws -> URL {
-#if os(iOS)
-    let container = IOSPlatform.containerURL
-#else
-    let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.elarni.mac")
-#endif
-    guard let group = container else {
+    guard let group = TunnelPlan.routingContainer else {
       throw Failure.rejected
     }
     return group.appendingPathComponent("elarni-debug-fault.json")

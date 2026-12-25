@@ -8349,7 +8349,7 @@ final class ElarniTests: XCTestCase {
 
   func testPR29EncryptedBackupV1V2HideURLGoInteropAndPortableExport() async throws {
     let fixture = try CatalogFixture(); defer { fixture.remove() }
-    let store = try fixture.store(policyGroupsEnabled: true)
+    let store = try fixture.store(releaseCheckpoint: .groups)
     let vlessPub = "vless://11111111-1111-4000-8000-000000000001@198.51.100.11:443?encryption=none&security=tls&sni=pub.example.invalid&type=tcp#Pub"
     let vlessHid = "vless://99999999-9999-4000-8000-000000000009@198.51.100.99:443?encryption=none&security=tls&sni=ios-hidden-sentinel.invalid&type=tcp#Hidden"
     let routeJSON = #"{"Name":"Exportable","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":["geosite:category-ads-all"],"DirectSites":[],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
@@ -8754,7 +8754,7 @@ final class ElarniTests: XCTestCase {
     let suiteName = "pr30-host-\(UUID().uuidString)"
     let suiteDefaults = UserDefaults(suiteName: suiteName)!
     defer { suiteDefaults.removePersistentDomain(forName: suiteName) }
-    let model = IOSAppModel(storageDirectory: hostDir, userDefaults: suiteDefaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    let model = IOSAppModel(storageDirectory: hostDir, userDefaults: suiteDefaults, watchesNetworkPath: false, releaseCheckpoint: .groups)
     await model.start()
     XCTAssertTrue(model.loaded)
     let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.11:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#A"
@@ -9158,7 +9158,7 @@ final class ElarniTests: XCTestCase {
       let suite = "pr30-proc-\(UUID().uuidString)"
       let defaults = UserDefaults(suiteName: suite)!
       defer { defaults.removePersistentDomain(forName: suite) }
-      let model = IOSAppModel(storageDirectory: hostDir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+      let model = IOSAppModel(storageDirectory: hostDir, userDefaults: defaults, watchesNetworkPath: false, releaseCheckpoint: .groups)
       await model.start()
       let store = try XCTUnwrap(model.store)
       publishDirectly(store)
@@ -10200,7 +10200,7 @@ final class ElarniTests: XCTestCase {
     let defaults = UserDefaults(suiteName: suiteName)!
     defer { defaults.removePersistentDomain(forName: suiteName) }
 
-    let model = IOSAppModel(storageDirectory: hostDir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    let model = IOSAppModel(storageDirectory: hostDir, userDefaults: defaults, watchesNetworkPath: false, releaseCheckpoint: .groups)
     await model.start()
     XCTAssertTrue(model.loaded)
     let store = try XCTUnwrap(model.store)
@@ -10392,7 +10392,7 @@ final class ElarniTests: XCTestCase {
     let defaults = UserDefaults(suiteName: suiteName)!
     defer { defaults.removePersistentDomain(forName: suiteName) }
 
-    let model = IOSAppModel(storageDirectory: hostDir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    let model = IOSAppModel(storageDirectory: hostDir, userDefaults: defaults, watchesNetworkPath: false, releaseCheckpoint: .groups)
     await model.start()
     let store = try XCTUnwrap(model.store)
     publishDirectly(store)
@@ -10497,7 +10497,7 @@ final class ElarniTests: XCTestCase {
     }
     defer { feedServer.stop() }
 
-    let model = IOSAppModel(storageDirectory: hostDir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    let model = IOSAppModel(storageDirectory: hostDir, userDefaults: defaults, watchesNetworkPath: false, releaseCheckpoint: .groups)
     await model.start()
     let store = try XCTUnwrap(model.store)
     let subID = try store.register(urlText: "http://127.0.0.1:\(feedServer.port)/pr31-repair-feed")
@@ -10773,7 +10773,7 @@ final class ElarniTests: XCTestCase {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-35a-snap-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: dir) }
     let defaults = UserDefaults(suiteName: "elarni.ios.35a.snap.\(UUID().uuidString)")!
-    let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, releaseCheckpoint: .groups)
     await model.start()
     XCTAssertTrue(model.loaded)
 
@@ -11033,7 +11033,7 @@ final class ElarniTests: XCTestCase {
   @MainActor
   func testPR35ADeleteImpactConfirmationRepairAndSafePortableExport() async throws {
     let (dir, defaults, cleanup) = try makeStorageFixture(); defer { cleanup() }
-    let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, releaseCheckpoint: .groups)
     await model.start()
 
     let localServers = """
@@ -11249,7 +11249,7 @@ final class ElarniTests: XCTestCase {
   @MainActor
   func testPR35ARound1GroupDeleteCancelReloadAndMultipleEmptyGroupRepair() async throws {
     let (dir, defaults, cleanup) = try makeStorageFixture(); defer { cleanup() }
-    let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, releaseCheckpoint: .groups)
     await model.start()
 
     let links = """
@@ -11433,7 +11433,7 @@ final class ElarniTests: XCTestCase {
   @MainActor
   func testPR35ARound1AtomicSavesDeleteRollbackPendingIdentityAndRawJSONAdmission() async throws {
     let (dir, defaults, cleanup) = try makeStorageFixture(); defer { cleanup() }
-    let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, releaseCheckpoint: .groups)
     await model.start()
 
     let localLinks = """
@@ -11701,7 +11701,7 @@ final class ElarniTests: XCTestCase {
   @MainActor
   func testPR35ARound2NonEmptyBlockedGroupsInstalledPlanRevisionAndCatalogCap() async throws {
     let (dir, defaults, cleanup) = try makeStorageFixture(); defer { cleanup() }
-    let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, releaseCheckpoint: .groups)
     await model.start()
 
     let links = """
@@ -11885,7 +11885,7 @@ final class ElarniTests: XCTestCase {
     onDemandSettings.onDemandEnabled = true
     try await model.saveSettings(onDemandSettings)
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
-    let waitingModel = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    let waitingModel = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, releaseCheckpoint: .groups)
     await waitingModel.start()
     tunnel.isOnDemandEnabled = true
     tunnel.onDemandRules = [NEOnDemandRuleConnect()]
@@ -11957,7 +11957,7 @@ final class ElarniTests: XCTestCase {
 
     // --- 3. Shared store 128-group catalog limit cannot be bypassed when an empty/blocked group exists ---
     let capFixture = try CatalogFixture(); defer { capFixture.remove() }
-    let capStore = try capFixture.store(policyGroupsEnabled: true)
+    let capStore = try capFixture.store(releaseCheckpoint: .groups)
     let capLinks = """
     vless://aaaaaaaa-2222-4000-8000-000000000001@198.51.100.91:443?encryption=none&security=tls&sni=cap1.example.invalid&type=tcp#Cap1
     vless://bbbbbbbb-2222-4000-8000-000000000002@198.51.100.92:443?encryption=none&security=tls&sni=cap2.example.invalid&type=tcp#Cap2
@@ -12027,7 +12027,7 @@ final class ElarniTests: XCTestCase {
     _ dir: URL, _ defaults: UserDefaults, links: [String], profile: String,
     groups: ([PolicyServerRef]) -> [PolicyGroup], rules: [PolicyRule]
   ) async throws -> (model: IOSAppModel, store: SubscriptionStore, nodes: [PolicyServerRef], profileID: String, revision: UInt64, tunnel: FixtureTunnel) {
-    let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, releaseCheckpoint: .groups)
     await model.start()
     let store = try XCTUnwrap(model.store)
     let subID = try await store.registerProfiles(links.joined(separator: "\n"))
@@ -12429,7 +12429,7 @@ final class ElarniTests: XCTestCase {
   func testPR35BRound1SubscriptionSwitchDistinctRevisionsRollbackAndDivergence() async throws {
     let (hostDir, defaults, cleanup) = try makeStorageFixture(); defer { cleanup() }
 
-    let model = IOSAppModel(storageDirectory: hostDir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    let model = IOSAppModel(storageDirectory: hostDir, userDefaults: defaults, watchesNetworkPath: false, releaseCheckpoint: .groups)
     await model.start()
     let store = try XCTUnwrap(model.store)
 
@@ -12558,7 +12558,7 @@ final class ElarniTests: XCTestCase {
 
     /// A second app on the same storage over a tunnel that runs the saved plan.
     func relaunch() async throws -> IOSAppModel {
-      let relaunched = IOSAppModel(storageDirectory: hostDir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+      let relaunched = IOSAppModel(storageDirectory: hostDir, userDefaults: defaults, watchesNetworkPath: false, releaseCheckpoint: .groups)
       await relaunched.start()
       let plan = try XCTUnwrap(model.vpn.savedPlan)
       let relaunchTunnel = FixtureTunnel(plan: plan)
@@ -12996,7 +12996,7 @@ final class ElarniTests: XCTestCase {
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
     let model = IOSAppModel(storageDirectory: fixture.directory, userDefaults: defaults, watchesNetworkPath: false,
-                            policyGroupsEnabled: true, secretAccess: fixture.access())
+                            releaseCheckpoint: .groups, secretAccess: fixture.access())
     await model.start()
     let store = try XCTUnwrap(model.store)
     let chained = #"{"remarks":"Chained","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.21","port":443,"users":[{"id":"11111111-1111-4000-8000-000000000021","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"chained.example.invalid"},"sockopt":{"dialerProxy":"hop"}}},{"tag":"hop","protocol":"trojan","settings":{"servers":[{"address":"198.51.100.22","port":443,"password":"hop"}]},"streamSettings":{"network":"tcp","security":"tls"}}]}"#
@@ -13022,7 +13022,7 @@ final class ElarniTests: XCTestCase {
   func testPR35BRound1ExplainCatalogCaching() async throws {
     let (hostDir, defaults, cleanup) = try makeStorageFixture(); defer { cleanup() }
 
-    let model = IOSAppModel(storageDirectory: hostDir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    let model = IOSAppModel(storageDirectory: hostDir, userDefaults: defaults, watchesNetworkPath: false, releaseCheckpoint: .groups)
     await model.start()
     let store = try XCTUnwrap(model.store)
     let vlessA = "vless://11111111-1111-4000-8000-000000000401@198.51.100.141:443?encryption=none&security=tls&sni=c1.example.invalid&type=tcp#CacheA"
@@ -14064,7 +14064,7 @@ final class ElarniTests: XCTestCase {
     do {
       let (dir, defaults, cleanup) = try makeStorageFixture(); defer { cleanup() }
 
-      let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+      let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, releaseCheckpoint: .groups)
       await model.start()
       let imported = try await importLocal(
         model,
@@ -14517,9 +14517,9 @@ private final class CatalogFixture {
         return secrets.removeValue(forKey: account(query)) == nil ? errSecItemNotFound : errSecSuccess
       }, accessGroup: { "fixture.ios.shared" })
   }
-  func store(policyGroupsEnabled: Bool = false, releaseCheckpoint: ApplePolicyReleaseCheckpoint? = nil) throws -> SubscriptionStore {
+  func store(releaseCheckpoint: ApplePolicyReleaseCheckpoint? = nil) throws -> SubscriptionStore {
     let routing = try RoutingStore(directory: directory.appendingPathComponent("Routing"), secretAccess: access())
-    let store = try SubscriptionStore(directory: directory, routing: routing, secretAccess: access(), policyGroupsEnabled: policyGroupsEnabled, releaseCheckpoint: releaseCheckpoint)
+    let store = try SubscriptionStore(directory: directory, routing: routing, secretAccess: access(), releaseCheckpoint: releaseCheckpoint)
     publishDirectly(store)
     return store
   }

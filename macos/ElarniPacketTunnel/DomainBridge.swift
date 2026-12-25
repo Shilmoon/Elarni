@@ -48,6 +48,17 @@ enum DomainBridge {
     )
   }
 
+  /// An integer of a reply: neither a float such as `1.0` nor a boolean.
+  nonisolated static func int(_ value: Any?) -> Int? {
+    guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), !CFNumberIsFloatType(n) else { return nil }
+    return n.intValue
+  }
+  /// A boolean of a reply, not a number.
+  nonisolated static func bool(_ value: Any?) -> Bool? {
+    guard let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+    return n.boolValue
+  }
+
   /// Encodes one JSON envelope, invokes `elarni_request`, and copies output bytes before freeing
   /// the output buffer and handle.
   nonisolated static func request(

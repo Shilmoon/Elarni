@@ -20,32 +20,14 @@ enum ProviderBoundaryEvidence {
         _ stage: ProviderBoundaryStage,
         attempt: ProviderBoundaryAttempt
     ) {
-        gate.emit(
-            ProviderBoundaryMarker(
-                stage: stage,
-                event: .begin,
-                code: .none,
-                statusClass: .none,
-                status: 0
-            ),
-            attempt: attempt
-        )
+        gate.emit(ProviderBoundaryMarker(stage: stage, event: .begin), attempt: attempt)
     }
 
     static func success(
         _ stage: ProviderBoundaryStage,
         attempt: ProviderBoundaryAttempt
     ) {
-        gate.emit(
-            ProviderBoundaryMarker(
-                stage: stage,
-                event: .success,
-                code: .none,
-                statusClass: .none,
-                status: 0
-            ),
-            attempt: attempt
-        )
+        gate.emit(ProviderBoundaryMarker(stage: stage, event: .success), attempt: attempt)
     }
 
     static func failure(

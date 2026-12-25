@@ -290,8 +290,10 @@ final class IOSAppModel {
   }
   var selectedSubscription: ServerSubscription? { subscriptions.first { $0.id == selected?.subscriptionID } }
 
-  @ObservationIgnored private let policyGroupsEnabled: Bool
   @ObservationIgnored private let releaseCheckpoint: ApplePolicyReleaseCheckpoint?
+  private var policyGroupsEnabled: Bool {
+    (releaseCheckpoint ?? ApplePolicyCapabilities.releaseCheckpoint).policyGroupsEnabled
+  }
   /// Negotiated automatic Clash group import version reported by the active iOS PacketTunnel extension
   /// (`0` until verified >= 1 from a live extension `policyCapabilities` reply; never hardcoded to 1).
   @ObservationIgnored private(set) var negotiatedExtensionGroupImportVersion: Int = 0
@@ -300,12 +302,10 @@ final class IOSAppModel {
 
   /// `watchesNetworkPath: false` leaves the system path monitors off, so a test feeds `applyPhysicalPath` alone.
   init(storageDirectory: URL? = nil, userDefaults: UserDefaults? = nil, watchesNetworkPath: Bool = true,
-       policyGroupsEnabled: Bool = ApplePolicyCapabilities.releasePolicyGroupsEnabled,
        releaseCheckpoint: ApplePolicyReleaseCheckpoint? = nil, secretAccess: SubscriptionSecretAccess? = nil) {
     self.storageDirectory = storageDirectory
     self.secretAccess = secretAccess ?? Self.defaultSecretAccess()
     self.releaseCheckpoint = releaseCheckpoint
-    self.policyGroupsEnabled = releaseCheckpoint?.policyGroupsEnabled ?? policyGroupsEnabled
     pathMonitorStarted = !watchesNetworkPath
 #if DEBUG
     let args = ProcessInfo.processInfo.arguments
@@ -461,7 +461,6 @@ final class IOSAppModel {
         directory: root,
         routing: routing,
         secretAccess: secretAccess,
-        policyGroupsEnabled: policyGroupsEnabled,
         releaseCheckpoint: releaseCheckpoint
       )
       store = catalog
@@ -4176,8 +4175,8 @@ final class IOSAppModel {
         livePolicy.bump()
         reload()
         if vpn.connected && hasActiveLivePolicyContext { await readLivePolicy() }
-        // The retries that waited were the old server's (AutomationPolicy.followed).
-        _ = recovery.followed(now: ProcessInfo.processInfo.systemUptime, intent: commands.intent == .connected)
+        // The retries that waited were the old server's (AutomationPolicy.switched).
+        _ = recovery.switched(now: ProcessInfo.processInfo.systemUptime, intent: commands.intent == .connected)
         saveEpisode()
         recoveryStatus = String(localized: "Recovered")
       }

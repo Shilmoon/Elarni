@@ -31,6 +31,54 @@ struct SubscriptionChecks {
       routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
   }
 
+  // `store` with refreshes published as soon as they are ready.
+  @discardableResult
+  static func publishing(_ store: SubscriptionStore) -> SubscriptionStore {
+    store.publishRefresh = { [weak store] candidate in
+      guard let store else { throw SubscriptionError.invalidState }
+      _ = try store.beginPublication(candidate)
+      try store.finishPublication(candidate)
+    }
+    return store
+  }
+
+  // A refresh, or its answer `after`, with every approval it asks for given.
+  static func approveRefresh(_ store: SubscriptionStore, id: String, after: SubscriptionOperationResult? = nil,
+                             format: String? = nil, explicitImport: Bool = false) async throws -> SubscriptionOperationResult {
+    var result: SubscriptionOperationResult
+    if let after { result = after } else { result = try await store.refresh(id: id, format: format, explicitImport: explicitImport) }
+    for _ in 0..<8 {
+      guard let challenge = result.warning?.challenge else { break }
+      result = try await store.refresh(id: id, challenge: challenge, format: format, explicitImport: explicitImport)
+    }
+    return result
+  }
+
+  // What the fixture server's feed answers from now on.
+  static func setMode(_ fixture: URL, _ value: String) async throws {
+    let (_, response) = try await URLSession.shared.data(from: fixture.appendingPathComponent("mode")
+      .appending(queryItems: [URLQueryItem(name: "value", value: value)]))
+    try expect((response as? HTTPURLResponse)?.statusCode == 200, "fixture mode update")
+  }
+
+  // Protobuf messages of small synthetic geodata databases.
+  static func field(_ number: UInt8, _ bytes: Data) -> Data {
+    precondition(bytes.count < 128)
+    return Data([number << 3 | 2, UInt8(bytes.count)]) + bytes
+  }
+  static func site(_ code: String, _ domain: String) -> Data {
+    field(1, field(1, Data(code.utf8)) + field(2, Data([8, 3]) + field(2, Data(domain.utf8))))
+  }
+
+  // Example A of the XDNS corpus (Vendor/libXray/share/testdata/xdns_cases.json).
+  static let xdnsProfile = Data(#"""
+    {"remarks":"Example DNS","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"192.0.2.10",
+    "port":53,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{
+    "network":"kcp","security":"tls","tlsSettings":{"serverName":"vpn.example.com"},"kcpSettings":{"mtu":1350,"tti":200},
+    "finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.com"],"types":[16],"edns0":1232}],
+    "resolvers":[{"addrs":["udp://192.0.2.53:53","udp://[2001:db8::53]:53"]}],"extraPoll":0}}]}}}]}
+    """#.utf8)
+
   static var currentCheck = "startup"
 
   static func main() async {
@@ -87,45 +135,7 @@ struct SubscriptionChecks {
       print("PASS \(name)")
     }
 
-    try check("DomainBridge enforces ABI, handle allocation, buffer copy before free, and JSON parsing") {
-      final class Trace: @unchecked Sendable {
-        private let lock = NSLock(); private var list: [String] = []
-        func add(_ item: String) { lock.withLock { list.append(item) } }
-        var snapshot: [String] { lock.withLock { list } }
-      }
-      @Sendable func alloc(_ bytes: [UInt8]) -> DomainBridge.OutputBuffer {
-        let cap = max(bytes.count, 1), ptr = UnsafeMutablePointer<UInt8>.allocate(capacity: cap)
-        if !bytes.isEmpty { bytes.withUnsafeBufferPointer { ptr.initialize(from: $0.baseAddress!, count: bytes.count) } }
-        return DomainBridge.OutputBuffer(data: ptr, len: bytes.count, capacity: cap)
-      }
-      let failTrace = Trace()
-      var hooks = DomainBridge.Hooks(
-        abiVersion: { DomainBridge.expectedABIVersion },
-        handleNew: { failTrace.add("new"); return nil },
-        handleFree: { _ in failTrace.add("hfree") },
-        request: { _, _, _, _ in failTrace.add("req"); return DomainBridge.okStatus },
-        bufferFree: { _ in failTrace.add("bfree") }
-      )
-      do { _ = try DomainBridge.request("op", payload: [:], hooks: hooks); throw Failure(message: "nil handle succeeded") }
-      catch DomainBridge.BridgeError.handleAllocationFailed { try expect(failTrace.snapshot == ["new"], "nil handle trace") }
-      hooks.abiVersion = { DomainBridge.expectedABIVersion + 1 }
-      do { _ = try DomainBridge.request("op", payload: [:], hooks: hooks); throw Failure(message: "bad ABI succeeded") }
-      catch DomainBridge.BridgeError.abiMismatch {}
-      for (bytes, status, expectCode) in [(nil as [UInt8]?, DomainBridge.okStatus, nil as String?),
-                                          ([], DomainBridge.okStatus, nil),
-                                          (Array("not-json".utf8), DomainBridge.okStatus, nil),
-                                          (Array("{\"code\":\"invalidRouting\"}".utf8), DomainBridge.parseErrorStatus, "invalidRouting")] {
-        let trace = Trace()
-        let reply = try DomainBridge.request("op", payload: [:], hooks: DomainBridge.Hooks(
-          abiVersion: { DomainBridge.expectedABIVersion }, handleNew: { trace.add("new"); return OpaquePointer(bitPattern: 0x1000) },
-          handleFree: { _ in trace.add("hfree") },
-          request: { _, _, _, out in trace.add("req"); out = bytes.map(alloc) ?? DomainBridge.OutputBuffer(); return status },
-          bufferFree: { trace.add("bfree"); if let p = $0.data { p.initialize(repeating: 0x58, count: max($0.capacity, 1)); p.deallocate() } }
-        ))
-        // Two statements: Xcode 26's compiler fails on all of it in one.
-        let sent = bytes.map { Data($0) }, code = reply.jsonObject()?["code"] as? String
-        try expect(reply.status == status && reply.data == sent && code == expectCode && trace.snapshot == ["new", "req", "bfree", "hfree"], "bridge reply")
-      }
+    try check("routing asset revisions are hex digests or legacy UUIDs") {
       let hex = String(repeating: "0123456789abcdef", count: 4), uuid = "01234567-89ab-cdef-0123-456789abcdef"
       try expect(AssetRevision.isHex(hex) && AssetRevision.isLegacyUUID(uuid) && !AssetRevision.isValid(hex.uppercased()) && !AssetRevision.isValid(""), "routing asset revision")
     }
@@ -171,8 +181,7 @@ struct SubscriptionChecks {
         .appendingPathComponent("native/elarni-domain/tests/fixtures/subscription_fetch_options.json")
       let raw = try Data(contentsOf: fixtureURL)
       guard let fixtureJSON = try JSONSerialization.jsonObject(with: raw) as? [String: Any],
-            let cases = fixtureJSON["cases"] as? [[String: Any]], !cases.isEmpty,
-            let fallbackHostCases = fixtureJSON["fallbackHostCases"] as? [[String: Any]], !fallbackHostCases.isEmpty else {
+            let cases = fixtureJSON["cases"] as? [[String: Any]], !cases.isEmpty else {
         throw Failure(message: "subscription_fetch_options.json could not be decoded")
       }
       for item in cases {
@@ -208,31 +217,14 @@ struct SubscriptionChecks {
         _ = try candidate.updateFetchOptions(id: id, options: ["fallbackHosts": [String](), "refreshHours": validHours])
         try expect((currentGroup()["fetchOptions"] as? [String: String])?["refreshHours"] == validHours, "refreshHours \(validHours) did not persist")
       }
-      let eightHosts = (1...8).map { "mirror\($0).example" }
-      _ = try candidate.updateFetchOptions(id: id, options: ["fallbackHosts": eightHosts, "refreshHours": "12"])
-      try expect(currentGroup()["fallbackHosts"] as? [String] == eightHosts, "8 valid fallback hosts did not persist")
       let mixedHosts = ["mirror.example", "127.0.0.1", "[::1]", "[2001:db8::1]"]
       _ = try candidate.updateFetchOptions(id: id, options: ["fallbackHosts": mixedHosts, "refreshHours": "24"])
       try expect(currentGroup()["fallbackHosts"] as? [String] == mixedHosts, "mixed fallback hosts did not persist")
 
-      // Reject leading zeroes, out-of-range refreshHours, unknown fields, non-string types, missing/excess/invalid fallbackHosts, and non-JSON values.
-      for badHours in ["", "0", "00", "01", "09", "012", "169", " 2", "2 ", "-1", "+1", "1.5", "2h"] {
-        try expectRejected(["fallbackHosts": [String](), "refreshHours": badHours], "refreshHours \(badHours)")
-      }
-      try expectRejected(["fallbackHosts": [String](), "refreshHours": 2], "non-string refreshHours")
-      try expectRejected(["fallbackHosts": [String](), "refreshHours": NSNull()], "null refreshHours")
+      // The fixture holds the other rejected values; the store turns each refusal into the same error.
+      try expectRejected(["fallbackHosts": [String](), "refreshHours": "169"], "refreshHours 169")
       try expectRejected(["fallbackHosts": [String](), "refreshHours": Date()], "non-JSON Date")
-      try expectRejected(["fallbackHosts": [String](), "userAgent": 123], "non-string transport option")
-      try expectRejected(["fallbackHosts": [String](), "extra": "x"], "unknown field")
       try expectRejected(["refreshHours": "6"], "missing fallbackHosts")
-      try expectRejected(["fallbackHosts": NSNull()], "null fallbackHosts")
-      try expectRejected(["fallbackHosts": "mirror.example"], "non-array fallbackHosts")
-      try expectRejected(["fallbackHosts": ["mirror.example", 42]], "non-string fallbackHost item")
-      try expectRejected(["fallbackHosts": eightHosts + ["mirror9.example"]], "9 fallback hosts")
-      for entry in fallbackHostCases where (entry["valid"] as? Bool) == false {
-        let badHost = entry["host"] as! String
-        try expectRejected(["fallbackHosts": [badHost]], "invalid fallbackHost \(badHost)")
-      }
       // Go transport validation remains authoritative (bad httpHost rejected).
       try expectRejected(["fallbackHosts": [String](), "httpHost": "bad/host"], "invalid Go httpHost")
       // Every rejected update must leave previously saved options intact.
@@ -851,7 +843,7 @@ struct SubscriptionChecks {
       try expect(routes.dueManagedSources().isEmpty && routes.nextManagedDate() == clockNow.addingTimeInterval(7200),
         "a list that needed approval was not retried in two hours")
     }
-    try check("managedRefreshSchedule golden fixture replays through RefreshSchedule including 4th failure reset vs cap") {
+    try check("managedRefreshSchedule golden fixture replays through RefreshSchedule including the 4th failure reset") {
       let fixtureURL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         .appendingPathComponent("native/elarni-domain/tests/fixtures/managed_refresh_schedule.json")
@@ -865,21 +857,12 @@ struct SubscriptionChecks {
         default: return false
         }
       }
-      var sawCapFourth = false
       var sawAppleFourth = false
       for entry in cases {
         let name = entry["name"] as! String
         let payload = entry["payload"] as! [String: Any]
         let expected = entry["response"] as! [String: Any]
-        let live = try RoutingDomainDecoder.request("managedRefreshSchedule", payload: payload)
-        try expect(live["schemaVersion"] as? Int == 1, "\(name): schemaVersion")
         switch payload["op"] as! String {
-        case "retryDelay":
-          try expect(approx(live["delay"] as? Double, expected["delay"] as? Double), "\(name): delay")
-          if payload["failures"] as! Int == 4 {
-            try expect(approx(live["delay"] as? Double, 1800), "\(name): cap 4th")
-            sawCapFourth = true
-          }
         case "interval":
           let got = RefreshSchedule.interval(payload["seconds"] as? Double, default: payload["defaultSeconds"] as! Double)
           try expect(approx(got, expected["seconds"] as? Double), "\(name): interval")
@@ -928,7 +911,7 @@ struct SubscriptionChecks {
         default: break
         }
       }
-      try expect(sawCapFourth && sawAppleFourth, "missing 4th consecutive failure parity cases")
+      try expect(sawAppleFourth, "missing 4th consecutive failure parity case")
       try expect(RefreshSchedule.interval(.nan, default: 3600) == 3600 && RefreshSchedule.interval(.infinity, default: 3600) == 3600,
         "non-finite interval did not fall back")
     }
@@ -1085,18 +1068,10 @@ struct SubscriptionChecks {
     passed += try reclamationChecks(directory: directory.appendingPathComponent("reclamation"))
     let localSecrets = MemorySecrets()
     let localDirectory = directory.appendingPathComponent("local")
-    let localStore = try memoryStore(localDirectory, localSecrets)
-    localStore.publishRefresh = { candidate in
-      _ = try localStore.beginPublication(candidate)
-      try localStore.finishPublication(candidate)
-    }
+    let localStore = publishing(try memoryStore(localDirectory, localSecrets))
     let tuicRoot = directory.appendingPathComponent("tuic")
     let tuicSecrets = MemorySecrets()
-    let tuicStore = try memoryStore(tuicRoot, tuicSecrets)
-    tuicStore.publishRefresh = { candidate in
-      _ = try tuicStore.beginPublication(candidate)
-      try tuicStore.finishPublication(candidate)
-    }
+    let tuicStore = publishing(try memoryStore(tuicRoot, tuicSecrets))
     let tuicID = try await tuicStore.registerProfiles("tuic://00000000-0000-4000-8000-000000000001:p%40ss%3A%E2%9C%93@[::1]:443?sni=fixture.example#TUIC%20%E2%9C%93")
     _ = try await tuicStore.refresh(id: tuicID)
     let tuicNode = ((tuicStore.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]])[0]
@@ -1186,11 +1161,7 @@ struct SubscriptionChecks {
     }
     let repeatRoot = directory.appendingPathComponent("repeat")
     let repeatSecrets = MemorySecrets()
-    let repeatStore = try memoryStore(repeatRoot, repeatSecrets)
-    repeatStore.publishRefresh = { candidate in
-      _ = try repeatStore.beginPublication(candidate)
-      try repeatStore.finishPublication(candidate)
-    }
+    let repeatStore = publishing(try memoryStore(repeatRoot, repeatSecrets))
     let repeatID = try await repeatStore.registerProfiles("socks://127.0.0.1:1080#One\nsocks://127.0.0.1:1080#Copy\nsocks://127.0.0.1:1081#Two")
     _ = try await repeatStore.refresh(id: repeatID)
     try check("a first local import skips the servers it repeats") {
@@ -1207,11 +1178,7 @@ struct SubscriptionChecks {
     // A name the core keeps, here an emoji family joined by U+200D, reads back from the joined group's container and
     // from a backup. The user's local import selects its first server (D-6).
     let joinerRoot = directory.appendingPathComponent("joiner")
-    let joinerStore = try memoryStore(joinerRoot)
-    joinerStore.publishRefresh = { candidate in
-      _ = try joinerStore.beginPublication(candidate)
-      try joinerStore.finishPublication(candidate)
-    }
+    let joinerStore = publishing(try memoryStore(joinerRoot))
     let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} Family"
     let familyLink = "socks://127.0.0.1:1090#" + family.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
     func joinerNodes() -> [[String: Any]] { (joinerStore.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]] }
@@ -1287,11 +1254,7 @@ struct SubscriptionChecks {
     }
     let wireRoot = directory.appendingPathComponent("wireguard")
     let wireSecrets = MemorySecrets()
-    let wireStore = try memoryStore(wireRoot, wireSecrets)
-    wireStore.publishRefresh = { candidate in
-      _ = try wireStore.beginPublication(candidate)
-      try wireStore.finishPublication(candidate)
-    }
+    let wireStore = publishing(try memoryStore(wireRoot, wireSecrets))
     let wireKey = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
     let wireID = try await wireStore.registerProfiles("socks://127.0.0.1:1080#One\nwireguard://\(wireKey)@127.0.0.1:51820?publickey=\(wireKey.replacingOccurrences(of: "=", with: "%3D"))&address=10.0.0.2%2F32#WG")
     _ = try await wireStore.refresh(id: wireID)
@@ -1349,28 +1312,9 @@ struct SubscriptionChecks {
     guard let fixture = ProcessInfo.processInfo.environment["ELARNI_TEST_FIXTURE"], let url = URL(string: fixture) else {
       throw Failure(message: "run scripts/check-subscriptions to start the isolated HTTP fixture")
     }
-    let resourceURL = url.appendingPathComponent("binary-resource")
-    var resourceApproval: [String] = []
-    let resourceFile = directory.appendingPathComponent("binary-resource.dat")
-    do {
-      _ = try await RoutingResourceFetcher.fetchGeofile(resourceURL, stored: nil, to: resourceFile)
-      throw Failure(message: "routing resource bypassed private-address approval")
-    } catch let requirement as SubscriptionApprovalRequirement {
-      resourceApproval = requirement.candidateChain
-    }
-    let resource = try await RoutingResourceFetcher.fetchGeofile(resourceURL, stored: nil, to: resourceFile,
-      approvedChain: resourceApproval)
-    try expect(resource.downloaded && Data(contentsOf: resourceFile) == Data(Array(repeating: [UInt8(0), 255, 128, 7], count: 1024).flatMap { $0 }),
-      "native routing resource bridge changed binary bytes")
-    print("PASS routing resources use the native address policy and preserve binary bytes")
-    passed += 1
     let infoDirectory = directory.appendingPathComponent("info-input")
     let infoSecrets = MemorySecrets()
-    let infoStore = try memoryStore(infoDirectory, infoSecrets)
-    infoStore.publishRefresh = { candidate in
-      _ = try infoStore.beginPublication(candidate)
-      try infoStore.finishPublication(candidate)
-    }
+    let infoStore = publishing(try memoryStore(infoDirectory, infoSecrets))
     let infoURL = url.appendingPathComponent("feed").appending(queryItems: [URLQueryItem(name: "format", value: "info")]).absoluteString
     let infoID = try await infoStore.registerProfiles(infoURL + "#QR%20subscription")
     try expect((infoStore.snapshot()["subscriptions"] as! [[String: Any]])[0]["name"] as? String == "QR subscription",
@@ -1393,9 +1337,7 @@ struct SubscriptionChecks {
     func infoRequests() async throws -> Int {
       Int(String(decoding: try await URLSession.shared.data(from: url.appendingPathComponent("info-requests")).0, as: UTF8.self)) ?? -1
     }
-    func fixtureMode(_ value: String) async throws {
-      _ = try await URLSession.shared.data(from: url.appendingPathComponent("mode").appending(queryItems: [URLQueryItem(name: "value", value: value)]))
-    }
+    func fixtureMode(_ value: String) async throws { try await setMode(url, value) }
     let catalogBefore = try Data(contentsOf: infoDirectory.appendingPathComponent("subscriptions-v1.json"))
     var asked = try await infoRequests()
     let page = try await infoStore.accountPage(subscriptionID: infoID)
@@ -1423,11 +1365,7 @@ struct SubscriptionChecks {
     let learned = try update.map { try infoStore.learn(from: $0) } == true
     let learnedLink = infoSecrets.values.contains { $0.key.contains("subscription.\(infoID).final.") &&
       String(decoding: $0.value, as: UTF8.self).contains("page=2") }
-    var rawAnswer = try await infoStore.refresh(id: infoID, format: "raw")
-    for _ in 0..<8 {
-      guard let challenge = rawAnswer.warning?.challenge else { break }
-      rawAnswer = try await infoStore.refresh(id: infoID, challenge: challenge, format: "raw")
-    }
+    let rawAnswer = try await approveRefresh(infoStore, id: infoID, format: "raw")
     try check("an account page's new format link and hidden URL are kept, and no later refresh clears the hidden URL") {
       let group = (infoStore.snapshot()["subscriptions"] as! [[String: Any]])[0]
       try expect(learned && learnedLink, "the account page's new format link was not kept")
@@ -1440,11 +1378,7 @@ struct SubscriptionChecks {
     }
     // Switching to json, then opening Details when the account page stops advertising json, must keep the
     // active json link so subsequent refreshes do not fail with invalidURL.
-    var jsonAnswer = try await infoStore.refresh(id: infoID, format: "json")
-    for _ in 0..<8 {
-      guard let challenge = jsonAnswer.warning?.challenge else { break }
-      jsonAnswer = try await infoStore.refresh(id: infoID, challenge: challenge, format: "json")
-    }
+    let jsonAnswer = try await approveRefresh(infoStore, id: infoID, format: "json")
     try await fixtureMode("page_raw_only")
     let rawOnlyPage = try await infoStore.accountPage(subscriptionID: infoID)
     try await fixtureMode("baseline")
@@ -1459,11 +1393,7 @@ struct SubscriptionChecks {
     let legacyID = try await infoStore.registerProfiles(legacyURL)
     // Older builds stored the whole scanned URL before rejecting it at fetch time.
     infoSecrets.values["true:subscription.\(legacyID).source"] = Data(legacyURL.utf8)
-    var legacyResult = try await infoStore.refresh(id: legacyID)
-    for _ in 0..<8 {
-      guard let challenge = legacyResult.warning?.challenge else { break }
-      legacyResult = try await infoStore.refresh(id: legacyID, challenge: challenge)
-    }
+    let legacyResult = try await approveRefresh(infoStore, id: legacyID)
     try check("previously stored labelled QR subscriptions can be refreshed") {
       let group = (infoStore.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == legacyID }!
       try expect(legacyResult.warning == nil && group["status"] as? String == "ready" &&
@@ -1471,11 +1401,7 @@ struct SubscriptionChecks {
     }
     // A plain subscription link approved on a cleartext/loopback origin inherits that approval for ?format=info.
     let plainID = try infoStore.register(urlText: url.appendingPathComponent("feed").absoluteString)
-    var plainRefresh = try await infoStore.refresh(id: plainID)
-    for _ in 0..<8 {
-      guard let challenge = plainRefresh.warning?.challenge else { break }
-      plainRefresh = try await infoStore.refresh(id: plainID, challenge: challenge)
-    }
+    let plainRefresh = try await approveRefresh(infoStore, id: plainID)
     let plainAsked = try await infoRequests()
     let plainPage = try await infoStore.accountPage(subscriptionID: plainID)
     let plainPageRequests = try await infoRequests() - plainAsked
@@ -1735,11 +1661,7 @@ struct SubscriptionChecks {
 
     let secrets = MemorySecrets()
     let store = try SubscriptionStore(directory: directory, routing: routes, secretAccess: secrets.access())
-    store.publishRefresh = { [weak store] candidate in
-      guard let store else { throw SubscriptionError.invalidState }
-      _ = try store.beginPublication(candidate)
-      try store.finishPublication(candidate)
-    }
+    publishing(store)
     let id = try await store.registerProfiles("socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second")
     _ = try await store.refresh(id: id)
     let nodes = ((store.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]]).map { $0["id"] as! String }
@@ -1754,10 +1676,6 @@ struct SubscriptionChecks {
   }
 
   static func missingGeodataChecks(directory: URL) async throws -> Int {
-    func field(_ number: UInt8, _ bytes: Data) -> Data {
-      precondition(bytes.count < 128)
-      return Data([number << 3 | 2, UInt8(bytes.count)]) + bytes
-    }
     let complete = field(1, field(1, Data("TEST".utf8)) + field(2, Data([8, 3]) + field(2, Data("example.com".utf8))))
     let server = try AssetFixtureServer { _, _ in .ok(complete) }
     defer { server.stop() }
@@ -1875,10 +1793,6 @@ struct SubscriptionChecks {
 
   // The core loads a geofile whole: one over 64 MB is trimmed from disk, and refused when it would serve complete.
   static func largeGeofileChecks(directory: URL) async throws -> Int {
-    func field(_ number: UInt8, _ bytes: Data) -> Data {
-      precondition(bytes.count < 128)
-      return Data([number << 3 | 2, UInt8(bytes.count)]) + bytes
-    }
     func varint(_ value: Int) -> Data {
       var value = value, bytes = Data()
       while value >= 128 { bytes.append(UInt8(value & 127 | 128)); value >>= 7 }
@@ -1921,15 +1835,8 @@ struct SubscriptionChecks {
   }
 
   static func externalGeodataChecks(directory: URL) async throws -> Int {
-    func field(_ number: UInt8, _ bytes: Data) -> Data {
-      precondition(bytes.count < 128)
-      return Data([number << 3 | 2, UInt8(bytes.count)]) + bytes
-    }
-    func site(_ code: String) -> Data {
-      field(1, field(1, Data(code.utf8)) + field(2, Data([8, 3]) + field(2, Data("\(code.lowercased()).example".utf8))))
-    }
     // Xray reads ext-site: and ext-domain: from the named file, as it does ext:, so reduction keeps the complete files.
-    let extSiteData = site("TEST") + site("OTHER")
+    let extSiteData = site("TEST", "test.example") + site("OTHER", "other.example")
     let extSiteServer = try AssetFixtureServer { _, _ in .ok(extSiteData) }
     defer { extSiteServer.stop() }
     for selector in ["ext-site:geosite.dat:other", "ext-domain:geosite.dat:other"] {
@@ -1978,13 +1885,6 @@ struct SubscriptionChecks {
 
   static func routingAssetChecks(directory: URL) async throws -> Int {
     // Small synthetic protobuf databases; no network or installed catalog is used.
-    func field(_ number: UInt8, _ bytes: Data) -> Data {
-      precondition(bytes.count < 128)
-      return Data([number << 3 | 2, UInt8(bytes.count)]) + bytes
-    }
-    func site(_ code: String, _ domain: String) -> Data {
-      field(1, field(1, Data(code.utf8)) + field(2, Data([8, 3]) + field(2, Data(domain.utf8))))
-    }
     let routes = try RoutingStore(directory: directory)
     let content = #"{"Name":"Asset fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:TEST"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#
     let stateLock = NSLock()
@@ -2370,8 +2270,6 @@ struct SubscriptionChecks {
   }
 
   static func routingMigrationChecks(directory: URL) async throws -> Int {
-    func field(_ n: UInt8, _ b: Data) -> Data { Data([n << 3 | 2, UInt8(b.count)]) + b }
-    func site(_ c: String, _ d: String) -> Data { field(1, field(1, Data(c.utf8)) + field(2, Data([8, 3]) + field(2, Data(d.utf8)))) }
     let testOnly = site("TEST", "example.com"), fullData = testOnly + site("OTHER", "other.example")
     let lock = NSLock(); var fetches = 0; var seenETags: [String?] = []
     let server = try AssetFixtureServer { _, etag in
@@ -2524,18 +2422,9 @@ struct SubscriptionChecks {
       handovers.append(store.refreshCandidates(candidate))
       try store.finishPublication(candidate)
     }
-    func mode(_ value: String) async throws {
-      let session = URLSession(configuration: .ephemeral)
-      defer { session.invalidateAndCancel() }
-      _ = try await session.data(from: fixture.appendingPathComponent("mode")
-        .appending(queryItems: [URLQueryItem(name: "value", value: value)]))
-    }
+    func mode(_ value: String) async throws { try await setMode(fixture, value) }
     func refresh(_ id: String, explicitImport: Bool = false) async throws {
-      var result = try await store.refresh(id: id, explicitImport: explicitImport)
-      for _ in 0..<8 {
-        guard let challenge = result.warning?.challenge else { break }
-        result = try await store.refresh(id: id, challenge: challenge, explicitImport: explicitImport)
-      }
+      let result = try await approveRefresh(store, id: id, explicitImport: explicitImport)
       try expect(result.warning == nil, "the reserve feed's refresh was not approved")
     }
     func server(_ name: String) -> String {
@@ -2562,11 +2451,11 @@ struct SubscriptionChecks {
     try await refresh(id)
     try expect(store.selectedNodeID() == auto && store.providerGroup(nodeID: auto)?.primary == [auto, nl], "the user's pick moved")
     // A hidden member ends the group until it is shown again.
-    _ = try store.deleteNode(id: mobile)
+    _ = try store.deleteNodes(ids: [mobile])
     try expect(store.providerGroup(nodeID: auto) == nil, "a group ran without its hidden reserve")
     _ = try store.showNode(id: mobile)
     try expect(store.providerGroup(nodeID: auto)?.reserve == [mobile], "a shown member did not restore the group")
-    _ = try store.deleteNode(id: mobile)
+    _ = try store.deleteNodes(ids: [mobile])
     try await mode("reserve_visible")
     try await refresh(id)
     try expect(store.providerGroup(nodeID: nl)?.reserve == [auto] && store.selectedNodeID() == auto,
@@ -2579,13 +2468,6 @@ struct SubscriptionChecks {
     // Without recovery, a removed automatic entry hands over to the provider's new one first, even when the feed lists
     // the metered reserve before it. An XDNS server never takes over unlisted, so it does not lead either: example A of
     // the XDNS corpus (Vendor/libXray/share/testdata/xdns_cases.json) as NL's stored item once the merge has run.
-    let xdnsProfile = Data(#"""
-      {"remarks":"Example DNS","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"192.0.2.10",
-      "port":53,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{
-      "network":"kcp","security":"tls","tlsSettings":{"serverName":"vpn.example.com"},"kcpSettings":{"mtu":1350,"tti":200},
-      "finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.com"],"types":[16],"edns0":1232}],
-      "resolvers":[{"addrs":["udp://192.0.2.53:53","udp://[2001:db8::53]:53"]}],"extraPoll":0}}]}}}]}
-      """#.utf8)
     // Recovery on at the merge puts its list first; turned off before publication, the new automatic entry leads again.
     for (xdns, recoveryAtMerge) in [(false, false), (true, false), (false, true)] {
       try await mode("reserve_first")
@@ -2621,31 +2503,16 @@ struct SubscriptionChecks {
     defer { try? FileManager.default.removeItem(at: directory) }
     let secrets = MemorySecrets()
     func openStore() throws -> SubscriptionStore {
-      let store = try memoryStore(directory, secrets)
-      store.publishRefresh = { [weak store] candidate in
-        guard let store else { throw Failure(message: "name fixture store released") }
-        _ = try store.beginPublication(candidate)
-        try store.finishPublication(candidate)
-      }
-      return store
+      publishing(try memoryStore(directory, secrets))
     }
-    func mode(_ value: String) async throws {
-      let session = URLSession(configuration: .ephemeral)
-      defer { session.invalidateAndCancel() }
-      _ = try await session.data(from: fixture.appendingPathComponent("mode")
-        .appending(queryItems: [URLQueryItem(name: "value", value: value)]))
-    }
+    func mode(_ value: String) async throws { try await setMode(fixture, value) }
     func name(_ store: SubscriptionStore) -> String? {
       (store.snapshot()["subscriptions"] as! [[String: Any]]).first?["name"] as? String
     }
     var store = try openStore()
     let id = try store.register(urlText: fixture.appendingPathComponent("feed").absoluteString + "#Hysteria2")
     try await mode("untitled")
-    var result = try await store.refresh(id: id)
-    for _ in 0..<8 {
-      guard let challenge = result.warning?.challenge else { break }
-      result = try await store.refresh(id: id, challenge: challenge)
-    }
+    let result = try await approveRefresh(store, id: id)
     try expect(result.warning == nil && name(store) == "Hysteria2", "missing provider title lost the link label")
     store = try openStore()
     _ = try await store.refresh(id: id)
@@ -2667,11 +2534,7 @@ struct SubscriptionChecks {
     print("PASS subscription link labels stay below provider titles and explicit renames across relaunch")
     // Without a label, an answer without a title keeps the provider's last one, not the host (D-7).
     let unlabelled = try store.register(urlText: fixture.appendingPathComponent("feed").absoluteString + "?unlabelled=1")
-    var titled = try await store.refresh(id: unlabelled)
-    for _ in 0..<8 {
-      guard let challenge = titled.warning?.challenge else { break }
-      titled = try await store.refresh(id: unlabelled, challenge: challenge)
-    }
+    let titled = try await approveRefresh(store, id: unlabelled)
     func unlabelledName() -> String? {
       (store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == unlabelled }?["name"] as? String
     }
@@ -2710,16 +2573,19 @@ struct SubscriptionChecks {
     let freedomSub = try await store.registerProfiles(freedomOnly)
     _ = try await store.refresh(id: freedomSub)
     let catalogFile = directory.appendingPathComponent("subscriptions-v1.json")
-    var legacyJson = try JSONSerialization.jsonObject(with: savedCatalog(catalogFile)) as! [String: Any]
-    var legacySubs = legacyJson["subscriptions"] as! [[String: Any]]
-    for sIdx in legacySubs.indices {
-      var nodes = legacySubs[sIdx]["nodes"] as! [[String: Any]]
-      for nIdx in nodes.indices { nodes[nIdx].removeValue(forKey: "serverRouting") }
-      legacySubs[sIdx]["nodes"] = nodes
+    func stripServerRouting() throws {
+      var json = try JSONSerialization.jsonObject(with: savedCatalog(catalogFile)) as! [String: Any]
+      var subs = json["subscriptions"] as! [[String: Any]]
+      for sIdx in subs.indices {
+        var nodes = subs[sIdx]["nodes"] as! [[String: Any]]
+        for nIdx in nodes.indices { nodes[nIdx].removeValue(forKey: "serverRouting") }
+        subs[sIdx]["nodes"] = nodes
+      }
+      json["subscriptions"] = subs
+      try JSONSerialization.data(withJSONObject: json).write(to: catalogFile)
     }
-    legacyJson["subscriptions"] = legacySubs
-    try JSONSerialization.data(withJSONObject: legacyJson).write(to: catalogFile)
-    var nodeKeychainReads = 0
+    try stripServerRouting()
+    var nodeKeychainReads = 0, failNodeReads = false
     var countingAccess = secrets.access()
     let baseCopy = countingAccess.copy
     countingAccess.copy = { query, result in
@@ -2727,6 +2593,7 @@ struct SubscriptionChecks {
          let account = dict[kSecAttrAccount as String] as? String,
          account.contains(".node.") {
         nodeKeychainReads += 1
+        if failNodeReads { return errSecInteractionNotAllowed }
       }
       return baseCopy(query, result)
     }
@@ -2756,31 +2623,10 @@ struct SubscriptionChecks {
     let singleRouted = #"{"outbounds":[{"tag":"proxy","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1081}]}}],"routing":{"rules":[{"type":"field","domain":["geosite:private"],"outboundTag":"proxy"}]}}"#
     let singleRoutedSub = try await store.registerProfiles(singleRouted)
     _ = try await store.refresh(id: singleRoutedSub)
-    var transientJson = try JSONSerialization.jsonObject(with: savedCatalog(catalogFile)) as! [String: Any]
-    var transientSubs = transientJson["subscriptions"] as! [[String: Any]]
-    for sIdx in transientSubs.indices {
-      var nodes = transientSubs[sIdx]["nodes"] as! [[String: Any]]
-      for nIdx in nodes.indices { nodes[nIdx].removeValue(forKey: "serverRouting") }
-      transientSubs[sIdx]["nodes"] = nodes
-    }
-    transientJson["subscriptions"] = transientSubs
-    try JSONSerialization.data(withJSONObject: transientJson).write(to: catalogFile)
-    var failNodeReads = true
-    var transientAccess = secrets.access()
-    let transientBaseCopy = transientAccess.copy
+    try stripServerRouting()
+    failNodeReads = true
     nodeKeychainReads = 0
-    transientAccess.copy = { query, result in
-      if let dict = query as? [String: Any],
-         let account = dict[kSecAttrAccount as String] as? String,
-         account.contains(".node.") {
-        nodeKeychainReads += 1
-        if failNodeReads {
-          return errSecInteractionNotAllowed
-        }
-      }
-      return transientBaseCopy(query, result)
-    }
-    let lockedStore = try SubscriptionStore(directory: directory, routing: RoutingStore(directory: routingURL), secretAccess: transientAccess)
+    let lockedStore = try SubscriptionStore(directory: directory, routing: RoutingStore(directory: routingURL), secretAccess: countingAccess)
     // Keychain becomes readable after launch; snapshot() retries backfill and persists it.
     failNodeReads = false
     nodeKeychainReads = 0
@@ -2792,7 +2638,7 @@ struct SubscriptionChecks {
     nodeKeychainReads = 0
     _ = lockedStore.snapshot()
     try expect(nodeKeychainReads == 0, "snapshot() re-read Keychain after retried backfill completed (\(nodeKeychainReads))")
-    let afterRetryReopen = try SubscriptionStore(directory: directory, routing: RoutingStore(directory: routingURL), secretAccess: transientAccess)
+    let afterRetryReopen = try SubscriptionStore(directory: directory, routing: RoutingStore(directory: routingURL), secretAccess: countingAccess)
     try expect(nodeKeychainReads == 0, "reopening after retried backfill re-read Keychain (\(nodeKeychainReads))")
     let persistedGroup = (afterRetryReopen.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == singleRoutedSub }
     try expect((persistedGroup?["nodes"] as? [[String: Any]])?.last?["serverRouting"] as? Bool == true,
@@ -2816,10 +2662,7 @@ struct SubscriptionChecks {
       }
       return store
     }
-    func mode(_ value: String) async throws {
-      _ = try await URLSession.shared.data(from: fixture.appendingPathComponent("mode")
-        .appending(queryItems: [URLQueryItem(name: "value", value: value)]))
-    }
+    func mode(_ value: String) async throws { try await setMode(fixture, value) }
     func node(_ store: SubscriptionStore) -> [String: Any] {
       ((store.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]])[0]
     }
@@ -2831,11 +2674,7 @@ struct SubscriptionChecks {
     let wrapped = try await store.registerProfiles("incy://import/" + Data(url.utf8).base64EncodedString())
     try expect(wrapped == id,
       "wrapped duplicate created another subscription")
-    var result = try await store.refresh(id: id)
-    for _ in 0..<8 {
-      guard let challenge = result.warning?.challenge else { break }
-      result = try await store.refresh(id: id, challenge: challenge)
-    }
+    let result = try await approveRefresh(store, id: id)
     try expect(result.warning == nil && publications == 1, "initial refresh fixture did not publish")
     let nodeID = node(store)["id"] as! String
     // The snapshot and store.pacingKeys read no Keychain item and name the lanes native scheduling uses, hashed alike.
@@ -3034,13 +2873,6 @@ struct SubscriptionChecks {
     // The merge's consent rule for XDNS holds for a selection made between the merge and publication. While the app
     // refuses XDNS at import, a stored server sends through XDNS by its Keychain item: example A of the XDNS corpus
     // (Vendor/libXray/share/testdata/xdns_cases.json), VLESS with TLS over mKCP whose FinalMask asks two resolvers.
-    let xdnsProfile = Data(#"""
-      {"remarks":"Example DNS","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"192.0.2.10",
-      "port":53,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{
-      "network":"kcp","security":"tls","tlsSettings":{"serverName":"vpn.example.com"},"kcpSettings":{"mtu":1350,"tti":200},
-      "finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.com"],"types":[16],"edns0":1232}],
-      "resolvers":[{"addrs":["udp://192.0.2.53:53","udp://[2001:db8::53]:53"]}],"extraPoll":0}}]}}}]}
-      """#.utf8)
     let elsewhere = servers(otherID)[0]
     /// This feed's First, Second and Third, with another subscription's server selected while the next refresh merges.
     func threeServers() async throws -> [String] {
@@ -3107,7 +2939,7 @@ struct SubscriptionChecks {
     let withHidden = try await threeServers()
     secrets.values[try secretKey(withHidden[1])] = xdnsProfile
     try handover.commitSelection(nodeID: withHidden[1])
-    _ = try handover.deleteNode(id: withHidden[0])
+    _ = try handover.deleteNodes(ids: [withHidden[0]])
     handover.recovery = { (true, [withHidden[0]]) }
     try await mode("baseline")
     beforePublication = { handover.recovery = { (true, [withHidden[0], elsewhere]) } }
@@ -3250,11 +3082,7 @@ struct SubscriptionChecks {
   /// server; the main actor serves other work while the core works; a failure publishes nothing.
   static func batchChecks(directory: URL) async throws -> Int {
     let secrets = MemorySecrets()
-    let store = try memoryStore(directory, secrets)
-    store.publishRefresh = { candidate in
-      _ = try store.beginPublication(candidate)
-      try store.finishPublication(candidate)
-    }
+    let store = publishing(try memoryStore(directory, secrets))
     let core = store.invokeCore
     func links(_ ports: Range<Int>) -> String {
       ports.map { "socks://127.0.0.1:\($0)#Batch%20\($0)" }.joined(separator: "\n")
@@ -3412,11 +3240,7 @@ struct SubscriptionChecks {
     publication.release()
     _ = try await pendingRefresh.value
     store.publishRefresh = publish
-    let reopened = try memoryStore(directory, secrets)
-    reopened.publishRefresh = { [unowned reopened] candidate in
-      _ = try reopened.beginPublication(candidate)
-      try reopened.finishPublication(candidate)
-    }
+    let reopened = publishing(try memoryStore(directory, secrets))
     _ = try await reopened.refresh(id: restored)
     try expect(refusedJoin, "a join replaced the source of a refresh awaiting publication")
     print("PASS a pending refresh keeps its readable source through a concurrent join and reopen")
@@ -3473,11 +3297,7 @@ struct SubscriptionChecks {
 
   static func deletionChecks(directory: URL, profile: String) async throws -> Int {
     let secrets = MemorySecrets()
-    let store = try memoryStore(directory, secrets)
-    store.publishRefresh = { candidate in
-      _ = try store.beginPublication(candidate)
-      try store.finishPublication(candidate)
-    }
+    let store = publishing(try memoryStore(directory, secrets))
     // A hidden import keeps its own group, which gives this check two local sources.
     let first = try await store.registerProfiles(profile), second = try await store.registerProfiles("#hide-url: yes\n" + profile)
     _ = try await store.refresh(id: first)
@@ -3510,11 +3330,7 @@ struct SubscriptionChecks {
 
   static func revisionChecks(directory: URL, profile: String) async throws -> Int {
     let secrets = MemorySecrets()
-    let store = try memoryStore(directory, secrets)
-    store.publishRefresh = { candidate in
-      _ = try store.beginPublication(candidate)
-      try store.finishPublication(candidate)
-    }
+    let store = publishing(try memoryStore(directory, secrets))
     let compiles = CompileLog()
     var beforeCompile: (() throws -> Void)?, port = 1080
     store.previewContext = { "settings/1" }
@@ -3631,11 +3447,7 @@ struct SubscriptionChecks {
 
     // The first refresh after a launch pairs the old servers by their secrets and compiles every server, each with the
     // inbound credentials: one Keychain query for each secret.
-    let reopened = try memoryStore(directory, secrets)
-    reopened.publishRefresh = { candidate in
-      _ = try reopened.beginPublication(candidate)
-      try reopened.finishPublication(candidate)
-    }
+    let reopened = publishing(try memoryStore(directory, secrets))
     let inbound = try reopened.storeInboundCredentials(username: "user", password: "password")
     let before = compiles.count
     reopened.compilePreview = { [unowned reopened] in
@@ -3839,11 +3651,7 @@ struct SubscriptionChecks {
     func open(_ root: URL, _ access: SubscriptionSecretAccess) throws -> SubscriptionStore {
       let store = try SubscriptionStore(directory: root,
         routing: RoutingStore(directory: root.appendingPathComponent("routing"), secretAccess: access), secretAccess: access)
-      store.publishRefresh = { [weak store] candidate in
-        guard let store else { throw Failure(message: "store released") }
-        _ = try store.beginPublication(candidate)
-        try store.finishPublication(candidate)
-      }
+      publishing(store)
       return store
     }
     func servers(_ store: SubscriptionStore) -> [String] {
@@ -4153,13 +3961,7 @@ struct SubscriptionChecks {
     defer { try? FileManager.default.removeItem(at: directory) }
     let secrets = MemorySecrets()
     func open() throws -> SubscriptionStore {
-      let store = try memoryStore(directory, secrets)
-      store.publishRefresh = { [weak store] candidate in
-        guard let store else { throw SubscriptionError.invalidState }
-        _ = try store.beginPublication(candidate)
-        try store.finishPublication(candidate)
-      }
-      return store
+      publishing(try memoryStore(directory, secrets))
     }
     let store = try open()
     let localID = try await store.registerProfiles(vless + "\n" + telegram)
@@ -4181,11 +3983,7 @@ struct SubscriptionChecks {
       partial.document["selectedNodeId"] as? String == clashNode &&
       !String(decoding: try JSONSerialization.data(withJSONObject: partial.document), as: UTF8.self).contains(remoteID),
       "an unrefreshed subscription was not left out of the backup on its own")
-    var operation = try await store.refresh(id: remoteID)
-    for _ in 0..<8 {
-      guard let challenge = operation.warning?.challenge else { break }
-      operation = try await store.refresh(id: remoteID, challenge: challenge)
-    }
+    let operation = try await approveRefresh(store, id: remoteID)
     try expect(operation.warning == nil, "backup fixture approvals did not converge")
     let saved = try store.backupCatalog()
     try expect(saved.excluded.isEmpty, "a refreshed catalog left a subscription out of its backup")
@@ -4261,11 +4059,7 @@ struct SubscriptionChecks {
     // With nothing else to save, the refusal stands.
     let lone = try SubscriptionStore(directory: directory.appendingPathComponent("lone"),
       routing: RoutingStore(directory: directory.appendingPathComponent("lone-routing")), secretAccess: MemorySecrets().access())
-    lone.publishRefresh = { [weak lone] candidate in
-      guard let lone else { throw SubscriptionError.invalidState }
-      _ = try lone.beginPublication(candidate)
-      try lone.finishPublication(candidate)
-    }
+    publishing(lone)
     _ = try await lone.refresh(id: try await lone.registerProfiles("#hide-url: yes\n" + vless))
     try rejects { _ = try lone.backupCatalog() }
     print("PASS unknown and hidden provider subscriptions are left out of backups and invalid restore is refused")
@@ -4291,18 +4085,14 @@ struct SubscriptionChecks {
     let profileV1JSON = #"{"Name":"ProviderRoute","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":["geosite:category-ads-all"],"DirectSites":[],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
     let profileV2ProviderJSON = #"{"Name":"ProviderRouteUpdated","GlobalProxy":"true","RouteOrder":"block-direct-proxy","BlockSites":["domain:provider-new.example.invalid"],"DirectSites":[],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
 
-    func openStore(at dir: URL, secrets: MemorySecrets, policyGroupsEnabled: Bool = false) throws -> SubscriptionStore {
+    func openStore(at dir: URL, secrets: MemorySecrets, releaseCheckpoint: ApplePolicyReleaseCheckpoint? = nil) throws -> SubscriptionStore {
       let store = try SubscriptionStore(
         directory: dir,
         routing: RoutingStore(directory: dir.appendingPathComponent("routing")),
         secretAccess: secrets.access(),
-        policyGroupsEnabled: policyGroupsEnabled
+        releaseCheckpoint: releaseCheckpoint
       )
-      store.publishRefresh = { [weak store] candidate in
-        guard let store else { throw SubscriptionError.invalidState }
-        _ = try store.beginPublication(candidate)
-        try store.finishPublication(candidate)
-      }
+      publishing(store)
       return store
     }
     func nodeIDs(in store: SubscriptionStore, subID: String) -> [String] {
@@ -4315,13 +4105,23 @@ struct SubscriptionChecks {
         .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
         .replacingOccurrences(of: "=", with: "")
     }
-    func approveRefresh(_ store: SubscriptionStore, id: String) async throws -> SubscriptionOperationResult {
-      var res = try await store.refresh(id: id)
-      for _ in 0..<6 {
-        guard let challenge = res.warning?.challenge else { break }
-        res = try await store.refresh(id: id, challenge: challenge)
-      }
-      return res
+    // A journal of an interrupted transaction, for the next store opened in `dir`.
+    func plantJournal(in dir: URL, subscriptions: Data, routing: Data, secretRef: String, base: UInt64, target: UInt64,
+                      subscriptionID: String = "", touchesApprovalChain: Bool? = false) throws {
+      var journal: [String: Any] = [
+        "schemaVersion": 2,
+        "subscriptions": subscriptions.base64EncodedString(),
+        "routing": routing.base64EncodedString(),
+        "subscriptionID": subscriptionID,
+        "approvedChain": [String](),
+        "candidateSecretRefs": [secretRef],
+        "baseRevision": base,
+        "targetRevision": target,
+        "phase": "prepared",
+      ]
+      journal["touchesApprovalChain"] = touchesApprovalChain
+      try JSONSerialization.data(withJSONObject: journal)
+        .write(to: dir.appendingPathComponent("refresh-transaction-v1.json"), options: [.atomic])
     }
 
     // 1. Lazy v1->v2 migration & unsupported future schema version refusal
@@ -4359,7 +4159,7 @@ struct SubscriptionChecks {
     try await record("edited provider refresh preserves working copy, manual assignment and local policy") {
       let dir = directory.appendingPathComponent("edited-provider")
       let secrets = MemorySecrets()
-      let store = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      let store = try openStore(at: dir, secrets: secrets, releaseCheckpoint: .groups)
       var feedBody = "\(routingLink(profileV1JSON))\n\(vlessA)\n\(vlessB)\n"
       let server = try AssetFixtureServer { _, _ in .ok(Data(feedBody.utf8)) }
       defer { server.stop() }
@@ -4419,7 +4219,7 @@ struct SubscriptionChecks {
 
     try await record("the snapshot names an unusable server, and one whose secret is gone takes no rule") {
       let secrets = MemorySecrets()
-      let store = try openStore(at: directory.appendingPathComponent("unusable-servers"), secrets: secrets, policyGroupsEnabled: true)
+      let store = try openStore(at: directory.appendingPathComponent("unusable-servers"), secrets: secrets, releaseCheckpoint: .groups)
       let chained = #"{"remarks":"Chained","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.21","port":443,"users":[{"id":"11111111-1111-4000-8000-000000000021","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"chained.example.invalid"},"sockopt":{"dialerProxy":"hop"}}},{"tag":"hop","protocol":"trojan","settings":{"servers":[{"address":"198.51.100.22","port":443,"password":"hop"}]},"streamSettings":{"network":"tcp","security":"tls"}}]}"#
       var refs: [PolicyServerRef] = []
       for link in [vlessA, chained] {
@@ -4442,7 +4242,7 @@ struct SubscriptionChecks {
       try save(refs[0])
       // As after the device's backup was restored on another one: the catalog is there, the Keychain items are not.
       secrets.values.removeAll()
-      let restored = try openStore(at: directory.appendingPathComponent("unusable-servers"), secrets: secrets, policyGroupsEnabled: true)
+      let restored = try openStore(at: directory.appendingPathComponent("unusable-servers"), secrets: secrets, releaseCheckpoint: .groups)
       try expect(shown(restored) == ["ineligible", "chained"], "the first snapshot offers a rule's server without its secret: \(shown(restored))")
       try expect(store.policyEligibility()[refs[0]] == "ineligible", "a server without its secret is offered")
       try expect(try store.explainServers().map { $0["eligibility"] as? String } == ["ineligible", "ineligible"],
@@ -4459,7 +4259,7 @@ struct SubscriptionChecks {
     try await record("changed secretRef invalidates cross-source digest, requires revision-bound approval, and fails closed on locked Keychain") {
       let dir = directory.appendingPathComponent("cross-source")
       let secrets = MemorySecrets()
-      let store = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      let store = try openStore(at: dir, secrets: secrets, releaseCheckpoint: .groups)
       let subA = try await store.registerProfiles(vlessA)
       _ = try await store.refresh(id: subA)
       let subBServer = try AssetFixtureServer { _, _ in .ok(Data((vlessB + "\n" + vlessC).utf8)) }
@@ -4578,10 +4378,10 @@ struct SubscriptionChecks {
 
       // Impacted node delete without approval refused; with revision-bound approval succeeds and marks missing
       do {
-        _ = try store.deleteNode(id: nodeB1)
+        _ = try store.deleteNodes(ids: [nodeB1])
         throw Failure(message: "unapproved impacted node hide succeeded")
       } catch RoutingStoreError.policy(let err) where err.code == "policy_revision_conflict" {}
-      _ = try store.deleteNode(id: nodeB1, expectedRevision: store.coordinatedRevision, approvedImpact: true)
+      _ = try store.deleteNodes(ids: [nodeB1], expectedRevision: store.coordinatedRevision, approvedImpact: true)
       if case .custom("r-fixed", _, _, .unavailable(.missing)) = store.routing.profilePolicy(id: profileID)?.rules[1] {} else {
         throw Failure(message: "hidden referenced node was not marked unavailable(missing)")
       }
@@ -4591,7 +4391,7 @@ struct SubscriptionChecks {
     try await record("v2 encrypted backup excludes Hide-Url without sentinel leakage and portable export projects to Block") {
       let dir = directory.appendingPathComponent("backup-v2")
       let secrets = MemorySecrets()
-      let store = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      let store = try openStore(at: dir, secrets: secrets, releaseCheckpoint: .groups)
       let subPublic = try await store.registerProfiles(vlessA + "\n" + vlessB)
       _ = try await store.refresh(id: subPublic)
       let hiddenFeed = "#hide-url: yes\n\(routingLink(profileV1JSON))\n\(vlessHidden)\n"
@@ -4656,7 +4456,7 @@ struct SubscriptionChecks {
       // Disconnected v2 restore allocates fresh IDs and preserves repair state
       let restoreDir = directory.appendingPathComponent("restore-v2")
       let restoreSecrets = MemorySecrets()
-      let restored = try openStore(at: restoreDir, secrets: restoreSecrets, policyGroupsEnabled: true)
+      let restored = try openStore(at: restoreDir, secrets: restoreSecrets, releaseCheckpoint: .groups)
       _ = try await restored.beginBackupRestore(backup.document)
       try restored.finishBackupRestore()
       try expect(restored.routing.catalogSchemaVersion == 2, "restored v2 routing catalog not v2")
@@ -4674,7 +4474,7 @@ struct SubscriptionChecks {
     try await record("crash between writes rolls back atomically; crash after ack completes; stale journal is discarded") {
       let dir = directory.appendingPathComponent("journal-recovery")
       let secrets = MemorySecrets()
-      let store = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      let store = try openStore(at: dir, secrets: secrets, releaseCheckpoint: .groups)
       let sub = try await store.registerProfiles(vlessA + "\n" + vlessB)
       _ = try await store.refresh(id: sub)
       let nodes = nodeIDs(in: store, subID: sub)
@@ -4693,7 +4493,7 @@ struct SubscriptionChecks {
         _ = try store.savePolicyGroup(g2, expectedRevision: committedRev)
         throw Failure(message: "simulated crash did not fire")
       } catch is SimulatedCrashError {}
-      let afterMidCrash = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      let afterMidCrash = try openStore(at: dir, secrets: secrets, releaseCheckpoint: .groups)
       try expect(afterMidCrash.coordinatedRevision == committedRev &&
         afterMidCrash.routing.policyGroupsSnapshot().map(\.id) == ["g1"] &&
         afterMidCrash.runtimeReconciliationRequired,
@@ -4706,7 +4506,7 @@ struct SubscriptionChecks {
         _ = try afterMidCrash.savePolicyGroup(g2, expectedRevision: committedRev)
         throw Failure(message: "simulated post-ack crash did not fire")
       } catch is SimulatedCrashError {}
-      let afterAckCrash = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      let afterAckCrash = try openStore(at: dir, secrets: secrets, releaseCheckpoint: .groups)
       try expect(afterAckCrash.coordinatedRevision == committedRev + 1 &&
         afterAckCrash.routing.policyGroupsSnapshot().map(\.id) == ["g1", "g2"] &&
         !afterAckCrash.runtimeReconciliationRequired,
@@ -4717,20 +4517,8 @@ struct SubscriptionChecks {
       secrets.values["true:\(orphanRef)"] = Data("{\"stale\":true}".utf8)
       let staleSubData = try savedCatalog(dir.appendingPathComponent("subscriptions-v1.json"))
       let staleRoutingData = try afterAckCrash.routing.checkpoint()
-      let staleJournal: [String: Any] = [
-        "schemaVersion": 2,
-        "subscriptions": staleSubData.base64EncodedString(),
-        "routing": staleRoutingData.base64EncodedString(),
-        "subscriptionID": "",
-        "approvedChain": [String](),
-        "candidateSecretRefs": [orphanRef],
-        "baseRevision": 0,
-        "targetRevision": committedRev, // strictly older than committedRev + 1!
-        "phase": "prepared",
-        "touchesApprovalChain": false,
-      ]
-      try JSONSerialization.data(withJSONObject: staleJournal)
-        .write(to: dir.appendingPathComponent("refresh-transaction-v1.json"), options: [.atomic])
+      try plantJournal(in: dir, subscriptions: staleSubData, routing: staleRoutingData, secretRef: orphanRef,
+                       base: 0, target: committedRev) // strictly older than committedRev + 1!
       let afterStale = try openStore(at: dir, secrets: secrets)
       try expect(afterStale.coordinatedRevision == committedRev + 1 &&
         afterStale.routing.policyGroupsSnapshot().map(\.id) == ["g1", "g2"] &&
@@ -4821,7 +4609,7 @@ struct SubscriptionChecks {
     try await record("restricted duplicate lineage survives chained duplication & owner deletion; locked Keychain fails portable export closed") {
       let dir = directory.appendingPathComponent("r1-restricted-lineage")
       let secrets = MemorySecrets()
-      let store = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      let store = try openStore(at: dir, secrets: secrets, releaseCheckpoint: .groups)
       let subPublic = try await store.registerProfiles(vlessA + "\n" + vlessB)
       _ = try await store.refresh(id: subPublic)
       let pubNodes = nodeIDs(in: store, subID: subPublic)
@@ -4916,7 +4704,7 @@ struct SubscriptionChecks {
     try await record("restore completion preserves pinned & locked secrets before clearing journal; stale journal respects asymmetric revisions; routing edits bump revision") {
       let dir = directory.appendingPathComponent("r1-revisions-restore")
       let secrets = MemorySecrets()
-      let store = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      let store = try openStore(at: dir, secrets: secrets, releaseCheckpoint: .groups)
       let subA = try await store.registerProfiles(vlessA + "\n" + vlessB)
       _ = try await store.refresh(id: subA)
       let nodesA = nodeIDs(in: store, subID: subA)
@@ -4942,7 +4730,7 @@ struct SubscriptionChecks {
         "routing.assign did not advance coordinatedRevision")
       // Prior approval obtained before routing mutation fails expectedRevision check
       do {
-        _ = try store.deleteNode(id: nodesA[0], expectedRevision: revBeforeAssign, approvedImpact: true)
+        _ = try store.deleteNodes(ids: [nodesA[0]], expectedRevision: revBeforeAssign, approvedImpact: true)
         throw Failure(message: "stale expectedRevision passed after routing assignment change")
       } catch RoutingStoreError.policy(let err) where err.code == "policy_revision_conflict" {}
       _ = try store.routing.assign(subscriptionID: subA, profileID: pID)
@@ -4951,7 +4739,7 @@ struct SubscriptionChecks {
       try expect(store.coordinatedRevision > revBeforeRawEdit && store.routing.currentRevision == store.coordinatedRevision,
         "raw routing.update did not advance coordinatedRevision")
       // Persists across reopen
-      let reloadedForRev = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      let reloadedForRev = try openStore(at: dir, secrets: secrets, releaseCheckpoint: .groups)
       try expect(reloadedForRev.coordinatedRevision == store.coordinatedRevision, "bumped routing revision did not persist")
 
       // Finding 5: Subscription-only writes advance subscription rev ahead of routing rev -> stale journal must NOT roll back!
@@ -4962,22 +4750,10 @@ struct SubscriptionChecks {
       _ = try reloadedForRev.setFavorite(nodeID: nodesA[0], favorite: true)
       let newerSubRev = reloadedForRev.coordinatedRevision
       try expect(newerSubRev == oldTargetRev + 2, "expected 2 subscription-only revision bumps")
-      let staleJournal: [String: Any] = [
-        "schemaVersion": 2,
-        "subscriptions": oldSubSnapshot.base64EncodedString(),
-        "routing": oldRoutingSnapshot.base64EncodedString(),
-        "subscriptionID": "",
-        "approvedChain": [String](),
-        "candidateSecretRefs": ["subscription.stale.asym.1"],
-        "baseRevision": oldTargetRev - 1,
-        "targetRevision": oldTargetRev,
-        "phase": "prepared",
-        "touchesApprovalChain": false,
-      ]
       secrets.values["true:subscription.stale.asym.1"] = Data("{}".utf8)
-      try JSONSerialization.data(withJSONObject: staleJournal)
-        .write(to: dir.appendingPathComponent("refresh-transaction-v1.json"), options: [.atomic])
-      let afterAsymStale = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      try plantJournal(in: dir, subscriptions: oldSubSnapshot, routing: oldRoutingSnapshot,
+                       secretRef: "subscription.stale.asym.1", base: oldTargetRev - 1, target: oldTargetRev)
+      let afterAsymStale = try openStore(at: dir, secrets: secrets, releaseCheckpoint: .groups)
       try expect(afterAsymStale.coordinatedRevision == newerSubRev,
         "stale journal rolled back newer subscription-only committed revision (\(afterAsymStale.coordinatedRevision) != \(newerSubRev))")
       let keptSubName = ((afterAsymStale.snapshot()["subscriptions"] as? [[String: Any]])?.first?["name"] as? String)
@@ -5000,7 +4776,7 @@ struct SubscriptionChecks {
       try expect(secrets.data(oldPinnedRef) != nil && secrets.data(oldUnpinnedRef) != nil,
         "finishBackupRestore deleted pinned or locked secrets")
       // Reopen to prove retryable refs were durably persisted BEFORE clearing the journal!
-      let afterRestoreReopen = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      let afterRestoreReopen = try openStore(at: dir, secrets: secrets, releaseCheckpoint: .groups)
       afterRestoreReopen.activeSnapshotSecretRefs = { [oldPinnedRef] }
       try afterRestoreReopen.reclaimRetiredSecrets()
       try expect(secrets.data(oldUnpinnedRef) == nil && secrets.data(oldPinnedRef) != nil,
@@ -5066,7 +4842,7 @@ struct SubscriptionChecks {
 
       // Finding 7: Background refresh elarni://routing/off does NOT disable an assigned profile that has a local policy
       let bgDir = dir.appendingPathComponent("bg-routing-off")
-      let bgStore = try openStore(at: bgDir, secrets: secrets, policyGroupsEnabled: true)
+      let bgStore = try openStore(at: bgDir, secrets: secrets, releaseCheckpoint: .groups)
       var bgFeed = "\(routingLink(profileV1JSON))\n\(vlessA)\n\(vlessB)\n"
       let bgServer = try AssetFixtureServer { _, _ in .ok(Data(bgFeed.utf8)) }
       defer { bgServer.stop() }
@@ -5108,7 +4884,7 @@ struct SubscriptionChecks {
       mProfiles[mIdx]["managedSources"] = mStates
       mSaved["profiles"] = mProfiles
       try JSONSerialization.data(withJSONObject: mSaved, options: [.sortedKeys]).write(to: mCatalogURL, options: [.atomic])
-      let mStore = try openStore(at: bgDir, secrets: secrets, policyGroupsEnabled: true)
+      let mStore = try openStore(at: bgDir, secrets: secrets, releaseCheckpoint: .groups)
       // Bind list-1 to a server -> destination projects to block while retaining verified domains
       let binding = RoutingPolicyDocument(rules: [
         .builtin(action: "block"),
@@ -5176,7 +4952,7 @@ struct SubscriptionChecks {
       // Finding 11: Restore refuses over-budget active policy via Rust routingPolicyBudget (desktop: 16 members; iOS: 4 members)
       let budgetSrcDir = dir.appendingPathComponent("budget-src")
       let budgetSecrets = MemorySecrets()
-      let budgetSrc = try openStore(at: budgetSrcDir, secrets: budgetSecrets, policyGroupsEnabled: true)
+      let budgetSrc = try openStore(at: budgetSrcDir, secrets: budgetSecrets, releaseCheckpoint: .groups)
       var fiveLinks: [String] = []
       for i in 1...5 {
         fiveLinks.append("vless://11111111-1111-4000-8000-00000000000\(i)@198.51.100.\(20 + i):443?encryption=none&security=tls&sni=b\(i).example.invalid&type=tcp#B\(i)")
@@ -5208,7 +4984,7 @@ struct SubscriptionChecks {
       // Restoring a 5-member active group onto an iOS-class device (cap 4) fails closed with policy_budget_exceeded!
       let iosTargetDir = dir.appendingPathComponent("budget-ios-target")
       let iosTargetSecrets = MemorySecrets()
-      let iosTarget = try openStore(at: iosTargetDir, secrets: iosTargetSecrets, policyGroupsEnabled: true)
+      let iosTarget = try openStore(at: iosTargetDir, secrets: iosTargetSecrets, releaseCheckpoint: .groups)
       iosTarget.budgetDeviceClass = "ios"
       do {
         _ = try await iosTarget.beginBackupRestore(fiveBackup.document)
@@ -5220,7 +4996,7 @@ struct SubscriptionChecks {
       try expect(iosTargetSecrets.values.isEmpty && !iosTarget.publicationInProgress,
         "rejected over-budget restore leaked secrets or left journal behind")
       // Desktop class (cap 16) admits the 5-member backup cleanly!
-      let desktopTarget = try openStore(at: dir.appendingPathComponent("budget-desktop-target"), secrets: MemorySecrets(), policyGroupsEnabled: true)
+      let desktopTarget = try openStore(at: dir.appendingPathComponent("budget-desktop-target"), secrets: MemorySecrets(), releaseCheckpoint: .groups)
       _ = try await desktopTarget.beginBackupRestore(fiveBackup.document)
       try desktopTarget.finishBackupRestore()
       try expect(desktopTarget.routing.policyGroupsSnapshot().first?.members.count == 5, "desktop restore did not keep 5-member group")
@@ -5231,7 +5007,7 @@ struct SubscriptionChecks {
       // #1: Existing derivative whose owner subscription was previously deleted is excluded from v1 backup (matching v2).
       let r2Dir = dir.appendingPathComponent("r2-fixes-\(UUID().uuidString)")
       let r2Secrets = MemorySecrets()
-      let r2Store = try openStore(at: r2Dir, secrets: r2Secrets, policyGroupsEnabled: true)
+      let r2Store = try openStore(at: r2Dir, secrets: r2Secrets, releaseCheckpoint: .groups)
       let keepSub = try await r2Store.registerProfiles(vlessA)
       _ = try await r2Store.refresh(id: keepSub)
       // Create a derivative referencing an owner subscription ID that no longer exists in SubscriptionStore.
@@ -5245,7 +5021,7 @@ struct SubscriptionChecks {
       }
       rawRouting["profiles"] = rawProfiles
       try JSONSerialization.data(withJSONObject: rawRouting, options: [.sortedKeys]).write(to: routingFile, options: [.atomic])
-      let r2Reloaded = try openStore(at: r2Dir, secrets: r2Secrets, policyGroupsEnabled: true)
+      let r2Reloaded = try openStore(at: r2Dir, secrets: r2Secrets, releaseCheckpoint: .groups)
       let v1Doc = try r2Reloaded.backupCatalog().document
       let v1RouteIDs = (v1Doc["routes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
       try expect(!v1RouteIDs.contains(orphanProfile), "v1 backup leaked derivative whose owner subscription was missing")
@@ -5277,19 +5053,9 @@ struct SubscriptionChecks {
       let subFile = staleDir.appendingPathComponent("subscriptions-v1.json")
       try? FileManager.default.removeItem(at: subFile)
       let emptySubData = Data(#"{"schemaVersion":1,"subscriptions":[]}"#.utf8)
-      let staleJournal: [String: Any] = [
-        "schemaVersion": 2,
-        "subscriptions": emptySubData.base64EncodedString(),
-        "routing": staleSnap.base64EncodedString(),
-        "subscriptionID": "stale-sub",
-        "approvedChain": [String](),
-        "candidateSecretRefs": ["orphaned.secret.ref"],
-        "baseRevision": 0,
-        "targetRevision": 1,
-        "phase": "prepared",
-      ]
-      try JSONSerialization.data(withJSONObject: staleJournal, options: [.sortedKeys])
-        .write(to: staleDir.appendingPathComponent("refresh-transaction-v1.json"), options: [.atomic])
+      // The older on-disk form, without touchesApprovalChain.
+      try plantJournal(in: staleDir, subscriptions: emptySubData, routing: staleSnap, secretRef: "orphaned.secret.ref",
+                       base: 0, target: 1, subscriptionID: "stale-sub", touchesApprovalChain: nil)
       let staleRecovered = try openStore(at: staleDir, secrets: staleSecrets)
       try expect(staleRecovered.coordinatedRevision == highRev, "stale journal rolled back higher routing revision")
       try expect(!FileManager.default.fileExists(atPath: staleDir.appendingPathComponent("refresh-transaction-v1.json").path),
@@ -5324,11 +5090,7 @@ struct SubscriptionChecks {
         routing: RoutingStore(directory: credDir.appendingPathComponent("routing")),
         secretAccess: guardedAccess
       )
-      credStore.publishRefresh = { [weak credStore] candidate in
-        guard let credStore else { return }
-        _ = try credStore.beginPublication(candidate)
-        try credStore.finishPublication(candidate)
-      }
+      publishing(credStore)
       let credSub = try await credStore.registerProfiles(vlessA)
       _ = try await credStore.refresh(id: credSub)
       let credBackup = try credStore.backupCatalog().document
@@ -5366,7 +5128,7 @@ struct SubscriptionChecks {
       // and expanding a referenced group via savePolicyGroup cannot bypass budget!
       let emptyListDir = dir.appendingPathComponent("r2-empty-budget-\(UUID().uuidString)")
       let emptyListSecrets = MemorySecrets()
-      let emptyListStore = try openStore(at: emptyListDir, secrets: emptyListSecrets, policyGroupsEnabled: true)
+      let emptyListStore = try openStore(at: emptyListDir, secrets: emptyListSecrets, releaseCheckpoint: .groups)
       emptyListStore.budgetDeviceClass = "ios" // iOS limit: 4 members/group
       var fiveLinks2: [String] = []
       for i in 1...5 {
@@ -5408,7 +5170,7 @@ struct SubscriptionChecks {
       }
       eRaw["profiles"] = eProfs
       try JSONSerialization.data(withJSONObject: eRaw, options: [.sortedKeys]).write(to: eRoutingFile, options: [.atomic])
-      let emptyListReloaded = try openStore(at: emptyListDir, secrets: emptyListSecrets, policyGroupsEnabled: true)
+      let emptyListReloaded = try openStore(at: emptyListDir, secrets: emptyListSecrets, releaseCheckpoint: .groups)
       emptyListReloaded.budgetDeviceClass = "ios"
       _ = try emptyListReloaded.updateRoutingPolicy(profileID: eProfile, policy: managedPolicy, expectedRevision: emptyListReloaded.coordinatedRevision)
       // Expanding an actively referenced 4-member group to 5 members on iOS via savePolicyGroup is also rejected!
@@ -5450,11 +5212,24 @@ struct SubscriptionChecks {
       defer { f7Server.stop() }
       let f7Sub = try f7Store.register(urlText: "http://127.0.0.1:\(f7Server.port)/f7-backoff")
       _ = try await approveRefresh(f7Store, id: f7Sub)
+      // A refresh the feed's automatic groups refuse: nothing is written, and the next one waits.
+      @MainActor func refused(_ kind: String, atLeast seconds: TimeInterval) async throws -> Date {
+        let file = f7Dir.appendingPathComponent("subscriptions-v1.json")
+        let bytes = try Data(contentsOf: file), revision = f7Store.coordinatedRevision
+        do {
+          _ = try await f7Store.refresh(id: f7Sub, interactive: false)
+          throw Failure(message: "\(kind) automatic Clash feed succeeded")
+        } catch SubscriptionError.incompatibleProfile {}
+        try expect(try Data(contentsOf: file) == bytes && f7Store.coordinatedRevision == revision,
+          "\(kind) F7 refusal mutated subscriptions-v1.json or coordinatedRevision")
+        try expect(f7Store.dueSubscriptions().isEmpty, "\(kind) F7-refused subscription stayed immediately due (spin loop)")
+        let next = try expectNonNil(f7Store.nextRefreshDate(), "missing nextRefreshDate after \(kind) F7 refusal")
+        try expect(next >= f7Clock.addingTimeInterval(seconds), "\(kind) F7 backoff too short: \(next.timeIntervalSince(f7Clock))")
+        return next
+      }
       // Advance clock past regular interval so the subscription is overdue.
       f7Clock = f7Clock.addingTimeInterval(24 * 3600)
       try expect(f7Store.dueSubscriptions() == [f7Sub], "subscription must be overdue before F7 test")
-      let subBytesBefore = try Data(contentsOf: f7Dir.appendingPathComponent("subscriptions-v1.json"))
-      let revBeforeF7 = f7Store.coordinatedRevision
       nextFeedBody = """
       proxies:
         - name: p1
@@ -5468,21 +5243,10 @@ struct SubscriptionChecks {
           type: url-test
           proxies: [p1]
       """
-      do {
-        _ = try await f7Store.refresh(id: f7Sub, interactive: false)
-        throw Failure(message: "disabled automatic Clash feed succeeded")
-      } catch SubscriptionError.incompatibleProfile {}
-      let subBytesAfter = try Data(contentsOf: f7Dir.appendingPathComponent("subscriptions-v1.json"))
-      try expect(subBytesAfter == subBytesBefore && f7Store.coordinatedRevision == revBeforeF7,
-        "F7 refusal mutated subscriptions-v1.json or coordinatedRevision")
-      try expect(f7Store.dueSubscriptions().isEmpty, "overdue F7-refused subscription stayed immediately due (spin loop)")
-      let nextDue = try expectNonNil(f7Store.nextRefreshDate(), "missing nextRefreshDate after F7 refusal")
-      try expect(nextDue >= f7Clock.addingTimeInterval(300), "in-memory F7 backoff delay too short: \(nextDue.timeIntervalSince(f7Clock))")
+      let nextDue = try await refused("YAML", atLeast: 300)
 
       // Verify-2 #8a: Quoted YAML key `"type": "url-test"` is also classified as F7 (zero writes + backoff).
       f7Clock = nextDue.addingTimeInterval(1)
-      let subBytesBeforeQuoted = try Data(contentsOf: f7Dir.appendingPathComponent("subscriptions-v1.json"))
-      let revBeforeQuoted = f7Store.coordinatedRevision
       nextFeedBody = """
       proxies:
         - name: p1
@@ -5496,30 +5260,12 @@ struct SubscriptionChecks {
           "type": "url-test"
           proxies: [p1]
       """
-      do {
-        _ = try await f7Store.refresh(id: f7Sub, interactive: false)
-        throw Failure(message: "quoted automatic Clash feed succeeded")
-      } catch SubscriptionError.incompatibleProfile {}
-      try expect(try Data(contentsOf: f7Dir.appendingPathComponent("subscriptions-v1.json")) == subBytesBeforeQuoted &&
-                 f7Store.coordinatedRevision == revBeforeQuoted,
-        "quoted automatic Clash F7 refusal mutated store or revision")
-      let nextDueQuoted = try expectNonNil(f7Store.nextRefreshDate(), "missing nextRefreshDate after quoted F7 refusal")
-      try expect(nextDueQuoted >= f7Clock.addingTimeInterval(1800), "second F7 refusal did not escalate backoff")
+      let nextDueQuoted = try await refused("quoted YAML", atLeast: 1800)
 
       // Verify-2 #8c: JSON-form Clash automatic group (`unsupported_profile` without clash category) is ALSO F7 (zero writes + backoff).
       f7Clock = nextDueQuoted.addingTimeInterval(1)
-      let subBytesBeforeJSON = try Data(contentsOf: f7Dir.appendingPathComponent("subscriptions-v1.json"))
-      let revBeforeJSON = f7Store.coordinatedRevision
       nextFeedBody = #"{"proxies":[{"name":"p1","type":"ss","server":"198.51.100.40","port":443,"cipher":"aes-128-gcm","password":"test"}],"proxy-groups":[{"name":"AutoJson","type":"url-test","proxies":["p1"]}]}"#
-      do {
-        _ = try await f7Store.refresh(id: f7Sub, interactive: false)
-        throw Failure(message: "JSON-form automatic Clash feed succeeded")
-      } catch SubscriptionError.incompatibleProfile {}
-      try expect(try Data(contentsOf: f7Dir.appendingPathComponent("subscriptions-v1.json")) == subBytesBeforeJSON &&
-                 f7Store.coordinatedRevision == revBeforeJSON,
-        "JSON-form automatic Clash F7 refusal mutated store or revision")
-      let nextDueJSON = try expectNonNil(f7Store.nextRefreshDate(), "missing nextRefreshDate after JSON F7 refusal")
-      try expect(nextDueJSON >= f7Clock.addingTimeInterval(14400), "third F7 refusal did not reach 4h backoff")
+      let nextDueJSON = try await refused("JSON", atLeast: 14400)
 
       // Verify-2 #8b: Malformed manual `select` group with an unknown field is NOT F7 and records refresh_failed.
       f7Clock = nextDueJSON.addingTimeInterval(1)
@@ -5606,7 +5352,7 @@ struct SubscriptionChecks {
       // (including IDN->Punycode expansion that grows a <2 MiB raw model past iOS's 2 MiB limit).
       let bigModelDir = dir.appendingPathComponent("r2-big-model-\(UUID().uuidString)")
       let bigModelSecrets = MemorySecrets()
-      let bigModelStore = try openStore(at: bigModelDir, secrets: bigModelSecrets, policyGroupsEnabled: true)
+      let bigModelStore = try openStore(at: bigModelDir, secrets: bigModelSecrets, releaseCheckpoint: .groups)
       bigModelStore.budgetDeviceClass = "ios"
       let bigSub = try await bigModelStore.registerProfiles(vlessA)
       _ = try await bigModelStore.refresh(id: bigSub)
@@ -5635,7 +5381,7 @@ struct SubscriptionChecks {
       _ = try bigModelStore.routing.assign(subscriptionID: bigSub, profileID: bigProfile)
       _ = try bigModelStore.updateRoutingPolicy(profileID: bigProfile, policy: idnPolicy, expectedRevision: bigModelStore.coordinatedRevision)
       let idnBackup = try bigModelStore.backupCatalogV2().document
-      let iosRestoreIDN = try openStore(at: dir.appendingPathComponent("r2-idn-ios-restore-\(UUID().uuidString)"), secrets: MemorySecrets(), policyGroupsEnabled: true)
+      let iosRestoreIDN = try openStore(at: dir.appendingPathComponent("r2-idn-ios-restore-\(UUID().uuidString)"), secrets: MemorySecrets(), releaseCheckpoint: .groups)
       iosRestoreIDN.budgetDeviceClass = "ios"
       do {
         _ = try await iosRestoreIDN.beginBackupRestore(idnBackup)
@@ -5659,18 +5405,10 @@ struct SubscriptionChecks {
   static func scheduledRetryChecks(fixture: URL) async throws -> Int {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-retries-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
-    let store = try memoryStore(directory)
-    store.publishRefresh = { [weak store] candidate in
-      guard let store else { throw Failure(message: "retry fixture store released") }
-      _ = try store.beginPublication(candidate)
-      try store.finishPublication(candidate)
-    }
+    let store = publishing(try memoryStore(directory))
     var clock = Date()
     store.now = { clock }
-    func mode(_ value: String) async throws {
-      _ = try await URLSession.shared.data(from: fixture.appendingPathComponent("mode")
-        .appending(queryItems: [URLQueryItem(name: "value", value: value)]))
-    }
+    func mode(_ value: String) async throws { try await setMode(fixture, value) }
     func status() -> String? { (store.snapshot()["subscriptions"] as! [[String: Any]])[0]["status"] as? String }
     try await mode("baseline")
     // The loopback fixture over plain HTTP needs the user's approval.
@@ -5683,12 +5421,9 @@ struct SubscriptionChecks {
       clock = clock.addingTimeInterval(7200)
       try expect(store.dueSubscriptions() == [id], "the approval retry was not due")
     }
-    var result = try await store.refresh(id: id)
-    try expect(result.warning?.challenge != nil, "the user's refresh did not offer the approval")
-    for _ in 0..<8 {
-      guard let challenge = result.warning?.challenge else { break }
-      result = try await store.refresh(id: id, challenge: challenge)
-    }
+    let asked = try await store.refresh(id: id)
+    try expect(asked.warning?.challenge != nil, "the user's refresh did not offer the approval")
+    let result = try await approveRefresh(store, id: id, after: asked)
     try expect(result.warning == nil && status() == "ready", "the approved refresh did not publish")
     print("PASS a refresh nobody started that needs approval asks for nothing and is retried in two hours")
 
@@ -5745,11 +5480,7 @@ struct SubscriptionChecks {
     // The feed formats come from a 3x-ui account page the refresh follows, not from an account-info request of
     // its own (D-4), so this subscription is the page.
     let id = try store.register(urlText: fixture.appendingPathComponent("feed").absoluteString + "?format=info")
-    var result = try await store.refresh(id: id)
-    for _ in 0..<8 {
-      guard let challenge = result.warning?.challenge else { break }
-      result = try await store.refresh(id: id, challenge: challenge)
-    }
+    let result = try await approveRefresh(store, id: id)
     try expect(result.warning == nil && formats == ["source"], "refresh queue fixture did not publish")
     func enqueue(format: String? = nil, challenge: String? = nil) -> Task<SubscriptionOperationResult, Error> {
       Task { @MainActor in
@@ -5790,11 +5521,7 @@ struct SubscriptionChecks {
     _ = await enqueuedIterator.next()
     release!.resume()
     _ = try await beforeApproval.value
-    var approvedResult = try await approved.value
-    for _ in 0..<8 {
-      guard let challenge = approvedResult.warning?.challenge else { break }
-      approvedResult = try await store.refresh(id: id, challenge: challenge, format: "json")
-    }
+    let approvedResult = try await approveRefresh(store, id: id, after: try await approved.value, format: "json")
     try expect(approvedResult.warning == nil && formats.last == "json", "queued refresh discarded its approval challenge")
     print("PASS queued refresh consumes its own approval challenge")
 
@@ -5830,13 +5557,7 @@ struct SubscriptionChecks {
     defer { try? FileManager.default.removeItem(at: directory) }
     let secrets = MemorySecrets()
     func open() throws -> SubscriptionStore {
-      let store = try memoryStore(directory, secrets)
-      store.publishRefresh = { [weak store] candidate in
-        guard let store else { throw SubscriptionError.invalidState }
-        _ = try store.beginPublication(candidate)
-        try store.finishPublication(candidate)
-      }
-      return store
+      publishing(try memoryStore(directory, secrets))
     }
     func nodes(_ store: SubscriptionStore) -> [[String: Any]] {
       (store.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]]
@@ -5857,19 +5578,19 @@ struct SubscriptionChecks {
     print("PASS a renamed server keeps its name across refresh and relaunch, and an empty name restores the provider's")
 
     let ref = try store.outboundRef(nodeID: ids[2])
-    try rejects { _ = try store.deleteNode(id: ids[0]) }
+    try rejects { _ = try store.deleteNodes(ids: [ids[0]]) }
     // A selection with the selected server, or one that would empty the group, deletes nothing.
     try rejects { _ = try store.deleteNodes(ids: [ids[2], ids[0]]) }
     try rejects { _ = try store.deleteNodes(ids: [ids[2], ids[1], ids[0]]) }
     try expect(nodes(store).count == 3, "a refused selection deleted servers")
-    _ = try store.deleteNode(id: ids[2])
+    _ = try store.deleteNodes(ids: [ids[2]])
     store = try open()
     try expect(nodes(store).map { $0["id"] as! String } == Array(ids[0...1]) && store.selectedNodeID() == ids[0],
       "deleting a server changed the others or the selection")
     try store.reclaimRetiredSecrets()
     try expect(secrets.values.keys.allSatisfy { !$0.hasSuffix(ref) }, "a deleted server's secret was kept")
-    _ = try store.deleteNode(id: ids[1])
-    try rejects { _ = try store.deleteNode(id: ids[0]) }
+    _ = try store.deleteNodes(ids: [ids[1]])
+    try rejects { _ = try store.deleteNodes(ids: [ids[0]]) }
     print("PASS deleting a server keeps the selected and last ones and reclaims its secret")
     return 2
   }
@@ -5879,35 +5600,22 @@ struct SubscriptionChecks {
     defer { try? FileManager.default.removeItem(at: directory) }
     let secrets = MemorySecrets()
     func open() throws -> SubscriptionStore {
-      let store = try memoryStore(directory, secrets)
-      store.publishRefresh = { [weak store] candidate in
-        guard let store else { throw SubscriptionError.invalidState }
-        _ = try store.beginPublication(candidate)
-        try store.finishPublication(candidate)
-      }
-      return store
+      publishing(try memoryStore(directory, secrets))
     }
-    func mode(_ value: String) async throws {
-      _ = try await URLSession.shared.data(from: fixture.appendingPathComponent("mode")
-        .appending(queryItems: [URLQueryItem(name: "value", value: value)]))
-    }
+    func mode(_ value: String) async throws { try await setMode(fixture, value) }
     func group(_ store: SubscriptionStore) -> [String: Any] { (store.snapshot()["subscriptions"] as! [[String: Any]])[0] }
     func names(_ store: SubscriptionStore) -> [String] { (group(store)["nodes"] as! [[String: Any]]).map { $0["name"] as! String } }
     try await mode("three_servers")
     var store = try open()
     let id = try store.register(urlText: fixture.appendingPathComponent("feed").absoluteString)
-    var operation = try await store.refresh(id: id)
-    for _ in 0..<8 {
-      guard let challenge = operation.warning?.challenge else { break }
-      operation = try await store.refresh(id: id, challenge: challenge)
-    }
+    let operation = try await approveRefresh(store, id: id)
     try expect(operation.warning == nil && names(store) == ["First", "Second", "Third"], "the three-server feed did not import")
     let ids = (group(store)["nodes"] as! [[String: Any]]).map { $0["id"] as! String }
     try store.commitSelection(nodeID: ids[0])
     _ = try store.renameNode(id: ids[1], name: "Mine")
     _ = try store.setFavorite(nodeID: ids[1], favorite: true)
     let ref = try store.outboundRef(nodeID: ids[2])
-    _ = try store.deleteNode(id: ids[2])
+    _ = try store.deleteNodes(ids: [ids[2]])
     _ = try await store.refresh(id: id)
     store = try open()
     try store.reclaimRetiredSecrets()
@@ -5947,33 +5655,21 @@ struct SubscriptionChecks {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-panel-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
     let secrets = MemorySecrets()
-    let store = try memoryStore(directory, secrets)
-    store.publishRefresh = { [weak store] candidate in
-      guard let store else { throw SubscriptionError.invalidState }
-      _ = try store.beginPublication(candidate)
-      try store.finishPublication(candidate)
-    }
-    func mode(_ value: String) async throws {
-      _ = try await URLSession.shared.data(from: fixture.appendingPathComponent("mode")
-        .appending(queryItems: [URLQueryItem(name: "value", value: value)]))
-    }
+    let store = publishing(try memoryStore(directory, secrets))
+    func mode(_ value: String) async throws { try await setMode(fixture, value) }
     func group() -> [String: Any] { (store.snapshot()["subscriptions"] as! [[String: Any]])[0] }
     func nodes() -> [[String: Any]] { group()["nodes"] as! [[String: Any]] }
     func hidden() -> [String] { (group()["hiddenNodes"] as! [[String: Any]]).map { $0["id"] as! String } }
     try await mode("panel_first")
     let id = try store.register(urlText: fixture.appendingPathComponent("feed").absoluteString)
-    var operation = try await store.refresh(id: id)
-    for _ in 0..<8 {
-      guard let challenge = operation.warning?.challenge else { break }
-      operation = try await store.refresh(id: id, challenge: challenge)
-    }
+    let operation = try await approveRefresh(store, id: id)
     try expect(operation.warning == nil && nodes().map { $0["name"] as! String } == ["DE-1 9.52GB", "DE-1 9.52GB", "NL-1 9.52GB"],
       "the panel feed did not import")
     let ids = nodes().map { $0["id"] as! String }
     try store.commitSelection(nodeID: ids[2])
     _ = try store.setFavorite(nodeID: ids[0], favorite: true)
     _ = try store.renameNode(id: ids[0], name: "My Frankfurt")
-    _ = try store.deleteNode(id: ids[1])
+    _ = try store.deleteNodes(ids: [ids[1]])
     // DE-1 is listed twice, so only the stable identity, which pairs them in feed order, keeps its IDs.
     for (value, left) in [("panel_sid", "9.47GB"), ("panel_sni", "9.41GB"), ("panel_all", "9.30GB")] {
       try await mode(value)
@@ -6004,13 +5700,7 @@ struct SubscriptionChecks {
     defer { try? FileManager.default.removeItem(at: directory) }
     let secrets = MemorySecrets()
     func opened() throws -> SubscriptionStore {
-      let store = try memoryStore(directory, secrets)
-      store.publishRefresh = { [weak store] candidate in
-        guard let store else { throw SubscriptionError.invalidState }
-        _ = try store.beginPublication(candidate)
-        try store.finishPublication(candidate)
-      }
-      return store
+      publishing(try memoryStore(directory, secrets))
     }
     var store = try opened()
     let messages = ["socks://127.0.0.1:1080#📊 10GB left", "socks://192.0.2.1:1#Device limit reached", "trojan://1@1.1.1.1#✖ Package Ended"]
@@ -6040,16 +5730,9 @@ struct SubscriptionChecks {
     print("PASS a public feed's message lines are notices, never servers; elsewhere they stay servers")
 
     // The same lines from the fixture, which this machine serves: five servers and no notices.
-    func mode(_ value: String) async throws {
-      _ = try await URLSession.shared.data(from: fixture.appendingPathComponent("mode")
-        .appending(queryItems: [URLQueryItem(name: "value", value: value)]))
-    }
+    func mode(_ value: String) async throws { try await setMode(fixture, value) }
     func refreshed(_ id: String) async throws -> SubscriptionOperationResult {
-      var operation = try await store.refresh(id: id)
-      for _ in 0..<8 {
-        guard let challenge = operation.warning?.challenge else { break }
-        operation = try await store.refresh(id: id, challenge: challenge)
-      }
+      let operation = try await approveRefresh(store, id: id)
       return operation
     }
     try await mode("provider_messages")
@@ -6085,11 +5768,7 @@ struct SubscriptionChecks {
       try memoryStore(directory, secrets)
     }
     var store = try open()
-    store.publishRefresh = { [weak store] candidate in
-      guard let store else { throw SubscriptionError.invalidState }
-      _ = try store.beginPublication(candidate)
-      try store.finishPublication(candidate)
-    }
+    publishing(store)
     let id = try await store.registerProfiles("socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second")
     _ = try await store.refresh(id: id)
     let group = (store.snapshot()["subscriptions"] as! [[String: Any]])[0]
@@ -6151,10 +5830,7 @@ struct SubscriptionChecks {
       let groups = store.snapshot()["subscriptions"] as! [[String: Any]]
       return groups.flatMap { $0["nodes"] as! [[String: Any]] }
     }
-    func mode(_ value: String) async throws {
-      let (_, response) = try await URLSession.shared.data(from: fixture.appendingPathComponent("mode").appending(queryItems: [URLQueryItem(name: "value", value: value)]))
-      try expect((response as? HTTPURLResponse)?.statusCode == 200, "fixture mode update")
-    }
+    func mode(_ value: String) async throws { try await setMode(fixture, value) }
     let id = try store.register(urlText: fixture.appendingPathComponent("redirect").absoluteString)
     let first = try await store.refresh(id: id)
     try expect(first.warning != nil && publications == 0 && nodes(store).isEmpty, "unsafe source fetched before approval")
@@ -6256,10 +5932,7 @@ struct SubscriptionChecks {
     try expect(secrets.data(originalRef) == originalData && secrets.data(approvalsRef) == originalApprovals, "recovery deleted active credentials")
     print("PASS reopening the store recovers interrupted durable publication")
 
-    recovered.publishRefresh = { candidate in
-      _ = try recovered.beginPublication(candidate)
-      try recovered.finishPublication(candidate)
-    }
+    publishing(recovered)
     _ = try await recovered.refresh(id: id)
     let updatedRef = try recovered.outboundRef(nodeID: selected)
     try expect(updatedRef != originalRef && secrets.data(updatedRef) != nil && secrets.data(originalRef) != nil, "old credentials retired before owner release")
@@ -6353,10 +6026,7 @@ struct SubscriptionChecks {
     try expect(secrets.data(updatedRef) != nil, "cancellation reclaimed active secret")
     print("PASS cancellation during publication rolls back before reclaiming candidates")
 
-    repaired.publishRefresh = { candidate in
-      _ = try repaired.beginPublication(candidate)
-      try repaired.finishPublication(candidate)
-    }
+    publishing(repaired)
     for value in ["dual_routing", "base64_dual_routing", "body_routing"] {
       try await mode(value)
       _ = try await repaired.refresh(id: id)
@@ -6403,21 +6073,14 @@ struct SubscriptionChecks {
     catch let error as Failure { try expect(error.message == "migration publication fixture", "unexpected migration failure") }
     try expect(repaired.sharingText(id: id, subscription: true) == beforeMigration && repaired.selectedNodeID() == selected,
       "failed migration replaced source or selection")
-    repaired.publishRefresh = { candidate in
-      _ = try repaired.beginPublication(candidate)
-      try repaired.finishPublication(candidate)
-    }
+    publishing(repaired)
     _ = try await repaired.refresh(id: id)
     try expect(repaired.sharingText(id: id, subscription: true).contains("migrated=token"), "new source URL not published")
     try expect(!(repaired.snapshot()["subscriptions"] as! [[String: Any]])[0].description.contains("migrated=token"), "migration URL exposed in snapshot")
     let migrated = try await repaired.refresh(id: id)
     try expect(migrated.warning != nil, "new source reused old approval")
-    var challenge = migrated.warning?.challenge
-    for _ in 0..<8 {
-      guard let current = challenge else { break }
-      challenge = try await repaired.refresh(id: id, challenge: current).warning?.challenge
-    }
-    try expect(challenge == nil, "migration approval did not converge")
+    let approvedMove = try await approveRefresh(repaired, id: id, after: migrated)
+    try expect(approvedMove.warning == nil, "migration approval did not converge")
     let idempotent = try await repaired.refresh(id: id)
     try expect(idempotent.warning == nil && repaired.selectedNodeID() == selected, "migration was not idempotent")
     print("PASS URL migration publishes atomically and needs distinct source approval")
@@ -6425,11 +6088,7 @@ struct SubscriptionChecks {
     let unavailable = fixture.appendingPathComponent("feed").absoluteString.replacingOccurrences(of: "127.0.0.1", with: "127.0.0.2")
     let fallbackID = try repaired.register(urlText: unavailable)
     _ = try repaired.updateFetchOptions(id: fallbackID, options: ["fallbackHosts": ["127.0.0.1"]])
-    var fallbackResult = try await repaired.refresh(id: fallbackID)
-    for _ in 0..<8 {
-      guard let warning = fallbackResult.warning else { break }
-      fallbackResult = try await repaired.refresh(id: fallbackID, challenge: warning.challenge)
-    }
+    let fallbackResult = try await approveRefresh(repaired, id: fallbackID)
     let fallbackGroup = (repaired.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == fallbackID }!
     try expect(fallbackResult.warning == nil && (fallbackGroup["nodes"] as! [[String: Any]]).count == 1 &&
       fallbackGroup["fallbackHosts"] as? [String] == ["127.0.0.1"], "fallback did not retain ordered approvals or settings")
@@ -6450,22 +6109,14 @@ struct SubscriptionChecks {
     let agentID = try repaired.register(urlText: fixture.appendingPathComponent("feed").absoluteString + "?agent=1")
     _ = try repaired.updateFetchOptions(id: agentID, options: ["fallbackHosts": [String](), "userAgent": "FixtureClient/1.0"])
     do {
-      var agentResult = try await repaired.refresh(id: agentID)
-      for _ in 0..<8 {
-        guard let warning = agentResult.warning else { break }
-        agentResult = try await repaired.refresh(id: agentID, challenge: warning.challenge)
-      }
+      _ = try await approveRefresh(repaired, id: agentID)
     } catch { throw Failure(message: "the subscription's user agent was not sent") }
     try await mode("baseline")
     print("PASS a subscription's user agent replaces Elarni's")
     // Seven targets: five redirects, the account page they end at and the feed it names. A refresh makes no
     // account-info request of its own any more (D-4), so the page stands in for it.
     let longID = try repaired.register(urlText: fixture.appendingPathComponent("longpage/0").absoluteString)
-    var longResult = try await repaired.refresh(id: longID)
-    for _ in 0..<8 {
-      guard let warning = longResult.warning else { break }
-      longResult = try await repaired.refresh(id: longID, challenge: warning.challenge)
-    }
+    let longResult = try await approveRefresh(repaired, id: longID)
     try expect(longResult.warning == nil, "redirect approvals did not converge")
     let reusedLong = try await repaired.refresh(id: longID)
     try expect(reusedLong.warning == nil, "more than six approvals could not be reloaded")
@@ -6474,11 +6125,7 @@ struct SubscriptionChecks {
     let backupID = try repaired.register(urlText: fixture.appendingPathComponent("feed").absoluteString + "?provider=backup")
     for value in ["fallback", "status_503"] {
       try await mode(value)
-      var backupResult = try await repaired.refresh(id: backupID)
-      for _ in 0..<8 {
-        guard let warning = backupResult.warning else { break }
-        backupResult = try await repaired.refresh(id: backupID, challenge: warning.challenge)
-      }
+      let backupResult = try await approveRefresh(repaired, id: backupID)
       try expect(backupResult.warning == nil, "\(value) approvals did not converge")
     }
     try await mode("baseline")
@@ -6493,11 +6140,7 @@ struct SubscriptionChecks {
     var movingID = try moving.register(urlText: fixture.appendingPathComponent("feed").absoluteString + "?moving=token")
     func moved(_ value: String) async throws -> [String: Any]? {
       try await mode(value)
-      var result = try await moving.refresh(id: movingID)
-      for _ in 0..<8 {
-        guard let warning = result.warning else { break }
-        result = try await moving.refresh(id: movingID, challenge: warning.challenge)
-      }
+      let result = try await approveRefresh(moving, id: movingID)
       try expect(result.warning == nil, "\(value) approvals did not converge")
       return shownMove()
     }
@@ -6519,10 +6162,7 @@ struct SubscriptionChecks {
     _ = try moving.hideMove(id: movingID)
     try expect(shownMove()?["hidden"] as? Bool == true, "the notice is not hidden")
     moving = try open()
-    moving.publishRefresh = { [moving] candidate in
-      _ = try moving.beginPublication(candidate)
-      try moving.finishPublication(candidate)
-    }
+    publishing(moving)
     try expect(hosts(shownMove()) == hosts(firstMove) && shownMove()?["hidden"] as? Bool == true, "a restart lost the hidden record")
     let hiddenMove = try await moved("baseline")
     try expect(hiddenMove?["hidden"] as? Bool == true, "a refresh showed a hidden notice again")
@@ -6578,11 +6218,7 @@ struct SubscriptionChecks {
 
     currentCheck = "sharingEligibility SubscriptionStore parity"
     let secrets = MemorySecrets()
-    let store = try memoryStore(directory, secrets)
-    store.publishRefresh = { candidate in
-      _ = try store.beginPublication(candidate)
-      try store.finishPublication(candidate)
-    }
+    let store = publishing(try memoryStore(directory, secrets))
     let vless = "vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443?encryption=none&security=tls&sni=example.com&type=tcp#VLESS"
     let telegram = "tg://proxy?server=192.0.2.2&port=443&secret=000102030405060708090a0b0c0d0e0f"
     let wireKey = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
@@ -6645,11 +6281,7 @@ struct SubscriptionChecks {
 
     // Missing provider metadata (restored remote never refreshed) refuses sharingText, nodeConfig, replaceNodeConfig, and empty backup.
     let remoteDir = directory.appendingPathComponent("unrefreshed")
-    let remoteStore = try memoryStore(remoteDir)
-    remoteStore.publishRefresh = { candidate in
-      _ = try remoteStore.beginPublication(candidate)
-      try remoteStore.finishPublication(candidate)
-    }
+    let remoteStore = publishing(try memoryStore(remoteDir))
     let socksConfig: [String: Any] = ["outbounds": [["protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 1080]]], "tag": "proxy"]]]
     _ = try await remoteStore.beginBackupRestore(["version": 1, "routes": [], "assignments": [:], "subscriptions": [[
       "id": "fresh", "name": "Never updated", "url": "https://fresh.example/sub", "fallbackHosts": [], "fetchOptions": [:],

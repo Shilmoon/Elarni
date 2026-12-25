@@ -77,27 +77,12 @@ struct CompiledEndpoint: Sendable {
     return (found, preferences, failed)
   }
 
-  struct PreparedResult: Sendable {
-    let config: String
-    let failover: PreparedFailover?
-    let perAppTargetUnresolved: Bool
-    let checkRoute: CoreCheckRoute
-    let resolversOnly: Bool
-    let addressesByTag: [String: Set<String>]
-    let standbyTags: Set<String>
-    let policyManifest: Data?
-    let preparationDigest: String?
-    let readiness: PreparationReadiness?
-    let pathOutcomes: [EndpointPreparationOutcome]
-    let retryableOptionalPaths: [String]
-  }
-
   /// The configuration with its addresses resolved, F2 readiness validated, platform helpers injected,
   /// post-helper budgets rechecked, and `policyManifest.configDigest` bound to the final JSON bytes.
   func prepared(plan: TunnelPlan, resolved: [String: String], unavailable: [String], pin: Bool,
                 pinHosts: [String], excluded: Set<String> = [], candidatesByPath: [String: Set<String>] = [:],
                 budget: TunnelPolicyBudget = .current,
-                nonRetryableUnavailable: Set<String> = []) throws -> PreparedResult {
+                nonRetryableUnavailable: Set<String> = [], addresses: [String], source: Data?) throws -> PreparedXray {
     try autoreleasepool {
       guard let data = config.data(using: .utf8),
             let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -197,13 +182,7 @@ struct CompiledEndpoint: Sendable {
         }
       }
 
-      let enforceIOSProcessBan: Bool = {
-#if os(iOS)
-        return true
-#else
-        return budget.budgetClass == "ios"
-#endif
-      }()
+      let enforceIOSProcessBan = budget.budgetClass == "ios"
       if enforceIOSProcessBan && TunnelPlan.containsProcessRules(in: finalConfigObject) {
         throw TunnelPlanError.invalidBounds
       }
@@ -264,8 +243,11 @@ struct CompiledEndpoint: Sendable {
       let retryable = endpoints.filter {
         $0.isOptional && failedPaths.contains($0.addressPath) && !reserveMissingTags.contains($0.outboundTag ?? "")
       }
-      return PreparedResult(
+      return PreparedXray(
         config: finalConfigText,
+        addresses: addresses,
+        memoryLimitBytes: plan.runtimeSettings.memoryLimitBytes,
+        source: source,
         failover: selector,
         perAppTargetUnresolved: endpoints.contains { $0.ownerKind == "perApp" && closing.contains($0.addressPath) },
         checkRoute: CoreCheckRoute.of(config: finalConfigObject, profile: plan.outboundFormat == .xrayProfile,
@@ -277,7 +259,8 @@ struct CompiledEndpoint: Sendable {
         preparationDigest: preparationDigest,
         readiness: readiness,
         pathOutcomes: pathOutcomes,
-        retryableOptionalPaths: retryable.map(\.addressPath).sorted()
+        retryableOptionalPaths: retryable.map(\.addressPath).sorted(),
+        serverUse: serverUse
       )
     }
   }
@@ -332,26 +315,13 @@ private enum ElarniDomainCompiler {
       }
       ProviderBoundaryEvidence.success(.domainCompile, attempt: attempt)
       return result
-    } catch NativeAdapterError.abiMismatch {
-      ProviderBoundaryEvidence.failure(
-        .domainCompile,
-        code: .domainAbiMismatch,
-        attempt: attempt
-      )
-      throw NativeAdapterError.abiMismatch
-    } catch NativeAdapterError.invalidResponse {
-      ProviderBoundaryEvidence.failure(
-        .domainCompile,
-        code: .domainResponseInvalid,
-        attempt: attempt
-      )
-      throw NativeAdapterError.invalidResponse
     } catch {
-      ProviderBoundaryEvidence.failure(
-        .domainCompile,
-        code: .domainCompileFailed,
-        attempt: attempt
-      )
+      let code: ProviderBoundaryCode = switch error {
+      case NativeAdapterError.abiMismatch: .domainAbiMismatch
+      case NativeAdapterError.invalidResponse: .domainResponseInvalid
+      default: .domainCompileFailed
+      }
+      ProviderBoundaryEvidence.failure(.domainCompile, code: code, attempt: attempt)
       throw error
     }
   }
@@ -419,13 +389,7 @@ private enum ElarniDomainCompiler {
     }
     let plainRoutes = !plan.controlledRoutes.isEmpty || plan.fallbackAction != nil
     let isPolicyV2 = plan.isPolicyV2
-    let enforceIOSProcessBan: Bool = {
-#if os(iOS)
-      return true
-#else
-      return budget.budgetClass == "ios"
-#endif
-    }()
+    let enforceIOSProcessBan = budget.budgetClass == "ios"
     var primaryRouteModelV2Object: [String: Any]?
     var requiredInputBytes = endpoint.bytes.count
     var chargedSecretRefs: Set<String> = [plan.secretRef]
@@ -970,14 +934,6 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
   /// Whether System DNS cannot be used: the kill switch (includeAllNetworks) holds every lookup in the tunnel.
   /// The provider sets it.
   var systemDNSUnavailable: @Sendable () -> Bool = { false }
-  /// Policy-control invoke hook (defaults to `CGoInvoke` with exact policy error classification).
-  var invokePolicy: @Sendable (_ method: String, _ payloadJSON: Data) throws -> Data = { method, payloadJSON in
-    guard let payload = try JSONSerialization.jsonObject(with: payloadJSON) as? [String: Any] else {
-      throw ProviderPolicyError.code("policy_invalid")
-    }
-    let data = try NativeXrayCore.invokePolicyObject(method: method, payload: payload)
-    return try JSONSerialization.data(withJSONObject: data, options: [.sortedKeys])
-  }
   /// Checks only, never set by the provider: the domain library's compile reply for a plan, so a check can give a
   /// configuration the library does not compile yet (XDNS). Nil asks the library.
   var compileReply: (@Sendable (TunnelPlan) throws -> [String: Any])?
@@ -1220,7 +1176,7 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     // The same inputs resolved to other addresses: compile again, as a first start does.
     let base: CompiledEndpoint
     if let compiled { base = compiled } else { base = try await compile() }
-    let prepared = try base.prepared(
+    return try base.prepared(
       plan: plan,
       resolved: resolved,
       unavailable: unavailable,
@@ -1229,25 +1185,9 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
       excluded: excludedPaths,
       candidatesByPath: candidatesByPath,
       budget: budget,
-      nonRetryableUnavailable: nonRetryableUnavailable
-    )
-    return PreparedXray(
-      config: prepared.config,
+      nonRetryableUnavailable: nonRetryableUnavailable,
       addresses: addresses.sorted(),
-      memoryLimitBytes: plan.runtimeSettings.memoryLimitBytes,
-      source: source,
-      failover: prepared.failover,
-      perAppTargetUnresolved: prepared.perAppTargetUnresolved,
-      checkRoute: prepared.checkRoute,
-      resolversOnly: prepared.resolversOnly,
-      addressesByTag: prepared.addressesByTag,
-      standbyTags: prepared.standbyTags,
-      policyManifest: prepared.policyManifest,
-      preparationDigest: prepared.preparationDigest,
-      readiness: prepared.readiness,
-      pathOutcomes: prepared.pathOutcomes,
-      retryableOptionalPaths: prepared.retryableOptionalPaths,
-      serverUse: base.serverUse
+      source: source
     )
   }
 
@@ -1306,19 +1246,14 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
         }
         return try self.invoke(method: "runXrayFromJson", payload: request)
       }
-    } catch NativeAdapterError.xrayFailure(let reason, let path) {
+    } catch {
+      var (reason, path) = (ProviderBoundaryReason.none, ProviderBoundaryPath.none)
+      if case NativeAdapterError.xrayFailure(let why, let place) = error { (reason, path) = (why, place) }
       ProviderBoundaryEvidence.failure(
         .libXrayRun,
         code: .libXrayRunFailed,
         reason: reason,
         path: path,
-        attempt: attempt
-      )
-      throw NativeAdapterError.xrayFailure(reason, path)
-    } catch {
-      ProviderBoundaryEvidence.failure(
-        .libXrayRun,
-        code: .libXrayRunFailed,
         attempt: attempt
       )
       throw error
@@ -1554,11 +1489,19 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
   }
 
   private func policyReply<Reply: Decodable & Sendable>(_ method: String, _ payload: Data) async throws -> Reply {
-    let raw = try await ProviderLifecycleRuntime.runBlocking { try self.invokePolicy(method, payload) }
+    let raw = try await ProviderLifecycleRuntime.runBlocking { try Self.invokePolicy(method, payload) }
     guard let reply = try? JSONDecoder().decode(Reply.self, from: raw) else {
       throw ProviderPolicyError.code("policy_invalid")
     }
     return reply
+  }
+
+  private static func invokePolicy(_ method: String, _ payloadJSON: Data) throws -> Data {
+    guard let payload = try JSONSerialization.jsonObject(with: payloadJSON) as? [String: Any] else {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    let data = try invokePolicyObject(method: method, payload: payload)
+    return try JSONSerialization.data(withJSONObject: data, options: [.sortedKeys])
   }
 
   func reloadRoutingWithPolicy(
@@ -1586,12 +1529,9 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
   }
 
   func readConnections(epoch: Int64, after: UInt64) async throws -> Data {
-    let payloadData = try JSONSerialization.data(withJSONObject: [
-      "epoch": epoch,
-      "after": after,
-    ], options: [.sortedKeys])
-    return try await ProviderLifecycleRuntime.runBlocking {
-      try self.invokePolicy("readConnections", payloadData)
+    try await ProviderLifecycleRuntime.runBlocking {
+      let data = try Self.invokePolicyObject(method: "readConnections", payload: ["epoch": epoch, "after": after])
+      return try JSONSerialization.data(withJSONObject: data, options: [.sortedKeys])
     }
   }
 
