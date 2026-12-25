@@ -100,7 +100,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - iPhone, iPad: on mobile data, the names listed under System DNS are looked up at the carrier's own DNS. They used to go to the
   profile's DNS servers.
 - iPhone, macOS: when the VPN takes too long to stop for a settings change, Elarni connects again with the old settings instead of
-  staying disconnected. On macOS this also covers the ICMP test and automatic restarts.
+  staying disconnected. On macOS this also covers the ICMP test, automatic restarts, and switching or deleting servers.
 - iPhone, macOS: exported diagnostics name the cause, such as a routing profile that is too large, instead of "operation failed", and a
   check page address may start with `HTTPS://` in capital letters.
 - iPhone: Cancel, Disconnect and leaving the app end the update of all subscriptions. Only the current download stopped, and the next
@@ -125,7 +125,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Android: "Select unreachable" no longer ticks servers whose test never ran because too many tests were waiting.
 - Android: an update that Android refused is not offered again after Elarni's process was closed in between, and the daily update check
   no longer comes up to a day late.
-- Android: refreshing one domain list no longer hides the warning that another list of the profile failed.
+- Android: refreshing one domain list, or connecting while one is missing, no longer hides the warning that another list of the
+  profile failed.
 - Android: the QR scanner shows its camera message when another app takes the camera, instead of freezing.
 - Android: the licence notices name the Kotlin version the app is built with.
 - Builds with per-rule routing, which ordinary builds leave off: a new custom rule goes above the downloaded lists; a rule that is both
