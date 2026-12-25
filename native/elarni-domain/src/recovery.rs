@@ -47,19 +47,6 @@ pub enum RecoveryPolicy {
     LowestLatency,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ChooseReason {
-    Fixed,
-    OrderedKeepHealthy,
-    OrderedFallback,
-    LowestLatencyKeepCooldown,
-    LowestLatencyKeepThreshold,
-    LowestLatencyKeepMissingBaseline,
-    LowestLatencySwitch,
-    None,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EditorTarget {
@@ -92,7 +79,6 @@ struct RoundResponse {
     schema_version: u32,
     selected: Vec<String>,
     next_rotation: usize,
-    next_resume_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -173,14 +159,6 @@ struct ChooseRequest {
     require_healthy_current_score: bool,
     #[serde(default)]
     exclude_unhealthy_current: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ChooseResponse {
-    schema_version: u32,
-    chosen: Option<String>,
-    reason: ChooseReason,
 }
 
 #[derive(Deserialize)]
@@ -292,7 +270,10 @@ pub fn handle_request(payload: Value) -> Result<Value, String> {
         "choose" => {
             require_string(obj, "policy")?;
             let req: ChooseRequest = read_request("choose", payload)?;
-            serde_json::to_value(choose(req)).map_err(|e| e.to_string())
+            Ok(json!({
+                "schemaVersion": 1,
+                "chosen": chosen(&req),
+            }))
         }
         "tcp443" => {
             require_object(obj, "config")?;
@@ -372,7 +353,6 @@ fn round(req: RoundRequest) -> RoundResponse {
         schema_version: 1,
         selected,
         next_rotation,
-        next_resume_at: None,
     }
 }
 
@@ -456,7 +436,7 @@ fn valid_score(scores: &BTreeMap<String, f64>, id: &str) -> Option<f64> {
         .filter(|&s| s.is_finite() && s >= 0.0)
 }
 
-fn choose(req: ChooseRequest) -> ChooseResponse {
+fn chosen(req: &ChooseRequest) -> Option<&str> {
     let current_ref = req.current.as_deref();
     let eligible: Vec<&str> = req
         .order
@@ -469,46 +449,12 @@ fn choose(req: ChooseRequest) -> ChooseResponse {
         .collect();
 
     match req.policy {
-        RecoveryPolicy::Fixed => {
-            if let Some(cur) = current_ref
-                && eligible.contains(&cur)
-            {
-                return ChooseResponse {
-                    schema_version: 1,
-                    chosen: Some(cur.to_owned()),
-                    reason: ChooseReason::Fixed,
-                };
-            }
-            ChooseResponse {
-                schema_version: 1,
-                chosen: None,
-                reason: ChooseReason::None,
-            }
-        }
-        RecoveryPolicy::OrderedFallback => {
-            if req.healthy
-                && let Some(cur) = current_ref
-                && (!req.require_healthy_current_score || eligible.contains(&cur))
-            {
-                return ChooseResponse {
-                    schema_version: 1,
-                    chosen: Some(cur.to_owned()),
-                    reason: ChooseReason::OrderedKeepHealthy,
-                };
-            }
-            match eligible.first() {
-                Some(&first) => ChooseResponse {
-                    schema_version: 1,
-                    chosen: Some(first.to_owned()),
-                    reason: ChooseReason::OrderedFallback,
-                },
-                None => ChooseResponse {
-                    schema_version: 1,
-                    chosen: None,
-                    reason: ChooseReason::None,
-                },
-            }
-        }
+        RecoveryPolicy::Fixed => current_ref.filter(|cur| eligible.contains(cur)),
+        RecoveryPolicy::OrderedFallback => current_ref
+            .filter(|cur| {
+                req.healthy && (!req.require_healthy_current_score || eligible.contains(cur))
+            })
+            .or_else(|| eligible.first().copied()),
         RecoveryPolicy::LowestLatency => {
             let mut best: Option<(&str, f64)> = None;
             for &id in &eligible {
@@ -529,55 +475,20 @@ fn choose(req: ChooseRequest) -> ChooseResponse {
                     best = Some((id, score));
                 }
             }
-            let Some((best_id, best_score)) = best else {
-                return ChooseResponse {
-                    schema_version: 1,
-                    chosen: None,
-                    reason: ChooseReason::None,
-                };
+            let (best_id, best_score) = best?;
+            let Some(cur) = current_ref.filter(|cur| req.healthy && *cur != best_id) else {
+                return Some(best_id);
             };
-            if req.healthy
-                && let Some(cur) = current_ref
-                && best_id != cur
-            {
-                let Some(old) = valid_score(&req.scores, cur) else {
-                    if req.order.iter().any(|id| id == cur) {
-                        return ChooseResponse {
-                            schema_version: 1,
-                            chosen: Some(cur.to_owned()),
-                            reason: ChooseReason::LowestLatencyKeepMissingBaseline,
-                        };
-                    }
-                    return ChooseResponse {
-                        schema_version: 1,
-                        chosen: Some(best_id.to_owned()),
-                        reason: ChooseReason::LowestLatencySwitch,
-                    };
-                };
-                if req
-                    .last_switch
-                    .is_some_and(|ls| req.now - ls < SWITCH_COOLDOWN_SECONDS)
-                {
-                    return ChooseResponse {
-                        schema_version: 1,
-                        chosen: Some(cur.to_owned()),
-                        reason: ChooseReason::LowestLatencyKeepCooldown,
-                    };
-                }
+            let keep = if let Some(old) = valid_score(&req.scores, cur) {
                 let improvement = old - best_score;
-                if improvement < MIN_IMPROVEMENT_MS || improvement < old * MIN_IMPROVEMENT_RATIO {
-                    return ChooseResponse {
-                        schema_version: 1,
-                        chosen: Some(cur.to_owned()),
-                        reason: ChooseReason::LowestLatencyKeepThreshold,
-                    };
-                }
-            }
-            ChooseResponse {
-                schema_version: 1,
-                chosen: Some(best_id.to_owned()),
-                reason: ChooseReason::LowestLatencySwitch,
-            }
+                req.last_switch
+                    .is_some_and(|ls| req.now - ls < SWITCH_COOLDOWN_SECONDS)
+                    || improvement < MIN_IMPROVEMENT_MS
+                    || improvement < old * MIN_IMPROVEMENT_RATIO
+            } else {
+                req.order.iter().any(|id| id == cur)
+            };
+            Some(if keep { cur } else { best_id })
         }
     }
 }
@@ -789,47 +700,23 @@ fn plan_editor(req: PlanEditorRequest) -> PlanEditorResponse {
         } else {
             None
         };
-        let (second, second_host, second_automatic) = if let Some((kept, host)) = kept_second {
-            let id = if req.preserve_target_ids {
-                kept.id.clone()
-            } else {
-                req.default_secondary_id.clone()
-            };
-            (
-                Some(EditorTarget {
-                    id,
-                    url: kept.url.clone(),
-                    expected_status: kept.expected_status,
-                    expected_body: kept.expected_body.clone(),
-                }),
-                Some(host),
-                false,
-            )
+        let (mut second, second_host, second_automatic) = if let Some((kept, host)) = kept_second {
+            (Some(kept.clone()), Some(host), false)
         } else if has_backups {
-            let uses_gstatic = primary_host.as_deref() == Some(DEFAULT_SECONDARY_HOST);
-            let (base, host) = if uses_gstatic {
-                (default_primary.clone(), DEFAULT_PRIMARY_HOST)
+            let (base, host) = if primary_host.as_deref() == Some(DEFAULT_SECONDARY_HOST) {
+                (default_primary, DEFAULT_PRIMARY_HOST)
             } else {
-                (default_secondary.clone(), DEFAULT_SECONDARY_HOST)
+                (default_secondary, DEFAULT_SECONDARY_HOST)
             };
-            let id = if req.preserve_target_ids {
-                base.id
-            } else {
-                req.default_secondary_id.clone()
-            };
-            (
-                Some(EditorTarget {
-                    id,
-                    url: base.url,
-                    expected_status: base.expected_status,
-                    expected_body: base.expected_body,
-                }),
-                Some(host.to_owned()),
-                true,
-            )
+            (Some(base), Some(host.to_owned()), true)
         } else {
             (None, None, false)
         };
+        if !req.preserve_target_ids
+            && let Some(second) = &mut second
+        {
+            second.id = req.default_secondary_id.clone();
+        }
 
         let second_id = second.as_ref().map(|t| t.id.as_str());
         let primary_id = if req.preserve_target_ids {
@@ -843,16 +730,11 @@ fn plan_editor(req: PlanEditorRequest) -> PlanEditorResponse {
         } else {
             req.default_primary_id.clone()
         };
-        let mut targets = Vec::with_capacity(2);
-        targets.push(EditorTarget {
+        let mut targets = vec![EditorTarget {
             id: primary_id,
-            url: raw_primary.url,
-            expected_status: raw_primary.expected_status,
-            expected_body: raw_primary.expected_body,
-        });
-        if let Some(second) = second {
-            targets.push(second);
-        }
+            ..raw_primary
+        }];
+        targets.extend(second);
         (targets, second_host, second_automatic)
     };
 
@@ -972,7 +854,6 @@ struct ScheduleRetryRequest {
     now: f64,
     jitter: f64,
     exhaustion_mode: ExhaustionMode,
-    apply_jitter: bool,
     allow_offline: bool,
 }
 
@@ -981,7 +862,6 @@ struct ScheduleRetryRequest {
 struct ScheduleRetryResponse {
     schema_version: u32,
     state: LifecycleState,
-    scheduled: bool,
     retry_at: Option<f64>,
 }
 
@@ -1002,7 +882,6 @@ struct BeginRetryResponse {
     schema_version: u32,
     state: LifecycleState,
     proceed: bool,
-    backup_budget_available: bool,
 }
 
 #[derive(Deserialize)]
@@ -1135,10 +1014,9 @@ impl LifecycleState {
 }
 
 fn schedule_retry(req: ScheduleRetryRequest) -> ScheduleRetryResponse {
-    let reply = |state, scheduled, retry_at| ScheduleRetryResponse {
+    let reply = |state, retry_at| ScheduleRetryResponse {
         schema_version: 1,
         state,
-        scheduled,
         retry_at,
     };
     let mut state = req.state;
@@ -1147,22 +1025,17 @@ fn schedule_retry(req: ScheduleRetryRequest) -> ScheduleRetryResponse {
         || state.sleeping
         || (req.exhaustion_mode == ExhaustionMode::StopAtExhaustion && state.exhausted)
     {
-        return reply(state, false, None);
+        return reply(state, None);
     }
     if let Some(existing) = state.retry_at {
-        return reply(state, false, Some(existing));
+        return reply(state, Some(existing));
     }
     let started = *state.episode_started.get_or_insert(req.now);
     let idx = state.attempts as usize;
     let within_budget = idx < RETRY_DELAYS_SECONDS.len();
     let short_delay = if within_budget {
-        let base = RETRY_DELAYS_SECONDS[idx];
-        if req.apply_jitter {
-            (base * (1.0 + clamp_jitter(req.jitter) * RETRY_JITTER_RATIO))
-                .min(MAX_RETRY_DELAY_WITH_JITTER_SECONDS)
-        } else {
-            base
-        }
+        (RETRY_DELAYS_SECONDS[idx] * (1.0 + clamp_jitter(req.jitter) * RETRY_JITTER_RATIO))
+            .min(MAX_RETRY_DELAY_WITH_JITTER_SECONDS)
     } else {
         SELECTED_RETRY_DELAY_SECONDS
     };
@@ -1181,32 +1054,28 @@ fn schedule_retry(req: ScheduleRetryRequest) -> ScheduleRetryResponse {
             state.retry_at = Some(due);
             state.health_at = None;
             state.interrupted = true;
-            reply(state, true, Some(due))
+            reply(state, Some(due))
         }
         ExhaustionMode::StopAtExhaustion => {
             if budget_exhausted {
                 state.exhaust(true);
-                return reply(state, false, None);
+                return reply(state, None);
             }
             let due = req.now + short_delay;
             state.retry_at = Some(due);
             state.health_at = None;
             state.interrupted = true;
             state.status = "retrying".to_owned();
-            reply(state, true, Some(due))
+            reply(state, Some(due))
         }
     }
 }
 
 fn begin_retry(req: BeginRetryRequest) -> BeginRetryResponse {
-    let reply = |state: LifecycleState, proceed: bool| {
-        let backup_budget_available = !state.exhausted;
-        BeginRetryResponse {
-            schema_version: 1,
-            state,
-            proceed,
-            backup_budget_available,
-        }
+    let reply = |state, proceed| BeginRetryResponse {
+        schema_version: 1,
+        state,
+        proceed,
     };
     let mut state = req.state;
     if !state.intent

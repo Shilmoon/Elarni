@@ -574,7 +574,6 @@ struct AutomationPolicy {
       "now": now,
       "jitter": jitter,
       "exhaustionMode": "stopAtExhaustion",
-      "applyJitter": true,
       "allowOffline": allowOffline,
     ]
     guard let reply = try? RecoveryLifecycleBridge.call(payload, hooks: domainHooks),
@@ -679,7 +678,7 @@ struct AutomationPolicy {
       return []
     }
     rotation = nextRotation
-    resumeAt = reply["nextResumeAt"] as? String
+    resumeAt = nil
     return selected
   }
 

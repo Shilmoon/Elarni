@@ -927,21 +927,7 @@ impl RouteModelV2 {
             validate_rule_matchers(&rule.domains, &rule.ips, &mut total_matchers)?;
         }
         if let Some(dns_policy) = &self.dns_policy {
-            let dns_targets = crate::routing::checked_dns_policy_target_count(dns_policy).ok_or(
-                PolicyError::LimitExceeded {
-                    field: "matchers",
-                    actual: usize::MAX,
-                    max: crate::routing::MAX_ROUTING_TARGETS,
-                },
-            )?;
-            total_matchers =
-                total_matchers
-                    .checked_add(dns_targets)
-                    .ok_or(PolicyError::LimitExceeded {
-                        field: "matchers",
-                        actual: usize::MAX,
-                        max: crate::routing::MAX_ROUTING_TARGETS,
-                    })?;
+            total_matchers += crate::routing::dns_policy_target_count(dns_policy);
             ensure_limit(
                 "matchers",
                 total_matchers,

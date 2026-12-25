@@ -247,7 +247,7 @@ class Automation(
         if (failures > 0 || !passed || traffic()) return true
         healthAt = time + healthInterval; return false
     }
-    fun schedule(time: Double, jitter: Double = 0.0, applyJitter: Boolean = false, allowOffline: Boolean = false) {
+    fun schedule(time: Double, jitter: Double = 0.0, allowOffline: Boolean = false) {
         val reply = recoveryLifecycle(
             obj(
                 "op" to "scheduleRetry",
@@ -255,7 +255,6 @@ class Automation(
                 "now" to time,
                 "jitter" to jitter,
                 "exhaustionMode" to "stopAtExhaustion",
-                "applyJitter" to applyJitter,
                 "allowOffline" to allowOffline,
             ),
             domain,
@@ -288,7 +287,7 @@ class Automation(
         resumeAt?.let { payload.put("resumeAt", it) }
         val reply = recoveryDecision(payload, domain)
         rotation = reply.getInt("nextRotation")
-        resumeAt = if (reply.isNull("nextResumeAt")) null else reply.optString("nextResumeAt").takeIf(String::isNotEmpty)
+        resumeAt = null
         return reply.strings("selected")
     }
     private var resumeAt: String? = null

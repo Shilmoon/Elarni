@@ -1067,14 +1067,7 @@ pub fn resolve_effective_route_model_v2(
         profile.managed_sources.len(),
         MAX_MANAGED_SOURCES,
     )?;
-    let raw_targets = profile
-        .raw_target_count()
-        .ok_or(PolicyError::LimitExceeded {
-            field: "matchers",
-            actual: usize::MAX,
-            max: MAX_ROUTING_TARGETS,
-        })?;
-    ensure_limit("matchers", raw_targets, MAX_ROUTING_TARGETS)?;
+    ensure_limit("matchers", profile.raw_target_count(), MAX_ROUTING_TARGETS)?;
 
     let base_model = profile.to_route_model().map_err(routing_error_to_policy)?;
     let active_policy = match policy {

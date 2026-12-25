@@ -9,8 +9,7 @@ use crate::dns_names::{DnsName, canonical_query_name, parse_dns_name, winning};
 use crate::ffi::ELARNI_STATUS_OK;
 use crate::model::{PacketBackend, RouteModel, RuntimeOptions};
 use crate::routing::{RoutingError, RoutingImport, decode_routing, merge_managed_routing};
-use crate::routing_explain_tests::Handle;
-use crate::test_support::outbound;
+use crate::test_support::{ffi, outbound};
 
 fn exact(name: &str) -> Option<DnsName> {
     Some(DnsName::Exact(name.to_owned()))
@@ -395,8 +394,7 @@ fn an_import_cannot_turn_on_system_dns_but_the_users_own_save_keeps_it() {
     let mut lookups = three_resolvers();
     lookups["SystemDomains"] = json!(["*.internal.lan"]);
     let content = lookups_profile(lookups).to_string();
-    let handle = Handle::new();
-    let (status, imported) = handle.call("decodeRouting", json!({"content": content}));
+    let (status, imported) = ffi("decodeRouting", json!({"content": content}));
     assert_eq!(status, ELARNI_STATUS_OK, "{imported}");
     let import = &imported["import"];
     assert!(
@@ -419,7 +417,7 @@ fn an_import_cannot_turn_on_system_dns_but_the_users_own_save_keeps_it() {
     use base64::Engine as _;
     let encoded = base64::engine::general_purpose::STANDARD.encode(&content);
     for opaque in [encoded.clone(), format!("happ://routing/add/{encoded}")] {
-        let (status, result) = handle.call(
+        let (status, result) = ffi(
             "decodeRouting",
             json!({"content":opaque,"keepSystemDns":true}),
         );
@@ -430,7 +428,7 @@ fn an_import_cannot_turn_on_system_dns_but_the_users_own_save_keeps_it() {
                 .is_none()
         );
     }
-    let (status, kept) = handle.call(
+    let (status, kept) = ffi(
         "decodeRouting",
         json!({"content": content, "keepSystemDns": true}),
     );
@@ -962,8 +960,7 @@ fn pr21_system_domains_overlap_suppresses_warns_refuses_opaque_and_honors_strict
     assert_eq!(compiled.dns_warnings[1].rule_id, "block-nas");
 
     // FFI surfaces dnsWarnings on v2 compile.
-    let handle = Handle::new();
-    let (status, resp) = handle.call(
+    let (status, resp) = ffi(
         "compileOutbound",
         json!({
             "policyVersion": ROUTING_POLICY_VERSION,
