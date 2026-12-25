@@ -337,13 +337,23 @@ extension TunnelMethodChannel {
   private static let releasedOnDemandKey = "ElarniOnDemandReleasedV1"
   /// The VPN profile belongs to every account of the Mac, the server's secrets only to this one. In another
   /// account macOS would hold all traffic for an On Demand tunnel that cannot start there, so a log out takes the
-  /// rule away. A kill switch keeps it: blocking is what the user chose.
+  /// rule away. A kill switch keeps it: blocking is what the user chose. So does a plan another account saved, whose
+  /// kill switch is not known here.
   @MainActor
   func releaseOnDemandForLogout() async {
     guard !settingsStore.current.retainsProtection else { return }
     // Work still running must not put the rule back.
     loggingOut = true
-    guard let selected = try? await loadManager(), selected.isOnDemandEnabled else { return }
+    guard let selected = try? await loadManager(), (try? await reload(selected)) != nil,
+          let tunnel = selected.protocolConfiguration as? NETunnelProviderProtocol, !tunnel.includeAllNetworks,
+          let payload = tunnel.providerConfiguration?["planPayload"] as? Data,
+          let plan = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+          let reference = plan["secretRef"] as? String,
+          (try? subscriptionStore().nodeID(secretRef: reference)) != nil else {
+      loggingOut = false
+      return
+    }
+    guard selected.isOnDemandEnabled else { return }
     automationDefaults.set(Self.installedPlanDigest(selected), forKey: Self.releasedOnDemandKey)
     try? await setOnDemand(selected, enabled: false)
   }

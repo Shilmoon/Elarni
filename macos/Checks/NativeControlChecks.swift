@@ -2080,6 +2080,30 @@ struct NativeControlChecks {
     let restoreSettings = settingsRestorer(defaults)
     defer { restoreSettings() }
     let rule = [NEOnDemandRuleConnect()]
+    let subID = try await store.registerProfiles("socks://127.0.0.1:1080#Own")
+    _ = try await store.refresh(id: subID, explicitImport: true)
+    guard let nodeID = store.selectedNodeID() else { throw Failure(message: "logout fixture selected no server") }
+    let ownPlan = try JSONSerialization.data(withJSONObject: ["secretRef": store.outboundRef(nodeID: nodeID)])
+    let foreignPlan = Data(#"{"secretRef":"subscription.other.node.other"}"#.utf8)
+
+    // Another account's plan may have a kill switch this account does not know of, and an installed Strict stays too.
+    for (label, plan, strict) in [("another account's rule", foreignPlan, false), ("an installed Strict", ownPlan, true)] {
+      var settings = AppTunnelSettings.defaults
+      settings.onDemandEnabled = true
+      defaults.set(try JSONEncoder().encode(settings), forKey: "ElarniTunnelSettingsV1")
+      let manager = SwitchManager(plan: plan)
+      let configuration = manager.protocolConfiguration as! NETunnelProviderProtocol
+      configuration.providerConfiguration?["planDigest"] = Data("digest".utf8)
+      configuration.includeAllNetworks = strict
+      manager.onDemandRules = rule
+      manager.isOnDemandEnabled = true
+      let (_, leaving) = channel(defaults, store, manager)
+      await leaving.releaseOnDemandForLogout()
+      guard manager.isOnDemandEnabled, defaults.object(forKey: "ElarniOnDemandReleasedV1") == nil else {
+        throw Failure(message: "a log out took away \(label)")
+      }
+    }
+
     for (label, standard, otherPlan, stopped, blocksAfter, returns) in [
       ("On Demand", false, false, false, false, true),
       ("Standard kill switch", true, false, false, true, true),
@@ -2091,7 +2115,7 @@ struct NativeControlChecks {
       settings.protectOnFailure = standard
       defaults.set(try JSONEncoder().encode(settings), forKey: "ElarniTunnelSettingsV1")
       try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
-      let manager = SwitchManager(plan: Data("{}".utf8))
+      let manager = SwitchManager(plan: ownPlan)
       let configuration = manager.protocolConfiguration as! NETunnelProviderProtocol
       configuration.providerConfiguration?["planDigest"] = Data("own".utf8)
       manager.onDemandRules = rule
