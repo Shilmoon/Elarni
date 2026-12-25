@@ -1,15 +1,10 @@
 import CryptoKit
-import AppKit
 import Darwin
-import FlutterMacOS
 import Foundation
-import Network
 import NetworkExtension
-import ServiceManagement
 
 // Tunnel settings, their persistence and on-demand rules.
 extension TunnelMethodChannel {
-  @MainActor
   func apply(settings: AppTunnelSettings) async throws -> [String: Any] {
     try Task.checkCancellation()
     try settings.validateRoutePolicy()
@@ -164,11 +159,6 @@ extension TunnelMethodChannel {
     return map
   }
 
-  /// Whether `config`'s first outbound dials through another server, delegated to the shared
-  /// `SubscriptionStore.outboundDialsThrough(_:)` classifier used on both macOS and iOS.
-  static func outboundDialsThrough(_ config: [String: Any]) -> Bool {
-    SubscriptionStore.outboundDialsThrough(config)
-  }
   /// Per-app server targets whose server is missing or dials through another server.
   func perAppBrokenTargets(store: SubscriptionStore) -> (missing: Set<String>, chained: Set<String>) {
     let settings = settingsStore.current
@@ -199,7 +189,6 @@ extension TunnelMethodChannel {
     return (missing, Set(chained))
   }
 
-  @MainActor
   private func applyOnDemand(_ enabled: Bool, updatePlan: Bool = true) async throws {
     try Task.checkCancellation()
     let manager = try await loadManager()
@@ -225,7 +214,7 @@ extension TunnelMethodChannel {
       }
       configurationChanged = configurationChanged ||
         !settingsStore.current.protectionSettings.matches(tunnelProtocol)
-      settingsStore.current.apply(to: tunnelProtocol)
+      settingsStore.current.protectionSettings.apply(to: tunnelProtocol)
     }
     try await setOnDemand(manager,
       enabled: enabled && commands.intent == .connected && !automationConfiguration.enabled,
@@ -305,8 +294,6 @@ struct AppTunnelSettings: Codable, Equatable {
       trustedWiFiNetworks: trustedWiFiNetworks
     )
   }
-
-  var killSwitchLevel: AppleKillSwitchLevel { protectionSettings.killSwitchLevel }
 
   /// Failure protection at either level: Include all networks (strict) or protectOnFailure (standard). What needs
   /// the OS to force every socket into the tunnel reads includeAllNetworks alone.
@@ -741,10 +728,6 @@ struct AppTunnelSettings: Codable, Equatable {
     // Rust omits customDNS unless profileDNSMode == "custom"; TunnelRuntimeSettings decodes JSON text.
     if map["customDNS"] != nil { map["customDNS"] = customDNS }
     return map
-  }
-
-  func apply(to tunnelProtocol: NEVPNProtocol) {
-    protectionSettings.apply(to: tunnelProtocol)
   }
 
   var compilerRuntime: [String: Any] {

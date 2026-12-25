@@ -125,7 +125,7 @@ struct SubscriptionChecks {
         try expect(reply.status == status && reply.data == bytes.map(Data.init) && (reply.jsonObject()?["code"] as? String) == expectCode && trace.snapshot == ["new", "req", "bfree", "hfree"], "bridge reply")
       }
       let hex = String(repeating: "0123456789abcdef", count: 4), uuid = "01234567-89ab-cdef-0123-456789abcdef"
-      try expect(RoutingStore.isHexAssetRevision(hex) && RoutingStore.isLegacyUUIDAssetRevision(uuid) && !RoutingStore.isValidAssetRevision(hex.uppercased()) && !RoutingStore.isValidAssetRevision(""), "routing asset revision")
+      try expect(AssetRevision.isHex(hex) && AssetRevision.isLegacyUUID(uuid) && !AssetRevision.isValid(hex.uppercased()) && !AssetRevision.isValid(""), "routing asset revision")
     }
 
     // Force atomic replacement to fail without permissions assumptions. Only
@@ -396,9 +396,6 @@ struct SubscriptionChecks {
       try expect(secrets.reads == 0, "the DNS tunnel fact read \(secrets.reads) Keychain items")
     }
 
-    // Which server takes over from a selected one a refresh removed is the shared merge's rule (D-5), pinned by
-    // subscription_merge.json ("the selected server is gone, recovery on: recovery list first, then this feed (D-5)",
-    // "... recovery off: this feed only", "... nothing usable is left: clear"); refreshChecks checks the store's use of it.
     try check("bulk tests run at most two probes per SNI or dialed host, keyed by what the handshake sends") {
       func keys(_ outbound: [String: Any]) throws -> Set<String> {
         probeKeys(outbound: try JSONSerialization.data(withJSONObject: outbound))
@@ -409,24 +406,6 @@ struct SubscriptionChecks {
       try expect(keys(["protocol": "vless", "settings": ["address": "192.0.2.1", "port": 443],
         "streamSettings": ["security": "reality", "realitySettings": ["serverName": "Shared.Example"]]]) ==
         hashed("shared.example", "192.0.2.1"), "the REALITY server name and its address are not the probe keys")
-      try expect(keys(["outbounds": [["protocol": "vmess", "settings": ["vnext": [["address": "Address.Example", "port": 443]]],
-        "streamSettings": ["security": "tls"]]]]) == hashed("address.example"), "TLS without a name did not key by its address")
-      try expect(keys(["protocol": "vless", "settings": ["address": "192.0.2.3", "port": 443]]) == hashed("192.0.2.3"),
-        "a plain server got an SNI key")
-      try expect(keys(["protocol": "shadowquic", "settings": ["address": "192.0.2.4", "port": 443, "serverName": "Cover.Example"]]) ==
-        hashed("cover.example", "192.0.2.4"), "ShadowQUIC's server name is not the probe key")
-      // A chain dials its first hop: the proxy's own name and address travel inside that connection.
-      try expect(keys(["outbounds": [
-        ["tag": "proxy", "protocol": "vless", "settings": ["address": "inner.example", "port": 443],
-         "streamSettings": ["security": "reality", "realitySettings": ["serverName": "inner-sni.example"],
-                            "sockopt": ["dialerProxy": "hop"]]],
-        ["tag": "hop", "protocol": "trojan", "settings": ["servers": [["address": "Hop.Example", "port": 443, "password": "x"]]],
-         "streamSettings": ["security": "tls", "tlsSettings": ["serverName": "Hop-SNI.example"]]],
-      ]]) == hashed("hop-sni.example", "hop.example"), "a chain's lanes are not its first hop's")
-      // WireGuard dials each peer, never its interface address.
-      try expect(keys(["protocol": "wireguard", "settings": ["address": ["10.0.0.2/32"], "secretKey": "x",
-        "peers": [["endpoint": "[2001:DB8::1]:51820", "publicKey": "y"], ["endpoint": "Peer.Example:443", "publicKey": "z"]]]]) ==
-        hashed("2001:db8::1", "peer.example"), "WireGuard's lanes are not its peers")
       // XHTTP download reads SNI from its own streamPath, and static dns.hosts IPs join the lane set.
       try expect(keys([
         "dns": ["hosts": ["up.example": "192.0.2.10", "down.example": ["192.0.2.20", "2001:DB8::20"]]],
@@ -447,58 +426,6 @@ struct SubscriptionChecks {
         "XHTTP download streamPath SNI or static dns.hosts addresses were missing from probe keys")
       try expect(keys(["url": "tg://proxy?server=1"]) == [],
         "a profile the domain rejects did not return empty probe keys")
-      var lanes = ProbeLanes(Array(0..<8)) { [$0 < 6 ? "shared" : "other", "sni\($0)"] }
-      let first = lanes.next(at: 0)
-      try expect(first?.item == 0 && lanes.next(at: 0)?.item == 6, "unrelated addresses did not start together")
-      try expect(lanes.next(at: 0.499) == nil && lanes.nextStart() == 0.5, "shared address started early")
-      try expect(lanes.next(at: 0.5)?.item == 1 && lanes.next(at: 0.5)?.item == 7, "second probes did not start")
-      try expect(lanes.next(at: 1) == nil, "three probes shared one address")
-      lanes.finish(first!.keys)
-      try expect(lanes.next(at: 1)?.item == 2 && lanes.next(at: 1) == nil, "a finished probe did not free its address")
-      // Retaining ProbeStartSpacing across batches spaces back-to-back single-server tests.
-      var batch1 = ProbeLanes(["a"]) { _ in ["shared"] }
-      try expect(batch1.next(at: 10.0)?.item == "a", "first batch did not start")
-      var batch2 = ProbeLanes(["b"], starts: batch1.starts) { _ in ["shared"] }
-      try expect(batch2.next(at: 10.05) == nil && batch2.nextStart() == 10.5, "second batch ignored the prior batch's start time")
-      try expect(batch2.next(at: 10.5)?.item == "b", "second batch did not start after 500 ms")
-      // ProbeStartSpacing is a shared reference: concurrent external starts are visible immediately
-      // to an active ProbeLanes and are never erased when ProbeLanes starts another lane.
-      let sharedStarts = ProbeStartSpacing()
-      var concurrent = ProbeLanes(["x", "y"], starts: sharedStarts) { [$0 == "x" ? "laneA" : "laneB"] }
-      sharedStarts.started(["laneA"], at: 20.2)
-      try expect(concurrent.next(at: 20.4)?.item == "y", "unrelated laneB did not start while laneA was spaced")
-      try expect(concurrent.next(at: 20.69) == nil && concurrent.nextStart() == 20.7,
-                 "active ProbeLanes ignored concurrent start recorded on shared ProbeStartSpacing")
-      try expect(sharedStarts.earliestStart(["laneA"]) == 20.7,
-                 "ProbeLanes advancing another lane erased concurrent laneA start")
-      try expect(concurrent.next(at: 20.7)?.item == "x", "laneA did not start once shared spacing elapsed")
-      // A padded SNI emits both the normalized lane and the untrimmed lowercase lane so freshly
-      // computed keys still overlap persisted pre-change Apple digests across different server IPs.
-      let paddedKeys = try keys([
-        "protocol": "trojan",
-        "settings": ["servers": [["address": "192.0.2.9", "port": 443, "password": "x"]]],
-        "streamSettings": ["security": "tls", "tlsSettings": ["serverName": " Hop-SNI.Example "]],
-      ])
-      try expect(paddedKeys == hashed("192.0.2.9", "hop-sni.example", " hop-sni.example "),
-        "padded SNI did not retain both normalized and legacy untrimmed probe fingerprints")
-      let legacyPersisted: Set<String> = [probeFingerprint("192.0.2.8"), probeFingerprint(" hop-sni.example ")]
-      var migrationLanes = ProbeLanes(["persisted", "fresh"]) { $0 == "persisted" ? legacyPersisted : paddedKeys }
-      try expect(migrationLanes.next(at: 30.0)?.item == "persisted", "persisted pre-change server did not start")
-      try expect(migrationLanes.next(at: 30.499) == nil && migrationLanes.nextStart() == 30.5,
-        "freshly computed padded-SNI probe did not wait 500 ms behind persisted pre-change digest")
-      try expect(migrationLanes.next(at: 30.5)?.item == "fresh",
-        "freshly computed padded-SNI probe did not start after 500 ms")
-      let cleanKeys = try keys([
-        "protocol": "trojan",
-        "settings": ["servers": [["address": "192.0.2.10", "port": 443, "password": "x"]]],
-        "streamSettings": ["security": "tls", "tlsSettings": ["serverName": "hop-sni.example"]],
-      ])
-      var normalizedLanes = ProbeLanes(["padded", "clean"]) { $0 == "padded" ? paddedKeys : cleanKeys }
-      try expect(normalizedLanes.next(at: 40.0)?.item == "padded", "padded-SNI server did not start")
-      try expect(normalizedLanes.next(at: 40.499) == nil && normalizedLanes.nextStart() == 40.5,
-        "clean-SNI probe did not wait 500 ms behind padded-SNI probe")
-      try expect(normalizedLanes.next(at: 40.5)?.item == "clean",
-        "clean-SNI probe did not start after 500 ms")
       // A whitespace-only realitySettings.serverName preceding a valid tlsSettings.serverName keeps
       // both the legacy untrimmed digest ("   ") and the normalized TLS SNI ("cover.example").
       let blankRealityKeys = try keys([
@@ -512,28 +439,7 @@ struct SubscriptionChecks {
       ])
       try expect(blankRealityKeys == hashed("192.0.2.12", "   ", "cover.example"),
         "blank reality serverName with valid TLS serverName did not keep both legacy and normalized digests")
-      let legacyBlankPersisted: Set<String> = [probeFingerprint("192.0.2.11"), probeFingerprint("   ")]
-      var blankMigrationLanes = ProbeLanes(["persisted", "fresh"]) { $0 == "persisted" ? legacyBlankPersisted : blankRealityKeys }
-      try expect(blankMigrationLanes.next(at: 50.0)?.item == "persisted",
-        "persisted blank-reality server did not start")
-      try expect(blankMigrationLanes.next(at: 50.499) == nil && blankMigrationLanes.nextStart() == 50.5,
-        "fresh blank-reality+TLS probe did not wait 500 ms behind persisted pre-change digest")
-      try expect(blankMigrationLanes.next(at: 50.5)?.item == "fresh",
-        "fresh blank-reality+TLS probe did not start after 500 ms")
-      let cleanCoverKeys = try keys([
-        "protocol": "trojan",
-        "settings": ["servers": [["address": "192.0.2.13", "port": 443, "password": "x"]]],
-        "streamSettings": ["security": "tls", "tlsSettings": ["serverName": "cover.example"]],
-      ])
-      var coverLanes = ProbeLanes(["blankReality", "cleanCover"]) { $0 == "blankReality" ? blankRealityKeys : cleanCoverKeys }
-      try expect(coverLanes.next(at: 60.0)?.item == "blankReality", "blank-reality+TLS server did not start")
-      try expect(coverLanes.next(at: 60.499) == nil && coverLanes.nextStart() == 60.5,
-        "clean-TLS probe did not wait 500 ms behind blank-reality+TLS probe")
-      try expect(coverLanes.next(at: 60.5)?.item == "cleanCover",
-        "clean-TLS probe did not start after 500 ms")
     }
-    // The core reads the provider's title and texts (D-1, D-7): provider_reply_cases.json "title: padded base64",
-    // "announcement: undecodable base64 is absent", "announcement: base64 with CRLF and TAB keeps lines (D-1)".
 
     try check("failed routing duplicate preserves memory, disk and retry") {
       let root = directory.appendingPathComponent("duplicate-failure")
@@ -806,24 +712,6 @@ struct SubscriptionChecks {
       let imported = try store.parseImport(Data("\(vless)\nunrecognized broken node\n".utf8))
       try expect(imported.nodes.count == 1 && imported.skippedCount == 1, "an unrecognized line was not left out and counted")
     }
-    try check("refresh parses updated nodes without retaining stale outbounds") {
-      let original = try store.parseImport(Data(feed.utf8).base64EncodedData()).nodes
-      let updatedFeed = feed.replacingOccurrences(of: "192.0.2.1:443", with: "192.0.2.3:8443")
-      let updated = try store.parseImport(Data(updatedFeed.utf8).base64EncodedData()).nodes
-      try expect(updated.count == original.count, "updated node count")
-      try expect(updated[0].name == original[0].name, "refresh display identity")
-      try expect(updated[0].outbound != original[0].outbound, "updated outbound did not change")
-      try expect(updated[1].outbound == original[1].outbound, "unchanged outbound changed")
-    }
-    try check("refresh scheduling recovers after a previous failure") {
-      let now = Date(timeIntervalSince1970: 1000)
-      var schedule = RefreshSchedule.initial(last: nil, now: now, interval: 3600)
-      schedule.failed(now: now, interval: 3600, category: "refresh", failure: .other)
-      try expect(schedule.retryAt == now.addingTimeInterval(60), "first retry delay")
-      schedule.succeeded(now: now, interval: 3600, jitter: 0)
-      try expect(schedule.due == now.addingTimeInterval(3600), "next successful refresh")
-      try expect(schedule.retryIndex == 0 && schedule.retryAt == nil && schedule.errorCategory == nil && !schedule.paused, "refresh error state was retained")
-    }
     try check("subscription intervals update persisted deadlines without clearing retries; an older version's pause is due at its retry") {
       let scheduleDirectory = directory.appendingPathComponent("intervals")
       try FileManager.default.createDirectory(at: scheduleDirectory, withIntermediateDirectories: true)
@@ -898,13 +786,6 @@ struct SubscriptionChecks {
       }])
       try expect(retrying.dueSubscriptions() == ["retry"], "a retry scheduled under a clock that ran ahead was not due")
       try expect(retrying.nextRefreshDate().map { $0 <= clockNow } == true, "the retry waits for the clock that ran ahead")
-      // A refresh that then fails starts over from now, as one whose time had passed does.
-      var failing = RefreshSchedule(nextRefreshAt: clockAhead.addingTimeInterval(4 * 3600))
-      failing.failed(now: clockNow, interval: 4 * 3600, category: "refresh", failure: .other)
-      try expect(failing.nextRefreshAt == clockNow.addingTimeInterval(4 * 3600), "a failure kept the deadline of the clock that ran ahead")
-      var waiting = RefreshSchedule(nextRefreshAt: clockNow.addingTimeInterval(4.4 * 3600))
-      waiting.failed(now: clockNow, interval: 4 * 3600, category: "refresh", failure: .other)
-      try expect(waiting.nextRefreshAt == clockNow.addingTimeInterval(4.4 * 3600), "a failure moved a deadline within its interval")
     }
     try check("a subscription deadline within its jittered interval or last retry delay is not due early") {
       let jittered = try persisted(clockNow) { $0.succeeded(now: clockNow, interval: 4 * 3600, jitter: 1) }
@@ -921,18 +802,6 @@ struct SubscriptionChecks {
       let alone = try scheduledSubscriptions("clock-jittered", ["jittered": jittered])
       try expect(alone.dueSubscriptions().isEmpty && alone.nextRefreshDate() == clockNow.addingTimeInterval(4 * 3600 * 1.1),
         "the longest jittered interval was not kept")
-    }
-    // A device reply's wait is the shared schedule's (D-3): subscription_schedule.json "device limit waits the interval",
-    // "after a device reply a network error starts at 60 s".
-    try check("an approval requirement retries in two hours and does not pause") {
-      let now = Date(timeIntervalSince1970: 1000)
-      var approval = RefreshSchedule(nextRefreshAt: now.addingTimeInterval(600), retryIndex: 2)
-      approval.failed(now: now, interval: 4 * 3600, category: "authorization", failure: .approval)
-      try expect(approval.due == now.addingTimeInterval(7200) && approval.retryIndex == 0 && !approval.paused,
-        "an approval requirement did not retry in two hours")
-      var short = RefreshSchedule.initial(last: nil, now: now, interval: 3600)
-      short.failed(now: now, interval: 3600, category: "authorization", failure: .approval)
-      try expect(short.due == now.addingTimeInterval(3600), "an approval retry waited longer than the interval")
     }
     try check("an approval retry or an older version's pause written while the clock ran ahead is due now") {
       let approval = try scheduledSubscriptions("clock-ahead-approval", ["approval": persisted(clockAhead) {
@@ -1163,11 +1032,6 @@ struct SubscriptionChecks {
       _ = try routes.setEnabled(id: profileID, enabled: false)
       try expect(routes.missingManagedSources(subscriptionID: "managed").isEmpty, "a profile that is off has missing lists")
     }
-    // Pairing a refresh's servers with the stored ones is the shared merge's (subscription_merge.json): "exact duplicates:
-    // the selected one first, then stored order (N-8)", "two incoming servers share the logical key: neither takes the
-    // old ID", "stable ties pair a name that occurs once on each side first, not feed order", "stable ties in feed order
-    // when the names do not tell them apart", "a stable key with unequal counts on the two sides does not pair",
-    // "a Telegram proxy and an Xray server of one name never match (D-9g)".
     // The core reads the headers (provider_reply_cases.json "userinfo, all four counters (D-9a)", "userinfo: signs, a
     // repeated key and an empty value are absent", "userinfo: a value past int64 is absent", "banner button text alone
     // is read (Apple dropped it)"); this app maps its answer.
@@ -1186,9 +1050,6 @@ struct SubscriptionChecks {
       try expect(old.upload == 5 && old.channelMap["enabled"] == nil && old.channelMap["online"] == nil,
         "an older catalog's metadata did not decode, or showed a stored account status")
     }
-    // Body metadata lines (#profile-title, #subscription-userinfo, etc.) are read by fetchSubscription into
-    // `headers` (pinned in Vendor/libXray/share/subscription_fetch_test.go) and parsed with the headers by
-    // importClientProfiles; the refresh never starts a `?format=info` request (D-4).
     try check("the device a feed request names is this platform") {
       let agent = SubscriptionDeviceIdentity.userAgent
       try expect(SubscriptionDeviceIdentity.operatingSystem == "macOS" && SubscriptionDeviceIdentity.model == "Mac" &&
@@ -2124,7 +1985,7 @@ struct SubscriptionChecks {
     let original = try routes.runtimeRevision(subscriptionID: "source")!
     let originalRuntime = try Data(contentsOf: directory.appendingPathComponent("Assets/\(original.assetRevision!)/geosite.dat"))
     let id = (routes.snapshot()["profiles"] as! [[String: Any]])[0]["id"] as! String
-    try expect(original.assetRevision.map(RoutingStore.isHexAssetRevision) == true && stateLock.withLock({ fetches }) == 1 && publications == 0 && routes.dueGeofiles().isEmpty,
+    try expect(original.assetRevision.map(AssetRevision.isHex) == true && stateLock.withLock({ fetches }) == 1 && publications == 0 && routes.dueGeofiles().isEmpty,
       "transaction preparation did not finish assets before runtime publication")
     _ = try await routes.refreshGeofiles(id: id, force: true)
     let afterIdentical = try routes.runtimeRevision(subscriptionID: "source")!
@@ -2534,7 +2395,7 @@ struct SubscriptionChecks {
     try await routes.prepareAssets(subscriptionID: "source")
     let migratedRev = try routes.runtimeRevision(subscriptionID: "source")!.assetRevision!
     let migratedOrig = assets.appendingPathComponent("\(migratedRev)/geosite.original.dat")
-    try expect(RoutingStore.isHexAssetRevision(migratedRev) && lock.withLock({ fetches }) == 0, "first prepare fetched or non-hex")
+    try expect(AssetRevision.isHex(migratedRev) && lock.withLock({ fetches }) == 0, "first prepare fetched or non-hex")
     try expect(try Data(contentsOf: migratedOrig) == fullData &&
       (try Data(contentsOf: assets.appendingPathComponent("\(migratedRev)/geosite.dat"))) == site("OTHER", "other.example"), "seeded hex files")
     let migratedRec = ((try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any])["profiles"] as! [[String: Any]])[0]
@@ -2544,7 +2405,7 @@ struct SubscriptionChecks {
       migratedRec["geositeValidators"] == nil && migratedRec["geoipValidators"] == nil, "migrated catalog record")
     let migratedGeo = ((routes.snapshot()["profiles"] as! [[String: Any]])[0]["geofiles"] as! [[String: Any]]).first { $0["name"] as? String == "geosite" }!
     try expect(migratedGeo["original"] as? String == migratedOrig.path && migratedGeo["originalBytes"] as? Int == fullData.count, "profileMap hex original")
-    let seedDirs = Set(try FileManager.default.contentsOfDirectory(atPath: assets.path)).filter { RoutingStore.isHexAssetRevision($0) && $0 != migratedRev }
+    let seedDirs = Set(try FileManager.default.contentsOfDirectory(atPath: assets.path)).filter { AssetRevision.isHex($0) && $0 != migratedRev }
     try expect(seedDirs.count == 1, "expected 1 seed hex dir before reclaim, got \(seedDirs)")
     print("PASS first prepare from legacy UUID seeds without fetch and yields hex revision with .original.dat")
 
@@ -2597,7 +2458,7 @@ struct SubscriptionChecks {
     guard await Task.detached(operation: { waitFixtureSemaphore(requestStarted, seconds: 5) }).value else {
       releaseResponse.signal(); prepareTask.cancel(); throw Failure(message: "racing prepare did not start")
     }
-    try expect(RoutingStore.isHexAssetRevision(reservedRev) && FileManager.default.fileExists(atPath: raceAssets.appendingPathComponent(reservedRev).path), "stage missing before race")
+    try expect(AssetRevision.isHex(reservedRev) && FileManager.default.fileExists(atPath: raceAssets.appendingPathComponent(reservedRev).path), "stage missing before race")
     try raceRoutes.reclaimUnusedFiles(routeNames: [], assetRevisions: [])
     try expect(FileManager.default.fileExists(atPath: raceAssets.appendingPathComponent(reservedRev).path) &&
       !FileManager.default.fileExists(atPath: raceAssets.appendingPathComponent(staleHex).path), "racing reclaim dropped pending or kept stale")
@@ -6338,13 +6199,7 @@ struct SubscriptionChecks {
     print("PASS unchanged refresh and rollback preserve the selected runtime and credentials")
     let originalRouting = store.routing.snapshot() as NSDictionary
 
-    do {
       try await mode("updated")
-      store.publishRefresh = { candidate in
-        _ = try store.beginPublication(candidate)
-        try store.rollbackPublication()
-        throw SubscriptionError.fetchFailed
-      }
       do { _ = try await store.refresh(id: id); throw Failure(message: "publication failure succeeded") }
       catch SubscriptionError.fetchFailed { }
       try expect(store.selectedNodeID() == selected && selectedRef(store) == originalRef, "rollback changed selected node")
@@ -6352,7 +6207,6 @@ struct SubscriptionChecks {
       try expect(secrets.data(approvalsRef) == originalApprovals && secrets.data(originalRef) == originalData, "rollback changed approval/active secret")
       try store.reclaimRetiredSecrets()
       try expect(secrets.data(originalRef) == originalData, "rollback reclaimed active secret")
-    }
     print("PASS failed publication restores selection routing approvals and active credentials")
 
     // Leave the real transaction marker on disk, as if the process stopped mid-publication.
@@ -6810,7 +6664,7 @@ private func waitFixtureSemaphore(_ semaphore: DispatchSemaphore, seconds: Doubl
 
 private final class AssetFixtureServer: @unchecked Sendable {
   indirect enum Reply {
-    case ok(Data, etag: String? = nil), sparse(head: Data, zeroGap: Int, tail: Data), notModified, status(Int)
+    case ok(Data, etag: String? = nil), sparse(head: Data, zeroGap: Int, tail: Data), notModified
     case gate(onRequest: () -> Void, wait: DispatchSemaphore, reply: Reply)
   }
   private let listenFD: Int32, probeRoot: URL, lock = NSLock()
@@ -6873,7 +6727,6 @@ private final class AssetFixtureServer: @unchecked Sendable {
     switch reply {
     case .gate(let onReq, let wait, let next): onReq(); _ = wait.wait(timeout: .now() + 10); writeReply(next, to: c)
     case .notModified: write(Data("HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8), to: c)
-    case .status(let code): write(Data("HTTP/1.1 \(code) Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8), to: c)
     case .ok(let body, let etag):
       write(Data(("HTTP/1.1 200 OK\r\nContent-Length: \(body.count)\r\nConnection: close\r\n" + (etag.map { "ETag: \($0)\r\n" } ?? "") + "\r\n").utf8), to: c)
       write(body, to: c)

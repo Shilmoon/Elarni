@@ -8,15 +8,12 @@ final class ProviderSwitchCancellation: @unchecked Sendable {
   private static let maxFinished = 128
 
   private let lock = NSLock()
-  private var epoch: UInt64 = 0
   private var active: UUID?
   private var cancelled: Set<UUID> = []
   private var finishedOrder: [UUID] = []
   private var finishedSet: Set<UUID> = []
 
   var saturated: Bool { lock.withLock { cancelled.count >= Self.maxCancelled } }
-
-  var currentEpoch: UInt64 { lock.withLock { epoch } }
 
   private func recordFinished(_ id: UUID) {
     if finishedSet.insert(id).inserted {
@@ -74,7 +71,6 @@ final class ProviderSwitchCancellation: @unchecked Sendable {
   /// Advances the session epoch on provider cleanup so a restarted tunnel session starts fresh.
   func reset() {
     lock.withLock {
-      epoch &+= 1
       active = nil
       cancelled.removeAll()
       finishedOrder.removeAll()

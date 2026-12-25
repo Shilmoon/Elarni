@@ -46,14 +46,6 @@ enum ConnectionWidgetStatus {
     return String(cString: buffer)
   }()
 
-  private static func ttl(for state: State) -> TimeInterval {
-    switch state {
-    case .connected, .serverUnused: connectedTTL
-    case .connecting: connectingTTL
-    case .disconnected, .unknown: .infinity
-    }
-  }
-
   /// As the Control Center toggle: a VPN that runs or starts counts, a stopping one does not.
   static func state(_ statuses: [NEVPNStatus]) -> State {
     if statuses.contains(.connected) { return .connected }
@@ -112,7 +104,7 @@ enum ConnectionWidgetStatus {
         return .unknown
       }
       let age = nowUptime - publishedUptime
-      guard age >= -5, age <= ttl(for: stored) else {
+      guard age >= -5, age <= (stored == .connecting ? connectingTTL : connectedTTL) else {
         return .unknown
       }
       return stored

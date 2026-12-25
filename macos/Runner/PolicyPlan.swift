@@ -71,7 +71,6 @@ struct PolicyPlan {
 
     var servers: [TunnelPolicyRouting.Server] = [], runtimeServers: [[String: Any]] = []
     var policyServerBytes: [(key: String, bytes: Int)] = []
-    var serverMappings: [Int: PolicyRevisionMapping.ServerMapping] = [:]
     func label(_ ref: PolicyServerRef) -> String {
       store.nodeDisplayName(subscriptionID: ref.subscriptionId, nodeID: ref.nodeId) ?? ref.nodeId
     }
@@ -86,7 +85,6 @@ struct PolicyPlan {
       servers.append(.init(slot: UInt32(slot), secretRef: secretRef, preferredIP: preference, configDigest: hex(data)))
       runtimeServers.append(["slot": slot, "server": config, "preferredIp": preference ?? "automatic"])
       policyServerBytes.append((secretRef, data.count))
-      serverMappings[slot] = .init(slot: slot, subscriptionID: ref.subscriptionId, nodeID: ref.nodeId, label: label(ref))
     }
     var groupMappings: [Int: PolicyRevisionMapping.GroupMapping] = [:]
     for (slot, id) in (reply["groupIds"] as? [String] ?? []).enumerated() {
@@ -136,7 +134,7 @@ struct PolicyPlan {
     policyRouting = ["version": routing.version, "revision": routing.revision, "budgetClass": budget.budgetClass,
                      "servers": runtimeServers, "groups": reply["groups"] ?? []]
     mapping = PolicyRevisionMapping(
-      policyRevision: routing.revision, groupsBySlot: groupMappings, serversBySlot: serverMappings,
+      policyRevision: routing.revision, groupsBySlot: groupMappings,
       rulesBySlot: PolicyRevisionMapping.groupRuleMappings(fromRouteModelV2Rules: models[0].object["rules"] as? [[String: Any]] ?? []))
     routes = models[0]
     self.failover = held
@@ -154,7 +152,7 @@ struct PolicyPlan {
     return try Self.withinBudget {
       try routing.validate(primarySecretRef: secretRef, primaryRoutingDigest: routes.digest, failover: failover, budget: budget)
       return try budget.validateCombinedInputBytes(
-        primarySecretKey: secretRef, primarySecretBytes: serverBytes, primaryRouteModelKey: routes.digest,
+        primarySecretKey: secretRef, primarySecretBytes: serverBytes,
         primaryRouteModelBytes: routes.data.count, extraPolicyServers: policyServerBytes)
     }
   }

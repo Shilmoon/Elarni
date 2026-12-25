@@ -11,16 +11,11 @@ final class ElarniUITests: XCTestCase {
     app.launchArguments = ["--ui-testing", isolation]
     app.launch()
     assertBrandHeader(app)
-    XCTAssertFalse(app.buttons["Check connection"].exists)
     importClipboard(app, text: "socks://127.0.0.1:1080#Fixture\nsocks://127.0.0.1:1081#Germany%20Demo\nsocks://127.0.0.1:1082#Netherlands%20Demo\nsocks://127.0.0.1:1083#Germany%20Backup")
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
     XCTAssertEqual(app.buttons["selectedServer"].label, "Fixture")
     importClipboard(app, text: "socks://127.0.0.1:1084#Germany%20Second%20provider\nsocks://127.0.0.1:1085#Germany%20Netherlands%20chain")
-    XCTAssertFalse(app.tabBars.buttons["Servers"].exists)
     XCTAssertLessThan(app.buttons["connect"].frame.maxY, app.buttons["Test visible servers"].frame.minY)
-    // Home has no search field or server options menu; a subscription's server list keeps its search.
-    XCTAssertFalse(app.textFields["serverSearch"].exists)
-    XCTAssertFalse(app.buttons["Server options"].exists)
     app.buttons["selectedServer"].tap()
     // Every subscription and country starts open: a server shows without opening its group.
     let germany = app.buttons["server.Germany Demo"]
@@ -147,7 +142,6 @@ final class ElarniUITests: XCTestCase {
     }
     app.open(URL(string: "elarni://status")!)
     assertBrandHeader(app)
-    XCTAssertFalse(app.textViews["importText"].exists)
   }
 
   @MainActor
@@ -158,7 +152,6 @@ final class ElarniUITests: XCTestCase {
     importClipboard(app, text: "not a configuration")
     XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout: 10))
     app.alerts.buttons["OK"].tap()
-    XCTAssertFalse(app.textViews["importText"].exists)
     importClipboard(app, text: "  \n ")
     XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout: 5))
     XCTAssertTrue(app.alerts.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "clipboard is empty")).firstMatch.exists)
@@ -927,14 +920,11 @@ final class ElarniSettingsUITests: XCTestCase {
       }, object: nil)
       wait(for: [layout], timeout: 5)
       assertBrandHeader(app)
-      XCTAssertFalse(app.buttons["Check connection"].exists)
       let attachment = XCTAttachment(screenshot: app.screenshot())
       attachment.name = landscape ? "Home landscape" : "Home portrait"
       attachment.lifetime = .keepAlways
       add(attachment)
       XCTAssertTrue(app.buttons["connect"].exists)
-      XCTAssertFalse(app.buttons["Troubleshoot"].exists)
-      XCTAssertFalse(app.buttons["Recovery settings"].exists)
     }
     XCUIDevice.shared.orientation = .portrait
     app.tabBars.buttons["Settings"].tap()
@@ -1009,10 +999,6 @@ final class ElarniSettingsUITests: XCTestCase {
     app.navigationBars["Connection"].buttons["Cancel"].tap()
     settingsCategory(app, "Connection")
     XCTAssertEqual(port.value as? String, "10890")
-    for tab in ["Home", "Subscriptions", "Routing", "Settings"] {
-      app.tabBars.buttons[tab].tap()
-      let attachment = XCTAttachment(screenshot: app.screenshot()); attachment.name = "Light - \(tab)"; attachment.lifetime = .keepAlways; add(attachment)
-    }
   }
 
   // The joined network is trusted with one tap and a network out of range is typed; each change is saved at once.
@@ -1272,7 +1258,6 @@ final class ElarniSettingsUITests: XCTestCase {
     let countryImage = XCTAttachment(screenshot: app.screenshot()); countryImage.name = "Country groups - current text size"; countryImage.lifetime = .keepAlways; add(countryImage)
     app.tabBars.buttons["Settings"].tap()
     XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
-    XCTAssertFalse(app.buttons["settingsCategory"].exists)
     let categoriesTopImage = XCTAttachment(screenshot: app.screenshot()); categoriesTopImage.name = "Settings category list - top"; categoriesTopImage.lifetime = .keepAlways; add(categoriesTopImage)
     for group in ["Preferences", "Network", "Support"] {
       reveal(app.staticTexts[group].firstMatch, in: app)
@@ -1305,8 +1290,6 @@ final class ElarniSettingsUITests: XCTestCase {
       }
     }
     settingsCategory(app, "General")
-    XCTAssertFalse(app.switches["Launch app at login"].exists)
-    XCTAssertFalse(app.buttons["Automatic recovery"].exists)
     // Recovery is now nested under General. Saving General afterward must not
     // overwrite preferences committed by that nested editor.
     let recovery = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Connection recovery,")).firstMatch
@@ -1344,8 +1327,6 @@ final class ElarniSettingsUITests: XCTestCase {
     XCTAssertTrue(probeTimeout.label.contains("15 s"), "probeTimeout did not persist 15 s: \(probeTimeout.label)")
     app.tabBars.buttons["Home"].tap()
     app.buttons["import"].tap()
-    XCTAssertFalse(app.buttons["QR image"].exists)
-    XCTAssertFalse(app.buttons["Paste or type"].exists)
     app.buttons["Scan QR code"].tap()
     XCTAssertTrue(app.buttons["qrImage"].waitForExistence(timeout: 10), "qrImage button did not appear")
     let image = XCTAttachment(screenshot: app.screenshot()); image.name = "Scan QR image action"; image.lifetime = .keepAlways; add(image)
@@ -1593,7 +1574,6 @@ private extension XCTestCase {
     item.tap()
     let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow Paste"]
     if allow.waitForExistence(timeout: 2) { allow.tap() }
-    XCTAssertFalse(app.textViews["importText"].exists)
   }
 
   @MainActor

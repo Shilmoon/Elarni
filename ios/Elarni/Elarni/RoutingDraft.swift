@@ -711,10 +711,6 @@ struct RoutingDraft {
   static var russianSitesPreset: [String] { (try? RoutingPresets.load().russianSites) ?? [] }
   /// The most downloaded lists the decoder accepts.
   static let maxSources = 125
-  /// The most resolvers a profile lists (`MAX_DNS_LOOKUPS`).
-  static let maxDNSRows = DNSDomain.maxRows
-  /// The most names the network's own resolver is asked for first (`MAX_SYSTEM_DNS_NAMES`).
-  static let maxSystemDNSNames = DNSDomain.maxSystemNames
   /// The fields Custom DNS keeps of the DNS tab (owned by Rust `elarni-domain`).
   static var customDNSFields: Set<String> { (try? RoutingPresets.load().customDNSFields) ?? [] }
   /// All profile keys owned by Rust `dnsDraft` / `dnsCompose` (including legacy aliases stripped on compose).
@@ -765,7 +761,6 @@ struct RoutingDraft {
 
   var canUndo: Bool { !undoStack.isEmpty }
   var canRedo: Bool { !redoStack.isEmpty }
-  var hasLocalPolicyBindings: Bool { policy != nil }
 
   /// Captures the current draft state on the undo stack before a mutation.
   mutating func recordUndoPoint() {
@@ -1429,7 +1424,7 @@ struct RoutingDraft {
 
   /// One more resolver (DoU, no address yet), asked after the others; false when no more fit.
   @discardableResult mutating func addDNSRow() -> Bool {
-    guard dns.rows.count < Self.maxDNSRows else { return false }
+    guard dns.rows.count < DNSDomain.maxRows else { return false }
     let id = "r\(nextRowID)"
     nextRowID += 1
     editRows { $0.append(DNSRow(id: id, type: "DoU")) }
@@ -1516,7 +1511,7 @@ struct RoutingDraft {
     case "emptySystemNames":
       String(localized: "System DNS needs at least one name.")
     case "tooManySystemNames":
-      String(localized: "System DNS takes at most \(Self.maxSystemDNSNames) names.")
+      String(localized: "System DNS takes at most \(DNSDomain.maxSystemNames) names.")
     case "invalidSystemName", "duplicateSystemName":
       String(localized: "“\(issue.value ?? "")” is not a site name: use one like nas.home.arpa or *.internal.lan.")
     default:

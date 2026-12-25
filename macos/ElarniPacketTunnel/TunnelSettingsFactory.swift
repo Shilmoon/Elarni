@@ -44,21 +44,6 @@ enum TunnelSettingsFactory {
     routesIPv6(includedRoutes: includedRoutes, excludedRoutes: excludedRoutes) ? ["198.18.0.1", "2001:2::1"] : ["198.18.0.1"]
   }
 
-  /// The included routes with the required ones a list does not cover; the IPv6 ones join a list
-  /// that routes IPv6.
-  static func routed(_ included: [String], excluded: [String] = []) -> [String] {
-    let split = splitBuiltins(from: excluded)
-    guard let planned = DomainBridge.routePlan(
-      includedRoutes: included,
-      excludedRoutes: split.user,
-      hideVPNIcon: split.hideVPNIcon,
-      keepDiscovery: split.keepDiscovery
-    ), planned.ok, let preview = planned.preview else {
-      return included
-    }
-    return preview.includeAll ? planned.canonicalIncluded : preview.included
-  }
-
   /// Validates and deduplicates endpoint host exclusions strictly as single-host IPv4 (/32)
   /// or IPv6 (/128) literals. Never widens an endpoint exclusion into a subnet or accepts CIDRs.
   static func normalizedEndpointHostExclusions(_ addresses: [String]) throws -> (ipv4: [String], ipv6: [String]) {

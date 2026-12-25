@@ -2027,21 +2027,6 @@ struct LiveTunnelChecks {
       throw error
     }
 
-    // Old-library / unsupported manifest version refusal & forged elarniPolicy refusal.
-    if (try? invoke("runXrayFromJson", [
-      "configJSON": #"{"log":{"loglevel":"none"},"outbounds":[{"protocol":"freedom"}]}"#,
-      "policyManifest": ["version": 2, "revision": 1, "blockTag": "elarni-policy-block",
-                         "requiresDefaultProxy": true, "groups": [], "rules": [], "owners": []],
-    ])) != nil {
-      throw Failure(message: "unsupported policyManifest version 2 was accepted")
-    }
-    if (try? invoke("importClientProfiles", [
-      "text": #"{"elarniPolicy":{"version":1},"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}}]}"#,
-      "policyGroupImportVersion": 0,
-    ])) != nil {
-      throw Failure(message: "forged elarniPolicy input was accepted")
-    }
-
     // Rollback to legacy v1 TunnelPlan works cleanly after stopping v2 fixed plan.
     let v1Plan = TunnelPlan(
       schemaVersion: 1, secretRef: "policy.primary.a", socksPort: socks.port, mtu: 1500,

@@ -300,13 +300,6 @@ struct PolicyRevisionMapping: Equatable, Sendable {
     let membersBySlot: [Int: MemberMapping]
   }
 
-  struct ServerMapping: Equatable, Sendable {
-    let slot: Int
-    let subscriptionID: String
-    let nodeID: String
-    let label: String
-  }
-
   struct RuleMapping: Equatable, Sendable {
     let slot: Int
     let ruleID: String
@@ -315,7 +308,6 @@ struct PolicyRevisionMapping: Equatable, Sendable {
 
   let policyRevision: UInt64
   let groupsBySlot: [Int: GroupMapping]
-  let serversBySlot: [Int: ServerMapping]
   let rulesBySlot: [Int: RuleMapping]
 
   func groupSlot(for groupID: String) -> Int? {

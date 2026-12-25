@@ -29,13 +29,13 @@ struct SettingsCategoryPage: View {
   @Environment(IOSAppModel.self) private var model
   var body: some View {
     switch category {
-    case .general: PreferencesEditor(kind: .general, initial: model.preferences, inline: true)
-    case .appearance: PreferencesEditor(kind: .appearance, initial: model.preferences, inline: true)
-    case .connection: ConnectionEditor(kind: .connection, initial: model.settings, inline: true)
-    case .dns: ConnectionEditor(kind: .dns, initial: model.settings, inline: true)
-    case .apps: ConnectionEditor(kind: .routes, initial: model.settings, inline: true)
-    case .advanced: ConnectionEditor(kind: .advanced, initial: model.settings, inline: true)
-    case .tests: PreferencesEditor(kind: .tests, initial: model.preferences, inline: true)
+    case .general: PreferencesEditor(kind: .general, initial: model.preferences)
+    case .appearance: PreferencesEditor(kind: .appearance, initial: model.preferences)
+    case .connection: ConnectionEditor(kind: .connection, initial: model.settings)
+    case .dns: ConnectionEditor(kind: .dns, initial: model.settings)
+    case .apps: ConnectionEditor(kind: .routes, initial: model.settings)
+    case .advanced: ConnectionEditor(kind: .advanced, initial: model.settings)
+    case .tests: PreferencesEditor(kind: .tests, initial: model.preferences)
     case .backup: BackupView()
     case .system: SystemInformationView()
     case .routes: RouteTableView()
@@ -153,14 +153,13 @@ struct QueuedSaves<Draft> {
 struct PreferencesEditor: View {
   enum Kind: String { case general = "General", appearance = "Appearance", tests = "Server tests" }
   let kind: Kind
-  let inline: Bool
   @Environment(IOSAppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   @State private var value: IOSPreferences
   // What the draft started from: a save sends only what was changed here, so a server order chosen on Home since stays.
   @State private var base: IOSPreferences
   @State private var queued: QueuedSaves<IOSPreferences>?
-  init(kind: Kind, initial: IOSPreferences, inline: Bool = false) { self.kind = kind; self.inline = inline; _value = State(initialValue: initial); _base = State(initialValue: initial) }
+  init(kind: Kind, initial: IOSPreferences) { self.kind = kind; _value = State(initialValue: initial); _base = State(initialValue: initial) }
   private var dirty: Bool { Self.dirty(model, kind: kind, value: value, base: base, queued: queued) }
   /// Whether the page has changes that are neither saved nor on their way.
   static func dirty(_ model: IOSAppModel, kind: Kind, value: IOSPreferences, base: IOSPreferences, queued: QueuedSaves<IOSPreferences>?) -> Bool {
@@ -180,20 +179,19 @@ struct PreferencesEditor: View {
   }
   private var valid: Bool { (try? model.validatePreferences(updatedPreferences)) != nil }
   private func save(leaving: Bool) {
-    Self.save(model, kind: kind, value: $value, base: $base, queued: $queued, leaving: leaving) { if !inline && !leaving { dismiss() } }
+    Self.save(model, kind: kind, value: $value, base: $base, queued: $queued, leaving: leaving)
   }
   /// Saves the page: what was changed here over the preferences saved when this save's turn in the command queue
   /// comes, so a pin or a list order saved while it waited stays. A refused save of a page being left puts its
   /// switch back: nobody sees it refused, and the switch would save itself again on return.
   static func save(_ model: IOSAppModel, kind: Kind, value: Binding<IOSPreferences>, base: Binding<IOSPreferences>,
-                   queued: Binding<QueuedSaves<IOSPreferences>?>, leaving: Bool, done: @escaping @MainActor () -> Void = {}) {
+                   queued: Binding<QueuedSaves<IOSPreferences>?>, leaving: Bool) {
     let sent = value.wrappedValue, from = queued.wrappedValue?.page ?? base.wrappedValue
     QueuedSaves.add(merge(kind: kind, saved: from, draft: sent, base: from), to: queued)
     model.launchShown({
       let next = merge(kind: kind, saved: model.preferences, draft: sent, base: from)
       try model.savePreferences(next)
       saved(next, kind: kind, sent: sent, value: value, base: base, queued: queued)
-      done()
     }, failed: {
       let reverted = QueuedSaves.refuse(queued, base: base.wrappedValue, draft: value.wrappedValue, undo: revertSwitch)
       if leaving { value.wrappedValue = reverted }
@@ -361,7 +359,6 @@ struct PreferencesEditor: View {
 struct ConnectionEditor: View {
   enum Kind: String { case connection = "Connection", dns = "DNS", routes = "Apps & routes", advanced = "Advanced" }
   let kind: Kind
-  let inline: Bool
   @Environment(IOSAppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   @State private var value: IOSTunnelSettings
@@ -374,7 +371,7 @@ struct ConnectionEditor: View {
   @State private var advancedRoutesOpen = false
   /// Under a Strict draft, the warning that what goes Direct is dropped.
   @State private var strictWarning: String?
-  init(kind: Kind, initial: IOSTunnelSettings, inline: Bool = false) { self.kind = kind; self.inline = inline; _value = State(initialValue: initial); _base = State(initialValue: initial) }
+  init(kind: Kind, initial: IOSTunnelSettings) { self.kind = kind; _value = State(initialValue: initial); _base = State(initialValue: initial) }
   enum SwitchSavePlan: Equatable {
     case switchesOnly(IOSTunnelSettings)
     case fullDraft(IOSTunnelSettings)
@@ -493,13 +490,13 @@ struct ConnectionEditor: View {
   }
   private var valid: Bool { (try? merged(typed: true).validate()) != nil }
   private func save(leaving: Bool) {
-    Self.save(model, kind: kind, value: $value, base: $base, queued: $queued, leaving: leaving) { if !inline && !leaving { dismiss() } }
+    Self.save(model, kind: kind, value: $value, base: $base, queued: $queued, leaving: leaving)
   }
   /// Saves the page: what was changed here over the settings saved when this save's turn in the command queue comes,
   /// so a save that ran ahead of it keeps its fields. A refused save of a page being left puts its switches back as
   /// a refused auto-save does: nobody sees it refused, and the switches would save themselves again on return.
   static func save(_ model: IOSAppModel, kind: Kind, value: Binding<IOSTunnelSettings>, base: Binding<IOSTunnelSettings>,
-                   queued: Binding<QueuedSaves<IOSTunnelSettings>?>, leaving: Bool, done: @escaping @MainActor () -> Void = {}) {
+                   queued: Binding<QueuedSaves<IOSTunnelSettings>?>, leaving: Bool) {
     let sent = value.wrappedValue, from = queued.wrappedValue?.page ?? base.wrappedValue
     QueuedSaves.add(merge(kind: kind, saved: from, draft: sent, base: from, typed: true), to: queued)
     model.launchShown({
@@ -507,7 +504,6 @@ struct ConnectionEditor: View {
       try await model.saveSettings(next)
       saved(next, kind: kind, sent: sent, value: value, base: base, queued: queued,
             skipped: moved(left, kind: kind, sent: sent, from: from, typed: true))
-      done()
     }, failed: {
       let reverted = QueuedSaves.refuse(queued, base: base.wrappedValue, draft: value.wrappedValue) { revertSwitches($0, sent: $1, base: $2, kind: kind) }
       if leaving { value.wrappedValue = reverted }
@@ -869,7 +865,6 @@ extension AutomationConfiguration {
     availableIDs: [String],
     typedTarget: Target?,
     savedTargets: [Target],
-    hooks: DomainBridge.Hooks = .live
   ) -> EditorPlan? {
     let payload: [String: Any] = [
       "op": "planEditor",
@@ -892,7 +887,7 @@ extension AutomationConfiguration {
       "savedTargets": savedTargets.map(encodeTarget),
       "keepUnavailableSavedNodes": true,
     ]
-    guard let reply = try? RecoveryDecisionBridge.call(payload, hooks: hooks),
+    guard let reply = try? RecoveryDecisionBridge.call(payload, hooks: .live),
           let targetsAreAutomatic = reply["targetsAreAutomatic"] as? Bool,
           let backups = reply["backups"] as? [String],
           let nodeIDs = reply["nodeIds"] as? [String],
@@ -913,7 +908,7 @@ extension AutomationConfiguration {
     )
   }
 
-  static func usesAutomaticTargets(_ saved: [Target], hooks: DomainBridge.Hooks = .live) -> Bool {
+  static func usesAutomaticTargets(_ saved: [Target]) -> Bool {
     planEditor(
       saved: AutomationConfiguration(),
       enabled: false,
@@ -925,11 +920,10 @@ extension AutomationConfiguration {
       availableIDs: [],
       typedTarget: nil,
       savedTargets: saved,
-      hooks: hooks
     )?.targetsAreAutomatic ?? true
   }
 
-  static func keptSecondaryTarget(typed: Target, saved: [Target], hooks: DomainBridge.Hooks = .live) -> Target? {
+  static func keptSecondaryTarget(typed: Target, saved: [Target]) -> Target? {
     guard let plan = planEditor(
       saved: AutomationConfiguration(),
       enabled: true,
@@ -940,13 +934,12 @@ extension AutomationConfiguration {
       selectedID: "_selected",
       availableIDs: ["_selected"],
       typedTarget: typed,
-      savedTargets: saved,
-      hooks: hooks
+      savedTargets: saved
     ), !plan.secondAutomatic, plan.targets.count == 2 else { return nil }
     return plan.targets[1]
   }
 
-  static func resolvedTargets(ownAddress: Bool, typed: Target, saved: [Target], hasBackups: Bool, hooks: DomainBridge.Hooks = .live) -> [Target] {
+  static func resolvedTargets(ownAddress: Bool, typed: Target, saved: [Target], hasBackups: Bool) -> [Target] {
     planEditor(
       saved: AutomationConfiguration(),
       enabled: true,
@@ -957,8 +950,7 @@ extension AutomationConfiguration {
       selectedID: "_selected",
       availableIDs: ["_selected", "_backup"],
       typedTarget: typed,
-      savedTargets: saved,
-      hooks: hooks
+      savedTargets: saved
     )?.targets ?? [defaultPrimaryTarget]
   }
 
@@ -968,7 +960,7 @@ extension AutomationConfiguration {
     return saved.nodeIDs.filter { seen.insert($0).inserted }
   }
 
-  static func activeBackups(from draftServers: [String], selectedID: String?, availableNodeIDs: Set<String>, hooks: DomainBridge.Hooks = .live) -> [String] {
+  static func activeBackups(from draftServers: [String], selectedID: String?, availableNodeIDs: Set<String>) -> [String] {
     planEditor(
       saved: AutomationConfiguration(),
       enabled: true,
@@ -979,8 +971,7 @@ extension AutomationConfiguration {
       selectedID: selectedID,
       availableIDs: Array(availableNodeIDs),
       typedTarget: nil,
-      savedTargets: [],
-      hooks: hooks
+      savedTargets: []
     )?.backups ?? []
   }
 
@@ -997,7 +988,6 @@ extension AutomationConfiguration {
     ownAddress: Bool,
     typedTarget: Target,
     initialTargets: [Target],
-    hooks: DomainBridge.Hooks = .live
   ) -> AutomationConfiguration {
     var config = saved
     config.enabled = enabled
@@ -1013,7 +1003,6 @@ extension AutomationConfiguration {
       availableIDs: Array(availableNodeIDs),
       typedTarget: typedTarget,
       savedTargets: initialTargets,
-      hooks: hooks
     ) {
       config.nodeIDs = plan.nodeIDs
       config.policy = plan.policy

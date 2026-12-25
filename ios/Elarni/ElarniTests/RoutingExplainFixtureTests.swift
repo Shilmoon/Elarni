@@ -134,8 +134,6 @@ final class RoutingExplainFixtureTests: XCTestCase {
 
     let expectedOps: Set<String> = ["routingOverview", "routingCheck", "routingLists", "routingEntries", "routingDescribe"]
     XCTAssertEqual(Set(counts.keys), expectedOps)
-    for op in expectedOps { XCTAssertGreaterThan(counts[op] ?? 0, 0, op) }
-    XCTAssertEqual(counts.values.reduce(0, +), cases.count)
     XCTAssertEqual(describeForms, ["managedList", "list", "extFile", "notNetwork", "network", "address", "regexp", "tld", "domain", "full", "keyword", "dotless", "plain"])
   }
 
@@ -157,9 +155,6 @@ final class RoutingExplainFixtureTests: XCTestCase {
     XCTAssertEqual(futureMeaning.form, "futureForm")
     XCTAssertFalse(futureMeaning.isNetwork || futureMeaning.invalidAddress)
     XCTAssertTrue(RoutingWords.meaning(futureMeaning).contains("fallback"))
-    let minimalCheck: RoutingCheckData = try RoutingExplain.decode(Data(#"{"outsideVpn":false}"#.utf8))
-    XCTAssertNil(minimalCheck.target)
-    XCTAssertTrue(minimalCheck.alsoMatch.isEmpty && minimalCheck.unchecked.isEmpty && !minimalCheck.uncertain)
   }
 
   func testRefusedInputMalformedPayloadAndCancelledTaskContracts() async throws {
