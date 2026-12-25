@@ -3145,13 +3145,19 @@ func (c *Conn) trackPing(sent chan struct{}) {
 	})
 }
 
+// pingRetryDelay (Elarni) is the pause before a PING the socket refused is queued again: without one,
+// PINGs were packed and refused until the congestion window, which counts refused packets, was full.
+var pingRetryDelay = 50 * time.Millisecond
+
 // retryPings (Elarni) takes the waiters of a packet the socket refused (a dropped transient failure): a
-// later packet carries a PING for them, and they close once that one was written.
+// packet after pingRetryDelay carries a PING for them, and they close once that one was written.
 func (c *Conn) retryPings(waiters []chan struct{}) {
-	for _, sent := range waiters {
-		c.trackPing(sent)
-	}
-	c.scheduleSending()
+	time.AfterFunc(pingRetryDelay, func() {
+		for _, sent := range waiters {
+			c.trackPing(sent)
+		}
+		c.scheduleSending()
+	})
 }
 
 func (c *Conn) queueControlFrame(f wire.Frame) {

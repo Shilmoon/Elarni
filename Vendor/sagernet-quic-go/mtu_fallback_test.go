@@ -200,7 +200,10 @@ func TestHandshakeKeepsConfiguredPacketSize(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			client, _, clientConn, _, err := dialLimited(t, ctx, tc.conf, tc.limit, 0)
+			// Without path MTU discovery, whose first probe the limited socket refuses by design.
+			conf := tc.conf.Clone()
+			conf.DisablePathMTUDiscovery = true
+			client, _, clientConn, _, err := dialLimited(t, ctx, conf, tc.limit, 0)
 			if err != nil {
 				t.Fatalf("dial failed: %v", err)
 			}
