@@ -1427,6 +1427,21 @@ func TestVPNSessionControlMethodsAndInactiveReplies(t *testing.T) {
 	waitExit(t, done, 0, "serveVPNSession hung on EOF")
 }
 
+func TestPolicyErrorCodeGoesByTypeBeforeText(t *testing.T) {
+	quoted := fmt.Errorf("%w: blockTag %q is not allowed", xray.ErrPolicyInvalid, "policy_session_changed")
+	for want, err := range map[string]error{
+		"policy_invalid":             quoted,
+		"policy_runtime_unsupported": fmt.Errorf("%w: %w", xray.ErrPolicyInvalid, xray.ErrPolicyManifestVersion),
+		"policy_session_changed":     errors.New("the helper answered: policy_session_changed"),
+		"vpn_reload_restart":         fmt.Errorf("reload: %w", xray.ErrRestartNeeded),
+		"":                           errors.New("connection_failed"),
+	} {
+		if got := policyErrorCode(err); got != want {
+			t.Errorf("policyErrorCode(%v) = %q, want %q", err, got, want)
+		}
+	}
+}
+
 func TestPrepareTunnelConfigWithPolicyRebindsDigestAndBudgetError(t *testing.T) {
 	cfg, manifest := makeTestPolicyBundle(t, 1, "rebind.example")
 	rewritten, rebound, err := prepareTunnelConfigWithPolicy(cfg, manifest, func(raw []byte) ([]byte, error) {

@@ -788,37 +788,46 @@ func policyErrorCode(err error) string {
 		return ""
 	case errors.Is(err, xray.ErrRestartNeeded):
 		return "vpn_reload_restart"
-	default:
-		return policyErrorFromText(err.Error())
 	}
+	// The error's type first: its text can quote a name from the configuration.
+	for _, known := range policyErrors {
+		if errors.Is(err, known.err) {
+			return known.code
+		}
+	}
+	return policyErrorFromText(err.Error())
 }
 
-// policyErrorTexts pairs the texts of the core's policy and probe errors with the codes the apps know. The
-// first text found decides: an error may wrap policy_invalid beside a more exact one.
-var policyErrorTexts = [][2]string{
-	{"policy_manifest_unsupported_version", "policy_runtime_unsupported"},
-	{"policy_runtime_unsupported", "policy_runtime_unsupported"},
-	{"policy_manifest_oversized", "policy_budget_exceeded"},
-	{"policy_budget_exceeded", "policy_budget_exceeded"},
-	{"policy_session_changed", "policy_session_changed"},
-	{"policy_revision_conflict", "policy_revision_conflict"},
-	{"policy_strategy_unsupported", "policy_strategy_unsupported"},
-	{"policy_member_unavailable", "policy_member_unavailable"},
-	{"policy_manifest_required", "policy_invalid"},
-	{"policy_install_failed", "policy_invalid"},
-	{"policy_invalid", "policy_invalid"},
-	{"probe_queue_timeout", "probe_queue_timeout"},
-	{"probe_rate_limited", "probe_rate_limited"},
-	{"probe_cancelled", "probe_cancelled"},
-	{"probe_network_changed", "probe_network_changed"},
-	{"probe_scheduler_closed", "probe_scheduler_closed"},
-	{"vpn_reload_restart", "vpn_reload_restart"},
+// policyErrors pairs the core's policy and probe errors with the codes the apps know. The first one found
+// decides: an error may wrap policy_invalid beside a more exact one.
+var policyErrors = []struct {
+	err  error
+	code string
+}{
+	{xray.ErrPolicyManifestVersion, "policy_runtime_unsupported"},
+	{xray.ErrPolicyRuntimeUnsupported, "policy_runtime_unsupported"},
+	{xray.ErrPolicyManifestOversized, "policy_budget_exceeded"},
+	{share.ErrTunnelBudgetExceeded, "policy_budget_exceeded"},
+	{xray.ErrPolicySessionChanged, "policy_session_changed"},
+	{xray.ErrPolicyRevisionConflict, "policy_revision_conflict"},
+	{xray.ErrPolicyStrategyUnsupported, "policy_strategy_unsupported"},
+	{xray.ErrPolicyMemberUnavailable, "policy_member_unavailable"},
+	{xray.ErrPolicyManifestRequired, "policy_invalid"},
+	{xray.ErrPolicyInstallFailed, "policy_invalid"},
+	{xray.ErrPolicyInvalid, "policy_invalid"},
+	{xray.ErrProbeQueueTimeout, "probe_queue_timeout"},
+	{xray.ErrProbeRateLimited, "probe_rate_limited"},
+	{xray.ErrProbeCancelled, "probe_cancelled"},
+	{xray.ErrProbeNetworkChanged, "probe_network_changed"},
+	{xray.ErrProbeSchedulerClosed, "probe_scheduler_closed"},
+	{errors.New("vpn_reload_restart"), "vpn_reload_restart"},
 }
 
+// policyErrorFromText finds the code in the text of an error that crossed a process.
 func policyErrorFromText(text string) string {
-	for _, known := range policyErrorTexts {
-		if strings.Contains(text, known[0]) {
-			return known[1]
+	for _, known := range policyErrors {
+		if strings.Contains(text, known.err.Error()) {
+			return known.code
 		}
 	}
 	return ""
@@ -842,7 +851,7 @@ func controlErrorCode(method string, err error) string {
 	if err == nil {
 		return ""
 	}
-	if method == "reloadRouting" || method == "reloadRoutingWithPolicy" {
+	if method == "reloadRoutingWithPolicy" {
 		return reloadPolicyErrorCode(err)
 	}
 	if code := policyErrorCode(err); code != "" {
