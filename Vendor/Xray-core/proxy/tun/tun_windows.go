@@ -720,7 +720,12 @@ func (t *WindowsTun) Close() error {
 	if t.session != (wintun.Session{}) {
 		// ReadPacket may be waiting for a packet
 		_ = windows.SetEvent(t.readWait)
-		t.session.End()
+		// When the adapter is disabled or removed, Wintun's driver ends the session and closes its handle in this
+		// process. End would close that number again, which by then may be another handle's: a thread's of the Go
+		// runtime ends the process. What End frees, the 16 MiB of rings, then stays until the process ends (Elarni).
+		if _, err := t.session.ReceivePacket(); !go_errors.Is(err, windows.ERROR_HANDLE_EOF) {
+			t.session.End()
+		}
 	}
 	// Only an adapter that captures nothing (no session, routes, addresses or DNS servers) is parked.
 	var flushed error
