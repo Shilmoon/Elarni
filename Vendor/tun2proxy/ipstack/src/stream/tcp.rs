@@ -152,6 +152,8 @@ pub struct IpStackTcpStream {
     tcb: TcbPtr,
     shutdown: std::sync::Arc<std::sync::Mutex<Shutdown>>,
     write_notify: std::sync::Arc<std::sync::Mutex<Option<Waker>>>,
+    /// Wakes the task to set its timer after a write.
+    timer_notify: Arc<tokio::sync::Notify>,
     destroy_messenger: Option<::tokio::sync::oneshot::Sender<()>>,
     timeout: Pin<Box<tokio::time::Sleep>>,
     data_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
@@ -215,6 +217,7 @@ impl IpStackTcpStream {
             tcb: std::sync::Arc::new(std::sync::Mutex::new(tcb.clone())),
             shutdown: std::sync::Arc::new(std::sync::Mutex::new(Shutdown::None)),
             write_notify: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            timer_notify: Arc::new(tokio::sync::Notify::new()),
             destroy_messenger,
             timeout: Box::pin(tokio::time::sleep_until(deadline)),
             data_tx,
@@ -368,7 +371,10 @@ impl AsyncWrite for IpStackTcpStream {
 
         // Elarni: before the handshake ends, data would go out ahead of the SYN-ACK.
         if is_full || matches!(state, TcpState::Listen | TcpState::SynReceived) {
-            self.write_notify.lock().unwrap().replace(cx.waker().clone());
+            let waited = self.write_notify.lock().unwrap().replace(cx.waker().clone()).is_some();
+            if !waited && tcb.is_window_closed() {
+                self.timer_notify.notify_one();
+            }
             log::trace!(
                 "{nt} {state:?}: [poll_write] current send window: {send_window}, send buffer full: {is_full}, waiting for the other side to send ACK..."
             );
@@ -380,7 +386,11 @@ impl AsyncWrite for IpStackTcpStream {
         let segment = tcb.calculate_payload_max_len(if nt.src.is_ipv4() { 20 } else { 40 }, 20);
         let payload = buf[..buf.len().min(room).min(segment)].to_vec();
         let payload_len = write_packet_to_device(sender, nt, &tcb, None, ACK | PSH, None, Some(payload))?;
+        let timer_idle = !tcb.has_inflight_packets();
         tcb.add_inflight_packet(buf[..payload_len].to_vec())?;
+        if timer_idle {
+            self.timer_notify.notify_one();
+        }
 
         let (state, seq, ack) = (tcb.get_state(), tcb.get_seq(), tcb.get_ack());
         let l_info = Local(seq, ack);
@@ -550,6 +560,7 @@ impl IpStackTcpStream {
         let up_packet_sender = self.up_packet_sender.clone();
         let shutdown = self.shutdown.clone();
         let write_notify = self.write_notify.clone();
+        let timer_notify = self.timer_notify.clone();
         let read_notify = self.read_notify.clone();
         let (task_read_notify, task_write_notify) = (read_notify.clone(), write_notify.clone());
         let data_tx = self.data_tx.clone();
@@ -569,6 +580,7 @@ impl IpStackTcpStream {
                 exit_notifier,
                 network_tuple,
                 write_notify,
+                timer_notify,
                 read_notify,
                 data_tx,
                 exit_monitor,
@@ -600,6 +612,7 @@ async fn tcp_main_logic_loop(
     exit_notifier: tokio::sync::mpsc::Sender<()>,
     network_tuple: NetworkTuple,
     write_notify: std::sync::Arc<std::sync::Mutex<Option<Waker>>>,
+    timer_notify: Arc<tokio::sync::Notify>,
     read_notify: std::sync::Arc<std::sync::Mutex<Option<Waker>>>,
     data_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     mut exit_monitor: tokio::sync::mpsc::Receiver<()>,
@@ -641,13 +654,14 @@ async fn tcp_main_logic_loop(
         let exit_notifier = exit_notifier.clone();
 
         let deadline = {
-            let tcb = tcb.lock().unwrap();
+            let mut tcb = tcb.lock().unwrap();
             // Elarni: an ACK deferred for a queued segment goes out before the task waits for more.
             if tcb.ack_owed() && stream_receiver.is_empty() && tcb.get_state() != TcpState::Closed {
                 write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, ACK, None, None)?;
             }
             // Elarni: retransmit on a timer; it only ran when the client sent another packet, so a lost tail hung.
-            tcb.next_retransmit_deadline()
+            let write_waits = write_notify.lock().unwrap().is_some();
+            tcb.next_retransmit_deadline().or(tcb.next_window_probe(write_waits))
         };
         let retransmit_timer = async move {
             match deadline {
@@ -667,6 +681,12 @@ async fn tcp_main_logic_loop(
                 if tcb.get_state() == TcpState::Closed {
                     break;
                 }
+                // Elarni: ask for a closed window as Linux does (RFC 9293 3.8.6.1), with an old sequence number, which
+                // the client must answer; the update that opened the window may be lost.
+                if tcb.take_due_window_probe() {
+                    let old_seq = Some(tcb.get_seq() - 1);
+                    write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, ACK, old_seq, None)?;
+                }
                 if retransmit_timed_out(&up_packet_sender, network_tuple, &mut tcb)? {
                     continue;
                 }
@@ -674,6 +694,7 @@ async fn tcp_main_logic_loop(
                 wake(&read_notify);
                 break;
             }
+            _ = timer_notify.notified() => continue,
             network_packet = stream_receiver.recv() => network_packet,
         };
 
@@ -761,7 +782,6 @@ async fn tcp_main_logic_loop(
                     extract_data_n_write_upstream(&up_packet_sender, &mut tcb, network_tuple, &data_tx, &read_notify, len, more)?;
                 }
                 tcb.change_state(TcpState::Established);
-                wake(&write_notify);
             }
             TcpState::Established => {
                 if pkt_type == PacketType::KeepAlive {
@@ -770,21 +790,15 @@ async fn tcp_main_logic_loop(
                     // Elarni: keep out-of-order data; a gap is ACKed at once, so the client sees duplicate ACKs.
                     tcb.add_unordered_packet(incoming_seq, payload);
                     extract_data_n_write_upstream(&up_packet_sender, &mut tcb, network_tuple, &data_tx, &read_notify, len, more)?;
-                    wake(&write_notify);
-                } else {
-                    match pkt_type {
-                        PacketType::RetransmissionRequest => {
-                            if let Some(packet) = tcb.find_inflight_packet(incoming_ack) {
-                                let (s, p) = (packet.seq, packet.payload.clone());
-                                log::debug!(
-                                    "{network_tuple} {state:?}: {l_info}, {pkt_type:?}, retransmission request, seq = {s}, len = {}",
-                                    p.len()
-                                );
-                                write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, ACK | PSH, Some(s), Some(p))?;
-                            }
-                        }
-                        _ => wake(&write_notify),
-                    }
+                } else if pkt_type == PacketType::RetransmissionRequest
+                    && let Some(packet) = tcb.find_inflight_packet(incoming_ack)
+                {
+                    let (s, p) = (packet.seq, packet.payload.clone());
+                    log::debug!(
+                        "{network_tuple} {state:?}: {l_info}, {pkt_type:?}, retransmission request, seq = {s}, len = {}",
+                        p.len()
+                    );
+                    write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, ACK | PSH, Some(s), Some(p))?;
                 }
                 // Elarni: a FIN ends the application's read and leaves its write open (half-close); our FIN follows its shutdown.
                 if flags & FIN == FIN && tcb.get_ack() == incoming_seq + len as u32 {
@@ -800,7 +814,6 @@ async fn tcp_main_logic_loop(
                     // Elarni: the client resends its FIN when our ACK was lost.
                     write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, ACK, None, None)?;
                 }
-                wake(&write_notify);
             }
             TcpState::LastAck if flags & ACK == ACK && incoming_ack == tcb.get_seq() => {
                 tcb.change_state(TcpState::Closed);
@@ -820,7 +833,6 @@ async fn tcp_main_logic_loop(
                     // if the other side is still sending data, we need to deal with it like PacketStatus::NewPacket
                     tcb.add_unordered_packet(incoming_seq, payload);
                     extract_data_n_write_upstream(&up_packet_sender, &mut tcb, network_tuple, &data_tx, &read_notify, len, more)?;
-                    wake(&write_notify);
                 }
                 let fin_acked = incoming_ack == tcb.get_seq();
                 // Elarni (3.3): validate both incoming_ack (for our FIN) and incoming_seq + len (for
@@ -864,7 +876,6 @@ async fn tcp_main_logic_loop(
                     // if the other side is still sending data, we need to deal with it like PacketStatus::NewPacket
                     tcb.add_unordered_packet(incoming_seq, payload);
                     extract_data_n_write_upstream(&up_packet_sender, &mut tcb, network_tuple, &data_tx, &read_notify, len, more)?;
-                    write_notify.lock().unwrap().take().map(|w| w.wake_by_ref()).unwrap_or(());
                 }
                 // Elarni: acknowledge an in-order FIN, also one carrying data, and end the application's read.
                 if flags & FIN == FIN && tcb.get_ack() == incoming_seq + len as u32 {
@@ -902,6 +913,10 @@ async fn tcp_main_logic_loop(
         tcb.update_last_received_ack(incoming_ack);
         let window = tcb.scale_window(incoming_win);
         tcb.update_send_window(window);
+        // Elarni: a write woken without room would only restart the idle timeout, also of a client that never reads.
+        if tcb.send_room() > 0 {
+            wake(&write_notify);
+        }
     } // end of loop
     Ok::<(), std::io::Error>(())
 }
