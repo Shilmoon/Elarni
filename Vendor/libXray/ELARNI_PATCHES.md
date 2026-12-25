@@ -685,8 +685,7 @@ or owns a tunnel through a privileged copy of itself.
   without a restart, as compiled and through `WindowsTunnelConfig`.
 - `xray/reserve_prepared_test.go`: a reserve group that elarni-domain prepares while the name of its
   anchor has no address loads into the real core with its closed selector and moves to its reserve.
-- `xray/{sniffed_name,xdns_limits}_test.go`: the address a server is given for a sniffed name, and
-  the default limits of XDNS on each platform.
+- `xray/sniffed_name_test.go`: the address a server is given for a sniffed name.
 - `share/xdns_traffic_test.go`: VLESS with verified TLS over mKCP and the XDNS mask carries TCP and
   UDP through a loopback authority. A wrong TLS name, a wrong UUID and a silent resolver return no
   bytes, and the logical VLESS address receives nothing. A matrix through lab recursive resolvers is
