@@ -1878,6 +1878,8 @@ final class SubscriptionStore {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
     }
     let previous = catalog
+    // The only subscription the change touches, for refreshes of the others to go on.
+    let touched = Set(removed.map(\.subscriptionId)), onlySubscription = touched.count == 1 ? touched.first : nil
     var nextCatalog = catalog
     for change in changes {
       guard let subID = change["id"] as? String,
@@ -1906,14 +1908,15 @@ final class SubscriptionStore {
         try routing.restore(reconciled)
         try onTransactionPhase?("afterRoutingWrite")
         catalog = nextCatalog
-        try saveCatalog(coordinatedTarget: targetRevision)
+        try saveCatalog(subscriptionID: onlySubscription, coordinatedTarget: targetRevision)
         try onTransactionPhase?("afterCatalogWrite")
       } else {
-        try commitCoordinatedStores(nextCatalog: nextCatalog, nextRouting: reconciled, targetRevision: targetRevision)
+        try commitCoordinatedStores(nextCatalog: nextCatalog, nextRouting: reconciled, targetRevision: targetRevision,
+                                    subscriptionID: onlySubscription)
       }
     } else {
       catalog = nextCatalog
-      do { try saveCatalog() } catch { catalog = previous; throw error }
+      do { try saveCatalog(subscriptionID: onlySubscription) } catch { catalog = previous; throw error }
     }
     return snapshot()
   }
@@ -1944,7 +1947,8 @@ final class SubscriptionStore {
     if routing.hasV2PolicyState {
       let targetRevision = coordinatedRevision + 1
       let reconciled = try stagedRouting { try reconcilePolicies(in: nextCatalog, revision: targetRevision) }
-      try commitCoordinatedStores(nextCatalog: nextCatalog, nextRouting: reconciled, targetRevision: targetRevision)
+      try commitCoordinatedStores(nextCatalog: nextCatalog, nextRouting: reconciled, targetRevision: targetRevision,
+                                  subscriptionID: subID)
     } else {
       catalog = nextCatalog
       do { try saveCatalog(subscriptionID: subID) } catch { catalog = previous; throw error }
@@ -4533,10 +4537,12 @@ final class SubscriptionStore {
     if resolution?["target"] != nil { try enforcePolicyBudgets(profileIDs: touched) }
   }
 
+  /// `subscriptionID`: as for `saveCatalog`.
   private func commitCoordinatedStores(
     nextCatalog: SubscriptionCatalog,
     nextRouting: Data,
-    targetRevision: UInt64
+    targetRevision: UInt64,
+    subscriptionID: String? = nil
   ) throws {
     guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
       throw SubscriptionError.invalidState
@@ -4563,7 +4569,7 @@ final class SubscriptionStore {
       try routing.restore(nextRouting)
       try onTransactionPhase?("afterRoutingWrite")
       catalog = nextCatalog
-      try saveCatalog(coordinatedTarget: targetRevision)
+      try saveCatalog(subscriptionID: subscriptionID, coordinatedTarget: targetRevision)
       try onTransactionPhase?("afterCatalogWrite")
       marker.phase = "acknowledged"
       marker.committedSubscriptionsDigest = seal.digest(of: catalogURL)
