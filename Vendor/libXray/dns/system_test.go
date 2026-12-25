@@ -233,3 +233,29 @@ func TestSystemResolverDeadlineBoundsSynchronousLookup(t *testing.T) {
 		t.Fatal("synchronous DNS lookup held up fallback")
 	}
 }
+
+// A cached reply is given with the lifetime it has left.
+func TestAServerResolverGivesACachedAnswerItsRemainingTTL(t *testing.T) {
+	clock := setClock(t, time.Unix(1_700_000_000, 0))
+	network := startFakeDNS(t) // answers with a TTL of 60
+	resolver := serverResolver(t, network.address(), nil)
+	ttl := func() uint32 {
+		t.Helper()
+		var msg dnsmessage.Message
+		if err := msg.Unpack(askSystem(t, resolver, "git.ok.test.", 7)); err != nil || len(msg.Answers) != 1 {
+			t.Fatalf("setup: %d answers, %v", len(msg.Answers), err)
+		}
+		return msg.Answers[0].Header.TTL
+	}
+	if got := ttl(); got != 60 {
+		t.Fatalf("setup: the server's answer has a TTL of %d", got)
+	}
+	*clock = clock.Add(50 * time.Second)
+	got := ttl()
+	if asked := network.count("git.ok.test.", dnsmessage.TypeA); asked != 1 {
+		t.Fatalf("setup: the server was asked %d times, so the second answer is not from the cache", asked)
+	}
+	if got > 10 {
+		t.Fatalf("an answer with 10 s left was given with a TTL of %d s", got)
+	}
+}

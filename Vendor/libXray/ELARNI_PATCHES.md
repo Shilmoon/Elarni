@@ -62,7 +62,7 @@ and a path that ends with `/` for the whole folder.
   within size limits. Exported monochrome codes are read without perspective detection, because some
   QR masks confuse the finder scan meant for photographs. Test: `share/client_qr_test.go`.
 - `share/{clash_meta,clash_profiles}.go`: Clash files import with their proxy groups, rules and
-  global mode as compatible Xray profiles, and a proxy the core refuses is skipped instead of
+  global mode (in any letter case) as compatible Xray profiles, and a proxy the core refuses is skipped instead of
   failing the file. The whole YAML tree is checked before it is decoded: the alias walk charges
   queued nodes against its budget, so self-referencing anchors cannot exhaust memory. Test:
   `share/client_import_test.go`, `share/client_profile_traffic_test.go`.
@@ -171,6 +171,8 @@ and a path that ends with `/` for the whole folder.
   `share/xdns_policy_test.go` with `share/testdata/{xdns_cases,xdns_capacity_cases}.json`.
   Synthetic panel templates replay XDNS feeds through import and the provider reply while the app
   still refuses them. Test: `share/xdns_panels_test.go` with `share/testdata/xdns_panels.json`.
+- `share/doh_spelling_test.go`: every spelling of a DNS over HTTPS address that a saved setting may
+  hold makes the core ask the server the user meant, through the rule that keeps it in the VPN.
 - `share/closed_json.go`: strict reading of closed requests, without unknown, repeated or missing
   fields. Test: `share/closed_json_test.go`.
 - `share/{clash_profiles,client_profiles,client_policy}.go`: automatic groups of a Clash or Mihomo
@@ -418,8 +420,9 @@ and a path that ends with `/` for the whole folder.
 - `cmd/elarni-core/update_{linux,windows,other}.go`: a Debian package updates with the
   administrator's password, an AppImage is replaced by its user, and an MSI installation updates in
   three processes, none of which runs from the folder the MSI replaces. macOS has no published
-  package, so nothing replaces itself there. Test:
-  `cmd/elarni-core/{update_linux,update_windows}_test.go`.
+  package, so nothing replaces itself there. apt-get waits up to two minutes for the dpkg lock. When
+  another installation is still running, the answer is `update_busy` and the download stays for the
+  next try. Test: `cmd/elarni-core/{update_linux,update_windows}_test.go`.
 - `cmd/elarni-sign-update/`: signs a release's `SHA256SUMS` on the release machine
   (`docs/RELEASING.md`) and never overwrites a key. Test: `cmd/elarni-sign-update/main_test.go`.
 
@@ -447,8 +450,8 @@ and a path that ends with `/` for the whole folder.
   races with running lookups nor keeps answers of the old network. The next server is asked when one
   is slow, a truncated reply is asked again over TCP, and the server that answered last is asked
   first. Replies are cached, because Xray's localhost server has no cache, and because Go asks each
-  of its default servers twice, so an unreachable server cost 20 s per name. Test:
-  `dns/resolver_test.go`.
+  of its default servers twice, so an unreachable server cost 20 s per name. A cached reply is given
+  with its TTLs lowered by its age. Test: `dns/resolver_test.go`, `dns/system_test.go`.
 - `dns/{msgsize_windows,msgsize_other,resolver}.go`: a UDP DNS reply longer than the read buffer
   counts as truncated on Windows too, where it arrives as the error WSAEMSGSIZE. Test:
   `dns/resolver_test.go`, `dns/system_test.go`.
@@ -460,8 +463,9 @@ and a path that ends with `/` for the whole folder.
   `dns/system_test.go`.
 - `dns/{scoped_darwin,scoped_darwin_nocgo}.go`, `system_dns_darwin.go`: Apple platforms ask
   `DNSServiceQueryRecord` scoped to the interface of the physical default route, with bounded copies
-  of the records, so the query never reaches the tunnel's own DNS. Without cgo there is no System
-  DNS. Test: `dns/scoped_darwin_test.go`.
+  of the records, so the query never reaches the tunnel's own DNS. Of the point-to-point interfaces
+  only the cellular `pdp_ip<N>`, whose default route has no gateway, is one, and only when the device
+  has no other network. Without cgo there is no System DNS. Test: `dns/scoped_darwin_test.go`.
 - `memory/{memory_free,memory_ios,memory_other}.go`: buffers go back to the system once the core is
   idle, after a burst or when connections close, instead of on a timer. iOS forced a release every
   second under load, which only cost CPU, because its memory limit already returns memory. Test:

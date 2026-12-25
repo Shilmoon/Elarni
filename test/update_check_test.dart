@@ -1091,7 +1091,7 @@ void main() {
     );
 
     test(
-      'a cancelled approval waits for Install again; a failed install stops',
+      'a cancelled approval or a busy installer waits for Install again; a failed install stops',
       () async {
         control
           ..updateStatusValue = {'kind': 'msi', 'silent': false}
@@ -1102,9 +1102,16 @@ void main() {
         expect(desktop.updateStage, UpdateStage.ready);
         expect(desktop.reconnectAfterUpdate, isFalse);
         expect(saved()['reconnectAfterUpdate'], isFalse);
+        control.installUpdateError = PlatformException(
+          code: desktopFailureCode('update_busy', runtime: false),
+        );
+        await desktop.installUpdate(reconnect: true);
+        expect(desktop.updateStage, UpdateStage.ready);
+        expect(desktop.updateInstallable, isTrue);
+        expect(saved()['reconnectAfterUpdate'], isFalse);
         control.installUpdateError = PlatformException(code: 'update_failed');
         await desktop.installUpdate(reconnect: true);
-        expect(control.installRelaunches, [true, true]);
+        expect(control.installRelaunches, [true, true, true]);
         expect(desktop.updateStage, UpdateStage.failed);
         expect(desktop.updateInstallable, isFalse);
         expect(saved()['reconnectAfterUpdate'], isFalse);
