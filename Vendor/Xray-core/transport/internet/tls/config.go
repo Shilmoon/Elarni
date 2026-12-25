@@ -17,6 +17,7 @@ import (
 	"time"
 
 	utls "github.com/refraction-networking/utls"
+	"github.com/xtls/xray-core/common/cache"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/ocsp"
@@ -376,9 +377,8 @@ type policySessionCache struct {
 const maxPolicySessionCaches = 128
 
 var (
-	policySessionCachesMu   sync.Mutex
-	policySessionCaches     = make(map[[32]byte]*policySessionCache)
-	policySessionCacheOrder [][32]byte
+	policySessionCachesMu sync.Mutex
+	policySessionCaches   = cache.NewLru(maxPolicySessionCaches) // of *policySessionCache by trust policy
 )
 
 func (c *Config) trustPolicyKey() [32]byte {
@@ -438,25 +438,15 @@ func (c *Config) trustPolicyKey() [32]byte {
 func getPolicySessionCache(key [32]byte) *policySessionCache {
 	policySessionCachesMu.Lock()
 	defer policySessionCachesMu.Unlock()
-	if cache, ok := policySessionCaches[key]; ok {
-		if idx := slices.Index(policySessionCacheOrder, key); idx >= 0 && idx != len(policySessionCacheOrder)-1 {
-			copy(policySessionCacheOrder[idx:], policySessionCacheOrder[idx+1:])
-			policySessionCacheOrder[len(policySessionCacheOrder)-1] = key
-		}
-		return cache
+	if existing, ok := policySessionCaches.Get(key); ok {
+		return existing.(*policySessionCache)
 	}
-	if len(policySessionCaches) >= maxPolicySessionCaches && len(policySessionCacheOrder) > 0 {
-		evict := policySessionCacheOrder[0]
-		policySessionCacheOrder = policySessionCacheOrder[1:]
-		delete(policySessionCaches, evict)
-	}
-	cache := &policySessionCache{
+	created := &policySessionCache{
 		ClientSessionCache: tls.NewLRUClientSessionCache(64),
 		utlsCache:          utls.NewLRUClientSessionCache(64),
 	}
-	policySessionCaches[key] = cache
-	policySessionCacheOrder = append(policySessionCacheOrder, key)
-	return cache
+	policySessionCaches.Put(key, created)
+	return created
 }
 
 // GetTLSConfig converts this Config into tls.Config.

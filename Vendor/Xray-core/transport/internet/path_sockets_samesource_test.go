@@ -13,9 +13,26 @@ import (
 // of a socket on the same source must not take it for a dead one (Linux: its window probes are answered;
 // Windows: its send window is zero, which no dead path tells).
 func TestSameSourceCheckKeepsLivePeerThatStopsReading(t *testing.T) {
+	checkKeepsLivePeerThatStopsReading(t, true, pathChanged, deadPeerSameSourceIdle) // the real routes: the source the socket has
+}
+
+// checkKeepsLivePeerThatStopsReading has a server read nothing for longer than the check of a change takes.
+// The change comes once its window is shut, or before the client writes; the check sets a keepalive of idle.
+func checkKeepsLivePeerThatStopsReading(t *testing.T, windowShut bool, change func(), idle time.Duration) {
+	t.Helper()
 	shortCheck(t, 500*time.Millisecond, 10*time.Second)
 	f := newPathFixture(t)
 	conn, server := f.dial(t, context.Background())
+	startCheck := func() {
+		t.Helper()
+		change()
+		if got := keepAliveIdle(t, conn); got != int(idle.Seconds()) {
+			t.Fatalf("keepalive idle %d s: the check did not start (want %v)", got, idle)
+		}
+	}
+	if !windowShut {
+		startCheck()
+	}
 	failed := make(chan error, 1)
 	go func() {
 		chunk := make([]byte, 64<<10)
@@ -26,10 +43,9 @@ func TestSameSourceCheckKeepsLivePeerThatStopsReading(t *testing.T) {
 			}
 		}
 	}()
-	time.Sleep(200 * time.Millisecond) // the server's window shuts
-	pathChanged()                      // the real routes: the source the socket has
-	if got := keepAliveIdle(t, conn); got != int(deadPeerSameSourceIdle.Seconds()) {
-		t.Fatalf("keepalive idle %d s: the check did not start (want %v)", got, deadPeerSameSourceIdle)
+	if windowShut {
+		time.Sleep(200 * time.Millisecond) // the server's window shuts
+		startCheck()
 	}
 	time.Sleep(6 * deadPeerTimeout) // the server's window stays shut, its probes answered
 	select {

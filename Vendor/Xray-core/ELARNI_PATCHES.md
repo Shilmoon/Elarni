@@ -1269,6 +1269,8 @@ code does the same, so nothing of them is left to carry over:
   tests of their packages.
 - `internal/coretest/coretest.go`: a free port below the ephemeral range, and a whole core from JSON, for
   the tests of several packages.
+- `internal/handshaketest/handshaketest.go`: a server whose handshake fails and the check that a dial to it
+  ends in time and closes its socket, for the tests of the RAW, WebSocket and HTTPUpgrade clients.
 - `internal/udptest/{udptest,sockopt_unix,sockopt_windows}.go`: silent UDP sockets, names of loopback
   addresses, a log of dials and the receive buffer of a socket, for the tests of the QUIC and WireGuard
   clients.

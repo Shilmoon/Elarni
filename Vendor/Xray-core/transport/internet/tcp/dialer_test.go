@@ -5,14 +5,13 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	gotls "crypto/tls"
-	"errors"
 	"io"
 	"net"
 	"testing"
 	"time"
 
-	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
+	"github.com/xtls/xray-core/internal/handshaketest"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/reality"
 	"github.com/xtls/xray-core/transport/internet/tcp"
@@ -25,29 +24,6 @@ func shortenHandshakeTimeout(t *testing.T) {
 	previous := tls.HandshakeTimeout
 	tls.HandshakeTimeout = testHandshakeTimeout
 	t.Cleanup(func() { tls.HandshakeTimeout = previous })
-}
-
-// handshakeServer accepts one connection, lets answer act on it, then reports when the
-// client releases its socket.
-func handshakeServer(t *testing.T, answer func(net.Conn)) (xnet.Destination, <-chan struct{}) {
-	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { listener.Close() })
-	released := make(chan struct{})
-	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		answer(conn)
-		_, _ = io.Copy(io.Discard, conn)
-		close(released)
-	}()
-	return xnet.TCPDestination(xnet.LocalHostIP, xnet.Port(listener.Addr().(*net.TCPAddr).Port)), released
 }
 
 func silent(net.Conn) {}
@@ -92,32 +68,10 @@ func TestRawHandshakeIsBoundedAndFailuresReleaseTheSocket(t *testing.T) {
 		{"reality bad key", realitySettings(make([]byte, 32)), silent, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			dest, released := handshakeServer(t, test.answer)
-			dialed := make(chan error, 1)
-			go func() {
-				conn, err := tcp.Dial(context.Background(), dest, rawSettings(test.security))
-				if conn != nil {
-					conn.Close()
-				}
-				dialed <- err
-			}()
-			select {
-			case err := <-dialed:
-				if err == nil {
-					t.Fatal("the handshake failed, yet Dial returned a connection")
-				}
-				// The outbound retry loop gives up on a timeout instead of waiting it out again.
-				if test.timeout && !errors.Is(err, context.DeadlineExceeded) {
-					t.Fatalf("err %v, want context.DeadlineExceeded", err)
-				}
-			case <-time.After(testHandshakeTimeout + 3*time.Second):
-				t.Fatal("Dial outlived the handshake budget")
-			}
-			select {
-			case <-released:
-			case <-time.After(2 * time.Second):
-				t.Fatal("the failed dial kept its socket open")
-			}
+			dest, released := handshaketest.Server(t, test.answer)
+			handshaketest.CheckFailedDial(t, func() (net.Conn, error) {
+				return tcp.Dial(context.Background(), dest, rawSettings(test.security))
+			}, testHandshakeTimeout, released, test.timeout)
 		})
 	}
 }
@@ -132,7 +86,7 @@ func TestRawTLSConnectionOutlivesTheHandshakeBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, fingerprint := range []string{"chrome", "unsafe"} {
-		dest, _ := handshakeServer(t, func(conn net.Conn) {
+		dest, _ := handshaketest.Server(t, func(conn net.Conn) {
 			server := gotls.Server(conn, &gotls.Config{Certificates: []gotls.Certificate{pair}})
 			_, _ = io.Copy(server, server)
 		})

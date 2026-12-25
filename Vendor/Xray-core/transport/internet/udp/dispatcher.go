@@ -233,112 +233,50 @@ func (v *Dispatcher) replySource(conn *connEntry, dest, peer net.Destination) ne
 	if conn.route != nil {
 		first = conn.route.Resolved()
 	}
-	atFirst := first != nil && peer.Address == first
-	v.RLock()
-	firstIsNamed := conn.firstFake || (dest.Address != nil && dest.Address.Family().IsDomain())
-	remoteFirst := first == nil && firstIsNamed
+	v.Lock()
+	defer v.Unlock()
 	p := udpPeer{peer.Address, peer.Port}
-	if atFirst && (peer.Port == dest.Port || conn.has(net.UDPDestination(dest.Address, peer.Port))) {
-		v.RUnlock()
+	atPort := peer.Port == dest.Port || conn.has(net.UDPDestination(dest.Address, peer.Port))
+	if atPort && first != nil && peer.Address == first {
 		peer.Address = dest.Address
 		return peer
 	}
 	if orig, ok := conn.fake[p]; ok {
-		v.RUnlock()
 		peer.Address = orig
 		return peer
 	}
-	if atFirst || remoteFirst {
-		if _, ok := conn.literal[p]; ok {
-			v.RUnlock()
-			return peer
-		}
-		if conn.has(peer) {
-			v.RUnlock()
-			return peer
+	if !atPort || first != nil || !conn.isFirstNamed() {
+		return peer
+	}
+	if _, ok := conn.literal[p]; ok || conn.has(peer) {
+		return peer
+	}
+	if peer.Address != conn.remoteFirst {
+		// not the first destination's if it is from another peer of an ended link
+		if sent, ok := conn.id.Sender(peer); ok && sent.Address != dest.Address {
+			return sent
 		}
 	}
-	if remoteFirst {
-		atPort := peer.Port == dest.Port || conn.has(net.UDPDestination(dest.Address, peer.Port))
-		if atPort && peer.Address != conn.remoteFirst {
-			// not the first destination's if it is from another peer of an ended link
-			if sent, ok := conn.id.Sender(peer); ok && sent.Address != dest.Address {
-				v.RUnlock()
-				return sent
-			}
-		}
+	latched := conn.remoteFirst
+	if peer.Port != dest.Port {
+		latched = conn.remotePorts[peer.Port]
+	}
+	if latched == nil {
+		latched = peer.Address
 		if peer.Port == dest.Port {
-			if conn.remoteFirst != nil {
-				match := peer.Address == conn.remoteFirst
-				v.RUnlock()
-				if match {
-					peer.Address = dest.Address
-				}
-				return peer
-			}
-			v.RUnlock()
-			v.Lock()
-			// Recheck secondary peer maps under write lock before latching remoteFirst.
-			if orig, ok := conn.fake[p]; ok {
-				v.Unlock()
-				peer.Address = orig
-				return peer
-			}
-			if _, ok := conn.literal[p]; ok || conn.has(peer) {
-				v.Unlock()
-				return peer
-			}
-			if conn.remoteFirst == nil {
-				conn.remoteFirst = peer.Address
-			}
-			match := peer.Address == conn.remoteFirst
-			v.Unlock()
-			if match {
-				peer.Address = dest.Address
-			}
+			conn.remoteFirst = latched
+		} else if conn.ended {
 			return peer
-		}
-		if conn.has(net.UDPDestination(dest.Address, peer.Port)) {
-			if portAddr, ok := conn.remotePorts[peer.Port]; ok {
-				match := peer.Address == portAddr
-				v.RUnlock()
-				if match {
-					peer.Address = dest.Address
-				}
-				return peer
-			}
-			v.RUnlock()
-			v.Lock()
-			if orig, ok := conn.fake[p]; ok {
-				v.Unlock()
-				peer.Address = orig
-				return peer
-			}
-			if _, ok := conn.literal[p]; ok || conn.has(peer) {
-				v.Unlock()
-				return peer
-			}
-			if conn.ended {
-				v.Unlock()
-				return peer
-			}
+		} else {
 			if conn.remotePorts == nil {
 				conn.remotePorts = make(map[net.Port]net.Address)
 			}
-			portAddr, ok := conn.remotePorts[peer.Port]
-			if !ok {
-				portAddr = peer.Address
-				conn.remotePorts[peer.Port] = portAddr
-			}
-			match := peer.Address == portAddr
-			v.Unlock()
-			if match {
-				peer.Address = dest.Address
-			}
-			return peer
+			conn.remotePorts[peer.Port] = latched
 		}
 	}
-	v.RUnlock()
+	if peer.Address == latched {
+		peer.Address = dest.Address
+	}
 	return peer
 }
 

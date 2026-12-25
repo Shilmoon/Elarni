@@ -249,6 +249,7 @@
         "Vendor/Xray-core/infra/conf/xhttp_post_size_test.go",
         "Vendor/Xray-core/infra/conf/xray.go",
         "Vendor/Xray-core/internal/coretest/coretest.go",
+        "Vendor/Xray-core/internal/handshaketest/handshaketest.go",
         "Vendor/Xray-core/internal/udptest/sockopt_unix.go",
         "Vendor/Xray-core/internal/udptest/sockopt_windows.go",
         "Vendor/Xray-core/internal/udptest/udptest.go",

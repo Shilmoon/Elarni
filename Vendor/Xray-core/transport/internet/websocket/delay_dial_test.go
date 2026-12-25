@@ -29,6 +29,20 @@ func (c *closeSpyConn) Close() error {
 	return c.Conn.Close()
 }
 
+// newDelayDial returns a connection that dial makes at its first write.
+func newDelayDial(t *testing.T, dial func(context.Context, net.Destination, *internet.MemoryStreamConfig, []byte) (net.Conn, error)) *delayDialConn {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return &delayDialConn{
+		ctx:            ctx,
+		cancel:         cancel,
+		dest:           net.TCPDestination(net.LocalHostIP, 80),
+		streamSettings: &internet.MemoryStreamConfig{ProtocolSettings: &Config{Ed: 64}},
+		dialed:         make(chan struct{}),
+		dial:           dial,
+	}
+}
+
 func TestDelayDialConnCloseDuringDialClosesReturnedConnWithoutRace(t *testing.T) {
 	dialStarted := make(chan struct{})
 	allowDialFinish := make(chan struct{})
@@ -36,21 +50,11 @@ func TestDelayDialConnCloseDuringDialClosesReturnedConnWithoutRace(t *testing.T)
 	defer b.Close()
 	spy := &closeSpyConn{Conn: a}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	d := &delayDialConn{
-		ctx:    ctx,
-		cancel: cancel,
-		dest:   net.TCPDestination(net.LocalHostIP, 80),
-		streamSettings: &internet.MemoryStreamConfig{
-			ProtocolSettings: &Config{Ed: 64},
-		},
-		dialed: make(chan struct{}),
-		dial: func(context.Context, net.Destination, *internet.MemoryStreamConfig, []byte) (net.Conn, error) {
-			close(dialStarted)
-			<-allowDialFinish
-			return spy, nil
-		},
-	}
+	d := newDelayDial(t, func(context.Context, net.Destination, *internet.MemoryStreamConfig, []byte) (net.Conn, error) {
+		close(dialStarted)
+		<-allowDialFinish
+		return spy, nil
+	})
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -158,27 +162,16 @@ func TestDelayDialConnSingleFlightSerializedWritesNoDuplicateEarlyData(t *testin
 	defer b.Close()
 	rec := &recordConn{Conn: a}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	d := &delayDialConn{
-		ctx:    ctx,
-		cancel: cancel,
-		dest:   net.TCPDestination(net.LocalHostIP, 80),
-		streamSettings: &internet.MemoryStreamConfig{
-			ProtocolSettings: &Config{Ed: 64},
-		},
-		dialed: make(chan struct{}),
-		dial: func(_ context.Context, _ net.Destination, _ *internet.MemoryStreamConfig, ed []byte) (net.Conn, error) {
-			if dialCount.Add(1) == 1 {
-				close(dialStarted)
-				<-allowFinish
-			}
-			edMu.Lock()
-			earlyPayloads = append(earlyPayloads, append([]byte(nil), ed...))
-			edMu.Unlock()
-			return rec, nil
-		},
-	}
+	d := newDelayDial(t, func(_ context.Context, _ net.Destination, _ *internet.MemoryStreamConfig, ed []byte) (net.Conn, error) {
+		if dialCount.Add(1) == 1 {
+			close(dialStarted)
+			<-allowFinish
+		}
+		edMu.Lock()
+		earlyPayloads = append(earlyPayloads, append([]byte(nil), ed...))
+		edMu.Unlock()
+		return rec, nil
+	})
 
 	var wg sync.WaitGroup
 	errs := make(chan error, 2)
@@ -221,17 +214,7 @@ func TestDelayDialConnSingleFlightSerializedWritesNoDuplicateEarlyData(t *testin
 
 func TestDelayDialConnPreDialReadDeadlineWakesWaitingReadAndRetainsAcrossDial(t *testing.T) {
 	// 1. SetReadDeadline while a Read is already waiting on an undialed conn wakes it promptly.
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	d := &delayDialConn{
-		ctx:    ctx,
-		cancel: cancel,
-		dest:   net.TCPDestination(net.LocalHostIP, 80),
-		streamSettings: &internet.MemoryStreamConfig{
-			ProtocolSettings: &Config{Ed: 64},
-		},
-		dialed: make(chan struct{}),
-	}
+	d := newDelayDial(t, nil)
 
 	readErrCh := make(chan error, 1)
 	go func() {
@@ -258,20 +241,9 @@ func TestDelayDialConnPreDialReadDeadlineWakesWaitingReadAndRetainsAcrossDial(t 
 	defer b.Close()
 	rec := &recordConn{Conn: a}
 
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	defer cancel2()
-	d2 := &delayDialConn{
-		ctx:    ctx2,
-		cancel: cancel2,
-		dest:   net.TCPDestination(net.LocalHostIP, 80),
-		streamSettings: &internet.MemoryStreamConfig{
-			ProtocolSettings: &Config{Ed: 64},
-		},
-		dialed: make(chan struct{}),
-		dial: func(_ context.Context, _ net.Destination, _ *internet.MemoryStreamConfig, _ []byte) (net.Conn, error) {
-			return rec, nil
-		},
-	}
+	d2 := newDelayDial(t, func(context.Context, net.Destination, *internet.MemoryStreamConfig, []byte) (net.Conn, error) {
+		return rec, nil
+	})
 	wantRead := time.Now().Add(5 * time.Second).Truncate(time.Millisecond)
 	wantWrite := time.Now().Add(6 * time.Second).Truncate(time.Millisecond)
 	if err := d2.SetReadDeadline(wantRead); err != nil {
