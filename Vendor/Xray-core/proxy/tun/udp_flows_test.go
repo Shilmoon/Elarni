@@ -392,7 +392,7 @@ func TestUDPFakeNameOfAFlowThatWasNeverRoutedStartsItsOwnFlow(t *testing.T) {
 	}, nil)
 	// As the dispatcher answers: once the flow is routed or over.
 	handler.alike = func(_ context.Context, flow *routing_session.FlowRoute, _ net.Destination) bool {
-		_, _, routed := flow.Wait()
+		_, _, _, routed := flow.WaitOwnership()
 		return routed
 	}
 	src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 40000)

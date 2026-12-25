@@ -41,7 +41,7 @@ type fakeRoute struct {
 	dials map[string]int
 }
 
-func (f *fakeRoute) route(tag string, dest net.Destination, name string) string {
+func (f *fakeRoute) route(_ context.Context, tag string, dest net.Destination, name string) string {
 	if f.via == nil {
 		return "proxy"
 	}
@@ -789,7 +789,7 @@ func TestIPv6ChecksOfGroupsSurviveManyRuleSets(t *testing.T) {
 			return nil, errors.New("network is unreachable")
 		}
 		return tlsServerConn(t), nil
-	}, func(string, net.Destination, string) string { return "default" }, nil,
+	}, func(context.Context, string, net.Destination, string) string { return "default" }, nil,
 		[]ipv6Service{{tcp443("2606:4700:4700::1111"), tcp443("1.1.1.1")}})
 	t.Cleanup(check.close)
 	for _, set := range []string{"own", "backup-1", "backup-2", "backup-3", "backup-4"} {
@@ -824,12 +824,10 @@ func TestPolicyDivergentAAAAAndPerMemberPreferredIP(t *testing.T) {
 		}
 		return tlsServerConn(t), nil
 	}
-	check := newIPv6Check(dialByMember, func(string, net.Destination, string) string { return "default" }, nil,
-		[]ipv6Service{{tcp443("2606:4700:4700::1111"), tcp443("1.1.1.1")}})
-	check.routePinned = func(ctx context.Context, _ string, _ net.Destination, _ string) string {
+	check := newIPv6Check(dialByMember, func(ctx context.Context, _ string, _ net.Destination, _ string) string {
 		key, _ := routing.DNSContextFromContext(ctx)
 		return key.Member
-	}
+	}, nil, []ipv6Service{{tcp443("2606:4700:4700::1111"), tcp443("1.1.1.1")}})
 	check.timeout = time.Second
 	t.Cleanup(check.close)
 
@@ -847,24 +845,8 @@ func TestPolicyDivergentAAAAAndPerMemberPreferredIP(t *testing.T) {
 	// Trigger both probes and wait until each context route finishes checking.
 	_ = check.deadOutboundContext("elarni-tun", keyAlive)
 	_ = check.deadOutboundContext("elarni-tun", keyDead)
-	waitSettled := func(key routing.DNSContextKey) {
-		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		ck := ipv6ContextKey{inbound: "elarni-tun", ctx: key}
-		for time.Now().Before(deadline) {
-			check.mu.Lock()
-			r := check.contextRoutes[ck]
-			done := r != nil && !r.running && !r.checked.IsZero()
-			check.mu.Unlock()
-			if done {
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		t.Fatalf("timed out waiting for IPv6 probe on %s", key.Member)
-	}
-	waitSettled(keyAlive)
-	waitSettled(keyDead)
+	settledContextIPv6(t, check, "elarni-tun", keyAlive)
+	settledContextIPv6(t, check, "elarni-tun", keyDead)
 
 	if dead := check.deadOutboundContext("elarni-tun", keyAlive); dead != "" {
 		t.Fatalf("exit-v6-alive marked dead: %q", dead)

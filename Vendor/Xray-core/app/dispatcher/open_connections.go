@@ -427,13 +427,9 @@ func (d *DefaultDispatcher) pruneRevocationsLocked() {
 
 func sameRevocationScope(a, b routing.FlowOwnerFilter) bool {
 	return a.Role == b.Role &&
-		a.HasRuleSet == b.HasRuleSet &&
-		a.RuleSet == b.RuleSet &&
 		a.PolicyGroup == b.PolicyGroup &&
 		a.Balancer == b.Balancer &&
-		a.SelectedTag == b.SelectedTag &&
-		a.RuleTag == b.RuleTag &&
-		a.ManifestRevision == b.ManifestRevision
+		a.SelectedTag == b.SelectedTag
 }
 
 // dominatesGenerationCap reports whether capA matches every generation matched by capB
@@ -445,7 +441,7 @@ func dominatesGenerationCap(capA, capB uint64) bool {
 // recordRevocationLocked records a reaping barrier and advances d.reapSeq BEFORE d.open.list() is
 // scanned so any dispatch that pinned before this reap is guaranteed to see d.reapSeq != reapSeq.
 // Older revocations are dropped only when strictly subsumed by the newer barrier (identical scope
-// and dominating caps on every axis) or pruned against active in-flight dispatches; incomparable
+// and a dominating cap) or pruned against active in-flight dispatches; incomparable
 // filters and unrelated owners are never merged.
 func (d *DefaultDispatcher) recordRevocationLocked(rev ownerRevocation) {
 	seq := d.reapSeq.Add(1)
@@ -458,8 +454,7 @@ func (d *DefaultDispatcher) recordRevocationLocked(rev ownerRevocation) {
 		for _, existing := range d.revocations {
 			if !rev.filter.IsZero() && !existing.filter.IsZero() &&
 				sameRevocationScope(existing.filter, rev.filter) &&
-				dominatesGenerationCap(rev.filter.MaxGroupGeneration, existing.filter.MaxGroupGeneration) &&
-				dominatesGenerationCap(rev.filter.MaxRouteGeneration, existing.filter.MaxRouteGeneration) {
+				dominatesGenerationCap(rev.filter.MaxGroupGeneration, existing.filter.MaxGroupGeneration) {
 				continue
 			}
 			kept = append(kept, existing)

@@ -154,24 +154,6 @@ func TestR2UppercaseProtocolGuards(t *testing.T) {
 	}
 }
 
-func TestR2SendThroughCIDRValidation(t *testing.T) {
-	for _, bad := range []string{"invalid/cidr", "192.0.2.1/99", "192.0.2.1/-1", "/24"} {
-		st := bad
-		ob := OutboundDetourConfig{
-			Protocol:    "freedom",
-			SendThrough: &st,
-		}
-		if _, err := ob.Build(); err == nil {
-			t.Fatalf("expected invalid sendThrough CIDR %q to fail Build()", bad)
-		}
-	}
-	good := "192.0.2.1/24"
-	ob := OutboundDetourConfig{Protocol: "freedom", SendThrough: &good}
-	if _, err := ob.Build(); err != nil {
-		t.Fatalf("valid sendThrough CIDR failed: %v", err)
-	}
-}
-
 func TestR2RealitySpiderXAndSpiderYBounds(t *testing.T) {
 	base := func(spx string) REALITYConfig {
 		return REALITYConfig{
@@ -288,11 +270,14 @@ func TestR2FinalMaskXDNSAndRangesAndDebugEnv(t *testing.T) {
 	}
 }
 
-func TestR2SendThroughRejectsIPv4MappedIPv6CIDR(t *testing.T) {
+func TestR2SendThroughCIDRValidation(t *testing.T) {
 	for _, bad := range []string{
 		"::ffff:192.0.2.1/120",
 		"::ffff:c000:0201/120",
 		"192.0.2.1/33",
+		"192.0.2.1/-1",
+		"invalid/cidr",
+		"/24",
 		"fe80::1%eth0/64",
 	} {
 		sendThrough := bad

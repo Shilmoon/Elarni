@@ -13,7 +13,6 @@ import (
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/proxy/socks"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
@@ -36,7 +35,7 @@ func TestShadowQUICGoToRustUDPAssociateBindsClientPortAndRejectsRogueLoopbackPor
 		ServerName: "localhost",
 		Alpn:       []string{"h3"},
 	}
-	c := &Client{config: cfg, policy: policy.DefaultManager{}}
+	c := clientFor(cfg)
 	t.Cleanup(func() { _ = c.Close() })
 
 	ctrlConn, up, err := c.connect(context.Background())
@@ -211,18 +210,8 @@ func TestShadowQUICClientProcessAdvertisesPreBoundUDPPortAndFiltersPeer(t *testi
 	}()
 
 	stub := &stubClient{}
-	c := &Client{
-		config: &ClientConfig{
-			Address:    xnet.NewIPOrDomain(xnet.LocalHostIP),
-			Port:       443,
-			ServerName: "localhost",
-		},
-		policy: policy.DefaultManager{},
-		current: &upstream{
-			address: ln.Addr().String(),
-			native:  stub,
-		},
-	}
+	c := testClient(443)
+	c.current = &upstream{address: ln.Addr().String(), native: stub}
 	defer c.Close()
 
 	upR, upW := pipe.New()

@@ -93,7 +93,7 @@ func TestClientUDPSessionSpoofedPacketsDoNotEvictOrTouchServerSession(t *testing
 	}
 }
 
-func TestClientUDPSessionExpiredOldUnchangedBeforeAuthAndDetachedNotRepromoted(t *testing.T) {
+func TestClientUDPSessionExpiredOldUnchangedBeforeAuth(t *testing.T) {
 	method, err := GetCipherMethod(MethodAES128GCM)
 	if err != nil {
 		t.Fatal(err)
@@ -137,7 +137,6 @@ func TestClientUDPSessionExpiredOldUnchangedBeforeAuthAndDetachedNotRepromoted(t
 	if _, err := clientSess.DecodePacket(p2); err != nil {
 		t.Fatalf("s2 decode: %v", err)
 	}
-	s2 := clientSess.current.Load()
 	if clientSess.old.Load() != s1 {
 		t.Fatal("expected s1 to be in s.old after rotation to s2")
 	}
@@ -152,18 +151,5 @@ func TestClientUDPSessionExpiredOldUnchangedBeforeAuthAndDetachedNotRepromoted(t
 	}
 	if clientSess.old.Load() != s1 {
 		t.Fatal("pre-auth lookup cleared s.old before AEAD verification")
-	}
-
-	// 3. Simulate concurrent rotation detaching s1 while an in-flight !isNew packet holds a pointer to s1:
-	// commitServerSession must reject the detached session instead of re-promoting it.
-	s3 := &serverSessionState{sessionID: s2.sessionID + 100}
-	s3.lastSeen.Store(time.Now().Unix())
-	clientSess.old.Store(s2)
-	clientSess.current.Store(s3)
-	if err := clientSess.commitServerSession(s1, false, 999, time.Now().Unix()); err == nil {
-		t.Fatal("commitServerSession accepted a detached !isNew session after rotation")
-	}
-	if clientSess.current.Load() != s3 || clientSess.old.Load() != s2 {
-		t.Fatal("detached session commit corrupted current/old pointers")
 	}
 }

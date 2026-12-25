@@ -11,6 +11,7 @@ import (
 
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/proxy/socks"
 )
 
@@ -34,8 +35,13 @@ func tcpEcho(t testing.TB) uint16 {
 }
 
 func testClient(server uint16) *Client {
-	return &Client{config: &ClientConfig{Address: xnet.NewIPOrDomain(xnet.LocalHostIP), Port: uint32(server),
-		Username: "user", Password: "pass", ServerName: "localhost", Alpn: []string{"h3"}, ZeroRtt: true}}
+	return clientFor(&ClientConfig{Address: xnet.NewIPOrDomain(xnet.LocalHostIP), Port: uint32(server),
+		Username: "user", Password: "pass", ServerName: "localhost", Alpn: []string{"h3"}, ZeroRtt: true})
+}
+
+func clientFor(config *ClientConfig) *Client {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Client{config: config, policy: policy.DefaultManager{}, closeCtx: ctx, closeCancel: cancel}
 }
 
 // echoThrough sends a message to the echo server through the running client.
@@ -112,7 +118,8 @@ func TestCloseEndsTheClientProgram(t *testing.T) {
 // A client that cannot start is reported, and not started again for every flow.
 func TestFailedStartIsReportedAndNotRetriedAtOnce(t *testing.T) {
 	onlyProgram(t)
-	SetProgramPath(Artifact(t, executable("elarni-shadowquic")) + "-missing")
+	missing := Artifact(t, executable("elarni-shadowquic")) + "-missing"
+	clientProgram = func() (string, error) { return missing, nil }
 	defer UseClientProgram(t)
 	c := testClient(1)
 	defer c.Close()
@@ -156,7 +163,7 @@ func TestDescriptionCarriesEverySetting(t *testing.T) {
 
 // The server address is resolved by the core; a loopback socket has no binding.
 func TestLocateResolvesTheServerWithoutABinding(t *testing.T) {
-	c := &Client{config: &ClientConfig{Address: xnet.NewIPOrDomain(xnet.DomainAddress("localhost")), Port: 4433}}
+	c := clientFor(&ClientConfig{Address: xnet.NewIPOrDomain(xnet.DomainAddress("localhost")), Port: 4433})
 	server, bound, err := c.locate(context.Background())
 	if err != nil {
 		t.Fatal(err)

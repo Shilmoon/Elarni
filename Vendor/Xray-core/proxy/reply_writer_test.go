@@ -1,15 +1,9 @@
 package proxy
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	cryptotls "crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	goerrors "errors"
 	"io"
-	"math/big"
 	stdnet "net"
 	"syscall"
 	"testing"
@@ -18,28 +12,28 @@ import (
 	proxyproto "github.com/pires/go-proxyproto"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	xtls "github.com/xtls/xray-core/transport/internet/tls"
 )
 
-func testSelfSignedCert(t *testing.T) cryptotls.Certificate {
+// tcpPair is a loopback connection from both ends, closed with the test.
+func tcpPair(t *testing.T) (client, server stdnet.Conn) {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ln, err := stdnet.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "127.0.0.1"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		IPAddresses:  []stdnet.IP{stdnet.ParseIP("127.0.0.1")},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
+	defer ln.Close()
+	if client, err = stdnet.Dial("tcp4", ln.Addr().String()); err != nil {
 		t.Fatal(err)
 	}
-	return cryptotls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	t.Cleanup(func() { client.Close() })
+	if server, err = ln.Accept(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Close() })
+	return client, server
 }
 
 func isTCPReset(err error) bool {
@@ -47,36 +41,22 @@ func isTCPReset(err error) bool {
 }
 
 func TestReplyWriterInterruptUnwrapsTLSAndResets(t *testing.T) {
-	ln, err := stdnet.Listen("tcp4", "127.0.0.1:0")
+	certificate, _ := cert.MustGenerate(nil)
+	pair, err := cryptotls.X509KeyPair(certificate.ToPEM())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
-
-	cert := testSelfSignedCert(t)
-	accepted := make(chan stdnet.Conn, 1)
-	go func() {
-		c, err := ln.Accept()
-		if err == nil {
-			accepted <- c
-		}
-	}()
-
-	clientTCP, err := stdnet.Dial("tcp4", ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer clientTCP.Close()
+	clientTCP, serverTCP := tcpPair(t)
 	clientTLS := cryptotls.Client(clientTCP, &cryptotls.Config{InsecureSkipVerify: true})
 	clientTLS.SetDeadline(time.Now().Add(2 * time.Second))
 
-	serverTCP := <-accepted
 	serverWrapped := &stat.CounterConnection{
-		Connection: xtls.Server(serverTCP, &cryptotls.Config{Certificates: []cryptotls.Certificate{cert}}),
+		Connection: xtls.Server(serverTCP, &cryptotls.Config{Certificates: []cryptotls.Certificate{pair}}),
 	}
 	defer serverWrapped.Close()
 
 	hsErr := make(chan error, 1)
+	interrupt := make(chan struct{})
 	go func() {
 		w := NewReplyWriter(serverWrapped)
 		if err := w.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("part"))}); err != nil {
@@ -85,7 +65,7 @@ func TestReplyWriterInterruptUnwrapsTLSAndResets(t *testing.T) {
 		}
 		hsErr <- nil
 		// Wait until client reads "part", then interrupt the reply.
-		<-accepted
+		<-interrupt
 		common.Interrupt(w)
 	}()
 
@@ -96,7 +76,7 @@ func TestReplyWriterInterruptUnwrapsTLSAndResets(t *testing.T) {
 	if err := <-hsErr; err != nil {
 		t.Fatal(err)
 	}
-	close(accepted)
+	close(interrupt)
 
 	_, err = io.ReadAll(clientTLS)
 	if err == nil {
@@ -108,28 +88,9 @@ func TestReplyWriterInterruptUnwrapsTLSAndResets(t *testing.T) {
 }
 
 func TestReplyWriterInterruptUnwrapsProxyProtoAndResets(t *testing.T) {
-	ln, err := stdnet.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-
-	accepted := make(chan stdnet.Conn, 1)
-	go func() {
-		c, err := ln.Accept()
-		if err == nil {
-			accepted <- c
-		}
-	}()
-
-	client, err := stdnet.Dial("tcp4", ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
+	client, serverTCP := tcpPair(t)
 	client.SetDeadline(time.Now().Add(2 * time.Second))
 
-	serverTCP := <-accepted
 	serverPP := proxyproto.NewConn(serverTCP)
 	defer serverPP.Close()
 
@@ -147,7 +108,7 @@ func TestReplyWriterInterruptUnwrapsProxyProtoAndResets(t *testing.T) {
 	}
 	common.Interrupt(w)
 
-	_, err = io.ReadAll(client)
+	_, err := io.ReadAll(client)
 	if !isTCPReset(err) {
 		t.Fatalf("interrupted proxyproto reply ended with %v; want TCP reset", err)
 	}

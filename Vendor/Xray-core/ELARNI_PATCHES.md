@@ -1268,3 +1268,5 @@ code does the same, so nothing of them is left to carry over:
   reading.
 - `transport/internet/splithttp/export_test.go`, `proxy/wireguard/fixture_test.go`: helpers for the
   tests of their packages.
+- `internal/coretest/coretest.go`: a free port below the ephemeral range, and a whole core from JSON, for
+  the tests of several packages.

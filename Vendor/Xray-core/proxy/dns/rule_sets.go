@@ -94,12 +94,10 @@ func (h *Handler) AddRuleSet(name string, config *Config) error {
 		// The tunnel's own settings do not ask for the check: it runs for the sets that do.
 		h.ipv6, h.ownSkipsIPv6 = h.newIPv6(), true
 	}
-	sets := make(map[string]*settings, len(h.sets)+1)
-	for other, its := range h.sets {
-		sets[other] = its
+	if h.sets == nil {
+		h.sets = make(map[string]*settings)
 	}
-	sets[name] = set
-	h.sets = sets
+	h.sets[name] = set
 	return nil
 }
 
@@ -148,6 +146,17 @@ func (h *Handler) handlerIncarnation(tag string) uint64 {
 	return 0
 }
 
+// matchRoute is the route router gives ctx under its pinned snapshot, without firing the rule's
+// webhook where router can.
+func matchRoute(router routing.Router, ctx routing.Context) (routing.Route, error) {
+	if matcher, ok := router.(interface {
+		MatchPinnedRoute(routing.Context) (routing.Route, error)
+	}); ok {
+		return matcher.MatchPinnedRoute(ctx)
+	}
+	return router.PickRoute(ctx)
+}
+
 func (h *Handler) matchDomainRoute(pinned any, inboundTag, domain string) (routing.Route, outbound.Handler) {
 	if h.router == nil || domain == "" {
 		return nil, nil
@@ -166,19 +175,7 @@ func (h *Handler) matchDomainRoute(pinned any, inboundTag, domain string) (routi
 			Content:  content,
 			Pinned:   pinned,
 		}
-		var route routing.Route
-		var err error
-		if matcher, ok := h.router.(interface {
-			MatchPinnedRoute(routing.Context) (routing.Route, error)
-		}); ok {
-			route, err = matcher.MatchPinnedRoute(rctx)
-		} else if matcher, ok := h.router.(interface {
-			MatchRoute(routing.Context) (routing.Route, error)
-		}); ok {
-			route, err = matcher.MatchRoute(rctx)
-		} else {
-			route, err = h.router.PickRoute(rctx)
-		}
+		route, err := matchRoute(h.router, rctx)
 		if err != nil {
 			if h.handlers != nil {
 				return nil, h.handlers.GetDefaultHandler()
@@ -313,6 +310,20 @@ func (h *Handler) checkIPv6(now context.Context, inboundTag, domain string, ips 
 	return h.ipv6.reachableContext(now, inboundTag, domain, ips, asker, key)
 }
 
+// destination is target with what rewriteServer sets in place of its own.
+func (s *settings) destination(target net.Destination) net.Destination {
+	if s.rewriteServer.Network != net.Network_Unknown {
+		target.Network = s.rewriteServer.Network
+	}
+	if s.rewriteServer.Address != nil {
+		target.Address = s.rewriteServer.Address
+	}
+	if s.rewriteServer.Port != 0 {
+		target.Port = s.rewriteServer.Port
+	}
+	return target
+}
+
 func (s *settings) apply(qType dnsmessage.Type, domain string) (RuleAction, dnsmessage.RCode) {
 	qCode := uint16(qType)
 	for _, r := range s.rules {
@@ -352,45 +363,6 @@ func recoverySequenceFromContext(ctx context.Context) uint64 {
 	return 0
 }
 
-type retireTimerHandle struct {
-	mu    sync.Mutex
-	fn    func()
-	timer *time.Timer
-}
-
-func newRetireTimer(grace time.Duration, fn func()) *retireTimerHandle {
-	h := &retireTimerHandle{fn: fn}
-	h.mu.Lock()
-	h.timer = time.AfterFunc(grace, h.run)
-	h.mu.Unlock()
-	return h
-}
-
-func (h *retireTimerHandle) run() {
-	h.mu.Lock()
-	fn := h.fn
-	h.fn = nil
-	h.timer = nil
-	h.mu.Unlock()
-	if fn != nil {
-		fn()
-	}
-}
-
-func (h *retireTimerHandle) cancel() {
-	if h == nil {
-		return
-	}
-	h.mu.Lock()
-	timer := h.timer
-	h.fn = nil
-	h.timer = nil
-	h.mu.Unlock()
-	if timer != nil {
-		timer.Stop()
-	}
-}
-
 type upstreamKey struct {
 	ctx  routing.DNSContextKey
 	dest net.Destination
@@ -419,8 +391,9 @@ type upstream struct {
 	limits      map[uint16]int
 	retired     bool
 	closed      bool
-	retireTimer *retireTimerHandle
+	retireTimer *time.Timer
 	onClose     func()
+	send        chan scopedQuery // a scoped upstream's queue to its writer; nil for others
 }
 
 func (u *upstream) prunePendingLocked(now time.Time) {
@@ -442,6 +415,11 @@ func (u *upstream) noteQueryMeta(id uint16, limit int, qType dnsmessage.Type, do
 	if u.closed {
 		return false
 	}
+	u.noteQueryLocked(id, limit, qType, domain, protected)
+	return true
+}
+
+func (u *upstream) noteQueryLocked(id uint16, limit int, qType dnsmessage.Type, domain string, protected bool) {
 	now := scopedNow()
 	u.prunePendingLocked(now)
 	if u.pending == nil {
@@ -469,7 +447,6 @@ func (u *upstream) noteQueryMeta(id uint16, limit int, qType dnsmessage.Type, do
 		}
 		u.limits[id] = limit
 	}
-	return true
 }
 
 // completeQuery atomically claims response delivery for id, removing it from pending and
@@ -487,7 +464,7 @@ func (u *upstream) completeQuery(id uint16) (int, bool) {
 	// late frames for a failed protected query ID are all discarded rather than forwarded.
 	_, alreadyFailed := u.failedIDs[id]
 	u.prunePendingLocked(scopedNow())
-	shouldClose := u.retired && !u.closed && len(u.pending) == 0
+	shouldClose := u.retired && !u.closed && len(u.pending) == 0 && len(u.send) == 0
 	u.mu.Unlock()
 	if shouldClose {
 		u.close()
@@ -507,13 +484,13 @@ func (u *upstream) retire(grace time.Duration) {
 	}
 	u.retired = true
 	u.prunePendingLocked(scopedNow())
-	if len(u.pending) == 0 || grace <= 0 {
+	if len(u.pending) == 0 && len(u.send) == 0 || grace <= 0 {
 		u.mu.Unlock()
 		u.close()
 		return
 	}
 	if u.retireTimer == nil {
-		u.retireTimer = newRetireTimer(grace, u.close)
+		u.retireTimer = time.AfterFunc(grace, u.close)
 	}
 	u.mu.Unlock()
 }
@@ -554,9 +531,14 @@ func (u *upstream) closeInternal(collectProtected bool) []pendingQuery {
 	u.pending = nil
 	u.limits = nil
 	cancel := u.cancel
+	if u.send != nil {
+		close(u.send)
+	}
 	u.mu.Unlock()
 
-	timer.cancel()
+	if timer != nil {
+		timer.Stop()
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -651,16 +633,7 @@ func (u *upstreams) trimRetiringLocked(preferredSlot routing.DNSOwnerSlot) []*up
 // it is dialed when the first query is written to it. Exhausting the active cap with distinct
 // owners fails closed with dns.ErrContextLimitExceeded and never evicts or reuses another owner.
 func (u *upstreams) of(now context.Context, key routing.DNSContextKey, set *settings, dialCtxFn func(context.Context, routing.DNSContextKey) context.Context) (*upstream, error) {
-	dest := u.target
-	if set.rewriteServer.Network != net.Network_Unknown {
-		dest.Network = set.rewriteServer.Network
-	}
-	if set.rewriteServer.Address != nil {
-		dest.Address = set.rewriteServer.Address
-	}
-	if set.rewriteServer.Port != 0 {
-		dest.Port = set.rewriteServer.Port
-	}
+	dest := set.destination(u.target)
 	uKey := upstreamKey{ctx: key, dest: dest}
 	slot := upstreamSlotOf(key)
 	recSeq := recoverySequenceFromContext(now)
@@ -725,14 +698,8 @@ func (u *upstreams) of(now context.Context, key routing.DNSContextKey, set *sett
 	conn.dialer = func() (stat.Connection, error) { return u.dialer.Dial(dialCtx, dest) }
 	up := &upstream{key: uKey, conn: conn, cancel: dialCancel}
 	up.onClose = func() { u.forgetRetired(up) }
-	var reader dns_proto.MessageReader
-	if dest.Network == net.Network_TCP {
-		reader = dns_proto.NewTCPReader(buf.NewReader(conn))
-		up.writer = &dns_proto.TCPWriter{Writer: buf.NewWriter(conn)}
-	} else {
-		reader = &dns_proto.UDPReader{Reader: buf.NewPacketReader(conn)}
-		up.writer = &dns_proto.UDPWriter{Writer: buf.NewWriter(conn)}
-	}
+	reader, writer := upstreamMessages(conn, dest.Network)
+	up.writer = writer
 	if u.open == nil {
 		u.open = make(map[upstreamKey]*upstream)
 	}
@@ -757,12 +724,13 @@ func (u *upstreams) of(now context.Context, key routing.DNSContextKey, set *sett
 // failDrop removes up from active/retiring tracking, closes it, and returns any still-pending
 // protected queries so the caller can emit controlled SERVFAIL replies without duplicates.
 func (u *upstreams) failDrop(up *upstream) []pendingQuery {
-	u.detach(up)
+	u.mu.Lock()
+	u.detachLocked(up)
+	u.mu.Unlock()
 	return up.failClose()
 }
 
-func (u *upstreams) detach(up *upstream) {
-	u.mu.Lock()
+func (u *upstreams) detachLocked(up *upstream) {
 	if u.open[up.key] == up {
 		delete(u.open, up.key)
 		slot := upstreamSlotOf(up.key.ctx)
@@ -772,7 +740,6 @@ func (u *upstreams) detach(up *upstream) {
 	}
 	delete(u.retiring, up)
 	u.retiringOrder = slices.DeleteFunc(u.retiringOrder, func(other *upstream) bool { return other == up })
-	u.mu.Unlock()
 }
 
 // read gives the app what up answers. A sole non-policy upstream ends the app link on error as
@@ -816,15 +783,9 @@ func (u *upstreams) read(key upstreamKey, up *upstream, reader dns_proto.Message
 			linkClosed := u.closed
 			active := !u.closed && u.open[key] == up
 			soleNonPolicy := active && len(u.open) == 1 && !key.ctx.PinEgress() && !u.hasPolicies
-			if active && !soleNonPolicy {
-				delete(u.open, key)
-				slot := upstreamSlotOf(key.ctx)
-				if curKey, ok := u.bySlot[slot]; ok && curKey == key {
-					delete(u.bySlot, slot)
-				}
+			if !soleNonPolicy {
+				u.detachLocked(up)
 			}
-			delete(u.retiring, up)
-			u.retiringOrder = slices.DeleteFunc(u.retiringOrder, func(other *upstream) bool { return other == up })
 			u.mu.Unlock()
 			if soleNonPolicy {
 				if readErr != nil {
@@ -865,14 +826,5 @@ func (u *upstreams) close() {
 func (h *Handler) RemoveRuleSet(name string) {
 	h.setsMu.Lock()
 	defer h.setsMu.Unlock()
-	if h.sets[name] == nil {
-		return
-	}
-	sets := make(map[string]*settings, len(h.sets))
-	for other, its := range h.sets {
-		if other != name {
-			sets[other] = its
-		}
-	}
-	h.sets = sets
+	delete(h.sets, name)
 }
