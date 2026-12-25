@@ -671,22 +671,7 @@ private enum ElarniDomainCompiler {
         operationPayload["routes"] = routes
       }
     } else {
-      operation = "compileHy2Uri"
-      operationPayload = [
-        "uri": String(decoding: endpoint.bytes, as: UTF8.self),
-        "authenticationRef": ["id": plan.secretRef],
-        "obfuscationRef": ["id": "\(plan.secretRef).obfuscation"],
-        "socksPort": plan.socksPort,
-        "packetBackend": plan.effectiveBackend.rawValue,
-        "tunMtu": plan.mtu,
-        "runtime": runtime,
-      ]
-      if isPolicyV2 {
-        operationPayload["policyVersion"] = 1
-        operationPayload["routesV2"] = primaryRouteModelV2Object
-      } else {
-        operationPayload["routes"] = routes
-      }
+      throw NativeAdapterError.invalidResponse
     }
     if let choices = plan.choices { operationPayload["choices"] = ["routing": choices.routing, "groups": choices.groups] }
     let response = try reply?(plan) ?? request(operation, payload: operationPayload)

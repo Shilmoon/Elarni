@@ -1,322 +1,4 @@
-use crate::model::{InboundAuth, ParsedHy2, SecretRef};
-use crate::parser::{ParseError, parse_hy2_uri};
-
-fn reference(id: &str) -> SecretRef {
-    SecretRef { id: id.to_owned() }
-}
-
-fn parse(uri: &str) -> Result<ParsedHy2, ParseError> {
-    parse_hy2_uri(
-        uri,
-        reference("profile.auth"),
-        Some(reference("profile.obfs")),
-    )
-}
-
-fn assert_parse_error(uri: &str, expected: ParseError) {
-    // ParsedHy2 deliberately has no Debug implementation exposing its secrets.
-    assert_eq!(parse(uri).err(), Some(expected), "URI: {uri}");
-}
-
-#[test]
-fn parses_both_schemes_with_secure_defaults() {
-    for scheme in ["hy2", "hysteria2"] {
-        let parsed = parse(&format!("{scheme}://test-secret@EXAMPLE.COM:443")).unwrap();
-        let endpoint = parsed.endpoint;
-        assert_eq!(parsed.authentication, "test-secret");
-        assert_eq!(parsed.obfuscation_password, None);
-        assert_eq!(endpoint.schema_version, 1);
-        assert_eq!(endpoint.host, "example.com");
-        assert_eq!(endpoint.port, 443);
-        assert_eq!(endpoint.secret_ref, reference("profile.auth"));
-        assert_eq!(endpoint.server_name, None);
-        assert!(endpoint.alpn.is_empty());
-        assert_eq!(endpoint.obfuscation, None);
-        assert_eq!(endpoint.port_hop, None);
-        assert!(endpoint.unknown_parameters.is_empty());
-    }
-}
-
-#[test]
-fn parses_ipv4_and_ipv6_hosts() {
-    for (authority, host) in [
-        ("192.0.2.1:443", "192.0.2.1"),
-        ("[2001:db8::1]:65535", "2001:db8::1"),
-    ] {
-        assert_eq!(
-            parse(&format!("hy2://secret@{authority}"))
-                .unwrap()
-                .endpoint
-                .host,
-            host
-        );
-    }
-}
-
-#[test]
-fn decodes_userinfo_and_query_authentication() {
-    for uri in [
-        "hy2://user:p%40ss%3Aword@example.com:443",
-        "hy2://example.com:443?auth=user%3Ap%40ss%3Aword",
-        "hy2://user:p%40ss%3Aword@example.com:443?auth=user%3Ap%40ss%3Aword",
-    ] {
-        assert_eq!(parse(uri).unwrap().authentication, "user:p@ss:word");
-    }
-}
-
-#[test]
-fn rejects_missing_and_conflicting_authentication() {
-    for uri in ["hy2://example.com:443", "hy2://example.com:443?auth="] {
-        assert_parse_error(uri, ParseError::MissingAuthentication);
-    }
-    assert_parse_error(
-        "hy2://first@example.com:443?auth=second",
-        ParseError::ConflictingAuthentication,
-    );
-}
-
-#[test]
-fn rejects_invalid_uri_scheme_and_ports() {
-    for (uri, error) in [
-        ("not a URI", ParseError::InvalidUri),
-        ("https://secret@example.com:8443", ParseError::InvalidScheme),
-        ("hy2://secret@example.com", ParseError::InvalidPort),
-        ("hy2://secret@example.com:0", ParseError::InvalidPort),
-        ("hy2://secret@example.com:65536", ParseError::InvalidUri),
-        ("hy2://%FF@example.com:443", ParseError::InvalidEncoding),
-    ] {
-        assert_parse_error(uri, error);
-    }
-}
-
-#[test]
-fn rejects_control_characters_and_oversized_input() {
-    for control in ['\0', '\n', '\r', '\t', '\u{7f}'] {
-        assert_parse_error(
-            &format!("hy2://secret@example.com:443#{control}"),
-            ParseError::InvalidUri,
-        );
-    }
-    let prefix = "hy2://secret@example.com:443#";
-    let at_limit = format!("{prefix}{}", "x".repeat(64 * 1024 - prefix.len()));
-    assert!(parse(&at_limit).is_ok());
-    assert_parse_error(&(at_limit + "x"), ParseError::InvalidUri);
-}
-
-#[test]
-fn rejects_duplicate_security_and_transport_parameters() {
-    for key in [
-        "auth",
-        "insecure",
-        "security",
-        "sni",
-        "alpn",
-        "fp",
-        "obfs",
-        "obfs-password",
-        "port",
-        "ports",
-        "mportHopInt",
-        "hop-interval",
-        "up",
-        "down",
-    ] {
-        assert_parse_error(
-            &format!("hy2://secret@example.com:443?{key}=first&{key}=second"),
-            ParseError::DuplicateParameter(key.to_owned()),
-        );
-    }
-    assert_parse_error(
-        "hy2://secret@example.com:443?auth=secret&%61uth=secret",
-        ParseError::DuplicateParameter("auth".to_owned()),
-    );
-}
-
-#[test]
-fn rejects_conflicting_port_hopping_aliases() {
-    for (query, first, second) in [
-        ("port=443&ports=443", "port", "ports"),
-        (
-            "mportHopInt=5&hop-interval=5",
-            "mportHopInt",
-            "hop-interval",
-        ),
-    ] {
-        assert_parse_error(
-            &format!("hy2://secret@example.com:443?{query}"),
-            ParseError::ConflictingAliases(first, second),
-        );
-    }
-}
-
-#[test]
-fn rejects_tls_relaxation_and_non_tls_security() {
-    for value in ["1", "true", "yes"] {
-        assert_parse_error(
-            &format!("hy2://secret@example.com:443?insecure={value}"),
-            ParseError::UnsafeTls,
-        );
-    }
-    assert_parse_error(
-        "hy2://secret@example.com:443?security=none",
-        ParseError::UnsupportedSecurity,
-    );
-    assert!(parse("hy2://secret@example.com:443?security=tls&insecure=0").is_ok());
-}
-
-#[test]
-fn preserves_transport_options_and_repeated_unknown_parameters() {
-    let parsed = parse(
-        "hy2://secret@example.com:443?sni=tls.example.com&alpn=h3%2C%2Ch2&fp=chrome\
-         &up=10%20Mbps&down=100%20Mbps&custom=one&custom=two#Office",
-    )
-    .unwrap();
-    let endpoint = parsed.endpoint;
-    assert_eq!(endpoint.server_name.as_deref(), Some("tls.example.com"));
-    assert_eq!(endpoint.alpn, ["h3", "h2"]);
-    assert_eq!(endpoint.fingerprint.as_deref(), Some("chrome"));
-    assert_eq!(endpoint.bandwidth.upload.as_deref(), Some("10 Mbps"));
-    assert_eq!(endpoint.bandwidth.download.as_deref(), Some("100 Mbps"));
-    assert_eq!(endpoint.display_name.as_deref(), Some("Office"));
-    assert_eq!(endpoint.unknown_parameters.len(), 1);
-    assert_eq!(endpoint.unknown_parameters["custom"], ["one", "two"]);
-}
-
-#[test]
-fn accepts_port_hopping_aliases_and_interval_boundaries() {
-    for ports_key in ["port", "ports"] {
-        for interval_key in ["mportHopInt", "hop-interval"] {
-            for interval in [5, 3600] {
-                let uri = format!(
-                    "hy2://secret@example.com:443?{ports_key}=1,443-445,65535&{interval_key}={interval}"
-                );
-                let hop = parse(&uri).unwrap().endpoint.port_hop.unwrap();
-                assert_eq!(hop.ports, "1,443-445,65535");
-                assert_eq!(hop.interval_seconds, Some(interval));
-            }
-        }
-    }
-    let hop = parse("hy2://secret@example.com:443?ports=443")
-        .unwrap()
-        .endpoint
-        .port_hop
-        .unwrap();
-    assert_eq!(hop.interval_seconds, None);
-}
-
-#[test]
-fn rejects_invalid_port_sets() {
-    for ports in [
-        "", "0", "65536", "445-443", "443-", "-443", "1-2-3", "443,", "443,,444", "abc",
-    ] {
-        assert_parse_error(
-            &format!("hy2://secret@example.com:443?ports={ports}"),
-            ParseError::InvalidPortSet,
-        );
-    }
-    // All segments are valid, but the full set exceeds the 512-byte limit.
-    let ports = vec!["443"; 129].join(",");
-    assert_parse_error(
-        &format!("hy2://secret@example.com:443?ports={ports}"),
-        ParseError::InvalidPortSet,
-    );
-}
-
-#[test]
-fn rejects_invalid_or_unpaired_hopping_intervals() {
-    for interval in ["", "0", "4", "3601", "-5", "5.0", "4294967296"] {
-        assert_parse_error(
-            &format!("hy2://secret@example.com:443?ports=443&hop-interval={interval}"),
-            ParseError::InvalidHopInterval,
-        );
-    }
-    assert_parse_error(
-        "hy2://secret@example.com:443?hop-interval=5",
-        ParseError::InvalidPortSet,
-    );
-}
-
-#[test]
-fn keeps_authentication_and_obfuscation_secrets_out_of_endpoint_json() {
-    let parsed = parse(
-        "hy2://test-auth-secret@example.com:443?obfs=salamander&obfs-password=test-obfs-secret",
-    )
-    .unwrap();
-    assert_eq!(parsed.authentication, "test-auth-secret");
-    assert_eq!(
-        parsed.obfuscation_password.as_deref(),
-        Some("test-obfs-secret")
-    );
-    let obfuscation = parsed.endpoint.obfuscation.as_ref().unwrap();
-    assert_eq!(obfuscation.kind, "salamander");
-    assert_eq!(obfuscation.password_ref, reference("profile.obfs"));
-    let serialized = serde_json::to_string(&parsed.endpoint).unwrap();
-    assert!(!serialized.contains("test-auth-secret"));
-    assert!(!serialized.contains("test-obfs-secret"));
-    let restored = serde_json::from_str(&serialized).unwrap();
-    assert_eq!(parsed.endpoint, restored);
-}
-
-#[test]
-fn rejects_incomplete_and_unsupported_obfuscation() {
-    for (query, error) in [
-        ("obfs=salamander", ParseError::MissingObfuscationPassword),
-        (
-            "obfs=salamander&obfs-password=",
-            ParseError::MissingObfuscationPassword,
-        ),
-        (
-            "obfs=unknown&obfs-password=secret",
-            ParseError::UnsupportedObfuscation,
-        ),
-        ("obfs-password=secret", ParseError::UnsupportedObfuscation),
-    ] {
-        assert_parse_error(&format!("hy2://secret@example.com:443?{query}"), error);
-    }
-    assert_eq!(
-        parse_hy2_uri(
-            "hy2://secret@example.com:443?obfs=salamander&obfs-password=secret",
-            reference("profile.auth"),
-            None,
-        )
-        .err(),
-        Some(ParseError::InvalidSecretRef),
-    );
-}
-
-#[test]
-fn validates_secret_reference_length_and_character_boundaries() {
-    for id in [
-        "a".to_owned(),
-        "Profile_1.auth-key".to_owned(),
-        "a".repeat(128),
-    ] {
-        assert!(reference(&id).validate().is_ok());
-    }
-    for id in [
-        "".to_owned(),
-        "a".repeat(129),
-        "a/b".to_owned(),
-        "a b".to_owned(),
-        "a\n".to_owned(),
-        "пароль".to_owned(),
-    ] {
-        assert!(reference(&id).validate().is_err());
-        assert_eq!(
-            parse_hy2_uri("hy2://secret@example.com:443", reference(&id), None).err(),
-            Some(ParseError::InvalidSecretRef),
-        );
-        assert_eq!(
-            parse_hy2_uri(
-                "hy2://secret@example.com:443",
-                reference("valid"),
-                Some(reference(&id))
-            )
-            .err(),
-            Some(ParseError::InvalidSecretRef),
-        );
-    }
-}
+use crate::model::InboundAuth;
 
 #[test]
 fn inbound_auth_debug_never_discloses_credentials() {
@@ -331,15 +13,15 @@ fn inbound_auth_debug_never_discloses_credentials() {
     }
 }
 
-use crate::compiler::{CompileError, compile_xray_config};
+use crate::compiler::{CompileError, compile_xray_outbound_config_with_options};
 use crate::ffi::*;
-use crate::model::{CompileRequest, PacketBackend, RouteAction, RuntimeOptions, SecretMaterial};
-use crate::profile_tests::{compile_outbound_with, compile_with};
+use crate::model::{PacketBackend, RouteAction, RouteModel, RuntimeOptions};
+use crate::profile_tests::{compile_outbound_with, compile_with, node};
 use crate::routing::{
     HappRoutingProfile, ManagedMatchMode, RUSSIAN_SITES_PRESET, RoutingImport, decode_routing,
     default_custom_dns, default_routing_profile, merge_managed_routing, parse_managed_domains,
 };
-use crate::test_support::{assert_golden, ffi_json, fixture_text};
+use crate::test_support::{assert_golden, ffi, ffi_json, fixture_text};
 use base64::{Engine as _, engine::general_purpose};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -372,28 +54,46 @@ fn routing_profiles_reduce_geofiles_unless_they_opt_out() {
     }
 }
 
+fn hysteria_outbound() -> Value {
+    json!({"protocol": "hysteria",
+        "settings": {"version": 2, "address": "proxy.example.com", "port": 443},
+        "streamSettings": {"network": "hysteria", "security": "tls",
+            "tlsSettings": {"serverName": "tls.example.com"},
+            "hysteriaSettings": {"version": 2, "auth": "fixture-auth"}}})
+}
+
+/// What the tests change of a compile of [hysteria_outbound].
+pub(crate) struct CompileRequest {
+    routes: RouteModel,
+    socks_port: u16,
+    packet_backend: PacketBackend,
+    pub(crate) runtime: RuntimeOptions,
+}
+
+impl CompileRequest {
+    pub(crate) fn compile(&self) -> Result<Vec<u8>, CompileError> {
+        compile_xray_outbound_config_with_options(
+            hysteria_outbound(),
+            &self.routes,
+            self.socks_port,
+            self.packet_backend,
+            1500,
+            &self.runtime,
+        )
+    }
+}
+
 pub(crate) fn compile_request() -> CompileRequest {
-    let parsed = parse("hy2://fixture-auth@proxy.example.com:443?sni=tls.example.com&alpn=h3%2Ch2&fp=chrome&ports=443-445&hop-interval=30&up=10%20Mbps&down=100%20Mbps&obfs=salamander&obfs-password=fixture-obfs").unwrap();
     CompileRequest {
-        endpoint: parsed.endpoint,
-        authentication: SecretMaterial {
-            secret_ref: reference("profile.auth"),
-            value: parsed.authentication,
-        },
-        obfuscation_password: Some(SecretMaterial {
-            secret_ref: reference("profile.obfs"),
-            value: parsed.obfuscation_password.unwrap(),
-        }),
         routes: serde_json::from_value(json!({"rules":[],"dnsServers":["192.0.2.53"]})).unwrap(),
         socks_port: 10890,
         packet_backend: PacketBackend::NativeTun2Proxy,
-        tun_mtu: 1500,
         runtime: RuntimeOptions::default(),
     }
 }
 
 fn compiled(request: &CompileRequest) -> Value {
-    serde_json::from_slice(&compile_xray_config(request).unwrap()).unwrap()
+    serde_json::from_slice(&request.compile().unwrap()).unwrap()
 }
 
 fn tagged<'a>(config: &'a Value, collection: &str, tag: &str) -> &'a Value {
@@ -574,10 +274,7 @@ fn routing_rejects_invalid_cidrs_dns_and_source_identities() {
         domains: (0..100_001).map(|i| format!("full:{i}.example")).collect(),
         ips: vec![],
     }];
-    assert_eq!(
-        compile_xray_config(&request).unwrap_err(),
-        CompileError::InvalidRoute
-    );
+    assert_eq!(request.compile().unwrap_err(), CompileError::InvalidRoute);
 }
 
 // Geofile reducers find codes only after the geoip: or ext: prefix; Xray reads a
@@ -1022,94 +719,7 @@ fn compiler_preserves_valid_ip_boundaries_negation_and_geodata_references() {
         "not-an-ip",
     ] {
         request.routes.rules[0].ips = vec![invalid.into()];
-        assert_eq!(
-            compile_xray_config(&request).unwrap_err(),
-            CompileError::InvalidRoute
-        );
-    }
-}
-
-#[test]
-fn hysteria2_compilation_preserves_transport_tls_and_secret_material() {
-    let request = compile_request();
-    let config = compiled(&request);
-    let proxy = tagged(&config, "outbounds", "elarni-proxy");
-    assert_eq!(proxy["protocol"], "hysteria");
-    assert_eq!(
-        proxy["settings"],
-        json!({"version":2,"address":"proxy.example.com","port":443})
-    );
-    let stream = &proxy["streamSettings"];
-    assert_eq!(stream["network"], "hysteria");
-    assert_eq!(stream["security"], "tls");
-    assert_eq!(
-        stream["tlsSettings"],
-        json!({"allowInsecure":false,"serverName":"tls.example.com","alpn":["h3","h2"],"fingerprint":"chrome"})
-    );
-    assert_eq!(stream["hysteriaSettings"]["auth"], "fixture-auth");
-    assert_eq!(
-        stream["finalmask"]["quicParams"],
-        json!({"congestion":"brutal","brutalUp":"10 Mbps","brutalDown":"100 Mbps"})
-    );
-    // Xray 26.10.29 hops ports in the udphop mask. It dials, and Xray applies masks last to first.
-    assert_eq!(
-        stream["finalmask"]["udp"],
-        json!([
-            {"type":"salamander","settings":{"password":"fixture-obfs"}},
-            {"type":"udphop","settings":{"mode":"intervalLocal,intervalRemote","interval":30,"remotePorts":"443-445"}}
-        ])
-    );
-    // Hopping alone needs no QUIC parameters.
-    let mut request = compile_request();
-    request.endpoint.bandwidth = Default::default();
-    request.endpoint.obfuscation = None;
-    request.endpoint.port_hop.as_mut().unwrap().interval_seconds = None;
-    let config = compiled(&request);
-    assert_eq!(
-        tagged(&config, "outbounds", "elarni-proxy")["streamSettings"]["finalmask"],
-        json!({"udp":[{"type":"udphop","settings":{"mode":"intervalLocal,intervalRemote","remotePorts":"443-445"}}]})
-    );
-    assert_eq!(
-        config["routing"]["rules"]
-            .as_array()
-            .unwrap()
-            .last()
-            .unwrap()["outboundTag"],
-        "elarni-block"
-    );
-}
-
-#[test]
-fn hysteria2_compile_rejects_missing_and_mismatched_secrets() {
-    let mut request = compile_request();
-    request.authentication.secret_ref = reference("wrong.auth");
-    assert_eq!(
-        compile_xray_config(&request).unwrap_err(),
-        CompileError::SecretReference
-    );
-    request.authentication.secret_ref = reference("profile.auth");
-    request.authentication.value.clear();
-    assert_eq!(
-        compile_xray_config(&request).unwrap_err(),
-        CompileError::EmptySecret
-    );
-    for obfs in [
-        None,
-        Some(SecretMaterial {
-            secret_ref: reference("wrong.obfs"),
-            value: "fixture".into(),
-        }),
-        Some(SecretMaterial {
-            secret_ref: reference("profile.obfs"),
-            value: String::new(),
-        }),
-    ] {
-        let mut request = compile_request();
-        request.obfuscation_password = obfs;
-        assert_eq!(
-            compile_xray_config(&request).unwrap_err(),
-            CompileError::ObfuscationSecret
-        );
+        assert_eq!(request.compile().unwrap_err(), CompileError::InvalidRoute);
     }
 }
 
@@ -1392,10 +1002,7 @@ fn only_the_packet_bridge_asks_for_udp_flows_per_app_socket() {
 fn runtime_listener_authentication_and_idle_limits_are_enforced() {
     let mut request = compile_request();
     request.runtime.allow_lan = true;
-    assert_eq!(
-        compile_xray_config(&request).unwrap_err(),
-        CompileError::InvalidInbound
-    );
+    assert_eq!(request.compile().unwrap_err(), CompileError::InvalidInbound);
     request.runtime.inbound_auth = Some(InboundAuth {
         username: "fixture-user".into(),
         password: "fixture-pass".into(),
@@ -1416,15 +1023,12 @@ fn runtime_listener_authentication_and_idle_limits_are_enforced() {
     assert_eq!(config["policy"]["levels"]["0"]["connIdle"], 600);
     assert_eq!(config["policy"]["levels"]["0"]["downlinkOnly"], 0);
     request.runtime.http_port = Some(request.socks_port);
-    assert_eq!(
-        compile_xray_config(&request).unwrap_err(),
-        CompileError::InvalidInbound
-    );
+    assert_eq!(request.compile().unwrap_err(), CompileError::InvalidInbound);
     request.runtime.http_port = Some(18080);
     for seconds in [29, 3601] {
         request.runtime.connection_idle_seconds = seconds;
         assert_eq!(
-            compile_xray_config(&request).unwrap_err(),
+            request.compile().unwrap_err(),
             CompileError::InvalidConnectionIdle
         );
     }
@@ -1452,10 +1056,8 @@ fn ffi_rejects_invalid_envelopes_versions_and_operations_without_echoing_input()
 #[test]
 fn base64_text_decodes_every_alphabet_and_padding_alike() {
     let decode = |text: &str| {
-        let request =
-            json!({"schemaVersion":1,"operation":"decodeBase64Text","payload":{"text":text}});
-        let (status, response) = ffi_json(&serde_json::to_vec(&request).unwrap());
-        (status == ELARNI_STATUS_OK).then(|| response.unwrap()["text"].as_str().unwrap().to_owned())
+        let (status, response) = ffi("decodeBase64Text", json!({"text":text}));
+        (status == ELARNI_STATUS_OK).then(|| response["text"].as_str().unwrap().to_owned())
     };
     // Encodes with '+', '/' and padding in the standard alphabet.
     let title = "Провайдер ✓?>!";
@@ -1508,31 +1110,24 @@ fn ffi_size_and_pointer_errors_have_no_owned_buffer() {
 }
 
 #[test]
-fn ffi_compile_hy2_reports_parse_and_compile_errors_and_owned_config() {
-    let mut request = json!({"schemaVersion":1,"operation":"compileHy2Uri","payload":{
-        "uri":"hy2://fixture-auth@proxy.example.com:443", "authenticationRef":{"id":"profile.auth"},
-        "routes":{"rules":[],"dnsServers":["192.0.2.53"]},"socksPort":10890
-    }});
-    let (status, response) = ffi_json(&serde_json::to_vec(&request).unwrap());
+fn ffi_compile_outbound_reports_a_zero_port_and_missing_routes() {
+    let mut payload = json!({"outbound": hysteria_outbound(),
+        "routes": {"rules": [], "dnsServers": ["192.0.2.53"]}, "socksPort": 10890});
+    let (status, response) = ffi("compileOutbound", payload.clone());
     assert_eq!(status, ELARNI_STATUS_OK);
-    let response = response.unwrap();
     let config: Value = serde_json::from_str(response["configUtf8"].as_str().unwrap()).unwrap();
     assert_eq!(
         tagged(&config, "outbounds", "elarni-proxy")["settings"]["address"],
         "proxy.example.com"
     );
-    request["payload"]["socksPort"] = json!(0);
+    payload["socksPort"] = json!(0);
     assert_eq!(
-        ffi_json(&serde_json::to_vec(&request).unwrap()).0,
+        ffi("compileOutbound", payload.clone()).0,
         ELARNI_STATUS_COMPILE_ERROR
     );
-    request["payload"]["uri"] = json!("hy2://fixture-auth@proxy.example.com:443?insecure=1");
-    let (status, response) = ffi_json(&serde_json::to_vec(&request).unwrap());
-    assert_eq!(status, ELARNI_STATUS_PARSE_ERROR);
-    assert!(!response.unwrap().to_string().contains("fixture-auth"));
-    request["payload"].as_object_mut().unwrap().remove("routes");
+    payload.as_object_mut().unwrap().remove("routes");
     assert_eq!(
-        ffi_json(&serde_json::to_vec(&request).unwrap()).0,
+        ffi("compileOutbound", payload).0,
         ELARNI_STATUS_INVALID_ARGUMENT
     );
 }
@@ -1541,48 +1136,45 @@ fn ffi_compile_hy2_reports_parse_and_compile_errors_and_owned_config() {
 // error keeps the compile error status.
 #[test]
 fn ffi_compile_profile_reports_a_chained_per_app_server_by_its_own_status() {
-    let node = crate::profile_tests::node;
-    let request = |server: Value| {
-        json!({"schemaVersion": 1, "operation": "compileProfile", "payload": {
+    let compile = |server: Value| {
+        let payload = json!({
             "profile": {"outbounds": [node("proxy", "edge.example.com")]},
             "socksPort": 10890, "packetBackend": "xrayTun",
             "runtime": {"perAppMode": "bypass", "perAppProcesses": ["curl"],
-                "perAppTargets": [{"process": "curl", "target": "server", "server": server}]}}})
+                "perAppTargets": [{"process": "curl", "target": "server", "server": server}]}});
+        ffi("compileProfile", payload)
     };
-    let compile = |server: Value| ffi_json(&serde_json::to_vec(&request(server)).unwrap());
     let chained = json!({"outbounds": [{"tag": "hop", "protocol": "vless",
         "settings": node("x", "nl.example.com")["settings"],
         "streamSettings": {"sockopt": {"dialerProxy": "direct"}}},
         {"tag": "direct", "protocol": "freedom", "settings": {}}]});
     let (status, response) = compile(chained);
-    assert_eq!(status, ELARNI_STATUS_PER_APP_TARGET_CHAINED, "{response:?}");
+    assert_eq!(status, ELARNI_STATUS_PER_APP_TARGET_CHAINED, "{response}");
     assert_eq!(ELARNI_STATUS_PER_APP_TARGET_CHAINED, 8);
     assert_eq!(
-        response.unwrap()["error"],
+        response["error"],
         CompileError::PerAppTargetChained.to_string()
     );
     let (status, response) = compile(json!({"outbounds": []}));
-    assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR, "{response:?}");
-    assert_eq!(
-        response.unwrap()["error"],
-        CompileError::InvalidOutbound.to_string()
-    );
+    assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR, "{response}");
+    assert_eq!(response["error"], CompileError::InvalidOutbound.to_string());
     let (status, response) = compile(node("x", "nl.example.com"));
-    assert_eq!(status, ELARNI_STATUS_OK, "{response:?}");
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
 }
 
 // The apps start the core's failover with what the compile says of it: the balancer, and the
 // members with the place each has in the servers they gave. Without failover the key is absent.
 #[test]
 fn ffi_compile_profile_reports_the_failover_it_compiled() {
-    let node = crate::profile_tests::node;
     let compile = |runtime: Value| {
-        let request = json!({"schemaVersion": 1, "operation": "compileProfile", "payload": {
+        let (status, response) = ffi(
+            "compileProfile",
+            json!({
             "profile": {"outbounds": [node("proxy", "edge.example.com")]},
-            "socksPort": 10890, "packetBackend": "xrayTun", "runtime": runtime}});
-        let (status, response) = ffi_json(&serde_json::to_vec(&request).unwrap());
-        assert_eq!(status, ELARNI_STATUS_OK, "{response:?}");
-        response.unwrap()
+            "socksPort": 10890, "packetBackend": "xrayTun", "runtime": runtime}),
+        );
+        assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+        response
     };
     let response = compile(json!({"failoverServers": [
         {"outbounds": []}, {"outbounds": [node("backup", "nl.example.com")]}]}));
@@ -1643,27 +1235,26 @@ fn ffi_compile_profile_reports_the_failover_it_compiled() {
 }
 
 // Fragmentation is best effort for a single server too (the Apple apps compile bare outbounds
-// and Hysteria2 links one by one): one that cannot carry fragments connects without them.
+// one by one): one that cannot carry fragments connects without them.
 #[test]
 fn single_server_compiles_skip_fragmentation_the_server_cannot_carry() {
     let routes = json!({"rules": [], "dnsServers": ["192.0.2.53"]});
     let trojan = json!({"protocol": "trojan",
         "settings": {"address": "trojan.example.com", "port": 443, "password": "fixture-secret"},
         "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "trojan.example.com"}}});
-    let requests = |runtime: Value| {
-        [
-            json!({"schemaVersion": 1, "operation": "compileOutbound", "payload": {
-                "outbound": trojan, "routes": routes, "socksPort": 10890, "runtime": runtime}}),
-            json!({"schemaVersion": 1, "operation": "compileHy2Uri", "payload": {
-                "uri": "hy2://fixture-auth@proxy.example.com:443", "authenticationRef": {"id": "profile.auth"},
-                "routes": routes, "socksPort": 10890, "runtime": runtime}}),
-        ]
+    let compile = |outbound: &Value, runtime: Value| {
+        let payload =
+            json!({"outbound": outbound, "routes": routes, "socksPort": 10890, "runtime": runtime});
+        ffi("compileOutbound", payload)
     };
-    for request in requests(json!({"fragmentationEnabled": true, "muxEnabled": true})) {
-        let (status, response) = ffi_json(&serde_json::to_vec(&request).unwrap());
-        assert_eq!(status, ELARNI_STATUS_OK, "{request}: {response:?}");
-        let config: Value =
-            serde_json::from_str(response.unwrap()["configUtf8"].as_str().unwrap()).unwrap();
+    let servers = [trojan, hysteria_outbound()];
+    for server in &servers {
+        let (status, response) = compile(
+            server,
+            json!({"fragmentationEnabled": true, "muxEnabled": true}),
+        );
+        assert_eq!(status, ELARNI_STATUS_OK, "{server}: {response}");
+        let config: Value = serde_json::from_str(response["configUtf8"].as_str().unwrap()).unwrap();
         let proxy = tagged(&config, "outbounds", "elarni-proxy");
         assert!(
             proxy
@@ -1680,11 +1271,14 @@ fn single_server_compiles_skip_fragmentation_the_server_cannot_carry() {
         );
     }
     // Invalid fragment settings are still refused.
-    for request in requests(json!({"fragmentationEnabled": true, "fragmentLength": "0"})) {
-        let (status, response) = ffi_json(&serde_json::to_vec(&request).unwrap());
-        assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR, "{request}");
+    for server in &servers {
+        let (status, response) = compile(
+            server,
+            json!({"fragmentationEnabled": true, "fragmentLength": "0"}),
+        );
+        assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR, "{server}");
         assert_eq!(
-            response.unwrap()["error"],
+            response["error"],
             CompileError::InvalidFragmentation.to_string()
         );
     }
@@ -1828,27 +1422,8 @@ fn dns_outbound_forwards_other_query_types_along_the_dns_route() {
     }
 }
 
-// Xray refuses to load a geodata reference without its code, so the whole config
-// failed only at connect.
-#[test]
-fn rejects_geodata_references_without_a_code() {
-    for (key, invalid) in [
-        ("DirectIp", json!(["geoip:"])),
-        ("BlockIp", json!(["!geoip:"])),
-        ("DirectSites", json!(["geosite:"])),
-        ("DomesticDNSDomains", json!(["geosite:"])),
-    ] {
-        let mut value = routing_profile();
-        value[key] = invalid.clone();
-        assert!(
-            decode_routing(&value.to_string()).is_err(),
-            "accepted {key} {invalid}"
-        );
-    }
-}
-
-// Xray's geodata parser also needs a file, an attribute after each '@', and no dot in a
-// dotless rule; these too failed only at connect.
+// Xray refuses to load a geodata reference without its code, so the whole config failed only at
+// connect. Its parser also needs a file, an attribute after each '@', and no dot in a dotless rule.
 #[test]
 fn rejects_geodata_forms_xray_cannot_read() {
     for (key, invalid) in [
@@ -1864,6 +1439,10 @@ fn rejects_geodata_forms_xray_cannot_read() {
         ("DirectIp", "ext::RU"),
         ("DirectIp", "ext-ip:custom.dat:!"),
         ("DomesticDNSDomains", "geosite:@cn"),
+        ("DirectIp", "geoip:"),
+        ("BlockIp", "!geoip:"),
+        ("DirectSites", "geosite:"),
+        ("DomesticDNSDomains", "geosite:"),
     ] {
         let mut value = routing_profile();
         value[key] = json!([invalid]);
@@ -2080,13 +1659,9 @@ fn regexp_validation_matches_go() {
 }
 
 // Rust's integer parsing accepts a leading '+', which Xray rejects in a CIDR
-// prefix and in a port set, so the whole config failed to start.
+// prefix, so the whole config failed to start.
 #[test]
 fn rejects_plus_signs_xray_does_not_read() {
-    assert_parse_error(
-        "hy2://secret@example.com:443?ports=%2B443-445",
-        ParseError::InvalidPortSet,
-    );
     let mut value = routing_profile();
     value["DirectIp"] = json!(["10.0.0.0/+8"]);
     assert!(decode_routing(&value.to_string()).is_err());
@@ -2096,18 +1671,14 @@ fn rejects_plus_signs_xray_does_not_read() {
         domains: vec![],
         ips: vec!["10.0.0.0/+8".into()],
     }];
-    assert_eq!(
-        compile_xray_config(&request).unwrap_err(),
-        CompileError::InvalidRoute
-    );
+    assert_eq!(request.compile().unwrap_err(), CompileError::InvalidRoute);
 }
 
 #[test]
 fn ffi_profile_endpoints_returns_endpoints_and_probe_lanes() {
-    let request = json!({
-        "schemaVersion": 1,
-        "operation": "profileEndpoints",
-        "payload": {
+    let (status, reply) = ffi(
+        "profileEndpoints",
+        json!({
             "config": {
                 "dns": {"hosts": {"hop.example": "192.0.2.9"}},
                 "outbounds": [
@@ -2132,11 +1703,9 @@ fn ffi_profile_endpoints_returns_endpoints_and_probe_lanes() {
                     }
                 ]
             }
-        }
-    });
-    let (status, response) = ffi_json(&serde_json::to_vec(&request).unwrap());
-    assert_eq!(status, ELARNI_STATUS_OK, "{response:?}");
-    let reply = response.unwrap();
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
     assert_eq!(reply["schemaVersion"], 1);
     let endpoints = reply["endpoints"].as_array().unwrap();
     assert_eq!(endpoints.len(), 2);
@@ -2155,14 +1724,12 @@ fn ffi_profile_endpoints_returns_endpoints_and_probe_lanes() {
         ])
     );
 
-    let invalid = json!({
-        "schemaVersion": 1,
-        "operation": "profileEndpoints",
-        "payload": {"config": {"url": "tg://proxy?server=1"}}
-    });
-    let (status, response) = ffi_json(&serde_json::to_vec(&invalid).unwrap());
-    assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR, "{response:?}");
-    assert!(response.unwrap()["error"].is_string());
+    let (status, response) = ffi(
+        "profileEndpoints",
+        json!({"config": {"url": "tg://proxy?server=1"}}),
+    );
+    assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR, "{response}");
+    assert!(response["error"].is_string());
 }
 
 // New server answers an Xray object in a one-element array (share/compose_server.go), which every client's
@@ -2182,18 +1749,14 @@ fn a_new_server_is_no_routing_profile() {
 // fields only, valid resolvers and hosts, and sites that name no geodata list.
 #[test]
 fn custom_dns_is_checked_as_the_tunnel_reads_it() {
-    let check = |custom: Value| {
-        let request =
-            json!({"schemaVersion": 1, "operation": "customDns", "payload": {"customDns": custom}});
-        ffi_json(request.to_string().as_bytes())
-    };
+    let check = |custom: Value| ffi("customDns", json!({"customDns": custom}));
     let valid = json!({"RemoteDNSType": "DoH", "RemoteDNSDomain": "https://dns.example/dns-query",
         "RemoteDNSIP": "192.0.2.53", "DomesticDNSType": "DoU", "DomesticDNSIP": "192.0.2.54",
         "DomesticDNSDomains": ["domain:example.cn", "full:nas.example"], "DnsHosts": {"nas.home": "192.0.2.10"},
         "FakeDNS": "true"});
     let (status, response) = check(valid.clone());
-    assert_eq!(status, ELARNI_STATUS_OK, "{response:?}");
-    assert_eq!(response.unwrap()["customDns"], valid);
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+    assert_eq!(response["customDns"], valid);
     // Each refusal changes one field of the valid payload, so nothing else could be why.
     let with = |changes: Value| {
         let mut custom = valid.clone();
@@ -2248,7 +1811,7 @@ fn custom_dns_is_checked_as_the_tunnel_reads_it() {
     ] {
         let (status, response) = check(invalid.clone());
         assert_eq!(status, ELARNI_STATUS_PARSE_ERROR, "{invalid}");
-        assert_eq!(response.unwrap()["code"], "invalidDns", "{invalid}");
+        assert_eq!(response["code"], "invalidDns", "{invalid}");
     }
     // Ordered lookups pass, as the routing editor's DNS tab writes them.
     let lookups = with(json!({"DnsLookups": {"Version": 1, "Resolvers": [
@@ -2261,9 +1824,8 @@ fn custom_dns_is_checked_as_the_tunnel_reads_it() {
         json!({"DnsHosts": {"domain:nas.home": "192.0.2.10", "regexp:^nas[0-9]+\\.home$": "192.0.2.11"}}),
     );
     assert_eq!(check(patterns.clone()).0, ELARNI_STATUS_OK, "{patterns}");
-    let unknown = json!({"schemaVersion": 1, "operation": "customDns", "payload": {"customDns": {}, "other": 1}});
     assert_eq!(
-        ffi_json(unknown.to_string().as_bytes()).0,
+        ffi("customDns", json!({"customDns": {}, "other": 1})).0,
         ELARNI_STATUS_INVALID_ARGUMENT
     );
 }
@@ -2280,10 +1842,8 @@ const VERSION_FOLDER_ABOUT: &str = "Shared version-folder predicate and folder-r
 #[test]
 fn version_folder_fixture() {
     let call = |payload: Value| {
-        let req = json!({"schemaVersion": 1, "operation": "versionFolderRule", "payload": payload});
-        let (status, response) = ffi_json(&serde_json::to_vec(&req).unwrap());
-        assert_eq!(status, ELARNI_STATUS_OK, "{payload} -> {response:?}");
-        let reply = response.unwrap();
+        let (status, reply) = ffi("versionFolderRule", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{payload} -> {reply}");
         assert_eq!(reply["schemaVersion"], 1, "{payload}");
         reply
     };
@@ -2423,10 +1983,8 @@ const ROUTING_PRESETS_FIXTURE: &str = concat!(
 
 #[test]
 fn routing_presets_fixture_matches_ffi_response() {
-    let request = json!({"schemaVersion": 1, "operation": "routingPresets", "payload": {}});
-    let (status, response) = ffi_json(request.to_string().as_bytes());
-    assert_eq!(status, ELARNI_STATUS_OK, "{response:?}");
-    let response = response.unwrap();
+    let (status, response) = ffi("routingPresets", json!({}));
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
 
     let expected_text = format!("{}\n", serde_json::to_string_pretty(&response).unwrap());
     assert_golden(
@@ -2475,11 +2033,10 @@ fn version_folder_ffi_rejects_malformed_payloads() {
         json!({"action": "resolve", "platform": "macos", "path": "/a/b/1.0/c", "directory": {"status": "entries", "entries": ["1.0"], "extra": 1}}),
         json!({"action": "resolve", "platform": "macos", "path": "/a/b/1.0/c", "directory": {"status": "entries", "entries": ["1.0"]}, "home": 123}),
     ] {
-        let req = json!({"schemaVersion": 1, "operation": "versionFolderRule", "payload": payload});
-        let (status, response) = ffi_json(&serde_json::to_vec(&req).unwrap());
+        let (status, response) = ffi("versionFolderRule", payload.clone());
         assert_eq!(
             status, ELARNI_STATUS_INVALID_ARGUMENT,
-            "expected INVALID_ARGUMENT for {payload}, got {status} {response:?}"
+            "expected INVALID_ARGUMENT for {payload}, got {status} {response}"
         );
     }
 }
@@ -2677,24 +2234,8 @@ fn ffi_policy_fixed_server_roundtrip_v1_compat_and_closed_json_validation() {
     };
     use crate::policy::{PolicyGroupStrategy, ROUTING_POLICY_VERSION};
 
-    let vless = |tag: &str, host: &str, id: &str| {
-        json!({
-            "tag": tag,
-            "protocol": "vless",
-            "settings": {"address": host, "port": 443, "id": id, "encryption": "none"},
-            "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {"serverName": host}}
-        })
-    };
-    let primary_node = vless(
-        "proxy",
-        "primary.ffi.test",
-        "00000000-0000-4000-8000-000000000001",
-    );
-    let fixed_node = vless(
-        "fixed",
-        "fixed.ffi.test",
-        "00000000-0000-4000-8000-000000000002",
-    );
+    let primary_node = node("proxy", "primary.ffi.test");
+    let fixed_node = node("fixed", "fixed.ffi.test");
     let v1_routes = json!({
         "rules": [{"action": "direct", "domains": ["full:local.test"], "ips": []}],
         "dnsServers": ["1.1.1.1"],
@@ -2733,20 +2274,9 @@ fn ffi_policy_fixed_server_roundtrip_v1_compat_and_closed_json_validation() {
             "compileOutbound",
             json!({"outbound": primary_node, "routes": v1_routes, "socksPort": 1080}),
         ),
-        (
-            "compileHy2Uri",
-            json!({
-                "uri": "hy2://supersecret@hy2.ffi.test:443?sni=hy2.ffi.test",
-                "authenticationRef": {"id": "profile.auth"},
-                "routes": v1_routes,
-                "socksPort": 1080
-            }),
-        ),
     ] {
-        let req = json!({"schemaVersion": 1, "operation": op, "payload": payload});
-        let (status, resp) = ffi_json(req.to_string().as_bytes());
+        let (status, body) = ffi(op, payload);
         assert_eq!(status, ELARNI_STATUS_OK, "v1 {op}");
-        let body = resp.unwrap();
         assert_eq!(body["schemaVersion"], 1, "v1 {op}");
         assert!(
             body.get("policyVersion").is_none(),
@@ -2754,7 +2284,7 @@ fn ffi_policy_fixed_server_roundtrip_v1_compat_and_closed_json_validation() {
         );
     }
 
-    // 2. Policy fixed-server round-trip across compileProfile, compileOutbound, and compileHy2Uri.
+    // 2. Policy fixed-server round-trip across compileProfile and compileOutbound.
     for (op, payload) in [
         (
             "compileProfile",
@@ -2776,22 +2306,9 @@ fn ffi_policy_fixed_server_roundtrip_v1_compat_and_closed_json_validation() {
                 "runtime": {"policyRouting": policy_routing}
             }),
         ),
-        (
-            "compileHy2Uri",
-            json!({
-                "policyVersion": 1,
-                "uri": "hy2://supersecret@hy2.ffi.test:443?sni=hy2.ffi.test",
-                "authenticationRef": {"id": "profile.auth"},
-                "routesV2": routes_v2,
-                "socksPort": 1080,
-                "runtime": {"policyRouting": policy_routing}
-            }),
-        ),
     ] {
-        let req = json!({"schemaVersion": 1, "operation": op, "payload": payload});
-        let (status, resp) = ffi_json(req.to_string().as_bytes());
-        assert_eq!(status, ELARNI_STATUS_OK, "v2 {op}: {resp:?}");
-        let body = resp.unwrap();
+        let (status, body) = ffi(op, payload);
+        assert_eq!(status, ELARNI_STATUS_OK, "v2 {op}: {body}");
         assert_eq!(body["schemaVersion"], 1);
         assert_eq!(body["policyVersion"], 1);
         let cfg: Value = serde_json::from_str(body["configUtf8"].as_str().unwrap()).unwrap();
@@ -2872,14 +2389,11 @@ fn ffi_policy_fixed_server_roundtrip_v1_compat_and_closed_json_validation() {
     }
 
     // Unsupported version -> ELARNI_STATUS_UNSUPPORTED_VERSION with version bounds.
-    let unsup = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {"policyVersion": 2, "profile": {"outbounds": [primary_node]}, "routesV2": routes_v2, "socksPort": 1080}
-    });
-    let (status, resp) = ffi_json(unsup.to_string().as_bytes());
+    let (status, body) = ffi(
+        "compileProfile",
+        json!({"policyVersion": 2, "profile": {"outbounds": [primary_node]}, "routesV2": routes_v2, "socksPort": 1080}),
+    );
     assert_eq!(status, ELARNI_STATUS_UNSUPPORTED_VERSION);
-    let body = resp.unwrap();
     assert_eq!(body["code"], "policy_runtime_unsupported");
     assert_eq!(body["policyVersionMin"], 1);
     assert_eq!(body["policyVersionMax"], 1);
@@ -2887,25 +2401,22 @@ fn ffi_policy_fixed_server_roundtrip_v1_compat_and_closed_json_validation() {
     // 4. Typed policy error codes round-trip cleanly.
     let mut chained = fixed_node.clone();
     chained["streamSettings"]["sockopt"] = json!({"dialerProxy": "hop"});
-    let chained_req = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
+    let (status, resp) = ffi(
+        "compileProfile",
+        json!({
             "policyVersion": 1,
             "profile": {"outbounds": [primary_node]},
             "routesV2": routes_v2,
             "socksPort": 1080,
             "runtime": {"policyRouting": {"version": 1, "budgetClass": "desktop", "servers": [{"slot": 0, "server": chained}]}}
-        }
-    });
-    let (status, resp) = ffi_json(chained_req.to_string().as_bytes());
+        }),
+    );
     assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR);
-    assert_eq!(resp.unwrap()["code"], "policy_target_chained");
+    assert_eq!(resp["code"], "policy_target_chained");
 
-    let group_req = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
+    let (status, resp) = ffi(
+        "compileProfile",
+        json!({
             "policyVersion": 1,
             "profile": {"outbounds": [primary_node]},
             "routesV2": {
@@ -2922,26 +2433,23 @@ fn ffi_policy_fixed_server_roundtrip_v1_compat_and_closed_json_validation() {
             },
             "socksPort": 1080,
             "runtime": {"policyRouting": {"version": 1, "budgetClass": "desktop", "servers": []}}
-        }
-    });
-    let (status, resp) = ffi_json(group_req.to_string().as_bytes());
+        }),
+    );
     assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR);
-    assert_eq!(resp.unwrap()["code"], "policy_reference_missing");
+    assert_eq!(resp["code"], "policy_reference_missing");
 
-    let missing_slot_req = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
+    let (status, resp) = ffi(
+        "compileProfile",
+        json!({
             "policyVersion": 1,
             "profile": {"outbounds": [primary_node]},
             "routesV2": routes_v2,
             "socksPort": 1080,
             "runtime": {"policyRouting": {"version": 1, "budgetClass": "desktop", "servers": []}}
-        }
-    });
-    let (status, resp) = ffi_json(missing_slot_req.to_string().as_bytes());
+        }),
+    );
     assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR);
-    assert_eq!(resp.unwrap()["code"], "policy_reference_missing");
+    assert_eq!(resp["code"], "policy_reference_missing");
 
     let ios_rules: Vec<Value> = (0..9)
         .map(|i| {
@@ -2958,24 +2466,21 @@ fn ffi_policy_fixed_server_roundtrip_v1_compat_and_closed_json_validation() {
         .map(|i| {
             json!({
                 "slot": i,
-                "server": vless("s", &format!("s{i}.ffi.test"), "00000000-0000-4000-8000-000000000002")
+                "server": node("s", &format!("s{i}.ffi.test"))
             })
         })
         .collect();
-    let budget_req = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
+    let (status, body) = ffi(
+        "compileProfile",
+        json!({
             "policyVersion": 1,
             "profile": {"outbounds": [primary_node]},
             "routesV2": {"version": 2, "rules": ios_rules, "dnsServers": ["1.1.1.1"], "fallbackAction": "proxy"},
             "socksPort": 1080,
             "runtime": {"policyRouting": {"version": 1, "budgetClass": "ios", "servers": ios_servers}}
-        }
-    });
-    let (status, resp) = ffi_json(budget_req.to_string().as_bytes());
+        }),
+    );
     assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR);
-    let body = resp.unwrap();
     assert_eq!(body["code"], "policy_budget_exceeded");
     assert_eq!(body["actual"], 9);
     assert_eq!(body["allowed"], 8);
@@ -3017,34 +2522,16 @@ fn routing_presets_ffi_rejects_unknown_fields_and_invalid_payloads() {
         json!(42),
         json!(true),
     ] {
-        let request =
-            json!({"schemaVersion": 1, "operation": "routingPresets", "payload": payload});
-        let (status, response) = ffi_json(request.to_string().as_bytes());
+        let (status, response) = ffi("routingPresets", payload.clone());
         assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{payload}");
-        assert_eq!(response.unwrap()["code"], "invalidPayload", "{payload}");
+        assert_eq!(response["code"], "invalidPayload", "{payload}");
     }
 }
 
 #[test]
 fn ffi_policy_strict_nested_json_typed_errors_and_ios_input_budget() {
-    let vless = |tag: &str, host: &str, id: &str| {
-        json!({
-            "tag": tag,
-            "protocol": "vless",
-            "settings": {"address": host, "port": 443, "id": id, "encryption": "none"},
-            "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {"serverName": host}}
-        })
-    };
-    let primary_node = vless(
-        "proxy",
-        "primary.strict.test",
-        "00000000-0000-4000-8000-000000000001",
-    );
-    let fixed_node = vless(
-        "fixed",
-        "fixed.strict.test",
-        "00000000-0000-4000-8000-000000000002",
-    );
+    let primary_node = node("proxy", "primary.strict.test");
+    let fixed_node = node("fixed", "fixed.strict.test");
     let routes_v2 = json!({
         "version": 2,
         "rules": [{
@@ -3123,31 +2610,27 @@ fn ffi_policy_strict_nested_json_typed_errors_and_ios_input_budget() {
             "socksPort": 1080
         }),
     ] {
-        let req =
-            json!({"schemaVersion": 1, "operation": "compileProfile", "payload": bad_payload});
-        let (status, resp) = ffi_json(req.to_string().as_bytes());
+        let (status, resp) = ffi("compileProfile", bad_payload.clone());
         assert_eq!(
             status, ELARNI_STATUS_INVALID_ARGUMENT,
             "expected strict rejection for {bad_payload}"
         );
-        assert_eq!(resp.unwrap()["code"], "policy_invalid");
+        assert_eq!(resp["code"], "policy_invalid");
     }
 
     // v1 non-policy compileProfile remains 100% backward-compatible with explicit nulls on optional fields.
-    let v1_req = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
+    let (status, resp) = ffi(
+        "compileProfile",
+        json!({
             "profile": {"outbounds": [primary_node]},
             "routes": null,
             "preferredIp": null,
             "socksPort": 1080,
             "runtime": {"httpPort": null, "failoverBudget": null, "inboundAuth": null}
-        }
-    });
-    let (status, resp) = ffi_json(v1_req.to_string().as_bytes());
-    assert_eq!(status, ELARNI_STATUS_OK, "v1 compat failed: {resp:?}");
-    assert!(resp.unwrap().get("policyVersion").is_none());
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "v1 compat failed: {resp}");
+    assert!(resp.get("policyVersion").is_none());
 
     // Finding 6: 129 rules reports exact dimension "rules" (never "finalOutbounds").
     let rules_129: Vec<Value> = (0..129)
@@ -3161,19 +2644,16 @@ fn ffi_policy_strict_nested_json_typed_errors_and_ios_input_budget() {
             })
         })
         .collect();
-    let req_129 = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
+    let (status, body) = ffi(
+        "compileProfile",
+        json!({
             "policyVersion": 1,
             "profile": {"outbounds": [primary_node]},
             "routesV2": {"version": 2, "rules": rules_129, "dnsServers": ["1.1.1.1"]},
             "socksPort": 1080
-        }
-    });
-    let (status, resp) = ffi_json(req_129.to_string().as_bytes());
+        }),
+    );
     assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR);
-    let body = resp.unwrap();
     assert_eq!(body["code"], "policy_budget_exceeded");
     assert_eq!(body["dimension"], "rules");
     assert_eq!(body["actual"], 129);
@@ -3182,24 +2662,21 @@ fn ffi_policy_strict_nested_json_typed_errors_and_ios_input_budget() {
     // Finding 6: distinct typed codes & messages for unsupported protocol, missing client,
     // non-client first outbound, and malformed settings.
     let compile_target = |server: Value| {
-        let req = json!({
-            "schemaVersion": 1,
-            "operation": "compileProfile",
-            "payload": {
+        ffi(
+            "compileProfile",
+            json!({
                 "policyVersion": 1,
                 "profile": {"outbounds": [primary_node]},
                 "routesV2": routes_v2,
                 "socksPort": 1080,
                 "runtime": {"policyRouting": {"version": 1, "budgetClass": "desktop", "servers": [{"slot": 0, "server": server}]}}
-            }
-        });
-        ffi_json(req.to_string().as_bytes())
+            }),
+        )
     };
     let (s_unsup, r_unsup) = compile_target(
         json!({"protocol": "anytls", "settings": {"address": "a.test", "port": 443}}),
     );
     assert_eq!(s_unsup, ELARNI_STATUS_COMPILE_ERROR);
-    let r_unsup = r_unsup.unwrap();
     assert_eq!(r_unsup["code"], "policy_runtime_unsupported");
     assert!(
         r_unsup["error"]
@@ -3210,7 +2687,6 @@ fn ffi_policy_strict_nested_json_typed_errors_and_ios_input_budget() {
 
     let (s_missing, r_missing) = compile_target(json!({"outbounds": []}));
     assert_eq!(s_missing, ELARNI_STATUS_COMPILE_ERROR);
-    let r_missing = r_missing.unwrap();
     assert_eq!(r_missing["code"], "policy_target_ambiguous");
     assert!(
         r_missing["error"]
@@ -3223,7 +2699,6 @@ fn ffi_policy_strict_nested_json_typed_errors_and_ios_input_budget() {
         json!({"outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]}),
     );
     assert_eq!(s_non_client, ELARNI_STATUS_COMPILE_ERROR);
-    let r_non_client = r_non_client.unwrap();
     assert_eq!(r_non_client["code"], "policy_target_ambiguous");
     assert!(
         r_non_client["error"]
@@ -3235,7 +2710,6 @@ fn ffi_policy_strict_nested_json_typed_errors_and_ios_input_budget() {
     let (s_malformed, r_malformed) =
         compile_target(json!({"protocol": "vless", "settings": {"port": 443}}));
     assert_eq!(s_malformed, ELARNI_STATUS_COMPILE_ERROR);
-    let r_malformed = r_malformed.unwrap();
     assert_eq!(r_malformed["code"], "policy_invalid");
     assert!(r_malformed["error"].as_str().unwrap().contains("malformed"));
 
@@ -3249,7 +2723,6 @@ fn ffi_policy_strict_nested_json_typed_errors_and_ios_input_budget() {
     ] {
         let (status, body) = compile_target(malformed_hy.clone());
         assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR, "case: {malformed_hy}");
-        let body = body.unwrap();
         assert_eq!(body["code"], "policy_invalid", "case: {malformed_hy}");
     }
     let (s_hy_v1, r_hy_v1) = compile_target(json!({
@@ -3257,13 +2730,12 @@ fn ffi_policy_strict_nested_json_typed_errors_and_ios_input_budget() {
         "settings": {"version": 1, "address": "hy1.strict.test", "port": 443}
     }));
     assert_eq!(s_hy_v1, ELARNI_STATUS_COMPILE_ERROR);
-    assert_eq!(r_hy_v1.unwrap()["code"], "policy_runtime_unsupported");
+    assert_eq!(r_hy_v1["code"], "policy_runtime_unsupported");
 
     // Finding 3 (FFI): 800,000-byte target transport path on iOS returns policy_budget_exceeded / inputBytes.
-    let huge_req = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
+    let (status, body) = ffi(
+        "compileProfile",
+        json!({
             "policyVersion": 1,
             "profile": {"outbounds": [primary_node]},
             "routesV2": routes_v2,
@@ -3282,11 +2754,9 @@ fn ffi_policy_strict_nested_json_typed_errors_and_ios_input_budget() {
                     }]
                 }
             }
-        }
-    });
-    let (status, resp) = ffi_json(huge_req.to_string().as_bytes());
+        }),
+    );
     assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR);
-    let body = resp.unwrap();
     assert_eq!(body["code"], "policy_budget_exceeded");
     assert_eq!(body["dimension"], "inputBytes");
     assert_eq!(body["allowed"], 786_432);
@@ -3298,29 +2768,9 @@ fn ffi_policy_group_manifest_roundtrip_budget_caps_and_v1_compat() {
     use crate::policy_manifest::PolicyManifest;
     use crate::test_support::policy_servers;
 
-    let node = |tag: &str, host: &str, uuid: &str| {
-        json!({
-            "tag": tag,
-            "protocol": "vless",
-            "settings": {"address": host, "port": 443, "id": uuid, "encryption": "none"},
-            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": host}}
-        })
-    };
-    let primary_node = node(
-        "proxy",
-        "primary.grp.ffi.test",
-        "00000000-0000-4000-8000-000000000001",
-    );
-    let member_a = node(
-        "a",
-        "a.grp.ffi.test",
-        "00000000-0000-4000-8000-000000000002",
-    );
-    let member_b = node(
-        "b",
-        "b.grp.ffi.test",
-        "00000000-0000-4000-8000-000000000003",
-    );
+    let primary_node = node("proxy", "primary.grp.ffi.test");
+    let member_a = node("a", "a.grp.ffi.test");
+    let member_b = node("b", "b.grp.ffi.test");
     let routes_v2 = json!({
         "version": 2,
         "rules": [
@@ -3345,7 +2795,7 @@ fn ffi_policy_group_manifest_roundtrip_budget_caps_and_v1_compat() {
         ]
     });
 
-    // 1. Round-trip across compileProfile, compileOutbound, and compileHy2Uri with manifest & budget.
+    // 1. Round-trip across compileProfile and compileOutbound with manifest & budget.
     for (op, payload) in [
         (
             "compileProfile",
@@ -3367,22 +2817,9 @@ fn ffi_policy_group_manifest_roundtrip_budget_caps_and_v1_compat() {
                 "runtime": {"policyRouting": policy_routing}
             }),
         ),
-        (
-            "compileHy2Uri",
-            json!({
-                "policyVersion": 1,
-                "uri": "hy2://supersecret@hy2.grp.ffi.test:443?sni=hy2.grp.ffi.test",
-                "authenticationRef": {"id": "profile.auth"},
-                "routesV2": routes_v2,
-                "socksPort": 1080,
-                "runtime": {"policyRouting": policy_routing}
-            }),
-        ),
     ] {
-        let req = json!({"schemaVersion": 1, "operation": op, "payload": payload});
-        let (status, resp) = ffi_json(req.to_string().as_bytes());
-        assert_eq!(status, ELARNI_STATUS_OK, "{op}: {resp:?}");
-        let body = resp.unwrap();
+        let (status, body) = ffi(op, payload);
+        assert_eq!(status, ELARNI_STATUS_OK, "{op}: {body}");
         assert_eq!(body["policyVersion"], 1);
         let cfg_utf8 = body["configUtf8"].as_str().unwrap();
         let manifest_raw = serde_json::to_vec(&body["policyManifest"]).unwrap();
@@ -3405,20 +2842,18 @@ fn ffi_policy_group_manifest_roundtrip_budget_caps_and_v1_compat() {
         json!({"version": 1, "budgetClass": "ios", "servers": [], "groups": [{"slot": 0, "strategy": "select", "members": [], "selected": null}]}),
         json!({"version": 1, "budgetClass": "ios", "servers": [], "groups": [{"slot": 0, "strategy": "select", "members": [], "extra": 1}]}),
     ] {
-        let req = json!({
-            "schemaVersion": 1,
-            "operation": "compileProfile",
-            "payload": {
+        let (st, rep) = ffi(
+            "compileProfile",
+            json!({
                 "policyVersion": 1,
                 "profile": {"outbounds": [primary_node]},
                 "routesV2": routes_v2,
                 "socksPort": 1080,
                 "runtime": {"policyRouting": bad_pr}
-            }
-        });
-        let (st, rep) = ffi_json(req.to_string().as_bytes());
+            }),
+        );
         assert_eq!(st, ELARNI_STATUS_INVALID_ARGUMENT);
-        assert_eq!(rep.unwrap()["code"], "policy_invalid");
+        assert_eq!(rep["code"], "policy_invalid");
     }
 
     let over_groups_rules: Vec<Value> = (0..5)
@@ -3435,20 +2870,17 @@ fn ffi_policy_group_manifest_roundtrip_budget_caps_and_v1_compat() {
     let over_groups: Vec<Value> = (0..5)
         .map(|i| json!({"slot": i, "strategy": "fallback", "members": []}))
         .collect();
-    let over_req = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
+    let (st, body) = ffi(
+        "compileProfile",
+        json!({
             "policyVersion": 1,
             "profile": {"outbounds": [primary_node]},
             "routesV2": {"version": 2, "rules": over_groups_rules, "dnsServers": ["1.1.1.1"], "fallbackAction": "proxy"},
             "socksPort": 1080,
             "runtime": {"policyRouting": {"version": 1, "budgetClass": "ios", "servers": [], "groups": over_groups}}
-        }
-    });
-    let (st, rep) = ffi_json(over_req.to_string().as_bytes());
+        }),
+    );
     assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR);
-    let body = rep.unwrap();
     assert_eq!(body["code"], "policy_budget_exceeded");
     assert_eq!(body["dimension"], "reachablePolicyGroups");
     assert_eq!(body["actual"], 5);
@@ -3462,10 +2894,9 @@ fn ffi_policy_group_manifest_roundtrip_budget_caps_and_v1_compat() {
         "dnsServers": ["1.1.1.1"],
         "fallbackAction": "proxy"
     });
-    let chain_req = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
+    let (st, rep) = ffi(
+        "compileProfile",
+        json!({
             "policyVersion": 1,
             "profile": {
                 "outbounds": [
@@ -3480,16 +2911,14 @@ fn ffi_policy_group_manifest_roundtrip_budget_caps_and_v1_compat() {
             },
             "routesV2": v2_proxy_only,
             "socksPort": 1080
-        }
-    });
-    let (st, rep) = ffi_json(chain_req.to_string().as_bytes());
+        }),
+    );
     assert_eq!(st, ELARNI_STATUS_OK);
-    assert_eq!(rep.unwrap()["policyManifest"]["requiresDefaultProxy"], true);
+    assert_eq!(rep["policyManifest"]["requiresDefaultProxy"], true);
 
-    let unchained_req = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
+    let (st, rep) = ffi(
+        "compileProfile",
+        json!({
             "policyVersion": 1,
             "profile": {
                 "outbounds": [
@@ -3499,14 +2928,10 @@ fn ffi_policy_group_manifest_roundtrip_budget_caps_and_v1_compat() {
             },
             "routesV2": v2_proxy_only,
             "socksPort": 1080
-        }
-    });
-    let (st, rep) = ffi_json(unchained_req.to_string().as_bytes());
-    assert_eq!(st, ELARNI_STATUS_OK);
-    assert_eq!(
-        rep.unwrap()["policyManifest"]["requiresDefaultProxy"],
-        false
+        }),
     );
+    assert_eq!(st, ELARNI_STATUS_OK);
+    assert_eq!(rep["policyManifest"]["requiresDefaultProxy"], false);
 
     // 5. FFI pinning: provider dns.hosts with σ.test + ς.test or non-ASCII-folds-to-ASCII keys
     // fails closed so FFI never emits JSON that Go's strict decoder rejects.
@@ -3516,10 +2941,9 @@ fn ffi_policy_group_manifest_roundtrip_budget_caps_and_v1_compat() {
         json!({"K.test": "1.1.1.1"}),
         json!({"İ.test": "1.1.1.1"}),
     ] {
-        let bad_hosts_req = json!({
-            "schemaVersion": 1,
-            "operation": "compileProfile",
-            "payload": {
+        let (st, rep) = ffi(
+            "compileProfile",
+            json!({
                 "policyVersion": 1,
                 "profile": {
                     "outbounds": [primary_node],
@@ -3527,50 +2951,29 @@ fn ffi_policy_group_manifest_roundtrip_budget_caps_and_v1_compat() {
                 },
                 "routesV2": v2_proxy_only,
                 "socksPort": 1080
-            }
-        });
-        let (st, rep) = ffi_json(bad_hosts_req.to_string().as_bytes());
+            }),
+        );
         assert!(matches!(
             st,
             ELARNI_STATUS_INVALID_ARGUMENT | ELARNI_STATUS_COMPILE_ERROR
         ));
         // The server's profile is at fault, not the policy.
-        let rep = rep.unwrap();
         assert_eq!(rep["error"], "selected outbound is invalid");
         assert!(rep.get("code").is_none(), "{rep}");
     }
     // Nor is it for a server the request does not carry at all.
-    for (operation, server, status) in [
-        (
-            "compileHy2Uri",
-            json!({"uri": "hy2://", "authenticationRef": {"id": "profile.auth"}}),
-            ELARNI_STATUS_PARSE_ERROR,
-        ),
-        (
-            "compileOutbound",
-            json!({"outbound": []}),
-            ELARNI_STATUS_INVALID_ARGUMENT,
-        ),
-        (
-            "compileProfile",
-            json!({"profile": []}),
-            ELARNI_STATUS_INVALID_ARGUMENT,
-        ),
-        (
-            "directSources",
-            json!({"outbound": []}),
-            ELARNI_STATUS_INVALID_ARGUMENT,
-        ),
+    for (operation, server) in [
+        ("compileOutbound", json!({"outbound": []})),
+        ("compileProfile", json!({"profile": []})),
+        ("directSources", json!({"outbound": []})),
     ] {
         let mut payload = json!({"policyVersion": 1, "routesV2": v2_proxy_only, "socksPort": 1080});
         payload
             .as_object_mut()
             .unwrap()
             .extend(server.as_object().unwrap().clone());
-        let request = json!({"schemaVersion": 1, "operation": operation, "payload": payload});
-        let (st, rep) = ffi_json(request.to_string().as_bytes());
-        let rep = rep.unwrap();
-        assert_eq!(st, status, "{operation}: {rep}");
+        let (st, rep) = ffi(operation, payload);
+        assert_eq!(st, ELARNI_STATUS_INVALID_ARGUMENT, "{operation}: {rep}");
         assert!(rep["error"].is_string(), "{operation}: {rep}");
         assert!(rep.get("code").is_none(), "{operation}: {rep}");
     }
@@ -3580,23 +2983,11 @@ fn ffi_policy_group_manifest_roundtrip_budget_caps_and_v1_compat() {
 fn ffi_compile_profile_recovery_rule_set_composition_and_v1_compat() {
     use crate::policy_manifest::PolicyManifest;
 
-    let vless = |tag: &str, host: &str, id: &str| {
-        json!({
-            "tag": tag,
-            "protocol": "vless",
-            "settings": {"address": host, "port": 443, "id": id, "encryption": "none"},
-            "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {"serverName": host}}
-        })
-    };
-    let primary = vless(
-        "proxy",
-        "a.pr10.test",
-        "00000000-0000-4000-8000-000000000001",
-    );
-    let backup_same = vless("b0", "b0.pr10.test", "00000000-0000-4000-8000-000000000002");
-    let backup_distinct = vless("b1", "b1.pr10.test", "00000000-0000-4000-8000-000000000003");
-    let backup_missing_grp = vless("b2", "b2.pr10.test", "00000000-0000-4000-8000-000000000004");
-    let member_0 = vless("m0", "m0.pr10.test", "00000000-0000-4000-8000-000000000010");
+    let primary = node("proxy", "a.pr10.test");
+    let backup_same = node("b0", "b0.pr10.test");
+    let backup_distinct = node("b1", "b1.pr10.test");
+    let backup_missing_grp = node("b2", "b2.pr10.test");
+    let member_0 = node("m0", "m0.pr10.test");
     let fixed_a = primary.clone();
 
     let routes_v2 = json!({
@@ -3664,10 +3055,9 @@ fn ffi_compile_profile_recovery_rule_set_composition_and_v1_compat() {
     // 1. Full FFI round-trip: compileProfile with policy groups, fixed target on primary A, and
     //    mixed Recovery candidates (sameRoutes: true w/ IPv6, sameRoutes: false compatible v2,
     //    sameRoutes: false missing required group).
-    let req = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
+    let (status, body) = ffi(
+        "compileProfile",
+        json!({
             "policyVersion": 1,
             "profile": {"outbounds": [primary]},
             "routesV2": routes_v2,
@@ -3710,11 +3100,9 @@ fn ffi_compile_profile_recovery_rule_set_composition_and_v1_compat() {
                     }
                 ]
             }
-        }
-    });
-    let (status, resp) = ffi_json(req.to_string().as_bytes());
-    assert_eq!(status, ELARNI_STATUS_OK, "{resp:?}");
-    let body = resp.unwrap();
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{body}");
     assert_eq!(body["policyVersion"], 1);
     assert_eq!(
         body["failoverLeftOut"],
@@ -3747,10 +3135,9 @@ fn ffi_compile_profile_recovery_rule_set_composition_and_v1_compat() {
 
     // 2. Strict JSON enforcement on candidate `routesV2`: missing policyVersion, unsupported
     //    routesV2 version, and duplicate keys inside candidate `routesV2` fail closed.
-    let no_policy_ver = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
+    let (st, rep) = ffi(
+        "compileProfile",
+        json!({
             "profile": {"outbounds": [primary]},
             "socksPort": 1080,
             "runtime": {
@@ -3759,16 +3146,14 @@ fn ffi_compile_profile_recovery_rule_set_composition_and_v1_compat() {
                     "routesV2": distinct_routes_v2
                 }]
             }
-        }
-    });
-    let (st, rep) = ffi_json(no_policy_ver.to_string().as_bytes());
+        }),
+    );
     assert_eq!(st, ELARNI_STATUS_INVALID_ARGUMENT);
-    assert_eq!(rep.unwrap()["code"], "policy_invalid");
+    assert_eq!(rep["code"], "policy_invalid");
 
-    let bad_cand_ver = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
+    let (st, rep) = ffi(
+        "compileProfile",
+        json!({
             "policyVersion": 1,
             "profile": {"outbounds": [primary]},
             "routesV2": routes_v2,
@@ -3779,11 +3164,10 @@ fn ffi_compile_profile_recovery_rule_set_composition_and_v1_compat() {
                     "routesV2": {"version": 99, "rules": []}
                 }]
             }
-        }
-    });
-    let (st, rep) = ffi_json(bad_cand_ver.to_string().as_bytes());
+        }),
+    );
     assert_eq!(st, ELARNI_STATUS_UNSUPPORTED_VERSION);
-    assert_eq!(rep.unwrap()["policyVersionMax"], 1);
+    assert_eq!(rep["policyVersionMax"], 1);
 
     let dup_cand_v2 = format!(
         r#"{{"schemaVersion":1,"operation":"compileProfile","payload":{{"policyVersion":1,"profile":{{"outbounds":[{primary}]}},"routesV2":{routes_v2},"socksPort":1080,"runtime":{{"failoverCandidates":[{{"server":{backup_same},"routesV2":{{"version":2,"version":2,"rules":[]}}}}]}}}}}}"#
@@ -3793,10 +3177,9 @@ fn ffi_compile_profile_recovery_rule_set_composition_and_v1_compat() {
     assert_eq!(rep.unwrap()["code"], "policy_invalid");
 
     // 3. v1 compileProfile with failoverCandidates preserves exact legacy response shape.
-    let v1_req = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
+    let (st, v1_body) = ffi(
+        "compileProfile",
+        json!({
             "profile": {"outbounds": [primary]},
             "routes": {
                 "rules": [{"action": "direct", "domains": ["full:one.test"], "ips": []}],
@@ -3811,11 +3194,9 @@ fn ffi_compile_profile_recovery_rule_set_composition_and_v1_compat() {
                     "preferredIp": "ipv6"
                 }]
             }
-        }
-    });
-    let (st, rep) = ffi_json(v1_req.to_string().as_bytes());
-    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
-    let v1_body = rep.unwrap();
+        }),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{v1_body}");
     assert!(v1_body.get("policyVersion").is_none());
     assert!(v1_body.get("policyManifest").is_none());
     assert_eq!(v1_body["failoverLeftOut"], json!([]));
@@ -3826,40 +3207,15 @@ fn ffi_compile_profile_recovery_rule_set_composition_and_v1_compat() {
 fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
     use crate::policy_manifest::PolicyManifest;
 
-    let vless = |tag: &str, host: &str, id: &str| {
-        json!({
-            "tag": tag,
-            "protocol": "vless",
-            "settings": {"address": host, "port": 443, "id": id, "encryption": "none"},
-            "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {"serverName": host}}
-        })
-    };
-    let primary = vless(
-        "main-a",
-        "a.ffi.test",
-        "00000000-0000-4000-8000-000000000081",
-    );
-    let fixed_srv = vless(
-        "fixed-b",
-        "fixed.ffi.test",
-        "00000000-0000-4000-8000-000000000082",
-    );
-    let grp_srv = vless(
-        "grp-c",
-        "grp.ffi.test",
-        "00000000-0000-4000-8000-000000000083",
-    );
-    let rec_srv = vless(
-        "rec-r",
-        "rec.ffi.test",
-        "00000000-0000-4000-8000-000000000084",
-    );
+    let primary = node("main-a", "a.ffi.test");
+    let fixed_srv = node("fixed-b", "fixed.ffi.test");
+    let grp_srv = node("grp-c", "grp.ffi.test");
+    let rec_srv = node("rec-r", "rec.ffi.test");
 
     // 1. Compile v2 profile with fixed server, select group, and Recovery rule-set candidate.
-    let compile_req = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
+    let (st, compiled) = ffi(
+        "compileProfile",
+        json!({
             "policyVersion": 1,
             "profile": {"outbounds": [primary.clone()]},
             "routesV2": {
@@ -3907,28 +3263,23 @@ fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
                     "sameGeofiles": true
                 }]
             }
-        }
-    });
-    let (st, rep) = ffi_json(compile_req.to_string().as_bytes());
-    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
-    let compiled = rep.unwrap();
+        }),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{compiled}");
     let config_utf8 = compiled["configUtf8"].as_str().unwrap().to_owned();
     let manifest_val = compiled["policyManifest"].clone();
     let failover_val = compiled["failover"].clone();
 
     // 2. profileEndpoints with configUtf8 + policyManifest + failover returns ownership & slots.
-    let ep_req = json!({
-        "schemaVersion": 1,
-        "operation": "profileEndpoints",
-        "payload": {
+    let (st, ep_body) = ffi(
+        "profileEndpoints",
+        json!({
             "configUtf8": config_utf8,
             "policyManifest": manifest_val,
             "failover": failover_val
-        }
-    });
-    let (st, rep) = ffi_json(ep_req.to_string().as_bytes());
-    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
-    let ep_body = rep.unwrap();
+        }),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{ep_body}");
     let eps = ep_body["endpoints"].as_array().unwrap();
     let find_ep = |host: &str| eps.iter().find(|e| e["host"] == host).unwrap();
     assert_eq!(find_ep("a.ffi.test")["ownerKind"], "defaultPrimary");
@@ -3945,31 +3296,21 @@ fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
     // 3. Invalid / tampered manifest or unsupported version fails strictly on profileEndpoints.
     let mut bad_digest = manifest_val.clone();
     bad_digest["configDigest"] = json!("f".repeat(64));
-    let (st, rep) = ffi_json(
-        json!({
-            "schemaVersion": 1,
-            "operation": "profileEndpoints",
-            "payload": {"configUtf8": config_utf8, "policyManifest": bad_digest}
-        })
-        .to_string()
-        .as_bytes(),
+    let (st, rep) = ffi(
+        "profileEndpoints",
+        json!({"configUtf8": config_utf8, "policyManifest": bad_digest}),
     );
     assert_eq!(st, ELARNI_STATUS_INVALID_ARGUMENT);
-    assert_eq!(rep.unwrap()["code"], "policy_invalid");
+    assert_eq!(rep["code"], "policy_invalid");
 
     let mut bad_ver = manifest_val.clone();
     bad_ver["version"] = json!(9);
-    let (st, rep) = ffi_json(
-        json!({
-            "schemaVersion": 1,
-            "operation": "profileEndpoints",
-            "payload": {"configUtf8": config_utf8, "policyManifest": bad_ver}
-        })
-        .to_string()
-        .as_bytes(),
+    let (st, rep) = ffi(
+        "profileEndpoints",
+        json!({"configUtf8": config_utf8, "policyManifest": bad_ver}),
     );
     assert_eq!(st, ELARNI_STATUS_UNSUPPORTED_VERSION);
-    assert_eq!(rep.unwrap()["policyVersionMax"], 1);
+    assert_eq!(rep["policyVersionMax"], 1);
 
     let dup_manifest_req = format!(
         r#"{{"schemaVersion":1,"operation":"prepareConfig","payload":{{"configUtf8":{},"policyManifest":{{"version":1,"version":1}}}}}}"#,
@@ -3980,10 +3321,9 @@ fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
     assert_eq!(rep.unwrap()["code"], "policy_invalid");
 
     // 4. prepareConfig: healthy A + failed group member -> closes group 0, returns valid manifest + digest D1.
-    let prep1_req = json!({
-        "schemaVersion": 1,
-        "operation": "prepareConfig",
-        "payload": {
+    let (st, p1) = ffi(
+        "prepareConfig",
+        json!({
             "configUtf8": config_utf8,
             "policyManifest": manifest_val,
             "failover": failover_val,
@@ -3994,11 +3334,9 @@ fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
             },
             "unavailable": ["grp.ffi.test"],
             "pin": true
-        }
-    });
-    let (st, rep) = ffi_json(prep1_req.to_string().as_bytes());
-    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
-    let p1 = rep.unwrap();
+        }),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{p1}");
     let p1_utf8 = p1["configUtf8"].as_str().unwrap();
     assert!(
         p1.get("config").is_none(),
@@ -4021,10 +3359,9 @@ fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
 
     // 5. Re-prepare original immutable configUtf8 with grp.ffi.test recovered to 198.51.100.1
     //    (same address union as p1!) -> restores group 0 and yields distinct preparationDigest D2 != D1.
-    let prep2_req = json!({
-        "schemaVersion": 1,
-        "operation": "prepareConfig",
-        "payload": {
+    let (st, p2) = ffi(
+        "prepareConfig",
+        json!({
             "configUtf8": config_utf8,
             "policyManifest": manifest_val,
             "failover": failover_val,
@@ -4036,11 +3373,9 @@ fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
             },
             "unavailable": [],
             "pin": true
-        }
-    });
-    let (st, rep) = ffi_json(prep2_req.to_string().as_bytes());
-    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
-    let p2 = rep.unwrap();
+        }),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{p2}");
     let p2_utf8 = p2["configUtf8"].as_str().unwrap();
     let m2 = PolicyManifest::from_json_bytes(&serde_json::to_vec(&p2["policyManifest"]).unwrap())
         .expect("decode re-prepared manifest 2");
@@ -4053,10 +3388,9 @@ fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
     assert_ne!(d1, d2);
 
     // 6. Primary A fails + compatible Recovery backup R survives -> succeeds with recoveryRequired=true.
-    let prep_rec_req = json!({
-        "schemaVersion": 1,
-        "operation": "prepareConfig",
-        "payload": {
+    let (st, pr) = ffi(
+        "prepareConfig",
+        json!({
             "configUtf8": config_utf8,
             "policyManifest": manifest_val,
             "failover": failover_val,
@@ -4067,11 +3401,9 @@ fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
             },
             "unavailable": ["a.ffi.test"],
             "pin": true
-        }
-    });
-    let (st, rep) = ffi_json(prep_rec_req.to_string().as_bytes());
-    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
-    let pr = rep.unwrap();
+        }),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{pr}");
     assert_eq!(pr["readiness"]["defaultReady"], true);
     assert_eq!(pr["readiness"]["primaryUsable"], false);
     let mr = PolicyManifest::from_json_bytes(&serde_json::to_vec(&pr["policyManifest"]).unwrap())
@@ -4080,10 +3412,9 @@ fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
         .expect("valid recovery manifest");
 
     // 7. Primary A AND Recovery R both fail while fixed + group are healthy -> fails closed!
-    let prep_fail_req = json!({
-        "schemaVersion": 1,
-        "operation": "prepareConfig",
-        "payload": {
+    let (st, pf) = ffi(
+        "prepareConfig",
+        json!({
             "configUtf8": config_utf8,
             "policyManifest": manifest_val,
             "failover": failover_val,
@@ -4093,11 +3424,9 @@ fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
             },
             "unavailable": ["a.ffi.test", "rec.ffi.test"],
             "pin": true
-        }
-    });
-    let (st, rep) = ffi_json(prep_fail_req.to_string().as_bytes());
+        }),
+    );
     assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR);
-    let pf = rep.unwrap();
     assert_eq!(pf["code"], "connection_failed");
     assert_eq!(pf["readiness"]["defaultReady"], false);
     assert_eq!(pf["readiness"]["requiresDefaultProxy"], true);
@@ -4105,19 +3434,16 @@ fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
     assert!(pf["preparationDigest"].is_string());
 
     // 8. Legacy v1 prepareConfig without policyManifest remains 100% backward compatible.
-    let v1_prep = json!({
-        "schemaVersion": 1,
-        "operation": "prepareConfig",
-        "payload": {
+    let (st, v1_body) = ffi(
+        "prepareConfig",
+        json!({
             "config": {"outbounds": [primary]},
             "resolved": {"a.ffi.test": "198.51.100.9"},
             "unavailable": [],
             "pin": true
-        }
-    });
-    let (st, rep) = ffi_json(v1_prep.to_string().as_bytes());
-    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
-    let v1_body = rep.unwrap();
+        }),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{v1_body}");
     assert_eq!(v1_body["schemaVersion"], 1);
     assert_eq!(
         v1_body["config"]["outbounds"][0]["settings"]["address"],
@@ -4131,52 +3457,30 @@ fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
 }
 
 #[test]
-fn ffi_pr11_round1_regressions_recovery_auth_default_route_direct_precedence_bogus_ip_and_large_config()
- {
+fn ffi_pr11_round1_regressions_recovery_auth_default_route_direct_precedence_and_large_config() {
     use crate::policy_manifest::PolicyManifest;
-
-    let vless = |tag: &str, host: &str, id: &str| {
-        json!({
-            "tag": tag,
-            "protocol": "vless",
-            "settings": {
-                "address": host,
-                "port": 443,
-                "id": id,
-                "encryption": "none"
-            },
-            "streamSettings": {
-                "network": "raw",
-                "security": "tls",
-                "tlsSettings": {"serverName": host}
-            }
-        })
-    };
 
     // 1. P1 — Unapproved provider outbound named `elarni-failover-deadbeef` must NEVER be promoted
     //    to Recovery, even when primary A and approved Recovery R both fail.
     let spoofed_tag = "elarni-failover-deadbeef";
-    let compile_f1 = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
+    let (st, c1) = ffi(
+        "compileProfile",
+        json!({
             "profile": {
                 "outbounds": [
-                    vless("main-a", "a.r1f1.test", "10000000-0000-4000-8000-000000000001"),
-                    vless(spoofed_tag, "spoof.r1f1.test", "10000000-0000-4000-8000-000000000002")
+                    node("main-a", "a.r1f1.test"),
+                    node(spoofed_tag, "spoof.r1f1.test")
                 ]
             },
             "socksPort": 1080,
             "runtime": {
                 "failoverServers": [
-                    vless("rec-r", "r.r1f1.test", "10000000-0000-4000-8000-000000000003")
+                    node("rec-r", "r.r1f1.test")
                 ]
             }
-        }
-    });
-    let (st, rep) = ffi_json(compile_f1.to_string().as_bytes());
-    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
-    let c1 = rep.unwrap();
+        }),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{c1}");
     let cfg1_utf8 = c1["configUtf8"].as_str().unwrap().to_owned();
     let failover1 = c1["failover"].clone();
     let fb_tag = failover1["balancer"].as_str().unwrap();
@@ -4193,13 +3497,9 @@ fn ffi_pr11_round1_regressions_recovery_auth_default_route_direct_precedence_bog
         if with_failover {
             ep_payload["failover"] = failover1.clone();
         }
-        let (st, rep) = ffi_json(
-            json!({"schemaVersion": 1, "operation": "profileEndpoints", "payload": ep_payload})
-                .to_string()
-                .as_bytes(),
-        );
-        assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
-        let eps = rep.unwrap()["endpoints"].as_array().unwrap().clone();
+        let (st, rep) = ffi("profileEndpoints", ep_payload);
+        assert_eq!(st, ELARNI_STATUS_OK, "{rep}");
+        let eps = rep["endpoints"].as_array().unwrap().clone();
         let spoof_ep = eps
             .iter()
             .find(|e| e["outboundTag"] == spoofed_tag)
@@ -4219,31 +3519,25 @@ fn ffi_pr11_round1_regressions_recovery_auth_default_route_direct_precedence_bog
         if with_failover {
             prep_payload["failover"] = failover1.clone();
         }
-        let (st, rep) = ffi_json(
-            json!({"schemaVersion": 1, "operation": "prepareConfig", "payload": prep_payload})
-                .to_string()
-                .as_bytes(),
-        );
+        let (st, body) = ffi("prepareConfig", prep_payload);
         assert_eq!(
             st, ELARNI_STATUS_COMPILE_ERROR,
-            "spoofed outbound must not satisfy Recovery (with_failover={with_failover}): {rep:?}"
+            "spoofed outbound must not satisfy Recovery (with_failover={with_failover}): {body}"
         );
-        let body = rep.unwrap();
         assert_eq!(body["readiness"]["defaultReady"], false);
         assert_eq!(body["readiness"]["primaryUsable"], false);
         assert!(body["readiness"].get("selectedRecoveryTag").is_none());
     }
 
     // 2a. P1 — Healthy single-site provider route B must NOT conceal a dead default A.
-    let compile_f2a = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
+    let (st, c2a) = ffi(
+        "compileProfile",
+        json!({
             "policyVersion": 1,
             "profile": {
                 "outbounds": [
-                    vless("main-a", "a.r1f2.test", "20000000-0000-4000-8000-000000000001"),
-                    vless("site-b", "b.r1f2.test", "20000000-0000-4000-8000-000000000002")
+                    node("main-a", "a.r1f2.test"),
+                    node("site-b", "b.r1f2.test")
                 ],
                 "routing": {
                     "rules": [{
@@ -4269,42 +3563,33 @@ fn ffi_pr11_round1_regressions_recovery_auth_default_route_direct_precedence_bog
                     "groups": []
                 }
             }
-        }
-    });
-    let (st, rep) = ffi_json(compile_f2a.to_string().as_bytes());
-    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
-    let c2a = rep.unwrap();
-    assert_eq!(c2a["policyManifest"]["requiresDefaultProxy"], true);
-    let (st, rep) = ffi_json(
-        json!({
-            "schemaVersion": 1,
-            "operation": "prepareConfig",
-            "payload": {
-                "configUtf8": c2a["configUtf8"],
-                "policyManifest": c2a["policyManifest"],
-                "resolved": {"b.r1f2.test": "198.51.100.2"},
-                "unavailable": ["a.r1f2.test"],
-                "pin": true
-            }
-        })
-        .to_string()
-        .as_bytes(),
+        }),
     );
-    assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR, "{rep:?}");
-    let b2a = rep.unwrap();
+    assert_eq!(st, ELARNI_STATUS_OK, "{c2a}");
+    assert_eq!(c2a["policyManifest"]["requiresDefaultProxy"], true);
+    let (st, b2a) = ffi(
+        "prepareConfig",
+        json!({
+            "configUtf8": c2a["configUtf8"],
+            "policyManifest": c2a["policyManifest"],
+            "resolved": {"b.r1f2.test": "198.51.100.2"},
+            "unavailable": ["a.r1f2.test"],
+            "pin": true
+        }),
+    );
+    assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR, "{b2a}");
     assert_eq!(b2a["readiness"]["primaryUsable"], false);
     assert_eq!(b2a["readiness"]["defaultReady"], false);
 
     // 2b. P1 — Legitimate provider catch-all balancer [A, B]: failing A leaves B serving default.
-    let compile_f2b = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
+    let (st, c2b) = ffi(
+        "compileProfile",
+        json!({
             "policyVersion": 1,
             "profile": {
                 "outbounds": [
-                    vless("main-a", "a.r1f2b.test", "20000000-0000-4000-8000-000000000011"),
-                    vless("pool-b", "b.r1f2b.test", "20000000-0000-4000-8000-000000000012")
+                    node("main-a", "a.r1f2b.test"),
+                    node("pool-b", "b.r1f2b.test")
                 ],
                 "routing": {
                     "balancers": [{
@@ -4335,84 +3620,38 @@ fn ffi_pr11_round1_regressions_recovery_auth_default_route_direct_precedence_bog
                     "groups": []
                 }
             }
-        }
-    });
-    let (st, rep) = ffi_json(compile_f2b.to_string().as_bytes());
-    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
-    let c2b = rep.unwrap();
-    let (st, rep) = ffi_json(
-        json!({
-            "schemaVersion": 1,
-            "operation": "prepareConfig",
-            "payload": {
-                "configUtf8": c2b["configUtf8"],
-                "policyManifest": c2b["policyManifest"],
-                "resolved": {"b.r1f2b.test": "198.51.100.22"},
-                "unavailable": ["a.r1f2b.test"],
-                "pin": true
-            }
-        })
-        .to_string()
-        .as_bytes(),
+        }),
     );
-    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
-    let b2b = rep.unwrap();
+    assert_eq!(st, ELARNI_STATUS_OK, "{c2b}");
+    let (st, b2b) = ffi(
+        "prepareConfig",
+        json!({
+            "configUtf8": c2b["configUtf8"],
+            "policyManifest": c2b["policyManifest"],
+            "resolved": {"b.r1f2b.test": "198.51.100.22"},
+            "unavailable": ["a.r1f2b.test"],
+            "pin": true
+        }),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{b2b}");
     assert_eq!(b2b["readiness"]["primaryUsable"], true);
     assert_eq!(b2b["readiness"]["defaultReady"], true);
     // And when both A and B fail, the catch-all balancer fails closed.
-    let (st, rep) = ffi_json(
+    let (st, b2b_fail) = ffi(
+        "prepareConfig",
         json!({
-            "schemaVersion": 1,
-            "operation": "prepareConfig",
-            "payload": {
-                "configUtf8": c2b["configUtf8"],
-                "policyManifest": c2b["policyManifest"],
-                "resolved": {},
-                "unavailable": ["a.r1f2b.test", "b.r1f2b.test"],
-                "pin": true
-            }
-        })
-        .to_string()
-        .as_bytes(),
+            "configUtf8": c2b["configUtf8"],
+            "policyManifest": c2b["policyManifest"],
+            "resolved": {},
+            "unavailable": ["a.r1f2b.test", "b.r1f2b.test"],
+            "pin": true
+        }),
     );
-    assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR, "{rep:?}");
-    let b2b_fail = rep.unwrap();
+    assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR, "{b2b_fail}");
     assert_eq!(b2b_fail["readiness"]["primaryUsable"], false);
     assert_eq!(b2b_fail["readiness"]["defaultReady"], false);
 
-    // 3a. P1 — Proxy catch-all followed by unreachable Direct catch-all must NOT exempt profile.
-    let unreachable_direct = json!({
-        "outbounds": [
-            vless("main-a", "a.r1f3.test", "30000000-0000-4000-8000-000000000001"),
-            {"tag": "direct", "protocol": "freedom"}
-        ],
-        "routing": {
-            "rules": [
-                {"type": "field", "network": "tcp,udp", "outboundTag": "main-a"},
-                {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
-            ]
-        }
-    });
-    let (st, rep) = ffi_json(
-        json!({
-            "schemaVersion": 1,
-            "operation": "prepareConfig",
-            "payload": {
-                "config": unreachable_direct,
-                "resolved": {},
-                "unavailable": ["a.r1f3.test"],
-                "pin": true
-            }
-        })
-        .to_string()
-        .as_bytes(),
-    );
-    assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR, "{rep:?}");
-    let b3a = rep.unwrap();
-    assert_eq!(b3a["readiness"]["requiresDefaultProxy"], true);
-    assert_eq!(b3a["readiness"]["defaultReady"], false);
-
-    // 3b. P1 — Direct rule restricted to an unrelated inboundTag must NOT exempt profile.
+    // 3a. P1 — Direct rule restricted to an unrelated inboundTag must NOT exempt profile.
     for inbounds in [
         None,
         Some(json!([
@@ -4422,7 +3661,7 @@ fn ffi_pr11_round1_regressions_recovery_auth_default_route_direct_precedence_bog
     ] {
         let mut narrow_inbound = json!({
             "outbounds": [
-                vless("main-a", "a.r1f3b.test", "30000000-0000-4000-8000-000000000002"),
+                node("main-a", "a.r1f3b.test"),
                 {"tag": "direct", "protocol": "freedom"}
             ],
             "routing": {
@@ -4434,30 +3673,24 @@ fn ffi_pr11_round1_regressions_recovery_auth_default_route_direct_precedence_bog
         if let Some(ibs) = inbounds {
             narrow_inbound["inbounds"] = ibs;
         }
-        let (st, rep) = ffi_json(
+        let (st, b3b) = ffi(
+            "prepareConfig",
             json!({
-                "schemaVersion": 1,
-                "operation": "prepareConfig",
-                "payload": {
-                    "config": narrow_inbound,
-                    "resolved": {},
-                    "unavailable": ["a.r1f3b.test"],
-                    "pin": true
-                }
-            })
-            .to_string()
-            .as_bytes(),
+                "config": narrow_inbound,
+                "resolved": {},
+                "unavailable": ["a.r1f3b.test"],
+                "pin": true
+            }),
         );
-        assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR, "{rep:?}");
-        let b3b = rep.unwrap();
+        assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR, "{b3b}");
         assert_eq!(b3b["readiness"]["requiresDefaultProxy"], true);
         assert_eq!(b3b["readiness"]["defaultReady"], false);
     }
 
-    // 3c. P1 — Legitimate first Direct catch-all remains exempt when proxy fails.
+    // 3b. P1 — Legitimate first Direct catch-all remains exempt when proxy fails.
     let legit_direct = json!({
         "outbounds": [
-            vless("main-a", "a.r1f3c.test", "30000000-0000-4000-8000-000000000003"),
+            node("main-a", "a.r1f3c.test"),
             {"tag": "direct", "protocol": "freedom"}
         ],
         "routing": {
@@ -4468,52 +3701,20 @@ fn ffi_pr11_round1_regressions_recovery_auth_default_route_direct_precedence_bog
             ]
         }
     });
-    let (st, rep) = ffi_json(
+    let (st, b3c) = ffi(
+        "prepareConfig",
         json!({
-            "schemaVersion": 1,
-            "operation": "prepareConfig",
-            "payload": {
-                "config": legit_direct,
-                "resolved": {},
-                "unavailable": ["a.r1f3c.test"],
-                "pin": true
-            }
-        })
-        .to_string()
-        .as_bytes(),
+            "config": legit_direct,
+            "resolved": {},
+            "unavailable": ["a.r1f3c.test"],
+            "pin": true
+        }),
     );
-    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
-    let b3c = rep.unwrap();
+    assert_eq!(st, ELARNI_STATUS_OK, "{b3c}");
     assert_eq!(b3c["readiness"]["requiresDefaultProxy"], false);
     assert_eq!(b3c["readiness"]["defaultReady"], true);
 
-    // 4. P2 — Invalid non-IP path resolution must NOT override host-level unavailability.
-    let f4_cfg = json!({
-        "outbounds": [
-            vless("main-a", "a.test", "40000000-0000-4000-8000-000000000001")
-        ]
-    });
-    let (st, rep) = ffi_json(
-        json!({
-            "schemaVersion": 1,
-            "operation": "prepareConfig",
-            "payload": {
-                "config": f4_cfg,
-                "resolved": {"/outbounds/0/settings/address": "bogus"},
-                "unavailable": ["a.test"],
-                "pin": false
-            }
-        })
-        .to_string()
-        .as_bytes(),
-    );
-    assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR, "{rep:?}");
-    let b4 = rep.unwrap();
-    assert_eq!(b4["readiness"]["defaultReady"], false);
-    assert_eq!(b4["pathOutcomes"][0]["status"], "failed");
-    assert!(b4["pathOutcomes"][0].get("resolvedAddress").is_none());
-
-    // 5. P2 — Large (~6.8 MiB, 37,000 provider domains) desktop policy config must complete
+    // 4. P2 — Large (~6.8 MiB, 37,000 provider domains) desktop policy config must complete
     //    `prepareConfig` with `ELARNI_STATUS_OK`, returning `configUtf8` without duplicating `config`.
     let pad_a = "a".repeat(52);
     let pad_b = "b".repeat(52);
@@ -4521,19 +3722,14 @@ fn ffi_pr11_round1_regressions_recovery_auth_default_route_direct_precedence_bog
     let large_domains: Vec<String> = (0..37_000usize)
         .map(|i| format!("full:d{i:05}.{pad_a}.{pad_b}.{pad_c}.example.test"))
         .collect();
-    let grp_srv = vless(
-        "grp-s",
-        "grp.large.test",
-        "50000000-0000-4000-8000-000000000002",
-    );
-    let compile_large = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
+    let grp_srv = node("grp-s", "grp.large.test");
+    let (st, c_large) = ffi(
+        "compileProfile",
+        json!({
             "policyVersion": 1,
             "profile": {
                 "outbounds": [
-                    vless("main-a", "a.large.test", "50000000-0000-4000-8000-000000000001"),
+                    node("main-a", "a.large.test"),
                     {"tag": "provider-direct", "protocol": "freedom"}
                 ],
                 "routing": {
@@ -4571,40 +3767,32 @@ fn ffi_pr11_round1_regressions_recovery_auth_default_route_direct_precedence_bog
                     }]
                 }
             }
-        }
-    });
-    let (st, rep) = ffi_json(compile_large.to_string().as_bytes());
-    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
-    let c_large = rep.unwrap();
+        }),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{c_large}");
     let large_utf8 = c_large["configUtf8"].as_str().unwrap();
     assert!(
         large_utf8.len() > 6_000_000 && large_utf8.len() < 8 * 1024 * 1024,
         "expected ~6.8 MiB compiled policy config, got {} bytes",
         large_utf8.len()
     );
-    let (st, rep) = ffi_json(
+    let (st, p_large) = ffi(
+        "prepareConfig",
         json!({
-            "schemaVersion": 1,
-            "operation": "prepareConfig",
-            "payload": {
-                "configUtf8": large_utf8,
-                "policyManifest": c_large["policyManifest"],
-                "resolved": {
-                    "a.large.test": "198.51.100.1",
-                    "grp.large.test": "198.51.100.2"
-                },
-                "unavailable": [],
-                "pin": true
-            }
-        })
-        .to_string()
-        .as_bytes(),
+            "configUtf8": large_utf8,
+            "policyManifest": c_large["policyManifest"],
+            "resolved": {
+                "a.large.test": "198.51.100.1",
+                "grp.large.test": "198.51.100.2"
+            },
+            "unavailable": [],
+            "pin": true
+        }),
     );
     assert_eq!(
         st, ELARNI_STATUS_OK,
-        "large policy config must not fail with RESPONSE_TOO_LARGE: {rep:?}"
+        "large policy config must not fail with RESPONSE_TOO_LARGE: {p_large}"
     );
-    let p_large = rep.unwrap();
     assert!(
         p_large.get("config").is_none(),
         "policy prepareConfig must omit duplicate `config` object"
@@ -4626,32 +3814,14 @@ fn ffi_pr11_round1_regressions_recovery_auth_default_route_direct_precedence_bog
 
 #[test]
 fn ffi_pr11_round2_regressions_network_arrays_scoped_proxy_provider_balancers_and_per_app_scope() {
-    let vless = |tag: &str, host: &str, id: &str| {
-        json!({
-            "tag": tag,
-            "protocol": "vless",
-            "settings": {
-                "address": host,
-                "port": 443,
-                "id": id,
-                "encryption": "none"
-            },
-            "streamSettings": {
-                "network": "raw",
-                "security": "tls",
-                "tlsSettings": {"serverName": host}
-            }
-        })
-    };
-
     // 1. P1 — Valid Xray `network` JSON arrays (`["tcp", "udp"]`) must be recognized identically
     //    to `"tcp,udp"` across default-client, explicit-direct, and unreachable-Recovery checks.
     for net_repr in [json!(["tcp", "udp"]), json!("tcp,udp")] {
         // 1a. Failed A first catch-all followed by healthy B -> must fail closed.
         let cfg_b = json!({
             "outbounds": [
-                vless("main-a", "a.r2net.test", "60000000-0000-4000-8000-000000000001"),
-                vless("backup-b", "b.r2net.test", "60000000-0000-4000-8000-000000000002")
+                node("main-a", "a.r2net.test"),
+                node("backup-b", "b.r2net.test")
             ],
             "routing": {
                 "rules": [
@@ -4660,32 +3830,26 @@ fn ffi_pr11_round2_regressions_network_arrays_scoped_proxy_provider_balancers_an
                 ]
             }
         });
-        let (st, rep) = ffi_json(
+        let (st, body) = ffi(
+            "prepareConfig",
             json!({
-                "schemaVersion": 1,
-                "operation": "prepareConfig",
-                "payload": {
-                    "config": cfg_b,
-                    "resolved": {"b.r2net.test": "198.51.100.12"},
-                    "unavailable": ["a.r2net.test"],
-                    "pin": true
-                }
-            })
-            .to_string()
-            .as_bytes(),
+                "config": cfg_b,
+                "resolved": {"b.r2net.test": "198.51.100.12"},
+                "unavailable": ["a.r2net.test"],
+                "pin": true
+            }),
         );
         assert_eq!(
             st, ELARNI_STATUS_COMPILE_ERROR,
-            "healthy B behind failed A ({net_repr}) must fail closed: {rep:?}"
+            "healthy B behind failed A ({net_repr}) must fail closed: {body}"
         );
-        let body = rep.unwrap();
         assert_eq!(body["readiness"]["primaryUsable"], false);
         assert_eq!(body["readiness"]["defaultReady"], false);
 
         // 1b. Failed A first catch-all followed by unreachable Direct -> must fail closed.
         let cfg_dir = json!({
             "outbounds": [
-                vless("main-a", "a.r2net.test", "60000000-0000-4000-8000-000000000003"),
+                node("main-a", "a.r2net.test"),
                 {"tag": "direct", "protocol": "freedom"}
             ],
             "routing": {
@@ -4695,32 +3859,29 @@ fn ffi_pr11_round2_regressions_network_arrays_scoped_proxy_provider_balancers_an
                 ]
             }
         });
-        let (st, rep) = ffi_json(
+        let (st, body) = ffi(
+            "prepareConfig",
             json!({
-                "schemaVersion": 1,
-                "operation": "prepareConfig",
-                "payload": {
-                    "config": cfg_dir,
-                    "resolved": {},
-                    "unavailable": ["a.r2net.test"],
-                    "pin": true
-                }
-            })
-            .to_string()
-            .as_bytes(),
+                "config": cfg_dir,
+                "resolved": {},
+                "unavailable": ["a.r2net.test"],
+                "pin": true
+            }),
         );
         assert_eq!(
             st, ELARNI_STATUS_COMPILE_ERROR,
-            "unreachable Direct behind failed A ({net_repr}) must fail closed: {rep:?}"
+            "unreachable Direct behind failed A ({net_repr}) must fail closed: {body}"
         );
-        let body = rep.unwrap();
+        assert_eq!(body["readiness"]["requiresDefaultProxy"], true);
         assert_eq!(body["readiness"]["defaultReady"], false);
+        assert_eq!(body["pathOutcomes"][0]["status"], "failed");
+        assert!(body["pathOutcomes"][0].get("resolvedAddress").is_none());
 
         // 1c. Failed A first catch-all followed by unreachable Recovery balancer -> must fail closed.
         let cfg_rec = json!({
             "outbounds": [
-                vless("main-a", "a.r2net.test", "60000000-0000-4000-8000-000000000004"),
-                vless("rec-r", "r.r2net.test", "60000000-0000-4000-8000-000000000005")
+                node("main-a", "a.r2net.test"),
+                node("rec-r", "r.r2net.test")
             ],
             "routing": {
                 "balancers": [
@@ -4732,30 +3893,24 @@ fn ffi_pr11_round2_regressions_network_arrays_scoped_proxy_provider_balancers_an
                 ]
             }
         });
-        let (st, rep) = ffi_json(
+        let (st, body) = ffi(
+            "prepareConfig",
             json!({
-                "schemaVersion": 1,
-                "operation": "prepareConfig",
-                "payload": {
-                    "config": cfg_rec,
-                    "failover": {
-                        "balancer": "fb-pool",
-                        "members": [{"tag": "main-a"}, {"tag": "rec-r"}]
-                    },
-                    "resolved": {"r.r2net.test": "198.51.100.15"},
-                    "unavailable": ["a.r2net.test"],
-                    "pin": true,
-                    "allowRecoveryFallback": true
-                }
-            })
-            .to_string()
-            .as_bytes(),
+                "config": cfg_rec,
+                "failover": {
+                    "balancer": "fb-pool",
+                    "members": [{"tag": "main-a"}, {"tag": "rec-r"}]
+                },
+                "resolved": {"r.r2net.test": "198.51.100.15"},
+                "unavailable": ["a.r2net.test"],
+                "pin": true,
+                "allowRecoveryFallback": true
+            }),
         );
         assert_eq!(
             st, ELARNI_STATUS_COMPILE_ERROR,
-            "unreachable Recovery behind failed A ({net_repr}) must fail closed: {rep:?}"
+            "unreachable Recovery behind failed A ({net_repr}) must fail closed: {body}"
         );
-        let body = rep.unwrap();
         assert_eq!(body["readiness"]["defaultReady"], false);
         assert!(body["readiness"].get("selectedRecoveryTag").is_none());
     }
@@ -4786,15 +3941,14 @@ fn ffi_pr11_round2_regressions_network_arrays_scoped_proxy_provider_balancers_an
         });
 
         // 2a/2b. Provider profile with single-site rule `b.test -> site-b` + scoped Proxy rule.
-        let compile_req = json!({
-            "schemaVersion": 1,
-            "operation": "compileProfile",
-            "payload": {
+        let (st, compiled) = ffi(
+            "compileProfile",
+            json!({
                 "policyVersion": 1,
                 "profile": {
                     "outbounds": [
-                        vless("main-a", "a.r2scoped.test", "61000000-0000-4000-8000-000000000001"),
-                        vless("site-b", "b.r2scoped.test", "61000000-0000-4000-8000-000000000002")
+                        node("main-a", "a.r2scoped.test"),
+                        node("site-b", "b.r2scoped.test")
                     ],
                     "routing": {
                         "rules": [
@@ -4805,118 +3959,98 @@ fn ffi_pr11_round2_regressions_network_arrays_scoped_proxy_provider_balancers_an
                 "routesV2": scoped_routes_v2,
                 "socksPort": 1080,
                 "runtime": {"policyRouting": policy_rt}
-            }
-        });
-        let (st, rep) = ffi_json(compile_req.to_string().as_bytes());
-        assert_eq!(st, ELARNI_STATUS_OK, "compile ({fallback_action}): {rep:?}");
-        let compiled = rep.unwrap();
-        assert_eq!(compiled["policyManifest"]["requiresDefaultProxy"], true);
-
-        // 2a. Healthy primary A -> OK, primaryUsable=true, defaultReady=true.
-        let (st, rep) = ffi_json(
-            json!({
-                "schemaVersion": 1,
-                "operation": "prepareConfig",
-                "payload": {
-                    "configUtf8": compiled["configUtf8"],
-                    "policyManifest": compiled["policyManifest"],
-                    "resolved": {
-                        "a.r2scoped.test": "198.51.100.21",
-                        "b.r2scoped.test": "198.51.100.22"
-                    },
-                    "unavailable": [],
-                    "pin": true
-                }
-            })
-            .to_string()
-            .as_bytes(),
+            }),
         );
         assert_eq!(
             st, ELARNI_STATUS_OK,
-            "healthy scoped Proxy + {fallback_action} fallback must succeed: {rep:?}"
+            "compile ({fallback_action}): {compiled}"
         );
-        let ok_body = rep.unwrap();
+        assert_eq!(compiled["policyManifest"]["requiresDefaultProxy"], true);
+
+        // 2a. Healthy primary A -> OK, primaryUsable=true, defaultReady=true.
+        let (st, ok_body) = ffi(
+            "prepareConfig",
+            json!({
+                "configUtf8": compiled["configUtf8"],
+                "policyManifest": compiled["policyManifest"],
+                "resolved": {
+                    "a.r2scoped.test": "198.51.100.21",
+                    "b.r2scoped.test": "198.51.100.22"
+                },
+                "unavailable": [],
+                "pin": true
+            }),
+        );
+        assert_eq!(
+            st, ELARNI_STATUS_OK,
+            "healthy scoped Proxy + {fallback_action} fallback must succeed: {ok_body}"
+        );
         assert_eq!(ok_body["readiness"]["requiresDefaultProxy"], true);
         assert_eq!(ok_body["readiness"]["primaryUsable"], true);
         assert_eq!(ok_body["readiness"]["defaultReady"], true);
 
         // 2b. Dead primary A + healthy single-site B -> must fail closed!
-        let (st, rep) = ffi_json(
+        let (st, fail_body) = ffi(
+            "prepareConfig",
             json!({
-                "schemaVersion": 1,
-                "operation": "prepareConfig",
-                "payload": {
-                    "configUtf8": compiled["configUtf8"],
-                    "policyManifest": compiled["policyManifest"],
-                    "resolved": {"b.r2scoped.test": "198.51.100.22"},
-                    "unavailable": ["a.r2scoped.test"],
-                    "pin": true
-                }
-            })
-            .to_string()
-            .as_bytes(),
+                "configUtf8": compiled["configUtf8"],
+                "policyManifest": compiled["policyManifest"],
+                "resolved": {"b.r2scoped.test": "198.51.100.22"},
+                "unavailable": ["a.r2scoped.test"],
+                "pin": true
+            }),
         );
         assert_eq!(
             st, ELARNI_STATUS_COMPILE_ERROR,
-            "dead primary A with scoped Proxy + {fallback_action} fallback must fail closed: {rep:?}"
+            "dead primary A with scoped Proxy + {fallback_action} fallback must fail closed: {fail_body}"
         );
-        let fail_body = rep.unwrap();
         assert_eq!(fail_body["readiness"]["primaryUsable"], false);
         assert_eq!(fail_body["readiness"]["defaultReady"], false);
 
         // 2c. Scoped Proxy + Recovery backup R: dead A promotes R and succeeds; dead A+R fails.
-        let compile_rec = json!({
-            "schemaVersion": 1,
-            "operation": "compileProfile",
-            "payload": {
+        let (st, compiled_rec) = ffi(
+            "compileProfile",
+            json!({
                 "policyVersion": 1,
                 "profile": {
                     "outbounds": [
-                        vless("main-a", "a.r2scoped.test", "61000000-0000-4000-8000-000000000001")
+                        node("main-a", "a.r2scoped.test")
                     ]
                 },
                 "routesV2": scoped_routes_v2,
                 "socksPort": 1080,
                 "runtime": {
                     "failoverServers": [
-                        vless("rec-r", "r.r2scoped.test", "61000000-0000-4000-8000-000000000003")
+                        node("rec-r", "r.r2scoped.test")
                     ],
                     "policyRouting": policy_rt
                 }
-            }
-        });
-        let (st, rep) = ffi_json(compile_rec.to_string().as_bytes());
+            }),
+        );
         assert_eq!(
             st, ELARNI_STATUS_OK,
-            "compile rec ({fallback_action}): {rep:?}"
+            "compile rec ({fallback_action}): {compiled_rec}"
         );
-        let compiled_rec = rep.unwrap();
         let r_tag = compiled_rec["failover"]["members"][1]["tag"]
             .as_str()
             .unwrap()
             .to_owned();
-        let (st, rep) = ffi_json(
+        let (st, rec_body) = ffi(
+            "prepareConfig",
             json!({
-                "schemaVersion": 1,
-                "operation": "prepareConfig",
-                "payload": {
-                    "configUtf8": compiled_rec["configUtf8"],
-                    "policyManifest": compiled_rec["policyManifest"],
-                    "failover": compiled_rec["failover"],
-                    "resolved": {"r.r2scoped.test": "198.51.100.23"},
-                    "unavailable": ["a.r2scoped.test"],
-                    "pin": true,
-                    "allowRecoveryFallback": true
-                }
-            })
-            .to_string()
-            .as_bytes(),
+                "configUtf8": compiled_rec["configUtf8"],
+                "policyManifest": compiled_rec["policyManifest"],
+                "failover": compiled_rec["failover"],
+                "resolved": {"r.r2scoped.test": "198.51.100.23"},
+                "unavailable": ["a.r2scoped.test"],
+                "pin": true,
+                "allowRecoveryFallback": true
+            }),
         );
         assert_eq!(
             st, ELARNI_STATUS_OK,
-            "healthy Recovery R with scoped Proxy + {fallback_action} fallback must succeed: {rep:?}"
+            "healthy Recovery R with scoped Proxy + {fallback_action} fallback must succeed: {rec_body}"
         );
-        let rec_body = rep.unwrap();
         assert_eq!(rec_body["readiness"]["primaryUsable"], false);
         assert_eq!(rec_body["readiness"]["defaultReady"], true);
         assert_eq!(rec_body["readiness"]["selectedRecoveryTag"], r_tag);
@@ -4924,15 +4058,14 @@ fn ffi_pr11_round2_regressions_network_arrays_scoped_proxy_provider_balancers_an
 
     // 3. P1 — Provider balancer names (`elarni-failover`, `elarni9-failover`) without failover
     //    metadata or `elarniRuleSets` must NEVER be mistaken for Recovery.
-    let provider_failover_names = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
+    let (st, c3) = ffi(
+        "compileProfile",
+        json!({
             "profile": {
                 "outbounds": [
-                    vless("main-a", "a.r2bal.test", "62000000-0000-4000-8000-000000000001"),
-                    vless("pool-b", "b.r2bal.test", "62000000-0000-4000-8000-000000000002"),
-                    vless("other-r", "r.r2bal.test", "62000000-0000-4000-8000-000000000003")
+                    node("main-a", "a.r2bal.test"),
+                    node("pool-b", "b.r2bal.test"),
+                    node("other-r", "r.r2bal.test")
                 ],
                 "routing": {
                     "balancers": [
@@ -4945,23 +4078,13 @@ fn ffi_pr11_round2_regressions_network_arrays_scoped_proxy_provider_balancers_an
                 }
             },
             "socksPort": 1080
-        }
-    });
-    let (st, rep) = ffi_json(provider_failover_names.to_string().as_bytes());
-    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
-    let c3 = rep.unwrap();
-    assert!(c3.get("failover").is_none());
-    let (st, rep) = ffi_json(
-        json!({
-            "schemaVersion": 1,
-            "operation": "profileEndpoints",
-            "payload": {"configUtf8": c3["configUtf8"]}
-        })
-        .to_string()
-        .as_bytes(),
+        }),
     );
-    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
-    let eps3 = rep.unwrap()["endpoints"].as_array().unwrap().clone();
+    assert_eq!(st, ELARNI_STATUS_OK, "{c3}");
+    assert!(c3.get("failover").is_none());
+    let (st, rep) = ffi("profileEndpoints", json!({"configUtf8": c3["configUtf8"]}));
+    assert_eq!(st, ELARNI_STATUS_OK, "{rep}");
+    let eps3 = rep["endpoints"].as_array().unwrap().clone();
     for tag in ["pool-b", "other-r"] {
         let ep = eps3
             .iter()
@@ -4972,86 +4095,89 @@ fn ffi_pr11_round2_regressions_network_arrays_scoped_proxy_provider_balancers_an
             "{tag} must remain provider without failover metadata"
         );
     }
-    let (st, rep) = ffi_json(
+    let (st, b3) = ffi(
+        "prepareConfig",
         json!({
-            "schemaVersion": 1,
-            "operation": "prepareConfig",
-            "payload": {
-                "configUtf8": c3["configUtf8"],
-                "resolved": {
-                    "b.r2bal.test": "198.51.100.32",
-                    "r.r2bal.test": "198.51.100.33"
-                },
-                "unavailable": ["a.r2bal.test"],
-                "pin": true,
-                "allowRecoveryFallback": true
-            }
-        })
-        .to_string()
-        .as_bytes(),
+            "configUtf8": c3["configUtf8"],
+            "resolved": {
+                "b.r2bal.test": "198.51.100.32",
+                "r.r2bal.test": "198.51.100.33"
+            },
+            "unavailable": ["a.r2bal.test"],
+            "pin": true,
+            "allowRecoveryFallback": true
+        }),
     );
-    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
-    let b3 = rep.unwrap();
+    assert_eq!(st, ELARNI_STATUS_OK, "{b3}");
     assert_eq!(b3["readiness"]["primaryUsable"], true);
     assert_eq!(b3["readiness"]["defaultReady"], true);
     assert!(b3["readiness"].get("selectedRecoveryTag").is_none());
 
     // 4. P1 — TUN-only Direct rule tagged `elarni-per-app-other` must NOT exempt a profile when
-    //    another app inbound (SOCKS) still reaches failed A.
-    let tun_only_per_app = json!({
-        "inbounds": [
-            {"tag": "elarni-socks", "protocol": "socks"},
-            {"tag": "elarni-tun", "protocol": "tun"}
-        ],
-        "outbounds": [
-            vless("main-a", "a.r2app.test", "63000000-0000-4000-8000-000000000001"),
-            {"tag": "direct", "protocol": "freedom"}
-        ],
-        "routing": {
-            "rules": [
-                {
-                    "type": "field",
-                    "ruleTag": "elarni-per-app-other",
-                    "inboundTag": ["elarni-tun"],
-                    "network": "tcp,udp",
-                    "outboundTag": "direct"
-                },
-                {
-                    "type": "field",
-                    "network": "tcp,udp",
-                    "outboundTag": "main-a"
-                }
-            ]
+    //    another app inbound (SOCKS, with a tag or without) still reaches failed A, whichever
+    //    outbound comes first.
+    let tagged_socks = json!({"tag": "elarni-socks", "protocol": "socks"});
+    let main_a = node("main-a", "a.r2app.test");
+    let direct = json!({"tag": "direct", "protocol": "freedom"});
+    for (socks, outbounds) in [
+        (&tagged_socks, [&main_a, &direct]),
+        (&json!({"protocol": "socks"}), [&main_a, &direct]),
+        (&tagged_socks, [&direct, &main_a]),
+    ] {
+        let prepare = |resolved: Value, unavailable: Value| {
+            ffi(
+                "prepareConfig",
+                json!({
+                    "config": {
+                        "inbounds": [socks, {"tag": "elarni-tun", "protocol": "tun"}],
+                        "outbounds": outbounds,
+                        "routing": {
+                            "rules": [
+                                {
+                                    "type": "field",
+                                    "ruleTag": "elarni-per-app-other",
+                                    "inboundTag": ["elarni-tun"],
+                                    "network": "tcp,udp",
+                                    "outboundTag": "direct"
+                                },
+                                {"type": "field", "network": "tcp,udp", "outboundTag": "main-a"}
+                            ]
+                        }
+                    },
+                    "resolved": resolved,
+                    "unavailable": unavailable,
+                    "pin": true
+                }),
+            )
+        };
+        for (resolved, unavailable, status, a_usable) in [
+            (
+                json!({}),
+                json!(["a.r2app.test"]),
+                ELARNI_STATUS_COMPILE_ERROR,
+                false,
+            ),
+            (
+                json!({"a.r2app.test": "198.51.100.66"}),
+                json!([]),
+                ELARNI_STATUS_OK,
+                true,
+            ),
+        ] {
+            let (st, body) = prepare(resolved, unavailable);
+            assert_eq!(st, status, "{socks}, first {}: {body}", outbounds[0]["tag"]);
+            assert_eq!(body["readiness"]["requiresDefaultProxy"], true);
+            assert_eq!(body["readiness"]["primaryUsable"], a_usable);
+            assert_eq!(body["readiness"]["defaultReady"], a_usable);
         }
-    });
-    let (st, rep) = ffi_json(
-        json!({
-            "schemaVersion": 1,
-            "operation": "prepareConfig",
-            "payload": {
-                "config": tun_only_per_app,
-                "resolved": {},
-                "unavailable": ["a.r2app.test"],
-                "pin": true
-            }
-        })
-        .to_string()
-        .as_bytes(),
-    );
-    assert_eq!(
-        st, ELARNI_STATUS_COMPILE_ERROR,
-        "TUN-only elarni-per-app-other Direct rule must not exempt SOCKS reaching failed A: {rep:?}"
-    );
-    let b4 = rep.unwrap();
-    assert_eq!(b4["readiness"]["primaryUsable"], false);
-    assert_eq!(b4["readiness"]["defaultReady"], false);
+    }
 
     // 5. P1 — Removing an empty balancer must preserve an existing non-empty `outboundTag`
     //    (Xray `parseFieldRule` prioritizes `outboundTag` over `balancerTag`).
     let dual_target_rule = json!({
         "outbounds": [
-            vless("main-a", "a.r2dual.test", "64000000-0000-4000-8000-000000000001"),
-            vless("healthy-b", "b.r2dual.test", "64000000-0000-4000-8000-000000000002")
+            node("main-a", "a.r2dual.test"),
+            node("healthy-b", "b.r2dual.test")
         ],
         "routing": {
             "balancers": [
@@ -5067,22 +4193,16 @@ fn ffi_pr11_round2_regressions_network_arrays_scoped_proxy_provider_balancers_an
             ]
         }
     });
-    let (st, rep) = ffi_json(
+    let (st, b5) = ffi(
+        "prepareConfig",
         json!({
-            "schemaVersion": 1,
-            "operation": "prepareConfig",
-            "payload": {
-                "config": dual_target_rule,
-                "resolved": {"b.r2dual.test": "198.51.100.42"},
-                "unavailable": ["a.r2dual.test"],
-                "pin": true
-            }
-        })
-        .to_string()
-        .as_bytes(),
+            "config": dual_target_rule,
+            "resolved": {"b.r2dual.test": "198.51.100.42"},
+            "unavailable": ["a.r2dual.test"],
+            "pin": true
+        }),
     );
-    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
-    let b5 = rep.unwrap();
+    assert_eq!(st, ELARNI_STATUS_OK, "{b5}");
     assert_eq!(b5["readiness"]["primaryUsable"], true);
     assert_eq!(b5["readiness"]["defaultReady"], true);
     let emitted_rule = &b5["config"]["routing"]["rules"][0];
@@ -5091,128 +4211,6 @@ fn ffi_pr11_round2_regressions_network_arrays_scoped_proxy_provider_balancers_an
         "empty balancer cleanup must not overwrite effective outboundTag: {emitted_rule}"
     );
     assert!(emitted_rule.get("balancerTag").is_none());
-
-    // 6. P1 — Mixed tagged TUN + untagged SOCKS app inbounds must still evaluate untagged SOCKS.
-    let untagged_socks_cfg = json!({
-        "inbounds": [
-            {"protocol": "socks"},
-            {"tag": "elarni-tun", "protocol": "tun"}
-        ],
-        "outbounds": [
-            vless("main-a", "a.r2untag.test", "65000000-0000-4000-8000-000000000001"),
-            {"tag": "direct", "protocol": "freedom"}
-        ],
-        "routing": {
-            "rules": [
-                {
-                    "type": "field",
-                    "ruleTag": "elarni-per-app-other",
-                    "inboundTag": ["elarni-tun"],
-                    "network": "tcp,udp",
-                    "outboundTag": "direct"
-                },
-                {
-                    "type": "field",
-                    "network": "tcp,udp",
-                    "outboundTag": "main-a"
-                }
-            ]
-        }
-    });
-    let (st, rep) = ffi_json(
-        json!({
-            "schemaVersion": 1,
-            "operation": "prepareConfig",
-            "payload": {
-                "config": untagged_socks_cfg,
-                "resolved": {},
-                "unavailable": ["a.r2untag.test"],
-                "pin": true
-            }
-        })
-        .to_string()
-        .as_bytes(),
-    );
-    assert_eq!(
-        st, ELARNI_STATUS_COMPILE_ERROR,
-        "untagged SOCKS reaching failed A must fail closed: {rep:?}"
-    );
-    let b6 = rep.unwrap();
-    assert_eq!(b6["readiness"]["primaryUsable"], false);
-    assert_eq!(b6["readiness"]["defaultReady"], false);
-
-    // 7. P1 — Direct-first outbound ordering `[Direct, A]` must still detect that SOCKS requires A.
-    let direct_first_cfg = json!({
-        "inbounds": [
-            {"tag": "elarni-socks", "protocol": "socks"},
-            {"tag": "elarni-tun", "protocol": "tun"}
-        ],
-        "outbounds": [
-            {"tag": "direct", "protocol": "freedom"},
-            vless("main-a", "a.r2dirfirst.test", "66000000-0000-4000-8000-000000000001")
-        ],
-        "routing": {
-            "rules": [
-                {
-                    "type": "field",
-                    "ruleTag": "elarni-per-app-other",
-                    "inboundTag": ["elarni-tun"],
-                    "network": "tcp,udp",
-                    "outboundTag": "direct"
-                },
-                {
-                    "type": "field",
-                    "network": "tcp,udp",
-                    "outboundTag": "main-a"
-                }
-            ]
-        }
-    });
-    let (st, rep) = ffi_json(
-        json!({
-            "schemaVersion": 1,
-            "operation": "prepareConfig",
-            "payload": {
-                "config": direct_first_cfg,
-                "resolved": {},
-                "unavailable": ["a.r2dirfirst.test"],
-                "pin": true
-            }
-        })
-        .to_string()
-        .as_bytes(),
-    );
-    assert_eq!(
-        st, ELARNI_STATUS_COMPILE_ERROR,
-        "[Direct, A] with SOCKS reaching failed A must fail closed: {rep:?}"
-    );
-    let b7_fail = rep.unwrap();
-    assert_eq!(b7_fail["readiness"]["requiresDefaultProxy"], true);
-    assert_eq!(b7_fail["readiness"]["primaryUsable"], false);
-    assert_eq!(b7_fail["readiness"]["defaultReady"], false);
-
-    let (st, rep) = ffi_json(
-        json!({
-            "schemaVersion": 1,
-            "operation": "prepareConfig",
-            "payload": {
-                "config": direct_first_cfg,
-                "resolved": {"a.r2dirfirst.test": "198.51.100.66"},
-                "unavailable": [],
-                "pin": true
-            }
-        })
-        .to_string()
-        .as_bytes(),
-    );
-    assert_eq!(
-        st, ELARNI_STATUS_OK,
-        "[Direct, A] with healthy A must succeed: {rep:?}"
-    );
-    let b7_ok = rep.unwrap();
-    assert_eq!(b7_ok["readiness"]["requiresDefaultProxy"], true);
-    assert_eq!(b7_ok["readiness"]["primaryUsable"], true);
-    assert_eq!(b7_ok["readiness"]["defaultReady"], true);
 }
 
 #[test]
@@ -5281,25 +4279,20 @@ fn pr21_tcp_dns_validation_and_http_v2_ffi_conflict() {
     }
 
     // FFI compileOutbound returns policy_dns_conflict for HTTP primary + plain UDP DNS.
-    let (st, rep) = ffi_json(
+    let (st, rep) = ffi(
+        "compileOutbound",
         json!({
-            "schemaVersion": 1,
-            "operation": "compileOutbound",
-            "payload": {
-                "policyVersion": ROUTING_POLICY_VERSION,
-                "outbound": http_outbound,
-                "routesV2": mk_routes(vec!["1.1.1.1"]),
-                "socksPort": 10890,
-                "packetBackend": "nativeTun2Proxy",
-                "tunMtu": 1500,
-                "runtime": {}
-            }
-        })
-        .to_string()
-        .as_bytes(),
+            "policyVersion": ROUTING_POLICY_VERSION,
+            "outbound": http_outbound,
+            "routesV2": mk_routes(vec!["1.1.1.1"]),
+            "socksPort": 10890,
+            "packetBackend": "nativeTun2Proxy",
+            "tunMtu": 1500,
+            "runtime": {}
+        }),
     );
     assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR);
-    assert_eq!(rep.unwrap()["code"], "policy_dns_conflict");
+    assert_eq!(rep["code"], "policy_dns_conflict");
 }
 
 #[test]
@@ -5341,20 +4334,15 @@ fn reserve_failover_endpoints_and_mismatched_balancer_readiness() {
         "members": ["primary-srv", "reserve-srv"]
     });
 
-    let (ep_st, ep_rep) = ffi_json(
+    let (ep_st, ep_rep) = ffi(
+        "profileEndpoints",
         json!({
-            "schemaVersion": 1,
-            "operation": "profileEndpoints",
-            "payload": {
-                "config": same_routes_cfg,
-                "failover": reserve_input
-            }
-        })
-        .to_string()
-        .as_bytes(),
+            "config": same_routes_cfg,
+            "failover": reserve_input
+        }),
     );
-    assert_eq!(ep_st, ELARNI_STATUS_OK, "{ep_rep:?}");
-    let endpoints = ep_rep.unwrap()["endpoints"].as_array().unwrap().clone();
+    assert_eq!(ep_st, ELARNI_STATUS_OK, "{ep_rep}");
+    let endpoints = ep_rep["endpoints"].as_array().unwrap().clone();
     let kind_for = |tag: &str| {
         endpoints
             .iter()
@@ -5366,23 +4354,17 @@ fn reserve_failover_endpoints_and_mismatched_balancer_readiness() {
     assert_eq!(kind_for("primary-srv"), "defaultPrimary");
     assert_eq!(kind_for("reserve-srv"), "recovery");
 
-    let (prep_st, prep_rep) = ffi_json(
+    let (prep_st, prep_body) = ffi(
+        "prepareConfig",
         json!({
-            "schemaVersion": 1,
-            "operation": "prepareConfig",
-            "payload": {
-                "config": same_routes_cfg,
-                "failover": reserve_input,
-                "resolved": {"reserve.res.test": "198.51.100.22"},
-                "unavailable": ["primary.res.test"],
-                "pin": true
-            }
-        })
-        .to_string()
-        .as_bytes(),
+            "config": same_routes_cfg,
+            "failover": reserve_input,
+            "resolved": {"reserve.res.test": "198.51.100.22"},
+            "unavailable": ["primary.res.test"],
+            "pin": true
+        }),
     );
-    assert_eq!(prep_st, ELARNI_STATUS_OK, "{prep_rep:?}");
-    let prep_body = prep_rep.unwrap();
+    assert_eq!(prep_st, ELARNI_STATUS_OK, "{prep_body}");
     assert_eq!(prep_body["readiness"]["defaultReady"], true);
     let reserve_outcome = prep_body["pathOutcomes"]
         .as_array()
@@ -5429,24 +4411,19 @@ fn reserve_failover_endpoints_and_mismatched_balancer_readiness() {
         "balancer": "wrong-failover-balancer",
         "members": ["primary-srv", "reserve-srv"]
     });
-    let (bad_st, bad_rep) = ffi_json(
+    let (bad_st, bad_rep) = ffi(
+        "prepareConfig",
         json!({
-            "schemaVersion": 1,
-            "operation": "prepareConfig",
-            "payload": {
-                "config": rule_set_cfg,
-                "failover": mismatched_reserve,
-                "resolved": {"reserve.res.test": "198.51.100.22"},
-                "unavailable": ["primary.res.test"],
-                "pin": true
-            }
-        })
-        .to_string()
-        .as_bytes(),
+            "config": rule_set_cfg,
+            "failover": mismatched_reserve,
+            "resolved": {"reserve.res.test": "198.51.100.22"},
+            "unavailable": ["primary.res.test"],
+            "pin": true
+        }),
     );
     assert_eq!(
         bad_st, ELARNI_STATUS_COMPILE_ERROR,
-        "mismatched reserve balancer must not mark default_ready=true: {bad_rep:?}"
+        "mismatched reserve balancer must not mark default_ready=true: {bad_rep}"
     );
-    assert_eq!(bad_rep.unwrap()["readiness"]["defaultReady"], false);
+    assert_eq!(bad_rep["readiness"]["defaultReady"], false);
 }

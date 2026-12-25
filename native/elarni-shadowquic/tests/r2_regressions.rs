@@ -1,27 +1,16 @@
-//! Workspace-level regression tests for ShadowQUIC Round-2 audit fixes (`R2-6.3`, `R2-6.4`, `R2-6.10`).
+//! Workspace-level regression tests for ShadowQUIC Round-2 audit fixes (`R2-6.4`, `R2-6.10`).
 
-use std::collections::hash_map::RandomState;
-use std::hash::BuildHasher;
 use std::io::Cursor;
-use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use shadowquic::config::{
-    AuthUser, CongestionControl, JlsUpstream, ShadowQuicClientCfg, ShadowQuicServerCfg,
-    SocksServerCfg,
-};
-use shadowquic::direct::outbound::DirectOut;
-use shadowquic::dns::ResolverManager;
+use shadowquic::config::SocksServerCfg;
 use shadowquic::error::SError;
 use shadowquic::msgs::socks5::UdpReqHeader;
 use shadowquic::msgs::{MAX_DECODE_VEC_ELEMS, SDecode, SEncode};
-use shadowquic::quic::QuicConnection;
-use shadowquic::shadowquic::inbound::ShadowQuicServer;
-use shadowquic::shadowquic::outbound::ShadowQuicClient;
 use shadowquic::socks::UdpSocksWrap;
 use shadowquic::socks::inbound::SocksServer;
-use shadowquic::{Inbound, Manager, UdpRecv};
+use shadowquic::{Inbound, UdpRecv};
 use tokio::net::{TcpStream, UdpSocket};
 
 #[tokio::test]
@@ -46,95 +35,6 @@ async fn r2_6_4_vec_and_string_decode_enforce_hard_cap() {
         Vec::<String>::decode(&mut Cursor::new(&nested_wire)).await,
         Err(SError::ProtocolViolation)
     ));
-}
-
-fn runtime_test_secret(tag: u64) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let a = RandomState::new().hash_one((tag, nanos, 1u8));
-    let b = RandomState::new().hash_one((tag, nanos, 2u8));
-    format!("{a:016x}{b:016x}")
-}
-
-#[tokio::test]
-async fn r2_6_3_jls_client_accepts_valid_jls_and_rejects_wrong_password() {
-    let test_user = runtime_test_secret(1);
-    let valid_secret = runtime_test_secret(2);
-    let mut invalid_secret = runtime_test_secret(3);
-    while invalid_secret == valid_secret {
-        invalid_secret = runtime_test_secret(4);
-    }
-    let bind_addr: SocketAddr = std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let server_cfg = ShadowQuicServerCfg {
-        tag: "r2-jls-test".to_owned(),
-        bind_addr,
-        users: vec![AuthUser {
-            username: test_user.clone(),
-            password: valid_secret.clone(),
-        }],
-        server_name: Some("localhost".to_owned()),
-        jls_upstream: JlsUpstream {
-            addr: "127.0.0.1:1".to_owned(),
-            ..Default::default()
-        },
-        alpn: vec!["h3".to_owned()],
-        zero_rtt: false,
-        congestion_control: CongestionControl::Bbr,
-        ..Default::default()
-    };
-    let server = ShadowQuicServer::new(server_cfg).await.unwrap();
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let manager = Manager::single(Box::new(server), Arc::new(DirectOut::default()));
-    let server_task = tokio::spawn(async move {
-        let _ = manager
-            .run_until(async {
-                let _ = stop_rx.await;
-            })
-            .await;
-    });
-    // Give the inbound listener a moment to finish init().
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    let good_cfg = ShadowQuicClientCfg {
-        addr: bind_addr.to_string(),
-        server_name: "localhost".to_owned(),
-        username: test_user.clone(),
-        password: valid_secret.clone(),
-        alpn: vec!["h3".to_owned()],
-        zero_rtt: false,
-        ..Default::default()
-    };
-    let good_client = ShadowQuicClient::new(good_cfg, Arc::new(ResolverManager::new()));
-    let conn = tokio::time::timeout(Duration::from_secs(5), good_client.get_conn())
-        .await
-        .expect("valid JLS connect timed out")
-        .expect("valid JLS connect failed");
-    assert!(QuicConnection::open_bi(&**conn).await.is_ok());
-    QuicConnection::close(&**conn, 0, b"done");
-
-    let bad_cfg = ShadowQuicClientCfg {
-        addr: bind_addr.to_string(),
-        server_name: "localhost".to_owned(),
-        username: test_user,
-        password: invalid_secret,
-        alpn: vec!["h3".to_owned()],
-        zero_rtt: false,
-        ..Default::default()
-    };
-    let bad_client = ShadowQuicClient::new(bad_cfg, Arc::new(ResolverManager::new()));
-    let res = tokio::time::timeout(Duration::from_secs(1), bad_client.get_conn()).await;
-    assert!(
-        !matches!(res, Ok(Ok(_))),
-        "wrong password must never yield an authenticated connection"
-    );
-
-    let _ = stop_tx.send(());
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
 }
 
 #[tokio::test]

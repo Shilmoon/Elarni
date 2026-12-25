@@ -22,9 +22,6 @@ inline Options WindowsOptions() { return Options{true, false, 4}; }
 // ~/.local/share/claude/versions/<version>).
 inline Options LinuxOptions() { return Options{false, true, 4}; }
 
-// macOS: /-rooted paths, up to 4 parents above the app or executable.
-inline Options MacOSOptions() { return Options{false, false, 4}; }
-
 template <typename Char>
 bool IsSeparator(Char c, bool windows_style) {
   return c == static_cast<Char>('/') || (windows_style && c == static_cast<Char>('\\'));

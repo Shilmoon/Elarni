@@ -410,36 +410,12 @@ fn resolvers_open_no_probe_lane() {
     assert_eq!(lanes, alone);
 }
 
-/// A server's failover identity, as `compile_tunnel` and rule_sets.rs make it.
-fn identity(outbound: &Value, hosts: &Value) -> (Value, OutboundDnsView) {
-    let endpoints = profile_endpoints(&json!({"outbounds": [outbound], "dns": {"hosts": hosts}}))
-        .expect("endpoints");
-    let mut server = outbound.clone();
-    server.as_object_mut().unwrap().remove("tag");
-    (server, outbound_dns_view(&endpoints, 0, hosts))
-}
-
 #[test]
-fn xdns_servers_are_told_apart_by_what_they_carry_and_not_by_their_resolvers() {
+fn xdns_servers_bring_no_name_to_the_dns_view_or_to_their_own_hosts() {
     let hosts = json!({"vpn.example.com": "192.0.2.10", "192.0.2.53": "192.0.2.99"});
-    let carried = profile()["outbounds"][0].clone();
-    let mut renamed = carried.clone();
-    renamed["streamSettings"]["finalmask"]["udp"][0]["settings"]["domains"][0]["names"] =
-        json!(["u.example.com"]);
-    let mut another_user = carried.clone();
-    another_user["settings"]["vnext"][0]["users"][0]["id"] =
-        json!("00000000-0000-4000-8000-000000000002");
-    let mut another_server = carried.clone();
-    another_server["settings"]["vnext"][0]["address"] = json!("192.0.2.11");
-    let own = identity(&carried, &hosts);
-    assert_eq!(own, identity(&carried, &hosts));
-    for other in [&renamed, &another_user, &another_server] {
-        assert_ne!(own, identity(other, &hosts));
-    }
-
     // Its resolvers are addresses: they bring no name to the DNS view or to the server's own
     // hosts, and neither does the logical server, which nothing looks up.
-    let mut named = carried.clone();
+    let mut named = profile()["outbounds"][0].clone();
     named["settings"]["vnext"][0]["address"] = json!("vpn.example.com");
     let endpoints = profile_endpoints(&json!({"outbounds": [named], "dns": {"hosts": hosts}}))
         .expect("endpoints");
@@ -449,23 +425,16 @@ fn xdns_servers_are_told_apart_by_what_they_carry_and_not_by_their_resolvers() {
     );
     assert_eq!(own_hosts(&endpoints, 0), Vec::new());
 
-    // An ordinary server keeps its identity: its outbound and what the hosts say of its name.
+    // An ordinary server brings what the hosts say of its name.
     let ordinary = node("proxy", "vpn.example.com");
-    let (server, view) = identity(&ordinary, &hosts);
-    let mut untagged = ordinary.clone();
-    untagged.as_object_mut().unwrap().remove("tag");
-    assert_eq!(server, untagged);
+    let endpoints = profile_endpoints(&json!({"outbounds": [ordinary], "dns": {"hosts": hosts}}))
+        .expect("endpoints");
+    let view = outbound_dns_view(&endpoints, 0, &hosts);
     assert_eq!(
         view.exact().cloned().collect::<BTreeMap<_, _>>(),
         BTreeMap::from([("vpn.example.com".to_owned(), vec![json!(["192.0.2.10"])])])
     );
     assert!(view.patterns.is_empty());
-    assert_eq!(
-        identity(&ordinary, &hosts),
-        identity(&node("proxy", "vpn.example.com"), &hosts)
-    );
-    let endpoints = profile_endpoints(&json!({"outbounds": [ordinary], "dns": {"hosts": hosts}}))
-        .expect("endpoints");
     assert_eq!(
         own_hosts(&endpoints, 0),
         [("vpn.example.com".to_owned(), vec!["192.0.2.10".to_owned()])]

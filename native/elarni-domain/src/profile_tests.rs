@@ -6693,16 +6693,14 @@ fn custom_dns_applies_to_a_server_link() {
     request.runtime = serde_json::from_value(json!({"profileDnsMode": "custom",
         "customDns": {"RemoteDNSType": "DoU", "RemoteDNSIP": "9.9.9.9", "DomesticDNSType": "DoU", "DomesticDNSIP": "9.9.9.9"}}))
     .unwrap();
-    let config: Value =
-        serde_json::from_slice(&crate::compiler::compile_xray_config(&request).unwrap()).unwrap();
+    let config: Value = serde_json::from_slice(&request.compile().unwrap()).unwrap();
     let servers = config["dns"]["servers"].to_string();
     assert!(
         servers.contains("9.9.9.9") && !servers.contains("192.0.2.53"),
         "{servers}"
     );
     request.runtime.profile_dns_mode = crate::model::ProfileDnsMode::Inherit;
-    let config: Value =
-        serde_json::from_slice(&crate::compiler::compile_xray_config(&request).unwrap()).unwrap();
+    let config: Value = serde_json::from_slice(&request.compile().unwrap()).unwrap();
     assert_eq!(config["dns"]["servers"], json!(["192.0.2.53"]));
 }
 

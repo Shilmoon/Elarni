@@ -19,79 +19,6 @@ closed_object!(
 );
 closed_text!(DeviceClass);
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SecretRef {
-    pub id: String,
-}
-
-impl SecretRef {
-    pub fn validate(&self) -> Result<(), &'static str> {
-        if self.id.is_empty() || self.id.len() > 128 {
-            return Err("secret reference length must be 1..=128");
-        }
-        if !self
-            .id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        {
-            return Err("secret reference contains unsupported characters");
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CanonicalHy2Endpoint {
-    pub schema_version: u32,
-    pub host: String,
-    pub port: u16,
-    pub server_name: Option<String>,
-    pub alpn: Vec<String>,
-    pub fingerprint: Option<String>,
-    pub obfuscation: Option<Hy2Obfuscation>,
-    pub bandwidth: Hy2Bandwidth,
-    pub port_hop: Option<Hy2PortHop>,
-    pub secret_ref: SecretRef,
-    pub display_name: Option<String>,
-    pub unknown_parameters: BTreeMap<String, Vec<String>>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Hy2Bandwidth {
-    pub upload: Option<String>,
-    pub download: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Hy2PortHop {
-    pub ports: String,
-    pub interval_seconds: Option<u32>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Hy2Obfuscation {
-    pub kind: String,
-    pub password_ref: SecretRef,
-}
-
-pub struct ParsedHy2 {
-    pub endpoint: CanonicalHy2Endpoint,
-    pub authentication: String,
-    pub obfuscation_password: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SecretMaterial {
-    pub secret_ref: SecretRef,
-    pub value: String,
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RouteAction {
@@ -648,26 +575,6 @@ impl DnsPolicy {
             },
         ]
     }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CompileRequest {
-    pub endpoint: CanonicalHy2Endpoint,
-    pub authentication: SecretMaterial,
-    pub obfuscation_password: Option<SecretMaterial>,
-    pub routes: RouteModel,
-    pub socks_port: u16,
-    #[serde(default)]
-    pub packet_backend: PacketBackend,
-    #[serde(default = "default_tun_mtu")]
-    pub tun_mtu: u16,
-    #[serde(default)]
-    pub runtime: RuntimeOptions,
-}
-
-fn default_tun_mtu() -> u16 {
-    1500
 }
 
 fn is_false(value: &bool) -> bool {
