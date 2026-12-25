@@ -162,7 +162,7 @@ pub fn normalize_client_input(input: &str) -> Result<ClientInput, ClientInputErr
 
         let unwrapped = if payload.starts_with(b"?data=") {
             single_data_query(&payload[1..]).ok_or(ClientInputError)?
-        } else if !contains(payload, b"://")
+        } else if find(payload, b"://").is_none()
             && !payload.starts_with(b"{")
             && !payload.starts_with(b"[")
         {
@@ -200,12 +200,6 @@ fn go_string(bytes: &[u8]) -> String {
 
 fn strip_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(bytes)
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
 }
 
 /// Go's strings.TrimSpace: Unicode white space at either end; an invalid byte stops it.

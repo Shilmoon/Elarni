@@ -22,10 +22,6 @@ const DEFAULT_INCLUDED_ROUTES: &[&str] = &["0.0.0.0/0", "::/0"];
 const LOG_LEVELS: &[&str] = &["none", "error", "warning", "info", "debug"];
 const PROBE_MODES: &[&str] = &["proxy", "tcp", "icmp"];
 
-/// Credential keys that must never cross into `settingsPlan`.
-const FORBIDDEN_CREDENTIAL_KEYS: &[&str] =
-    &["inboundCredentialRef", "inboundCredentials", "inboundAuth"];
-
 /// Exhaustive allowlist of portable settings keys accepted by `settingsPlan`.
 /// OS-only settings (per-app rules, kill-switch/On Demand flags, bootstrap DNS,
 /// update/UI preferences) must stay in each platform host.
@@ -151,12 +147,6 @@ fn parse_tls_fingerprint(value: &str) -> Option<TlsFingerprint> {
     serde_json::from_value(Value::String(value.to_owned())).ok()
 }
 
-fn has_forbidden_credential_key(settings: &Map<String, Value>) -> bool {
-    FORBIDDEN_CREDENTIAL_KEYS
-        .iter()
-        .any(|key| settings.contains_key(*key))
-}
-
 fn has_non_portable_key(settings: &Map<String, Value>) -> bool {
     settings
         .keys()
@@ -268,9 +258,6 @@ pub fn defaults() -> Value {
 /// Returns `Err` only for protocol/security violations (mapped to `ELARNI_STATUS_INVALID_ARGUMENT`);
 /// user validation errors return `Ok({"schemaVersion": 1, "ok": false, "error": <code>})`.
 pub fn validate(req: &ValidateRequest) -> Result<Value, &'static str> {
-    if has_forbidden_credential_key(&req.settings) {
-        return Err("settings must not contain credentials");
-    }
     if has_non_portable_key(&req.settings) {
         return Err("settings must contain portable keys only");
     }
@@ -513,9 +500,6 @@ fn validate_inner(req: &ValidateRequest) -> Result<Value, &'static str> {
 /// `runtimeSettings` (with UI/preference/probe keys and inactive Custom DNS stripped),
 /// and `compilerRuntime` ready for `compileProfile` (`op: "runtime"`).
 pub fn runtime(req: &RuntimeRequest) -> Result<Value, &'static str> {
-    if has_forbidden_credential_key(&req.settings) {
-        return Err("settings must not contain credentials");
-    }
     if has_non_portable_key(&req.settings) {
         return Err("settings must contain portable keys only");
     }

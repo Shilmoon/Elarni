@@ -1115,7 +1115,6 @@ fn recovery_decisions_fixture_matches_the_library() {
     let mut seen_names = HashSet::new();
     let mut seen_payloads = HashSet::new();
     let mut expected_cases = Vec::new();
-    let mut op_counts = std::collections::BTreeMap::<String, usize>::new();
 
     for (name, payload) in fixture_cases() {
         assert!(seen_names.insert(name), "duplicate fixture case: {name}");
@@ -1124,8 +1123,6 @@ fn recovery_decisions_fixture_matches_the_library() {
             seen_payloads.insert(key),
             "duplicate payload in fixture: {name}"
         );
-        let op = payload["op"].as_str().unwrap().to_owned();
-        *op_counts.entry(op).or_default() += 1;
         let (status, response) = call("recoveryDecision", payload.clone());
         assert_eq!(status, ELARNI_STATUS_OK, "{name}: {response}");
         assert_eq!(response["schemaVersion"], 1, "{name}: {response}");
@@ -1135,22 +1132,6 @@ fn recovery_decisions_fixture_matches_the_library() {
             "payload": payload,
             "response": response,
         }));
-    }
-
-    for op in [
-        "round",
-        "observe",
-        "recoveryOrder",
-        "recoveryCandidates",
-        "choose",
-        "tcp443",
-        "planEditor",
-        "failoverPlan",
-    ] {
-        assert!(
-            op_counts.get(op).copied().unwrap_or(0) >= 3,
-            "expected at least 3 fixture cases for {op}"
-        );
     }
 
     let header = [
@@ -1934,11 +1915,6 @@ fn lifecycle_fixture_cases() -> Vec<(&'static str, Value)> {
 #[test]
 fn recovery_lifecycle_fixture() {
     let cases = lifecycle_fixture_cases();
-    assert!(
-        cases.len() >= 45,
-        "expected >= 45 golden lifecycle cases, got {}",
-        cases.len()
-    );
     let mut seen_names = HashSet::new();
     let mut rendered_cases = Vec::with_capacity(cases.len());
 

@@ -765,7 +765,6 @@ fn check_target_route(target: &Target, rules: &RoutingRules, entries: Lookup) ->
     let mut unchecked_actions = Vec::new();
     let mut ip_actions = Vec::new();
     let mut earlier_ip_actions = Vec::new();
-    let (mut network_rules_before, mut network_rules) = (false, false);
     for group in &rules.groups {
         let mut group_matched = false;
         let mut group_unchecked = Vec::new();
@@ -809,10 +808,8 @@ fn check_target_route(target: &Target, rules: &RoutingRules, entries: Lookup) ->
             unchecked_actions.push(group.action);
         }
         if !group.ips.is_empty() {
-            network_rules = true;
             ip_actions.push(group.action);
             if hit.is_none() {
-                network_rules_before = true;
                 earlier_ip_actions.push(group.action);
             }
         }
@@ -836,9 +833,12 @@ fn check_target_route(target: &Target, rules: &RoutingRules, entries: Lookup) ->
     );
     let note = if !name || strategy == DomainStrategy::AsIs {
         None
-    } else if hit.is_none() && network_rules {
+    } else if hit.is_none() && !ip_actions.is_empty() {
         Some(CheckNote::AddressNext)
-    } else if hit.is_some() && strategy == DomainStrategy::IPOnDemand && network_rules_before {
+    } else if hit.is_some()
+        && strategy == DomainStrategy::IPOnDemand
+        && !earlier_ip_actions.is_empty()
+    {
         Some(CheckNote::AddressFirst)
     } else {
         None
@@ -5328,7 +5328,7 @@ fn check_target_route_v2(
     prepared: &PreparedPolicyExplain,
     target: &Target,
     entries: Lookup,
-    mut budget: Option<&mut ExplainByteBudget>,
+    budget: &mut ExplainByteBudget,
 ) -> Result<RouteCheckV2Result, PolicyExplainError> {
     enum Step<'a> {
         Rule(&'a EffectiveRuleV2),
@@ -5360,7 +5360,6 @@ fn check_target_route_v2(
     )> = Vec::new();
     let mut ip_targets: Vec<EffectiveTarget> = Vec::new();
     let mut earlier_ip_targets: Vec<EffectiveTarget> = Vec::new();
-    let (mut network_rules_before, mut network_rules) = (false, false);
 
     #[allow(clippy::too_many_arguments)]
     fn record_match(
@@ -5371,7 +5370,7 @@ fn check_target_route_v2(
         hit: &mut Option<(PolicyRuleHit, EffectiveTarget)>,
         also_match: &mut Vec<PolicyAlternateHit>,
         rule_matched: &mut bool,
-        budget: &mut Option<&mut ExplainByteBudget>,
+        budget: &mut ExplainByteBudget,
     ) -> Result<(), PolicyExplainError> {
         let norm = normalize_explain_matcher(field, raw_matcher);
         match hit {
@@ -5384,9 +5383,7 @@ fn check_target_route_v2(
                     matcher: raw_matcher.to_owned(),
                     normalized_matcher: norm,
                 };
-                if let Some(b) = budget.as_deref_mut() {
-                    b.charge_json(&first_hit, 0)?;
-                }
+                budget.charge_json(&first_hit, 0)?;
                 *hit = Some((first_hit, rule.target));
             }
             Some((first, first_target)) if !*rule_matched => {
@@ -5408,9 +5405,7 @@ fn check_target_route_v2(
                     kind,
                     identical_matcher: identical,
                 };
-                if let Some(b) = budget.as_deref_mut() {
-                    b.charge_json(&alt, u64::from(!also_match.is_empty()))?;
-                }
+                budget.charge_json(&alt, u64::from(!also_match.is_empty()))?;
                 also_match.push(alt);
             }
             Some(_) => {}
@@ -5435,9 +5430,7 @@ fn check_target_route_v2(
                         matcher: source.url.clone(),
                         reason: UncheckedReason::MissingManagedList,
                     };
-                    if let Some(b) = budget.as_deref_mut() {
-                        b.charge_json(&entry, u64::from(!unchecked.is_empty()))?;
-                    }
+                    budget.charge_json(&entry, u64::from(!unchecked.is_empty()))?;
                     unchecked.push((entry, None, Some(policy_target)));
                 }
             }
@@ -5457,7 +5450,7 @@ fn check_target_route_v2(
                                         &mut hit,
                                         &mut also_match,
                                         &mut rule_matched,
-                                        &mut budget,
+                                        budget,
                                     )?;
                                 }
                                 None if hit.is_none() => {
@@ -5500,7 +5493,7 @@ fn check_target_route_v2(
                                 &mut hit,
                                 &mut also_match,
                                 &mut rule_matched,
-                                &mut budget,
+                                budget,
                             )?;
                         }
                     }
@@ -5517,17 +5510,13 @@ fn check_target_route_v2(
                             matcher,
                             reason,
                         };
-                        if let Some(b) = budget.as_deref_mut() {
-                            b.charge_json(&entry, u64::from(!unchecked.is_empty()))?;
-                        }
+                        budget.charge_json(&entry, u64::from(!unchecked.is_empty()))?;
                         unchecked.push((entry, Some(rule.target), None));
                     }
                 }
                 if !rule.ips.is_empty() {
-                    network_rules = true;
                     ip_targets.push(rule.target);
                     if hit.is_none() {
-                        network_rules_before = true;
                         earlier_ip_targets.push(rule.target);
                     }
                 }
@@ -5542,9 +5531,12 @@ fn check_target_route_v2(
         .map_or_else(|| prepared.fallback_effective_target(), |(_, t)| *t);
     let note = if !is_name || strategy == DomainStrategy::AsIs {
         None
-    } else if hit.is_none() && network_rules {
+    } else if hit.is_none() && !ip_targets.is_empty() {
         Some(CheckNote::AddressNext)
-    } else if hit.is_some() && strategy == DomainStrategy::IPOnDemand && network_rules_before {
+    } else if hit.is_some()
+        && strategy == DomainStrategy::IPOnDemand
+        && !earlier_ip_targets.is_empty()
+    {
         Some(CheckNote::AddressFirst)
     } else {
         None
@@ -6307,7 +6299,7 @@ pub(crate) fn policy_check(
     }
 
     let lookup = |kind: ListKind, code: &str| lists.lookup(kind, code);
-    let check = check_target_route_v2(&prepared, &target, &lookup, Some(&mut budget))?;
+    let check = check_target_route_v2(&prepared, &target, &lookup, &mut budget)?;
     let decision_origin = check
         .hit
         .as_ref()

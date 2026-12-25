@@ -106,18 +106,15 @@ pub extern "C" fn elarni_packet_bridge_new(
     queue_packets: usize,
     max_packet_bytes: usize,
 ) -> *mut ElarniPacketBridge {
-    std::panic::catch_unwind(|| {
-        elarni_packet_bridge_new_with_udp_timeout(
-            socks_port,
-            mtu,
-            tcp_max_sessions,
-            udp_max_sessions,
-            queue_packets,
-            max_packet_bytes,
-            UDP_TIMEOUT_SECONDS,
-        )
-    })
-    .unwrap_or(ptr::null_mut())
+    elarni_packet_bridge_new_with_udp_timeout(
+        socks_port,
+        mtu,
+        tcp_max_sessions,
+        udp_max_sessions,
+        queue_packets,
+        max_packet_bytes,
+        UDP_TIMEOUT_SECONDS,
+    )
 }
 
 /// `elarni_packet_bridge_new` whose UDP sessions end after `udp_timeout_seconds` (1-600) without

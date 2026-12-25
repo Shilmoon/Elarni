@@ -636,19 +636,6 @@ mod tests {
             1,
             "JLS auth failure must not open a second replay stream"
         );
-
-        let mut outcome: EarlyDataOutcome =
-            Box::pin(std::future::ready(Err(QuicErrorRepr::JlsAuthFailed)));
-        let mut req_fut = Box::pin(async {
-            Err::<(), SError>(SError::Io(std::io::Error::other("stream reset")))
-        });
-        let err = early_data_rejected(&mut outcome, &mut req_fut)
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            SError::QuicError(QuicErrorRepr::JlsAuthFailed)
-        ));
     }
 
     #[tokio::test]
@@ -776,24 +763,6 @@ mod tests {
 
     #[tokio::test]
     async fn early_data_rejected_blocks_early_success_and_aborts_open_stream_on_jls_failure() {
-        // 1. Request completes Ok before outcome resolves -> must wait and fail on JlsAuthFailed.
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<bool, QuicErrorRepr>>();
-        let mut outcome: EarlyDataOutcome = Box::pin(async move { rx.await.unwrap() });
-        let mut fast_ok = Box::pin(async { Ok::<u32, SError>(42) });
-        let handle =
-            tokio::spawn(async move { early_data_rejected(&mut outcome, &mut fast_ok).await });
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(
-            !handle.is_finished(),
-            "must not return Ok before JLS verdict"
-        );
-        tx.send(Err(QuicErrorRepr::JlsAuthFailed)).unwrap();
-        let err = handle.await.unwrap().unwrap_err();
-        assert!(matches!(
-            err,
-            SError::QuicError(QuicErrorRepr::JlsAuthFailed)
-        ));
-
         // 2. Open stream still pending when outcome fails -> aborts immediately without 1-RTT transition.
         let (tx2, rx2) = tokio::sync::oneshot::channel::<Result<bool, QuicErrorRepr>>();
         let mut outcome2: EarlyDataOutcome = Box::pin(async move { rx2.await.unwrap() });

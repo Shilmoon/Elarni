@@ -22,7 +22,6 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-pub use ffi::{elarni_shadowquic_set_log, elarni_shadowquic_start, elarni_shadowquic_stop};
 pub use log::set_log_sink;
 
 /// How long `stop` waits for the client to close its connection and its tasks.
@@ -42,27 +41,18 @@ pub struct ClientConfig {
     pub server_name: String,
     pub username: String,
     pub password: String,
-    #[serde(default)]
     pub alpn: Option<Vec<String>>,
-    #[serde(default)]
     pub congestion_control: Option<String>,
-    #[serde(default)]
     pub zero_rtt: Option<bool>,
-    #[serde(default)]
     pub udp_over_stream: Option<bool>,
-    #[serde(default)]
     pub initial_mtu: Option<u16>,
-    #[serde(default)]
     pub min_mtu: Option<u16>,
     /// Linux and Android: routing mark of the socket to the server.
-    #[serde(default)]
     pub fw_mark: Option<u32>,
     /// Android: Unix socket of the core that protects a socket from the VPN, which takes one
     /// byte with the socket's descriptor and answers 0 when it is protected.
-    #[serde(default)]
     pub protect_path: Option<String>,
     /// Windows: index of the interface the socket to the server leaves through.
-    #[serde(default)]
     pub bind_interface_index: Option<u32>,
     /// Login of the loopback listener; other local programs must not be able to use it.
     pub socks_username: String,

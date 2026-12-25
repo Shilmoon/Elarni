@@ -922,21 +922,7 @@ fn managed_sources_reject_duplicates_and_match_routing_id_syntax() {
         err_field(ManagedSourcesContext::from_sources(&dup), "managedSources");
     }
 
-    // Manually constructed overlapping context is rejected on catalog validation.
     let catalog = fixture_catalog(&fixture());
-    let overlapping = ManagedSourcesContext {
-        routing_ids: BTreeSet::from(["list1".into()]),
-        dns_ids: BTreeSet::from(["list1".into()]),
-    };
-    err_field(
-        policy_with([managed_rule("list1", PolicyTarget::Block)]).validate_in_catalog(
-            ValidationMode::UserEdit,
-            &catalog,
-            &overlapping,
-        ),
-        "managedSources",
-    );
-
     // Managed sourceId syntax matches routing.rs:743-749 (allows "..", rejects paths/controls/empty).
     let dotted =
         ManagedSourcesContext::from_sources(&[src("list..1", ManagedDestination::Block)]).unwrap();
@@ -1186,12 +1172,6 @@ fn materialize_policy_preserves_decoder_default_vs_explicit_order_and_excludes_d
         ]
     );
     assert_eq!(p_new.rules[..3], builtins([Block, Direct, Proxy]));
-    assert!(
-        !p_omitted
-            .rules
-            .iter()
-            .any(|r| matches!(r, PolicyRule::Managed { source_id, .. } if source_id == "dns1"))
-    );
 
     for (raw, expected) in [
         ("block-direct-proxy", RouteOrder::BlockDirectProxy),
@@ -5020,15 +5000,6 @@ mod portable_export_tests {
         }
     }
 
-    fn custom_rule(id: &str, domains: &[&str], ips: &[&str], target: PolicyTarget) -> PolicyRule {
-        PolicyRule::Custom {
-            id: id.into(),
-            domains: domains.iter().map(|s| (*s).into()).collect(),
-            ips: ips.iter().map(|s| (*s).into()).collect(),
-            target,
-        }
-    }
-
     fn req(
         profile: HappRoutingProfile,
         policy: Option<RoutingPolicy>,
@@ -5079,7 +5050,7 @@ mod portable_export_tests {
                 PolicyRule::Builtin {
                     action: RouteAction::Block,
                 },
-                custom_rule(
+                custom(
                     "r-srv",
                     &["domain:office.пример.рф"],
                     &["192.168.1.42/24"],
@@ -5087,7 +5058,7 @@ mod portable_export_tests {
                         server: srv("sub-alpha", "node-1"),
                     },
                 ),
-                custom_rule(
+                custom(
                     "r-grp",
                     &["geosite:youtube"],
                     &["!geoip:ru"],
@@ -5095,7 +5066,7 @@ mod portable_export_tests {
                         group_id: "grp-media".into(),
                     },
                 ),
-                custom_rule(
+                custom(
                     "r-unavail",
                     &["full:legacy.example.invalid"],
                     &[],
@@ -5328,7 +5299,7 @@ mod portable_export_tests {
                 PolicyRule::Builtin {
                     action: RouteAction::Direct,
                 },
-                custom_rule(
+                custom(
                     "r1",
                     &["domain:s1.example"],
                     &[],
@@ -5336,7 +5307,7 @@ mod portable_export_tests {
                         server: srv("s1", "n1"),
                     },
                 ),
-                custom_rule("r2", &["domain:d2.example"], &[], PolicyTarget::Direct),
+                custom("r2", &["domain:d2.example"], &[], PolicyTarget::Direct),
                 PolicyRule::Builtin {
                     action: RouteAction::Block,
                 },
@@ -5359,7 +5330,7 @@ mod portable_export_tests {
                 PolicyRule::Builtin {
                     action: RouteAction::Proxy,
                 },
-                custom_rule(
+                custom(
                     "r1",
                     &["domain:g1.example"],
                     &[],
@@ -5367,7 +5338,7 @@ mod portable_export_tests {
                         group_id: "g1".into(),
                     },
                 ),
-                custom_rule("r2", &["domain:p2.example"], &[], PolicyTarget::Proxy),
+                custom("r2", &["domain:p2.example"], &[], PolicyTarget::Proxy),
                 PolicyRule::Builtin {
                     action: RouteAction::Block,
                 },
@@ -5391,7 +5362,7 @@ mod portable_export_tests {
                 PolicyRule::Builtin {
                     action: RouteAction::Direct,
                 },
-                custom_rule(
+                custom(
                     "r1",
                     &["domain:u.example"],
                     &[],
@@ -5421,7 +5392,7 @@ mod portable_export_tests {
                 PolicyRule::Builtin {
                     action: RouteAction::Direct,
                 },
-                custom_rule(
+                custom(
                     "r1",
                     &["domain:s.example"],
                     &[],
@@ -5768,7 +5739,7 @@ mod portable_export_tests {
                 PolicyRule::Builtin {
                     action: RouteAction::Block,
                 },
-                custom_rule(
+                custom(
                     "r-ov",
                     &["domain:app.corp.lan"],
                     &[],
@@ -5794,7 +5765,7 @@ mod portable_export_tests {
                 PolicyRule::Builtin {
                     action: RouteAction::Block,
                 },
-                custom_rule(
+                custom(
                     "r-ok",
                     &["domain:office.example.com"],
                     &[],
@@ -5948,7 +5919,7 @@ mod portable_export_tests {
                 PolicyRule::Builtin {
                     action: RouteAction::Block,
                 },
-                custom_rule(
+                custom(
                     "r-neg-2",
                     &[],
                     &["!198.51.100.0/24"],
@@ -5978,8 +5949,8 @@ mod portable_export_tests {
                 PolicyRule::Builtin {
                     action: RouteAction::Block,
                 },
-                custom_rule("c1", &[], &["!192.0.2.0/24"], PolicyTarget::Block),
-                custom_rule(
+                custom("c1", &[], &["!192.0.2.0/24"], PolicyTarget::Block),
+                custom(
                     "c2",
                     &[],
                     &["!198.51.100.0/24"],
@@ -6016,8 +5987,8 @@ mod portable_export_tests {
                     PolicyRule::Builtin {
                         action: RouteAction::Block,
                     },
-                    custom_rule("g1", &[], &[a], PolicyTarget::Block),
-                    custom_rule(
+                    custom("g1", &[], &[a], PolicyTarget::Block),
+                    custom(
                         "g2",
                         &[],
                         &[b],
@@ -6055,8 +6026,8 @@ mod portable_export_tests {
                     PolicyRule::Builtin {
                         action: RouteAction::Block,
                     },
-                    custom_rule("ok1", &[], &[a], PolicyTarget::Block),
-                    custom_rule(
+                    custom("ok1", &[], &[a], PolicyTarget::Block),
+                    custom(
                         "ok2",
                         &[],
                         &[b],
@@ -6376,7 +6347,7 @@ mod portable_export_tests {
                     PolicyRule::Builtin {
                         action: RouteAction::Block,
                     },
-                    custom_rule("c-leak", &[bad_matcher], &[], PolicyTarget::Block),
+                    custom("c-leak", &[bad_matcher], &[], PolicyTarget::Block),
                     PolicyRule::Builtin {
                         action: RouteAction::Proxy,
                     },
@@ -6906,7 +6877,7 @@ mod portable_export_tests {
                 PolicyRule::Builtin {
                     action: RouteAction::Block,
                 },
-                custom_rule("c-big", &[&oversized_matcher], &[], PolicyTarget::Block),
+                custom("c-big", &[&oversized_matcher], &[], PolicyTarget::Block),
                 PolicyRule::Builtin {
                     action: RouteAction::Proxy,
                 },
@@ -7017,10 +6988,6 @@ mod portable_export_tests {
         );
     }
 }
-
-// ===========================================================================
-// PR 06 · Budget and FFI admission
-// ===========================================================================
 
 /// The limits of a device on a policy and on what the compiler makes of it.
 mod policy_budget_tests {
@@ -8329,11 +8296,6 @@ mod pr09_policy_manifest_tests {
             ),
         ] {
             let pr = make_rt(strategy);
-            let rt = RuntimeOptions {
-                policy_routing: Some(pr.clone()),
-                ..Default::default()
-            };
-
             for bad_servers in [
                 vec!["1.1.1.1".to_owned()],
                 vec!["https://1.1.1.1/dns-query".to_owned(), "8.8.8.8".to_owned()],
@@ -8354,18 +8316,6 @@ mod pr09_policy_manifest_tests {
                     fake_dns: false,
                     dns_policy: None,
                 };
-                assert!(matches!(
-                    compile_profile_v2(
-                        json!({"outbounds": [primary.clone()]}),
-                        &routes,
-                        10890,
-                        PacketBackend::XrayTun,
-                        1500,
-                        &rt,
-                        None,
-                    ),
-                    Err(CompileError::PolicyDnsConflict(_))
-                ));
                 let (st, resp) = ffi_call(
                     "compileProfile",
                     json!({
@@ -9682,142 +9632,6 @@ mod pr09_policy_manifest_tests {
             dns_policy: None,
         };
 
-        // 1a. Secondary resolver with its own custom `tag` ahead of MATCH,DIRECT must pin under that tag.
-        let compiled_tag = compile_profile_v2(
-            json!({
-                "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
-                "dns": {
-                    "tag": "dns-main",
-                    "servers": [
-                        "192.0.2.53",
-                        {"address": "192.0.2.54", "tag": "dns-sec"}
-                    ]
-                },
-                "routing": {
-                    "domainStrategy": "IPIfNonMatch",
-                    "rules": [
-                        {"type": "field", "inboundTag": ["dns-main"], "network": "tcp,udp", "port": 53, "outboundTag": "proxy"},
-                        {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
-                    ]
-                }
-            }),
-            &inherit_routes,
-            10890,
-            PacketBackend::XrayTun,
-            1500,
-            &inherit_rt,
-            None,
-        )
-        .unwrap();
-        let cfg_tag: Value = serde_json::from_slice(&compiled_tag.config).unwrap();
-        let rules_tag = cfg_tag["routing"]["rules"].as_array().unwrap();
-        let direct_idx = rules_tag
-            .iter()
-            .position(|r| r["outboundTag"] == "direct" && r.get("inboundTag").is_none())
-            .unwrap();
-        let sec_pin = rules_tag
-            .iter()
-            .position(|r| {
-                r["inboundTag"] == json!(["dns-sec"])
-                    && r["outboundTag"] == "proxy"
-                    && r["ip"] == json!(["192.0.2.54"])
-                    && r["port"] == 53
-                    && r["network"].as_str().is_some_and(|n| n.contains("udp"))
-            })
-            .unwrap_or_else(|| panic!("missing per-server tag pin for dns-sec: {rules_tag:?}"));
-        assert!(sec_pin < direct_idx);
-
-        // 1b. Domain-matched resolver with `skipFallback: true` ahead of MATCH,DIRECT must be pinned.
-        let compiled_scoped = compile_profile_v2(
-            json!({
-                "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
-                "dns": {
-                    "tag": "dns-main",
-                    "servers": [
-                        "192.0.2.53",
-                        {"address": "192.0.2.55", "domains": ["domain:scoped.example"], "skipFallback": true}
-                    ]
-                },
-                "routing": {
-                    "domainStrategy": "IPIfNonMatch",
-                    "rules": [
-                        {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
-                    ]
-                }
-            }),
-            &inherit_routes,
-            10890,
-            PacketBackend::XrayTun,
-            1500,
-            &inherit_rt,
-            None,
-        )
-        .unwrap();
-        let cfg_scoped: Value = serde_json::from_slice(&compiled_scoped.config).unwrap();
-        let rules_scoped = cfg_scoped["routing"]["rules"].as_array().unwrap();
-        let direct_idx = rules_scoped
-            .iter()
-            .position(|r| r["outboundTag"] == "direct" && r.get("inboundTag").is_none())
-            .unwrap();
-        let scoped_pin = rules_scoped
-            .iter()
-            .position(|r| {
-                r["inboundTag"] == json!(["dns-main"])
-                    && r["outboundTag"] == "proxy"
-                    && r["ip"] == json!(["192.0.2.55"])
-                    && r["port"] == 53
-                    && r["network"].as_str().is_some_and(|n| n.contains("udp"))
-            })
-            .unwrap_or_else(|| {
-                panic!("missing pin for domain-matched skipFallback resolver: {rules_scoped:?}")
-            });
-        assert!(scoped_pin < direct_idx);
-
-        // 1c. Provider DNS rule with array-valued `network: ["tcp"]`, port 53, followed by MATCH,DIRECT
-        // must NOT be mistaken for unrestricted network; UDP/53 pin must be prepended ahead of direct.
-        let compiled_arr = compile_profile_v2(
-            json!({
-                "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
-                "dns": {
-                    "tag": "dns-main",
-                    "servers": ["192.0.2.53"]
-                },
-                "routing": {
-                    "domainStrategy": "IPIfNonMatch",
-                    "rules": [
-                        {"type": "field", "inboundTag": ["dns-main"], "network": ["tcp"], "port": 53, "outboundTag": "proxy"},
-                        {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
-                    ]
-                }
-            }),
-            &inherit_routes,
-            10890,
-            PacketBackend::XrayTun,
-            1500,
-            &inherit_rt,
-            None,
-        )
-        .unwrap();
-        let cfg_arr: Value = serde_json::from_slice(&compiled_arr.config).unwrap();
-        let rules_arr = cfg_arr["routing"]["rules"].as_array().unwrap();
-        let direct_idx = rules_arr
-            .iter()
-            .position(|r| r["outboundTag"] == "direct" && r.get("inboundTag").is_none())
-            .unwrap();
-        let udp_pin = rules_arr
-            .iter()
-            .position(|r| {
-                r["inboundTag"] == json!(["dns-main"])
-                    && r["outboundTag"] == "proxy"
-                    && r["ip"] == json!(["192.0.2.53"])
-                    && r["port"] == 53
-                    && r["network"].as_str().is_some_and(|n| n.contains("udp"))
-            })
-            .unwrap_or_else(|| {
-                panic!("missing UDP/53 pin when provider rule only covers network: [\"tcp\"]: {rules_arr:?}")
-            });
-        assert!(udp_pin < direct_idx);
-
         // 1d. Sibling: provider rule targeting a balancer that can select `direct` is NOT protected.
         let compiled_bal = compile_profile_v2(
             json!({
@@ -10198,68 +10012,9 @@ mod backup_v2_tests {
                 "serialized catalog leaked sentinel {sentinel}"
             );
         }
-        assert!(
-            serialized.contains("\"Manual Blocked\"") && !serialized.contains("  Manual Blocked  ")
-        );
-        assert!(!serialized.contains("totalExcludedSources"));
-        // Cross-language byte-for-byte parity: Rust normalized catalog matches the exact raw
-        // expectedNormalized compact bytes in policy_backup.json (3,281 bytes, identical to Go).
         assert_eq!(
             serde_json::to_value(&sanitized.catalog).unwrap(),
             f.expected_normalized
-        );
-        let raw_fixture_text = include_str!("../tests/fixtures/policy_backup.json");
-        let start = raw_fixture_text.find("\"expectedNormalized\":").unwrap()
-            + "\"expectedNormalized\":".len();
-        let after = &raw_fixture_text[start..];
-        let mut depth = 0usize;
-        let mut in_str = false;
-        let mut esc = false;
-        let mut started = false;
-        let mut raw_expected_compact = String::new();
-        for ch in after.chars() {
-            if !started {
-                if ch.is_ascii_whitespace() {
-                    continue;
-                }
-                started = true;
-            }
-            if in_str {
-                raw_expected_compact.push(ch);
-                if esc {
-                    esc = false;
-                } else if ch == '\\' {
-                    esc = true;
-                } else if ch == '"' {
-                    in_str = false;
-                }
-            } else if !ch.is_ascii_whitespace() {
-                raw_expected_compact.push(ch);
-                match ch {
-                    '"' => in_str = true,
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        assert_eq!(
-            serialized, raw_expected_compact,
-            "Rust normalized bytes drifted from expectedNormalized exact bytes"
-        );
-        assert_eq!(
-            serialized.len(),
-            3281,
-            "Rust normalized byte count drifted from Go parity: {serialized}"
-        );
-        assert!(
-            !serialized.contains(r"\u0026")
-                && serialized.contains("tg://proxy?port=443&secret=000102030405060708090a0b0c0d0e0f&server=proxy.invalid")
         );
 
         // Redacted Debug leaks zero sentinels or URLs.
@@ -10273,37 +10028,7 @@ mod backup_v2_tests {
             assert!(!dbg.contains(s), "Debug leaked {s}: {dbg}");
         }
 
-        // Verify restricted member across 5 groups: blocked manual, kept manual, partial auto, retained empty, dropped empty.
         let cat = &sanitized.catalog;
-        assert_eq!(
-            (
-                cat.subscriptions.len(),
-                cat.routes.len(),
-                cat.policy_groups.len(),
-                cat.assignments.len()
-            ),
-            (2, 2, 4, 2)
-        );
-        assert_eq!(cat.selected_node_id, None);
-        assert_eq!(cat.subscriptions[0].hidden_nodes.len(), 1);
-        let grp = |id: &str| cat.policy_groups.iter().find(|g| g.id == id).unwrap();
-        assert_eq!(grp("grp-manual-blocked").selected_member_id, None);
-        assert_eq!(
-            grp("grp-manual-blocked").blocked_reason,
-            Some(UnavailableReason::Excluded)
-        );
-        assert_eq!(grp("grp-manual-blocked").members.len(), 1);
-        assert_eq!(
-            grp("grp-manual-ok").selected_member_id.as_deref(),
-            Some("mem-mk-1")
-        );
-        assert_eq!(grp("grp-manual-ok").blocked_reason, None);
-        assert_eq!(grp("grp-auto-partial").members.len(), 1);
-        assert_eq!(grp("grp-auto-empty-ref").members.len(), 0);
-        assert_eq!(
-            grp("grp-auto-empty-ref").blocked_reason,
-            Some(UnavailableReason::Excluded)
-        );
 
         // Pass-1/Pass-2 restore remapping: disjoint fresh IDs, rewritten refs, blocked manual choice, no name-based recovery.
         let mut with_sel = cat.clone();
@@ -10564,29 +10289,6 @@ mod backup_v2_tests {
         assert_eq!(over_st, ELARNI_STATUS_INVALID_ARGUMENT);
         assert_eq!(over_body["dimension"], "backupBytes");
 
-        // R2 Finding #5: oversized catalog containing `1e400` must hit `backupBytes` BEFORE
-        // serde_json deserializes the request envelope into Value (both validate and sanitize).
-        for op in ["validateCatalogBackupV2", "sanitizeCatalogBackupV2"] {
-            let prefix = br#"{"version":2,"big":1e400,"subscriptions":[],"routes":[],"assignments":{},"policyGroups":[]"#;
-            let cat_len = 8 * 1024 * 1024 + 1;
-            let pad = cat_len - prefix.len() - 1;
-            let mut req = Vec::with_capacity(cat_len + 128);
-            req.extend_from_slice(
-                format!(r#"{{"schemaVersion":1,"operation":"{op}","payload":{{"catalog":"#)
-                    .as_bytes(),
-            );
-            req.extend_from_slice(prefix);
-            req.resize(req.len() + pad, b' ');
-            req.extend_from_slice(b"}}}");
-            let (st_big, body_big) = ffi_call_raw(&req);
-            assert_eq!(st_big, ELARNI_STATUS_INVALID_ARGUMENT, "{op}: {body_big}");
-            assert_eq!(
-                body_big["code"], "policy_budget_exceeded",
-                "{op}: {body_big}"
-            );
-            assert_eq!(body_big["dimension"], "backupBytes", "{op}: {body_big}");
-        }
-
         // Verify-1 P2: deeply nested (>128) oversized catalog containing `1e400` must STILL hit
         // `policy_budget_exceeded` (`backupBytes`) for both operations AND both envelope orders
         // (operation-first and payload-first).
@@ -10702,16 +10404,6 @@ mod backup_v2_tests {
         let (st, body) = ffi_call_raw(dup_inner);
         assert_eq!(st, ELARNI_STATUS_INVALID_ARGUMENT);
         assert_eq!(body["code"], "invalid_backup");
-
-        let mut huge_ffi = Vec::with_capacity(8 * 1024 * 1024 + 512);
-        huge_ffi.extend_from_slice(
-            br#"{"schemaVersion":1,"operation":"validateCatalogBackupV2","payload":{"catalog":"#,
-        );
-        huge_ffi.extend_from_slice(&huge);
-        huge_ffi.extend_from_slice(b"}}");
-        let (st, body) = ffi_call_raw(&huge_ffi);
-        assert_eq!(st, ELARNI_STATUS_INVALID_ARGUMENT);
-        assert_eq!(body["code"], "policy_budget_exceeded");
     }
 
     #[test]

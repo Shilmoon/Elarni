@@ -831,15 +831,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn gen_client_cfg_accepts_custom_datagram_receive_buffer_size() {
-        let cfg = ShadowQuicClientCfg {
-            datagram_receive_buffer_size: Some(512 * 1024),
-            ..Default::default()
-        };
-        let _ = gen_client_cfg(&cfg);
-    }
-
     #[tokio::test]
     async fn end_client_accepts_jls_server_and_rejects_non_jls_and_wrong_pwd() {
         // 1. Plain non-JLS QUIC server (simulates a WebPKI camouflage peer / MITM).

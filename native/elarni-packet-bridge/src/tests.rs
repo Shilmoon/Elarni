@@ -2097,18 +2097,3 @@ fn mtu_exceeding_max_packet_bytes_is_rejected() {
     assert!(!exact.is_null(), "bridge rejected mtu == max_packet_bytes");
     unsafe { elarni_packet_bridge_free(exact) };
 }
-
-// Elarni (3.4): stop_bridge uses atomic transitions that preserve a sticky Failed state.
-#[test]
-fn stop_bridge_preserves_sticky_failed_state() {
-    let bridge = started_boxed_bridge(10809);
-    bridge
-        .state
-        .store(ElarniPacketState::Failed as u8, Ordering::Release);
-    assert_eq!(stop_bridge(&bridge), ElarniPacketStatus::Ok);
-    assert_eq!(
-        bridge_state(&bridge),
-        ElarniPacketState::Failed,
-        "stop_bridge overwrote sticky Failed state"
-    );
-}

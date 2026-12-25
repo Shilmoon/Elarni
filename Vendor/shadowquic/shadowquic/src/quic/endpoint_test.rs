@@ -49,7 +49,7 @@ async fn endpoint_is_kept_when_a_new_one_reaches_no_address_either() {
             })
         }
     };
-    let endpoint = ClientEndpoint::<Fake>::new();
+    let endpoint = ClientEndpoint::<Fake>::default();
     let v4: SocketAddr = "127.0.0.1:443".parse().unwrap();
     let v6: SocketAddr = "[::1]:443".parse().unwrap();
 

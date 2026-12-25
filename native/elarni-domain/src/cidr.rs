@@ -605,12 +605,6 @@ pub fn plan_routes(req: &RoutePlanRequest) -> RoutePlanResponse {
     let mut preview_excluded = Vec::new();
     let mut seen_preview_excluded = HashSet::new();
     for entry in raw_preview_excluded {
-        if !protected_prefixes.iter().any(|r| entry.overlaps(*r)) {
-            if seen_preview_excluded.insert(entry) {
-                preview_excluded.push(entry.to_string());
-            }
-            continue;
-        }
         for kept in subtract_cidrs(&[entry], &protected_prefixes) {
             if seen_preview_excluded.insert(kept) {
                 preview_excluded.push(kept.to_string());

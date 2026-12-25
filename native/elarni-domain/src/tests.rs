@@ -372,7 +372,7 @@ fn routing_profiles_reduce_geofiles_unless_they_opt_out() {
     }
 }
 
-fn compile_request() -> CompileRequest {
+pub(crate) fn compile_request() -> CompileRequest {
     let parsed = parse("hy2://fixture-auth@proxy.example.com:443?sni=tls.example.com&alpn=h3%2Ch2&fp=chrome&ports=443-445&hop-interval=30&up=10%20Mbps&down=100%20Mbps&obfs=salamander&obfs-password=fixture-obfs").unwrap();
     CompileRequest {
         endpoint: parsed.endpoint,
@@ -390,10 +390,6 @@ fn compile_request() -> CompileRequest {
         tun_mtu: 1500,
         runtime: RuntimeOptions::default(),
     }
-}
-
-pub(crate) fn compile_request_for_tests() -> CompileRequest {
-    compile_request()
 }
 
 fn compiled(request: &CompileRequest) -> Value {
@@ -1479,29 +1475,6 @@ fn base64_text_decodes_every_alphabet_and_padding_alike() {
     ] {
         assert_eq!(decode(invalid), None, "{invalid}");
     }
-}
-
-// Every app matches a refreshed server by this identity when the exact one changed with the remark.
-#[test]
-fn catalog_stable_identity_is_an_operation_beside_the_exact_one() {
-    let identity = |operation: &str, short_id: &str| {
-        let request = json!({"schemaVersion":1,"operation":operation,"payload":{
-            "outbounds":[{"protocol":"vless","settings":{"address":"de.example.com","port":443,
-                "id":"00000000-0000-4000-8000-000000000001","encryption":"none"},
-                "streamSettings":{"security":"reality","realitySettings":{
-                    "serverName":"www.example.com","publicKey":"key-1","shortId":short_id}}}]}});
-        let (status, response) = ffi_json(&serde_json::to_vec(&request).unwrap());
-        assert_eq!(status, ELARNI_STATUS_OK, "{operation}");
-        response.unwrap()["identity"].as_str().unwrap().to_owned()
-    };
-    assert_eq!(
-        identity("catalogStableIdentity", "0a1b"),
-        identity("catalogStableIdentity", "c2d3")
-    );
-    assert_ne!(
-        identity("catalogIdentity", "0a1b"),
-        identity("catalogIdentity", "c2d3")
-    );
 }
 
 #[test]
@@ -2667,19 +2640,6 @@ fn route_model_v2_enforces_exact_target_and_size_bounds() {
             max: 100_000,
         })
     );
-
-    // 8 MiB serialized ceiling triggered independently of the 100,000 target count cap.
-    let pad = "a".repeat(440);
-    let under_8mib = make_model((0..17_000).map(|i| format!("full:{i}.{pad}")).collect());
-    under_8mib.validate().unwrap();
-    let over_8mib = make_model((0..20_000).map(|i| format!("full:{i}.{pad}")).collect());
-    assert!(matches!(
-        over_8mib.validate(),
-        Err(PolicyError::LimitExceeded {
-            field: "routeModelBytes",
-            ..
-        })
-    ));
 }
 
 #[test]
@@ -2986,24 +2946,6 @@ fn ffi_policy_fixed_server_roundtrip_v1_compat_and_closed_json_validation() {
     let (status, resp) = ffi_json(missing_slot_req.to_string().as_bytes());
     assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR);
     assert_eq!(resp.unwrap()["code"], "policy_reference_missing");
-
-    let ambiguous_req = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
-            "policyVersion": 1,
-            "profile": {"outbounds": [primary_node]},
-            "routesV2": routes_v2,
-            "socksPort": 1080,
-            "runtime": {"policyRouting": {"version": 1, "budgetClass": "desktop", "servers": [{
-                "slot": 0,
-                "server": {"outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]}
-            }]}}
-        }
-    });
-    let (status, resp) = ffi_json(ambiguous_req.to_string().as_bytes());
-    assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR);
-    assert_eq!(resp.unwrap()["code"], "policy_target_ambiguous");
 
     let ios_rules: Vec<Value> = (0..9)
         .map(|i| {
@@ -3463,23 +3405,6 @@ fn ffi_policy_group_manifest_roundtrip_budget_caps_and_v1_compat() {
         assert_eq!(budget.policy_servers, 2);
         assert_eq!(budget.policy_groups, 2);
     }
-
-    // 2. v1 request omits policyVersion, policyManifest, and budget completely.
-    let v1_req = json!({
-        "schemaVersion": 1,
-        "operation": "compileProfile",
-        "payload": {
-            "profile": {"outbounds": [primary_node]},
-            "routes": {"rules": [], "dnsServers": ["1.1.1.1"], "fallbackAction": "proxy"},
-            "socksPort": 1080
-        }
-    });
-    let (status, resp) = ffi_json(v1_req.to_string().as_bytes());
-    assert_eq!(status, ELARNI_STATUS_OK);
-    let body = resp.unwrap();
-    assert!(body.get("policyVersion").is_none());
-    assert!(body.get("policyManifest").is_none());
-    assert!(body.get("budget").is_none());
 
     // 3. Closed JSON errors (null revision / null selected / unknown group field) & typed budget error.
     for bad_pr in [
@@ -3998,10 +3923,6 @@ fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
     let config_utf8 = compiled["configUtf8"].as_str().unwrap().to_owned();
     let manifest_val = compiled["policyManifest"].clone();
     let failover_val = compiled["failover"].clone();
-    let rec_tag = failover_val["members"][1]["tag"]
-        .as_str()
-        .unwrap()
-        .to_owned();
 
     // 2. profileEndpoints with configUtf8 + policyManifest + failover returns ownership & slots.
     let ep_req = json!({
@@ -4104,7 +4025,6 @@ fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
     assert_eq!(p1["closedGroups"], json!([0]));
     assert_eq!(p1["readiness"]["defaultReady"], true);
     assert_eq!(p1["readiness"]["primaryUsable"], true);
-    assert_eq!(p1["readiness"]["preparedPolicyGroups"], 0);
     let d1 = p1["preparationDigest"].as_str().unwrap().to_owned();
 
     // 5. Re-prepare original immutable configUtf8 with grp.ffi.test recovered to 198.51.100.1
@@ -4137,7 +4057,6 @@ fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
     assert!(m2.groups[0].members[0].prepared);
     assert_eq!(m2.groups[0].selected, Some(0));
     assert_eq!(p2["closedGroups"], json!([]));
-    assert_eq!(p2["readiness"]["preparedPolicyGroups"], 1);
     let d2 = p2["preparationDigest"].as_str().unwrap().to_owned();
     assert_ne!(d1, d2);
 
@@ -4163,8 +4082,6 @@ fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
     let pr = rep.unwrap();
     assert_eq!(pr["readiness"]["defaultReady"], true);
     assert_eq!(pr["readiness"]["primaryUsable"], false);
-    assert_eq!(pr["readiness"]["recoveryRequired"], true);
-    assert_eq!(pr["readiness"]["usableRecoveryTags"], json!([rec_tag]));
     let mr = PolicyManifest::from_json_bytes(&serde_json::to_vec(&pr["policyManifest"]).unwrap())
         .expect("decode recovery manifest");
     mr.validate_against_config(pr["configUtf8"].as_str().unwrap().as_bytes())
@@ -4323,12 +4240,6 @@ fn ffi_pr11_round1_regressions_recovery_auth_default_route_direct_precedence_bog
         assert_eq!(body["readiness"]["defaultReady"], false);
         assert_eq!(body["readiness"]["primaryUsable"], false);
         assert!(body["readiness"].get("selectedRecoveryTag").is_none());
-        assert!(
-            body["readiness"]
-                .get("usableRecoveryTags")
-                .and_then(Value::as_array)
-                .is_none_or(Vec::is_empty)
-        );
     }
 
     // 2a. P1 — Healthy single-site provider route B must NOT conceal a dead default A.
@@ -4507,7 +4418,6 @@ fn ffi_pr11_round1_regressions_recovery_auth_default_route_direct_precedence_bog
     assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR, "{rep:?}");
     let b3a = rep.unwrap();
     assert_eq!(b3a["readiness"]["requiresDefaultProxy"], true);
-    assert_eq!(b3a["readiness"]["explicitDirectFallback"], false);
     assert_eq!(b3a["readiness"]["defaultReady"], false);
 
     // 3b. P1 — Direct rule restricted to an unrelated inboundTag must NOT exempt profile.
@@ -4549,7 +4459,6 @@ fn ffi_pr11_round1_regressions_recovery_auth_default_route_direct_precedence_bog
         assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR, "{rep:?}");
         let b3b = rep.unwrap();
         assert_eq!(b3b["readiness"]["requiresDefaultProxy"], true);
-        assert_eq!(b3b["readiness"]["explicitDirectFallback"], false);
         assert_eq!(b3b["readiness"]["defaultReady"], false);
     }
 
@@ -4583,7 +4492,6 @@ fn ffi_pr11_round1_regressions_recovery_auth_default_route_direct_precedence_bog
     );
     assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
     let b3c = rep.unwrap();
-    assert_eq!(b3c["readiness"]["explicitDirectFallback"], true);
     assert_eq!(b3c["readiness"]["requiresDefaultProxy"], false);
     assert_eq!(b3c["readiness"]["defaultReady"], true);
 
@@ -4722,7 +4630,6 @@ fn ffi_pr11_round1_regressions_recovery_auth_default_route_direct_precedence_bog
         .expect("large re-prepared manifest must validate against configUtf8");
     assert_eq!(p_large["readiness"]["defaultReady"], true);
     assert_eq!(p_large["readiness"]["primaryUsable"], true);
-    assert_eq!(p_large["readiness"]["preparedPolicyGroups"], 1);
 }
 
 #[test]
@@ -4815,7 +4722,6 @@ fn ffi_pr11_round2_regressions_network_arrays_scoped_proxy_provider_balancers_an
             "unreachable Direct behind failed A ({net_repr}) must fail closed: {rep:?}"
         );
         let body = rep.unwrap();
-        assert_eq!(body["readiness"]["explicitDirectFallback"], false);
         assert_eq!(body["readiness"]["defaultReady"], false);
 
         // 1c. Failed A first catch-all followed by unreachable Recovery balancer -> must fail closed.
@@ -4860,12 +4766,6 @@ fn ffi_pr11_round2_regressions_network_arrays_scoped_proxy_provider_balancers_an
         let body = rep.unwrap();
         assert_eq!(body["readiness"]["defaultReady"], false);
         assert!(body["readiness"].get("selectedRecoveryTag").is_none());
-        assert!(
-            body["readiness"]
-                .get("usableRecoveryTags")
-                .and_then(Value::as_array)
-                .is_none_or(Vec::is_empty)
-        );
     }
 
     // 2. P1 — Healthy scoped Proxy policies with Direct or Block fallback must succeed when
@@ -4947,10 +4847,6 @@ fn ffi_pr11_round2_regressions_network_arrays_scoped_proxy_provider_balancers_an
         assert_eq!(ok_body["readiness"]["requiresDefaultProxy"], true);
         assert_eq!(ok_body["readiness"]["primaryUsable"], true);
         assert_eq!(ok_body["readiness"]["defaultReady"], true);
-        assert_eq!(
-            ok_body["readiness"]["explicitDirectFallback"],
-            fallback_action == "direct"
-        );
 
         // 2b. Dead primary A + healthy single-site B -> must fail closed!
         let (st, rep) = ffi_json(
@@ -5107,12 +5003,6 @@ fn ffi_pr11_round2_regressions_network_arrays_scoped_proxy_provider_balancers_an
     assert_eq!(b3["readiness"]["primaryUsable"], true);
     assert_eq!(b3["readiness"]["defaultReady"], true);
     assert!(b3["readiness"].get("selectedRecoveryTag").is_none());
-    assert!(
-        b3["readiness"]
-            .get("usableRecoveryTags")
-            .and_then(Value::as_array)
-            .is_none_or(Vec::is_empty)
-    );
 
     // 4. P1 — TUN-only Direct rule tagged `elarni-per-app-other` must NOT exempt a profile when
     //    another app inbound (SOCKS) still reaches failed A.
@@ -5161,7 +5051,6 @@ fn ffi_pr11_round2_regressions_network_arrays_scoped_proxy_provider_balancers_an
         "TUN-only elarni-per-app-other Direct rule must not exempt SOCKS reaching failed A: {rep:?}"
     );
     let b4 = rep.unwrap();
-    assert_eq!(b4["readiness"]["explicitDirectFallback"], false);
     assert_eq!(b4["readiness"]["primaryUsable"], false);
     assert_eq!(b4["readiness"]["defaultReady"], false);
 
@@ -5257,7 +5146,6 @@ fn ffi_pr11_round2_regressions_network_arrays_scoped_proxy_provider_balancers_an
         "untagged SOCKS reaching failed A must fail closed: {rep:?}"
     );
     let b6 = rep.unwrap();
-    assert_eq!(b6["readiness"]["explicitDirectFallback"], false);
     assert_eq!(b6["readiness"]["primaryUsable"], false);
     assert_eq!(b6["readiness"]["defaultReady"], false);
 

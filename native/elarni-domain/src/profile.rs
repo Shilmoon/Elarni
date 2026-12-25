@@ -149,14 +149,8 @@ pub struct PreparationReadiness {
     pub requires_default_proxy: bool,
     pub default_ready: bool,
     pub primary_usable: bool,
-    pub recovery_required: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub usable_recovery_tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_recovery_tag: Option<String>,
-    pub explicit_direct_fallback: bool,
-    pub prepared_policy_groups: usize,
-    pub total_policy_groups: usize,
 }
 
 /// Optional policy/recovery controls passed to [`evaluate_prepare_config_with_reserve`].
@@ -1298,21 +1292,6 @@ fn compile_profile_internal(
     preferred_ip: Option<PreferredIp>,
     retained: &[crate::outbound_registry::RetainedOutbound],
 ) -> Result<CompiledProfileReconciled, CompileError> {
-    if !matches!(
-        runtime.policy_group_import_version,
-        POLICY_GROUP_IMPORT_DISABLED | POLICY_GROUP_IMPORT_V1
-    ) {
-        return Err(CompileError::InvalidOutbound);
-    }
-    if let Some(v2) = routes_v2 {
-        crate::policy::validate_policy_routing_structure(v2, runtime.policy_routing.as_ref())
-            .map_err(crate::compiler::policy_error_to_compile)?;
-        if let Some(pr) = &runtime.policy_routing {
-            crate::compiler::check_policy_input_budget(&profile, v2, runtime, pr.budget_class)?;
-        }
-    } else if runtime.policy_routing.is_some() {
-        return Err(CompileError::InvalidPolicy("routesV2"));
-    }
     let prefix;
     let policy_draft;
     let policy_servers;
@@ -1403,12 +1382,6 @@ fn compile_profile_internal(
             retained,
             restart_reasons,
             |server, candidate_routes, candidate_routes_v2, same_routes, candidate_preferred_ip| {
-                if candidate_routes.is_some() && candidate_routes_v2.is_some() {
-                    return Err(CompileError::InvalidRoute);
-                }
-                if same_routes && candidate_routes_v2.is_some() {
-                    return Err(CompileError::InvalidRoute);
-                }
                 if same_routes {
                     compile_tunnel_internal(
                         server,
@@ -1562,12 +1535,6 @@ fn compile_tunnel_internal(
     preferred_ip: Option<PreferredIp>,
     retained: &[crate::outbound_registry::RetainedOutbound],
 ) -> Result<(Tunnel, Vec<crate::outbound_registry::RestartReason>), CompileError> {
-    if !matches!(
-        runtime.policy_group_import_version,
-        POLICY_GROUP_IMPORT_DISABLED | POLICY_GROUP_IMPORT_V1
-    ) {
-        return Err(CompileError::InvalidOutbound);
-    }
     let mut charged_inputs = crate::compiler::ChargedPolicyInputs::default();
     let policy_limits = if let Some(v2) = routes_v2 {
         crate::policy::validate_policy_routing_structure(v2, runtime.policy_routing.as_ref())
@@ -1690,21 +1657,23 @@ fn compile_tunnel_internal(
         .is_some_and(is_client_protocol)
         && !chooses_among_servers_with_imported(&profile, &outbounds, &imported_plan);
     let mut known: Vec<ServerIdentity> = Vec::new();
+    let provider_dns = profile
+        .get("dns")
+        .filter(|value| !value.is_null())
+        .map(with_usable_resolvers);
+    let provider_dns = provider_dns.as_ref();
+    // With no server left, Xray falls back to the system resolver too.
+    let inherit_dns = inherit_dns_settings
+        && provider_dns.is_some_and(|dns| {
+            dns["servers"]
+                .as_array()
+                .is_some_and(|servers| !servers.is_empty())
+        });
     // Effective tunnel DNS hosts for server-identity bootstrap resolution: app/routing static hosts
     // win when the tunnel does not inherit the provider's DNS; provider hosts fill the rest.
     let tunnel_dns_hosts: serde_json::Map<String, Value> = {
         let mut hosts = serde_json::Map::new();
-        let provider_servers_present = profile
-            .get("dns")
-            .filter(|value| !value.is_null())
-            .map(with_usable_resolvers)
-            .is_some_and(|dns| {
-                dns["servers"]
-                    .as_array()
-                    .is_some_and(|servers| !servers.is_empty())
-            });
-        let will_inherit = inherit_dns_settings && provider_servers_present;
-        if !will_inherit && let Some(routes) = routes {
+        if !inherit_dns && let Some(routes) = routes {
             for (name, address) in &routes.static_hosts {
                 hosts.insert(name.clone(), json!(address));
             }
@@ -1992,18 +1961,6 @@ fn compile_tunnel_internal(
     ) {
         owned_runtime.use_dns_from_json = false;
     }
-    let provider_dns = profile
-        .get("dns")
-        .filter(|value| !value.is_null())
-        .map(with_usable_resolvers);
-    let provider_dns = provider_dns.as_ref();
-    // With no server left, Xray falls back to the system resolver too.
-    let inherit_dns = inherit_dns_settings
-        && provider_dns.is_some_and(|dns| {
-            dns["servers"]
-                .as_array()
-                .is_some_and(|servers| !servers.is_empty())
-        });
     let mut dns_proxy =
         effective_dns_proxy_with_imported(&profile, &outbounds, led, &imported_plan);
     let dns_proxy_protocol = dns_proxy
@@ -2584,7 +2541,6 @@ fn compile_tunnel_internal(
             &finalized_tunnel_hosts,
             effective_preferred_ip,
             routes,
-            routes_v2.is_some(),
             &mut registry,
             retained,
             &mut restart_reasons,
@@ -2768,13 +2724,6 @@ fn compile_tunnel_internal(
                     let Some(ob) = ob_by_tag.get(tag.as_str()) else {
                         continue;
                     };
-                    if let Some(dep) = ob
-                        .pointer("/proxySettings/tag")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        enqueue_ob(dep, &mut queue, &mut visited_obs);
-                    }
                     if let Some(dep) = ob
                         .pointer("/streamSettings/sockopt/dialerProxy")
                         .and_then(Value::as_str)
@@ -3017,8 +2966,7 @@ pub(crate) const MAX_CLASH_GROUP_INTERVAL_SECONDS: u32 = 3_600;
 pub(crate) const MAX_CLASH_GROUP_TOLERANCE_MS: u32 = 60_000;
 
 /// Strategy of an imported Clash/Mihomo provider-local policy group (Plan §3.7 F7).
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum ImportedGroupType {
     Select,
     Fallback,
@@ -3026,18 +2974,13 @@ pub enum ImportedGroupType {
 }
 
 /// Validated provider-local `elarniGroups` entry parsed behind the F7 import capability gate.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImportedPolicyGroup {
     pub name: String,
-    #[serde(rename = "type")]
     pub kind: ImportedGroupType,
     pub options: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub selected: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub interval_seconds: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tolerance_ms: Option<u32>,
 }
 
@@ -3690,9 +3633,6 @@ fn provider_default_target_uses_proxy(
             for dep in outbound_dependencies(ob) {
                 stack.push(dep);
             }
-            if let Some(dep) = nonempty_tag(ob.pointer("/proxySettings/tag")) {
-                stack.push(dep);
-            }
         }
         false
     };
@@ -3737,7 +3677,6 @@ fn compile_imported_auto_groups(
     finalized_tunnel_hosts: &Value,
     effective_preferred_ip: PreferredIp,
     routes: Option<&RouteModel>,
-    routes_v2_present: bool,
     registry: &mut crate::outbound_registry::OutboundRegistry,
     retained: &[crate::outbound_registry::RetainedOutbound],
     restart_reasons: &mut Vec<crate::outbound_registry::RestartReason>,
@@ -3774,24 +3713,12 @@ fn compile_imported_auto_groups(
     let policy_block_tag = if let Some(draft) = policy_draft.as_ref() {
         draft.block_tag.clone()
     } else {
-        let had_block = registry.entries().any(|entry| {
-            entry.domain == OwnershipDomain::Helper
-                && entry.owners.contains(&LogicalOwner::Helper {
-                    kind: crate::outbound_registry::HelperOwnerKind::PolicyBlock,
-                })
-        });
         let block_tag = registry.allocate_policy_block().map_err(map_reg_err)?;
-        if !had_block
-            && !policy_outbounds
-                .iter()
-                .any(|ob| ob["tag"].as_str() == Some(block_tag.as_str()))
-        {
-            policy_outbounds.push(json!({
-                "tag": block_tag,
-                "protocol": "blackhole",
-                "settings": {"response": {"type": "none"}}
-            }));
-        }
+        policy_outbounds.push(json!({
+            "tag": block_tag,
+            "protocol": "blackhole",
+            "settings": {"response": {"type": "none"}}
+        }));
         *policy_marker = Some(policy_marker_json(0, &block_tag));
         let v1_routes_use_proxy = match routes {
             None => true,
@@ -3964,9 +3891,6 @@ fn compile_imported_auto_groups(
                 all_http = false;
             }
         }
-        if members_manifest.is_empty() {
-            return Err(CompileError::InvalidOutbound);
-        }
         if draft.owners.len() > MAX_MANIFEST_OWNERS {
             return Err(CompileError::InvalidPolicy("owners"));
         }
@@ -3995,18 +3919,16 @@ fn compile_imported_auto_groups(
         });
     }
 
-    if !new_balancers.is_empty() {
-        let balancers = routing_object
-            .entry("balancers")
-            .or_insert_with(|| json!([]));
-        if balancers.is_null() {
-            *balancers = json!([]);
-        }
-        balancers
-            .as_array_mut()
-            .ok_or(CompileError::InvalidRoute)?
-            .extend(new_balancers);
+    let balancers = routing_object
+        .entry("balancers")
+        .or_insert_with(|| json!([]));
+    if balancers.is_null() {
+        *balancers = json!([]);
     }
+    balancers
+        .as_array_mut()
+        .ok_or(CompileError::InvalidRoute)?
+        .extend(new_balancers);
 
     // Rewrite DNS pin/reentry sentinel balancer tags to the allocated provider policy balancers.
     for rule in rules.iter_mut() {
@@ -4158,9 +4080,6 @@ fn compile_imported_auto_groups(
             group: group_slot,
         });
     }
-
-    // Silence unused warning while keeping signature explicit for future callers.
-    let _ = routes_v2_present;
 
     Ok(CompiledImportedAutoGroups {
         provider_rules: rewritten_provider_rules,
@@ -4503,11 +4422,6 @@ pub(crate) fn provider_graph_has_client(
             if visited.insert(dep) {
                 stack.push(dep);
             }
-        }
-        if let Some(dep) = nonempty_tag(ob.pointer("/proxySettings/tag"))
-            && visited.insert(dep)
-        {
-            stack.push(dep);
         }
     }
     false
@@ -7171,18 +7085,11 @@ pub(crate) fn evaluate_prepare_config_with_reserve(
         }
         None => (None, Vec::new(), Vec::new()),
     };
-    let total_policy_groups = group_statuses.len();
-    let prepared_policy_groups = group_statuses.iter().filter(|g| !g.closed).count();
     let readiness = PreparationReadiness {
         requires_default_proxy,
         default_ready,
         primary_usable,
-        recovery_required,
-        usable_recovery_tags,
         selected_recovery_tag,
-        explicit_direct_fallback,
-        prepared_policy_groups,
-        total_policy_groups,
     };
     let closed_outbounds: Vec<String> = failed.into_iter().collect();
     let preparation_digest = compute_preparation_digest(
@@ -7674,9 +7581,6 @@ fn is_non_public_ip(ip: IpAddr) -> bool {
                 || v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast()
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {

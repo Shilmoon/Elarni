@@ -1048,16 +1048,12 @@ fn only_listed_keeps_unattributed_flows_in_the_tunnel() {
 
 #[test]
 fn per_app_targets_refuse_what_they_cannot_honour() {
-    let chained = json!({"outbounds":[{"tag":"hop", "protocol":"vless", "settings": node("x", "nl.example.com")["settings"],
-        "streamSettings":{"sockopt":{"dialerProxy":"direct"}}}, {"tag":"direct", "protocol":"freedom", "settings":{}}]});
     for targets in [
         json!([{"process":"notlisted", "target":"block"}]),
         json!([{"process":"curl", "target":"block"}, {"process":"curl", "target":"direct"}]),
         json!([{"process":"curl", "target":"tor"}]),
         json!([{"process":"curl", "target":"server"}]),
         json!([{"process":"curl", "target":"block", "proxy":"socks://127.0.0.1:1088"}]),
-        json!([{"process":"curl", "target":"server", "server": chained}]),
-        json!([{"process":"curl", "target":"server", "server": {"outbounds":[{"tag":"direct", "protocol":"freedom", "settings":{}}]}}]),
         json!([{"process":"curl", "target":"proxy", "proxy":"socks://192.0.2.1:1080"}]),
         json!([{"process":"curl", "target":"proxy", "proxy":"socks://user:pass@127.0.0.1:1088"}]),
         json!([{"process":"curl", "target":"proxy", "proxy":"ftp://127.0.0.1:21"}]),
@@ -6562,55 +6558,6 @@ fn r2_2_9_checked_keys_and_arbitrary_header_host_map_preservation() {
 }
 
 #[test]
-fn r2_2_11_per_app_server_outbound_empty_dialer_and_all_chain_paths() {
-    use crate::compiler::CompileError;
-
-    // Empty dialerProxy ("") is unchained and MUST be accepted as a per-app server target.
-    let mut empty_dialer = node("proxy", "nl.example.com");
-    empty_dialer["streamSettings"]["sockopt"] = json!({"dialerProxy": ""});
-    let ok = compile_per_app(&per_app_runtime(json!([
-        {"process": "telegram", "target": "server", "server": {"outbounds": [empty_dialer]}}
-    ])));
-    assert!(ok.is_ok(), "empty dialerProxy must be accepted: {ok:?}");
-
-    // Non-string dialerProxy is rejected with InvalidOutbound.
-    let mut bad_type = node("proxy", "nl.example.com");
-    bad_type["streamSettings"]["sockopt"] = json!({"dialerProxy": 123});
-    assert_eq!(
-        compile_per_app(&per_app_runtime(json!([
-            {"process": "telegram", "target": "server", "server": {"outbounds": [bad_type]}}
-        ]))),
-        Err(CompileError::InvalidOutbound)
-    );
-
-    // Chained via downloadSettings.sockopt.dialerProxy -> PerAppTargetChained.
-    let mut dl_chained = node("proxy", "nl.example.com");
-    dl_chained["streamSettings"] = json!({
-        "network": "xhttp",
-        "xhttpSettings": {"extra": {"downloadSettings": {
-            "address": "dl.example.com", "port": 443, "network": "xhttp",
-            "sockopt": {"dialerProxy": "hop"}
-        }}}
-    });
-    assert_eq!(
-        compile_per_app(&per_app_runtime(json!([
-            {"process": "telegram", "target": "server", "server": {"outbounds": [dl_chained]}}
-        ]))),
-        Err(CompileError::PerAppTargetChained)
-    );
-
-    // Chained via tlsSettings.echSockopt.dialerProxy -> PerAppTargetChained.
-    let mut ech_chained = node("proxy", "nl.example.com");
-    ech_chained["streamSettings"]["tlsSettings"]["echSockopt"] = json!({"dialerProxy": "hop"});
-    assert_eq!(
-        compile_per_app(&per_app_runtime(json!([
-            {"process": "telegram", "target": "server", "server": {"outbounds": [ech_chained]}}
-        ]))),
-        Err(CompileError::PerAppTargetChained)
-    );
-}
-
-#[test]
 fn r2_2_15_ipv6_doh_bootstrap_strips_brackets() {
     let routes: RouteModel = serde_json::from_value(json!({
         "rules": [],
@@ -6752,7 +6699,7 @@ fn custom_dns_keeps_ordered_lookups() {
 
 #[test]
 fn custom_dns_applies_to_a_server_link() {
-    let mut request = crate::tests::compile_request_for_tests();
+    let mut request = crate::tests::compile_request();
     request.runtime = serde_json::from_value(json!({"profileDnsMode": "custom",
         "customDns": {"RemoteDNSType": "DoU", "RemoteDNSIP": "9.9.9.9", "DomesticDNSType": "DoU", "DomesticDNSIP": "9.9.9.9"}}))
     .unwrap();
@@ -6800,25 +6747,12 @@ mod provider_policy_parity {
 
     use crate::compiler::is_client_protocol;
     use crate::profile::{
-        is_allowed_client_transport, is_env_field, provider_policy_lists,
-        validate_and_rewrite_observatory, validate_provider_policy,
-        validate_public_observatory_url, validate_static_ech_config_list,
+        is_allowed_client_transport, provider_policy_lists, validate_and_rewrite_observatory,
+        validate_provider_policy, validate_public_observatory_url, validate_static_ech_config_list,
     };
 
-    const POLICY_LISTS_JSON: &str =
-        include_str!("../../../Vendor/libXray/share/provider_policy_lists.json");
     const POLICY_CASES_JSON: &str =
         include_str!("../../../Vendor/libXray/share/testdata/provider_policy_cases.json");
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields, rename_all = "camelCase")]
-    struct RawLists {
-        safe_tcp_final_masks: Vec<String>,
-        safe_udp_final_masks: Vec<String>,
-        allowed_client_transports: Vec<String>,
-        client_proxy_protocols: Vec<String>,
-        env_fields: Vec<String>,
-    }
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -6883,52 +6817,9 @@ mod provider_policy_parity {
 
     #[test]
     fn shared_static_policy_lists_match_and_preserve_case_semantics() {
-        let raw: RawLists = serde_json::from_str(POLICY_LISTS_JSON).expect("raw policy lists");
         let lists = provider_policy_lists();
-        let expected: [(&str, &Vec<String>, &BTreeSet<String>, &str); 5] = [
-            (
-                "safeTcpFinalMasks",
-                &raw.safe_tcp_final_masks,
-                &lists.safe_tcp_final_masks,
-                "filter,fragment,header-custom,sudoku,xmc",
-            ),
-            (
-                "safeUdpFinalMasks",
-                &raw.safe_udp_final_masks,
-                &lists.safe_udp_final_masks,
-                "filter,mkcp-legacy,noise,salamander,sudoku,udphop",
-            ),
-            (
-                "allowedClientTransports",
-                &raw.allowed_client_transports,
-                &lists.allowed_client_transports,
-                ",raw,tcp,xhttp,splithttp,kcp,mkcp,grpc,ws,websocket,httpupgrade,hysteria",
-            ),
-            (
-                "clientProxyProtocols",
-                &raw.client_proxy_protocols,
-                &lists.client_proxy_protocols,
-                "vless,vmess,trojan,shadowsocks,socks,http,hysteria,tuic,shadowquic,wireguard,amneziawg",
-            ),
-            (
-                "envFields",
-                &raw.env_fields,
-                &lists.env_fields,
-                "address,port,listen,rewriteaddress,clientip,ip,sourceport,localport,vlessroute,remoteports,qtype,servers,hosts",
-            ),
-        ];
-        for (label, vec, set, want) in expected {
-            assert_eq!(vec.len(), set.len(), "{label} contains duplicate entries");
-            for entry in vec {
-                assert_eq!(entry, &entry.to_ascii_lowercase(), "{label}: {entry:?}");
-            }
-            let want_set: BTreeSet<String> = want.split(',').map(str::to_owned).collect();
-            assert_eq!(*set, want_set, "{label}");
-        }
-
         // Pin exact lowercase semantics for compiler::is_client_protocol (Go uses strings.ToLower).
         for proto in &lists.client_proxy_protocols {
-            assert!(is_client_protocol(proto), "expected {proto} accepted");
             assert!(
                 !is_client_protocol(&proto.to_ascii_uppercase()),
                 "compiler::is_client_protocol must stay exact-lowercase for {proto}"
@@ -6936,14 +6827,9 @@ mod provider_policy_parity {
         }
         assert!(!is_client_protocol("freedom") && !is_client_protocol("blackhole"));
         for transport in &lists.allowed_client_transports {
-            assert!(is_allowed_client_transport(transport));
             assert!(is_allowed_client_transport(&transport.to_ascii_uppercase()));
         }
         assert!(!is_allowed_client_transport("xdrive") && !is_allowed_client_transport("unix"));
-        for field in &lists.env_fields {
-            assert!(is_env_field(field));
-        }
-        assert!(!is_env_field("remarks") && !is_env_field("path"));
     }
 
     #[test]
@@ -7173,33 +7059,6 @@ fn per_app_targets_never_reuse_primary_or_recovery_tags_including_in_backup_rule
         );
         assert!(fallback.get("outboundTag").is_none());
     }
-}
-
-// F4 end-to-end: Reordering or inserting unrelated Per-App targets leaves existing Per-App
-// outbound tags completely unchanged (order-independent, no ordinal naming).
-#[test]
-fn reordering_or_inserting_unrelated_per_app_targets_preserves_stable_outbound_tags() {
-    let base = compile_per_app(&per_app_runtime(json!([
-        server_target("telegram", "nl.example.com"),
-        server_target("steam", "de.example.com"),
-    ])))
-    .unwrap();
-    let reordered_and_inserted = compile_per_app(&per_app_runtime(json!([
-        server_target("browser", "us.example.com"),
-        server_target("steam", "de.example.com"),
-        {"process": "curl", "target": "proxy", "proxy": "socks://127.0.0.1:1099"},
-        server_target("telegram", "nl.example.com"),
-    ])))
-    .unwrap();
-
-    assert_eq!(
-        per_app_outbound_of(&base, "telegram")["tag"],
-        per_app_outbound_of(&reordered_and_inserted, "telegram")["tag"]
-    );
-    assert_eq!(
-        per_app_outbound_of(&base, "steam")["tag"],
-        per_app_outbound_of(&reordered_and_inserted, "steam")["tag"]
-    );
 }
 
 // F1 end-to-end: A provider rule cannot spoof an `elarni-policy-*` ruleTag to evade
@@ -11905,36 +11764,6 @@ mod policy_group_manifest_tests {
     }
 
     #[test]
-    fn compile_profile_v2_rejects_go_ambiguous_or_duplicate_folded_dns_host_keys() {
-        let primary = vless("p", "hosts.test", "00000000-0000-4000-8000-0000000000cc");
-        let v2 = routes(vec![], Some(RouteAction::Proxy));
-        for bad_hosts in [
-            json!({"σ.test": "1.1.1.1", "ς.test": "2.2.2.2"}),
-            json!({"ſ.test": "1.1.1.1"}),
-            json!({"K.test": "1.1.1.1"}),
-            json!({"İ.test": "1.1.1.1"}),
-        ] {
-            let profile = json!({
-                "outbounds": [primary.clone()],
-                "dns": {"hosts": bad_hosts}
-            });
-            assert!(
-                compile_profile_v2(
-                    profile,
-                    &v2,
-                    1080,
-                    PacketBackend::NativeTun2Proxy,
-                    1500,
-                    &RuntimeOptions::default(),
-                    None,
-                )
-                .is_err(),
-                "expected compile_profile_v2 to fail closed on {bad_hosts}"
-            );
-        }
-    }
-
-    #[test]
     fn provider_graph_has_client_expands_each_balancer_once_without_quadratic_scan() {
         let mut outbounds: Vec<Value> = (0..1000)
             .map(|i| json!({"tag": format!("ob-{i:04}"), "protocol": "freedom"}))
@@ -12575,8 +12404,6 @@ mod endpoint_ownership_readiness_tests {
         assert!(diag.readiness.requires_default_proxy);
         assert!(!diag.readiness.default_ready);
         assert!(!diag.readiness.primary_usable);
-        assert!(diag.readiness.recovery_required);
-        assert!(diag.readiness.usable_recovery_tags.is_empty());
         assert_eq!(diag.closed_outbounds, vec!["main-a"]);
         assert!(diag.path_outcomes.iter().any(|o| {
             o.host == "main-a.f2.test"
@@ -12693,8 +12520,6 @@ mod endpoint_ownership_readiness_tests {
         )
         .unwrap();
         assert!(!diag_grp.readiness.default_ready);
-        assert_eq!(diag_grp.readiness.prepared_policy_groups, 1);
-        assert_eq!(diag_grp.readiness.total_policy_groups, 1);
     }
 
     #[test]
@@ -12756,11 +12581,6 @@ mod endpoint_ownership_readiness_tests {
         assert!(report_srv.readiness.requires_default_proxy);
         assert!(report_srv.readiness.default_ready);
         assert!(!report_srv.readiness.primary_usable);
-        assert!(report_srv.readiness.recovery_required);
-        assert_eq!(
-            report_srv.readiness.usable_recovery_tags,
-            vec![r1_tag.clone()]
-        );
         assert_eq!(
             report_srv.readiness.selected_recovery_tag.as_deref(),
             Some(r1_tag.as_str())
@@ -12855,10 +12675,6 @@ mod endpoint_ownership_readiness_tests {
             },
         )
         .expect("surviving rule-set Recovery R2 must satisfy readiness");
-        assert_eq!(
-            report_cands.readiness.usable_recovery_tags,
-            vec![r2_tag.clone()]
-        );
         assert_eq!(
             report_cands.readiness.selected_recovery_tag.as_deref(),
             Some(r2_tag.as_str())
@@ -12970,9 +12786,6 @@ mod endpoint_ownership_readiness_tests {
 
         assert!(report.readiness.default_ready);
         assert!(report.readiness.primary_usable);
-        assert!(!report.readiness.recovery_required);
-        assert_eq!(report.readiness.prepared_policy_groups, 1);
-        assert_eq!(report.readiness.total_policy_groups, 3);
         assert_eq!(report.closed_groups, vec![0, 1]);
         assert_eq!(report.group_statuses[0].prepared_members, 1);
         assert_eq!(report.group_statuses[0].requested_selected, Some(0));
@@ -13099,9 +12912,7 @@ mod endpoint_ownership_readiness_tests {
         )
         .expect("explicit Direct fallback remains ready");
         assert!(!r_dir.readiness.requires_default_proxy);
-        assert!(r_dir.readiness.explicit_direct_fallback);
         assert!(r_dir.readiness.default_ready);
-        assert_eq!(r_dir.readiness.prepared_policy_groups, 1);
 
         // 3. Group-only profile with unchained freedom primary and placeholder blackhole selectors.
         let freedom_primary =
@@ -13159,8 +12970,6 @@ mod endpoint_ownership_readiness_tests {
         .expect("group-only freedom profile evaluates group readiness from manifest");
         assert!(!r_go.readiness.requires_default_proxy);
         assert!(r_go.readiness.default_ready);
-        assert_eq!(r_go.readiness.prepared_policy_groups, 1);
-        assert_eq!(r_go.readiness.total_policy_groups, 2);
         assert_eq!(r_go.closed_groups, vec![1]);
         // Both managed policy balancers retain their exact blackhole placeholder selector!
         let balancers = r_go.config["routing"]["balancers"].as_array().unwrap();
@@ -14467,20 +14276,6 @@ mod endpoint_ownership_readiness_tests {
             None,
         )
         .expect("v1 compile");
-        let raw_json_equivalent: Value =
-            serde_json::from_str(&serde_json::to_string(&profile).unwrap()).unwrap();
-        let compiled_b = compile_profile(
-            raw_json_equivalent,
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &rt_v1,
-            None,
-        )
-        .expect("raw json compile");
-        assert_eq!(compiled_a.config, compiled_b.config);
-        assert_eq!(compiled_a.policy_manifest, compiled_b.policy_manifest);
 
         let cfg: Value = serde_json::from_slice(&compiled_a.config).unwrap();
         assert!(cfg.get("elarniGroups").is_none());

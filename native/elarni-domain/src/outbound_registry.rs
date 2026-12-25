@@ -18,8 +18,7 @@ use crate::policy_budget::{
     check_final_xray_config_budget,
 };
 use crate::profile::{
-    DnsHostViewIndex, OutboundDnsView, ProfileEndpoint, host_key, outbound_dependencies,
-    profile_endpoints,
+    DnsHostViewIndex, OutboundDnsView, ProfileEndpoint, host_key, profile_endpoints,
 };
 
 /// Default namespace prefix for Elarni-generated outbounds and balancers.
@@ -76,7 +75,7 @@ const FALLBACK_NAMESPACE_ROOTS: [&str; 18] = [
 /// private/signing keys) and credential camelCase/snake_case variants so legacy Per-App and
 /// Recovery hashes remain byte-for-byte compatible while excluding all credentials and key
 /// material from outbound tag hashes.
-const SANITIZED_SECRET_KEYS: [&str; 71] = [
+const SANITIZED_SECRET_KEYS: [&str; 80] = [
     "access_key",
     "access_token",
     "accesskey",
@@ -148,10 +147,6 @@ const SANITIZED_SECRET_KEYS: [&str; 71] = [
     "sharedsecret",
     "shortid",
     "shortids",
-];
-
-/// Additional exact secret keys checked alongside [`SANITIZED_SECRET_KEYS`].
-const SANITIZED_EXTRA_SECRET_KEYS: [&str; 9] = [
     "signature",
     "signing_key",
     "signingkey",
@@ -165,7 +160,7 @@ const SANITIZED_EXTRA_SECRET_KEYS: [&str; 9] = [
 
 /// Case-insensitive check for sensitive credential/auth keys outside `"headers"` maps.
 fn is_sensitive_field_key(lower: &str) -> bool {
-    SANITIZED_SECRET_KEYS.contains(&lower) || SANITIZED_EXTRA_SECRET_KEYS.contains(&lower)
+    SANITIZED_SECRET_KEYS.contains(&lower)
 }
 
 /// Case-insensitive check for authentication/credential HTTP transport header names inside
@@ -181,33 +176,13 @@ fn is_sensitive_header_name(lower: &str) -> bool {
         .any(|tok| {
             matches!(
                 tok,
-                "auth"
-                    | "authenticate"
-                    | "authorization"
-                    | "token"
-                    | "tokens"
-                    | "key"
+                "key"
                     | "keys"
-                    | "apikey"
-                    | "secret"
-                    | "secrets"
                     | "pass"
-                    | "password"
-                    | "passphrase"
                     | "pwd"
-                    | "cookie"
-                    | "cookies"
                     | "cred"
-                    | "credential"
-                    | "credentials"
-                    | "session"
-                    | "sessionid"
                     | "sig"
                     | "sign"
-                    | "signature"
-                    | "bearer"
-                    | "jwt"
-                    | "oauth"
                     | "csrf"
                     | "xsrf"
                     | "hmac"
@@ -228,7 +203,6 @@ fn is_sensitive_header_name(lower: &str) -> bool {
         "signature",
         "bearer",
         "jwt",
-        "oauth",
         "apikey",
         "clientkey",
         "privatekey",
@@ -658,7 +632,6 @@ pub struct EffectiveOutboundConfig {
     preferred_ip: PreferredIp,
     pub(crate) dns_view: OutboundDnsView,
     bootstrap_hosts: BTreeMap<String, Vec<String>>,
-    pub(crate) dependencies: Vec<String>,
 }
 
 impl EffectiveOutboundConfig {
@@ -674,10 +647,6 @@ impl EffectiveOutboundConfig {
             .as_object_mut()
             .ok_or(OutboundRegistryError::InvalidOutbound)?;
         obj.remove("tag");
-        let dependencies: Vec<String> = outbound_dependencies(&outbound)
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
         let normalized_bootstrap: BTreeMap<String, Vec<String>> = bootstrap_hosts
             .into_iter()
             .map(|(host, addrs)| {
@@ -696,7 +665,6 @@ impl EffectiveOutboundConfig {
             preferred_ip,
             dns_view,
             bootstrap_hosts: normalized_bootstrap,
-            dependencies,
         })
     }
 
@@ -750,9 +718,8 @@ impl fmt::Debug for EffectiveOutboundConfig {
             .unwrap_or("<unknown>");
         write!(
             f,
-            "EffectiveOutboundConfig(protocol={protocol:?}, preferred_ip={:?}, dependencies={}, has_dns_view={}, bootstrap_hosts={})",
+            "EffectiveOutboundConfig(protocol={protocol:?}, preferred_ip={:?}, has_dns_view={}, bootstrap_hosts={})",
             self.preferred_ip,
-            self.dependencies.len(),
             !self.dns_view.is_empty(),
             self.bootstrap_hosts.len()
         )
@@ -918,11 +885,6 @@ impl ProviderNamespace {
     /// Returns `true` iff `candidate` is neither exact-occupied nor matched by any wildcard.
     pub fn is_available(&self, candidate: &str) -> bool {
         !self.is_occupied(candidate) && self.matching_wildcard(candidate).is_none()
-    }
-
-    /// Returns `true` if an empty-string wildcard (`""`) captures the entire tag namespace.
-    pub fn captures_all(&self) -> bool {
-        self.wildcards.contains("")
     }
 }
 
@@ -2442,9 +2404,6 @@ impl OutboundRegistry {
         suffix_name: &str,
         blocked_tags: &BTreeSet<String>,
     ) -> Result<String, OutboundRegistryError> {
-        if self.namespace.captures_all() {
-            return Err(OutboundRegistryError::WildcardCapturesNamespace);
-        }
         let mut saw_wildcard = false;
         for ns_prefix in prefixes {
             let base = format!("{ns_prefix}{suffix_name}");

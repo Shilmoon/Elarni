@@ -488,7 +488,6 @@ impl RoutingPolicy {
         catalog: &PolicyCatalogContext,
         managed_sources: &ManagedSourcesContext,
     ) -> Result<(), PolicyError> {
-        managed_sources.validate()?;
         self.validate_with(mode, Some(catalog), Some(managed_sources))
     }
 
@@ -670,16 +669,6 @@ impl ManagedSourcesContext {
             }
         }
         Ok(ctx)
-    }
-
-    pub fn validate(&self) -> Result<(), PolicyError> {
-        for id in self.routing_ids.iter().chain(&self.dns_ids) {
-            validate_managed_source_id(id)?;
-        }
-        if !self.routing_ids.is_disjoint(&self.dns_ids) {
-            return Err(PolicyError::InvalidField("managedSources"));
-        }
-        Ok(())
     }
 }
 
@@ -1834,10 +1823,6 @@ impl<'de> Deserialize<'de> for UniqueJsonValue {
             }
 
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(UniqueJsonValue(serde_json::Value::Null))
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
                 Ok(UniqueJsonValue(serde_json::Value::Null))
             }
 

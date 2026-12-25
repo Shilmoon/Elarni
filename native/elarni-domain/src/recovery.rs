@@ -260,23 +260,6 @@ fn require_string<'a>(
         .ok_or_else(|| format!("{key} must be a string"))
 }
 
-fn check_finite(name: &str, value: f64) -> Result<(), String> {
-    if value.is_finite() {
-        Ok(())
-    } else {
-        Err(format!("{name} must be finite"))
-    }
-}
-
-fn check_finite_map(name: &str, map: &BTreeMap<String, f64>) -> Result<(), String> {
-    for (key, value) in map {
-        if !value.is_finite() {
-            return Err(format!("{name}.{key} must be finite"));
-        }
-    }
-    Ok(())
-}
-
 /// [payload] as the request of [op], or the error naming it.
 fn read_request<T: serde::de::DeserializeOwned>(op: &str, payload: Value) -> Result<T, String> {
     serde_json::from_value(payload).map_err(|e| format!("invalid {op} payload: {e}"))
@@ -290,10 +273,7 @@ pub fn handle_request(payload: Value) -> Result<Value, String> {
     let op = require_string(obj, "op")?;
     match op {
         "round" => {
-            require_object(obj, "cooldown")?;
             let req: RoundRequest = read_request("round", payload)?;
-            check_finite("now", req.now)?;
-            check_finite_map("cooldown", &req.cooldown)?;
             serde_json::to_value(round(req)).map_err(|e| e.to_string())
         }
         "observe" => {
@@ -306,21 +286,12 @@ pub fn handle_request(payload: Value) -> Result<Value, String> {
         }
         "recoveryCandidates" => {
             require_string(obj, "policy")?;
-            require_object(obj, "cooldown")?;
             let req: RecoveryCandidatesRequest = read_request("recoveryCandidates", payload)?;
-            check_finite("now", req.now)?;
-            check_finite_map("cooldown", &req.cooldown)?;
             serde_json::to_value(recovery_candidates(req)).map_err(|e| e.to_string())
         }
         "choose" => {
             require_string(obj, "policy")?;
-            require_object(obj, "scores")?;
             let req: ChooseRequest = read_request("choose", payload)?;
-            check_finite("now", req.now)?;
-            if let Some(last_switch) = req.last_switch {
-                check_finite("lastSwitch", last_switch)?;
-            }
-            check_finite_map("scores", &req.scores)?;
             serde_json::to_value(choose(req)).map_err(|e| e.to_string())
         }
         "tcp443" => {
@@ -941,21 +912,7 @@ const MAX_RETRY_DELAY_WITH_JITTER_SECONDS: f64 = 30.0;
 const RETRY_JITTER_RATIO: f64 = 0.2;
 const HEALTH_JITTER_RATIO: f64 = 0.1;
 
-const REQUIRED_STATE_KEYS: &[&str] = &[
-    "epoch",
-    "intent",
-    "online",
-    "sleeping",
-    "attempts",
-    "failures",
-    "exhausted",
-    "exhaustions",
-    "interrupted",
-    "episodeStarted",
-    "retryAt",
-    "healthAt",
-    "status",
-];
+const REQUIRED_STATE_KEYS: &[&str] = &["episodeStarted", "retryAt", "healthAt"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1104,20 +1061,6 @@ fn validate_state_object(obj: &serde_json::Map<String, Value>) -> Result<(), Str
             return Err(format!("state.{key} is required"));
         }
     }
-    require_string(state, "status")?;
-    Ok(())
-}
-
-fn validate_state_floats(state: &LifecycleState) -> Result<(), String> {
-    if let Some(value) = state.episode_started {
-        check_finite("state.episodeStarted", value)?;
-    }
-    if let Some(value) = state.retry_at {
-        check_finite("state.retryAt", value)?;
-    }
-    if let Some(value) = state.health_at {
-        check_finite("state.healthAt", value)?;
-    }
     Ok(())
 }
 
@@ -1136,41 +1079,30 @@ pub fn handle_lifecycle_request(payload: Value) -> Result<Value, String> {
             validate_state_object(obj)?;
             require_string(obj, "exhaustionMode")?;
             let req: ScheduleRetryRequest = read_request("scheduleRetry", payload)?;
-            check_finite("now", req.now)?;
-            check_finite("jitter", req.jitter)?;
-            validate_state_floats(&req.state)?;
             serde_json::to_value(schedule_retry(req)).map_err(|e| e.to_string())
         }
         "beginRetry" => {
             validate_state_object(obj)?;
             require_string(obj, "exhaustionMode")?;
             let req: BeginRetryRequest = read_request("beginRetry", payload)?;
-            check_finite("now", req.now)?;
-            validate_state_floats(&req.state)?;
             serde_json::to_value(begin_retry(req)).map_err(|e| e.to_string())
         }
         "classifyHealth" => {
             validate_state_object(obj)?;
             require_string(obj, "failureKind")?;
             let req: ClassifyHealthRequest = read_request("classifyHealth", payload)?;
-            check_finite("now", req.now)?;
-            check_finite("healthInterval", req.health_interval)?;
             if req.health_interval < 0.0 {
                 return Err("healthInterval must be non-negative".to_owned());
             }
-            check_finite("jitter", req.jitter)?;
             if req.failure_threshold == 0 {
                 return Err("failureThreshold must be >= 1".to_owned());
             }
-            validate_state_floats(&req.state)?;
             serde_json::to_value(classify_health(req)).map_err(|e| e.to_string())
         }
         "transition" => {
             validate_state_object(obj)?;
             require_string(obj, "event")?;
             let req: TransitionRequest = read_request("transition", payload)?;
-            check_finite("now", req.now)?;
-            validate_state_floats(&req.state)?;
             serde_json::to_value(transition(req)).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown recoveryLifecycle op: {other}")),
