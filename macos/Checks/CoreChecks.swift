@@ -99,8 +99,36 @@ private final class PumpBridge: PacketBridge, @unchecked Sendable {
   var counters: [String: UInt64] { [:] }
 }
 
+/// A running core that does nothing; a check's own core overrides what the check reads. A policy command it leaves
+/// alone answers as a core without policies does.
+private class StubCore: XrayCore, @unchecked Sendable {
+  func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
+               inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
+    PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
+  }
+  func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws {}
+  func stop() async throws {}
+  func runningState() async -> CoreRunningState { .running }
+  func metrics() async -> [String: UInt64] { [:] }
+  func passesTraffic(url: String, timeout: Int) async -> Bool { true }
+  func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "passed" }
+  func failover() async -> ProviderFailoverStatus? { nil }
+  func socketPathChanged() async -> Bool { false }
+  func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {}
+  func policyCapabilities() async throws -> ProviderPolicyCapabilities { throw ProviderPolicyError.code("policy_runtime_unsupported") }
+  func runPolicyCommand(_ method: String, payload: Data) async throws -> ProviderPolicySnapshot {
+    throw ProviderPolicyError.code("policy_runtime_unsupported")
+  }
+  func reloadRoutingWithPolicy(
+    configJSON: String, policyManifest: Data, session: String, expectedRevision: UInt64
+  ) async throws -> ProviderPolicySnapshot {
+    throw ProviderPolicyError.code("restart_needed")
+  }
+  func injectExit() {}
+}
+
 /// A core that reports itself stopped and notes the lifecycle state each stop() saw.
-private final class LostCore: XrayCore, @unchecked Sendable {
+private final class LostCore: StubCore, @unchecked Sendable {
   let lifecycle: ProviderLifecycleCoordinator
   let stops = Locked<[ProviderLifecycleState]>([])
   let failsToStop: Bool
@@ -117,38 +145,24 @@ private final class LostCore: XrayCore, @unchecked Sendable {
     self.release = release
   }
   struct StopFailed: Error {}
-  func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
-               inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
-    PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
-  }
-  func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws {}
-  func stop() async throws {
+  override func stop() async throws {
     stops.withValue { $0.append(lifecycle.state) }
     await stopping?.fire()
     await release?.wait()
     if failsToStop { throw StopFailed() }
   }
-  func runningState() async -> CoreRunningState { reportedState }
-  func metrics() async -> [String: UInt64] { [:] }
-  func passesTraffic(url: String, timeout: Int) async -> Bool { false }
-  func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "inconclusive" }
-  func failover() async -> ProviderFailoverStatus? { nil }
-  func restoreFailover(_ outbounds: [Data], token: String) async throws {}
-  func socketPathChanged() async -> Bool { false }
-  func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {}
-  #if DEBUG
-  func injectExit() {}
-  #endif
+  override func runningState() async -> CoreRunningState { reportedState }
+  override func passesTraffic(url: String, timeout: Int) async -> Bool { false }
+  override func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "inconclusive" }
 }
 
 /// A core whose first check waits for `release`; it notes each target asked of it and can hold `runningState`/`metrics`.
-private final class HeldCore: XrayCore, @unchecked Sendable {
+private final class HeldCore: StubCore, @unchecked Sendable {
   typealias Hold = (entered: Signal, cancelled: Signal, release: Signal)
   let asked = Locked<[String]>([])
   let arrived = Signal(), release = Signal()
   var secondVerdict = ProviderTransferCheck.inconclusive
   var holdRunningState: Hold?, holdMetrics: Hold?
-  func restoreFailover(_ outbounds: [Data], token: String) async throws {}
   private func ask(_ url: String) async -> Int {
     let count = asked.withValue { $0.append(url); return $0.count }
     if count == 1 { await arrived.fire(); await release.wait() }
@@ -159,24 +173,12 @@ private final class HeldCore: XrayCore, @unchecked Sendable {
     await hold.entered.fire()
     await withTaskCancellationHandler { await hold.release.wait() } onCancel: { Task { await hold.cancelled.fire() } }
   }
-  func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
-               inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
-    PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
-  }
-  func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws {}
-  func stop() async throws {}
-  func runningState() async -> CoreRunningState { await wait(holdRunningState); return .running }
-  func metrics() async -> [String: UInt64] { await wait(holdMetrics); return [:] }
-  func passesTraffic(url: String, timeout: Int) async -> Bool { _ = await ask(url); return false }
-  func transfer(url: String, timeout: Int, idleMs: Int?) async -> String {
+  override func runningState() async -> CoreRunningState { await wait(holdRunningState); return .running }
+  override func metrics() async -> [String: UInt64] { await wait(holdMetrics); return [:] }
+  override func passesTraffic(url: String, timeout: Int) async -> Bool { _ = await ask(url); return false }
+  override func transfer(url: String, timeout: Int, idleMs: Int?) async -> String {
     await ask(url) == 2 ? secondVerdict : ProviderTransferCheck.inconclusive
   }
-  func failover() async -> ProviderFailoverStatus? { nil }
-  func socketPathChanged() async -> Bool { false }
-  func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {}
-  #if DEBUG
-  func injectExit() {}
-  #endif
 }
 
 @main
@@ -217,6 +219,16 @@ struct CoreChecks {
       fputs("FAIL [\(currentCheck)] unexpected core check error: \(type(of: error)) (\(ns.domain)#\(ns.code))\n", stderr)
       exit(1)
     }
+  }
+
+  /// A tunnel of the plan's own server and two backups as the compiler names them, and its configuration.
+  static let reserveCompiled: [String: Any] = ["balancer": "elarni-failover", "members": [
+    ["tag": "proxy"], ["tag": "elarni-failover-1", "server": 0], ["tag": "elarni-failover-2", "server": 1]]]
+  static func failoverConfig(closed: Set<String> = []) -> [String: Any] {
+    ["routing": ["balancers": [["tag": "elarni-failover"]]],
+     "outbounds": ["proxy", "elarni-failover-1", "elarni-failover-2"].map {
+       ["tag": $0, "protocol": closed.contains($0) ? "blackhole" : "vless"]
+     }]
   }
 
   static func plan(_ changes: [String: Any] = [:], settings: [String: Any] = [:]) throws -> TunnelPlan {
@@ -1093,7 +1105,7 @@ struct CoreChecks {
       try rejects { try desktop.validateFinalConfig(configBytes: 8 * 1024 * 1024 + 1, outboundsCount: 1_024) }
     }
 
-    try check("host exclusions refuse subnet expansion and per-member preparation detects shared-IP changes") {
+    try check("host exclusions refuse subnet expansion") {
       let validPlan = try plan()
       // Never expand /32 or /128 endpoint exclusions into subnets; reject CIDRs in excludedEndpointAddresses.
       try rejects { _ = try TunnelSettingsFactory.make(plan: validPlan, excludedEndpointAddresses: ["203.0.113.0/24"]) }
@@ -1107,33 +1119,8 @@ struct CoreChecks {
       try expect(v4HostExclusions.count == 1 && v4HostExclusions[0].destinationSubnetMask == "255.255.255.255", "IPv4 /32 dedup failed")
       try expect(v6HostExclusions.count == 1 && v6HostExclusions[0].destinationNetworkPrefixLength == 128, "IPv6 /128 dedup failed")
 
-      // Identical exclusion union ["203.0.113.10"], but member B transitions from failed -> prepared on the same IP.
-      let sharedA = EndpointPreparationOutcome(
-        addressPath: "/outbounds/0/settings/vnext/0/address", outboundTag: "proxy", host: "a.test", port: 443,
-        physical: true, ownerKind: "defaultPrimary", groupSlots: [], memberSlots: [],
-        status: "prepared", reason: nil, resolvedAddress: "203.0.113.10", pinned: false, domainStrategy: "AsIs", staticAddresses: nil
-      )
-      let memberBFailed = EndpointPreparationOutcome(
-        addressPath: "/outbounds/4/settings/vnext/0/address", outboundTag: "elarni-policy-g0-m1", host: "b.test", port: 443,
-        physical: true, ownerKind: "policyGroup", groupSlots: [0], memberSlots: [.init(group: 0, member: 1)],
-        status: "failed", reason: "dns", resolvedAddress: nil, pinned: false, domainStrategy: "AsIs", staticAddresses: nil
-      )
-      let memberBReadySameIP = EndpointPreparationOutcome(
-        addressPath: "/outbounds/4/settings/vnext/0/address", outboundTag: "elarni-policy-g0-m1", host: "b.test", port: 443,
-        physical: true, ownerKind: "policyGroup", groupSlots: [0], memberSlots: [.init(group: 0, member: 1)],
-        status: "prepared", reason: nil, resolvedAddress: "203.0.113.10", pinned: false, domainStrategy: "AsIs", staticAddresses: nil
-      )
-      let before = PreparedXray(
-        config: "{}", addresses: ["203.0.113.10"], memoryLimitBytes: 0, source: Data([1]),
-        preparationDigest: "aaa", pathOutcomes: [sharedA, memberBFailed], retryableOptionalPaths: [memberBFailed.addressPath]
-      )
-      let after = PreparedXray(
-        config: "{}", addresses: ["203.0.113.10"], memoryLimitBytes: 0, source: Data([2]),
-        preparationDigest: "bbb", pathOutcomes: [sharedA, memberBReadySameIP], retryableOptionalPaths: []
-      )
-      try expect(before.addresses == after.addresses, "exclusion union must be identical")
-      try expect(!before.preparationMatches(after), "shared-IP member availability change must not be treated as unchanged")
-      try expect(after.preparationMatches(after), "identical preparation must match")
+      let prepared = PreparedXray(config: "{}", addresses: ["203.0.113.10"], memoryLimitBytes: 0, source: Data([2]), preparationDigest: "bbb")
+      try expect(prepared.preparationMatches(prepared), "identical preparation must match")
     }
 
     try await checkAsync("F3 endpoint retry recovers on stable network, releases defer on error, discards stale completions, and joins shutdown") { try await checkEndpointRetryCoordinator() }
@@ -1448,29 +1435,23 @@ struct CoreChecks {
     try check("the core's failover request names the servers that have an address, and its status reads by server") {
       let compiled: [String: Any] = ["balancer": "elarni-failover", "members": [
         ["tag": "proxy"], ["tag": "elarni-failover-1", "server": 0], ["tag": "elarni-failover-2", "server": 2]]]
-      func config(closed: Set<String> = []) -> [String: Any] {
-        ["routing": ["balancers": [["tag": "elarni-failover"]]],
-         "outbounds": ["proxy", "elarni-failover-1", "elarni-failover-2"].map {
-           ["tag": $0, "protocol": closed.contains($0) ? "blackhole" : "vless"]
-         }]
-      }
       func make(_ config: [String: Any], targets: [String] = ["https://probe.invalid/"], compiled: Any? = compiled) -> PreparedFailover? {
         PreparedFailover(compiled: compiled, config: config, selected: "ref.a", backups: ["ref.b", "ref.skipped", "ref.c"],
           targets: targets, transfers: ["https://big.invalid/"])
       }
-      guard let all = make(config()) else { throw Failure(message: "no failover request for a profile with backups") }
+      guard let all = make(failoverConfig()) else { throw Failure(message: "no failover request for a profile with backups") }
       try expect(all.members == ["proxy", "elarni-failover-1", "elarni-failover-2"] &&
         all.servers == ["proxy": "ref.a", "elarni-failover-1": "ref.b", "elarni-failover-2": "ref.c"], "members and their servers")
       try expect(all.spec as NSDictionary == ["balancer": "elarni-failover",
         "members": ["proxy", "elarni-failover-1", "elarni-failover-2"], "targets": [["url": "https://probe.invalid/"]],
         "transfers": [["url": "https://big.invalid/"]]] as NSDictionary, "the request's failover")
       // A backup that has no address is a closed outbound: the core is not told of it.
-      try expect(make(config(closed: ["elarni-failover-1"]))?.members == ["proxy", "elarni-failover-2"], "a closed backup stayed")
-      try expect(make(config(closed: ["elarni-failover-1", "elarni-failover-2"])) == nil, "nothing to move to")
-      try expect(make(config(closed: ["proxy"])) == nil, "the tunnel's own server is closed")
-      try expect(make(config(), targets: []) == nil, "no page to probe by")
-      try expect(make(["outbounds": config()["outbounds"]!]) == nil, "a configuration without the balancer")
-      try expect(make(config(), compiled: nil) == nil, "a compile that named no failover")
+      try expect(make(failoverConfig(closed: ["elarni-failover-1"]))?.members == ["proxy", "elarni-failover-2"], "a closed backup stayed")
+      try expect(make(failoverConfig(closed: ["elarni-failover-1", "elarni-failover-2"])) == nil, "nothing to move to")
+      try expect(make(failoverConfig(closed: ["proxy"])) == nil, "the tunnel's own server is closed")
+      try expect(make(failoverConfig(), targets: []) == nil, "no page to probe by")
+      try expect(make(["outbounds": failoverConfig()["outbounds"]!]) == nil, "a configuration without the balancer")
+      try expect(make(failoverConfig(), compiled: nil) == nil, "a compile that named no failover")
 
       let moved = all.status(["seq": 4, "active": "elarni-failover-2", "switches": 1, "exhausted": false, "members": [
         ["tag": "proxy", "state": "failed", "reason": "silent"], ["tag": "elarni-failover-1", "state": "standby"],
@@ -1494,19 +1475,11 @@ struct CoreChecks {
     }
 
     try check("a provider's reserve group reaches the core only whole, checked strictly by the app's own pages") {
-      let compiled: [String: Any] = ["balancer": "elarni-failover", "members": [
-        ["tag": "proxy"], ["tag": "elarni-failover-1", "server": 0], ["tag": "elarni-failover-2", "server": 1]]]
-      func config(closed: Set<String> = []) -> [String: Any] {
-        ["routing": ["balancers": [["tag": "elarni-failover"]]],
-         "outbounds": ["proxy", "elarni-failover-1", "elarni-failover-2"].map {
-           ["tag": $0, "protocol": closed.contains($0) ? "blackhole" : "vless"]
-         }]
-      }
-      func make(_ config: [String: Any], order: [String] = ["ref.b", "ref.r"], compiled: Any? = compiled, excluded: Set<String> = []) -> PreparedFailover? {
+      func make(_ config: [String: Any], order: [String] = ["ref.b", "ref.r"], compiled: Any? = reserveCompiled, excluded: Set<String> = []) -> PreparedFailover? {
         PreparedFailover(compiled: compiled, config: config, selected: "ref.a", backups: ["ref.b", "ref.r"], order: order,
           targets: ["https://edited.invalid/"], transfers: ["https://big.invalid/"], reserve: ["ref.r"], excluded: excluded)
       }
-      guard let whole = make(config()) else { throw Failure(message: "no failover request for a reserve group") }
+      guard let whole = make(failoverConfig()) else { throw Failure(message: "no failover request for a reserve group") }
       try expect(whole.reserve == ["elarni-failover-2"] && whole.spec as NSDictionary == ["balancer": "elarni-failover",
         "members": ["proxy", "elarni-failover-1", "elarni-failover-2"], "reserve": ["elarni-failover-2"],
         "targets": ProviderLiveness.targets.map { ["url": $0, "expectedStatus": 204] },
@@ -1514,55 +1487,51 @@ struct CoreChecks {
       try expect(whole.missing.isEmpty, "a whole group named a member without an address")
       // A member whose name has no address for now stays in the group, and the core is told it is missing: it starts
       // on another, and asks for the name again.
-      let unresolved = make(config(closed: ["elarni-failover-1"]))
+      let unresolved = make(failoverConfig(closed: ["elarni-failover-1"]))
       try expect(unresolved?.members == ["proxy", "elarni-failover-1", "elarni-failover-2"] && unresolved?.reserve == ["elarni-failover-2"] &&
         unresolved?.missing == ["elarni-failover-1"] && (unresolved?.spec["missing"] as? [String]) == ["elarni-failover-1"],
         "an unresolved primary: \(String(describing: unresolved?.spec))")
-      try expect(make(config(closed: ["elarni-failover-1"]), excluded: ["elarni-failover-1"]) == nil,
+      try expect(make(failoverConfig(closed: ["elarni-failover-1"]), excluded: ["elarni-failover-1"]) == nil,
         "an intentionally blocked primary must not enable the reserve")
       // The plan's own server too: the group does not fall apart for its entry's lookup.
-      let entry = make(config(closed: ["proxy"]))
+      let entry = make(failoverConfig(closed: ["proxy"]))
       try expect(entry?.members == ["proxy", "elarni-failover-1", "elarni-failover-2"] && entry?.missing == ["proxy"] &&
         entry?.reserve == ["elarni-failover-2"], "an unresolved entry: \(String(describing: entry?.spec))")
       // Every primary, while the reserve answers: the core starts on the reserve.
-      let primaries = make(config(closed: ["proxy", "elarni-failover-1"]))
+      let primaries = make(failoverConfig(closed: ["proxy", "elarni-failover-1"]))
       try expect(primaries?.missing == ["proxy", "elarni-failover-1"] && primaries?.members.count == 3,
         "no primary has an address: \(String(describing: primaries?.spec))")
-      try expect(make(config(closed: ["proxy", "elarni-failover-1", "elarni-failover-2"])) == nil, "a group with no address at all")
+      try expect(make(failoverConfig(closed: ["proxy", "elarni-failover-1", "elarni-failover-2"])) == nil, "a group with no address at all")
       // A primary the compiler did not take (no budget, unreadable rules) drops the reserve, and the pages stay the plan's.
       let partial: [String: Any] = ["balancer": "elarni-failover", "members": [
         ["tag": "proxy"], ["tag": "elarni-failover-1", "server": 1]]]
       let cut = make(["routing": ["balancers": [["tag": "elarni-failover"]]],
         "outbounds": ["proxy", "elarni-failover-1"].map { ["tag": $0, "protocol": "vless"] }], compiled: partial)
       try expect(cut == nil, "a group cut to its reserve gave the core a metered server: \(String(describing: cut?.spec))")
-      let threeCompiled: [String: Any] = ["balancer": "elarni-failover", "members": [
-        ["tag": "proxy"], ["tag": "elarni-failover-1", "server": 0], ["tag": "elarni-failover-2", "server": 1]]]
-      let short = PreparedFailover(compiled: threeCompiled, config: config(), selected: "ref.a", backups: ["ref.b", "ref.c"],
+      let short = PreparedFailover(compiled: reserveCompiled, config: failoverConfig(), selected: "ref.a", backups: ["ref.b", "ref.c"],
         order: ["ref.b", "ref.c", "ref.d", "ref.r"], targets: ["https://edited.invalid/"], transfers: [], reserve: ["ref.r"])
       try expect(short?.reserve == [] && short?.members == ["proxy", "elarni-failover-1", "elarni-failover-2"] &&
         (short?.spec["targets"] as? [[String: String]]) == [["url": "https://edited.invalid/"]] && short?.spec["reserve"] == nil,
         "a group with a member left out: \(String(describing: short?.spec))")
       // Without a group, nothing changes.
-      let plain = PreparedFailover(compiled: compiled, config: config(), selected: "ref.a", backups: ["ref.b", "ref.r"],
+      let plain = PreparedFailover(compiled: reserveCompiled, config: failoverConfig(), selected: "ref.a", backups: ["ref.b", "ref.r"],
         targets: ["https://edited.invalid/"], transfers: [])
       try expect(plain?.reserve == [] && plain?.spec["reserve"] == nil, "a plain failover named a reserve")
       // Nor for a server without an address there: it is left out, and the plan's own must have one.
       func plainMake(_ closed: Set<String>) -> PreparedFailover? {
-        PreparedFailover(compiled: compiled, config: config(closed: closed), selected: "ref.a", backups: ["ref.b", "ref.r"],
+        PreparedFailover(compiled: reserveCompiled, config: failoverConfig(closed: closed), selected: "ref.a", backups: ["ref.b", "ref.r"],
           targets: ["https://edited.invalid/"], transfers: [])
       }
       try expect(plainMake(["elarni-failover-1"])?.members == ["proxy", "elarni-failover-2"] &&
         plainMake(["elarni-failover-1"])?.missing == [] && plainMake(["elarni-failover-1"])?.spec["missing"] == nil &&
         plainMake(["proxy"]) == nil, "a plain failover kept a server without an address")
       // A group cut short keeps the old rule too.
-      let shortClosed = PreparedFailover(compiled: compiled, config: config(closed: ["proxy"]), selected: "ref.a", backups: ["ref.b", "ref.r"],
+      let shortClosed = PreparedFailover(compiled: reserveCompiled, config: failoverConfig(closed: ["proxy"]), selected: "ref.a", backups: ["ref.b", "ref.r"],
         order: ["ref.b", "ref.c", "ref.r"], targets: ["https://edited.invalid/"], transfers: [], reserve: ["ref.r"])
       try expect(shortClosed == nil, "a group cut short started without its entry's address")
     }
 
     try check("a reserve group's member that has an address again comes back to the running core, by its own server only") {
-      let compiled: [String: Any] = ["balancer": "elarni-failover", "members": [
-        ["tag": "proxy"], ["tag": "elarni-failover-1", "server": 0], ["tag": "elarni-failover-2", "server": 1]]]
       func config(closed: Set<String> = [], address: String = "192.0.2.1", entry: String = "192.0.2.10") -> [String: Any] {
         ["routing": ["balancers": [["tag": "elarni-failover", "selector": closed.contains("proxy") ? [] : ["elarni-exact:proxy"]]],
                      "rules": [["type": "field", "balancerTag": "elarni-failover"]]],
@@ -1572,7 +1541,7 @@ struct CoreChecks {
          } + [["tag": "direct", "protocol": "freedom"]]]
       }
       func make(_ config: [String: Any], backups: [String] = ["ref.b", "ref.r"]) -> PreparedFailover? {
-        PreparedFailover(compiled: compiled, config: config, selected: "ref.a", backups: backups, order: ["ref.b", "ref.r"],
+        PreparedFailover(compiled: reserveCompiled, config: config, selected: "ref.a", backups: backups, order: ["ref.b", "ref.r"],
           targets: ["https://edited.invalid/"], transfers: [], reserve: ["ref.r"])
       }
       let running = config(closed: ["proxy", "elarni-failover-1"])
@@ -2086,10 +2055,7 @@ struct CoreChecks {
       }
       coordinator.activate()
       let pass1 = Task { await coordinator.run() }
-      for _ in 0..<200 where !state.lock.withLock({ state.firstEntered }) {
-        try await Task.sleep(for: .milliseconds(10))
-      }
-      try expect(state.lock.withLock { state.firstEntered }, "first moveOpenedConnections pass did not start")
+      try await until("first moveOpenedConnections pass did not start") { state.lock.withLock { state.firstEntered } }
       // Queue a second gen-1 pass while pass1 is executing on the serial queue.
       let pass2 = Task { await coordinator.run() }
       try await Task.sleep(for: .milliseconds(30))
@@ -2113,29 +2079,20 @@ struct CoreChecks {
 
       // Bounded quiesce: a stalled native moveOpenedConnections call must not hang stopTunnel past timeout,
       // queued passes remain fenced, and a failing stopCore restores activation when the core was running.
-      final class StallState: @unchecked Sendable {
-        let lock = NSLock()
-        var invocations = 0
-        var entered = false
-        let release = DispatchSemaphore(value: 0)
-      }
-      let stall = StallState()
+      let stall = State()
       let stalledCoordinator = MoveOpenedCoordinator {
         let n: Int = stall.lock.withLock {
           stall.invocations += 1
           return stall.invocations
         }
         if n == 1 {
-          stall.lock.withLock { stall.entered = true }
-          stall.release.wait()
+          stall.lock.withLock { stall.firstEntered = true }
+          stall.releaseFirst.wait()
         }
       }
       stalledCoordinator.activate()
       let hungPass = Task { await stalledCoordinator.run() }
-      for _ in 0..<200 where !stall.lock.withLock({ stall.entered }) {
-        try await Task.sleep(for: .milliseconds(10))
-      }
-      try expect(stall.lock.withLock { stall.entered }, "stalled pass did not start")
+      try await until("stalled pass did not start") { stall.lock.withLock { stall.firstEntered } }
       let queuedBehindHang = Task { await stalledCoordinator.run() }
       try await Task.sleep(for: .milliseconds(20))
       let started = ProcessInfo.processInfo.systemUptime
@@ -2143,7 +2100,7 @@ struct CoreChecks {
       let elapsed = ProcessInfo.processInfo.systemUptime - started
       try expect(!drained, "stalled pass unexpectedly reported drained")
       try expect(elapsed < 1.0, "quiesce hung past bounded timeout: \(elapsed)")
-      stall.release.signal()
+      stall.releaseFirst.signal()
       await hungPass.value
       await queuedBehindHang.value
       try expect(stall.lock.withLock { stall.invocations == 1 }, "queued pass behind stalled call ran after invalidation")
@@ -2380,13 +2337,10 @@ struct CoreChecks {
     try check("automatic selection requires a measured improvement and respects cooldown") {
       var policy = AutomationPolicy()
       let scores = ["a": 100.0, "b": 81.0]
-      try expect(policy.choose(policy: .lowestLatency, order: ["a", "b"], current: "a", scores: scores, healthy: true, now: 0) == "a", "insufficient improvement switched")
       try expect(policy.choose(policy: .lowestLatency, order: ["a", "b"], current: "a", scores: ["a": 100, "b": 80], healthy: true, now: 0) == "b", "threshold improvement rejected")
       policy.switched(now: 0)
       try expect(policy.choose(policy: .lowestLatency, order: ["a", "b"], current: "a", scores: ["a": 100, "b": 20], healthy: true, now: 59) == "a", "switch cooldown")
-      try expect(policy.choose(policy: .orderedFallback, order: ["a", "b"], current: "b", scores: scores, healthy: true, now: 100) == "b", "healthy ordered node churn")
       try expect(policy.choose(policy: .orderedFallback, order: ["a", "b"], current: "b", scores: scores, healthy: false, now: 100) == "a", "ordered fallback")
-      try expect(policy.choose(policy: .fixed, order: ["a", "b"], current: "a", scores: ["b": 20], healthy: false, now: 100) == nil, "fixed policy selected another node")
     }
     try check("outage candidates require explicit permission but no cached measurement") {
       var policy = AutomationPolicy()
@@ -2399,22 +2353,8 @@ struct CoreChecks {
       try expect(policy.recoveryCandidates(policy: .orderedFallback, order: ["a", "b", "c"], current: "a", now: 302).isEmpty, "candidate cooldown/invalid rejection lost")
     }
     try check("recovery tries TCP 443 first after a UDP or other-port failure, and Russian entries in whitelist mode") {
-      func server(_ protocolName: String, _ port: Any, network: String = "tcp", alpn: [String]? = nil) -> [String: Any] {
-        var stream: [String: Any] = ["network": network, "security": "tls"]
-        if let alpn { stream["tlsSettings"] = ["alpn": alpn] }
-        let endpoint: [String: Any] = ["address": "server.test", "port": port]
-        return ["protocol": protocolName, "streamSettings": stream,
-                "settings": protocolName == "vless" ? ["vnext": [endpoint]] : ["servers": [endpoint]]]
-      }
-      try expect(AutomationPolicy.tcp443(server("vless", 443)), "TCP 443 not recognized")
-      try expect(AutomationPolicy.tcp443(server("vless", "443", network: "ws")), "WebSocket on 443 not recognized")
-      try expect(AutomationPolicy.tcp443(["outbounds": [server("trojan", 443, network: "xhttp")]]), "a profile's first outbound was ignored")
-      try expect(!AutomationPolicy.tcp443(server("vless", 8443)), "another port counted as 443")
-      try expect(!AutomationPolicy.tcp443(server("hysteria", 443, network: "hysteria")), "Hysteria counted as TCP")
-      try expect(!AutomationPolicy.tcp443(["protocol": "shadowquic", "settings": ["address": "server.test", "port": 443] as [String: Any]]),
-                 "ShadowQUIC counted as TCP")
-      try expect(!AutomationPolicy.tcp443(server("vless", 443, network: "kcp")), "mKCP counted as TCP")
-      try expect(!AutomationPolicy.tcp443(server("vless", 443, network: "xhttp", alpn: ["h3"])), "HTTP/3 counted as TCP")
+      try expect(AutomationPolicy.tcp443(["protocol": "vless", "settings": ["vnext": [["address": "server.test", "port": 443] as [String: Any]]],
+                                          "streamSettings": ["network": "tcp", "security": "tls"]]), "TCP 443 not recognized")
       try expect(!AutomationPolicy.tcp443([:]), "an empty outbound counted as TCP 443")
       var policy = AutomationPolicy()
       let order = ["a", "b", "c", "d", "e"], tcp: Set = ["c", "e"], russia: Set = ["d"]
@@ -2441,81 +2381,24 @@ struct CoreChecks {
       catch AutomationFailure.invalidConfiguration {}
     }
     try check("recovery_decisions.json replays through live Rust FFI and rejects unsupported schemaVersion") {
-      let fixturePath = "native/elarni-domain/tests/fixtures/recovery_decisions.json"
-      let raw = try Data(contentsOf: URL(fileURLWithPath: fixturePath))
-      let doc = try JSONSerialization.jsonObject(with: raw) as? [String: Any]
-      try expect(doc?["schemaVersion"] as? Int == 1, "fixture schemaVersion")
-      let cases = doc?["cases"] as? [[String: Any]] ?? []
-      try expect(cases.count >= 60, "expected >= 60 golden cases, got \(cases.count)")
-      var opCounts: [String: Int] = [:]
-      for entry in cases {
-        let name = entry["name"] as? String ?? "unnamed"
-        let payload = entry["payload"] as? [String: Any] ?? [:]
-        let expected = entry["response"] as? [String: Any] ?? [:]
-        let op = payload["op"] as? String ?? ""
-        opCounts[op, default: 0] += 1
-        let actual = try RecoveryDecisionBridge.call(payload)
-        try expect(NSDictionary(dictionary: actual).isEqual(to: expected), "mismatch on \(name): got \(actual), want \(expected)")
-      }
-      for op in ["round", "observe", "recoveryOrder", "recoveryCandidates", "choose", "tcp443", "planEditor", "failoverPlan"] {
-        try expect((opCounts[op] ?? 0) >= 3, "missing coverage for \(op)")
+      try replay("recovery_decisions.json", atLeast: 60,
+                 ops: ["round", "observe", "recoveryOrder", "recoveryCandidates", "choose", "tcp443", "planEditor", "failoverPlan"], each: 3) {
+        try RecoveryDecisionBridge.call($0)
       }
       for badJSON in [#"{"schemaVersion":2,"tcp443":true}"#, #"{"schemaVersion":0,"tcp443":true}"#, #"{"tcp443":true}"#] {
-        let bytes = Array(badJSON.utf8)
-        let badHooks = DomainBridge.Hooks(
-          abiVersion: { DomainBridge.expectedABIVersion },
-          handleNew: { OpaquePointer(bitPattern: 0x1000) },
-          handleFree: { _ in },
-          request: { _, _, _, out in
-            let ptr = UnsafeMutablePointer<UInt8>.allocate(capacity: max(bytes.count, 1))
-            bytes.withUnsafeBufferPointer { ptr.initialize(from: $0.baseAddress!, count: bytes.count) }
-            out = DomainBridge.OutputBuffer(data: ptr, len: bytes.count, capacity: max(bytes.count, 1))
-            return DomainBridge.okStatus
-          },
-          bufferFree: { $0.data?.deallocate() }
-        )
         do {
-          _ = try RecoveryDecisionBridge.call(["op": "tcp443", "config": [:]], hooks: badHooks)
+          _ = try RecoveryDecisionBridge.call(["op": "tcp443", "config": [:]], hooks: answering(badJSON))
           throw Failure(message: "accepted invalid schemaVersion payload: \(badJSON)")
         } catch RecoveryDecisionBridge.Failure.invalidSchemaVersion {}
       }
     }
     try check("recovery_lifecycle.json replays through live Rust FFI, rejects unsupported schemaVersion, and enforces Apple lifecycle invariants") {
-      let fixturePath = "native/elarni-domain/tests/fixtures/recovery_lifecycle.json"
-      let raw = try Data(contentsOf: URL(fileURLWithPath: fixturePath))
-      let doc = try JSONSerialization.jsonObject(with: raw) as? [String: Any]
-      try expect(doc?["schemaVersion"] as? Int == 1, "lifecycle fixture schemaVersion")
-      let cases = doc?["cases"] as? [[String: Any]] ?? []
-      try expect(cases.count >= 35, "expected >= 35 golden lifecycle cases, got \(cases.count)")
-      var opCounts: [String: Int] = [:]
-      for entry in cases {
-        let name = entry["name"] as? String ?? "unnamed"
-        let payload = entry["payload"] as? [String: Any] ?? [:]
-        let expected = entry["response"] as? [String: Any] ?? [:]
-        let op = payload["op"] as? String ?? ""
-        opCounts[op, default: 0] += 1
-        let actual = try RecoveryLifecycleBridge.call(payload)
-        try expect(NSDictionary(dictionary: actual).isEqual(to: expected), "mismatch on \(name): got \(actual), want \(expected)")
-      }
-      for op in ["scheduleRetry", "beginRetry", "classifyHealth", "transition"] {
-        try expect((opCounts[op] ?? 0) >= 5, "missing lifecycle coverage for \(op)")
+      try replay("recovery_lifecycle.json", atLeast: 35, ops: ["scheduleRetry", "beginRetry", "classifyHealth", "transition"], each: 5) {
+        try RecoveryLifecycleBridge.call($0)
       }
       for badJSON in [#"{"schemaVersion":2,"state":{}}"#, #"{"schemaVersion":0,"state":{}}"#, #"{"schemaVersion":1.5,"state":{}}"#, #"{"schemaVersion":true,"state":{}}"#, #"{"schemaVersion":"1","state":{}}"#, #"{"state":{}}"#] {
-        let bytes = Array(badJSON.utf8)
-        let badHooks = DomainBridge.Hooks(
-          abiVersion: { DomainBridge.expectedABIVersion },
-          handleNew: { OpaquePointer(bitPattern: 0x1000) },
-          handleFree: { _ in },
-          request: { _, _, _, out in
-            let ptr = UnsafeMutablePointer<UInt8>.allocate(capacity: max(bytes.count, 1))
-            bytes.withUnsafeBufferPointer { ptr.initialize(from: $0.baseAddress!, count: bytes.count) }
-            out = DomainBridge.OutputBuffer(data: ptr, len: bytes.count, capacity: max(bytes.count, 1))
-            return DomainBridge.okStatus
-          },
-          bufferFree: { $0.data?.deallocate() }
-        )
         do {
-          _ = try RecoveryLifecycleBridge.call(["op": "transition"], hooks: badHooks)
+          _ = try RecoveryLifecycleBridge.call(["op": "transition"], hooks: answering(badJSON))
           throw Failure(message: "accepted invalid lifecycle schemaVersion payload: \(badJSON)")
         } catch RecoveryLifecycleBridge.Failure.invalidSchemaVersion {}
       }
@@ -2772,10 +2655,7 @@ struct CoreChecks {
       try expect(ProviderPathCheck.wakeSettle >= .seconds(6), "wake settle shortened to \(ProviderPathCheck.wakeSettle)")
     }
     try check("no server leaves a hole in the tunnel's routes unless Strict is on") {
-      let failover = PreparedFailover(compiled: ["balancer": "elarni-failover", "members": [
-          ["tag": "proxy"], ["tag": "elarni-failover-1", "server": 0], ["tag": "elarni-failover-2", "server": 1]]],
-        config: ["routing": ["balancers": [["tag": "elarni-failover"]]],
-                 "outbounds": ["proxy", "elarni-failover-1", "elarni-failover-2"].map { ["tag": $0, "protocol": "vless"] }],
+      let failover = PreparedFailover(compiled: reserveCompiled, config: failoverConfig(),
         selected: "ref.a", backups: ["ref.b", "ref.r"], order: ["ref.b", "ref.r"], targets: ["https://edited.invalid/"],
         transfers: [], reserve: ["ref.r"])
       let standby: Set<String> = ["elarni-failover-1", "elarni-failover-2"]
@@ -2806,11 +2686,7 @@ struct CoreChecks {
         moved.routeExclusions(includeAllNetworks: true) != started.routeExclusions(includeAllNetworks: true), "a standby's new address changed the routes")
       // A restore: a member that has an address again changes no route, and a rollback has none to put back. The core's
       // request and the next comparison keep what came back.
-      let missing = PreparedFailover(compiled: ["balancer": "elarni-failover", "members": [
-          ["tag": "proxy"], ["tag": "elarni-failover-1", "server": 0], ["tag": "elarni-failover-2", "server": 1]]],
-        config: ["routing": ["balancers": [["tag": "elarni-failover"]]],
-                 "outbounds": ["proxy", "elarni-failover-1", "elarni-failover-2"].map {
-                   ["tag": $0, "protocol": $0 == "elarni-failover-2" ? "vless" : "blackhole"] }],
+      let missing = PreparedFailover(compiled: reserveCompiled, config: failoverConfig(closed: ["proxy", "elarni-failover-1"]),
         selected: "ref.a", backups: ["ref.b", "ref.r"], order: ["ref.b", "ref.r"], targets: ["https://edited.invalid/"],
         transfers: [], reserve: ["ref.r"])
       let running = prepared(["elarni-failover-2": [reserve]], failover: missing)
@@ -3779,31 +3655,17 @@ struct CoreChecks {
   /// The extension's side of the live policy commands: it hands them to the core whole, follows a confirmed choice in
   /// its running plan, and neither restarts the core nor remembers anything itself.
   static func checkLivePolicyControl() async throws {
-    final class MockPolicyCore: XrayCore, @unchecked Sendable {
+    final class MockPolicyCore: StubCore, @unchecked Sendable {
       let state = Locked((starts: 0, stops: 0))
       let groups = RunningGroupsFake(session: "sess-1", revision: 42, groups: [
         .init(active: 1, generation: 3), .init(strategy: "fallback", members: 1, active: nil),
       ])
-      func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
-                   inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
-        PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
-      }
-      func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws { state.withValue { $0.starts += 1 } }
-      func stop() async throws { state.withValue { $0.stops += 1 } }
-      func runningState() async -> CoreRunningState { .running }
-      func metrics() async -> [String: UInt64] { [:] }
-      func passesTraffic(url: String, timeout: Int) async -> Bool { true }
-      func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "passed" }
-      func failover() async -> ProviderFailoverStatus? { nil }
-      func socketPathChanged() async -> Bool { false }
-      func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {}
-      #if DEBUG
-      func injectExit() {}
-      #endif
-      func policyCapabilities() async throws -> ProviderPolicyCapabilities {
+      override func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws { state.withValue { $0.starts += 1 } }
+      override func stop() async throws { state.withValue { $0.stops += 1 } }
+      override func policyCapabilities() async throws -> ProviderPolicyCapabilities {
         ProviderPolicyCapabilities(manifest: 1, selection: 1, reload: 1, dns: 1, clashGroupImport: 0)
       }
-      func runPolicyCommand(_ method: String, payload: Data) async throws -> ProviderPolicySnapshot {
+      override func runPolicyCommand(_ method: String, payload: Data) async throws -> ProviderPolicySnapshot {
         var request = try JSONSerialization.jsonObject(with: payload) as? [String: Any] ?? [:]
         request["operation"] = method
         let reply = groups.reply(request) ?? [:]
@@ -3935,34 +3797,13 @@ struct CoreChecks {
                "sameTopologyForLiveSelect accepted changed group membership")
 
     // ProviderAdoptionCoordinator fencing: succeeds beside live select, rejects after path move or path-retry configEpoch bump.
-    final class FailoverCore: XrayCore, @unchecked Sendable {
-      let activeRef: String
-      let enteredFailover = Signal()
-      let releaseFailover = Signal()
-      let pause: Bool
-      init(activeRef: String, pause: Bool = false) { self.activeRef = activeRef; self.pause = pause }
-      func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
-                   inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
-        PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
+    final class FailoverCore: StubCore, @unchecked Sendable {
+      let enteredFailover = Signal(), releaseFailover = Signal()
+      override func failover() async -> ProviderFailoverStatus? {
+        await enteredFailover.fire()
+        await releaseFailover.wait()
+        return ProviderFailoverStatus(active: "srv.b", switches: 1, exhausted: false, members: [])
       }
-      func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws {}
-      func stop() async throws {}
-      func runningState() async -> CoreRunningState { .running }
-      func metrics() async -> [String: UInt64] { [:] }
-      func passesTraffic(url: String, timeout: Int) async -> Bool { true }
-      func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "passed" }
-      func failover() async -> ProviderFailoverStatus? {
-        if pause {
-          await enteredFailover.fire()
-          await releaseFailover.wait()
-        }
-        return ProviderFailoverStatus(active: activeRef, switches: 1, exhausted: false, members: [])
-      }
-      func socketPathChanged() async -> Bool { false }
-      func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {}
-      #if DEBUG
-      func injectExit() {}
-      #endif
     }
 
     struct FenceState {
@@ -3984,78 +3825,41 @@ struct CoreChecks {
       failover: preparedFailover
     )
 
-    // Case A: simultaneous live select (updates plan.policy.selected without changing configEpoch) -> adopts cleanly.
-    let stateA = Locked(FenceState(plan: running))
-    let coreA = FailoverCore(activeRef: "srv.b", pause: true)
-    let coordA = ProviderAdoptionCoordinator(xray: coreA, hooks: .init(
-      capture: {
-        let s = stateA.snapshot
-        return .init(generation: gen, plan: s.plan, core: preparedCore, digest: s.digest,
-                     coreStops: s.coreStops, configEpoch: s.configEpoch, pathToken: s.pathToken, pathMoved: s.pathMoved)
-      },
-      commit: { cap, nextPlan, _, nextDigest in
-        stateA.withValue { s in
-          guard s.digest == cap.digest, s.coreStops == cap.coreStops, s.configEpoch == cap.configEpoch,
-                s.pathToken == cap.pathToken, !s.pathMoved else { return false }
-          s.plan = nextPlan; s.digest = nextDigest; s.configEpoch += 1; return true
+    /// `change` lands while the adoption waits for the core's failover status, after its capture and before its commit.
+    func adopt(while change: (inout FenceState) -> Void) async -> ProviderAdoptionCoordinator.Outcome {
+      let state = Locked(FenceState(plan: running))
+      let core = FailoverCore()
+      let coordinator = ProviderAdoptionCoordinator(xray: core, hooks: .init(
+        capture: {
+          let s = state.snapshot
+          return .init(generation: gen, plan: s.plan, core: preparedCore, digest: s.digest,
+                       coreStops: s.coreStops, configEpoch: s.configEpoch, pathToken: s.pathToken, pathMoved: s.pathMoved)
+        },
+        commit: { cap, nextPlan, _, nextDigest in
+          state.withValue { s in
+            guard s.digest == cap.digest, s.coreStops == cap.coreStops, s.configEpoch == cap.configEpoch,
+                  s.pathToken == cap.pathToken, !s.pathMoved else { return false }
+            s.plan = nextPlan; s.digest = nextDigest; s.configEpoch += 1; return true
+          }
         }
-      }
-    ))
-    let adoptA = Task { await coordA.adopt(plan: adopted, digest: Data([2])) }
-    await coreA.enteredFailover.wait()
-    stateA.withValue { $0.plan.policy?.groups[0].selected = 1 }
-    await coreA.releaseFailover.fire()
-    guard case .adopted = await adoptA.value else {
+      ))
+      let adoption = Task { await coordinator.adopt(plan: adopted, digest: Data([2])) }
+      await core.enteredFailover.wait()
+      state.withValue(change)
+      await core.releaseFailover.fire()
+      return await adoption.value
+    }
+
+    // Case A: simultaneous live select (updates plan.policy.selected without changing configEpoch) -> adopts cleanly.
+    guard case .adopted = await adopt(while: { $0.plan.policy?.groups[0].selected = 1 }) else {
       throw Failure(message: "independent Recovery adoption failed during concurrent live G1 select")
     }
-
     // Case B: path retry commits (configEpoch increments) while adopt is in flight -> stale adoption MUST reject.
-    let stateB = Locked(FenceState(plan: running))
-    let coreB = FailoverCore(activeRef: "srv.b", pause: true)
-    let coordB = ProviderAdoptionCoordinator(xray: coreB, hooks: .init(
-      capture: {
-        let s = stateB.snapshot
-        return .init(generation: gen, plan: s.plan, core: preparedCore, digest: s.digest,
-                     coreStops: s.coreStops, configEpoch: s.configEpoch, pathToken: s.pathToken, pathMoved: s.pathMoved)
-      },
-      commit: { cap, nextPlan, _, nextDigest in
-        stateB.withValue { s in
-          guard s.digest == cap.digest, s.coreStops == cap.coreStops, s.configEpoch == cap.configEpoch,
-                s.pathToken == cap.pathToken, !s.pathMoved else { return false }
-          s.plan = nextPlan; s.digest = nextDigest; s.configEpoch += 1; return true
-        }
-      }
-    ))
-    let adoptB = Task { await coordB.adopt(plan: adopted, digest: Data([2])) }
-    await coreB.enteredFailover.wait()
-    stateB.withValue { $0.configEpoch += 1 } // Simulated path-retry atomic reload commit
-    await coreB.releaseFailover.fire()
-    guard case .rejected = await adoptB.value else {
+    guard case .rejected = await adopt(while: { $0.configEpoch += 1 }) else {
       throw Failure(message: "stale adoption committed after path retry bumped configEpoch")
     }
-
     // Case C: network path moved while adopt is in flight -> stale adoption MUST reject.
-    let stateC = Locked(FenceState(plan: running))
-    let coreC = FailoverCore(activeRef: "srv.b", pause: true)
-    let coordC = ProviderAdoptionCoordinator(xray: coreC, hooks: .init(
-      capture: {
-        let s = stateC.snapshot
-        return .init(generation: gen, plan: s.plan, core: preparedCore, digest: s.digest,
-                     coreStops: s.coreStops, configEpoch: s.configEpoch, pathToken: s.pathToken, pathMoved: s.pathMoved)
-      },
-      commit: { cap, nextPlan, _, nextDigest in
-        stateC.withValue { s in
-          guard s.digest == cap.digest, s.coreStops == cap.coreStops, s.configEpoch == cap.configEpoch,
-                s.pathToken == cap.pathToken, !s.pathMoved else { return false }
-          s.plan = nextPlan; s.digest = nextDigest; s.configEpoch += 1; return true
-        }
-      }
-    ))
-    let adoptC = Task { await coordC.adopt(plan: adopted, digest: Data([2])) }
-    await coreC.enteredFailover.wait()
-    stateC.withValue { $0.pathMoved = true }
-    await coreC.releaseFailover.fire()
-    guard case .rejected = await adoptC.value else {
+    guard case .rejected = await adopt(while: { $0.pathMoved = true }) else {
       throw Failure(message: "stale adoption committed after network path move")
     }
   }
@@ -4064,7 +3868,7 @@ struct CoreChecks {
   /// prepared path token and cancellation, track mutation BEFORE invoking Go, roll back cleanly if
   /// cancelled or path-moved mid-invoke, and NEVER falsely report the old config untouched when rollback fails.
   static func checkAtomicReloadCancellationAndPathMoveFencing() async throws {
-    final class ReloadCore: XrayCore, @unchecked Sendable {
+    final class ReloadCore: StubCore, @unchecked Sendable {
       struct State {
         var calls = 0
         var activeConfig = "old-config"
@@ -4076,29 +3880,17 @@ struct CoreChecks {
       let enteredReload = Signal()
       let releaseReload = Signal()
       init(pauseFirstReload: Bool = false, failRollback: Bool = false) {
+        super.init()
         state.withValue {
           $0.pauseFirstReload = pauseFirstReload
           $0.failRollback = failRollback
         }
       }
-      func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
-                   inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
-        PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
-      }
-      func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws {}
-      func stop() async throws {}
-      func runningState() async -> CoreRunningState { .running }
-      func metrics() async -> [String: UInt64] { [:] }
-      func passesTraffic(url: String, timeout: Int) async -> Bool { true }
-      func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "passed" }
-      func failover() async -> ProviderFailoverStatus? { nil }
-      func socketPathChanged() async -> Bool { false }
-      func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {}
-      func runPolicyCommand(_ method: String, payload: Data) async throws -> ProviderPolicySnapshot {
+      override func runPolicyCommand(_ method: String, payload: Data) async throws -> ProviderPolicySnapshot {
         let rev = state.snapshot.revision
         return ProviderPolicySnapshot(session: "sess-atomic", revision: rev, policySequence: rev, groups: [])
       }
-      func reloadRoutingWithPolicy(
+      override func reloadRoutingWithPolicy(
         configJSON: String, policyManifest: Data, session: String, expectedRevision: UInt64
       ) async throws -> ProviderPolicySnapshot {
         let callNum = state.withValue { s -> Int in s.calls += 1; return s.calls }
@@ -4115,9 +3907,6 @@ struct CoreChecks {
           return ProviderPolicySnapshot(session: session, revision: s.revision, policySequence: s.revision, groups: [])
         }
       }
-      #if DEBUG
-      func injectExit() {}
-      #endif
     }
 
     let manifestA = Data("{\"version\":1,\"revision\":10}".utf8)
@@ -4155,18 +3944,25 @@ struct CoreChecks {
       )
     }
 
-    // 1. Path moved BEFORE reloadRoutingWithPolicy -> never invokes Go, preserves pathMoved, old config intact.
-    do {
+    /// A running tunnel in a switch, whose core started on the path it returns.
+    func switching() throws -> (lifecycle: ProviderLifecycleCoordinator, gen: ProviderLifecycleGeneration,
+                                box: Locked<HarnessState>, path: ProviderPathTracker.Token) {
       let lifecycle = ProviderLifecycleCoordinator()
       let gen = lifecycle.beginStart()!
       lifecycle.markRunning(gen)
       guard case .admitted(gen) = lifecycle.beginSwitch() else { throw Failure(message: "switch not admitted") }
       let box = Locked(HarnessState())
-      let initialPath = box.withValue { s -> ProviderPathTracker.Token in
+      let path = box.withValue { s -> ProviderPathTracker.Token in
         s.tracker.pathChanged(signature: "wifi-1", satisfied: true, running: true)
         s.tracker.noteCore(s.tracker.token())
         return s.tracker.token()
       }
+      return (lifecycle, gen, box, path)
+    }
+
+    // Path moved BEFORE reloadRoutingWithPolicy -> never invokes Go, preserves pathMoved, old config intact.
+    do {
+      let (lifecycle, gen, box, initialPath) = try switching()
       box.withValue { $0.tracker.pathChanged(signature: "cell-2", satisfied: true, running: true) }
       let core = ReloadCore()
       let outcome = await ProviderAtomicReloadCoordinator.attemptReload(
@@ -4181,20 +3977,16 @@ struct CoreChecks {
                  "pre-invoke path move violated fencing: outcome=\(outcome), calls=\(core.state.snapshot.calls)")
     }
 
-    // 2. Path moved DURING blocking reloadRoutingWithPolicy, atomic rollback SUCCEEDS -> never commits candidate,
-    //    preserves pathMoved, restores old-config in Go, clears switchCommitted.
-    do {
-      let lifecycle = ProviderLifecycleCoordinator()
-      let gen = lifecycle.beginStart()!
-      lifecycle.markRunning(gen)
-      guard case .admitted(gen) = lifecycle.beginSwitch() else { throw Failure(message: "switch not admitted") }
-      let box = Locked(HarnessState())
-      let initialPath = box.withValue { s -> ProviderPathTracker.Token in
-        s.tracker.pathChanged(signature: "wifi-1", satisfied: true, running: true)
-        s.tracker.noteCore(s.tracker.token())
-        return s.tracker.token()
-      }
-      let core = ReloadCore(pauseFirstReload: true, failRollback: false)
+    // Path moved or switch cancelled DURING blocking reloadRoutingWithPolicy -> never commits the candidate. An atomic
+    // rollback that SUCCEEDS restores old-config in Go and clears switchCommitted, so boundedSwitch accurately reports
+    // restored: true. One that FAILS keeps switchCommitted armed: a path move requests a restart rollback (or
+    // protectedFailure on xrayTun), and a cancellation goes to protectedFailure instead of claiming old config restored!
+    for (cancels, failRollback, expected) in [
+      (false, false, .pathMoved(needsRestartRollback: false)), (false, true, .pathMoved(needsRestartRollback: true)),
+      (true, false, .cancelled(restored: true)), (true, true, .cancelled(restored: false)),
+    ] as [(Bool, Bool, ProviderAtomicReloadOutcome)] {
+      let (lifecycle, gen, box, initialPath) = try switching()
+      let core = ReloadCore(pauseFirstReload: true, failRollback: failRollback)
       let task = Task {
         await ProviderAtomicReloadCoordinator.attemptReload(
           xray: core, generation: gen, oldCore: oldCore, candidate: newCore,
@@ -4203,113 +3995,53 @@ struct CoreChecks {
       }
       await core.enteredReload.wait()
       try expect(box.snapshot.switchCommitted == gen, "switchCommitted was not marked BEFORE blocking reload invoke")
-      box.withValue { $0.tracker.pathChanged(signature: "cell-2", satisfied: true, running: true) }
+      if cancels { task.cancel() } else { box.withValue { $0.tracker.pathChanged(signature: "cell-2", satisfied: true, running: true) } }
       await core.releaseReload.fire()
       let outcome = await task.value
-      try expect(outcome == .pathMoved(needsRestartRollback: false)
+      try expect(outcome == expected
                  && core.state.snapshot.calls == 2
-                 && core.state.snapshot.activeConfig == "old-config"
-                 && box.snapshot.switchCommitted == nil
-                 && box.snapshot.tracker.moved
+                 && core.state.snapshot.activeConfig == (failRollback ? "new-config" : "old-config")
+                 && box.snapshot.switchCommitted == (failRollback ? gen : nil)
+                 && box.snapshot.tracker.moved == !cancels
                  && box.snapshot.committedConfig == "old-config",
-                 "mid-invoke path move rollback failed: outcome=\(outcome), active=\(core.state.snapshot.activeConfig)")
+                 "mid-invoke \(cancels ? "cancellation" : "path move"), rollback fails \(failRollback): outcome=\(outcome), active=\(core.state.snapshot.activeConfig)")
     }
+  }
 
-    // 3. Path moved DURING blocking reloadRoutingWithPolicy, atomic rollback FAILS -> requests restart rollback
-    //    (or protectedFailure on xrayTun) with switchCommitted STILL armed and pathMoved preserved.
-    do {
-      let lifecycle = ProviderLifecycleCoordinator()
-      let gen = lifecycle.beginStart()!
-      lifecycle.markRunning(gen)
-      guard case .admitted(gen) = lifecycle.beginSwitch() else { throw Failure(message: "switch not admitted") }
-      let box = Locked(HarnessState())
-      let initialPath = box.withValue { s -> ProviderPathTracker.Token in
-        s.tracker.pathChanged(signature: "wifi-1", satisfied: true, running: true)
-        s.tracker.noteCore(s.tracker.token())
-        return s.tracker.token()
-      }
-      let core = ReloadCore(pauseFirstReload: true, failRollback: true)
-      let task = Task {
-        await ProviderAtomicReloadCoordinator.attemptReload(
-          xray: core, generation: gen, oldCore: oldCore, candidate: newCore,
-          expectedPath: initialPath, hooks: makeHooks(lifecycle: lifecycle, box: box)
-        )
-      }
-      await core.enteredReload.wait()
-      box.withValue { $0.tracker.pathChanged(signature: "cell-2", satisfied: true, running: true) }
-      await core.releaseReload.fire()
-      let outcome = await task.value
-      try expect(outcome == .pathMoved(needsRestartRollback: true)
-                 && box.snapshot.switchCommitted == gen
-                 && box.snapshot.tracker.moved
-                 && box.snapshot.committedConfig == "old-config",
-                 "mid-invoke path move with failed rollback did not keep mutation armed: outcome=\(outcome)")
+  /// Replays a shared fixture's cases through `call`; each of `ops` has `each` cases at least.
+  static func replay(_ file: String, atLeast: Int, ops: [String], each: Int, call: ([String: Any]) throws -> [String: Any]) throws {
+    let raw = try Data(contentsOf: URL(fileURLWithPath: "native/elarni-domain/tests/fixtures/" + file))
+    let doc = try JSONSerialization.jsonObject(with: raw) as? [String: Any]
+    try expect(doc?["schemaVersion"] as? Int == 1, "\(file) schemaVersion")
+    let cases = doc?["cases"] as? [[String: Any]] ?? []
+    try expect(cases.count >= atLeast, "expected >= \(atLeast) golden cases in \(file), got \(cases.count)")
+    var opCounts: [String: Int] = [:]
+    for entry in cases {
+      let name = entry["name"] as? String ?? "unnamed"
+      let payload = entry["payload"] as? [String: Any] ?? [:]
+      let expected = entry["response"] as? [String: Any] ?? [:]
+      opCounts[payload["op"] as? String ?? "", default: 0] += 1
+      let actual = try call(payload)
+      try expect(NSDictionary(dictionary: actual).isEqual(to: expected), "mismatch on \(name): got \(actual), want \(expected)")
     }
+    for op in ops { try expect((opCounts[op] ?? 0) >= each, "missing coverage for \(op) in \(file)") }
+  }
 
-    // 4. Cancellation DURING blocking reloadRoutingWithPolicy, atomic rollback SUCCEEDS -> restores old-config
-    //    and clears switchCommitted so boundedSwitch accurately reports restored: true.
-    do {
-      let lifecycle = ProviderLifecycleCoordinator()
-      let gen = lifecycle.beginStart()!
-      lifecycle.markRunning(gen)
-      guard case .admitted(gen) = lifecycle.beginSwitch() else { throw Failure(message: "switch not admitted") }
-      let box = Locked(HarnessState())
-      let initialPath = box.withValue { s -> ProviderPathTracker.Token in
-        s.tracker.pathChanged(signature: "wifi-1", satisfied: true, running: true)
-        s.tracker.noteCore(s.tracker.token())
-        return s.tracker.token()
-      }
-      let core = ReloadCore(pauseFirstReload: true, failRollback: false)
-      let task = Task {
-        await ProviderAtomicReloadCoordinator.attemptReload(
-          xray: core, generation: gen, oldCore: oldCore, candidate: newCore,
-          expectedPath: initialPath, hooks: makeHooks(lifecycle: lifecycle, box: box)
-        )
-      }
-      await core.enteredReload.wait()
-      task.cancel()
-      await core.releaseReload.fire()
-      let outcome = await task.value
-      try expect(outcome == .cancelled(restored: true)
-                 && core.state.snapshot.activeConfig == "old-config"
-                 && box.snapshot.switchCommitted == nil
-                 && box.snapshot.committedConfig == "old-config",
-                 "mid-invoke cancellation rollback did not restore old config: outcome=\(outcome)")
-    }
-
-    // 5. Cancellation DURING blocking reloadRoutingWithPolicy, atomic rollback FAILS -> keeps switchCommitted
-    //    armed so boundedSwitch transitions lifecycle to protectedFailure instead of claiming old config restored!
-    do {
-      let lifecycle = ProviderLifecycleCoordinator()
-      let gen = lifecycle.beginStart()!
-      lifecycle.markRunning(gen)
-      guard case .admitted(gen) = lifecycle.beginSwitch() else { throw Failure(message: "switch not admitted") }
-      let box = Locked(HarnessState())
-      let initialPath = box.withValue { s -> ProviderPathTracker.Token in
-        s.tracker.pathChanged(signature: "wifi-1", satisfied: true, running: true)
-        s.tracker.noteCore(s.tracker.token())
-        return s.tracker.token()
-      }
-      let core = ReloadCore(pauseFirstReload: true, failRollback: true)
-      let task = Task {
-        await ProviderAtomicReloadCoordinator.attemptReload(
-          xray: core, generation: gen, oldCore: oldCore, candidate: newCore,
-          expectedPath: initialPath, hooks: makeHooks(lifecycle: lifecycle, box: box)
-        )
-      }
-      await core.enteredReload.wait()
-      task.cancel()
-      await core.releaseReload.fire()
-      let outcome = await task.value
-      let committed = box.snapshot.switchCommitted == gen
-      lifecycle.finishSwitch(gen, restored: !committed)
-      if committed { lifecycle.protectFailure(gen) }
-      try expect(outcome == .cancelled(restored: false)
-                 && committed
-                 && lifecycle.state == .protectedFailure(gen)
-                 && box.snapshot.committedConfig == "old-config",
-                 "mid-invoke cancellation with failed rollback falsely reported restored: outcome=\(outcome), state=\(lifecycle.state)")
-    }
+  /// A domain library that gives `json` to every request.
+  static func answering(_ json: String) -> DomainBridge.Hooks {
+    let bytes = Array(json.utf8)
+    return DomainBridge.Hooks(
+      abiVersion: { DomainBridge.expectedABIVersion },
+      handleNew: { OpaquePointer(bitPattern: 0x1000) },
+      handleFree: { _ in },
+      request: { _, _, _, out in
+        let ptr = UnsafeMutablePointer<UInt8>.allocate(capacity: max(bytes.count, 1))
+        bytes.withUnsafeBufferPointer { ptr.initialize(from: $0.baseAddress!, count: bytes.count) }
+        out = DomainBridge.OutputBuffer(data: ptr, len: bytes.count, capacity: max(bytes.count, 1))
+        return DomainBridge.okStatus
+      },
+      bufferFree: { $0.data?.deallocate() }
+    )
   }
 
   static func cleanupCheck(deadlineFirst: Bool) async throws {

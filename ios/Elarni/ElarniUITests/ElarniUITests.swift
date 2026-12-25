@@ -8,11 +8,7 @@ import XCTest
 final class ElarniUITests: XCTestCase {
   @MainActor
   func testImportSelectionPersistenceAndSettings() throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    let isolation = UUID().uuidString
-    app.launchArguments = ["--ui-testing", isolation]
-    app.launch()
+    let app = launchApp()
     assertBrandHeader(app)
     importClipboard(app, text: "socks://127.0.0.1:1080#Fixture\nsocks://127.0.0.1:1081#Germany%20Demo\nsocks://127.0.0.1:1082#Netherlands%20Demo\nsocks://127.0.0.1:1083#Germany%20Backup")
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
@@ -151,10 +147,7 @@ final class ElarniUITests: XCTestCase {
   // tunnel, so this covers the app's side; the VPN across a lock needs a signed iPhone build.
   @MainActor
   func testLockAndUnlockReturnToTheSameHome() throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     importClipboard(app, text: "socks://127.0.0.1:1080#Lock%20fixture")
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
     // XCUIDevice has no public lock button.
@@ -173,10 +166,7 @@ final class ElarniUITests: XCTestCase {
   // The interface follows the device language, including titles the app names at run time.
   @MainActor
   func testRussianInterfaceFollowsTheDeviceLanguage() throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString, "-AppleLanguages", "(ru)", "-AppleLocale", "ru_RU"]
-    app.launch()
+    let app = launchApp(["-AppleLanguages", "(ru)", "-AppleLocale", "ru_RU"])
     XCTAssertTrue(app.staticTexts["Подключитесь в три шага"].waitForExistence(timeout: 10))
     for button in ["Вставить из буфера обмена", "Сканировать QR-код", "Открыть файл"] {
       XCTAssertTrue(app.buttons[button].exists, button)
@@ -226,6 +216,12 @@ final class ElarniUITests: XCTestCase {
     troubleshoot.tap()
     XCTAssertTrue(app.navigationBars["Troubleshooting"].waitForExistence(timeout: 5))
     XCTAssertTrue(app.staticTexts["Connection recovery"].waitForExistence(timeout: 5))
+    let recent = app.buttons["support.recentConnections"]
+    reveal(recent, in: app)
+    recent.tap()
+    XCTAssertTrue(app.navigationBars["Recent connections"].waitForExistence(timeout: 10))
+    app.navigationBars["Recent connections"].buttons["Troubleshooting"].tap()
+    XCTAssertTrue(app.navigationBars["Troubleshooting"].waitForExistence(timeout: 5))
     let logs = app.buttons["Logs"]
     reveal(logs, in: app)
     logs.tap()
@@ -235,10 +231,7 @@ final class ElarniUITests: XCTestCase {
 
   @MainActor
   func testSettingsRejectInvalidPortAndRetainSavedValue() throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     app.tabBars.buttons["Settings"].tap()
     settingsCategory(app, "Connection")
     let port = app.textFields["SOCKS port"]
@@ -263,9 +256,7 @@ final class ElarniUITests: XCTestCase {
   @MainActor
   // An iPhone on its side: the tabs sit in a rail at the leading edge and Home shows the connection beside the servers.
   func testLandscapeShowsARailAndSplitsHome() {
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     importClipboard(app, text: "socks://127.0.0.1:1080#Rail%20Server")
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
     defer { XCUIDevice.shared.orientation = .portrait }

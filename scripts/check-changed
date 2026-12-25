@@ -133,6 +133,7 @@ def select(paths, platform=sys.platform):
                 'native/elarni-domain/tests/fixtures/route_plans.json',
                 'native/elarni-domain/tests/fixtures/subscription_fetch_options.json',
                 'native/elarni-domain/tests/fixtures/catalog_backup.json',
+                'native/elarni-domain/tests/fixtures/catalog_backup_writers.json',
                 'native/elarni-domain/tests/fixtures/geodata_requirements.json',
                 'native/elarni-domain/tests/fixtures/policy_backup.json',
             ):

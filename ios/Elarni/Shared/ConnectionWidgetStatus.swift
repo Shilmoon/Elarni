@@ -118,17 +118,8 @@ enum ConnectionWidgetStatus {
     WidgetCenter.shared.reloadTimelines(ofKind: kind)
   }
 
-  /// Refreshes the active lease timestamp without consuming WidgetKit's daily timeline reload budget.
-  static func heartbeat(
-    state current: State,
-    in store: UserDefaults? = defaults,
-    nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
-    bootID: String = currentBootID
-  ) {
-    publish(state: current, in: store, nowUptime: nowUptime, bootID: bootID, reload: false)
-  }
-
   /// The app and tunnel extension's side: saves live connection state with boot & uptime freshness metadata.
+  /// A heartbeat passes `reload: false`: it only refreshes the lease and spends none of WidgetKit's daily reload budget.
   static func publish(
     state next: State,
     in store: UserDefaults? = defaults,
