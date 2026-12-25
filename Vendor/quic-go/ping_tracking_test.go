@@ -143,14 +143,14 @@ func TestARefusedTrackedPingIsRetriedWithAPause(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { socket.Close() })
-	pc := &rejectingPacketConn{PacketConn: socket}
+	pc := &flakyPacketConn{PacketConn: socket, err: noBufferSpaceErrno}
 	conn, str := dialEchoThrough(t, pc)
 
-	pc.reject.Store(true)
+	pc.fail.Store(1 << 30)
 	sent := conn.PingSent()
 	time.Sleep(200 * time.Millisecond)
-	refused := pc.rejected.Load()
-	pc.reject.Store(false)
+	refused := pc.failed.Load()
+	pc.fail.Store(0)
 	// about 4 retries, and what loss recovery sends
 	if refused == 0 || refused > 30 {
 		t.Fatalf("%d writes in 200 ms while the socket refused them, want a few", refused)
