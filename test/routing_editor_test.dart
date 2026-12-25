@@ -3920,7 +3920,6 @@ class _PolicyAppControl extends FakeTunnelControl
     String content, {
     RoutingPolicy? policy,
     int? expectedRevision,
-    bool overwritePolicy = false,
     bool discardPolicy = false,
   }) async {
     updateProfileCalls++;

@@ -31,15 +31,7 @@ Future<ProcessResult> runBoundedProcess(
   int? maxStdoutBytes,
   Future<ProcessResult> Function(String executable, List<String> arguments)? run,
 }) async {
-  if (run != null) {
-    final result = await run(executable, arguments).timeout(timeout);
-    if (maxStdoutBytes != null) {
-      final out = result.stdout;
-      final bytes = out is List<int> ? out.length : stdoutEncoding.encode(out.toString()).length;
-      if (bytes > maxStdoutBytes) throw ProcessOutputLimitException(executable, maxStdoutBytes);
-    }
-    return result;
-  }
+  if (run != null) return run(executable, arguments).timeout(timeout);
   final process = await Process.start(executable, arguments);
   final stdoutBytes = BytesBuilder(copy: false);
   final stdoutDone = Completer<List<int>>();
@@ -108,8 +100,7 @@ String resolveLinuxIpBinary({
     '/sbin/ip',
     '/run/current-system/sw/bin/ip',
   ],
-  bool Function(String path)? exists,
-}) => candidates.firstWhere(exists ?? _isExecutableFile, orElse: () => '/usr/sbin/ip');
+}) => candidates.firstWhere(_isExecutableFile, orElse: () => '/usr/sbin/ip');
 
 /// Reads Linux IPv4 and IPv6 route tables with a per-command timeout.
 /// When [requireBothFamilies] is false (daemon), tolerates one failing family;
@@ -126,7 +117,6 @@ Future<String> readLinuxRouteTable({
   var succeeded = 0, totalBytes = 0;
   for (final family in const ['-4', '-6']) {
     final remaining = maxBytes == null ? null : maxBytes - totalBytes;
-    if (remaining != null && remaining < 0) throw desktopError('diagnostics_failed');
     try {
       final result = await runBoundedProcess(
         ip,

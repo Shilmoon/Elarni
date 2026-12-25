@@ -334,8 +334,7 @@ String policyErrorMessage(Object error) {
 /// Localized message for a stable Plan §3.8 error code.
 String policyErrorCodeMessage(String code) => switch (code) {
   'policy_budget_exceeded' => l10n.policyErrorBudgetExceeded,
-  'policy_revision_conflict' ||
-  'revision_conflict' => l10n.policyErrorRevisionConflict,
+  'policy_revision_conflict' => l10n.policyErrorRevisionConflict,
   'policy_dns_conflict' => l10n.policyErrorDnsConflict,
   'policy_group_in_use' => l10n.policyErrorGroupInUse,
   'routing_export_not_representable' => l10n.policyErrorExportNotRepresentable,

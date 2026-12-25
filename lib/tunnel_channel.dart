@@ -513,7 +513,6 @@ abstract interface class RoutingPolicyControl {
     String content, {
     RoutingPolicy? policy,
     int? expectedRevision,
-    bool overwritePolicy = false,
     bool discardPolicy = false,
   });
 
@@ -1785,7 +1784,6 @@ final class NativeTunnelControl
     String content, {
     RoutingPolicy? policy,
     int? expectedRevision,
-    bool overwritePolicy = false,
     bool discardPolicy = false,
   }) async {
     await _ensurePolicySupported('updateRoutingProfile');
@@ -1795,7 +1793,6 @@ final class NativeTunnelControl
         'content': content,
         if (policy != null) 'policy': policy.toMap(),
         if (expectedRevision != null) 'expectedRevision': expectedRevision,
-        if (overwritePolicy) 'overwritePolicy': true,
         if (discardPolicy) 'discardPolicy': true,
       }),
     );

@@ -18,8 +18,7 @@ String _newMemberId() =>
 
 bool _isRevisionConflict(Object error) =>
     error is PlatformException &&
-    (error.code == 'policy_revision_conflict' ||
-        error.code == 'revision_conflict');
+    error.code == 'policy_revision_conflict';
 
 /// Result returned when [showPolicyGroupEditor] saves or deletes a group.
 typedef PolicyGroupSaveCallback =

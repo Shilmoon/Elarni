@@ -689,7 +689,7 @@ extension _ProxyProbes on DesktopProxy {
     }
 
     final target = () async {
-      final compiled = await _compileFull(catalog, node);
+      final compiled = await _compileTunnel(catalog, node);
       final config = compiled.raw;
       final reply = await _domainOffCall('profileEndpoints', {
         if (compiled.policyManifest != null) ...{

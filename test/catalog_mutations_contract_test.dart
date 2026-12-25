@@ -123,23 +123,10 @@ void main() {
             return {
               if (badVersion != null) 'schemaVersion': badVersion,
               'ok': true,
-              'action': 'discardCancelled',
-              'apply': false,
             };
           }
           throw StateError(operation);
         },
-      );
-      expect(
-        () => catalog.planRefreshOutcome('cancelled'),
-        throwsA(
-          isA<PlatformException>().having(
-            (e) => e.code,
-            'code',
-            'invalid_profile',
-          ),
-        ),
-        reason: 'schemaVersion=$badVersion',
       );
       expect(
         () => catalog.deleteNode('n2'),
@@ -351,7 +338,6 @@ void main() {
       var diskRevision = 1;
       final fetchStarted = Completer<void>();
       final releaseFetch = Completer<void>();
-      final mutationOps = <String>[];
 
       final proxy = DesktopProxy(
         corePath: 'unused-core',
@@ -375,10 +361,7 @@ void main() {
           _ => {'revision': '$diskRevision'},
         },
         platformIO: (_, _) async => {},
-        domainSync: (op, p) {
-          if (op == 'catalogMutation') mutationOps.add(p['op']! as String);
-          return subscriptionDomain(op, p) ?? {};
-        },
+        domainSync: (op, p) => subscriptionDomain(op, p) ?? {},
         domainIO: (op, p) async => subscriptionDomain(op, p) ?? switch (op) {
           'digests' => {
             for (final id in (p['nodeIds'] as List).cast<String>()) id: '$id-d',
@@ -436,7 +419,6 @@ void main() {
       expect(sub['status'], 'ready');
       expect(sub['refreshError'], isNull);
       expect(catalogList(sub['nodes']).map((n) => n['id']), ['usable-1']);
-      expect(mutationOps, contains('refreshPlan'));
     },
   );
 }

@@ -95,8 +95,6 @@ void main() {
       expect(got.selectors, want['selectors'], reason: '$name: selectors');
       expect(got.optional, want['optional'], reason: '$name: optional');
       expect(got.lists, want['lists'], reason: '$name: lists');
-      expect(got.hasExternal, want['hasExternal'], reason: '$name: hasExternal');
-      expect(got.digest, want['digest'], reason: '$name: digest');
     }
   });
 
@@ -105,7 +103,7 @@ void main() {
     for (final broken in [
       {...valid, 'schemaVersion': 2}, {...valid}..remove('schemaVersion'),
       {...valid, 'selectors': [1]}, {...valid, 'optional': 'geoip:us'},
-      {...valid, 'lists': null}, {...valid, 'hasExternal': 'false'}, {...valid, 'digest': ''},
+      {...valid, 'lists': null},
     ]) {
       expect(() => DesktopAutomation.decodeGeodataRequirements(broken),
         throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_configuration')));

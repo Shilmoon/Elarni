@@ -90,10 +90,6 @@ void main() {
       l10n.policyErrorBudgetExceeded,
     );
     expect(
-      policyErrorMessage(PlatformException(code: 'revision_conflict')),
-      l10n.policyErrorRevisionConflict,
-    );
-    expect(
       policyErrorMessage(PlatformException(code: 'policy_dns_conflict')),
       l10n.policyErrorDnsConflict,
     );

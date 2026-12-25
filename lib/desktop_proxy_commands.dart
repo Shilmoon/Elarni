@@ -130,21 +130,8 @@ extension _ProxyCommands on DesktopProxy {
         }.contains(method) &&
         !(const {'routingOverview', 'routingCheck'}.contains(method) &&
             (arguments?['id'] != null || arguments?['profileId'] != null))) {
-      final raw = arguments ?? const <String, Object?>{};
-      if (raw['headless'] == true) {
-        if (raw.containsKey('files') ||
-            raw.containsKey('sites') ||
-            raw.containsKey('networks') ||
-            raw.containsKey('path') ||
-            raw.containsKey('file') ||
-            raw.containsKey('filePath')) {
-          throw desktopError('policy_invalid');
-        }
-        final cleaned = {...raw}..remove('headless');
-        return _domainOffCall(method, cleaned);
-      }
       // Routing explanations, route planning, per-app checks, presets, DNS editor, and routing draft are pure domain operations.
-      return _domainOffCall(method, raw);
+      return _domainOffCall(method, {...?arguments}..remove('headless'));
     }
     final readOnly = {
       'state',
@@ -183,14 +170,9 @@ extension _ProxyCommands on DesktopProxy {
     final args = arguments ?? <String, Object?>{};
     switch (method) {
       case 'state':
-        final repairSummary = _catalog!.isV2
-            ? _catalog!.policyRepairSummary()
-            : null;
-        final repairCount = repairSummary == null
-            ? 0
-            : (repairSummary['unavailableRules'] as int? ?? 0) +
-                  (repairSummary['blockedGroups'] as int? ?? 0) +
-                  (repairSummary['pendingConfirmations'] as int? ?? 0);
+        final repairCount = _catalog!.isV2
+            ? _policyRepairCount(_catalog!.policyRepairSummary())
+            : 0;
         return {
           'state': _state,
           if (_state == 'connected') ...{
@@ -208,19 +190,7 @@ extension _ProxyCommands on DesktopProxy {
       case 'subscriptions':
         return _catalog!.snapshot();
       case 'routingProfiles':
-        final snap = _catalog!.routingSnapshot();
-        final filterId = args['id'] ?? args['profileId'];
-        if (filterId != null) {
-          if (filterId is! String || filterId.isEmpty) {
-            throw desktopError('invalid_request');
-          }
-          final match = catalogList(snap['profiles'])
-              .where((p) => p['id'] == filterId)
-              .firstOrNull;
-          if (match == null) throw desktopError('not_found');
-          return {...snap, 'profile': match, 'profiles': [match]};
-        }
-        return snap;
+        return _catalog!.routingSnapshot();
       case 'tunnelSettings':
         return _catalog!.settingsSnapshot();
       case 'inboundCredentials':
@@ -323,31 +293,23 @@ extension _ProxyCommands on DesktopProxy {
       case 'saveFile':
         return _saveFile(args);
       case 'exportEvidence':
-        final repairSummary = _catalog!.policyRepairSummary();
-        final repairItems = repairSummary['items'];
-        final repairPending = repairSummary['pending'];
-        final pendingRepairCount =
-            (repairItems is List ? repairItems.length : 0) +
-            (repairPending is List
-                ? repairPending.length
-                : (repairSummary['pendingConfirmations'] as int? ?? 0));
         final policyLive = _state == 'connected' && _policyGroupsSnapshot != null
             ? _namedPolicyGroups(_policyGroupsSnapshot!)
             : null;
         final policyDiag = _catalog!.isV2 || policyLive != null
             ? <String, Object?>{
-                'snapshotState': _state != 'connected'
+                'snapshotState': policyLive == null
                     ? 'inactive'
-                    : (policyLive == null
-                          ? 'inactive'
-                          : LivePolicyGroupsSnapshot.decode(policyLive)
-                                .snapshotState
-                                .name),
+                    : LivePolicyGroupsSnapshot.decode(
+                        policyLive,
+                      ).snapshotState.name,
                 'diverged': _runningSnapshotDiverged,
                 'groupCount': policyLive != null
                     ? (policyLive['groups'] as List? ?? const []).length
                     : _catalog!.policyGroups.length,
-                'pendingRepairCount': pendingRepairCount,
+                'pendingRepairCount': _policyRepairCount(
+                  _catalog!.policyRepairSummary(),
+                ),
                 if (policyLive != null) 'groups': policyLive['groups'],
               }
             : null;
@@ -384,25 +346,17 @@ extension _ProxyCommands on DesktopProxy {
             throw desktopError('backup_unsupported');
           rethrow;
         }
-        if (args['headless'] == true)
-          return {
-            'text': sealed['text'],
-            'excluded': backup.excluded,
-            if (backup.version == catalogBackupVersionV2) ...{
-              'version': catalogBackupVersionV2,
-              if (backup.exclusionCounts != null)
-                'exclusionCounts': backup.exclusionCounts,
-            },
-          };
-        await _platformRequest('saveBackup', {'content': sealed['text']});
-        return {
+        final result = <String, Object?>{
           'excluded': backup.excluded,
           if (backup.version == catalogBackupVersionV2) ...{
             'version': catalogBackupVersionV2,
-            if (backup.exclusionCounts != null)
-              'exclusionCounts': backup.exclusionCounts,
+            'exclusionCounts': ?backup.exclusionCounts,
           },
         };
+        if (args['headless'] == true)
+          return {'text': sealed['text'], ...result};
+        await _platformRequest('saveBackup', {'content': sealed['text']});
+        return result;
       case 'restoreCatalogBackup':
         if (_automaticWork case final work?) await work;
         if (_operation != null ||
@@ -501,23 +455,9 @@ extension _ProxyCommands on DesktopProxy {
           'policyGroupsEnabled': _releaseCheckpoint.policyGroupsEnabled,
         };
       case 'policyGroups':
-        final groups = _catalog!.policyGroupsSnapshot();
-        final filterId = args['id'] ?? args['groupId'];
-        if (filterId != null) {
-          if (filterId is! String || filterId.isEmpty) {
-            throw desktopError('policy_invalid');
-          }
-          final match = groups.where((g) => g['id'] == filterId).firstOrNull;
-          if (match == null) throw desktopError('policy_reference_missing');
-          return {
-            'revision': _catalog!.revision,
-            'group': match,
-            'groups': [match],
-          };
-        }
         return {
           'revision': _catalog!.revision,
-          'groups': groups,
+          'groups': _catalog!.policyGroupsSnapshot(),
         };
       case 'routingPolicy':
         final id = args['id'] ?? args['profileId'];
@@ -533,15 +473,6 @@ extension _ProxyCommands on DesktopProxy {
         };
       case 'routingOverview':
       case 'routingCheck':
-        if (args['headless'] == true &&
-            (args.containsKey('files') ||
-                args.containsKey('sites') ||
-                args.containsKey('networks') ||
-                args.containsKey('path') ||
-                args.containsKey('file') ||
-                args.containsKey('filePath'))) {
-          throw desktopError('policy_invalid');
-        }
         final profileId = args['id'] ?? args['profileId'];
         if (profileId is! String || profileId.isEmpty) {
           throw desktopError('policy_invalid');
@@ -740,10 +671,7 @@ extension _ProxyCommands on DesktopProxy {
         );
       case 'policyRepairState':
         final summary = _catalog!.policyRepairSummary();
-        final repairCount =
-            (summary['unavailableRules'] as int? ?? 0) +
-            (summary['blockedGroups'] as int? ?? 0) +
-            (summary['pendingConfirmations'] as int? ?? 0);
+        final repairCount = _policyRepairCount(summary);
         return {
           ...summary,
           'usingPreviousConfig': _runningSnapshotDiverged,
@@ -931,12 +859,7 @@ extension _ProxyCommands on DesktopProxy {
             format: format,
           );
           if (_disposed || _generation != startGeneration) {
-            final guard = candidate.planRefreshOutcome(
-              'cancelled',
-              expectedRevision: startGeneration,
-              currentRevision: _generation,
-            );
-            if (guard['apply'] != true) throw desktopError('cancelled');
+            throw desktopError('cancelled');
           }
           warning = fetched['warning'] as CatalogMap?;
           if (warning == null) {
@@ -1029,12 +952,7 @@ extension _ProxyCommands on DesktopProxy {
           if (error.code == 'cancelled' ||
               _disposed ||
               _generation != startGeneration) {
-            final guard = candidate.planRefreshOutcome(
-              'cancelled',
-              expectedRevision: startGeneration,
-              currentRevision: _generation,
-            );
-            if (guard['apply'] != true) throw desktopError('cancelled');
+            throw desktopError('cancelled');
           }
           candidate.refreshFailed(id, error.code, manual: !automatic);
           refreshError = error;
@@ -1353,17 +1271,12 @@ extension _ProxyCommands on DesktopProxy {
               .copyWith(inboundAuthEnabled: true)
               .toMap();
         case 'importRouting':
-          candidate.importRouting(
-            await _importContent('text', args['content']),
-            overwritePolicy: args['overwritePolicy'] == true,
-            discardPolicy: args['discardPolicy'] == true,
-          );
+          candidate.importRouting(await _importContent('text', args['content']));
         case 'updateRoutingProfile':
           candidate.importRouting(
             await _importContent('text', args['content']),
             update: args['id']! as String,
             policy: _policyToSave(args['policy']),
-            overwritePolicy: args['overwritePolicy'] == true,
             discardPolicy: args['discardPolicy'] == true,
           );
           candidate.bumpRevision();
@@ -1518,18 +1431,8 @@ extension _ProxyCommands on DesktopProxy {
             _policyToSave(args['policy'])!,
           );
         case 'confirmRoutingTarget':
-          final List<CatalogMap> confirmations;
-          if (args['confirmations'] is List) {
-            confirmations = catalogList(args['confirmations']);
-          } else if (args['confirmation'] is Map) {
-            confirmations = [catalogMap(args['confirmation'])];
-          } else if (args['locator'] is Map) {
-            confirmations = [copyCatalog(args)];
-          } else {
-            throw desktopError('policy_invalid');
-          }
           policyMutationResult = candidate.confirmRoutingTargets(
-            confirmations,
+            catalogList(args['confirmations']),
           );
       }
       return switch (method) {
@@ -1745,6 +1648,11 @@ extension _ProxyCommands on DesktopProxy {
     }
   }
 
+  static int _policyRepairCount(CatalogMap summary) =>
+      (summary['unavailableRules']! as int) +
+      (summary['blockedGroups']! as int) +
+      (summary['pendingConfirmations']! as int);
+
   // The servers among [nodeIds] that the compiler refuses. A policy that fails
   // one while every server that came ([of] them) is refused is what is wrong.
   Future<Set<String>> _refusedNodes(
@@ -1761,11 +1669,8 @@ extension _ProxyCommands on DesktopProxy {
     }
     final refused = await DesktopProxy._refusedOff(
       domainPath,
-      candidate.data,
+      candidate.compileSource,
       nodeIds,
-      portableDefaults: candidate.portableDefaults,
-      policyGroupImportVersion: candidate.policyGroupImportVersion,
-      releaseCheckpoint: candidate.releaseCheckpoint,
     );
     final policy = refused.values.where(policyErrorCodes.contains).firstOrNull;
     if (policy != null && refused.length == of) throw desktopError(policy);

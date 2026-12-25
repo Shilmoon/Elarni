@@ -468,15 +468,8 @@ final class DesktopIntegration extends ChangeNotifier {
 
   /// Remembers the closed Home groups; waits for a save in progress and never
   /// throws, as a group opens and closes whether or not that is stored.
-  Future<void> rememberClosedGroups(Set<String> groups) async {
-    while (saving && !_closed) await _saved?.future;
-    if (_closed || !available) return;
-    try {
-      await update(closedGroups: groups.take(maxClosedGroups).toSet());
-    } on Object {
-      /* update() publishes its error. */
-    }
-  }
+  Future<void> rememberClosedGroups(Set<String> groups) =>
+      _store(closedGroups: groups.take(maxClosedGroups).toSet());
 
   // Saves for the update logic: they wait for a save in progress and never
   // throw; a failure keeps the error update() published.
@@ -488,6 +481,7 @@ final class DesktopIntegration extends ChangeNotifier {
     bool? strictDirectNoticeShown,
     String? dismissedUpdate,
     bool? updateDiscardPending,
+    Set<String>? closedGroups,
   }) async {
     while (saving && !_closed) await _saved?.future;
     if (_closed || !available) return false;
@@ -500,6 +494,7 @@ final class DesktopIntegration extends ChangeNotifier {
         strictDirectNoticeShown: strictDirectNoticeShown,
         dismissedUpdate: dismissedUpdate,
         updateDiscardPending: updateDiscardPending,
+        closedGroups: closedGroups,
       );
       return true;
     } on Object {

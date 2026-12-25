@@ -1374,6 +1374,7 @@ void main() {
             final defaultReady = primaryUsable ||
                 usableRecovery > 0 &&
                     (payload['preserveFailoverMembers'] == true || payload['allowRecoveryFallback'] != false);
+            if (!defaultReady) throw PlatformException(code: 'connection_failed');
             final nextText = jsonEncode(cfg);
             manifest['configDigest'] = sha256.convert(utf8.encode(nextText)).toString();
             final prepDigest = sha256
@@ -1383,7 +1384,6 @@ void main() {
               'schemaVersion': 1,
               'configUtf8': nextText,
               'policyManifest': manifest,
-              'readiness': {'defaultReady': defaultReady},
               'preparationDigest': prepDigest,
             };
           case 'digests':

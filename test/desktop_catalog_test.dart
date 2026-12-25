@@ -941,16 +941,17 @@ void main() {
         }
 
         for (final bad in <CatalogMap>[
-          {'chained': <String>[], 'missing': <String>[], 'chainedServers': <String>[]},
-          {'schemaVersion': 2, 'chained': <String>[], 'missing': <String>[], 'chainedServers': <String>[]},
-          {'schemaVersion': '1', 'chained': <String>[], 'missing': <String>[], 'chainedServers': <String>[]},
-          {'schemaVersion': 1, 'chained': 'not-a-list', 'missing': <String>[], 'chainedServers': <String>[]},
-          {'schemaVersion': 1, 'chained': [1], 'missing': <String>[], 'chainedServers': <String>[]},
-          {'schemaVersion': 1, 'chained': <String>[], 'missing': [null], 'chainedServers': <String>[]},
-          {'schemaVersion': 1, 'chained': <String>[], 'missing': <String>[], 'chainedServers': [true]},
+          {'chained': <String>[]},
+          {'schemaVersion': 2, 'chained': <String>[]},
+          {'schemaVersion': '1', 'chained': <String>[]},
+          {'schemaVersion': 1, 'chained': 'not-a-list'},
+          {'schemaVersion': 1, 'chained': [1]},
         ]) {
           expect(
-            () => DesktopCatalog.decodePerAppTargetEligibility(bad),
+            () => DesktopCatalog.chainedPerAppTargets(
+              [{'process': 'app.exe', 'target': 'server', 'server': const {}}],
+              domain: (_, _) => bad,
+            ),
             refused('invalid_configuration'),
           );
         }
