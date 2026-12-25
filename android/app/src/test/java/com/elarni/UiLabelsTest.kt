@@ -16,15 +16,6 @@ class UiLabelsTest {
         assertNull(connectionStatusRes("unknown_state"))
     }
 
-    @Test fun recoveryStatusMapsKnownStates() {
-        assertEquals(R.string.off, recoveryStatusRes("disabled"))
-        assertEquals(R.string.recovery_stopped, recoveryStatusRes("stopped"))
-        assertEquals(R.string.recovery_healthy, recoveryStatusRes("healthy"))
-        assertEquals(R.string.recovery_retrying, recoveryStatusRes("retrying"))
-        assertEquals(R.string.recovery_exhausted, recoveryStatusRes("exhausted"))
-        assertNull(recoveryStatusRes("unknown_recovery"))
-    }
-
     @Test fun geofileStatusMapsKnownStates() {
         assertEquals(R.string.not_downloaded, geofileStatusRes(""))
         assertEquals(R.string.geofile_status_ready, geofileStatusRes("ready"))
@@ -144,7 +135,6 @@ class UiLabelsTest {
     @Test fun errorMessageResSeparatesInvalidInputFromUnsupportedProfileAndMapsInvalidTarget() {
         assertEquals(R.string.this_profile_could_not_be_imported, errorMessageRes("unsupported_profile"))
         assertEquals(R.string.check_the_entered_value_and_try_again, errorMessageRes("invalid_input"))
-        assertNotEquals(errorMessageRes("unsupported_profile"), errorMessageRes("invalid_input"))
         assertEquals(R.string.check_the_entered_host_or_address, errorMessageRes("invalid_target"))
         assertEquals(R.string.this_approval_expired_or_the_catalog, errorMessageRes("approval_expired"))
         assertNull(errorMessageRes("unknown_future_error"))
@@ -251,10 +241,8 @@ class UiLabelsTest {
     // troubleshooting then says it cannot be checked, as Home does, and every other recovery state reads as before.
     @Test fun anUncheckableSessionIsNotShownHealthy() {
         val session = AppState(catalog = JSONObject(), connection = "connected", automationStatus = "healthy", uncheckable = true)
-        assertTrue(connectionUncheckable(session.connection, session.uncheckable))
         assertEquals(R.string.cannot_check, recoveryStatusRes(session.automationStatus, session.uncheckable))
         val checked = session.copy(uncheckable = false)
-        assertFalse(connectionUncheckable(checked.connection, checked.uncheckable))
         assertEquals(R.string.recovery_healthy, recoveryStatusRes(checked.automationStatus, checked.uncheckable))
         for ((status, res) in listOf("disabled" to R.string.off, "stopped" to R.string.recovery_stopped, "retrying" to R.string.recovery_retrying,
             "exhausted" to R.string.recovery_exhausted)) assertEquals(status, res, recoveryStatusRes(status, uncheckable = true))

@@ -45,7 +45,7 @@ class RoutingPresetTest {
     }
 
     @Test fun theUsersLinesStayFirstAndEachSiteIsAddedOnce() {
-        val sites = RoutingPresets.current().russianSites
+        val sites = RoutingPresets.load().russianSites
         val input = " domain:example.test \n\n domain:vk.com\r\nfull:a.example"
         val expected = listOf("domain:example.test", "domain:vk.com", "full:a.example") + sites.filter { it != "domain:vk.com" }
         val once = withSites(input, sites)

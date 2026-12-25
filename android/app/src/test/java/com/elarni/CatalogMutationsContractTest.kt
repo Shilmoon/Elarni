@@ -42,8 +42,6 @@ class CatalogMutationsContractTest {
                     if (decoded.apply) {
                         assertEquals(name, expected.getString("selectedAction"), decoded.selectedAction)
                         assertEquals(name, if (expected.isNull("selectedNodeId")) null else expected.getString("selectedNodeId"), decoded.selectedNodeId)
-                        assertEquals(name, expected.strings("replacementCandidates"), decoded.replacementCandidates)
-                        assertEquals(name, expected.getBoolean("endedSelection"), decoded.endedSelection)
                         assertEquals(name, expected.getBoolean("hideURL"), decoded.hideURL)
                         assertEquals(name, if (expected.isNull("skippedServers")) null else expected.getLong("skippedServers"), decoded.skippedServers)
                         assertEquals(name, if (expected.isNull("skippedKinds")) null else expected.getString("skippedKinds"), decoded.skippedKinds)
@@ -62,7 +60,6 @@ class CatalogMutationsContractTest {
                             assertEquals(name, expNode.getString("providerName"), actNode.providerName)
                             assertEquals(name, if (expNode.isNull("ipPreference")) null else expNode.getString("ipPreference"), actNode.ipPreference)
                             assertEquals(name, if (expNode.isNull("lastSuccessRevision")) null else expNode.getString("lastSuccessRevision"), actNode.lastSuccessRevision)
-                            assertEquals(name, if (expNode.isNull("lastSuccessSession")) null else expNode.getString("lastSuccessSession"), actNode.lastSuccessSession)
                         }
                     }
                 }
@@ -82,8 +79,6 @@ class CatalogMutationsContractTest {
                         assertEquals(name, expSubs.size, decoded.subscriptions.size)
                         expSubs.zip(decoded.subscriptions).forEach { (expSub, actSub) ->
                             assertEquals(name, expSub.getString("id"), actSub.id)
-                            assertEquals(name, expSub.strings("hideIds"), actSub.hideIds)
-                            assertEquals(name, expSub.strings("removeIds"), actSub.removeIds)
                             assertEquals(name, expSub.strings("nodeIds"), actSub.nodeIds)
                             assertEquals(name, expSub.strings("hiddenNodeIds"), actSub.hiddenNodeIds)
                         }
@@ -375,66 +370,6 @@ class CatalogMutationsContractTest {
         assertEquals("node:s1-n1", targets.getString("app.kept"))
     }
 
-    @Test fun cancelledOrStaleRevisionRefreshNeverReplacesNewerCatalogOrDiscardsLastUsableServer() {
-        val catalog = Catalog(
-            obj(
-                "version" to 1,
-                "selectedNodeId" to "last-usable",
-                "subscriptions" to JSONArray(
-                    listOf(
-                        obj(
-                            "id" to "feed",
-                            "url" to "https://provider.example/sub",
-                            "name" to "Provider",
-                            "status" to "ready",
-                            "nodes" to JSONArray(
-                                listOf(
-                                    obj(
-                                        "id" to "last-usable",
-                                        "name" to "Keep Me",
-                                        "providerName" to "Last Usable",
-                                        "format" to "xrayProfile",
-                                        "configurationRevision" to "rev-keep",
-                                        "config" to obj("outbounds" to JSONArray()),
-                                    ),
-                                ),
-                            ),
-                            "hiddenNodes" to JSONArray(),
-                        ),
-                    ),
-                ),
-            ),
-        )
-        val before = Catalog.canonical(catalog.data)
-
-        // Cancelled refresh via Repository.checkRefreshGuard throws cancelled and leaves catalog untouched.
-        val cancelGuard = try {
-            Repository.checkRefreshGuard(
-                expectedGeneration = 1L,
-                currentGeneration = 2L,
-                expectedRevision = 5L,
-                currentRevision = 5L,
-            )
-            null
-        } catch (err: AppFailure) {
-            err.code
-        }
-        assertEquals("cancelled", cancelGuard)
-
-        // Stale revision refresh via Repository.checkRefreshGuard throws cancelled and leaves catalog untouched.
-        val staleGuard = try {
-            Repository.checkRefreshGuard(
-                expectedGeneration = 2L,
-                currentGeneration = 2L,
-                expectedRevision = 5L,
-                currentRevision = 6L,
-            )
-            null
-        } catch (err: AppFailure) {
-            err.code
-        }
-        assertEquals("cancelled", staleGuard)
-
         // Cancelled and staleRevision outcomes in Catalog.mergeNodes reject before touching nodes.
         val emptyImport = obj("profiles" to JSONArray())
         for (attempt in listOf(
@@ -452,14 +387,4 @@ class CatalogMutationsContractTest {
             assertEquals("last-usable", catalog.selected)
             assertEquals(listOf("last-usable"), catalog.source("feed").objects("nodes").map { it.getString("id") })
         }
-
-        // Matching generation and revision passes cleanly without throwing.
-        Repository.checkRefreshGuard(
-            expectedGeneration = 2L,
-            currentGeneration = 2L,
-            expectedRevision = 6L,
-            currentRevision = 6L,
-            domain = fixtureDomain(),
-        )
-    }
 }

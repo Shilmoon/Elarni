@@ -382,9 +382,6 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     viewed: String,
     view: (String) -> Unit,
     navigate: (String, String) -> Unit,
-    tunnelOpen: Boolean = false,
-    tunnelKeepDiscovery: Boolean = false,
-    lockdown: Boolean = false,
     appState: AppState = AppState(catalog.data),
     showConnections: Boolean = false,
     onShowConnections: () -> Unit = {},
@@ -470,7 +467,6 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                     node = node,
                     serverRouting = serverRouting,
                     serverCarriesUdp = udp,
-                    systemDnsUnavailable = false,
                     liveSnapshot = if (!state.viewing) liveSnapshot else null,
                     includeRuntime = !state.viewing,
                 )
@@ -501,10 +497,10 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     // Direct provenance via Rust directSources (for the active assigned profile of the selected server).
     // Uses the shared content-bearing key so legacy v1 (revision == 0) profile/fallback edits recompute immediately.
     val directSourcesKey = if (!state.viewing && node != null) {
-        RoutingExplain.directSourcesCacheKey(catalog, node, state.assigned, settings, liveSnapshot, strictKillSwitch = false)
+        RoutingExplain.directSourcesCacheKey(catalog, node, state.assigned, settings, liveSnapshot)
     } else null
     val directSourcesResult by produceState<RoutingExplainResult<List<DirectSourceView>>?>(null, directSourcesKey) {
-        value = if (directSourcesKey == null) null else activity.repository.directSources(strictKillSwitch = false)
+        value = if (directSourcesKey == null) null else activity.repository.directSources()
     }
 
     // Each profile's rule count for the picker, read without its files: the count does not need them.
@@ -529,12 +525,12 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     var liveGroupSheetId by rememberSaveable { mutableStateOf<String?>(null) }
 
     val keepDiscovery = RoutingExplain.keepDiscovery(
-        tunnelOpen = tunnelOpen,
-        tunnelKeepDiscovery = tunnelKeepDiscovery,
-        lockdown = lockdown,
+        tunnelOpen = appState.tunnelOpen,
+        tunnelKeepDiscovery = appState.keepDiscovery,
+        lockdown = appState.lockdown,
     )
     val routes = remember(settings, keepDiscovery) {
-        RoutingExplain.routes(settings, lockdown = keepDiscovery)
+        RoutePlan.checkRoutes(settings, keepDiscovery = keepDiscovery)
     }
 
     val namedLegacy = { word: String -> RoutingPathCheck.namedRule(overview, word, ::ruleName, ::listName) }
@@ -562,7 +558,6 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                     node = node,
                     serverRouting = serverRouting,
                     serverCarriesUdp = udp,
-                    systemDnsUnavailable = false,
                     liveSnapshot = if (!state.viewing) liveSnapshot else null,
                     includeRuntime = !state.viewing,
                 )
@@ -821,7 +816,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
         val ds = directSourcesResult
         if (ds != null && (ds is RoutingExplainResult.Error || (ds as? RoutingExplainResult.Ok)?.value?.isNotEmpty() == true)) {
             item(key = "direct-provenance") {
-                DirectProvenanceStep(ds, lockdown)
+                DirectProvenanceStep(ds, appState.lockdown)
             }
         }
     }
@@ -1228,8 +1223,6 @@ internal fun checkDnsText(dns: PathDnsCheck, view: PathDns?): String {
     }
     Fact(tr(R.string.routing_dns_fake), "routing-dns-fake") { Text(tr(if (dns.fakeDns) R.string.on else R.string.off), style = MaterialTheme.typography.bodyMedium) }
 }
-
-// --- PR 35D · Policy v2 Overview, Check a site, live server group controls, Direct provenance & historical exits ---
 
 internal fun policyLiveStateLabel(state: String): String = when (state) {
     "ready" -> tr(R.string.policy_state_ready)

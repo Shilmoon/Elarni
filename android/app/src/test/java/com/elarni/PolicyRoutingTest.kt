@@ -82,10 +82,6 @@ class PolicyRoutingTest {
         "members" to JSONArray(members.map { (mid, sid, nid) -> obj("id" to mid, "server" to obj("subscriptionId" to sid, "nodeId" to nid)) }),
     ).apply { if (selectedMemberId != null) put("selectedMemberId", selectedMemberId) }
 
-    // -----------------------------------------------------------------------
-    // 1. Lazy v1 -> v2 migration, closed validation & resolution
-    // -----------------------------------------------------------------------
-
     @Test fun lazyMigrationKeepsV1IntactUntilPolicyWriteAndValidatesClosedV2Graph() {
         val v1 = sampleCatalog(version = 1)
         PolicyRouting.validateCatalogV2(v1)
@@ -223,10 +219,6 @@ class PolicyRoutingTest {
         assertEquals("b1", cat.policyGroup("g1").objects("members").single().getJSONObject("server").getString("nodeId"))
     }
 
-    // -----------------------------------------------------------------------
-    // 2. Normalized Backup v1/v2 sealing & restore (NEVER raw JSON)
-    // -----------------------------------------------------------------------
-
     @Test fun backupV1AndV2AlwaysSealAndRestoreNormalizedValidatedDtoNeverRawJson() {
         // V1: catalog without policy state seals the v1 document (Go validates it before it encrypts).
         val v1 = sampleCatalog(version = 1)
@@ -296,7 +288,6 @@ class PolicyRoutingTest {
         assertEquals(3, sanitizeExportInput!!.objects("subscriptions").size)
         assertEquals(1, sealedV2Input!!.objects("subscriptions").size)
         assertEquals("sub-ok", sealedV2Input.objects("subscriptions")[0].getString("id"))
-        assertEquals(2, v2Sealed.getJSONObject("excludedCounts").getInt("totalExcludedSources"))
 
         // Restore v2: ALWAYS consumes normalized remapped DTO from validateCatalogBackupV2(remapIds = true).
         val remappedDto = obj(
@@ -352,10 +343,6 @@ class PolicyRoutingTest {
         assertEquals("routing", restoredTargets.getString("com.gone"))
         assertEquals(listOf("com.hidden", "com.gone"), summary.strings("perAppTargetsRouted"))
     }
-
-    // -----------------------------------------------------------------------
-    // 3. Journaled manual & scheduled refresh, crash recovery, rollback & live tunnel
-    // -----------------------------------------------------------------------
 
     @Test fun refreshWithPolicyLossesKeepsTheLiveTunnelAndNamesItsTransaction() {
         val before = sampleCatalog(version = 2, revision = 4L, routes = listOf(sampleRoute("r1", policy = serverPolicy("sub-a", "n1"))))
@@ -417,10 +404,6 @@ class PolicyRoutingTest {
         assertEquals(4L, recovered.revision)
     }
 
-    // -----------------------------------------------------------------------
-    // 4. Cross-source impact, deletion resolution, in-use group & shared UIDs
-    // -----------------------------------------------------------------------
-
     @Test fun crossSourceImpactCoversDisabledProfilesOriginalsGroupsAndSharedUidPerAppTargets() {
         val g1 = selectGroup("g1", listOf(Triple("m1", "sub-a", "n1"), Triple("m2", "sub-b", "b1")), "m1")
         val disabledRoute = sampleRoute("r-off", enabled = false, provider = "sub-a", policy = groupPolicy("g1")).apply { put("edited", true) }
@@ -471,17 +454,13 @@ class PolicyRoutingTest {
         PolicyRouting.validateCatalogV2(blocked)
     }
 
-    // -----------------------------------------------------------------------
-    // 5. Safe portable export (`exportRoutingProfile` / `Repository.exportRoutingResult`)
-    // -----------------------------------------------------------------------
-
     @Test fun safePortableExportPreviewsLossRefusesUnrepresentableAndNeverMutatesCatalog() {
         val cat = sampleCatalog(version = 2, revision = 2L, routes = listOf(sampleRoute("r1", policy = serverPolicy("sub-a", "n1"))))
         val beforeJson = Catalog.canonical(cat.data)
 
         // Unrepresentable profile: preview returns representable=false -> throws routing_export_not_representable!
         assertEquals(PolicyRouting.ERR_EXPORT_NOT_REPRESENTABLE, assertThrows(AppFailure::class.java) {
-            cat.exportRouting("r1") { op, payload ->
+            PolicyRouting.exportRoutingProfile(cat, "r1") { op, payload ->
                 assertEquals("exportRoutingProfile", op)
                 assertEquals("preview", payload.getString("mode"))
                 obj("policyVersion" to 1, "mode" to "preview", "status" to "notRepresentable",
@@ -502,26 +481,15 @@ class PolicyRoutingTest {
                     "loss" to loss, "exported" to obj("format" to "json", "content" to """{"Name":"Route r1","RouteOrder":"block-proxy-direct"}""", "byteLen" to 52))
             }
         }
-        assertEquals(PolicyRouting.ERR_EXPORT_NOT_REPRESENTABLE, assertThrows(AppFailure::class.java) {
-            Repository.exportRoutingResult(cat, "r1", obj("id" to "r1"), legacyTextOnly = true, domain = mockExportDomain)
-        }.code)
-        val consent = Repository.exportRoutingResult(cat, "r1", obj("id" to "r1"), legacyTextOnly = false, domain = mockExportDomain)
+        val consent = Repository.exportRoutingResult(cat, "r1", obj("id" to "r1"), domain = mockExportDomain)
         assertEquals("consentRequired", consent.getString("status"))
         assertFalse(consent.has("exported"))
-        val exported = Repository.exportRoutingResult(cat, "r1", obj("id" to "r1", "acceptLoss" to true), legacyTextOnly = true, domain = mockExportDomain)
-        assertEquals("""{"Name":"Route r1","RouteOrder":"block-proxy-direct"}""", exported.getString("text"))
+        val exported = Repository.exportRoutingResult(cat, "r1", obj("id" to "r1", "acceptLoss" to true), domain = mockExportDomain)
+        assertEquals("""{"Name":"Route r1","RouteOrder":"block-proxy-direct"}""", exported.getJSONObject("exported").getString("content"))
         assertEquals("Export never mutates catalog", beforeJson, Catalog.canonical(cat.data))
     }
 
-    // -----------------------------------------------------------------------
-    // 6. F7 capability gating & ZERO catalog writes on paste, feed, and edit
-    // -----------------------------------------------------------------------
-
     @Test fun f7GatingDefaultsDisabledAndProducesZeroCatalogWritesOnPasteFeedAndEdit() {
-        assertEquals(PolicyRouting.RELEASE_CHECKPOINT.groupImportCapability, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
-        assertEquals(0, PolicyRouting.queryCapabilities({ _, _ -> obj("manifest" to 1, "clashGroupImport" to 1) }, releaseGroupImportVersion = 0, checkpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED).clashGroupImport)
-        assertEquals(0, PolicyRouting.intersectCapabilities(obj("manifest" to 1, "clashGroupImport" to 1), checkpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED).clashGroupImport)
-
         val seenCapVersions = mutableListOf<Int>()
         val rejectingInvoke: (String, JSONObject) -> JSONObject = { method, payload ->
             assertEquals("importClientProfiles", method)
@@ -587,10 +555,6 @@ class PolicyRoutingTest {
         assertEquals(0, sent[0].getJSONObject("headers").length())
         assertFalse(sent[1].has("headers"))
     }
-
-    // -----------------------------------------------------------------------
-    // 7. Weak identity confirmation, policy-aware assets & automation tracking
-    // -----------------------------------------------------------------------
 
     @Test fun weakIdentityConfirmationEnforcesRevisionAndAssetsTrackCrossSourcePolicyDependencies() {
         val waiting = serverPolicy("sub-b", "b1").apply {
@@ -668,10 +632,6 @@ class PolicyRoutingTest {
         assertEquals(0, PolicyRouting.summarizePolicyHealth(hiding).affectedCount)
     }
 
-    // -----------------------------------------------------------------------
-    // 8. Round 1 Pinning Regression Tests (Findings 1–14)
-    // -----------------------------------------------------------------------
-
     @Test fun duplicatedProviderRoutePreservesProvenanceAcrossBackupV1V2ExportAndSourceDeletion() {
         val cat = sampleCatalog(
             version = 2, revision = 1L,
@@ -723,7 +683,7 @@ class PolicyRoutingTest {
         var seenHideUrl: Boolean? = null
         var seenRestrictedUrls: List<String>? = null
         assertEquals(PolicyRouting.ERR_EXPORT_NOT_REPRESENTABLE, assertThrows(AppFailure::class.java) {
-            cat.exportRouting(dupHide2) { op, req ->
+            PolicyRouting.exportRoutingProfile(cat, dupHide2) { op, req ->
                 assertEquals("exportRoutingProfile", op)
                 seenHideUrl = req.getBoolean("hideUrl")
                 seenRestrictedUrls = req.strings("restrictedUrls")
@@ -803,7 +763,7 @@ class PolicyRoutingTest {
                 }
             }
         }
-        val exported = cat.exportRouting("r1") { op, req ->
+        val exported = PolicyRouting.exportRoutingProfile(cat, "r1") { op, req ->
             assertEquals("exportRoutingProfile", op)
             // Enforce real Rust routing_export.rs:311, 350, 360: ANY explicit null throws policy_invalid!
             assertNoNulls(req.getJSONObject("profile"))
@@ -815,9 +775,9 @@ class PolicyRoutingTest {
 
         // A profile of a subscription that hides its address cannot leave, and the library says so.
         val hidden = sampleCatalog(routes = listOf(sampleRoute("r1").put("hideURL", true)))
-        assertEquals("notRepresentable", hidden.exportRouting("r1", mode = "preview").getString("status"))
+        assertEquals("notRepresentable", PolicyRouting.exportRoutingProfile(hidden, "r1", mode = "preview").getString("status"))
         assertEquals(PolicyRouting.ERR_EXPORT_NOT_REPRESENTABLE,
-            assertThrows(AppFailure::class.java) { hidden.exportRouting("r1", mode = "export") }.code)
+            assertThrows(AppFailure::class.java) { PolicyRouting.exportRoutingProfile(hidden, "r1", mode = "export") }.code)
     }
 
     @Test fun managedTargetChangesRebuildLegacyRouteModelAcrossAllWritePaths() {

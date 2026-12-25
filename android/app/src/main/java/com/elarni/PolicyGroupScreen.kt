@@ -348,19 +348,14 @@ object PolicyEditingSupport {
     }
 
     data class SafeExportPreview(
-        val status: String,
         val representable: Boolean,
         val requiresLossConsent: Boolean,
         val requiresManagedSnapshotConsent: Boolean,
         val downgradedServerRules: Int,
         val downgradedGroupRules: Int,
         val downgradedUnavailableRules: Int,
-        val downgradedManagedRules: Int,
-        val snapshottedManagedSources: Int,
         val strippedSystemDnsDomains: Int,
-        val strippedUnknownFields: Int,
         val refusalReason: String?,
-        val refusalCode: String?,
     ) {
         /** Total downgraded local bindings without double-counting `downgradedManagedRules`
          *  (a subset of the three target-kind counters in Rust `routing_export.rs:2107–2123`). */
@@ -393,7 +388,7 @@ object PolicyEditingSupport {
      *  the catalog, such as a refreshed subscription or a group made from the editor, does not hold the save up; one of
      *  what it edits, stored as [stored] at [revision] now, does. */
     fun revisionToSave(openedAt: Long, opened: JSONObject, revision: Long, stored: JSONObject): Long =
-        if (RoutingChanges.same(opened, stored)) revision else openedAt
+        if (DnsDomain.sameJson(opened, stored)) revision else openedAt
 
     /** Advances a routing editor draft's pinned revision from a successful `saveRouting` reply. */
     fun advanceDraftRevision(currentRevision: Long, saveReply: JSONObject): Long =
@@ -406,19 +401,14 @@ object PolicyEditingSupport {
     fun parseExportPreview(reply: JSONObject): SafeExportPreview {
         val loss = reply.mapObject("loss")
         return SafeExportPreview(
-            status = reply.string("status"),
             representable = reply.optBoolean("representable", false),
             requiresLossConsent = loss.optBoolean("requiresLossConsent", false),
             requiresManagedSnapshotConsent = loss.optBoolean("requiresManagedSnapshotConsent", false),
             downgradedServerRules = loss.optInt("downgradedServerRules"),
             downgradedGroupRules = loss.optInt("downgradedGroupRules"),
             downgradedUnavailableRules = loss.optInt("downgradedUnavailableRules"),
-            downgradedManagedRules = loss.optInt("downgradedManagedRules"),
-            snapshottedManagedSources = loss.optInt("snapshottedManagedSources"),
             strippedSystemDnsDomains = loss.optInt("strippedSystemDnsDomains"),
-            strippedUnknownFields = loss.optInt("strippedUnknownFields"),
             refusalReason = reply.string("refusalReason").takeIf(String::isNotEmpty),
-            refusalCode = reply.string("refusalCode").takeIf(String::isNotEmpty),
         )
     }
 
@@ -428,8 +418,6 @@ object PolicyEditingSupport {
         val blockingError: String?,
         val affectedProfiles: List<JSONObject>,
         val affectedGroups: List<JSONObject>,
-        val affectedPerApp: List<JSONObject>,
-        val affectedAssignments: List<JSONObject>,
     ) {
         val totalAffectedRules: Int get() = affectedProfiles.sumOf { it.objects("affectedRules").size }
     }
@@ -440,8 +428,6 @@ object PolicyEditingSupport {
         blockingError = reply.string("blockingError").takeIf(String::isNotEmpty),
         affectedProfiles = reply.objects("affectedProfiles"),
         affectedGroups = reply.objects("affectedGroups"),
-        affectedPerApp = reply.objects("affectedPerApp"),
-        affectedAssignments = reply.objects("affectedAssignments"),
     )
 }
 
@@ -768,7 +754,6 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
     catalog: Catalog,
     state: AppState,
     busy: Boolean,
-    activity: MainActivity,
     navigate: (String, String) -> Unit,
 ) {
     val health = remember(catalog) { PolicyRouting.summarizePolicyHealth(catalog) }
@@ -1319,7 +1304,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
 
     LaunchedEffect(mutations.toString()) {
         if (!catalog.hasPolicyState) {
-            report = PolicyEditingSupport.ImpactSummary(false, false, null, emptyList(), emptyList(), emptyList(), emptyList())
+            report = PolicyEditingSupport.ImpactSummary(false, false, null, emptyList(), emptyList())
             return@LaunchedEffect
         }
         val res = withContext(Dispatchers.IO) {

@@ -5,10 +5,6 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
-/**
- * PR 36 Android deterministic release checkpoint, F7 capability intersection,
- * old-library refusal, and actual v1/v2 catalog rollback qualification (Plan §§4.7, 5.1, 6.1, 6.2).
- */
 class PolicyQualificationTest {
     private val installId = "b".repeat(64)
 
@@ -79,9 +75,7 @@ class PolicyQualificationTest {
         var checkCalls = 0
         override fun policyCapabilities(): JSONObject = caps
         override fun runXrayFromJson(payload: JSONObject) { running = true }
-        override fun stopXray() { running = false }
         override fun xrayRunning(): Boolean = running
-        override fun readFailover(): JSONObject = obj()
         override fun activeCoreSessionId(): String = if (running) "sess-qual" else ""
         override fun readPolicyGroups(): JSONObject = obj(
             "session" to "sess-qual", "revision" to 1L, "policySequence" to 1L,
@@ -110,9 +104,6 @@ class PolicyQualificationTest {
         val compiled = PolicyRouting.RELEASE_CHECKPOINT
         assertEquals("A build that was not asked for more is legacy",
             PolicyRouting.PolicyReleaseCheckpoint.fromBuildFlag(System.getenv("ELARNI_POLICY_RELEASE")), compiled)
-        assertEquals(compiled.fixedTargetsEnabled, PolicyRouting.RELEASE_FIXED_TARGETS_ENABLED)
-        assertEquals(compiled.policyGroupsEnabled, PolicyRouting.RELEASE_POLICY_GROUPS_ENABLED)
-        assertEquals(compiled.groupImportCapability, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
         val host = PolicyRouting.queryCapabilities(invoke = { _, _ -> obj("manifest" to 1, "selection" to 1, "reload" to 1, "dns" to 1, "clashGroupImport" to 1) })
         assertEquals(if (compiled.fixedTargetsEnabled) PolicyRouting.ROUTING_POLICY_VERSION else 0, host.manifest)
         assertEquals(if (compiled.policyGroupsEnabled) 1 else 0, host.selection)

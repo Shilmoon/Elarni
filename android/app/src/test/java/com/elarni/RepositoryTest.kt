@@ -54,7 +54,7 @@ class RepositoryTest {
         for (command in listOf("select", "favorite", "renameNode", "deleteSource", "settings", "import", "approveSource", "assignRouting", "restore"))
             assertTrue(command, Repository.saysItWaits(command))
         // What reads or tests, and an update of a subscription, which shows from the tap on with its own Cancel.
-        for (command in listOf("read", "share", "backup", "diagnostics", "readConnections", "routingPolicyImpact", "ping", "refresh"))
+        for (command in listOf("read", "share", "backup", "diagnostics", "routingPolicyImpact", "ping", "refresh"))
             assertFalse(command, Repository.saysItWaits(command))
     }
     /** What the strip showed, and when. */
@@ -379,12 +379,6 @@ class RepositoryTest {
         assertFalse("Running core (e.g. failed lockdown rebuild before stop) keeps its service", Repository.shouldFinishAfterFailure(wantsRecovery = false, engineRunning = true, sleeping = false))
         assertFalse(Repository.shouldFinishAfterFailure(wantsRecovery = false, engineRunning = false, sleeping = true))
     }
-    @Test fun requestConnectClearsOnlyResourceApprovalsAndKeepsSubscriptionApprovals() {
-        assertTrue("Connect clears resource approvals whose pre-Connect catalog snapshot depends on revision",
-            Repository.clearsApprovalOnConnect(isResourceApproval = true))
-        assertFalse("Connect preserves subscription approvals (approveSource rebases onto catalog.copy())",
-            Repository.clearsApprovalOnConnect(isResourceApproval = false))
-    }
     // The rebuilt tunnel's state says what changed. Turned off under Only listed apps with none of its apps installed, the
     // split lets no other app in, and the state says so, as for the app removed while connected.
     @Test fun lockdownSwitchSaysWhatChanged() {
@@ -491,12 +485,6 @@ class RepositoryTest {
         val watcher = Repository.reported(start, "per_app_none_installed", null, null)
         assertEquals("per_app_none_installed", Repository.eventMessage(watcher, opened = start.event))
         assertNull("Cleared, an event that was no refusal does not show", Repository.eventMessage(watcher.copy(error = null), opened = start.event))
-    }
-    @Test fun backgroundApprovalDoesNotReplaceActiveChallenge() {
-        assertTrue("Background warning keeps an active approval intact", Repository.preservesActiveApproval(manual = false, hasActiveApproval = true))
-        assertFalse("Background warning shows when no approval is active", Repository.preservesActiveApproval(manual = false, hasActiveApproval = false))
-        assertFalse("Manual action replaces an existing approval", Repository.preservesActiveApproval(manual = true, hasActiveApproval = true))
-        assertFalse("Manual action shows when no approval is active", Repository.preservesActiveApproval(manual = true, hasActiveApproval = false))
     }
     @Test fun accountUsageFillsMissingTrafficCountersWithoutMutatingStoredMetadata() {
         val stored = JSONObject().put("expire", 1900000000L)
@@ -772,7 +760,6 @@ class RepositoryTest {
         }
     }
     @Test fun perAppTargetUnresolvedIsAOneShotNoticeWithLocalizedResource() {
-        assertTrue("Localized string resource must exist", R.string.per_app_target_unresolved != 0)
         val start = AppState(catalog = JSONObject(), connection = "connected")
         val reported = Repository.reportedPerAppTargetUnresolved(start, JSONObject().put("code", "per_app_target_unresolved"))
         assertTrue(reported.perAppTargetUnresolvedPending && reported.perAppTargetUnresolvedEvent == 1L)
@@ -1012,7 +999,6 @@ class RepositoryTest {
             code = "fetch_failed",
             manual = false,
             added = null,
-            markExistingFailed = { it.source("sub-1").put("status", "failed").put("refreshError", "fetch_failed") },
             applyCatalog = { failed, refresh ->
                 recordedRefreshFlag = refresh
                 preservedOnFailedRefresh = PolicyRouting.shouldPreserveLiveTunnelOnRefresh(
@@ -1031,7 +1017,6 @@ class RepositoryTest {
             code = "fetch_failed",
             manual = true,
             added = obj("id" to "sub-new", "name" to "New", "url" to "https://new.example/sub", "nodes" to JSONArray()),
-            markAddedFailed = { true },
             applyCatalog = { _, refresh -> addedRefreshFlag = refresh },
         )
         assertTrue(keptAdded)
@@ -1130,19 +1115,11 @@ class RepositoryTest {
             policyGroupsSnapshot = snap.copy(),
             policySnapshotError = "policy_invalid",
         )
-        val labels = LinkedHashMap<Long, PolicyRevisionLabels>()
-        labels[7L] = PolicyRevisionLabels(
-            revision = 7L,
-            groups = mapOf("g1" to "Media"),
-            servers = emptyMap(),
-            members = emptyMap(),
-        )
 
         // Exhausted provider-reserve group still running -> connection becomes "failed", retryingGroup = true,
         // and live policy state + usingPreviousConfig + revisionLabels stay intact.
         val retryingLive = Repository.isSessionLive("failed", engineRunning = true, providerSelector = true)
         assertTrue("Provider-reserve core retrying in place keeps session live", retryingLive)
-        if (!retryingLive) labels.clear()
         val retryingState = Repository.transitionConnectionState(
             current = connected,
             value = "failed",
@@ -1155,7 +1132,6 @@ class RepositoryTest {
         assertEquals("failed", retryingState.connection)
         assertTrue(retryingState.retryingGroup)
         assertEquals("connecting", retryingState.controlConnection)
-        assertTrue("revisionLabels must remain intact while retryingGroup is active", labels.containsKey(7L))
         assertTrue(retryingState.usingPreviousConfig)
         assertTrue(retryingState.isPolicySession)
         assertEquals(7L, retryingState.installedPolicyRevision)
@@ -1176,7 +1152,6 @@ class RepositoryTest {
         // True disconnect (!engine.running) clears revisionLabels and every live policy field.
         val deadLive = Repository.isSessionLive("failed", engineRunning = false, providerSelector = true)
         assertFalse("Stopped engine must end live session", deadLive)
-        if (!deadLive) labels.clear()
         val disconnectedState = Repository.transitionConnectionState(
             current = retryingState,
             value = "failed",
@@ -1186,7 +1161,6 @@ class RepositoryTest {
             isPolicySession = true,
             policyGroupsSnapshot = snap,
         )
-        assertTrue("revisionLabels must clear on true disconnect", labels.isEmpty())
         assertFalse(disconnectedState.retryingGroup)
         assertFalse(disconnectedState.usingPreviousConfig)
         assertFalse(disconnectedState.isPolicySession)

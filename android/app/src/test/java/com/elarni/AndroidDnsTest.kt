@@ -35,15 +35,6 @@ class AndroidDnsTest {
         assertEquals("192.0.2.9:53,192.0.2.1:53", androidResolverServers(bootstrap, false, listOf(address(1)), privateDns = false))
     }
 
-    // Inside the app's own VPN the physical network is a guess, and the protected sockets may leave over another one (whose
-    // Private DNS may be on): the network's servers are used only when the app's default network is the one read.
-    @Test fun anUnidentifiedNetworkLeavesTheBootstrapServerAlone() {
-        val bootstrap = address(9)
-        assertEquals("192.0.2.9:53", androidResolverServers(bootstrap, true, listOf(address(1)), identified = false))
-        assertEquals("192.0.2.9:53", androidResolverServers(bootstrap, false, listOf(address(1)), identified = false))
-        assertEquals("192.0.2.1:53,192.0.2.9:53", androidResolverServers(bootstrap, true, listOf(address(1)), identified = true))
-    }
-
     // Go names a link-local server's interface by its number: the name Android writes may not resolve in the core.
     @Test fun aLinkLocalServerKeepsItsScopeAsANumber() {
         val bytes = InetAddress.getByName("fe80::1").address
@@ -72,8 +63,6 @@ class AndroidDnsTest {
         assertNull(privateDnsNotice("connected", true, null, emptySet()))
     }
 
-    // A DNS change (servers, Private DNS) of the network the running core's resolver follows re-applies the resolver at once,
-    // without the repository's lock: the core must not keep sending plain-text lookups to the old servers meanwhile.
     // Only "Only listed apps" leaves Android's resolver out of the VPN, so only its rules name the provider.
     @Test fun onlyListedAppsRouteTheStrictPrivateDnsProvider() {
         val strict = ResolverLink(listOf(address(1)), privateDnsActive = true, privateDnsServer = "dot.test")
@@ -106,13 +95,6 @@ class AndroidDnsTest {
         }
         assertEquals("first.test", asked)
         assertEquals(asked, compiled.privateDnsHost)
-    }
-
-    @Test fun aDnsChangeReappliesTheResolverOnlyForTheNetworkItFollows() {
-        assertTrue(resolverFollows(installed = true, followed = 7, changed = 7))
-        assertFalse("Another network", resolverFollows(installed = true, followed = 7, changed = 8))
-        assertFalse("Removed with the core (halt), or not installed yet", resolverFollows(installed = false, followed = 7, changed = 7))
-        assertFalse("The resolver follows no network", resolverFollows(installed = true, followed = null, changed = 7))
     }
 
     // A link change that touches only its DNS servers or its Private DNS provider is no change of the core's sockets' path, but

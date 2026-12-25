@@ -266,13 +266,6 @@ object UpdateCheck {
     /** Android asked its user, who has not answered or said no: Install stays on Home. */
     fun waiting(context: Context, asked: Boolean) { if (!asked) prefs(context).edit().remove(RECONNECT).apply(); if (stage.value == "installing") stage.value = "ready" }
 
-    /** Whether the build that replaced this one starts the tunnel again: its user tapped Install while connected, within the last ten minutes. */
-    fun reconnects(context: Context): Boolean {
-        val marked = prefs(context).getLong(RECONNECT, 0)
-        prefs(context).edit().remove(RECONNECT).apply()
-        return clock() - marked in 0..600_000
-    }
-
     /** Non-consuming check for a fresh post-update reconnect marker; clears expired markers without dropping live ones. */
     internal fun hasPendingReconnect(context: Context): Boolean {
         val marked = prefs(context).getLong(RECONNECT, 0)

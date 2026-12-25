@@ -100,8 +100,6 @@ data class AppState(
     val lockdown: Boolean = false,
     /** Live VPN tunnel stayed on the previous config after a refresh introduced policy or per-app repair state. */
     val usingPreviousConfig: Boolean = false,
-    /** Current catalog v2 policy repair counts (pending identity changes, unavailable rules, blocked/empty groups). */
-    val policyRepairSummary: JSONObject? = null,
     /** Catalog v2 revision active in the running tunnel (may lag [pendingCatalogRevision] when [usingPreviousConfig] is true). */
     val runningCatalogRevision: Long = 0L,
     /** Latest committed catalog v2 revision waiting for the next connect/repair. */
@@ -215,8 +213,8 @@ class Repository(private val app: ElarniApplication) {
     )
     companion object {
         /** The commands of [execute] that change nothing, and the subscription update, which shows its line and Cancel from the tap on. */
-        private val silentWaits = setOf("read", "reject", "share", "deviceID", "shareLinks", "policyCapabilities", "readPolicyGroups", "checkPolicyGroup",
-            "readConnections", "directSources", "routingPolicyImpact", "exportRouting", "exportRoutingProfile", "decodeRouting", "exportPerApp",
+        private val silentWaits = setOf("read", "reject", "share", "deviceID", "shareLinks", "readPolicyGroups", "checkPolicyGroup",
+            "routingPolicyImpact", "exportRoutingProfile", "exportPerApp",
             "backup", "diagnostics", "ping", "refresh")
         /** Whether the strip says that [command] waits for its turn: it changes something. */
         fun saysItWaits(command: String) = command !in silentWaits
@@ -318,17 +316,15 @@ class Repository(private val app: ElarniApplication) {
             code: String,
             manual: Boolean,
             added: JSONObject?,
-            markExistingFailed: (Catalog) -> Unit = { it.refreshFailed(id, code, manual) },
-            markAddedFailed: (Catalog) -> Boolean = { added != null && it.keepFailedImport(added, code, manual) },
             applyCatalog: (candidate: Catalog, refresh: Boolean) -> Unit,
         ): Boolean {
             val failed = catalog.copy()
             if (failed.sources.any { it.string("id") == id }) {
-                markExistingFailed(failed)
+                failed.refreshFailed(id, code, manual)
                 applyCatalog(failed, true)
                 return false
             }
-            if (added != null && markAddedFailed(failed)) {
+            if (added != null && failed.keepFailedImport(added, code, manual)) {
                 applyCatalog(failed, true)
                 return true
             }
@@ -378,7 +374,6 @@ class Repository(private val app: ElarniApplication) {
                 runCatching { clearPending() }
             }
         }
-        /** Production provenance cleanup helper used directly by [Repository] `"deleteSource"`. */
         internal fun cleanDeletedSourceProvenance(routes: List<JSONObject>, deletedSourceId: String, sourceRestricted: Boolean) {
             routes.forEach { route ->
                 val derived = route.strings("derivedFromSubscriptionIds")
@@ -499,7 +494,6 @@ class Repository(private val app: ElarniApplication) {
             ) -> JSONObject,
             persistCatalog: (Catalog) -> Unit,
             validateCatalog: (Catalog) -> Unit = { it.validate() },
-            newCompensationRequestId: () -> String = ::newId,
         ): LivePolicySelectionOutcome {
             val existingGroup = currentCatalog.policyGroup(groupId)
             val previousMemberId = existingGroup.string("selectedMemberId").ifEmpty {
@@ -516,7 +510,7 @@ class Repository(private val app: ElarniApplication) {
             } catch (persistErr: Exception) {
                 val generation = snap.objects("groups").firstOrNull { it.string("groupId") == groupId }?.getLong("generation")
                 if (previousMemberId.isNotEmpty() && previousMemberId != memberId && generation != null) runCatching {
-                    selectLive(groupId, previousMemberId, newCompensationRequestId(), snap.getString("session"), snap.getLong("revision"), generation)
+                    selectLive(groupId, previousMemberId, newId(), snap.getString("session"), snap.getLong("revision"), generation)
                 }
                 throw persistErr
             }
@@ -661,24 +655,21 @@ class Repository(private val app: ElarniApplication) {
                 if (PolicyRouting.hasNewPolicyLosses(before, after)) put("policyLosses", true)
             }
         }
-        /** Safe portable routing export helper shared by `"exportRouting"` and `"exportRoutingProfile"`. */
         internal fun exportRoutingResult(
             catalog: Catalog,
             id: String,
             args: JSONObject,
-            legacyTextOnly: Boolean,
             domain: (String, JSONObject) -> JSONObject = Native::domain,
             qr: (String) -> String = { text -> runCatching { Native.call("clientQR", obj("text" to text)).string("png") }.getOrDefault("") },
         ): JSONObject {
-            val mode = if (legacyTextOnly) "export" else args.string("mode", "export")
+            val mode = args.string("mode", "export")
             val format = args.string("format", "json")
-            val reply = catalog.exportRouting(
-                id = id, mode = mode, format = format,
+            val reply = PolicyRouting.exportRoutingProfile(catalog,
+                routeId = id, mode = mode, format = format,
                 acceptLoss = args.optBoolean("acceptLoss", false),
                 allowManagedSnapshot = args.optBoolean("allowManagedSnapshot", false),
                 domain = domain,
             )
-            if (!legacyTextOnly) {
                 if (args.optBoolean("includeQR") && reply.string("status") == "exported") {
                     val content = reply.optJSONObject("exported")?.string("content").orEmpty()
                     if (content.isNotEmpty()) {
@@ -687,13 +678,6 @@ class Repository(private val app: ElarniApplication) {
                     }
                 }
                 return reply
-            }
-            val status = reply.string("status")
-            val content = reply.optJSONObject("exported")?.string("content").orEmpty()
-            if (status != "exported" || content.isEmpty()) {
-                throw AppFailure(reply.string("refusalCode").ifEmpty { PolicyRouting.ERR_EXPORT_NOT_REPRESENTABLE })
-            }
-            return obj("text" to content, "status" to status, "loss" to reply.mapObject("loss"))
         }
 
         private fun profileWithoutPolicySyncedFields(profile: JSONObject): JSONObject = profile.copy().apply {
@@ -737,7 +721,7 @@ class Repository(private val app: ElarniApplication) {
                 val existingProfile = existing.getJSONObject("profile")
                 val decoded = domain("decodeRouting", obj("content" to text, "keepSystemDns" to (existing.string("providerSubscriptionId").isEmpty())))
                     .getJSONObject("import").optJSONObject("profile")
-                if (decoded != null && RoutingChanges.same(profileWithoutPolicySyncedFields(existingProfile), profileWithoutPolicySyncedFields(decoded))) {
+                if (decoded != null && DnsDomain.sameJson(profileWithoutPolicySyncedFields(existingProfile), profileWithoutPolicySyncedFields(decoded))) {
                     candidate.updateRoutingPolicy(id, policy, domain = domain)
                     return id
                 }
@@ -772,13 +756,6 @@ class Repository(private val app: ElarniApplication) {
             nowSplitsApps: Boolean,
             nowSplitDropped: Boolean,
         ): Boolean = if (on) hadSplitsApps && nowSplitDropped else hadSplitDropped && nowSplitsApps
-        /** Whether [requestConnect] should clear an open approval: resource reviews ([isResourceApproval])
-         *  snapshot the pre-Connect catalog and check [revision], so Connect clears them cleanly; subscription
-         *  reviews rebase onto the current catalog in `approveSource` and stay open across Connect. */
-        fun clearsApprovalOnConnect(isResourceApproval: Boolean): Boolean = isResourceApproval
-        /** Whether a subscription warning must keep an already displayed approval intact rather than replacing it:
-         *  background refreshes record their own retry wait without evicting a pending import or active review. */
-        fun preservesActiveApproval(manual: Boolean, hasActiveApproval: Boolean): Boolean = !manual && hasActiveApproval
         /** The mark a command's failure leaves with the [code] it reports: the code when the command failed before it
          *  [committed] anything, so refusing was all it did. A command that saved the catalog, its journal or a failure record
          *  first, as a restart that fails, a failed refresh or a Connect does, failed for real: its error stays the state's.
@@ -1108,24 +1085,6 @@ class Repository(private val app: ElarniApplication) {
         /** Strips line breaks from single-line name inputs (such as pasted multiline text). */
         internal fun singleLineName(text: String): String = text.replace("\r\n", " ").replace('\r', ' ').replace('\n', ' ')
 
-        /** Delegates cancelled/stale-revision refresh guards to Rust `catalogMutation` (`refreshPlan`) so a cancelled
-         *  or stale refresh never replaces a newer catalog or discards the last usable server. */
-        internal fun checkRefreshGuard(
-            expectedGeneration: Long,
-            currentGeneration: Long,
-            expectedRevision: Long,
-            currentRevision: Long,
-            domain: (String, JSONObject) -> JSONObject = Native::domain,
-        ) {
-            if (expectedGeneration != currentGeneration) {
-                val plan = CatalogMutation.refreshOutcome("cancelled", expectedRevision, currentRevision, domain = domain)
-                if (!plan.apply) throw AppFailure("cancelled")
-            }
-            if (expectedRevision != currentRevision) {
-                val plan = CatalogMutation.refreshOutcome("staleRevision", expectedRevision, currentRevision, domain = domain)
-                if (!plan.apply) throw AppFailure("cancelled")
-            }
-        }
 
         /** Validation problem code for a server or subscription name, or null when valid (matching [name]). */
         internal fun nameProblem(text: String): String? {
@@ -1190,10 +1149,8 @@ class Repository(private val app: ElarniApplication) {
             }
             automation = Automation(catalog.data.mapObject("automationEpisode"))
             automation.intent = catalog.data.optBoolean("connectionIntent")
-            val health = PolicyRouting.summarizePolicyHealth(catalog)
             mutable.update { it.copy(
                 usingPreviousConfig = false,
-                policyRepairSummary = health.takeIf { h -> h.hasIssues }?.toJson(),
                 runningCatalogRevision = catalog.revision,
                 pendingCatalogRevision = catalog.revision,
             ) }
@@ -1335,7 +1292,7 @@ class Repository(private val app: ElarniApplication) {
     internal fun revisionLabelsSnapshot(): Map<Long, PolicyRevisionLabels> = synchronized(revisionLabels) { LinkedHashMap(revisionLabels) }
     /** Reads private connection history off the repository mutex and attaches immutable dispatch-time historical exit labels. */
     fun readConnectionsSnapshot(epoch: Long = 0L, after: Long = 0L): JSONObject {
-        val raw = engine.readConnections(epoch, after)
+        val raw = engine.policy.readConnections(epoch, after)
         return ConnectionHistoryResolver.annotateConnections(raw, revisionLabelsSnapshot(), Catalog(mutable.value.catalog))
     }
     private fun publish(loading: Boolean = mutable.value.loading) {
@@ -1430,7 +1387,7 @@ class Repository(private val app: ElarniApplication) {
                     }
                     return@withLock
                 }
-                val read = runCatching { engine.readPolicyGroups() }
+                val read = runCatching { engine.policy.readPolicyGroups() }
                 read.onSuccess { snap ->
                     val rev = snap.optLong("revision", 0L)
                     captureRevisionLabels(catalog, rev)
@@ -1673,7 +1630,7 @@ class Repository(private val app: ElarniApplication) {
             if (catalog.settings.optBoolean("xrayTunEnabled") && VpnService.prepare(app) != null) throw AppFailure("vpn_consent_required")
             if (manual) automation.rearm(Automation.clock())
             stopRequested.set(false)
-            if (clearsApprovalOnConnect(isResourceApproval = approval?.command?.isNotEmpty() == true)) approval = null
+            if (approval?.command?.isNotEmpty() == true) approval = null
             automation.intent = true
             withoutListedApp = false; wakeResuming = false
             catalog.data.put("connectionIntent", true).put("automationEpisode", automation.episode())
@@ -1963,7 +1920,6 @@ class Repository(private val app: ElarniApplication) {
             return !routingChanged && old != null && node != null && old.string("configurationRevision") == node.string("configurationRevision") &&
                 old.string("ipPreference") == node.string("ipPreference") && (result.string("protocol") != "activeProxy" || before.selected == candidate.selected)
         }
-        val health = PolicyRouting.summarizePolicyHealth(candidate)
         if (wasRunning) {
             captureRevisionLabels(before, mutable.value.installedPolicyRevision, exactInstall = false)
             if (runtimeChanged) captureRevisionLabels(candidate, engine.policyGroupsSnapshot?.optLong("revision", 0L) ?: 0L, exactInstall = true)
@@ -1973,7 +1929,6 @@ class Repository(private val app: ElarniApplication) {
             withRevisions(value, before, candidate, preserveLive, runsCandidate = runtimeChanged || !wasRunning).copy(
                 pings = value.pings.filter { (id, result) -> current(id, result) },
                 exits = value.exits.filter { (id, result) -> current(id, result) },
-                policyRepairSummary = health.takeIf { it.hasIssues }?.toJson(),
                 isPolicySession = engine.running && engine.isPolicySession,
                 installedPolicyRevision = if (engine.running) liveSnapAfter?.optLong("revision", value.installedPolicyRevision) ?: 0L else 0L,
                 policyGroupsSnapshot = liveSnapAfter,
@@ -2112,10 +2067,9 @@ class Repository(private val app: ElarniApplication) {
             "share" -> return catalog.share(id, args.optBoolean("subscription"))
             "deviceID" -> return obj("deviceId" to catalog.deviceID(id))
             "shareLinks" -> return catalog.shareLinks(args.strings("ids"))
-            "policyCapabilities" -> return PolicyRouting.queryCapabilities().toJson()
             "readPolicyGroups" -> {
                 val snap = try {
-                    engine.readPolicyGroups()
+                    engine.policy.readPolicyGroups()
                 } catch (err: Exception) {
                     if (engine.running && engine.isPolicySession) {
                         mutable.update { it.copy(isPolicySession = true, policySnapshotError = (err as? AppFailure)?.code ?: PolicyRouting.ERR_POLICY_INVALID) }
@@ -2146,8 +2100,6 @@ class Repository(private val app: ElarniApplication) {
                 publish()
                 return snap
             }
-            "readConnections" -> return readConnectionsSnapshot(args.optLong("epoch", 0L), args.optLong("after", 0L))
-            "directSources" -> return directSourcesJson(args.optBoolean("strictKillSwitch", false))
             "selectPolicyMember" -> {
                 val groupId = args.string("groupId").ifEmpty { id }
                 val memberId = args.string("memberId")
@@ -2170,7 +2122,7 @@ class Repository(private val app: ElarniApplication) {
                             expectedRevision = guards.expectedRevision,
                             expectedGroupGeneration = guards.expectedGroupGeneration,
                             previousSnapshot = engine.policyGroupsSnapshot,
-                            selectLive = engine::selectPolicyMember,
+                            selectLive = engine.policy::selectPolicyMember,
                             persistCatalog = ::persist,
                         )
                     } catch (persistErr: Exception) {
@@ -2182,13 +2134,11 @@ class Repository(private val app: ElarniApplication) {
                     catalog = nextCatalog; revision++
                     val snapRev = outcome.publishedSnapshot.optLong("revision", 0L)
                     captureRevisionLabels(nextCatalog, manifestRevision = 0L, exactInstall = false)
-                    val health = PolicyRouting.summarizePolicyHealth(nextCatalog)
                     mutable.update { it.copy(
                         isPolicySession = engine.isPolicySession,
                         installedPolicyRevision = if (snapRev > 0L) snapRev else it.installedPolicyRevision,
                         policyGroupsSnapshot = outcome.publishedSnapshot,
                         policySnapshotError = null,
-                        policyRepairSummary = health.takeIf { h -> h.hasIssues }?.toJson(),
                         runningCatalogRevision = if (it.usingPreviousConfig) it.runningCatalogRevision else nextCatalog.revision,
                         pendingCatalogRevision = nextCatalog.revision,
                     ) }
@@ -2204,12 +2154,7 @@ class Repository(private val app: ElarniApplication) {
                     ?: listOf(args.getJSONObject("mutation"))
                 return PolicyRouting.routingPolicyImpact(catalog, mutations, uid = ::appUid)
             }
-            "exportRouting" -> return exportRoutingResult(catalog, id, args, legacyTextOnly = true)
-            "exportRoutingProfile" -> return exportRoutingResult(catalog, id, args, legacyTextOnly = false)
-            "decodeRouting" -> {
-                val text = args.getString("text")
-                return Native.domain("decodeRouting", obj("content" to text)).getJSONObject("import")
-            }
+            "exportRoutingProfile" -> return exportRoutingResult(catalog, id, args)
             "exportPerApp" -> return obj("text" to Settings.perAppExport(catalog.settings.getString("perAppMode"), catalog.settings.strings("perAppProcesses"), catalog.settings.mapObject("perAppTargets")))
             // Subscriptions a backup may not hold are left out; v2 consumes Rust/Go's normalized validated DTO.
             "backup" -> return try { PolicyRouting.sealBackup(catalog, args.getString("password"), PolicyRouting.negotiatedGroupImportCapability()) }
@@ -2295,7 +2240,6 @@ class Repository(private val app: ElarniApplication) {
         val expectedRev = if (args.has("expectedRevision") && !args.isNull("expectedRevision")) args.getLong("expectedRevision") else null
         checkRevision(catalog, expectedRev)
         val candidate = catalog.copy()
-        var warning: JSONObject? = null
         // The routing profile a "saveRouting" without an id made, for the caller to show.
         var createdRoute: String? = null
         // A delete or hide gave the apps routed through its servers the routing rules ([apply]).
@@ -2304,7 +2248,7 @@ class Repository(private val app: ElarniApplication) {
             // "addSubscription" is a link entered as a subscription's, which comes in only as one.
             "import", "addSubscription" -> {
                 val negotiatedGroupImport = PolicyRouting.negotiatedGroupImportCapability()
-                val (published, importWarning) = importSubscription(
+                val (published, warning) = importSubscription(
                     candidate, args.getString(if (command == "import") "text" else "url"), subscriptionOnly = command == "addSubscription",
                     policyGroupImportVersion = negotiatedGroupImport,
                     publishExisting = { subId -> publishRefresh(subId, candidate, generation, manual = true, explicitImport = true) { candidate.refresh(subId, explicitImport = true, policyGroupImportVersion = negotiatedGroupImport) } },
@@ -2315,7 +2259,6 @@ class Repository(private val app: ElarniApplication) {
                     },
                 )
                 published?.let { return it }
-                warning = importWarning
                 // The import of a stored subscription that needs a review waits for it as its refresh would (D-2); approving it
                 // finishes the user's import (D-6).
                 if (warning != null) { awaitApproval(warning.getString("subscriptionId"), warning, generation); check(generation); return challenge(candidate, warning, explicitImport = true) }
@@ -2515,7 +2458,6 @@ class Repository(private val app: ElarniApplication) {
             else -> throw AppFailure("unsupported_operation")
         }
         check(generation)
-        if (warning != null) return challenge(candidate, warning)
         return apply(candidate, generation, targetsMoved = targetsMoved, expectedRevision = expectedRev).also { result ->
             createdRoute?.let { result.put("routeId", it) }
             // What this save stored, for an editor that stays open: a refresh can change it before the editor reads it.
@@ -2526,11 +2468,9 @@ class Repository(private val app: ElarniApplication) {
      *  user's approval ([awaitApproval], [challenge]); [explicitImport] goes with that review. A failure, applying included,
      *  is recorded ([recordingFailure]); [added] is the subscription an import is adding, as it added it. */
     private fun publishRefresh(id: String, candidate: Catalog, generation: Long, manual: Boolean, explicitImport: Boolean = false, added: JSONObject? = null, refresh: () -> JSONObject?): JSONObject {
-        val baseRevision = revision
         val kind = if (manual) PolicyRouting.TransactionKind.MANUAL_REFRESH else PolicyRouting.TransactionKind.SCHEDULED_REFRESH
         val warning = recordingFailure(id, generation, manual, added) {
             refresh() ?: run {
-                checkRefreshGuard(generation, epoch.get(), baseRevision, revision, domain = candidate.domain)
                 return replacing { apply(candidate, generation, refresh = true, kind = kind, sourceId = id) }
             }
         }
@@ -2538,7 +2478,7 @@ class Repository(private val app: ElarniApplication) {
         check(generation)
         // A background refresh records its own wait above without replacing an active challenge already shown
         // to the user (for example a pending new import whose only copy lives in approval).
-        if (preservesActiveApproval(manual, approval != null)) return obj("warning" to warning)
+        if (!manual && approval != null) return obj("warning" to warning)
         return challenge(candidate, warning, explicitImport)
     }
     /** Runs [refresh] of [id]; a failure is recorded on the applied catalog, so the retry delays apply (D-3), and [manual]
@@ -2618,7 +2558,7 @@ class Repository(private val app: ElarniApplication) {
     )
 
     /** Queries Rust `directSources` for the selected server's assigned routing off the repository mutex; returns null without a selected Xray server. */
-    suspend fun directSources(strictKillSwitch: Boolean = false): RoutingExplainResult<List<DirectSourceView>>? = withContext(Dispatchers.IO) {
+    suspend fun directSources(): RoutingExplainResult<List<DirectSourceView>>? = withContext(Dispatchers.IO) {
         ready.await()
         if (storageFailure != null) return@withContext null
         val snapshot = mutable.value
@@ -2653,7 +2593,6 @@ class Repository(private val app: ElarniApplication) {
         request.put("profile", node.getJSONObject("config"))
         route?.let { assets.originals(it) }?.takeIf { it.length() > 0 }?.let { request.put("files", it) }
         if (policyActive) {
-            if (strictKillSwitch) request.put("strictKillSwitch", true)
             RoutingExplain.directSourcesLiveState(live, slotMap)?.let { request.put("liveState", it) }
         }
         val cacheKey = RoutingExplain.directSourcesCacheKey(
@@ -2662,7 +2601,6 @@ class Repository(private val app: ElarniApplication) {
             route = route,
             settings = publishedCatalog.settings,
             liveSnapshot = live,
-            strictKillSwitch = strictKillSwitch,
         )
         synchronized(directSourcesCache) { directSourcesCache[cacheKey]?.let { return@withContext it } }
         val result = try {
@@ -2676,36 +2614,6 @@ class Repository(private val app: ElarniApplication) {
         result
     }
 
-    private fun directSourcesJson(strictKillSwitch: Boolean): JSONObject {
-        val node = catalog.nodeOrNull(catalog.selected)?.takeIf { it.string("format") == "xrayProfile" } ?: return obj("schemaVersion" to 1, "sources" to JSONArray())
-        val route = catalog.routeFor(catalog.selected)
-        val snap = mutable.value
-        val live = PolicyLiveSnapshot.parse(
-            raw = snap.policyGroupsSnapshot,
-            connected = snap.connection == "connected",
-            expectPolicySession = snap.isPolicySession,
-            catalogRevision = catalog.revision,
-            runningCatalogRevision = snap.runningCatalogRevision,
-            installedPolicyRevision = snap.installedPolicyRevision,
-            usingPreviousConfig = snap.usingPreviousConfig,
-            snapshotError = snap.policySnapshotError,
-        )
-        val (request, policyActive, slotMap) = catalog.buildCompileRequest(
-            node = node, route = route, setting = catalog.settings, context = app,
-            vpn = catalog.settings.optBoolean("xrayTunEnabled", true), inboundAuth = null,
-            backups = catalog.coreBackups(), requireManagedLists = false,
-        )
-        request.put("profile", node.getJSONObject("config"))
-        route?.let { assets.originals(it) }?.takeIf { it.length() > 0 }?.let { request.put("files", it) }
-        if (policyActive) {
-            if (strictKillSwitch) request.put("strictKillSwitch", true)
-            RoutingExplain.directSourcesLiveState(live, slotMap)?.let { request.put("liveState", it) }
-        }
-        val reply = Native.domain("directSources", request)
-        // Strict validation before returning to caller.
-        RoutingExplain.directSources(reply, expectPolicyVersion = policyActive)
-        return reply
-    }
     /** What the System info and Route table pages show, read without the lock like the installed apps ([installedApps]):
      *  neither reads the catalog, and a recovery round, a refresh or a Connect that holds the lock kept the page on
      *  "Loading…" until it ended, up to a minute. */

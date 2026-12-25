@@ -236,8 +236,6 @@ object RoutingPresets {
         }
     }
 
-    fun current(): RoutingPresetsData = load()
-
     internal fun setLoaderForTest(testLoader: () -> JSONObject) {
         synchronized(lock) {
             loader = testLoader
@@ -299,7 +297,6 @@ data class RoutingDraftChange(
     val fromTarget: PolicyDestination? = null,
     val toTarget: PolicyDestination? = null,
     val matchers: List<String> = emptyList(),
-    val orderHosts: List<String> = emptyList(),
     val order: List<PathAction> = emptyList(),
     val proxy: Boolean = false,
     val settingId: String? = null,
@@ -321,7 +318,6 @@ object RoutingDraftDomain {
 
     internal data class DescribePage(
         val changes: List<RoutingDraftChange>,
-        val total: Int,
         val hasMore: Boolean,
     )
 
@@ -413,10 +409,9 @@ object RoutingDraftDomain {
 
     internal fun decodeDescribePage(response: JSONObject): DescribePage = strictReply {
         response.requireSchemaV1()
-        val total = response.strictNonNegativeInt("total")
         val hasMore = response.strictBoolean("hasMore")
         val changes = response.strictArray("changes").strictObjects().map(::decodeChange)
-        DescribePage(changes, total, hasMore)
+        DescribePage(changes, hasMore)
     }
 
     internal fun decodeUndo(response: JSONObject): RoutingDraftState = strictReply {
@@ -497,10 +492,6 @@ object RoutingDraftDomain {
                 from = strictIn(item.strictString("from"), destinations),
                 fromTarget = strictTarget(item, "fromTarget"),
             )
-            "managedSourcesOrder" -> RoutingDraftChange(
-                id = id, sign = sign, kind = kind,
-                orderHosts = item.strictArray("orderHosts").strictStrings(),
-            )
             "customAdded", "customMoved", "customEdited", "customRemoved" -> RoutingDraftChange(
                 id = id, sign = sign, kind = kind,
                 matchers = item.strictArray("matchers").strictStrings(),
@@ -509,7 +500,7 @@ object RoutingDraftDomain {
                 fromTarget = strictTarget(item, "fromTarget"),
                 toTarget = strictTarget(item, "toTarget"),
             )
-            "ruleOrder" -> RoutingDraftChange(id = id, sign = sign, kind = kind)
+            "ruleOrder", "managedSourcesOrder" -> RoutingDraftChange(id = id, sign = sign, kind = kind)
             "order" -> RoutingDraftChange(
                 id = id, sign = sign, kind = kind,
                 order = strictRouteOrder(item.strictArray("order")),
@@ -543,13 +534,6 @@ object RoutingDraftDomain {
     private fun strictIn(value: String, allowed: Set<String>): String =
         if (value in allowed) value else throw AppFailure("invalid_input")
 
-    private fun JSONObject.strictNonNegativeInt(key: String): Int {
-        val raw = opt(key)
-        if (raw !is Int && raw !is Long) throw AppFailure("invalid_input")
-        val value = (raw as Number).toLong()
-        if (value < 0L || value > Int.MAX_VALUE.toLong()) throw AppFailure("invalid_input")
-        return value.toInt()
-    }
 }
 
 /** The draft: the profile as edited, its DNS host rows (which may be empty or repeat a name until saved), its
@@ -575,10 +559,6 @@ class RoutingDraft private constructor(
         val LIST_KEYS = listOf("DirectSites", "DirectIp", "ProxySites", "ProxyIp", "BlockSites", "BlockIp")
         /** The most downloaded lists the decoder accepts. */
         const val MAX_SOURCES = 125
-        /** The most resolvers a profile lists (`MAX_DNS_LOOKUPS`). */
-        const val MAX_DNS_LOOKUPS = DnsDomain.MAX_ROWS
-        /** The most System DNS names a profile lists (`MAX_SYSTEM_DNS_NAMES`). */
-        const val MAX_SYSTEM_DNS_NAMES = DnsDomain.MAX_SYSTEM_NAMES
         /** The flags the decoder reads as true or false, and what it takes when one is missing. */
         private val FLAGS = mapOf("GlobalProxy" to true, "UseChunkFiles" to true, "FakeDNS" to false)
 
@@ -595,7 +575,7 @@ class RoutingDraft private constructor(
             customDns: Boolean = false,
             domain: (String, JSONObject) -> JSONObject = Native::domain,
         ): RoutingDraft {
-            val raw = (original ?: defaults ?: if (customDns) RoutingPresets.current().customDnsDefaults else RoutingPresets.current().profileDefaults).copy()
+            val raw = (original ?: defaults ?: if (customDns) RoutingPresets.load().customDnsDefaults else RoutingPresets.load().profileDefaults).copy()
             val normalized = RoutingDraftDomain.normalize(raw, domain)
             val profile = normalized.profile
             val originalDns = DnsDomain.dnsSnapshot(raw)
@@ -982,7 +962,7 @@ class RoutingDraft private constructor(
     /** The group's rules as typed, one per line. */
     fun text(action: PathAction, sites: String, networks: String) = edit { put(key(action, false), JSONArray(lines(sites))); put(key(action, true), JSONArray(lines(networks))) }
     /** Adds the Russian sites preset to Direct: the user's lines stay first and each site is added once. */
-    fun addRussianSites(sites: List<String> = RoutingPresets.current().russianSites) =
+    fun addRussianSites(sites: List<String> = RoutingPresets.load().russianSites) =
         edit { put("DirectSites", JSONArray(lines(withSites(strings("DirectSites").joinToString("\n"), sites)))) }
 
     val proxyFallback: Boolean get() = cachedFallback ?: normalizedLazy.proxyFallback ?: true
@@ -1006,7 +986,7 @@ class RoutingDraft private constructor(
         }))
     /** One more resolver (DoU, no address yet), asked after the others; null when no more fit or unsupported. */
     fun addDnsRow(): RoutingDraft? =
-        if (dns.unsupported || dns.rows.size >= MAX_DNS_LOOKUPS) null else rows(nextRowId + 1) { add(DnsRow(id = "r$nextRowId", type = "DoU")) }
+        if (dns.unsupported || dns.rows.size >= DnsDomain.MAX_ROWS) null else rows(nextRowId + 1) { add(DnsRow(id = "r$nextRowId", type = "DoU")) }
     /** Removes resolver [index]; its DNS lists go to the first resolver left with sites of its own. */
     fun removeDnsRow(index: Int) = if (dns.unsupported || index !in dns.rows.indices || dns.rows.size == 1) this else rows { removeAt(index) }
     /** Moves resolver [index] by [step]: up is -1. */
@@ -1317,18 +1297,6 @@ class RoutingChange(
 }
 
 object RoutingChanges {
-    /** The groups in the order [profile] checks them, resolved by Rust `routingDraft` `op: "normalize"`. */
-    fun routeOrder(
-        profile: JSONObject,
-        domain: (String, JSONObject) -> JSONObject = Native::domain,
-    ): List<PathAction> = RoutingDraftDomain.normalize(profile, domain).routeOrder
-
-    /** Where what no rule takes goes: true to the server; null when the decoder would refuse the value. */
-    fun proxyFallback(
-        profile: JSONObject,
-        domain: (String, JSONObject) -> JSONObject = Native::domain,
-    ): Boolean? = RoutingDraftDomain.normalize(profile, domain).proxyFallback
-
     /** What saving [after] with [afterPolicy] changes in [before] with [beforePolicy], computed by Rust `routingDraft`
      *  `op: "describe"`, each with independent undo via `op: "undo"`. [labelTarget] names a server or group. */
     fun describe(
@@ -1375,6 +1343,4 @@ object RoutingChanges {
             else -> throw AppFailure("invalid_input")
         }
     }
-
-    fun same(a: Any?, b: Any?): Boolean = DnsDomain.sameJson(a, b)
 }

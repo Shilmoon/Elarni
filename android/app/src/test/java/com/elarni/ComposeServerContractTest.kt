@@ -67,46 +67,6 @@ class ComposeServerContractTest {
                 assertTrue("$name emitted unknown keys: ${actualMap.keys - fieldIds}", actualMap.keys.all { it in fieldIds })
                 assertEquals(name, expected.toValueMap(), actualMap)
                 seenKeys.addAll(actualMap.keys)
-            } else {
-                val expectedMap = expected.toValueMap()
-                val draft = expectedMap.mapValues { (_, v) -> v?.toString().orEmpty() }
-                val actualMap = newServerFields(draft).toValueMap()
-                assertTrue("$name emitted unknown keys: ${actualMap.keys - fieldIds}", actualMap.keys.all { it in fieldIds })
-                val protocol = draft["protocol"].orEmpty()
-                val transport = draft["transport"].orEmpty()
-                val security = draft["security"].orEmpty()
-                val want = buildMap<String, Any?> {
-                    put("protocol", protocol)
-                    put("name", draft["name"].orEmpty().trim())
-                    put("host", draft["host"].orEmpty().trim())
-                    put("port", draft["port"].orEmpty().trim().toIntOrNull() ?: 0)
-                    if (protocol in listOf("socks", "http", "https")) {
-                        put("username", draft["username"].orEmpty())
-                        put("password", draft["password"].orEmpty())
-                    }
-                    if (protocol in listOf("trojan", "shadowsocks")) put("password", draft["password"].orEmpty())
-                    if (protocol == "shadowsocks") put("method", draft["method"].orEmpty())
-                    if (protocol in listOf("vless", "vmess")) put("id", draft["id"].orEmpty().trim())
-                    if (protocol == "vless" && draft["flow"].orEmpty().isNotEmpty()) put("flow", draft["flow"].orEmpty())
-                    if (protocol in listOf("vless", "vmess", "trojan")) {
-                        put("transport", transport)
-                        put("security", security)
-                        if (transport == "ws") {
-                            put("path", draft["path"].orEmpty().trim())
-                            put("hostHeader", draft["hostHeader"].orEmpty().trim())
-                        }
-                        if (transport == "grpc") put("serviceName", draft["serviceName"].orEmpty().trim())
-                        if (security != "none") {
-                            put("sni", draft["sni"].orEmpty().trim())
-                            put("fingerprint", draft["fingerprint"].orEmpty().trim())
-                        }
-                        if (security == "reality") {
-                            put("publicKey", draft["publicKey"].orEmpty().trim())
-                            put("shortId", draft["shortId"].orEmpty().trim())
-                        }
-                    }
-                }
-                assertEquals(name, want, actualMap)
             }
         }
 

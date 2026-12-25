@@ -25,8 +25,6 @@ class RoutingAssets(context: Context) {
             }
             return files
         }
-        /** Stable SHA-256 digest of a managed domain list's parsed entries. */
-        fun managedListDigest(domains: JSONArray): String = PolicyRouting.managedListDigest(domains)
     }
     /** [originals] of [route] in this app's assets. */
     fun originals(route: JSONObject) = originals(root, route)

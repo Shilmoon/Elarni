@@ -596,9 +596,6 @@ class Automation(
             policyGroups: List<JSONObject> = emptyList(),
             domain: (JSONObject) -> JSONObject = { Native.domain("geodataRequirements", it) }): GeodataRequirements =
             geodataRequirements(sources, routes, assignments, id, includeRelated = routes.first { it.string("id") == id }.optBoolean("enabled", true), policyGroups = policyGroups, domain = domain)
-        fun assetSelectors(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, id: String,
-            domain: (JSONObject) -> JSONObject): GeodataRequirements =
-            assetSelectors(sources, routes, assignments, id, emptyList(), domain)
         /** Whether the reduced files routing profile [id] has were made for other lists than it is reduced to now
          *  ([assetSelectors]): another profile over the same links came, went or names other lists. A start reduces them
          *  again, from the download it has. Files from before the lists were kept with them were made for the profile's own. */
@@ -614,9 +611,6 @@ class Automation(
             }
             return made != current.digest
         }
-        fun assetsStale(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, id: String,
-            domain: (JSONObject) -> JSONObject): Boolean =
-            assetsStale(sources, routes, assignments, id, emptyList(), domain)
         /** The most those servers may weigh together, as the compiler's request writes them ([coreCandidates]). A routing
          *  profile with managed lists is megabytes, and the request writes it again for each server under it; the compiler
          *  reads 64 MiB at most, and the app's heap holds the request several times over. */
@@ -1052,8 +1046,6 @@ class TransferCheck {
         @Volatile var delay = 5.0
         @Volatile var recheck = 10.0
         @Volatile var interval = 900.0
-        /** The core's 4 s limit without a byte unless a test shortens it. */
-        @Volatile var idleMs: Int? = null
         val defaultTargets: JSONArray get() = JSONArray(listOf(
             obj("id" to "googleapis", "url" to "https://ajax.googleapis.com/ajax/libs/jquery/3.7.1/jquery.js"),
             obj("id" to "cdnjs", "url" to "https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.js")))
@@ -1148,21 +1140,16 @@ class DeadCore {
  * using exponential backoff (30 s doubling to 5 min), with coalesced host lookups and strict
  * cancellation/invalidation on network move, Doze, session stop/restart, or membership removal.
  */
-class EndpointRecoveryBackoff(
-    private val initialDelaySeconds: Double = INITIAL_DELAY_SECONDS,
-    private val maxDelaySeconds: Double = MAX_DELAY_SECONDS,
-) {
+class EndpointRecoveryBackoff {
     data class Target(
         val path: String,
         val host: String,
         val ownerTag: String,
         val memberKey: String,
-        val retryable: Boolean = true,
     )
 
     data class Attempt(
         val token: Long,
-        val sessionId: String,
         val networkGeneration: Long,
         val hosts: List<String>,
         val targets: List<Target>,
@@ -1181,14 +1168,12 @@ class EndpointRecoveryBackoff(
     var nextRetryAt: Double? = null
         private set
 
-    val activeSessionId: String get() = sessionId
     val pendingPaths: Set<String> get() = pendingTargets.keys.toSet()
     val hasPending: Boolean get() = pendingTargets.isNotEmpty()
-    val inFlight: Boolean get() = inFlightToken != null
 
     private fun delayFor(attemptIndex: Int): Double {
         val factor = 1L shl attemptIndex.coerceIn(0, 10)
-        return minOf(initialDelaySeconds * factor.toDouble(), maxDelaySeconds)
+        return minOf(INITIAL_DELAY_SECONDS * factor.toDouble(), MAX_DELAY_SECONDS)
     }
 
     /** Arms recovery for a started policy/tunnel session with its initially failed retryable endpoints. */
@@ -1207,7 +1192,7 @@ class EndpointRecoveryBackoff(
         this.inDoze = doze
         this.inFlightToken = null
         pendingTargets.clear()
-        failedTargets.filter { it.retryable && it.host.isNotEmpty() }.forEach { pendingTargets[it.path] = it }
+        failedTargets.filter { it.host.isNotEmpty() }.forEach { pendingTargets[it.path] = it }
         if (pendingTargets.isEmpty()) {
             attempts = 0
             nextRetryAt = null
@@ -1231,7 +1216,7 @@ class EndpointRecoveryBackoff(
         }
         val removed = pendingTargets.values.any { it.memberKey !in activeMemberKeys }
         val nextMap = LinkedHashMap<String, Target>()
-        failedTargets.filter { it.retryable && it.host.isNotEmpty() && it.memberKey in activeMemberKeys }
+        failedTargets.filter { it.host.isNotEmpty() && it.memberKey in activeMemberKeys }
             .forEach { nextMap[it.path] = it }
         val changed = removed || nextMap.keys != pendingTargets.keys || nextMap != pendingTargets
         if (!changed) return
@@ -1306,16 +1291,12 @@ class EndpointRecoveryBackoff(
         inFlightToken = token
         val snapshot = pendingTargets.values.toList()
         val coalescedHosts = snapshot.map { it.host }.distinct()
-        return Attempt(token, sessionId, networkGeneration, coalescedHosts, snapshot)
+        return Attempt(token, networkGeneration, coalescedHosts, snapshot)
     }
 
     /** Whether [attempt] is still valid (not superseded by stop, network move, Doze, or membership edit). */
     fun isCurrent(attempt: Attempt): Boolean =
-        inFlightToken == attempt.token &&
-            epoch == attempt.token &&
-            sessionId == attempt.sessionId &&
-            networkGeneration == attempt.networkGeneration &&
-            !inDoze
+        inFlightToken == attempt.token
 
     /**
      * Releases an in-flight [attempt] without advancing backoff or mutating pending targets when
@@ -1342,7 +1323,7 @@ class EndpointRecoveryBackoff(
         this.online = online
         val allowedPaths = pendingTargets.keys
         val remaining = LinkedHashMap<String, Target>()
-        stillFailed.filter { it.retryable && it.path in allowedPaths && it.host.isNotEmpty() }
+        stillFailed.filter { it.path in allowedPaths && it.host.isNotEmpty() }
             .forEach { remaining[it.path] = it }
         pendingTargets.clear()
         pendingTargets.putAll(remaining)

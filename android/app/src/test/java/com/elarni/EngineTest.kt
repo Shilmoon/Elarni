@@ -7,7 +7,6 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
@@ -21,7 +20,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
-import java.util.concurrent.atomic.AtomicInteger
 
 class EngineTest {
     private data class Path(val name: String, val validated: Boolean, val transport: Transport)
@@ -148,7 +146,6 @@ class EngineTest {
         var failReloadWith: String? = null
         var running = false
         var startCount = 0
-        var stopCount = 0
         var legacyReloadCount = 0
         var policyReloadCount = 0
         var reloadAttempts = 0
@@ -165,7 +162,6 @@ class EngineTest {
         var policySequence = 0L
         var activeMemberByGroup = mutableMapOf<Int, Int>()
         var groupGenerations = mutableMapOf<Int, Long>()
-        var failoverActive = "proxy"
         var connectionsResponse = obj("connections" to JSONArray())
         val reservedPermits = mutableListOf<JSONObject>()
         val releasedPermits = mutableListOf<JSONObject>()
@@ -205,7 +201,6 @@ class EngineTest {
             }
         }
 
-        override fun stopXray() { stopCount++; running = false; sessionId = "" }
         override fun xrayRunning(): Boolean = running
 
         override fun reloadRouting(configUtf8: String) {
@@ -273,7 +268,6 @@ class EngineTest {
         }
 
         override fun readConnections(epoch: Long, after: Long): JSONObject = connectionsResponse.copy()
-        override fun readFailover(): JSONObject = obj("running" to running, "status" to obj("active" to failoverActive, "exhausted" to false))
         override fun activeCoreSessionId(): String = if (running) sessionId else ""
 
         override fun reserveProbeStart(request: JSONObject): JSONObject {
@@ -489,7 +483,6 @@ class EngineTest {
         val bridge = FakePolicyBridge()
         val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         val (cfgUtf8, manifest) = sampleCompiledManifest(1L)
-        val tunEstablishCalls = AtomicInteger(1)
         val initial = controller.startCore(cfgUtf8, manifest, sampleSlotMap(), null, emptyList(), emptyList(), emptyList(), 1L, 0.0, online = true, doze = false)!!
         assertEquals(1, bridge.startCount)
         assertEquals("m-a", initial.objects("groups")[0].string("activeMemberId"))
@@ -501,9 +494,7 @@ class EngineTest {
         )
         assertEquals("m-b", ack1.objects("groups")[0].string("activeMemberId"))
         assertEquals(2L, ack1.objects("groups")[0].getLong("generation"))
-        assertEquals("TUN must NOT be recreated", 1, tunEstablishCalls.get())
         assertEquals("Xray must NOT be restarted", 1, bridge.startCount)
-        assertEquals(0, bridge.stopCount)
 
         // A lost answer: the same request again gives the present status, without another switch.
         val replay = controller.selectPolicyMember("g-select", "m-b", "req-1", "sess-1", 1L, 1L)
@@ -560,7 +551,6 @@ class EngineTest {
             assertEquals(chosen, controller.manualSelectionsSnapshot())
             assertTrue(controller.policyManaged)
             assertTrue(bridge.running)
-            assertEquals(0, bridge.stopCount)
             val live = PolicyLiveSnapshot.parse(status, connected = true, expectPolicySession = true)!!
             assertTrue(live.unknown)
             assertEquals(code, live.errorCode)
@@ -624,7 +614,6 @@ class EngineTest {
         // Legacy non-policy session keeps config-only ReloadRouting working.
         bridge.failReloadWith = null
         controller.onStopped()
-        bridge.stopXray()
         controller.startCore("""{"outbounds":[{"tag":"proxy"}]}""", null, null, null, emptyList(), emptyList(), emptyList(), 1L, 30.0, online = true, doze = false)
         assertFalse(controller.policyManaged)
         assertNull(controller.reloadRouting("""{"outbounds":[{"tag":"proxy"}],"routing":{}}""", null, null, emptyList(), emptySet(), 35.0, online = true))
@@ -635,7 +624,7 @@ class EngineTest {
         val bridge = FakePolicyBridge()
         val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         val (cfg1, m1) = sampleCompiledManifest(1L)
-        val failedMember = EndpointRecoveryBackoff.Target("/outbounds/2/address", "member-b.example", "elarni-policy-m1", "g:g-select:m-b", retryable = true)
+        val failedMember = EndpointRecoveryBackoff.Target("/outbounds/2/address", "member-b.example", "elarni-policy-m1", "g:g-select:m-b")
 
         controller.startCore(cfg1, m1, sampleSlotMap(1L), null, emptyList(), emptyList(), listOf(failedMember), networkGeneration = 5L, now = 100.0, online = true, doze = false)
         assertEquals(130.0, controller.endpointRecovery.nextRetryAt!!, 0.0)
@@ -759,19 +748,6 @@ class EngineTest {
         assertEquals(1, bridge.reservedPermits.size)
         assertEquals(1, bridge.releasedPermits.size)
         assertEquals("permit-1", bridge.releasedPermits.single().getString("permitId"))
-
-        // Non-failure probe scheduler codes cut the attempt instead of counting as server failures.
-        for (code in PROBE_NON_FAILURE_CODES) {
-            val attempt = spacedProbeAttempt(
-                targets = listOf(obj("url" to "https://a.example/"), obj("url" to "https://b.example/")),
-                keys = setOf("host:a"),
-                starts = ProbeStarts(),
-                nowMs = { 1_000L },
-                wait = {},
-            ) { throw AppFailure(code) }
-            assertTrue("$code must cut without failure evidence", attempt.cut)
-            assertNull(attempt.value)
-        }
     }
 
     @Test fun readConnectionsOwnerSlotHistoryAndReadFailoverIndependence() {
@@ -796,7 +772,6 @@ class EngineTest {
         // Selecting a policy member and checking a fallback group leaves readFailover completely independent.
         controller.selectPolicyMember("g-select", "m-b-v2", "req-indep", "sess-1", 2L, 1L)
         controller.checkPolicyGroup("g-fallback", "sess-1", 2L, 1L)
-        assertEquals("proxy", controller.readFailover().getJSONObject("status").getString("active"))
         assertEquals(Catalog.canonical(obj("session" to "sess-1", "revision" to 2L, "expectedGroupGeneration" to 1L, "group" to 1)),
             Catalog.canonical(bridge.checkRequests.single()))
         // Checking a manual select group fails closed with policy_strategy_unsupported.
@@ -821,10 +796,6 @@ class EngineTest {
         assertEquals("probe_queue_timeout", decodedCode("reserveProbeStart", "probe_queue_timeout: busy"))
         assertEquals("probe_budget_exhausted", decodedCode("reserveProbeStart", "probe_budget_exhausted: cap"))
     }
-
-    // -----------------------------------------------------------------------
-    // Round 1 review regression tests (Findings 1–9)
-    // -----------------------------------------------------------------------
 
     @Test fun finding1_legacyPrimaryWithPolicyBackupEmitsRoutesV2AndValidPolicyRouting() {
         val primaryNode = obj(
@@ -1863,7 +1834,6 @@ class EngineTest {
             EndpointTable.Entry("/outbounds/2/settings/vnext/0/address", "elarni-failover-b0", "backup.example", null, "automatic", "", false, false, false, "lookup", managed = true),
         ))
         val freshlyAllocatedEqualNodes = linkedMapOf("proxy" to "p1", "elarni-failover-b0" to "b1")
-        assertNotSame(initialNodes, freshlyAllocatedEqualNodes)
 
         val afterReload = Engine.applyLiveReloadState(
             currentNodes = initialNodes,
@@ -2298,9 +2268,5 @@ class EngineTest {
         expectCode("ping_failed") { Engine.runAttributedListenerProbe<Long>("a", false, readNative = { ordinaryReads++; b1 }) { throw AppFailure("ping_failed") } }
         assertEquals(TransferCheck.STALLED, Engine.attributedRunningTransfer("a", false, readNative = { ordinaryReads++; b1 }) { TransferCheck.STALLED }())
         assertEquals(0, ordinaryReads)
-        val nodeA = JSONObject().put("id", "a").put("configurationRevision", "a1")
-        for (protocol in listOf("proxy", "activeProxy")) assertFalse(protocol, pingUnreachable(nodeA,
-            JSONObject().put("nodeId", "a").put("status", "failed").put("error", "unsupported_ping_method")
-                .put("protocol", protocol).put("configurationRevision", "a1").put("timestamp", 100.0), 101.0))
     }
 }

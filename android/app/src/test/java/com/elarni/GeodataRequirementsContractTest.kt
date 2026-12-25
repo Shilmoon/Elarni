@@ -64,7 +64,7 @@ class GeodataRequirementsContractTest {
             }
             var captured: JSONObject? = null
             val domain: (JSONObject) -> JSONObject = { req -> captured = req; w }
-            val got = if (disabledCase || inc) Automation.assetSelectors(src, rts, asg, "own", domain)
+            val got = if (disabledCase || inc) Automation.assetSelectors(src, rts, asg, "own", domain = domain)
                 else Automation.geodataRequirements(src, rts, asg, "own", includeRelated = false, domain = domain)
             val expectedPayload = obj("routeModel" to (p.optJSONObject("routeModel") ?: JSONObject()),
                 "servers" to if (disabledCase) JSONArray() else (p.optJSONArray("servers") ?: JSONArray()),
@@ -84,21 +84,21 @@ class GeodataRequirementsContractTest {
             "lists" to JSONArray(listOf("geoip:us")), "hasExternal" to false, "digest" to sha256(listOf("geoip:us"), emptyList()))
         fun staleDomain(resp: JSONObject): (JSONObject) -> JSONObject = { req -> if (req.optBoolean("includeRelated")) resp else ownOnlyResp }
         val (s0, r0, a0) = scenario(payloads.getValue("refresh invalidation: baseline"))
-        val saved = Automation.assetSelectors(s0, r0, a0, "own", staleDomain(baseResp)).digest
+        val saved = Automation.assetSelectors(s0, r0, a0, "own", domain = staleDomain(baseResp)).digest
         assertEquals(baseResp.getString("digest"), saved)
         // Legacy pre-assetLists profile (empty assetLists) compares own-only digest vs with-related digest.
-        assertTrue("empty assetLists with related profile is stale", Automation.assetsStale(s0, r0, a0, "own", staleDomain(baseResp)))
-        assertFalse("empty assetLists without related profile changes is fresh", Automation.assetsStale(s0, r0, a0, "own", staleDomain(ownOnlyResp)))
+        assertTrue("empty assetLists with related profile is stale", Automation.assetsStale(s0, r0, a0, "own", domain = staleDomain(baseResp)))
+        assertFalse("empty assetLists without related profile changes is fresh", Automation.assetsStale(s0, r0, a0, "own", domain = staleDomain(ownOnlyResp)))
         // Legacy pre-cutover assetLists hash triggers one local re-reduction to store Rust's digest.
         r0[0].put("assetLists", "legacy-hash")
-        assertTrue("legacy assetLists hash triggers refresh", Automation.assetsStale(s0, r0, a0, "own", staleDomain(baseResp)))
+        assertTrue("legacy assetLists hash triggers refresh", Automation.assetsStale(s0, r0, a0, "own", domain = staleDomain(baseResp)))
         for ((k, resp, wantStale) in listOf(
             Triple("refresh invalidation: baseline", baseResp, false),
             Triple("refresh invalidation: related profile adds list", addResp, true),
             Triple("refresh invalidation: unrelated edit preserves digest", sameResp, false),
         )) {
             val (s, r, a) = scenario(payloads.getValue(k)); r[0].put("assetLists", saved)
-            assertEquals(k, wantStale, Automation.assetsStale(s, r, a, "own", staleDomain(resp)))
+            assertEquals(k, wantStale, Automation.assetsStale(s, r, a, "own", domain = staleDomain(resp)))
         }
 
         assertEquals(digests["refresh invalidation: baseline"], digests["refresh invalidation: unrelated edit preserves digest"])

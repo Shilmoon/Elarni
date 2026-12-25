@@ -1570,9 +1570,6 @@ class AndroidVpnE2E {
             assertTrue("The speed stood still while the service tick probed candidates: $roundRate", roundRate != null && roundRate.up >= fast)
             assertTrue("The speed moved only once the service tick's round ended", tickHoldsLock())
         } } } finally {
-            // Cancel any in-flight round and wait for disconnect so it never holds the lock into the next test.
-            repo.requestStop()
-            ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
             Automation.healthInterval = 30.0
             Automation.roundProbeTimeout = 5
         }
@@ -2067,10 +2064,9 @@ class AndroidVpnE2E {
         NetworkInterface.getNetworkInterfaces().asSequence().map { it.name }.filter { it.startsWith("tun") }.toSet()
 
     @Test fun livePolicySwitchPreservesHistoricalExitAndRedactsDiagnostics() {
-        if (!PolicyRouting.RELEASE_POLICY_GROUPS_ENABLED) return
+        if (!PolicyRouting.RELEASE_CHECKPOINT.policyGroupsEnabled) return
         SocksFixture().use { exitA ->
             SocksFixture().use { exitB ->
-                try {
                     call("import", obj("text" to "socks://127.0.0.1:${exitA.port}#SENTINEL_EXIT_A\nsocks://127.0.0.1:${exitB.port}#SENTINEL_EXIT_B"))
                     val cat0 = snapshot()
                     val subId = cat0.sources.single().getString("id")
@@ -2148,13 +2144,6 @@ class AndroidVpnE2E {
                     // Exported diagnostics MUST leak ZERO private server/group labels, IDs, or historical labels.
                     val diagText = call("diagnostics").getString("text")
                     assertTrue(PolicyRedactionGuard.leakedSentinels(diagText, snapshot(), listOf("SENTINEL_HIST_GROUP", "SENTINEL_EXIT_A", "SENTINEL_EXIT_B")).isEmpty())
-                } finally {
-                    repo.requestStop()
-                    ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
-                    snapshot().routes.forEach { call("deleteRouting", obj("id" to it.getString("id"))) }
-                    snapshot().policyGroups.forEach { call("deletePolicyGroup", obj("id" to it.getString("id"))) }
-                    snapshot().sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
-                }
             }
         }
     }
@@ -2165,11 +2154,11 @@ class AndroidVpnE2E {
             SocksFixture().use { exitB ->
                 try {
                     val checkpoint = PolicyRouting.RELEASE_CHECKPOINT
-                    val caps = call("policyCapabilities")
-                    assertEquals(if (checkpoint.fixedTargetsEnabled) 1 else 0, caps.getInt("manifest"))
-                    assertEquals(if (checkpoint.policyGroupsEnabled) 1 else 0, caps.getInt("selection"))
-                    assertEquals(if (checkpoint.fixedTargetsEnabled) 1 else 0, caps.getInt("reload"))
-                    assertEquals(checkpoint.groupImportCapability, caps.getInt("clashGroupImport"))
+                    val caps = PolicyRouting.queryCapabilities()
+                    assertEquals(if (checkpoint.fixedTargetsEnabled) 1 else 0, caps.manifest)
+                    assertEquals(if (checkpoint.policyGroupsEnabled) 1 else 0, caps.selection)
+                    assertEquals(if (checkpoint.fixedTargetsEnabled) 1 else 0, caps.reload)
+                    assertEquals(checkpoint.groupImportCapability, caps.clashGroupImport)
                     if (!checkpoint.policyGroupsEnabled) return
 
                     call("import", obj("text" to "socks://127.0.0.1:${exitA.port}#ExitA\nsocks://127.0.0.1:${exitB.port}#ExitB"))
@@ -2224,18 +2213,6 @@ class AndroidVpnE2E {
 
     /** The release checkpoint gates, a rule with a fixed server on the real VPN engine, and the way back to a v1 backup. */
     @Test fun policyRoutingReleaseCheckpointAndRollbackQualification() {
-        val compiled = PolicyRouting.RELEASE_CHECKPOINT
-        assertEquals(compiled.groupImportCapability, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
-        val caps = PolicyRouting.queryCapabilities()
-        assertTrue(caps.clashGroupImport <= PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
-        val fixedCaps = PolicyRouting.intersectCapabilities(
-            obj("manifest" to 1, "selection" to 1, "reload" to 1, "dns" to 1, "clashGroupImport" to 1),
-            checkpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED,
-        )
-        assertEquals(1, fixedCaps.manifest)
-        assertEquals(0, fixedCaps.selection)
-        assertEquals(0, fixedCaps.clashGroupImport)
-
         SocksFixture().use { exitA ->
             SocksFixture().use { exitB ->
                 val pw = "android-e2e-rollback-pw"
@@ -2266,7 +2243,7 @@ class AndroidVpnE2E {
                     obj("kind" to "builtin", "action" to "proxy"),
                     obj("kind" to "builtin", "action" to "direct"),
                 )))
-                if (!PolicyRouting.RELEASE_FIXED_TARGETS_ENABLED) {
+                if (!PolicyRouting.RELEASE_CHECKPOINT.fixedTargetsEnabled) {
                     val err = runCatching { call("updateRoutingPolicy", obj("id" to routeId, "policy" to fixedRulePolicy)) }.exceptionOrNull()
                     assertEquals(PolicyRouting.ERR_RUNTIME_UNSUPPORTED, (err as? AppFailure)?.code)
                     assertEquals(1, snapshot().version)

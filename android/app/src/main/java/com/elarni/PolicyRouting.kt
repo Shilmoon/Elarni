@@ -52,12 +52,6 @@ object PolicyRouting {
     val RELEASE_CHECKPOINT: PolicyReleaseCheckpoint =
         PolicyReleaseCheckpoint.fromBuildFlag(BuildConfig.POLICY_RELEASE_CHECKPOINT)
 
-    /** Build-time release gate for local fixed rules and managed targets (Plan §5.1). */
-    val RELEASE_FIXED_TARGETS_ENABLED: Boolean = RELEASE_CHECKPOINT.fixedTargetsEnabled
-
-    /** Build-time release gate for local server groups and live selection (Plan §5.1). */
-    val RELEASE_POLICY_GROUPS_ENABLED: Boolean = RELEASE_CHECKPOINT.policyGroupsEnabled
-
     /** Build-time release checkpoint gate for automatic Clash group import (F7, Plan §5.1). */
     val RELEASE_GROUP_IMPORT_CAPABILITY: Int = RELEASE_CHECKPOINT.groupImportCapability
 
@@ -109,13 +103,6 @@ object PolicyRouting {
         fun supportsActivation(requireReload: Boolean = false, requireSelection: Boolean = true): Boolean =
             manifest == ROUTING_POLICY_VERSION && (!requireSelection || selection >= 1) && dns >= 1 && (!requireReload || reload >= 1)
 
-        fun toJson() = obj(
-            "manifest" to manifest, "selection" to selection, "reload" to reload,
-            "dns" to dns, "clashGroupImport" to clashGroupImport,
-            "releaseCheckpoint" to RELEASE_CHECKPOINT.wire,
-            "fixedTargetsEnabled" to RELEASE_FIXED_TARGETS_ENABLED,
-            "policyGroupsEnabled" to RELEASE_POLICY_GROUPS_ENABLED,
-        )
     }
 
     fun isPolicyActive(route: JSONObject?): Boolean = route != null && route.has("policy") && !route.isNull("policy")
@@ -306,23 +293,17 @@ object PolicyRouting {
         sourceURL: String? = null,
         headers: JSONObject? = null,
         policyGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY,
-        allowBuiltinProbeSubstitution: Boolean = false,
         invoke: (String, JSONObject) -> JSONObject = ::invokeLibXray,
     ): JSONObject {
-        if (policyGroupImportVersion !in 0..1 || (policyGroupImportVersion == 0 && allowBuiltinProbeSubstitution)) {
+        if (policyGroupImportVersion !in 0..1) {
             throw AppFailure(ERR_RUNTIME_UNSUPPORTED)
         }
         val payload = obj("text" to text, "policyGroupImportVersion" to policyGroupImportVersion)
         if (!sourceURL.isNullOrEmpty()) payload.put("sourceURL", sourceURL)
         // Go reads the body's directives and notices as the provider's only when it gets headers, empty ones too.
         if (headers != null) payload.put("headers", headers)
-        if (allowBuiltinProbeSubstitution) payload.put("allowBuiltinProbeSubstitution", true)
         return invoke("importClientProfiles", payload)
     }
-
-    // -----------------------------------------------------------------------
-    // Canonical serde-compatible JSON & secret-free list digests
-    // -----------------------------------------------------------------------
 
     private fun escapeSerdeString(text: String): String = buildString(text.length + 2) {
         append('"')
@@ -355,10 +336,6 @@ object PolicyRouting {
 
     fun managedListDigest(domains: JSONArray): String =
         sha256Hex(canonicalSerdeJson(domains).toByteArray(Charsets.UTF_8))
-
-    // -----------------------------------------------------------------------
-    // Closed typed validation (Plan §3.1)
-    // -----------------------------------------------------------------------
 
     // Go RE2 regexp syntax check matching native/elarni-domain/src/compiler.rs:go_regexp_valid.
     private val posixClasses = setOf(
@@ -723,10 +700,6 @@ object PolicyRouting {
         catch (e: AppFailure) { throw if (e.code == ERR_BUDGET_EXCEEDED) AppFailure("catalog_limit") else AppFailure("storage_corrupt", e) }
     }
 
-    // -----------------------------------------------------------------------
-    // The routes of a tunnel under its policies (`policyPlan`)
-    // -----------------------------------------------------------------------
-
     /** Enforces Android's post-compilation / post-preparation byte and outbound ceilings (Plan §2.5). */
     internal fun enforceFinalAndroidBudget(configUtf8: String, config: JSONObject? = null) {
         if (configUtf8.toByteArray(Charsets.UTF_8).size > MAX_FINAL_CONFIG_BYTES) {
@@ -787,10 +760,6 @@ object PolicyRouting {
         return obj("version" to ROUTING_POLICY_VERSION, "revision" to revision, "budgetClass" to DEVICE_CLASS,
             "servers" to JSONArray(runtimeServers), "groups" to plan.getJSONArray("groups")) to slots
     }
-
-    // -----------------------------------------------------------------------
-    // Typed Rust FFI wrappers (Plan §3.5)
-    // -----------------------------------------------------------------------
 
     private fun requirePolicyVersionMarker(reply: JSONObject, expected: Int = ROUTING_POLICY_VERSION): JSONObject {
         val raw = reply.opt("policyVersion")
@@ -870,10 +839,6 @@ object PolicyRouting {
             "bindings" to JSONArray(catalog.policyBindings), "confirmations" to JSONArray(confirmations)).apply { if (edit != null) put("edit", edit) }))
     }
 
-    // -----------------------------------------------------------------------
-    // Unified source eligibility, route provenance & safe portable export (Plan §§3.3, 3.4)
-    // -----------------------------------------------------------------------
-
     /** Unified sharing eligibility used consistently by BOTH v1 and v2 backup and portable export. */
     fun sourceSharingStatus(source: JSONObject): String {
         val meta = source.mapObject("metadata")
@@ -903,27 +868,6 @@ object PolicyRouting {
         }
     }
 
-    /** Recursively strips explicit `null` fields from a Happ routing profile so Rust `ExportProfileInput` accepts absent `Name`/`LastUpdated`. */
-    internal fun sanitizeProfileForExport(profile: JSONObject): JSONObject {
-        fun cleanObj(src: JSONObject): JSONObject = JSONObject().apply {
-            src.keys().forEach { k ->
-                if (src.isNull(k)) return@forEach
-                when (val v = src.get(k)) {
-                    is JSONObject -> put(k, cleanObj(v))
-                    is JSONArray -> put(k, JSONArray().apply {
-                        for (i in 0 until v.length()) {
-                            if (v.isNull(i)) continue
-                            val item = v.get(i)
-                            put(if (item is JSONObject) cleanObj(item) else item)
-                        }
-                    })
-                    else -> put(k, v)
-                }
-            }
-        }
-        return cleanObj(profile)
-    }
-
     fun exportRoutingProfile(
         catalog: Catalog,
         routeId: String,
@@ -934,7 +878,7 @@ object PolicyRouting {
         domain: (String, JSONObject) -> JSONObject = Native::domain,
     ): JSONObject {
         val route = catalog.route(routeId)
-        val profile = sanitizeProfileForExport(route.getJSONObject("profile"))
+        val profile = stripNullFields(route.getJSONObject("profile")) as JSONObject
         val hideUrl = isRouteRestricted(catalog, route)
         val restrictedUrls = catalog.sources.mapNotNull { s ->
             s.string("url").takeIf { it.isNotEmpty() && sourceSharingStatus(s) != "eligible" }
@@ -958,10 +902,6 @@ object PolicyRouting {
         }
         return callExport("export")
     }
-
-    // -----------------------------------------------------------------------
-    // Encrypted Backup v2 & Normalized Restore (Plan §3.4)
-    // -----------------------------------------------------------------------
 
     data class BackupV2Prepared(val exportDocument: JSONObject, val excludedUi: List<JSONObject>, val hasEligibleData: Boolean)
 
@@ -1060,7 +1000,6 @@ object PolicyRouting {
         if (!prepared.hasEligibleData) prepared.excludedUi.firstOrNull()?.let { throw AppFailure(it.getString("reason")) }
         val sanitized = sanitizeCatalogBackupV2(prepared.exportDocument, policyGroupImportVersion, domain)
         return seal(BACKUP_VERSION_V2, sanitized.getJSONObject("catalog"), prepared.excludedUi)
-            .put("excludedCounts", sanitized.optJSONObject("excluded") ?: JSONObject())
     }
 
     data class OpenedBackup(val version: Int, val normalizedCatalog: JSONObject, val remap: JSONObject? = null, val repair: JSONObject? = null)
@@ -1085,10 +1024,6 @@ object PolicyRouting {
         val validated = validateCatalogBackupV2(opened, effectiveGroupImport, remapIds = true, domain = domain)
         return OpenedBackup(BACKUP_VERSION_V2, validated.getJSONObject("catalog"), validated.optJSONObject("remap"), validated.optJSONObject("repair"))
     }
-
-    // -----------------------------------------------------------------------
-    // Repair summaries & journaled live-tunnel-safe transactions
-    // -----------------------------------------------------------------------
 
     data class PolicyHealthSummary(
         val pendingIdentityChanges: Int = 0,

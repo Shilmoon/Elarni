@@ -1,23 +1,10 @@
 package com.elarni
 
-import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
 class RecoveryLifecycleTest {
-    private fun canonicalNumber(value: Any?): Any? = when (value) {
-        is JSONObject -> JSONObject().apply {
-            value.keys().asSequence().sorted().forEach { k -> put(k, canonicalNumber(value.get(k))) }
-        }
-        is JSONArray -> JSONArray().apply {
-            for (i in 0 until value.length()) put(canonicalNumber(value.get(i)))
-        }
-        is Int -> value.toDouble()
-        is Long -> value.toDouble()
-        else -> value
-    }
-
     @Test fun allGoldenLifecycleCasesReplayThroughAutomation() {
         val root = fixture("recovery_lifecycle.json")
         assertEquals(1, root.getInt("schemaVersion"))
@@ -34,7 +21,7 @@ class RecoveryLifecycleTest {
             opCounts[op] = (opCounts[op] ?: 0) + 1
 
             val replayed = Automation.recoveryLifecycle(payload, requests.domain)
-            assertEquals(name, Catalog.canonical(canonicalNumber(expected) as JSONObject), Catalog.canonical(canonicalNumber(replayed) as JSONObject))
+            assertEquals(name, requestKey(expected), requestKey(replayed))
         }
         for (op in listOf("scheduleRetry", "beginRetry", "classifyHealth", "transition")) {
             assertTrue("Expected >= 5 cases for $op", (opCounts[op] ?: 0) >= 5)

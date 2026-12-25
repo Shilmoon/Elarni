@@ -2,21 +2,11 @@ package com.elarni
 
 import org.json.JSONArray
 import org.json.JSONObject
-import org.junit.After
 import org.junit.Assert.*
-import org.junit.Before
 import org.junit.Test
 
 /** Replays native/elarni-domain/tests/fixtures/dns_editor.json against Rust-backed DnsDomain and RoutingDraft. */
 class DnsEditorContractTest {
-    @Before fun installPresets() {
-        RoutingPresets.setLoaderForTest { fixture("routing_presets.json") }
-    }
-
-    @After fun resetPresets() {
-        RoutingPresets.resetForTest()
-    }
-
     private fun loadFixture() = fixture("dns_editor.json")
 
     private fun draftJson(rows: List<DnsRow>, system: List<String>?, absent: Boolean) = JSONObject().apply {
@@ -90,10 +80,6 @@ class DnsEditorContractTest {
             "reload" -> RoutingDraft.load(draft.compose(), draft) to checkpoint
             else -> error("Unsupported editor op: $op")
         }
-
-    @Test fun customDnsFieldsMatchSharedFixture() {
-        assertEquals(loadFixture().strings("customDnsFields"), RoutingPresets.current().customDnsFields)
-    }
 
     @Test fun nameChecksMatchSharedFixture() {
         val checks = loadFixture().objects("nameChecks")

@@ -345,7 +345,7 @@ internal fun applyEditAsText(
     val describeFailed = changesResult.isFailure
     // What Save would write, whether or not the change list names it, plus uncomposed DNS/host edits on preview failure.
     val dirty = DnsEditorBoundary.isDirty(draft, dnsPreview, baseline, openedDraft, hasChanges = changes.isNotEmpty()) ||
-        !RoutingChanges.same(composedPolicy, baselinePolicy)
+        !DnsDomain.sameJson(composedPolicy, baselinePolicy)
 
     // The full geofiles of the profile; a list file whose link is edited here is not downloaded yet.
     val revision = record?.let { it.string("assetRevision") + "/" + it.string("originalAssetRevision") }
