@@ -14,35 +14,9 @@ import 'package:elarni/tunnel_channel.dart';
 import 'package:elarni/wifi_network.dart';
 
 import 'elarni_app_test.dart' show openNetworkRoutes, reveal;
+import 'support/fake_system_proxy.dart';
 import 'support/live_domain.dart';
 import 'support/subscription_domain.dart';
-
-// An OS setting that is either the user's own or a port Elarni pointed it at.
-final class _FakeOS implements SystemProxy {
-  ProxySettings current = {'user': 'pac'};
-
-  @override
-  Future<ProxySettings> read() async => {...current};
-
-  @override
-  Future<void> point(int port, List<String> direct) async =>
-      current = {'port': port};
-
-  final restored = Completer<void>();
-
-  @override
-  Future<void> write(ProxySettings settings) async {
-    current = {...settings};
-    if (!restored.isCompleted) restored.complete();
-  }
-
-  @override
-  bool pointsAt(ProxySettings settings, int port) => settings['port'] == port;
-
-  @override
-  bool matchesPoint(ProxySettings settings, int port, List<String> direct) =>
-      settings['port'] == port;
-}
 
 // A core that answers each request with [answer]'s reply, if any, and exits
 // when its input closes; a [oneShot] core exits after its reply.
@@ -998,7 +972,7 @@ void main() {
     final temporary = await Directory.systemTemp.createTemp('elarni-second-');
     addTearDown(() => temporary.delete(recursive: true));
     final backup = File('${temporary.path}/Elarni/system-proxy.json');
-    final os = _FakeOS();
+    final os = FakeSystemProxy();
     expect(await SystemProxySession(os, backup).sync(10891), isNull);
 
     final second = DesktopProxy(
@@ -1022,7 +996,7 @@ void main() {
     final temporary = await Directory.systemTemp.createTemp('elarni-locked-');
     addTearDown(() => temporary.delete(recursive: true));
     final backup = File('${temporary.path}/Elarni/system-proxy.json');
-    final os = _FakeOS();
+    final os = FakeSystemProxy();
     expect(await SystemProxySession(os, backup).sync(10891), isNull);
 
     final next = DesktopProxy(
@@ -1050,7 +1024,7 @@ void main() {
       final temporary = await Directory.systemTemp.createTemp('elarni-prompt-');
       addTearDown(() => temporary.delete(recursive: true));
       final backup = File('${temporary.path}/Elarni/system-proxy.json');
-      final os = _FakeOS();
+      final os = FakeSystemProxy();
       expect(await SystemProxySession(os, backup).sync(10891), isNull);
 
       final release = Completer<void>();

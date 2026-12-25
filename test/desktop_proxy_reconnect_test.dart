@@ -9,6 +9,7 @@ import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/system_proxy.dart';
 
 import 'support/connected_proxy.dart';
+import 'support/fake_system_proxy.dart';
 import 'support/live_domain.dart';
 import 'support/subscription_domain.dart';
 import 'support/tun_guard_fixture.dart';
@@ -1004,7 +1005,7 @@ void main() {
   test('adaptive timer honors system proxy 30 s readback and retry deadlines', () async {
     final temp = await Directory.systemTemp.createTemp('elarni-proxy-deadline-');
     addTearDown(() => temp.delete(recursive: true));
-    final os = _FakeSystemProxy(), watch = Stopwatch()..start(), livenessDone = Completer<void>();
+    final os = FakeSystemProxy(), watch = Stopwatch()..start(), livenessDone = Completer<void>();
     var offset = Duration.zero;
     final fixture = await connectedProxy(
       systemProxy: SystemProxySession(os, File('${temp.path}/proxy.json'), clock: () => offset + watch.elapsed),
@@ -1023,16 +1024,6 @@ void main() {
     os.failPoint = false; offset += const Duration(milliseconds: 27500);
     await waitPort();
   });
-}
-
-final class _FakeSystemProxy implements SystemProxy {
-  ProxySettings current = {'user': 'pac'};
-  bool failPoint = false;
-  @override Future<ProxySettings> read() async => {...current};
-  @override Future<void> point(int port, List<String> direct) async { if (failPoint) throw StateError('fail'); current = {'port': port}; }
-  @override Future<void> write(ProxySettings settings) async => current = {...settings};
-  @override bool pointsAt(ProxySettings settings, int port) => settings['port'] == port;
-  @override bool matchesPoint(ProxySettings settings, int port, List<String> direct) => settings['port'] == port;
 }
 
 class _FakeCoreProcess implements Process {

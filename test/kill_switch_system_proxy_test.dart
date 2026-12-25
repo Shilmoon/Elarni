@@ -14,34 +14,13 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'elarni_app_test.dart' show reveal, selectCategory;
+import 'support/fake_system_proxy.dart';
 import 'support/fake_tunnel_control.dart';
 import 'support/subscription_domain.dart';
 
-// An OS setting that is either the user's own or a port Elarni pointed it at.
-final class _FakeOS implements SystemProxy {
-  ProxySettings current = {'user': 'pac'};
-
-  @override
-  Future<ProxySettings> read() async => {...current};
-
-  @override
-  Future<void> point(int port, List<String> direct) async =>
-      current = {'port': port};
-
-  @override
-  Future<void> write(ProxySettings settings) async => current = {...settings};
-
-  @override
-  bool pointsAt(ProxySettings settings, int port) => settings['port'] == port;
-
-  @override
-  bool matchesPoint(ProxySettings settings, int port, List<String> direct) =>
-      settings['port'] == port;
-}
-
 // A selected server whose core never starts, so every Connect ends failed:
 // the state an unexpected stop leaves too.
-Future<({DesktopProxy proxy, _FakeOS os, File backup})> failing(
+Future<({DesktopProxy proxy, FakeSystemProxy os, File backup})> failing(
   TunnelSettings settings,
 ) async {
   final temporary = await Directory.systemTemp.createTemp('elarni-kill-');
@@ -62,7 +41,7 @@ Future<({DesktopProxy proxy, _FakeOS os, File backup})> failing(
   });
   catalog.data['selectedNodeId'] = 'node';
   catalog.data['settings'] = settings.toMap();
-  final os = _FakeOS();
+  final os = FakeSystemProxy();
   final backup = File('${temporary.path}/Elarni/system-proxy.json');
   final proxy = DesktopProxy(
     corePath: 'unused-core',
@@ -242,7 +221,7 @@ void main() {
   });
 
   group('kill switch safety on automatic refresh and ICMP ping', () {
-    Future<({DesktopProxy proxy, _FakeOS os, List<String> methods, List<String?> events, CatalogMap Function() committed})>
+    Future<({DesktopProxy proxy, FakeSystemProxy os, List<String> methods, List<String?> events, CatalogMap Function() committed})>
     harness(
       TunnelSettings base, {
       bool failConnect = false,
@@ -273,7 +252,7 @@ void main() {
         listeners.clear();
       }
       addTearDown(closeListeners);
-      final os = _FakeOS();
+      final os = FakeSystemProxy();
       final compiled = jsonEncode({
         'inbounds': [
           if (settings.xrayTunEnabled) {'tag': 'elarni-tun', 'protocol': 'tun', 'settings': {}},
