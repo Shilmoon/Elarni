@@ -11,10 +11,10 @@ use crate::dns_editor::ISSUE_CODES;
 use crate::dns_lookups_tests::compile_editor_dns;
 use crate::ffi::{
     ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_UNSUPPORTED_VERSION,
-    ElarniBuffer, elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
 };
 use crate::routing::MAX_ROUTING_TARGETS;
 use crate::routing_explain_tests::Handle;
+use crate::test_support::ffi_raw;
 
 fn fixture_path(name: &str) -> String {
     format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
@@ -290,16 +290,7 @@ fn all_51_dns_editor_fixture_cases_replay_through_ffi_and_compile() {
 #[test]
 fn ffi_error_boundaries_and_extra_validation_cases() {
     let handle = Handle::new();
-    let check_raw = |body: &str, want| {
-        let (h, mut out) = (elarni_handle_new(), ElarniBuffer::default());
-        let st = unsafe {
-            let s = elarni_request(h, body.as_ptr(), body.len(), &mut out);
-            elarni_buffer_free(out);
-            elarni_handle_free(h);
-            s
-        };
-        assert_eq!(st, want);
-    };
+    let check_raw = |body: &str, want| assert_eq!(ffi_raw(body.as_bytes()).0, want);
     let v2 = r#"{"schemaVersion":2,"operation":"dnsDraft","payload":{"profile":{}}}"#;
     let unk = r#"{"schemaVersion":1,"operation":"dnsDraft","payload":{"profile":{}},"x":1}"#;
     check_raw(v2, ELARNI_STATUS_UNSUPPORTED_VERSION);
