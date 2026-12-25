@@ -1711,6 +1711,12 @@ struct SubscriptionChecks {
       let again = try await asks(refresh)
       try expect(again == nil, "an approval was not saved")
     }
+    // Of several failed downloads the one the user can approve is reported, else the first.
+    let need = RoutingApprovalRequirement(profileID: id, url: "", need: .init(riskCodes: [], candidateChain: []))
+    try expect(RoutingApprovalRequirement.reported(SubscriptionError.invalidFeed, need) is RoutingApprovalRequirement &&
+      RoutingApprovalRequirement.reported(need, SubscriptionError.invalidFeed) is RoutingApprovalRequirement &&
+      RoutingApprovalRequirement.reported(RoutingStoreError.notFound, SubscriptionError.invalidFeed) is RoutingStoreError,
+      "an earlier failure hid an approval")
     print("PASS a routing profile's geofile and list on a local server download once approved")
     return 1
   }

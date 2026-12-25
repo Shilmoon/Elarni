@@ -4373,7 +4373,7 @@ final class DesktopCatalog {
   // the route records the first error and retries on the shared schedule.
   // Only [sourceId], when given; its success says nothing of the other lists,
   // so it leaves the route's error and schedule as they were. Returns the
-  // error this refresh recorded. [fetch], when given, downloads instead of
+  // first download the user can approve, else the recorded error. [fetch], when given, downloads instead of
   // [native]: Connect bounds its downloads.
   Future<PlatformException?> refreshManaged(
     String id, {
@@ -4393,7 +4393,7 @@ final class DesktopCatalog {
     };
     final approvalRequired = managedApprovalRequired(item)..retainWhere(_managedUrls(sources).contains);
     final approved = catalogMap(item['approvedResources'] ?? {});
-    PlatformException? error;
+    PlatformException? error, approvable;
     for (final source in sources) {
       if (sourceId != null && source['id'] != sourceId) continue;
       final url = source['url'] as String?;
@@ -4412,7 +4412,10 @@ final class DesktopCatalog {
         approvalRequired.remove(url);
       } on PlatformException catch (failure) {
         if (failure.code == 'cancelled') rethrow;
-        if (failure.code == 'approval_required' && url != null) approvalRequired.add(url);
+        if (failure.code == 'approval_required' && url != null) {
+          approvalRequired.add(url);
+          approvable ??= failure;
+        }
         error ??= failure;
       }
     }
@@ -4467,6 +4470,6 @@ final class DesktopCatalog {
         'managedError': null,
       },
     });
-    return error;
+    return approvable ?? error;
   }
 }

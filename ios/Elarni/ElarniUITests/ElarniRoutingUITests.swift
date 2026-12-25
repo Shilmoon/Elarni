@@ -223,4 +223,34 @@ final class ElarniRoutingUITests: XCTestCase {
     XCTAssertFalse(app.alerts.firstMatch.exists)
     XCTAssertEqual(feed.requests, 2)
   }
+
+  // Each address of a redirect asks once, and the second approval keeps the first.
+  @MainActor
+  func testARefreshAsksOnceForEachAddressOfARedirect() throws {
+    let feed = try FeedFixture(body: "example.org\n")
+    defer { feed.stop() }
+    let address = "http://127.0.0.1:\(feed.port)"
+    let first = try FeedFixture(body: "", redirect: "\(address)/list.txt")
+    defer { first.stop() }
+    let app = launchApp()
+    importClipboard(app, text: "socks://127.0.0.1:1080#Fixture")
+    XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
+    let origin = "http://127.0.0.1:\(first.port)"
+    importClipboard(app, text: #"{"Name":"Redirected list","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ManagedSources":[{"id":"list","url":"\#(origin)/list.txt","destination":"direct","matchMode":"exact"}]}"#)
+    let refresh = app.buttons["routing.refresh"], question = app.alerts["Review download destination"]
+    XCTAssertTrue(refresh.waitForExistence(timeout: 15))
+    tapWhenEnabled(refresh)
+    for destinations in [origin, "\(origin), \(address)"] {
+      let names = NSPredicate(format: "label ENDSWITH %@", " Destinations: \(destinations).")
+      XCTAssertTrue(question.staticTexts.matching(names).firstMatch.waitForExistence(timeout: 10), question.debugDescription)
+      question.buttons["Continue"].tap()
+    }
+    XCTAssertTrue(question.waitForNonExistence(timeout: 5))
+    waitUntilEnabled(refresh)
+    XCTAssertEqual(feed.requests, 1)
+    tapWhenEnabled(refresh)
+    waitUntilEnabled(refresh)
+    XCTAssertFalse(app.alerts.firstMatch.exists)
+    XCTAssertEqual(feed.requests, 2)
+  }
 }

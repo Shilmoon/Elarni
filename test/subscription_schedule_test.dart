@@ -397,6 +397,41 @@ void main() {
     });
   });
 
+  test('a list that fails does not hide that another needs approval', () async {
+    final catalog = DesktopCatalog(
+      DesktopCatalog.empty(),
+      (_, payload) async {
+        if (Uri.parse(payload['url']! as String).host == 'first.example')
+          throw PlatformException(code: 'fetch_failed');
+        return payload['approvedChain'] == null
+            ? {
+                'warning': {
+                  'riskCodes': ['private_target'],
+                  'chain': ['fingerprint'],
+                  'destinations': ['https://second.example'],
+                },
+              }
+            : {'body': 'listed.example'};
+      },
+      _managedDomain,
+    );
+    catalog.putRoute({
+      'id': 'route',
+      'profile': {
+        'ManagedSources': [_source('first'), _source('second')],
+      },
+    });
+    final asked = ResourceApproval.of((await catalog.refreshManaged('route'))!)!;
+    expect(asked.destinations, ['https://second.example']);
+    expect(catalog.route('route')['managedError'], 'fetch_failed');
+
+    catalog.approveResource('route', asked.url, asked.chain);
+    expect((await catalog.refreshManaged('route'))?.code, 'fetch_failed');
+    expect(catalog.route('route')['lists'], {
+      'second': ['full:listed.example'],
+    });
+  });
+
   test('managedRefreshSchedule golden fixture replays through DesktopCatalog', () async {
     final now = DateTime.fromMillisecondsSinceEpoch(1767225600 * 1000);
     final hitPayloads = <CatalogMap>[];

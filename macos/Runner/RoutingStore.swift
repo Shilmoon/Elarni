@@ -53,6 +53,12 @@ struct RoutingApprovalRequirement: Error {
   let profileID: String
   let url: String
   let need: SubscriptionApprovalRequirement
+
+  /// Which failure of several downloads to report: the first, but before any other one the user can approve.
+  static func reported(_ earlier: Error?, _ error: Error) -> Error {
+    guard let earlier, earlier is RoutingApprovalRequirement || !(error is RoutingApprovalRequirement) else { return error }
+    return earlier
+  }
 }
 
 struct PolicyServerRef: Codable, Equatable, Hashable {

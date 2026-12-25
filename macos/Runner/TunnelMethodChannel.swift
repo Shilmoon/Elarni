@@ -506,7 +506,7 @@ final class TunnelMethodChannel {
                 for source in sources {
                   do { try await store.routing.refreshManaged(id: id, sourceID: source) }
                   catch is CancellationError { throw CancellationError() }
-                  catch { failure = failure ?? error }
+                  catch { failure = RoutingApprovalRequirement.reported(failure, error) }
                 }
                 try await self.commands.perform { await self.reclaimRoutingFiles() }
                 if let failure { throw failure }

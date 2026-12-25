@@ -783,20 +783,21 @@ final class IOSAppModel {
   }
 
   /// Refreshes routing data. A download that needs the user's approval asks, and Continue refreshes again.
-  func launchRoutingRefresh(_ refresh: @escaping @MainActor () async throws -> Void) {
+  func launchRoutingRefresh(approved: RoutingApprovalRequirement? = nil, _ refresh: @escaping @MainActor () async throws -> Void) {
     launch {
-      do { try await refresh() }
-      catch let need as RoutingApprovalRequirement { self.routingApproval = (need, refresh) }
+      do {
+        if let approved {
+          try self.catalog().routing.approveResource(id: approved.profileID, url: approved.url, chain: approved.need.candidateChain)
+        }
+        try await refresh()
+      } catch let need as RoutingApprovalRequirement { self.routingApproval = (need, refresh) }
     }
   }
 
   func approveRoutingDownload() {
     guard let (need, refresh) = routingApproval else { return }
     routingApproval = nil
-    launchRoutingRefresh {
-      try self.catalog().routing.approveResource(id: need.profileID, url: need.url, chain: need.need.candidateChain)
-      try await refresh()
-    }
+    launchRoutingRefresh(approved: need, refresh)
   }
 
   /// A save the page title reports: "Saving…", then "Saved" for a moment. `failed` runs when the save is refused.
@@ -1749,14 +1750,14 @@ final class IOSAppModel {
     let routing = try catalog().routing
     let sourceIDs = try routing.managedSourceIDs(profileID: profile.id)
     var refreshedAny = false
-    var firstError: Error?
+    var failure: Error?
     do {
       _ = try await routing.refreshGeofiles(id: profile.id, force: true)
       refreshedAny = true
     } catch is CancellationError {
       throw CancellationError()
     } catch {
-      firstError = error
+      failure = error
     }
     for sourceID in sourceIDs {
       try Task.checkCancellation()
@@ -1766,13 +1767,13 @@ final class IOSAppModel {
       } catch is CancellationError {
         throw CancellationError()
       } catch {
-        firstError = firstError ?? error
+        failure = RoutingApprovalRequirement.reported(failure, error)
       }
     }
     if refreshedAny {
       try await changingTunnel { [self] in try await synchronize() }
     }
-    if let firstError { throw firstError }
+    if let failure { throw failure }
   }
 
   /// The servers the extension's core moves to by itself when `nodeID`'s fails, without the restart a change of
