@@ -104,7 +104,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   subscription was fetched, after a Disconnect outside the VPN.
 - iPhone: Undo in the routing editor takes back one change at a time, including DNS, fixed addresses, the name, list links and
   Everything else, and the editor says on every tab why a profile cannot be saved.
-- iPhone: the Routing tab no longer stays on a spinner when you leave it while it loads and come back.
+- iPhone: the Routing tab no longer stays on a spinner when you leave it while it loads and come back, or when a profile you opened
+  earlier finishes loading late.
 - iPhone, Android: the Routing page no longer names a destination for all other traffic before it has read the profile, or when it
   cannot read it.
 - iPhone, macOS: messages that were in English on a Russian device are in Russian, such as the question before a connect link and those

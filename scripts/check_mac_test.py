@@ -33,7 +33,8 @@ class WorkspaceLock(unittest.TestCase):
         # The run inherits the write end, so the read end reports when all of it has ended.
         self.ended[run], running = os.pipe()
         self.addCleanup(os.close, self.ended[run])
-        process = subprocess.Popen(['sh', '-s', 'work', run, 'commit', '--', 'true'], env=dict(os.environ, HOME=str(self.home)), pass_fds=[running],
+        env = dict(os.environ, HOME=str(self.home), PATH=f'{self.home}/bin:{os.environ["PATH"]}')
+        process = subprocess.Popen(['sh', '-s', 'work', run, 'commit', '--', 'true'], env=env, pass_fds=[running],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         os.close(running)
         process.stdin.write(load_script('check-mac').START)
@@ -75,6 +76,22 @@ class WorkspaceLock(unittest.TestCase):
         self.assertEqual(process.returncode, 75, output)
         self.assertIn('Another run holds work: earlier', output)
         self.assertEqual((self.lock / 'run').read_text(), 'earlier\n')
+
+    def test_a_lock_released_while_it_is_read_is_free(self):
+        self.hold(os.getpid())
+        # The owner ends between the two reads of its lock.
+        cat = self.home / 'bin/cat'
+        cat.parent.mkdir()
+        cat.write_text('#!/bin/sh\ncase $1 in lock/*) [ ! -e "$HOME/read" ] || rm -rf lock; : > "$HOME/read";; esac\nexec /bin/cat "$@"\n')
+        cat.chmod(0o755)
+        process = self.start('second')
+        output, _ = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, output)
+        self.assertEqual((self.lock / 'run').read_text(), 'second\n')
+        self.end('second')
+
+    def test_runs_of_one_commit_in_one_second_have_their_own_names(self):
+        self.assertEqual(len({load_script('check-mac').run_name('a' * 40) for _ in range(5)}), 5)
 
     def test_a_run_leaves_a_lock_that_is_no_longer_its_own(self):
         process = self.start('first')

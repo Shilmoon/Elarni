@@ -457,6 +457,8 @@ final class RoutingExplainCache {
   func loadPolicy(_ key: PolicyKey, profileJSON: String, payload: () throws -> [String: Any]) async {
     if let running = policyLoads[key] { return await running.value }
     if let known = policyOverviews[key], known != .failed { return }
+    // Here, not when a load ends: an old load that ends late would remove the overview on the screen.
+    if policyOverviews.count >= 24 { policyOverviews = policyOverviews.filter { $0.value == .loading } }
     policyOverviews[key] = .loading
     let payload = Result { try payload() }
     // Its own task: a caller that leaves the page must not end the load for the one that comes back to it.
@@ -466,8 +468,6 @@ final class RoutingExplainCache {
       catch RoutingExplain.Failure.invalidRouting { state = .invalid }
       catch RoutingExplain.Failure.unsupportedVersion { state = .unsupportedVersion }
       catch { state = .failed }
-      // Only the newest few stay: a profile is re-read when its text or files change.
-      if policyOverviews.count > 24 { policyOverviews = policyOverviews.filter { $0.key == key || $0.value == .loading } }
       policyOverviews[key] = state
       policyLoads[key] = nil
       if case .ready(let data) = state { counts[profileJSON] = data.ruleCount }

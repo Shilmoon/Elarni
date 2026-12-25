@@ -13382,6 +13382,14 @@ final class ElarniTests: XCTestCase {
     }
     XCTAssertEqual(capReplies.count, 3)
     let establishedSessionCapReply = capReplies[2]
+    // A refresh before the answer asks this session a second time.
+    try await capModel.vpn.refreshProvider()
+    yieldCount = 0
+    while capReplies.count < 4 && yieldCount < 100 {
+      await Task.yield()
+      yieldCount += 1
+    }
+    XCTAssertEqual(capReplies.count, 4)
     // 1) Delivering the older `nil`-session reply (`clashGroupImport: 1`) must NOT overwrite the established session!
     nilSessionCapReply(["schemaVersion": 1, "code": "ok", "capabilities": ["manifest": 1, "selection": 1, "reload": 1, "dns": 1, "clashGroupImport": 1]])
     for _ in 0..<20 { await Task.yield() }
@@ -13395,11 +13403,14 @@ final class ElarniTests: XCTestCase {
     nilSessionLateFailureReply(nil)
     for _ in 0..<20 { await Task.yield() }
     XCTAssertEqual(capModel.negotiatedExtensionGroupImportVersion, 1, "delayed nil-session failure must not clobber established session capability")
+    capReplies[3](nil)
+    for _ in 0..<20 { await Task.yield() }
+    XCTAssertEqual(capModel.negotiatedExtensionGroupImportVersion, 1, "a second request that failed took the session's answer back")
     // The session has answered: later refreshes do not ask it again.
     try await capModel.vpn.refreshProvider()
     await capModel.readLivePolicy()
     for _ in 0..<20 { await Task.yield() }
-    XCTAssertEqual(capReplies.count, 3, "an answered session was asked for its capabilities again")
+    XCTAssertEqual(capReplies.count, 4, "an answered session was asked for its capabilities again")
   }
 
   /// The cores of an endpoint retry during which the monitor gives a standby server back. The missing standby server had
