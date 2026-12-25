@@ -4696,8 +4696,8 @@ struct SubscriptionChecks {
       let v2AfterDel = try store.backupCatalogV2()
       let v2AfterIDs = Set((v2AfterDel.document["routes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String })
       try expect(v2AfterIDs == [pubProfileID], "v2 backup after owner deletion leaked restricted derivative: \(v2AfterIDs)")
-      try expect((v2AfterDel.counts["excludedRoutes"] as? Int ?? 0) == 3,
-        "v2 backup excludedRoutes count expected 3, got \(v2AfterDel.counts)")
+      let profileCount = (store.routing.snapshot()["profiles"] as? [Any])?.count
+      try expect(profileCount == v2AfterIDs.count + 3, "the v2 backup left out other than 3 of \(profileCount ?? 0) profiles")
     }
 
     // 8. Findings 4, 5, 6: finishBackupRestore pins/deferred deletes, stale journal across asymmetric store revs, routing revision bumps

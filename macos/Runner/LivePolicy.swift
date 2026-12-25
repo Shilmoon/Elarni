@@ -606,6 +606,14 @@ struct PolicyRepairStatus: Equatable, Sendable {
   }
   var hasRepairs: Bool { affectedCount > 0 }
 
+  mutating func take(_ summary: RoutingStore.PolicyRepairSummary, catalogRevision: UInt64) {
+    pendingCatalogRevision = catalogRevision
+    pendingIdentityChanges = summary.pendingIdentityChanges
+    unavailableRules = summary.unavailableRules
+    blockedGroups = summary.blockedGroups
+    emptyGroups = summary.emptyGroups
+  }
+
   func channelMap(pendingIdentityChangeDetails: [[String: Any]] = []) -> [String: Any] {
     [
       "usingPreviousConfig": usingPreviousConfig,

@@ -885,14 +885,20 @@ struct NativeControlChecks {
     // VPN manager. Loopback exposes address-family selection without a tunnel.
     for (host, preference) in [("::1", "automatic"), ("::1", "ipv6"),
                                ("127.0.0.1", "automatic"), ("127.0.0.1", "ipv4")] {
-      let delay = try await TunnelMethodChannel.checkICMPProbe(host: host, timeout: 1, preferredIP: preference)
+      let delay = try await DarwinNetworkProbe.icmp(host: host, timeout: 1, preference: preference, minimumMilliseconds: 1)
       guard delay >= 1 && delay < 2000 else { throw Failure(message: "loopback ICMP timing") }
     }
     do {
-      _ = try await TunnelMethodChannel.checkICMPProbe(host: "::1", timeout: 1, preferredIP: "ipv4")
+      _ = try await DarwinNetworkProbe.icmp(host: "::1", timeout: 1, preference: "ipv4", minimumMilliseconds: 1)
       throw Failure(message: "IPv4 preference accepted IPv6")
-    } catch RunnerTunnelError.pingFailure {}
-    guard try await TunnelMethodChannel.checkICMPFallback() >= 1 else {
+    } catch DarwinNetworkProbe.Failure.unavailable {}
+    var hints = addrinfo(); hints.ai_family = AF_INET6; hints.ai_socktype = SOCK_DGRAM
+    var resolved: UnsafeMutablePointer<addrinfo>?
+    guard getaddrinfo("::1", nil, &hints, &resolved) == 0, let resolved else { throw Failure(message: "::1 did not resolve") }
+    defer { freeaddrinfo(resolved) }
+    var invalid = resolved.pointee
+    invalid.ai_addrlen = 0 // Deterministic socket failure; no external endpoint.
+    guard try await DarwinNetworkProbe.icmp(addresses: [invalid, resolved.pointee], timeout: 1, minimumMilliseconds: 1) >= 1 else {
       throw Failure(message: "ICMP did not try the next address after socket failure")
     }
     print("PASS production ICMP probe supports Automatic IPv4/IPv6, address fallback and explicit family")
@@ -9694,6 +9700,58 @@ struct NativeControlChecks {
     print("PASS lost Xray TUN switch replies reconcile committed switches and fail closed on ambiguous mutation")
   }
 
+  /// updatePolicyGroup takes its fields flat or as a nested group, and each form treats a null, a blocked reason and
+  /// a value of the wrong type in its own way. Leaves the group as it was: `select`, with member "m-a" selected.
+  static func policyGroupEditFormsCheck(_ groupID: String, store: SubscriptionStore, messenger: ControlMessenger) async throws {
+    func stored() -> PolicyGroup? { store.routing.policyGroupsSnapshot().first { $0.id == groupID } }
+    func arguments(_ fields: [String: Any], nested: Bool) -> [String: Any] {
+      (nested ? ["group": fields] : fields).merging(["id": groupID, "expectedRevision": store.coordinatedRevision]) { $1 }
+    }
+    func save(_ what: String, _ fields: [String: Any], nested: Bool = false, _ change: (inout PolicyGroup) -> Void = { _ in }) async throws {
+      var expected = stored()
+      if expected != nil { change(&expected!) }
+      _ = try await messenger.call("updatePolicyGroup", arguments: arguments(fields, nested: nested))
+      guard let group = stored(), group == expected else {
+        throw Failure(message: "\(what) left \(String(describing: stored())), not \(String(describing: expected))")
+      }
+    }
+    func refuse(_ code: String, _ fields: [String: Any], nested: Bool = false) async throws {
+      let group = stored(), revision = store.coordinatedRevision
+      try await messenger.refused(code, "updatePolicyGroup", arguments(fields, nested: nested))
+      guard stored() == group, store.coordinatedRevision == revision else { throw Failure(message: "a refused group edit was saved: \(fields)") }
+    }
+    guard stored()?.strategy == .select, stored()?.selectedMemberId == "m-a" else { throw Failure(message: "unexpected group: \(String(describing: stored()))") }
+
+    // Flat: a null name, strategy or selection, a value that is no text and a blocked reason are passed over.
+    try await save("flat nulls", ["name": NSNull(), "strategy": NSNull(), "selectedMemberId": NSNull(), "blockedReason": "nonsense"])
+    try await save("flat values that are no text", ["name": 1, "strategy": true, "selectedMemberId": 2])
+    try await refuse("policy_invalid", ["members": NSNull()])
+    // The null selection was passed over, and a fallback group takes none.
+    try await refuse("policy_invalid", ["strategy": "fallback", "selectedMemberId": NSNull()])
+    try await save("flat clearSelectedMember", ["strategy": "fallback", "selectedMemberId": "m-b", "clearSelectedMember": true]) {
+      $0.strategy = .fallback; $0.selectedMemberId = nil
+    }
+    try await save("a flat selection", ["strategy": "select", "selectedMemberId": "m-b"]) { $0.strategy = .select; $0.selectedMemberId = "m-b" }
+
+    // Nested: a null selection clears it, a null blocked reason is none, and anything else of the wrong type is refused.
+    try await save("a nested null selection", ["strategy": "fallback", "selectedMemberId": NSNull(), "blockedReason": NSNull()], nested: true) {
+      $0.strategy = .fallback; $0.selectedMemberId = nil
+    }
+    try await save("a nested selection", ["strategy": "select", "selectedMemberId": "m-b"], nested: true) { $0.strategy = .select; $0.selectedMemberId = "m-b" }
+    for fields in [["name": NSNull()], ["strategy": NSNull()], ["name": 1], ["blockedReason": "nonsense"]] as [[String: Any]] {
+      try await refuse("operation_failed", fields, nested: true)
+    }
+    try await refuse("policy_invalid", ["members": NSNull()], nested: true)
+    try await refuse("policy_invalid", ["id": "another-group", "name": "Mismatch"], nested: true)
+    try await save("a nested clearSelectedMember", ["strategy": "fallback", "clearSelectedMember": true], nested: true) {
+      $0.strategy = .fallback; $0.selectedMemberId = nil
+    }
+    try await save("a nested name and selection", ["name": "Office Nested", "strategy": "select", "selectedMemberId": "m-a"], nested: true) {
+      $0.name = "Office Nested"; $0.strategy = .select; $0.selectedMemberId = "m-a"
+    }
+    try await save("a flat name", ["name": "Office HQ"]) { $0.name = "Office HQ" }
+  }
+
   /// What the routing editor and the deletion dialogs send: a profile saved with its rules in one call, and what the
   /// rules naming a removed group, server or subscription get.
   static func editorSaveAndDeletionChecks(store: SubscriptionStore, messenger: ControlMessenger) async throws {
@@ -9957,6 +10015,7 @@ struct NativeControlChecks {
     guard (updated["group"] as? [String: Any])?["name"] as? String == "Office HQ" else {
       throw Failure(message: "flat updatePolicyGroup failed: \(updated)")
     }
+    try await policyGroupEditFormsCheck(groupID, store: store, messenger: messenger)
 
     // 2. Routing profile + updateRoutingPolicy + validateRoutingPolicy + routingOverview/routingCheck by ID.
     let createdProfile = try await messenger.call("createRoutingProfile", arguments: [
@@ -10087,12 +10146,14 @@ struct NativeControlChecks {
       throw Failure(message: "offline selectPolicyMember failed: \(selectedOffline)")
     }
     try await messenger.refused("policy_invalid", "checkPolicyGroup", ["id": groupID, "url": "https://evil.example/"])
-    try await messenger.refused("policy_revision_conflict", "confirmRoutingTarget", [
+    let confirmation: [String: Any] = [
       "locator": ["kind": "groupMember", "groupId": groupID, "memberId": "m-a"],
       "candidateServer": ["subscriptionId": subID, "nodeId": nodeA],
       "candidateIdentityDigest": String(repeating: "a", count: 64),
-      "expectedRevision": 0,
       "decision": ["kind": "acceptCandidate"],
+    ]
+    try await messenger.refused("policy_revision_conflict", "confirmRoutingTarget", [
+      "confirmations": [confirmation.merging(["expectedRevision": 0]) { $1 }],
     ])
 
     // 7. Finding 2: Omitted/null expectedRevision rejected with policy_revision_conflict on policy mutations.
@@ -10101,7 +10162,7 @@ struct NativeControlChecks {
       ("updatePolicyGroup", ["id": groupID, "name": "NoRev"]),
       ("deletePolicyGroup", ["id": groupID]),
       ("updateRoutingPolicy", ["id": profileID, "policy": ["version": 1, "rules": [["kind": "builtin", "action": "block"], ["kind": "builtin", "action": "proxy"], ["kind": "builtin", "action": "direct"]]]]),
-      ("confirmRoutingTarget", ["locator": ["kind": "groupMember", "groupId": groupID, "memberId": "m-a"], "candidateServer": ["subscriptionId": subID, "nodeId": nodeA], "candidateIdentityDigest": String(repeating: "a", count: 64), "decision": ["kind": "acceptCandidate"]]),
+      ("confirmRoutingTarget", ["confirmations": [confirmation]]),
     ] as [(String, [String: Any])] {
       try await messenger.refused("policy_revision_conflict", method, badArgs)
     }

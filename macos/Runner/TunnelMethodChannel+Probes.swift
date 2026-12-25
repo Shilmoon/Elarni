@@ -304,24 +304,6 @@ extension TunnelMethodChannel {
       throw RunnerTunnelError.icmpFailedRestored
     }
   }
-#if ELARNI_CONTROL_CHECKS
-  nonisolated static func checkICMPProbe(host: String, timeout: Int, preferredIP: String) async throws -> Int {
-    do { return try await DarwinNetworkProbe.icmp(host: host, timeout: timeout, preference: preferredIP, minimumMilliseconds: 1) }
-    catch is CancellationError { throw CancellationError() }
-    catch { throw RunnerTunnelError.pingFailure }
-  }
-  nonisolated static func checkICMPFallback() async throws -> Int {
-    var hints = addrinfo(); hints.ai_family = AF_INET6; hints.ai_socktype = SOCK_DGRAM
-    var resolved: UnsafeMutablePointer<addrinfo>?
-    guard getaddrinfo("::1", nil, &hints, &resolved) == 0, let resolved else { throw RunnerTunnelError.pingFailure }
-    defer { freeaddrinfo(resolved) }
-    var invalid = resolved.pointee
-    invalid.ai_addrlen = 0 // Deterministic socket failure; no external endpoint.
-    do { return try await DarwinNetworkProbe.icmp(addresses: [invalid, resolved.pointee], timeout: 1, minimumMilliseconds: 1) }
-    catch is CancellationError { throw CancellationError() }
-    catch { throw RunnerTunnelError.pingFailure }
-  }
-#endif
   nonisolated static func freePort() throws -> Int {
     do { return try DarwinNetworkProbe.freePort() }
     catch { throw RunnerTunnelError.pingFailure }

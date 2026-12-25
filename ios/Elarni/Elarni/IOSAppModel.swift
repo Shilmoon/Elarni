@@ -495,32 +495,8 @@ final class IOSAppModel {
       }
       catalog.activeSnapshotSecretRefs = { [weak self] in self?.activePlanSecretRefs() ?? [] }
       catalog.policyCapabilitiesProvider = { [weak self, weak catalog] in
-        let checkpoint = catalog?.releaseCheckpoint ?? ApplePolicyCapabilities.releaseCheckpoint
-        let coreCap: Int
-        if checkpoint.policyGroupImportVersion > 0,
-           let coreCaps = SubscriptionFeedFetcher.corePolicyCapabilities(),
-           (coreCaps["manifest"] as? Int) == 1 {
-          coreCap = max(0, min(1, (coreCaps["clashGroupImport"] as? Int)
-            ?? (coreCaps["policyGroupImportVersion"] as? Int)
-            ?? 0))
-        } else {
-          coreCap = 0
-        }
-        let helperCap = (self?.vpn.connected == true) ? (self?.negotiatedExtensionGroupImportVersion ?? 0) : 0
-        let effective = ApplePolicyCapabilities.intersect(
-          checkpoint: checkpoint,
-          host: checkpoint.policyGroupImportVersion,
-          domain: 1,
-          core: coreCap,
-          helper: helperCap
-        )
-        return ApplePolicyCapabilities(
-          policyGroupImportVersion: effective,
-          policyGroupsEnabled: checkpoint.policyGroupsEnabled,
-          fixedTargetsEnabled: checkpoint.fixedTargetsEnabled,
-          corePolicyGroupImportVersion: coreCap,
-          helperPolicyGroupImportVersion: helperCap
-        )
+        .negotiated(checkpoint: catalog?.releaseCheckpoint ?? ApplePolicyCapabilities.releaseCheckpoint,
+                    helper: self?.vpn.connected == true ? (self?.negotiatedExtensionGroupImportVersion ?? 0) : 0)
       }
       catalog.autoUpdateInterval = { [weak self] in Double(self?.preferences.autoUpdateHours ?? 4) * 3600 }
       catalog.recovery = { [weak self] in
@@ -4556,14 +4532,6 @@ extension IOSAppModel: LivePolicyHost {
 }
 
 private extension PolicyRepairStatus {
-  mutating func take(_ summary: RoutingStore.PolicyRepairSummary, catalogRevision: UInt64) {
-    pendingCatalogRevision = catalogRevision
-    pendingIdentityChanges = summary.pendingIdentityChanges
-    unavailableRules = summary.unavailableRules
-    blockedGroups = summary.blockedGroups
-    emptyGroups = summary.emptyGroups
-  }
-
   /// Why the running tunnel keeps an older configuration; nil when it runs the current one.
   mutating func diverge(_ reason: String?) {
     usingPreviousConfig = reason != nil

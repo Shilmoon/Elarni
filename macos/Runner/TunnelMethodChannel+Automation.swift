@@ -1172,6 +1172,21 @@ extension TunnelMethodChannel {
     try await selectAutomatically(current: context, healthy: healthy)
   }
 
+  /// Ends the recovery or optimization round that starts now, unless it is over by `deadline`.
+  private func expireRound(at deadline: Double) -> Task<Void, Never> {
+    let epoch = automation.epoch
+    return Task { @MainActor [weak self] in
+      guard let self else { return }
+      do { try await automationSleep(max(0, deadline - automationNow())) }
+      catch { return }
+      guard automation.epoch == epoch else { return }
+      automationStatus = "selectionDeadline"
+      _ = automation.scheduleRetry(now: automationNow(), jitter: automationJitter())
+      saveEpisode()
+      commands.invalidateAutomatic()
+    }
+  }
+
   func selectAutomatically(current: AutomationContext, healthy: Bool) async throws {
     let store = try subscriptionStore()
     if !healthy {
@@ -1180,17 +1195,7 @@ extension TunnelMethodChannel {
       let candidates = automation.recoveryCandidates(policy: automationConfiguration.policy,
         order: try recoveryOrder(current: current.nodeID), current: current.nodeID, now: automationNow())
       let deadline = min(automationNow() + 60, automation.remainingEpisodeTime ?? .infinity)
-      let epoch = automation.epoch
-      let expiry = Task { @MainActor [weak self] in
-        guard let self else { return }
-        do { try await automationSleep(max(0, deadline - automationNow())) }
-        catch { return }
-        guard automation.epoch == epoch else { return }
-        automationStatus = "selectionDeadline"
-        _ = automation.scheduleRetry(now: automationNow(), jitter: automationJitter())
-        saveEpisode()
-        commands.invalidateAutomatic()
-      }
+      let expiry = expireRound(at: deadline)
       defer { expiry.cancel() }
       for node in candidates {
         try requireAutomationContext(current)
@@ -1218,18 +1223,8 @@ extension TunnelMethodChannel {
     let nodes = automation.round(nodes: automationConfiguration.nodeIDs, current: current.nodeID, now: self.automationNow())
     guard !nodes.isEmpty else { throw AutomationFailure.exhaustedCandidates }
     let deadline = self.automationNow() + 60
-    let roundEpoch = automation.epoch
-    let roundDeadline = Task { @MainActor [weak self] in
-      guard let self else { return }
-      do { try await self.automationSleep(max(0, deadline - self.automationNow())) }
-      catch { return }
-      guard self.automation.epoch == roundEpoch else { return }
-      self.automationStatus = "selectionDeadline"
-      _ = self.automation.scheduleRetry(now: self.automationNow(), jitter: self.automationJitter())
-      self.saveEpisode()
-      self.commands.invalidateAutomatic()
-    }
-    defer { roundDeadline.cancel() }
+    let expiry = expireRound(at: deadline)
+    defer { expiry.cancel() }
     // A probe core's configuration for `node`, and its full hashed pacing lanes (reusing the
     // already-loaded outbound for legacy records saved before `probeKeys` existed).
     func probeConfig(_ node: String) throws -> (config: String, keys: Set<String>) {

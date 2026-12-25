@@ -74,6 +74,25 @@ struct ApplePolicyCapabilities: Equatable {
       helper: helper
     )
   }
+
+  /// The group import version in a capability reply of the core or the running extension; 0 unless its manifest is known.
+  static func groupImportVersion(in reply: [String: Any]?) -> Int {
+    guard let reply, reply["manifest"] as? Int == 1 else { return 0 }
+    return max(0, min(1, reply["clashGroupImport"] as? Int ?? 0))
+  }
+
+  /// What the release stage, the linked core and the running extension (`helper`) allow together.
+  static func negotiated(checkpoint: ApplePolicyReleaseCheckpoint, helper: Int) -> ApplePolicyCapabilities {
+    let host = checkpoint.policyGroupImportVersion
+    let core = host > 0 ? groupImportVersion(in: SubscriptionFeedFetcher.corePolicyCapabilities()) : 0
+    return ApplePolicyCapabilities(
+      policyGroupImportVersion: intersect(checkpoint: checkpoint, host: host, domain: 1, core: core, helper: helper),
+      policyGroupsEnabled: checkpoint.policyGroupsEnabled,
+      fixedTargetsEnabled: checkpoint.fixedTargetsEnabled,
+      corePolicyGroupImportVersion: core,
+      helperPolicyGroupImportVersion: helper
+    )
+  }
 }
 
 /// Deterministic crash-injection error for journal recovery tests (Plan §6.1).
@@ -2760,7 +2779,7 @@ final class SubscriptionStore {
   }
 
   /// Normalized validated Backup v2 DTO sanitized by Rust `sanitizeCatalogBackupV2` (Plan §3.4).
-  func backupCatalogV2() throws -> (document: [String: Any], excluded: [[String: String]], counts: [String: Any]) {
+  func backupCatalogV2() throws -> (document: [String: Any], excluded: [[String: String]]) {
     guard transaction == nil, !publicationRecoveryRequired else { throw SubscriptionError.invalidState }
     var excludedList: [[String: String]] = []
     var excludedIDs: Set<String> = []
@@ -2825,14 +2844,13 @@ final class SubscriptionStore {
         throw SubscriptionError.incompatibleProfile("This provider has disabled sharing and backups.")
       }
     }
-    return (normalized, excludedList, counts)
+    return (normalized, excludedList)
   }
 
   /// The document a backup seals, v2 while the catalog holds policy state v1 cannot carry, and what it leaves out.
   func backupDocument() throws -> (document: [String: Any], excluded: [[String: String]]) {
     guard routing.hasV2PolicyState else { return try backupCatalog() }
-    let backup = try backupCatalogV2()
-    return (backup.document, backup.excluded)
+    return try backupCatalogV2()
   }
 
   // The existing durable journal covers both catalog files. All restored IDs
