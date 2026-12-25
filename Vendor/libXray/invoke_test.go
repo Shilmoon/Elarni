@@ -169,7 +169,7 @@ func TestImportKeepsServersWhenTheMigrationHintIsInvalid(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			request, err := json.Marshal(map[string]any{"apiVersion": 1, "method": "importClientProfiles", "payload": map[string]any{
 				// Not a loopback server: in a public feed that line would be a provider's message.
-				"text": "socks://10.0.0.1:1080", "sourceURL": "https://feed.example/sub", "migrationHeaders": headers,
+				"text": "socks://10.0.0.1:1080", "sourceURL": "https://feed.example/sub", "headers": headers,
 			}})
 			if err != nil {
 				t.Fatal(err)

@@ -480,7 +480,7 @@ func TestCompiledTunBlocksItsOwnSubnets(t *testing.T) {
 	if err := json.Unmarshal(compiledRoutingJSON, &fixtures); err != nil {
 		t.Fatal(err)
 	}
-	desktop, err := WindowsTunnelConfig(fixtures["tun"], "Elarni")
+	desktop, err := WindowsTunnelConfig(fixtures["tun"], "Elarni", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -715,7 +715,7 @@ func TestCompiledPolicyInheritedDualStackFakeDNSSwitch(t *testing.T) {
 	}
 
 	v4A, v6A, genA := pickAndLookup(memberA)
-	if _, err := r.SelectPolicyGroup(group.BalancerTag, memberB); err != nil {
+	if _, err := r.UpdatePolicySelections([]appRouter.PolicySelectionUpdate{{Balancer: group.BalancerTag, Member: memberB}}); err != nil {
 		t.Fatal(err)
 	}
 	v4B, v6B, genB := pickAndLookup(memberB)
@@ -940,7 +940,7 @@ func TestCompiledPolicyExplainParityAgainstXrayRouter(t *testing.T) {
 	}
 
 	// Verify live group switch on g-media updates youtube.com while leaving g-work on SharedMemberTag.
-	if _, err := r.SelectPolicyGroup(bundle.Main.MediaBalancer, bundle.Main.MediaMemberATag); err != nil {
+	if _, err := r.UpdatePolicySelections([]appRouter.PolicySelectionUpdate{{Balancer: bundle.Main.MediaBalancer, Member: bundle.Main.MediaMemberATag}}); err != nil {
 		t.Fatal(err)
 	}
 	if got := pick("elarni-tun", "www.youtube.com", false); got != bundle.Main.MediaMemberATag {

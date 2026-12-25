@@ -7,8 +7,6 @@ import (
 	"crypto/tls"
 	"io"
 	"net"
-	"os"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,22 +14,6 @@ import (
 	"github.com/apernet/quic-go/internal/protocol"
 	"github.com/apernet/quic-go/internal/wire"
 )
-
-// rejectingPacketConn fails its writes with a full socket buffer (ENOBUFS) while reject is set, counting them.
-// It hides the socket's system-call interface, so quic-go sends every packet through WriteTo.
-type rejectingPacketConn struct {
-	net.PacketConn
-	reject   atomic.Bool
-	rejected atomic.Int32
-}
-
-func (c *rejectingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	if c.reject.Load() {
-		c.rejected.Add(1)
-		return 0, &net.OpError{Op: "write", Net: "udp", Addr: addr, Err: os.NewSyscallError("sendto", noBufferSpaceErrno)}
-	}
-	return c.PacketConn.WriteTo(p, addr)
-}
 
 // dialEchoThrough dials a loopback echo server over pc and returns the connection with a stream that echoed.
 func dialEchoThrough(t *testing.T, pc net.PacketConn) (*Conn, *Stream) {
@@ -78,13 +60,13 @@ func TestPingSentWaitsForAWriteTheSocketAccepted(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { socket.Close() })
-	pc := &rejectingPacketConn{PacketConn: socket}
+	pc := &flakyPacketConn{PacketConn: socket, err: noBufferSpaceErrno}
 	conn, str := dialEchoThrough(t, pc)
 
-	pc.reject.Store(true)
-	defer pc.reject.Store(false)
+	pc.fail.Store(1 << 30)
+	defer pc.fail.Store(0)
 	sent := conn.PingSent()
-	for deadline := time.Now().Add(5 * time.Second); pc.rejected.Load() == 0; time.Sleep(time.Millisecond) {
+	for deadline := time.Now().Add(5 * time.Second); pc.failed.Load() == 0; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("no write was attempted")
 		}
@@ -97,7 +79,7 @@ func TestPingSentWaitsForAWriteTheSocketAccepted(t *testing.T) {
 	if conn.Context().Err() != nil {
 		t.Fatal("rejected writes closed the connection")
 	}
-	pc.reject.Store(false)
+	pc.fail.Store(0)
 	select {
 	case <-sent:
 	case <-time.After(5 * time.Second):

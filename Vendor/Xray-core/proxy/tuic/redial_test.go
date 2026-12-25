@@ -612,7 +612,7 @@ func TestARefusalPublishedAfterTheReplacementCounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	signalMove(t, c)
-	for deadline := time.Now().Add(2*probeBound + time.Second); !old.liveAnswered(); time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(2*probeBound + time.Second); !old.any((*internet.CarrierWatch).Proven); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("healthy retired connection did not answer")
 		}

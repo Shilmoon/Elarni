@@ -1,7 +1,6 @@
 package conf
 
 import (
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -19,7 +18,7 @@ const (
 	maxObservatoryInterval = 24 * time.Hour
 )
 
-func validateObservatoryURL(raw string, method string) error {
+func validateObservatoryURL(raw string) error {
 	if raw == "" {
 		return nil
 	}
@@ -30,12 +29,6 @@ func validateObservatoryURL(raw string, method string) error {
 	scheme := strings.ToLower(u.Scheme)
 	if (scheme != "http" && scheme != "https") || u.Host == "" {
 		return errors.New("observatory URL must use http or https with a host")
-	}
-	if method == "" {
-		method = http.MethodGet
-	}
-	if _, err := http.NewRequest(method, raw, nil); err != nil {
-		return errors.New("invalid observatory request URL").Base(err)
 	}
 	return nil
 }
@@ -48,11 +41,8 @@ type ObservatoryConfig struct {
 }
 
 func (o *ObservatoryConfig) Build() (proto.Message, error) {
-	if err := validateObservatoryURL(o.ProbeURL, http.MethodGet); err != nil {
+	if err := validateObservatoryURL(o.ProbeURL); err != nil {
 		return nil, err
-	}
-	if o.ProbeInterval < 0 {
-		return nil, errors.New("observatory probeInterval must not be negative")
 	}
 	if o.ProbeInterval != 0 && (time.Duration(o.ProbeInterval) < minObservatoryInterval || time.Duration(o.ProbeInterval) > maxObservatoryInterval) {
 		return nil, errors.New("observatory probeInterval must be between 10s and 24h")

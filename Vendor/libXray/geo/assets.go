@@ -82,9 +82,6 @@ func fetchError(err error) error {
 }
 
 func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fetch) (*Prepared, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if len(request.Files) > 2 || len(request.Selectors)+len(request.Optional) > 65536 ||
 		request.Revision != "" && !assetRevision.MatchString(request.Revision) ||
 		request.Previous != "" && !assetRevision.MatchString(request.Previous) ||
@@ -191,9 +188,6 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 		if err != nil {
 			return nil, fetchError(err)
 		}
-		if ctx.Err() != nil {
-			return nil, errCanceled
-		}
 		if !downloaded {
 			if err := copyAssetFile(ctx, stored, original); err != nil {
 				if errors.Is(err, errTooLarge) || errors.Is(err, errCanceled) || err.Error() == "invalid_assets" {
@@ -201,9 +195,6 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 				}
 				return nil, errAssetsUnavailable
 			}
-		}
-		if ctx.Err() != nil {
-			return nil, errCanceled
 		}
 		target := filepath.Join(stage, name+".dat")
 		reduction, skips, err := reduceFile(ctx, name, original, target, request.Selectors, request.Optional, request.Reduce, request.DropUnreferenced)
@@ -220,9 +211,6 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 			}
 			if downloaded, validators, err = fetch(ctx, name, url, Validators{}, original); err != nil {
 				return nil, fetchError(err)
-			}
-			if ctx.Err() != nil {
-				return nil, errCanceled
 			}
 			reduction, skips, err = reduceFile(ctx, name, original, target, request.Selectors, request.Optional, request.Reduce, request.DropUnreferenced)
 		}
@@ -250,7 +238,7 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 			return nil, errors.New("assets_unavailable")
 		}
 		source, _ := json.Marshal(assetSource{URL: url, Validators: validators})
-		if writeAssetFile(filepath.Join(stage, name+".source.json"), source) != nil {
+		if writeSyncedFile(filepath.Join(stage, name+".source.json"), source) != nil {
 			return nil, errors.New("assets_unavailable")
 		}
 		kind := "domain"
@@ -265,11 +253,6 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 		}
 		if ctx.Err() != nil {
 			return nil, errCanceled
-		}
-		// CountGeoData's result is the file, not the function's return value.
-		counts, err := readFileNoFollow(filepath.Join(stage, name+".json"), MaxFileBytes)
-		if err != nil || !json.Valid(counts) {
-			return nil, errInvalid
 		}
 		digest, errDigest := sha256AssetFile(original)
 		if errDigest != nil {
@@ -286,9 +269,6 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 	if len(missing) > 0 {
 		slices.Sort(missing)
 		return nil, missing
-	}
-	if ctx.Err() != nil {
-		return nil, errCanceled
 	}
 	reusePrevious := false
 	// Reuse previous unless the caller pinned an explicit revision without opting into reuse.
@@ -371,14 +351,6 @@ func readAssetSourceFile(path string) (assetSource, bool) {
 		return assetSource{}, false
 	}
 	return source, true
-}
-
-func readAssetSource(path, url string) Validators {
-	source, ok := readAssetSourceFile(path)
-	if !ok || source.URL != url {
-		return Validators{}
-	}
-	return source.Validators
 }
 
 func sameAssetFiles(ctx context.Context, first, second string) (bool, error) {
@@ -527,15 +499,6 @@ func copyAssetFile(ctx context.Context, source, target string) error {
 		return err
 	}
 	return nil
-}
-
-func writeAssetFile(path string, data []byte) error {
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	_, writeErr := file.Write(data)
-	return errors.Join(writeErr, syncFileHook(file), file.Close())
 }
 
 func writeSyncedFile(path string, data []byte) error {

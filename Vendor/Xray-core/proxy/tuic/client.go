@@ -197,19 +197,6 @@ func (u *upstream) any(ok func(*internet.CarrierWatch) bool) bool {
 	return false
 }
 
-// liveAnswered reports whether u has an open QUIC connection proven alive since the move.
-func (u *upstream) liveAnswered() bool {
-	for _, socket := range u.sockets.open() {
-		if !socket.watch.Proven() {
-			continue
-		}
-		if conn := socket.quic.Load(); conn != nil && conn.Context().Err() == nil {
-			return true
-		}
-	}
-	return false
-}
-
 // canFallback reports whether a fresh dial failed because the new path could not reach the server,
 // rather than because the server rejected TLS/auth or the caller gave up.
 // One address of the server's name that refused the dial is enough to refuse, whichever address failed
@@ -745,10 +732,6 @@ func (c *ownedSocket) SetQUICConn(conn *quicgo.Conn) {
 // acknowledgement (no datagram queue to wait in), and packets received count as answers. The probe
 // went out once the packet with the PING was written, not when it was queued.
 func (c *ownedSocket) carrier() internet.CarrierProbe {
-	route := c.route
-	if route == nil {
-		route = func() internet.RouteState { return internet.RouteUnknown }
-	}
 	return internet.CarrierProbe{
 		Probe: func() bool {
 			conn := c.quic.Load()
@@ -768,7 +751,7 @@ func (c *ownedSocket) carrier() internet.CarrierProbe {
 			}
 			return 0
 		},
-		Route: route,
+		Route: c.route,
 		Done:  c.closed,
 		Fail: func() {
 			if conn := c.quic.Load(); conn != nil {
@@ -784,9 +767,7 @@ func (c *ownedSocket) Close() error {
 	var err error
 	c.once.Do(func() {
 		err = c.Conn.Close()
-		if c.closed != nil {
-			close(c.closed)
-		}
+		close(c.closed)
 		c.done()
 	})
 	return err

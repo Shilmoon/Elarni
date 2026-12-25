@@ -121,7 +121,7 @@ func checkProcessRules(rules []string) ProcessRuleCheckResponse {
 	processes, err := listProcesses()
 	response := ProcessRuleCheckResponse{Rules: make([]ProcessRuleCheck, 0, len(rules)), Listed: err == nil}
 	for _, rule := range rules {
-		check := ProcessRuleCheck{Rule: rule, Warnings: processRuleWarnings(rule)}
+		check := ProcessRuleCheck{Rule: rule, Warnings: ruleWarnings(rule, true)}
 		if rule != "-1" {
 			matcher := router.NewProcessNameMatcher([]string{rule})
 			// The programs a "children:" rule's program starts are not versions of it.
@@ -218,10 +218,6 @@ func (v *ruleVersions) told() []ProcessRuleVersion {
 	return v.found
 }
 
-func processRuleWarnings(rule string) []ProcessRuleWarning {
-	return ruleWarnings(rule, true)
-}
-
 // ruleWarnings checks a rule; throughLinks tells a rule that routing also matches at the path its
 // links lead to, as it matches path rules (router.RuleLinkTarget).
 func ruleWarnings(rule string, throughLinks bool) (warnings []ProcessRuleWarning) {
@@ -233,7 +229,7 @@ func ruleWarnings(rule string, throughLinks bool) (warnings []ProcessRuleWarning
 		if inner == "" || inner == "-1" || strings.HasPrefix(inner, "children:") {
 			return nil
 		}
-		warnings := processRuleWarnings(inner)
+		warnings := ruleWarnings(inner, true)
 		for i := range warnings {
 			if warnings[i].Suggestion != "" {
 				warnings[i].Suggestion = "children:" + warnings[i].Suggestion

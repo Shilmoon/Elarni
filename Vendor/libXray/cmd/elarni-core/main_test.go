@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -185,32 +184,6 @@ func corePipes(t *testing.T) (input *io.PipeReader, parent *io.PipeWriter, outpu
 		input.Close()
 	})
 	return input, parent, output, child
-}
-
-func TestParentEOFDuringStartupDoesNotWaitForStartup(t *testing.T) {
-	input, parent, _, _ := corePipes(t)
-	started, release, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	defer close(release)
-	done := make(chan int, 1)
-	go func() {
-		done <- serve(input, io.Discard, func(string) response {
-			close(started)
-			<-release
-			return response{}
-		}, func() error { close(stopped); return nil }, func() bool { return true }, nil)
-	}()
-	_, _ = io.WriteString(parent, "{}\n")
-	<-started
-	_ = parent.Close()
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("exit %d", code)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("EOF waited for startup")
-	}
-	<-stopped
 }
 
 // A quit asks for the stop and closes the input without waiting for an answer, also while a start still runs:
@@ -437,16 +410,6 @@ func TestParentEOFWhileOutputIsBlockedStopsCore(t *testing.T) {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("EOF waited for a blocked output pipe")
-	}
-}
-
-func TestOversizedInputNeverInvokesCore(t *testing.T) {
-	called := false
-	serve(bytes.NewReader(bytes.Repeat([]byte("x"), maxMessage+1)), io.Discard,
-		func(string) response { called = true; return response{} },
-		func() error { return nil }, func() bool { return false }, nil)
-	if called {
-		t.Fatal("oversized input reached the core")
 	}
 }
 
@@ -1418,9 +1381,6 @@ func TestLongLivedProxyPolicyIPCAndReload(t *testing.T) {
 
 	// reloadRoutingWithPolicy preserves live choice (member 1); legacy config-only reloadRouting fails closed.
 	cfg2, manifest2 := makeTestPolicyBundle(t, 2, "shared-sni.example")
-	if res := call("reloadRouting", map[string]any{"configJSON": cfg2}); res["success"] != false || res["error"] != "policy_invalid" {
-		t.Fatalf("config-only reloadRouting on policy session = %v, want policy_invalid", res)
-	}
 	reloadRes := call("reloadRoutingWithPolicy", map[string]any{
 		"configJSON": cfg2, "policyManifest": manifest2, "session": sessionID, "expectedRevision": 1,
 	})

@@ -21,7 +21,6 @@ import (
 // Router is an implementation of routing.Router.
 type Router struct {
 	domainStrategy Config_DomainStrategy
-	rules          atomic.Pointer[[]*Rule]
 	script         *scriptEngine
 	balancers      atomic.Pointer[map[string]*Balancer]
 	dns            dns.Client
@@ -114,10 +113,8 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
 		r.script = script
 	}
 
-	emptyRules := []*Rule{}
-	r.rules.Store(&emptyRules)
 	r.balancers.Store(&map[string]*Balancer{})
-	r.state.Store(&routerState{ownRules: emptyRules})
+	r.state.Store(&routerState{})
 	if err := r.ReloadRules(config, false); err != nil {
 		return err
 	}
@@ -372,7 +369,6 @@ func (r *Router) reloadRules(config *Config, shouldAppend bool, publish func()) 
 	r.published(publish, newRules[len(newRules)-len(config.Rule):])
 
 	r.balancers.Store(&newBalancers)
-	r.rules.Store(&newRules)
 	r.commitRulesReloadLocked(st, newRules, nil, r.initialized)
 	r.holdOwnerPrefetch(r.everyRule())
 	if !shouldAppend {
@@ -492,7 +488,6 @@ func (r *Router) RemoveRule(tag string) error {
 			removed = append(removed, rule)
 		}
 	}
-	r.rules.Store(&newRules)
 	r.commitRulesReloadLocked(st, newRules, nil, len(removed) > 0 && r.initialized)
 	r.holdOwnerPrefetch(newRules)
 	closeWebhooks(removed)
@@ -501,7 +496,7 @@ func (r *Router) RemoveRule(tag string) error {
 
 // ListRule implements routing.Router
 func (r *Router) ListRule() []routing.Route {
-	rules := *r.rules.Load()
+	rules := r.loadState().ownRules
 	ruleList := make([]routing.Route, 0, len(rules))
 	for _, rule := range rules {
 		ruleList = append(ruleList, &Route{
@@ -644,7 +639,6 @@ func (r *Router) guardOwnProxies() {
 	anyChanged := false
 	if rules, changed := guarded(ownRules); changed {
 		ownRules = rules
-		r.rules.Store(&rules)
 		anyChanged = true
 	}
 	// Elarni: and of every rule set, in use or not.

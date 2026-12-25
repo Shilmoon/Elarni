@@ -96,16 +96,6 @@ func startTestCore(t *testing.T, config string) {
 	t.Cleanup(func() { _ = instance.Close() })
 }
 
-func freeLoopbackPort(t *testing.T) int {
-	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	return listener.Addr().(*net.TCPAddr).Port
-}
-
 type pingReply struct {
 	Success bool         `json:"success"`
 	Error   string       `json:"error"`
@@ -146,10 +136,10 @@ func TestTransferCheckSeesAServerWhosePathFreezes(t *testing.T) {
 	go server.Serve(target)
 	defer server.Close()
 	local := "http://" + target.Addr().String()
-	refused := fmt.Sprintf("http://127.0.0.1:%d/big", freeLoopbackPort(t))
+	refused := fmt.Sprintf("http://127.0.0.1:%d/big", freePort(t))
 
 	const id = "11111111-2222-4333-8444-555555555555"
-	serverPort := freeLoopbackPort(t)
+	serverPort := freePort(t)
 	startTestCore(t, fmt.Sprintf(`{"log":{"loglevel":"none"},
 	  "inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"vless","settings":{"clients":[{"id":%q}],"decryption":"none"}}],
 	  "outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow","ip":["127.0.0.0/8"]}]}}]}`, serverPort, id))
@@ -159,7 +149,7 @@ func TestTransferCheckSeesAServerWhosePathFreezes(t *testing.T) {
 	direct := startFreezingRelay(t, target.Addr().String())
 	directURL := fmt.Sprintf("http://127.0.0.1:%d", direct.port())
 
-	socks := freeLoopbackPort(t)
+	socks := freePort(t)
 	temporary := map[string]any{
 		"configJSON": fmt.Sprintf(`{"log":{"loglevel":"none"},"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks"}],"outbounds":[%s]}`, socks, vless),
 		"proxy":      fmt.Sprintf("socks5://127.0.0.1:%d", socks),

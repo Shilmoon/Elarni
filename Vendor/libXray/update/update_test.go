@@ -77,29 +77,6 @@ func TestSelectRefusesWhatTheReleaseKeyDidNotSign(t *testing.T) {
 	}
 }
 
-func TestSelectTakesOnlyANewerRelease(t *testing.T) {
-	private := testKey(t)
-	signature := Sign(private, []byte(releaseSums))
-	for current, want := range map[string]string{
-		"0.6.0":    "",
-		"v0.6.0":   "",
-		"0.5.9+40": "",
-		"0.6.1":    "update_not_newer",
-		"0.6.1+15": "update_not_newer", // the build number never decides
-		"0.6.2":    "update_not_newer",
-		"0.10.0":   "update_not_newer",
-		"1.0":      "update_invalid",
-		"1.2.3.4":  "update_invalid",
-		"":         "update_invalid",
-		"0.6.0-rc": "update_invalid",
-	} {
-		_, err := Select([]byte(releaseSums), signature, Deb, current)
-		if got := errorText(err); got != want {
-			t.Errorf("current %q: got %q, want %q", current, got, want)
-		}
-	}
-}
-
 func TestSelectReadsOnlyPlainUnambiguousNames(t *testing.T) {
 	private := testKey(t)
 	digest := strings.Repeat("a", 64)

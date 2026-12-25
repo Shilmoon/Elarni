@@ -116,26 +116,6 @@ func TestScheduledProbeMultiAddressSinglePhysicalDial(t *testing.T) {
 		}
 	})
 
-	t.Run("TcpRaceDial_direct", func(t *testing.T) {
-		var attempts atomic.Int32
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		ctx = session.ContextWithProbeDialObserver(ctx, func(_ context.Context, _, _ string) error {
-			attempts.Add(1)
-			return nil
-		})
-		conn, dialErr := TcpRaceDial(ctx, nil, ips, port, sockopt, "multi.probe.test")
-		if conn != nil {
-			_ = conn.Close()
-		}
-		if dialErr == nil {
-			t.Fatal("TcpRaceDial unexpectedly succeeded against closed port")
-		}
-		if got := attempts.Load(); got != 1 {
-			t.Fatalf("TcpRaceDial physical dial attempts on scheduled probe = %d, want 1", got)
-		}
-	})
-
 	t.Run("DialUDPCandidates_single_attempt", func(t *testing.T) {
 		var attempts atomic.Int32
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

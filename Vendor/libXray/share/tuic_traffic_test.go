@@ -598,7 +598,7 @@ func tuicTrafficFixture(t *testing.T, host, mode string, expiry ...time.Time) ma
 			t.Fatal(err)
 		}
 		command := exec.Command(binary, arguments...)
-		output := &tuicFixtureLog{}
+		output := &lockedBuffer{}
 		command.Stdout, command.Stderr = output, output
 		t.Cleanup(func() {
 			if t.Failed() {
@@ -676,18 +676,6 @@ func tuicTrafficFixture(t *testing.T, host, mode string, expiry ...time.Time) ma
 	profile["log"] = map[string]any{"loglevel": "none"}
 	return profile
 }
-
-type tuicFixtureLog struct {
-	mu sync.Mutex
-	bytes.Buffer
-}
-
-func (b *tuicFixtureLog) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.Buffer.Write(p)
-}
-func (b *tuicFixtureLog) String() string { b.mu.Lock(); defer b.mu.Unlock(); return b.Buffer.String() }
 
 type tuicServerTLS struct{ config *tls.Config }
 

@@ -172,15 +172,6 @@ func (s *DNS) SetMaxContexts(limit int) {
 	pool.mu.Unlock()
 }
 
-// SetContextDrainGrace overrides how long retired F5 DNS contexts with in-flight lookups drain
-// before being forcibly closed. A non-positive value follows pathChangeGrace.
-func (s *DNS) SetContextDrainGrace(grace time.Duration) {
-	pool := s.contextPool()
-	pool.mu.Lock()
-	pool.drainGrace = grace
-	pool.mu.Unlock()
-}
-
 // ActiveContextCount reports how many isolated F5 DNS contexts are currently active.
 func (s *DNS) ActiveContextCount() int {
 	pool := s.contextPoolIfPresent()
@@ -459,7 +450,6 @@ type contextPool struct {
 	retiring      map[*dnsContext]struct{}
 	retiringOrder []*dnsContext
 	maxContexts   int
-	maxRetiring   int
 	drainGrace    time.Duration
 	closed        bool
 }
@@ -470,22 +460,7 @@ func newContextPool() *contextPool {
 		bySlot:      make(map[routing.DNSOwnerSlot]*dnsContext),
 		retiring:    make(map[*dnsContext]struct{}),
 		maxContexts: DefaultMaxDNSContexts,
-		maxRetiring: DefaultMaxRetiringDNSContexts,
 	}
-}
-
-func (p *contextPool) effectiveMaxContextsLocked() int {
-	if p.maxContexts <= 0 {
-		return DefaultMaxDNSContexts
-	}
-	return p.maxContexts
-}
-
-func (p *contextPool) effectiveMaxRetiringLocked() int {
-	if p.maxRetiring <= 0 {
-		return DefaultMaxRetiringDNSContexts
-	}
-	return p.maxRetiring
 }
 
 func (p *contextPool) effectiveDrainGraceLocked() time.Duration {
@@ -525,7 +500,7 @@ func (p *contextPool) moveActiveToRetiringLocked(dc *dnsContext, list *[]*dnsCon
 }
 
 func (p *contextPool) trimRetiringLocked(preferredSlot routing.DNSOwnerSlot) []*dnsContext {
-	limit := p.effectiveMaxRetiringLocked()
+	limit := DefaultMaxRetiringDNSContexts
 	var forceClose []*dnsContext
 	for len(p.retiringOrder) > limit {
 		victimIdx := -1
@@ -592,7 +567,7 @@ func (p *contextPool) acquire(view *DNS, callerCtx context.Context, key routing.
 		p.moveActiveToRetiringLocked(prev, &toRetire)
 	}
 
-	if len(p.active) >= p.effectiveMaxContextsLocked() {
+	if len(p.active) >= p.maxContexts {
 		forceClose := p.trimRetiringLocked(slot)
 		grace := p.effectiveDrainGraceLocked()
 		p.mu.Unlock()
@@ -605,7 +580,7 @@ func (p *contextPool) acquire(view *DNS, callerCtx context.Context, key routing.
 		return nil, nil, dns.ErrContextLimitExceeded
 	}
 
-	pinEgress := key.PinEgress() || routing.DNSEgressPinnedFromContext(callerCtx)
+	pinEgress := key.PinEgress()
 	dc, err := newDNSContext(view, key, pinEgress, p.forgetRetiring)
 	if err != nil {
 		forceClose := p.trimRetiringLocked(slot)
@@ -853,9 +828,7 @@ func (c *dnsContext) retire(grace time.Duration) {
 	}
 	if c.retireEntry == nil {
 		entry := &retiring{close: c.closeNow}
-		entry.Lock()
 		entry.timer = time.AfterFunc(grace, entry.run)
-		entry.Unlock()
 		c.retireEntry = entry
 	}
 	c.mu.Unlock()

@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -443,13 +442,11 @@ func TestXHTTPDroppedUploadConnectionsClose(t *testing.T) {
 				t.Fatal("upload not delivered")
 			}
 		}
-		runtime.GC() // drops the pooled upload socket
 	}
 	// The download GET stays open, and at most one upload socket is still pooled.
 	for deadline := time.Now().Add(5 * time.Second); open.Load() > 2; time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("%d sockets still open after the pool dropped them", open.Load())
 		}
-		runtime.GC()
 	}
 }

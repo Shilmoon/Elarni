@@ -269,11 +269,7 @@ func (s *ClassicNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<
 		s.Lock()
 		if !s.closed && s.requests[udpReq.msg.ID] == udpReq {
 			udpReq.resendTimer = entry
-			entry.Lock()
 			entry.timer = time.AfterFunc(s.resendAfter, entry.run)
-			entry.Unlock()
-		} else {
-			entry.close = nil
 		}
 		s.Unlock()
 	}

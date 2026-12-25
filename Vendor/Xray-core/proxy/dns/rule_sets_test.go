@@ -13,7 +13,6 @@ import (
 	"time"
 
 	appdns "github.com/xtls/xray-core/app/dns"
-	"github.com/xtls/xray-core/app/dns/fakedns"
 	"github.com/xtls/xray-core/app/proxyman"
 	proxyman_outbound "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
@@ -815,15 +814,13 @@ func (m *f5ProxyStubManager) ListHandlers(context.Context) []outbound.Handler {
 type f5ProxyDoHDispatcher struct {
 	mu        sync.Mutex
 	dials     map[string]int
-	queries   map[string]int
 	open      atomic.Int64
 	routeExit func(context.Context) string
 }
 
 func newF5ProxyDoHDispatcher() *f5ProxyDoHDispatcher {
 	return &f5ProxyDoHDispatcher{
-		dials:   make(map[string]int),
-		queries: make(map[string]int),
+		dials: make(map[string]int),
 	}
 }
 
@@ -853,12 +850,6 @@ func (d *f5ProxyDoHDispatcher) dialCount(exit string) int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.dials[exit]
-}
-
-func (d *f5ProxyDoHDispatcher) queryCount(exit string) int {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.queries[exit]
 }
 
 func f5AnswerPacket(exit string, query []byte) []byte {
@@ -957,9 +948,6 @@ func (d *f5ProxyDoHDispatcher) Dispatch(ctx context.Context, dest net.Destinatio
 					return
 				}
 				for _, b := range mb {
-					d.mu.Lock()
-					d.queries[exit]++
-					d.mu.Unlock()
 					if ans := f5AnswerPacket(exit, b.Bytes()); ans != nil {
 						reply := buf.New()
 						reply.Write(ans)
@@ -982,9 +970,6 @@ func (d *f5ProxyDoHDispatcher) Dispatch(ctx context.Context, dest net.Destinatio
 			(&http2.Server{}).ServeConn(far, &http2.ServeConnOpts{
 				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					query, _ := io.ReadAll(r.Body)
-					d.mu.Lock()
-					d.queries[exit]++
-					d.mu.Unlock()
 					w.Header().Set("Content-Type", "application/dns-message")
 					_, _ = w.Write(f5AnswerPacket(exit, query))
 				}),
@@ -1168,9 +1153,6 @@ func makeAppDNSForProxyTest(t *testing.T, disp routing.Dispatcher, withRecovery 
 	instance, err := core.New(&core.Config{})
 	common.Must(err)
 	common.Must(instance.AddFeature(disp))
-	fakeHolder, err := fakedns.NewFakeDNSHolder()
-	common.Must(err)
-	common.Must(instance.AddFeature(fakeHolder))
 
 	makeCfg := func(tag string) *appdns.Config {
 		scopedDomains := []*geodata.DomainRule{
@@ -1450,7 +1432,7 @@ func TestF5ProxyDNSFiveG1SwitchesWithAndWithoutRecovery(t *testing.T) {
 			// 2. Switch G1 FIVE TIMES with active G2 and default upstreams!
 			switches := []string{"exit-b", "exit-a", "exit-b", "exit-a", "exit-b"}
 			for i, member := range switches {
-				common.Must2(r.SelectPolicyGroup("g1", member))
+				common.Must2(r.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: member}}))
 				wantIP, wantCNAME := "10.1.0.1", "10.1.0.99"
 				wantV6 := ipv6Dead
 				if member == "exit-b" {
@@ -1547,7 +1529,7 @@ func TestF5ProxyDNSFiveG1SwitchesWithAndWithoutRecovery(t *testing.T) {
 			}
 
 			// Switch G1 to exit-a while exit-b has an in-flight query; send a new query on exit-a.
-			common.Must2(r.SelectPolicyGroup("g1", "exit-a"))
+			common.Must2(r.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: "exit-a"}}))
 			newID := id()
 			common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, namedQuery(newID, "drain.g1.test.", dnsmessage.TypeTXT))))
 			if msg := readReplyByID(t, replies, newID); msg.Answers[0].Body.(*dnsmessage.TXTResource).TXT[0] != "exit-a" {
@@ -1561,7 +1543,7 @@ func TestF5ProxyDNSFiveG1SwitchesWithAndWithoutRecovery(t *testing.T) {
 			}
 
 			// 4. Blocked policy group (member="") fails closed (SERVFAIL) without disturbing G2/default.
-			common.Must2(r.SelectPolicyGroup("g1", ""))
+			common.Must2(r.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: ""}}))
 			if msg := askDomain(t, writer, replies, id(), "g1.test.", dnsmessage.TypeA); msg.RCode != dnsmessage.RCodeServerFailure {
 				t.Fatalf("blocked G1 A rcode = %v, want SERVFAIL", msg.RCode)
 			}
@@ -1580,7 +1562,7 @@ func TestF5ProxyDNSFiveG1SwitchesWithAndWithoutRecovery(t *testing.T) {
 				if i%2 == 1 {
 					m = "exit-b"
 				}
-				common.Must2(r.SelectPolicyGroup("g1", m))
+				common.Must2(r.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: m}}))
 				assertA("g1.test.", map[string]string{"exit-a": "10.1.0.1", "exit-b": "10.2.0.2"}[m])
 				assertTXT("g1.test.", m)
 			}
@@ -1628,8 +1610,8 @@ func TestF5ProxyDNSContextCapExhaustionFailsClosed(t *testing.T) {
 		rules: []*DNSRule{
 			{action: RuleAction_Direct, qTypes: []uint16{uint16(dnsmessage.TypeTXT)}},
 		},
+		maxUpstreams: 2,
 	}
-	h.SetMaxUpstreams(2)
 
 	fwdDialer := newF5ForwardDialer()
 	reader, writer := pipe.New(pipe.WithoutSizeLimit())
@@ -1683,7 +1665,7 @@ func TestF5ProxyDNSContextCapExhaustionFailsClosed(t *testing.T) {
 	}
 
 	// Switching existing owner G1 STILL succeeds at cap=2 while G2 stays active and untouched!
-	common.Must2(r.SelectPolicyGroup("g1", "exit-b"))
+	common.Must2(r.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: "exit-b"}}))
 	if msg := askDomain(t, writer, replies, 10, "g1.test.", dnsmessage.TypeA); msg.RCode != dnsmessage.RCodeSuccess ||
 		net.IP(msg.Answers[0].Body.(*dnsmessage.AResource).A[:]).String() != "10.2.0.2" {
 		t.Fatalf("g1 switch at cap A failed: rcode=%v answers=%v", msg.RCode, msg.Answers)
@@ -1714,9 +1696,6 @@ func TestF5ProxyDNSFixedExitPinsEgressAndIsolatesIPv6(t *testing.T) {
 	instance, err := core.New(&core.Config{})
 	common.Must(err)
 	common.Must(instance.AddFeature(dohDisp))
-	fakeHolder, err := fakedns.NewFakeDNSHolder()
-	common.Must(err)
-	common.Must(instance.AddFeature(fakeHolder))
 	scopedRule := common.Must2(geodata.ParseDomainRule("full:scoped.fixed.test", geodata.Domain_Full))
 	dnsCfg := &appdns.Config{
 		QueryStrategy: appdns.QueryStrategy_USE_IP,
@@ -1873,8 +1852,8 @@ func TestF5ProxyDNSFixedExitPinsEgressAndIsolatesIPv6(t *testing.T) {
 	probeMu.Lock()
 	fixedProbesBefore := probeCounts["exit-b"]
 	probeMu.Unlock()
-	common.Must2(r.SelectPolicyGroup("g1", "exit-b"))
-	common.Must2(r.SelectPolicyGroup("g1", "exit-a"))
+	common.Must2(r.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: "exit-b"}}))
+	common.Must2(r.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: "exit-a"}}))
 	if msg := askDomain(t, writer, replies, 8, "fixed.test.", dnsmessage.TypeAAAA); len(msg.Answers) != 0 {
 		t.Fatalf("fixed.test AAAA after G1 switches = %d records, want 0", len(msg.Answers))
 	}
@@ -2131,7 +2110,7 @@ func TestF5FixedExitIgnoresUnrelatedIPRuleAndSharesIncarnationGeneration(t *test
 		if i%2 == 1 {
 			member = "exit-a"
 		}
-		common.Must2(r.SelectPolicyGroup("g1", member))
+		common.Must2(r.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "g1", Member: member}}))
 	}
 	if r.RouteGeneration() <= incB {
 		t.Fatalf("RouteGeneration = %d, expected > TagIncarnation(exit-b) = %d", r.RouteGeneration(), incB)

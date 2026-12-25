@@ -20,9 +20,6 @@ func diagnosticFamily(addr netip.Addr) int64 {
 }
 
 func (h *Handler) diagnosticEvent(ctx context.Context, name string, err error, values map[string]int64) {
-	if !flightrecorder.Enabled() {
-		return
-	}
 	if values == nil {
 		values = make(map[string]int64)
 	}

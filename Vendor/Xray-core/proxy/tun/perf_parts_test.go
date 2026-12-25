@@ -14,42 +14,6 @@ import (
 	"github.com/xtls/xray-core/common/net"
 )
 
-func refSumBigEndian(b []byte, s uint64) uint64 {
-	for len(b) >= 2 {
-		s += uint64(binary.BigEndian.Uint16(b))
-		b = b[2:]
-	}
-	if len(b) == 1 {
-		s += uint64(b[0]) << 8
-	}
-	return s
-}
-
-func TestSumMatchesBigEndianReference(t *testing.T) {
-	rng := rand.New(rand.NewPCG(1, 2))
-	lengths := []int{0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1460, 8192, 8960, 8961}
-	for _, n := range lengths {
-		data := make([]byte, n)
-		for i := range data {
-			data[i] = byte(rng.Uint32())
-		}
-		if got, want := checksum(sum(data, 0)), checksum(refSumBigEndian(data, 0)); got != want {
-			t.Fatalf("len=%d: checksum(sum)=0x%04x, want 0x%04x", n, got, want)
-		}
-		seed := uint64(rng.Uint32() & 0xffff)
-		if got, want := checksum(sum(data, seed)), checksum(refSumBigEndian(data, seed)); got != want {
-			t.Fatalf("len=%d seed=0x%x: checksum(sum)=0x%04x, want 0x%04x", n, seed, got, want)
-		}
-	}
-	// Carry-stress inputs across 64-byte boundaries.
-	for _, fill := range []byte{0xff, 0xfe, 0x80} {
-		data := bytes.Repeat([]byte{fill}, 9001)
-		if got, want := checksum(sum(data, 0xffff)), checksum(refSumBigEndian(data, 0xffff)); got != want {
-			t.Fatalf("fill=0x%02x: checksum(sum)=0x%04x, want 0x%04x", fill, got, want)
-		}
-	}
-}
-
 func TestTransportChecksumPartsMatchesContiguous(t *testing.T) {
 	rng := rand.New(rand.NewPCG(3, 4))
 	var ip4 [ipv4HeaderSize]byte

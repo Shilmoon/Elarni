@@ -18,16 +18,6 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-func unusedPort(t *testing.T) int {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
-}
-
 // nameServer answers A and AAAA queries from records (name without the final dot to an address of
 // either family) and everything else empty, on a loopback UDP port it returns.
 func nameServer(t *testing.T, records map[string]string) int {
@@ -93,7 +83,7 @@ func TestServerGetsTheSniffedNameWhileDirectKeepsTheIP(t *testing.T) {
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "site") }))
 	defer site.Close()
 	siteURL, _ := url.Parse(site.URL)
-	clientPort, serverPort := unusedPort(t), unusedPort(t)
+	clientPort, serverPort := freePort(t), freePort(t)
 	names := nameServer(t, map[string]string{"named.test": "2001:db8::1", "looped.test": "2001:db8::1", "named4.test": "192.0.2.1"})
 	// server-in stands in for the remote server: only a request that names the site reaches it.
 	instance, err := StartXrayFromJSON(fmt.Sprintf(`{
@@ -148,7 +138,7 @@ func TestServerGetsTheIPOfAPinnedName(t *testing.T) {
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "site") }))
 	defer site.Close()
 	siteURL, _ := url.Parse(site.URL)
-	clientPort, serverPort := unusedPort(t), unusedPort(t)
+	clientPort, serverPort := freePort(t), freePort(t)
 	// server-in refuses the name, as a server that resolves it elsewhere would; only a request for
 	// the pinned address reaches the site.
 	instance, err := StartXrayFromJSON(fmt.Sprintf(`{
@@ -232,7 +222,7 @@ func TestServerGetsTheIPv4AddressOfADisguisedConnection(t *testing.T) {
 			}()
 		}
 	}()
-	clientPort, serverPort := unusedPort(t), unusedPort(t)
+	clientPort, serverPort := freePort(t), freePort(t)
 	// The decoy is a real site with its own address, and somebody on the device has looked it up.
 	dnsPort := nameServer(t, map[string]string{"decoy.test": "192.0.2.9"})
 	// server-in refuses the name, as a server that looks it up reaches the site, and dials an IP.
@@ -289,7 +279,7 @@ func TestServerGetsTheAddressANameDoesNotDescribe(t *testing.T) {
 	named := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "by name") }))
 	defer named.Close()
 	namedURL, _ := url.Parse(named.URL)
-	clientPort, serverPort := unusedPort(t), unusedPort(t)
+	clientPort, serverPort := freePort(t), freePort(t)
 	names := nameServer(t, map[string]string{"elsewhere.test": "2001:db8::99", "real.test": "2001:db8::2"})
 	// server-in stands in for the remote server: a request for the dialed address reaches the
 	// origin, one that names real.test the host a lookup of that name leads to, any other name

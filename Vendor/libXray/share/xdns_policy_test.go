@@ -288,7 +288,7 @@ func TestXDNSCorpusStaysRefusedByPublicEntryPoints(t *testing.T) {
 		if err := ValidateClientFileAccess(profile); err == nil {
 			t.Errorf("%s: ValidateClientFileAccess accepted it", c.Name)
 		}
-		if _, err := WindowsTunnelConfig(profile, "Elarni"); err == nil {
+		if _, err := WindowsTunnelConfig(profile, "Elarni", nil); err == nil {
 			t.Errorf("%s: WindowsTunnelConfig accepted it", c.Name)
 		}
 	}

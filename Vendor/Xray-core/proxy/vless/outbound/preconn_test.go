@@ -90,7 +90,7 @@ func TestVLESSPreConnCapsConcurrencyBacksOffAndCleansUpOnClose(t *testing.T) {
 	// 1. Failing dialer: worker count capped at maxVLESSPreConns (even with testpre=1000),
 	// backs off instead of tight-looping, and stops cleanly on Close().
 	failDialer := &spyPreDialer{fail: true}
-	hFail := &Handler{testpre: 1000}
+	hFail := &Handler{baseCtx: context.Background(), testpre: 1000}
 	dest := net.TCPDestination(net.LocalHostIP, 443)
 	if _, _, ok := hFail.ensurePreConns(context.Background(), failDialer, dest); !ok {
 		t.Fatal("ensurePreConns returned false")
@@ -110,7 +110,7 @@ func TestVLESSPreConnCapsConcurrencyBacksOffAndCleansUpOnClose(t *testing.T) {
 
 	// 2. Succeeding dialer: unconsumed pre-connected sockets are closed when Handler.Close() runs.
 	okDialer := &spyPreDialer{fail: false}
-	hOk := &Handler{testpre: 4}
+	hOk := &Handler{baseCtx: context.Background(), testpre: 4}
 	if _, _, ok := hOk.ensurePreConns(context.Background(), okDialer, dest); !ok {
 		t.Fatal("ensurePreConns returned false")
 	}

@@ -1561,8 +1561,7 @@ func TestFailoverKeepsItsServerAcrossARoutingReload(t *testing.T) {
 
 // The selector takes only what the running core has.
 func TestFailoverRefusesWhatTheCoreLacks(t *testing.T) {
-	c := startFailoverCore(t, testFailoverTimings())
-	_ = c
+	startFailoverCore(t, testFailoverTimings())
 	StopFailover()
 	for name, spec := range map[string]FailoverSpec{
 		"no balancer":    {Balancer: "missing", Members: []string{"a", "b"}, Targets: []FailoverTarget{{URL: "http://probe.test/"}}},
@@ -1764,12 +1763,12 @@ func TestFailoverRefusedSelectSkipsCandidateAndExhausts(t *testing.T) {
 	// While b's probe is in flight (after PinTo succeeded), reload set-b without the balancer so
 	// b's probe passes but routes.Select refuses b.
 	dropBalancerFromSetB := func() {
-		if err := routes.ReloadRuleSets(buildRouter(true), map[string]*router.Config{"set-b": buildRouter(false)}); err != nil {
+		if err := routes.ReloadPublishingWithPolicy(buildRouter(true), map[string]*router.Config{"set-b": buildRouter(false)}, nil, nil); err != nil {
 			t.Errorf("ReloadRuleSets failed: %v", err)
 		}
 	}
 	restoreBalancerOnSetB := func() {
-		if err := routes.ReloadRuleSets(buildRouter(true), map[string]*router.Config{"set-b": buildRouter(true)}); err != nil {
+		if err := routes.ReloadPublishingWithPolicy(buildRouter(true), map[string]*router.Config{"set-b": buildRouter(true)}, nil, nil); err != nil {
 			t.Fatalf("restore ReloadRuleSets failed: %v", err)
 		}
 	}
@@ -2185,8 +2184,6 @@ func buildEightSameSNIFailoverFixture(t *testing.T) (members []string, memberKey
 		srv := newFailoverServer(t, tag)
 		if i < 8 {
 			srv.refuse()
-		} else {
-			c8 = srv
 		}
 		outbounds = append(outbounds, map[string]any{
 			"tag": tag, "protocol": "freedom", "settings": map[string]any{"redirect": srv.address},
@@ -2541,7 +2538,7 @@ func TestFailoverMultiPageRetriesAndHedgesRespect500msSpacing(t *testing.T) {
 
 // A queue timeout from ProbeScheduler MUST never mark a failover server down or trigger a switch.
 func TestFailoverQueueTimeoutNeverMarksServerFailed(t *testing.T) {
-	c := newFailoverCore(t)
+	newFailoverCore(t)
 
 	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	clock := newFakeProbeClock(baseTime)
@@ -2610,7 +2607,6 @@ func TestFailoverQueueTimeoutNeverMarksServerFailed(t *testing.T) {
 	if f.active != 0 || f.switches != 0 {
 		t.Fatalf("queue timeout unexpectedly switched active server: active=%d switches=%d", f.active, f.switches)
 	}
-	_ = c
 }
 
 // A failover candidate waiting > 3 s in the scheduler queue MUST still receive its full 3 s

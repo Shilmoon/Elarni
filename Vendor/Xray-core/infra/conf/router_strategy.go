@@ -1,7 +1,6 @@
 package conf
 
 import (
-	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -73,35 +72,21 @@ func (h HealthCheckSettings) Build() (proto.Message, error) {
 		return nil, errors.New("burstObservatory httpMethod must be HEAD or GET")
 	}
 	destination := strings.TrimSpace(h.Destination)
-	if err := validateObservatoryURL(destination, httpMethod); err != nil {
+	if err := validateObservatoryURL(destination); err != nil {
 		return nil, err
 	}
 	connectivity := strings.TrimSpace(h.Connectivity)
-	if err := validateObservatoryURL(connectivity, httpMethod); err != nil {
+	if err := validateObservatoryURL(connectivity); err != nil {
 		return nil, err
 	}
 	if h.SamplingCount < 0 || h.SamplingCount > maxHealthPingSamplingCount {
 		return nil, errors.New("burstObservatory sampling must be between 0 and 256")
-	}
-	if h.Interval < 0 {
-		return nil, errors.New("burstObservatory interval must not be negative")
 	}
 	if h.Interval != 0 && (time.Duration(h.Interval) < minObservatoryInterval || time.Duration(h.Interval) > maxObservatoryInterval) {
 		return nil, errors.New("burstObservatory interval must be between 10s and 24h")
 	}
 	if h.Timeout < 0 || time.Duration(h.Timeout) > maxHealthPingTimeout {
 		return nil, errors.New("burstObservatory timeout out of range")
-	}
-	effectiveInterval := time.Duration(h.Interval)
-	if effectiveInterval == 0 {
-		effectiveInterval = time.Minute
-	}
-	effectiveSampling := h.SamplingCount
-	if effectiveSampling == 0 {
-		effectiveSampling = 10
-	}
-	if int64(effectiveInterval) > math.MaxInt64/2/int64(effectiveSampling) {
-		return nil, errors.New("burstObservatory interval * sampling overflows duration")
 	}
 	return &burst.HealthPingConfig{
 		Destination:   destination,

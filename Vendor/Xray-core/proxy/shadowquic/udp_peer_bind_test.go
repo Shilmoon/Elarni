@@ -19,26 +19,6 @@ import (
 	"github.com/xtls/xray-core/transport/pipe"
 )
 
-func startLoopbackUDPEcho(t *testing.T) *net.UDPAddr {
-	t.Helper()
-	sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = sock.Close() })
-	go func() {
-		b := make([]byte, 4096)
-		for {
-			n, from, err := sock.ReadFromUDP(b)
-			if err != nil {
-				return
-			}
-			_, _ = sock.WriteToUDP(b[:n], from)
-		}
-	}()
-	return sock.LocalAddr().(*net.UDPAddr)
-}
-
 // Exercises the real Go-to-Rust SOCKS5 UDP ASSOCIATE path with two loopback source ports:
 // Go binds its UDP socket BEFORE UDP ASSOCIATE and sends that port over the authenticated
 // control stream; a rogue local port sending first is dropped by Rust and cannot hijack
@@ -46,7 +26,7 @@ func startLoopbackUDPEcho(t *testing.T) *net.UDPAddr {
 func TestShadowQUICGoToRustUDPAssociateBindsClientPortAndRejectsRogueLoopbackPort(t *testing.T) {
 	onlyProgram(t)
 	serverPort := StartTestServer(t)
-	echoAddr := startLoopbackUDPEcho(t)
+	echoAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(udpEchoServer(t))}
 
 	cfg := &ClientConfig{
 		Address:    xnet.NewIPOrDomain(xnet.LocalHostIP),
@@ -230,7 +210,7 @@ func TestShadowQUICClientProcessAdvertisesPreBoundUDPPortAndFiltersPeer(t *testi
 		_, _ = io.Copy(io.Discard, conn)
 	}()
 
-	stub := &stubNativeClient{running: true}
+	stub := &stubClient{}
 	c := &Client{
 		config: &ClientConfig{
 			Address:    xnet.NewIPOrDomain(xnet.LocalHostIP),
@@ -293,11 +273,3 @@ func TestShadowQUICClientProcessAdvertisesPreBoundUDPPortAndFiltersPeer(t *testi
 	_ = upW.Close()
 	<-procDone
 }
-
-type stubNativeClient struct {
-	running bool
-}
-
-func (s *stubNativeClient) Port() uint16  { return 0 }
-func (s *stubNativeClient) Running() bool { return s.running }
-func (s *stubNativeClient) Stop()         { s.running = false }

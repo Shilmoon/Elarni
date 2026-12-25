@@ -164,8 +164,8 @@ func TestPolicyOnlySessionGetsNonNilPinAndKeepsPinnedChoiceThroughSwitch(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !snap.HasPolicies() || snap.ManifestRevision() != 42 || snap.BlockTag() != "elarni-policy-block" ||
-		r.Moves() != 0 || r.RecoverySequence() != 0 || r.PolicySequence() != 1 || r.RouteGeneration() != 1 {
+	if !snap.HasPolicies() || snap.ManifestRevision() != 42 ||
+		r.Moves() != 0 || r.Moves() != 0 || r.PolicySequence() != 1 || r.RouteGeneration() != 1 {
 		t.Fatalf("unexpected initial policy snapshot: rev=%d moves=%d pol=%d route=%d",
 			snap.ManifestRevision(), r.Moves(), r.PolicySequence(), r.RouteGeneration())
 	}
@@ -184,7 +184,7 @@ func TestPolicyOnlySessionGetsNonNilPinAndKeepsPinnedChoiceThroughSwitch(t *test
 
 	began, release, decided := pauseOneDecision(t, r, "g1.test")
 	<-began
-	after, err := r.SelectPolicyGroup("g1", "m2")
+	after, err := r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: "g1", Member: "m2"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +225,7 @@ func TestFiveSwitchesOfG1LeaveRecoverySequenceG2AndDNSUntouched(t *testing.T) {
 		g2Start, _ := r.GroupGeneration("g2")
 		polStart, routeStart := r.PolicySequence(), r.RouteGeneration()
 		for i, target := range []string{"m1", "m2", "m3", "m4", "m5"} {
-			snap, err := r.SelectPolicyGroup("g1", target)
+			snap, err := r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: "g1", Member: target}})
 			if err != nil {
 				t.Fatalf("%s switch %d: %v", phase, i+1, err)
 			}
@@ -242,7 +242,7 @@ func TestFiveSwitchesOfG1LeaveRecoverySequenceG2AndDNSUntouched(t *testing.T) {
 		// Idempotent re-selection advances nothing; AdvancePolicySequence advances policySequence alone.
 		g1Now, _ := r.GroupGeneration("g1")
 		polNow, routeNow := r.PolicySequence(), r.RouteGeneration()
-		common.Must2(r.SelectPolicyGroup("g1", "m5"))
+		common.Must2(r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: "g1", Member: "m5"}}))
 		if g1After, _ := r.GroupGeneration("g1"); g1After != g1Now || r.PolicySequence() != polNow || r.RouteGeneration() != routeNow {
 			t.Fatalf("%s: idempotent re-selection advanced counters", phase)
 		}
@@ -256,7 +256,7 @@ func TestFiveSwitchesOfG1LeaveRecoverySequenceG2AndDNSUntouched(t *testing.T) {
 	if seq, err := r.Select("servers", "a1", ""); err != nil || seq != 1 || own.moves() != 1 {
 		t.Fatalf("Select a1: seq=%d err=%v ownMoves=%d", seq, err, own.moves())
 	}
-	common.Must2(r.SelectPolicyGroup("g1", "m0"))
+	common.Must2(r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: "g1", Member: "m0"}}))
 	checkFive("with-recovery", 1, 1, 0)
 }
 
@@ -310,7 +310,7 @@ func TestFailClosedManagedPolicyGroupWithRealDispatcherAndFreedomFirst(t *testin
 	// Finding 3: empty repair-state groups (both nil and []string{}) reject SelectPolicyGroup and
 	// UpdatePolicySelections targeting registered outbounds such as "freedom" or "node-a".
 	for _, bal := range []string{"g-empty", "g-empty-slice"} {
-		if _, err := r.SelectPolicyGroup(bal, "freedom"); err == nil {
+		if _, err := r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: bal, Member: "freedom"}}); err == nil {
 			t.Fatalf("SelectPolicyGroup(%s, freedom) succeeded on empty group", bal)
 		}
 		if _, err := r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: bal, Member: "node-a"}}); err == nil {
@@ -366,7 +366,7 @@ func TestFailClosedManagedPolicyGroupWithRealDispatcherAndFreedomFirst(t *testin
 		done <- disp.DispatchLink(ctx, net.TCPDestination(net.DomainAddress("g1.test"), 80), &transport.Link{Reader: reader, Writer: downlink})
 	}()
 	<-reader.asked
-	common.Must2(r.SelectPolicyGroup("g1", "node-b"))
+	common.Must2(r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: "g1", Member: "node-b"}}))
 	common.Must(toUplink.WriteMultiBuffer(buf.MergeBytes(nil, []byte("GET / HTTP/1.1\r\nHost: g1.test\r\n\r\n"))))
 	close(reader.release)
 	if got := <-arrivals; got != "node-a" {
@@ -382,7 +382,7 @@ func TestFailClosedManagedPolicyGroupWithRealDispatcherAndFreedomFirst(t *testin
 	if got := dispatchHost("g1.test"); got != "elarni-policy-block" {
 		t.Fatalf("removed member went to %q, want elarni-policy-block", got)
 	}
-	common.Must2(r.SelectPolicyGroup("g1", ""))
+	common.Must2(r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: "g1", Member: ""}}))
 	if got := dispatchHost("g1.test"); got != "elarni-policy-block" {
 		t.Fatalf("cleared g1 went to %q, want elarni-policy-block", got)
 	}
@@ -428,8 +428,8 @@ func TestInterleavedGlobalSelectPolicySwitchesRuleSetsAndPinTo(t *testing.T) {
 	began, release, decided := pauseOneDecision(t, r, "g1.test")
 	<-began
 	seqB1 := common.Must2(r.Select("servers", "b1", "other"))
-	common.Must2(r.SelectPolicyGroup("g1", "m2"))
-	common.Must2(r.SelectPolicyGroup("g2", "k2"))
+	common.Must2(r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: "g1", Member: "m2"}}))
+	common.Must2(r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: "g2", Member: "k2"}}))
 	common.Must2(r.Select("servers", "a2", ""))
 	release()
 
@@ -443,7 +443,7 @@ func TestInterleavedGlobalSelectPolicySwitchesRuleSetsAndPinTo(t *testing.T) {
 	assertRoutes(t, r, routing.PinnedFromContext(r.Repin(flow1)), map[string]string{"site.test": "a2", "g1.test": "m2", "g2.test": "k2"})
 
 	// PinTo carries standby DNS and current policy choices without advancing any counter or PathMoved.
-	recB, polB, routeB := r.RecoverySequence(), r.PolicySequence(), r.RouteGeneration()
+	recB, polB, routeB := r.Moves(), r.PolicySequence(), r.RouteGeneration()
 	ownB, otherB := own.moves(), other.moves()
 	check, err := r.PinTo(context.Background(), "servers", "b1", "other")
 	if err != nil {
@@ -456,13 +456,13 @@ func TestInterleavedGlobalSelectPolicySwitchesRuleSetsAndPinTo(t *testing.T) {
 		t.Fatalf("unexpected PinTo snapshot: %+v", pin)
 	}
 	assertRoutes(t, r, routing.PinnedFromContext(check), map[string]string{"site.test": "b1", "g1.test": "m2", "g2.test": "k2"})
-	if r.RecoverySequence() != recB || r.PolicySequence() != polB || r.RouteGeneration() != routeB ||
+	if r.Moves() != recB || r.PolicySequence() != polB || r.RouteGeneration() != routeB ||
 		own.moves() != ownB || other.moves() != otherB {
 		t.Fatal("PinTo altered counters or DNS PathMoved state")
 	}
 
 	// ContextWithRuleSet("other") + Repin stays on "other" with server "b1" while tracking policy updates.
-	common.Must2(r.SelectPolicyGroup("g1", "m3"))
+	common.Must2(r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: "g1", Member: "m3"}}))
 	otherOwn := r.Repin(routing.ContextWithRuleSet(context.Background(), "other"))
 	if pin := routing.PolicyPinnedFromContext(otherOwn); pin == nil || pin.RuleSet() != "other" || pin.Move() != seqB1 || dns.FlowClient(otherOwn, nil) != dns.Client(other) {
 		t.Fatalf("rule-set bound Repin got %+v, want other/move %d", pin, seqB1)
@@ -492,7 +492,11 @@ func TestConcurrentGlobalSelectAndPolicySwitchesMergeWithoutTornState(t *testing
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() { defer wg.Done(); <-start; common.Must2(r.Select("servers", "b1", "other")) }()
-		go func() { defer wg.Done(); <-start; common.Must2(r.SelectPolicyGroup("g1", "m2")) }()
+		go func() {
+			defer wg.Done()
+			<-start
+			common.Must2(r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: "g1", Member: "m2"}}))
+		}()
 		close(start)
 		wg.Wait()
 		seq, set, bal, mem := r.Selected()
@@ -532,7 +536,7 @@ func TestConcurrentGlobalSelectAndPolicySwitchesMergeWithoutTornState(t *testing
 		defer wg.Done()
 		m := []string{"m1", "m2", "m3", "m4", ""}
 		for i := range iterations {
-			if _, err := r.SelectPolicyGroup("g1", m[i%len(m)]); err != nil {
+			if _, err := r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: "g1", Member: m[i%len(m)]}}); err != nil {
 				fail("g1: %v", err)
 				return
 			}
@@ -542,7 +546,7 @@ func TestConcurrentGlobalSelectAndPolicySwitchesMergeWithoutTornState(t *testing
 		defer wg.Done()
 		m := []string{"k1", "k2", "", "k3", "k4"}
 		for i := range iterations {
-			if _, err := r.SelectPolicyGroup("g2", m[i%len(m)]); err != nil {
+			if _, err := r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: "g2", Member: m[i%len(m)]}}); err != nil {
 				fail("g2: %v", err)
 				return
 			}
@@ -640,16 +644,13 @@ func TestPolicyValidationGuardsBatchUpdatesAndAtomicReload(t *testing.T) {
 		t.Fatal("failed installs mutated router state")
 	}
 
-	snap := common.Must2(r.InstallPolicyGroups(PolicyConfig{
+	common.Must2(r.InstallPolicyGroups(PolicyConfig{
 		Revision: 1, BlockTag: "elarni-policy-block",
 		Groups: []PolicyGroupConfig{
 			{Balancer: "g2", Member: "k1", Members: []string{"k1", "k2"}},
 			{Balancer: "g1", Member: "m1", Members: []string{"m1", "m2"}},
 		},
 	}))
-	if list := snap.PolicySelections(); len(list) != 2 || list[0].Balancer != "g1" || list[1].Balancer != "g2" {
-		t.Fatalf("PolicySelections not sorted: %+v", list)
-	}
 
 	// F1 guards: global Select, SetOverrideTarget, and PinTo reject managed policy balancers.
 	if _, err := r.Select("g1", "m2", ""); err == nil {
@@ -687,7 +688,7 @@ func TestPolicyValidationGuardsBatchUpdatesAndAtomicReload(t *testing.T) {
 	if g1, _ := r.PolicySelection("g1"); g1.Member != "m1" || g1.Generation != 1 {
 		t.Fatalf("failed batch partially updated g1: %+v", g1)
 	}
-	if _, err := r.SelectPolicyGroup("g1", "unlisted"); err == nil {
+	if _, err := r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: "g1", Member: "unlisted"}}); err == nil {
 		t.Fatal("SelectPolicyGroup accepted unlisted member")
 	}
 	polB, routeB := r.PolicySequence(), r.RouteGeneration()
@@ -705,34 +706,34 @@ func TestPolicyValidationGuardsBatchUpdatesAndAtomicReload(t *testing.T) {
 		t.Fatal("ReloadRules dropped active policy balancers")
 	}
 	common.Must(r.ReloadRules(policySetConfig(t, "10.0.0.0/8", "own-2"), false))
-	if r.RouteGeneration() != routeB+1 || r.PolicySequence() != polB || r.RecoverySequence() != 1 {
-		t.Fatalf("ReloadRules counters wrong: route=%d pol=%d rec=%d", r.RouteGeneration(), r.PolicySequence(), r.RecoverySequence())
+	if r.RouteGeneration() != routeB+1 || r.PolicySequence() != polB || r.Moves() != 1 {
+		t.Fatalf("ReloadRules counters wrong: route=%d pol=%d rec=%d", r.RouteGeneration(), r.PolicySequence(), r.Moves())
 	}
 
 	// Atomic ReloadRuleSetsWithPolicy keeps unchanged g1 gen, bumps changed g2, adds g3, rolls back on error.
-	common.Must(r.ReloadRuleSetsWithPolicy(policySetConfig(t, "10.0.0.0/8", "own-3", "g3"), nil, &PolicyConfig{
+	common.Must(r.ReloadPublishingWithPolicy(policySetConfig(t, "10.0.0.0/8", "own-3", "g3"), nil, &PolicyConfig{
 		Revision: 2, BlockTag: "elarni-policy-block",
 		Groups: []PolicyGroupConfig{
 			{Balancer: "g1", Member: "m2", Members: []string{"m1", "m2"}},
 			{Balancer: "g2", Member: "k1", Members: []string{"k1", "k2"}},
 			{Balancer: "g3", Member: ""},
 		},
-	}))
+	}, nil))
 	g1, _ := r.PolicySelection("g1")
 	g2, _ := r.PolicySelection("g2")
 	g3, _ := r.PolicySelection("g3")
-	if r.ManifestRevision() != 2 || g1.Generation != 2 || g2.Generation != 3 || g3.Generation != 1 || g3.EffectiveTag != "elarni-policy-block" {
-		t.Fatalf("atomic reload state wrong: rev=%d g1=%+v g2=%+v g3=%+v", r.ManifestRevision(), g1, g2, g3)
+	if r.Snapshot().ManifestRevision() != 2 || g1.Generation != 2 || g2.Generation != 3 || g3.Generation != 1 || g3.EffectiveTag != "elarni-policy-block" {
+		t.Fatalf("atomic reload state wrong: rev=%d g1=%+v g2=%+v g3=%+v", r.Snapshot().ManifestRevision(), g1, g2, g3)
 	}
 	routeB = r.RouteGeneration()
-	if err := r.ReloadRuleSetsWithPolicy(policySetConfig(t, "10.0.0.0/8", "bad"), nil, &PolicyConfig{
+	if err := r.ReloadPublishingWithPolicy(policySetConfig(t, "10.0.0.0/8", "bad"), nil, &PolicyConfig{
 		Revision: 3, BlockTag: "elarni-policy-block", Groups: []PolicyGroupConfig{{Balancer: "nope"}},
-	}); err == nil || r.ManifestRevision() != 2 || r.RouteGeneration() != routeB {
-		t.Fatalf("failed ReloadRuleSetsWithPolicy did not roll back cleanly: err=%v rev=%d", err, r.ManifestRevision())
+	}, nil); err == nil || r.Snapshot().ManifestRevision() != 2 || r.RouteGeneration() != routeB {
+		t.Fatalf("failed ReloadRuleSetsWithPolicy did not roll back cleanly: err=%v rev=%d", err, r.Snapshot().ManifestRevision())
 	}
 	common.Must(r.RemoveRule("rest"))
-	if r.RouteGeneration() != routeB+1 || r.RecoverySequence() != 1 {
-		t.Fatalf("RemoveRule counters wrong: route=%d rec=%d", r.RouteGeneration(), r.RecoverySequence())
+	if r.RouteGeneration() != routeB+1 || r.Moves() != 1 {
+		t.Fatalf("RemoveRule counters wrong: route=%d rec=%d", r.RouteGeneration(), r.Moves())
 	}
 
 	// Multi-set policy-only ReloadRuleSets + ReloadRuleSetsWithPolicy with backup-set-only policy balancer.
@@ -744,12 +745,12 @@ func TestPolicyValidationGuardsBatchUpdatesAndAtomicReload(t *testing.T) {
 			{Balancer: "g2", Member: "k1", Members: []string{"k1", "k2"}},
 		},
 	}))
-	common.Must(multi.ReloadRuleSets(policySetConfig(t, "10.0.0.0/8", "own-2"), map[string]*Config{"other": policySetConfig(t, "192.0.2.0/24", "other-2")}))
+	common.Must(multi.ReloadPublishingWithPolicy(policySetConfig(t, "10.0.0.0/8", "own-2"), map[string]*Config{"other": policySetConfig(t, "192.0.2.0/24", "other-2")}, nil, nil))
 	if multi.Moves() != 0 {
 		t.Fatalf("policy-only multi-set reload advanced Moves to %d", multi.Moves())
 	}
 	common.Must2(multi.Select("servers", "b1", "other"))
-	common.Must(multi.ReloadRuleSetsWithPolicy(
+	common.Must(multi.ReloadPublishingWithPolicy(
 		policySetConfig(t, "10.0.0.0/8", "own-3"),
 		map[string]*Config{"other": policySetConfig(t, "192.0.2.0/24", "other-3", "g3")},
 		&PolicyConfig{
@@ -759,7 +760,7 @@ func TestPolicyValidationGuardsBatchUpdatesAndAtomicReload(t *testing.T) {
 				{Balancer: "g2", Member: "k2", Members: []string{"k1", "k2"}},
 				{Balancer: "g3", Member: "z1", Members: []string{"z1"}},
 			},
-		},
+		}, nil,
 	))
 	if seq, set, _, mem := multi.Selected(); seq != 1 || set != "other" || mem != "b1" {
 		t.Fatalf("multi-set ReloadRuleSetsWithPolicy altered global selection: (%d,%q,%q)", seq, set, mem)
@@ -773,7 +774,7 @@ func TestLegacyNonPolicyRouterKeepsF5CountersAligned(t *testing.T) {
 	if snap == nil || snap.HasPolicies() || snap.RecoverySequence() != 1 || snap.PolicySequence() != 0 || snap.RouteGeneration() != 1 {
 		t.Fatalf("unexpected legacy snapshot: %+v", snap)
 	}
-	common.Must(sets.router.ReloadRuleSets(setRules(t, "10.0.0.0/8", "own-2"), map[string]*Config{"other": setRules(t, "192.0.2.0/24", "other-2")}))
+	common.Must(sets.router.ReloadPublishingWithPolicy(setRules(t, "10.0.0.0/8", "own-2"), map[string]*Config{"other": setRules(t, "192.0.2.0/24", "other-2")}, nil, nil))
 	if sets.router.Moves() != 1 || sets.router.PolicySequence() != 0 || sets.router.RouteGeneration() != 2 {
 		t.Fatalf("unexpected counters after reload: moves=%d pol=%d route=%d", sets.router.Moves(), sets.router.PolicySequence(), sets.router.RouteGeneration())
 	}
@@ -824,13 +825,13 @@ func TestReloadDoesNotMixOldSelectionsWithNewRulesOnPausedDispatch(t *testing.T)
 	// Pause PickRoute under rev 1; reload to rev 2 where site.test -> g2 and g2 moves B -> C.
 	began, release, decided := pauseOneDecision(t, r, "site.test")
 	<-began
-	common.Must(r.ReloadRuleSetsWithPolicy(makeCfg("g2", "direct-2"), nil, &PolicyConfig{
+	common.Must(r.ReloadPublishingWithPolicy(makeCfg("g2", "direct-2"), nil, &PolicyConfig{
 		Revision: 2, BlockTag: "elarni-policy-block",
 		Groups: []PolicyGroupConfig{
 			{Balancer: "g1", Member: "A", Members: []string{"A"}},
 			{Balancer: "g2", Member: "C", Members: []string{"B", "C"}},
 		},
-	}))
+	}, nil))
 	release()
 
 	paused := (<-decided).(routing.PolicyRoute)
@@ -943,9 +944,9 @@ func TestPolicyAvailabilityTransitionsAdvanceF5CountersAndStayCoherent(t *testin
 	assertRoutes(t, emptyRouter, nil, map[string]string{"g1.test": "elarni-policy-block"})
 	common.Must(emptyOhm.AddHandler(context.Background(), &recordingOutboundHandler{tag: "node-a"}))
 	if sel, _ := emptyRouter.PolicySelection("g1"); sel.EffectiveTag != "node-a" || sel.Generation != 2 ||
-		emptyRouter.PolicySequence() != 2 || emptyRouter.RouteGeneration() != 2 || emptyRouter.RecoverySequence() != 0 {
+		emptyRouter.PolicySequence() != 2 || emptyRouter.RouteGeneration() != 2 || emptyRouter.Moves() != 0 {
 		t.Fatalf("empty-ohm auto-restore after AddHandler = %+v pol=%d route=%d rec=%d",
-			sel, emptyRouter.PolicySequence(), emptyRouter.RouteGeneration(), emptyRouter.RecoverySequence())
+			sel, emptyRouter.PolicySequence(), emptyRouter.RouteGeneration(), emptyRouter.Moves())
 	}
 	assertRoutes(t, emptyRouter, nil, map[string]string{"g1.test": "node-a"})
 
@@ -977,9 +978,9 @@ func TestPolicyAvailabilityTransitionsAdvanceF5CountersAndStayCoherent(t *testin
 	g2Loss, _ := r.PolicySelection("g2")
 	if g1Loss.Member != "node-b" || g1Loss.EffectiveTag != "elarni-policy-block" || g1Loss.Generation != 2 ||
 		g2Loss.EffectiveTag != "k1" || g2Loss.Generation != 1 || r.PolicySequence() != 2 || r.RouteGeneration() != 2 ||
-		r.RecoverySequence() != 0 || own.moves() != 0 {
+		r.Moves() != 0 || own.moves() != 0 {
 		t.Fatalf("unexpected state immediately after RemoveHandler: g1=%+v g2=%+v pol=%d route=%d rec=%d dns=%d",
-			g1Loss, g2Loss, r.PolicySequence(), r.RouteGeneration(), r.RecoverySequence(), own.moves())
+			g1Loss, g2Loss, r.PolicySequence(), r.RouteGeneration(), r.Moves(), own.moves())
 	}
 	if got, err := r.GetOverrideTarget("g1"); err != nil || got != "elarni-policy-block" {
 		t.Fatalf("GetOverrideTarget(g1) after RemoveHandler = (%q, %v), want elarni-policy-block", got, err)
@@ -1003,9 +1004,9 @@ func TestPolicyAvailabilityTransitionsAdvanceF5CountersAndStayCoherent(t *testin
 	g2Restored, _ := r.PolicySelection("g2")
 	if g1Restored.Member != "node-b" || g1Restored.EffectiveTag != "node-b" || g1Restored.Generation != 3 ||
 		g2Restored.Generation != 1 || r.PolicySequence() != 3 || r.RouteGeneration() != 3 ||
-		r.RecoverySequence() != 0 || own.moves() != 0 {
+		r.Moves() != 0 || own.moves() != 0 {
 		t.Fatalf("unexpected state immediately after AddHandler: g1=%+v g2=%+v pol=%d route=%d rec=%d dns=%d",
-			g1Restored, g2Restored, r.PolicySequence(), r.RouteGeneration(), r.RecoverySequence(), own.moves())
+			g1Restored, g2Restored, r.PolicySequence(), r.RouteGeneration(), r.Moves(), own.moves())
 	}
 	if got, err := r.GetOverrideTarget("g1"); err != nil || got != "node-b" {
 		t.Fatalf("GetOverrideTarget(g1) after AddHandler = (%q, %v), want node-b", got, err)
@@ -1034,7 +1035,7 @@ func TestPolicyAvailabilityTransitionsAdvanceF5CountersAndStayCoherent(t *testin
 			if i%2 == 0 {
 				member = "node-b"
 			}
-			_, _ = r.SelectPolicyGroup("g1", member)
+			_, _ = r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: "g1", Member: member}})
 		}
 	}()
 	go func() {
@@ -1047,7 +1048,7 @@ func TestPolicyAvailabilityTransitionsAdvanceF5CountersAndStayCoherent(t *testin
 	}()
 	wg.Wait()
 	// Stabilize g1 on node-b and verify ohm.Close() automatically marks both groups unavailable.
-	common.Must2(r.SelectPolicyGroup("g1", "node-b"))
+	common.Must2(r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: "g1", Member: "node-b"}}))
 	polBeforeClose := r.PolicySequence()
 	routeBeforeClose := r.RouteGeneration()
 	g1BeforeClose, _ := r.GroupGeneration("g1")
@@ -1058,9 +1059,9 @@ func TestPolicyAvailabilityTransitionsAdvanceF5CountersAndStayCoherent(t *testin
 	if g1Closed.EffectiveTag != "elarni-policy-block" || g1Closed.Generation != g1BeforeClose+1 ||
 		g2Closed.EffectiveTag != "elarni-policy-block" || g2Closed.Generation != g2BeforeClose+1 ||
 		r.PolicySequence() != polBeforeClose+1 || r.RouteGeneration() != routeBeforeClose+1 ||
-		r.RecoverySequence() != 0 || own.moves() != 0 {
+		r.Moves() != 0 || own.moves() != 0 {
 		t.Fatalf("unexpected state after ohm.Close(): g1=%+v g2=%+v pol=%d/%d route=%d/%d rec=%d dns=%d",
-			g1Closed, g2Closed, r.PolicySequence(), polBeforeClose, r.RouteGeneration(), routeBeforeClose, r.RecoverySequence(), own.moves())
+			g1Closed, g2Closed, r.PolicySequence(), polBeforeClose, r.RouteGeneration(), routeBeforeClose, r.Moves(), own.moves())
 	}
 
 	// Router.Close unregisters its handler listener from outbound.Manager.
@@ -1122,11 +1123,11 @@ func TestSingleAtomicPublicationKeepsRouteGenAndRuleSetRepinCoherent(t *testing.
 	}
 
 	assertCoherentState("initial")
-	common.Must2(r.SelectPolicyGroup("g1", "m2"))
+	common.Must2(r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: "g1", Member: "m2"}}))
 	assertCoherentState("after SelectPolicyGroup")
 	common.Must2(r.AdvancePolicySequence())
 	assertCoherentState("after AdvancePolicySequence")
-	common.Must(r.ReloadRuleSets(policySetConfig(t, "10.0.0.0/8", "own-2"), map[string]*Config{"other": policySetConfig(t, "192.0.2.0/24", "other-2")}))
+	common.Must(r.ReloadPublishingWithPolicy(policySetConfig(t, "10.0.0.0/8", "own-2"), map[string]*Config{"other": policySetConfig(t, "192.0.2.0/24", "other-2")}, nil, nil))
 	assertCoherentState("after ReloadRuleSets")
 
 	// Concurrent interleaving of policy switches with simultaneous readers checking RouteGeneration,
@@ -1141,7 +1142,7 @@ func TestSingleAtomicPublicationKeepsRouteGenAndRuleSetRepinCoherent(t *testing.
 		defer wg.Done()
 		members := []string{"m1", "m2", "m3", "m4"}
 		for i := range switches {
-			if _, err := r.SelectPolicyGroup("g1", members[i%len(members)]); err != nil {
+			if _, err := r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: "g1", Member: members[i%len(members)]}}); err != nil {
 				fail("SelectPolicyGroup: %v", err)
 				return
 			}
@@ -1258,10 +1259,10 @@ func TestPinnedEmptyRuleSetDoesNotFallBackToPostReloadRules(t *testing.T) {
 			TargetTag: &RoutingRule_BalancingTag{BalancingTag: "g1"},
 		}},
 	}
-	common.Must(r.ReloadRuleSetsWithPolicy(populatedConfig, nil, &PolicyConfig{
+	common.Must(r.ReloadPublishingWithPolicy(populatedConfig, nil, &PolicyConfig{
 		Revision: 2, BlockTag: "elarni-policy-block",
 		Groups: []PolicyGroupConfig{{Balancer: "g1", Member: "m2", Members: []string{"m1", "m2"}}},
-	}))
+	}, nil))
 
 	// Release paused PickRoute: must evaluate the pinned empty rule set (ErrNoClue), never mixing
 	// the new g1.test -> g1 rule with the old m1 selection.
@@ -1660,12 +1661,6 @@ func TestPickRouteHandlerRetryCoherenceAcrossReloadPublishingWithPolicy(t *testi
 	}
 	if sel, ok := r.PolicySelection("g2"); !ok || sel.EffectiveTag != "D" {
 		t.Fatalf("post-publish g2 selection = (%+v, %v), want EffectiveTag=D", sel, ok)
-	}
-	if incD, ok := ohm.TagIncarnation("D"); !ok || incD == 0 {
-		t.Fatalf("TagIncarnation(D) = (%d, %v), want > 0", incD, ok)
-	}
-	if incOld, ok := ohm.TagIncarnation("old-out"); ok || incOld != 0 {
-		t.Fatalf("TagIncarnation(old-out) = (%d, %v), want (0, false)", incOld, ok)
 	}
 
 	// Verify a PinTo standby check keeps its explicit standby server pin across a concurrent

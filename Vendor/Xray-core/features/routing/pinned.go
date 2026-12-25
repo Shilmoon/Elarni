@@ -45,24 +45,17 @@ type PolicyPinned interface {
 	PolicySequence() uint64   // advances on any policy group install, switch, or status event
 	RouteGeneration() uint64  // advances on any effective route change (global, policy, reload)
 	ManifestRevision() uint64
-	BlockTag() string
 	RecoveryBalancer() string
 	RecoveryMember() string
 	GroupGeneration(balancer string) (uint64, bool)
 	PolicySelection(balancer string) (PolicyGroupSnapshot, bool)
-	PolicySelections() []PolicyGroupSnapshot
 	HasPolicies() bool
 }
 
 // PolicyPinner extends Pinner with current F5 sequence/generation and snapshot accessors.
 type PolicyPinner interface {
 	Pinner
-	RecoverySequence() uint64
-	PolicySequence() uint64
 	RouteGeneration() uint64
-	ManifestRevision() uint64
-	GroupGeneration(balancer string) (uint64, bool)
-	PolicySelection(balancer string) (PolicyGroupSnapshot, bool)
 	Snapshot() PolicyPinned
 }
 
@@ -86,24 +79,6 @@ const (
 	FlowOwnerDirect
 	FlowOwnerFixed
 )
-
-// String returns a static, tag-free role label for diagnostics and tests.
-func (r FlowOwnerRole) String() string {
-	switch r {
-	case FlowOwnerRecovery:
-		return "recovery"
-	case FlowOwnerPolicyGroup:
-		return "policy_group"
-	case FlowOwnerPerApp:
-		return "per_app"
-	case FlowOwnerDirect:
-		return "direct"
-	case FlowOwnerFixed:
-		return "fixed"
-	default:
-		return "unknown"
-	}
-}
 
 // FlowOwnerKey is the compact comparable logical owner identity propagated on flow contexts for
 // owner-scoped health accounting and connection reaping.
@@ -148,7 +123,6 @@ type FlowOwnership struct {
 	GroupGeneration  uint64
 	RouteGeneration  uint64
 	ManifestRevision uint64
-	RecoverySequence uint64
 	HasPolicies      bool
 }
 
@@ -299,12 +273,11 @@ func (k DNSContextKey) PinEgress() bool {
 }
 
 type (
-	pinnedKey          struct{}
-	ruleSetKey         struct{}
-	flowOwnerKey       struct{}
-	dnsContextKey      struct{}
-	dnsEgressPinnedKey struct{}
-	skipSystemDNSKey   struct{}
+	pinnedKey        struct{}
+	ruleSetKey       struct{}
+	flowOwnerKey     struct{}
+	dnsContextKey    struct{}
+	skipSystemDNSKey struct{}
 )
 
 // ContextWithDNSContext attaches the compact F5 DNS context key to ctx.
@@ -319,21 +292,6 @@ func DNSContextFromContext(ctx context.Context) (DNSContextKey, bool) {
 	}
 	key, ok := ctx.Value(dnsContextKey{}).(DNSContextKey)
 	return key, ok && !key.IsZero()
-}
-
-// ContextWithDNSEgressPinned explicitly enables or disables egress pinning to DNSContextKey.Member
-// for non-policy-group DNS lookups (such as fixed server rules).
-func ContextWithDNSEgressPinned(ctx context.Context, pinned bool) context.Context {
-	return context.WithValue(ctx, dnsEgressPinnedKey{}, pinned)
-}
-
-// DNSEgressPinnedFromContext reports whether ctx explicitly requests DNS egress pinning.
-func DNSEgressPinnedFromContext(ctx context.Context) bool {
-	if ctx == nil {
-		return false
-	}
-	pinned, _ := ctx.Value(dnsEgressPinnedKey{}).(bool)
-	return pinned
 }
 
 // ContextWithSkipSystemDNS marks ctx so local system DNS (dns.systemLookup) is never consulted

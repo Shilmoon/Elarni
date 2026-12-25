@@ -72,7 +72,7 @@ func TestSnifferBoundsCachedBytesAndPreservesDataForDispatch(t *testing.T) {
 	}
 
 	// Cached bytes must stay bounded (<= maxSniffCacheBytes + 1 chunk read).
-	if got := cReader.cacheLen(); got > maxSniffCacheBytes+8192 {
+	if got := cReader.cache.Len(); got > maxSniffCacheBytes+8192 {
 		t.Fatalf("cReader cached %d bytes, exceeded cap %d", got, maxSniffCacheBytes)
 	}
 
@@ -121,7 +121,7 @@ func TestCachedReaderHardCapAt64KiB(t *testing.T) {
 	if !hitCap {
 		t.Fatal("expected cachedReader.Cache to stop at maxSniffCacheBytes")
 	}
-	if got := cReader.cacheLen(); got > maxSniffCacheBytes {
+	if got := cReader.cache.Len(); got > maxSniffCacheBytes {
 		t.Fatalf("cacheLen = %d, want <= %d", got, maxSniffCacheBytes)
 	}
 }
@@ -192,7 +192,7 @@ func TestCachedReaderBoundsSingleOversizedBatchAndPreservesExactOrder(t *testing
 			if err := cReader.Cache(payload, time.Second); err != nil {
 				t.Fatalf("first Cache error: %v", err)
 			}
-			if got := cReader.cacheLen(); got != maxSniffCacheBytes {
+			if got := cReader.cache.Len(); got != maxSniffCacheBytes {
 				t.Fatalf("cacheLen = %d, want exact cap %d", got, maxSniffCacheBytes)
 			}
 			if !cReader.sniffCapped() {

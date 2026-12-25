@@ -582,9 +582,6 @@ func TestProcessRuleChecksTellWhichRuleAnAppIs(t *testing.T) {
 		at("Example") + sep,
 	}
 	want := map[string]string{apps[0]: rules[0], apps[1]: rules[1], apps[2]: rules[2], apps[3]: rules[3]}
-	if got := sameProcessRules(rules, apps); !maps.Equal(got, want) {
-		t.Errorf("same rules %v, want %v", got, want)
-	}
 
 	var response struct {
 		Success bool

@@ -34,7 +34,7 @@ func TestWindowsElevationOwnsLocalResources(t *testing.T) {
 		}
 		return result
 	}
-	config, err := WindowsTunnelConfig(encode(fixture()), "elarni-fixture")
+	config, err := WindowsTunnelConfig(encode(fixture()), "elarni-fixture", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +79,7 @@ func TestWindowsElevationOwnsLocalResources(t *testing.T) {
 			input := fixture()
 			sniffing := map[string]any{"enabled": true, "destOverride": []any{override}, "routeOnly": override != "fakedns"}
 			input["inbounds"].([]any)[0].(map[string]any)["sniffing"] = sniffing
-			owned, err := WindowsTunnelConfig(encode(input), "elarni-fixture")
+			owned, err := WindowsTunnelConfig(encode(input), "elarni-fixture", nil)
 			var output map[string]any
 			if err != nil || json.Unmarshal(owned, &output) != nil {
 				t.Fatal("invalid owned config", err)
@@ -93,7 +93,7 @@ func TestWindowsElevationOwnsLocalResources(t *testing.T) {
 	socks := authenticated["inbounds"].([]any)[1].(map[string]any)
 	socks["listen"] = "0.0.0.0"
 	socks["settings"] = map[string]any{"auth": "password", "accounts": []any{map[string]any{"user": "fixture", "pass": "fixture-secret"}}}
-	secured, err := WindowsTunnelConfig(encode(authenticated), "elarni-fixture")
+	secured, err := WindowsTunnelConfig(encode(authenticated), "elarni-fixture", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +173,7 @@ func TestWindowsElevationOwnsLocalResources(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c := fixture()
 			mutate(c)
-			if _, err := WindowsTunnelConfig(encode(c), "elarni-fixture"); err == nil {
+			if _, err := WindowsTunnelConfig(encode(c), "elarni-fixture", nil); err == nil {
 				t.Fatal("privileged request accepted")
 			}
 		})
@@ -181,7 +181,7 @@ func TestWindowsElevationOwnsLocalResources(t *testing.T) {
 	t.Run("folded kernel TUN override", func(t *testing.T) {
 		c := fixture()
 		c["outbounds"] = []any{map[string]any{"protocol": "wireguard", "tag": "proxy", "settings": map[string]any{"nokerneltun": false}}}
-		owned, err := WindowsTunnelConfig(encode(c), "elarni-fixture")
+		owned, err := WindowsTunnelConfig(encode(c), "elarni-fixture", nil)
 		var output map[string]any
 		if err != nil || json.Unmarshal(owned, &output) != nil {
 			t.Fatal("invalid owned config", err)
@@ -219,7 +219,7 @@ func TestWindowsElevationRefusesEveryExternalGeodataForm(t *testing.T) {
 		"hosts key":      config(map[string]any{"hosts": map[string]any{"ext:private.dat:any": "192.0.2.1"}}, nil),
 		"hosts ext-site": config(map[string]any{"hosts": map[string]any{"ext-site:private.dat:any": "192.0.2.1"}}, nil),
 	} {
-		if _, err := WindowsTunnelConfig(input, "elarni-fixture"); err == nil {
+		if _, err := WindowsTunnelConfig(input, "elarni-fixture", nil); err == nil {
 			t.Errorf("%s: external geodata accepted", name)
 		}
 	}
@@ -231,7 +231,7 @@ func TestWindowsElevationRefusesEveryExternalGeodataForm(t *testing.T) {
 		"bundled ext negated": config(nil, rule("ip", "!ext:geoip.dat:cn")),
 		"bundled hosts":       config(map[string]any{"hosts": map[string]any{"ext:geosite.dat:cn": "192.0.2.1"}}, nil),
 	} {
-		if _, err := WindowsTunnelConfig(input, "elarni-fixture"); err != nil {
+		if _, err := WindowsTunnelConfig(input, "elarni-fixture", nil); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -289,7 +289,7 @@ func TestWindowsTunnelDNSForwardsOtherQueryTypes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	owned, err := WindowsTunnelConfig(input, "elarni-fixture")
+	owned, err := WindowsTunnelConfig(input, "elarni-fixture", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -419,7 +419,7 @@ func TestWindowsTunnelDNSKeepsTCPQueriesOnTCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	owned, err := WindowsTunnelConfig(input, "elarni-fixture")
+	owned, err := WindowsTunnelConfig(input, "elarni-fixture", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -631,7 +631,7 @@ func TestWindowsTunnelDNSForwardsANameToItsOwnResolver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	owned, err := WindowsTunnelConfig(input, "elarni-fixture")
+	owned, err := WindowsTunnelConfig(input, "elarni-fixture", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -773,7 +773,7 @@ func TestWindowsTunnelDNSChecksIPv6LikeTheCompiledDNS(t *testing.T) {
 		if compiledCheck != test.check {
 			t.Fatalf("%s: the fixture's elarni-dns checks IPv6 %t, want %t", test.fixture, compiledCheck, test.check)
 		}
-		config, err := WindowsTunnelConfig(fixtures[test.fixture], "Elarni")
+		config, err := WindowsTunnelConfig(fixtures[test.fixture], "Elarni", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -816,7 +816,7 @@ func TestWindowsTunnelCarriesTheRuleSetsOfItsBackups(t *testing.T) {
 	fixture := fixtures.RuleSets
 	convert := func(raw []byte) map[string]any {
 		t.Helper()
-		converted, err := WindowsTunnelConfig(raw, "Elarni")
+		converted, err := WindowsTunnelConfig(raw, "Elarni", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -929,7 +929,7 @@ func TestWindowsTunnelOwnsTheRuleSetsItCarries(t *testing.T) {
 	}
 	settings := func(raw []byte) (own, set map[string]any) {
 		t.Helper()
-		converted, err := WindowsTunnelConfig(raw, "elarni-fixture")
+		converted, err := WindowsTunnelConfig(raw, "elarni-fixture", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1002,7 +1002,7 @@ func TestWindowsTunnelOwnsTheRuleSetsItCarries(t *testing.T) {
 		"the system's hosts in its DNS": func(_, set map[string]any) { set["dns"].(map[string]any)["useSystemHosts"] = true },
 		"an unknown section beside it":  func(config, _ map[string]any) { config["elarniRuleSet"] = map[string]any{} },
 	} {
-		if _, err := WindowsTunnelConfig(fixture(change), "elarni-fixture"); err == nil || err.Error() != "invalid_vpn_config" {
+		if _, err := WindowsTunnelConfig(fixture(change), "elarni-fixture", nil); err == nil || err.Error() != "invalid_vpn_config" {
 			t.Errorf("%s: %v, want invalid_vpn_config", name, err)
 		}
 	}
@@ -1085,7 +1085,7 @@ func TestWindowsTunnelConfigPolicyAndElevationInvariants(t *testing.T) {
 
 	// Valid policy-compiled config succeeds and preserves elarniPolicy, managed balancers,
 	// TCP DNS forwarding, checkIPv6, and elarniRuleSets DNS settings.
-	outRaw, err := WindowsTunnelConfig(encode(validPolicyFixture()), "elarni-policy-tun")
+	outRaw, err := WindowsTunnelConfig(encode(validPolicyFixture()), "elarni-policy-tun", nil)
 	if err != nil {
 		t.Fatalf("WindowsTunnelConfig rejected valid policy config: %v", err)
 	}
@@ -1268,7 +1268,7 @@ func TestWindowsTunnelConfigPolicyAndElevationInvariants(t *testing.T) {
 	for name, mutate := range badCases {
 		cfg := validPolicyFixture()
 		mutate(cfg)
-		if _, err := WindowsTunnelConfig(encode(cfg), "elarni-policy-tun"); err == nil || err.Error() != "invalid_vpn_config" {
+		if _, err := WindowsTunnelConfig(encode(cfg), "elarni-policy-tun", nil); err == nil || err.Error() != "invalid_vpn_config" {
 			t.Errorf("%s: got err=%v, want invalid_vpn_config", name, err)
 		}
 	}
@@ -1290,7 +1290,7 @@ func TestWindowsTunnelConfigPolicyAndElevationInvariants(t *testing.T) {
 				"rules":     []any{map[string]any{"type": "field", "balancerTag": "other"}},
 			},
 		}
-		if _, err := WindowsTunnelConfig(encode(nonPolicy), "elarni-nonpolicy-tun"); err == nil || err.Error() != "invalid_vpn_config" {
+		if _, err := WindowsTunnelConfig(encode(nonPolicy), "elarni-nonpolicy-tun", nil); err == nil || err.Error() != "invalid_vpn_config" {
 			t.Fatalf("non-policy reserved-DNS balancer: got err=%v, want invalid_vpn_config", err)
 		}
 	})
@@ -1302,7 +1302,7 @@ func TestWindowsTunnelConfigPolicyAndElevationInvariants(t *testing.T) {
 		cfg["dns"].(map[string]any)["servers"] = []any{"https://dns.example/dns-query"}
 		set := cfg["elarniRuleSets"].(map[string]any)["sets"].([]any)[0].(map[string]any)
 		set["dns"].(map[string]any)["servers"] = []any{"https://dns.example/dns-query"}
-		rawNamed, err := WindowsTunnelConfig(encode(cfg), "elarni-policy-tun")
+		rawNamed, err := WindowsTunnelConfig(encode(cfg), "elarni-policy-tun", nil)
 		if err != nil {
 			t.Fatalf("WindowsTunnelConfig rejected named-DoH policy config: %v", err)
 		}
@@ -1440,18 +1440,18 @@ func TestWindowsTunnelConfigPostTunDNSBudgetRecheck(t *testing.T) {
 		return raw
 	}
 	// 1022 caller outbounds + 2 inserted TUN DNS outbounds == MaxTunnelOutbounds (1024): allowed.
-	if _, err := WindowsTunnelConfig(makeCfg(MaxTunnelOutbounds-2, true, 0), "elarni-fixture"); err != nil {
+	if _, err := WindowsTunnelConfig(makeCfg(MaxTunnelOutbounds-2, true, 0), "elarni-fixture", nil); err != nil {
 		t.Fatalf("1022 outbounds + 2 TUN DNS rejected: %v", err)
 	}
 	// 1023 caller outbounds + 2 inserted TUN DNS outbounds == 1025 > 1024: policy_budget_exceeded.
-	if _, err := WindowsTunnelConfig(makeCfg(MaxTunnelOutbounds-1, true, 0), "elarni-fixture"); !errors.Is(err, ErrTunnelBudgetExceeded) {
+	if _, err := WindowsTunnelConfig(makeCfg(MaxTunnelOutbounds-1, true, 0), "elarni-fixture", nil); !errors.Is(err, ErrTunnelBudgetExceeded) {
 		t.Fatalf("policy 1023 outbounds err = %v, want ErrTunnelBudgetExceeded", err)
 	}
 	// An ordinary config is held to the cap as it comes, not with the TUN's DNS in it.
-	if _, err := WindowsTunnelConfig(makeCfg(MaxTunnelOutbounds, false, 0), "elarni-fixture"); err != nil {
+	if _, err := WindowsTunnelConfig(makeCfg(MaxTunnelOutbounds, false, 0), "elarni-fixture", nil); err != nil {
 		t.Fatalf("ordinary 1024 outbounds rejected: %v", err)
 	}
-	if _, err := WindowsTunnelConfig(makeCfg(MaxTunnelOutbounds+1, false, 0), "elarni-fixture"); err == nil || err.Error() != "invalid_vpn_config" {
+	if _, err := WindowsTunnelConfig(makeCfg(MaxTunnelOutbounds+1, false, 0), "elarni-fixture", nil); err == nil || err.Error() != "invalid_vpn_config" {
 		t.Fatalf("ordinary 1025 outbounds err = %v, want invalid_vpn_config", err)
 	}
 	// Serialized size under 8 MiB before TUN DNS insertion that crosses MaxTunnelConfigBytes
@@ -1460,14 +1460,14 @@ func TestWindowsTunnelConfigPostTunDNSBudgetRecheck(t *testing.T) {
 	if len(policyNearCap) > MaxTunnelConfigBytes {
 		t.Fatalf("test fixture already exceeds MaxTunnelConfigBytes before TUN insertion: %d", len(policyNearCap))
 	}
-	if _, err := WindowsTunnelConfig(policyNearCap, "elarni-fixture"); !errors.Is(err, ErrTunnelBudgetExceeded) {
+	if _, err := WindowsTunnelConfig(policyNearCap, "elarni-fixture", nil); !errors.Is(err, ErrTunnelBudgetExceeded) {
 		t.Fatalf("policy oversized post-TUN-DNS err = %v, want ErrTunnelBudgetExceeded", err)
 	}
 	legacyNearCap := makeCfg(2, false, MaxTunnelConfigBytes-512)
 	if len(legacyNearCap) > MaxTunnelConfigBytes {
 		t.Fatalf("legacy fixture already exceeds MaxTunnelConfigBytes before TUN insertion: %d", len(legacyNearCap))
 	}
-	if _, err := WindowsTunnelConfig(legacyNearCap, "elarni-fixture"); err != nil {
+	if _, err := WindowsTunnelConfig(legacyNearCap, "elarni-fixture", nil); err != nil {
 		t.Fatalf("ordinary config near the cap rejected: %v", err)
 	}
 }
@@ -1528,14 +1528,14 @@ func TestWindowsElevationRefusesAnXDNSCarrier(t *testing.T) {
 		}
 		accepted++
 		t.Run(c.Name, func(t *testing.T) {
-			if _, err := WindowsTunnelConfig(encode(t, request(t, c.Raw)), "elarni-fixture"); err == nil || err.Error() != "invalid_vpn_config" {
+			if _, err := WindowsTunnelConfig(encode(t, request(t, c.Raw)), "elarni-fixture", nil); err == nil || err.Error() != "invalid_vpn_config" {
 				t.Errorf("a request the grammar accepts: %v, want invalid_vpn_config", err)
 			}
 			plain := request(t, c.Raw)
 			if strip(plain) == nil {
 				t.Fatal("the case has no XDNS mask to take out")
 			}
-			if _, err := WindowsTunnelConfig(encode(t, plain), "elarni-fixture"); err != nil {
+			if _, err := WindowsTunnelConfig(encode(t, plain), "elarni-fixture", nil); err != nil {
 				t.Errorf("the same request without the mask: %v", err)
 			}
 		})
@@ -1590,11 +1590,11 @@ func TestWindowsElevationRefusesAnXDNSCarrier(t *testing.T) {
 			if mask == nil {
 				t.Fatal("example A has no XDNS mask")
 			}
-			if _, err := WindowsTunnelConfig(encode(t, config), "elarni-fixture"); err != nil {
+			if _, err := WindowsTunnelConfig(encode(t, config), "elarni-fixture", nil); err != nil {
 				t.Fatalf("the request without the mask: %v", err)
 			}
 			place(config, mask)
-			if _, err := WindowsTunnelConfig(encode(t, config), "elarni-fixture"); err == nil || err.Error() != "invalid_vpn_config" {
+			if _, err := WindowsTunnelConfig(encode(t, config), "elarni-fixture", nil); err == nil || err.Error() != "invalid_vpn_config" {
 				t.Errorf("%v, want invalid_vpn_config", err)
 			}
 		})

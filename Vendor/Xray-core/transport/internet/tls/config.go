@@ -430,23 +430,6 @@ func (c *Config) trustPolicyKey() [32]byte {
 		writeBytes(d[:])
 	}
 
-	names := slices.Clone(c.VerifyPeerCertByName)
-	slices.Sort(names)
-	binary.BigEndian.PutUint64(countBuf[:], uint64(len(names)))
-	h.Write(countBuf[:])
-	for _, name := range names {
-		writeBytes([]byte(name))
-	}
-
-	pins := make([][]byte, 0, len(c.PinnedPeerCertSha256))
-	pins = append(pins, c.PinnedPeerCertSha256...)
-	slices.SortFunc(pins, bytes.Compare)
-	binary.BigEndian.PutUint64(countBuf[:], uint64(len(pins)))
-	h.Write(countBuf[:])
-	for _, p := range pins {
-		writeBytes(p)
-	}
-
 	var out [32]byte
 	h.Sum(out[:0])
 	return out

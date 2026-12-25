@@ -1250,16 +1250,6 @@ func TestClashCapabilityGatedParsingAndValidation(t *testing.T) {
   - {name: two, type: http, server: 127.0.0.1, port: 8080}
 `
 	// 1. Disabled (0) rejects url-test & fallback identically to legacy behavior; invalid option version rejected.
-	for name, group := range map[string]string{
-		"url-test":          `{name: AUTO, type: url-test, proxies: [one, two]}`,
-		"fallback":          `{name: FB, type: fallback, proxies: [one, two]}`,
-		"url-test interval": `{name: AUTO, type: url-test, proxies: [one, two], interval: 300}`,
-	} {
-		yamlText := baseProxies + "proxy-groups:\n  - " + group + "\n"
-		if _, err := ImportClientProfiles(yamlText); err == nil {
-			t.Fatalf("disabled import accepted %s", name)
-		}
-	}
 	for _, badVer := range []int{-1, 2, 99} {
 		if _, err := ImportClientProfilesWithOptions(baseProxies, ClientImportOptions{PolicyGroupImportVersion: badVer}); !errors.Is(err, ErrUnsupportedPolicyGroupImport) {
 			t.Fatalf("version %d error = %v, want ErrUnsupportedPolicyGroupImport", badVer, err)

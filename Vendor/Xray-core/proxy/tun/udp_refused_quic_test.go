@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/apernet/quic-go"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
@@ -24,30 +23,6 @@ import (
 	"github.com/xtls/xray-core/transport/internet/udp"
 )
 
-// quicInitial returns the first datagram a QUIC client sends for the server name.
-func quicInitial(t *testing.T, name string) []byte {
-	server, err := stdnet.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer server.Close()
-	client, err := stdnet.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go quic.Dial(ctx, client, server.LocalAddr(), &tls.Config{ServerName: name, InsecureSkipVerify: true, NextProtos: []string{"h3"}, CurvePreferences: []tls.CurveID{tls.X25519}}, nil)
-	packet := make([]byte, 2048)
-	_ = server.SetReadDeadline(time.Now().Add(5 * time.Second))
-	n, _, err := server.ReadFrom(packet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return packet[:n]
-}
-
 // Vision refuses QUIC, which ends the flow, and the app goes on sending until it falls back to TCP. The rules
 // send the connection to the Vision server by its name and as QUIC, which its first datagram tells, or its
 // address (FakeDNS, a SOCKS domain) and that datagram together, and everything else Direct. Its
@@ -58,7 +33,7 @@ func TestARefusedQUICConnectionNeverLeavesAnotherWay(t *testing.T) {
 	src := net.UDPDestination(net.ParseAddress("198.51.100.254"), 40000)
 	site := net.UDPDestination(net.ParseAddress("203.0.113.10"), 443)
 	peer := net.UDPDestination(net.ParseAddress("203.0.113.20"), 3478)
-	initial, binding := quicInitial(t, "video.test"), []byte("binding request")
+	initial, binding := quicHello(t, "video.test", tls.X25519)[0], []byte("binding request")
 	short := append([]byte{0x40}, bytes.Repeat([]byte{7}, 60)...)
 	unreadable := bytes.Clone(initial)
 	unreadable[len(unreadable)-1] ^= 1
@@ -211,7 +186,7 @@ func TestAResumedQUICConnectionSharesTheFlowOfItsRoute(t *testing.T) {
 	second, _ := reflector(t, "127.0.0.1")
 	f := newFakeNameCore(t, nil)
 	src := net.UDPDestination(net.ParseAddress("198.51.100.254"), 40000)
-	f.udp.HandlePacket(src, first, buf.FromBytes(quicInitial(t, "video.test")))
+	f.udp.HandlePacket(src, first, buf.FromBytes(quicHello(t, "video.test", tls.X25519)[0]))
 	select {
 	case <-f.replies:
 	case <-time.After(5 * time.Second):

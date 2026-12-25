@@ -178,7 +178,7 @@ func TestIPv6CheckTellsAServerWithoutIPv6FromEveryOtherFailure(t *testing.T) {
 	} {
 		route := &fakeRoute{meets: c.meets}
 		check := testIPv6Check(t, route)
-		if got := check.check("apps"); got != c.want {
+		if got := check.checkWith(check.ctx, "apps"); got != c.want {
 			t.Errorf("%s: IPv6 is %v, want %v", c.name, got, c.want)
 		}
 		// check returns at the first address that answers; the other dial may start after that
@@ -260,7 +260,7 @@ func answersFor(t *testing.T, h *Handler, qType dnsmessage.Type, name, tag strin
 	t.Helper()
 	messages := make(capturedMessages, 1)
 	timer := signal.CancelAfterInactivity(context.Background(), func() {}, time.Minute)
-	h.handleIPQuery(7, qType, name, tag, dnsAsker{}, messages, timer, 0)
+	h.answerIPQuery(context.Background(), context.Background(), 7, qType, name, tag, dnsAsker{}, messages, timer, 0)
 	timer.SetTimeout(0)
 	var msg dnsmessage.Message
 	common.Must(msg.Unpack((<-messages).Bytes()))
@@ -435,7 +435,7 @@ func TestANewSocketPathForgetsTheResults(t *testing.T) {
 	check.routes["late"] = r
 	check.mu.Unlock()
 	internet.SocketPathChanged()
-	check.run("late", r)
+	check.runContext(check.ctx, func() {}, "late", routing.DNSContextKey{}, r)
 	check.mu.Lock()
 	_, kept := check.routes["late"]
 	check.mu.Unlock()

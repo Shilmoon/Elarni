@@ -595,7 +595,7 @@ func TestPrepareCancellationDuringSameAssetFilesDoesNotPublish(t *testing.T) {
 	if entries, _ := os.ReadDir(root); len(entries) != 1 {
 		t.Fatalf("canceled comparison left stage behind: %d entries", len(entries))
 	}
-	if v := readAssetSource(filepath.Join(root, first.AssetRevision, "geosite.source.json"), url); v.ETag != `"v1"` {
+	if v, _ := readAssetSourceFile(filepath.Join(root, first.AssetRevision, "geosite.source.json")); v.ETag != `"v1"` {
 		t.Fatalf("previous validators changed after cancel: %+v", v)
 	}
 }

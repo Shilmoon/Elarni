@@ -1,7 +1,6 @@
 package router
 
 import (
-	"cmp"
 	"context"
 	"maps"
 	"slices"
@@ -32,7 +31,6 @@ var (
 type PolicyGroupConfig struct {
 	Balancer string   // managed balancer tag (non-empty, unique)
 	Member   string   // initial selected outbound tag, or "" when blocked/unselected
-	BlockTag string   // reserved blackhole outbound tag; defaults to PolicyConfig.BlockTag
 	Members  []string // declared selectable outbound tags; empty/nil means zero allowed members
 }
 
@@ -555,7 +553,6 @@ func (s *selection) RecoverySequence() uint64 { return s.recoverySeq }
 func (s *selection) PolicySequence() uint64   { return s.policySeq }
 func (s *selection) RouteGeneration() uint64  { return s.routeGen }
 func (s *selection) ManifestRevision() uint64 { return s.manifestRevision }
-func (s *selection) BlockTag() string         { return s.blockTag }
 func (s *selection) RecoveryBalancer() string { return s.balancer }
 func (s *selection) RecoveryMember() string   { return s.member }
 func (s *selection) HasPolicies() bool        { return s.hasPolicies }
@@ -572,18 +569,6 @@ func (s *selection) PolicySelection(balancer string) (routing.PolicyGroupSnapsho
 		return choice.snapshot(), true
 	}
 	return routing.PolicyGroupSnapshot{}, false
-}
-
-func (s *selection) PolicySelections() []routing.PolicyGroupSnapshot {
-	if len(s.policies) == 0 {
-		return nil
-	}
-	out := make([]routing.PolicyGroupSnapshot, 0, len(s.policies))
-	for _, choice := range s.policies {
-		out = append(out, choice.snapshot())
-	}
-	slices.SortFunc(out, func(a, b routing.PolicyGroupSnapshot) int { return cmp.Compare(a.Balancer, b.Balancer) })
-	return out
 }
 
 // Pin implements routing.Pinner: the flow of ctx is routed by the server, policy selections, rules
@@ -623,7 +608,6 @@ func (r *Router) Moves() uint64 {
 	}
 	return 0
 }
-func (r *Router) RecoverySequence() uint64 { return r.Moves() }
 func (r *Router) PolicySequence() uint64 {
 	if chosen := r.loadState().current; chosen != nil {
 		return chosen.policySeq
@@ -631,12 +615,6 @@ func (r *Router) PolicySequence() uint64 {
 	return 0
 }
 func (r *Router) RouteGeneration() uint64 { return r.loadState().routeGen }
-func (r *Router) ManifestRevision() uint64 {
-	if chosen := r.loadState().current; chosen != nil {
-		return chosen.manifestRevision
-	}
-	return 0
-}
 func (r *Router) GroupGeneration(balancer string) (uint64, bool) {
 	if chosen := r.loadState().current; chosen != nil {
 		return chosen.GroupGeneration(balancer)
@@ -732,7 +710,7 @@ func (r *Router) buildPolicyStateLocked(st *routerState, config PolicyConfig, ba
 	if r.script != nil {
 		return nil, nil, errors.New("a routing script routes by itself: it has no policy groups")
 	}
-	if len(config.Groups) == 0 && config.BlockTag == "" {
+	if config.BlockTag == "" {
 		return nil, nil, errors.New("a policy configuration requires a reserved block tag")
 	}
 	prev := st.current
@@ -744,13 +722,7 @@ func (r *Router) buildPolicyStateLocked(st *routerState, config PolicyConfig, ba
 		if _, dup := policies[group.Balancer]; dup {
 			return nil, nil, errors.New("duplicate policy group balancer ", group.Balancer)
 		}
-		blockTag := group.BlockTag
-		if blockTag == "" {
-			blockTag = config.BlockTag
-		}
-		if blockTag == "" {
-			return nil, nil, errors.New("policy group ", group.Balancer, " requires a reserved block tag")
-		}
+		blockTag := config.BlockTag
 		if r.isGlobalRecoveryBalancerLocked(st, group.Balancer) {
 			return nil, nil, errors.New("policy group balancer ", group.Balancer, " collides with global recovery balancer")
 		}
@@ -836,13 +808,6 @@ func (r *Router) InstallPolicyGroups(config PolicyConfig) (routing.PolicyPinned,
 	r.mu.Unlock()
 	notifyPolicyDNSRetire(retirers, notices)
 	return snap, nil
-}
-
-// SelectPolicyGroup atomically updates one managed policy group's selected member ("" fails closed
-// to its reserved blockTag). Changing it advances only that group's groupGeneration, policySequence,
-// and routeGeneration; recoverySequence, other groups, and DNS PathMoved stay untouched.
-func (r *Router) SelectPolicyGroup(balancer, member string) (routing.PolicyPinned, error) {
-	return r.UpdatePolicySelections([]PolicySelectionUpdate{{Balancer: balancer, Member: member}})
 }
 
 // UpdatePolicySelections atomically validates and applies a batch of policy group updates in one
@@ -1069,19 +1034,6 @@ func (r *Router) Selected() (seq uint64, set, balancer, member string) {
 	return chosen.recoverySeq, set, chosen.balancer, chosen.member
 }
 
-// ReloadRuleSets gives the router's own rules and every rule set their new rules in one step,
-// as a change of the per-app rules does: base for the router's own, sets by name for each set it
-// holds. The server in use and installed policy selections stay in use, under their rule sets.
-func (r *Router) ReloadRuleSets(base *Config, sets map[string]*Config) error {
-	return r.ReloadRuleSetsWithPolicy(base, sets, nil)
-}
-
-// ReloadRuleSetsWithPolicy atomically reloads base, every installed rule set in sets, and
-// (when policy is non-nil) the installed policy configuration. On any error, nothing is changed.
-func (r *Router) ReloadRuleSetsWithPolicy(base *Config, sets map[string]*Config, policy *PolicyConfig) error {
-	return r.ReloadPublishingWithPolicy(base, sets, policy, nil)
-}
-
 // ReloadPublishingWithPolicy atomically reloads base, every installed rule set in sets, and
 // (when policy is non-nil) the installed policy configuration, running publish once all rules
 // and policy invariants are validated and none is in use yet. It toggles r.publication around
@@ -1213,7 +1165,6 @@ func (r *Router) reloadRuleSets(base *Config, sets map[string]*Config, policy *P
 	for _, built := range all {
 		if built.set == nil {
 			r.balancers.Store(&built.balancers)
-			r.rules.Store(&built.rules)
 			newOwnRules = built.rules
 		} else {
 			built.set.balancers.Store(&built.balancers)

@@ -128,9 +128,6 @@ func (h *Handler) settingsOf(ctx context.Context) *settings {
 }
 
 func isDNSOutboundHandler(handler outbound.Handler) bool {
-	if handler == nil {
-		return false
-	}
 	holder, ok := handler.(interface{ GetOutbound() proxy.Outbound })
 	if !ok {
 		return false
@@ -290,12 +287,8 @@ func (h *Handler) dnsContextFor(now context.Context, inboundTag, domain string) 
 // checkedUnder tells the IPv6 check which state of the tunnel the answer it is about to be asked
 // of came under. What it found speaks for the server that was in use then: a move forgets only
 // the default/Recovery IPv6 check state, leaving unrelated policy groups untouched.
-func (h *Handler) checkedUnder(ctx context.Context) {
-	h.checkedUnderKey(ctx, routing.DNSContextKey{})
-}
-
 func (h *Handler) checkedUnderKey(ctx context.Context, key routing.DNSContextKey) {
-	if useIsolatedIPv6Context(ctx, key) {
+	if key.PinEgress() {
 		return
 	}
 	state, ok := routing.PinnedFromContext(ctx).(routing.Pinned)
@@ -443,10 +436,6 @@ func (u *upstream) noteQuery(id uint16) {
 	u.noteQueryMeta(id, 0, 0, "", false)
 }
 
-func (u *upstream) noteQueryLimit(id uint16, limit int) {
-	u.noteQueryMeta(id, limit, 0, "", false)
-}
-
 func (u *upstream) noteQueryMeta(id uint16, limit int, qType dnsmessage.Type, domain string, protected bool) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -481,17 +470,6 @@ func (u *upstream) noteQueryMeta(id uint16, limit int, qType dnsmessage.Type, do
 		u.limits[id] = limit
 	}
 	return true
-}
-
-func (u *upstream) takeLimit(id uint16) int {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	limit, ok := u.limits[id]
-	if ok {
-		delete(u.limits, id)
-		return limit
-	}
-	return 512
 }
 
 // completeQuery atomically claims response delivery for id, removing it from pending and
@@ -621,13 +599,6 @@ const (
 	maxRetiringUpstreams = 16
 )
 
-func (u *upstreams) effectiveLimitLocked() int {
-	if u.limit > 0 {
-		return u.limit
-	}
-	return defaultMaxUpstreams
-}
-
 func (u *upstreams) forgetRetired(up *upstream) {
 	u.mu.Lock()
 	delete(u.retiring, up)
@@ -736,7 +707,7 @@ func (u *upstreams) of(now context.Context, key routing.DNSContextKey, set *sett
 		u.latestRecSeq = recSeq
 	}
 
-	if len(u.open) >= u.effectiveLimitLocked() {
+	if len(u.open) >= u.limit {
 		forceClose := u.trimRetiringLocked(slot)
 		u.mu.Unlock()
 		for _, old := range forceClose {
@@ -783,21 +754,9 @@ func (u *upstreams) of(now context.Context, key routing.DNSContextKey, set *sett
 	return up, nil
 }
 
-// drop removes up from active/retiring tracking and closes it.
-func (u *upstreams) drop(up *upstream) {
-	if up == nil {
-		return
-	}
-	u.detach(up)
-	up.close()
-}
-
 // failDrop removes up from active/retiring tracking, closes it, and returns any still-pending
 // protected queries so the caller can emit controlled SERVFAIL replies without duplicates.
 func (u *upstreams) failDrop(up *upstream) []pendingQuery {
-	if up == nil {
-		return nil
-	}
 	u.detach(up)
 	return up.failClose()
 }
@@ -875,10 +834,8 @@ func (u *upstreams) read(key upstreamKey, up *upstream, reader dns_proto.Message
 				}
 			} else if readErr != nil && !linkClosed {
 				pending := up.failClose()
-				if u.failReply != nil {
-					for _, q := range pending {
-						u.failReply(q)
-					}
+				for _, q := range pending {
+					u.failReply(q)
 				}
 			} else {
 				up.close()

@@ -537,8 +537,8 @@ rules:
 		Revision: 5,
 		BlockTag: blockTag,
 		Groups: []router.PolicyGroupConfig{
-			{Balancer: gLocal["balancer"].(string), BlockTag: blockTag, Members: []string{localMemTag}, Member: localMemTag},
-			{Balancer: gProv["balancer"].(string), BlockTag: blockTag, Members: []string{provMem0, provMem1}},
+			{Balancer: gLocal["balancer"].(string), Members: []string{localMemTag}, Member: localMemTag},
+			{Balancer: gProv["balancer"].(string), Members: []string{provMem0, provMem1}},
 		},
 	}); err != nil {
 		t.Fatalf("InstallPolicyGroups failed: %v", err)
@@ -713,7 +713,7 @@ rules:
 		Revision: 1,
 		BlockTag: ipBlockTag,
 		Groups: []router.PolicyGroupConfig{
-			{Balancer: ipGroup["balancer"].(string), BlockTag: ipBlockTag, Members: []string{ipMem0, ipMem1}},
+			{Balancer: ipGroup["balancer"].(string), Members: []string{ipMem0, ipMem1}},
 		},
 	}); err != nil {
 		t.Fatalf("InstallPolicyGroups(IPIfNonMatch) failed: %v", err)

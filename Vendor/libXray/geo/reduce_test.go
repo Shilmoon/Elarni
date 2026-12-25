@@ -364,7 +364,7 @@ func TestReduceFileTrimsAFileOverTheCoreLimitWithoutHoldingIt(t *testing.T) {
 	writeLargeGeosite(t, source, 66<<20)
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	status, skipped, err := ReduceFile("geosite", source, filepath.Join(dir, "geosite.dat"), []string{"geosite:test"}, []string{"geosite:after", "geosite:missing"}, true)
+	status, skipped, err := reduceFile(context.Background(), "geosite", source, filepath.Join(dir, "geosite.dat"), []string{"geosite:test"}, []string{"geosite:after", "geosite:missing"}, true, false)
 	runtime.ReadMemStats(&after)
 	if err != nil || status != "ready" || !slices.Equal(skipped, []string{"geosite:missing"}) {
 		t.Fatalf("reduce: %s %v %v", status, skipped, err)
@@ -384,7 +384,7 @@ func TestReduceFileTrimsAFileOverTheCoreLimitWithoutHoldingIt(t *testing.T) {
 		reduce    bool
 	}{{[]string{"geosite:test"}, false}, {nil, true}, {[]string{"ext:geosite.dat:test"}, true}} {
 		target := filepath.Join(dir, "complete.dat")
-		if _, _, err := ReduceFile("geosite", source, target, fixture.selectors, nil, fixture.reduce); err == nil || err.Error() != "input_too_large" {
+		if _, _, err := reduceFile(context.Background(), "geosite", source, target, fixture.selectors, nil, fixture.reduce, false); err == nil || err.Error() != "input_too_large" {
 			t.Fatalf("%v reduce=%v: %v, want input_too_large", fixture.selectors, fixture.reduce, err)
 		}
 		if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
@@ -398,7 +398,7 @@ func TestReduceFileTrimsAFileOverTheCoreLimitWithoutHoldingIt(t *testing.T) {
 		t.Fatalf("unused oversized file wrote %d bytes (err=%v)", len(empty), err)
 	}
 	missing := filepath.Join(dir, "missing.dat")
-	if _, _, err := ReduceFile("geosite", source, missing, []string{"geosite:test", "geosite:none"}, nil, true); !errors.As(err, new(MissingError)) {
+	if _, _, err := reduceFile(context.Background(), "geosite", source, missing, []string{"geosite:test", "geosite:none"}, nil, true, false); !errors.As(err, new(MissingError)) {
 		t.Fatalf("missing code: %v", err)
 	}
 	if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
@@ -417,7 +417,7 @@ func TestReduceFileRefusesASourceOverItsLimitUnread(t *testing.T) {
 	if err := errors.Join(file.Truncate(MaxSourceBytes+1), file.Close()); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := ReduceFile("geosite", source, filepath.Join(dir, "geosite.dat"), []string{"geosite:test"}, nil, true); err == nil || err.Error() != "input_too_large" {
+	if _, _, err := reduceFile(context.Background(), "geosite", source, filepath.Join(dir, "geosite.dat"), []string{"geosite:test"}, nil, true, false); err == nil || err.Error() != "input_too_large" {
 		t.Fatalf("%v, want input_too_large", err)
 	}
 }
@@ -485,7 +485,7 @@ func TestReduceFileRejectsOversizedKeptRecordWithoutAllocating(t *testing.T) {
 		target := filepath.Join(dir, filepath.Base(tc.src)+".out")
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
-		_, _, err := ReduceFile("geosite", tc.src, target, []string{tc.sel}, nil, true)
+		_, _, err := reduceFile(context.Background(), "geosite", tc.src, target, []string{tc.sel}, nil, true, false)
 		runtime.ReadMemStats(&after)
 		if err == nil || err.Error() != "input_too_large" {
 			t.Fatalf("%s: got %v, want input_too_large", tc.src, err)

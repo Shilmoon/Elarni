@@ -369,14 +369,14 @@ func TestAPerAppChangeAsksAnOpenConnectionByTheRulesItWasRoutedBy(t *testing.T) 
 		t.Fatal(err)
 	}
 	asked("after a move to a server with other rules", 0)
-	common.Must(sets.router.ReloadRuleSets(rules(""), map[string]*router.Config{"other": rules("other-block")}))
+	common.Must(sets.router.ReloadPublishingWithPolicy(rules(""), map[string]*router.Config{"other": rules("other-block")}, nil, nil))
 	asked("after a change of the rules of another rule set", 0)
 	select {
 	case <-ended:
 		t.Fatal("the connection was ended")
 	default:
 	}
-	common.Must(sets.router.ReloadRuleSets(rules("own-direct"), map[string]*router.Config{"other": rules("other-block")}))
+	common.Must(sets.router.ReloadPublishingWithPolicy(rules("own-direct"), map[string]*router.Config{"other": rules("other-block")}, nil, nil))
 	asked("after a change of the rule it was routed by", 1)
 	select {
 	case <-ended:

@@ -171,7 +171,7 @@ func linuxTCPProbe(ctx context.Context, payload json.RawMessage, mark uint32) (a
 		Port    int    `json:"port"`
 		Timeout int    `json:"timeout"`
 	}
-	if decodeLinuxJSON(payload, &request) != nil || request.Port < 1 || request.Port > 65535 || request.Timeout < 1 || request.Timeout > 15 {
+	if decodeStrictJSON(payload, &request) != nil || request.Port < 1 || request.Port > 65535 || request.Timeout < 1 || request.Timeout > 15 {
 		return nil, errors.New("invalid_request")
 	}
 	address, err := netip.ParseAddr(request.Address)
@@ -198,7 +198,7 @@ func linuxICMP(payload json.RawMessage) (any, error) {
 		Address string `json:"address"`
 		Timeout int    `json:"timeout"`
 	}
-	if decodeLinuxJSON(payload, &request) != nil || request.Timeout < 1 || request.Timeout > 15 {
+	if decodeStrictJSON(payload, &request) != nil || request.Timeout < 1 || request.Timeout > 15 {
 		return nil, errors.New("invalid_request")
 	}
 	address, err := netip.ParseAddr(request.Address)
@@ -600,7 +600,7 @@ func linuxProbeConfig(raw, proxyURL string) (string, string, error) {
 	delete(config, "burstObservatory")
 	config["inbounds"] = append(inbounds, map[string]any{"protocol": "tun", "tag": "elarni-tun", "port": 0, "settings": map[string]any{}})
 	source, _ := json.Marshal(config)
-	validated, err := share.WindowsTunnelConfig(source, "rvprobe")
+	validated, err := share.WindowsTunnelConfig(source, "rvprobe", nil)
 	if err != nil {
 		return "", "", err
 	}
@@ -720,7 +720,7 @@ func linuxProbeChild(ctx context.Context, input io.Reader, output io.Writer) int
 			libxray.PingRequest
 			AssetRevision string `json:"assetRevision"`
 		}
-		if decodeLinuxJSON(request.Payload, &payload) != nil || payload.PacketPath || payload.OperationID != "" {
+		if decodeStrictJSON(request.Payload, &payload) != nil || payload.PacketPath || payload.OperationID != "" {
 			return 1
 		}
 		payload.ConfigJSON, payload.Proxy, err = linuxProbeConfig(payload.ConfigJSON, payload.Proxy)

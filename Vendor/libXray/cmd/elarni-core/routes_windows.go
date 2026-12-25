@@ -239,12 +239,6 @@ func (c *physicalNetworkCache) defaultPath() windowsPath {
 	return path
 }
 
-// Sockets keep the interface they were bound to, so long-lived ones reopen or
-// verify themselves through moved when a default path changes or was lost meanwhile.
-func (c *physicalNetworkCache) watchDefaults(last windowsPath, settle time.Duration, moved func()) {
-	watchPath(&c.pathEvents, nil, last, settle, defaultPathTiming.poll, c.defaultPath, moved)
-}
-
 var queryUnbiasedInterruptTime = windows.NewLazySystemDLL("kernel32.dll").NewProc("QueryUnbiasedInterruptTime")
 
 // windowsSuspended is the time this boot spent asleep or hibernated: the tick count

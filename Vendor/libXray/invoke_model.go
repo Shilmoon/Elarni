@@ -114,9 +114,8 @@ type ConvertShareLinksToXrayJsonRequest struct {
 }
 
 type ClientImportRequest struct {
-	Text             string            `json:"text"`
-	SourceURL        string            `json:"sourceURL,omitempty"`
-	MigrationHeaders map[string]string `json:"migrationHeaders,omitempty"`
+	Text      string `json:"text"`
+	SourceURL string `json:"sourceURL,omitempty"`
 	// Headers are the feed's headers as fetchSubscription returned them; the reply then reads what
 	// the provider said (provider) and takes the move hints from them when migrationHeaders is absent.
 	Headers map[string]string `json:"headers,omitempty"`

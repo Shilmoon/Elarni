@@ -152,12 +152,6 @@ func (v *Dispatcher) RemoveRay() {
 	}
 }
 
-// getInboundRay is the link the datagram to peer goes by; dest is what its caller routes a new
-// link by. Elarni: evaluates new peers per routing policy and preserves compatible full-cone sharing (moves.go).
-func (v *Dispatcher) getInboundRay(ctx context.Context, dest, peer net.Destination) (*connEntry, net.Destination, error) {
-	return v.resolveLink(ctx, dest, peer)
-}
-
 // isolateLinkContext gives each split UDP link its own Outbounds slice, cloned Content, and cloned
 // AccessMessage so concurrent links on one association never race on shared per-flow metadata.
 func isolateLinkContext(ctx context.Context) context.Context {
@@ -362,7 +356,7 @@ func (v *Dispatcher) Dispatch(ctx context.Context, destination net.Destination, 
 	if packets == nil {
 		return
 	}
-	conn, translated, err := v.getInboundRay(ctx, destination, peer)
+	conn, translated, err := v.resolveLink(ctx, destination, peer)
 	if err != nil {
 		errors.LogInfoInner(ctx, err, "failed to get inbound")
 		buf.ReleaseMulti(packets)

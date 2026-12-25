@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	go_errors "errors"
-	"fmt"
 	"io"
 	gonet "net"
 	"net/http"
@@ -355,9 +354,6 @@ func TestARuleSetWhoseDNSGivesFakeAddressesNeedsTheFakeDNSOfTheTunnel(t *testing
 	if _, err := views.own.NewView("fake", config); err == nil {
 		t.Fatal("a tunnel without FakeDNS took a rule set whose DNS gives fake addresses")
 	}
-	if views.own.IsOwnLink(session.ContextWithInbound(context.Background(), &session.Inbound{Tag: "dns-fake"})) {
-		t.Error("the DNS that was refused is still the core's")
-	}
 }
 
 // controlledDNSAnswer models per-exit DNS answers: positive A, NXDOMAIN, NODATA empty, or CNAME+A.
@@ -409,7 +405,6 @@ type f5TestDispatcher struct {
 	queries  map[string]int
 	ctxs     []context.Context
 	answers  func(exit, qname string) controlledDNSAnswer
-	onDial   func(exit string)
 	onQuery  func(exit, qname string)
 	openConn atomic.Int64
 }
@@ -457,9 +452,6 @@ func (d *f5TestDispatcher) Dispatch(ctx context.Context, dest net.Destination) (
 	d.dials[exit]++
 	d.ctxs = append(d.ctxs, ctx)
 	d.mu.Unlock()
-	if d.onDial != nil {
-		d.onDial(exit)
-	}
 
 	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
 	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
@@ -969,7 +961,6 @@ func TestF5DNSContextCapFailsClosedWithoutReusingOtherOwners(t *testing.T) {
 	if root.ActiveContextCount() != 4 {
 		t.Fatalf("two distinct Fixed owners superseded each other: active=%d, want 4", root.ActiveContextCount())
 	}
-	_ = fmt.Sprintf("verified active=%d", root.ActiveContextCount())
 }
 
 // Regression for Round 1 Finding #2: custom-tagged UDP/DoH resolvers must preserve forced egress

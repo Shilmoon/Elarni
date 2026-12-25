@@ -255,10 +255,7 @@ func TestSamplesOfferTheSameProtocolsAsOneRequest(t *testing.T) {
 func TestSamplesReachAnHTTP2OnlyTarget(t *testing.T) {
 	target, connections, _ := h2Target(t)
 	trusted := func(keepAlive bool) *http.Client {
-		c, err := coreHTTPClient(2*time.Second, "", keepAlive)
-		if err != nil {
-			t.Fatal(err)
-		}
+		c := coreHTTPClient(2*time.Second, "", keepAlive)
 		c.Transport.(*http.Transport).TLSClientConfig = target.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
 		return c
 	}

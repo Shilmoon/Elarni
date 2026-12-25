@@ -126,17 +126,8 @@ type Handler struct {
 	maxUpstreams int
 }
 
-// SetMaxUpstreams bounds active per-link forwarded and scoped DNS upstreams (0 restores defaults).
-func (h *Handler) SetMaxUpstreams(limit int) {
-	h.setsMu.Lock()
-	h.maxUpstreams = limit
-	h.setsMu.Unlock()
-}
-
 func (h *Handler) upstreamLimit(scoped bool, hasPolicies bool) int {
-	h.setsMu.Lock()
 	limit := h.maxUpstreams
-	h.setsMu.Unlock()
 	if limit > 0 {
 		return limit
 	}
@@ -357,7 +348,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		if !key.Owner.IsZero() {
 			dialCtx = routing.ContextWithFlowOwner(dialCtx, key.Owner)
 		}
-		if (key.PinEgress() || routing.DNSEgressPinnedFromContext(now)) && key.Member != "" {
+		if key.PinEgress() && key.Member != "" {
 			if orig := session.ContentFromContext(dialCtx); orig != nil {
 				copied := *orig
 				copied.Attributes = maps.Clone(orig.Attributes)
@@ -774,13 +765,6 @@ func RetryFailedLookup(asked time.Time) bool {
 	return moved != nil && (*moved)(asked)
 }
 
-// handleIPQuery answers an A or AAAA query in at most limit bytes; 0 leaves the answer whole.
-// asker is who sent it, the zero value when that is not known.
-func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string, inboundTag string, asker dnsAsker, writer dns_proto.MessageWriter, timer *signal.ActivityTimer, limit int) {
-	ctx := context.Background()
-	h.answerIPQuery(ctx, ctx, id, qType, domain, inboundTag, asker, writer, timer, limit)
-}
-
 // answerIPQuery is handleIPQuery for a query on the connection of flow that came under now
 // (Elarni: rule_sets.go). The whole lookup is made by the DNS and the settings of now.
 func (h *Handler) answerIPQuery(flow, now context.Context, id uint16, qType dnsmessage.Type, domain string, inboundTag string, asker dnsAsker, writer dns_proto.MessageWriter, timer *signal.ActivityTimer, limit int) {
@@ -1152,16 +1136,6 @@ func (u *scopedUpstream) enqueue(q scopedQuery) bool {
 		q.msg.Release()
 		return true
 	}
-}
-
-func (u *scopedUpstream) takeLimit(id uint16) int {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if limit, ok := u.limits[id]; ok {
-		delete(u.limits, id)
-		return limit
-	}
-	return 512
 }
 
 // retire stops accepting new queries on u and closes it immediately if idle, or once its

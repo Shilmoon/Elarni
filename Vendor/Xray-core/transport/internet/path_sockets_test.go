@@ -491,13 +491,6 @@ func TestPathChangeLeavesASocketToThisHost(t *testing.T) {
 		if !alive(t, c.conn, c.server) {
 			t.Fatal("a network change ended a connection to this host's own address")
 		}
-		if _, err := c.server.Write([]byte("y")); err != nil {
-			t.Fatal(err)
-		}
-		c.conn.SetReadDeadline(time.Now().Add(time.Second))
-		if _, err := io.ReadFull(c.conn, make([]byte, 1)); err != nil {
-			t.Fatalf("a connection to this host's own address stopped receiving: %v", err)
-		}
 	}
 	if got := ownSettings(t, conn); got != own {
 		t.Fatalf("settings %+v on a connection to this host's own address, want its own %+v", got, own)

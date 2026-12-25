@@ -495,7 +495,6 @@ func (v *Dispatcher) takeHelloLocked(peer net.Destination, hello *quicHello) buf
 // open a new bounded link on the association.
 func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination) (*connEntry, net.Destination, error) {
 	var checked []*connEntry
-	const maxChecks = maxAssociationLinks * 2
 
 	openTarget := peer
 	if !openTarget.IsValid() {
@@ -526,7 +525,7 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 	var resolvedFake net.Address
 	var resolvedFakeDone bool
 
-	for len(checked) < maxChecks {
+	for {
 		v.Lock()
 		if v.closed {
 			v.Unlock()
@@ -542,14 +541,6 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 		}
 
 		if v.rules == nil {
-			if v.conn == nil {
-				link, err := v.open(ctx, openTarget, isFake, nil)
-				if err == nil {
-					link.note(peer)
-				}
-				v.Unlock()
-				return link, peer, err
-			}
 			for link := v.conn; link != nil; link = link.former {
 				if link.open() && linkCompatibleWithPeer(link, peer) &&
 					familyAllowsMerge(link.addressFamily(), peer.Address.Family(), peer.Address == link.first.Address) {
@@ -584,15 +575,6 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 			waitCh = make(chan struct{})
 			v.settling[peer] = waitCh
 			ownSettling = true
-		}
-
-		if v.conn == nil {
-			link, err := v.open(ctx, openTarget, isFake, nil)
-			if err == nil {
-				link.note(peer)
-			}
-			v.Unlock()
-			return link, peer, err
 		}
 
 		var candidates []*connEntry
@@ -653,11 +635,10 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 				continue
 			}
 
-			splitCandidate := false
 			if isNamed && !sameFirstAddr && real == nil {
 				if isFake {
 					if fakeDomain == "" {
-						splitCandidate = true
+						continue
 					} else {
 						if !resolvedFakeDone {
 							resolvedFake, _ = v.lookupDomainIP(now, fakeDomain, familyStrategy(peer.Address.Family()))
@@ -665,19 +646,16 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 						}
 						real = resolvedFake
 						if real == nil {
-							splitCandidate = true
+							continue
 						}
 					}
 				} else {
 					var err error
 					real, err = v.lookupDomainIP(now, peer.Address.Domain(), familyStrategy(flowFamily))
 					if err != nil || real == nil {
-						splitCandidate = true
+						continue
 					}
 				}
-			}
-			if splitCandidate {
-				continue
 			}
 
 			peerFamily := peer.Address.Family()
@@ -750,19 +728,4 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 		}
 	}
 
-	v.Lock()
-	defer v.Unlock()
-	if v.closed {
-		return nil, net.Destination{}, errClosed()
-	}
-	v.conn = v.kept(v.conn)
-	if established, translated, ok := v.findEstablishedLocked(peer); ok {
-		established.touch()
-		return established, translated, nil
-	}
-	link, err := v.open(ctx, openTarget, isFake, v.conn)
-	if err == nil {
-		link.note(peer)
-	}
-	return link, peer, err
 }

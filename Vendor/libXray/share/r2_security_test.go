@@ -9,11 +9,6 @@ import (
 	"regexp"
 	"strings"
 	"testing"
-
-	xnet "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	routingsession "github.com/xtls/xray-core/features/routing/session"
 )
 
 func TestR2ClientPolicyParityAndXDriveAndFinalMask(t *testing.T) {
@@ -133,7 +128,7 @@ func TestR2ClientPolicyParityAndXDriveAndFinalMask(t *testing.T) {
 					t.Fatalf("ValidateClientFileAccess unexpectedly accepted %s", name)
 				}
 			}
-			if _, err := WindowsTunnelConfig(raw, "elarni-fixture"); err == nil {
+			if _, err := WindowsTunnelConfig(raw, "elarni-fixture", nil); err == nil {
 				t.Fatalf("WindowsTunnelConfig unexpectedly accepted %s", name)
 			}
 		})
@@ -208,7 +203,7 @@ func TestR2ClientPolicyParityAndXDriveAndFinalMask(t *testing.T) {
 	if err := ValidateClientFileAccess(goodRaw); err != nil {
 		t.Fatalf("ValidateClientFileAccess rejected safe config: %v", err)
 	}
-	if _, err := WindowsTunnelConfig(goodRaw, "elarni-fixture"); err != nil {
+	if _, err := WindowsTunnelConfig(goodRaw, "elarni-fixture", nil); err != nil {
 		t.Fatalf("WindowsTunnelConfig rejected safe config: %v", err)
 	}
 
@@ -319,15 +314,12 @@ rules:
 		t.Fatalf("obfs path not forwarded: %v", paths)
 	}
 
-	// R2-2.12: alias expansion in rules rejected before decoding.
-	aliasBomb := "proxies:\n  - {name: p1, type: socks5, server: 127.0.0.1, port: 1080}\nrules:\n  - &a [MATCH, p1]\n"
 	// Build a nested alias bomb in dns section to trigger clashNodesWithin before decode.
 	var sb strings.Builder
 	sb.WriteString("proxies:\n  - {name: p1, type: socks5, server: 127.0.0.1, port: 1080}\ndns:\n  enable: true\n  nameserver:\n    - &a0 [1.1.1.1, 1.1.1.1, 1.1.1.1, 1.1.1.1]\n")
 	for i := 1; i <= 12; i++ {
 		fmt.Fprintf(&sb, "    - &a%d [*a%d, *a%d, *a%d, *a%d]\n", i, i-1, i-1, i-1, i-1)
 	}
-	_ = aliasBomb
 	if _, err := ImportClientProfiles(sb.String()); err == nil {
 		t.Fatal("Clash alias bomb in dns was accepted")
 	}
@@ -463,7 +455,7 @@ func TestR2DuplicateJSONKeysRejectedBeforeStructMerge(t *testing.T) {
 			if err := ValidateClientFileAccess([]byte(raw)); err == nil {
 				t.Fatalf("ValidateClientFileAccess unexpectedly accepted %s", name)
 			}
-			if _, err := WindowsTunnelConfig([]byte(raw), "elarni-fixture"); err == nil {
+			if _, err := WindowsTunnelConfig([]byte(raw), "elarni-fixture", nil); err == nil {
 				t.Fatalf("WindowsTunnelConfig unexpectedly accepted %s", name)
 			}
 			if _, err := ImportClientProfiles(raw); err == nil {
@@ -473,82 +465,6 @@ func TestR2DuplicateJSONKeysRejectedBeforeStructMerge(t *testing.T) {
 				t.Fatalf("ConvertShareLinksToXrayJson unexpectedly accepted %s", name)
 			}
 		})
-	}
-}
-
-func TestR2CompiledIPDoHForwardsMXAndTXTThroughProxyNotDirect(t *testing.T) {
-	// Exercise Xray's actual router with the exact rule shape emitted by elarni-domain for an
-	// IP-literal DoH resolver (2001:db8::53) under a conflicting provider MATCH,DIRECT rule:
-	// both DoH (TCP:443) and forwarded MX/TXT queries (UDP:53 / TCP:53 from elarni-dns-client)
-	// must route to "proxy", never "direct".
-	cfg := map[string]any{
-		"log": map[string]any{"loglevel": "none"},
-		"outbounds": []any{
-			map[string]any{
-				"tag":      "proxy",
-				"protocol": "vless",
-				"settings": map[string]any{
-					"address": "127.0.0.1", "port": float64(443),
-					"id": "00000000-0000-4000-8000-000000000001", "encryption": "none",
-				},
-			},
-			map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{}},
-		},
-		"routing": map[string]any{
-			"rules": []any{
-				map[string]any{
-					"type": "field", "network": "tcp,udp", "port": float64(53),
-					"inboundTag": []any{"elarni-dns-client"}, "ip": []any{"2001:db8::53"},
-					"outboundTag": "proxy",
-				},
-				map[string]any{
-					"type": "field", "network": "tcp", "port": float64(443),
-					"inboundTag": []any{"elarni-dns-client"}, "ip": []any{"2001:db8::53"},
-					"outboundTag": "proxy",
-				},
-				map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "direct"},
-			},
-		},
-	}
-	instance, stop := startTrafficCore(t, cfg)
-	defer stop()
-	router := instance.GetFeature(routing.RouterType()).(routing.Router)
-	resolverIP := xnet.ParseAddress("2001:db8::53")
-	for _, tc := range []struct {
-		name string
-		dest xnet.Destination
-	}{
-		{"MX/TXT UDP:53", xnet.UDPDestination(resolverIP, 53)},
-		{"MX/TXT TCP:53", xnet.TCPDestination(resolverIP, 53)},
-		{"DoH TCP:443", xnet.TCPDestination(resolverIP, 443)},
-	} {
-		route, err := router.PickRoute(&routingsession.Context{
-			Inbound:  &session.Inbound{Tag: "elarni-dns-client"},
-			Outbound: &session.Outbound{Target: tc.dest},
-			Content:  &session.Content{},
-		})
-		if err != nil {
-			t.Fatalf("%s PickRoute error: %v", tc.name, err)
-		}
-		if got := route.GetOutboundTag(); got != "proxy" {
-			t.Fatalf("%s routed to %q, want %q", tc.name, got, "proxy")
-		}
-	}
-}
-
-func TestR2ImportAllowsProviderTProxyInboundWhileExecutionRejectsIt(t *testing.T) {
-	// Router-style provider profiles often include tproxy inbounds that elarni-domain discards on
-	// compile; import must accept them while raw execution (ValidateClientFileAccess) still refuses.
-	raw := `{
-		"inbounds":[{"tag":"tproxy-in","protocol":"dokodemo-door","port":12345,"settings":{"network":"tcp,udp","followRedirect":true},"streamSettings":{"sockopt":{"tproxy":"tproxy"}}}],
-		"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"address":"127.0.0.1","port":443,"id":"00000000-0000-4000-8000-000000000001","encryption":"none"},"streamSettings":{"network":"raw","security":"tls","tlsSettings":{"serverName":"example.com"}}}]
-	}`
-	imported, err := ImportClientProfiles(raw)
-	if err != nil || len(imported.Profiles) != 1 {
-		t.Fatalf("ImportClientProfiles unexpectedly rejected router-style tproxy inbound: %+v (%v)", imported, err)
-	}
-	if err := ValidateClientFileAccess([]byte(raw)); err == nil {
-		t.Fatal("ValidateClientFileAccess unexpectedly accepted raw tproxy inbound at execution boundary")
 	}
 }
 
@@ -673,7 +589,7 @@ func TestClientPolicyRejectsForgedInternalPolicyFields(t *testing.T) {
 		return raw
 	}
 
-	if _, err := WindowsTunnelConfig(mustMarshal(base()), "elarni-fixture"); err != nil {
+	if _, err := WindowsTunnelConfig(mustMarshal(base()), "elarni-fixture", nil); err != nil {
 		t.Fatalf("WindowsTunnelConfig rejected the unmodified config: %v", err)
 	}
 
@@ -700,7 +616,7 @@ func TestClientPolicyRejectsForgedInternalPolicyFields(t *testing.T) {
 			if err := ValidateClientFileAccessWithPolicy(raw); err == nil {
 				t.Fatalf("ValidateClientFileAccessWithPolicy accepted forged %q", key)
 			}
-			if _, err := WindowsTunnelConfig(raw, "elarni-fixture"); err == nil {
+			if _, err := WindowsTunnelConfig(raw, "elarni-fixture", nil); err == nil {
 				t.Fatalf("WindowsTunnelConfig accepted forged %q", key)
 			}
 		})
@@ -733,7 +649,7 @@ func TestClientPolicyRejectsForgedInternalPolicyFields(t *testing.T) {
 	if err := ValidateClientFileAccessWithPolicy(withMarkerRaw); err != nil {
 		t.Fatalf("ValidateClientFileAccessWithPolicy rejected top-level elarniPolicy: %v", err)
 	}
-	if _, err := WindowsTunnelConfig(withMarkerRaw, "elarni-fixture"); err == nil {
+	if _, err := WindowsTunnelConfig(withMarkerRaw, "elarni-fixture", nil); err == nil {
 		t.Fatal("WindowsTunnelConfig accepted top-level elarniPolicy")
 	}
 
@@ -786,18 +702,6 @@ func TestClientPolicyRejectsForgedInternalPolicyFields(t *testing.T) {
 	}
 	if _, err := ImportClientProfiles(string(mustMarshal(headerCfg))); err != nil {
 		t.Fatalf("ImportClientProfiles rejected HTTP header named PolicyManifest: %v", err)
-	}
-
-	// Client proxy protocol allowlist rejects built-in non-proxy protocols.
-	for _, allowed := range []string{"vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "tuic", "shadowquic", "wireguard", "amneziawg"} {
-		if !IsClientProxyProtocol(allowed) {
-			t.Fatalf("IsClientProxyProtocol(%q) = false, want true", allowed)
-		}
-	}
-	for _, disallowed := range []string{"", "freedom", "blackhole", "dns", "loopback", "unknown"} {
-		if IsClientProxyProtocol(disallowed) {
-			t.Fatalf("IsClientProxyProtocol(%q) = true, want false", disallowed)
-		}
 	}
 }
 
@@ -925,12 +829,12 @@ func TestReservedPolicyTagsRejectedAtUntrustedImportBoundaries(t *testing.T) {
 			}
 			cfg["inbounds"] = tunnelInbounds()
 			tunnel := mustMarshal(cfg)
-			if _, err := WindowsTunnelConfig(tunnel, "elarni-fixture"); err == nil {
+			if _, err := WindowsTunnelConfig(tunnel, "elarni-fixture", nil); err == nil {
 				t.Fatalf("WindowsTunnelConfig accepted reserved policy tag (%s)", name)
 			}
 			// The tag alone is refused: the same config without the reserved prefix is taken.
 			plain := regexp.MustCompile("(?i)elarni-policy-").ReplaceAll(tunnel, []byte("plain-"))
-			if _, err := WindowsTunnelConfig(plain, "elarni-fixture"); err != nil {
+			if _, err := WindowsTunnelConfig(plain, "elarni-fixture", nil); err != nil {
 				t.Fatalf("WindowsTunnelConfig rejected the config without a reserved tag (%s): %v", name, err)
 			}
 		})

@@ -52,10 +52,7 @@ func canonical(raw json.RawMessage) string {
 	if len(raw) == 0 || json.Unmarshal(raw, &value) != nil {
 		return string(raw)
 	}
-	text, err := json.Marshal(value)
-	if err != nil {
-		return string(raw)
-	}
+	text, _ := json.Marshal(value)
 	return string(text)
 }
 
@@ -70,10 +67,7 @@ func routingRest(raw json.RawMessage) (string, bool) {
 		return "", false
 	}
 	delete(routing, "rules")
-	text, err := json.Marshal(routing)
-	if err != nil {
-		return "", false
-	}
+	text, _ := json.Marshal(routing)
 	return canonical(text), true
 }
 
@@ -99,10 +93,7 @@ func ruleSetsRest(raw json.RawMessage) (rest []string, ok bool) {
 			return nil, false
 		}
 		set["routing"] = json.RawMessage(routing)
-		text, err := json.Marshal(set)
-		if err != nil {
-			return nil, false
-		}
+		text, _ := json.Marshal(set)
 		rest = append(rest, canonical(text))
 	}
 	return rest, true
@@ -123,10 +114,7 @@ func policyMarkerRest(raw json.RawMessage) (string, bool) {
 		return "", false
 	}
 	delete(marker, "revision")
-	text, err := json.Marshal(marker)
-	if err != nil {
-		return "", false
-	}
+	text, _ := json.Marshal(marker)
 	return canonical(text), true
 }
 
@@ -134,14 +122,6 @@ func policyMarkerRest(raw json.RawMessage) (string, bool) {
 // and of each rule set, and the list of outbounds must be the same; an outbound both have must
 // be the same, and so must the first, which takes what no rule matches.
 func routingDiff(running, next string) (routingChange, error) {
-	return diffRoutingConfigs(running, next, false)
-}
-
-func routingDiffForPolicy(running, next string) (routingChange, error) {
-	return diffRoutingConfigs(running, next, true)
-}
-
-func diffRoutingConfigs(running, next string, allowPolicyMarkerRevision bool) (routingChange, error) {
 	var change routingChange
 	var before, after map[string]json.RawMessage
 	if json.Unmarshal([]byte(running), &before) != nil || json.Unmarshal([]byte(next), &after) != nil {
@@ -163,7 +143,7 @@ func diffRoutingConfigs(running, next string, allowPolicyMarkerRevision bool) (r
 			}
 			continue
 		}
-		if allowPolicyMarkerRevision && key == policyMarkerKey {
+		if key == policyMarkerKey {
 			markerBefore, okBefore := policyMarkerRest(before[key])
 			markerAfter, okAfter := policyMarkerRest(after[key])
 			if !okBefore || !okAfter || markerBefore != markerAfter {
@@ -655,14 +635,12 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 			return buildPolicyGroupsSnapshotFromRouter(corePolicy, routes.Snapshot(), manager)
 		}
 		if restoreToken != "" && policyManifestsEqualIgnoringConfigDigest(&pol.manifest, nextManifest) {
-			change, diffErr := routingDiffForPolicy(running, configJSON)
+			change, diffErr := routingDiff(running, configJSON)
 			if diffErr == nil && len(change.reopened) > 0 && len(change.added) == 0 && len(change.removed) == 0 && routingAndRuleSetsEqual(running, configJSON) {
 				reopened, buildErr := buildReopenedFromRaw(change.reopened)
 				if buildErr != nil {
 					return PolicyGroupsSnapshot{}, buildErr
 				}
-				restoreMu.Lock()
-				defer restoreMu.Unlock()
 				coreServerMu.Lock()
 				defer coreServerMu.Unlock()
 				if coreServer == nil || !coreServer.IsHealthy() || corePolicy == nil || corePolicy.sessionID != expectedSession {
@@ -704,7 +682,7 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 	if err := checkPolicyManifestReloadCompatible(&pol.manifest, nextManifest); err != nil {
 		return PolicyGroupsSnapshot{}, err
 	}
-	change, err := routingDiffForPolicy(running, configJSON)
+	change, err := routingDiff(running, configJSON)
 	if err != nil {
 		return PolicyGroupsSnapshot{}, err
 	}
@@ -717,7 +695,7 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 	if err := validatePolicyReloadScopes(held, graph, nextManifest); err != nil {
 		return PolicyGroupsSnapshot{}, err
 	}
-	nextSession := newPolicySessionWithID(pol.sessionID, nextManifest, nil, nil)
+	nextSession := newPolicySessionWithID(pol.sessionID, nextManifest, pol.replay, pol.manualChoices)
 	if err := checkPolicyFailoverCompatibility(failoverSpec, nextSession, change.removed); err != nil {
 		return PolicyGroupsSnapshot{}, err
 	}
@@ -749,10 +727,6 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 			policyChanged()
 		}
 	}()
-	if len(reopened) != 0 {
-		restoreMu.Lock()
-		defer restoreMu.Unlock()
-	}
 	coreServerMu.Lock()
 	defer coreServerMu.Unlock()
 	if coreServer == nil || !coreServer.IsHealthy() || corePolicy == nil || corePolicy.sessionID != expectedSession {
@@ -881,7 +855,6 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 		routerCfg.Groups = append(routerCfg.Groups, router.PolicyGroupConfig{
 			Balancer: g.Balancer,
 			Member:   liveMember,
-			BlockTag: nextManifest.BlockTag,
 			Members:  preparedTags,
 		})
 	}

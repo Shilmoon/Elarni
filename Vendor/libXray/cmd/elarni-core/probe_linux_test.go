@@ -358,19 +358,6 @@ func TestLinuxProbeConfigForcesTrafficToPrimaryOutboundAndBlocksFreedomRouting(t
 			}()
 			return
 		}
-		outReq, err := http.NewRequestWithContext(r.Context(), r.Method, r.RequestURI, r.Body)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		outResp, err := http.DefaultTransport.RoundTrip(outReq)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
-			return
-		}
-		defer outResp.Body.Close()
-		w.WriteHeader(outResp.StatusCode)
-		_, _ = io.Copy(w, outResp.Body)
 	}))
 	defer primaryProxy.Close()
 

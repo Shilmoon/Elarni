@@ -271,13 +271,9 @@ func (s *Session) endOffReader(interrupted bool) {
 }
 
 func (s *Session) end(locked, interrupted, offReader bool) {
-	if !locked {
-		s.parent.Lock()
-	}
+	s.parent.Lock()
 	if s.closed {
-		if !locked {
-			s.parent.Unlock()
-		}
+		s.parent.Unlock()
 		return
 	}
 	s.closed = true
@@ -285,17 +281,13 @@ func (s *Session) end(locked, interrupted, offReader bool) {
 		// Keep XUDP detach serialized under its original session-manager lock.
 		s.finishXUDPEnd()
 		s.parent.Remove(true, s.ID)
-		if !locked {
-			s.parent.Unlock()
-		}
+		s.parent.Unlock()
 		return
 	}
-	if !locked {
-		// Release the manager lock before closing s.output (which may drain an async TUN
-		// writer), while keeping output completion ordered before s.done wakes the waiter
-		// and before removing the session from the manager.
-		s.parent.Unlock()
-	}
+	// Release the manager lock before closing s.output (which may drain an async TUN
+	// writer), while keeping output completion ordered before s.done wakes the waiter
+	// and before removing the session from the manager.
+	s.parent.Unlock()
 	if offReader {
 		if d, ok := s.output.(drainingWriter); ok && d.Draining() {
 			common.Interrupt(s.input)

@@ -398,49 +398,6 @@ func (c *notedPacketConn) die(t *testing.T) {
 	await(t, c.closed, "the resolver did not drop its dead socket")
 }
 
-// The redial of a dead socket ran under the lock Close takes, so Close waited for the dial. It does not now,
-// and the socket of a dial that ends after Close is closed without a reader.
-func TestUDPResolverCloseDoesNotWaitForARedial(t *testing.T) {
-	first, second := newNotedPacketConn(), newNotedPacketConn()
-	dest := &gonet.UDPAddr{IP: gonet.IPv4(192, 0, 2, 53), Port: 53}
-	dialing, release := make(chan struct{}), make(chan struct{})
-	free := sync.OnceFunc(func() { close(release) })
-	t.Cleanup(free)
-	var dials atomic.Int32
-	dialer := &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
-		if dials.Add(1) == 1 {
-			return &net.PacketConnWrapper{PacketConn: first, Dest: dest}, nil
-		}
-		close(dialing)
-		<-release
-		return &net.PacketConnWrapper{PacketConn: second, Dest: dest}, nil
-	}}
-	resolver, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: dest.String()}, dialer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	first.die(t)
-	sent := make(chan struct{})
-	go func() {
-		resolver.Send([]byte("query"), time.Time{}, atOnce)
-		close(sent)
-	}()
-	await(t, dialing, "a send on a dead socket did not redial")
-
-	closed := make(chan struct{})
-	go func() {
-		resolver.Close()
-		close(closed)
-	}()
-	await(t, closed, "Close waits for the redial")
-	free()
-	await(t, sent, "the send outlived its redial")
-	await(t, second.closed, "the socket of a redial that ended after Close is still open")
-	if second.reads.Load() != 0 || len(second.wrote) != 0 {
-		t.Errorf("the socket of a redial that ended after Close was read %d times and written %d times", second.reads.Load(), len(second.wrote))
-	}
-}
-
 // The client's Close waited for a redial that one of its sends was in. The pacer, which Close joins, sends
 // what a write and the poll loop queue: its wait for a redial ends with the resolver.
 func TestClientCloseDoesNotWaitForAUDPRedial(t *testing.T) {

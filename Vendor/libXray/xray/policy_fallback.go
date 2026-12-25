@@ -326,33 +326,6 @@ func validatePolicyFallbackSpec(spec PolicyFallbackSpec) error {
 	return nil
 }
 
-func fallbackDurOr(v, def time.Duration) time.Duration {
-	if v <= 0 {
-		return def
-	}
-	return v
-}
-
-func normalizePolicyFallbackTimings(t policyFallbackTimings) policyFallbackTimings {
-	d := defaultPolicyFallbackTimings
-	t.tick = fallbackDurOr(t.tick, d.tick)
-	t.stall = fallbackDurOr(t.stall, d.stall)
-	t.probe = fallbackDurOr(t.probe, d.probe)
-	t.retryDelay = fallbackDurOr(t.retryDelay, d.retryDelay)
-	t.recoveryInterval = fallbackDurOr(t.recoveryInterval, d.recoveryInterval)
-	t.gap = fallbackDurOr(t.gap, d.gap)
-	t.suspect = fallbackDurOr(t.suspect, d.suspect)
-	t.maxSuspectWait = max(fallbackDurOr(t.maxSuspectWait, d.maxSuspectWait), t.suspect)
-	t.maxQueueWait = fallbackDurOr(t.maxQueueWait, d.maxQueueWait)
-	if t.failbackConfirmations <= 0 {
-		t.failbackConfirmations = d.failbackConfirmations
-	}
-	if t.transfer.Pass <= 0 || t.transfer.Total <= 0 || t.transfer.Idle <= 0 {
-		t.transfer = nodep.DefaultTransferLimits
-	}
-	return t
-}
-
 func initPolicyControllerBaseLocked(spec PolicyFallbackSpec, timings policyFallbackTimings) (*policyFallbackController, error) {
 	if coreServer == nil || !coreServer.IsHealthy() || corePolicy == nil {
 		return nil, fmt.Errorf("%w: no active policy session", ErrPolicySessionChanged)
@@ -399,7 +372,6 @@ func startPolicyFallback(spec PolicyFallbackSpec, timings policyFallbackTimings)
 	if err := validatePolicyFallbackSpec(spec); err != nil {
 		return err
 	}
-	timings = normalizePolicyFallbackTimings(timings)
 
 	notify := false
 	defer func() {
@@ -459,7 +431,7 @@ func startPolicyFallback(spec PolicyFallbackSpec, timings policyFallbackTimings)
 	corePolicyFallback = ctrl
 	for _, fg := range startGroups {
 		ctrl.wg.Add(1)
-		go ctrl.runGroup(fg)
+		go ctrl.runGroupWith(fg, ctrl.stepGroup)
 	}
 	return nil
 }
@@ -508,7 +480,7 @@ func (c *policyFallbackController) syncGroupMembersLocked(
 						if higherBecamePrepared {
 							fg.nextRecoveryCheckAt = now
 						} else if fg.nextRecoveryCheckAt.IsZero() {
-							fg.nextRecoveryCheckAt = now.Add(c.groupRecoveryInterval(fg))
+							fg.nextRecoveryCheckAt = now.Add(fg.recoveryInterval)
 						}
 					} else {
 						fg.nextRecoveryCheckAt = time.Time{}
@@ -519,13 +491,6 @@ func (c *policyFallbackController) syncGroupMembersLocked(
 		}
 	}
 	return anyEligible, anyNewlyPrepared
-}
-
-func (c *policyFallbackController) groupRecoveryInterval(g *fallbackGroupState) time.Duration {
-	if g != nil && g.recoveryInterval > 0 {
-		return g.recoveryInterval
-	}
-	return c.timings.recoveryInterval
 }
 
 func (c *policyFallbackController) now() time.Time { return c.clock.Now() }
@@ -597,7 +562,7 @@ func (c *policyFallbackController) notifyNetworkChanged(alreadyNotified *ProbeSc
 			if g.active >= 0 {
 				g.unchecked = true
 				if c.hasHigherEligibleLocked(g, g.active) {
-					g.nextRecoveryCheckAt = now.Add(c.groupRecoveryInterval(g))
+					g.nextRecoveryCheckAt = now.Add(g.recoveryInterval)
 				} else {
 					g.nextRecoveryCheckAt = time.Time{}
 				}
@@ -819,14 +784,10 @@ func (c *policyFallbackController) activateMemberLocked(g *fallbackGroupState, s
 	g.nextRetryAt = time.Time{}
 	g.resetActiveTransient()
 	if c.hasHigherEligibleLocked(g, slot) {
-		g.nextRecoveryCheckAt = now.Add(c.groupRecoveryInterval(g))
+		g.nextRecoveryCheckAt = now.Add(g.recoveryInterval)
 	} else {
 		g.nextRecoveryCheckAt = time.Time{}
 	}
-}
-
-func (c *policyFallbackController) runGroup(g *fallbackGroupState) {
-	c.runGroupWith(g, c.stepGroup)
 }
 
 func (c *policyFallbackController) runGroupWith(g *fallbackGroupState, step func(*fallbackGroupState) (time.Duration, bool)) {
@@ -1174,7 +1135,7 @@ func (c *policyFallbackController) stepActiveBase(
 	if reason, beganReal, alive := evaluatePolicyHealthEvidence(view, clearedReal, c.healthNow(), c.timings.stall); reason != "" {
 		gap := c.timings.gap
 		if alive {
-			gap = doubled(gap, passes, max(c.groupRecoveryInterval(g), c.timings.gap))
+			gap = doubled(gap, passes, max(g.recoveryInterval, c.timings.gap))
 		}
 		if askedAt.IsZero() || now.Sub(askedAt) >= gap {
 			probeBeganReal := c.healthNow()
@@ -1291,7 +1252,7 @@ func (c *policyFallbackController) runHigherPriorityRecoveryCheck(g *fallbackGro
 		c.mu.Unlock()
 		return
 	}
-	g.nextRecoveryCheckAt = now.Add(c.groupRecoveryInterval(g))
+	g.nextRecoveryCheckAt = now.Add(g.recoveryInterval)
 	cands := c.eligibleCandidatesLocked(g, -1, activeIdx, now, true)
 	c.mu.Unlock()
 
@@ -1570,7 +1531,7 @@ func (c *policyFallbackController) checkMemberUsable(
 		tr := c.probeTransfer(ctx, groupSlot, memberSlot, priority)
 		if tr.Outcome == ProbeOutcomeSuccess {
 			out := res
-			out.TransferVerdict, out.TransferBytes = nodep.TransferOK, tr.TransferBytes
+			out.TransferVerdict = nodep.TransferOK
 			if !tr.CompletedAt.IsZero() {
 				out.CompletedAt = tr.CompletedAt
 			}

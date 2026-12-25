@@ -47,7 +47,6 @@ var vpnControlMethods = []string{
 }
 
 var proxySessionMethods = append([]string{
-	"reloadRouting",
 	"reloadRoutingWithPolicy",
 }, vpnControlMethods...)
 
@@ -421,9 +420,7 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 			return 0
 		case raw := <-restores:
 			// Its outcome shows in the failover status the app reads; nothing answers it.
-			if result.run {
-				go invoke(raw)
-			}
+			go invoke(raw)
 		case raw := <-requests:
 			var next struct {
 				APIVersion int    `json:"apiVersion"`
@@ -1046,21 +1043,6 @@ func handleLocalSessionControl(method string, payload json.RawMessage) (any, err
 			return &libxray.ReadFailoverResponse{Running: false}, nil, true
 		}
 		return &libxray.ReadFailoverResponse{Running: true, Status: &status}, nil, true
-	case "reloadRouting":
-		var req struct {
-			ConfigJSON    string `json:"configJSON"`
-			AssetRevision string `json:"assetRevision"`
-		}
-		if share.DecodeClosedJSON(payload, &req) != nil || req.ConfigJSON == "" {
-			return nil, xray.ErrPolicyInvalid, true
-		}
-		if err := checkAssetRevision(req.AssetRevision); err != nil {
-			return nil, err, true
-		}
-		if err := xray.ReloadRouting(req.ConfigJSON); err != nil {
-			return nil, err, true
-		}
-		return map[string]any{}, nil, true
 	case "reloadRoutingWithPolicy":
 		var req struct {
 			libxray.ReloadRoutingWithPolicyRequest
