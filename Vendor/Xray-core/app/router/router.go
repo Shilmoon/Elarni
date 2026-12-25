@@ -223,17 +223,11 @@ func (r *Router) matchRoute(ctx routing.Context, mode matchMode) (routing.Route,
 	st := r.loadState()
 	chosen := r.pinnedOf(ctx, st)
 	currentRules := mode == matchCurrentRules
-	if mode == matchFreshSnapshot {
-		if chosen == nil {
-			chosen = st.current
-		} else if chosen.explicitPin {
+	if mode == matchFreshSnapshot && chosen != nil {
+		if chosen.explicitPin {
 			currentRules = true
-		} else if chosen.set != nil {
-			chosen = st.latestOf(chosen.set.name)
-		} else if st.current == nil || st.current.set == nil {
-			chosen = st.current
 		} else {
-			chosen = st.latestOf("")
+			chosen = st.latestOf(chosen.RuleSet())
 		}
 	}
 	if decisionPinned != nil {
@@ -294,18 +288,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 func (r *Router) ReloadPublishing(base *Config, sets map[string]*Config, publish func()) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if publish != nil {
-		apply := publish
-		publish = func() {
-			r.publication.Add(1)
-			apply()
-		}
-		defer func() {
-			if r.publication.Load()&1 != 0 {
-				r.publication.Add(1)
-			}
-		}()
-	}
+	defer r.endPublication()
 	if sets != nil {
 		_, _, err := r.reloadRuleSets(base, sets, nil, publish)
 		return err
@@ -319,6 +302,7 @@ func (r *Router) published(publish func(), lists ...[]*Rule) {
 	if publish == nil {
 		return
 	}
+	r.publication.Add(1)
 	publish()
 	if r.ownProxies == nil {
 		return
@@ -327,6 +311,13 @@ func (r *Router) published(publish func(), lists ...[]*Rule) {
 		for _, rule := range rules {
 			r.ownProxies.guard(rule)
 		}
+	}
+}
+
+// endPublication ends the publication that published began, if it ran. Holds r.mu.
+func (r *Router) endPublication() {
+	if r.publication.Load()&1 != 0 {
+		r.publication.Add(1)
 	}
 }
 

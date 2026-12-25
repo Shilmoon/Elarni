@@ -1,16 +1,13 @@
 package mux
 
 import (
-	"context"
 	"io"
 	"testing"
 	"time"
 
 	"github.com/xtls/xray-core/common/bitmask"
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
-	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
 )
@@ -22,20 +19,27 @@ func (r *endRecorder) WriteMultiBuffer(mb buf.MultiBuffer) error { buf.ReleaseMu
 func (r *endRecorder) Close() error                              { r.ended <- "close"; return nil }
 func (r *endRecorder) Interrupt()                                { r.ended <- "interrupt" }
 
-// carrierWorker is a client worker over a carrier the test ends; it returns the session's output, the
-// carrier's two ends and the app's upload.
-func carrierWorker(t *testing.T) (*endRecorder, *pipe.Writer, *pipe.Reader, *pipe.Writer) {
+// pipedWorker is a client worker over a carrier whose two far ends the test holds.
+func pipedWorker(t *testing.T) (worker *ClientWorker, up *pipe.Reader, down *pipe.Writer) {
 	t.Helper()
-	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
-	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
+	up, upWriter := pipe.New(pipe.WithoutSizeLimit())
+	downReader, down := pipe.New(pipe.WithoutSizeLimit())
 	worker, err := NewClientWorker(transport.Link{Reader: downReader, Writer: upWriter}, ClientStrategy{MaxConcurrency: 8, MaxConnection: 16})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.LocalHostIP, 443)}})
+	t.Cleanup(func() { worker.Close(); down.Close(); up.Interrupt() })
+	return worker, up, down
+}
+
+// carrierWorker is a client worker over a carrier the test ends; it returns the session's output, the
+// carrier's two ends and the app's upload.
+func carrierWorker(t *testing.T) (*endRecorder, *pipe.Writer, *pipe.Reader, *pipe.Writer) {
+	t.Helper()
+	worker, upReader, downWriter := pipedWorker(t)
 	input, upload := pipe.New(pipe.WithoutSizeLimit())
 	output := &endRecorder{ended: make(chan string, 2)}
-	if !worker.Dispatch(ctx, &transport.Link{Reader: input, Writer: output}) {
+	if !worker.Dispatch(sessionContext(), &transport.Link{Reader: input, Writer: output}) {
 		t.Fatal("not dispatched")
 	}
 	return output, downWriter, upReader, upload
@@ -110,19 +114,10 @@ func (w *blockingCloseWriter) Close() error { close(w.entered); <-w.release; ret
 // Closing a session whose output is draining must not hold the session-manager lock
 // while still completing s.output before waking the session's done waiter.
 func TestMuxSessionCloseDoesNotHoldManagerLockWhileDraining(t *testing.T) {
-	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
-	defer upReader.Interrupt()
-	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
-	defer downWriter.Close()
-	worker, err := NewClientWorker(transport.Link{Reader: downReader, Writer: upWriter}, ClientStrategy{MaxConcurrency: 8, MaxConnection: 16})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer worker.Close()
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.LocalHostIP, 443)}})
+	worker, _, downWriter := pipedWorker(t)
 	in1, _ := pipe.New(pipe.WithoutSizeLimit())
 	out1 := &blockingCloseWriter{entered: make(chan struct{}), release: make(chan struct{})}
-	if !worker.Dispatch(ctx, &transport.Link{Reader: in1, Writer: out1}) {
+	if !worker.Dispatch(sessionContext(), &transport.Link{Reader: in1, Writer: out1}) {
 		t.Fatal("first session not dispatched")
 	}
 	s1, ok := worker.sessionManager.Get(1)
@@ -147,7 +142,7 @@ func TestMuxSessionCloseDoesNotHoldManagerLockWhileDraining(t *testing.T) {
 	in2, _ := pipe.New(pipe.WithoutSizeLimit())
 	out2 := &endRecorder{ended: make(chan string, 1)}
 	dispatched := make(chan bool, 1)
-	go func() { dispatched <- worker.Dispatch(ctx, &transport.Link{Reader: in2, Writer: out2}) }()
+	go func() { dispatched <- worker.Dispatch(sessionContext(), &transport.Link{Reader: in2, Writer: out2}) }()
 	select {
 	case ok := <-dispatched:
 		if !ok {
@@ -241,21 +236,12 @@ func TestServerEndOfADrainingSessionDoesNotHoldTheReader(t *testing.T) {
 		{OptionError, "interrupt"},
 	} {
 		t.Run(tc.want, func(t *testing.T) {
-			upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
-			defer upReader.Interrupt()
-			downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
-			defer downWriter.Close()
-			worker, err := NewClientWorker(transport.Link{Reader: downReader, Writer: upWriter}, ClientStrategy{MaxConcurrency: 8, MaxConnection: 16})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer worker.Close()
-			ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.LocalHostIP, 443)}})
+			worker, _, downWriter := pipedWorker(t)
 			out1 := &drainingOutput{entered: make(chan string, 1), release: make(chan struct{})}
 			out2 := &endRecorder{ended: make(chan string, 1)}
 			for _, w := range []buf.Writer{out1, out2} {
 				in, _ := pipe.New(pipe.WithoutSizeLimit())
-				if !worker.Dispatch(ctx, &transport.Link{Reader: in, Writer: w}) {
+				if !worker.Dispatch(sessionContext(), &transport.Link{Reader: in, Writer: w}) {
 					t.Fatal("session not dispatched")
 				}
 			}
@@ -325,16 +311,10 @@ func TestServerEndOfADrainingSessionDoesNotHoldTheReader(t *testing.T) {
 // delivered to be read, and then an error: not the end of a whole reply.
 func TestACutSessionLeavesItsReplyToBeRead(t *testing.T) {
 	for _, cut := range []string{"server's error", "carrier"} {
-		upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
-		downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
-		worker, err := NewClientWorker(transport.Link{Reader: downReader, Writer: upWriter}, ClientStrategy{MaxConcurrency: 8, MaxConnection: 16})
-		if err != nil {
-			t.Fatal(err)
-		}
-		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.LocalHostIP, 443)}})
+		worker, upReader, downWriter := pipedWorker(t)
 		input, _ := pipe.New(pipe.WithoutSizeLimit())
 		reply, output := pipe.New(pipe.WithoutSizeLimit())
-		if !worker.Dispatch(ctx, &transport.Link{Reader: input, Writer: output}) {
+		if !worker.Dispatch(sessionContext(), &transport.Link{Reader: input, Writer: output}) {
 			t.Fatal("not dispatched")
 		}
 		// The server answers a session that it was told of.
@@ -369,7 +349,5 @@ func TestACutSessionLeavesItsReplyToBeRead(t *testing.T) {
 		if _, err := reply.ReadMultiBufferTimeout(5 * time.Second); err != io.ErrClosedPipe {
 			t.Errorf("%s: the reply ended with %v; want %v", cut, err, io.ErrClosedPipe)
 		}
-		worker.Close()
-		upReader.Interrupt()
 	}
 }

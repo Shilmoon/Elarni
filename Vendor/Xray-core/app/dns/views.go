@@ -70,9 +70,6 @@ func (s *DNS) NewView(name string, config *Config) (*DNS, error) {
 		return nil, err
 	}
 	view.parent = s
-	if s.pool == nil {
-		s.pool = newContextPool()
-	}
 	view.pool = s.pool
 	for _, client := range view.clients {
 		// The fake addresses are the tunnel's (one pool for all its rule sets): a tunnel without
@@ -137,13 +134,16 @@ func unbound(ctx context.Context) bool {
 // the traffic goes by, and the queries on their way are still answered.
 // Policy-group isolated contexts pinned to their own independent exits are left untouched.
 func (s *DNS) PathMoved() {
-	for _, client := range s.clients {
+	retireClients(s.clients, pathChangeGrace)
+	s.pool.retireRecoveryForView(s)
+}
+
+// retireClients retires, after grace, the connections of those of clients whose name servers keep any.
+func retireClients(clients []*Client, grace time.Duration) {
+	for _, client := range clients {
 		if server, ok := client.server.(interface{ retire(time.Duration) }); ok {
-			server.retire(pathChangeGrace)
+			server.retire(grace)
 		}
-	}
-	if pool := s.contextPoolIfPresent(); pool != nil {
-		pool.retireRecoveryForView(s)
 	}
 }
 
@@ -162,36 +162,27 @@ func (s *DNS) DropView(name string) {
 // SetMaxContexts sets the active F5 DNS context admission cap on the root DNS pool.
 // A non-positive value restores DefaultMaxDNSContexts.
 func (s *DNS) SetMaxContexts(limit int) {
-	pool := s.contextPool()
-	pool.mu.Lock()
+	s.pool.mu.Lock()
 	if limit <= 0 {
-		pool.maxContexts = DefaultMaxDNSContexts
+		s.pool.maxContexts = DefaultMaxDNSContexts
 	} else {
-		pool.maxContexts = limit
+		s.pool.maxContexts = limit
 	}
-	pool.mu.Unlock()
+	s.pool.mu.Unlock()
 }
 
 // ActiveContextCount reports how many isolated F5 DNS contexts are currently active.
 func (s *DNS) ActiveContextCount() int {
-	pool := s.contextPoolIfPresent()
-	if pool == nil {
-		return 0
-	}
-	pool.mu.Lock()
-	defer pool.mu.Unlock()
-	return len(pool.active)
+	s.pool.mu.Lock()
+	defer s.pool.mu.Unlock()
+	return len(s.pool.active)
 }
 
 // RetiringContextCount reports how many superseded F5 DNS contexts are currently draining.
 func (s *DNS) RetiringContextCount() int {
-	pool := s.contextPoolIfPresent()
-	if pool == nil {
-		return 0
-	}
-	pool.mu.Lock()
-	defer pool.mu.Unlock()
-	return len(pool.retiring)
+	s.pool.mu.Lock()
+	defer s.pool.mu.Unlock()
+	return len(s.pool.retiringOrder)
 }
 
 // RetirePolicyGroup implements dns.PolicyContextRetirer: retires isolated F5 contexts belonging
@@ -200,17 +191,13 @@ func (s *DNS) RetirePolicyGroup(policyGroup string, beforeGeneration uint64) {
 	if policyGroup == "" {
 		return
 	}
-	if pool := s.contextPoolIfPresent(); pool != nil {
-		pool.retirePolicyGroup(policyGroup, beforeGeneration)
-	}
+	s.pool.retirePolicyGroup(policyGroup, beforeGeneration)
 }
 
 // RetireRuleSet implements dns.PolicyContextRetirer: retires isolated F5 contexts belonging to
 // ruleSet after a global Recovery move switches away from that rule set.
 func (s *DNS) RetireRuleSet(ruleSet string) {
-	if pool := s.contextPoolIfPresent(); pool != nil {
-		pool.retireRuleSet(ruleSet)
-	}
+	s.pool.retireRuleSet(ruleSet)
 }
 
 // LookupIPContext implements dns.ContextClient: resolves domain inside the isolated F5 DNS
@@ -234,7 +221,7 @@ func (s *DNS) lookupIPContext(ctx context.Context, domain string, option dns.IPO
 	if ctx != nil && ctx.Err() != nil {
 		return nil, 0, ctx.Err()
 	}
-	dc, clients, err := s.contextPool().acquire(s, ctx, key)
+	dc, clients, err := s.pool.acquire(s, ctx, key)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -283,107 +270,52 @@ func (s *DNS) dnsContextKeyFromLookup(ctx context.Context) (routing.DNSContextKe
 		p = pinned
 	}
 
+	key := routing.DNSContextKey{NetworkGeneration: internet.PathGeneration()}
+	if p != nil {
+		key.View, key.RuleSet = p.RuleSet(), p.RuleSet()
+	}
+
 	if hasOwner {
+		key.Owner = owner
 		switch owner.Role {
 		case routing.FlowOwnerPolicyGroup:
 			if pp != nil {
 				if sel, found := pp.PolicySelection(owner.PolicyGroup); found {
-					return routing.DNSContextKey{
-						View:              pp.RuleSet(),
-						RuleSet:           pp.RuleSet(),
-						Owner:             owner,
-						Member:            sel.EffectiveTag,
-						OwnerGeneration:   sel.Generation,
-						NetworkGeneration: internet.PathGeneration(),
-					}, true
+					key.Member, key.OwnerGeneration = sel.EffectiveTag, sel.Generation
+					return key, true
 				}
 			}
 			return routing.DNSContextKey{}, false
 		case routing.FlowOwnerFixed:
-			selectedTag := ""
-			if outbounds := session.OutboundsFromContext(ctx); len(outbounds) > 0 {
-				for i := len(outbounds) - 1; i >= 0; i-- {
-					if outbounds[i] != nil && outbounds[i].Tag != "" {
-						selectedTag = outbounds[i].Tag
-						break
-					}
+			for _, outbound := range slices.Backward(session.OutboundsFromContext(ctx)) {
+				if outbound != nil && outbound.Tag != "" {
+					key.Member, key.OwnerGeneration = outbound.Tag, s.handlerIncarnation(outbound.Tag)
+					return key, true
 				}
-			}
-			if selectedTag == "" {
-				return routing.DNSContextKey{}, false
-			}
-			var ruleSet string
-			if pp != nil {
-				ruleSet = pp.RuleSet()
-			} else if p != nil {
-				ruleSet = p.RuleSet()
-			}
-			return routing.DNSContextKey{
-				View:              ruleSet,
-				RuleSet:           ruleSet,
-				Owner:             owner,
-				Member:            selectedTag,
-				OwnerGeneration:   s.handlerIncarnation(selectedTag),
-				NetworkGeneration: internet.PathGeneration(),
-			}, true
-		case routing.FlowOwnerDirect:
-			if p == nil {
-				return routing.DNSContextKey{}, false
-			}
-			return routing.DNSContextKey{
-				View:              p.RuleSet(),
-				RuleSet:           p.RuleSet(),
-				Owner:             owner,
-				NetworkGeneration: internet.PathGeneration(),
-			}, true
-		case routing.FlowOwnerRecovery:
-			if pp != nil {
-				bal := owner.Balancer
-				if bal == "" {
-					bal = pp.RecoveryBalancer()
-				}
-				return routing.DNSContextKey{
-					View:              pp.RuleSet(),
-					RuleSet:           pp.RuleSet(),
-					Owner:             routing.FlowOwnerKey{Role: routing.FlowOwnerRecovery, Balancer: bal},
-					Member:            pp.RecoveryMember(),
-					OwnerGeneration:   pp.RecoverySequence(),
-					NetworkGeneration: internet.PathGeneration(),
-				}, true
-			}
-			if p != nil {
-				return routing.DNSContextKey{
-					View:              p.RuleSet(),
-					RuleSet:           p.RuleSet(),
-					Owner:             owner,
-					OwnerGeneration:   p.Move(),
-					NetworkGeneration: internet.PathGeneration(),
-				}, true
 			}
 			return routing.DNSContextKey{}, false
+		case routing.FlowOwnerDirect:
+			return key, p != nil
 		}
 	}
 
-	if pp != nil {
-		return routing.DNSContextKey{
-			View:              pp.RuleSet(),
-			RuleSet:           pp.RuleSet(),
-			Owner:             routing.FlowOwnerKey{Role: routing.FlowOwnerRecovery, Balancer: pp.RecoveryBalancer()},
-			Member:            pp.RecoveryMember(),
-			OwnerGeneration:   pp.RecoverySequence(),
-			NetworkGeneration: internet.PathGeneration(),
-		}, true
+	// Recovery's own flows, and those of an owner without a DNS of its own (Per-app) or of none.
+	if p == nil {
+		return routing.DNSContextKey{}, false
 	}
-	if p != nil {
-		return routing.DNSContextKey{
-			View:              p.RuleSet(),
-			RuleSet:           p.RuleSet(),
-			Owner:             routing.FlowOwnerKey{Role: routing.FlowOwnerRecovery},
-			OwnerGeneration:   p.Move(),
-			NetworkGeneration: internet.PathGeneration(),
-		}, true
+	if owner.Role != routing.FlowOwnerRecovery {
+		owner = routing.FlowOwnerKey{Role: routing.FlowOwnerRecovery}
 	}
-	return routing.DNSContextKey{}, false
+	if pp == nil {
+		key.Owner, key.OwnerGeneration = owner, p.Move()
+		return key, true
+	}
+	key.Owner = routing.FlowOwnerKey{Role: routing.FlowOwnerRecovery, Balancer: owner.Balancer}
+	if owner.Balancer == "" {
+		key.Owner.Balancer = pp.RecoveryBalancer()
+	}
+	key.Member, key.OwnerGeneration = pp.RecoveryMember(), pp.RecoverySequence()
+	return key, true
 }
 
 func mergeLookupContext(base, caller context.Context) (context.Context, context.CancelFunc) {
@@ -410,44 +342,13 @@ func mergeLookupContext(base, caller context.Context) (context.Context, context.
 	return ctx, cancel
 }
 
-func (s *DNS) contextPool() *contextPool {
-	root := s
-	if root.parent != nil {
-		root = root.parent
-	}
-	root.Lock()
-	if root.pool == nil {
-		root.pool = newContextPool()
-	}
-	pool := root.pool
-	root.Unlock()
-	return pool
-}
-
-func (s *DNS) contextPoolIfPresent() *contextPool {
-	root := s
-	if root.parent != nil {
-		root = root.parent
-	}
-	root.Lock()
-	pool := root.pool
-	root.Unlock()
-	return pool
-}
-
-func (s *DNS) retireOnPathChange(grace time.Duration) {
-	if pool := s.contextPoolIfPresent(); pool != nil {
-		pool.retireOnPathChange(grace)
-	}
-}
-
 // contextPool owns the bounded active and draining F5 DNS contexts for a root DNS and all its
-// rule-set views. Lock ordering: pool.mu -> dnsContext.mu only, never reverse.
+// rule-set views, each of which has it from its creation on. Lock ordering: pool.mu -> dnsContext.mu
+// only, never reverse.
 type contextPool struct {
 	mu            sync.Mutex
 	active        map[routing.DNSContextKey]*dnsContext
 	bySlot        map[routing.DNSOwnerSlot]*dnsContext
-	retiring      map[*dnsContext]struct{}
 	retiringOrder []*dnsContext
 	maxContexts   int
 	drainGrace    time.Duration
@@ -458,7 +359,6 @@ func newContextPool() *contextPool {
 	return &contextPool{
 		active:      make(map[routing.DNSContextKey]*dnsContext),
 		bySlot:      make(map[routing.DNSOwnerSlot]*dnsContext),
-		retiring:    make(map[*dnsContext]struct{}),
 		maxContexts: DefaultMaxDNSContexts,
 	}
 }
@@ -492,10 +392,7 @@ func (p *contextPool) moveActiveToRetiringLocked(dc *dnsContext, list *[]*dnsCon
 	if p.bySlot[slot] == dc {
 		delete(p.bySlot, slot)
 	}
-	if _, already := p.retiring[dc]; !already {
-		p.retiring[dc] = struct{}{}
-		p.retiringOrder = append(p.retiringOrder, dc)
-	}
+	p.retiringOrder = append(p.retiringOrder, dc)
 	*list = append(*list, dc)
 }
 
@@ -515,7 +412,6 @@ func (p *contextPool) trimRetiringLocked(preferredSlot routing.DNSOwnerSlot) []*
 		}
 		victim := p.retiringOrder[victimIdx]
 		p.retiringOrder = append(p.retiringOrder[:victimIdx], p.retiringOrder[victimIdx+1:]...)
-		delete(p.retiring, victim)
 		forceClose = append(forceClose, victim)
 	}
 	return forceClose
@@ -523,7 +419,6 @@ func (p *contextPool) trimRetiringLocked(preferredSlot routing.DNSOwnerSlot) []*
 
 func (p *contextPool) forgetRetiring(dc *dnsContext) {
 	p.mu.Lock()
-	delete(p.retiring, dc)
 	p.retiringOrder = slices.DeleteFunc(p.retiringOrder, func(c *dnsContext) bool { return c == dc })
 	p.mu.Unlock()
 }
@@ -568,50 +463,38 @@ func (p *contextPool) acquire(view *DNS, callerCtx context.Context, key routing.
 	}
 
 	if len(p.active) >= p.maxContexts {
-		forceClose := p.trimRetiringLocked(slot)
-		grace := p.effectiveDrainGraceLocked()
-		p.mu.Unlock()
-		for _, c := range forceClose {
-			c.closeNow()
-		}
-		for _, c := range toRetire {
-			c.retire(grace)
-		}
+		p.retireAndUnlock(slot, toRetire, p.effectiveDrainGraceLocked())
 		return nil, nil, dns.ErrContextLimitExceeded
 	}
 
 	pinEgress := key.PinEgress()
 	dc, err := newDNSContext(view, key, pinEgress, p.forgetRetiring)
 	if err != nil {
-		forceClose := p.trimRetiringLocked(slot)
-		grace := p.effectiveDrainGraceLocked()
-		p.mu.Unlock()
-		for _, c := range forceClose {
-			c.closeNow()
-		}
-		for _, c := range toRetire {
-			c.retire(grace)
-		}
+		p.retireAndUnlock(slot, toRetire, p.effectiveDrainGraceLocked())
 		return nil, nil, err
 	}
 
 	clients := dc.clients
 	p.active[key] = dc
 	p.bySlot[slot] = dc
-	forceClose := p.trimRetiringLocked(slot)
-	grace := p.effectiveDrainGraceLocked()
-	p.mu.Unlock()
+	p.retireAndUnlock(slot, toRetire, p.effectiveDrainGraceLocked())
+	return dc, clients, nil
+}
 
+// retireAndUnlock unlocks p.mu, closes the draining contexts over the limit, those of preferredSlot
+// first, and retires toRetire after grace.
+func (p *contextPool) retireAndUnlock(preferredSlot routing.DNSOwnerSlot, toRetire []*dnsContext, grace time.Duration) {
+	forceClose := p.trimRetiringLocked(preferredSlot)
+	p.mu.Unlock()
 	for _, c := range forceClose {
 		c.closeNow()
 	}
 	for _, c := range toRetire {
 		c.retire(grace)
 	}
-	return dc, clients, nil
 }
 
-func (p *contextPool) retireMatching(graceOverride time.Duration, match func(routing.DNSContextKey, *dnsContext) bool) {
+func (p *contextPool) retireMatching(match func(routing.DNSContextKey, *dnsContext) bool) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -623,22 +506,11 @@ func (p *contextPool) retireMatching(graceOverride time.Duration, match func(rou
 			p.moveActiveToRetiringLocked(c, &toRetire)
 		}
 	}
-	forceClose := p.trimRetiringLocked(routing.DNSOwnerSlot{})
-	grace := graceOverride
-	if grace <= 0 {
-		grace = p.effectiveDrainGraceLocked()
-	}
-	p.mu.Unlock()
-	for _, c := range forceClose {
-		c.closeNow()
-	}
-	for _, c := range toRetire {
-		c.retire(grace)
-	}
+	p.retireAndUnlock(routing.DNSOwnerSlot{}, toRetire, p.effectiveDrainGraceLocked())
 }
 
 func (p *contextPool) retirePolicyGroup(policyGroup string, beforeGeneration uint64) {
-	p.retireMatching(0, func(k routing.DNSContextKey, _ *dnsContext) bool {
+	p.retireMatching(func(k routing.DNSContextKey, _ *dnsContext) bool {
 		return k.Owner.Role == routing.FlowOwnerPolicyGroup &&
 			k.Owner.PolicyGroup == policyGroup &&
 			(beforeGeneration == 0 || k.OwnerGeneration < beforeGeneration)
@@ -646,13 +518,13 @@ func (p *contextPool) retirePolicyGroup(policyGroup string, beforeGeneration uin
 }
 
 func (p *contextPool) retireRuleSet(ruleSet string) {
-	p.retireMatching(0, func(k routing.DNSContextKey, _ *dnsContext) bool {
+	p.retireMatching(func(k routing.DNSContextKey, _ *dnsContext) bool {
 		return k.RuleSet == ruleSet
 	})
 }
 
 func (p *contextPool) retireRecoveryForView(view *DNS) {
-	p.retireMatching(0, func(k routing.DNSContextKey, c *dnsContext) bool {
+	p.retireMatching(func(k routing.DNSContextKey, c *dnsContext) bool {
 		return c.owner == view && (k.Owner.Role == routing.FlowOwnerRecovery || k.Owner.Role == routing.FlowOwnerUnknown)
 	})
 }
@@ -673,14 +545,7 @@ func (p *contextPool) retireOnPathChange(grace time.Duration) {
 			refresh = append(refresh, c)
 		}
 	}
-	forceClose := p.trimRetiringLocked(routing.DNSOwnerSlot{})
-	p.mu.Unlock()
-	for _, c := range forceClose {
-		c.closeNow()
-	}
-	for _, c := range toRetire {
-		c.retire(grace)
-	}
+	p.retireAndUnlock(routing.DNSOwnerSlot{}, toRetire, grace)
 	for _, c := range refresh {
 		c.retireTransports(grace)
 	}
@@ -699,13 +564,13 @@ func (p *contextPool) closeView(view *DNS) {
 			toClose = append(toClose, c)
 		}
 	}
-	for c := range p.retiring {
-		if c.owner == view {
-			delete(p.retiring, c)
-			toClose = append(toClose, c)
+	p.retiringOrder = slices.DeleteFunc(p.retiringOrder, func(c *dnsContext) bool {
+		if c.owner != view {
+			return false
 		}
-	}
-	p.retiringOrder = slices.DeleteFunc(p.retiringOrder, func(c *dnsContext) bool { return c.owner == view })
+		toClose = append(toClose, c)
+		return true
+	})
 	p.mu.Unlock()
 	for _, c := range toClose {
 		c.closeNow()
@@ -719,16 +584,13 @@ func (p *contextPool) closeAll() {
 		return
 	}
 	p.closed = true
-	toClose := make([]*dnsContext, 0, len(p.active)+len(p.retiring))
+	toClose := make([]*dnsContext, 0, len(p.active)+len(p.retiringOrder))
 	for _, c := range p.active {
 		toClose = append(toClose, c)
 	}
-	for c := range p.retiring {
-		toClose = append(toClose, c)
-	}
+	toClose = append(toClose, p.retiringOrder...)
 	p.active = nil
 	p.bySlot = nil
-	p.retiring = nil
 	p.retiringOrder = nil
 	p.mu.Unlock()
 	for _, c := range toClose {
@@ -752,14 +614,7 @@ type dnsContext struct {
 }
 
 func newDNSContext(view *DNS, key routing.DNSContextKey, pinEgress bool, onClose func(*dnsContext)) (*dnsContext, error) {
-	baseCtx := view.ctx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
-	if baseCtx.Value(ownLinkKey{}) == nil {
-		baseCtx = context.WithValue(baseCtx, ownLinkKey{}, view)
-	}
-	baseCtx = routing.ContextWithRuleSet(baseCtx, key.RuleSet)
+	baseCtx := routing.ContextWithRuleSet(view.ctx, key.RuleSet)
 	baseCtx = routing.ContextWithDNSContext(baseCtx, key)
 	if !key.Owner.IsZero() {
 		baseCtx = routing.ContextWithFlowOwner(baseCtx, key.Owner)
@@ -842,11 +697,7 @@ func (c *dnsContext) retireTransports(grace time.Duration) {
 	}
 	clients := c.clients
 	c.mu.Unlock()
-	for _, client := range clients {
-		if server, ok := client.server.(interface{ retire(time.Duration) }); ok {
-			server.retire(grace)
-		}
-	}
+	retireClients(clients, grace)
 }
 
 func (c *dnsContext) closeNow() {

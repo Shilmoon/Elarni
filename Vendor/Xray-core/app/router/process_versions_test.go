@@ -11,6 +11,26 @@ import (
 	"testing"
 )
 
+// tempTree makes a temporary folder; at gives a path inside it.
+func tempTree(t *testing.T) (at func(...string) string) {
+	t.Helper()
+	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved // macOS: /var is a link to /private/var
+	}
+	return func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+}
+
+func writeProgram(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("\x7fELF"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Elarni: an update moves many apps to a new path: Squirrel's app-<version>, Edge WebView2's
 // Application\<version>, Battle.net.<build>, a folder named by a build's hash, a Snap's revision. A
 // rule saved for one version stopped matching, app by app. Paths compare without what names a build.
@@ -309,22 +329,9 @@ func TestAppImageRulesFollowARenamedImage(t *testing.T) {
 
 // The same, on a real disk.
 func TestRuleFollowsAFolderReplacedOnDisk(t *testing.T) {
-	root := t.TempDir()
-	if real, err := filepath.EvalSymlinks(root); err == nil {
-		root = real
-	}
-	program := func(version string) string {
-		return filepath.Join(root, "Example", version, "bin", "example")
-	}
-	install := func(version string) {
-		if err := os.MkdirAll(filepath.Dir(program(version)), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(program(version), []byte("x"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	install("build-7")
+	at := tempTree(t)
+	program := func(version string) string { return at("Example", version, "bin", "example") }
+	writeProgram(t, program("build-7"))
 	rule := program("build-6")
 	if !NewProcessNameMatcher([]string{rule}).MatchesProcess(77, "example", program("build-7")) {
 		t.Fatalf("rule %q did not follow to the folder that replaced its own", rule)
@@ -332,7 +339,7 @@ func TestRuleFollowsAFolderReplacedOnDisk(t *testing.T) {
 	if !NewProcessNameMatcher([]string{filepath.Dir(filepath.Dir(rule)) + string(filepath.Separator)}).MatchesProcess(77, "example", program("build-7")) {
 		t.Fatal("a folder rule did not follow")
 	}
-	install("build-6")
+	writeProgram(t, program("build-6"))
 	if NewProcessNameMatcher([]string{rule}).MatchesProcess(77, "example", program("build-7")) {
 		t.Fatalf("rule %q matched another version beside its own", rule)
 	}
@@ -341,19 +348,10 @@ func TestRuleFollowsAFolderReplacedOnDisk(t *testing.T) {
 // An app whose folders name its builds loses its rule's own path at every update, and that tells
 // nothing: the rule follows a renamed folder only when no build of what it names is left.
 func TestRuleStaysWithItsAppWhileABuildOfItIsThere(t *testing.T) {
-	root := t.TempDir()
-	if real, err := filepath.EvalSymlinks(root); err == nil {
-		root = real
-	}
-	at := func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+	at := tempTree(t)
 	install := func(parts ...string) string {
 		program := at(parts...)
-		if err := os.MkdirAll(filepath.Dir(program), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(program, []byte("x"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		writeProgram(t, program)
 		return program
 	}
 	matches := func(rule, program string) bool {
@@ -465,18 +463,9 @@ func TestRulesThatNameABuild(t *testing.T) {
 // The versions of a rule's path on this computer: itself first, then what routing reads as the
 // same, spelled as the disk has them.
 func TestRuleVersionsOnDisk(t *testing.T) {
-	root := t.TempDir()
-	if real, err := filepath.EvalSymlinks(root); err == nil {
-		root = real
-	}
-	at := func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+	at := tempTree(t)
 	for _, version := range []string{"3.12", "3.13"} {
-		if err := os.MkdirAll(at("Python", version, "bin"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(at("Python", version, "bin", "python"), []byte("x"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		writeProgram(t, at("Python", version, "bin", "python"))
 	}
 	if err := os.MkdirAll(at("Python", "3.14", "docs"), 0o755); err != nil {
 		t.Fatal(err)

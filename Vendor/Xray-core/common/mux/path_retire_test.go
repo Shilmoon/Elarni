@@ -60,9 +60,9 @@ type uploadGate struct {
 	once    sync.Once
 }
 
-func (c *testCarrier) relay(from buf.Reader, to buf.Writer) {
+func (c *testCarrier) relay(from buf.Reader, to buf.Writer, up bool) {
 	for {
-		if g := c.holdUpload.Load(); g != nil {
+		if g := c.holdUpload.Load(); up && g != nil {
 			g.once.Do(func() { close(g.paused) })
 			<-g.release
 		}
@@ -118,34 +118,12 @@ func (s *testServer) Process(ctx context.Context, link *transport.Link, _ intern
 	defer server.Close()
 	// A connection ends both ways at once. Wait for the server worker to drain upWriter on EOF.
 	go func() {
-		c.relay(link.Reader, upWriter)
+		c.relay(link.Reader, upWriter, true)
 		<-server.WaitClosed()
 		downReader.Interrupt()
 	}()
-	c.relayDown(downReader, link.Writer)
+	c.relay(downReader, link.Writer, false)
 	return nil
-}
-
-func (c *testCarrier) relayDown(from buf.Reader, to buf.Writer) {
-	for {
-		mb, err := from.ReadMultiBuffer()
-		if err != nil {
-			if goerrors.Is(err, io.EOF) {
-				common.Close(to)
-			} else {
-				common.Interrupt(to)
-			}
-			return
-		}
-		if c.silent.Load() {
-			buf.ReleaseMulti(mb)
-			continue
-		}
-		if err := to.WriteMultiBuffer(mb); err != nil {
-			common.Interrupt(from)
-			return
-		}
-	}
 }
 
 func (s *testServer) carrier(t *testing.T, i int) *testCarrier {

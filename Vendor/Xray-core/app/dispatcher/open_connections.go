@@ -3,6 +3,7 @@ package dispatcher
 import (
 	"context"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -56,13 +57,6 @@ type ownerRevocation struct {
 	all    bool
 }
 
-// Elarni: test hooks fired right before open-connection registration and loopback terminal-owner
-// publication to test concurrent reaping deterministically. Nil outside tests.
-var (
-	beforeTrackOpen       atomic.Pointer[func(routing.FlowOwnership)]
-	beforePublishTerminal atomic.Pointer[func(routing.FlowOwnership)]
-)
-
 func (c *openConnection) effectiveOwnership() routing.FlowOwnership {
 	if final := c.finalOwner.Load(); final != nil {
 		return *final
@@ -88,18 +82,12 @@ type routeMatcher interface {
 }
 
 func isLoopbackHandler(handler outbound.Handler) bool {
-	if handler == nil {
+	again, ok := handler.(reentering)
+	if !ok {
 		return false
 	}
-	if again, ok := handler.(reentering); ok {
-		if _, routed := again.NextInbound(); routed {
-			return true
-		}
-	}
-	if settings := handler.ProxySettings(); settings != nil {
-		return settings.Type == "xray.proxy.loopback.Config"
-	}
-	return false
+	_, routed := again.NextInbound()
+	return routed
 }
 
 // dispatchTracked hands a connection that the router routed to its outbound, and keeps it until
@@ -110,9 +98,6 @@ func isLoopbackHandler(handler outbound.Handler) bool {
 func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routing_session.Context, generation, reapSeq uint64, finishInFlight func(), perApp bool, ownership routing.FlowOwnership, handler outbound.Handler, link *transport.Link) {
 	isLoopback := isLoopbackHandler(handler)
 	if kept, _ := ctx.Value(openKey{}).(*openConnection); kept != nil {
-		if hook := beforePublishTerminal.Load(); hook != nil {
-			(*hook)(ownership)
-		}
 		finalOwner := ownership
 		kept.finalOwner.Store(&finalOwner)
 		if d.reapSeq.Load() != kept.pinnedReapSeq || d.generation.Load() != kept.pinnedGeneration {
@@ -133,9 +118,6 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 		}
 		handler.Dispatch(ctx, link)
 		return
-	}
-	if hook := beforeTrackOpen.Load(); hook != nil {
-		(*hook)(ownership)
 	}
 	// The outbound returns once its context ends (task.Run), and cutting the link stops the
 	// inbound's side of a pipe. The link's ends are taken now: the outbound wraps them as it goes.
@@ -422,10 +404,7 @@ func (d *DefaultDispatcher) endInFlightDispatch(seq uint64) {
 }
 
 func (d *DefaultDispatcher) inFlightBoundsLocked() (oldest uint64, anyActive bool) {
-	for seq, count := range d.inFlight {
-		if count <= 0 {
-			continue
-		}
+	for seq := range d.inFlight {
 		if !anyActive || seq < oldest {
 			oldest = seq
 			anyActive = true
@@ -439,29 +418,11 @@ func (d *DefaultDispatcher) inFlightBoundsLocked() (oldest uint64, anyActive boo
 func (d *DefaultDispatcher) pruneRevocationsLocked() {
 	d.inFlightMu.Lock()
 	defer d.inFlightMu.Unlock()
-	if len(d.revocations) == 0 {
-		d.hasRevocations = false
-		return
-	}
 	oldest, anyActive := d.inFlightBoundsLocked()
-	if !anyActive {
-		d.revocations = nil
-		d.hasRevocations = false
-		return
-	}
-	kept := d.revocations[:0]
-	for _, rev := range d.revocations {
-		if rev.seq > oldest {
-			kept = append(kept, rev)
-		}
-	}
-	if len(kept) == 0 {
-		d.revocations = nil
-		d.hasRevocations = false
-		return
-	}
-	d.revocations = kept
-	d.hasRevocations = true
+	d.revocations = slices.DeleteFunc(d.revocations, func(rev ownerRevocation) bool {
+		return !anyActive || rev.seq <= oldest
+	})
+	d.hasRevocations = len(d.revocations) > 0
 }
 
 func sameRevocationScope(a, b routing.FlowOwnerFilter) bool {

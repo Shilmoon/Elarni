@@ -32,19 +32,24 @@ type openedOutbound struct {
 	link *transport.Link
 }
 
+// idleHandler has the methods of an outbound handler that the tests do not look at.
+type idleHandler struct{}
+
+func (idleHandler) Start() error                         { return nil }
+func (idleHandler) Close() error                         { return nil }
+func (idleHandler) SenderSettings() *serial.TypedMessage { return nil }
+func (idleHandler) ProxySettings() *serial.TypedMessage  { return nil }
+
 // openHandler is an outbound that holds each connection until it ends: until its context is
 // cancelled, as task.Run returns in a real outbound, or the app's side of the link stops. Like
 // the outbound handler of a server, it changes the session's target once it has the connection.
 type openHandler struct {
+	idleHandler
 	tag    string
 	opened chan<- openedOutbound // nil: nothing waits for it
 }
 
-func (h *openHandler) Start() error                         { return nil }
-func (h *openHandler) Close() error                         { return nil }
-func (h *openHandler) Tag() string                          { return h.tag }
-func (h *openHandler) SenderSettings() *serial.TypedMessage { return nil }
-func (h *openHandler) ProxySettings() *serial.TypedMessage  { return nil }
+func (h *openHandler) Tag() string { return h.tag }
 func (h *openHandler) Dispatch(ctx context.Context, link *transport.Link) {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
@@ -73,14 +78,12 @@ func (h *openHandler) Dispatch(ctx context.Context, link *transport.Link) {
 // reentryHandler sends a connection through routing again under another inbound tag, as the
 // loopback outbound that a per-app rule following normal routing names does.
 type reentryHandler struct {
+	idleHandler
 	tag string
 	d   *DefaultDispatcher
 }
 
-func (h *reentryHandler) Start() error                         { return nil }
-func (h *reentryHandler) Close() error                         { return nil }
-func (h *reentryHandler) Tag() string                          { return h.tag }
-func (h *reentryHandler) SenderSettings() *serial.TypedMessage { return nil }
+func (h *reentryHandler) Tag() string { return h.tag }
 func (h *reentryHandler) ProxySettings() *serial.TypedMessage {
 	return &serial.TypedMessage{Type: "xray.proxy.loopback.Config"}
 }
@@ -98,15 +101,12 @@ func (h *reentryHandler) Dispatch(ctx context.Context, link *transport.Link) {
 // is made of pipes, as Mux.Cool does. The session holds the connection until the link's reader
 // stops, whatever the context does, and then closes the link, as a mux session does when it ends.
 type earlyHandler struct {
+	idleHandler
 	tag    string
 	opened chan<- openedOutbound
 }
 
-func (h *earlyHandler) Start() error                         { return nil }
-func (h *earlyHandler) Close() error                         { return nil }
-func (h *earlyHandler) Tag() string                          { return h.tag }
-func (h *earlyHandler) SenderSettings() *serial.TypedMessage { return nil }
-func (h *earlyHandler) ProxySettings() *serial.TypedMessage  { return nil }
+func (h *earlyHandler) Tag() string { return h.tag }
 func (h *earlyHandler) Dispatch(ctx context.Context, link *transport.Link) {
 	reader, writer := link.Reader, link.Writer
 	hold := func() {
@@ -144,15 +144,28 @@ func (r *reloadingRouter) PickRouteHandler(ctx routing.Context) (routing.Route, 
 	return route, handler, err
 }
 
+// pausingRouter is the fixture's router with a stop right after each decision for a policy group, before the
+// dispatcher has the connection on its list or knows where a loopback leads it.
+type pausingRouter struct {
+	*router.Router
+	decided func(routing.PolicyRoute)
+}
+
+func (r *pausingRouter) PickRouteHandler(ctx routing.Context) (routing.Route, outbound.Handler, error) {
+	route, handler, err := r.Router.PickRouteHandler(ctx)
+	if policy, ok := route.(routing.PolicyRoute); ok {
+		r.decided(policy)
+	}
+	return route, handler, err
+}
+
 type openHandlers struct {
+	outbound.Manager // nil: nothing asks for its other methods
 	sync.Mutex
 	handlers map[string]outbound.Handler
 	fallback string // the tag of the default outbound, if any
 }
 
-func (*openHandlers) Type() interface{} { return outbound.ManagerType() }
-func (*openHandlers) Start() error      { return nil }
-func (*openHandlers) Close() error      { return nil }
 func (m *openHandlers) GetHandler(tag string) outbound.Handler {
 	m.Lock()
 	defer m.Unlock()
@@ -163,8 +176,6 @@ func (m *openHandlers) GetDefaultHandler() outbound.Handler {
 	defer m.Unlock()
 	return m.handlers[m.fallback]
 }
-func (*openHandlers) AddHandler(context.Context, outbound.Handler) error { return nil }
-func (*openHandlers) ListHandlers(context.Context) []outbound.Handler    { return nil }
 func (m *openHandlers) RemoveHandler(_ context.Context, tag string) error {
 	m.Lock()
 	defer m.Unlock()
@@ -270,7 +281,8 @@ func (f *openFixture) routeNow(t *testing.T, ctx context.Context, port net.Port)
 		common.Interrupt(app.Writer)
 		common.Interrupt(app.Reader)
 	})
-	f.d.routedDispatch(ctx, outbound, openTarget)
+	reapSeq, finishInFlight := f.d.beginInFlightDispatch()
+	f.d.routedDispatch(ctx, outbound, openTarget, f.d.generation.Load(), reapSeq, finishInFlight)
 	select {
 	case opened := <-f.opened:
 		return app, opened
@@ -284,17 +296,25 @@ func (f *openFixture) routeNow(t *testing.T, ctx context.Context, port net.Port)
 func (f *openFixture) open(t *testing.T, inbound string, port net.Port) *heldOpen {
 	t.Helper()
 	held := f.dispatch(inbound, port)
-	select {
-	case held.outbound = <-f.opened:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("no outbound took the connection from port %d", port)
-	}
+	held.outbound = soon(t, f.opened, "no outbound took the connection from port %d", port)
 	t.Cleanup(func() {
 		common.Interrupt(held.app)
 		common.Interrupt(held.replies)
 		<-held.returned
 	})
 	return held
+}
+
+// soon waits for what ch brings, and fails with the message when nothing came.
+func soon[T any](t *testing.T, ch <-chan T, format string, args ...any) T {
+	t.Helper()
+	select {
+	case got := <-ch:
+		return got
+	case <-time.After(5 * time.Second):
+		t.Fatalf(format, args...)
+		panic("unreachable")
+	}
 }
 
 func (h *heldOpen) ended() bool { return h.outbound.ctx.Err() != nil }
@@ -306,11 +326,7 @@ func (h *heldOpen) endedAndGone(t *testing.T, name string) {
 	if !h.ended() {
 		t.Fatalf("%s was not ended", name)
 	}
-	select {
-	case <-h.returned:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("%s: the dispatch did not return", name)
-	}
+	soon(t, h.returned, "%s: the dispatch did not return", name)
 	if _, err := h.replies.ReadMultiBufferTimeout(5 * time.Second); err == nil || err == buf.ErrReadTimeout {
 		t.Fatalf("%s: the app's side was not cut: %v", name, err)
 	}
@@ -438,11 +454,7 @@ func TestAnEndedConnectionIsCutBothWays(t *testing.T) {
 	common.Must(err)
 	defer common.Interrupt(inbound.Writer)
 	var outbound openedOutbound
-	select {
-	case outbound = <-f.opened:
-	case <-time.After(5 * time.Second):
-		t.Fatal("no outbound took the connection")
-	}
+	outbound = soon(t, f.opened, "no outbound took the connection")
 	f.rules(t, fromInbound("elarni-per-app-other", "elarni-tun", "elarni-block"))
 	if n := f.d.CloseMovedPerAppConnections(); n != 1 || outbound.ctx.Err() == nil {
 		t.Fatalf("the change ended %d connections", n)
@@ -465,11 +477,7 @@ func TestAnEndedConnectionLeavesTheList(t *testing.T) {
 		t.Fatalf("%d connections tracked, want 2", n)
 	}
 	common.Must(closedByApp.app.Close())
-	select {
-	case <-closedByApp.returned:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the dispatch did not return when the app closed its connection")
-	}
+	soon(t, closedByApp.returned, "the dispatch did not return when the app closed its connection")
 	if n := f.tracked(); n != 1 {
 		t.Fatalf("%d connections tracked after the app closed one, want 1", n)
 	}
@@ -605,11 +613,7 @@ func TestAConnectionThatEndedLeavesNoContextInItsInbounds(t *testing.T) {
 	defer cancel()
 	endsSoon := func(name string, outbound openedOutbound) {
 		t.Helper()
-		select {
-		case <-outbound.ctx.Done():
-		case <-time.After(5 * time.Second):
-			t.Fatalf("%s ended, and its outbound's context did not", name)
-		}
+		soon(t, outbound.ctx.Done(), "%s ended, and its outbound's context did not", name)
 	}
 
 	// An outbound handed the connection on, and the link ends after the dispatch returned.
@@ -630,20 +634,12 @@ func TestAConnectionThatEndedLeavesNoContextInItsInbounds(t *testing.T) {
 		defer close(returned)
 		_ = f.d.DispatchLink(ctx, openTarget, &transport.Link{Reader: struct{ *pipe.Reader }{uplinkReader}, Writer: downlinkWriter})
 	}()
-	select {
-	case outbound = <-f.opened:
-	case <-time.After(5 * time.Second):
-		t.Fatal("no outbound took the connection")
-	}
+	outbound = soon(t, f.opened, "no outbound took the connection")
 	if n := f.tracked(); n != 1 {
 		t.Fatalf("%d connections tracked, want 1", n)
 	}
 	common.Must(uplinkWriter.Close())
-	select {
-	case <-returned:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the dispatch did not return when the app closed its connection")
-	}
+	soon(t, returned, "the dispatch did not return when the app closed its connection")
 	if n := f.tracked(); n != 0 {
 		t.Fatalf("%d connections tracked after the only one ended", n)
 	}
@@ -878,11 +874,7 @@ func TestPerAppRuleChangeDuringSniffingBlocksPinnedFlow(t *testing.T) {
 
 	// Sub-case 1: per-app Direct -> Block reload runs during sniffing (before d.open registration).
 	held, blocker := dispatchSniffing(50001)
-	select {
-	case <-blocker.asked:
-	case <-time.After(5 * time.Second):
-		t.Fatal("sniffing reader was never entered")
-	}
+	soon(t, blocker.asked, "sniffing reader was never entered")
 
 	blockedCfg := &router.Config{
 		BalancingRule: []*router.BalancingRule{{Tag: "g1", OutboundSelector: []string{"none"}}},
@@ -915,11 +907,7 @@ func TestPerAppRuleChangeDuringSniffingBlocksPinnedFlow(t *testing.T) {
 
 	// Sub-case 2: reload changing only an unrelated app during sniffing lets port 50002 proceed to elarni-direct.
 	held2, blocker2 := dispatchSniffing(50002)
-	select {
-	case <-blocker2.asked:
-	case <-time.After(5 * time.Second):
-		t.Fatal("second sniffing reader was never entered")
-	}
+	soon(t, blocker2.asked, "second sniffing reader was never entered")
 	unrelatedCfg := &router.Config{
 		BalancingRule: []*router.BalancingRule{{Tag: "g1", OutboundSelector: []string{"none"}}},
 		Rule: []*router.RoutingRule{
@@ -1018,11 +1006,7 @@ func TestLogicalFlowOwnershipAndOwnerScopedReaping(t *testing.T) {
 		defer close(probeDone)
 		_ = f.d.DispatchLink(probeCtx, openTarget, &transport.Link{Reader: probeUpR, Writer: probeDnW})
 	}()
-	select {
-	case <-f.opened:
-	case <-time.After(5 * time.Second):
-		t.Fatal("probe never reached outbound")
-	}
+	soon(t, f.opened, "probe never reached outbound")
 	if n := f.tracked(); n != 7 {
 		t.Fatalf("tracked %d connections with probe active, want 7 (probe excluded)", n)
 	}
@@ -1101,22 +1085,7 @@ func TestLogicalFlowOwnershipAndOwnerScopedReaping(t *testing.T) {
 
 	// FlowRoute & SharesOutbound respect logical ownership: G1 and G2 resolving to the same tag
 	// do not share a UDP flow, and InUseRoute reports F5 routeGeneration.
-	flow := routing_session.NewFlowRoute()
-	flowCtx := routing_session.ContextWithFlowRoute(context.Background(), flow)
-	flowCtx = session.ContextWithInbound(flowCtx, &session.Inbound{Tag: "elarni-tun", Source: net.UDPDestination(net.LocalHostIP, 51005)})
-	uR, uW := pipe.New(pipe.WithoutSizeLimit())
-	dR, dW := pipe.New(pipe.WithoutSizeLimit())
-	flowDone := make(chan struct{})
-	go func() {
-		defer close(flowDone)
-		_ = f.d.DispatchLink(flowCtx, net.UDPDestination(net.ParseAddress("192.0.2.1"), 3478), &transport.Link{Reader: uR, Writer: dW})
-	}()
-	select {
-	case <-f.opened:
-	case <-time.After(5 * time.Second):
-		t.Fatal("flow never reached outbound")
-	}
-	t.Cleanup(func() { common.Interrupt(uW); common.Interrupt(dR); <-flowDone })
+	flow := f.openFlow(t, 51005)
 	settledOwner, ok := flow.Ownership()
 	if !ok || settledOwner.PolicyGroup != "elarni-policy-g1" || settledOwner.GroupGeneration != 3 {
 		t.Fatalf("settled flow ownership = (%+v, %v)", settledOwner, ok)
@@ -1135,60 +1104,56 @@ func TestLogicalFlowOwnershipAndOwnerScopedReaping(t *testing.T) {
 	}
 }
 
+// newPolicyFixture is a fixture with the policy groups g1, whose members are client-a (in use) and client-b, and
+// g2, which has client-a alone.
+func newPolicyFixture(t *testing.T) *openFixture {
+	t.Helper()
+	f := newOpenFixture(t)
+	for _, tag := range []string{"elarni-policy-client-a", "elarni-policy-client-b"} {
+		f.handlers.handlers[tag] = &openHandler{tag: tag, opened: f.opened}
+	}
+	f.handlers.handlers["elarni-apps-0"] = &reentryHandler{tag: "elarni-apps-0", d: f.d}
+	cfg := &router.Config{
+		BalancingRule: []*router.BalancingRule{
+			{Tag: "elarni-policy-g1", OutboundSelector: []string{"none"}},
+			{Tag: "elarni-policy-g2", OutboundSelector: []string{"none"}},
+		},
+		Rule: []*router.RoutingRule{
+			fromPort("elarni-per-app-listed-2", 52002, "elarni-apps-0"),
+			fromPortBalancer("r-g1-loop", 52002, "elarni-policy-g1"),
+			fromPortBalancer("r-g1", 52001, "elarni-policy-g1"),
+			fromPortBalancer("r-g2", 52003, "elarni-policy-g2"),
+		},
+	}
+	common.Must(f.router.ReloadRules(cfg, false))
+	common.Must2(f.router.InstallPolicyGroups(router.PolicyConfig{
+		Revision: 42,
+		BlockTag: "elarni-block",
+		Groups: []router.PolicyGroupConfig{
+			{Balancer: "elarni-policy-g1", Member: "elarni-policy-client-a", Members: []string{"elarni-policy-client-a", "elarni-policy-client-b"}},
+			{Balancer: "elarni-policy-g2", Member: "elarni-policy-client-a", Members: []string{"elarni-policy-client-a"}},
+		},
+	}))
+	return f
+}
+
 // Elarni: an owner-scoped reap that races an already-routed dispatch (paused before open-connection
 // registration) or a loopback re-entry (paused before terminal-owner publication) must prevent the
 // revoked dispatch from reaching its outbound while letting newer generations and other owners run.
 func TestConcurrentOwnerReapCatchesInFlightAndLoopbackDispatches(t *testing.T) {
-	setup := func(t *testing.T) *openFixture {
-		t.Helper()
-		f := newOpenFixture(t)
-		for _, tag := range []string{"elarni-policy-client-a", "elarni-policy-client-b"} {
-			f.handlers.handlers[tag] = &openHandler{tag: tag, opened: f.opened}
-		}
-		f.handlers.handlers["elarni-apps-0"] = &reentryHandler{tag: "elarni-apps-0", d: f.d}
-		cfg := &router.Config{
-			BalancingRule: []*router.BalancingRule{
-				{Tag: "elarni-policy-g1", OutboundSelector: []string{"none"}},
-				{Tag: "elarni-policy-g2", OutboundSelector: []string{"none"}},
-			},
-			Rule: []*router.RoutingRule{
-				fromPort("elarni-per-app-listed-2", 52002, "elarni-apps-0"),
-				fromPortBalancer("r-g1-loop", 52002, "elarni-policy-g1"),
-				fromPortBalancer("r-g1", 52001, "elarni-policy-g1"),
-				fromPortBalancer("r-g2", 52003, "elarni-policy-g2"),
-			},
-		}
-		common.Must(f.router.ReloadRules(cfg, false))
-		common.Must2(f.router.InstallPolicyGroups(router.PolicyConfig{
-			Revision: 42,
-			BlockTag: "elarni-block",
-			Groups: []router.PolicyGroupConfig{
-				{Balancer: "elarni-policy-g1", Member: "elarni-policy-client-a", Members: []string{"elarni-policy-client-a", "elarni-policy-client-b"}},
-				{Balancer: "elarni-policy-g2", Member: "elarni-policy-client-a", Members: []string{"elarni-policy-client-a"}},
-			},
-		}))
-		return f
-	}
-
 	t.Run("normal_dispatch_paused_before_registration", func(t *testing.T) {
-		f := setup(t)
+		f := newPolicyFixture(t)
 		paused := make(chan struct{})
 		release := make(chan struct{})
-		hook := func(o routing.FlowOwnership) {
-			if o.PolicyGroup == "elarni-policy-g1" && o.SelectedTag == "elarni-policy-client-a" && o.GroupGeneration == 1 {
+		f.d.router = &pausingRouter{f.router, func(route routing.PolicyRoute) {
+			if route.PolicyGroup() == "elarni-policy-g1" && route.GetOutboundTag() == "elarni-policy-client-a" && route.GroupGeneration() == 1 {
 				close(paused)
 				<-release
 			}
-		}
-		beforeTrackOpen.Store(&hook)
-		t.Cleanup(func() { beforeTrackOpen.Store(nil) })
+		}}
 
 		inFlight := f.dispatch("elarni-tun", 52001)
-		select {
-		case <-paused:
-		case <-time.After(5 * time.Second):
-			t.Fatal("dispatch never reached beforeTrackOpen hook")
-		}
+		soon(t, paused, "the dispatch was never routed")
 
 		// Switch G1 A -> B (gen 2) and reap gen 1 on A while the gen-1 flow is paused.
 		common.Must2(f.router.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "elarni-policy-g1", Member: "elarni-policy-client-b"}}))
@@ -1197,11 +1162,7 @@ func TestConcurrentOwnerReapCatchesInFlightAndLoopbackDispatches(t *testing.T) {
 		}
 		close(release)
 
-		select {
-		case <-inFlight.returned:
-		case <-time.After(5 * time.Second):
-			t.Fatal("revoked in-flight dispatch did not abort")
-		}
+		soon(t, inFlight.returned, "revoked in-flight dispatch did not abort")
 		select {
 		case leaked := <-f.opened:
 			t.Fatalf("revoked gen-1 dispatch leaked to outbound: %+v", session.OutboundsFromContext(leaked.ctx))
@@ -1222,24 +1183,18 @@ func TestConcurrentOwnerReapCatchesInFlightAndLoopbackDispatches(t *testing.T) {
 	})
 
 	t.Run("loopback_reentry_paused_before_terminal_owner_publication", func(t *testing.T) {
-		f := setup(t)
+		f := newPolicyFixture(t)
 		paused := make(chan struct{})
 		release := make(chan struct{})
-		hook := func(o routing.FlowOwnership) {
-			if o.PolicyGroup == "elarni-policy-g1" && o.SelectedTag == "elarni-policy-client-a" && o.GroupGeneration == 1 {
+		f.d.router = &pausingRouter{f.router, func(route routing.PolicyRoute) {
+			if route.PolicyGroup() == "elarni-policy-g1" && route.GetOutboundTag() == "elarni-policy-client-a" && route.GroupGeneration() == 1 {
 				close(paused)
 				<-release
 			}
-		}
-		beforePublishTerminal.Store(&hook)
-		t.Cleanup(func() { beforePublishTerminal.Store(nil) })
+		}}
 
 		inFlight := f.dispatch("elarni-tun", 52002)
-		select {
-		case <-paused:
-		case <-time.After(5 * time.Second):
-			t.Fatal("loopback re-entry never reached beforePublishTerminal hook")
-		}
+		soon(t, paused, "the loopback re-entry was never routed")
 
 		// Switch G1 A -> B (gen 2) and reap gen 1 on A before loopback publishes terminal owner.
 		common.Must2(f.router.UpdatePolicySelections([]router.PolicySelectionUpdate{{Balancer: "elarni-policy-g1", Member: "elarni-policy-client-b"}}))
@@ -1248,11 +1203,7 @@ func TestConcurrentOwnerReapCatchesInFlightAndLoopbackDispatches(t *testing.T) {
 		}
 		close(release)
 
-		select {
-		case <-inFlight.returned:
-		case <-time.After(5 * time.Second):
-			t.Fatal("revoked loopback dispatch did not abort")
-		}
+		soon(t, inFlight.returned, "revoked loopback dispatch did not abort")
 		select {
 		case leaked := <-f.opened:
 			t.Fatalf("revoked loopback gen-1 dispatch leaked to outbound: %+v", session.OutboundsFromContext(leaked.ctx))
@@ -1369,34 +1320,6 @@ func TestDirectAndFixedFlowOwnersAreSeparate(t *testing.T) {
 // must never overflow into a global revocation that kills an unrelated owner's paused dispatch,
 // and revocations are pruned back to empty once active in-flight dispatches finish registration.
 func TestOwnerRevocationsNeverOverflowIntoGlobalRevocation(t *testing.T) {
-	setup := func(t *testing.T) *openFixture {
-		t.Helper()
-		f := newOpenFixture(t)
-		for _, tag := range []string{"elarni-policy-client-a", "elarni-policy-client-b"} {
-			f.handlers.handlers[tag] = &openHandler{tag: tag, opened: f.opened}
-		}
-		cfg := &router.Config{
-			BalancingRule: []*router.BalancingRule{
-				{Tag: "elarni-policy-g1", OutboundSelector: []string{"none"}},
-				{Tag: "elarni-policy-g2", OutboundSelector: []string{"none"}},
-			},
-			Rule: []*router.RoutingRule{
-				fromPortBalancer("r-g1", 55001, "elarni-policy-g1"),
-				fromPortBalancer("r-g2", 55002, "elarni-policy-g2"),
-			},
-		}
-		common.Must(f.router.ReloadRules(cfg, false))
-		common.Must2(f.router.InstallPolicyGroups(router.PolicyConfig{
-			Revision: 42,
-			BlockTag: "elarni-block",
-			Groups: []router.PolicyGroupConfig{
-				{Balancer: "elarni-policy-g1", Member: "elarni-policy-client-a", Members: []string{"elarni-policy-client-a", "elarni-policy-client-b"}},
-				{Balancer: "elarni-policy-g2", Member: "elarni-policy-client-a", Members: []string{"elarni-policy-client-a"}},
-			},
-		}))
-		return f
-	}
-
 	revocationCount := func(d *DefaultDispatcher) int {
 		d.rerouting.Lock()
 		defer d.rerouting.Unlock()
@@ -1404,24 +1327,18 @@ func TestOwnerRevocationsNeverOverflowIntoGlobalRevocation(t *testing.T) {
 	}
 
 	t.Run("1025_g1_reaps_coalesce_and_spare_paused_g2", func(t *testing.T) {
-		f := setup(t)
+		f := newPolicyFixture(t)
 		g2Paused := make(chan struct{})
 		releaseG2 := make(chan struct{})
-		hook := func(o routing.FlowOwnership) {
-			if o.PolicyGroup == "elarni-policy-g2" {
+		f.d.router = &pausingRouter{f.router, func(route routing.PolicyRoute) {
+			if route.PolicyGroup() == "elarni-policy-g2" {
 				close(g2Paused)
 				<-releaseG2
 			}
-		}
-		beforeTrackOpen.Store(&hook)
-		t.Cleanup(func() { beforeTrackOpen.Store(nil) })
+		}}
 
-		g2 := f.dispatch("elarni-tun", 55002)
-		select {
-		case <-g2Paused:
-		case <-time.After(5 * time.Second):
-			t.Fatal("G2 never reached beforeTrackOpen")
-		}
+		g2 := f.dispatch("elarni-tun", 52003)
+		soon(t, g2Paused, "G2 was never routed")
 
 		// Issue 1,025 G1-only reaps while G2 is paused before registration.
 		for i := range 1025 {
@@ -1434,11 +1351,7 @@ func TestOwnerRevocationsNeverOverflowIntoGlobalRevocation(t *testing.T) {
 		}
 
 		close(releaseG2)
-		select {
-		case g2.outbound = <-f.opened:
-		case <-time.After(5 * time.Second):
-			t.Fatal("G2 was falsely rejected after 1,025 G1-only reaps")
-		}
+		g2.outbound = soon(t, f.opened, "G2 was falsely rejected after 1,025 G1-only reaps")
 		t.Cleanup(func() {
 			common.Interrupt(g2.app)
 			common.Interrupt(g2.replies)
@@ -1450,13 +1363,13 @@ func TestOwnerRevocationsNeverOverflowIntoGlobalRevocation(t *testing.T) {
 	})
 
 	t.Run("1050_distinct_owner_reaps_preserve_isolation_and_reject_revoked_g1", func(t *testing.T) {
-		f := setup(t)
+		f := newPolicyFixture(t)
 		g1Paused := make(chan struct{})
 		g2Paused := make(chan struct{})
 		releaseG1 := make(chan struct{})
 		releaseG2 := make(chan struct{})
-		hook := func(o routing.FlowOwnership) {
-			switch o.PolicyGroup {
+		f.d.router = &pausingRouter{f.router, func(route routing.PolicyRoute) {
+			switch route.PolicyGroup() {
 			case "elarni-policy-g1":
 				close(g1Paused)
 				<-releaseG1
@@ -1464,18 +1377,12 @@ func TestOwnerRevocationsNeverOverflowIntoGlobalRevocation(t *testing.T) {
 				close(g2Paused)
 				<-releaseG2
 			}
-		}
-		beforeTrackOpen.Store(&hook)
-		t.Cleanup(func() { beforeTrackOpen.Store(nil) })
+		}}
 
-		g1 := f.dispatch("elarni-tun", 55001)
-		g2 := f.dispatch("elarni-tun", 55002)
+		g1 := f.dispatch("elarni-tun", 52001)
+		g2 := f.dispatch("elarni-tun", 52003)
 		for _, ch := range []chan struct{}{g1Paused, g2Paused} {
-			select {
-			case <-ch:
-			case <-time.After(5 * time.Second):
-				t.Fatal("dispatch never reached beforeTrackOpen")
-			}
+			soon(t, ch, "a dispatch was never routed")
 		}
 
 		// Issue >1,024 distinct-owner reaps PLUS one G1 reap.
@@ -1486,11 +1393,7 @@ func TestOwnerRevocationsNeverOverflowIntoGlobalRevocation(t *testing.T) {
 
 		// Release G2 first: it MUST dispatch cleanly despite >1,024 distinct-owner revocations.
 		close(releaseG2)
-		select {
-		case g2.outbound = <-f.opened:
-		case <-time.After(5 * time.Second):
-			t.Fatal("G2 was falsely rejected after 1,050 distinct-owner reaps")
-		}
+		g2.outbound = soon(t, f.opened, "G2 was falsely rejected after 1,050 distinct-owner reaps")
 		t.Cleanup(func() {
 			common.Interrupt(g2.app)
 			common.Interrupt(g2.replies)
@@ -1499,11 +1402,7 @@ func TestOwnerRevocationsNeverOverflowIntoGlobalRevocation(t *testing.T) {
 
 		// Release G1: it MUST be rejected by its matching revocation.
 		close(releaseG1)
-		select {
-		case <-g1.returned:
-		case <-time.After(5 * time.Second):
-			t.Fatal("revoked G1 dispatch did not abort")
-		}
+		soon(t, g1.returned, "revoked G1 dispatch did not abort")
 		select {
 		case leaked := <-f.opened:
 			t.Fatalf("revoked G1 dispatch leaked to outbound: %+v", session.OutboundsFromContext(leaked.ctx))

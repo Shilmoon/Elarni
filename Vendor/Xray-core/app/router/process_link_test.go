@@ -16,11 +16,7 @@ import (
 // linkedTree makes a program in a temporary folder and links that lead to it.
 func linkedTree(t *testing.T) (at func(...string) string, link func(target, link string)) {
 	t.Helper()
-	root := t.TempDir()
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		root = resolved // macOS: /var is a link to /private/var
-	}
-	at = func(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+	at = tempTree(t)
 	link = func(target, link string) {
 		t.Helper()
 		if err := os.Symlink(target, link); err != nil {
@@ -28,16 +24,6 @@ func linkedTree(t *testing.T) (at func(...string) string, link func(target, link
 		}
 	}
 	return at, link
-}
-
-func writeProgram(t *testing.T, path string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("\x7fELF"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 }
 
 // A rule may name a program through a link: Homebrew's bin/node, Debian's /usr/bin/python3, a

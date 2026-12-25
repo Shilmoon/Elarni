@@ -19,29 +19,9 @@ import (
 )
 
 func TestDarwinSocketTableBoundsAndOwnership(t *testing.T) {
-	// Synthetic XNU xinpgen, xinpcb_n, padded xsocket_n, xinpgen.
-	fixture := make([]byte, 24+104+80+24)
 	put32 := binary.NativeEndian.PutUint32
 	put64 := binary.NativeEndian.PutUint64
-	put32(fixture, 24)
-	put64(fixture[8:], 10)
-	pcb, socket := fixture[24:128], fixture[128:208]
-	put32(pcb, 104)
-	put32(pcb[4:], 0x10)
-	put64(pcb[8:], 7)
-	binary.BigEndian.PutUint16(pcb[16:], 443)
-	binary.BigEndian.PutUint16(pcb[18:], 0x1234)
-	put64(pcb[28:], 10)
-	pcb[44] = 1
-	copy(pcb[60:64], []byte{198, 51, 100, 9})
-	copy(pcb[76:80], []byte{192, 0, 2, 2})
-	put32(socket, 76)
-	put32(socket[4:], 1)
-	put64(socket[28:], 7)
-	put32(socket[36:], unix.IPPROTO_TCP)
-	put32(socket[40:], unix.AF_INET)
-	put32(socket[68:], 123)
-	put32(fixture[208:], 24)
+	fixture := darwinTable(unix.AF_INET, 1, unix.IPPROTO_TCP, [16]byte{12: 192, 0, 2, 2}, [16]byte{12: 198, 51, 100, 9}, 0x1234, 443)
 	src, dst := netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("198.51.100.9")
 	for _, tc := range []struct {
 		name    string
@@ -76,8 +56,10 @@ func TestDarwinSocketTableBoundsAndOwnership(t *testing.T) {
 	}
 }
 
-// darwinIPv6Table is a socket table with one IPv6 socket of process 123, from local to foreign.
-func darwinIPv6Table(protocol uint32, local, foreign [16]byte, localPort, foreignPort uint16) []byte {
+// darwinTable is a synthetic XNU socket table (xinpgen, xinpcb_n, padded xsocket_n, xinpgen) with one
+// socket of process 123, from local to foreign. An IPv4 address is the last 4 bytes of its slot;
+// version is INP_IPV4 (1) or INP_IPV6 (2).
+func darwinTable(family uint32, version byte, protocol uint32, local, foreign [16]byte, localPort, foreignPort uint16) []byte {
 	table := make([]byte, 24+104+80+24)
 	put32 := binary.NativeEndian.PutUint32
 	put64 := binary.NativeEndian.PutUint64
@@ -90,14 +72,14 @@ func darwinIPv6Table(protocol uint32, local, foreign [16]byte, localPort, foreig
 	binary.BigEndian.PutUint16(pcb[16:], foreignPort)
 	binary.BigEndian.PutUint16(pcb[18:], localPort)
 	put64(pcb[28:], 10)
-	pcb[44] = 2 // INP_IPV6
+	pcb[44] = version
 	copy(pcb[48:64], foreign[:])
 	copy(pcb[64:80], local[:])
 	put32(socket, 76)
 	put32(socket[4:], 1)
 	put64(socket[28:], 7)
 	put32(socket[36:], protocol)
-	put32(socket[40:], unix.AF_INET6)
+	put32(socket[40:], family)
 	put32(socket[68:], 123)
 	put32(table[208:], 24)
 	return table
@@ -174,8 +156,8 @@ func TestDarwinSocketTableScopedAddresses(t *testing.T) {
 		})
 	}
 	const index = 7
-	local := darwinIPv6Table(unix.IPPROTO_TCP, darwinEmbedded("fe80::1", index), darwinPlain("2001:db8::9"), 0x1234, 443)
-	foreign := darwinIPv6Table(unix.IPPROTO_TCP, darwinPlain("2001:db8::2"), darwinEmbedded("fe80::9", index), 0x1234, 443)
+	local := darwinTable(unix.AF_INET6, 2, unix.IPPROTO_TCP, darwinEmbedded("fe80::1", index), darwinPlain("2001:db8::9"), 0x1234, 443)
+	foreign := darwinTable(unix.AF_INET6, 2, unix.IPPROTO_TCP, darwinPlain("2001:db8::2"), darwinEmbedded("fe80::9", index), 0x1234, 443)
 	for _, tc := range []struct {
 		name     string
 		table    []byte
@@ -212,7 +194,7 @@ func TestDarwinSocketTableScopedAddresses(t *testing.T) {
 		{"site-local group compares whole", "ff05::1", darwinEmbedded("ff05::1", index), 0},
 	} {
 		t.Run("UDP to a "+tc.name, func(t *testing.T) {
-			table := darwinIPv6Table(unix.IPPROTO_UDP, darwinEmbedded("fe80::1", index), tc.foreign, 0x1234, 5353)
+			table := darwinTable(unix.AF_INET6, 2, unix.IPPROTO_UDP, darwinEmbedded("fe80::1", index), tc.foreign, 0x1234, 5353)
 			pid, err := darwinSocketPID(table, "udp", netip.MustParseAddr("fe80::1"), 0x1234, netip.MustParseAddr(tc.group), 5353)
 			if pid != tc.pid || err != nil {
 				t.Fatalf("pid=%d err=%v; want pid=%d", pid, err, tc.pid)

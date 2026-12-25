@@ -95,20 +95,20 @@ type Writer interface {
 	WriteMultiBuffer(MultiBuffer) error
 }
 
+// writeSpan is a counter that has to know when each write to its connection began (Elarni: the
+// outbound's health account).
+type writeSpan interface {
+	BeginWrite() uint64
+	AddAfter(seq uint64, bytes int64) int64
+	UncountedAfter(seq uint64, bytes int64)
+}
+
 // WriteAllBytes ensures all bytes are written into the given writer.
 func WriteAllBytes(writer io.Writer, payload []byte, c stats.Counter) error {
-	var span interface {
-		BeginWrite() uint64
-		AddAfter(seq uint64, bytes int64) int64
-	}
+	span, _ := c.(writeSpan)
 	var seq uint64
-	if c != nil {
-		if s, ok := c.(interface {
-			BeginWrite() uint64
-			AddAfter(seq uint64, bytes int64) int64
-		}); ok {
-			span, seq = s, s.BeginWrite()
-		}
+	if span != nil {
+		seq = span.BeginWrite()
 	}
 	wc := 0
 	defer func() {
