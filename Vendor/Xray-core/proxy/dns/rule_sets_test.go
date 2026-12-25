@@ -1163,13 +1163,14 @@ func askDomain(t *testing.T, writer *pipe.Writer, replies capturedWrites, id uin
 	return readReplyByID(t, replies, id)
 }
 
+// settledContextIPv6 is settled for the check of key.
 func settledContextIPv6(t *testing.T, c *ipv6Check, tag string, key routing.DNSContextKey) ipv6State {
 	t.Helper()
 	ck := ipv6ContextKey{inbound: tag, ctx: key}
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
 		c.mu.Lock()
 		r := c.contextRoutes[ck]
-		if r != nil && !r.running && !r.checked.IsZero() {
+		if r != nil && !r.checked.IsZero() && idle(c) {
 			state := r.state
 			c.mu.Unlock()
 			c.probes.Wait()

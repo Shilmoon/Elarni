@@ -116,13 +116,29 @@ func withoutIPv6(address string, _ int) string {
 
 func dead(c *ipv6Check, tag string) bool { return c.deadOutbound(tag) != "" }
 
-// settled waits for the check of tag that is running to end, and returns its result
+// idle says whether no check of c runs: one that does may still add to the dials that a test waits for. The caller
+// holds c.mu.
+func idle(c *ipv6Check) bool {
+	for _, r := range c.routes {
+		if r.running {
+			return false
+		}
+	}
+	for _, r := range c.contextRoutes {
+		if r.running {
+			return false
+		}
+	}
+	return true
+}
+
+// settled waits for the checks that are running to end, and returns the result of tag's
 func settled(t *testing.T, c *ipv6Check, tag string) ipv6State {
 	t.Helper()
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
 		c.mu.Lock()
 		r := c.routes[tag]
-		if r != nil && !r.running && !r.checked.IsZero() {
+		if r != nil && !r.checked.IsZero() && idle(c) {
 			state := r.state
 			c.mu.Unlock()
 			c.probes.Wait() // the dials it did not wait for are counted too
