@@ -135,29 +135,21 @@ extension TunnelMethodChannel {
       return (settings.perAppProcesses ?? []).filter { rules.contains($0) && named.insert($0).inserted }
     }
     guard missing.isEmpty else { throw RunnerTunnelError.perAppTargetMissing(named(missing)) }
-    var loadedServers: [String: Any] = [:]
-    var failedNodes: Set<String> = []
-    var eligibilityRules: [(id: String, serverID: String)] = []
-    for (rule, node) in servers {
-      if failedNodes.contains(node) { continue }
-      if loadedServers[node] == nil {
-        guard let config = try? catalog.outbound(nodeID: node) else {
-          failedNodes.insert(node)
-          continue
-        }
-        loadedServers[node] = config
-      }
-      eligibilityRules.append((id: rule, serverID: node))
-    }
-    let chained = Set(
-      try RoutingDomainDecoder.perAppTargetEligibility(
-        servers: loadedServers,
-        rules: eligibilityRules
-      ).chained
-    )
+    let chained = try chainedRules(servers, store: catalog)
     guard chained.isEmpty else { throw RunnerTunnelError.perAppTargetChained(named(chained)) }
     map["perAppTargets"] = targets
     return map
+  }
+
+  /// The rules of [servers], by the server each names, whose server dials through another one. A server that cannot be
+  /// read is passed over.
+  private func chainedRules(_ servers: [String: String], store: SubscriptionStore) throws -> Set<String> {
+    var loaded: [String: Any] = [:]
+    for node in Set(servers.values) { loaded[node] = try? store.outbound(nodeID: node) }
+    return Set(try RoutingDomainDecoder.perAppTargetEligibility(
+      servers: loaded,
+      rules: servers.filter { loaded[$0.value] != nil }.map { (id: $0.key, serverID: $0.value) }
+    ).chained)
   }
 
   /// Per-app server targets whose server is missing or dials through another server.
@@ -165,29 +157,14 @@ extension TunnelMethodChannel {
     let settings = settingsStore.current
     guard (settings.perAppMode ?? "off") != "off", !settings.perAppTargets.isEmpty else { return ([], []) }
     var missing: Set<String> = []
-    var loadedServers: [String: Any] = [:]
-    var failedNodes: Set<String> = []
-    var eligibilityRules: [(id: String, serverID: String)] = []
+    var servers: [String: String] = [:]
     for (rule, target) in settings.perAppTargets where target.hasPrefix("node:") {
       let node = String(target.dropFirst(5))
-      do { _ = try store.outboundRef(nodeID: node) }
-      catch SubscriptionError.notFound { missing.insert(rule); continue }
-      catch { continue }
-      if failedNodes.contains(node) { continue }
-      if loadedServers[node] == nil {
-        guard let config = try? store.outbound(nodeID: node) else {
-          failedNodes.insert(node)
-          continue
-        }
-        loadedServers[node] = config
-      }
-      eligibilityRules.append((id: rule, serverID: node))
+      do { _ = try store.outboundRef(nodeID: node); servers[rule] = node }
+      catch SubscriptionError.notFound { missing.insert(rule) }
+      catch {}
     }
-    let chained = (try? RoutingDomainDecoder.perAppTargetEligibility(
-      servers: loadedServers,
-      rules: eligibilityRules
-    ).chained) ?? []
-    return (missing, Set(chained))
+    return (missing, (try? chainedRules(servers, store: store)) ?? [])
   }
 
   private func applyOnDemand(_ enabled: Bool, updatePlan: Bool = true) async throws {
@@ -336,14 +313,7 @@ struct AppTunnelSettings: Codable, Equatable {
       value.includedRoutes = DomainBridge.normalizeLegacyPersistedRoutes(value.includedRoutes)
       value.excludedRoutes = DomainBridge.normalizeLegacyPersistedRoutes(value.excludedRoutes)
     }
-    guard let routePlan = DomainBridge.routePlan(
-      includedRoutes: value.includedRoutes,
-      excludedRoutes: value.excludedRoutes,
-      includeAllNetworks: false,
-      hideVPNIcon: value.hideVPNIcon,
-      keepDiscovery: value.includeAllNetworks,
-      enforceRoutes: false
-    ) else {
+    guard let routePlan = value.routePlan() else {
       throw RunnerTunnelError.invalidSettings
     }
     let legacyUnsupported = base == nil && routePlan.error == "invalidCidr" &&
@@ -361,17 +331,7 @@ struct AppTunnelSettings: Codable, Equatable {
     // before platform rule validation tightened) without resetting unrelated settings or changing active routing.
     if base == nil, (perAppMode ?? "off") == "off", let existing = perAppProcesses, !existing.isEmpty {
       let kept = existing.filter { rule in
-        guard let reply = try? Self.perAppDomainRequest([
-          "op": "validateSettings",
-          "platform": "macos",
-          "mode": "off",
-          "processes": [rule],
-          "targets": [:],
-          "xrayTunEnabled": xrayTunEnabled,
-          "socksPort": socksPort,
-          "httpPort": httpPort,
-          "httpInboundEnabled": httpInboundEnabled,
-        ]) else { return true }
+        guard let reply = try? perAppValidation(mode: "off", processes: [rule], targets: [:]) else { return true }
         return (reply["ok"] as? Bool) == true
       }
       if kept.count != existing.count {
@@ -387,28 +347,21 @@ struct AppTunnelSettings: Codable, Equatable {
     try validateAndMigrate(initialLoad: base == nil, requireEffectiveRoutes: base != nil, allowLegacyRoutes: legacyUnsupported)
   }
 
-  var routesIPv6: Bool {
+  private func routePlan(enforceRoutes: Bool = false) -> RoutePlanResult? {
     DomainBridge.routePlan(
       includedRoutes: includedRoutes,
       excludedRoutes: excludedRoutes,
-      includeAllNetworks: false,
       hideVPNIcon: hideVPNIcon,
       keepDiscovery: includeAllNetworks,
-      enforceRoutes: false
-    )?.routesIpv6 == true
+      enforceRoutes: enforceRoutes
+    )
   }
+
+  var routesIPv6: Bool { routePlan()?.routesIpv6 == true }
 
   func validateRoutePolicy() throws {
     guard enforceRoutes else { return }
-    guard !includeAllNetworks,
-          let plan = DomainBridge.routePlan(
-            includedRoutes: includedRoutes,
-            excludedRoutes: excludedRoutes,
-            includeAllNetworks: false,
-            hideVPNIcon: hideVPNIcon,
-            keepDiscovery: false,
-            enforceRoutes: true
-          ),
+    guard !includeAllNetworks, let plan = routePlan(enforceRoutes: true),
           plan.error != "invalidRouteEnforcement" else {
       throw RunnerTunnelError.invalidRouteEnforcement
     }
@@ -429,34 +382,14 @@ struct AppTunnelSettings: Codable, Equatable {
 
   /// Resolves portable defaults from Rust `settingsPlan(op: "defaults")`, keeping macOS-only defaults local.
   static func resolvedDefaults() -> AppTunnelSettings {
-    var base = AppTunnelSettings()
-    guard let portable = try? settingsPlan(["op": "defaults"]) else { return base }
-    if let v = portable["socksPort"] as? Int { base.socksPort = v }
-    if let v = portable["httpPort"] as? Int { base.httpPort = v }
-    if let v = portable["httpInboundEnabled"] as? Bool { base.httpInboundEnabled = v }
-    if let v = portable["allowLAN"] as? Bool { base.allowLAN = v }
-    if let v = portable["inboundAuthEnabled"] as? Bool { base.inboundAuthEnabled = v }
-    if let v = portable["subscriptionAutoUpdateHours"] as? Int { base.subscriptionAutoUpdateHours = v }
-    if let v = portable["preferredIP"] as? String { base.preferredIP = v }
-    if let v = portable["profilePreferredIP"] as? String, v != "inherit" { base.profilePreferredIP = v }
-    if let v = portable["profileDNSMode"] as? String { base.profileDNSMode = v }
-    if let v = portable["useDNSFromJSON"] as? Bool { base.useDNSFromJSON = v }
-    if let v = portable["sniffingEnabled"] as? Bool { base.sniffingEnabled = v }
-    if let v = portable["fragmentationEnabled"] as? Bool { base.fragmentationEnabled = v }
-    if let v = portable["fragmentPackets"] as? String { base.fragmentPackets = v }
-    if let v = portable["fragmentLength"] as? String { base.fragmentLength = v }
-    if let v = portable["fragmentInterval"] as? String { base.fragmentInterval = v }
-    if let v = portable["muxEnabled"] as? Bool { base.muxEnabled = v }
-    if let v = portable["tlsFingerprint"] as? String, v != "server" { base.tlsFingerprint = v }
-    if let v = portable["memoryLimitMB"] as? Int { base.memoryLimitMB = v }
-    if let v = portable["idleTimeoutSeconds"] as? Int { base.idleTimeoutSeconds = v }
-    if let v = portable["tcpMaxConnections"] as? Int { base.tcpMaxConnections = v }
-    if let v = portable["udpMaxConnections"] as? Int { base.udpMaxConnections = v }
-    if let v = portable["logLevel"] as? String { base.logLevel = v }
-    if let v = portable["includedRoutes"] as? [String] { base.includedRoutes = v }
-    if let v = portable["excludedRoutes"] as? [String] { base.excludedRoutes = v }
-    if let v = portable["trustedWiFiNetworks"] as? [String] { base.trustedWiFiNetworks = v }
-    return base
+    let base = AppTunnelSettings()
+    guard var portable = try? settingsPlan(["op": "defaults"]) else { return base }
+    // Rust names a choice left to the profile or the server; here it is nil.
+    if portable["profilePreferredIP"] as? String == "inherit" { portable["profilePreferredIP"] = nil }
+    if portable["tlsFingerprint"] as? String == "server" { portable["tlsFingerprint"] = nil }
+    guard let data = try? JSONSerialization.data(withJSONObject: base.planMap.merging(portable) { $1 }),
+          let value = try? JSONDecoder().decode(Self.self, from: data) else { return base }
+    return value
   }
 
   /// Portable settings payload with credentials and OS-only fields stripped locally.
@@ -469,17 +402,8 @@ struct AppTunnelSettings: Codable, Equatable {
     requireEffectiveRoutes: Bool,
     allowLegacyRoutes: Bool = false
   ) throws {
-    let reply = try Self.settingsPlan([
-      "op": "validate",
-      "platform": "macos",
-      "settings": portableSettingsPayload(allowInvalidCustomDNS: true),
-      "hasCredentials": inboundCredentialRef != nil,
-      "initialLoad": initialLoad,
-    ])
-    guard SettingsPlanDomain.isBoolTrue(reply["ok"]),
-          let normalized = reply["normalized"] as? [String: Any] else {
-      throw RunnerTunnelError.invalidSettings
-    }
+    let reply = try validationReply(initialLoad: initialLoad)
+    guard let normalized = reply["normalized"] as? [String: Any] else { throw RunnerTunnelError.invalidSettings }
     if initialLoad, SettingsPlanDomain.isBoolTrue(reply["migratedMemoryLimit"]),
        let migrated = normalized["memoryLimitMB"] as? Int {
       memoryLimitMB = migrated
@@ -498,18 +422,21 @@ struct AppTunnelSettings: Codable, Equatable {
     try validateLocal(requireEffectiveRoutes: requireEffectiveRoutes, allowLegacyRoutes: allowLegacyRoutes)
   }
 
-  func validate(requireEffectiveRoutes: Bool = true, allowLegacyRoutes: Bool = false) throws {
+  func validate(requireEffectiveRoutes: Bool = true) throws {
+    _ = try validationReply(initialLoad: false)
+    try validateLocal(requireEffectiveRoutes: requireEffectiveRoutes)
+  }
+
+  private func validationReply(initialLoad: Bool) throws -> [String: Any] {
     let reply = try Self.settingsPlan([
       "op": "validate",
       "platform": "macos",
       "settings": portableSettingsPayload(allowInvalidCustomDNS: true),
       "hasCredentials": inboundCredentialRef != nil,
-      "initialLoad": false,
+      "initialLoad": initialLoad,
     ])
-    guard SettingsPlanDomain.isBoolTrue(reply["ok"]) else {
-      throw RunnerTunnelError.invalidSettings
-    }
-    try validateLocal(requireEffectiveRoutes: requireEffectiveRoutes, allowLegacyRoutes: allowLegacyRoutes)
+    guard SettingsPlanDomain.isBoolTrue(reply["ok"]) else { throw RunnerTunnelError.invalidSettings }
+    return reply
   }
 
   private func validateLocal(requireEffectiveRoutes: Bool, allowLegacyRoutes: Bool = false) throws {
@@ -517,30 +444,13 @@ struct AppTunnelSettings: Codable, Equatable {
           Set(excludedRoutes).count == excludedRoutes.count else {
       throw RunnerTunnelError.invalidSettings
     }
-    let perAppReply = try Self.perAppDomainRequest([
-      "op": "validateSettings",
-      "platform": "macos",
-      "mode": perAppMode ?? "off",
-      "processes": perAppProcesses ?? [],
-      "targets": perAppTargets,
-      "xrayTunEnabled": xrayTunEnabled,
-      "socksPort": socksPort,
-      "httpPort": httpPort,
-      "httpInboundEnabled": httpInboundEnabled,
-    ])
+    let perAppReply = try perAppValidation(mode: perAppMode ?? "off", processes: perAppProcesses ?? [], targets: perAppTargets)
     let perAppOK = (perAppReply["ok"] as? Bool) == true
     let perAppCause = perAppReply["cause"] as? String
     if !perAppOK && perAppCause != "ownPort" {
       throw RunnerTunnelError.invalidSettings
     }
-    guard let routePlan = DomainBridge.routePlan(
-      includedRoutes: includedRoutes,
-      excludedRoutes: excludedRoutes,
-      includeAllNetworks: false,
-      hideVPNIcon: hideVPNIcon,
-      keepDiscovery: includeAllNetworks,
-      enforceRoutes: false
-    ) else {
+    guard let routePlan = self.routePlan() else {
       throw RunnerTunnelError.invalidSettings
     }
     let legacyUnsupported = allowLegacyRoutes && routePlan.error == "invalidCidr" &&
@@ -575,6 +485,20 @@ struct AppTunnelSettings: Codable, Equatable {
     }
   }
 
+  private func perAppValidation(mode: String, processes: [String], targets: [String: String]) throws -> [String: Any] {
+    try Self.perAppDomainRequest([
+      "op": "validateSettings",
+      "platform": "macos",
+      "mode": mode,
+      "processes": processes,
+      "targets": targets,
+      "xrayTunEnabled": xrayTunEnabled,
+      "socksPort": socksPort,
+      "httpPort": httpPort,
+      "httpInboundEnabled": httpInboundEnabled,
+    ])
+  }
+
   /// Validates that a `perAppRouting` reply carries integer `schemaVersion == 1`.
   static func validatePerAppSchemaVersion(_ reply: [String: Any]) throws {
     guard let version = reply["schemaVersion"] as? NSNumber,
@@ -600,35 +524,24 @@ struct AppTunnelSettings: Codable, Equatable {
   /// server target that did not come back follows the routing rules, as after a delete: with no target,
   /// Bypass would send its app around the VPN.
   func remappingPerAppServers(_ nodeIDs: [String: String]) -> AppTunnelSettings {
-    guard !perAppTargets.isEmpty else { return self }
-    var payload: [String: Any] = [
-      "op": "remapTargets",
-      "targets": perAppTargets,
-      "nodeIdMap": nodeIDs,
-    ]
-    if let processes = perAppProcesses { payload["processes"] = processes }
-    guard let reply = try? Self.perAppDomainRequest(payload),
-          let updated = reply["targets"] as? [String: String] else {
-      preconditionFailure("perAppRouting remapTargets returned an invalid response")
-    }
-    var result = self
-    result.perAppTargets = updated
-    return result
+    rewritingPerAppTargets("remapTargets", ["nodeIdMap": nodeIDs])
   }
 
   /// These settings after servers [nodeIDs] are deleted or hidden: apps routed through them follow
   /// the routing rules instead of pointing at a server that is no longer available.
   func routingPerAppServersInstead(_ nodeIDs: Set<String>) -> AppTunnelSettings {
-    guard !nodeIDs.isEmpty, !perAppTargets.isEmpty else { return self }
-    var payload: [String: Any] = [
-      "op": "deleteTargets",
-      "targets": perAppTargets,
-      "deletedNodeIds": Array(nodeIDs),
-    ]
-    if let processes = perAppProcesses { payload["processes"] = processes }
+    nodeIDs.isEmpty ? self : rewritingPerAppTargets("deleteTargets", ["deletedNodeIds": Array(nodeIDs)])
+  }
+
+  private func rewritingPerAppTargets(_ operation: String, _ fields: [String: Any]) -> AppTunnelSettings {
+    guard !perAppTargets.isEmpty else { return self }
+    var payload = fields
+    payload["op"] = operation
+    payload["targets"] = perAppTargets
+    payload["processes"] = perAppProcesses
     guard let reply = try? Self.perAppDomainRequest(payload),
           let updated = reply["targets"] as? [String: String] else {
-      preconditionFailure("perAppRouting deleteTargets returned an invalid response")
+      preconditionFailure("perAppRouting \(operation) returned an invalid response")
     }
     var result = self
     result.perAppTargets = updated

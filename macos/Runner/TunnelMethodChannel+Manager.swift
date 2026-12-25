@@ -200,12 +200,7 @@ extension TunnelMethodChannel {
         catch { if firstError == nil { firstError = error } }
       }
       do {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-          selected.removeFromPreferences { error in
-            if let error { continuation.resume(throwing: error) }
-            else { continuation.resume(returning: ()) }
-          }
-        }
+        try await selected.removeFromPreferences()
       } catch is CancellationError {
         throw CancellationError()
       } catch {
@@ -242,12 +237,7 @@ extension TunnelMethodChannel {
       (selected.connection.status == .disconnected && !selected.isOnDemandEnabled) else {
       throw RunnerTunnelError.invalidState
     }
-    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-      selected.removeFromPreferences { error in
-        if let error { continuation.resume(throwing: error) }
-        else { continuation.resume(returning: ()) }
-      }
-    }
+    try await selected.removeFromPreferences()
     manager = nil
   }
   private func prepareProviderStop(_ selected: NETunnelProviderManager) async throws {
@@ -918,23 +908,11 @@ extension TunnelMethodChannel {
   private func save(_ manager: NETunnelProviderManager) async throws {
     try Task.checkCancellation()
     invalidateManagerCache()
-    try await withCheckedThrowingContinuation {
-      (continuation: CheckedContinuation<Void, Error>) in
-      manager.saveToPreferences { error in
-        if let error { continuation.resume(throwing: error) }
-        else { continuation.resume(returning: ()) }
-      }
-    }
+    try await manager.saveToPreferences()
   }
   private func reload(_ manager: NETunnelProviderManager) async throws {
     try Task.checkCancellation()
-    try await withCheckedThrowingContinuation {
-      (continuation: CheckedContinuation<Void, Error>) in
-      manager.loadFromPreferences { error in
-        if let error { continuation.resume(throwing: error) }
-        else { continuation.resume(returning: ()) }
-      }
-    }
+    try await manager.loadFromPreferences()
   }
   func sendProviderMessage(
     _ message: Data,
