@@ -151,7 +151,6 @@ type PingRequest struct {
 	Proxy                 string  `json:"proxy,omitempty"`
 	Method                string  `json:"method,omitempty"`
 	Mode                  string  `json:"mode,omitempty"`
-	DiagnosticVariant     string  `json:"diagnosticVariant,omitempty"`
 	ExpectedStatus        int     `json:"expectedStatus,omitempty"`
 	ExpectedBody          *string `json:"expectedBody,omitempty"`
 	PacketPath            bool    `json:"packetPath,omitempty"`

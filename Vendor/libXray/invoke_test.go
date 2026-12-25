@@ -819,7 +819,6 @@ func TestR2StartupProbeAndReloadRejectDuplicateJSONKeysAndRawPolicyViolations(t 
 				"socks5://127.0.0.1:1080",
 				"HEAD",
 				"",
-				"",
 				1,
 				nil,
 			); err == nil {
@@ -1562,10 +1561,7 @@ func TestInvokeRunXrayFromJSONActivatesPolicyLatency(t *testing.T) {
 }
 
 func TestInvokeImportClientProfilesCapabilityGatingAndConsent(t *testing.T) {
-	// Base core capability vector keeps ClashGroupImport=0 and unset production stage fails closed to all zeros.
-	if caps := xray.CurrentPolicyCapabilities(); caps.ClashGroupImport != 0 {
-		t.Fatalf("CurrentPolicyCapabilities().ClashGroupImport = %d, want 0", caps.ClashGroupImport)
-	}
+	// Unset production stage fails closed to all zeros.
 	capResp, capData := invokePolicyCall(t, "policyCapabilities", map[string]any{})
 	var caps xray.PolicyCapabilities
 	if !capResp.Success || json.Unmarshal(capData, &caps) != nil || caps != (xray.PolicyCapabilities{}) {

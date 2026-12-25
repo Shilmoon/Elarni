@@ -56,8 +56,7 @@ type policyLatencyTimings struct {
 	transfer       nodep.TransferLimits
 	maxQueueWait   time.Duration
 
-	// Optional test injections (nil in production -> uses session's ProbeScheduler & real clocks).
-	scheduler *ProbeScheduler
+	// Optional test injections (nil in production -> uses the scheduler's and real clocks).
 	clock     ProbeClock
 	healthNow func() time.Time
 	probeFunc func(ctx context.Context, groupSlot, memberSlot int, targetURL string, probeType ProbeType, priority ProbePriority) (ProbeResult, error)
@@ -216,7 +215,7 @@ func startPolicyLatency(spec PolicyLatencySpec, timings policyLatencyTimings) er
 		retryDelay: timings.retryDelay, recoveryInterval: timings.hold,
 		gap: timings.gap, suspect: timings.suspect, maxSuspectWait: timings.maxSuspectWait,
 		transfer: timings.transfer, maxQueueWait: timings.maxQueueWait,
-		scheduler: timings.scheduler, clock: timings.clock, healthNow: timings.healthNow, probeFunc: timings.probeFunc,
+		clock: timings.clock, healthNow: timings.healthNow, probeFunc: timings.probeFunc,
 	}
 	base, err := initPolicyControllerBaseLocked(PolicyFallbackSpec{Targets: spec.Targets, Transfers: spec.Transfers}, baseTimings)
 	if err != nil {
@@ -287,13 +286,6 @@ func (c *policyLatencyController) stop() {
 	}
 }
 
-func (c *policyLatencyController) overlayForGroup(slot int) (policyFallbackGroupOverlay, bool) {
-	if c == nil || c.policyFallbackController == nil {
-		return policyFallbackGroupOverlay{}, false
-	}
-	return c.policyFallbackController.overlayForGroup(slot)
-}
-
 func (c *policyLatencyController) syncLatencyGroupMembersLocked(
 	lg *fallbackGroupState, meta *latencyGroupMeta, members []PolicyMember,
 	snap routing.PolicyPinned, manager outbound.Manager, now, nowReal time.Time,
@@ -344,21 +336,9 @@ func (c *policyLatencyController) syncLatencyGroupMembersLocked(
 	return anyEligible, anyNewlyPrepared
 }
 
-func notifyPolicyLatencyNetworkChanged() {
-	coreServerMu.Lock()
-	lt, sched := corePolicyLatency, coreProbeScheduler
-	coreServerMu.Unlock()
-	if lt != nil {
-		lt.notifyNetworkChanged(sched)
-	}
-}
-
-func (c *policyLatencyController) notifyNetworkChanged(alreadyNotified *ProbeScheduler) {
+func (c *policyLatencyController) notifyNetworkChanged() {
 	if c == nil {
 		return
-	}
-	if c.customScheduler && c.scheduler != nil && c.scheduler != alreadyNotified {
-		c.scheduler.NotifyNetworkChanged()
 	}
 	var (
 		oldCancel context.CancelFunc
@@ -444,9 +424,6 @@ func (c *policyLatencyController) triggerGroupCheck(groupSlot int) {
 func (c *policyLatencyController) onReloadLocked(nextSession *PolicySession, postSnap routing.PolicyPinned, manager outbound.Manager) {
 	if c == nil || nextSession == nil || c.sessionID != nextSession.sessionID {
 		return
-	}
-	if c.customScheduler && c.scheduler != nil && runningConfig != "" {
-		c.scheduler.UpdateConfigDescriptorsVersioned(runningConfig, coreConfigSeq)
 	}
 	c.mu.Lock()
 	if c.stopped {
@@ -543,16 +520,6 @@ func (c *policyLatencyController) applySweepOutcomesLocked(
 		m.recordFailure(f.reason, f.stalled, time.Time{}, 0, now)
 	}
 	return changed
-}
-
-func (c *policyLatencyController) nextRetryDueLocked(g *fallbackGroupState, now time.Time, sawNonFailure bool) time.Time {
-	nextAt := c.computeNextRetryAtLocked(g, now)
-	if sawNonFailure {
-		if floor := now.Add(min(c.timings.retryDelay, max(c.timings.tick, time.Second))); nextAt.Before(floor) {
-			nextAt = floor
-		}
-	}
-	return nextAt
 }
 
 func (c *policyLatencyController) stepGroup(g *fallbackGroupState) (time.Duration, bool) {

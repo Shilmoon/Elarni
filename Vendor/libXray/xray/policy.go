@@ -12,6 +12,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -99,47 +100,9 @@ func SetPolicyReleaseStageProvider(provider func() string) {
 	policyReleaseStageMu.Unlock()
 }
 
-// IntersectPolicyReleaseCapabilities intersects a base capability vector with a build-time
-// release stage ("legacy", "fixed", "groups"). Empty/unset, "legacy", and any unrecognized
-// stage fail closed to PolicyCapabilities{} (all zeros).
-func IntersectPolicyReleaseCapabilities(base PolicyCapabilities, stage string) PolicyCapabilities {
-	clamp := func(v, max int) int {
-		if v <= 0 {
-			return 0
-		}
-		if v > max {
-			return max
-		}
-		return v
-	}
-	switch stage {
-	case "fixed":
-		return PolicyCapabilities{
-			Manifest:         clamp(base.Manifest, PolicyManifestVersion),
-			Selection:        0,
-			Reload:           clamp(base.Reload, 1),
-			DNS:              clamp(base.DNS, 1),
-			ClashGroupImport: 0,
-		}
-	case "groups":
-		clashCap := 0
-		if base.Manifest >= PolicyManifestVersion && base.Selection >= 1 && base.Reload >= 1 && base.DNS >= 1 {
-			clashCap = 1
-		}
-		return PolicyCapabilities{
-			Manifest:         clamp(base.Manifest, PolicyManifestVersion),
-			Selection:        clamp(base.Selection, 1),
-			Reload:           clamp(base.Reload, 1),
-			DNS:              clamp(base.DNS, 1),
-			ClashGroupImport: clashCap,
-		}
-	default:
-		// Unset (""), "legacy", and any unrecognized stage fail closed.
-		return PolicyCapabilities{}
-	}
-}
-
-// ActivePolicyReleaseCapabilities returns CurrentPolicyCapabilities intersected with the build-time stage.
+// ActivePolicyReleaseCapabilities returns the capabilities of the build-time release stage ("legacy",
+// "fixed", "groups"). Empty/unset, "legacy", and any unrecognized stage fail closed to
+// PolicyCapabilities{} (all zeros).
 func ActivePolicyReleaseCapabilities() PolicyCapabilities {
 	policyReleaseStageMu.RLock()
 	provider := policyReleaseStageProvider
@@ -148,7 +111,14 @@ func ActivePolicyReleaseCapabilities() PolicyCapabilities {
 	if provider != nil {
 		stage = provider()
 	}
-	return IntersectPolicyReleaseCapabilities(CurrentPolicyCapabilities(), stage)
+	switch stage {
+	case "fixed":
+		return PolicyCapabilities{Manifest: PolicyManifestVersion, Reload: 1, DNS: 1}
+	case "groups":
+		return PolicyCapabilities{Manifest: PolicyManifestVersion, Selection: 1, Reload: 1, DNS: 1, ClashGroupImport: 1}
+	default:
+		return PolicyCapabilities{}
+	}
 }
 
 // PolicyCapabilities declares the policy runtime features supported by this libXray build.
@@ -158,18 +128,6 @@ type PolicyCapabilities struct {
 	Reload           int `json:"reload"`
 	DNS              int `json:"dns"`
 	ClashGroupImport int `json:"clashGroupImport"`
-}
-
-// CurrentPolicyCapabilities returns the closed capability vector for this libXray build.
-// Unimplemented features remain 0 so hosts never negotiate unsupported behavior.
-func CurrentPolicyCapabilities() PolicyCapabilities {
-	return PolicyCapabilities{
-		Manifest:         PolicyManifestVersion,
-		Selection:        1,
-		Reload:           1,
-		DNS:              1,
-		ClashGroupImport: 0,
-	}
 }
 
 // PolicyGroupState describes a policy group's runtime availability state.
@@ -346,15 +304,13 @@ func buildPolicyRevisionMap(manifest PolicyManifest) *policyRevisionMap {
 // compatible reloads); replay and manualChoices are exclusively accessed while holding coreServerMu
 // and are released automatically when StopXray clears corePolicy.
 type PolicySession struct {
-	sessionID        string
-	manifest         PolicyManifest
-	groupsByBalancer map[string]int
-	memberTags       map[string]struct{}
-	ruleSlotByTag    map[string]int
-	revisions        map[uint64]*policyRevisionMap
-	revisionOrder    []uint64
-	replay           *policyReplayCache
-	manualChoices    map[string]string
+	sessionID     string
+	manifest      PolicyManifest
+	index         *policyRevisionMap
+	revisions     map[uint64]*policyRevisionMap
+	revisionOrder []uint64
+	replay        *policyReplayCache
+	manualChoices map[string]string
 }
 
 // corePolicy holds the running core's installed PolicySession under coreServerMu.
@@ -444,7 +400,7 @@ func (s *PolicySession) OwnsBalancer(balancer string) bool {
 	if s == nil {
 		return false
 	}
-	_, ok := s.groupsByBalancer[balancer]
+	_, ok := s.index.groupByBalancer[balancer]
 	return ok
 }
 
@@ -457,7 +413,7 @@ func (s *PolicySession) OwnsOutbound(tag string) bool {
 	if tag == s.manifest.BlockTag {
 		return true
 	}
-	_, ok := s.memberTags[tag]
+	_, ok := s.index.memberTags[tag]
 	return ok
 }
 
@@ -473,7 +429,7 @@ func (s *PolicySession) revisionMap(revision uint64) (*policyRevisionMap, bool) 
 // inheritRevisionHistory copies prev's bounded revision history and appends s's own revision map
 // copy-on-write so historical ReadConnections rows resolve against their exact dispatch revision.
 func (s *PolicySession) inheritRevisionHistory(prev *PolicySession) {
-	current := buildPolicyRevisionMap(s.manifest)
+	current := s.index
 	revs := maps.Clone(prev.revisions)
 	order := slices.Clone(prev.revisionOrder)
 	if _, existed := revs[current.revision]; !existed {
@@ -581,21 +537,12 @@ func isInternalHistoryTag(tag, policyRuleTag string, revMap *policyRevisionMap, 
 		return true
 	}
 	if revMap != nil {
-		if tag == revMap.blockTag {
-			return true
-		}
-		if _, ok := revMap.memberTags[tag]; ok {
-			return true
-		}
 		if _, ok := revMap.ruleByTag[tag]; ok {
 			return true
 		}
 	}
 	if pol != nil {
-		if pol.OwnsOutbound(tag) {
-			return true
-		}
-		if _, ok := pol.ruleSlotByTag[tag]; ok {
+		if _, ok := pol.index.ruleByTag[tag]; ok {
 			return true
 		}
 	}
@@ -625,27 +572,11 @@ func newPolicySession(manifest *PolicyManifest) *PolicySession {
 
 func newPolicySessionWithID(sessionID string, manifest *PolicyManifest, replay *policyReplayCache, manualChoices map[string]string) *PolicySession {
 	cloned := *manifest
-	groupsByBalancer := make(map[string]int, len(cloned.Groups))
-	memberTags := make(map[string]struct{})
-	for _, g := range cloned.Groups {
-		groupsByBalancer[g.Balancer] = g.Slot
-		for _, m := range g.Members {
-			memberTags[m.Tag] = struct{}{}
-		}
-	}
-	ruleSlotByTag := make(map[string]int, len(cloned.Rules))
-	for _, r := range cloned.Rules {
-		for _, tag := range r.Tags {
-			ruleSlotByTag[tag] = r.Slot
-		}
-	}
-	revMap := buildPolicyRevisionMap(cloned)
+	index := buildPolicyRevisionMap(cloned)
 	return &PolicySession{
-		sessionID: sessionID, manifest: cloned,
-		groupsByBalancer: groupsByBalancer, memberTags: memberTags,
-		ruleSlotByTag: ruleSlotByTag,
-		revisions:     map[uint64]*policyRevisionMap{revMap.revision: revMap},
-		revisionOrder: []uint64{revMap.revision},
+		sessionID: sessionID, manifest: cloned, index: index,
+		revisions:     map[uint64]*policyRevisionMap{index.revision: index},
+		revisionOrder: []uint64{index.revision},
 		replay:        replay, manualChoices: manualChoices,
 	}
 }
@@ -1290,38 +1221,16 @@ func validateManagedBalancer(bal compiledBalancer, blockTag string) error {
 // installPolicyManifest validates manifest against the constructed core instance and installed
 // rule sets, then installs managed policy groups into the router strictly before server.Start().
 func installPolicyManifest(server *core.Instance, sets *ruleSets, graph *compiledPolicyGraph, manifest *PolicyManifest) (*PolicySession, error) {
-	declaredBalancers := make(map[string]int, len(manifest.Groups))
-	for _, g := range manifest.Groups {
-		declaredBalancers[g.Balancer] = g.Slot
-	}
-	if err := validateScopeRouting("primary", graph.baseRouting, manifest, declaredBalancers); err != nil {
-		return nil, err
-	}
-	requiredPlaces := make(map[int]struct{}, len(manifest.RequiredRuleSets))
 	for _, req := range manifest.RequiredRuleSets {
-		place, ok := sets.placeOf(req)
-		if !ok {
+		if _, ok := sets.placeOf(req); !ok {
 			if reason := sets.omittedReason(req); reason != "" {
 				return nil, fmt.Errorf("%w: %w: required rule set %q failed to install: %s", ErrPolicyInvalid, ErrPolicyInstallFailed, req, reason)
 			}
 			return nil, fmt.Errorf("%w: %w: required rule set %q was not installed", ErrPolicyInvalid, ErrPolicyInstallFailed, req)
 		}
-		if place < 0 || place >= len(graph.ruleSets) {
-			return nil, fmt.Errorf("%w: %w: required rule set %q resolved to invalid index", ErrPolicyInvalid, ErrPolicyInstallFailed, req)
-		}
-		if err := validateScopeRouting("rule set "+req, graph.ruleSets[place].routing, manifest, declaredBalancers); err != nil {
-			return nil, err
-		}
-		requiredPlaces[place] = struct{}{}
 	}
-	for _, place := range sets.places {
-		if _, isReq := requiredPlaces[place]; isReq || place < 0 || place >= len(graph.ruleSets) {
-			continue
-		}
-		rs := graph.ruleSets[place]
-		if err := validateScopeRouting("rule set "+rs.name, rs.routing, manifest, declaredBalancers); err != nil {
-			return nil, err
-		}
+	if err := validatePolicyReloadScopes(sets, graph, manifest); err != nil {
+		return nil, err
 	}
 
 	routes, ok := server.GetFeature(routing.RouterType()).(*router.Router)
@@ -1720,51 +1629,11 @@ func intPtrEqual(a, b *int) bool {
 	return (a == nil && b == nil) || (a != nil && b != nil && *a == *b)
 }
 
-// policyManifestsEqual reports whether a and b describe the exact same PolicyManifest.
-func policyManifestsEqual(a, b *PolicyManifest) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	if subtle.ConstantTimeCompare([]byte(a.ConfigDigest), []byte(b.ConfigDigest)) != 1 {
-		return false
-	}
-	return policyManifestsEqualIgnoringConfigDigest(a, b)
-}
-
-// policyManifestsEqualIgnoringConfigDigest reports whether a and b describe the exact same
-// PolicyManifest aside from ConfigDigest (used for equal-revision failover outbound restores).
-func policyManifestsEqualIgnoringConfigDigest(a, b *PolicyManifest) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	if a.Version != b.Version ||
-		a.Revision != b.Revision ||
-		a.BlockTag != b.BlockTag ||
-		a.RequiresDefaultProxy != b.RequiresDefaultProxy ||
-		!slices.Equal(a.RequiredRuleSets, b.RequiredRuleSets) ||
-		len(a.Groups) != len(b.Groups) ||
-		len(a.Rules) != len(b.Rules) ||
-		!slices.Equal(a.Owners, b.Owners) {
-		return false
-	}
-	for i, ag := range a.Groups {
-		bg := b.Groups[i]
-		if ag.Slot != bg.Slot || ag.Balancer != bg.Balancer || ag.Strategy != bg.Strategy || !slices.Equal(ag.Members, bg.Members) {
-			return false
-		}
-		if !intPtrEqual(ag.Selected, bg.Selected) ||
-			!intPtrEqual(ag.IntervalSeconds, bg.IntervalSeconds) ||
-			!intPtrEqual(ag.ToleranceMs, bg.ToleranceMs) {
-			return false
-		}
-	}
-	for i, ar := range a.Rules {
-		br := b.Rules[i]
-		if ar.Slot != br.Slot || ar.Group != br.Group || !slices.Equal(ar.Tags, br.Tags) {
-			return false
-		}
-	}
-	return true
+// policyManifestsEqual reports whether a and b describe the exact same PolicyManifest aside from
+// ConfigDigest, which validatePolicyGraph holds to each one's own configuration.
+func policyManifestsEqual(a, b PolicyManifest) bool {
+	a.ConfigDigest = b.ConfigDigest
+	return reflect.DeepEqual(a, b)
 }
 
 // checkStagedOutboundsBalancerIsolation rejects any live outbound addition whose tag matches an
@@ -1847,17 +1716,10 @@ func checkPolicyManifestReloadCompatible(current, next *PolicyManifest) error {
 	return nil
 }
 
-// validatePolicyReloadScopes enforces that every required rule set and every installed rule set
-// in held carries all declared policy balancers and protected rules of nextManifest.
+// validatePolicyReloadScopes enforces that every required rule set is installed in held and that
+// every installed one carries all declared policy balancers and protected rules of manifest, whose
+// primary routing validatePolicyGraph has checked.
 func validatePolicyReloadScopes(held *ruleSets, graph *compiledPolicyGraph, manifest *PolicyManifest) error {
-	declaredBalancers := make(map[string]int, len(manifest.Groups))
-	for _, g := range manifest.Groups {
-		declaredBalancers[g.Balancer] = g.Slot
-	}
-	if err := validateScopeRouting("primary", graph.baseRouting, manifest, declaredBalancers); err != nil {
-		return err
-	}
-	requiredPlaces := make(map[int]struct{}, len(manifest.RequiredRuleSets))
 	for _, req := range manifest.RequiredRuleSets {
 		place, ok := held.placeOf(req)
 		if !ok {
@@ -1866,20 +1728,21 @@ func validatePolicyReloadScopes(held *ruleSets, graph *compiledPolicyGraph, mani
 		if place < 0 || place >= len(graph.ruleSets) {
 			return fmt.Errorf("%w: required rule set %q resolved to invalid index", ErrPolicyInvalid, req)
 		}
-		if err := validateScopeRouting("rule set "+req, graph.ruleSets[place].routing, manifest, declaredBalancers); err != nil {
-			return err
-		}
-		requiredPlaces[place] = struct{}{}
 	}
-	if held != nil {
-		for _, place := range held.places {
-			if _, isReq := requiredPlaces[place]; isReq || place < 0 || place >= len(graph.ruleSets) {
-				continue
-			}
-			rs := graph.ruleSets[place]
-			if err := validateScopeRouting("rule set "+rs.name, rs.routing, manifest, declaredBalancers); err != nil {
-				return err
-			}
+	if held == nil {
+		return nil
+	}
+	declaredBalancers := make(map[string]int, len(manifest.Groups))
+	for _, g := range manifest.Groups {
+		declaredBalancers[g.Balancer] = g.Slot
+	}
+	for _, place := range held.places {
+		if place < 0 || place >= len(graph.ruleSets) {
+			continue
+		}
+		rs := graph.ruleSets[place]
+		if err := validateScopeRouting("rule set "+rs.name, rs.routing, manifest, declaredBalancers); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1955,31 +1818,14 @@ type PolicyMemberProbeRequest struct {
 	NetworkTimeout          time.Duration
 	MaxQueueWait            time.Duration
 	TransferLimits          nodep.TransferLimits
-	DNSView                 string
 	ExpectNetworkGeneration *uint64
 	BypassCache             bool
 	BypassCoalesce          bool
 }
 
-func activePolicyDNSViewLocked(server *core.Instance, pol *PolicySession, callerHint string) string {
-	var (
-		seq       uint64
-		activeSet string
-	)
-	if server != nil {
-		if routes, ok := server.GetFeature(routing.RouterType()).(*router.Router); ok && routes != nil {
-			seq, activeSet, _, _ = routes.Selected()
-		}
-	}
-	var rev uint64
-	if pol != nil {
-		rev = pol.manifest.Revision
-	}
-	view := fmt.Sprintf("rs=%s#%d|rev=%d", activeSet, seq, rev)
-	if hint := strings.TrimSpace(callerHint); hint != "" {
-		view += "|sub=" + hint
-	}
-	return view
+func activePolicyDNSViewLocked(routes *router.Router, pol *PolicySession) string {
+	seq, set, _, _ := routes.Selected()
+	return fmt.Sprintf("rs=%s#%d|rev=%d", set, seq, pol.manifest.Revision)
 }
 
 // probePolicyMember schedules an ordinary probe or 96,000-byte stall-confirmation transfer check
@@ -2034,7 +1880,7 @@ func probePolicyMember(ctx context.Context, schedOverride *ProbeScheduler, req P
 	expectedRev := pol.manifest.Revision
 	expectedBalancer := group.Balancer
 	expectedTag := member.Tag
-	authoritativeDNSView := activePolicyDNSViewLocked(server, pol, req.DNSView)
+	authoritativeDNSView := activePolicyDNSViewLocked(routes, pol)
 	desc, _ := sched.OutboundDescriptor(expectedTag)
 	coreServerMu.Unlock()
 
@@ -2093,7 +1939,7 @@ func probePolicyMember(ctx context.Context, schedOverride *ProbeScheduler, req P
 		if !isUsablePolicyMemberHandler(curHandler) || curHandler != expectedHandler {
 			return fmt.Errorf("%w: policy member handler changed", ErrPolicySessionChanged)
 		}
-		if activePolicyDNSViewLocked(server, corePolicy, req.DNSView) != authoritativeDNSView {
+		if activePolicyDNSViewLocked(routes, corePolicy) != authoritativeDNSView {
 			return fmt.Errorf("%w: active DNS view changed", ErrPolicySessionChanged)
 		}
 		return nil
@@ -2117,52 +1963,31 @@ func probePolicyMember(ctx context.Context, schedOverride *ProbeScheduler, req P
 			return ProbeRunResult{Outcome: ProbeOutcomeCancelled, Err: err}
 		}
 		var runRes ProbeRunResult
-		switch req.ProbeType {
-		case ProbeTypeTransfer:
+		if req.ProbeType == ProbeTypeTransfer {
 			runRes = transferRun(nodep.TransferHTTPRequestWithHeaderTimeout(dialCtx, dialClient(dialCtx, nil, adm.DialObserver()), req.TargetURL, headerTimeout, limits))
-		case ProbeTypeLatency:
-			httpReq, err := http.NewRequestWithContext(dialCtx, http.MethodGet, req.TargetURL, nil)
-			if err != nil {
-				runRes = ProbeRunResult{Outcome: ProbeOutcomeInconclusive, Err: err}
-			} else {
-				resp, err := dialClient(dialCtx, nil, adm.DialObserver()).Do(httpReq)
-				if resp != nil && resp.Body != nil {
-					_ = resp.Body.Close()
-				}
-				switch {
-				case err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 400:
-					runRes = ProbeRunResult{Outcome: ProbeOutcomeSuccess}
-				case err == nil:
-					status := 0
-					if resp != nil {
-						status = resp.StatusCode
-					}
-					runRes = ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: fmt.Errorf("unexpected HTTP status %d", status)}
-				default:
-					if mapped, nonFailure := ClassifyProbeSchedulerError(err); nonFailure {
-						runRes = ProbeRunResult{Outcome: mapped, Err: err}
-					} else {
-						runRes = ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
-					}
-				}
+		} else if httpReq, err := http.NewRequestWithContext(dialCtx, http.MethodGet, req.TargetURL, nil); err != nil {
+			runRes = ProbeRunResult{Outcome: ProbeOutcomeInconclusive, Err: err}
+		} else {
+			// Any byte of the server's answers an ordinary probe; a latency one needs a 2xx or 3xx response.
+			latency := req.ProbeType == ProbeTypeLatency
+			var heard *atomic.Bool
+			if !latency {
+				heard = new(atomic.Bool)
 			}
-		default:
-			var heard atomic.Bool
-			httpReq, err := http.NewRequestWithContext(dialCtx, http.MethodGet, req.TargetURL, nil)
-			if err != nil {
-				runRes = ProbeRunResult{Outcome: ProbeOutcomeInconclusive, Err: err}
-			} else {
-				resp, err := dialClient(dialCtx, &heard, adm.DialObserver()).Do(httpReq)
-				if err == nil {
-					_ = resp.Body.Close()
-				}
-				if err == nil || heard.Load() {
-					runRes = ProbeRunResult{Outcome: ProbeOutcomeSuccess}
-				} else if mapped, nonFailure := ClassifyProbeSchedulerError(err); nonFailure {
-					runRes = ProbeRunResult{Outcome: mapped, Err: err}
-				} else {
-					runRes = ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
-				}
+			resp, err := dialClient(dialCtx, heard, adm.DialObserver()).Do(httpReq)
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+			mapped, nonFailure := ClassifyProbeSchedulerError(err)
+			switch {
+			case err == nil && latency && (resp.StatusCode < 200 || resp.StatusCode >= 400):
+				runRes = ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)}
+			case err == nil || !latency && heard.Load():
+				runRes = ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+			case nonFailure:
+				runRes = ProbeRunResult{Outcome: mapped, Err: err}
+			default:
+				runRes = ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
 			}
 		}
 		if err := validateStillInstalled(); err != nil {

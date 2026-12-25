@@ -670,7 +670,7 @@ func invokePing(payload json.RawMessage) string {
 		}
 		return encodeInvokeResponse(&PingResponse{Delay: delay, Diagnostics: diagnostic, Exit: exit(err), Delays: delays}, err)
 	}
-	delay, delays, diagnostic, err := xray.PingJSONWithPreparation(ctx, request.ConfigJSON, request.Timeout, request.URL, request.Proxy, request.Method, request.Mode, request.DiagnosticVariant, request.Samples,
+	delay, delays, diagnostic, err := xray.PingJSONWithPreparation(ctx, request.ConfigJSON, request.Timeout, request.URL, request.Proxy, request.Method, request.Mode, request.Samples,
 		func() (func(), error) { return prepareProbeAssets(request.AndroidAssetDirectory) }, expected)
 	if err != nil {
 		err = fmt.Errorf("%s", diagnostic.Code)

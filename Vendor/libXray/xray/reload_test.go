@@ -807,10 +807,7 @@ func TestReloadRoutingWithPolicyValidatesRequiredRuleSets(t *testing.T) {
 				},
 			}},
 		}
-		cfgBytes, _ := json.Marshal(cfg)
-		m["configDigest"] = policySHA256(string(cfgBytes))
-		mBytes, _ := json.Marshal(m)
-		return string(cfgBytes), mBytes
+		return encodeLatencyFixture(t, cfg, m)
 	}
 
 	cfg1, m1 := build(1, nil, nil, nil)
@@ -989,10 +986,7 @@ func TestReloadRoutingRejectsStagedOutboundMatchingNonPolicyBalancerSelector(t *
 				},
 			}},
 		}
-		cfgBytes, _ := json.Marshal(cfg)
-		m["configDigest"] = policySHA256(string(cfgBytes))
-		mBytes, _ := json.Marshal(m)
-		return string(cfgBytes), mBytes
+		return encodeLatencyFixture(t, cfg, m)
 	}
 
 	primaryPrefixBal := []any{map[string]any{"tag": "custom-prefix-primary", "selector": []string{"elarni-app-"}}}
@@ -1162,11 +1156,9 @@ func TestReloadRoutingWithPolicyPreservesManualChoiceAcrossTransientUnavailabili
 		if bPrepared {
 			owners = append(owners, map[string]any{"tag": "elarni-policy-client-b", "group": 0, "member": 1})
 		}
-		cfgBytes, _ := json.Marshal(cfg)
 		manifest := map[string]any{
 			"version":              1,
 			"revision":             rev,
-			"configDigest":         policySHA256(string(cfgBytes)),
 			"blockTag":             "elarni-policy-block",
 			"requiresDefaultProxy": true,
 			"groups": []any{
@@ -1182,8 +1174,7 @@ func TestReloadRoutingWithPolicyPreservesManualChoiceAcrossTransientUnavailabili
 			"rules":  []any{map[string]any{"slot": 0, "tags": []string{"r-manual"}, "group": 0}},
 			"owners": owners,
 		}
-		mBytes, _ := json.Marshal(manifest)
-		return string(cfgBytes), mBytes
+		return encodeLatencyFixture(t, cfg, manifest)
 	}
 
 	// Start with A active, then manually select B (slot 1).
