@@ -15653,10 +15653,16 @@ final class ElarniTests: XCTestCase {
       withJSONObject: makePR30VlessProfile(host: "entry.example.invalid", uuid: "11111111-1111-4000-8000-000000000020"),
       options: [.sortedKeys]
     )
-    let standbyData = try JSONSerialization.data(
-      withJSONObject: makePR30VlessProfile(host: "standby.example.invalid", uuid: "11111111-1111-4000-8000-000000000021"),
-      options: [.sortedKeys]
-    )
+    // The WebSocket path has a slash: written again by Foundation the same configuration has other bytes.
+    var standby = makePR30VlessProfile(host: "standby.example.invalid", uuid: "11111111-1111-4000-8000-000000000021")
+    var standbyOutbounds = try XCTUnwrap(standby["outbounds"] as? [[String: Any]])
+    standbyOutbounds[0]["streamSettings"] = [
+      "network": "ws", "security": "tls",
+      "tlsSettings": ["serverName": "standby.example.invalid"],
+      "wsSettings": ["path": "/ws"],
+    ]
+    standby["outbounds"] = standbyOutbounds
+    let standbyData = try JSONSerialization.data(withJSONObject: standby, options: [.sortedKeys])
     let reserveData = try JSONSerialization.data(
       withJSONObject: makePR30VlessProfile(host: "reserve.example.invalid", uuid: "11111111-1111-4000-8000-000000000022"),
       options: [.sortedKeys]
@@ -15848,6 +15854,8 @@ final class ElarniTests: XCTestCase {
     let expectedDigest = SHA256.hash(data: Data(restoredCore.config.utf8)).map { String(format: "%02x", $0) }.joined()
     XCTAssertEqual(restoredManifest["configDigest"] as? String, expectedDigest,
                    "PreparedXray.restoring must rebind policyManifest.configDigest to SHA256(config)")
+    XCTAssertTrue(restoredCore.preparationMatches(candidate),
+                  "the next path change restarts a core that already runs what was prepared")
 
     // Also verify PreparedXray.restoring drops restored tag paths from retryableOptionalPaths while keeping others.
     let missingOutcome = try XCTUnwrap(oldCore.pathOutcomes.first { $0.outboundTag == missingTag })
