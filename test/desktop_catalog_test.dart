@@ -1,6 +1,4 @@
-import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/services.dart';
@@ -11,6 +9,7 @@ import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/routing_policy.dart';
 import 'package:elarni/tunnel_channel.dart';
 
+import 'support/fake_core.dart';
 import 'support/live_domain.dart';
 import 'support/subscription_domain.dart';
 
@@ -2302,10 +2301,18 @@ void main() {
           }
           return sync(op, payload);
         },
-        startProcess: (_) async => _PolicyFakeCore((method, payload) async {
+        startProcess: (_) async => FakeSessionProcess((request) async {
+          final method = request['method']! as String;
+          final payload = catalogMap(request['payload'] ?? const {});
           coreCalls?.add({'method': method, 'payload': payload});
-          if (onCore != null) return onCore(method, payload);
-          return {'ok': true};
+          try {
+            return {
+              'success': true,
+              'data': await onCore?.call(method, payload) ?? {'ok': true},
+            };
+          } on PlatformException catch (error) {
+            return {'success': false, 'error': error.code};
+          }
         }),
       );
     }
@@ -5061,65 +5068,4 @@ final class _Store {
     value = copyCatalog(catalogMap(payload['catalog']));
     return {'revision': 'rev-${++_revision}'};
   }
-}
-
-final class _PolicyFakeCore implements Process {
-  _PolicyFakeCore(this._handler);
-  final Future<CatalogMap> Function(String method, CatalogMap payload) _handler;
-  final _output = StreamController<List<int>>();
-  final _exit = Completer<int>();
-
-  @override
-  late final IOSink stdin = _PolicyCoreSink((line) async {
-    final req = catalogMap(jsonDecode(line));
-    try {
-      final res = await _handler(
-        req['method']! as String,
-        catalogMap(req['payload'] ?? const {}),
-      );
-      _output.add(
-        utf8.encode('${jsonEncode({'success': true, 'data': res})}\n'),
-      );
-    } on PlatformException catch (error) {
-      _output.add(
-        utf8.encode(
-          '${jsonEncode({'success': false, 'error': error.code})}\n',
-        ),
-      );
-    } finally {
-      kill();
-    }
-  });
-
-  @override
-  Stream<List<int>> get stdout => _output.stream;
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-  @override
-  Future<int> get exitCode => _exit.future;
-  @override
-  int get pid => 42;
-  @override
-  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    if (!_exit.isCompleted) {
-      _exit.complete(0);
-      unawaited(_output.close());
-    }
-    return true;
-  }
-}
-
-final class _PolicyCoreSink implements IOSink {
-  _PolicyCoreSink(this._onLine);
-  final Future<void> Function(String) _onLine;
-  @override
-  void writeln([Object? object = '']) {
-    unawaited(_onLine('$object'));
-  }
-  @override
-  Future<void> flush() async {}
-  @override
-  Future<void> close() async {}
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

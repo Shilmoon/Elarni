@@ -9,6 +9,7 @@ import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/system_proxy.dart';
 
 import 'support/connected_proxy.dart';
+import 'support/fake_core.dart';
 import 'support/fake_system_proxy.dart';
 import 'support/live_domain.dart';
 import 'support/subscription_domain.dart';
@@ -160,9 +161,7 @@ void main() {
       final before = saves.length;
       // The first retry waits a second after the 1 Hz tick sees the drop;
       // windows_automation_test checks the rest of the backoff.
-      for (var i = 0; i < 500 && connects.length < 2; i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-      }
+      await waitUntil(() => connects.length >= 2, tries: 500);
       expect(connects, hasLength(2));
       expect(connects[1] - connects[0], greaterThan(0.9));
       var status = await proxy.request('automationStatus');
@@ -272,7 +271,7 @@ void main() {
       final proxy = DesktopProxy(
         corePath: 'unused-core',
         domainPath: 'unused-domain',
-        startProcess: (_) async => _FakeCoreProcess((request) {
+        startProcess: (_) async => FakeSessionProcess((request) {
           if (request['method'] == 'subscriptionAccountInfo') {
             return {
               'success': true,
@@ -663,19 +662,13 @@ void main() {
       },
     );
     final proxy = fixture.proxy;
-    Future<CatalogMap> configure(List<String> servers) => proxy.request('configureAutomation', {
-      'schemaVersion': 1, 'enabled': true, 'policy': 'orderedFallback', 'subscriptionID': 'source', 'nodeIDs': servers,
-      'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
-    });
     await proxy.request('connect');
-    await configure(['node-a']);
-    while ((await proxy.request('automationStatus'))['status'] != 'healthy') {
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-    }
+    await configureHealthCheck(proxy, 'orderedFallback', ['node-a']);
+    await waitUntil(() async => (await proxy.request('automationStatus'))['status'] == 'healthy', tries: 1500);
     expect(checks, 1);
     due = true;
     await fetching.future;
-    final refused = expectLater(configure(['node-a', 'node-b']), failsWith('invalid_automation'));
+    final refused = expectLater(configureHealthCheck(proxy, 'orderedFallback', ['node-a', 'node-b']), failsWith('invalid_automation'));
     await pumpEventQueue();
     fetched.complete();
     await refused;
@@ -721,22 +714,14 @@ void main() {
     );
     Object? revision() => catalogList(catalogList(fixture.stored()['subscriptions']).single['nodes']).first['configurationRevision'];
     await fixture.proxy.request('connect');
-    await fixture.proxy.request('configureAutomation', {
-      'schemaVersion': 1, 'enabled': true, 'policy': 'fixed',
-      'subscriptionID': 'source', 'nodeIDs': ['node-a'],
-      'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
-    });
+    await configureHealthCheck(fixture.proxy, 'fixed', ['node-a']);
     Future<CatalogMap> status() => fixture.proxy.request('automationStatus');
-    for (var i = 0; i < 150 && (await status())['healthNodeID'] == null; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-    }
+    await waitUntil(() async => (await status())['healthNodeID'] != null);
     expect((await status())['healthNodeID'], 'node-a');
     expect((await fixture.proxy.request('state'))['liveness'], 'ok');
     // The automatic refresh starts no new automation epoch; the check spoke for the old config.
     due = true;
-    for (var i = 0; i < 150 && revision() == 'rev-node-a'; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-    }
+    await waitUntil(() => revision() != 'rev-node-a');
     final after = await status();
     expect([revision(), after['status'], after['healthNodeID']], [isNot('rev-node-a'), 'healthy', isNull]);
     expect((await fixture.proxy.request('state'))['liveness'], isNull);
@@ -747,14 +732,8 @@ void main() {
       expect(manual['configurationRevision'], 'rev-node-a', reason: protocol);
     }
     // Optimization skips the retained running server whose catalog config changed, while measuring node-b.
-    await fixture.proxy.request('configureAutomation', {
-      'schemaVersion': 1, 'enabled': true, 'policy': 'lowestLatency',
-      'subscriptionID': 'source', 'nodeIDs': ['node-a', 'node-b'],
-      'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
-    });
-    for (var i = 0; i < 150 && !sampled.contains('node-b'); i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-    }
+    await configureHealthCheck(fixture.proxy, 'lowestLatency', ['node-a', 'node-b']);
+    await waitUntil(() => sampled.contains('node-b'));
     expect(sampled, ['node-b']);
     expect((await status())['healthNodeID'], isNull);
     expect((await fixture.proxy.request('state'))['liveness'], isNull);
@@ -773,18 +752,12 @@ void main() {
       },
     );
     await fixture.proxy.request('connect');
-    await fixture.proxy.request('configureAutomation', {
-      'schemaVersion': 1, 'enabled': true, 'policy': 'fixed', 'subscriptionID': 'source', 'nodeIDs': ['node-a'],
-      'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
-    });
-    while ((await fixture.proxy.request('automationStatus'))['status'] != 'invalidTarget') {
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-    }
+    await configureHealthCheck(fixture.proxy, 'fixed', ['node-a']);
+    await waitUntil(() async => (await fixture.proxy.request('automationStatus'))['status'] == 'invalidTarget', tries: 1500);
     expect(checks, 1);
     // Liveness keeps the ticks coming each second. The next check is due in 30 s.
-    for (final ticks = fixture.proxy.automationTicks; fixture.proxy.automationTicks < ticks + 2;) {
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-    }
+    final ticks = fixture.proxy.automationTicks;
+    await waitUntil(() => fixture.proxy.automationTicks >= ticks + 2, tries: 1500);
     await pumpEventQueue();
     expect(checks, 1);
     await fixture.proxy.request('disconnect');
@@ -808,10 +781,7 @@ void main() {
     );
     final proxy = fixture.proxy;
     await proxy.request('connect');
-    await proxy.request('configureAutomation', {
-      'schemaVersion': 1, 'enabled': true, 'policy': 'fixed', 'subscriptionID': 'source', 'nodeIDs': ['node-a'],
-      'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
-    });
+    await configureHealthCheck(proxy, 'fixed', ['node-a']);
     // The first check has its answer and only gives its start back.
     await releasing.future;
     expect(checks, 1);
@@ -881,11 +851,7 @@ void main() {
       final plain = fixture.runtime();
       holding = true;
       // The tunnel starts again with node-c and node-b behind node-a, and checks its traffic once more.
-      await fixture.proxy.request('configureAutomation', {
-        'schemaVersion': 1, 'enabled': true, 'policy': 'orderedFallback',
-        'subscriptionID': 'source', 'nodeIDs': ['node-a', 'node-c', 'node-b'], 'russianEntryNodeIDs': ['node-b'],
-        'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
-      });
+      await configureHealthCheck(fixture.proxy, 'orderedFallback', ['node-a', 'node-c', 'node-b'], russianEntries: ['node-b']);
       final failoverRuntime = fixture.runtime();
       expect(failoverRuntime, isNot(same(plain)), reason: reason);
       if (kind == 'retained') {
@@ -893,9 +859,7 @@ void main() {
         expect(fixture.runtime(), same(failoverRuntime), reason: reason);
       }
       // The next health check, which would interrupt the manual ones below, then comes in 30 s.
-      for (var i = 0; i < 150 && (await fixture.proxy.request('automationStatus'))['status'] != 'invalidTarget'; i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-      }
+      await waitUntil(() async => (await fixture.proxy.request('automationStatus'))['status'] == 'invalidTarget');
       expect((await fixture.proxy.request('automationStatus'))['status'], 'invalidTarget', reason: reason);
       await started['https://live.test/']!.future;
       final manualActive = fixture.proxy.request('pingNode', {'nodeId': 'node-a', 'protocol': 'activeProxy', 'timeout': 5, 'url': 'https://manual-a.test/', 'method': 'GET', 'mode': 'default'});
@@ -906,26 +870,20 @@ void main() {
         'seq': 1, 'active': 'elarni-failover-0', 'switches': 1, 'exhausted': false,
         'members': [{'tag': 'proxy', 'state': 'failed', 'reason': 'dial'}, {'tag': 'elarni-failover-0', 'state': 'active'}, {'tag': 'elarni-failover-1', 'state': 'standby'}],
       }});
-      for (var i = 0; i < 150 && fixture.stored()['selectedNodeId'] != 'node-c'; i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-      }
+      await waitUntil(() => fixture.stored()['selectedNodeId'] == 'node-c');
       // The core moves new connections to node-b, which its own check found working; the selection follows it.
       failoverRuntime.emit({'event': 'failover', 'data': {
         'seq': 2, 'active': 'elarni-failover-1', 'switches': 2, 'exhausted': false,
         'members': [{'tag': 'proxy', 'state': 'failed', 'reason': 'dial'}, {'tag': 'elarni-failover-0', 'state': 'failed', 'reason': 'dial'}, {'tag': 'elarni-failover-1', 'state': 'active'}],
       }});
-      for (var i = 0; i < 150 && fixture.stored()['selectedNodeId'] != 'node-b'; i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-      }
+      await waitUntil(() => fixture.stored()['selectedNodeId'] == 'node-b');
       expect(fixture.stored()['selectedNodeId'], 'node-b', reason: reason);
       release.complete();
       // What the checks begun on node-a saw says nothing of node-b.
       await expectLater(manualActive, failsWith('stale_probe'), reason: '$reason, activeProxy');
       await expectLater(manualProxy, failsWith('stale_probe'), reason: '$reason, proxy');
       // Liveness checks node-b anew.
-      for (var i = 0; i < 75 && livenessForB == 0; i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-      }
+      await waitUntil(() => livenessForB > 0, tries: 75);
       await pumpEventQueue();
       final nodeB = catalogList(catalogList(fixture.stored()['subscriptions']).single['nodes']).last;
       final status = await fixture.proxy.request('automationStatus');
@@ -974,9 +932,7 @@ void main() {
     expect(proxy.nextAutomationDelay, const Duration(seconds: 1));
 
     await livenessDone.future.timeout(const Duration(seconds: 4));
-    for (var i = 0; i < 50 && proxy.nextAutomationDelay != const Duration(seconds: 30); i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-    }
+    await waitUntil(() => proxy.nextAutomationDelay == const Duration(seconds: 30), tries: 50);
     expect(proxy.nextAutomationDelay, const Duration(seconds: 30));
     final calmTicks = proxy.automationTicks;
     await Future<void>.delayed(const Duration(milliseconds: 1200));
@@ -984,9 +940,7 @@ void main() {
 
     final pushesBeforeDrop = statePushes;
     fixture.runtime()!.kill();
-    for (var i = 0; i < 50 && (await proxy.request('state'))['state'] != 'failed'; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-    }
+    await waitUntil(() async => (await proxy.request('state'))['state'] == 'failed', tries: 50);
     expect(statePushes, greaterThan(pushesBeforeDrop));
     expect(proxy.nextAutomationDelay, const Duration(seconds: 1));
 
@@ -1007,7 +961,7 @@ void main() {
     );
     await fixture.proxy.request('connect');
     final port = os.current['port']! as int;
-    Future<void> waitPort() async { for (var i = 0; i < 150 && os.current['port'] != port; i++) await Future<void>.delayed(const Duration(milliseconds: 25)); expect(os.current['port'], port); }
+    Future<void> waitPort() async { await waitUntil(() => os.current['port'] == port, tries: 188); expect(os.current['port'], port); }
     offset = const Duration(milliseconds: 27500); os.current = {'other': true};
     await livenessDone.future.timeout(const Duration(seconds: 3));
     await waitPort();
@@ -1016,58 +970,4 @@ void main() {
     os.failPoint = false; offset += const Duration(milliseconds: 27500);
     await waitPort();
   });
-}
-
-class _FakeCoreProcess implements Process {
-  _FakeCoreProcess(this._handle) {
-    final buffer = StringBuffer();
-    var answered = false;
-    _stdinController.stream.listen((chunk) {
-      if (answered) return;
-      buffer.write(utf8.decode(chunk));
-      final text = buffer.toString();
-      final newline = text.indexOf('\n');
-      if (newline < 0) return;
-      answered = true;
-      final line = text.substring(0, newline).trim();
-      final request = line.isEmpty
-          ? <String, Object?>{}
-          : jsonDecode(line) as Map<String, Object?>;
-      final response = _handle(request);
-      _stdoutController.add(utf8.encode('${jsonEncode(response)}\n'));
-      _stdoutController.close();
-      _stderrController.close();
-      if (!_exit.isCompleted) _exit.complete(0);
-    });
-  }
-
-  final Map<String, Object?> Function(Map<String, Object?>) _handle;
-  final _stdinController = StreamController<List<int>>();
-  final _stdoutController = StreamController<List<int>>();
-  final _stderrController = StreamController<List<int>>();
-  final _exit = Completer<int>();
-  late final IOSink _stdin = IOSink(_stdinController.sink);
-
-  @override
-  IOSink get stdin => _stdin;
-
-  @override
-  Stream<List<int>> get stdout => _stdoutController.stream;
-
-  @override
-  Stream<List<int>> get stderr => _stderrController.stream;
-
-  @override
-  Future<int> get exitCode => _exit.future;
-
-  @override
-  int get pid => 1;
-
-  @override
-  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    if (!_stdoutController.isClosed) _stdoutController.close();
-    if (!_stderrController.isClosed) _stderrController.close();
-    if (!_exit.isCompleted) _exit.complete(0);
-    return true;
-  }
 }

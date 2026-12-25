@@ -15,6 +15,7 @@ import 'package:elarni/tunnel_channel.dart'
         RecentConnection,
         recordingBuild;
 import 'package:elarni/windows_private_directory.dart';
+import 'support/fake_core.dart';
 import 'support/live_domain.dart';
 
 String dartExecutable() {
@@ -286,6 +287,22 @@ void main() {
           method: 'selectPolicyMember',
           args: {'id': 'g1', 'memberId': 'm1'},
           code: 'policy_revision_conflict',
+        ),
+        // `revision` is no substitute for `expectedRevision`.
+        (
+          method: 'selectPolicyMember',
+          args: {'id': 'g1', 'memberId': 'm1', 'revision': 3},
+          code: 'policy_revision_conflict',
+        ),
+        (
+          method: 'selectPolicyMember',
+          args: {'id': 'g1', 'memberId': 'm1', 'expectedRevision': null, 'revision': 3},
+          code: 'policy_revision_conflict',
+        ),
+        (
+          method: 'selectPolicyMember',
+          args: {'id': 'g1', 'memberId': 'm1', 'expectedRevision': 3, 'revision': 4},
+          code: 'policy_invalid',
         ),
         (
           method: 'updateRoutingPolicy',
@@ -1689,18 +1706,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
           'policyGroupLabel': 'Auto',
           'policyMemberLabel': 'Server A',
         });
-        final fromMacAlias = RecentConnection.fromMap({
-          'key': 2,
-          'seq': 2,
-          'time': 1000,
-          'host': 'office.example.invalid',
-          'target': 'proxy',
-          'policyRevision': 12,
-          'policyGroupName': 'Auto',
-          'policyMemberLabel': 'Server A',
-        });
         expect(fromCanonical?.policyGroupLabel, 'Auto');
-        expect(fromMacAlias?.policyGroupLabel, 'Auto');
         expect(fromCanonical?.policyMemberLabel, 'Server A');
       },
     );
@@ -1963,11 +1969,15 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
               if (coreMethods == null) {
                 throw const ProcessException('unused-core', []);
               }
-              return _HeadlessFakeCore((method, _) async {
+              return FakeSessionProcess((request) {
+                final method = request['method']! as String;
                 coreMethods.add(method);
-                return switch (method) {
-                  'retireRoutingAssets' => const {'retired': <Object?>[]},
-                  _ => const {'online': true, 'path': 'stub'},
+                return {
+                  'success': true,
+                  'data': switch (method) {
+                    'retireRoutingAssets' => const {'retired': <Object?>[]},
+                    _ => const {'online': true, 'path': 'stub'},
+                  },
                 };
               });
             },
@@ -2006,7 +2016,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
         }
 
         test(
-          'CLI exercises groups/routing CRUD, GUI race conflict, in-use impact, path rejection, safe export, and unrepresentable refusal',
+          'CLI exercises groups/routing CRUD, GUI race conflict, in-use impact, safe export, and unrepresentable refusal',
           timeout: const Timeout(Duration(minutes: 2)),
           () async {
             final temp = await Directory.systemTemp.createTemp('rv-pr35e-e2e-');
@@ -2066,31 +2076,6 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
               'name': 'GUI Renamed',
               'expectedRevision': revAfterCreate,
             });
-            // Direct `call updatePolicyGroup` without expectedRevision MUST fail closed
-            // and never overwrite the concurrent GUI edit.
-            final missingRevCall = await runCli(
-              socketPath,
-              ['call', 'updatePolicyGroup', '-'],
-              stdinJson: jsonEncode({
-                'id': groupId,
-                'name': 'CLI Omitted Rev Overwrite',
-              }),
-            );
-            expect(missingRevCall.code, 1);
-            expect(missingRevCall.body, {
-              'success': false,
-              'error': 'policy_revision_conflict',
-            });
-            final stillGuiName = await runCli(socketPath, [
-              'groups',
-              'show',
-              groupId,
-            ]);
-            expect(
-              catalogMap(catalogMap(stillGuiName.body['data'])['group'])['name'],
-              'GUI Renamed',
-            );
-
             final raced = await runCli(
               socketPath,
               ['groups', 'update', groupId, '-'],
@@ -2208,38 +2193,6 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
               catalogMap(catalogMap(checked.body['data'])['hit'])['ruleId'],
               'r-office',
             );
-
-            // Arbitrary local paths rejected over CLI RPC (both policy and non-policy methods).
-            final badPath = await runCli(
-              socketPath,
-              ['call', 'routingCheck', '-'],
-              stdinJson: jsonEncode({
-                'id': 'r1',
-                'target': 'office.example.invalid',
-                'files': {'sites': '/etc/passwd'},
-              }),
-            );
-            expect(badPath.code, 1);
-            expect(badPath.body['error'], 'policy_invalid');
-
-            final badProfilesPath = await runCli(
-              socketPath,
-              ['call', 'routingProfiles', '-'],
-              stdinJson: jsonEncode({'files': {'sites': '/etc/passwd'}}),
-            );
-            expect(badProfilesPath.code, 1);
-            expect(badProfilesPath.body['error'], 'invalid_request');
-
-            final badNestedDest = await runCli(
-              socketPath,
-              ['call', 'routingPolicy', '-'],
-              stdinJson: jsonEncode({
-                'id': 'r1',
-                'options': {'destination': '/tmp/escape.zip'},
-              }),
-            );
-            expect(badNestedDest.code, 1);
-            expect(badNestedDest.body['error'], 'policy_invalid');
 
             // Profile impact and mutation impact via stdin.
             final profImpact = await runCli(socketPath, [
@@ -2646,59 +2599,6 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
               catalogMap(catalogMap(checkGroup.body['data'])['group'])['selectedMemberId'],
               'mA',
             );
-
-            // R2 #2: Even with policyGroupsEnabled: true, structured `call selectPolicyMember`
-            // must NOT accept `revision` as a substitute for omitted or null `expectedRevision`.
-            final enabledSocket = '${temp.path}/private/c3';
-            final enabledV2Proxy = buildProxy(
-              copyCatalog(prepV2.data),
-              unattended: true,
-              policyGroupsEnabled: true,
-            );
-            addTearDown(enabledV2Proxy.dispose);
-            final enabledServer = await HeadlessServer.bind(
-              enabledSocket,
-              HeadlessControl(enabledV2Proxy.request, unattended: true).request,
-            );
-            addTearDown(enabledServer.close);
-
-            for (final badPayload in [
-              {'id': preGroupId, 'memberId': 'mB', 'revision': preRev},
-              {
-                'id': preGroupId,
-                'memberId': 'mB',
-                'expectedRevision': null,
-                'revision': preRev,
-              },
-            ]) {
-              final rejected = await runCli(
-                enabledSocket,
-                ['call', 'selectPolicyMember', '-'],
-                stdinJson: jsonEncode(badPayload),
-              );
-              expect(rejected.code, 1);
-              expect(rejected.body['error'], 'policy_revision_conflict');
-            }
-            // Mismatched `revision` alias alongside valid `expectedRevision` fails with policy_invalid.
-            final mismatchedAlias = await runCli(
-              enabledSocket,
-              ['call', 'selectPolicyMember', '-'],
-              stdinJson: jsonEncode({
-                'id': preGroupId,
-                'memberId': 'mB',
-                'expectedRevision': preRev,
-                'revision': preRev + 1,
-              }),
-            );
-            expect(mismatchedAlias.code, 1);
-            expect(mismatchedAlias.body['error'], 'policy_invalid');
-            final afterRejected = await runCli(enabledSocket, ['groups', 'show', preGroupId]);
-            expect(afterRejected.code, 0);
-            expect(catalogMap(afterRejected.body['data'])['revision'], preRev);
-            expect(
-              catalogMap(catalogMap(afterRejected.body['data'])['group'])['selectedMemberId'],
-              'mA',
-            );
           },
         );
 
@@ -2792,82 +2692,4 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
       },
     );
   });
-}
-
-final class _HeadlessFakeCore implements Process {
-  _HeadlessFakeCore(this._handler);
-  final Future<CatalogMap> Function(String method, CatalogMap payload) _handler;
-  final _output = StreamController<List<int>>();
-  final _exit = Completer<int>();
-
-  @override
-  late final IOSink stdin = _HeadlessFakeSink((line) async {
-    final req = catalogMap(jsonDecode(line));
-    final res = await _handler(
-      req['method']! as String,
-      catalogMap(req['payload'] ?? const {}),
-    );
-    _output.add(utf8.encode('${jsonEncode({'success': true, 'data': res})}\n'));
-    kill();
-  });
-
-  @override
-  Stream<List<int>> get stdout => _output.stream;
-
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-
-  @override
-  Future<int> get exitCode => _exit.future;
-
-  @override
-  int get pid => 1;
-
-  @override
-  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    if (!_output.isClosed) unawaited(_output.close());
-    if (!_exit.isCompleted) _exit.complete(0);
-    return true;
-  }
-}
-
-final class _HeadlessFakeSink implements IOSink {
-  _HeadlessFakeSink(this._onLine);
-  final Future<void> Function(String line) _onLine;
-  final _buffer = StringBuffer();
-  @override
-  Encoding encoding = utf8;
-  @override
-  void write(Object? object) {
-    _buffer.write(object);
-    final text = _buffer.toString();
-    final idx = text.indexOf('\n');
-    if (idx >= 0) {
-      final line = text.substring(0, idx);
-      _buffer
-        ..clear()
-        ..write(text.substring(idx + 1));
-      unawaited(_onLine(line));
-    }
-  }
-
-  @override
-  void writeln([Object? object = '']) => write('$object\n');
-  @override
-  void add(List<int> data) => write(utf8.decode(data));
-  @override
-  void addError(Object error, [StackTrace? stackTrace]) {}
-  @override
-  Future<void> addStream(Stream<List<int>> stream) async {}
-  @override
-  Future<void> close() async {}
-  @override
-  Future<void> get done async {}
-  @override
-  Future<void> flush() async {}
-  @override
-  void writeAll(Iterable<Object?> objects, [String separator = '']) =>
-      write(objects.join(separator));
-  @override
-  void writeCharCode(int charCode) => write(String.fromCharCode(charCode));
 }

@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -12,6 +11,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/fake_core.dart';
 import 'support/fake_tunnel_control.dart';
 
 Map<String, Object?> _loadSharedFixture() =>
@@ -169,9 +169,9 @@ void main() {
               },
               _ => {'revision': 'r1'},
             },
-            startProcess: (_) async => _ContractCore((method, payload) {
-              if (method == 'importClientProfiles') {
-                final text = payload['text']! as String;
+            startProcess: (_) async => FakeSessionProcess((request) {
+              if (request['method'] == 'importClientProfiles') {
+                final text = (request['payload']! as Map)['text']! as String;
                 return {
                   'success': true,
                   'data': {
@@ -753,56 +753,4 @@ target_include_directories(check_guards PRIVATE "$repoRoot")
       },
     );
   });
-}
-
-final class _ContractCore implements Process {
-  _ContractCore(this._handle);
-  final Map<String, Object?> Function(
-    String method,
-    Map<String, Object?> payload,
-  )
-  _handle;
-  final _output = StreamController<List<int>>();
-  final _exit = Completer<int>();
-
-  @override
-  late final IOSink stdin = _ContractRequests((line) {
-    final request = jsonDecode(line) as Map<String, Object?>;
-    final reply = _handle(
-      request['method']! as String,
-      (request['payload'] as Map<Object?, Object?>? ?? const {})
-          .cast<String, Object?>(),
-    );
-    _output.add(utf8.encode('${jsonEncode(reply)}\n'));
-    kill();
-  });
-  @override
-  Stream<List<int>> get stdout => _output.stream;
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-  @override
-  Future<int> get exitCode => _exit.future;
-  @override
-  int get pid => 1;
-  @override
-  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    if (!_exit.isCompleted) {
-      _exit.complete(0);
-      unawaited(_output.close());
-    }
-    return true;
-  }
-}
-
-final class _ContractRequests implements IOSink {
-  _ContractRequests(this._line);
-  final void Function(String) _line;
-  @override
-  void writeln([Object? object = '']) => _line('$object');
-  @override
-  Future<void> flush() async {}
-  @override
-  Future<void> close() async {}
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

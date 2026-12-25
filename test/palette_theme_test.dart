@@ -76,6 +76,15 @@ void main() {
                     itemBuilder: (_) => const [PopupMenuItem(value: 1, child: Text('One'))],
                   ),
                   const Icon(Icons.drag_handle, key: Key('plain')),
+                  Expanded(
+                    child: ListTile(
+                      trailing: IconButton(
+                        key: const Key('tile'),
+                        onPressed: enabled ? () {} : null,
+                        icon: const Icon(Icons.refresh),
+                      ),
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -89,12 +98,14 @@ void main() {
             .text
             .style
             ?.color;
-        final scheme = theme(brightness, 'evergreen').colorScheme;
+        final ThemeData(colorScheme: scheme, :disabledColor) = theme(brightness, 'evergreen');
         final expected = enabled
             ? scheme.onSurfaceVariant
             : scheme.onSurface.withValues(alpha: ElarniPalette.disabledOpacity);
         expect(drawn('button'), expected, reason: '$brightness enabled=$enabled');
         expect(drawn('menu'), expected, reason: '$brightness enabled=$enabled');
+        expect(drawn('tile'), expected, reason: '$brightness enabled=$enabled');
+        if (!enabled) expect(disabledColor, expected);
         if (enabled) expect(drawn('plain'), scheme.onSurfaceVariant);
       }
     }

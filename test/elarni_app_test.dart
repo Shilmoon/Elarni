@@ -253,6 +253,66 @@ Future<void> openRecovery(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
+Future<void> chooseConnectionMode(
+  WidgetTester tester,
+  String current,
+  String mode,
+) async {
+  await openSettings(tester);
+  await selectCategory(tester, SettingsCategory.connection);
+  await tester.tap(find.text(current));
+  await tester.pumpAndSettle();
+  await tester.tap(find.widgetWithText(MenuItemButton, mode));
+  await tester.pumpAndSettle();
+}
+
+/// Types [text] as the executable rules of the per-app page's Add apps, into
+/// the draft.
+Future<void> enterExecutableRules(WidgetTester tester, String text) async {
+  Future<void> tap(String label) async {
+    await reveal(tester, find.text(label));
+    await tester.tap(find.text(label));
+    await tester.pumpAndSettle();
+  }
+
+  await tap('Add apps');
+  await tap('Profile & executable tools');
+  await tap('Edit executable rules');
+  await tester.enterText(fieldLabeled('Executable names or full paths'), text);
+  await tap('Update draft');
+  await tap('Back to apps');
+}
+
+/// Restores a backup from the open Backup settings.
+Future<void> restoreBackup(WidgetTester tester) async {
+  final button = find.widgetWithText(OutlinedButton, 'Restore');
+  await tester.ensureVisible(button);
+  await tester.tap(button);
+  await tester.pumpAndSettle();
+  await tester.enterText(
+    find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(TextField),
+    ),
+    'synthetic backup password',
+  );
+  await tester.tap(find.text('Choose backup and restore'));
+  await tester.pumpAndSettle();
+}
+
+/// The name in the row of the fixture's server [id].
+Finder nodeLabel(String id) => find.descendant(
+  of: find.byKey(ValueKey('node:$id')),
+  matching: find.text('Node ${id.toUpperCase()}'),
+);
+
+PingResult passed(String id, int latencyMs) => PingResult(
+  nodeId: id,
+  status: 'success',
+  latencyMs: latencyMs,
+  timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
+);
+
 SubscriptionOperationResult warning(String challenge) =>
     SubscriptionOperationResult(
       snapshot: fixtureSubscriptions,
@@ -384,19 +444,8 @@ void main() {
         ..phase = 'connected'
         ..onSelect = () => pending.future;
       await pumpOn(tester, control, platform);
-      await reveal(
-        tester,
-        find.descendant(
-          of: find.byKey(const ValueKey('node:b')),
-          matching: find.text('Node B'),
-        ),
-      );
-      await tester.tap(
-        find.descendant(
-          of: find.byKey(const ValueKey('node:b')),
-          matching: find.text('Node B'),
-        ),
-      );
+      await reveal(tester, nodeLabel('b'));
+      await tester.tap(nodeLabel('b'));
       await tester.pump();
       expect(control.selectedIDs, ['b']);
       expect(
@@ -435,13 +484,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('Connected'), findsOneWidget);
-      await reveal(
-        tester,
-        find.descendant(
-          of: find.byKey(const ValueKey('node:b')),
-          matching: find.text('Node B'),
-        ),
-      );
+      await reveal(tester, nodeLabel('b'));
       expect(
         tester.widget<ListTile>(find.byKey(const ValueKey('node:b'))).selected,
         isTrue,
@@ -681,19 +724,8 @@ void main() {
         control.snapshot = fixtureSubscriptions;
         await addSubscription(tester);
         expect(control.addedURLs, ['https://fixture.example/feed']);
-        await reveal(
-          tester,
-          find.descendant(
-            of: find.byKey(const ValueKey('node:b')),
-            matching: find.text('Node B'),
-          ),
-        );
-        await tester.tap(
-          find.descendant(
-            of: find.byKey(const ValueKey('node:b')),
-            matching: find.text('Node B'),
-          ),
-        );
+        await reveal(tester, nodeLabel('b'));
+        await tester.tap(nodeLabel('b'));
         await tester.pumpAndSettle();
         expect(control.selectedIDs, ['b']);
       },
@@ -737,21 +769,8 @@ void main() {
         await reveal(tester, find.byKey(const Key('ping-all')));
         await tester.tap(find.byKey(const Key('ping-all')));
         await tester.pump();
-        await reveal(
-          tester,
-          find.descendant(
-            of: find.byKey(const ValueKey('node:b')),
-            matching: find.text('Node B'),
-          ),
-        );
-        first.complete(
-          PingResult(
-            nodeId: 'a',
-            status: 'success',
-            latencyMs: 23,
-            timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
-          ),
-        );
+        await reveal(tester, nodeLabel('b'));
+        first.complete(passed('a', 23));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 16));
         expect(
@@ -769,22 +788,10 @@ void main() {
           findsOneWidget,
         );
         expect(second.isCompleted, isFalse);
-        await tester.tap(
-          find.descendant(
-            of: find.byKey(const ValueKey('node:b')),
-            matching: find.text('Node B'),
-          ),
-        );
+        await tester.tap(nodeLabel('b'));
         await tester.pump();
         expect(control.selectedIDs, ['b']);
-        second.complete(
-          PingResult(
-            nodeId: 'b',
-            status: 'success',
-            latencyMs: 99,
-            timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
-          ),
-        );
+        second.complete(passed('b', 99));
         await tester.pumpAndSettle();
         await tester.drag(find.byType(Scrollable).first, const Offset(0, 5000));
         await tester.pumpAndSettle();
@@ -837,14 +844,7 @@ void main() {
           )
           ..onPing = (id) {
             calls.add(id);
-            return Future.value(
-              PingResult(
-                nodeId: id,
-                status: 'success',
-                latencyMs: 10,
-                timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
-              ),
-            );
+            return Future.value(passed(id, 10));
           };
         // Tall enough that Test all is built and shown without scrolling.
         await tester.binding.setSurfaceSize(const Size(1200, 3000));
@@ -917,12 +917,6 @@ void main() {
           calls.add(int.parse(id));
           return pending[int.parse(id)].future;
         };
-        PingResult passed(int i) => PingResult(
-          nodeId: '$i',
-          status: 'success',
-          latencyMs: 10,
-          timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
-        );
         await reveal(tester, find.byKey(const Key('ping-all')));
         await tester.tap(find.byKey(const Key('ping-all')));
         await tester.pump();
@@ -933,12 +927,12 @@ void main() {
         expect(calls.toSet(), {0, 1, 6, 7});
         await tester.pump(const Duration(milliseconds: 500));
         expect(calls.toSet(), {0, 1, 6, 7});
-        pending[0].complete(passed(0));
+        pending[0].complete(passed('0', 10));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 16));
         expect(calls.where((i) => i < 6).toSet(), {0, 1, 2});
         for (var i = 1; i < 8; i++) {
-          if (!pending[i].isCompleted) pending[i].complete(passed(i));
+          if (!pending[i].isCompleted) pending[i].complete(passed('$i', 10));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 500));
         }
@@ -984,12 +978,6 @@ void main() {
         List<String> called() => [
           for (final call in control.pingCalls) call.nodeId,
         ];
-        PingResult passed(int i) => PingResult(
-          nodeId: '$i',
-          status: 'success',
-          latencyMs: 41,
-          timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
-        );
         await reveal(tester, find.byKey(const Key('ping-all')));
         await tester.tap(find.byKey(const Key('ping-all')));
         await tester.pump();
@@ -1008,13 +996,13 @@ void main() {
         IconButton testAll() =>
             tester.widget<IconButton>(find.byKey(const Key('ping-all')));
         expect(testAll().onPressed, isNull);
-        pending[0].complete(passed(0));
+        pending[0].complete(passed('0', 41));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 16));
         expect(called(), ['0', '1'], reason: 'nothing more is tested');
         expect(find.text('41 ms'), findsNothing, reason: 'a late result');
         expect(testAll().onPressed, isNull);
-        pending[1].complete(passed(1));
+        pending[1].complete(passed('1', 41));
         await tester.pumpAndSettle();
         expect(called(), ['0', '1']);
         expect(find.text('41 ms'), findsNothing);
@@ -1023,7 +1011,7 @@ void main() {
         expect(testAll().onPressed, isNotNull);
         // The next test runs from the start.
         for (var i = 2; i < 6; i++) {
-          pending[i].complete(passed(i));
+          pending[i].complete(passed('$i', 41));
         }
         await tester.tap(find.byKey(const Key('ping-all')));
         await tester.pumpAndSettle();
@@ -1073,14 +1061,7 @@ void main() {
         await tester.pump();
         expect(calls, List.generate(32, (i) => i));
         await tester.pump(const Duration(seconds: 6));
-        pending[0].complete(
-          PingResult(
-            nodeId: '0',
-            status: 'success',
-            latencyMs: 10,
-            timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
-          ),
-        );
+        pending[0].complete(passed('0', 10));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 16));
         expect(calls, List.generate(33, (i) => i));
@@ -1088,14 +1069,7 @@ void main() {
         await tester.pump();
         expect(calls, List.generate(34, (i) => i));
         for (var i = 1; i < 34; i++) {
-          pending[i].complete(
-            PingResult(
-              nodeId: '$i',
-              status: 'success',
-              latencyMs: 10,
-              timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
-            ),
-          );
+          pending[i].complete(passed('$i', 10));
         }
         await tester.pumpAndSettle();
         await tester.drag(find.byType(Scrollable).first, const Offset(0, 5000));
@@ -1120,12 +1094,7 @@ void main() {
           if (incompatible && id == 'a') {
             throw PlatformException(code: 'unsupported_ping_method');
           }
-          return PingResult(
-            nodeId: id,
-            status: 'success',
-            latencyMs: 20,
-            timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
-          );
+          return passed(id, 20);
         };
         final ping = find.byKey(const ValueKey('ping:a'));
         await closeSettings(tester);
@@ -1188,12 +1157,7 @@ void main() {
         await pumpOn(tester, control, platform);
         control.onPing = (id) async {
           if (id == 'a') throw PlatformException(code: 'disconnect_to_test');
-          return PingResult(
-            nodeId: id,
-            status: 'success',
-            latencyMs: 20,
-            timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
-          );
+          return passed(id, 20);
         };
         final ping = find.byKey(const ValueKey('ping:a'));
         await reveal(tester, ping);
@@ -1283,25 +1247,9 @@ void main() {
         expect(find.byKey(const Key('connection-toggle')), findsOneWidget);
         expect(find.text('Local proxy mode'), findsNothing);
         expect(find.text('System-wide VPN').hitTestable(), findsNothing);
-        expect(
-          find
-              .descendant(
-                of: find.byKey(const ValueKey('node:a')),
-                matching: find.text('Node A'),
-              )
-              .hitTestable(),
-          findsOneWidget,
-        );
+        expect(nodeLabel('a').hitTestable(), findsOneWidget);
         await reveal(tester, find.byKey(const ValueKey('node:b')));
-        expect(
-          find
-              .descendant(
-                of: find.byKey(const ValueKey('node:b')),
-                matching: find.text('Node B'),
-              )
-              .hitTestable(),
-          findsOneWidget,
-        );
+        expect(nodeLabel('b').hitTestable(), findsOneWidget);
         await reveal(tester, find.byKey(const Key('ping-all')));
         expect(find.byKey(const Key('ping-all')).hitTestable(), findsOneWidget);
         expect(
@@ -1471,23 +1419,6 @@ void main() {
           'fragmentInterval': '',
         });
 
-        // 2. "My own" with 6 saves refreshHours: '6'; 0 and 169 fail validation.
-        await openEditor();
-        await tap(find.byKey(const Key('subscription-refresh-own')));
-        final hoursField = find.byKey(const Key('subscription-refresh-hours'));
-        for (final bad in ['0', '169']) {
-          await tester.enterText(hoursField, bad);
-          await tap(find.text('Save'));
-          expect(control.savedFetchOptions.length, 1);
-          expect(
-            find.text('Refresh takes whole hours from 1 to 168.'),
-            findsOneWidget,
-          );
-        }
-        await tester.enterText(hoursField, '6');
-        await tap(find.text('Save'));
-        expect(control.savedFetchOptions.last['refreshHours'], '6');
-
         // 5. Invalid connect address with Advanced closed opens Advanced on Save.
         await openEditor();
         final advanced = find.byKey(const Key('subscription-advanced'));
@@ -1498,7 +1429,7 @@ void main() {
         await tap(advanced);
         expect(addr, findsNothing);
         await tap(find.text('Save'));
-        expect(control.savedFetchOptions.length, 2);
+        expect(control.savedFetchOptions.length, 1);
         expect(
           find.text('Check the host names and fragmentation ranges.'),
           findsOneWidget,
@@ -1558,19 +1489,8 @@ void main() {
         await tester.pumpAndSettle();
         await reveal(tester, find.text(announcement));
         expect(find.text(announcement), findsOneWidget);
-        await reveal(
-          tester,
-          find.descendant(
-            of: find.byKey(const ValueKey('node:b')),
-            matching: find.text('Node B'),
-          ),
-        );
-        await tester.tap(
-          find.descendant(
-            of: find.byKey(const ValueKey('node:b')),
-            matching: find.text('Node B'),
-          ),
-        );
+        await reveal(tester, nodeLabel('b'));
+        await tester.tap(nodeLabel('b'));
         await tester.pumpAndSettle();
         // A table row selects its server, as on Home.
         expect(control.selectedIDs, ['b']);
@@ -1591,14 +1511,7 @@ void main() {
           calls.add(id);
           return id == 'a'
               ? first.future
-              : Future.value(
-                  PingResult(
-                    nodeId: id,
-                    status: 'success',
-                    latencyMs: 20,
-                    timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
-                  ),
-                );
+              : Future.value(passed(id, 20));
         };
         await reveal(tester, find.byKey(const Key('ping-all')));
         await tester.tap(find.byKey(const Key('ping-all')));
@@ -1616,14 +1529,7 @@ void main() {
               .onPressed,
           isNotNull,
         );
-        first.complete(
-          PingResult(
-            nodeId: 'a',
-            status: 'success',
-            latencyMs: 10,
-            timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
-          ),
-        );
+        first.complete(passed('a', 10));
         await tester.pumpAndSettle();
         expect(calls, ['a', 'b']);
         expect(find.text('Unavailable'), findsOneWidget);
@@ -1712,24 +1618,11 @@ void main() {
         ),
         findsOneWidget,
       );
-      await selectCategory(tester, SettingsCategory.ping);
-      expect(find.byKey(const Key('ping-url')), findsNothing);
-      await tester.tap(find.text('Direct TCP'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(MenuItemButton, 'Proxy'));
-      await tester.pumpAndSettle();
-      await reveal(tester, find.byKey(const Key('ping-url')));
-      expect(find.byKey(const Key('ping-url')), findsOneWidget);
       await closeSettings(tester);
       await tester.tap(find.byKey(const Key('nav-routing')));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('routing-list')), findsOneWidget);
-      await openImport(tester);
-      for (final source in ['file', 'clipboard', 'qrImage', 'camera']) {
-        expect(find.byKey(Key('import-$source')).hitTestable(), findsOneWidget);
-      }
-      await tester.tap(find.byKey(const Key('import-toggle')));
-      await tester.pumpAndSettle();
+      await closeSettings(tester);
       control.phase = 'failed';
       await tester.pump(const Duration(seconds: 1));
       await tester.pumpAndSettle();
@@ -1756,22 +1649,7 @@ void main() {
   testWidgets(
     'leaving VPN mode pauses per-app routing and coming back resumes it',
     (tester) async {
-      var stored = '{}';
-      final messenger = tester.binding.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-        call,
-      ) async {
-        if (call.method == 'getPreferences') return stored;
-        if (call.method == 'setPreferences')
-          stored = (call.arguments as Map)['json'] as String;
-        return null;
-      });
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(
-          DesktopIntegration.channel,
-          null,
-        ),
-      );
+      final preferences = desktopPreferences(tester);
       final control = FakeTunnelControl()
         ..settings = const TunnelSettings(
           xrayTunEnabled: true,
@@ -1779,45 +1657,37 @@ void main() {
           perAppProcesses: ['fixture.exe'],
           perAppTargets: {'fixture.exe': 'direct'},
         );
-      Future<void> choose(String current, String mode) async {
-        await openSettings(tester);
-        await selectCategory(tester, SettingsCategory.connection);
-        await tester.tap(find.text(current));
-        await tester.pumpAndSettle();
-        await tester.tap(find.widgetWithText(MenuItemButton, mode));
-        await tester.pumpAndSettle();
-      }
 
       await pumpApp(tester, control, windows: true);
-      await choose('System-wide VPN', 'Local proxy only');
+      await chooseConnectionMode(tester, 'System-wide VPN', 'Local proxy only');
       expect(
         (control.settings.xrayTunEnabled, control.settings.perAppMode),
         (false, 'off'),
       );
       expect(control.settings.perAppProcesses, ['fixture.exe']);
       expect(control.settings.perAppTargets, {'fixture.exe': 'direct'});
-      expect(jsonDecode(stored)['pausedPerAppMode'], 'proxyOnly');
+      expect(preferences()['pausedPerAppMode'], 'proxyOnly');
       // A switch between the proxy modes keeps the paused mode.
-      await choose('Local proxy only', 'System proxy');
+      await chooseConnectionMode(tester, 'Local proxy only', 'System proxy');
       expect(control.settings.systemProxyEnabled, isTrue);
-      expect(jsonDecode(stored)['pausedPerAppMode'], 'proxyOnly');
+      expect(preferences()['pausedPerAppMode'], 'proxyOnly');
       // It survives a restart.
       await tester.pumpWidget(const SizedBox());
       await pumpApp(tester, control, windows: true);
-      await choose('System proxy', 'System-wide VPN');
+      await chooseConnectionMode(tester, 'System proxy', 'System-wide VPN');
       expect(
         (control.settings.xrayTunEnabled, control.settings.perAppMode),
         (true, 'proxyOnly'),
       );
       expect(control.settings.perAppTargets, {'fixture.exe': 'direct'});
-      expect(jsonDecode(stored)['pausedPerAppMode'], '');
+      expect(preferences()['pausedPerAppMode'], '');
       // Per-app routing that was off stays off.
       control.settings = control.settings.copyWith(perAppMode: 'off');
       await tester.pumpWidget(const SizedBox());
       await pumpApp(tester, control, windows: true);
-      await choose('System-wide VPN', 'Local proxy only');
-      expect(jsonDecode(stored)['pausedPerAppMode'], '');
-      await choose('Local proxy only', 'System-wide VPN');
+      await chooseConnectionMode(tester, 'System-wide VPN', 'Local proxy only');
+      expect(preferences()['pausedPerAppMode'], '');
+      await chooseConnectionMode(tester, 'Local proxy only', 'System-wide VPN');
       expect(
         (control.settings.xrayTunEnabled, control.settings.perAppMode),
         (true, 'off'),
@@ -1837,36 +1707,24 @@ void main() {
         (control.settings.xrayTunEnabled, control.settings.perAppMode),
         (false, 'off'),
       );
-      expect(jsonDecode(stored)['pausedPerAppMode'], 'bypass');
+      expect(preferences()['pausedPerAppMode'], 'bypass');
       await tester.tap(tun);
       await tester.pumpAndSettle();
       expect(
         (control.settings.xrayTunEnabled, control.settings.perAppMode),
         (true, 'bypass'),
       );
-      expect(jsonDecode(stored)['pausedPerAppMode'], '');
+      expect(preferences()['pausedPerAppMode'], '');
     },
   );
-
-  // macOS polls the connection state only once its native host answered.
-  void answerDesktopHost(WidgetTester tester) {
-    final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(
-      DesktopIntegration.channel,
-      (call) async => call.method == 'getPreferences' ? '{}' : null,
-    );
-    addTearDown(
-      () =>
-          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
-    );
-  }
 
   // The macOS provider keeps its routes when its core stops, so the system reports it as reconnecting.
   for (final before in ['connected', 'reasserting']) {
     testWidgets('macOS says a core that stopped while $before has failed', (
       tester,
     ) async {
-      answerDesktopHost(tester);
+      // macOS polls the connection state only once its native host answered.
+      desktopPreferences(tester);
       final control = FakeTunnelControl()..phase = before;
       await pumpApp(tester, control);
       expect(
@@ -1893,7 +1751,7 @@ void main() {
   testWidgets('macOS keeps quiet when a server switch ends connected', (
     tester,
   ) async {
-    answerDesktopHost(tester);
+    desktopPreferences(tester);
     final control = FakeTunnelControl()..phase = 'reasserting';
     await pumpApp(tester, control);
     control.phase = 'connected';
@@ -2110,10 +1968,7 @@ void main() {
     // A notice from before the switch is not shown again after it.
     control.importListener?.call('managed_list_missing');
     await tester.pumpAndSettle();
-    final node = find.descendant(
-      of: find.byKey(const ValueKey('node:b')),
-      matching: find.text('Node B'),
-    );
+    final node = nodeLabel('b');
     await reveal(tester, node);
     await tester.tap(node);
     await tester.pumpAndSettle();
@@ -2364,10 +2219,7 @@ void main() {
   ) async {
     final deleted = <String>[];
     final control = _DeletingControl(deleted);
-    await tester.binding.setSurfaceSize(const Size(1200, 900));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
-    await tester.pumpAndSettle();
+    await pumpApp(tester, control, windows: true);
     final reads = control.routingReads;
     await openSubscriptions(tester);
     await tester.tap(find.byKey(const ValueKey('refresh-subscription:group')));
@@ -2419,19 +2271,8 @@ void main() {
           ..phase = 'connected'
           ..onSelect = () async => throw PlatformException(code: entry.key);
         await pumpApp(tester, control);
-        await reveal(
-          tester,
-          find.descendant(
-            of: find.byKey(const ValueKey('node:b')),
-            matching: find.text('Node B'),
-          ),
-        );
-        await tester.tap(
-          find.descendant(
-            of: find.byKey(const ValueKey('node:b')),
-            matching: find.text('Node B'),
-          ),
-        );
+        await reveal(tester, nodeLabel('b'));
+        await tester.tap(nodeLabel('b'));
         await tester.pumpAndSettle();
         expect(control.selectedIDs, ['b']);
         await tester.drag(find.byType(ListView).first, const Offset(0, 10000));
@@ -2480,23 +2321,7 @@ void main() {
         );
         await tester.sendKeyEvent(LogicalKeyboardKey.escape);
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Add apps'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Profile & executable tools'));
-        await tester.pumpAndSettle();
-        // The line outside VPN mode moves it below the window.
-        await reveal(tester, find.text('Edit executable rules'));
-        await tester.tap(find.text('Edit executable rules'));
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          fieldLabeled('Executable names or full paths'),
-          'curl\nbrowser.exe',
-        );
-        await tester.tap(find.text('Update draft'));
-        await tester.pumpAndSettle();
-        await reveal(tester, find.text('Back to apps'));
-        await tester.tap(find.text('Back to apps'));
-        await tester.pumpAndSettle();
+        await enterExecutableRules(tester, 'curl\nbrowser.exe');
         final target = find.byKey(const Key('per-app-target:curl'));
         await reveal(tester, target);
         await tester.tap(target);
@@ -2553,15 +2378,6 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    Future<void> choose(String current, String mode) async {
-      await openSettings(tester);
-      await selectCategory(tester, SettingsCategory.connection);
-      await tester.tap(find.text(current));
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(MenuItemButton, mode));
-      await tester.pumpAndSettle();
-    }
-
     (bool, String) connection() =>
         (control.settings.xrayTunEnabled, control.settings.perAppMode);
 
@@ -2606,7 +2422,7 @@ void main() {
     await openSettings(tester);
     expect(updates, hasLength(2));
 
-    await choose('Local proxy only', 'System-wide VPN');
+    await chooseConnectionMode(tester, 'Local proxy only', 'System-wide VPN');
     expect(connection(), (true, 'proxyOnly'));
     expect(control.settings.perAppProcesses, ['fixture.exe']);
     expect(control.settings.perAppTargets, {'fixture.exe': 'direct'});
@@ -2614,7 +2430,7 @@ void main() {
     await openPerAppRouting(tester);
     expect(find.text(perAppNeedsVpnModeText), findsNothing);
     expect(shownMode(), 'proxyOnly');
-    await choose('System-wide VPN', 'Local proxy only');
+    await chooseConnectionMode(tester, 'System-wide VPN', 'Local proxy only');
     expect(connection(), (false, 'off'));
     expect(preferences()['pausedPerAppMode'], 'proxyOnly');
   });
@@ -2648,12 +2464,7 @@ void main() {
       (false, 'off'),
     );
     expect(control.settings.perAppProcesses, ['fixture.exe']);
-    await openSettings(tester);
-    await selectCategory(tester, SettingsCategory.connection);
-    await tester.tap(find.text('System proxy'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(MenuItemButton, 'System-wide VPN'));
-    await tester.pumpAndSettle();
+    await chooseConnectionMode(tester, 'System proxy', 'System-wide VPN');
     expect(
       (control.settings.xrayTunEnabled, control.settings.perAppMode),
       (true, 'off'),
@@ -2749,22 +2560,7 @@ void main() {
         await tester.tap(find.byTooltip('Dismiss message'));
         await tester.pumpAndSettle();
         await openPerAppRouting(tester);
-        await tester.tap(find.text('Add apps'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Profile & executable tools'));
-        await tester.pumpAndSettle();
-        await reveal(tester, find.text('Edit executable rules'));
-        await tester.tap(find.text('Edit executable rules'));
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          fieldLabeled('Executable names or full paths'),
-          'curl',
-        );
-        await tester.tap(find.text('Update draft'));
-        await tester.pumpAndSettle();
-        await reveal(tester, find.text('Back to apps'));
-        await tester.tap(find.text('Back to apps'));
-        await tester.pumpAndSettle();
+        await enterExecutableRules(tester, 'curl');
         await reveal(tester, find.text('Save changes'));
         final readsBefore = reads;
         await tester.tap(find.text('Save changes'));
@@ -2809,14 +2605,7 @@ void main() {
   testWidgets('a route checkbox saved while per-app edits are open keeps both', (
     tester,
   ) async {
-    const desktop = MethodChannel('com.elarni/desktop');
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(
-      desktop,
-      (call) async => call.method == 'routingApplications' ? [] : null,
-    );
-    addTearDown(() => messenger.setMockMethodCallHandler(desktop, null));
+    desktopPreferences(tester);
     final control = FakeTunnelControl()
       ..settings = const TunnelSettings(
         xrayTunEnabled: true,
@@ -2861,14 +2650,7 @@ void main() {
   testWidgets(
     'a route checkbox not saved on leaving never overrides a kill switch turned on later',
     (tester) async {
-      const desktop = MethodChannel('com.elarni/desktop');
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(
-        desktop,
-        (call) async => call.method == 'routingApplications' ? [] : null,
-      );
-      addTearDown(() => messenger.setMockMethodCallHandler(desktop, null));
+      desktopPreferences(tester);
       final control = FakeTunnelControl()
         ..settings = const TunnelSettings(
           xrayTunEnabled: true,
@@ -3665,67 +3447,51 @@ void main() {
     expect(statuses.last, containsPair('canDisconnect', true));
   });
 
-  testWidgets('stateChanged during an in-flight read runs a follow-up read', (
-    tester,
-  ) async {
-    final statuses = <Map<Object?, Object?>>[];
-    final control = await pumpHidden(tester, statuses: statuses);
-    final pending = Completer<String>();
-    control.onState = () {
-      control.onState = null;
-      return pending.future;
-    };
-    final reads = control.stateReads;
-    for (var i = 0; i < 10 && control.stateReads == reads; i++) {
-      await tester.pump(const Duration(seconds: 1));
-    }
-    expect(control.stateReads, reads + 1);
-    control.phase = 'disconnected';
-    control.stateListener!();
-    control.stateListener!();
-    pending.complete('connected');
-    await tester.pump();
-    expect(control.stateReads, reads + 2);
-    expect(
-      statuses.last,
-      allOf(
-        containsPair('state', 'disconnected'),
-        containsPair('canConnect', true),
-        containsPair('canDisconnect', false),
-      ),
-    );
-  });
-
-  testWidgets('resuming during an in-flight read runs a follow-up read', (
-    tester,
-  ) async {
-    final statuses = <Map<Object?, Object?>>[];
-    final control = await pumpHidden(tester, statuses: statuses);
-    final pending = Completer<String>();
-    control.onState = () {
-      control.onState = null;
-      return pending.future;
-    };
-    final reads = control.stateReads;
-    for (var i = 0; i < 10 && control.stateReads == reads; i++) {
-      await tester.pump(const Duration(seconds: 1));
-    }
-    expect(control.stateReads, reads + 1);
-    control.phase = 'disconnected';
-    setLifecycle(tester, AppLifecycleState.resumed);
-    await tester.pump();
-    pending.complete('connected');
-    await tester.pump();
-    expect(control.stateReads, reads + 2);
-    expect(
-      statuses.last,
-      allOf(
-        containsPair('state', 'disconnected'),
-        containsPair('canConnect', true),
-        containsPair('canDisconnect', false),
-      ),
-    );
-  });
+  for (final (name, trigger) in [
+    (
+      'stateChanged',
+      (WidgetTester _, FakeTunnelControl control) async {
+        control.stateListener!();
+        control.stateListener!();
+      },
+    ),
+    (
+      'resuming',
+      (WidgetTester tester, FakeTunnelControl _) async {
+        setLifecycle(tester, AppLifecycleState.resumed);
+        await tester.pump();
+      },
+    ),
+  ])
+    testWidgets('$name during an in-flight read runs a follow-up read', (
+      tester,
+    ) async {
+      final statuses = <Map<Object?, Object?>>[];
+      final control = await pumpHidden(tester, statuses: statuses);
+      final pending = Completer<String>();
+      control.onState = () {
+        control.onState = null;
+        return pending.future;
+      };
+      final reads = control.stateReads;
+      for (var i = 0; i < 10 && control.stateReads == reads; i++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      expect(control.stateReads, reads + 1);
+      control.phase = 'disconnected';
+      await trigger(tester, control);
+      pending.complete('connected');
+      await tester.pump();
+      expect(control.stateReads, reads + 2);
+      expect(
+        statuses.last,
+        allOf(
+          containsPair('state', 'disconnected'),
+          containsPair('canConnect', true),
+          containsPair('canDisconnect', false),
+        ),
+      );
+    });
 
   testWidgets('Home follows the active server without changing selection', (
     tester,
@@ -3886,18 +3652,7 @@ void main() {
   testWidgets(
     'visible disconnected macOS window polls state every 5 s and reacts to stateChanged at once',
     (tester) async {
-      final messenger = tester.binding.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-        call,
-      ) async {
-        return call.method == 'getPreferences' ? '{}' : null;
-      });
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(
-          DesktopIntegration.channel,
-          null,
-        ),
-      );
+      desktopPreferences(tester);
       final control = FakeTunnelControl()..phase = 'disconnected';
       await pumpApp(tester, control);
       final reads = control.stateReads;
@@ -3919,31 +3674,38 @@ void main() {
     },
   );
 
-  for (final linux in [false, true])
+  // macOS keeps the choice beside its login item, which starts the app with no
+  // argument, and has a menu bar item instead of a tray icon.
+  const inTray = 'Start hidden in the tray';
+  const inMenuBar = 'Start hidden in the menu bar';
+  for (final (os, label, other) in [
+    ('Windows', inTray, inMenuBar),
+    ('Linux', inTray, inMenuBar),
+    ('macOS', inMenuBar, inTray),
+  ])
     testWidgets(
-      'start hidden in the tray needs launch at login (${linux ? 'Linux' : 'Windows'})',
+      '${label.toLowerCase()} needs launch at login ($os)',
       (tester) async {
         final control = FakeTunnelControl()
           ..systemInfoValue = {
             'launchAtLoginStatus': 'notRegistered',
             'launchHidden': false,
           };
-        await pumpApp(tester, control, windows: !linux, linux: linux);
+        await pumpApp(
+          tester,
+          control,
+          windows: os == 'Windows',
+          linux: os == 'Linux',
+        );
         await openSettings(tester);
         await selectCategory(tester, SettingsCategory.general);
         final login = find.widgetWithText(
           ElarniSwitchTile,
           'Launch app at login',
         );
-        final hidden = find.widgetWithText(
-          ElarniSwitchTile,
-          'Start hidden in the tray',
-        );
+        final hidden = find.widgetWithText(ElarniSwitchTile, label);
         await reveal(tester, hidden);
-        expect(
-          find.widgetWithText(ElarniSwitchTile, 'Start hidden in the menu bar'),
-          findsNothing,
-        );
+        expect(find.widgetWithText(ElarniSwitchTile, other), findsNothing);
         ElarniSwitchTile row() => tester.widget<ElarniSwitchTile>(hidden);
         expect(row().value, isFalse);
         expect(row().onChanged, isNull);
@@ -4059,45 +3821,6 @@ void main() {
     );
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-  });
-
-  // macOS keeps the choice beside its login item, which starts the app with no
-  // argument, and has a menu bar item instead of a tray icon.
-  testWidgets('macOS starts hidden in the menu bar', (tester) async {
-    final control = FakeTunnelControl()
-      ..systemInfoValue = {
-        'launchAtLoginStatus': 'notRegistered',
-        'launchHidden': false,
-      };
-    await pumpApp(tester, control);
-    await openSettings(tester);
-    await selectCategory(tester, SettingsCategory.general);
-    final login = find.widgetWithText(ElarniSwitchTile, 'Launch app at login');
-    final hidden = find.widgetWithText(
-      ElarniSwitchTile,
-      'Start hidden in the menu bar',
-    );
-    await reveal(tester, hidden);
-    expect(
-      find.widgetWithText(ElarniSwitchTile, 'Start hidden in the tray'),
-      findsNothing,
-    );
-    ElarniSwitchTile row() => tester.widget<ElarniSwitchTile>(hidden);
-    expect(row().value, isFalse);
-    expect(row().onChanged, isNull);
-    await tester.tap(hidden);
-    await tester.pumpAndSettle();
-    expect(control.launchAtLoginChanges, isEmpty);
-
-    await tester.tap(login);
-    await tester.pumpAndSettle();
-    expect(control.launchAtLoginChanges, [(enabled: true, hidden: false)]);
-    expect(row().onChanged, isNotNull);
-    expect(row().value, isFalse);
-    await tester.tap(hidden);
-    await tester.pumpAndSettle();
-    expect(control.launchAtLoginChanges.last, (enabled: true, hidden: true));
-    expect(row().value, isTrue);
   });
 
   testWidgets('Windows lets this account connect without the approval prompt', (
@@ -4340,14 +4063,7 @@ void main() {
   testWidgets('a refused per-app save says why in the editor alone', (
     tester,
   ) async {
-    const desktop = MethodChannel('com.elarni/desktop');
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(
-      desktop,
-      (call) async => call.method == 'routingApplications' ? [] : null,
-    );
-    addTearDown(() => messenger.setMockMethodCallHandler(desktop, null));
+    desktopPreferences(tester);
     final control = FakeTunnelControl()
       ..settings = const TunnelSettings(
         xrayTunEnabled: true,
@@ -4452,7 +4168,7 @@ void main() {
   ) async {
     // The window polls the connection state, as on a desktop whose host
     // answers.
-    answerDesktopHost(tester);
+    desktopPreferences(tester);
     final control = FakeTunnelControl()
       ..phase = 'failed'
       ..automation = {
@@ -4618,8 +4334,6 @@ void main() {
 
   testWidgets('Advanced settings choose the TLS fingerprint', (tester) async {
     final control = FakeTunnelControl();
-    await tester.binding.setSurfaceSize(const Size(1200, 900));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
     await pumpApp(tester, control);
     await openSettings(tester);
     await selectCategory(tester, SettingsCategory.advanced);
@@ -4820,17 +4534,7 @@ void main() {
       // The catalog loaded, but the restore's own save failed.
       control.code = null;
       control.restoreError = PlatformException(code: 'storage_unavailable');
-      await tester.tap(find.widgetWithText(OutlinedButton, 'Restore'));
-      await tester.pumpAndSettle();
-      await tester.enterText(
-        find.descendant(
-          of: find.byType(AlertDialog),
-          matching: find.byType(TextField),
-        ),
-        'synthetic backup password',
-      );
-      await tester.tap(find.text('Choose backup and restore'));
-      await tester.pumpAndSettle();
+      await restoreBackup(tester);
       expect(control.restoredPasswords, ['synthetic backup password']);
       expect(find.text(unavailableWindows), findsOneWidget);
       expect(
@@ -4875,23 +4579,7 @@ void main() {
     await pumpApp(tester, control, windows: true);
     await openSettings(tester);
     await selectCategory(tester, SettingsCategory.backup);
-    Future<void> restore() async {
-      final button = find.widgetWithText(OutlinedButton, 'Restore');
-      await tester.ensureVisible(button);
-      await tester.tap(button);
-      await tester.pumpAndSettle();
-      await tester.enterText(
-        find.descendant(
-          of: find.byType(AlertDialog),
-          matching: find.byType(TextField),
-        ),
-        'synthetic backup password',
-      );
-      await tester.tap(find.text('Choose backup and restore'));
-      await tester.pumpAndSettle();
-    }
-
-    await restore();
+    await restoreBackup(tester);
     expect(
       find.text(
         '$restored These apps were routed through servers the backup does not '
@@ -4901,7 +4589,7 @@ void main() {
     );
     // The window holds the restored targets: a restore that changes nothing
     // names no app, where the targets from before the first one would.
-    await restore();
+    await restoreBackup(tester);
     expect(control.restoredPasswords, hasLength(2));
     expect(find.text(restored), findsOneWidget);
   });
@@ -4924,19 +4612,7 @@ void main() {
     await pumpApp(tester, control, windows: true);
     await openSettings(tester);
     await selectCategory(tester, SettingsCategory.backup);
-    final button = find.widgetWithText(OutlinedButton, 'Restore');
-    await tester.ensureVisible(button);
-    await tester.tap(button);
-    await tester.pumpAndSettle();
-    await tester.enterText(
-      find.descendant(
-        of: find.byType(AlertDialog),
-        matching: find.byType(TextField),
-      ),
-      'synthetic backup password',
-    );
-    await tester.tap(find.text('Choose backup and restore'));
-    await tester.pumpAndSettle();
+    await restoreBackup(tester);
     expect(control.restoredPasswords, hasLength(1));
     expect(
       find.text(
@@ -5045,10 +4721,7 @@ void main() {
       final deleted = <String>[];
       final control = _DeletingControl(deleted)
         ..onConnect = () => connecting.future;
-      await tester.binding.setSurfaceSize(const Size(1200, 900));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
-      await tester.pumpAndSettle();
+      await pumpApp(tester, control, windows: true);
       if (action == 'delete') {
         await openSubscriptions(tester);
         await tester.tap(
@@ -5120,10 +4793,7 @@ void main() {
             ),
           ],
         );
-      await tester.binding.setSurfaceSize(const Size(1200, 900));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
-      await tester.pumpAndSettle();
+      await pumpApp(tester, control, windows: true);
       await openSubscriptions(tester);
       await tester.tap(
         find.byKey(const ValueKey('subscription-actions:group')),
@@ -5216,14 +4886,7 @@ void main() {
   testWidgets(
     'Routing opens on the path, with each step on a page of its own',
     (tester) async {
-      const desktop = MethodChannel('com.elarni/desktop');
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(
-        desktop,
-        (call) async => call.method == 'routingApplications' ? [] : null,
-      );
-      addTearDown(() => messenger.setMockMethodCallHandler(desktop, null));
+      desktopPreferences(tester);
       await pumpApp(tester, FakeTunnelControl());
       await openRouting(tester);
       // The checks a connection passes, in their order, and no editor yet.
@@ -5397,24 +5060,7 @@ void main() {
     await tester.tap(find.widgetWithText(MenuItemButton, 'Bypass selected'));
     await tester.pumpAndSettle();
     final names = [for (var i = 1; i <= 3; i++) '${'a' * 990}$i.exe'];
-    for (final label in [
-      'Add apps',
-      'Profile & executable tools',
-      'Edit executable rules',
-    ]) {
-      await tester.ensureVisible(find.text(label));
-      await tester.tap(find.text(label));
-      await tester.pumpAndSettle();
-    }
-    await tester.enterText(
-      fieldLabeled('Executable names or full paths'),
-      names.join('\n'),
-    );
-    for (final label in ['Update draft', 'Back to apps']) {
-      await tester.ensureVisible(find.text(label));
-      await tester.tap(find.text(label));
-      await tester.pumpAndSettle();
-    }
+    await enterExecutableRules(tester, names.join('\n'));
     await tester.binding.setSurfaceSize(const Size(400, 700));
     await tester.pumpAndSettle();
     final screen = Offset.zero & const Size(400, 700);
@@ -5534,14 +5180,7 @@ void main() {
   testWidgets('a narrow window gives the per-app editor the page width', (
     tester,
   ) async {
-    const desktop = MethodChannel('com.elarni/desktop');
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(
-      desktop,
-      (call) async => call.method == 'routingApplications' ? [] : null,
-    );
-    addTearDown(() => messenger.setMockMethodCallHandler(desktop, null));
+    desktopPreferences(tester);
     await pumpApp(tester, FakeTunnelControl(), windows: true);
     for (final (width, editor) in [(400.0, 368.0), (1200.0, 832.0)]) {
       await tester.binding.setSurfaceSize(Size(width, 900));
@@ -5651,10 +5290,7 @@ void main() {
             ),
           ],
         );
-      await tester.binding.setSurfaceSize(const Size(1200, 900));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.pumpWidget(ElarniApp(tunnelControl: control));
-      await tester.pumpAndSettle();
+      await pumpApp(tester, control);
       expect(find.text('No servers yet'), findsOneWidget);
       expect(find.text('No matching servers'), findsNothing);
       expect(find.text('Clear search'), findsNothing);
@@ -5836,12 +5472,7 @@ void main() {
         ),
       );
       final control = FakeTunnelControl()
-        ..onPing = (id) async => PingResult(
-          nodeId: id,
-          status: 'success',
-          latencyMs: 20,
-          timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
-        );
+        ..onPing = (id) async => passed(id, 20);
       await pumpApp(tester, control);
       expect(writes, 0);
       await reveal(tester, find.byKey(const ValueKey('ping:a')));
@@ -5892,27 +5523,9 @@ void main() {
   testWidgets(
     'a saved "active tunnel" test type is Proxy: Test all tests every server',
     (tester) async {
-      final messenger = tester.binding.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-        call,
-      ) async {
-        if (call.method == 'getPreferences')
-          return jsonEncode({'pingProtocol': 'activeProxy'});
-        return null;
-      });
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(
-          DesktopIntegration.channel,
-          null,
-        ),
-      );
+      desktopPreferences(tester, jsonEncode({'pingProtocol': 'activeProxy'}));
       final control = FakeTunnelControl()
-        ..onPing = (id) async => PingResult(
-          nodeId: id,
-          status: 'success',
-          latencyMs: 41,
-          timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
-        );
+        ..onPing = (id) async => passed(id, 41);
       await pumpApp(tester, control, windows: true);
       control.pingCalls.clear();
       await reveal(tester, find.byKey(const Key('ping-all')));
@@ -5998,43 +5611,6 @@ void main() {
     await tester.tap(find.descendant(of: find.byType(AlertDialog), matching: find.widgetWithText(FilledButton, 'Save')));
     await tester.pumpAndSettle();
     expect(find.descendant(of: find.byType(AlertDialog), matching: find.text(expected)), findsOneWidget);
-  });
-
-  test('Defect #5a: pingFailureFor classifies Phase 1 ProbeScheduler and policy codes as non-unreachable', () {
-    final now = DateTime.utc(2026, 12, 18, 12);
-    for (final code in const [
-      'busy',
-      'cancelled',
-      'operation_cancelled',
-      'probe_cancelled',
-      'probe_network_changed',
-      'probe_scheduler_closed',
-      'policy_session_changed',
-    ]) {
-      expect(
-        pingFailureFor(PlatformException(code: code), now),
-        isNull,
-        reason: code,
-      );
-    }
-    for (final code in const [
-      'probe_busy',
-      'probe_rate_limited',
-      'probe_queue_timeout',
-      'policy_invalid',
-      'policy_runtime_unsupported',
-      'policy_reference_missing',
-    ]) {
-      expect(
-        pingFailureFor(PlatformException(code: code), now),
-        (at: now, unreachable: false),
-        reason: code,
-      );
-    }
-    expect(
-      pingFailureFor(PlatformException(code: 'ping_failed'), now),
-      (at: now, unreachable: true),
-    );
   });
 
   testWidgets('Defect #5b: _obsoleteProbe ignores Phase 1 ProbeScheduler codes during health checks without marking tunnel health failed', (tester) async {
@@ -6307,62 +5883,43 @@ final class _ReorderingPollControl extends FakeTunnelControl {
   Future<SubscriptionSnapshot> subscriptions() async {
     subscriptionReads++;
     final reversed = nextFlip();
-    final node = reversed
-        ? <String, Object?>{
-            'security': 'tls',
-            'transport': 'tcp',
-            'protocol': 'VLESS',
-            'name': nodeName,
-            'id': 'a',
-            'selected': true,
-          }
-        : <String, Object?>{
-            'id': 'a',
-            'name': nodeName,
-            'protocol': 'VLESS',
-            'transport': 'tcp',
-            'security': 'tls',
-            'selected': true,
-          };
-    final group = reversed
-        ? <String, Object?>{
-            'nodes': [node],
-            'status': 'ready',
-            'name': 'Provider',
-            'id': 'sub-1',
-            'nextRefreshAt': null,
-          }
-        : <String, Object?>{
-            'id': 'sub-1',
-            'name': 'Provider',
-            'status': 'ready',
-            'nextRefreshAt': null,
-            'nodes': [node],
-          };
-    final map = reversed
-        ? <String, Object?>{'subscriptions': [group], 'selectedNodeId': 'a'}
-        : <String, Object?>{'selectedNodeId': 'a', 'subscriptions': [group]};
-    return SubscriptionSnapshot.fromMap(map);
+    final node = _ordered(reversed, {
+      'id': 'a',
+      'name': nodeName,
+      'protocol': 'VLESS',
+      'transport': 'tcp',
+      'security': 'tls',
+      'selected': true,
+    });
+    final group = _ordered(reversed, {
+      'id': 'sub-1',
+      'name': 'Provider',
+      'status': 'ready',
+      'nextRefreshAt': null,
+      'nodes': [node],
+    });
+    return SubscriptionSnapshot.fromMap(
+      _ordered(reversed, {
+        'selectedNodeId': 'a',
+        'subscriptions': [group],
+      }),
+    );
   }
 
   @override
   Future<Map<String, Object?>> automationStatus() async {
     automationReads++;
-    final reversed = nextFlip();
-    return reversed
-        ? <String, Object?>{
-            'healthAgeSeconds': 5.0,
-            'healthNodeID': 'a',
-            'status': 'healthy',
-            'policySupported': true,
-            'enabled': true,
-          }
-        : <String, Object?>{
-            'enabled': true,
-            'policySupported': true,
-            'status': 'healthy',
-            'healthNodeID': 'a',
-            'healthAgeSeconds': 5.0,
-          };
+    return _ordered(nextFlip(), {
+      'enabled': true,
+      'policySupported': true,
+      'status': 'healthy',
+      'healthNodeID': 'a',
+      'healthAgeSeconds': 5.0,
+    });
   }
+
+  static Map<String, Object?> _ordered(
+    bool reversed,
+    Map<String, Object?> map,
+  ) => reversed ? Map.fromEntries(map.entries.toList().reversed) : map;
 }

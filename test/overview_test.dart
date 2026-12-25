@@ -498,22 +498,8 @@ void main() {
               .value,
           1,
         );
-        expect(
-          find.text('Refresh failed · Last reported information'),
-          findsOneWidget,
-        );
-        await tester.tap(find.byKey(const Key('current-subscription')));
-        await tester.pumpAndSettle();
-        control.onRefresh = (_) async =>
-            SubscriptionOperationResult(snapshot: control.snapshot);
-        await tester.tap(
-          find.byKey(const ValueKey('refresh-subscription:second')),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('nav-home')));
-        await tester.pumpAndSettle();
         const failed = 'Refresh failed · Last reported information';
-        expect(find.text(failed), findsNothing);
+        expect(find.text(failed), findsOneWidget);
         Future<void> refreshFromHome() async {
           await tester.tap(find.byKey(const Key('current-subscription')));
           await tester.pumpAndSettle();
@@ -525,6 +511,10 @@ void main() {
           await tester.pumpAndSettle();
         }
 
+        control.onRefresh = (_) async =>
+            SubscriptionOperationResult(snapshot: control.snapshot);
+        await refreshFromHome();
+        expect(find.text(failed), findsNothing);
         // Another operation holding the backend is not a failed download.
         control.onRefresh = (_) async => throw PlatformException(code: 'busy');
         await refreshFromHome();

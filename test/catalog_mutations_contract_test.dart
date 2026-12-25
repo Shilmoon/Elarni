@@ -8,6 +8,7 @@ import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/fake_core.dart';
 import 'support/subscription_domain.dart';
 
 CatalogMap _vless(String name, String address) => {
@@ -22,50 +23,6 @@ CatalogMap _vless(String name, String address) => {
     ],
   },
 };
-
-final class _FakeCoreProcess implements Process {
-  _FakeCoreProcess(this._handle) {
-    _stdin = IOSink(_stdinController.sink);
-    _stdinController.stream
-        .transform(utf8.decoder)
-        .transform(const LineSplitter())
-        .listen((line) async {
-          if (line.trim().isEmpty) return;
-          final request = catalogMap(jsonDecode(line));
-          final reply = await _handle(request);
-          if (!_stdout.isClosed) {
-            _stdout.add(utf8.encode('${jsonEncode(reply)}\n'));
-            await _stdout.close();
-          }
-          if (!_exit.isCompleted) _exit.complete(0);
-        });
-  }
-
-  final Future<CatalogMap> Function(CatalogMap) _handle;
-  final _stdinController = StreamController<List<int>>();
-  late final IOSink _stdin;
-  final _stdout = StreamController<List<int>>();
-  final _stderr = StreamController<List<int>>();
-  final _exit = Completer<int>();
-
-  @override
-  Future<int> get exitCode => _exit.future;
-  @override
-  int get pid => 4242;
-  @override
-  IOSink get stdin => _stdin;
-  @override
-  Stream<List<int>> get stdout => _stdout.stream;
-  @override
-  Stream<List<int>> get stderr => _stderr.stream;
-  @override
-  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    if (!_stdout.isClosed) _stdout.close();
-    if (!_stderr.isClosed) _stderr.close();
-    if (!_exit.isCompleted) _exit.complete(0);
-    return true;
-  }
-}
 
 void main() {
   final fixtureFile = File(
@@ -385,7 +342,7 @@ void main() {
           },
           _ => {},
         },
-        startProcess: (_) async => _FakeCoreProcess((request) async {
+        startProcess: (_) async => FakeSessionProcess((request) async {
           final method = request['method'] as String;
           if (method == 'fetchSubscription') {
             if (!fetchStarted.isCompleted) fetchStarted.complete();

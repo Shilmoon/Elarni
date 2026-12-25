@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -7,39 +6,8 @@ import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/platform_services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'support/fake_core.dart';
 import 'support/live_domain.dart';
-
-final class _FakeCore implements Process {
-  _FakeCore(Map<String, Object?> Function(Map<String, Object?>) answer) {
-    stdin = _Sink((line) {
-      if (!_exit.isCompleted) {
-        _out.add(utf8.encode('${jsonEncode(answer(catalogMap(jsonDecode(line))))}\n'));
-      }
-      kill();
-    }, kill);
-  }
-  final _out = StreamController<List<int>>();
-  final _exit = Completer<int>();
-  @override late final IOSink stdin;
-  @override Stream<List<int>> get stdout => _out.stream;
-  @override Stream<List<int>> get stderr => const Stream.empty();
-  @override Future<int> get exitCode => _exit.future;
-  @override int get pid => 1;
-  @override bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    if (!_exit.isCompleted) { _exit.complete(0); _out.close(); }
-    return true;
-  }
-}
-
-final class _Sink implements IOSink {
-  _Sink(this._line, this._closed);
-  final void Function(String) _line;
-  final void Function() _closed;
-  @override void writeln([Object? object = '']) => _line('$object');
-  @override Future<void> flush() async {}
-  @override Future<void> close() async => _closed();
-  @override dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
-}
 
 void main() {
   final cases = ((jsonDecode(File('native/elarni-domain/tests/fixtures/geodata_requirements.json').readAsStringSync()) as Map)['cases']! as List).cast<Map<String, Object?>>();
@@ -141,7 +109,7 @@ void main() {
     };
     final proxy = DesktopProxy(
       corePath: '', domainPath: '',
-      startProcess: (_) async => _FakeCore((req) {
+      startProcess: (_) async => FakeSessionProcess((req) {
         if (req['method'] == 'prepareRoutingAssets') {
           prepared.add(copyCatalog(catalogMap(req['payload'])));
           return {'success': true, 'data': {'assetRevision': (++assetRev).toRadixString(16).padLeft(64, '0'), 'geofileStatus': 'ready', 'reductionStatus': 'ready', 'geofiles': <Object?>[], 'skippedGeodata': <Object?>[]}};

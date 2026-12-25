@@ -3,10 +3,9 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:elarni/elarni_app.dart';
 import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/tunnel_channel.dart';
-import 'elarni_app_test.dart' show openTroubleshoot;
+import 'elarni_app_test.dart' show openTroubleshoot, pumpApp, pumpOn;
 import 'support/fake_tunnel_control.dart';
 
 SubscriptionSnapshot fixture({
@@ -80,15 +79,7 @@ void main() {
           configurationRevision: revision,
           protocol: 'activeProxy',
         );
-        await tester.binding.setSurfaceSize(const Size(1280, 900));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform, size: const Size(1280, 900));
         await openTroubleshoot(tester);
         await tester.tap(find.text('Check connection'));
         await tester.pumpAndSettle();
@@ -116,15 +107,7 @@ void main() {
       'favorites, By country and the last connection on ${platform.name}',
       (tester) async {
         final control = ConvenienceControl()..snapshot = fixture();
-        await tester.binding.setSurfaceSize(const Size(1280, 900));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform, size: const Size(1280, 900));
         await tester.tap(find.byKey(const ValueKey('favorite:a')));
         await tester.pumpAndSettle();
         expect(control.favorites, ['a:true']);
@@ -165,15 +148,7 @@ void main() {
       'a server menu renames any server and deletes only others on ${platform.name}',
       (tester) async {
         final control = ConvenienceControl()..snapshot = fixture(local: true);
-        await tester.binding.setSurfaceSize(const Size(1280, 900));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform, size: const Size(1280, 900));
         await tester.tap(
           find.byKey(const ValueKey('node:a')),
           buttons: kSecondaryButton,
@@ -237,15 +212,7 @@ void main() {
       'a visible button opens the server menu on ${platform.name}',
       (tester) async {
         final control = ConvenienceControl()..snapshot = fixture(local: true);
-        await tester.binding.setSurfaceSize(const Size(1280, 900));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform, size: const Size(1280, 900));
         final menu = find.byKey(const ValueKey('server-menu:b'));
         await tester.ensureVisible(menu);
         await tester.pumpAndSettle();
@@ -281,15 +248,7 @@ void main() {
       'a provider server is hidden, and shown again from Hidden servers on ${platform.name}',
       (tester) async {
         final control = ConvenienceControl()..snapshot = fixture();
-        await tester.binding.setSurfaceSize(const Size(1280, 900));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform, size: const Size(1280, 900));
         await tester.ensureVisible(find.byKey(const ValueKey('node:b')));
         await tester.pumpAndSettle();
         // The name: under the test font the middle of a split-layout row is its ping button.
@@ -352,15 +311,7 @@ void main() {
           configurationRevision: 'r1',
           protocol: 'tcp',
         );
-        await tester.binding.setSurfaceSize(const Size(1280, 900));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform, size: const Size(1280, 900));
         await tester.tap(find.byKey(const ValueKey('ping:a')));
         await tester.pumpAndSettle();
         expect(find.text('12 ms · stale'), findsOneWidget);
@@ -402,10 +353,7 @@ void main() {
 
   testWidgets('the server menu shares that one server', (tester) async {
     final control = ConvenienceControl()..snapshot = fixture();
-    await tester.binding.setSurfaceSize(const Size(1280, 900));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(ElarniApp(tunnelControl: control));
-    await tester.pumpAndSettle();
+    await pumpApp(tester, control, size: const Size(1280, 900));
     await openServerMenu(tester, 'b');
     await tester.tap(find.text('Share server'));
     await tester.pumpAndSettle();
@@ -457,10 +405,7 @@ void main() {
     tester,
   ) async {
     final control = ConvenienceControl()..snapshot = fixture();
-    await tester.binding.setSurfaceSize(const Size(1280, 900));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(ElarniApp(tunnelControl: control));
-    await tester.pumpAndSettle();
+    await pumpApp(tester, control, size: const Size(1280, 900));
     await openServerMenu(tester, 'b');
     await tester.tap(find.text('Server IP type'));
     await tester.pumpAndSettle();
@@ -565,10 +510,7 @@ void main() {
 
       final control = ConvenienceControl()
         ..snapshot = snapshot(bCurrent: false);
-      await tester.binding.setSurfaceSize(const Size(1280, 900));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.pumpWidget(ElarniApp(tunnelControl: control));
-      await tester.pumpAndSettle();
+      await pumpApp(tester, control, size: const Size(1280, 900));
       final button = find.byKey(const Key('use-last-successful'));
       // b changed since it connected, so the latest is a, the selected one.
       expect(button, findsNothing);
