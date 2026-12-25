@@ -812,7 +812,6 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
     var lastMemberWarning by rememberSaveable { mutableStateOf(false) }
     var deleteImpact by remember { mutableStateOf<PolicyEditingSupport.ImpactSummary?>(null) }
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
-    var leaving by rememberSaveable { mutableStateOf<String?>(null) }
 
     fun save(move: String? = null) {
         val current = PolicyGroupDraft.decode(encoded)
@@ -834,10 +833,6 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
     DisposableEffect(activity.interaction) {
         activity.interaction.editorSave = { latestSave(null) }
         onDispose { activity.interaction.editorSave = null }
-    }
-    DisposableEffect(activity.interaction, dirty) {
-        activity.interaction.leaveSave = if (dirty) { move -> leaving = move } else null
-        onDispose { activity.interaction.leaveSave = null }
     }
 
     fun requestDeleteGroup() {
@@ -1102,20 +1097,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
         )
     }
 
-    leaving?.let { move ->
-        AlertDialog(
-            onDismissRequest = { leaving = null },
-            title = { Text(tr(R.string.discard_routing_changes)) },
-            text = { Text(tr(R.string.discard_routing_changes_message, draft.name.ifBlank { tr(R.string.policy_target_group) })) },
-            confirmButton = {
-                TextButton(
-                    { leaving = null; activity.interaction.leaveSave = null; activity.interaction.leave = move },
-                    colors = ButtonDefaults.textButtonColors(contentColor = scheme.error),
-                ) { Text(tr(R.string.discard)) }
-            },
-            dismissButton = { TextButton({ leaving = null }) { Text(tr(R.string.keep_editing)) } },
-        )
-    }
+    DiscardGuard(activity, dirty, draft.name.ifBlank { tr(R.string.policy_target_group) })
 }
 
 /** Repair screen handling pending identity confirmations, unavailable rule targets, and blocked/empty groups. */

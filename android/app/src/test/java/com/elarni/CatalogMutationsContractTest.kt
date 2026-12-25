@@ -11,9 +11,6 @@ class CatalogMutationsContractTest {
     /** The real library for the requests of the golden fixture only. */
     private fun fixtureDomain() = FixtureRequests("catalogMutation", fixture("catalog_mutations.json").objects("cases")).domain
 
-    private fun jsonStringMap(obj: JSONObject): Map<String, String> =
-        obj.keys().asSequence().associateWith { obj.getString(it) }
-
     @Test fun allGoldenCatalogMutationsFixtureCasesDecodeStrictlyWithSchemaVersion1() {
         val fixture = fixture("catalog_mutations.json")
         assertEquals(1, fixture.getInt("schemaVersion"))
@@ -45,7 +42,7 @@ class CatalogMutationsContractTest {
                         assertEquals(name, expected.getBoolean("hideURL"), decoded.hideURL)
                         assertEquals(name, if (expected.isNull("skippedServers")) null else expected.getLong("skippedServers"), decoded.skippedServers)
                         assertEquals(name, if (expected.isNull("skippedKinds")) null else expected.getString("skippedKinds"), decoded.skippedKinds)
-                        assertEquals(name, jsonStringMap(expected.getJSONObject("formatLinks")), decoded.formatLinks)
+                        assertEquals(name, expected.strictStringMap("formatLinks"), decoded.formatLinks)
                         val expectedPlans = expected.objects("nodePlans")
                         assertEquals(name, expectedPlans.size, decoded.nodePlans.size)
                         expectedPlans.zip(decoded.nodePlans).forEach { (expNode, actNode) ->
@@ -70,7 +67,7 @@ class CatalogMutationsContractTest {
                         assertEquals(name, expected.getString("error"), decoded.error)
                     } else {
                         assertEquals(name, if (expected.isNull("selectedNodeId")) null else expected.getString("selectedNodeId"), decoded.selectedNodeId)
-                        assertEquals(name, jsonStringMap(expected.getJSONObject("remappedPerAppTargets")), decoded.remappedPerAppTargets)
+                        assertEquals(name, expected.strictStringMap("remappedPerAppTargets"), decoded.remappedPerAppTargets)
                         val expAuto = expected.getJSONObject("automation")
                         assertEquals(name, expAuto.getBoolean("enabled"), decoded.automation.enabled)
                         assertEquals(name, expAuto.strings("nodeIds"), decoded.automation.nodeIds)
@@ -102,8 +99,8 @@ class CatalogMutationsContractTest {
                     assertEquals(name, expAuto.getBoolean("enabled"), decoded.automation.enabled)
                     assertEquals(name, expAuto.strings("nodeIds"), decoded.automation.nodeIds)
                     assertEquals(name, expAuto.strings("russianEntryNodeIds"), decoded.automation.russianEntryNodeIds)
-                    assertEquals(name, jsonStringMap(expected.getJSONObject("perAppTargets")), decoded.perAppTargets)
-                    assertEquals(name, jsonStringMap(expected.getJSONObject("assignments")), decoded.assignments)
+                    assertEquals(name, expected.strictStringMap("perAppTargets"), decoded.perAppTargets)
+                    assertEquals(name, expected.strictStringMap("assignments"), decoded.assignments)
                 }
                 else -> fail("Unexpected op in golden fixture: $op")
             }
@@ -128,24 +125,21 @@ class CatalogMutationsContractTest {
             for ((kind, base) in validSamples) {
                 val reply = base.copy()
                 if (bad != null) reply.put("schemaVersion", bad)
-                val failure = try {
+                val failure = assertThrows("Expected a refusal for $kind with schemaVersion=$bad", AppFailure::class.java) {
                     when (kind) {
                         "refreshPlan" -> CatalogMutation.decodeRefreshPlan(reply)
                         "deleteNodes" -> CatalogMutation.decodeDeleteNodes(reply)
                         "showNode" -> CatalogMutation.decodeShowNode(reply)
                         "reconcileCatalog" -> CatalogMutation.decodeReconcileCatalog(reply)
                     }
-                    null
-                } catch (err: AppFailure) {
-                    err.code
                 }
-                assertEquals("Expected invalid_input for $kind with schemaVersion=$bad", "invalid_input", failure)
+                assertEquals("Expected invalid_input for $kind with schemaVersion=$bad", "invalid_input", failure.code)
             }
         }
     }
 
     @Test fun catalogDelegatesMergeDeleteShowAndReconcileToCatalogMutation() {
-        val calls = mutableListOf<String>()
+        fun config(address: String, protocol: String = "vless") = obj("outbounds" to JSONArray(listOf(obj("protocol" to protocol, "settings" to obj("address" to address, "port" to 443)))))
         val catalog = Catalog(
             obj(
                 "version" to 1,
@@ -161,8 +155,8 @@ class CatalogMutationsContractTest {
                             "name" to "Provider",
                             "nodes" to JSONArray(
                                 listOf(
-                                    obj("id" to "n1", "name" to "Custom Alpha", "providerName" to "Alpha", "format" to "xrayProfile", "favorite" to true, "configurationRevision" to "rev-1", "config" to obj("outbounds" to JSONArray())),
-                                    obj("id" to "n2", "name" to "Beta", "format" to "xrayProfile", "configurationRevision" to "rev-2", "config" to obj("outbounds" to JSONArray())),
+                                    obj("id" to "n1", "name" to "Custom Alpha", "providerName" to "Alpha", "format" to "xrayProfile", "favorite" to true, "configurationRevision" to "rev-1", "ipPreference" to "ipv4", "config" to config("alpha.example")),
+                                    obj("id" to "n2", "name" to "Beta", "format" to "xrayProfile", "configurationRevision" to "rev-2", "config" to config("beta.example")),
                                 ),
                             ),
                             "hiddenNodes" to JSONArray(),
@@ -170,116 +164,21 @@ class CatalogMutationsContractTest {
                     ),
                 ),
             ),
-            domain = { op, payload ->
-                if (op == "subscriptionMerge") {
-                    obj(
-                        "nodes" to JSONArray(
-                            listOf(
-                                obj("position" to 0, "previousId" to "n1", "hidden" to false, "unchanged" to true, "config" to obj("outbounds" to JSONArray())),
-                            ),
-                        ),
-                        "selection" to obj("action" to "keep", "candidates" to JSONArray()),
-                        "skipped" to obj("count" to 1, "kinds" to JSONArray(listOf("unsupported"))),
-                    )
-                } else {
-                    assertEquals("catalogMutation", op)
-                    val subOp = payload.getString("op")
-                    calls.add(subOp)
-                    when (subOp) {
-                        "refreshPlan" -> obj(
-                            "schemaVersion" to 1,
-                            "action" to "apply",
-                            "apply" to true,
-                            "nodePlans" to JSONArray(
-                                listOf(
-                                    obj(
-                                        "position" to 0,
-                                        "id" to "n1",
-                                        "previousId" to "n1",
-                                        "feedIndex" to 0,
-                                        "hidden" to false,
-                                        "keepRevision" to true,
-                                        "favorite" to true,
-                                        "groupOverrides" to JSONObject.NULL,
-                                        "ipPreference" to "ipv4",
-                                        "manualName" to "Custom Alpha",
-                                        "providerName" to "Alpha Fresh",
-                                        "lastSuccessAt" to 1700000000.0,
-                                        "lastSuccessRevision" to "rev-1",
-                                        "lastSuccessSession" to JSONObject.NULL,
-                                    ),
-                                ),
-                            ),
-                            "selectedAction" to "keep",
-                            "selectedNodeId" to "n1",
-                            "replacementCandidates" to JSONArray(),
-                            "endedSelection" to false,
-                            "hideURL" to true,
-                            "skippedServers" to 1,
-                            "skippedKinds" to "unsupported",
-                            "formatLinks" to obj("raw" to "https://provider.example/raw"),
-                        )
-                        "deleteNodes" -> {
-                            val targets = payload.strings("targetIds").toSet()
-                            val subs = payload.objects("subscriptions")
-                            val deletesLast = subs.any { sub ->
-                                val ids = sub.strings("nodeIds")
-                                ids.isNotEmpty() && ids.all { it in targets }
-                            }
-                            when {
-                                payload.string("selectedNodeId") in targets ->
-                                    obj("schemaVersion" to 1, "ok" to false, "error" to "cannotDeleteSelected")
-                                deletesLast ->
-                                    obj("schemaVersion" to 1, "ok" to false, "error" to "cannotDeleteLastNode")
-                                else -> obj(
-                                    "schemaVersion" to 1,
-                                    "ok" to true,
-                                    "selectedNodeId" to "n1",
-                                    "subscriptions" to JSONArray(
-                                        listOf(
-                                            obj(
-                                                "id" to "remote",
-                                                "hideIds" to JSONArray(listOf("n2")),
-                                                "removeIds" to JSONArray(),
-                                                "nodeIds" to JSONArray(listOf("n1")),
-                                                "hiddenNodeIds" to JSONArray(listOf("n2")),
-                                            ),
-                                        ),
-                                    ),
-                                    "remappedPerAppTargets" to obj("com.a" to "routing", "com.b" to "node:n1"),
-                                    "automation" to obj("enabled" to true, "nodeIds" to JSONArray(listOf("n1")), "russianEntryNodeIds" to JSONArray()),
-                                )
-                            }
-                        }
-                        "showNode" -> obj(
-                            "schemaVersion" to 1,
-                            "ok" to true,
-                            "subscriptionId" to "remote",
-                            "nodeIds" to JSONArray(listOf("n1", "n2")),
-                            "hiddenNodeIds" to JSONArray(),
-                        )
-                        "reconcileCatalog" -> obj(
-                            "schemaVersion" to 1,
-                            "selectedNodeId" to JSONObject.NULL,
-                            "automation" to obj("enabled" to false, "nodeIds" to JSONArray(), "russianEntryNodeIds" to JSONArray()),
-                            "perAppTargets" to obj("com.a" to "routing", "com.b" to "routing"),
-                            "assignments" to JSONObject(),
-                        )
-                        else -> error("unexpected subOp $subOp")
-                    }
-                }
-            },
         )
 
         // mergeNodes preserves Android manual/provider name split, keepRevision, favorite, metadata, and formatLinks.
         val merged = catalog.mergeNodes(
-            imported = obj("profiles" to JSONArray(listOf(obj("name" to "Alpha Fresh", "format" to "xrayProfile", "config" to obj("outbounds" to JSONArray()))))),
+            imported = obj("profiles" to JSONArray(listOf(
+                obj("name" to "Alpha Fresh", "format" to "xrayProfile", "config" to config("alpha.example")),
+                obj("name" to "Refused", "format" to "xrayProfile", "config" to config("refused.example", "trojan")),
+            ))),
             previous = catalog.source("remote").objects("nodes"),
             hidden = emptySet(),
-            refused = emptySet(),
+            refused = setOf(1),
             explicitImport = false,
             providerHideURL = false,
             previousHideURL = true,
+            feedFormatLinks = obj("raw" to "https://provider.example/raw"),
         )
         assertEquals(1, merged.nodes.size)
         assertEquals("Custom Alpha", merged.nodes.single().string("name"))
@@ -289,17 +188,11 @@ class CatalogMutationsContractTest {
         assertEquals("ipv4", merged.nodes.single().string("ipPreference"))
         assertTrue(merged.hideURL)
         assertEquals(1L, merged.skippedServers)
-        assertEquals("unsupported", merged.skippedKinds)
+        assertEquals("trojan", merged.skippedKinds)
         assertEquals(mapOf("raw" to "https://provider.example/raw"), merged.formatLinks)
 
         // Batch delete containing selected fails atomically without mutating nodes or perAppTargets.
-        val refused = try {
-            catalog.deleteNodes(listOf("n2", "n1"))
-            null
-        } catch (err: AppFailure) {
-            err.code
-        }
-        assertEquals("invalid_input", refused)
+        assertEquals("invalid_input", assertThrows(AppFailure::class.java) { catalog.deleteNodes(listOf("n2", "n1")) }.code)
         assertEquals(2, catalog.source("remote").objects("nodes").size)
         assertEquals("node:n2", catalog.data.mapObject("settings").getJSONObject("perAppTargets").getString("com.a"))
 
@@ -313,13 +206,7 @@ class CatalogMutationsContractTest {
 
         // Deleting the last remaining node fails atomically (even when unselected).
         catalog.data.put("selectedNodeId", "")
-        val refusedLast = try {
-            catalog.deleteNodes(listOf("n1"))
-            null
-        } catch (err: AppFailure) {
-            err.code
-        }
-        assertEquals("invalid_input", refusedLast)
+        assertEquals("invalid_input", assertThrows(AppFailure::class.java) { catalog.deleteNodes(listOf("n1")) }.code)
         assertEquals(listOf("n1"), catalog.source("remote").objects("nodes").map { it.getString("id") })
         catalog.data.put("selectedNodeId", "n1")
 
@@ -334,7 +221,6 @@ class CatalogMutationsContractTest {
         assertEquals(0, catalog.assignments.length())
         assertEquals("routing", catalog.data.mapObject("settings").getJSONObject("perAppTargets").getString("com.b"))
         assertFalse(catalog.data.getJSONObject("automation").optBoolean("enabled"))
-        assertEquals(listOf("refreshPlan", "deleteNodes", "deleteNodes", "deleteNodes", "showNode", "reconcileCatalog"), calls)
     }
 
     @Test fun reconcileSelectionWithRemovedSourcePreservesUnrelatedMissingPerAppTargets() {

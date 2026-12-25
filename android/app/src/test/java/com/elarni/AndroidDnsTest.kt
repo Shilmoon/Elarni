@@ -82,11 +82,7 @@ class AndroidDnsTest {
         val links = ArrayDeque(listOf("first.test", "second.test", "third.test"))
         val node = obj("id" to "n", "format" to "xrayProfile", "config" to JSONObject())
         val catalog = Catalog(obj("subscriptions" to JSONArray(listOf(obj("id" to "s", "nodes" to JSONArray(listOf(node)))))))
-        val settings = obj("socksPort" to 10808, "httpInboundEnabled" to false, "httpPort" to 10809, "allowLAN" to false,
-            "fragmentationEnabled" to false, "fragmentPackets" to "tlshello", "fragmentLength" to "100-200", "fragmentInterval" to "10-20",
-            "muxEnabled" to false, "tlsFingerprint" to "chrome", "preferredIP" to "automatic", "profilePreferredIP" to "inherit",
-            "idleTimeoutSeconds" to 300, "sniffingEnabled" to true, "useDNSFromJSON" to true, "profileDNSMode" to "routing",
-            "perAppMode" to "proxyOnly", "perAppProcesses" to JSONArray(), "xrayTunEnabled" to true, "inboundAuthEnabled" to false)
+        val settings = tunnelSettings("perAppMode" to "proxyOnly")
         var asked: String? = null
         val compiled = catalog.compileTunnelWithPolicy("n", emptyList(), null, settingsOverride = settings,
             link = { ResolverLink(emptyList(), privateDnsActive = true, privateDnsServer = links.removeFirst()) }) { _, request ->

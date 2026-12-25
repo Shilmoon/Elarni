@@ -247,12 +247,7 @@ object UpdateCheck {
                 if (app != null) prefs(app).edit().remove(RECONNECT).apply()
                 staged = null
                 stage.value = "none"
-            } else if (app != null) {
-                failed(app)
-            } else {
-                installable.value = false
-                stage.value = "failed"
-            }
+            } else if (app != null) failed(app)
         }
     }
 

@@ -8,13 +8,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CatalogScheduleTest {
-    companion object {
-        private val fixtureCases: List<JSONObject> by lazy {
-            fixtureCases("managed_refresh_schedule.json")
-        }
-    }
-
     @Test fun replaysSharedFixtureThroughCatalogHelpers() {
+        val fixtureCases = fixtureCases("managed_refresh_schedule.json")
         val requests = FixtureRequests("managedRefreshSchedule", fixtureCases)
         val domain = requests.domain
         fun source(id: String, url: String) = obj("id" to id, "url" to url, "destination" to "proxy", "matchMode" to "exact")

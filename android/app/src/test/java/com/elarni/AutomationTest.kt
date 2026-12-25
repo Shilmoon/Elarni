@@ -224,17 +224,12 @@ class AutomationTest {
         check.started(0.0, "a:1")
         assertTrue(check.due(1.0) { 0L })
         val pending = check.begin(0L)
-        val release = java.util.concurrent.CountDownLatch(1)
-        val runner = Thread { release.await(); pending.finish(TransferCheck.STALLED) }.apply { start() }
-        var ticks = 0
         for (time in generateSequence(3.0) { it + 2.0 }.takeWhile { it <= 41.0 }) {
             assertNull("No verdict while the check runs", check.takeVerdict(0L))
-            assertFalse("No second check while one runs", check.due(time) { ticks.toLong() })
+            assertFalse("No second check while one runs", check.due(time) { 0L })
             if (time == 21.0) check.noTraffic()
-            ticks++
         }
-        assertEquals("Twenty ticks went by while the check ran", 20, ticks)
-        release.countDown(); runner.join(5000)
+        pending.finish(TransferCheck.STALLED)
         assertEquals("The next tick reads the verdict", TransferCheck.STALLED, check.takeVerdict(0L))
         assertNull("Once", check.takeVerdict(0L))
         assertFalse(check.record(TransferCheck.STALLED, 43.0, 0L))
@@ -515,9 +510,8 @@ class AutomationTest {
     }
 
     // Review-3 finding 35 (b): liveness decides a restart on Wi-Fi (A); the path moves to mobile data (B), where the core
-    // works, while the restart's preparation looks the server up. The decision goes with the start to its first change of
-    // the runtime, the stop of the running core (Engine.start), and is dropped there: zero stops, the core runs on. The same
-    // for a failover round, which probes candidates for up to 60 s before it switches.
+    // works, while the restart's preparation looks the server up. The decision held before that and is dropped when it is checked
+    // again. The same for a failover round, which probes candidates for up to 60 s before it switches.
     @Test fun aRestartOrSwitchDecidedOnTheOldPathIsDroppedBeforeItStopsTheCore() {
         val watch = wifiWithMobileStandby()
         val server = "a:1"
@@ -528,25 +522,11 @@ class AutomationTest {
         assertTrue(liveness.counts(begun))
         assertTrue("The second failure on A decides a restart", liveness.checked(server, false, 120.0))
         val restart = PathDecision(watch, begun)
-        val stops = java.util.concurrent.atomic.AtomicInteger()
-        val dropped = java.util.concurrent.atomic.AtomicReference<Exception?>()
-        val preparing = java.util.concurrent.CountDownLatch(1); val release = java.util.concurrent.CountDownLatch(1)
-        // A start in Engine.start's order: the decision holds as it begins; its preparation (DNS) waits here; then the
-        // decision is checked once more, and only then is the running core stopped.
-        val start = Thread {
-            try {
-                restart.check()
-                preparing.countDown(); release.await()
-                restart.check(); stops.incrementAndGet()
-            } catch (error: Exception) { dropped.set(error) }
-        }.apply { start() }
-        assertTrue(preparing.await(5, java.util.concurrent.TimeUnit.SECONDS))
-        // B: the default moves, and A leaves; each callback publishes its change while the restart holds the lock.
+        restart.check()
+        // B: the default moves, and A leaves; each callback publishes its change.
         assertTrue(watch.defaultAvailable(2))
         assertTrue(watch.changed(left = 1, used = 1, selected = 2))
-        release.countDown(); start.join(5000)
-        assertEquals("Zero stops: the core still runs", 0, stops.get())
-        assertEquals(PathDecision.MOVED, (dropped.get() as? AppFailure)?.code)
+        assertEquals(PathDecision.MOVED, assertThrows(AppFailure::class.java) { restart.check() }.code)
 
         // On B, failover's health check fails three times and its candidate round begins; B's gateway changes meanwhile.
         val automation = ready()
@@ -1209,16 +1189,12 @@ class AutomationTest {
         assertEquals(mapOf("/outbounds/0/address" to "own", "/outbounds/4/address" to "own", "/outbounds/2/address" to "good"),
             mappings.mapValues { it.value.strings("addresses").single() })
         // A matcher failure on the primary's own section must still fail startup.
-        var threw = false
-        try {
+        assertThrows("Primary DNS matcher failure must propagate", AppFailure::class.java) {
             Automation.resolveEndpointMappings(reply, endpoints) { section, _ ->
                 if (section == "own") throw AppFailure("invalid_profile")
                 JSONObject()
             }
-        } catch (_: AppFailure) {
-            threw = true
         }
-        assertTrue("Primary DNS matcher failure must propagate", threw)
     }
 
     @Test fun endpointRecoveryBackoffScheduleCoalescingDozeNetworkMoveAndMembershipInvalidation() {

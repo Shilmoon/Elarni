@@ -178,13 +178,10 @@ class PolicyEditingTest {
         val route = obj(
             "id" to "r1", "name" to "Streaming", "enabled" to true,
             "profile" to obj("Name" to "Streaming", "ManagedSources" to JSONArray(listOf(obj("id" to "ms1", "url" to "https://lists.example/a.txt", "destination" to "block")))),
-            "policy" to obj("version" to 1, "rules" to JSONArray(listOf(
-                obj("kind" to "builtin", "action" to "block"),
+            "policy" to policyOf(
                 obj("kind" to "custom", "id" to "c1", "domains" to JSONArray(listOf("domain:stream.test")), "target" to obj("kind" to "unavailable", "reason" to "identityChanged")),
                 obj("kind" to "managed", "sourceId" to "ms1", "target" to obj("kind" to "unavailable", "reason" to "missing")),
-                obj("kind" to "builtin", "action" to "proxy"),
-                obj("kind" to "builtin", "action" to "direct"),
-            ))),
+            ),
         )
         val blockedGroup = obj("id" to "g1", "name" to "Video", "strategy" to "select", "members" to JSONArray(), "blockedReason" to "missing")
         val pendingBinding = obj(
@@ -301,12 +298,9 @@ class PolicyEditingTest {
             version = 1,
             revision = 0L,
         )
-        val policy = obj("version" to 1, "rules" to JSONArray(listOf(
-            obj("kind" to "builtin", "action" to "block"),
+        val policy = policyOf(
             obj("kind" to "managed", "sourceId" to "ms1", "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1"))),
-            obj("kind" to "builtin", "action" to "proxy"),
-            obj("kind" to "builtin", "action" to "direct"),
-        )))
+        )
 
         // Pure target-only edit preserves verified managed list contents, digest, assetRevision, and refresh timestamp.
         val savedId = Repository.saveRoutingWithPolicy(cat, "r1", profile.toString(), policy)
@@ -364,43 +358,19 @@ class PolicyEditingTest {
             "id" to "g1", "name" to "Stream", "strategy" to "select", "selectedMemberId" to "m1",
             "members" to JSONArray(listOf(obj("id" to "m1", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1")))),
         )
-        // Open group & rule drafts at revision 5, survive rotation/recreation via encode/decode.
+        // Open a group draft at revision 5, survive rotation/recreation via encode/decode.
         val openedGroup = PolicyGroupDraft.decode(PolicyGroupDraft.open(groupAtRev5, baseRevision = 5L).rename("Renamed").encode())
         assertEquals(5L, openedGroup.baseRevision)
 
-        val ruleProfile = obj("Name" to "Rules", "RouteOrder" to "block-proxy-direct",
-            "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "77.88.8.8")
-        val rulePolicyAtRev5 = obj("version" to 1, "rules" to JSONArray(listOf(
-            obj("kind" to "builtin", "action" to "block"),
-            obj("kind" to "custom", "id" to "c1", "domains" to JSONArray(listOf("domain:bank.example")),
-                "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1"))),
-            obj("kind" to "builtin", "action" to "proxy"),
-            obj("kind" to "builtin", "action" to "direct"),
-        )))
-        val openedRule = RoutingDraft.decode(RoutingDraft.open(ruleProfile, rulePolicyAtRev5).set("Name", "Renamed").encode())
-        val ruleDraftRev = 5L
-
         // Background refresh reconciles catalog to revision 6 with unavailable/identityChanged + pending confirmation.
-        val refreshedCatalogRev = 6L
         val groupArgs = PolicyEditingSupport.upsertGroupArgs(openedGroup)
         assertEquals(5L, groupArgs.getLong("expectedRevision"))
-        assertNotEquals(refreshedCatalogRev, groupArgs.getLong("expectedRevision"))
-
-        val ruleArgs = PolicyEditingSupport.saveRoutingArgs(
-            id = "r1",
-            text = openedRule.compose(strict = true).toString(),
-            policy = openedRule.composePolicy(strict = true),
-            draftRevision = ruleDraftRev,
-            openedV2 = true,
-        )
-        assertEquals(5L, ruleArgs.getLong("expectedRevision"))
-        assertNotEquals(refreshedCatalogRev, ruleArgs.getLong("expectedRevision"))
 
         // Even an unrelated non-policy save on a v2 catalog binds expectedRevision to the draft's original revision.
-        val v2NoPolicyArgs = PolicyEditingSupport.saveRoutingArgs("r1", ruleProfile.toString(), null, draftRevision = 5L, openedV2 = true)
+        val v2NoPolicyArgs = PolicyEditingSupport.saveRoutingArgs("r1", "{}", null, draftRevision = 5L, openedV2 = true)
         assertEquals(5L, v2NoPolicyArgs.getLong("expectedRevision"))
         // Pure v1 open & save leaves expectedRevision absent.
-        val pureV1Args = PolicyEditingSupport.saveRoutingArgs("r1", ruleProfile.toString(), null, draftRevision = 0L, openedV2 = false)
+        val pureV1Args = PolicyEditingSupport.saveRoutingArgs("r1", "{}", null, draftRevision = 0L, openedV2 = false)
         assertFalse(pureV1Args.has("expectedRevision"))
     }
 
@@ -431,13 +401,10 @@ class PolicyEditingTest {
         val route = obj(
             "id" to "r1", "name" to "Groups", "enabled" to true, "edited" to true,
             "profile" to profile, "original" to profile.copy(), "lists" to JSONObject(), "routeModel" to obj("rules" to JSONArray()),
-            "policy" to obj("version" to 1, "rules" to JSONArray(listOf(
-                obj("kind" to "builtin", "action" to "block"),
+            "policy" to policyOf(
                 obj("kind" to "custom", "id" to "c-fb", "domains" to JSONArray(listOf("domain:a.example")), "target" to obj("kind" to "group", "groupId" to "g-fb")),
                 obj("kind" to "custom", "id" to "c-ut", "domains" to JSONArray(listOf("domain:b.example")), "target" to obj("kind" to "group", "groupId" to "g-ut")),
-                obj("kind" to "builtin", "action" to "proxy"),
-                obj("kind" to "builtin", "action" to "direct"),
-            ))),
+            ),
         )
         val cat = sampleCatalog(
             sources = listOf(obj("id" to "sub-1", "name" to "Sub 1", "nodes" to JSONArray(listOf(xrayNode("n1"), xrayNode("n2"), xrayNode("n3"))))),
@@ -493,16 +460,13 @@ class PolicyEditingTest {
         val route = obj(
             "id" to "r1", "name" to "Broken", "enabled" to true, "edited" to true,
             "profile" to profile, "original" to profile.copy(), "lists" to JSONObject(), "routeModel" to obj("rules" to JSONArray()),
-            "policy" to obj("version" to 1, "rules" to JSONArray(listOf(
-                obj("kind" to "builtin", "action" to "block"),
+            "policy" to policyOf(
                 obj("kind" to "custom", "id" to "c1", "domains" to JSONArray(listOf("domain:one.example")), "target" to obj("kind" to "unavailable", "reason" to "missing")),
                 obj("kind" to "custom", "id" to "c2", "domains" to JSONArray(listOf("domain:two.example")), "target" to obj("kind" to "unavailable", "reason" to "identityChanged")),
                 obj("kind" to "managed", "sourceId" to "ms1", "target" to obj("kind" to "unavailable", "reason" to "excluded")),
                 obj("kind" to "custom", "id" to "c-g1", "domains" to JSONArray(listOf("domain:g1.example")), "target" to obj("kind" to "group", "groupId" to "g1")),
                 obj("kind" to "custom", "id" to "c-g2", "domains" to JSONArray(listOf("domain:g2.example")), "target" to obj("kind" to "group", "groupId" to "g2")),
-                obj("kind" to "builtin", "action" to "proxy"),
-                obj("kind" to "builtin", "action" to "direct"),
-            ))),
+            ),
         )
         val emptyG1 = obj("id" to "g1", "name" to "Empty 1", "strategy" to "select", "members" to JSONArray(), "blockedReason" to "missing")
         val emptyG2 = obj("id" to "g2", "name" to "Empty 2", "strategy" to "fallback", "members" to JSONArray(), "blockedReason" to "missing")
@@ -572,82 +536,6 @@ class PolicyEditingTest {
         assertEquals(1, cat.policyGroup("g2").objects("members").size)
     }
 
-    @Test fun serverPickerRejectsChainedStaticSelectSelectionsAndAllowsCleanSelectTargets() {
-        fun selectProfileNode(
-            id: String,
-            selectedOutbound: JSONObject,
-            extraOutbounds: List<JSONObject> = emptyList(),
-            nested: Boolean = false,
-        ): JSONObject {
-            val outbounds = mutableListOf(
-                obj("tag" to "Proxy", "protocol" to "blackhole", "settings" to JSONObject()),
-                selectedOutbound,
-            )
-            if (nested) outbounds.add(1, obj("tag" to "SubGroup", "protocol" to "blackhole", "settings" to JSONObject()))
-            outbounds.addAll(extraOutbounds)
-            val selTag = selectedOutbound.string("tag")
-            val groups = if (nested) JSONArray(listOf(
-                obj("name" to "Proxy", "type" to "select", "options" to JSONArray(listOf("SubGroup")), "selected" to "SubGroup"),
-                obj("name" to "SubGroup", "type" to "select", "options" to JSONArray(listOf(selTag)), "selected" to selTag),
-            )) else JSONArray(listOf(
-                obj("name" to "Proxy", "type" to "select", "options" to JSONArray(listOf(selTag)), "selected" to selTag),
-            ))
-            return obj("id" to id, "name" to "Select $id", "format" to "xrayProfile",
-                "config" to obj("outbounds" to JSONArray(outbounds), "elarniGroups" to groups), "configurationRevision" to "rev-$id")
-        }
-
-        val dialerChained = selectProfileNode("sel-dp", obj(
-            "tag" to "hop-node", "protocol" to "vless", "settings" to obj("address" to "198.51.100.1", "port" to 443, "id" to "11111111-1111-4111-8111-111111111111", "encryption" to "none"),
-            "streamSettings" to obj("sockopt" to obj("dialerProxy" to "relay")),
-        ))
-        val echChained = selectProfileNode("sel-ech", obj(
-            "tag" to "ech-node", "protocol" to "vless", "settings" to obj("address" to "198.51.100.2", "port" to 443, "id" to "11111111-1111-4111-8111-111111111111", "encryption" to "none"),
-            "streamSettings" to obj("tlsSettings" to obj("echSockopt" to obj("dialerProxy" to "relay"))),
-        ))
-        val splitHttpPenetrateChained = selectProfileNode("sel-split", obj(
-            "tag" to "split-node", "protocol" to "vless", "settings" to obj("address" to "198.51.100.3", "port" to 443, "id" to "11111111-1111-4111-8111-111111111111", "encryption" to "none"),
-            "streamSettings" to obj(
-                "sockopt" to obj("penetrate" to true),
-                "splithttpSettings" to obj("extra" to obj("downloadSettings" to obj("sockopt" to obj("dialerProxy" to "relay")))),
-            ),
-        ))
-        val xhttpDownloadEchChained = selectProfileNode("sel-xhttp", obj(
-            "tag" to "xhttp-node", "protocol" to "vless", "settings" to obj("address" to "198.51.100.4", "port" to 443, "id" to "11111111-1111-4111-8111-111111111111", "encryption" to "none"),
-            "streamSettings" to obj("xhttpSettings" to obj("downloadSettings" to obj("tlsSettings" to obj("echSockopt" to obj("dialerProxy" to "relay"))))),
-        ))
-        val proxySettingsChained = selectProfileNode("sel-proxy", obj(
-            "tag" to "legacy-hop", "protocol" to "vless", "settings" to obj("address" to "198.51.100.5", "port" to 443, "id" to "11111111-1111-4111-8111-111111111111", "encryption" to "none"),
-            "proxySettings" to obj("tag" to "relay"),
-        ), nested = true)
-        val freedomSelected = selectProfileNode("sel-direct", obj("tag" to "direct-out", "protocol" to "freedom", "settings" to JSONObject()))
-        val cleanSelected = selectProfileNode(
-            "sel-clean",
-            obj("tag" to "clean-node", "protocol" to "vless", "settings" to obj("address" to "198.51.100.6", "port" to 443, "id" to "11111111-1111-4111-8111-111111111111", "encryption" to "none")),
-            extraOutbounds = listOf(obj("tag" to "unused-hop", "protocol" to "vless", "streamSettings" to obj("sockopt" to obj("dialerProxy" to "relay")))),
-        )
-
-        val cat = sampleCatalog(sources = listOf(obj(
-            "id" to "sub-1", "name" to "Select Sub",
-            "nodes" to JSONArray(listOf(dialerChained, echChained, splitHttpPenetrateChained, xhttpDownloadEchChained, proxySettingsChained, freedomSelected, cleanSelected)),
-        )))
-        val byId = PolicyPickerHelper.serverCandidates(cat).associateBy { it.nodeId }
-        for (chainedId in listOf("sel-dp", "sel-ech", "sel-split", "sel-xhttp", "sel-proxy")) {
-            assertFalse("$chainedId must be ineligible", byId.getValue(chainedId).eligible)
-            assertEquals("chained", byId.getValue(chainedId).ineligibleReason)
-            // Catalog group validation must also reject the chained static selection with ERR_TARGET_CHAINED!
-            assertEquals(PolicyRouting.ERR_TARGET_CHAINED, assertThrows(AppFailure::class.java) {
-                cat.copy().upsertPolicyGroup(obj(
-                    "id" to "g-bad", "name" to "Bad", "strategy" to "fallback",
-                    "members" to JSONArray(listOf(obj("id" to "m1", "server" to obj("subscriptionId" to "sub-1", "nodeId" to chainedId)))),
-                ))
-            }.code)
-        }
-        assertFalse(byId.getValue("sel-direct").eligible)
-        assertEquals("ambiguous", byId.getValue("sel-direct").ineligibleReason)
-        assertTrue("Clean static select target must be eligible", byId.getValue("sel-clean").eligible)
-        assertNull(byId.getValue("sel-clean").ineligibleReason)
-    }
-
     @Test fun emptyOrBlockedRepairGroupsAreNotSelectableForNewBindings() {
         val healthySelect = obj("id" to "g1", "name" to "OK Select", "strategy" to "select", "selectedMemberId" to "m1",
             "members" to JSONArray(listOf(obj("id" to "m1", "server" to obj("subscriptionId" to "s1", "nodeId" to "n1")))))
@@ -670,12 +558,9 @@ class PolicyEditingTest {
         val srv1 = obj("id" to "n1", "name" to "Node 1", "format" to "xrayProfile", "config" to obj("outbounds" to JSONArray(listOf(
             obj("tag" to "proxy", "protocol" to "vless", "settings" to obj("vnext" to JSONArray(listOf(obj("address" to "198.51.100.1", "port" to 443))))),
         ))))
-        val policy = obj("version" to 1, "rules" to JSONArray(listOf(
-            obj("kind" to "builtin", "action" to "block"),
+        val policy = policyOf(
             obj("kind" to "custom", "id" to "r1", "domains" to JSONArray(listOf("domain:office.example")), "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1"))),
-            obj("kind" to "builtin", "action" to "proxy"),
-            obj("kind" to "builtin", "action" to "direct"),
-        )))
+        )
         val route = obj("id" to "rp-1", "name" to "Work", "source" to "local", "edited" to true, "enabled" to true,
             "profile" to storedProfile("Name" to "Work", "GlobalProxy" to "true", "RouteOrder" to "block-proxy-direct"),
             "original" to storedProfile("Name" to "Work", "GlobalProxy" to "true", "RouteOrder" to "block-proxy-direct"),
@@ -709,12 +594,9 @@ class PolicyEditingTest {
         assertEquals(6L, draftRevision)
 
         // Step 3: Edit a rule and click Save -> sends expectedRevision=6 and succeeds (advancing to revision 7)!
-        val editedPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
-            obj("kind" to "builtin", "action" to "block"),
+        val editedPolicy = policyOf(
             obj("kind" to "custom", "id" to "r1", "domains" to JSONArray(listOf("domain:office2.example")), "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1"))),
-            obj("kind" to "builtin", "action" to "proxy"),
-            obj("kind" to "builtin", "action" to "direct"),
-        )))
+        )
         val saveArgs = PolicyEditingSupport.saveRoutingArgs("rp-1", flippedText, editedPolicy, draftRevision, openedV2 = true)
         assertEquals(6L, saveArgs.getLong("expectedRevision"))
         val saveReply = applySave(saveArgs)

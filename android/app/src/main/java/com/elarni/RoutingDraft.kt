@@ -641,30 +641,22 @@ class RoutingDraft private constructor(
             })
         }
 
-        /** Decodes a saved draft from [encode], remaining backward-compatible with older saved drafts that omit
-         *  `id`, `implicitOwnerId`, `unsupported`, `originalDns`, `importedHosts`, `customDns`, or `nextRowId`. */
+        /** Decodes a draft from [encode]. */
         fun decode(
             text: String,
             domain: (String, JSONObject) -> JSONObject = Native::domain,
         ): RoutingDraft {
             val value = JSONObject(text)
-            val hosts = value.optJSONArray("hosts")?.let { rows -> (0 until rows.length()).map { rows.getJSONArray(it).let { row -> row.optString(0) to row.optString(1) } } } ?: emptyList()
-            val profile = value.getJSONObject("profile")
-            val originalDns = value.optJSONObject("originalDns")?.copy() ?: DnsDomain.dnsSnapshot(profile)
-            val importedHosts = value.optJSONArray("importedHosts")?.strings() ?: originalDns.mapObject("DnsHosts").keys().asSequence().toList().sorted()
-            val customDns = value.optBoolean("customDns", false)
-            val dns = value.optJSONObject("dns")?.let { saved ->
-                DnsLookupsDraft(saved.objects("rows").mapIndexed { index, row ->
-                    DnsRow(row.string("id").ifEmpty { "r$index" }, if (row.isNull("type")) null else row.opt("type") as? String, row.string("url"), row.string("ip"),
-                        row.optJSONArray("domains")?.let { row.strings("domains") }, row.strings("lists"), row.strings("stash"), row.string("pending"))
-                }, saved.optJSONArray("system")?.let { saved.strings("system") }, saved.optBoolean("domesticDomainsAbsent"),
-                    if (saved.isNull("implicitOwnerId")) null else saved.opt("implicitOwnerId") as? String, saved.optBoolean("unsupported", false))
-            } ?: stashed(DnsDomain.dnsDraft(profile, domain = domain), null, domain)
-            val policy = value.optJSONObject("policy")?.copy()
-            return RoutingDraft(profile, hosts, dns, originalDns, importedHosts, customDns, maxOf(value.optInt("nextRowId", 0), nextRowIdFor(dns.rows)), domain,
-                transportFailed = value.optBoolean("transportFailed", false), policyJson = policy)
+            val saved = value.getJSONObject("dns")
+            val dns = DnsLookupsDraft(saved.objects("rows").map { row ->
+                DnsRow(row.string("id"), row.opt("type") as? String, row.string("url"), row.string("ip"),
+                    row.optJSONArray("domains")?.strings(), row.strings("lists"), row.strings("stash"), row.string("pending"))
+            }, saved.optJSONArray("system")?.strings(), saved.getBoolean("domesticDomainsAbsent"), saved.opt("implicitOwnerId") as? String, saved.getBoolean("unsupported"))
+            val hosts = value.getJSONArray("hosts").let { rows -> (0 until rows.length()).map { rows.getJSONArray(it).let { row -> row.getString(0) to row.getString(1) } } }
+            return RoutingDraft(value.getJSONObject("profile"), hosts, dns, value.getJSONObject("originalDns"), value.getJSONArray("importedHosts").strings(),
+                value.getBoolean("customDns"), value.getInt("nextRowId"), domain, transportFailed = value.optBoolean("transportFailed"), policyJson = value.optJSONObject("policy"))
         }
-        /** Fail-closed draft preserving the opening profile when Rust `dnsDraft` fails on open/decode. */
+        /** Fail-closed draft preserving the opening profile when Rust `dnsDraft` fails on open. */
         internal fun transportFailedDraft(
             original: JSONObject?,
             policy: JSONObject? = null,
@@ -1205,10 +1197,6 @@ internal object DnsEditorBoundary {
     fun open(original: JSONObject?, policy: JSONObject? = null, defaults: JSONObject? = null, customDns: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): RoutingDraft =
         try { RoutingDraft.open(original, policy = policy, defaults = defaults, customDns = customDns, domain = domain) }
         catch (_: AppFailure) { RoutingDraft.transportFailedDraft(original, policy = policy, defaults = defaults, customDns = customDns, domain = domain) }
-
-    fun decode(encoded: String, original: JSONObject?, policy: JSONObject? = null, customDns: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): RoutingDraft =
-        try { RoutingDraft.decode(encoded, domain) }
-        catch (_: AppFailure) { RoutingDraft.transportFailedDraft(original, policy = policy, customDns = customDns, domain = domain) }
 
     fun load(composed: JSONObject, previous: RoutingDraft, policy: JSONObject? = previous.policy, domain: (String, JSONObject) -> JSONObject = previous.domain): RoutingDraft? =
         try { RoutingDraft.load(composed, previous, domain = domain, policy = policy) }

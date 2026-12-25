@@ -249,6 +249,20 @@ private fun lines(value: String) = value.lines().map(String::trim).filter(String
         onDispose { activity.interaction.leaveSave = null }
     }
 }
+/** Leaving the page with unsaved edits to [name] (Back, another tab) asks to discard them first. */
+@Composable internal fun DiscardGuard(activity: MainActivity, dirty: Boolean, name: String) {
+    var leaving by rememberSaveable { mutableStateOf<String?>(null) }
+    DisposableEffect(activity.interaction, dirty) {
+        activity.interaction.leaveSave = if (dirty) { move -> leaving = move } else null
+        onDispose { activity.interaction.leaveSave = null }
+    }
+    leaving?.let { move ->
+        AlertDialog({ leaving = null }, title = { Text(tr(R.string.discard_routing_changes)) }, text = { Text(tr(R.string.discard_routing_changes_message, name)) },
+            confirmButton = { TextButton({ leaving = null; activity.interaction.leaveSave = null; activity.interaction.leave = move },
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(tr(R.string.discard)) } },
+            dismissButton = { TextButton({ leaving = null }) { Text(tr(R.string.keep_editing)) } })
+    }
+}
 /** Returns what a switch calls when flipped: [apply] runs once the switches have been left alone for [autoApplyMillis]. */
 @Composable internal fun rememberAutoApply(activity: MainActivity, apply: () -> Unit): () -> Unit {
     var flips by rememberSaveable { mutableIntStateOf(0) }

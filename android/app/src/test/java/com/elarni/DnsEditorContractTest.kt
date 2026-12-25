@@ -137,11 +137,8 @@ class DnsEditorContractTest {
                     assertFalse("$name: expected ok=false", composed.ok)
                     assertEquals("$name: empty set on failure", 0, composed.set.length())
                     assertTrue("$name: empty remove on failure", composed.remove.isEmpty())
-                    val expectedCode = when (val issue = expectedOutcome.getString("issue")) {
-                        "missingListOwner" -> "missingListOwner"
-                        "unsupportedVersion" -> "unsupportedDnsLookups"
-                        else -> issue
-                    }
+                    val issue = expectedOutcome.getString("issue")
+                    val expectedCode = if (issue == "unsupportedVersion") "unsupportedDnsLookups" else issue
                     assertTrue("$name: expected $expectedCode in ${composed.issues}", composed.issues.any { it.code == expectedCode })
                     assertEquals("$name: original mutated on rejected Save", initialBefore, initial.toString())
                 }
