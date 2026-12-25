@@ -30,12 +30,7 @@ START = r"""set -eu
 W=$1 RUN=$2 COMMIT=$3; shift 4
 cd "$HOME/$W"
 mkdir -p runs source gocache
-if ! mkdir lock 2>/dev/null; then
-  if kill -0 "$(cat lock/pid 2>/dev/null)" 2>/dev/null; then echo "Another run holds $W: $(cat lock/run)" >&2; exit 75; fi
-  rm -rf lock && mkdir lock
-fi
 mkdir "runs/$RUN"
-echo "$RUN" > lock/run
 cat > "runs/$RUN/run.sh" <<'RUNSCRIPT'
 set -e
 W=$HOME/$1 RUN=$2 COMMIT=$3; shift 4
@@ -60,9 +55,31 @@ touch "$W/runs/$RUN/started"
 set +e
 caffeinate -i "$@"
 RUNSCRIPT
-nohup sh -c 'sh "$0/run.sh" "$@"; echo $? > "$0/exit"; rm -rf "$HOME/$1/lock"' "$HOME/$W/runs/$RUN" "$W" "$RUN" "$COMMIT" -- "$@" \
-  < /dev/null > "runs/$RUN/log" 2>&1 &
-echo $! > lock/pid
+# The run takes the lock itself, so the pid in it is the run's own from the start, and prints whose the lock is. The
+# system frees the guard, held while the lock is checked and replaced, so two runs cannot both replace a dead one's.
+HOLDER=$(nohup sh -c '
+  set -e
+  cd "$HOME/$1"
+  exec 9> lock.guard
+  python3 -c "import fcntl; fcntl.flock(9, fcntl.LOCK_EX)"
+  if kill -0 "$(cat lock/pid 2>/dev/null)" 2>/dev/null; then cat lock/run; exit; fi
+  rm -rf lock lock.new
+  mkdir lock.new
+  echo $$ > lock.new/pid
+  echo "$2" > lock.new/run
+  mv lock.new lock
+  echo "$2"
+  exec 9>&- > "runs/$2/log" 2>&1
+  set +e
+  sh "runs/$2/run.sh" "$@"; echo $? > "runs/$2/exit"
+  # Renamed first, so that the next run does not lose its lock.
+  [ "$(cat lock/pid)" != $$ ] || { mv lock "lock.$2" && rm -rf "lock.$2"; }
+' run "$W" "$RUN" "$COMMIT" -- "$@" < /dev/null &)
+[ "$HOLDER" != "$RUN" ] || exit 0
+rm -rf "runs/$RUN"
+[ -n "$HOLDER" ] || { echo "The run could not take $HOME/$W/lock" >&2; exit 1; }
+echo "Another run holds $W: $HOLDER" >&2
+exit 75
 """
 
 
