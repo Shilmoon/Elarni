@@ -831,6 +831,7 @@ extension _ProxyRuntime on DesktopProxy {
     }
     if (_process == null) throw desktopError('connection_failed');
     _state = 'connected';
+    _runningSnapshotDiverged = false;
     _connectedAt = DateTime.now();
     _liveness = _livenessAt = null;
     _livenessFailures = 0;
@@ -1456,6 +1457,7 @@ extension _ProxyRuntime on DesktopProxy {
       // The same outbounds, which the candidate may know by other servers
       // and revisions.
       _coreRuns(candidate, ready);
+      _runningSnapshotDiverged = false;
       return true;
     } on Object {
       _checkGeneration(generation);
@@ -2421,6 +2423,7 @@ String desktopFailureCode(
     'update_unsupported',
     'update_unavailable',
     'update_failed',
+    'update_busy',
     'invalid_vpn_config',
     'vpn_reload_restart',
     'vpn_reload_failed',

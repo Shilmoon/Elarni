@@ -476,8 +476,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 #if DEBUG
         if let debugGeneration { debugFaults.finish("cancelled", generation: debugGeneration, requestID: id) }
 #endif
-        switchCancellation.finish(id)
         if admission == .bridgeLost || admission == .quarantined {
+          switchCancellation.finish(id)
           completionHandler?(Self.switchResponse("quarantined"))
           return
         }
@@ -487,6 +487,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           guard let restart = pathRestart.yield() else { return nil }
           return (restart, switchCommitted == restart)
         }) {
+          switchCancellation.release(id)
           if !pending.committed { runtime.cancelStartup(pending.restart) }
           Task { [weak self] in
             // A committed restart only has the new core to start; 5 s covers that, the 15 s bound does not.
@@ -495,6 +496,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           }
           return
         }
+        switchCancellation.finish(id)
         completionHandler?(Self.switchResponse("rejected"))
         return
       }
@@ -1085,6 +1087,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       // The core keeps its connections only when both network exclusions and per-member preparation
       // state are identical; changed member availability under an identical exclusion union still switches.
       if refreshOnly, told, plan.secretRef == oldPlan.secretRef, !settingsChanged, !preparationChanged, !restoring {
+        rearmEndpointRetry(generation)
         guard lifecycle.finishSwitch(generation, restored: true) else { return "cancelled" }
         return "unchanged"
       }
@@ -1116,6 +1119,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
            }
          ) || (plan.secretRef == oldPlan.secretRef && !settingsChanged && !preparationChanged) {
         try requireActive(generation)
+        rearmEndpointRetry(generation)
         guard lifecycle.finishSwitch(generation, restored: true) else { return "cancelled" }
         return "unchanged"
       }
@@ -1318,6 +1322,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           return stopConfirmed ? "restore_failed" : "quarantined"
         }
       }
+      let unchanged = !coreStopped && refreshOnly && told && plan.secretRef == oldPlan.secretRef
+      if unchanged { rearmEndpointRetry(generation) }
       guard lifecycle.finishSwitch(generation, restored: true, started: coreStopped) else { return "cancelled" }
       // A switch from a protected failure that failed before stopping the core leaves that failure.
       reasserting = lifecycle.state != .running(generation)
@@ -1337,7 +1343,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         backendLock.withLock { schedulePathCheck(after: .zero) }
       }
       if !coreStopped {
-        if refreshOnly, told, plan.secretRef == oldPlan.secretRef { return "unchanged" }
+        if unchanged { return "unchanged" }
         if error is KeychainError { return "missing_credentials" }
         if case NativeAdapterError.resolutionFailed = error { return "resolution_failed" }
         return "invalid_configuration"
@@ -1930,6 +1936,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     retryEngine.update(generation: generation, plan: plan, prepared: prepared)
   }
 
+  /// Starts a retry again that ended during a switch which leaves the running core as it is. Call before finishSwitch:
+  /// afterwards a retry may already be replacing the core, and arming would cancel it half way.
+  private func rearmEndpointRetry(_ generation: ProviderLifecycleGeneration) {
+    guard let (plan, core) = backendLock.withLock({ activeConfiguration }) else { return }
+    updateEndpointRetry(generation: generation, plan: plan, prepared: core)
+  }
+
   /// Whether the core changes servers by itself now: its selector runs and has a server that answers.
   /// The provider's restart of a core that passes no traffic and its own transfer checks wait meanwhile.
   private func coreSelects() async -> Bool {
@@ -2163,21 +2176,33 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
     }
   }
 
+  /// The running configuration while `context`'s generation, session and plan are still its own. A switch or path
+  /// refresh in progress may leave them so.
+  private func sameSession(_ generation: ProviderLifecycleGeneration, _ context: EndpointRetryCoordinator.Context) -> Snapshot? {
+    guard lifecycle.isActive(generation), !lifecycle.bridgeLost(generation), let snapshot = hooks.snapshot(),
+          snapshot.digest == context.planDigest, snapshot.session == context.session else { return nil }
+    return snapshot
+  }
+
+  /// Ends an attempt that `context`'s path, a sleeping device or another switch stopped: the retry goes on, on the
+  /// current path.
+  private func postponed(_ generation: ProviderLifecycleGeneration, _ context: EndpointRetryCoordinator.Context) -> EndpointRetryCoordinator.Outcome {
+    guard let snapshot = sameSession(generation, context) else { return .stale }
+    return .stillUnresolved(.init(generation: context.generation, session: context.session, planDigest: context.planDigest,
+                                  pathToken: snapshot.pathToken.version), snapshot.oldCore.retryableOptionalPaths)
+  }
+
   /// One F3 retry attempt for failed optional policy/backup endpoints on a stable network.
   /// Re-prepares the candidate without touching active routes or the running core, discards stale
-  /// completions when generation/session/plan/path moved, and rebinds retry context after rollback.
+  /// completions when generation/session/plan changed, stays armed when only the path moved, and rebinds
+  /// retry context after rollback.
   func runEndpointRetry(expectedContext: EndpointRetryCoordinator.Context) async throws -> EndpointRetryCoordinator.Outcome {
     let generation = ProviderLifecycleGeneration(rawValue: expectedContext.generation)
-    guard lifecycle.state == .running(generation), !lifecycle.bridgeLost(generation) else { return .stale }
-    guard let snapshot = hooks.snapshot(),
-          snapshot.digest == expectedContext.planDigest,
-          snapshot.session == expectedContext.session,
-          snapshot.pathToken.version == expectedContext.pathToken else {
-      return .stale
-    }
+    guard let snapshot = sameSession(generation, expectedContext) else { return .stale }
     guard snapshot.oldCore.hasRetryableOptionalEndpoints else { return .resolved }
-    guard !snapshot.sleeping, snapshot.satisfied else {
-      return .stillUnresolved(expectedContext, snapshot.oldCore.retryableOptionalPaths)
+    guard lifecycle.state == .running(generation), !snapshot.sleeping, snapshot.satisfied,
+          snapshot.pathToken.version == expectedContext.pathToken else {
+      return postponed(generation, expectedContext)
     }
     guard let attempt = runtime.currentAttempt else { return .stale }
     let preparedPath = snapshot.pathToken
@@ -2201,7 +2226,7 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
     // Re-verify generation, session, plan digest, and exact path token before publishing/restarting.
     guard lifecycle.state == .running(generation),
           hooks.isCurrent(generation, expectedContext, preparedPath) else {
-      return .stale
+      return postponed(generation, expectedContext)
     }
     if snapshot.oldCore.preparationMatches(candidate) {
       return .stillUnresolved(expectedContext, candidate.retryableOptionalPaths)
@@ -2218,7 +2243,7 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
     }
     guard hooks.isCurrent(generation, expectedContext, preparedPath) else {
       lifecycle.finishSwitch(generation, restored: true)
-      return .stale
+      return postponed(generation, expectedContext)
     }
     let code = await applyPreparedRetryCandidate(
       plan: snapshot.plan,

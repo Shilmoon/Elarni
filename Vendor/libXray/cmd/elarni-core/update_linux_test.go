@@ -5,7 +5,9 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -32,6 +34,31 @@ func TestRunningAppImageNeedsTheRuntimesFileAndMount(t *testing.T) {
 		t.Setenv("APPDIR", test.mount)
 		if got := runningAppImage(test.executable); got != test.want {
 			t.Errorf("%s: %q", name, got)
+		}
+	}
+}
+
+// Only a lock another process holds leaves the download for the next try.
+func TestAHeldPackageLockIsNoFailedInstall(t *testing.T) {
+	for _, test := range []struct {
+		said string
+		code string
+		want int
+	}{
+		// After the wait apt-get 3.2.1 says only this.
+		{"E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?", "100", updateBusyExit},
+		{"E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), are you root?", "100", 1},
+		{"E: Could not get lock /var/cache/apt/archives/lock. It is held by process 312 (apt-get)", "100", updateBusyExit},
+		{"dpkg: error: dpkg frontend lock is locked by another process", "2", updateBusyExit},
+		{"dpkg: error: dpkg database lock was locked by another process with pid 312", "2", updateBusyExit},
+		{"E: Unable to correct problems, you have held broken packages.", "100", 1},
+		{"W: Waiting for cache lock: Could not get lock /var/lib/dpkg/lock-frontend", "100", 1},
+		{"E: Could not get lock /var/lib/dpkg/lock-frontend", "0", 0},
+	} {
+		command := exec.Command("/bin/sh", "-c", `echo "first line" >&2; echo "$1" >&2; exit "$2"`, "sh", test.said, test.code)
+		err := runPackageTool(command, filepath.Join(t.TempDir(), "errors"))
+		if got := updateExit(err); got != test.want || errors.Is(err, errUpdateBusy) != (test.want == updateBusyExit) {
+			t.Errorf("%s: %v, exit code %d, want %d", test.said, err, got, test.want)
 		}
 	}
 }

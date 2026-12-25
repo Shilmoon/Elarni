@@ -64,7 +64,7 @@ func newSocketFlowsCore(t *testing.T, socketFlows bool, strategy internet.Domain
 			ProxySettings:  serial.ToTypedMessage(&freedom.Config{DomainStrategy: strategy}),
 		}
 	}
-	port := freeTCPPort(t)
+	port := lowPort(t)
 	instance, err := core.New(&core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&applog.Config{}), // no logs, as in the app
@@ -103,16 +103,6 @@ func newSocketFlowsCore(t *testing.T, socketFlows bool, strategy internet.Domain
 		engine:     instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine),
 		dispatcher: instance.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher),
 	}
-}
-
-func freeTCPPort(t *testing.T) int {
-	t.Helper()
-	listener, err := stdnet.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	return listener.Addr().(*stdnet.TCPAddr).Port
 }
 
 // fake is what the app's lookup of name got from FakeDNS.
@@ -584,7 +574,7 @@ func TestSocksUDPRemoteProxyRealIPReplyMapsBackToFirstFakeDNS(t *testing.T) {
 
 	for _, mode := range modes {
 		t.Run(mode.name, func(t *testing.T) {
-			inboundPort := freeTCPPort(t)
+			inboundPort := lowPort(t)
 			instance, err := core.New(&core.Config{
 				App: []*serial.TypedMessage{
 					serial.ToTypedMessage(&applog.Config{}),
@@ -902,7 +892,7 @@ func TestSocksUDPRemoteProxySecondaryPortBeforeFirstReplyDoesNotCaptureFirstIden
 			for _, family := range []string{"IPv4FakeDNS", "IPv6FakeDNS"} {
 				t.Run(family, func(t *testing.T) {
 					remotePort, release443 := startHeldPort443Proxy(t)
-					inboundPort := freeTCPPort(t)
+					inboundPort := lowPort(t)
 					instance, err := core.New(&core.Config{
 						App: []*serial.TypedMessage{
 							serial.ToTypedMessage(&applog.Config{}),
@@ -1045,7 +1035,7 @@ func TestSocksUDPRemoteProxyLocalDNSDisagreementAliasSplits(t *testing.T) {
 
 	for _, mode := range modes {
 		t.Run(mode.name, func(t *testing.T) {
-			inboundPort := freeTCPPort(t)
+			inboundPort := lowPort(t)
 			instance, err := core.New(&core.Config{
 				App: []*serial.TypedMessage{
 					serial.ToTypedMessage(&applog.Config{}),
@@ -1260,7 +1250,7 @@ func newPolicySocksCore(t *testing.T, socketFlows bool, hosts map[string]string,
 	for _, g := range groups {
 		balancers = append(balancers, &router.BalancingRule{Tag: g.Balancer, OutboundSelector: []string{"block"}})
 	}
-	port := freeTCPPort(t)
+	port := lowPort(t)
 	instance, err := core.New(&core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&applog.Config{}),
@@ -1749,7 +1739,7 @@ func TestSocksUDPLRUEvictionCancelsBlackholeOutbounds(t *testing.T) {
 				rules = append(rules, socksPortRule(net.Port(31000+i), tag))
 			}
 
-			port := freeTCPPort(t)
+			port := lowPort(t)
 			instance, err := core.New(&core.Config{
 				App: []*serial.TypedMessage{
 					serial.ToTypedMessage(&applog.Config{}),

@@ -630,3 +630,106 @@ func TestWireGuardClosesAWholeReplyBeforeItsConnection(t *testing.T) {
 		}
 	}
 }
+
+// silentResolver is the tunnel's DNS server, which answers nothing. It tells of each datagram it gets.
+func silentResolver(t *testing.T, f *tunnelFixture) chan struct{} {
+	t.Helper()
+	address, family := convertToFullAddr(netip.MustParseAddrPort("10.29.0.1:53"))
+	conn, err := gonet.DialUDP(f.serverStack, &address, nil, family)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	asked := make(chan struct{}, 8)
+	go func() {
+		buffer := make([]byte, 2048)
+		for {
+			if _, _, err := conn.ReadFrom(buffer); err != nil {
+				return
+			}
+			asked <- struct{}{}
+		}
+	}()
+	return asked
+}
+
+// The app closes its connection while the tunnel's DNS server is asked for its name. The flow ends with it.
+func TestWireGuardFlowEndsWithItsConnectionWhileItsNameIsLookedUp(t *testing.T) {
+	f := newTunnelFixture(t, fixtureOptions{})
+	f.handler.policyManager = policy.DefaultManager{}
+	asked := silentResolver(t, f)
+	uplink, _ := pipe.New()
+	_, reply := pipe.New()
+	ctx, closeConnection := context.WithCancel(context.Background())
+	defer closeConnection()
+	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: xnet.TCPDestination(xnet.ParseAddress("site.test"), 443)}})
+	ended := make(chan error, 1)
+	go func() { ended <- f.handler.Process(ctx, &transport.Link{Reader: uplink, Writer: reply}, nil) }()
+	select {
+	case <-asked:
+	case err := <-ended:
+		t.Fatalf("the flow ended before its lookup: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the tunnel's DNS server was not asked")
+	}
+	closeConnection()
+	select {
+	case <-ended:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the flow ran on after its connection was closed")
+	}
+}
+
+// An XUDP flow goes on when the connection that began it has ended, and so do the lookups of its datagrams' names.
+func TestWireGuardLooksUpNamesOfAFlowThatOutlivesItsConnection(t *testing.T) {
+	f := newTunnelFixture(t, fixtureOptions{})
+	f.handler.policyManager = policy.DefaultManager{}
+	asked := silentResolver(t, f)
+	uplink, upload := pipe.New()
+	_, reply := pipe.New()
+	ctx, closeConnection := context.WithCancel(context.Background())
+	defer closeConnection()
+	resolver := xnet.UDPDestination(xnet.ParseAddress("10.29.0.1"), 53)
+	ctx = session.ContextWithTimeoutOnly(session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: resolver}}), true)
+	go f.handler.Process(ctx, &transport.Link{Reader: uplink, Writer: reply}, nil)
+	defer upload.Interrupt()
+	for _, target := range []xnet.Destination{resolver, xnet.UDPDestination(xnet.ParseAddress("site.test"), 9)} {
+		datagram := buf.FromBytes([]byte("datagram"))
+		datagram.UDP = &target
+		if err := upload.WriteMultiBuffer(buf.MultiBuffer{datagram}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-asked:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("nothing came through the tunnel for the datagram to %v", target)
+		}
+		closeConnection()
+	}
+}
+
+// The name an XUDP flow begins with is looked up for the flow as well, not for the connection that began it.
+func TestWireGuardAnswersTheFirstNameOfAFlowWhoseConnectionEnded(t *testing.T) {
+	f := newTunnelFixture(t, fixtureOptions{})
+	f.handler.policyManager = policy.DefaultManager{}
+	asked := silentResolver(t, f)
+	uplink, _ := pipe.New()
+	_, reply := pipe.New()
+	ctx, closeConnection := context.WithCancel(context.Background())
+	defer closeConnection()
+	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: xnet.UDPDestination(xnet.ParseAddress("site.test"), 9)}})
+	ctx = session.ContextWithTimeoutOnly(ctx, true)
+	ended := make(chan error, 1)
+	go func() { ended <- f.handler.Process(ctx, &transport.Link{Reader: uplink, Writer: reply}, nil) }()
+	select {
+	case <-asked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the tunnel's DNS server was not asked")
+	}
+	closeConnection()
+	select {
+	case err := <-ended:
+		t.Fatalf("the flow ended with the connection that began it: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+}

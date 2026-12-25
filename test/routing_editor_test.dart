@@ -273,6 +273,8 @@ void main() {
   for (final target in [
     '192.0.2.1/33',
     '2001:db8::/129',
+    '192.0.2.0/+24',
+    '::ffff:192.0.2.0/120',
     '192.0.2.1/-1',
     '192.0.2.1/24/1',
     '192.0.2.1/-0',
@@ -321,7 +323,6 @@ void main() {
           '::/0',
           '2001:db8::1/128',
           '::ffff:192.0.2.1',
-          '192.0.2.0/+24',
           '!192.0.2.2',
           '!!2001:db8::/32',
           '!geoip:cn',
@@ -2779,6 +2780,61 @@ void main() {
       },
     );
 
+    for (final changed in ['never', 'before Delete', 'during the question'])
+      testWidgets('Delete in the group editor, catalog changed $changed', (
+        tester,
+      ) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 860));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final control = _RevisionedDeleteControl()..noPolicyImpact = true;
+        final group = control.routingSnapshot.policyGroups.first;
+        await tester.pumpWidget(
+          ElarniApp(tunnelControl: control, windows: true),
+        );
+        await tester.pumpAndSettle();
+        await openRoutingOverview(tester);
+        await tester.tap(find.byKey(const Key('routing-edit-rules')));
+        await tester.pumpAndSettle();
+        final edit = find.byKey(ValueKey('policy-group-edit:${group.id}'));
+        await tester.ensureVisible(edit);
+        await tester.pumpAndSettle();
+        await tester.tap(edit);
+        await tester.pumpAndSettle();
+        final dialog = find.byKey(const Key('policy-group-editor-dialog'));
+        expect(dialog, findsOneWidget);
+        Future<void> delete() async {
+          await tester.tap(find.byKey(const Key('policy-group-dialog-delete')));
+          await tester.pumpAndSettle();
+        }
+
+        Future<void> confirm() async {
+          await tester.tap(find.widgetWithText(FilledButton, 'Delete').last);
+          await tester.pumpAndSettle();
+        }
+
+        // As a subscription refresh does: a new revision, the same group.
+        if (changed == 'before Delete') control.bumpRevisionInBackground();
+        await delete();
+        if (changed == 'during the question') {
+          control.bumpRevisionInBackground();
+          await confirm();
+          expect(
+            find.descendant(
+              of: dialog,
+              matching: find.text(l10n.policyErrorRevisionConflict),
+            ),
+            findsOneWidget,
+          );
+          await delete();
+        }
+        await confirm();
+        expect(dialog, findsNothing);
+        expect(
+          control.deletedGroupsWithPolicy.last.expectedRevision,
+          control.routingSnapshot.revision,
+        );
+      });
+
     testWidgets(
       'individual repair rejects stale state when target rule is no longer unavailable',
       (tester) async {
@@ -3735,6 +3791,28 @@ String _profileJson(String name) => jsonEncode({
   'DomesticDNSIP': '8.8.8.8',
   'RouteOrder': 'block-direct-proxy',
 });
+
+/// Refuses a delete made for another revision, as DesktopCatalog.checkExpectedRevision does.
+final class _RevisionedDeleteControl extends _PolicyAppControl {
+  @override
+  Future<({int revision, Map<String, Object?> impact, List<PolicyGroup> groups})>
+  deletePolicyGroup(
+    String id, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  }) async {
+    final reply = await super.deletePolicyGroup(
+      id,
+      expectedRevision: expectedRevision,
+      policyResolution: policyResolution,
+    );
+    if (expectedRevision != null &&
+        expectedRevision != routingSnapshot.revision) {
+      throw PlatformException(code: 'policy_revision_conflict');
+    }
+    return reply;
+  }
+}
 
 class _PolicyAppControl extends FakeTunnelControl
     implements RoutingPolicyControl {

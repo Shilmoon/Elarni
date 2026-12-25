@@ -551,6 +551,14 @@ struct PreparedXray: Sendable {
     return leftData == rightData
   }
 
+  private static func sameJSON(_ lhs: String, _ rhs: String) -> Bool {
+    func object(_ text: String) -> NSDictionary? {
+      (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? NSDictionary
+    }
+    guard let left = object(lhs) else { return false }
+    return left == object(rhs)
+  }
+
   /// This core once it took `tags` back (PreparedFailover.restoring) with the addresses `next` found for them, running
   /// `config`. Whose address each is stays known, for the routes of the next change.
   func restoring(_ tags: [String], config: String, from next: PreparedXray) -> PreparedXray {
@@ -563,13 +571,6 @@ struct PreparedXray: Sendable {
     }
     for owned in byTag.values { updated.formUnion(owned) }
     let restoredTags = Set(tags)
-    let updatedManifest: Data? = policyManifest.map { manifestData in
-      guard var object = (try? JSONSerialization.jsonObject(with: manifestData)) as? [String: Any] else {
-        return manifestData
-      }
-      object["configDigest"] = SHA256.hash(data: Data(config.utf8)).map { String(format: "%02x", $0) }.joined()
-      return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? manifestData
-    }
     var restoredPaths = Set<String>()
     for outcome in pathOutcomes where restoredTags.contains(outcome.outboundTag) {
       restoredPaths.insert(outcome.addressPath)
@@ -606,23 +607,41 @@ struct PreparedXray: Sendable {
       }
     }
     let nextFailover = failover?.restored(tags)
+    var updatedConfig = config
+    var updatedManifest: Data? = policyManifest.map { manifestData in
+      guard var object = (try? JSONSerialization.jsonObject(with: manifestData)) as? [String: Any] else {
+        return manifestData
+      }
+      object["configDigest"] = SHA256.hash(data: Data(config.utf8)).map { String(format: "%02x", $0) }.joined()
+      return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? manifestData
+    }
     let updatedPreparationDigest: String?
+    let updatedSource: Data?
     let updatedReadiness: PreparationReadiness?
     if restoredTags.isEmpty {
       updatedPreparationDigest = preparationDigest
+      updatedSource = source
       updatedReadiness = readiness
     } else if nextFailover?.missing == next.failover?.missing,
               byTag == next.addressesByTag,
               updatedOutcomes == next.pathOutcomes,
               updatedRetryable.sorted() == next.retryableOptionalPaths.sorted() {
       updatedPreparationDigest = next.preparationDigest
+      updatedSource = next.source
       updatedReadiness = next.readiness ?? readiness
+      // Written again here, the same configuration has other bytes (`\/`), and the manifest is bound to its bytes.
+      if Self.sameJSON(config, next.config),
+         Self.samePolicyManifestIgnoringConfigDigest(policyManifest, next.policyManifest) {
+        updatedConfig = next.config
+        updatedManifest = next.policyManifest
+      }
     } else {
       updatedPreparationDigest = nil
+      updatedSource = nil
       updatedReadiness = readiness
     }
-    return PreparedXray(config: config, addresses: updated.sorted(),
-                        memoryLimitBytes: memoryLimitBytes, failover: nextFailover,
+    return PreparedXray(config: updatedConfig, addresses: updated.sorted(),
+                        memoryLimitBytes: memoryLimitBytes, source: updatedSource, failover: nextFailover,
                         perAppTargetUnresolved: perAppTargetUnresolved, checkRoute: checkRoute, resolversOnly: resolversOnly,
                         addressesByTag: byTag, standbyTags: standbyTags,
                         policyManifest: updatedManifest, preparationDigest: updatedPreparationDigest,

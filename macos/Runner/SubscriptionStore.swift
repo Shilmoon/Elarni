@@ -283,8 +283,10 @@ final class SubscriptionStore {
   // A join or restore must not replace edits saved while the helper was running.
   private var catalogRevision: UInt64 = 0
   // Tracks durable catalog edits that can invalidate an in-flight refresh candidate
-  // (excluding concurrent selection/metadata updates explicitly merged at publication).
+  // (excluding concurrent selection/metadata updates explicitly merged at publication): those of
+  // the whole catalog, and those of one subscription, which leave the others' candidates valid.
   private var durableEditRevision: UInt64 = 0
+  private var subscriptionEditRevisions: [String: UInt64] = [:]
   private(set) var coordinatedRevision: UInt64 = 0
   private(set) var lastRestoreRepairSummary: [String: Any]? = nil
   private let catalogURL: URL
@@ -721,7 +723,7 @@ final class SubscriptionStore {
     let ref = "subscription.\(group.id).source.\(UUID().uuidString.lowercased())"
     try storeSecret(source, ref: ref)
     catalog.subscriptions[index].sourceRef = ref
-    do { try saveCatalog() } catch {
+    do { try saveCatalog(subscriptionID: group.id) } catch {
       catalog.subscriptions[index].sourceRef = group.sourceRef
       deleteSecret(ref)
       throw error
@@ -751,7 +753,7 @@ final class SubscriptionStore {
     )
     catalog.subscriptions.append(record)
     do {
-      try saveCatalog()
+      try saveCatalog(subscriptionID: id)
     } catch {
       catalog.subscriptions.removeAll(where: { $0.id == id })
       deleteSecret(sourceRef)
@@ -901,7 +903,7 @@ final class SubscriptionStore {
       }
       // The core's work suspended the refresh; it goes on only while it is still the current one.
       let index = try requireRefresh(id, generation)
-      let expectedRevision = durableEditRevision
+      let expectedRevision = editRevision(subscriptionID: id)
       let old = catalog.subscriptions[index]
       var metadata: ProviderMetadata
       if let provider = imported.provider {
@@ -1026,12 +1028,12 @@ final class SubscriptionStore {
         catalog.subscriptions[index].status = "approval_required"
         catalog.subscriptions[index].riskCodes = requirement.riskCodes.map(\.rawValue)
         recordFailure(index: index, op: "approval", manual: interactive, category: "authorization")
-        try saveCatalog()
+        try saveCatalog(subscriptionID: id)
       } catch {
         if let warning { challengeVault.revoke(warning.challenge) }
         catalog.subscriptions[index].status = "refresh_failed"
         catalog.subscriptions[index].riskCodes = nil
-        try? saveCatalog()
+        try? saveCatalog(subscriptionID: id)
         throw error
       }
       return SubscriptionOperationResult(
@@ -1071,7 +1073,7 @@ final class SubscriptionStore {
       recordFailure(index: index, op: "failure", code: Self.failureCode(error), manual: interactive,
         category: error is RoutingStoreError ? "routing" :
           (device ? "authorization" : (error as? SubscriptionError == .keychainFailure ? "secret" : "refresh")))
-      if transaction == nil { try? saveCatalog() }
+      if transaction == nil { try? saveCatalog(subscriptionID: id) }
       throw error
     }
   }
@@ -1204,12 +1206,13 @@ final class SubscriptionStore {
   func beginPublication(_ candidate: RefreshCandidate) throws -> Bool {
     guard transaction == nil, !runtimeReconciliationRequired else { throw SubscriptionError.invalidState }
     let index = try requireRefresh(candidate.record.id, candidate.generation)
-    if candidate.expectedRevision != durableEditRevision {
+    let editRevision = editRevision(subscriptionID: candidate.record.id)
+    if candidate.expectedRevision != editRevision {
       let plan = try Self.catalogMutation([
         "op": "refreshPlan",
         "outcome": "staleRevision",
         "expectedRevision": Int(candidate.expectedRevision),
-        "currentRevision": Int(durableEditRevision),
+        "currentRevision": Int(editRevision),
       ])
       if plan["apply"] as? Bool != true { throw CancellationError() }
     }
@@ -1273,7 +1276,7 @@ final class SubscriptionStore {
       try routing.restore(staged, publishedRevision: record.publishedRevision)
       try onTransactionPhase?("afterRoutingWrite")
       try writeApprovalChain(candidate.approvedChain, subscriptionID: record.id)
-      try saveCatalog(coordinatedTarget: targetRevision)
+      try saveCatalog(subscriptionID: record.id, coordinatedTarget: targetRevision)
       try onTransactionPhase?("afterCatalogWrite")
       // Read replacement secrets only after saving the feed. A failed fallback must leave the
       // published catalog intact. Use its actual IDs and the recovery list at publication time.
@@ -1422,7 +1425,7 @@ final class SubscriptionStore {
     refreshGenerations.removeValue(forKey: id)
     catalog.subscriptions[index].fallbackHosts = hosts
     catalog.subscriptions[index].fetchOptions = fetchOptions
-    do { try saveCatalog() } catch { catalog = old; throw error }
+    do { try saveCatalog(subscriptionID: id) } catch { catalog = old; throw error }
     return snapshot()
   }
 
@@ -1875,6 +1878,8 @@ final class SubscriptionStore {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
     }
     let previous = catalog
+    // The only subscription the change touches, for refreshes of the others to go on.
+    let touched = Set(removed.map(\.subscriptionId)), onlySubscription = touched.count == 1 ? touched.first : nil
     var nextCatalog = catalog
     for change in changes {
       guard let subID = change["id"] as? String,
@@ -1903,14 +1908,15 @@ final class SubscriptionStore {
         try routing.restore(reconciled)
         try onTransactionPhase?("afterRoutingWrite")
         catalog = nextCatalog
-        try saveCatalog(coordinatedTarget: targetRevision)
+        try saveCatalog(subscriptionID: onlySubscription, coordinatedTarget: targetRevision)
         try onTransactionPhase?("afterCatalogWrite")
       } else {
-        try commitCoordinatedStores(nextCatalog: nextCatalog, nextRouting: reconciled, targetRevision: targetRevision)
+        try commitCoordinatedStores(nextCatalog: nextCatalog, nextRouting: reconciled, targetRevision: targetRevision,
+                                    subscriptionID: onlySubscription)
       }
     } else {
       catalog = nextCatalog
-      do { try saveCatalog() } catch { catalog = previous; throw error }
+      do { try saveCatalog(subscriptionID: onlySubscription) } catch { catalog = previous; throw error }
     }
     return snapshot()
   }
@@ -1941,10 +1947,11 @@ final class SubscriptionStore {
     if routing.hasV2PolicyState {
       let targetRevision = coordinatedRevision + 1
       let reconciled = try stagedRouting { try reconcilePolicies(in: nextCatalog, revision: targetRevision) }
-      try commitCoordinatedStores(nextCatalog: nextCatalog, nextRouting: reconciled, targetRevision: targetRevision)
+      try commitCoordinatedStores(nextCatalog: nextCatalog, nextRouting: reconciled, targetRevision: targetRevision,
+                                  subscriptionID: subID)
     } else {
       catalog = nextCatalog
-      do { try saveCatalog() } catch { catalog = previous; throw error }
+      do { try saveCatalog(subscriptionID: subID) } catch { catalog = previous; throw error }
     }
     return snapshot()
   }
@@ -1982,7 +1989,7 @@ final class SubscriptionStore {
     var schedule = catalog.subscriptions[index].refreshSchedule ?? RefreshSchedule(nextRefreshAt: now())
     schedule.nextRefreshAt = now(); schedule.retryAt = nil
     catalog.subscriptions[index].refreshSchedule = schedule
-    do { try saveCatalog() } catch { catalog = previous; throw error }
+    do { try saveCatalog(subscriptionID: subscriptionID) } catch { catalog = previous; throw error }
     return snapshot()
   }
 
@@ -2070,7 +2077,7 @@ final class SubscriptionStore {
       if let node = catalog.subscriptions[index].nodes.firstIndex(where: { $0.id == id }) {
         let previous = catalog
         edit(&catalog.subscriptions[index].nodes[node])
-        do { try saveCatalog() } catch { catalog = previous; throw error }
+        do { try saveCatalog(subscriptionID: catalog.subscriptions[index].id) } catch { catalog = previous; throw error }
         return
       }
     }
@@ -3214,11 +3221,12 @@ final class SubscriptionStore {
         try storeSecret(node.outbound, ref: ref); refs.append(ref)
         let provider = try (raw["providerName"] as? String).map(storedName)
         guard let facts = try requestNodeFacts([(node.format, node.outbound)]).first else { throw SubscriptionError.invalidFeed }
+        let endpoint = storedEndpointFacts(outbound: node.outbound)
         return SubscriptionNode(id: nodeID, name: provider ?? node.name, protocolName: node.protocolName,
           transport: node.transport, security: node.security, outboundRef: ref, format: node.format,
           groups: node.groups, groupOverrides: raw["groupOverrides"] as? [String: String],
           ipPreference: raw["ipPreference"] as? String, favorite: raw["favorite"] as? Bool == true ? true : nil,
-          manualName: provider == nil ? nil : node.name, probeKeys: probeKeys(outbound: node.outbound).sorted(),
+          manualName: provider == nil ? nil : node.name, probeKeys: endpoint.probeKeys.sorted(), xdns: endpoint.xdns ? true : nil,
           serverRouting: node.serverRouting, policyFacts: facts)
       }
     }
@@ -3971,7 +3979,7 @@ final class SubscriptionStore {
     defer { if refreshGenerations[record.id] == generation { refreshGenerations.removeValue(forKey: record.id) } }
     guard let publishRefresh else { throw SubscriptionError.invalidState }
     try await publishRefresh(RefreshCandidate(record: record, generation: generation,
-      expectedRevision: durableEditRevision, routingContent: nil,
+      expectedRevision: editRevision(subscriptionID: record.id), routingContent: nil,
       approvedChain: try readApprovalChain(subscriptionID: record.id)))
     return SubscriptionOperationResult(snapshot: snapshot(), removedSelection: false, warning: nil)
   }
@@ -4014,7 +4022,7 @@ final class SubscriptionStore {
     do {
       guard let publishRefresh else { throw SubscriptionError.invalidState }
       try await publishRefresh(RefreshCandidate(record: replacement.record, generation: generation,
-        expectedRevision: durableEditRevision, routingContent: nil, approvedChain: approvedChain))
+        expectedRevision: editRevision(subscriptionID: record.id), routingContent: nil, approvedChain: approvedChain))
     } catch {
       if transaction == nil {
         let retained = Set(catalog.subscriptions.flatMap { $0.allNodes.map(\.outboundRef) + ($0.retiredSecretRefs ?? []) + [$0.finalURLRef].compactMap { $0 } })
@@ -4088,7 +4096,7 @@ final class SubscriptionStore {
     do {
       guard let publishRefresh else { throw SubscriptionError.invalidState }
       try await publishRefresh(RefreshCandidate(record: record, generation: generation,
-        expectedRevision: durableEditRevision, routingContent: nil,
+        expectedRevision: editRevision(subscriptionID: record.id), routingContent: nil,
         approvedChain: try readApprovalChain(subscriptionID: record.id), merge: editMerge))
     } catch {
       if transaction == nil, !catalog.subscriptions.contains(where: {
@@ -4529,10 +4537,12 @@ final class SubscriptionStore {
     if resolution?["target"] != nil { try enforcePolicyBudgets(profileIDs: touched) }
   }
 
+  /// `subscriptionID`: as for `saveCatalog`.
   private func commitCoordinatedStores(
     nextCatalog: SubscriptionCatalog,
     nextRouting: Data,
-    targetRevision: UInt64
+    targetRevision: UInt64,
+    subscriptionID: String? = nil
   ) throws {
     guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
       throw SubscriptionError.invalidState
@@ -4559,7 +4569,7 @@ final class SubscriptionStore {
       try routing.restore(nextRouting)
       try onTransactionPhase?("afterRoutingWrite")
       catalog = nextCatalog
-      try saveCatalog(coordinatedTarget: targetRevision)
+      try saveCatalog(subscriptionID: subscriptionID, coordinatedTarget: targetRevision)
       try onTransactionPhase?("afterCatalogWrite")
       marker.phase = "acknowledged"
       marker.committedSubscriptionsDigest = seal.digest(of: catalogURL)
@@ -4909,7 +4919,13 @@ final class SubscriptionStore {
     )
   }
 
-  private func saveCatalog(affectsRefreshMerge: Bool = true, coordinatedTarget: UInt64? = nil, bumpCoordinated: Bool = true) throws {
+  /// Changes with an edit of the whole catalog or of this subscription.
+  private func editRevision(subscriptionID: String) -> UInt64 {
+    durableEditRevision &+ subscriptionEditRevisions[subscriptionID, default: 0]
+  }
+
+  /// `subscriptionID`: the only subscription this save changes, nil for a save that may change others.
+  private func saveCatalog(subscriptionID: String? = nil, affectsRefreshMerge: Bool = true, coordinatedTarget: UInt64? = nil, bumpCoordinated: Bool = true) throws {
     let previousCoordinated = coordinatedRevision
     let previousCatalogRevision = catalog.catalogRevision
     if let coordinatedTarget {
@@ -4928,7 +4944,10 @@ final class SubscriptionStore {
       throw error
     }
     catalogRevision &+= 1
-    if affectsRefreshMerge { durableEditRevision &+= 1 }
+    if affectsRefreshMerge {
+      if let subscriptionID { subscriptionEditRevisions[subscriptionID, default: 0] &+= 1 }
+      else { durableEditRevision &+= 1 }
+    }
     routing.setCoordinatedRevision(coordinatedRevision)
   }
 

@@ -152,3 +152,31 @@ func TestTrackedPingsQueuedTogetherAllComplete(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Elarni: a tracked PING whose write the socket refused was packed again at once, over a thousand times in
+// 20 ms, until the congestion window was full, and nothing new went out when the network was back.
+func TestARefusedTrackedPingIsRetriedWithAPause(t *testing.T) {
+	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { socket.Close() })
+	pc := &rejectingPacketConn{PacketConn: socket}
+	conn, str := dialEchoThrough(t, pc)
+
+	pc.reject.Store(true)
+	sent := conn.PingSent()
+	time.Sleep(200 * time.Millisecond)
+	refused := pc.rejected.Load()
+	pc.reject.Store(false)
+	// about 4 retries, and what loss recovery sends
+	if refused == 0 || refused > 30 {
+		t.Fatalf("%d writes in 200 ms while the socket refused them, want a few", refused)
+	}
+	select {
+	case <-sent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a refused PING was not sent once writes went through")
+	}
+	echoPing(t, str)
+}

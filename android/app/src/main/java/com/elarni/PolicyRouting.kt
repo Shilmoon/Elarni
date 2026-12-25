@@ -1109,7 +1109,7 @@ object PolicyRouting {
         var blocked = 0; var empty = 0
         catalog.policyGroups.forEach { g ->
             if (g.objects("members").isEmpty()) empty++
-            if (g.string("blockedReason").isNotEmpty() || (g.string("strategy") == "select" && g.string("selectedMemberId").isEmpty())) blocked++
+            else if (g.string("blockedReason").isNotEmpty() || (g.string("strategy") == "select" && g.string("selectedMemberId").isEmpty())) blocked++
         }
         return PolicyHealthSummary(pending, unavailable, blocked, empty)
     }

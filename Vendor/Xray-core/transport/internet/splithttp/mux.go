@@ -237,8 +237,8 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxCl
 				", leftUsage = ", xmuxClient.leftUsage,
 				", LeftRequests = ", xmuxClient.LeftRequests.Load(),
 				", UnreusableAt = ", xmuxClient.UnreusableAt)
+			m.trackRetired(xmuxClient) // Elarni: before NotUsed, which lets the last session close and untrack it
 			xmuxClient.NotUsed.Store(true)
-			m.trackRetired(xmuxClient)
 			removed = append(removed, xmuxClient)
 			m.xmuxClients = append(m.xmuxClients[:i], m.xmuxClients[i+1:]...)
 		} else {
@@ -344,8 +344,8 @@ func pick(xmuxClients []*XmuxClient) *XmuxClient {
 func (m *XmuxManager) retire() []*XmuxClient {
 	retired := m.xmuxClients
 	for _, xmuxClient := range retired {
+		m.trackRetired(xmuxClient) // before NotUsed, as in getXmuxClient
 		xmuxClient.NotUsed.Store(true)
-		m.trackRetired(xmuxClient)
 	}
 	m.xmuxClients = nil
 	return retired

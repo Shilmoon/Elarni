@@ -5,11 +5,14 @@ package dns
 import (
 	"context"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
+	"golang.org/x/net/route"
+	"golang.org/x/sys/unix"
 )
 
 // The physical interface System DNS asks on is a default route's, and never a tunnel's.
@@ -32,9 +35,47 @@ func TestScopedSystemDNSPicksAPhysicalInterface(t *testing.T) {
 			t.Errorf("%s was taken for a physical interface", name)
 		}
 	}
-	for _, name := range []string{"en0", "en7", "pdp_ip0"} {
-		if !physicalInterface(&net.Interface{Name: name, Flags: net.FlagUp}) {
+	for _, name := range []string{"en0", "en7"} {
+		if !physicalInterface(&net.Interface{Name: name, Flags: net.FlagUp | net.FlagBroadcast}) {
 			t.Errorf("%s was not taken for a physical interface", name)
+		}
+	}
+}
+
+// On mobile data the only default route is the point-to-point pdp_ip0's, which has no gateway.
+func TestScopedSystemDNSAsksOnCellularOnlyWithoutAnotherNetwork(t *testing.T) {
+	tunnel := net.FlagUp | net.FlagPointToPoint | net.FlagMulticast | net.FlagRunning
+	links := map[int]*net.Interface{
+		2: {Index: 2, Name: "pdp_ip0", Flags: tunnel},
+		3: {Index: 3, Name: "en0", Flags: net.FlagUp | net.FlagBroadcast | net.FlagMulticast | net.FlagRunning},
+		4: {Index: 4, Name: "utun3", Flags: tunnel},
+		5: {Index: 5, Name: "ipsec0", Flags: tunnel},
+		6: {Index: 6, Name: "ppp0", Flags: tunnel},
+		7: {Index: 7, Name: "pdp_ipsec0", Flags: tunnel},
+	}
+	const gateway = unix.RTF_GATEWAY
+	v4 := func(index, flags int) route.Message {
+		return &route.RouteMessage{Index: index, Flags: unix.RTF_UP | flags, Addrs: []route.Addr{&route.Inet4Addr{}, nil, &route.Inet4Addr{}}}
+	}
+	v6 := func(index, flags int) route.Message {
+		return &route.RouteMessage{Index: index, Flags: unix.RTF_UP | flags, Addrs: []route.Addr{&route.Inet6Addr{}, nil, &route.Inet6Addr{}}}
+	}
+	tunnels := []route.Message{v4(4, 0), v4(4, gateway), v6(4, 0), v4(5, 0), v4(5, gateway), v4(6, 0), v4(6, gateway), v4(7, 0), v4(7, gateway)}
+	for name, test := range map[string]struct {
+		routes []route.Message
+		want   int
+	}{
+		"mobile data":                      {[]route.Message{v4(2, 0)}, 2},
+		"mobile data over IPv6":            {[]route.Message{v6(2, 0)}, 2},
+		"Wi-Fi before mobile data":         {[]route.Message{v4(2, 0), v4(3, gateway)}, 3},
+		"IPv6 Wi-Fi before mobile data":    {[]route.Message{v4(2, 0), v6(3, gateway)}, 3},
+		"IPv4 before IPv6":                 {[]route.Message{v6(3, gateway), v4(3, gateway)}, 3},
+		"a link route is no Wi-Fi network": {[]route.Message{v4(3, 0)}, 0},
+		"only VPNs":                        {nil, 0},
+	} {
+		index, err := defaultInterface(append(slices.Clone(tunnels), test.routes...), func(index int) (*net.Interface, error) { return links[index], nil })
+		if index != test.want || (err != nil) != (test.want == 0) {
+			t.Errorf("%s: interface %d, %v, want %d", name, index, err, test.want)
 		}
 	}
 }

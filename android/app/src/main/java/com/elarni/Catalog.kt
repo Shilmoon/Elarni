@@ -5,6 +5,7 @@ import android.os.Build
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.IDN
 import java.net.URI
 
 class ResourceReview(val catalog: Catalog, val routeID: String, val url: String, val warning: JSONObject, val kind: String = "") : Exception()
@@ -520,7 +521,7 @@ class Catalog(
         if (safeURL(url) == null) throw AppFailure("invalid_target")
         sources.firstOrNull { it.string("url") == url }?.let { return it.string("id") }
         val id = newId()
-        putSource(obj("id" to id, "url" to url, "name" to input.string("name", URI(url).host),
+        putSource(obj("id" to id, "url" to url, "name" to input.string("name", host(url).orEmpty()),
             "importedName" to input.opt("name"), "shareLink" to input.opt("shareLink"),
             "format" to "source", "status" to "pending", "nodes" to JSONArray(), "links" to obj("source" to url)))
         return id
@@ -534,7 +535,7 @@ class Catalog(
         val id = added.string("id"); val url = added.string("url")
         if (id.isEmpty() || safeURL(url) == null || URI(url).port.let { it != -1 && it !in 1..65535 } ||
             sources.any { it.string("id") == id || it.string("url") == url }) return null
-        return obj("id" to id, "url" to url, "name" to added.string("name", URI(url).host), "importedName" to added.opt("importedName"),
+        return obj("id" to id, "url" to url, "name" to added.string("name", host(url).orEmpty()), "importedName" to added.opt("importedName"),
             "shareLink" to added.opt("shareLink"), "format" to "source", "status" to "pending", "nodes" to JSONArray(), "links" to obj("source" to url))
     }
     /** Stores [added] ([failedImport]) with its failed first download [code], so that Download options and Refresh reach it;
@@ -634,7 +635,7 @@ class Catalog(
             source.put("url", migrated).put("shareLink", migrated)
         }
         if (targetFormat == "source" && imported.string("fallbackURL").isNotEmpty()) source.put("fallbackURL", imported.getString("fallbackURL"))
-        val fallbackHost = runCatching { URI(feed.getString("url")).host }.getOrNull()?.takeIf(String::isNotEmpty) ?: feed.getString("url")
+        val fallbackHost = runCatching { host(feed.getString("url")) }.getOrNull()?.takeIf(String::isNotEmpty) ?: feed.getString("url")
         val title = provider.string("title").ifEmpty { null } ?: source.string("importedName", source.string("providerName", fallbackHost))
         source.put("providerName", title).put("name", source.string("manualName", title))
             .put("nodes", JSONArray(merged.nodes)).put("hiddenNodes", JSONArray(merged.hidden)).put("metadata", metadata).put("links", links)
@@ -986,6 +987,7 @@ class Catalog(
         val lists = if (sourceId.isEmpty() && !onlyMissing) JSONObject() else previous.copy()
         val revisions = if (sourceId.isEmpty() && !onlyMissing) JSONObject() else previousRevs.copy()
         var error: String? = null
+        val failed = mutableListOf<String>()
         sources.forEach { source ->
             val sid = source.getString("id")
             try {
@@ -996,7 +998,7 @@ class Catalog(
                     "url" to url, "matchMode" to matchMode, "status" to if (domains.length() == 0) "empty" else "ready", "updatedAt" to time))
             } catch (failure: AppFailure) {
                 if (sourceId.isNotEmpty() || failure.code in listOf("cancelled", "fetch_cancelled")) throw failure
-                error = error ?: failure.code
+                error = error ?: failure.code; failed += sid
                 previous.optJSONArray(sid)?.let { lists.put(sid, it) }
                 previousRevs.optJSONObject(sid)?.let { revisions.put(sid, it) }
             }
@@ -1009,8 +1011,21 @@ class Catalog(
             if (revisions.length() > 0) route.put("listRevisions", revisions) else route.remove("listRevisions")
         }
         route.put("managedApprovalRequired", JSONArray(waiting.sorted()))
-        if (sourceId.isNotEmpty()) { if (waiting.isEmpty()) route.put("managedError", JSONObject.NULL); return }
-        if (onlyMissing && error == null && waiting.isNotEmpty()) { route.put("managedError", "approval_required"); return }
+        if (sourceId.isNotEmpty()) {
+            // The error of the other lists stays until they are refreshed too.
+            val before = route.strings("managedFailedLists"); val left = before - sourceId
+            route.put("managedFailedLists", JSONArray(left))
+            if (waiting.isEmpty() && (route.string("managedError") == "approval_required" || left.isEmpty() && (before.isNotEmpty() || all.size == 1)))
+                route.put("managedError", JSONObject.NULL)
+            return
+        }
+        // The lists this left alone keep their failure, its error and its retry.
+        val left = if (onlyMissing) route.strings("managedFailedLists").filter { id -> all.any { it.string("id") == id } } - sources.map { it.string("id") }.toSet() else emptyList()
+        if (error == null && (left.isNotEmpty() || onlyMissing && waiting.isNotEmpty())) {
+            route.put("managedFailedLists", JSONArray(left))
+            if (waiting.isNotEmpty()) route.put("managedError", "approval_required")
+            return
+        }
         val existing = if (route.isNull("nextManagedRefreshAt")) null
             else route.optDouble("nextManagedRefreshAt", Double.NaN).takeIf { it.isFinite() }
         val outcome = managedRefreshSchedule(
@@ -1026,7 +1041,7 @@ class Catalog(
             ),
             domain,
         )
-        route.put("managedError", error ?: JSONObject.NULL)
+        route.put("managedError", error ?: JSONObject.NULL).put("managedFailedLists", JSONArray(left + failed))
             .put("managedFailures", outcome.getInt("failures"))
             .put("nextManagedRefreshAt", outcome.getDouble("nextRefreshAt"))
     }
@@ -1693,7 +1708,7 @@ class Catalog(
         if (preview) return obj("preview" to true, "removedPolicyBindings" to removedBindings)
         val original = target.getJSONObject("original").toString()
         target.remove("policy")
-        importRouting(original, update = id, domain = domain)
+        importRouting(original, update = id, own = target.string("providerSubscriptionId").isEmpty(), domain = domain)
         route(id).put("edited", false)
         reconcilePolicy(domain = domain)
         return obj("removedPolicyBindings" to removedBindings)
@@ -2274,9 +2289,20 @@ class Catalog(
         /** [text] when it is a link Elarni may fetch or open, else null. A feed's link has no fragment; a provider's support,
          *  account or banner link, which only opens, may have one ([fragment]), as the core's display links may (D-9c). */
         fun safeURL(text: String, fragment: Boolean = false): String? = try {
-            val value = URI(text)
-            if (text.isEmpty() || text.length > 16384 || text.any { it.code < 32 } || value.scheme?.lowercase() !in listOf("http", "https") || value.host.isNullOrEmpty() || value.userInfo != null || value.fragment != null && !fragment) null else text
+            val value = URI(text); val address = address(value)
+            if (text.isEmpty() || text.length > 16384 || text.any { it.code < 32 } || value.scheme?.lowercase() !in listOf("http", "https") || address.host.isNullOrEmpty() || address.userInfo != null || value.fragment != null && !fragment) null else text
         } catch (_: Exception) { null }
+        /** The host of [url], one in other letters than Latin ones as DNS asks for it. */
+        fun host(url: String): String? = address(URI(url)).host
+        /** [uri]'s scheme and authority. [URI] reads neither a host in other letters nor the port beside it, so such a host is
+         *  converted, and refused with what a link's address may not have: its port is not read again. */
+        private fun address(uri: URI): URI {
+            val authority = uri.rawAuthority
+            if (uri.host != null || authority == null || authority.all { it.code < 128 }) return uri
+            val host = authority.substringBeforeLast(':')
+            return URI(uri.scheme, IDN.toASCII(host, IDN.USE_STD3_ASCII_RULES) + authority.substring(host.length), null, null, null)
+                .also { require(it.port == -1 || it.port in 1..65535) }
+        }
         /** Whether [node]'s last success was with its current configuration, as desktop and iPhone tell. */
         fun successCurrent(node: JSONObject) = !node.isNull("lastSuccessAt") && node.string("lastSuccessRevision").isNotEmpty() &&
             node.string("lastSuccessRevision") == node.string("configurationRevision", node.string("id"))

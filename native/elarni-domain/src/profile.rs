@@ -2654,12 +2654,15 @@ fn compile_tunnel_internal(
             effective_preferred_ip,
             &dns_outbound_tag,
         )?;
-        let strategy_resolves = matches!(
-            owned
-                .pointer("/routing/domainStrategy")
-                .and_then(Value::as_str),
-            Some("IPIfNonMatch" | "IPOnDemand")
-        );
+        // Xray reads the strategy in any case.
+        let strategy_resolves = owned
+            .pointer("/routing/domainStrategy")
+            .and_then(Value::as_str)
+            .is_some_and(|strategy| {
+                ["IPIfNonMatch", "IPOnDemand"]
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(strategy))
+            });
         let needs_preliminary_dns = strategy_resolves
             && (v2.rules.iter().any(|r| !r.ips.is_empty()) || provider_has_ip_rule);
         let needs_default_dns = policy_draft

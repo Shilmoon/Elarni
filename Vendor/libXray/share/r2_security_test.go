@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -644,6 +645,14 @@ func TestR2TrojanWhitespaceSecurityDefaultsToTLS(t *testing.T) {
 	}
 }
 
+// tunnelInbounds makes a client config one that WindowsTunnelConfig takes.
+func tunnelInbounds() []any {
+	return []any{
+		map[string]any{"protocol": "tun"},
+		map[string]any{"protocol": "socks", "listen": "127.0.0.1", "port": float64(10890)},
+	}
+}
+
 func TestClientPolicyRejectsForgedInternalPolicyFields(t *testing.T) {
 	baseOutbound := map[string]any{
 		"tag":      "proxy",
@@ -654,7 +663,7 @@ func TestClientPolicyRejectsForgedInternalPolicyFields(t *testing.T) {
 		},
 	}
 	base := func() map[string]any {
-		return map[string]any{"outbounds": []any{baseOutbound}}
+		return map[string]any{"inbounds": tunnelInbounds(), "outbounds": []any{baseOutbound}}
 	}
 	mustMarshal := func(v any) []byte {
 		raw, err := json.Marshal(v)
@@ -662,6 +671,10 @@ func TestClientPolicyRejectsForgedInternalPolicyFields(t *testing.T) {
 			t.Fatal(err)
 		}
 		return raw
+	}
+
+	if _, err := WindowsTunnelConfig(mustMarshal(base()), "elarni-fixture"); err != nil {
+		t.Fatalf("WindowsTunnelConfig rejected the unmodified config: %v", err)
 	}
 
 	// Forged manifest/policy fields must be rejected at EVERY boundary (import, raw execution,
@@ -910,8 +923,15 @@ func TestReservedPolicyTagsRejectedAtUntrustedImportBoundaries(t *testing.T) {
 			if err := ValidateClientFileAccess(raw); err == nil {
 				t.Fatalf("ValidateClientFileAccess accepted reserved policy tag (%s)", name)
 			}
-			if _, err := WindowsTunnelConfig(raw, "elarni-fixture"); err == nil {
+			cfg["inbounds"] = tunnelInbounds()
+			tunnel := mustMarshal(cfg)
+			if _, err := WindowsTunnelConfig(tunnel, "elarni-fixture"); err == nil {
 				t.Fatalf("WindowsTunnelConfig accepted reserved policy tag (%s)", name)
+			}
+			// The tag alone is refused: the same config without the reserved prefix is taken.
+			plain := regexp.MustCompile("(?i)elarni-policy-").ReplaceAll(tunnel, []byte("plain-"))
+			if _, err := WindowsTunnelConfig(plain, "elarni-fixture"); err != nil {
+				t.Fatalf("WindowsTunnelConfig rejected the config without a reserved tag (%s): %v", name, err)
 			}
 		})
 	}

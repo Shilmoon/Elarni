@@ -265,18 +265,12 @@ struct CoreChecks {
       }
     }
 
-    try await checkConcurrentCommands()
-    passed += 1
-    print("PASS concurrent probes retain command ordering and stop cancellation")
-
-    try await checkReadsDuringAutomaticWork()
-    try await checkWaitingChanges()
-    passed += 1
-    print("PASS a read does not wait for automatic work, and still waits for a command")
-
-    try await checkReconnectCommands()
-    passed += 1
-    print("PASS reconnect switches, restores failures, and yields to Stop")
+    try await checkAsync("concurrent probes retain command ordering and stop cancellation") { try await checkConcurrentCommands() }
+    try await checkAsync("a read does not wait for automatic work, and still waits for a command") {
+      try await checkReadsDuringAutomaticWork()
+      try await checkWaitingChanges()
+    }
+    try await checkAsync("reconnect switches, restores failures, and yields to Stop") { try await checkReconnectCommands() }
 
     try check("concurrent stop joins and invokes every completion once outside its lock") {
       let lifecycle = ProviderLifecycleCoordinator()
@@ -332,148 +326,148 @@ struct CoreChecks {
     // connections: the monitor claims the failure state for its generation, then stops the core; the failure
     // keeps the routes. It leaves a core alone that a switch or Stop owns by then, and keeps polling while a
     // switch owns it so a pre-commit failure still loses the unhealthy core.
-    for failsToStop in [false, true] {
-      let lifecycle = ProviderLifecycleCoordinator()
-      let generation = lifecycle.beginStart()!
-      try expect(lifecycle.markRunning(generation), "startup transition")
-      let core = LostCore(lifecycle, failsToStop: failsToStop)
-      let protected = await ProviderCoreLoss.protect(core: core, lifecycle: lifecycle, generation: generation)
-      try expect(protected == .protected, "lost core did not enter the failure state")
-      try expect(core.stops.snapshot == [.protectedFailure(generation)], "lost core stopped before its generation failed")
-      try expect(lifecycle.state == .protectedFailure(generation), "lost core left \(lifecycle.state.label)")
-      let again = await ProviderCoreLoss.protect(core: core, lifecycle: lifecycle, generation: generation)
-      try expect(again == .done && core.stops.snapshot.count == 1, "a failed generation was stopped again")
-      let switching = ProviderLifecycleCoordinator()
-      let other = switching.beginStart()!
-      try expect(switching.markRunning(other) && switching.beginSwitch() == .admitted(other), "switch admission")
-      let owned = LostCore(switching, failsToStop: failsToStop)
-      let taken = await ProviderCoreLoss.protect(core: owned, lifecycle: switching, generation: other)
-      try expect(taken == .keepMonitoring && owned.stops.snapshot.isEmpty && switching.state == .switching(other),
-                 "monitor stopped a switching core or gave up early: \(taken)")
-      // Reverse ordering: the switch won before protect, then failed before commit and restored `.running`.
-      // Because the monitor kept polling, the next poll claims the failure and stops the unhealthy core.
-      try expect(switching.finishSwitch(other, restored: true), "pre-commit switch failure did not finish")
-      try expect(switching.state == .running(other), "pre-commit switch did not restore running")
-      let recovered = await ProviderCoreLoss.protect(core: owned, lifecycle: switching, generation: other)
-      try expect(recovered == .protected && owned.stops.snapshot == [.protectedFailure(other)] &&
-                 switching.state == .protectedFailure(other),
-                 "monitor did not stop unhealthy core after pre-commit switch failure: \(recovered), \(switching.state.label)")
-      // A generation stopped by Stop ends monitoring without stopping the core from the monitor.
-      let stopping = ProviderLifecycleCoordinator()
-      let ended = stopping.beginStart()!
-      try expect(stopping.markRunning(ended), "startup transition")
-      _ = stopping.beginStop {}
-      let stoppedCore = LostCore(stopping, failsToStop: failsToStop)
-      let afterStop = await ProviderCoreLoss.protect(core: stoppedCore, lifecycle: stopping, generation: ended)
-      try expect(afterStop == .done && stoppedCore.stops.snapshot.isEmpty && stopping.state == .stopping(ended),
-                 "monitor kept polling or stopped core after Stop: \(afterStop)")
-    }
-    // A switch admitted while the lost core stops, which fails before it commits, restores the state it began
-    // in: that must not be "connected" over the stopped core.
-    do {
-      let lifecycle = ProviderLifecycleCoordinator()
-      let generation = lifecycle.beginStart()!
-      try expect(lifecycle.markRunning(generation), "startup transition")
-      let stopping = Signal(), release = Signal()
-      let core = LostCore(lifecycle, stopping: stopping, release: release)
-      let loss = Task { await ProviderCoreLoss.protect(core: core, lifecycle: lifecycle, generation: generation) }
-      await stopping.wait()
-      let admitted = lifecycle.beginSwitch()
-      try expect(admitted == .admitted(generation), "switch was not admitted while lost core stopped")
-      try expect(lifecycle.state == .switching(generation), "switch did not enter switching state")
-      await release.fire()
-      let protected = await loss.value
-      try expect(lifecycle.finishSwitch(generation, restored: true), "switch did not finish")
-      try expect(lifecycle.state != .running(generation),
-                 "a switch that failed during the stop left a stopped core connected")
-      try expect(protected == .protected && lifecycle.state == .protectedFailure(generation) && core.stops.snapshot.count == 1,
-                 "lost core during a switch: \(protected), \(lifecycle.state.label), \(core.stops.snapshot.count) stops")
-    }
-    // Monitor-loop ordering via ProviderCoreLoss.checkPass (shared with PacketTunnelProvider.runMonitor):
-    // a switch wins before the monitor polls, then fails before commit; the same monitor stays alive on
-    // checkPass returning true without invoking onProtected, and claims/stops the unhealthy core on the
-    // next poll. A committed switch cancels and joins it via `pauseMonitor` without stopping the core.
-    do {
-      let lifecycle = ProviderLifecycleCoordinator()
-      let runtime = ProviderLifecycleRuntime()
-      let generation = lifecycle.beginStart(reserving: { runtime.reserve($0) })!
-      try expect(lifecycle.markRunning(generation), "startup transition")
-      try expect(lifecycle.beginSwitch() == .admitted(generation), "switch admission")
-      let core = LostCore(lifecycle)
-      let protectedCallbacks = Locked<Int>(0)
-      let firstPollDone = Signal(), nextPoll = Signal(), monitorExited = Signal()
-      let launched = runtime.launchMonitor(generation: generation) {
-        defer { Task { await monitorExited.fire() } }
-        var polls = 0
-        while !Task.isCancelled {
-          guard lifecycle.isActive(generation) else { return }
-          let keepMonitoring = await ProviderCoreLoss.checkPass(
-            core: core, lifecycle: lifecycle, generation: generation
-          ) {
-            protectedCallbacks.withValue { $0 += 1 }
+    try await checkAsync("a lost core is stopped in its generation's failure state, which a failed switch keeps") {
+      for failsToStop in [false, true] {
+        let lifecycle = ProviderLifecycleCoordinator()
+        let generation = lifecycle.beginStart()!
+        try expect(lifecycle.markRunning(generation), "startup transition")
+        let core = LostCore(lifecycle, failsToStop: failsToStop)
+        let protected = await ProviderCoreLoss.protect(core: core, lifecycle: lifecycle, generation: generation)
+        try expect(protected == .protected, "lost core did not enter the failure state")
+        try expect(core.stops.snapshot == [.protectedFailure(generation)], "lost core stopped before its generation failed")
+        try expect(lifecycle.state == .protectedFailure(generation), "lost core left \(lifecycle.state.label)")
+        let again = await ProviderCoreLoss.protect(core: core, lifecycle: lifecycle, generation: generation)
+        try expect(again == .done && core.stops.snapshot.count == 1, "a failed generation was stopped again")
+        let switching = ProviderLifecycleCoordinator()
+        let other = switching.beginStart()!
+        try expect(switching.markRunning(other) && switching.beginSwitch() == .admitted(other), "switch admission")
+        let owned = LostCore(switching, failsToStop: failsToStop)
+        let taken = await ProviderCoreLoss.protect(core: owned, lifecycle: switching, generation: other)
+        try expect(taken == .keepMonitoring && owned.stops.snapshot.isEmpty && switching.state == .switching(other),
+                   "monitor stopped a switching core or gave up early: \(taken)")
+        // Reverse ordering: the switch won before protect, then failed before commit and restored `.running`.
+        // Because the monitor kept polling, the next poll claims the failure and stops the unhealthy core.
+        try expect(switching.finishSwitch(other, restored: true), "pre-commit switch failure did not finish")
+        try expect(switching.state == .running(other), "pre-commit switch did not restore running")
+        let recovered = await ProviderCoreLoss.protect(core: owned, lifecycle: switching, generation: other)
+        try expect(recovered == .protected && owned.stops.snapshot == [.protectedFailure(other)] &&
+                   switching.state == .protectedFailure(other),
+                   "monitor did not stop unhealthy core after pre-commit switch failure: \(recovered), \(switching.state.label)")
+        // A generation stopped by Stop ends monitoring without stopping the core from the monitor.
+        let stopping = ProviderLifecycleCoordinator()
+        let ended = stopping.beginStart()!
+        try expect(stopping.markRunning(ended), "startup transition")
+        _ = stopping.beginStop {}
+        let stoppedCore = LostCore(stopping, failsToStop: failsToStop)
+        let afterStop = await ProviderCoreLoss.protect(core: stoppedCore, lifecycle: stopping, generation: ended)
+        try expect(afterStop == .done && stoppedCore.stops.snapshot.isEmpty && stopping.state == .stopping(ended),
+                   "monitor kept polling or stopped core after Stop: \(afterStop)")
+      }
+      // A switch admitted while the lost core stops, which fails before it commits, restores the state it began
+      // in: that must not be "connected" over the stopped core.
+      do {
+        let lifecycle = ProviderLifecycleCoordinator()
+        let generation = lifecycle.beginStart()!
+        try expect(lifecycle.markRunning(generation), "startup transition")
+        let stopping = Signal(), release = Signal()
+        let core = LostCore(lifecycle, stopping: stopping, release: release)
+        let loss = Task { await ProviderCoreLoss.protect(core: core, lifecycle: lifecycle, generation: generation) }
+        await stopping.wait()
+        let admitted = lifecycle.beginSwitch()
+        try expect(admitted == .admitted(generation), "switch was not admitted while lost core stopped")
+        try expect(lifecycle.state == .switching(generation), "switch did not enter switching state")
+        await release.fire()
+        let protected = await loss.value
+        try expect(lifecycle.finishSwitch(generation, restored: true), "switch did not finish")
+        try expect(lifecycle.state != .running(generation),
+                   "a switch that failed during the stop left a stopped core connected")
+        try expect(protected == .protected && lifecycle.state == .protectedFailure(generation) && core.stops.snapshot.count == 1,
+                   "lost core during a switch: \(protected), \(lifecycle.state.label), \(core.stops.snapshot.count) stops")
+      }
+      // Monitor-loop ordering via ProviderCoreLoss.checkPass (shared with PacketTunnelProvider.runMonitor):
+      // a switch wins before the monitor polls, then fails before commit; the same monitor stays alive on
+      // checkPass returning true without invoking onProtected, and claims/stops the unhealthy core on the
+      // next poll. A committed switch cancels and joins it via `pauseMonitor` without stopping the core.
+      do {
+        let lifecycle = ProviderLifecycleCoordinator()
+        let runtime = ProviderLifecycleRuntime()
+        let generation = lifecycle.beginStart(reserving: { runtime.reserve($0) })!
+        try expect(lifecycle.markRunning(generation), "startup transition")
+        try expect(lifecycle.beginSwitch() == .admitted(generation), "switch admission")
+        let core = LostCore(lifecycle)
+        let protectedCallbacks = Locked<Int>(0)
+        let firstPollDone = Signal(), nextPoll = Signal(), monitorExited = Signal()
+        let launched = runtime.launchMonitor(generation: generation) {
+          defer { Task { await monitorExited.fire() } }
+          var polls = 0
+          while !Task.isCancelled {
+            guard lifecycle.isActive(generation) else { return }
+            let keepMonitoring = await ProviderCoreLoss.checkPass(
+              core: core, lifecycle: lifecycle, generation: generation
+            ) {
+              protectedCallbacks.withValue { $0 += 1 }
+            }
+            if !keepMonitoring { return }
+            polls += 1
+            if polls == 1 { await firstPollDone.fire() }
+            await nextPoll.wait()
           }
-          if !keepMonitoring { return }
-          polls += 1
-          if polls == 1 { await firstPollDone.fire() }
-          await nextPoll.wait()
         }
+        try expect(launched, "monitor launch")
+        await firstPollDone.wait()
+        try expect(core.stops.snapshot.isEmpty && protectedCallbacks.snapshot == 0 && lifecycle.state == .switching(generation),
+                   "monitor stopped core or fired failure callback while switch was active")
+        try expect(lifecycle.finishSwitch(generation, restored: true), "switch pre-commit failure")
+        try expect(lifecycle.state == .running(generation), "switch did not restore running")
+        await nextPoll.fire()
+        await monitorExited.wait()
+        try expect(lifecycle.state == .protectedFailure(generation) && core.stops.snapshot == [.protectedFailure(generation)] && protectedCallbacks.snapshot == 1,
+                   "monitor did not claim and stop unhealthy core after failed switch: \(lifecycle.state.label)")
       }
-      try expect(launched, "monitor launch")
-      await firstPollDone.wait()
-      try expect(core.stops.snapshot.isEmpty && protectedCallbacks.snapshot == 0 && lifecycle.state == .switching(generation),
-                 "monitor stopped core or fired failure callback while switch was active")
-      try expect(lifecycle.finishSwitch(generation, restored: true), "switch pre-commit failure")
-      try expect(lifecycle.state == .running(generation), "switch did not restore running")
-      await nextPoll.fire()
-      await monitorExited.wait()
-      try expect(lifecycle.state == .protectedFailure(generation) && core.stops.snapshot == [.protectedFailure(generation)] && protectedCallbacks.snapshot == 1,
-                 "monitor did not claim and stop unhealthy core after failed switch: \(lifecycle.state.label)")
-    }
-    do {
-      let lifecycle = ProviderLifecycleCoordinator()
-      let runtime = ProviderLifecycleRuntime()
-      let generation = lifecycle.beginStart(reserving: { runtime.reserve($0) })!
-      try expect(lifecycle.markRunning(generation), "startup transition")
-      try expect(lifecycle.beginSwitch() == .admitted(generation), "switch admission")
-      let core = LostCore(lifecycle)
-      let protectedCallbacks = Locked<Int>(0)
-      let firstPollDone = Signal()
-      let launched = runtime.launchMonitor(generation: generation) {
-        while !Task.isCancelled {
-          guard lifecycle.isActive(generation) else { return }
-          let keepMonitoring = await ProviderCoreLoss.checkPass(
-            core: core, lifecycle: lifecycle, generation: generation
-          ) {
-            protectedCallbacks.withValue { $0 += 1 }
+      do {
+        let lifecycle = ProviderLifecycleCoordinator()
+        let runtime = ProviderLifecycleRuntime()
+        let generation = lifecycle.beginStart(reserving: { runtime.reserve($0) })!
+        try expect(lifecycle.markRunning(generation), "startup transition")
+        try expect(lifecycle.beginSwitch() == .admitted(generation), "switch admission")
+        let core = LostCore(lifecycle)
+        let protectedCallbacks = Locked<Int>(0)
+        let firstPollDone = Signal()
+        let launched = runtime.launchMonitor(generation: generation) {
+          while !Task.isCancelled {
+            guard lifecycle.isActive(generation) else { return }
+            let keepMonitoring = await ProviderCoreLoss.checkPass(
+              core: core, lifecycle: lifecycle, generation: generation
+            ) {
+              protectedCallbacks.withValue { $0 += 1 }
+            }
+            if !keepMonitoring { return }
+            await firstPollDone.fire()
+            try? await Task.sleep(for: .seconds(60))
           }
-          if !keepMonitoring { return }
-          await firstPollDone.fire()
-          try? await Task.sleep(for: .seconds(60))
         }
+        try expect(launched, "monitor launch")
+        await firstPollDone.wait()
+        await runtime.pauseMonitor(generation) {}
+        try expect(core.stops.snapshot.isEmpty && protectedCallbacks.snapshot == 0 && lifecycle.state == .switching(generation),
+                   "committed switch pause let monitor stop core or fire callback")
       }
-      try expect(launched, "monitor launch")
-      await firstPollDone.wait()
-      await runtime.pauseMonitor(generation) {}
-      try expect(core.stops.snapshot.isEmpty && protectedCallbacks.snapshot == 0 && lifecycle.state == .switching(generation),
-                 "committed switch pause let monitor stop core or fire callback")
-    }
-    // A failed state query (.unknown) enters protectedFailure without stopping a core that may still serve.
-    do {
-      let lifecycle = ProviderLifecycleCoordinator()
-      let generation = lifecycle.beginStart()!
-      try expect(lifecycle.markRunning(generation), "startup transition")
-      let core = LostCore(lifecycle, reportedState: .unknown)
-      var protectedCount = 0
-      let keepMonitoring = await ProviderCoreLoss.checkPass(
-        core: core, lifecycle: lifecycle, generation: generation
-      ) {
-        protectedCount += 1
+      // A failed state query (.unknown) enters protectedFailure without stopping a core that may still serve.
+      do {
+        let lifecycle = ProviderLifecycleCoordinator()
+        let generation = lifecycle.beginStart()!
+        try expect(lifecycle.markRunning(generation), "startup transition")
+        let core = LostCore(lifecycle, reportedState: .unknown)
+        var protectedCount = 0
+        let keepMonitoring = await ProviderCoreLoss.checkPass(
+          core: core, lifecycle: lifecycle, generation: generation
+        ) {
+          protectedCount += 1
+        }
+        try expect(!keepMonitoring && protectedCount == 1 && lifecycle.state == .protectedFailure(generation) && core.stops.snapshot.isEmpty,
+                   "state query error stopped core or failed to enter protectedFailure: keep=\(keepMonitoring), stops=\(core.stops.snapshot.count)")
       }
-      try expect(!keepMonitoring && protectedCount == 1 && lifecycle.state == .protectedFailure(generation) && core.stops.snapshot.isEmpty,
-                 "state query error stopped core or failed to enter protectedFailure: keep=\(keepMonitoring), stops=\(core.stops.snapshot.count)")
     }
-    passed += 1
-    print("PASS a lost core is stopped in its generation's failure state, which a failed switch keeps")
 
     try check("a packet bridge lost while its generation owns it ends that generation in failure") {
       // Startup: the pump runs before markRunning, so the bridge can be lost while still starting.
@@ -660,6 +654,19 @@ struct CoreChecks {
         try expect(!cancellations.cancel(completed), "late cancel on finished switch claimed active")
       }
       try expect(!cancellations.saturated && cancellations.admit(UUID()), "finished-switch cancels saturated cache")
+      // A switch that waits for a path restart is handled twice.
+      cancellations.reset()
+      let waiting = UUID()
+      try expect(cancellations.admit(waiting), "waiting switch rejected")
+      cancellations.release(waiting)
+      try expect(cancellations.admit(waiting), "released switch rejected when it was handled again")
+      cancellations.release(waiting)
+      _ = cancellations.cancel(waiting)
+      try expect(!cancellations.admit(waiting), "released switch forgot its cancellation")
+      let cancelledFirst = UUID()
+      try expect(cancellations.admit(cancelledFirst) && cancellations.cancel(cancelledFirst), "active cancellation lost")
+      cancellations.release(cancelledFirst)
+      try expect(!cancellations.admit(cancelledFirst), "release cleared an active cancellation")
     }
 
     try check("path restart yield identity resets per restart on the same lifecycle generation") {
@@ -752,8 +759,11 @@ struct CoreChecks {
       try expect(!runtime.sharedKeychainResolved && !runtime.reserve(ProviderLifecycleGeneration(rawValue: 3)), "stale callback detached current generation")
     }
 
-    try await cleanupChecks()
-    passed += 2
+    for deadlineFirst in [false, true] {
+      try await checkAsync("cleanup \(deadlineFirst ? "deadline quarantines late owners" : "joins startup before stopping resources")") {
+        try await cleanupCheck(deadlineFirst: deadlineFirst)
+      }
+    }
 
     try check("plan envelopes reject tampering, schema and bounds") {
       let valid = try plan()
@@ -1137,16 +1147,11 @@ struct CoreChecks {
       try expect(after.preparationMatches(after), "identical preparation must match")
     }
 
-    try await checkEndpointRetryCoordinator()
-    passed += 1
-    try await checkIncrementalInputBudgetLoading()
-    passed += 1
-    try await checkLivePolicyControl()
-    passed += 1
-    try await checkV2AdoptionAndPathRetryFencing()
-    passed += 1
-    try await checkAtomicReloadCancellationAndPathMoveFencing()
-    passed += 1
+    try await checkAsync("F3 endpoint retry recovers on stable network, releases defer on error, discards stale completions, and joins shutdown") { try await checkEndpointRetryCoordinator() }
+    try await checkAsync("incremental combined input loader enforces 768 KiB cap before reading remaining secrets") { try await checkIncrementalInputBudgetLoading() }
+    try await checkAsync("live policy commands reach the core whole and restart nothing") { try await checkLivePolicyControl() }
+    try await checkAsync("v2 plan adoption accepts live select and fences stale adoptions after path retry or network move") { try await checkV2AdoptionAndPathRetryFencing() }
+    try await checkAsync("atomic routing reload fences cancellation and path moves and never falsely reports old config restored") { try await checkAtomicReloadCancellationAndPathMoveFencing() }
 
     try check("a plan's failover servers are bounded and belong to a profile tunnel on tun2proxy") {
       let failover: [String: Any] = ["servers": ["fixture.backup"], "targets": ["https://probe.invalid/"]]
@@ -2589,6 +2594,12 @@ struct CoreChecks {
       badEp.attempts = 0
       _ = badEp
     }
+    try check("a check page's scheme counts in either case") {
+      for url in ["https://example.com/ok", "HTTPS://example.com/ok", "Http://example.com/ok"] {
+        try AutomationConfiguration.Target(id: "t1", url: url, expectedStatus: 204, expectedBody: "").validate()
+      }
+      try rejects { try AutomationConfiguration.Target(id: "t1", url: "FTP://example.com/ok", expectedStatus: 204, expectedBody: "").validate() }
+    }
     try check("shared AutomationConfiguration.afterManualChoice handles disabled, fixed, and reordered backups") {
       let target = AutomationConfiguration.Target(id: "t1", url: "https://www.gstatic.com/generate_204", expectedStatus: 204, expectedBody: "")
       let disabled = AutomationConfiguration(enabled: false, policy: .orderedFallback, subscriptionID: "s1", nodeIDs: ["a", "b"], targets: [target], russianEntryNodeIDs: ["b"])
@@ -2724,7 +2735,9 @@ struct CoreChecks {
       let recovery = bounded["recovery"] as? [String: Any] ?? [:]
       try expect(recovery["policy"] as? String == "lowestLatency" && recovery["lastResult"] as? String == "healthFailure",
                  "Apple recovery policy or extra status lost")
-      for code in DiagnosticsAllowlists.commonIssueCodes {
+      let raised = ["route_model_too_large", "invalid_route_enforcement", "missing_geodata", "storage_unavailable", "busy",
+        "per_app_proxy_own_port", "policy_reference_missing", "routing_export_not_representable"]
+      for code in DiagnosticsAllowlists.commonIssueCodes.union(raised) {
         let single = ConnectionSupportSnapshot.make(state: "disconnected", provider: [:], automation: [:], issueCodes: [code])
         try expect(single["recentIssues"] as? [String] == [code], "allowlisted issue code lost: \(code)")
       }
@@ -2860,6 +2873,8 @@ struct CoreChecks {
       // PreparedXray.restoring rebinds policyManifest.configDigest to SHA256(config), drops restored paths
       // from retryableOptionalPaths, updates pathOutcomes/preparationDigest, and samePolicyManifestIgnoringConfigDigest
       // ignores only configDigest.
+      let restoredConfigJSON = "{\"outbounds\":[{\"tag\":\"proxy\"},{\"tag\":\"elarni-failover-1\"},{\"tag\":\"elarni-failover-2\"},{\"tag\":\"elarni-policy-fixed-a\"}]}"
+      let expectedRestoredDigest = SHA256.hash(data: Data(restoredConfigJSON.utf8)).map { String(format: "%02x", $0) }.joined()
       let manifestBefore = try JSONSerialization.data(withJSONObject: [
         "version": 1, "revision": 12, "blockTag": "elarni-policy-block",
         "configDigest": String(repeating: "1", count: 64),
@@ -2867,7 +2882,7 @@ struct CoreChecks {
       ], options: [.sortedKeys])
       let manifestCandidate = try JSONSerialization.data(withJSONObject: [
         "version": 1, "revision": 12, "blockTag": "elarni-policy-block",
-        "configDigest": String(repeating: "2", count: 64),
+        "configDigest": expectedRestoredDigest,
         "owners": [["tag": "elarni-policy-g0-m0", "group": 0, "member": 0]],
       ], options: [.sortedKeys])
       let manifestDifferentRev = try JSONSerialization.data(withJSONObject: [
@@ -2898,8 +2913,6 @@ struct CoreChecks {
         physical: true, ownerKind: "policyFixed", groupSlots: [], memberSlots: [], status: "failed",
         reason: "resolutionFailed", resolvedAddress: nil, pinned: false, domainStrategy: "UseIPv4", staticAddresses: nil
       )
-      let restoredConfigJSON = "{\"outbounds\":[{\"tag\":\"proxy\"},{\"tag\":\"elarni-failover-1\"},{\"tag\":\"elarni-failover-2\"},{\"tag\":\"elarni-policy-fixed-a\"}]}"
-      let expectedRestoredDigest = SHA256.hash(data: Data(restoredConfigJSON.utf8)).map { String(format: "%02x", $0) }.joined()
       let v2Running = PreparedXray(
         config: "{}", addresses: [reserve], memoryLimitBytes: 0, failover: missing,
         addressesByTag: ["elarni-failover-2": [reserve]], standbyTags: standby,
@@ -2919,12 +2932,25 @@ struct CoreChecks {
       let restoredManifestObj = try JSONSerialization.jsonObject(with: v2Restored.policyManifest!) as! [String: Any]
       try expect(restoredManifestObj["configDigest"] as? String == expectedRestoredDigest,
         "PreparedXray.restoring did not rebind policyManifest.configDigest to SHA256(config)")
+      var behind = v2Next
+      behind.failover = missing
+      let partManifest = v2Running.restoring(["elarni-failover-1"], config: restoredConfigJSON, from: behind).policyManifest!
+      try expect((try JSONSerialization.jsonObject(with: partManifest) as! [String: Any])["configDigest"] as? String == expectedRestoredDigest,
+        "a core that did not catch up kept the digest of its old config")
       try expect(v2Restored.retryableOptionalPaths == [optionalPolicyPath],
         "PreparedXray.restoring did not drop restored tag path from retryableOptionalPaths: \(v2Restored.retryableOptionalPaths)")
       try expect(v2Restored.pathOutcomes == [outcomeMissingReady, outcomePolicyFailed],
         "PreparedXray.restoring did not update pathOutcomes for restored tag")
       try expect(v2Restored.preparationDigest == "dig-after",
         "PreparedXray.restoring did not update preparationDigest when caught up: \(String(describing: v2Restored.preparationDigest))")
+      // On the next network with the same answers the restored core is the prepared one: nothing restarts.
+      var ran = v2Running, next = v2Next
+      (ran.policyManifest, ran.source, next.policyManifest, next.source) = (nil, Data([1]), nil, Data([2]))
+      try expect(ran.restoring(["elarni-failover-1"], config: "{\"restored\":1}", from: next).preparationMatches(next),
+        "a restored core does not match the prepared core it caught up with")
+      next.failover = missing
+      try expect(ran.restoring(["elarni-failover-1"], config: "{\"restored\":1}", from: next).source == nil,
+        "a core that did not catch up took the prepared core's source")
     }
     try await checkAsync("a switch takes its routes and rollback core after a monitor restore commits") {
       let lifecycle = ProviderLifecycleCoordinator(), runtime = ProviderLifecycleRuntime()
@@ -3258,12 +3284,14 @@ struct CoreChecks {
       try expect(ProviderTransferCheck.defaultTargets == AutomationConfiguration.transferTargets,
                  "the provider and recovery check different targets")
     }
-    try await packetFlowChecks()
-    passed += 2
+    try await checkAsync("packet pump fails once when its bridge ends while idle, not after a stop") { try await packetBridgeEndCheck() }
+    try await checkAsync("packet pump sleeps while idle, drains ordered bursts, rejects stale reads after restart and stops when refusals last") {
+      try await packetFlowCheck()
+    }
     print("\(passed) core checks passed")
   }
 
-  static func packetFlowChecks() async throws {
+  static func packetBridgeEndCheck() async throws {
     // A bridge that ends under an idle running pump fails it once; one that ends after the pump
     // stopped (a normal disconnect stops the pump first) reports nothing. Both cases wait until
     // the output thread has entered NSCondition.wait under its lock so a missing broadcast cannot pass.
@@ -3288,7 +3316,9 @@ struct CoreChecks {
       stoppedBridge.waiter.snapshot?.isFinished == true
     }
     try expect(exits.snapshot == 1, "a bridge that ended after its pump stopped reported a failure")
-    print("PASS packet pump fails once when its bridge ends while idle, not after a stop")
+  }
+
+  static func packetFlowCheck() async throws {
     let flow = PumpFlow(), bridge = PumpBridge()
     let failed = Signal(), failures = Locked(0)
     let pump = PacketFlowPump(flow: flow, bridge: bridge, rejectionGrace: 0.3) { _ in
@@ -3312,7 +3342,6 @@ struct CoreChecks {
     let stoppedPolls = bridge.state.snapshot.polls
     try await Task.sleep(for: .milliseconds(50))
     try expect(bridge.state.snapshot.polls == stoppedPolls, "stopped pump continued polling")
-    print("PASS packet pump sleeps while idle, wakes on output and drains ordered bursts")
 
     pump.start()
     flow.deliver(Data([0x45, 2])) // Pending read from the stopped generation.
@@ -3341,7 +3370,6 @@ struct CoreChecks {
     try await Task.sleep(for: .milliseconds(50))
     try expect(failures.snapshot == 1 && bridge.state.snapshot.polls == failedPolls &&
       bridge.state.snapshot.submitted == [input, Data([0x45, 4])], "refused writes did not stop the current pump exactly once")
-    print("PASS packet pump rejects stale reads after restart, drops refused writes and stops when refusals last")
   }
 
   @MainActor
@@ -3687,7 +3715,6 @@ struct CoreChecks {
     await release.fire()
     await stopper.value
     try expect(order.snapshot == ["retry-finished", "final-stop"], "shutdown did not join in-flight retry: \(order.snapshot)")
-    print("PASS F3 endpoint retry recovers on stable network, releases defer on error, discards stale completions, and joins shutdown")
   }
 
   /// Finding #8: Incremental input loading stops immediately when cumulative bytes exceed the 768 KiB iOS cap,
@@ -3793,7 +3820,6 @@ struct CoreChecks {
     } catch TunnelPlanError.budgetExceeded("inputBytes") {}
     try expect(zeroReadStore.lock.withLock { zeroReadStore.resolvedOrder.isEmpty },
                "keychain secret was read despite route model file already exceeding 768 KiB")
-    print("PASS incremental combined input loader enforces 768 KiB cap before reading remaining secrets")
   }
 
   /// The extension's side of the live policy commands: it hands them to the core whole, follows a confirmed choice in
@@ -3901,7 +3927,6 @@ struct CoreChecks {
     running.withValue { $0 = false }
     let stopped = try await call("readPolicyGroups")
     try expect(stopped["error"] as? String == "policy_session_changed", "stopped read did not report policy_session_changed")
-    print("PASS live policy commands reach the core whole and restart nothing")
   }
 
   static func checkV2AdoptionAndPathRetryFencing() async throws {
@@ -4079,7 +4104,6 @@ struct CoreChecks {
     guard case .rejected = await adoptC.value else {
       throw Failure(message: "stale adoption committed after network path move")
     }
-    print("PASS v2 plan adoption accepts live select and fences stale adoptions after path retry or network move")
   }
 
   /// Finding 3 pinning: atomic routing reload (`ProviderAtomicReloadCoordinator`) MUST fence against
@@ -4332,38 +4356,34 @@ struct CoreChecks {
                  && box.snapshot.committedConfig == "old-config",
                  "mid-invoke cancellation with failed rollback falsely reported restored: outcome=\(outcome), state=\(lifecycle.state)")
     }
-    print("PASS atomic routing reload fences cancellation and path moves and never falsely reports old config restored")
   }
 
-  static func cleanupChecks() async throws {
-    for deadlineFirst in [false, true] {
-      let started = Signal(), release = Signal(), completed = Signal(), drained = Signal()
-      let events = Locked<[String]>([])
-      let outcomes = Locked<[Bool]>([])
-      let deadline = Locked<(@Sendable () -> Void)?>(nil)
-      let startup = Task {
-        await started.fire()
-        await release.wait() // Models blocking native work completing after cancellation.
-        events.withValue { $0.append("startup") }
-      }
-      await started.wait()
-      let cleanup = ProviderLifecycleRuntime.cleanup(
-        detached: ProviderDetachedResources(attempt: nil, startupTask: startup, monitorTask: nil, pump: nil),
-        clearSettings: { events.withValue { $0.append("settings") }; await drained.fire(); return true },
-        stopBridge: { events.withValue { $0.append("bridge") }; return true },
-        stopXray: { events.withValue { $0.append("xray") }; return true },
-        scheduleDeadline: { action in deadline.withValue { $0 = action } },
-        completion: { owners in outcomes.withValue { $0.append(owners) }; Task { await completed.fire() } })
-      try expect(events.snapshot.isEmpty && outcomes.snapshot.isEmpty, "cleanup ran before startup joined")
-      if deadlineFirst { deadline.snapshot!(); await completed.wait() }
-      await release.fire()
-      await drained.wait()
-      await cleanup.value
-      if !deadlineFirst { await completed.wait() }
-      deadline.snapshot!()
-      try expect(events.snapshot == ["startup", "bridge", "xray", "settings"], "cleanup order")
-      try expect(outcomes.snapshot == [deadlineFirst], "cleanup completed twice or lost quarantine")
-      print("PASS cleanup \(deadlineFirst ? "deadline quarantines late owners" : "joins startup before stopping resources")")
+  static func cleanupCheck(deadlineFirst: Bool) async throws {
+    let started = Signal(), release = Signal(), completed = Signal(), drained = Signal()
+    let events = Locked<[String]>([])
+    let outcomes = Locked<[Bool]>([])
+    let deadline = Locked<(@Sendable () -> Void)?>(nil)
+    let startup = Task {
+      await started.fire()
+      await release.wait() // Models blocking native work completing after cancellation.
+      events.withValue { $0.append("startup") }
     }
+    await started.wait()
+    let cleanup = ProviderLifecycleRuntime.cleanup(
+      detached: ProviderDetachedResources(attempt: nil, startupTask: startup, monitorTask: nil, pump: nil),
+      clearSettings: { events.withValue { $0.append("settings") }; await drained.fire(); return true },
+      stopBridge: { events.withValue { $0.append("bridge") }; return true },
+      stopXray: { events.withValue { $0.append("xray") }; return true },
+      scheduleDeadline: { action in deadline.withValue { $0 = action } },
+      completion: { owners in outcomes.withValue { $0.append(owners) }; Task { await completed.fire() } })
+    try expect(events.snapshot.isEmpty && outcomes.snapshot.isEmpty, "cleanup ran before startup joined")
+    if deadlineFirst { deadline.snapshot!(); await completed.wait() }
+    await release.fire()
+    await drained.wait()
+    await cleanup.value
+    if !deadlineFirst { await completed.wait() }
+    deadline.snapshot!()
+    try expect(events.snapshot == ["startup", "bridge", "xray", "settings"], "cleanup order")
+    try expect(outcomes.snapshot == [deadlineFirst], "cleanup completed twice or lost quarantine")
   }
 }
