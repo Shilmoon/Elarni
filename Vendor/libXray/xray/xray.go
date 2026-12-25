@@ -340,11 +340,7 @@ func runCore(configJSON string, start func() (*core.Instance, *ruleSets, *Policy
 		sessionID = randomHex(8)
 	}
 	scheduler := NewProbeScheduler(ProbeSchedulerOptions{SessionID: sessionID, InitialNetworkGeneration: internet.PathGeneration()})
-	pathUnsub := internet.OnSocketPathChange(func() {
-		scheduler.NotifyNetworkChanged()
-		notifyPolicyFallbackNetworkChanged()
-		notifyPolicyLatencyNetworkChanged()
-	})
+	pathUnsub := watchPolicyNetwork(scheduler)
 	rules, rest := perAppGate(configJSON)
 
 	coreServerMu.Lock()

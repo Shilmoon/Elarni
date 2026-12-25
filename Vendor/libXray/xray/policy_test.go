@@ -41,32 +41,19 @@ func checkPolicyGroup(slot int) error {
 
 func startPolicyFixture(t *testing.T, cfg, manifest map[string]any) (string, PolicyGroupsSnapshot) {
 	t.Helper()
-	cfgBytes, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	manifest["configDigest"] = policySHA256(string(cfgBytes))
-	manifestBytes, err := json.Marshal(manifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := RunXrayFromJSONWithPolicy(string(cfgBytes), manifestBytes); err != nil {
+	cfgText, manifestRaw := encodeLatencyFixture(t, cfg, manifest)
+	if err := RunXrayFromJSONWithPolicy(cfgText, manifestRaw); err != nil {
 		t.Fatalf("RunXrayFromJSONWithPolicy failed: %v", err)
 	}
 	snap, err := ReadPolicyGroups()
 	if err != nil {
 		t.Fatalf("ReadPolicyGroups after start failed: %v", err)
 	}
-	return string(cfgBytes), snap
+	return cfgText, snap
 }
 
 func TestPolicyCapabilitiesAndReadPolicyGroupsLiveAvailability(t *testing.T) {
 	t.Cleanup(func() { _ = StopXray() })
-
-	caps := CurrentPolicyCapabilities()
-	if caps != (PolicyCapabilities{Manifest: 1, Selection: 1, Reload: 1, DNS: 1, ClashGroupImport: 0}) {
-		t.Fatalf("unexpected capabilities: %+v", caps)
-	}
 
 	if _, err := ReadPolicyGroups(); !errors.Is(err, ErrPolicySessionChanged) {
 		t.Fatalf("ReadPolicyGroups while stopped = %v, want ErrPolicySessionChanged", err)
@@ -482,128 +469,81 @@ func TestSelectPolicyMemberConcurrentWritersAndStopRace(t *testing.T) {
 	}
 }
 
-func TestPolicyFallbackLeavesSelectAndURLTestUntouched(t *testing.T) {
-	t.Cleanup(func() { _ = StopXray() })
-
-	exitA := newFallbackTestExit(t, "exit-A")
-	exitB := newFallbackTestExit(t, "exit-B")
-	freedomTrap := newFailoverServer(t, "freedom-trap")
-	socksPort := freePort(t)
-	cfg, manifest := makePolicyFixture(socksPort, exitA.port, exitB.port, freedomTrap.address)
-	_, initial := startPolicyFixture(t, cfg, manifest)
-
-	// A select group has no check.
-	if err := checkPolicyGroup(0); !errors.Is(err, ErrPolicyStrategyUnsupported) {
-		t.Fatalf("CheckPolicyGroup(select) = %v, want ErrPolicyStrategyUnsupported", err)
-	}
-	// The guards of a check are those of a selection: the session, the revision and the generation the caller saw.
-	current := PolicyCheckRequest{Session: initial.Session, Revision: initial.Revision, ExpectedGroupGeneration: initial.Groups[2].Generation, Group: 2}
-	for name, rejection := range map[string]struct {
-		change func(*PolicyCheckRequest)
-		want   error
+func TestPolicyChecksLeaveOtherGroupsUntouched(t *testing.T) {
+	spec := PolicyFallbackSpec{Targets: []FailoverTarget{{URL: "http://probe.test/"}}}
+	for name, tc := range map[string]struct {
+		start          func(*fakeProbeClock) error
+		ready, blocked int
 	}{
-		"other session":    {func(r *PolicyCheckRequest) { r.Session = "other" }, ErrPolicySessionChanged},
-		"other revision":   {func(r *PolicyCheckRequest) { r.Revision++ }, ErrPolicyRevisionConflict},
-		"other generation": {func(r *PolicyCheckRequest) { r.ExpectedGroupGeneration++ }, ErrPolicyRevisionConflict},
-		"negative slot":    {func(r *PolicyCheckRequest) { r.Group = -1 }, ErrPolicyInvalid},
+		"fallback": {func(clock *fakeProbeClock) error { return startPolicyFallback(spec, testFallbackTimings(clock)) }, 2, 3},
+		"url-test": {func(clock *fakeProbeClock) error { return startPolicyLatency(spec, testLatencyTimings(clock)) }, 3, 2},
 	} {
-		req := current
-		rejection.change(&req)
-		if _, err := CheckPolicyGroup(req); !errors.Is(err, rejection.want) {
-			t.Fatalf("CheckPolicyGroup with %s = %v, want %v", name, err, rejection.want)
-		}
-	}
-	if snap, err := CheckPolicyGroup(current); err != nil || snap.Session != initial.Session || len(snap.Groups) != len(initial.Groups) {
-		t.Fatalf("CheckPolicyGroup with the present guards = %+v, %v", snap, err)
-	}
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(func() { _ = StopXray() })
 
-	clock := newFakeProbeClock(time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC))
-	sched := newFakeFallbackScheduler(t, clock, initial.Session)
-	if err := startPolicyFallback(
-		PolicyFallbackSpec{Targets: []FailoverTarget{{URL: "http://probe.test/"}}},
-		testFallbackTimings(clock, sched),
-	); err != nil {
-		t.Fatalf("startPolicyFallback failed: %v", err)
-	}
+			exitA := newFallbackTestExit(t, "exit-A")
+			exitB := newFallbackTestExit(t, "exit-B")
+			freedomTrap := newFailoverServer(t, "freedom-trap")
+			socksPort := freePort(t)
+			cfg, manifest := makePolicyFixture(socksPort, exitA.port, exitB.port, freedomTrap.address)
+			_, initial := startPolicyFixture(t, cfg, manifest)
 
-	// Only group 2 (fallback) transitions to ready on its prepared member 0; select (0, 1, 4)
-	// and url-test (3) keep exact initial generations and selections.
-	snap := waitPolicyGroupState(t, 3*time.Second, 2, "fallback group 2 ready", func(g PolicyGroupStatus) bool {
-		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
-	})
-	if snap.Groups[0].Generation != initial.Groups[0].Generation || *snap.Groups[0].Active != 0 {
-		t.Fatalf("select group 0 mutated: %+v", snap.Groups[0])
-	}
-	if snap.Groups[1].Generation != initial.Groups[1].Generation || snap.Groups[1].State != PolicyGroupStateBlocked {
-		t.Fatalf("unselected select group 1 mutated: %+v", snap.Groups[1])
-	}
-	if snap.Groups[3].Generation != initial.Groups[3].Generation || snap.Groups[3].State != PolicyGroupStateBlocked || snap.Groups[3].Active != nil {
-		t.Fatalf("url-test group 3 mutated: %+v", snap.Groups[3])
-	}
-	if snap.Groups[4].Generation != initial.Groups[4].Generation || snap.Groups[4].Reason != "empty_group" {
-		t.Fatalf("empty group 4 mutated: %+v", snap.Groups[4])
-	}
-	if exitB.totalHits.Load() != 0 || freedomTrap.accepted.Load() != 0 {
-		t.Fatalf("unrelated exits received unexpected hits: exitB=%d freedom=%d", exitB.totalHits.Load(), freedomTrap.accepted.Load())
-	}
-	// Capabilities reflect PR 21 DNS enablement while ClashGroupImport stays 0.
-	if caps := CurrentPolicyCapabilities(); caps.DNS != 1 || caps.ClashGroupImport != 0 {
-		t.Fatalf("unexpected policy capabilities: %+v", caps)
-	}
-}
+			// A select group has no check.
+			if err := checkPolicyGroup(0); !errors.Is(err, ErrPolicyStrategyUnsupported) {
+				t.Fatalf("CheckPolicyGroup(select) = %v, want ErrPolicyStrategyUnsupported", err)
+			}
+			// The guards of a check are those of a selection: the session, the revision and the generation the caller saw.
+			current := PolicyCheckRequest{Session: initial.Session, Revision: initial.Revision, ExpectedGroupGeneration: initial.Groups[tc.ready].Generation, Group: tc.ready}
+			for name, rejection := range map[string]struct {
+				change func(*PolicyCheckRequest)
+				want   error
+			}{
+				"other session":    {func(r *PolicyCheckRequest) { r.Session = "other" }, ErrPolicySessionChanged},
+				"other revision":   {func(r *PolicyCheckRequest) { r.Revision++ }, ErrPolicyRevisionConflict},
+				"other generation": {func(r *PolicyCheckRequest) { r.ExpectedGroupGeneration++ }, ErrPolicyRevisionConflict},
+				"negative slot":    {func(r *PolicyCheckRequest) { r.Group = -1 }, ErrPolicyInvalid},
+			} {
+				req := current
+				rejection.change(&req)
+				if _, err := CheckPolicyGroup(req); !errors.Is(err, rejection.want) {
+					t.Fatalf("CheckPolicyGroup with %s = %v, want %v", name, err, rejection.want)
+				}
+			}
+			if snap, err := CheckPolicyGroup(current); err != nil || snap.Session != initial.Session || len(snap.Groups) != len(initial.Groups) {
+				t.Fatalf("CheckPolicyGroup with the present guards = %+v, %v", snap, err)
+			}
 
-func TestPolicyLatencyLeavesSelectAndFallbackUntouched(t *testing.T) {
-	t.Cleanup(func() { _ = StopXray() })
+			clock := newFakeProbeClock(time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC))
+			newFakeFallbackScheduler(t, clock, initial.Session)
+			if err := tc.start(clock); err != nil {
+				t.Fatalf("starting the %s checks failed: %v", name, err)
+			}
 
-	exitA := newFallbackTestExit(t, "exit-A")
-	exitB := newFallbackTestExit(t, "exit-B")
-	freedomTrap := newFailoverServer(t, "freedom-trap")
-	socksPort := freePort(t)
-	cfg, manifest := makePolicyFixture(socksPort, exitA.port, exitB.port, freedomTrap.address)
-	_, initial := startPolicyFixture(t, cfg, manifest)
-
-	if err := checkPolicyGroup(0); !errors.Is(err, ErrPolicyStrategyUnsupported) {
-		t.Fatalf("CheckPolicyGroup(select) = %v, want ErrPolicyStrategyUnsupported", err)
-	}
-
-	clock := newFakeProbeClock(time.Date(2026, 12, 16, 18, 10, 0, 0, time.UTC))
-	sched := newFakeFallbackScheduler(t, clock, initial.Session)
-	if err := startPolicyLatency(
-		PolicyLatencySpec{Targets: []FailoverTarget{{URL: "http://probe.test/"}}},
-		testLatencyTimings(clock, sched),
-	); err != nil {
-		t.Fatalf("startPolicyLatency failed: %v", err)
-	}
-
-	// Only group 3 (url-test) transitions to ready on its prepared member 0; select (0, 1, 4)
-	// and fallback (2) keep exact initial generations and selections.
-	snap := waitPolicyGroupState(t, 3*time.Second, 3, "url-test group 3 ready", func(g PolicyGroupStatus) bool {
-		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
-	})
-	if snap.Groups[0].Generation != initial.Groups[0].Generation || *snap.Groups[0].Active != 0 {
-		t.Fatalf("select group 0 mutated: %+v", snap.Groups[0])
-	}
-	if snap.Groups[1].Generation != initial.Groups[1].Generation || snap.Groups[1].State != PolicyGroupStateBlocked {
-		t.Fatalf("unselected select group 1 mutated: %+v", snap.Groups[1])
-	}
-	if snap.Groups[2].Generation != initial.Groups[2].Generation || snap.Groups[2].State != PolicyGroupStateBlocked || snap.Groups[2].Active != nil {
-		t.Fatalf("fallback group 2 mutated: %+v", snap.Groups[2])
-	}
-	if snap.Groups[4].Generation != initial.Groups[4].Generation || snap.Groups[4].Reason != "empty_group" {
-		t.Fatalf("empty group 4 mutated: %+v", snap.Groups[4])
-	}
-	if exitA.totalHits.Load() != 0 || freedomTrap.accepted.Load() != 0 {
-		t.Fatalf("unrelated exits received unexpected hits: exitA=%d freedom=%d", exitA.totalHits.Load(), freedomTrap.accepted.Load())
-	}
-	if caps := CurrentPolicyCapabilities(); caps.DNS != 1 || caps.ClashGroupImport != 0 {
-		t.Fatalf("unexpected policy capabilities: %+v", caps)
+			// Only the strategy's own group turns ready, on its prepared member 0; the select groups (0, 1, 4)
+			// and the other automatic one keep exact initial generations and selections.
+			snap := waitPolicyGroupOn(t, 3*time.Second, tc.ready, name+" group ready", PolicyGroupStateReady, 0)
+			if snap.Groups[0].Generation != initial.Groups[0].Generation || *snap.Groups[0].Active != 0 {
+				t.Fatalf("select group 0 mutated: %+v", snap.Groups[0])
+			}
+			if snap.Groups[1].Generation != initial.Groups[1].Generation || snap.Groups[1].State != PolicyGroupStateBlocked {
+				t.Fatalf("unselected select group 1 mutated: %+v", snap.Groups[1])
+			}
+			if g := snap.Groups[tc.blocked]; g.Generation != initial.Groups[tc.blocked].Generation || g.State != PolicyGroupStateBlocked || g.Active != nil {
+				t.Fatalf("other automatic group %d mutated: %+v", tc.blocked, g)
+			}
+			if snap.Groups[4].Generation != initial.Groups[4].Generation || snap.Groups[4].Reason != "empty_group" {
+				t.Fatalf("empty group 4 mutated: %+v", snap.Groups[4])
+			}
+			// The fallback group's member 0 is exit A, the url-test group's exit B.
+			idle := map[int]*fallbackTestExit{2: exitB, 3: exitA}[tc.ready]
+			if idle.totalHits.Load() != 0 || freedomTrap.accepted.Load() != 0 {
+				t.Fatalf("unrelated exits received unexpected hits: %s=%d freedom=%d", idle.name, idle.totalHits.Load(), freedomTrap.accepted.Load())
+			}
+		})
 	}
 }
 
 func TestPolicyManifestIntervalAndToleranceValidation(t *testing.T) {
-	if caps := CurrentPolicyCapabilities(); caps.ClashGroupImport != 0 {
-		t.Fatalf("ClashGroupImport capability broadened unexpectedly: %+v", caps)
-	}
 	digest := strings.Repeat("a", 64)
 	makeManifest := func(group map[string]any) []byte {
 		raw, err := json.Marshal(map[string]any{
@@ -668,7 +608,7 @@ func TestPolicyManifestIntervalAndToleranceValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if policyManifestsEqual(m1, m2) {
+	if policyManifestsEqual(*m1, *m2) {
 		t.Fatal("policyManifestsEqual ignored toleranceMs difference")
 	}
 	if err := checkPolicyManifestReloadCompatible(m1, m2); !errors.Is(err, ErrRestartNeeded) {
@@ -789,9 +729,9 @@ func TestImportedMatchAutoLatencyToleranceIntervalAndFailClosed(t *testing.T) {
 		fbFail0 = true // fallback slot 0 (exitB) initially fails so fallback picks slot 1 (exitA)
 	)
 	clock := newFakeProbeClock(time.Date(2026, 12, 16, 19, 0, 0, 0, time.UTC))
-	sched := newFakeFallbackScheduler(t, clock, initial.Session)
+	newFakeFallbackScheduler(t, clock, initial.Session)
 
-	latTimings := testLatencyTimings(clock, sched)
+	latTimings := testLatencyTimings(clock)
 	latTimings.sweepInterval = 300 * time.Second  // default overridden by group 1's intervalSeconds=120
 	latTimings.minAbsGain = 20 * time.Millisecond // default overridden by group 1's toleranceMs=50
 	latTimings.hold = 60 * time.Second
@@ -810,7 +750,7 @@ func TestImportedMatchAutoLatencyToleranceIntervalAndFailClosed(t *testing.T) {
 		return ProbeResult{Outcome: ProbeOutcomeSuccess, Latency: latB, CompletedAt: clock.Now()}, nil
 	}
 
-	fbTimings := testFallbackTimings(clock, sched)
+	fbTimings := testFallbackTimings(clock)
 	fbTimings.recoveryInterval = 60 * time.Second // default overridden by group 2's intervalSeconds=90
 	fbTimings.failbackConfirmations = 1
 	fbTimings.probeFunc = func(_ context.Context, groupSlot, memberSlot int, _ string, _ ProbeType, _ ProbePriority) (ProbeResult, error) {

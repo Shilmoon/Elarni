@@ -26,8 +26,8 @@ import (
 // pathUser is the user, and the password, of the proxy servers.
 const pathUser = "5783a3e7-e373-51cd-8642-c83782b807c5"
 
-// pathNames is a name server on a loopback UDP port. It answers A from its records, TXT with its
-// own name, and the rest empty.
+// pathNames is a name server on a loopback UDP port. It answers A and AAAA from its records, TXT
+// with its own name, and the rest empty.
 type pathNames struct {
 	name    string
 	port    int
@@ -74,9 +74,11 @@ func newPathNames(t *testing.T, name string, records map[string]string) *pathNam
 				_ = answer.Question(question)
 				_ = answer.StartAnswers()
 				resource := dnsmessage.ResourceHeader{Name: question.Name, Type: question.Type, Class: dnsmessage.ClassINET, TTL: 60}
-				switch address := net.ParseIP(names.records[asked]).To4(); {
-				case question.Type == dnsmessage.TypeA && address != nil:
-					_ = answer.AResource(resource, dnsmessage.AResource{A: [4]byte(address)})
+				switch address := net.ParseIP(names.records[asked]); {
+				case question.Type == dnsmessage.TypeA && address.To4() != nil:
+					_ = answer.AResource(resource, dnsmessage.AResource{A: [4]byte(address.To4())})
+				case question.Type == dnsmessage.TypeAAAA && address != nil && address.To4() == nil:
+					_ = answer.AAAAResource(resource, dnsmessage.AAAAResource{AAAA: [16]byte(address)})
 				case question.Type == dnsmessage.TypeTXT:
 					if late != nil {
 						<-late
@@ -542,7 +544,14 @@ func TestFailoverChecksAndTakesARealBackupByItsOwnNameServer(t *testing.T) {
 	}
 	c.a.silent.Store(true)
 	go c.get("moved.test") // traffic that waits for the server
-	waitFailover(t, "move to the backup", func(status FailoverStatus) bool { return status.Active == "b" })
+	status := waitFailover(t, "move to the backup", func(status FailoverStatus) bool { return status.Active == "b" })
+	sets := map[string]string{}
+	for _, member := range status.Members {
+		sets[member.Tag] = member.Set
+	}
+	if sets["a"] != "" || sets["b"] != "other" {
+		t.Fatalf("the selector reports the rule sets %v of its servers", sets)
+	}
 	if c.other.count(c.server, dnsmessage.TypeA) == 0 {
 		t.Fatal("the backup was checked, and its name server was not asked for its server")
 	}
@@ -554,6 +563,9 @@ func TestFailoverChecksAndTakesARealBackupByItsOwnNameServer(t *testing.T) {
 	}
 	if direct, moved := c.get("direct.test"), c.get("moved.test"); direct != "b" || moved != "side" {
 		t.Fatalf("on the backup direct.test went to %q and moved.test to %q", direct, moved)
+	}
+	if status := c.running().status(); status.Set != "other" || status.Member != "b" {
+		t.Fatalf("the core reports %+v after the move", status)
 	}
 	c.a.silent.Store(false)
 	c.b.silent.Store(true)

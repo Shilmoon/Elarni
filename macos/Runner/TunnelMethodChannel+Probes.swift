@@ -31,11 +31,6 @@ extension TunnelMethodChannel {
     // Check exit reads Cloudflare's trace at the URL; the core names the exit.
     let trace = arguments["trace"] as? Bool == true
     var exit: Any?
-    #if DEBUG
-    let diagnosticVariant = arguments["diagnosticVariant"] as? String ?? ""
-    #else
-    let diagnosticVariant = ""
-    #endif
     switch pingProtocol {
     case "proxy", "activeProxy":
       let expectedStatus = arguments["expectedStatus"] as? Int ?? 204
@@ -200,7 +195,6 @@ extension TunnelMethodChannel {
         "proxy": "socks5://127.0.0.1:\(port)",
         "method": method,
         "mode": mode,
-        "diagnosticVariant": diagnosticVariant,
         "expectedStatus": expectedStatus,
         "expectedBody": expectedBody,
       ]
@@ -556,7 +550,7 @@ extension TunnelMethodChannel {
       "admission", "instance_start", "target_request", "target_dns", "native_enter", "native_return",
       "instance_admitted", "instance_start_begin", "instance_start_end", "instance_close_begin", "instance_close_end",
       "request_begin", "request_end", "target_response", "target_dns_start", "target_dns_done", "target_dns_hosts",
-      "target_dns_resolver", "control_system_resolution", "proxy_socket_start", "proxy_socket_done",
+      "target_dns_resolver", "proxy_socket_start", "proxy_socket_done",
       "reality_start", "reality_done", "reality_handshake_done", "xhttp_connection_obtained", "xhttp_download_response", "xhttp_upload_response",
     ]
     var result: [String: Any] = [:]

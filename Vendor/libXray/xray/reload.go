@@ -464,42 +464,9 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 	if !managed || manager == nil {
 		return ErrRestartNeeded
 	}
-	for _, tag := range change.added {
-		if manager.GetHandler(tag) != nil {
-			return fmt.Errorf("xray_reload_failed: outbound tag %q already registered", tag)
-		}
-	}
-	var swap *restoreSwap
-	if restoreTo != nil {
-		swap, err = stageRestore(reopened)
-	} else {
-		swap, err = stageOutbounds()
-	}
+	swap, err := stageReload(manager, config, change.added, reopened)
 	if err != nil {
-		if restoreTo != nil {
-			return err
-		}
-		return ErrRestartNeeded
-	}
-	for _, tag := range change.added {
-		for _, handler := range config.Outbound {
-			if handler.Tag != tag {
-				continue
-			}
-			built, err := core.CreateObject(coreServer, handler)
-			added, isHandler := built.(outbound.Handler)
-			if err == nil && !isHandler {
-				err = errors.New("not an outbound handler")
-			}
-			if err != nil {
-				if built != nil {
-					_ = common.Close(built)
-				}
-				swap.discard()
-				return coreFailure("xray_reload_failed", err)
-			}
-			swap.staged = append(swap.staged, added)
-		}
+		return err
 	}
 	// What the selector makes of a check, a move too, comes wholly before the new rules or after
 	// their generation (routingCommitMu), which a restore's hold of the selector's path comes after.
@@ -544,6 +511,48 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 		open.CloseMovedPerAppConnections()
 	}
 	return nil
+}
+
+// stageReload builds the servers a reload restores (stageRestore) and the outbounds it adds, none of
+// them in the core: all of them, or, when a tag is registered already (for example dynamically, absent
+// from the JSON outbounds) or one does not build, none. Holds coreServerMu.
+func stageReload(manager outbound.Manager, config *core.Config, added []string, reopened []restoring) (*restoreSwap, error) {
+	for _, tag := range added {
+		if manager.GetHandler(tag) != nil {
+			return nil, fmt.Errorf("xray_reload_failed: outbound tag %q already registered", tag)
+		}
+	}
+	var swap *restoreSwap
+	var err error
+	if len(reopened) != 0 {
+		swap, err = stageRestore(reopened)
+	} else if swap, err = stageOutbounds(); err != nil {
+		err = ErrRestartNeeded
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, tag := range added {
+		for _, handler := range config.Outbound {
+			if handler.Tag != tag {
+				continue
+			}
+			built, err := core.CreateObject(coreServer, handler)
+			added, isHandler := built.(outbound.Handler)
+			if err == nil && !isHandler {
+				err = errors.New("not an outbound handler")
+			}
+			if err != nil {
+				if built != nil {
+					_ = common.Close(built)
+				}
+				swap.discard()
+				return nil, coreFailure("xray_reload_failed", err)
+			}
+			swap.staged = append(swap.staged, added)
+		}
+	}
+	return swap, nil
 }
 
 // ReloadRoutingWithPolicy atomically reloads routing rules, rule sets, added/removed non-retained
@@ -618,7 +627,7 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 	// config and manifest, or (2) a pure in-place restore of missing reserve failover outbounds
 	// carrying a valid restoreToken; any other publication must advance revision strictly (F5).
 	if nextManifest.Revision == pol.manifest.Revision {
-		if configJSON == running && policyManifestsEqual(&pol.manifest, nextManifest) {
+		if configJSON == running && policyManifestsEqual(pol.manifest, *nextManifest) {
 			coreServerMu.Lock()
 			defer coreServerMu.Unlock()
 			if coreServer == nil || !coreServer.IsHealthy() || corePolicy == nil || corePolicy.sessionID != expectedSession {
@@ -634,7 +643,7 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 			}
 			return buildPolicyGroupsSnapshotFromRouter(corePolicy, routes.Snapshot(), manager)
 		}
-		if restoreToken != "" && policyManifestsEqualIgnoringConfigDigest(&pol.manifest, nextManifest) {
+		if restoreToken != "" && policyManifestsEqual(pol.manifest, *nextManifest) {
 			change, diffErr := routingDiff(running, configJSON)
 			if diffErr == nil && len(change.reopened) > 0 && len(change.added) == 0 && len(change.removed) == 0 && routingAndRuleSetsEqual(running, configJSON) {
 				reopened, buildErr := buildReopenedFromRaw(change.reopened)
@@ -763,49 +772,13 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 	if !isBlackholeHandler(manager.GetHandler(nextManifest.BlockTag)) {
 		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: blockTag is not a blackhole outbound handler", ErrPolicyInvalid)
 	}
-	// Refuse any tag already registered in outbound.Manager (for example dynamically registered
-	// handlers absent from JSON outbounds) before staging or mutating live manager state.
-	for _, tag := range change.added {
-		if manager.GetHandler(tag) != nil {
-			return PolicyGroupsSnapshot{}, fmt.Errorf("xray_reload_failed: outbound tag %q already registered", tag)
-		}
-	}
-	var swap *restoreSwap
-	if restoreTo != nil {
-		swap, err = stageRestore(reopened)
-	} else {
-		swap, err = stageOutbounds()
-	}
+	swap, err := stageReload(manager, config, change.added, reopened)
 	if err != nil {
-		if restoreTo != nil {
-			return PolicyGroupsSnapshot{}, err
-		}
-		return PolicyGroupsSnapshot{}, ErrRestartNeeded
+		return PolicyGroupsSnapshot{}, err
 	}
-	stagedByTag := make(map[string]outbound.Handler, len(swap.staged)+len(change.added))
+	stagedByTag := make(map[string]outbound.Handler, len(swap.staged))
 	for _, h := range swap.staged {
 		stagedByTag[h.Tag()] = h
-	}
-	for _, tag := range change.added {
-		for _, handlerCfg := range config.Outbound {
-			if handlerCfg.Tag != tag {
-				continue
-			}
-			rawHandler, err := core.CreateObject(coreServer, handlerCfg)
-			added, isHandler := rawHandler.(outbound.Handler)
-			if err == nil && !isHandler {
-				err = errors.New("not an OutboundHandler")
-			}
-			if err != nil {
-				if rawHandler != nil {
-					_ = common.Close(rawHandler)
-				}
-				swap.discard()
-				return PolicyGroupsSnapshot{}, coreFailure("xray_reload_failed", err)
-			}
-			swap.staged = append(swap.staged, added)
-			stagedByTag[tag] = added
-		}
 	}
 
 	curSnap := routes.Snapshot()
@@ -818,7 +791,6 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 		BlockTag: nextManifest.BlockTag,
 		Groups:   make([]router.PolicyGroupConfig, 0, len(nextManifest.Groups)),
 	}
-	retainedPolicyTags := map[string]bool{nextManifest.BlockTag: true}
 	for _, g := range nextManifest.Groups {
 		preparedTags := make([]string, 0, len(g.Members))
 		for _, m := range g.Members {
@@ -832,7 +804,6 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 					return PolicyGroupsSnapshot{}, fmt.Errorf("%w: prepared member handler unavailable for group %d member %d", ErrPolicyInvalid, g.Slot, m.Slot)
 				}
 				preparedTags = append(preparedTags, m.Tag)
-				retainedPolicyTags[m.Tag] = true
 			} else if handler != nil && !isBlackholeHandler(handler) && !slices.Contains(change.removed, m.Tag) {
 				swap.discard()
 				return PolicyGroupsSnapshot{}, fmt.Errorf("%w: unprepared member handler invalid for group %d member %d", ErrPolicyInvalid, g.Slot, m.Slot)
@@ -858,12 +829,7 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 			Members:  preparedTags,
 		})
 	}
-	for _, tag := range change.removed {
-		if retainedPolicyTags[tag] {
-			continue
-		}
-		swap.removed = append(swap.removed, tag)
-	}
+	swap.removed = change.removed
 	routingCommitMu.Lock()
 	defer routingCommitMu.Unlock()
 	if restoreTo != nil && !restoreTo.restoring(restoreToken) {

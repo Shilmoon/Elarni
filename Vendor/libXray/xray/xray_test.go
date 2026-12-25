@@ -2,6 +2,7 @@ package xray
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -244,11 +245,11 @@ func TestPolicyManifestInstalledBeforeListenersRoutesFirstPacket(t *testing.T) {
 	if sess == nil || sess.SessionID() == "" || sess.manifest.Revision != 42 || sess.manifest.BlockTag != "elarni-policy-block" || !sess.manifest.RequiresDefaultProxy {
 		t.Fatalf("unexpected ActivePolicySession: %+v", sess)
 	}
-	if slot, ok := sess.groupsByBalancer["elarni-policy-urltest"]; !ok || slot != 3 {
-		t.Fatalf("groupsByBalancer lookup failed: %d %v", slot, ok)
+	if slot, ok := sess.index.groupByBalancer["elarni-policy-urltest"]; !ok || slot != 3 {
+		t.Fatalf("groupByBalancer lookup failed: %d %v", slot, ok)
 	}
-	if slot, ok := sess.ruleSlotByTag["r-fallback"]; !ok || slot != 2 {
-		t.Fatalf("ruleSlotByTag[r-fallback] = (%d, %v), want (2, true)", slot, ok)
+	if rule, ok := sess.index.ruleByTag["r-fallback"]; !ok || rule.slot != 2 {
+		t.Fatalf("ruleByTag[r-fallback] = (%d, %v), want (2, true)", rule.slot, ok)
 	}
 
 	if err := StopXray(); err != nil {
@@ -319,7 +320,7 @@ func TestPolicyManifestRejectionsAndValidation(t *testing.T) {
 
 	// Raw manifest decode failures.
 	validDigest := strings.Repeat("a", 64)
-	oversized := append([]byte(`{"version":1,"blockTag":"`), bytesRepeat('a', MaxPolicyManifestBytes)...)
+	oversized := append([]byte(`{"version":1,"blockTag":"`), bytes.Repeat([]byte{'a'}, MaxPolicyManifestBytes)...)
 	oversized = append(oversized, []byte(`"}`)...)
 	rawBadManifests := map[string]struct {
 		raw  []byte
@@ -365,6 +366,18 @@ func TestPolicyManifestRejectionsAndValidation(t *testing.T) {
 	}
 
 	// Graph and pairing rejections.
+	// withSet gives backup-1 a rule set with its own balancers and rules.
+	withSet := func(cfg map[string]any, name string, balancers, rules []any) {
+		cfg["dns"] = map[string]any{"servers": []string{"192.0.2.53"}}
+		cfg["elarniRuleSets"] = map[string]any{"sets": []any{map[string]any{
+			"name": name, "members": []string{"backup-1"},
+			"routing": map[string]any{"domainStrategy": "AsIs", "balancers": balancers, "rules": rules},
+		}}}
+	}
+	recoveryBalancer := map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:primary", "elarni-exact:backup-1"}}
+	recoveryRule := map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}
+	mediaBalancer := map[string]any{"tag": "elarni-policy-media", "selector": []string{"elarni-exact:elarni-policy-block"}}
+	mediaRule := map[string]any{"type": "field", "ruleTag": "elarni-rule-0", "domain": []string{"full:media.test"}, "balancerTag": "elarni-policy-media"}
 	graphCases := map[string]func(cfg, m map[string]any){
 		"mismatched configDigest": func(_, m map[string]any) {
 			m["configDigest"] = strings.Repeat("0", 64)
@@ -419,20 +432,7 @@ func TestPolicyManifestRejectionsAndValidation(t *testing.T) {
 			cfg["routing"].(map[string]any)["balancers"].([]any)[0].(map[string]any)["fallbackTag"] = "elarni-policy-client-a"
 		},
 		"non-policy balancer empty selector inside rule set": func(cfg, _ map[string]any) {
-			cfg["dns"] = map[string]any{"servers": []string{"192.0.2.53"}}
-			cfg["elarniRuleSets"] = map[string]any{
-				"sets": []any{map[string]any{
-					"name":    "alt-set",
-					"members": []string{"backup-1"},
-					"routing": map[string]any{
-						"domainStrategy": "AsIs",
-						"balancers": []any{
-							map[string]any{"tag": "elarni-failover-alt", "selector": []string{""}},
-						},
-						"rules": []any{},
-					},
-				}},
-			}
+			withSet(cfg, "alt-set", []any{map[string]any{"tag": "elarni-failover-alt", "selector": []string{""}}}, []any{})
 		},
 		"missing blockTag outbound": func(cfg, _ map[string]any) {
 			obs := cfg["outbounds"].([]any)
@@ -558,117 +558,33 @@ func TestPolicyManifestRejectionsAndValidation(t *testing.T) {
 			m["requiredRuleSets"] = []string{"req-set"}
 		},
 		"requiredRuleSets omits policy balancer": func(cfg, m map[string]any) {
-			cfg["dns"] = map[string]any{"servers": []string{"192.0.2.53"}}
-			cfg["elarniRuleSets"] = map[string]any{
-				"sets": []any{map[string]any{
-					"name":    "req-omit-bal",
-					"members": []string{"backup-1"},
-					"routing": map[string]any{
-						"domainStrategy": "AsIs",
-						"balancers": []any{
-							map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:primary", "elarni-exact:backup-1"}},
-						},
-						"rules": []any{
-							map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"},
-						},
-					},
-				}},
-			}
+			withSet(cfg, "req-omit-bal", []any{recoveryBalancer}, []any{recoveryRule})
 			m["requiredRuleSets"] = []string{"req-omit-bal"}
 		},
 		"requiredRuleSets omits protected rule": func(cfg, m map[string]any) {
-			cfg["dns"] = map[string]any{"servers": []string{"192.0.2.53"}}
-			cfg["elarniRuleSets"] = map[string]any{
-				"sets": []any{map[string]any{
-					"name":    "req-omit-rule",
-					"members": []string{"backup-1"},
-					"routing": map[string]any{
-						"domainStrategy": "AsIs",
-						"balancers": []any{
-							map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:primary", "elarni-exact:backup-1"}},
-							map[string]any{"tag": "elarni-policy-media", "selector": []string{"elarni-exact:elarni-policy-block"}},
-						},
-						"rules": []any{
-							map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"},
-						},
-					},
-				}},
-			}
+			withSet(cfg, "req-omit-rule", []any{recoveryBalancer, mediaBalancer}, []any{recoveryRule})
 			m["requiredRuleSets"] = []string{"req-omit-rule"}
 		},
 		"installed optional rule set omits protected rule": func(cfg, _ map[string]any) {
-			cfg["dns"] = map[string]any{"servers": []string{"192.0.2.53"}}
-			cfg["elarniRuleSets"] = map[string]any{
-				"sets": []any{map[string]any{
-					"name":    "opt-omit-rule",
-					"members": []string{"backup-1"},
-					"routing": map[string]any{
-						"domainStrategy": "AsIs",
-						"balancers": []any{
-							map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:primary", "elarni-exact:backup-1"}},
-						},
-						"rules": []any{
-							map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"},
-						},
-					},
-				}},
-			}
+			withSet(cfg, "opt-omit-rule", []any{recoveryBalancer}, []any{recoveryRule})
 		},
 		"requiredRuleSets rule targets direct": func(cfg, m map[string]any) {
-			cfg["dns"] = map[string]any{"servers": []string{"192.0.2.53"}}
-			cfg["elarniRuleSets"] = map[string]any{
-				"sets": []any{map[string]any{
-					"name":    "req-rule-direct",
-					"members": []string{"backup-1"},
-					"routing": map[string]any{
-						"domainStrategy": "AsIs",
-						"balancers": []any{
-							map[string]any{"tag": "elarni-policy-media", "selector": []string{"elarni-exact:elarni-policy-block"}},
-						},
-						"rules": []any{
-							map[string]any{"type": "field", "ruleTag": "elarni-rule-0", "domain": []string{"full:media.test"}, "outboundTag": "direct"},
-						},
-					},
-				}},
-			}
+			withSet(cfg, "req-rule-direct", []any{mediaBalancer}, []any{
+				map[string]any{"type": "field", "ruleTag": "elarni-rule-0", "domain": []string{"full:media.test"}, "outboundTag": "direct"},
+			})
 			m["requiredRuleSets"] = []string{"req-rule-direct"}
 		},
 		"primary omits protected rule even when requiredRuleSets has it": func(cfg, m map[string]any) {
-			cfg["dns"] = map[string]any{"servers": []string{"192.0.2.53"}}
 			cfg["routing"].(map[string]any)["rules"] = []any{
 				map[string]any{"type": "field", "ruleTag": "other-rule", "domain": []string{"full:other.test"}, "outboundTag": "direct"},
 			}
-			cfg["elarniRuleSets"] = map[string]any{
-				"sets": []any{map[string]any{
-					"name":    "req-has-rule",
-					"members": []string{"backup-1"},
-					"routing": map[string]any{
-						"domainStrategy": "AsIs",
-						"balancers": []any{
-							map[string]any{"tag": "elarni-policy-media", "selector": []string{"elarni-exact:elarni-policy-block"}},
-						},
-						"rules": []any{
-							map[string]any{"type": "field", "ruleTag": "elarni-rule-0", "domain": []string{"full:media.test"}, "balancerTag": "elarni-policy-media"},
-						},
-					},
-				}},
-			}
+			withSet(cfg, "req-has-rule", []any{mediaBalancer}, []any{mediaRule})
 			m["requiredRuleSets"] = []string{"req-has-rule"}
 		},
 		"requiredRuleSets non-exact policy balancer": func(cfg, m map[string]any) {
-			cfg["elarniRuleSets"] = map[string]any{
-				"sets": []any{map[string]any{
-					"name":    "req-set",
-					"members": []string{"backup-1"},
-					"routing": map[string]any{
-						"domainStrategy": "AsIs",
-						"balancers": []any{
-							map[string]any{"tag": "elarni-policy-media", "selector": []string{"elarni-exact:elarni-policy-client-a"}},
-						},
-						"rules": []any{},
-					},
-				}},
-			}
+			withSet(cfg, "req-set", []any{
+				map[string]any{"tag": "elarni-policy-media", "selector": []string{"elarni-exact:elarni-policy-client-a"}},
+			}, []any{})
 			m["requiredRuleSets"] = []string{"req-set"}
 		},
 	}
@@ -914,12 +830,4 @@ func TestPolicyStartFailoverRejectsPolicyCollisionsAndPreservesSession(t *testin
 	if status, running := ReadFailover(); !running || status.Active != "primary" {
 		t.Fatalf("unexpected failover status after disjoint start: (%+v, %v)", status, running)
 	}
-}
-
-func bytesRepeat(b byte, n int) []byte {
-	out := make([]byte, n)
-	for i := range out {
-		out[i] = b
-	}
-	return out
 }
