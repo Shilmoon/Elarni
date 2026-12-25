@@ -406,6 +406,8 @@ final class TunnelMethodChannel {
           if !explicitStop && !readOnly && self.explicitStopGeneration != stopGeneration {
             throw CancellationError()
           }
+          // The wait above may have been for a tunnel that is connected again.
+          if call.method == "restoreCatalogBackup", !(try await self.backupRestorable()) { throw RunnerTunnelError.busy }
           if call.method == "connect" { try self.requireProtectionAllowsSelected() }
           else { self.automationCommandReceived(call.method) }
           if call.method == "setNodeIPPreference" {
@@ -3092,7 +3094,7 @@ final class TunnelMethodChannel {
              active || selected.isOnDemandEnabled {
             throw RunnerTunnelError.protectedRestartForbidden
           }
-          if selected != nil { try await disconnect() }
+          if selected != nil { try await disconnect(forChange: true) }
           stopped = true
           released = true
           automationStatus = "selectedNodeRemoved"

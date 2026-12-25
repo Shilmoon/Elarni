@@ -142,7 +142,7 @@ extension TunnelMethodChannel {
     throw RunnerTunnelError.invalidState
   }
   @MainActor
-  func disconnect() async throws {
+  func disconnect(forChange: Bool = false) async throws {
     bridgeRestartFailed = false
     let stopRequestedAt = Date()
 #if DEBUG
@@ -178,7 +178,8 @@ extension TunnelMethodChannel {
     do { try await setOnDemand(selected, enabled: false) }
     catch is CancellationError { throw CancellationError() }
     catch { suspensionFailed = true }
-    try await disconnectAndWait(selected, since: stopRequestedAt)
+    do { try await disconnectAndWait(selected, since: stopRequestedAt) }
+    catch RunnerTunnelError.disconnectTimedOut where forChange { try await waitForLateDisconnect() }
     rolledBackPlanDigests.removeAll()
     perAppUnresolvedNotified = nil
     clearLivePolicySessionState()
@@ -240,7 +241,7 @@ extension TunnelMethodChannel {
     let selected: NETunnelProviderManager
     do { selected = try await loadManager() }
     catch RunnerTunnelError.notPrepared { return }
-    if selected.connection.status != .invalid { try await disconnect() }
+    if selected.connection.status != .invalid { try await disconnect(forChange: true) }
   }
   @MainActor
   func removeSavedPlan() async throws {
@@ -617,7 +618,7 @@ extension TunnelMethodChannel {
       // Xray owns the TUN device; the provider's live switch supports native tun2proxy only.
       do {
         try await TunnelCommandCoordinator.reconnect(from: previous, to: plan, stop: {
-          try await self.disconnect()
+          try await self.disconnect(forChange: true)
         }, start: {
           try await self.persistPlan(plan)
           try await self.connect(automatic: automatic)

@@ -1992,9 +1992,12 @@ struct NativeControlChecks {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-other-refresh-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: directory) }
     let (store, mine, other) = try await twoSubscriptions(directory)
+    let two = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1082#Stays\nsocks://127.0.0.1:1083#Leaves")
+    _ = try await store.refresh(id: two)
     func group(_ id: String) -> [String: Any] {
       (store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id } ?? [:]
     }
+    let leaving = (group(two)["nodes"] as? [[String: Any]])?.last?["id"] as? String ?? ""
     func node(_ id: String) -> [String: Any] { (group(id)["nodes"] as? [[String: Any]])?.first ?? [:] }
     var meanwhile: (() async throws -> Void)?
     store.publishRefresh = { [weak store] candidate in
@@ -2009,6 +2012,7 @@ struct NativeControlChecks {
         { node(other.subscription)["lastSuccessAt"] != nil }),
       ("renamed a server", { _ = try store.renameNode(id: other.node, name: "Meanwhile") },
         { node(other.subscription)["name"] as? String == "Meanwhile" }),
+      ("lost a server", { _ = try store.deleteNodes(ids: [leaving]) }, { !store.nodeIDs(subscriptionID: two).contains(leaving) }),
     ]
     var failures: [String] = []
     for (name, edit, survives) in edits {
@@ -7933,23 +7937,25 @@ struct NativeControlChecks {
   }
 
   // A tunnel the system stops later than the app first waits for has lost its Connect rule, so what stopped it
-  // starts it again: a settings change and an ICMP test on what ran before, a restart of the provider as asked.
+  // starts it again: a settings change and an ICMP test on what ran before, a restart of the provider and a switch
+  // to another server as asked. A deletion of the server it runs on goes on without it.
   static func lateDisconnectCheck(defaults: UserDefaults) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-late-disconnect-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
     let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1"].map { ($0, defaults.object(forKey: $0)) }
     defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
-    let (store, selected, _) = try await twoSubscriptions(directory)
+    let (store, selected, other) = try await twoSubscriptions(directory)
     var settings = AppTunnelSettings.defaults
     settings.includeAllNetworks = false
     settings.protectOnFailure = false
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     var failures: [String] = []
     for (name, code) in [("settings", "updateTunnelSettings: disconnect_timed_out"), ("icmp", "pingNode: icmp_failed_restored"),
-                         ("restart", nil), ("connect", nil)] as [(String, String?)] {
+                         ("restart", nil), ("connect", nil), ("switch", nil), ("delete", nil)] as [(String, String?)] {
       defaults.set(try JSONEncoder().encode(settings), forKey: "ElarniTunnelSettingsV1")
       let before = storedSettings(defaults)
-      let manager = SwitchManager(plan: Data("{}".utf8))
+      // Another MTU than the running plan's needs a restart to switch servers.
+      let manager = SwitchManager(plan: Data((name == "switch" ? #"{"mtu":1}"# : "{}").utf8))
       let session = manager.fixtureSession
       session.startable = true
       session.ignoreStop = true
@@ -7972,6 +7978,12 @@ struct NativeControlChecks {
             "timeout": 5, "url": "https://probe.invalid/",
           ])
         case "restart": try await controller.fullRestartProvider(manager)
+        case "switch":
+          _ = try await messenger.call("selectNode", arguments: ["id": other.node])
+          if store.selectedNodeID() != other.node { failures.append("switch: the other server is not selected") }
+        case "delete":
+          _ = try await messenger.call("deleteSubscription", arguments: ["id": other.subscription])
+          if (try? store.outboundRef(nodeID: other.node)) != nil { failures.append("delete: the subscription is still there") }
         default:
           session.fixtureStatus = .reasserting
           session.providerState = "protectedFailure"
@@ -7979,13 +7991,15 @@ struct NativeControlChecks {
           try await controller.connect(automatic: false)
         }
       } catch let failure as Failure { answer = failure.message } catch { answer = "\(error)" }
-      if answer != code || session.starts != 1 || session.fixtureStatus != .connected || storedSettings(defaults) != before {
+      let starts = name == "delete" ? 0 : 1
+      if answer != code || session.starts != starts || session.fixtureStatus != (starts == 1 ? .connected : .disconnected) ||
+          storedSettings(defaults) != before {
         failures.append("\(name): \(answer ?? "no error"), \(session.starts) starts, status \(session.fixtureStatus.rawValue)" +
           (storedSettings(defaults) == before ? "" : ", new settings kept"))
       }
     }
     guard failures.isEmpty else { throw Failure(message: "a tunnel that stopped late: " + failures.joined(separator: "; ")) }
-    print("PASS a tunnel that stops later than the app first waits for is started again")
+    print("PASS a tunnel that stops later than the app first waits for does not end what stopped it half way")
   }
 
   // A tunnel that is reconnecting after a network change reads its plan only when it starts, so a settings
@@ -10588,6 +10602,22 @@ struct NativeControlChecks {
             "status \(session.fixtureStatus.rawValue) and intent \(String(describing: TunnelCommandCoordinator(defaults: defaults).intent))")
         }
       }
+    }
+    // A failed switch that puts its plan back reconnects while the restore waits for it.
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8)), session = manager.fixtureSession
+    session.fixtureStatus = .disconnected
+    let (messenger, controller) = channel(defaults, store, manager)
+    controller.beginPublicationRestoration()
+    let restore = Task { try await messenger.call("restoreCatalogBackup", arguments: ["password": "x", "content": "", "headless": true]) }
+    for _ in 0..<50 { await Task.yield() }
+    session.fixtureStatus = .connected
+    controller.endPublicationRestoration()
+    var answer: String?
+    do { _ = try await restore.value } catch let failure as Failure { answer = failure.message }
+    guard answer == "restoreCatalogBackup: busy", session.stops == 0, session.fixtureStatus == .connected,
+          TunnelCommandCoordinator(defaults: defaults).intent == .connected else {
+      throw Failure(message: "a restore that waited for a reconnect gave \(answer ?? "no error") and \(session.stops) stops")
     }
     print("PASS a restore while connected is refused and leaves the tunnel and its intent")
   }
