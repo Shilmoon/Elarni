@@ -256,12 +256,14 @@ pub(crate) fn merge_dns_managed_list(
     Ok(())
 }
 
-pub(crate) fn checked_dns_policy_target_count(policy: &DnsPolicy) -> Option<usize> {
-    let mut total = policy.domestic_domains.as_ref().map_or(0, Vec::len);
-    for row in &policy.lookups {
-        total = total.checked_add(row.domains.as_ref().map_or(0, Vec::len))?;
-    }
-    total.checked_add(policy.system_domains.len())
+pub(crate) fn dns_policy_target_count(policy: &DnsPolicy) -> usize {
+    policy.domestic_domains.as_ref().map_or(0, Vec::len)
+        + policy
+            .lookups
+            .iter()
+            .map(|row| row.domains.as_ref().map_or(0, Vec::len))
+            .sum::<usize>()
+        + policy.system_domains.len()
 }
 
 pub fn validate_effective_targets(routes: &RouteModel) -> Result<(), RoutingError> {
@@ -270,15 +272,10 @@ pub fn validate_effective_targets(routes: &RouteModel) -> Result<(), RoutingErro
         .iter()
         .map(|rule| rule.domains.len() + rule.ips.len())
         .sum::<usize>()
-        + routes.dns_policy.as_ref().map_or(0, |policy| {
-            policy.domestic_domains.as_ref().map_or(0, Vec::len)
-                + policy
-                    .lookups
-                    .iter()
-                    .map(|row| row.domains.as_ref().map_or(0, Vec::len))
-                    .sum::<usize>()
-                + policy.system_domains.len()
-        });
+        + routes
+            .dns_policy
+            .as_ref()
+            .map_or(0, dns_policy_target_count);
     if count > MAX_ROUTING_TARGETS
         || routes.rules.len() > 128
         || encoded_json_len(routes)? > MAX_ROUTE_MODEL_BYTES
@@ -752,29 +749,17 @@ fn validate_strict_embedded_dns(profile: &HappRoutingProfile) -> Result<(), Rout
 
 /// [import] without the names asked of the network's own resolver
 /// ([HappRoutingProfile::without_system_dns]), its route model compiled again without them.
-pub fn without_system_dns(import: RoutingImport) -> Result<RoutingImport, RoutingError> {
-    match import {
-        RoutingImport::Add {
-            activate,
-            mut profile,
-            route_model,
-        } => {
-            if !profile.without_system_dns() {
-                return Ok(RoutingImport::Add {
-                    activate,
-                    profile,
-                    route_model,
-                });
-            }
-            let route_model = profile.to_route_model()?;
-            Ok(RoutingImport::Add {
-                activate,
-                profile,
-                route_model,
-            })
-        }
-        RoutingImport::Off => Ok(RoutingImport::Off),
+pub fn without_system_dns(mut import: RoutingImport) -> Result<RoutingImport, RoutingError> {
+    if let RoutingImport::Add {
+        profile,
+        route_model,
+        ..
+    } = &mut import
+        && profile.without_system_dns()
+    {
+        *route_model = profile.to_route_model()?;
     }
+    Ok(import)
 }
 
 /// Rewrites the profile's fixed-choice values to the spelling this client stores. Happ's default
@@ -863,12 +848,7 @@ impl HappRoutingProfile {
                 RouteAction::Proxy => (&self.proxy_sites, &self.proxy_ip),
                 RouteAction::Block => (&self.block_sites, &self.block_ip),
             };
-            let domains = deduplicate(
-                &domains
-                    .iter()
-                    .map(|site| punycode_site(site))
-                    .collect::<Vec<_>>(),
-            );
+            let domains = canonical_sites(domains);
             let ips = deduplicate(
                 &ips.iter()
                     .map(|ip| negation_beside_code(ip))
@@ -1035,17 +1015,7 @@ impl HappRoutingProfile {
             &self.block_sites,
             &self.block_ip,
         ];
-        if lists.iter().map(|items| items.len()).sum::<usize>()
-            + self.domestic_dns_domains.as_ref().map_or(0, Vec::len)
-            + self.dns_lookups.as_ref().map_or(0, |lookups| {
-                lookups
-                    .resolvers
-                    .iter()
-                    .map(|row| row.domains.as_ref().map_or(0, Vec::len))
-                    .sum::<usize>()
-            })
-            > MAX_ROUTING_TARGETS
-        {
+        if self.raw_target_count() > MAX_ROUTING_TARGETS {
             return Err(RoutingError::InvalidField("rules"));
         }
         if lists.iter().flat_map(|items| items.iter()).any(|target| {
@@ -1117,29 +1087,21 @@ impl HappRoutingProfile {
         Ok(())
     }
 
-    pub(crate) fn raw_target_count(&self) -> Option<usize> {
-        let mut total = 0usize;
-        for list in [
+    pub(crate) fn raw_target_count(&self) -> usize {
+        let lists = [
             &self.direct_sites,
             &self.direct_ip,
             &self.proxy_sites,
             &self.proxy_ip,
             &self.block_sites,
             &self.block_ip,
-        ] {
-            total = total.checked_add(list.len())?;
-        }
-        if let Some(domains) = &self.domestic_dns_domains {
-            total = total.checked_add(domains.len())?;
-        }
-        if let Some(lookups) = &self.dns_lookups {
-            for row in &lookups.resolvers {
-                if let Some(domains) = &row.domains {
-                    total = total.checked_add(domains.len())?;
-                }
-            }
-        }
-        Some(total)
+        ];
+        let lookups = self.dns_lookups.iter().flat_map(|l| &l.resolvers);
+        lists.iter().map(|list| list.len()).sum::<usize>()
+            + self.domestic_dns_domains.as_ref().map_or(0, Vec::len)
+            + lookups
+                .map(|row| row.domains.as_ref().map_or(0, Vec::len))
+                .sum::<usize>()
     }
 
     /// Leaves out the names asked of the network's own resolver: only the user turns that on, so

@@ -1069,7 +1069,6 @@ final class DesktopAutomation {
       'now': now,
       'jitter': 0.0,
       'exhaustionMode': 'continueSelected',
-      'applyJitter': false,
       'allowOffline': false,
     }, domain: _domain);
     _applyLifecycleState(catalogMap(reply['state']));
@@ -1098,7 +1097,7 @@ final class DesktopAutomation {
       if (_resumeAt != null) 'resumeAt': _resumeAt,
     }, domain: _domain);
     rotation = (reply['nextRotation']! as num).toInt();
-    _resumeAt = reply['nextResumeAt'] as String?;
+    _resumeAt = null;
     return (reply['selected']! as List).cast<String>().toList();
   }
 

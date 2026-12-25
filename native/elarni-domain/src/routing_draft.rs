@@ -1292,15 +1292,6 @@ fn canonical_map_eq(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
 }
 
 fn numbers_equal(a: &Number, b: &Number) -> bool {
-    if a == b {
-        return true;
-    }
-    if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
-        return x == y;
-    }
-    if let (Some(x), Some(y)) = (a.as_u64(), b.as_u64()) {
-        return x == y;
-    }
     // Compare integer and floating-point JSON numbers without rounding the integer to f64
     // (e.g. 9007199254740993 vs 9007199254740992.0 remain distinct).
     fn int_eq_f64(int_value: i128, float_value: f64) -> bool {
@@ -1311,24 +1302,12 @@ fn numbers_equal(a: &Number, b: &Number) -> bool {
             && float_value < TWO_POW_64
             && (float_value as i128) == int_value
     }
-    if let Some(x) = a
-        .as_i64()
-        .map(i128::from)
-        .or_else(|| a.as_u64().map(i128::from))
-    {
-        return b.as_f64().is_some_and(|y| int_eq_f64(x, y));
+    match (a.as_i128(), b.as_i128()) {
+        (Some(x), Some(y)) => x == y,
+        (Some(x), None) => b.as_f64().is_some_and(|y| int_eq_f64(x, y)),
+        (None, Some(y)) => a.as_f64().is_some_and(|x| int_eq_f64(y, x)),
+        (None, None) => a == b,
     }
-    if let Some(y) = b
-        .as_i64()
-        .map(i128::from)
-        .or_else(|| b.as_u64().map(i128::from))
-    {
-        return a.as_f64().is_some_and(|x| int_eq_f64(y, x));
-    }
-    if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) {
-        return x == y;
-    }
-    false
 }
 
 fn source_id(source: &Map<String, Value>) -> String {
@@ -1592,50 +1571,20 @@ fn restore_dns_list_owner(profile: &mut Map<String, Value>, before: &Map<String,
         return;
     }
 
-    let endpoint_matches: Vec<usize> = available
-        .iter()
-        .copied()
-        .filter(|&idx| {
-            rows[idx]
-                .as_object()
-                .is_some_and(|row| resolver_endpoint_eq(row, old))
-        })
-        .collect();
-    let possible = if endpoint_matches.is_empty() {
-        available
-    } else {
-        endpoint_matches
+    // The rows [keep] takes, or all of them when it takes none.
+    let narrow = |among: Vec<usize>, keep: &dyn Fn(&Map<String, Value>) -> bool| {
+        let kept: Vec<usize> = among
+            .iter()
+            .copied()
+            .filter(|&idx| rows[idx].as_object().is_some_and(keep))
+            .collect();
+        if kept.is_empty() { among } else { kept }
     };
-
-    let same_lists: Vec<usize> = possible
-        .iter()
-        .copied()
-        .filter(|&idx| {
-            rows[idx]
-                .as_object()
-                .is_some_and(|row| string_list(row, "Lists") == others)
-        })
-        .collect();
-    let candidates = if same_lists.is_empty() {
-        possible
-    } else {
-        same_lists
-    };
-
-    let same_sites: Vec<usize> = candidates
-        .iter()
-        .copied()
-        .filter(|&idx| {
-            rows[idx]
-                .as_object()
-                .is_some_and(|row| optional_string_list(row, "Domains") == old_domains)
-        })
-        .collect();
-    let owners = if same_sites.is_empty() {
-        candidates
-    } else {
-        same_sites
-    };
+    let possible = narrow(available, &|row| resolver_endpoint_eq(row, old));
+    let candidates = narrow(possible, &|row| string_list(row, "Lists") == others);
+    let owners = narrow(candidates, &|row| {
+        optional_string_list(row, "Domains") == old_domains
+    });
 
     let target_idx = if owners.contains(&owner) {
         owner
@@ -1668,16 +1617,7 @@ fn str_field<'a>(map: &'a Map<String, Value>, key: &str) -> &'a str {
 }
 
 fn string_list(map: &Map<String, Value>, key: &str) -> Vec<String> {
-    map.get(key)
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    optional_string_list(map, key).unwrap_or_default()
 }
 
 fn optional_string_list(map: &Map<String, Value>, key: &str) -> Option<Vec<String>> {

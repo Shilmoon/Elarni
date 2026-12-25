@@ -124,6 +124,25 @@ fn fixture_cases() -> Vec<(&'static str, Value)> {
     let cf_own = target("target1", "https://CP.CLOUDFLARE.COM./ping", 204, "");
     let same_host = target("target1", "https://TWO.EXAMPLE./other", 204, "");
 
+    let disabled_own_target = |typed_url: &str| {
+        json!({
+            "op": "planEditor",
+            "defaultPrimaryId": "gstatic",
+            "defaultSecondaryId": "cloudflare",
+            "saved": {"enabled": true, "policy": "fixed", "nodeIds": ["a"], "targets": [target("own-1", "https://saved.example/204", 204, "")]},
+            "enabled": false,
+            "planEdited": true,
+            "fastest": false,
+            "ownAddress": true,
+            "draftNodes": [],
+            "selectedId": "a",
+            "availableIds": ["a", "b"],
+            "typedTarget": target("own-1", typed_url, 204, ""),
+            "savedTargets": [target("own-1", "https://saved.example/204", 204, "")],
+            "preserveTargetIds": true,
+            "fallbackPrimaryId": "fresh-id",
+        })
+    };
     vec![
         // --- round ---
         (
@@ -877,83 +896,19 @@ fn fixture_cases() -> Vec<(&'static str, Value)> {
         ),
         (
             "planEditor: android disabled with invalid own target falls back to saved targets while enabled passes through",
-            json!({
-                "op": "planEditor",
-                "defaultPrimaryId": "gstatic",
-                "defaultSecondaryId": "cloudflare",
-                "saved": {"enabled": true, "policy": "fixed", "nodeIds": ["a"], "targets": [target("own-1", "https://saved.example/204", 204, "")]},
-                "enabled": false,
-                "planEdited": true,
-                "fastest": false,
-                "ownAddress": true,
-                "draftNodes": [],
-                "selectedId": "a",
-                "availableIds": ["a", "b"],
-                "typedTarget": target("own-1", "", 204, ""),
-                "savedTargets": [target("own-1", "https://saved.example/204", 204, "")],
-                "preserveTargetIds": true,
-                "fallbackPrimaryId": "fresh-id",
-            }),
+            disabled_own_target(""),
         ),
         (
             "planEditor: disabled save with single-slash URL keeps saved targets",
-            json!({
-                "op": "planEditor",
-                "defaultPrimaryId": "gstatic",
-                "defaultSecondaryId": "cloudflare",
-                "saved": {"enabled": true, "policy": "fixed", "nodeIds": ["a"], "targets": [target("own-1", "https://saved.example/204", 204, "")]},
-                "enabled": false,
-                "planEdited": true,
-                "fastest": false,
-                "ownAddress": true,
-                "draftNodes": [],
-                "selectedId": "a",
-                "availableIds": ["a", "b"],
-                "typedTarget": target("own-1", "https:/example.com/", 204, ""),
-                "savedTargets": [target("own-1", "https://saved.example/204", 204, "")],
-                "preserveTargetIds": true,
-                "fallbackPrimaryId": "fresh-id",
-            }),
+            disabled_own_target("https:/example.com/"),
         ),
         (
             "planEditor: disabled save with malformed Unicode single-slash URL keeps saved targets",
-            json!({
-                "op": "planEditor",
-                "defaultPrimaryId": "gstatic",
-                "defaultSecondaryId": "cloudflare",
-                "saved": {"enabled": true, "policy": "fixed", "nodeIds": ["a"], "targets": [target("own-1", "https://saved.example/204", 204, "")]},
-                "enabled": false,
-                "planEdited": true,
-                "fastest": false,
-                "ownAddress": true,
-                "draftNodes": [],
-                "selectedId": "a",
-                "availableIds": ["a", "b"],
-                "typedTarget": target("own-1", "https:/éxample.com/", 204, ""),
-                "savedTargets": [target("own-1", "https://saved.example/204", 204, "")],
-                "preserveTargetIds": true,
-                "fallbackPrimaryId": "fresh-id",
-            }),
+            disabled_own_target("https:/éxample.com/"),
         ),
         (
             "planEditor: disabled save with short malformed Unicode URL keeps saved targets",
-            json!({
-                "op": "planEditor",
-                "defaultPrimaryId": "gstatic",
-                "defaultSecondaryId": "cloudflare",
-                "saved": {"enabled": true, "policy": "fixed", "nodeIds": ["a"], "targets": [target("own-1", "https://saved.example/204", 204, "")]},
-                "enabled": false,
-                "planEdited": true,
-                "fastest": false,
-                "ownAddress": true,
-                "draftNodes": [],
-                "selectedId": "a",
-                "availableIds": ["a", "b"],
-                "typedTarget": target("own-1", "https:é", 204, ""),
-                "savedTargets": [target("own-1", "https://saved.example/204", 204, "")],
-                "preserveTargetIds": true,
-                "fallbackPrimaryId": "fresh-id",
-            }),
+            disabled_own_target("https:é"),
         ),
         (
             "planEditor: ios keepUnavailableSavedNodes preserves removed node when only switch changes",
@@ -1349,42 +1304,25 @@ fn failover_compilation_isolates_failed_backups_and_preserves_per_backup_routing
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn lifecycle_state(
-    epoch: u64,
-    intent: bool,
-    online: bool,
-    sleeping: bool,
-    attempts: u32,
-    failures: u32,
-    exhausted: bool,
-    exhaustions: u32,
-    interrupted: bool,
-    episode_started: Option<f64>,
-    retry_at: Option<f64>,
-    health_at: Option<f64>,
-    status: &str,
-) -> Value {
-    json!({
-        "epoch": epoch, "intent": intent, "online": online, "sleeping": sleeping,
-        "attempts": attempts, "failures": failures, "exhausted": exhausted,
-        "exhaustions": exhaustions, "interrupted": interrupted,
-        "episodeStarted": episode_started, "retryAt": retry_at,
-        "healthAt": health_at, "status": status,
-    })
+/// The recovery state of a healthy tunnel; [change] sets what a case is about.
+fn lifecycle_state(change: Value) -> Value {
+    let mut state = json!({
+        "epoch": 1, "intent": true, "online": true, "sleeping": false,
+        "attempts": 0, "failures": 0, "exhausted": false,
+        "exhaustions": 0, "interrupted": false,
+        "episodeStarted": null, "retryAt": null,
+        "healthAt": null, "status": "healthy",
+    });
+    for (key, value) in change.as_object().unwrap() {
+        state[key] = value.clone();
+    }
+    state
 }
 
-fn sched_req(
-    state: &Value,
-    now: f64,
-    jitter: f64,
-    mode: &str,
-    apply_jitter: bool,
-    allow_offline: bool,
-) -> Value {
+fn sched_req(state: &Value, now: f64, jitter: f64, mode: &str, allow_offline: bool) -> Value {
     json!({
         "op": "scheduleRetry", "state": state, "now": now, "jitter": jitter,
-        "exhaustionMode": mode, "applyJitter": apply_jitter, "allowOffline": allow_offline,
+        "exhaustionMode": mode, "allowOffline": allow_offline,
     })
 }
 
@@ -1423,194 +1361,43 @@ fn trans_req(
 }
 
 fn lifecycle_fixture_cases() -> Vec<(&'static str, Value)> {
-    let base_online = lifecycle_state(
-        1,
-        true,
-        true,
-        false,
-        0,
-        0,
-        false,
-        0,
-        false,
-        None,
-        None,
-        Some(30.0),
-        "healthy",
-    );
+    let base_online = lifecycle_state(json!({"healthAt": 30.0}));
     let mid_episode = lifecycle_state(
-        3,
-        true,
-        true,
-        false,
-        2,
-        1,
-        false,
-        0,
-        true,
-        Some(0.0),
-        None,
-        Some(10.0),
-        "endpointFailure",
+        json!({"epoch": 3, "attempts": 2, "failures": 1, "interrupted": true, "episodeStarted": 0.0, "healthAt": 10.0, "status": "endpointFailure"}),
     );
     let attempt5 = lifecycle_state(
-        2,
-        true,
-        true,
-        false,
-        5,
-        0,
-        false,
-        0,
-        true,
-        Some(0.0),
-        None,
-        None,
-        "retrying",
+        json!({"epoch": 2, "attempts": 5, "interrupted": true, "episodeStarted": 0.0, "status": "retrying"}),
     );
     let attempt6 = lifecycle_state(
-        2,
-        true,
-        true,
-        false,
-        6,
-        0,
-        false,
-        0,
-        true,
-        Some(0.0),
-        None,
-        None,
-        "retrying",
+        json!({"epoch": 2, "attempts": 6, "interrupted": true, "episodeStarted": 0.0, "status": "retrying"}),
     );
     let exhausted_desktop = lifecycle_state(
-        2,
-        true,
-        true,
-        false,
-        7,
-        0,
-        true,
-        0,
-        true,
-        Some(0.0),
-        None,
-        None,
-        "exhausted",
+        json!({"epoch": 2, "attempts": 7, "exhausted": true, "interrupted": true, "episodeStarted": 0.0, "status": "exhausted"}),
     );
-    let offline_state = lifecycle_state(
-        1, true, false, false, 0, 0, false, 0, false, None, None, None, "offline",
-    );
+    let offline_state = lifecycle_state(json!({"online": false, "status": "offline"}));
     let sleeping_state = lifecycle_state(
-        2,
-        true,
-        true,
-        true,
-        1,
-        0,
-        false,
-        0,
-        true,
-        Some(0.0),
-        None,
-        None,
-        "sleeping",
+        json!({"epoch": 2, "sleeping": true, "attempts": 1, "interrupted": true, "episodeStarted": 0.0, "status": "sleeping"}),
     );
-    let no_intent = lifecycle_state(
-        2, false, true, false, 0, 0, false, 0, false, None, None, None, "stopped",
-    );
+    let no_intent = lifecycle_state(json!({"epoch": 2, "intent": false, "status": "stopped"}));
     let pending_retry = lifecycle_state(
-        4,
-        true,
-        true,
-        false,
-        0,
-        0,
-        false,
-        0,
-        true,
-        Some(0.0),
-        Some(1.0),
-        None,
-        "retrying",
+        json!({"epoch": 4, "interrupted": true, "episodeStarted": 0.0, "retryAt": 1.0, "status": "retrying"}),
     );
     let pending_attempt6 = lifecycle_state(
-        4,
-        true,
-        true,
-        false,
-        6,
-        0,
-        true,
-        0,
-        true,
-        Some(0.0),
-        Some(121.0),
-        None,
-        "exhausted",
+        json!({"epoch": 4, "attempts": 6, "exhausted": true, "interrupted": true, "episodeStarted": 0.0, "retryAt": 121.0, "status": "exhausted"}),
     );
     let pending_offline = lifecycle_state(
-        4,
-        true,
-        false,
-        false,
-        0,
-        0,
-        false,
-        0,
-        true,
-        Some(0.0),
-        Some(1.0),
-        None,
-        "retrying",
+        json!({"epoch": 4, "online": false, "interrupted": true, "episodeStarted": 0.0, "retryAt": 1.0, "status": "retrying"}),
     );
-    let two_failures = lifecycle_state(
-        1,
-        true,
-        true,
-        false,
-        0,
-        2,
-        false,
-        0,
-        false,
-        None,
-        None,
-        Some(20.0),
-        "healthFailure",
-    );
+    let two_failures =
+        lifecycle_state(json!({"failures": 2, "healthAt": 20.0, "status": "healthFailure"}));
     let exhausted_offline = lifecycle_state(
-        5,
-        true,
-        false,
-        false,
-        6,
-        0,
-        true,
-        1,
-        true,
-        Some(0.0),
-        None,
-        None,
-        "exhausted",
+        json!({"epoch": 5, "online": false, "attempts": 6, "exhausted": true, "exhaustions": 1, "interrupted": true, "episodeStarted": 0.0, "status": "exhausted"}),
     );
     let relaunched_exhausted = lifecycle_state(
-        0, true, false, false, 6, 0, true, 0, true, None, None, None, "disabled",
+        json!({"epoch": 0, "online": false, "attempts": 6, "exhausted": true, "interrupted": true, "status": "disabled"}),
     );
     let pending_with_failures = lifecycle_state(
-        3,
-        true,
-        true,
-        false,
-        1,
-        3,
-        false,
-        0,
-        true,
-        Some(0.0),
-        Some(12.0),
-        None,
-        "retrying",
+        json!({"epoch": 3, "attempts": 1, "failures": 3, "interrupted": true, "episodeStarted": 0.0, "retryAt": 12.0, "status": "retrying"}),
     );
 
     let mut initial_online = trans_req(&relaunched_exhausted, "online", None, 10.0, 0);
@@ -1620,49 +1407,13 @@ fn lifecycle_fixture_cases() -> Vec<(&'static str, Value)> {
     let mut apple_sleep = trans_req(&pending_retry, "sleep", None, 2.0, 0);
     apple_sleep["preservePendingRetry"] = json!(true);
     let time_exhausted_attempt1 = lifecycle_state(
-        3,
-        true,
-        true,
-        false,
-        1,
-        0,
-        true,
-        0,
-        true,
-        Some(0.0),
-        None,
-        None,
-        "exhausted",
+        json!({"epoch": 3, "attempts": 1, "exhausted": true, "interrupted": true, "episodeStarted": 0.0, "status": "exhausted"}),
     );
     let pending_with_health = lifecycle_state(
-        4,
-        true,
-        true,
-        false,
-        0,
-        0,
-        false,
-        0,
-        true,
-        Some(0.0),
-        Some(1.0),
-        Some(10.0),
-        "retrying",
+        json!({"epoch": 4, "interrupted": true, "episodeStarted": 0.0, "retryAt": 1.0, "healthAt": 10.0, "status": "retrying"}),
     );
     let sleeping_with_pending = lifecycle_state(
-        5,
-        true,
-        true,
-        true,
-        1,
-        0,
-        false,
-        0,
-        true,
-        Some(0.0),
-        Some(5.0),
-        None,
-        "retrying",
+        json!({"epoch": 5, "sleeping": true, "attempts": 1, "interrupted": true, "episodeStarted": 0.0, "retryAt": 5.0, "status": "retrying"}),
     );
     let mut wake_preserve = trans_req(&sleeping_with_pending, "wake", None, 30.0, 0);
     wake_preserve["preservePendingRetry"] = json!(true);
@@ -1671,30 +1422,23 @@ fn lifecycle_fixture_cases() -> Vec<(&'static str, Value)> {
         // --- scheduleRetry ---
         (
             "scheduleRetry: continueSelected attempt 0 uses exact 1 s delay and keeps status",
-            sched_req(&base_online, 0.0, 0.0, "continueSelected", false, false),
+            sched_req(&base_online, 0.0, 0.0, "continueSelected", false),
         ),
         (
             "scheduleRetry: continueSelected attempt 2 uses exact 4 s delay and keeps error status",
-            sched_req(&mid_episode, 10.0, 0.0, "continueSelected", false, false),
+            sched_req(&mid_episode, 10.0, 0.0, "continueSelected", false),
         ),
         (
             "scheduleRetry: continueSelected past 6 attempts exhausts backup budget but schedules +60 s",
-            sched_req(&attempt6, 61.0, 0.0, "continueSelected", false, false),
+            sched_req(&attempt6, 61.0, 0.0, "continueSelected", false),
         ),
         (
             "scheduleRetry: continueSelected already exhausted keeps retrying selected server at +60 s",
-            sched_req(
-                &exhausted_desktop,
-                121.0,
-                0.0,
-                "continueSelected",
-                false,
-                false,
-            ),
+            sched_req(&exhausted_desktop, 121.0, 0.0, "continueSelected", false),
         ),
         (
             "scheduleRetry: continueSelected past 120 s window exhausts backup budget and switches to +60 s",
-            sched_req(&mid_episode, 117.0, 0.0, "continueSelected", false, false),
+            sched_req(&mid_episode, 117.0, 0.0, "continueSelected", false),
         ),
         (
             "scheduleRetry: continueSelected exhausted by 120 s window before 6 attempts schedules +60 s",
@@ -1704,59 +1448,51 @@ fn lifecycle_fixture_cases() -> Vec<(&'static str, Value)> {
                 0.0,
                 "continueSelected",
                 false,
-                false,
             ),
         ),
         (
             "scheduleRetry: stopAtExhaustion attempt 0 without jitter sets retrying at +1 s",
-            sched_req(&base_online, 0.0, 0.0, "stopAtExhaustion", false, false),
+            sched_req(&base_online, 0.0, 0.0, "stopAtExhaustion", false),
         ),
         (
             "scheduleRetry: stopAtExhaustion with negative jitter clamps to -1.0 (-20%)",
-            sched_req(&base_online, 0.0, -100.0, "stopAtExhaustion", true, false),
+            sched_req(&base_online, 0.0, -100.0, "stopAtExhaustion", false),
         ),
         (
             "scheduleRetry: stopAtExhaustion with positive jitter clamps to +1.0 (+20%)",
-            sched_req(&base_online, 0.0, 100.0, "stopAtExhaustion", true, false),
+            sched_req(&base_online, 0.0, 100.0, "stopAtExhaustion", false),
         ),
         (
             "scheduleRetry: stopAtExhaustion caps jittered 30 s delay at 30 s",
-            sched_req(&attempt5, 31.0, 1.0, "stopAtExhaustion", true, false),
+            sched_req(&attempt5, 31.0, 1.0, "stopAtExhaustion", false),
         ),
         (
             "scheduleRetry: stopAtExhaustion stops cleanly at 6th attempt",
-            sched_req(&attempt6, 61.0, 0.0, "stopAtExhaustion", true, false),
+            sched_req(&attempt6, 61.0, 0.0, "stopAtExhaustion", false),
         ),
         (
             "scheduleRetry: stopAtExhaustion stops cleanly past 120 s episode window",
-            sched_req(&mid_episode, 118.0, 0.0, "stopAtExhaustion", false, false),
+            sched_req(&mid_episode, 118.0, 0.0, "stopAtExhaustion", false),
         ),
         (
             "scheduleRetry: stopAtExhaustion already exhausted does not schedule",
-            sched_req(
-                &exhausted_desktop,
-                125.0,
-                0.0,
-                "stopAtExhaustion",
-                false,
-                false,
-            ),
+            sched_req(&exhausted_desktop, 125.0, 0.0, "stopAtExhaustion", false),
         ),
         (
             "scheduleRetry: allowOffline permits scheduling while offline",
-            sched_req(&offline_state, 5.0, 0.0, "stopAtExhaustion", true, true),
+            sched_req(&offline_state, 5.0, 0.0, "stopAtExhaustion", true),
         ),
         (
             "scheduleRetry: refuses while offline without allowOffline",
-            sched_req(&offline_state, 5.0, 0.0, "stopAtExhaustion", false, false),
+            sched_req(&offline_state, 5.0, 0.0, "stopAtExhaustion", false),
         ),
         (
             "scheduleRetry: refuses without intent",
-            sched_req(&no_intent, 5.0, 0.0, "continueSelected", false, false),
+            sched_req(&no_intent, 5.0, 0.0, "continueSelected", false),
         ),
         (
             "scheduleRetry: preserves existing retryAt without rescheduling",
-            sched_req(&pending_retry, 0.5, 0.0, "stopAtExhaustion", true, false),
+            sched_req(&pending_retry, 0.5, 0.0, "stopAtExhaustion", false),
         ),
         // --- beginRetry ---
         (
@@ -1776,11 +1512,11 @@ fn lifecycle_fixture_cases() -> Vec<(&'static str, Value)> {
             begin_req(&pending_with_health, 120.0, "stopAtExhaustion", false),
         ),
         (
-            "beginRetry: continueSelected proceeds past 6 attempts with backupBudgetAvailable false",
+            "beginRetry: continueSelected proceeds past 6 attempts with the backup budget spent",
             begin_req(&pending_attempt6, 121.0, "continueSelected", false),
         ),
         (
-            "beginRetry: continueSelected proceeds past 120 s window with backupBudgetAvailable false",
+            "beginRetry: continueSelected proceeds past 120 s window with the backup budget spent",
             begin_req(&pending_retry, 125.0, "continueSelected", false),
         ),
         (
@@ -1946,20 +1682,15 @@ fn recovery_lifecycle_fixture() {
 
 #[test]
 fn recovery_lifecycle_replays_platform_exhaustion_stop_stale_core_sleep_and_offline() {
-    let mut desktop = lifecycle_state(
-        0, true, true, false, 0, 0, false, 0, false, None, None, None, "disabled",
-    );
+    let mut desktop = lifecycle_state(json!({"epoch": 0, "status": "disabled"}));
     let mut now = 0.0;
-    let (mut delays, mut budgets) = (Vec::new(), Vec::new());
+    let (mut delays, mut exhausted) = (Vec::new(), Vec::new());
     for _ in 0..9 {
         let (st, sched) = call(
             "recoveryLifecycle",
-            sched_req(&desktop, now, 0.0, "continueSelected", false, false),
+            sched_req(&desktop, now, 0.0, "continueSelected", false),
         );
-        assert_eq!(
-            (st, sched["scheduled"].as_bool()),
-            (ELARNI_STATUS_OK, Some(true))
-        );
+        assert_eq!(st, ELARNI_STATUS_OK);
         let due = sched["retryAt"].as_f64().unwrap();
         delays.push(due - now);
         desktop = sched["state"].clone();
@@ -1972,7 +1703,7 @@ fn recovery_lifecycle_replays_platform_exhaustion_stop_stale_core_sleep_and_offl
             (st, begun["proceed"].as_bool()),
             (ELARNI_STATUS_OK, Some(true))
         );
-        budgets.push(begun["backupBudgetAvailable"].as_bool().unwrap());
+        exhausted.push(begun["state"]["exhausted"].as_bool().unwrap());
         desktop = begun["state"].clone();
     }
     assert_eq!(
@@ -1980,8 +1711,8 @@ fn recovery_lifecycle_replays_platform_exhaustion_stop_stale_core_sleep_and_offl
         vec![1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 60.0, 60.0, 60.0]
     );
     assert_eq!(
-        budgets,
-        vec![true, true, true, true, true, true, false, false, false]
+        exhausted,
+        vec![false, false, false, false, false, false, true, true, true]
     );
     assert_eq!(
         (desktop["exhausted"].as_bool(), desktop["attempts"].as_u64()),
@@ -1989,12 +1720,10 @@ fn recovery_lifecycle_replays_platform_exhaustion_stop_stale_core_sleep_and_offl
     );
 
     // Desktop time-budget exhaustion before 6 attempts must switch to 60 s retries immediately.
-    let mut slow_desktop = lifecycle_state(
-        0, true, true, false, 0, 0, false, 0, false, None, None, None, "disabled",
-    );
+    let mut slow_desktop = lifecycle_state(json!({"epoch": 0, "status": "disabled"}));
     let (st, s0) = call(
         "recoveryLifecycle",
-        sched_req(&slow_desktop, 0.0, 0.0, "continueSelected", false, false),
+        sched_req(&slow_desktop, 0.0, 0.0, "continueSelected", false),
     );
     assert_eq!((st, s0["retryAt"].as_f64()), (ELARNI_STATUS_OK, Some(1.0)));
     slow_desktop = s0["state"].clone();
@@ -2006,14 +1735,14 @@ fn recovery_lifecycle_replays_platform_exhaustion_stop_stale_core_sleep_and_offl
         (
             st,
             b0["proceed"].as_bool(),
-            b0["backupBudgetAvailable"].as_bool()
+            b0["state"]["exhausted"].as_bool()
         ),
-        (ELARNI_STATUS_OK, Some(true), Some(false))
+        (ELARNI_STATUS_OK, Some(true), Some(true))
     );
     slow_desktop = b0["state"].clone();
     let (st, s1) = call(
         "recoveryLifecycle",
-        sched_req(&slow_desktop, 126.0, 0.0, "continueSelected", false, false),
+        sched_req(&slow_desktop, 126.0, 0.0, "continueSelected", false),
     );
     assert_eq!(
         (st, s1["retryAt"].as_f64()),
@@ -2022,19 +1751,7 @@ fn recovery_lifecycle_replays_platform_exhaustion_stop_stale_core_sleep_and_offl
 
     // Desktop sleep/wake with 1 consumed attempt and pending retry preserves retryAt.
     let mut sleeper = lifecycle_state(
-        1,
-        true,
-        true,
-        false,
-        1,
-        0,
-        false,
-        0,
-        true,
-        Some(0.0),
-        Some(5.0),
-        None,
-        "retrying",
+        json!({"attempts": 1, "interrupted": true, "episodeStarted": 0.0, "retryAt": 5.0, "status": "retrying"}),
     );
     let mut sleep_req = trans_req(&sleeper, "sleep", None, 4.0, 0);
     sleep_req["preservePendingRetry"] = json!(true);
@@ -2066,21 +1783,18 @@ fn recovery_lifecycle_replays_platform_exhaustion_stop_stale_core_sleep_and_offl
     );
 
     for (jitter, expected_first) in [(-1.0, 0.8), (0.0, 1.0), (1.0, 1.2)] {
-        let mut mobile = lifecycle_state(
-            0, true, true, false, 0, 0, false, 0, false, None, None, None, "healthy",
-        );
+        let mut mobile = lifecycle_state(json!({"epoch": 0}));
         let (mut t, mut scheduled_delays) = (0.0, Vec::new());
         for _ in 0..8 {
             let (st, sched) = call(
                 "recoveryLifecycle",
-                sched_req(&mobile, t, jitter, "stopAtExhaustion", true, false),
+                sched_req(&mobile, t, jitter, "stopAtExhaustion", false),
             );
             assert_eq!(st, ELARNI_STATUS_OK);
             mobile = sched["state"].clone();
-            if !sched["scheduled"].as_bool().unwrap() {
+            let Some(due) = sched["retryAt"].as_f64() else {
                 break;
-            }
-            let due = sched["retryAt"].as_f64().unwrap();
+            };
             scheduled_delays.push(due - t);
             t = due;
             let (st, begun) = call(
@@ -2107,19 +1821,7 @@ fn recovery_lifecycle_replays_platform_exhaustion_stop_stale_core_sleep_and_offl
 
     // Stop during reconnect immediately invalidates in-flight completion with older epoch.
     let in_flight = lifecycle_state(
-        7,
-        true,
-        true,
-        false,
-        2,
-        1,
-        false,
-        0,
-        true,
-        Some(10.0),
-        Some(18.0),
-        None,
-        "retrying",
+        json!({"epoch": 7, "attempts": 2, "failures": 1, "interrupted": true, "episodeStarted": 10.0, "retryAt": 18.0, "status": "retrying"}),
     );
     let (_, stopped) = call(
         "recoveryLifecycle",
@@ -2203,21 +1905,7 @@ fn recovery_lifecycle_replays_platform_exhaustion_stop_stale_core_sleep_and_offl
 
 #[test]
 fn strict_ffi_rejects_malformed_recovery_lifecycle_payloads() {
-    let valid_state = lifecycle_state(
-        1,
-        true,
-        true,
-        false,
-        0,
-        0,
-        false,
-        0,
-        false,
-        None,
-        None,
-        Some(30.0),
-        "healthy",
-    );
+    let valid_state = lifecycle_state(json!({"healthAt": 30.0}));
     let mut invalid_payloads = vec![
         json!(null),
         json!([]),
@@ -2225,24 +1913,24 @@ fn strict_ffi_rejects_malformed_recovery_lifecycle_payloads() {
         json!({}),
         json!({"op": 1}),
         json!({"op": "unknownOp"}),
-        json!({"op": "scheduleRetry", "state": [], "now": 0.0, "jitter": 0.0, "exhaustionMode": "continueSelected", "applyJitter": false, "allowOffline": false}),
+        json!({"op": "scheduleRetry", "state": [], "now": 0.0, "jitter": 0.0, "exhaustionMode": "continueSelected", "allowOffline": false}),
         json!({"op": "beginRetry", "state": null, "now": 0.0, "exhaustionMode": "continueSelected", "allowOffline": false}),
         json!({"op": "classifyHealth", "state": "bad", "failureKind": "none", "now": 0.0, "healthInterval": 30.0, "jitter": 0.0, "failureThreshold": 3}),
         json!({"op": "transition", "state": 42, "event": "manualStop", "now": 0.0, "switchCountInEvent": 0}),
-        json!({"op": "scheduleRetry", "state": valid_state, "now": 0.0, "jitter": 0.0, "exhaustionMode": 1, "applyJitter": false, "allowOffline": false}),
+        json!({"op": "scheduleRetry", "state": valid_state, "now": 0.0, "jitter": 0.0, "exhaustionMode": 1, "allowOffline": false}),
         json!({"op": "beginRetry", "state": valid_state, "now": 0.0, "exhaustionMode": true, "allowOffline": false}),
         json!({"op": "classifyHealth", "state": valid_state, "failureKind": 0, "now": 0.0, "healthInterval": 30.0, "jitter": 0.0, "failureThreshold": 3}),
         json!({"op": "transition", "state": valid_state, "event": [], "now": 0.0, "switchCountInEvent": 0}),
-        json!({"op": "scheduleRetry", "state": valid_state, "now": 0.0, "jitter": 0.0, "exhaustionMode": "bogus", "applyJitter": false, "allowOffline": false}),
+        json!({"op": "scheduleRetry", "state": valid_state, "now": 0.0, "jitter": 0.0, "exhaustionMode": "bogus", "allowOffline": false}),
         json!({"op": "classifyHealth", "state": valid_state, "failureKind": "bogus", "now": 0.0, "healthInterval": 30.0, "jitter": 0.0, "failureThreshold": 3}),
         json!({"op": "transition", "state": valid_state, "event": "bogus", "now": 0.0, "switchCountInEvent": 0}),
-        json!({"op": "scheduleRetry", "state": valid_state, "now": 0.0, "jitter": 0.0, "exhaustionMode": "continueSelected", "applyJitter": false, "allowOffline": false, "extra": 1}),
+        json!({"op": "scheduleRetry", "state": valid_state, "now": 0.0, "jitter": 0.0, "exhaustionMode": "continueSelected", "allowOffline": false, "extra": 1}),
         json!({"op": "beginRetry", "state": valid_state, "now": 0.0, "exhaustionMode": "continueSelected", "allowOffline": false, "extra": 1}),
         json!({"op": "classifyHealth", "state": valid_state, "failureKind": "none", "now": 0.0, "healthInterval": 30.0, "jitter": 0.0, "failureThreshold": 3, "extra": 1}),
         json!({"op": "transition", "state": valid_state, "event": "manualStop", "now": 0.0, "switchCountInEvent": 0, "extra": 1}),
         json!({"op": "classifyHealth", "state": valid_state, "failureKind": "endpointFailure", "now": 0.0, "healthInterval": -1.0, "jitter": 0.0, "failureThreshold": 3}),
         json!({"op": "classifyHealth", "state": valid_state, "failureKind": "endpointFailure", "now": 0.0, "healthInterval": 10.0, "jitter": 0.0, "failureThreshold": 0}),
-        json!({"op": "scheduleRetry", "state": valid_state, "now": 0.0, "exhaustionMode": "continueSelected", "applyJitter": false, "allowOffline": false}),
+        json!({"op": "scheduleRetry", "state": valid_state, "now": 0.0, "exhaustionMode": "continueSelected", "allowOffline": false}),
         json!({"op": "beginRetry", "state": valid_state, "now": 0.0, "exhaustionMode": "continueSelected"}),
         json!({"op": "transition", "state": valid_state, "event": "manualStop", "now": 0.0}),
     ];
@@ -2283,8 +1971,8 @@ fn strict_ffi_rejects_malformed_recovery_lifecycle_payloads() {
 
     let sj = valid_state.to_string();
     for raw in [
-        format!(r#"{{"schemaVersion":1,"operation":"recoveryLifecycle","payload":{{"op":"scheduleRetry","state":{sj},"now":1e309,"jitter":0,"exhaustionMode":"continueSelected","applyJitter":false,"allowOffline":false}}}}"#),
-        format!(r#"{{"schemaVersion":1,"operation":"recoveryLifecycle","payload":{{"op":"scheduleRetry","state":{sj},"now":0,"jitter":NaN,"exhaustionMode":"continueSelected","applyJitter":true,"allowOffline":false}}}}"#),
+        format!(r#"{{"schemaVersion":1,"operation":"recoveryLifecycle","payload":{{"op":"scheduleRetry","state":{sj},"now":1e309,"jitter":0,"exhaustionMode":"continueSelected","allowOffline":false}}}}"#),
+        format!(r#"{{"schemaVersion":1,"operation":"recoveryLifecycle","payload":{{"op":"scheduleRetry","state":{sj},"now":0,"jitter":NaN,"exhaustionMode":"continueSelected","allowOffline":false}}}}"#),
         format!(r#"{{"schemaVersion":1,"operation":"recoveryLifecycle","payload":{{"op":"classifyHealth","state":{sj},"failureKind":"none","now":0,"healthInterval":1e309,"jitter":0,"failureThreshold":3}}}}"#),
         format!(r#"{{"schemaVersion":1,"operation":"recoveryLifecycle","payload":{{"op":"transition","state":{sj},"event":"manualStop","now":1e309,"switchCountInEvent":0}}}}"#),
         r#"{"schemaVersion":1,"operation":"recoveryLifecycle","payload":{"op":"transition","state":{"epoch":1,"intent":true,"online":true,"sleeping":false,"attempts":0,"failures":0,"exhausted":false,"exhaustions":0,"interrupted":false,"episodeStarted":1e309,"retryAt":null,"healthAt":null,"status":"healthy"},"event":"manualStop","now":0,"switchCountInEvent":0}}"#.to_owned(),

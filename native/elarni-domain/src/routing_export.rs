@@ -26,8 +26,8 @@ use crate::routing::{
     DNS_LOOKUPS_VERSION, DnsLookups, DnsType, DomainStrategy, HappRoutingProfile, MAX_DNS_HOSTS,
     MAX_DNS_LOOKUPS, MAX_MANAGED_SOURCES, MAX_ROUTE_MODEL_BYTES, MAX_ROUTING_INPUT_BYTES,
     MAX_ROUTING_TARGETS, MAX_SYSTEM_DNS_NAMES, MAX_URL_BYTES, ManagedDestination, ManagedSource,
-    RouteOrder, RoutingError, RoutingImport, checked_dns_policy_target_count, decode_routing,
-    deduplicate, dns_site, encoded_json_len, merge_dns_managed_list, merge_managed_routing,
+    RouteOrder, RoutingError, RoutingImport, decode_routing, deduplicate, dns_policy_target_count,
+    dns_site, encoded_json_len, merge_dns_managed_list, merge_managed_routing,
     negation_beside_code, preferred_ip, profile_field_names, punycode_site, serialize_text_bool,
     validate_effective_targets, validate_persisted_managed_domains, without_system_dns,
 };
@@ -1620,11 +1620,7 @@ fn check_profile_limits_and_selectors(
     managed_ctx: &ManagedSourcesContext,
     restricted: &[RestrictedUrl],
 ) -> Result<(), ExportRefusalReason> {
-    if profile.dns_hosts.len() > MAX_DNS_HOSTS
-        || profile
-            .raw_target_count()
-            .is_none_or(|n| n > MAX_ROUTING_TARGETS)
-    {
+    if profile.dns_hosts.len() > MAX_DNS_HOSTS || profile.raw_target_count() > MAX_ROUTING_TARGETS {
         return Err(ExportRefusalReason::SizeLimitExceeded);
     }
     for s in profile
@@ -2240,9 +2236,7 @@ fn verify_legacy_round_trip(
         })
         .ok_or(ExportRefusalReason::SizeLimitExceeded)?;
     if let Some(dns) = &expected_populated_dns_policy {
-        eff_targets = checked_dns_policy_target_count(dns)
-            .and_then(|n| eff_targets.checked_add(n))
-            .ok_or(ExportRefusalReason::SizeLimitExceeded)?;
+        eff_targets += dns_policy_target_count(dns);
     }
     if raw_targets > MAX_ROUTING_TARGETS
         || eff_targets > MAX_ROUTING_TARGETS
