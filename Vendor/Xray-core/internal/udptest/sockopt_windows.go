@@ -1,4 +1,4 @@
-package tuic
+package udptest
 
 import "golang.org/x/sys/windows"
 

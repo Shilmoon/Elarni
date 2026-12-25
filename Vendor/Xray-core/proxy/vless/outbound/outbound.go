@@ -99,7 +99,6 @@ type Handler struct {
 
 	reverseMu     sync.Mutex
 	reverseClosed bool
-	reverseCancel context.CancelFunc
 }
 
 type ConnExpire struct {
@@ -164,29 +163,23 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 			Execute:  handler.reverse.monitor,
 			Interval: time.Second * 2,
 		}
-		rvsStartCtx, rvsStartCancel := context.WithCancel(context.Background())
-		handler.reverseCancel = rvsStartCancel
-		go func() {
-			timer := time.NewTimer(reverseStartDelay)
-			defer timer.Stop()
-			select {
-			case <-rvsStartCtx.Done():
-				return
-			case <-timer.C:
-			}
-			handler.reverseMu.Lock()
-			if handler.reverseClosed {
-				handler.reverseMu.Unlock()
-				return
-			}
-			_ = handler.reverse.Start()
-			handler.reverseMu.Unlock()
-		}()
+		handler.startReverseLater()
 	}
 
 	handler.testpre = min(a.Testpre, maxVLESSPreConns)
 
 	return handler, nil
+}
+
+// startReverseLater starts the reverse after reverseStartDelay, unless the handler is closed by then.
+func (h *Handler) startReverseLater() {
+	time.AfterFunc(reverseStartDelay, func() {
+		h.reverseMu.Lock()
+		defer h.reverseMu.Unlock()
+		if !h.reverseClosed {
+			_ = h.reverse.Start()
+		}
+	})
 }
 
 // Close implements common.Closable.Close().
@@ -200,9 +193,6 @@ func (h *Handler) Close() error {
 	}
 	h.preWG.Wait()
 
-	if h.reverseCancel != nil {
-		h.reverseCancel()
-	}
 	if h.reverse != nil {
 		h.reverseMu.Lock()
 		h.reverseClosed = true

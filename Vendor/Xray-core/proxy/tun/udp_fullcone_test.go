@@ -149,13 +149,9 @@ func TestUDPPeerRoutingPort53IsolationWithCheckPeers(t *testing.T) {
 			name = "dns_first"
 		}
 		t.Run(name, func(t *testing.T) {
-			started := make(chan *udpConn, 8)
-			h := newUdpConnectionHandler(func(conn net.Conn, _ net.Destination) {
-				started <- conn.(*udpConn)
-			}, func([]byte, net.Destination, net.Destination) error { return nil })
+			h, started := fakeFlows(t, nil, nil)
 			h.checkPeers = true
 			h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return true }
-			t.Cleanup(h.Close)
 
 			src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 41000)
 			dns1 := net.UDPDestination(net.ParseAddress("203.0.113.1"), 53)
@@ -420,10 +416,7 @@ func TestUDPPeerRoutingBoundedPeerMapAndPendingCapUnderChurn(t *testing.T) {
 	t.Run("bounded_pending_cap_and_close_race", func(t *testing.T) {
 		gate := make(chan struct{})
 		var gateOnce sync.Once
-		started := make(chan *udpConn, 4)
-		h := newUdpConnectionHandler(func(conn net.Conn, _ net.Destination) {
-			started <- conn.(*udpConn)
-		}, func([]byte, net.Destination, net.Destination) error { return nil })
+		h, started := fakeFlows(t, nil, nil)
 		h.checkPeers = true
 		h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool {
 			<-gate
@@ -606,10 +599,7 @@ func TestUDPPeerRoutingDomainFirstFlowSeparatesResolvedAddressFamily(t *testing.
 	// while FlowRoute.Resolve later publishes IPv4. Before Resolve runs, an IPv6 literal MUST split
 	// instead of trusting local DNS; once Resolve publishes IPv4, IPv4 literals share the flow.
 	t.Run("LateResolveOverridesSpeculativeIPv6DNS", func(t *testing.T) {
-		started := make(chan *udpConn, 8)
-		h := newUdpConnectionHandler(func(conn net.Conn, _ net.Destination) {
-			started <- conn.(*udpConn)
-		}, func([]byte, net.Destination, net.Destination) error { return nil })
+		h, started := fakeFlows(t, nil, nil)
 		h.checkPeers = true
 		h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return true }
 		h.realDomain = func(_ context.Context, addr net.Address, _ net.AddressFamily) (net.Address, error) {
@@ -618,7 +608,6 @@ func TestUDPPeerRoutingDomainFirstFlowSeparatesResolvedAddressFamily(t *testing.
 			}
 			return nil, io.EOF
 		}
-		t.Cleanup(h.Close)
 
 		src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 44101)
 		firstDst := net.UDPDestination(net.DomainAddress("dual.example.test"), 443)
@@ -663,10 +652,7 @@ func TestUDPPeerRoutingDomainFirstFlowSeparatesResolvedAddressFamily(t *testing.
 // (192.0.2.1 and 192.0.2.2) must key forward translations by full (addr, port) so neither port
 // overwrites the other's forward or reverse mapping.
 func TestUDPPeerRoutingConcurrentCrossPortTranslationsIsolated(t *testing.T) {
-	started := make(chan *udpConn, 4)
-	h := newUdpConnectionHandler(func(conn net.Conn, _ net.Destination) {
-		started <- conn.(*udpConn)
-	}, func([]byte, net.Destination, net.Destination) error { return nil })
+	h, started := fakeFlows(t, nil, nil)
 	h.checkPeers = true
 	h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return true }
 
@@ -689,7 +675,6 @@ func TestUDPPeerRoutingConcurrentCrossPortTranslationsIsolated(t *testing.T) {
 		}
 		return net.ParseAddress("192.0.2.2"), nil
 	}
-	t.Cleanup(h.Close)
 
 	src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 44200)
 	firstLiteral := net.UDPDestination(net.ParseAddress("198.51.100.1"), 5000)

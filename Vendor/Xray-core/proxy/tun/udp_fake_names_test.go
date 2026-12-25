@@ -53,8 +53,13 @@ func reflector(t *testing.T, address string) (at net.Destination, got *atomic.In
 	if err != nil {
 		t.Fatal(err)
 	}
+	return net.DestinationFromAddr(conn.LocalAddr()), reflectOn(t, conn)
+}
+
+// reflectOn is reflector on conn, which it closes when the test ends.
+func reflectOn(t *testing.T, conn stdnet.PacketConn) *atomic.Int32 {
 	t.Cleanup(func() { conn.Close() })
-	got = new(atomic.Int32)
+	got := new(atomic.Int32)
 	go func() {
 		data := make([]byte, 2048)
 		for {
@@ -66,7 +71,7 @@ func reflector(t *testing.T, address string) (at net.Destination, got *atomic.In
 			_, _ = conn.WriteTo([]byte(peer.String()), peer)
 		}
 	}()
-	return net.DestinationFromAddr(conn.LocalAddr()), got
+	return got
 }
 
 type fakeNameReply struct {
@@ -99,7 +104,16 @@ func newFakeNameCoreWithStrategy(t *testing.T, strategy internet.DomainStrategy,
 	return startFakeNameCore(t, strategy, hosts, &router.Config{Rule: rules}, true)
 }
 
-func startFakeNameCore(t *testing.T, strategy internet.DomainStrategy, hosts map[string]string, rules *router.Config, fakeDNS bool) *fakeNameCore {
+// directOutbound is a direct outbound that takes strategy.
+func directOutbound(tag string, strategy internet.DomainStrategy) *core.OutboundHandlerConfig {
+	return &core.OutboundHandlerConfig{
+		Tag:            tag,
+		SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{TargetStrategy: strategy}),
+		ProxySettings:  serial.ToTypedMessage(&freedom.Config{DomainStrategy: strategy}),
+	}
+}
+
+func startFakeNameCore(t *testing.T, strategy internet.DomainStrategy, hosts map[string]string, rules *router.Config, fakeDNS bool, apps ...*serial.TypedMessage) *fakeNameCore {
 	var records []*dnsapp.Config_HostMapping
 	for name, address := range hosts {
 		rule, err := geodata.ParseDomainRule(name, geodata.Domain_Full)
@@ -108,23 +122,16 @@ func startFakeNameCore(t *testing.T, strategy internet.DomainStrategy, hosts map
 		}
 		records = append(records, &dnsapp.Config_HostMapping{Domain: rule, Ip: [][]byte{stdnet.ParseIP(address).To4()}})
 	}
-	direct := func(tag string) *core.OutboundHandlerConfig {
-		return &core.OutboundHandlerConfig{
-			Tag:            tag,
-			SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{TargetStrategy: strategy}),
-			ProxySettings:  serial.ToTypedMessage(&freedom.Config{DomainStrategy: strategy}),
-		}
-	}
 	config := &core.Config{
-		App: []*serial.TypedMessage{
+		App: append([]*serial.TypedMessage{
 			serial.ToTypedMessage(&applog.Config{}), // no logs, as in the app
 			serial.ToTypedMessage(&dispatcher.Config{}),
 			serial.ToTypedMessage(&proxyman.InboundConfig{}),
 			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
 			serial.ToTypedMessage(&dnsapp.Config{StaticHosts: records}),
 			serial.ToTypedMessage(rules),
-		},
-		Outbound: []*core.OutboundHandlerConfig{direct("direct"), direct("other"),
+		}, apps...),
+		Outbound: []*core.OutboundHandlerConfig{directOutbound("direct", strategy), directOutbound("other", strategy),
 			{Tag: "block", ProxySettings: serial.ToTypedMessage(&blackhole.Config{})},
 			{Tag: "again", ProxySettings: serial.ToTypedMessage(&loopback.Config{InboundTag: "again"})}},
 	}
@@ -171,7 +178,13 @@ func (f *fakeNameCore) fake(name string, port net.Port) net.Destination {
 // one the server saw the socket at. The answer must come from the address the app sent to.
 func (f *fakeNameCore) ask(t *testing.T, src, dst net.Destination) string {
 	t.Helper()
-	f.udp.HandlePacket(src, dst, buf.FromBytes([]byte("binding request")))
+	return f.askWith(t, src, dst, "binding request")
+}
+
+// askWith is ask with a datagram of payload.
+func (f *fakeNameCore) askWith(t *testing.T, src, dst net.Destination, payload string) string {
+	t.Helper()
+	f.udp.HandlePacket(src, dst, buf.FromBytes([]byte(payload)))
 	select {
 	case r := <-f.replies:
 		if r.from != dst {

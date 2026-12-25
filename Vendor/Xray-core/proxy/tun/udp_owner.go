@@ -83,12 +83,6 @@ func (u *udpConnectionHandler) joinOwned(key udpFlowKey, src, dst net.Destinatio
 		data.Release()
 		return
 	}
-	if u.pending == nil {
-		u.pending = make(map[udpFlowKey]*pendingPeer)
-	}
-	if u.socketPending == nil {
-		u.socketPending = make(map[net.Destination]int)
-	}
 	entry := &pendingPeer{held: []*buf.Buffer{data}, established: true}
 	u.pending[key] = entry
 	u.socketPending[src]++

@@ -115,27 +115,6 @@ func (c *udpConn) isFirstNamed() bool {
 		(c.dst.Address != nil && c.dst.Address.Family().IsDomain())
 }
 
-// authoritativeFirstLocked returns the authoritative IP of the flow's first destination: for a
-// literal IP flow, c.dst.Address; for a named (FakeDNS or domain) flow, FlowRoute.Resolved() or
-// the latched remoteFirst reply IP, or nil while unknown. Caller holds names.Lock().
-func (c *udpConn) authoritativeFirstLocked(names *fakeNames) net.Address {
-	if !c.isFirstNamed() {
-		if c.dst.Address != nil && c.dst.Address.Family().IsIP() {
-			return c.dst.Address
-		}
-		return nil
-	}
-	if c.route != nil {
-		if resolved := c.route.Resolved(); resolved != nil && resolved.Family().IsIP() {
-			return resolved
-		}
-	}
-	if names != nil && names.remoteFirst != nil && names.remoteFirst.Family().IsIP() {
-		return names.remoteFirst
-	}
-	return nil
-}
-
 // authoritativeFirstForPortLocked returns the authoritative IP of the flow's first named
 // destination on the specified port: FlowRoute.Resolved() across all ports when present,
 // names.remoteFirst on c.dst.Port, or names.remotePorts[port] on secondary ports, or nil while
@@ -170,30 +149,16 @@ func (c *udpConn) authoritativeFirstForPortLocked(names *fakeNames, port net.Por
 // addressFamily returns the authoritative IP family of the flow when known, or AddressFamilyDomain
 // when the flow started with a named destination whose authoritative outbound IP is not yet known.
 func (c *udpConn) addressFamily() net.AddressFamily {
-	if !c.isFirstNamed() {
-		if c.dst.Address != nil && c.dst.Address.Family().IsIP() {
-			return c.dst.Address.Family()
-		}
-		return net.AddressFamilyDomain
-	}
-	if c.route != nil {
-		if resolved := c.route.Resolved(); resolved != nil && resolved.Family().IsIP() {
-			return resolved.Family()
-		}
-	}
-	if names := c.names.Load(); names != nil {
+	names := c.names.Load()
+	if names != nil {
 		names.Lock()
-		remoteFirst := names.remoteFirst
-		names.Unlock()
-		if remoteFirst != nil && remoteFirst.Family().IsIP() {
-			return remoteFirst.Family()
-		}
+		defer names.Unlock()
 	}
-	return net.AddressFamilyDomain
+	return c.addressFamilyLocked(names)
 }
 
 func (c *udpConn) addressFamilyLocked(names *fakeNames) net.AddressFamily {
-	if addr := c.authoritativeFirstLocked(names); addr != nil && addr.Family().IsIP() {
+	if addr := c.authoritativeFirstForPortLocked(names, c.dst.Port); addr != nil && addr.Family().IsIP() {
 		return addr.Family()
 	}
 	return net.AddressFamilyDomain
@@ -272,12 +237,6 @@ func (u *udpConnectionHandler) handlePeerPacket(key, own udpFlowKey, src, dst ne
 		errors.LogDebug(context.Background(), "drop udp with size ", data.Len(), " to ", dst.NetAddr(), " > pending peer limit")
 		data.Release()
 		return
-	}
-	if u.pending == nil {
-		u.pending = make(map[udpFlowKey]*pendingPeer)
-	}
-	if u.socketPending == nil {
-		u.socketPending = make(map[net.Destination]int)
 	}
 	entry := &pendingPeer{held: []*buf.Buffer{data}, established: u.hasEstablishedLocked(head, dst, isNamed)}
 	if !entry.established && u.noteQUIC != nil && quic.MayBeOpening(data.Bytes()) {

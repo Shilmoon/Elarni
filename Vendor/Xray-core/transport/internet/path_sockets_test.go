@@ -116,6 +116,13 @@ func probeFails(err error) {
 	probeSource = func(*pathSocket) (*stdnet.UDPAddr, error) { return nil, err }
 }
 
+// shortCheck gives the dead-peer check other timings for the test.
+func shortCheck(t *testing.T, timeout, window time.Duration) {
+	oldTimeout, oldWindow := deadPeerTimeout, deadPeerWindow
+	deadPeerTimeout, deadPeerWindow = timeout, window
+	t.Cleanup(func() { deadPeerTimeout, deadPeerWindow = oldTimeout, oldWindow })
+}
+
 // pathChanged reports a network change and waits for its check of the sockets.
 func pathChanged() {
 	SocketPathChanged()
@@ -226,9 +233,7 @@ func TestPathChangeEndsSocketWhoseAddressIsGone(t *testing.T) {
 // that cannot cut a live peer for the window, and its own settings back after it; Apple systems leave it
 // alone.
 func TestPathChangeKeepsSocketOnTheSamePath(t *testing.T) {
-	window := deadPeerWindow
-	deadPeerWindow = 500 * time.Millisecond
-	t.Cleanup(func() { deadPeerWindow = window })
+	shortCheck(t, deadPeerTimeout, 500*time.Millisecond)
 	f := newPathFixture(t)
 	conn, server := f.dial(t, context.Background())
 	own := ownSettings(t, conn)
@@ -247,9 +252,7 @@ func TestPathChangeKeepsSocketBoundToItsSource(t *testing.T) {
 	} else {
 		probe.Close()
 	}
-	window := deadPeerWindow
-	deadPeerWindow = 500 * time.Millisecond
-	t.Cleanup(func() { deadPeerWindow = window })
+	shortCheck(t, deadPeerTimeout, 500*time.Millisecond)
 	f := newPathFixture(t)
 	conn, server := f.dialFrom(t, context.Background(), net.ParseAddress("127.0.0.2"))
 	own := ownSettings(t, conn)
@@ -330,9 +333,7 @@ func TestPathChangeKeepsTransparentSocket(t *testing.T) {
 // if it lives on, its own back. A later change inside the window starts the window again: the path may
 // have died only then.
 func TestPathChangeChecksSocketLeftOnAnotherNetwork(t *testing.T) {
-	window := deadPeerWindow
-	deadPeerWindow = 300 * time.Millisecond
-	t.Cleanup(func() { deadPeerWindow = window })
+	shortCheck(t, deadPeerTimeout, 300*time.Millisecond)
 	f := newPathFixture(t)
 	conn, server := f.dial(t, context.Background())
 	before := retransmitLimit(t, conn)
@@ -376,9 +377,7 @@ func TestPathChangeChecksSocketLeftOnAnotherNetwork(t *testing.T) {
 // the check that cannot cut a live peer (not on Apple systems). A probe that fails for another reason (no
 // descriptor left, a controller refusing) says nothing, and a live socket keeps its settings.
 func TestPathChangeHoldsASocketWithoutARoute(t *testing.T) {
-	window := deadPeerWindow
-	deadPeerWindow = 500 * time.Millisecond
-	t.Cleanup(func() { deadPeerWindow = window })
+	shortCheck(t, deadPeerTimeout, 500*time.Millisecond)
 	for _, c := range []struct {
 		name string
 		err  error
@@ -446,9 +445,7 @@ func TestPathChangeDisarmsTheCheckWhenTheRouteGoes(t *testing.T) {
 // of 6 s) would end it while a retransmission waits for that path's recovery: the socket's own settings come
 // back and the check of the same source starts (Apple systems: the socket's own settings only).
 func TestPathChangeBackToTheOriginalSource(t *testing.T) {
-	window := deadPeerWindow
-	deadPeerWindow = 500 * time.Millisecond
-	t.Cleanup(func() { deadPeerWindow = window })
+	shortCheck(t, deadPeerTimeout, 500*time.Millisecond)
 	f := newPathFixture(t)
 	conn, server := f.dial(t, context.Background())
 	own := ownSettings(t, conn)
@@ -1011,7 +1008,7 @@ func TestStreamRouteStateTupleIndex(t *testing.T) {
 		t.Fatalf("StreamRouteState on closed socket = %v, want RouteUnknown", got)
 	}
 	pathSockets.Lock()
-	sweepLocked()
+	pathSockets.sweepLocked()
 	_, stillIndexed := pathSockets.byTuple[tuple]
 	pathSockets.Unlock()
 	if stillIndexed {

@@ -1,6 +1,6 @@
 //go:build unix
 
-package wireguard
+package udptest
 
 import "syscall"
 

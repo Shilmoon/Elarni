@@ -2,7 +2,6 @@ package tun
 
 import (
 	"bytes"
-	"context"
 	"crypto/tls"
 	stdnet "net"
 	"testing"
@@ -12,15 +11,11 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
-	udp_proto "github.com/xtls/xray-core/common/protocol/udp"
 	"github.com/xtls/xray-core/common/serial"
-	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/vless"
 	vlessoutbound "github.com/xtls/xray-core/proxy/vless/outbound"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/internet/udp"
 )
 
 // Vision refuses QUIC, which ends the flow, and the app goes on sending until it falls back to TCP. The rules
@@ -30,7 +25,6 @@ import (
 // a Direct flow to another peer by then: by its address alone the connection would belong in that flow. Through
 // a whole core, for the TUN, the sockets of the Apple packet bridge and the association of a SOCKS inbound.
 func TestARefusedQUICConnectionNeverLeavesAnotherWay(t *testing.T) {
-	src := net.UDPDestination(net.ParseAddress("198.51.100.254"), 40000)
 	site := net.UDPDestination(net.ParseAddress("203.0.113.10"), 443)
 	peer := net.UDPDestination(net.ParseAddress("203.0.113.20"), 3478)
 	initial, binding := quicHello(t, "video.test", tls.X25519)[0], []byte("binding request")
@@ -41,40 +35,7 @@ func TestARefusedQUICConnectionNeverLeavesAnotherWay(t *testing.T) {
 	address := func(*fakeNameCore) net.Destination { return site }
 	fake := func(f *fakeNameCore) net.Destination { return f.fake("video.test", 443) }
 	domain := func(*fakeNameCore) net.Destination { return net.UDPDestination(net.DomainAddress("video.test"), 443) }
-	type sender func(dst net.Destination, b *buf.Buffer)
-	// what an inbound tells the dispatcher of the app's socket
-	inbound := func(f *fakeNameCore) context.Context {
-		ctx := context.WithValue(context.Background(), core.XrayKey(1), f.instance)
-		ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "socks", Source: src})
-		return session.ContextWithContent(ctx, &session.Content{SniffingRequest: session.SniffingRequest{
-			Enabled: true, RouteOnly: true, OverrideDestinationForProtocol: []string{"fakedns", "http", "tls", "quic"},
-		}})
-	}
-	for _, path := range []struct {
-		name string
-		open func(t *testing.T, f *fakeNameCore) sender
-	}{
-		{"TUN", func(_ *testing.T, f *fakeNameCore) sender {
-			return func(dst net.Destination, b *buf.Buffer) { f.udp.HandlePacket(src, dst, b) }
-		}},
-		{"Apple packet bridge", func(t *testing.T, f *fakeNameCore) sender {
-			ctx := inbound(f)
-			socket := NewSocketFlows(ctx).Open(ctx, src, func(ctx context.Context, dst net.Destination, link *transport.Link) {
-				_ = f.dispatcher.DispatchLink(session.SubContextFromMuxInbound(ctx), dst, link)
-			}, func([]byte, net.Destination) {})
-			t.Cleanup(socket.Close)
-			return socket.Send
-		}},
-		{"SOCKS association", func(t *testing.T, f *fakeNameCore) sender {
-			ctx := inbound(f)
-			association := udp.NewDispatcher(f.dispatcher, func(_ context.Context, packet *udp_proto.Packet) { packet.Payload.Release() })
-			t.Cleanup(association.RemoveRay)
-			return func(dst net.Destination, b *buf.Buffer) {
-				b.UDP = &dst
-				association.Dispatch(ctx, site, b)
-			}
-		}},
-	} {
+	for _, path := range socketPaths {
 		for _, c := range []struct {
 			name string
 			busy bool
@@ -87,7 +48,7 @@ func TestARefusedQUICConnectionNeverLeavesAnotherWay(t *testing.T) {
 			{"a domain, only this connection", false, domain},
 			{"a domain, with a Direct flow", true, domain},
 		} {
-			t.Run(path.name+"/"+c.name, func(t *testing.T) {
+			t.Run(path+"/"+c.name, func(t *testing.T) {
 				// Direct sends everything here, wherever the app sent it.
 				direct, err := stdnet.ListenPacket("udp4", "127.0.0.1:0")
 				if err != nil {
@@ -122,7 +83,8 @@ func TestARefusedQUICConnectionNeverLeavesAnotherWay(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				send, site, busy := path.open(t, f), c.site(f), c.busy
+				_, send := openSocket(t, f, path, quicSniffing)
+				site, busy := c.site(f), c.busy
 				flows := func(outbound string) (n int) {
 					_, _, entries := f.dispatcher.RecentConnections(0)
 					for _, entry := range entries {
@@ -138,7 +100,7 @@ func TestARefusedQUICConnectionNeverLeavesAnotherWay(t *testing.T) {
 					t.Helper()
 					before := flows("vision")
 					for deadline := time.Now().Add(5 * time.Second); flows("vision") == before; {
-						send(site, buf.FromBytes(bytes.Clone(data)))
+						send(site, data)
 						select {
 						case <-left:
 							t.Fatalf("%s left Direct", what)
@@ -151,7 +113,7 @@ func TestARefusedQUICConnectionNeverLeavesAnotherWay(t *testing.T) {
 				}
 				toPeer := func() {
 					t.Helper()
-					send(peer, buf.FromBytes(bytes.Clone(binding)))
+					send(peer, binding)
 					select {
 					case data := <-left:
 						if !bytes.Equal(data, binding) {

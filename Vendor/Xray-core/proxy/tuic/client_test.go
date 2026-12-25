@@ -3,12 +3,12 @@ package tuic
 import (
 	"context"
 	"net"
-	"syscall"
 	"testing"
 
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/internal/udptest"
 )
 
 // Queued datagrams wait for a slow reader; each must hold only its own bytes.
@@ -37,20 +37,6 @@ func TestPacketReaderSizesBuffersToTheDatagram(t *testing.T) {
 	}
 }
 
-func receiveBuffer(t *testing.T, conn syscall.Conn) int {
-	t.Helper()
-	raw, err := conn.SyscallConn()
-	if err != nil {
-		t.Fatal(err)
-	}
-	size := 0
-	raw.Control(func(fd uintptr) { size, err = getReceiveBuffer(fd) })
-	if err != nil {
-		t.Fatal(err)
-	}
-	return size
-}
-
 // The wrapper hides the socket from quic-go, which therefore never enlarged its
 // receive buffer: hundreds of datagrams per transfer were dropped on macOS.
 func TestUpstreamSocketsGetLargeBuffers(t *testing.T) {
@@ -63,7 +49,7 @@ func TestUpstreamSocketsGetLargeBuffers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defaultSize := receiveBuffer(t, fresh)
+	defaultSize := udptest.ReceiveBuffer(t, fresh)
 	fresh.Close()
 	dialer := &socketDialer{sockets: make(map[*ownedSocket]struct{})}
 	conn, err := dialer.DialContext(context.Background(), "udp", M.ParseSocksaddr(peer.LocalAddr().String()))
@@ -72,7 +58,7 @@ func TestUpstreamSocketsGetLargeBuffers(t *testing.T) {
 	}
 	defer conn.Close()
 	udp := conn.(*ownedSocket).Conn.(*xnet.PacketConnWrapper).PacketConn.(*net.UDPConn)
-	if size := receiveBuffer(t, udp); size <= defaultSize {
+	if size := udptest.ReceiveBuffer(t, udp); size <= defaultSize {
 		t.Fatalf("receive buffer %d, default %d", size, defaultSize)
 	}
 }

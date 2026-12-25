@@ -13,9 +13,7 @@ import (
 // of a socket on the same source must not take it for a dead one (Linux: its window probes are answered;
 // Windows: its send window is zero, which no dead path tells).
 func TestSameSourceCheckKeepsLivePeerThatStopsReading(t *testing.T) {
-	timeout, window := deadPeerTimeout, deadPeerWindow
-	deadPeerTimeout, deadPeerWindow = 500*time.Millisecond, 10*time.Second
-	t.Cleanup(func() { deadPeerTimeout, deadPeerWindow = timeout, window })
+	shortCheck(t, 500*time.Millisecond, 10*time.Second)
 	f := newPathFixture(t)
 	conn, server := f.dial(t, context.Background())
 	failed := make(chan error, 1)

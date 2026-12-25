@@ -76,34 +76,21 @@ func TestUDPCustomWriteToDropsOversizedPacketWithoutErrorOrPanic(t *testing.T) {
 	peer := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}
 	oversized := make([]byte, finalmask.UDPSize)
 
-	clientRaw := newStubPacketConn()
-	clientConn, err := NewConnClientUDP(cfg, clientRaw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n, err := clientConn.WriteTo(oversized, peer); err != nil || n != 0 {
-		t.Fatalf("client oversized WriteTo = (%d, %v), want (0, nil)", n, err)
-	}
-	if len(clientRaw.written) != 0 {
-		t.Fatalf("client wrote %d packets for oversized datagram, want 0", len(clientRaw.written))
-	}
-	if n, err := clientConn.WriteTo([]byte("ok"), peer); err != nil || n != 2 || len(clientRaw.written) != 1 {
-		t.Fatalf("client normal WriteTo after drop = (%d, %v, written=%d), want (2, nil, 1)", n, err, len(clientRaw.written))
-	}
-
-	serverRaw := newStubPacketConn()
-	serverConn, err := NewConnServerUDP(cfg, serverRaw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n, err := serverConn.WriteTo(oversized, peer); err != nil || n != 0 {
-		t.Fatalf("server oversized WriteTo = (%d, %v), want (0, nil)", n, err)
-	}
-	if len(serverRaw.written) != 0 {
-		t.Fatalf("server wrote %d packets for oversized datagram, want 0", len(serverRaw.written))
-	}
-	if n, err := serverConn.WriteTo([]byte("ok"), peer); err != nil || n != 2 || len(serverRaw.written) != 1 {
-		t.Fatalf("server normal WriteTo after drop = (%d, %v, written=%d), want (2, nil, 1)", n, err, len(serverRaw.written))
+	for side, wrap := range map[string]func(*UDPConfig, net.PacketConn) (net.PacketConn, error){"client": NewConnClientUDP, "server": NewConnServerUDP} {
+		raw := newStubPacketConn()
+		conn, err := wrap(cfg, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := conn.WriteTo(oversized, peer); err != nil || n != 0 {
+			t.Fatalf("%s oversized WriteTo = (%d, %v), want (0, nil)", side, n, err)
+		}
+		if len(raw.written) != 0 {
+			t.Fatalf("%s wrote %d packets for oversized datagram, want 0", side, len(raw.written))
+		}
+		if n, err := conn.WriteTo([]byte("ok"), peer); err != nil || n != 2 || len(raw.written) != 1 {
+			t.Fatalf("%s normal WriteTo after drop = (%d, %v, written=%d), want (2, nil, 1)", side, n, err, len(raw.written))
+		}
 	}
 }
 

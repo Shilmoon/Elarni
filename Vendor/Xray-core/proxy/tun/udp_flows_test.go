@@ -123,6 +123,9 @@ func fakeFlows(t *testing.T, real func(net.Address) (net.Address, error), write 
 		return nil
 	})
 	handler.fake = func(address net.Address) bool {
+		if !address.Family().IsIP() {
+			return false
+		}
 		ip := address.IP()
 		return len(ip) == 4 && ip[0] == 198 && ip[1]&0xfe == 18
 	}

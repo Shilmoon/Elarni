@@ -103,15 +103,7 @@ func (c *Client) initialize(ctx context.Context, dialer internet.Dialer) (*upstr
 		return c.current, nil
 	}
 	if c.unwatch == nil {
-		moves, done := make(chan struct{}, 1), make(chan struct{})
-		remove := internet.OnSocketPathChange(func() {
-			select {
-			case moves <- struct{}{}:
-			default:
-			}
-		})
-		c.unwatch = func() { remove(); close(done) }
-		go coalesce(moves, done, c.moved)
+		c.unwatch = internet.WatchSocketPath(probeBound, c.moved)
 	}
 	destination := xnet.UDPDestination(c.config.Address.AsAddress(), xnet.Port(c.config.Port))
 	owner := &session.Outbound{Target: destination, Name: "tuic"}
@@ -337,23 +329,6 @@ func (c *Client) fallback(ctx context.Context) *upstream {
 		}
 	}
 	return nil
-}
-
-// coalesce runs pass once for a burst of signals on moves, at most once per probeBound.
-func coalesce(moves, done <-chan struct{}, pass func()) {
-	for {
-		select {
-		case <-moves:
-		case <-done:
-			return
-		}
-		pass()
-		select {
-		case <-time.After(probeBound):
-		case <-done:
-			return
-		}
-	}
 }
 
 func (c *Client) Close() error {
