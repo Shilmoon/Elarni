@@ -10356,7 +10356,6 @@ final class ElarniTests: XCTestCase {
     // R2 #9: Production resolver classifiers distinguish explicit DNS denials (SDK constants) from transient failures.
     for (domain, code) in [
       (CFIndex(kCFStreamErrorDomainNetDB), Int32(HOST_NOT_FOUND)),
-      (CFIndex(kCFStreamErrorDomainNetDB), Int32(EAI_NONAME)),
       (CFIndex(kCFStreamErrorDomainNetDB), Int32(NO_DATA)),
       (CFIndex(kCFStreamErrorDomainNetDB), Int32(EAI_NODATA)),
       (CFIndex(kCFStreamErrorDomainNetServices), Int32(kDNSServiceErr_NoSuchName)),
@@ -10372,6 +10371,8 @@ final class ElarniTests: XCTestCase {
     }
     for (domain, code) in [
       (CFIndex(kCFStreamErrorDomainNetDB), Int32(TRY_AGAIN)),
+      // CFHost gives this one too when it reaches no resolver.
+      (CFIndex(kCFStreamErrorDomainNetDB), Int32(EAI_NONAME)),
       (CFIndex(kCFStreamErrorDomainNetServices), Int32(kDNSServiceErr_Timeout)),
       (CFIndex(kCFStreamErrorDomainNetServices), Int32(kDNSServiceErr_DefunctConnection)),
       (CFIndex(kCFStreamErrorDomainNetServices), Int32(kDNSServiceErr_NameConflict)),
@@ -11203,6 +11204,72 @@ final class ElarniTests: XCTestCase {
       XCTAssertLessThan(completedIdx, finalStopIdx,
                         "retry native startup finished AFTER final core stop: events=\(events)")
     }
+  }
+
+  /// A path that moves or goes away, or a path refresh that holds the lifecycle, only delays an endpoint retry.
+  @MainActor
+  func testEndpointRetryOutlivesPathChanges() async throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("retry-path-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let (plan, planDigest) = try makePR30ProviderPlan(tmpDir: tmpDir)
+    let secrets = PR30MockSecretStore(items: [
+      "srv.primary": Data("{\"outbounds\":[]}".utf8),
+      "srv.opt": Data("{\"outbounds\":[]}".utf8),
+    ])
+    let missing = ["/outbounds/4/settings/vnext/0/address"]
+    let prepared = PreparedXray(config: "running", addresses: ["198.51.100.1"], memoryLimitBytes: 0, source: Data([1]),
+                                preparationDigest: "dig", retryableOptionalPaths: missing)
+    final class Lookup: @unchecked Sendable {
+      let lock = NSLock()
+      var during: (@Sendable () -> Void)?
+    }
+    let lookup = Lookup()
+    let harness = PR30ProviderHarness(
+      secretStore: secrets,
+      xray: PR30MockXrayCore(onPrepare: {
+        lookup.lock.withLock { lookup.during }?()
+        return prepared
+      }),
+      endpointRetry: EndpointRetryCoordinator(backoffSeconds: [60]), routingContainer: { tmpDir }, applySettings: { _ in }
+    )
+    harness.simulatePathChange(signature: "wifi-A", satisfied: true)
+    try await harness.start(plan: plan, digest: planDigest)
+    // The attempts below are made by hand.
+    _ = harness.engine.captureAndCancelRetries()
+    guard case .running(let generation) = harness.lifecycle.state else { return XCTFail("not running") }
+    func context(session: UInt64 = 0) -> EndpointRetryCoordinator.Context {
+      .init(generation: generation.rawValue, session: session, planDigest: planDigest.base64EncodedString(),
+            pathToken: harness.lock.withLock { harness.pathTracker.token().version })
+    }
+
+    // The network moves during the lookup, and the path refresh starts before it ends.
+    var asked = context()
+    lookup.lock.withLock {
+      lookup.during = { [weak harness] in
+        harness?.simulatePathChange(signature: "cell-B", satisfied: true)
+        _ = harness?.lifecycle.beginSwitch()
+      }
+    }
+    var outcome = try await harness.engine.runEndpointRetry(expectedContext: asked)
+    XCTAssertNotEqual(context(), asked)
+    XCTAssertEqual(outcome, .stillUnresolved(context(), missing), "moved during the lookup")
+    lookup.lock.withLock { lookup.during = nil }
+
+    // The timer fires during the refresh.
+    outcome = try await harness.engine.runEndpointRetry(expectedContext: context())
+    XCTAssertEqual(outcome, .stillUnresolved(context(), missing), "path refresh in progress")
+    XCTAssertTrue(harness.lifecycle.finishSwitch(generation, restored: true))
+
+    // The timer fires without a network.
+    asked = context()
+    harness.simulatePathChange(signature: "", satisfied: false)
+    outcome = try await harness.engine.runEndpointRetry(expectedContext: asked)
+    XCTAssertEqual(outcome, .stillUnresolved(context(), missing), "no network")
+
+    // Another core ran since.
+    outcome = try await harness.engine.runEndpointRetry(expectedContext: context(session: 7))
+    XCTAssertEqual(outcome, .stale)
+    await harness.stopAndWait()
   }
 
   @MainActor

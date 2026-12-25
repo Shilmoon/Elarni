@@ -607,22 +607,26 @@ struct PreparedXray: Sendable {
     }
     let nextFailover = failover?.restored(tags)
     let updatedPreparationDigest: String?
+    let updatedSource: Data?
     let updatedReadiness: PreparationReadiness?
     if restoredTags.isEmpty {
       updatedPreparationDigest = preparationDigest
+      updatedSource = source
       updatedReadiness = readiness
     } else if nextFailover?.missing == next.failover?.missing,
               byTag == next.addressesByTag,
               updatedOutcomes == next.pathOutcomes,
               updatedRetryable.sorted() == next.retryableOptionalPaths.sorted() {
       updatedPreparationDigest = next.preparationDigest
+      updatedSource = next.source
       updatedReadiness = next.readiness ?? readiness
     } else {
       updatedPreparationDigest = nil
+      updatedSource = nil
       updatedReadiness = readiness
     }
     return PreparedXray(config: config, addresses: updated.sorted(),
-                        memoryLimitBytes: memoryLimitBytes, failover: nextFailover,
+                        memoryLimitBytes: memoryLimitBytes, source: updatedSource, failover: nextFailover,
                         perAppTargetUnresolved: perAppTargetUnresolved, checkRoute: checkRoute, resolversOnly: resolversOnly,
                         addressesByTag: byTag, standbyTags: standbyTags,
                         policyManifest: updatedManifest, preparationDigest: updatedPreparationDigest,

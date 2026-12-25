@@ -660,6 +660,19 @@ struct CoreChecks {
         try expect(!cancellations.cancel(completed), "late cancel on finished switch claimed active")
       }
       try expect(!cancellations.saturated && cancellations.admit(UUID()), "finished-switch cancels saturated cache")
+      // A switch that waits for a path restart is handled twice.
+      cancellations.reset()
+      let waiting = UUID()
+      try expect(cancellations.admit(waiting), "waiting switch rejected")
+      cancellations.release(waiting)
+      try expect(cancellations.admit(waiting), "released switch rejected when it was handled again")
+      cancellations.release(waiting)
+      _ = cancellations.cancel(waiting)
+      try expect(!cancellations.admit(waiting), "released switch forgot its cancellation")
+      let cancelledFirst = UUID()
+      try expect(cancellations.admit(cancelledFirst) && cancellations.cancel(cancelledFirst), "active cancellation lost")
+      cancellations.release(cancelledFirst)
+      try expect(!cancellations.admit(cancelledFirst), "release cleared an active cancellation")
     }
 
     try check("path restart yield identity resets per restart on the same lifecycle generation") {
@@ -2925,6 +2938,14 @@ struct CoreChecks {
         "PreparedXray.restoring did not update pathOutcomes for restored tag")
       try expect(v2Restored.preparationDigest == "dig-after",
         "PreparedXray.restoring did not update preparationDigest when caught up: \(String(describing: v2Restored.preparationDigest))")
+      // On the next network with the same answers the restored core is the prepared one: nothing restarts.
+      var ran = v2Running, next = v2Next
+      (ran.policyManifest, ran.source, next.policyManifest, next.source) = (nil, Data([1]), nil, Data([2]))
+      try expect(ran.restoring(["elarni-failover-1"], config: "{\"restored\":1}", from: next).preparationMatches(next),
+        "a restored core does not match the prepared core it caught up with")
+      next.failover = missing
+      try expect(ran.restoring(["elarni-failover-1"], config: "{\"restored\":1}", from: next).source == nil,
+        "a core that did not catch up took the prepared core's source")
     }
     try await checkAsync("a switch takes its routes and rollback core after a monitor restore commits") {
       let lifecycle = ProviderLifecycleCoordinator(), runtime = ProviderLifecycleRuntime()
