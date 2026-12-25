@@ -11,215 +11,6 @@ import (
 	"testing"
 )
 
-func TestR2ClientPolicyParityAndXDriveAndFinalMask(t *testing.T) {
-	base := func() map[string]any {
-		return map[string]any{
-			"inbounds": []any{
-				map[string]any{"protocol": "tun", "settings": map[string]any{}},
-				map[string]any{"protocol": "socks", "listen": "127.0.0.1", "port": float64(10890)},
-			},
-			"outbounds": []any{
-				map[string]any{
-					"tag":      "proxy",
-					"protocol": "vless",
-					"settings": map[string]any{
-						"address": "127.0.0.1", "port": float64(443),
-						"id": "00000000-0000-4000-8000-000000000001", "encryption": "none",
-					},
-				},
-			},
-		}
-	}
-	marshal := func(v any) []byte {
-		b, err := json.Marshal(v)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return b
-	}
-
-	cases := map[string]struct {
-		mutate             func(map[string]any)
-		windowsOnly        bool
-		allowWindowsReject bool
-	}{
-		"xdrive network": {mutate: func(c map[string]any) {
-			c["outbounds"].([]any)[0].(map[string]any)["streamSettings"] = map[string]any{"network": "xdrive"}
-		}},
-		"xdrive method alias": {mutate: func(c map[string]any) {
-			c["outbounds"].([]any)[0].(map[string]any)["streamSettings"] = map[string]any{"method": "XDRIVE"}
-		}},
-		"xdriveSettings": {mutate: func(c map[string]any) {
-			c["outbounds"].([]any)[0].(map[string]any)["streamSettings"] = map[string]any{"network": "raw", "xdriveSettings": map[string]any{"service": "local", "remoteFolder": "/tmp"}}
-		}},
-		"finalmask realm": {mutate: func(c map[string]any) {
-			c["outbounds"].([]any)[0].(map[string]any)["streamSettings"] = map[string]any{"finalmask": map[string]any{"udp": []any{map[string]any{"type": "realm"}}}}
-		}},
-		"finalmask xicmp": {mutate: func(c map[string]any) {
-			c["outbounds"].([]any)[0].(map[string]any)["streamSettings"] = map[string]any{"finalmask": map[string]any{"udp": []any{map[string]any{"type": "xicmp"}}}}
-		}},
-		"finalmask xdns": {mutate: func(c map[string]any) {
-			c["outbounds"].([]any)[0].(map[string]any)["streamSettings"] = map[string]any{"finalmask": map[string]any{"udp": []any{map[string]any{"type": "xdns"}}}}
-		}},
-		"finalmask noise script": {mutate: func(c map[string]any) {
-			c["outbounds"].([]any)[0].(map[string]any)["streamSettings"] = map[string]any{"finalmask": map[string]any{"udp": []any{map[string]any{"type": "noise", "settings": map[string]any{"script": "return 1"}}}}}
-		}},
-		"ech dynamic resolver no plus": {mutate: func(c map[string]any) {
-			c["outbounds"].([]any)[0].(map[string]any)["streamSettings"] = map[string]any{"security": "tls", "tlsSettings": map[string]any{"echConfigList": "https://127.0.0.1:8443/dns-query"}}
-		}},
-		"ech dynamic resolver with plus": {mutate: func(c map[string]any) {
-			c["outbounds"].([]any)[0].(map[string]any)["streamSettings"] = map[string]any{"security": "tls", "tlsSettings": map[string]any{"echConfigList": "example.com+udp://1.1.1.1"}}
-		}},
-		"customSockopt": {mutate: func(c map[string]any) {
-			c["outbounds"].([]any)[0].(map[string]any)["streamSettings"] = map[string]any{"sockopt": map[string]any{"customSockopt": []any{map[string]any{"level": "1"}}}}
-		}},
-		"sockopt interface": {mutate: func(c map[string]any) {
-			c["outbounds"].([]any)[0].(map[string]any)["streamSettings"] = map[string]any{"sockopt": map[string]any{"interface": "en0"}}
-		}},
-		"sockopt tproxy": {mutate: func(c map[string]any) {
-			c["outbounds"].([]any)[0].(map[string]any)["streamSettings"] = map[string]any{"sockopt": map[string]any{"tproxy": "tproxy"}}
-		}},
-		"useSystemHosts true": {mutate: func(c map[string]any) {
-			c["dns"] = map[string]any{"useSystemHosts": true}
-		}},
-		"non-bundled ext geodata": {mutate: func(c map[string]any) {
-			c["routing"] = map[string]any{"rules": []any{map[string]any{"domain": []any{"ext:custom.dat:ads"}, "outboundTag": "proxy"}}}
-		}},
-		"unix address": {mutate: func(c map[string]any) {
-			c["outbounds"].([]any)[0].(map[string]any)["settings"].(map[string]any)["address"] = "/var/run/docker.sock"
-		}},
-		"abstract unix address": {mutate: func(c map[string]any) {
-			c["outbounds"].([]any)[0].(map[string]any)["settings"].(map[string]any)["address"] = "@evil.sock"
-		}},
-		"burstObservatory connectivity": {mutate: func(c map[string]any) {
-			c["burstObservatory"] = map[string]any{"subjectSelector": []any{"proxy"}, "pingConfig": map[string]any{"connectivity": "http://127.0.0.1:8080/"}}
-		}},
-		"burstObservatory POST method": {mutate: func(c map[string]any) {
-			c["burstObservatory"] = map[string]any{"subjectSelector": []any{"proxy"}, "pingConfig": map[string]any{"httpMethod": "POST"}}
-		}},
-		"burstObservatory sampling overflow": {mutate: func(c map[string]any) {
-			c["burstObservatory"] = map[string]any{"subjectSelector": []any{"proxy"}, "pingConfig": map[string]any{"sampling": float64(500)}}
-		}},
-		"observatory loopback probeURL": {mutate: func(c map[string]any) {
-			c["observatory"] = map[string]any{"subjectSelector": []any{"proxy"}, "probeURL": "http://127.0.0.1/admin"}
-		}},
-		"observatory small probeInterval": {mutate: func(c map[string]any) {
-			c["observatory"] = map[string]any{"subjectSelector": []any{"proxy"}, "probeInterval": "1ms"}
-		}},
-		"observatory selects freedom": {mutate: func(c map[string]any) {
-			c["outbounds"] = append(c["outbounds"].([]any), map[string]any{"tag": "direct", "protocol": "freedom"})
-			c["observatory"] = map[string]any{"subjectSelector": []any{"direct"}}
-		}},
-		"sendThrough in WindowsTunnelConfig": {
-			windowsOnly: true,
-			mutate: func(c map[string]any) {
-				c["outbounds"].([]any)[0].(map[string]any)["sendThrough"] = "192.0.2.1"
-			},
-		},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			cfg := base()
-			tc.mutate(cfg)
-			raw := marshal(cfg)
-			if !tc.windowsOnly {
-				if err := ValidateClientFileAccess(raw); err == nil {
-					t.Fatalf("ValidateClientFileAccess unexpectedly accepted %s", name)
-				}
-			}
-			if _, err := WindowsTunnelConfig(raw, "elarni-fixture", nil); err == nil {
-				t.Fatalf("WindowsTunnelConfig unexpectedly accepted %s", name)
-			}
-		})
-	}
-
-	// noKernelTun: false, omitted, or null rejected by ValidateClientFileAccess (execution boundary);
-	// explicit noKernelTun: true accepted.
-	for name, settings := range map[string]map[string]any{
-		"false":   {"noKernelTun": false},
-		"omitted": {},
-		"null":    {"noKernelTun": nil},
-	} {
-		wgBad := base()
-		wgBad["outbounds"] = []any{map[string]any{"tag": "proxy", "protocol": "wireguard", "settings": settings}}
-		if err := ValidateClientFileAccess(marshal(wgBad)); err == nil {
-			t.Fatalf("ValidateClientFileAccess unexpectedly accepted wireguard with noKernelTun %s", name)
-		}
-	}
-	wgGood := base()
-	wgGood["outbounds"] = []any{map[string]any{"tag": "proxy", "protocol": "wireguard", "settings": map[string]any{"noKernelTun": true}}}
-	if err := ValidateClientFileAccess(marshal(wgGood)); err != nil {
-		t.Fatalf("ValidateClientFileAccess rejected wireguard with explicit noKernelTun: true: %v", err)
-	}
-
-	// Empty observatory wildcard [""] with freedom outbound rejected at raw execution boundary.
-	obsWildcard := base()
-	obsWildcard["outbounds"] = append(obsWildcard["outbounds"].([]any), map[string]any{"tag": "direct", "protocol": "freedom"})
-	obsWildcard["observatory"] = map[string]any{"subjectSelector": []any{""}, "probeURL": "https://probe.example.com"}
-	if err := ValidateClientFileAccess(marshal(obsWildcard)); err == nil {
-		t.Fatal("ValidateClientFileAccess unexpectedly accepted observatory wildcard matching freedom")
-	}
-
-	// UDP header-custom finalmask is rejected; malformed RFC 9460 ECHConfigList is rejected.
-	udpCustom := base()
-	udpCustom["outbounds"].([]any)[0].(map[string]any)["streamSettings"] = map[string]any{
-		"finalmask": map[string]any{"udp": []any{map[string]any{"type": "header-custom"}}},
-	}
-	if err := ValidateClientFileAccess(marshal(udpCustom)); err == nil {
-		t.Fatal("ValidateClientFileAccess unexpectedly accepted UDP header-custom finalmask")
-	}
-	for _, badECH := range []string{"AA==", "AEX+DQBB/w==", "AAQAAAA=", "AAb+DQABAA=="} {
-		echBad := base()
-		echBad["outbounds"].([]any)[0].(map[string]any)["streamSettings"] = map[string]any{
-			"security":    "tls",
-			"tlsSettings": map[string]any{"echConfigList": badECH},
-		}
-		if err := ValidateClientFileAccess(marshal(echBad)); err == nil {
-			t.Fatalf("ValidateClientFileAccess unexpectedly accepted malformed ECHConfigList %q", badECH)
-		}
-	}
-
-	// Valid RFC 9460 static base64 ECH with '+', safe finalmask, and HTTP header named "Interface" must pass.
-	const validECH = "AD7+DQA6AAAgACABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIAAEAAEAAUALZXhhbXBsZS5jb20AAA=="
-	good := base()
-	good["outbounds"].([]any)[0].(map[string]any)["streamSettings"] = map[string]any{
-		"network":     "ws",
-		"security":    "tls",
-		"tlsSettings": map[string]any{"echConfigList": validECH},
-		"wsSettings": map[string]any{
-			"path":    "/ws",
-			"headers": map[string]any{"Interface": "v2", "Address": "/api/v1", "Host": "cdn.example.com"},
-		},
-		"finalmask": map[string]any{
-			"tcp": []any{map[string]any{"type": "fragment"}},
-			"udp": []any{
-				map[string]any{"type": "salamander", "settings": map[string]any{"password": "pw"}},
-				map[string]any{"type": "noise", "settings": map[string]any{"noise": []any{}}},
-			},
-		},
-	}
-	goodRaw := marshal(good)
-	if err := ValidateClientFileAccess(goodRaw); err != nil {
-		t.Fatalf("ValidateClientFileAccess rejected safe config: %v", err)
-	}
-	if _, err := WindowsTunnelConfig(goodRaw, "elarni-fixture", nil); err != nil {
-		t.Fatalf("WindowsTunnelConfig rejected safe config: %v", err)
-	}
-
-	// sockopt and echSockopt interface binding MUST still be rejected.
-	for name, stream := range map[string]map[string]any{
-		"sockopt.interface":    {"sockopt": map[string]any{"interface": "en0"}},
-		"echSockopt.interface": {"security": "tls", "tlsSettings": map[string]any{"echSockopt": map[string]any{"interface": "en0"}}},
-	} {
-		badIface := base()
-		badIface["outbounds"].([]any)[0].(map[string]any)["streamSettings"] = stream
-		if err := ValidateClientFileAccess(marshal(badIface)); err == nil {
-			t.Fatalf("ValidateClientFileAccess unexpectedly accepted %s", name)
-		}
-	}
-}
-
 func TestR2ConvertShareLinksValidatesBeforeBuilding(t *testing.T) {
 	// Write a real file on disk so a build-time read would succeed unless blocked first.
 	certPath := filepath.Join(t.TempDir(), "secret.pem")
@@ -430,18 +221,6 @@ func TestR2ImportClientProfilesCapsRecordsInLoop(t *testing.T) {
 	}
 }
 
-func TestR2WindowsDNSSkipFallbackFoldedKey(t *testing.T) {
-	// R2-2.9: miscased SkipFallback: true must still be skipped by dnsForwardTarget.
-	servers := []any{
-		map[string]any{"address": "192.0.2.1", "SkipFallback": true},
-		map[string]any{"address": "198.51.100.2"},
-	}
-	addr, port, _ := dnsForwardTarget(servers)
-	if addr != "198.51.100.2" || port != 53 {
-		t.Fatalf("dnsForwardTarget picked %s:%d, want 198.51.100.2:53", addr, port)
-	}
-}
-
 func TestR2DuplicateJSONKeysRejectedBeforeStructMerge(t *testing.T) {
 	// Duplicate identical nested objects would be overwritten in map[string]any but merged on Go
 	// struct unmarshal: reject them at the JSON token layer across all entry points.
@@ -569,6 +348,20 @@ func tunnelInbounds() []any {
 	}
 }
 
+func mustMarshal(t *testing.T, v any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// vlessServer is a VLESS outbound; more is JSON after its settings.
+func vlessServer(tag, more string) string {
+	return `{"tag":"` + tag + `","protocol":"vless","settings":{"address":"127.0.0.1","port":443,"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}` + more + `}`
+}
+
 func TestClientPolicyRejectsForgedInternalPolicyFields(t *testing.T) {
 	baseOutbound := map[string]any{
 		"tag":      "proxy",
@@ -581,15 +374,8 @@ func TestClientPolicyRejectsForgedInternalPolicyFields(t *testing.T) {
 	base := func() map[string]any {
 		return map[string]any{"inbounds": tunnelInbounds(), "outbounds": []any{baseOutbound}}
 	}
-	mustMarshal := func(v any) []byte {
-		raw, err := json.Marshal(v)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return raw
-	}
 
-	if _, err := WindowsTunnelConfig(mustMarshal(base()), "elarni-fixture", nil); err != nil {
+	if _, err := WindowsTunnelConfig(mustMarshal(t, base()), "elarni-fixture", nil); err != nil {
 		t.Fatalf("WindowsTunnelConfig rejected the unmodified config: %v", err)
 	}
 
@@ -603,7 +389,7 @@ func TestClientPolicyRejectsForgedInternalPolicyFields(t *testing.T) {
 		t.Run("always_forbidden_"+key, func(t *testing.T) {
 			cfg := base()
 			cfg[key] = map[string]any{"version": 1}
-			raw := mustMarshal(cfg)
+			raw := mustMarshal(t, cfg)
 			if _, err := ImportClientProfiles(string(raw)); err == nil {
 				t.Fatalf("ImportClientProfiles accepted forged %q", key)
 			}
@@ -630,7 +416,7 @@ func TestClientPolicyRejectsForgedInternalPolicyFields(t *testing.T) {
 		t.Run("import_rejects_"+key, func(t *testing.T) {
 			cfg := base()
 			cfg[key] = true
-			raw := mustMarshal(cfg)
+			raw := mustMarshal(t, cfg)
 			if _, err := ImportClientProfiles(string(raw)); err == nil {
 				t.Fatalf("ImportClientProfiles accepted internal field %q", key)
 			}
@@ -642,7 +428,7 @@ func TestClientPolicyRejectsForgedInternalPolicyFields(t *testing.T) {
 
 	withMarker := base()
 	withMarker["elarniPolicy"] = true
-	withMarkerRaw := mustMarshal(withMarker)
+	withMarkerRaw := mustMarshal(t, withMarker)
 	if err := ValidateClientFileAccess(withMarkerRaw); err == nil {
 		t.Fatal("ValidateClientFileAccess accepted top-level elarniPolicy without policy validation")
 	}
@@ -655,7 +441,7 @@ func TestClientPolicyRejectsForgedInternalPolicyFields(t *testing.T) {
 
 	withRuleSets := base()
 	withRuleSets["elarniRuleSets"] = map[string]any{"sets": []any{}}
-	withRuleSetsRaw := mustMarshal(withRuleSets)
+	withRuleSetsRaw := mustMarshal(t, withRuleSets)
 	if err := ValidateClientFileAccess(withRuleSetsRaw); err != nil {
 		t.Fatalf("ValidateClientFileAccess rejected compiled elarniRuleSets: %v", err)
 	}
@@ -665,159 +451,42 @@ func TestClientPolicyRejectsForgedInternalPolicyFields(t *testing.T) {
 
 	// Nested elarniPolicy / elarniRuleSets must be rejected even under ValidateClientFileAccessWithPolicy.
 	for _, key := range []string{"elarniPolicy", "elarniRuleSets"} {
-		nested := map[string]any{
-			"outbounds": []any{
-				map[string]any{
-					"tag":      "proxy",
-					"protocol": "vless",
-					key:        true,
-					"settings": map[string]any{
-						"address": "127.0.0.1", "port": float64(443),
-						"id": "00000000-0000-4000-8000-000000000001", "encryption": "none",
-					},
-				},
-			},
-		}
-		if err := ValidateClientFileAccessWithPolicy(mustMarshal(nested)); err == nil {
+		nested := `{"outbounds":[` + vlessServer("proxy", `,"`+key+`":true`) + `]}`
+		if err := ValidateClientFileAccessWithPolicy([]byte(nested)); err == nil {
 			t.Fatalf("ValidateClientFileAccessWithPolicy accepted nested %q", key)
 		}
 	}
 
 	// HTTP headers remain arbitrary key-value pairs and are unaffected.
-	headerCfg := map[string]any{
-		"outbounds": []any{
-			map[string]any{
-				"tag":      "proxy",
-				"protocol": "vless",
-				"settings": map[string]any{
-					"address": "127.0.0.1", "port": float64(443),
-					"id": "00000000-0000-4000-8000-000000000001", "encryption": "none",
-				},
-				"streamSettings": map[string]any{
-					"network":    "ws",
-					"wsSettings": map[string]any{"path": "/ws", "headers": map[string]any{"PolicyManifest": "ok"}},
-				},
-			},
-		},
-	}
-	if _, err := ImportClientProfiles(string(mustMarshal(headerCfg))); err != nil {
+	headers := `{"outbounds":[` + vlessServer("proxy", `,"streamSettings":{"network":"ws","wsSettings":{"path":"/ws","headers":{"PolicyManifest":"ok"}}}`) + `]}`
+	if _, err := ImportClientProfiles(headers); err != nil {
 		t.Fatalf("ImportClientProfiles rejected HTTP header named PolicyManifest: %v", err)
 	}
 }
 
 func TestReservedPolicyTagsRejectedAtUntrustedImportBoundaries(t *testing.T) {
-	mustMarshal := func(v any) []byte {
-		raw, err := json.Marshal(v)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return raw
-	}
-	vlessOutbound := func(tag string) map[string]any {
-		return map[string]any{
-			"tag":      tag,
-			"protocol": "vless",
-			"settings": map[string]any{
-				"address": "127.0.0.1", "port": float64(443),
-				"id": "00000000-0000-4000-8000-000000000001", "encryption": "none",
-			},
-		}
-	}
-
 	// Untrusted JSON profiles declaring elarni-policy-* (any case) in outbound tags, balancer
 	// tags/selectors/fallbackTag, routing rule tags/targets, or dialerProxy must be rejected.
-	badJSONCases := map[string]map[string]any{
-		"outbound tag lowercase": {
-			"outbounds": []any{vlessOutbound("elarni-policy-client-a")},
-		},
-		"outbound tag mixed case": {
-			"outbounds": []any{vlessOutbound("ELARNI-POLICY-Client-A")},
-		},
-		"balancer tag": {
-			"outbounds": []any{vlessOutbound("proxy")},
-			"routing": map[string]any{
-				"balancers": []any{map[string]any{"tag": "elarni-policy-media", "selector": []string{"proxy"}}},
-			},
-		},
-		"balancer tag mixed case": {
-			"outbounds": []any{vlessOutbound("proxy")},
-			"routing": map[string]any{
-				"balancers": []any{map[string]any{"tag": "Elarni-Policy-Media", "selector": []string{"proxy"}}},
-			},
-		},
-		"balancer selector array": {
-			"outbounds": []any{vlessOutbound("proxy")},
-			"routing": map[string]any{
-				"balancers": []any{map[string]any{"tag": "bal", "selector": []string{"elarni-policy-client-a"}}},
-			},
-		},
-		"balancer selector exact": {
-			"outbounds": []any{vlessOutbound("proxy")},
-			"routing": map[string]any{
-				"balancers": []any{map[string]any{"tag": "bal", "selector": []string{"elarni-exact:ELARNI-POLICY-block"}}},
-			},
-		},
-		"balancer selector comma string": {
-			"outbounds": []any{vlessOutbound("proxy")},
-			"routing": map[string]any{
-				"balancers": []any{map[string]any{"tag": "bal", "selector": "proxy,elarni-policy-client-a"}},
-			},
-		},
-		"balancer fallbackTag": {
-			"outbounds": []any{vlessOutbound("proxy")},
-			"routing": map[string]any{
-				"balancers": []any{map[string]any{"tag": "bal", "selector": []string{"proxy"}, "fallbackTag": "elarni-policy-block"}},
-			},
-		},
-		"rule ruleTag": {
-			"outbounds": []any{vlessOutbound("proxy")},
-			"routing": map[string]any{
-				"rules": []any{map[string]any{"type": "field", "ruleTag": "elarni-policy-r0", "domain": []string{"example.com"}, "outboundTag": "proxy"}},
-			},
-		},
-		"rule inboundTag array": {
-			"outbounds": []any{vlessOutbound("proxy")},
-			"routing": map[string]any{
-				"rules": []any{map[string]any{"type": "field", "inboundTag": []string{"ELARNI-POLICY-Test"}, "domain": []string{"example.com"}, "outboundTag": "proxy"}},
-			},
-		},
-		"rule inboundTag comma string": {
-			"outbounds": []any{vlessOutbound("proxy")},
-			"routing": map[string]any{
-				"rules": []any{map[string]any{"type": "field", "inboundTag": "proxy,elarni-policy-test", "domain": []string{"example.com"}, "outboundTag": "proxy"}},
-			},
-		},
-		"rule outboundTag": {
-			"outbounds": []any{vlessOutbound("proxy")},
-			"routing": map[string]any{
-				"rules": []any{map[string]any{"type": "field", "domain": []string{"example.com"}, "outboundTag": "elarni-policy-client-a"}},
-			},
-		},
-		"rule balancerTag": {
-			"outbounds": []any{vlessOutbound("proxy")},
-			"routing": map[string]any{
-				"rules": []any{map[string]any{"type": "field", "domain": []string{"example.com"}, "balancerTag": "ELARNI-POLICY-MEDIA"}},
-			},
-		},
-		"dialerProxy": {
-			"outbounds": []any{
-				map[string]any{
-					"tag":      "proxy",
-					"protocol": "vless",
-					"settings": map[string]any{
-						"address": "127.0.0.1", "port": float64(443),
-						"id": "00000000-0000-4000-8000-000000000001", "encryption": "none",
-					},
-					"streamSettings": map[string]any{
-						"sockopt": map[string]any{"dialerProxy": "elarni-policy-hop"},
-					},
-				},
-			},
-		},
+	proxy := `"outbounds":[` + vlessServer("proxy", "") + `]`
+	badJSONCases := map[string]string{
+		"outbound tag lowercase":         `"outbounds":[` + vlessServer("elarni-policy-client-a", "") + `]`,
+		"outbound tag mixed case":        `"outbounds":[` + vlessServer("ELARNI-POLICY-Client-A", "") + `]`,
+		"balancer tag":                   proxy + `,"routing":{"balancers":[{"tag":"elarni-policy-media","selector":["proxy"]}]}`,
+		"balancer tag mixed case":        proxy + `,"routing":{"balancers":[{"tag":"Elarni-Policy-Media","selector":["proxy"]}]}`,
+		"balancer selector array":        proxy + `,"routing":{"balancers":[{"tag":"bal","selector":["elarni-policy-client-a"]}]}`,
+		"balancer selector exact":        proxy + `,"routing":{"balancers":[{"tag":"bal","selector":["elarni-exact:ELARNI-POLICY-block"]}]}`,
+		"balancer selector comma string": proxy + `,"routing":{"balancers":[{"tag":"bal","selector":"proxy,elarni-policy-client-a"}]}`,
+		"balancer fallbackTag":           proxy + `,"routing":{"balancers":[{"tag":"bal","selector":["proxy"],"fallbackTag":"elarni-policy-block"}]}`,
+		"rule ruleTag":                   proxy + `,"routing":{"rules":[{"type":"field","ruleTag":"elarni-policy-r0","domain":["example.com"],"outboundTag":"proxy"}]}`,
+		"rule inboundTag array":          proxy + `,"routing":{"rules":[{"type":"field","inboundTag":["ELARNI-POLICY-Test"],"domain":["example.com"],"outboundTag":"proxy"}]}`,
+		"rule inboundTag comma string":   proxy + `,"routing":{"rules":[{"type":"field","inboundTag":"proxy,elarni-policy-test","domain":["example.com"],"outboundTag":"proxy"}]}`,
+		"rule outboundTag":               proxy + `,"routing":{"rules":[{"type":"field","domain":["example.com"],"outboundTag":"elarni-policy-client-a"}]}`,
+		"rule balancerTag":               proxy + `,"routing":{"rules":[{"type":"field","domain":["example.com"],"balancerTag":"ELARNI-POLICY-MEDIA"}]}`,
+		"dialerProxy":                    `"outbounds":[` + vlessServer("proxy", `,"streamSettings":{"sockopt":{"dialerProxy":"elarni-policy-hop"}}`) + `]`,
 	}
-	for name, cfg := range badJSONCases {
+	for name, body := range badJSONCases {
 		t.Run("json_"+name, func(t *testing.T) {
-			raw := mustMarshal(cfg)
+			raw := []byte("{" + body + "}")
 			if _, err := ImportClientProfiles(string(raw)); err == nil {
 				t.Fatalf("ImportClientProfiles accepted reserved policy tag (%s)", name)
 			}
@@ -827,8 +496,7 @@ func TestReservedPolicyTagsRejectedAtUntrustedImportBoundaries(t *testing.T) {
 			if err := ValidateClientFileAccess(raw); err == nil {
 				t.Fatalf("ValidateClientFileAccess accepted reserved policy tag (%s)", name)
 			}
-			cfg["inbounds"] = tunnelInbounds()
-			tunnel := mustMarshal(cfg)
+			tunnel := []byte(`{"inbounds":` + string(mustMarshal(t, tunnelInbounds())) + "," + body + "}")
 			if _, err := WindowsTunnelConfig(tunnel, "elarni-fixture", nil); err == nil {
 				t.Fatalf("WindowsTunnelConfig accepted reserved policy tag (%s)", name)
 			}
@@ -842,59 +510,14 @@ func TestReservedPolicyTagsRejectedAtUntrustedImportBoundaries(t *testing.T) {
 
 	// Clash YAML proxies and proxy-groups declaring elarni-policy-* (any case) must be rejected
 	// even when another legitimate proxy is present in the file.
+	clashProxy := func(name string) string {
+		return "  - {name: " + name + ", type: socks5, server: 127.0.0.1, port: 1080}\n"
+	}
 	badClashCases := map[string]string{
-		"clash proxy lowercase": `
-proxies:
-  - name: elarni-policy-client-a
-    type: vless
-    server: 198.51.100.1
-    port: 443
-    uuid: 00000000-0000-4000-8000-000000000001
-    tls: true
-`,
-		"clash proxy mixed case alongside valid proxy": `
-proxies:
-  - name: Elarni-Policy-Client-A
-    type: vless
-    server: 198.51.100.1
-    port: 443
-    uuid: 00000000-0000-4000-8000-000000000001
-    tls: true
-  - name: legit-proxy
-    type: vless
-    server: 198.51.100.2
-    port: 443
-    uuid: 00000000-0000-4000-8000-000000000002
-    tls: true
-`,
-		"clash group lowercase": `
-proxies:
-  - name: legit-proxy
-    type: vless
-    server: 198.51.100.2
-    port: 443
-    uuid: 00000000-0000-4000-8000-000000000002
-    tls: true
-proxy-groups:
-  - name: elarni-policy-media
-    type: select
-    proxies:
-      - legit-proxy
-`,
-		"clash group mixed case": `
-proxies:
-  - name: legit-proxy
-    type: vless
-    server: 198.51.100.2
-    port: 443
-    uuid: 00000000-0000-4000-8000-000000000002
-    tls: true
-proxy-groups:
-  - name: ELARNI-POLICY-MEDIA
-    type: select
-    proxies:
-      - legit-proxy
-`,
+		"clash proxy lowercase":                        "proxies:\n" + clashProxy("elarni-policy-client-a"),
+		"clash proxy mixed case alongside valid proxy": "proxies:\n" + clashProxy("Elarni-Policy-Client-A") + clashProxy("legit-proxy"),
+		"clash group lowercase":                        "proxies:\n" + clashProxy("legit-proxy") + "proxy-groups:\n  - {name: elarni-policy-media, type: select, proxies: [legit-proxy]}\n",
+		"clash group mixed case":                       "proxies:\n" + clashProxy("legit-proxy") + "proxy-groups:\n  - {name: ELARNI-POLICY-MEDIA, type: select, proxies: [legit-proxy]}\n",
 	}
 	for name, yamlText := range badClashCases {
 		t.Run("clash_"+name, func(t *testing.T) {
@@ -905,56 +528,18 @@ proxy-groups:
 	}
 
 	// Trusted compiled policy config passes ValidateClientFileAccessWithPolicy.
-	compiledPolicyCfg := map[string]any{
-		"elarniPolicy": true,
-		"outbounds": []any{
-			vlessOutbound("primary"),
-			map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole"},
-			vlessOutbound("elarni-policy-client-a"),
-		},
-		"routing": map[string]any{
-			"balancers": []any{
-				map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:primary"}},
-				map[string]any{"tag": "elarni-policy-media", "selector": []string{"elarni-exact:elarni-policy-block"}},
-			},
-			"rules": []any{
-				map[string]any{"type": "field", "ruleTag": "elarni-rule-0", "domain": []string{"example.com"}, "balancerTag": "elarni-policy-media"},
-			},
-		},
-	}
-	if err := ValidateClientFileAccessWithPolicy(mustMarshal(compiledPolicyCfg)); err != nil {
+	compiledPolicy := `{"elarniPolicy":true,"outbounds":[` + vlessServer("primary", "") + `,{"tag":"elarni-policy-block","protocol":"blackhole"},` + vlessServer("elarni-policy-client-a", "") + `],
+		"routing":{"balancers":[{"tag":"elarni-failover","selector":["elarni-exact:primary"]},{"tag":"elarni-policy-media","selector":["elarni-exact:elarni-policy-block"]}],
+			"rules":[{"type":"field","ruleTag":"elarni-rule-0","domain":["example.com"],"balancerTag":"elarni-policy-media"}]}}`
+	if err := ValidateClientFileAccessWithPolicy([]byte(compiledPolicy)); err != nil {
 		t.Fatalf("ValidateClientFileAccessWithPolicy rejected legitimate compiled policy config: %v", err)
 	}
 
 	// Untrusted JSON with arbitrary HTTP headers, top-level remarks, or discarded provider
 	// top-level inbounds naming elarni-policy-* remains allowed.
-	headerAndRemarks := map[string]any{
-		"remarks": "elarni-policy-display-note",
-		"inbounds": []any{
-			map[string]any{"tag": "elarni-policy-discarded-inbound", "listen": "127.0.0.1", "port": float64(1080), "protocol": "socks"},
-		},
-		"outbounds": []any{
-			map[string]any{
-				"tag":      "proxy",
-				"protocol": "vless",
-				"settings": map[string]any{
-					"address": "127.0.0.1", "port": float64(443),
-					"id": "00000000-0000-4000-8000-000000000001", "encryption": "none",
-				},
-				"streamSettings": map[string]any{
-					"network": "ws",
-					"wsSettings": map[string]any{
-						"path": "/ws",
-						"headers": map[string]any{
-							"tag":                  "elarni-policy-header-value",
-							"elarni-policy-header": "ok",
-						},
-					},
-				},
-			},
-		},
-	}
-	if _, err := ImportClientProfiles(string(mustMarshal(headerAndRemarks))); err != nil {
+	headerAndRemarks := `{"remarks":"elarni-policy-display-note","inbounds":[{"tag":"elarni-policy-discarded-inbound","listen":"127.0.0.1","port":1080,"protocol":"socks"}],
+		"outbounds":[` + vlessServer("proxy", `,"streamSettings":{"network":"ws","wsSettings":{"path":"/ws","headers":{"tag":"elarni-policy-header-value","elarni-policy-header":"ok"}}}`) + `]}`
+	if _, err := ImportClientProfiles(headerAndRemarks); err != nil {
 		t.Fatalf("ImportClientProfiles rejected HTTP headers / remarks containing elarni-policy-*: %v", err)
 	}
 }

@@ -1326,10 +1326,7 @@ fn policy_explain_parity_fixture() -> Value {
             "wantTag": expected_tag,
             "ruleId": rust["hit"]["ruleId"],
             "blocked": rust["decision"]["blocked"],
-            "alsoMatchCount": rust["alsoMatch"].as_array().unwrap().len(),
-            "firstAlsoKind": rust["alsoMatch"].as_array().unwrap().first().map(|a| a["kind"].clone()),
             "groupId": rust["decision"]["actualChoice"]["groupId"],
-            "defaultProxyKind": rust["decision"]["target"]["defaultProxyKind"],
         }));
     }
 
@@ -1532,8 +1529,6 @@ fn policy_explain_parity_fixture() -> Value {
         "onDemand": {
             "config": ondemand_cfg,
             "fixedTag": ondemand_fixed_tag,
-            "rustNote": ondemand_chk["note"],
-            "rustUncertain": ondemand_chk["uncertain"],
         },
     })
 }

@@ -35,7 +35,7 @@ var (
 )
 
 // Download leaves the release's package for this install in request.Directory, beside the
-// signed sums that vouch for it, where Staged and Stage find them. A release that is unsigned,
+// signed sums that vouch for it, where Staged and StageWith find them. A release that is unsigned,
 // not newer than current or damaged leaves the directory empty unless a valid staged download
 // was already present and the failure was a transient fetch error. A package an earlier run
 // downloaded is kept as it is.

@@ -60,12 +60,12 @@ const maxProviderText = 16 * 1024
 // probe-substitution consent.
 func ReadProviderReply(headers map[string]string, imported *ClientImport) *ProviderReply {
 	reply := &ProviderReply{Routing: []string{}, Notices: []string{}}
-	reply.Title, _ = providerTitle(headers["profile-title"])
+	reply.Title = providerTitle(headers["profile-title"])
 	reply.Usage = providerUsage(headers["subscription-userinfo"])
 	reply.UpdateIntervalHours = providerHours(headers["profile-update-interval"])
-	reply.Announcement, _ = providerText(headers["announce"])
-	reply.BannerText, _ = providerText(headers["banner-text"])
-	reply.BannerButtonText, _ = providerText(headers["banner-button-text"])
+	reply.Announcement = providerText(headers["announce"])
+	reply.BannerText = providerText(headers["banner-text"])
+	reply.BannerButtonText = providerText(headers["banner-button-text"])
 	reply.RoutingEnabled = providerFlag(headers["routing-enable"])
 	reply.HideSettings = providerFlag(headers["hide-settings"])
 	reply.DeviceRegistered = providerFlag(headers["x-hwid-active"])
@@ -192,36 +192,31 @@ func providerFlag(header string) *bool {
 // providerText is a provider's display text: at most 16 KiB, "base64:" texts decoded, line breaks
 // made "\n", and controls that are not line breaks or tabs removed, bidi overrides and isolates
 // too, which can make a text read as another. One stray control does not cost the message.
-func providerText(header string) (string, bool) {
+func providerText(header string) string {
 	if len(header) > maxProviderText {
-		return "", false
+		return ""
 	}
 	text := strings.TrimSpace(header)
 	if len(text) >= 7 && strings.EqualFold(text[:7], "base64:") {
 		decoded, ok := decodeProviderBase64(text[7:])
 		if !ok {
-			return "", false
+			return ""
 		}
 		text = decoded
 	}
 	if !utf8.ValidString(text) {
-		return "", false
+		return ""
 	}
-	text = strings.TrimSpace(cleanDisplayText(text))
-	return text, text != ""
+	return strings.TrimSpace(cleanDisplayText(text))
 }
 
 // providerTitle is a name: provider text on one line, 1 to 256 characters.
-func providerTitle(header string) (string, bool) {
-	text, ok := providerText(header)
-	if !ok {
-		return "", false
+func providerTitle(header string) string {
+	text := oneLine(providerText(header))
+	if utf8.RuneCountInString(text) > 256 {
+		return ""
 	}
-	text = oneLine(text)
-	if text == "" || utf8.RuneCountInString(text) > 256 {
-		return "", false
-	}
-	return text, true
+	return text
 }
 
 var lineBreaks = strings.NewReplacer("\r\n", "\n", "\r", "\n", "\u0085", "\n", " ", "\n", " ", "\n")
@@ -301,16 +296,16 @@ func isHex(c byte) bool {
 }
 
 // cleanServerName is a server's name as every app shows and matches it: provider text on one
-// line, at most 256 characters; otherwise a name made of its protocol, transport and security.
-func cleanServerName(profile ClientProfile) string {
-	name := oneLine(strings.TrimSpace(cleanDisplayText(profile.Name)))
+// line, at most 256 characters; otherwise a generated one, of its protocol, transport and security.
+func cleanServerName(profile ClientProfile) (name string, generated bool) {
+	name = oneLine(strings.TrimSpace(cleanDisplayText(profile.Name)))
 	if name != "" && utf8.RuneCountInString(name) <= 256 {
-		return name
+		return name, false
 	}
 	if profile.Format == "telegram" {
-		return "Telegram proxy"
+		return "Telegram proxy", true
 	}
-	return generatedServerName(profile.Config)
+	return generatedServerName(profile.Config), true
 }
 
 var protocolNames = map[string]string{"vless": "VLESS", "vmess": "VMess", "trojan": "Trojan", "shadowsocks": "Shadowsocks",

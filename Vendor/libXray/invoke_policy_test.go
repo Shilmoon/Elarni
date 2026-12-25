@@ -48,6 +48,17 @@ func invokeMap(t *testing.T, method string, payload any) (bool, map[string]any) 
 	return resp.Success, data
 }
 
+// invokeReply calls a method and returns its whole reply.
+func invokeReply(t *testing.T, method string, payload any) map[string]any {
+	t.Helper()
+	request, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": method, "payload": payload})
+	var reply map[string]any
+	if err := json.Unmarshal([]byte(Invoke(string(request))), &reply); err != nil {
+		t.Fatal(err)
+	}
+	return reply
+}
+
 // paddedManifest fills a manifest with spaces before its closing brace, up to size bytes.
 func paddedManifest(manifest []byte, size int) string {
 	return string(manifest[:len(manifest)-1]) + strings.Repeat(" ", size-len(manifest)) + "}"

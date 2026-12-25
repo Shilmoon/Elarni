@@ -53,8 +53,7 @@ type SubscriptionFetchRequest struct {
 	// Proxy is the running core's loopback SOCKS inbound. Android excludes the
 	// app's own sockets from its VPN, so fetches use it to stay in the tunnel.
 	Proxy string `json:"proxy,omitempty"`
-	// FollowAccountPage takes a 3x-ui account page to the feed it names (followAccountPage). An app
-	// that reads the page itself (Apple until it moves onto the shared code) leaves it unset.
+	// FollowAccountPage takes a 3x-ui account page to the feed it names (followAccountPage); unset for plain lists.
 	FollowAccountPage bool `json:"followAccountPage,omitempty"`
 	// Set by followAccountPage for the feed a page names: the URL whose device ID and connect
 	// overrides the subscription's own origins keep (the subscription's URL), and the destinations
@@ -71,16 +70,17 @@ type SubscriptionFetchRequest struct {
 	approvedOriginURL string
 }
 
-var privateNetworks = func() []netip.Prefix {
-	var result []netip.Prefix
-	// Special-use and non-global ranges, including NAT64 below.
-	for _, cidr := range []string{"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4", "::/96", "64:ff9b:1::/48", "100::/64", "100:1::/64", "2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20", "5f00::/16", "fc00::/7", "fe80::/10", "ff00::/8"} {
-		result = append(result, netip.MustParsePrefix(cidr))
+func prefixes(cidrs ...string) []netip.Prefix {
+	result := make([]netip.Prefix, len(cidrs))
+	for i, cidr := range cidrs {
+		result[i] = netip.MustParsePrefix(cidr)
 	}
-	// RFC 9780 dummy addresses are not globally reachable destinations.
-	result = append(result, netip.MustParsePrefix("100:0:0:1::/64"))
 	return result
-}()
+}
+
+// Special-use and non-global ranges, including NAT64 below.
+// RFC 9780 dummy addresses (100:0:0:1::/64) are not globally reachable destinations.
+var privateNetworks = prefixes("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4", "::/96", "64:ff9b:1::/48", "100::/64", "100:1::/64", "2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20", "5f00::/16", "fc00::/7", "fe80::/10", "ff00::/8", "100:0:0:1::/64")
 
 var nat64Prefix = netip.MustParsePrefix("64:ff9b::/96")
 
@@ -105,13 +105,7 @@ func addressRisk(address netip.Addr) string {
 // localNetworks are the addresses this device reaches and a server does not: loopback, RFC 1918,
 // link-local and unique-local. Narrower than addressRisk on purpose: NAT64, CGNAT and the
 // documentation ranges are no home or office network, and a fetch to them stays in the tunnel.
-var localNetworks = func() []netip.Prefix {
-	var result []netip.Prefix
-	for _, cidr := range []string{"127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"} {
-		result = append(result, netip.MustParsePrefix(cidr))
-	}
-	return result
-}()
+var localNetworks = prefixes("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10")
 
 func localAddress(address netip.Addr) bool {
 	address = address.Unmap().WithZone("")
@@ -765,7 +759,7 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 		}
 		if response.StatusCode == http.StatusNotModified && (request.ETag != "" || request.LastModified != "") {
 			response.Body.Close()
-			return map[string]any{"notModified": true, "url": u.String(), "approvedChain": chain, "usedOverrides": custom}, nil
+			return map[string]any{"notModified": true, "url": u.String(), "approvedChain": chain}, nil
 		}
 		if response.StatusCode < 200 || response.StatusCode > 299 {
 			response.Body.Close()
@@ -866,11 +860,9 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 			bodyText = string(body)
 			content = bodyText
 		}
-		result := map[string]any{"body": content, "url": u.String(), "headers": headers, "approvedChain": chain, "usedOverrides": custom}
+		result := map[string]any{"body": content, "url": u.String(), "headers": headers, "approvedChain": chain}
 		if !binaryBody {
-			if filled := applySubscriptionBodyMetadata(headers, response.Header, bodyText, reserve); len(filled) > 0 {
-				result["bodyMetadata"] = filled
-			}
+			applySubscriptionBodyMetadata(headers, response.Header, bodyText, reserve)
 		}
 		if request.reportDestinations {
 			result["destinations"] = append([]string{}, *destinations...)
@@ -890,25 +882,23 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 }
 
 // All subscription clients consume this same response. Fill absent metadata headers from
-// the feed's own lines and return their keys, sorted, so a client can tell them from headers
-// the provider sent (Apple asks only the latter for account info, and lets that info win over
-// them). Display text and links still go through the clients' normal decoding and validation.
+// the feed's own lines. Display text and links still go through the clients' normal decoding
+// and validation.
 // Only unindented lines count: an indented one may be part of a YAML value, such as a Clash
 // server name. A base64 feed has no '#', so it is decoded once; plain text is read as it is.
 // reserve: the answer may carry a reserve policy (fetchResourceAttempt).
-func applySubscriptionBodyMetadata(headers map[string]string, response http.Header, body string, reserve bool) []string {
+func applySubscriptionBodyMetadata(headers map[string]string, response http.Header, body string, reserve bool) {
 	text := strings.TrimPrefix(body, "\ufeff")
 	if !strings.Contains(text, "#") {
 		if !looksLikeBase64(text) {
-			return nil
+			return
 		}
 		decoded, err := decodeBase64Text(text)
 		if err != nil || !strings.Contains(decoded, "#") || !utf8.ValidString(decoded) {
-			return nil
+			return
 		}
 		text = strings.TrimPrefix(decoded, "\ufeff")
 	}
-	var filled []string
 	// A reserve policy counts only when one line gives it (provider_reserve.go).
 	reserves, policy := 0, ""
 	for line := range strings.SplitSeq(text, "\n") {
@@ -937,16 +927,12 @@ func applySubscriptionBodyMetadata(headers map[string]string, response http.Head
 		if len(value) > 0 && len(value) <= 16*1024 && strings.IndexFunc(value, unicode.IsControl) == -1 {
 			if _, present := headers[key]; !present {
 				headers[key] = value
-				filled = append(filled, key)
 			}
 		}
 	}
 	if _, supplied := response["Elarni-Reserve"]; reserve && !supplied && reserves == 1 && policy != "" && len(policy) <= maxReserveEncoded {
 		headers["elarni-reserve"] = policy
-		filled = append(filled, "elarni-reserve")
 	}
-	slices.Sort(filled)
-	return filled
 }
 
 func looksLikeBase64(text string) bool {

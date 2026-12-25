@@ -99,9 +99,7 @@ func keepsPerAppGate(configJSON string, ruleSet json.RawMessage) bool {
 	}
 	own, ownRest := config.gate(config.Routing)
 	its, itsRest := config.gate(set.Routing)
-	return ownRest == itsRest && slices.EqualFunc(own, its, func(one, other perAppRule) bool {
-		return one.tunnel == other.tunnel && slices.Equal(one.processes, other.processes)
-	})
+	return samePerAppGate(own, ownRest, its, itsRest)
 }
 
 // HasPerAppGate reports whether the configuration routes by program: its per-app gate lists one,
@@ -126,12 +124,6 @@ func newPerAppTunnel(rules []perAppRule) *perAppTunnel {
 	return tunnel
 }
 
-// takes reports whether the first listed rule that matches the program sends it into the tunnel.
-func (t *perAppTunnel) takes(process xnet.Process) bool {
-	tunnel, listed := t.decides(process)
-	return tunnel && listed
-}
-
 // decides reports whether the tunnel takes the program's traffic, and whether a listed rule says so.
 func (t *perAppTunnel) decides(process xnet.Process) (tunnel, listed bool) {
 	for i, matcher := range t.matchers {
@@ -144,7 +136,7 @@ func (t *perAppTunnel) decides(process xnet.Process) (tunnel, listed bool) {
 
 // tunnelRules and tunnelRest are the running core's perAppGate; keptOpened holds the
 // connections a pass could not reset, or kept as accepted here, which a later pass leaves out:
-// true for one the mover leaves outside the tunnel (see MoveOpenedConnectionsSince's outside).
+// true for one the mover leaves outside the tunnel (see MoveOpenedConnectionsForGeneration's outside).
 var (
 	tunnelRules []perAppRule
 	tunnelRest  bool
@@ -230,7 +222,7 @@ var outsideTunnel = func(connection xnet.TCPConnection, tunnel []netip.Prefix, r
 // this program's other processes keep theirs, which they bind to the physical network. On Linux a
 // connection this host accepted is kept too, and listed as kept: see acceptedHere.
 func MoveOpenedConnections(tunnel []netip.Prefix, routed func(netip.Addr) bool) (reset, kept int) {
-	reset, kept, _ = MoveOpenedConnectionsSince(tunnel, routed, nil, nil)
+	reset, kept, _ = moveOpened(CurrentTunnelGeneration(), tunnel, routed, nil, nil, true)
 	return reset, kept
 }
 
@@ -250,7 +242,7 @@ func ReplacedPerAppGate() *PerAppGate {
 	return replacedGate
 }
 
-// MoveOpenedConnectionsSince is MoveOpenedConnections for the programs the tunnel takes now and
+// MoveOpenedConnectionsForGeneration is MoveOpenedConnections for the programs the tunnel takes now and
 // did not take under the since gate: after a reload, the programs it put into the tunnel. What
 // the others have outside the tunnel was looked at when it started; a connection they have
 // there since, they opened that way on purpose (an excluded route, a socket bound to the
@@ -266,18 +258,15 @@ func ReplacedPerAppGate() *PerAppGate {
 // could not reset. With routed, Linux's firewall lets only these keep their network
 // (linuxNetwork.KeepOlder). It is nil when the pass could not tell: the connections or the
 // programs could not be listed, or no core runs.
-func MoveOpenedConnectionsSince(tunnel []netip.Prefix, routed, cut func(netip.Addr) bool, since *PerAppGate) (reset, kept int, outside []xnet.TCPConnection) {
-	return moveOpened(CurrentTunnelGeneration(), tunnel, routed, cut, since, true)
-}
-
-// MoveOpenedConnectionsForGeneration is MoveOpenedConnectionsSince scoped to a previously
-// captured TunnelGeneration. If the tunnel has stopped, restarted, or reloaded its per-app
-// gate before or during the pass, it stops resetting/cutting and returns a nil outside list.
+//
+// The pass is scoped to gen, a previously captured TunnelGeneration. If the tunnel has stopped,
+// restarted, or reloaded its per-app gate before or during the pass, it stops resetting/cutting
+// and returns a nil outside list.
 func MoveOpenedConnectionsForGeneration(gen TunnelGeneration, tunnel []netip.Prefix, routed, cut func(netip.Addr) bool, since *PerAppGate) (reset, kept int, outside []xnet.TCPConnection) {
 	return moveOpened(gen, tunnel, routed, cut, since, true)
 }
 
-// OpenedOutside is the outside list of MoveOpenedConnectionsSince with routed set, without a
+// OpenedOutside is the outside list of MoveOpenedConnectionsForGeneration with routed set, without a
 // pass: it resets and lists nothing, and takes every destination as routed into the tunnel. The
 // Linux worker asks it before its firewall goes in, which then lets only these out.
 func OpenedOutside(tunnel []netip.Prefix) []xnet.TCPConnection {

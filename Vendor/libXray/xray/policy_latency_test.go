@@ -20,6 +20,7 @@ import (
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 func makeLatencyTestFixture(
@@ -678,7 +679,7 @@ func TestPolicyLatencyStaleResultsDiscardedOnNetworkChangeAndReload(t *testing.T
 
 		// Network changes while old sweep is in flight -> bumps netEpoch=1!
 		sweepPhase.Store(2)
-		FailoverNetworkChanged()
+		internet.SocketPathChanged()
 		close(releaseStale)
 
 		// Wait for post-network-change verification of A to complete and confirm stale B (10 ms) NEVER committed!
@@ -1682,7 +1683,7 @@ func TestPolicyLatencyStaleWinnerRejectedAfterSchedulerNetworkChange(t *testing.
 		t.Fatal("snapshotEpoch failed")
 	}
 
-	// Simulate the exact window in FailoverNetworkChanged() where sched.NotifyNetworkChanged()
+	// Simulate the exact window in internet.SocketPathChanged() where sched.NotifyNetworkChanged()
 	// advances netGen BEFORE ctrl.notifyNetworkChanged(sched) runs!
 	sched.NotifyNetworkChanged()
 

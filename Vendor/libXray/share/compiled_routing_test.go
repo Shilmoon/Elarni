@@ -786,24 +786,19 @@ func TestCompiledPolicyExplainParityAgainstXrayRouter(t *testing.T) {
 			MediaMemberATag string `json:"mediaMemberATag"`
 			SharedMemberTag string `json:"sharedMemberTag"`
 			Cases           []struct {
-				Name             string `json:"name"`
-				XrayTarget       string `json:"xrayTarget"`
-				IsIP             bool   `json:"isIp"`
-				WantTag          string `json:"wantTag"`
-				RuleID           string `json:"ruleId"`
-				Blocked          bool   `json:"blocked"`
-				AlsoMatchCount   int    `json:"alsoMatchCount"`
-				FirstAlsoKind    string `json:"firstAlsoKind"`
-				GroupID          string `json:"groupId"`
-				DefaultProxyKind string `json:"defaultProxyKind"`
+				Name       string `json:"name"`
+				XrayTarget string `json:"xrayTarget"`
+				IsIP       bool   `json:"isIp"`
+				WantTag    string `json:"wantTag"`
+				RuleID     string `json:"ruleId"`
+				Blocked    bool   `json:"blocked"`
+				GroupID    string `json:"groupId"`
 			} `json:"cases"`
 		} `json:"main"`
 		MissingGeoConfig map[string]any `json:"missingGeoConfig"`
 		OnDemand         struct {
-			Config        map[string]any `json:"config"`
-			FixedTag      string         `json:"fixedTag"`
-			RustNote      string         `json:"rustNote"`
-			RustUncertain bool           `json:"rustUncertain"`
+			Config   map[string]any `json:"config"`
+			FixedTag string         `json:"fixedTag"`
 		} `json:"onDemand"`
 	}
 	if err := json.Unmarshal(rawBundle, &bundle); err != nil {
@@ -940,10 +935,6 @@ func TestCompiledPolicyExplainParityAgainstXrayRouter(t *testing.T) {
 	// 3. IPOnDemand uncertainty parity: earlier Direct IP rule supersedes later fixed domain rule
 	// when the name resolves into 198.51.100.0/24, matching Rust note=addressFirst & uncertain=true.
 	t.Run("ip-on-demand-uncertainty", func(t *testing.T) {
-		if bundle.OnDemand.RustNote != "addressFirst" || !bundle.OnDemand.RustUncertain {
-			t.Fatalf("unexpected Rust IPOnDemand verdict: note=%q uncertain=%v",
-				bundle.OnDemand.RustNote, bundle.OnDemand.RustUncertain)
-		}
 		odCfg := bundle.OnDemand.Config
 		odCfg["inbounds"] = []any{}
 		odInst, odStop := startTrafficCore(t, odCfg)

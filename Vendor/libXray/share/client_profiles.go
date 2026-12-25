@@ -374,8 +374,7 @@ func ImportClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 			// ImportFeedProfiles knows whether it is one.
 			profile.Name = withoutServerDescription(profile.Name)
 			if !profile.notice {
-				result.Profiles[index].generated = !explicitServerName(profile)
-				profile.Name = cleanServerName(profile)
+				profile.Name, result.Profiles[index].generated = cleanServerName(profile)
 			}
 			result.Profiles[index].Name = profile.Name
 		}
@@ -495,8 +494,7 @@ func ImportFeedProfilesWithOptions(text, sourceURL string, opts ClientImportOpti
 	if !noticesApply(sourceURL) {
 		for index, profile := range result.Profiles {
 			if profile.notice {
-				result.Profiles[index].generated = !explicitServerName(profile)
-				result.Profiles[index].Name = cleanServerName(profile)
+				result.Profiles[index].Name, result.Profiles[index].generated = cleanServerName(profile)
 			}
 		}
 		return result, nil

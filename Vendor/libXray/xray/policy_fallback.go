@@ -1679,6 +1679,8 @@ func evaluatePolicyHealthEvidence(view proxyman.HealthView, clearedReal, nowReal
 	if !view.Asked.IsZero() && nowReal.Sub(view.Asked) >= stall {
 		began = view.Asked
 	}
+	// A wait an app gave up counts like one that lasts, when it lasted: a connection that closes
+	// right after its last bytes, as each does when its app is done with it, waited for nothing.
 	if view.LeftFor >= stall/2 && nowReal.Sub(view.Left) >= stall && (began.IsZero() || view.Left.Before(began)) {
 		began = view.Left
 	}

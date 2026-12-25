@@ -2029,7 +2029,7 @@ func TestLinuxListeningAppFixture(t *testing.T) {
 // TestLinuxMoverFixture runs the core's mover in a process of its own, which a test starts in the
 // namespace whose connections it moves: /proc/net shows a process's first thread's. A core whose
 // per-app gate sends every program but a listed one into the tunnel, then one pass of
-// xray.MoveOpenedConnectionsSince with the routes into the link ELARNI_LINUX_MOVER names, whose
+// xray.MoveOpenedConnectionsForGeneration with the routes into the link ELARNI_LINUX_MOVER names, whose
 // firewall then keeps what the pass left outside the tunnel, as the worker runs it with KeepOlder;
 // it prints "moved <reset> <kept>".
 func TestLinuxMoverFixture(t *testing.T) {
@@ -2050,7 +2050,7 @@ func TestLinuxMoverFixture(t *testing.T) {
 		os.Exit(3)
 	}
 	routed := linuxRoutedInto(name)
-	reset, kept, outside := xray.MoveOpenedConnectionsSince(tunnelPrefixes(), routed, routed, nil)
+	reset, kept, outside := xray.MoveOpenedConnectionsForGeneration(xray.CurrentTunnelGeneration(), tunnelPrefixes(), routed, routed, nil)
 	xray.StopXray()
 	if outside == nil {
 		fmt.Println("the pass could not list the connections")

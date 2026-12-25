@@ -20,7 +20,7 @@ import (
 
 // The app downloads a release into its user's cache, where that user can change it. An
 // install therefore trusts none of it: the installer copies the files to where only it can
-// write and verifies the copies (update.Stage) before it runs anything.
+// write and verifies the copies (update.StageWith) before it runs anything.
 
 // failedUpdate names the version whose install failed, so the app offers its page
 // instead of installing it again at every start.
@@ -188,7 +188,7 @@ func updateRequest(method string, payload json.RawMessage) (any, error, bool) {
 	return data, err, true
 }
 
-// stageUpdateWith is how an installer copies and verifies its caller's download (update.Stage).
+// stageUpdateWith is how an installer copies and verifies its caller's download (update.StageWith).
 func stageUpdateWith(kind update.Kind, asCaller func(func() error) error) func(source, target string) (string, error) {
 	return func(source, target string) (string, error) {
 		path, _, err := update.StageWith(source, target, kind, share.AppVersion(), asCaller)
