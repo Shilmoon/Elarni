@@ -168,6 +168,14 @@ class RoutingEditor extends StatefulWidget {
   State<RoutingEditor> createState() => _RoutingEditorState();
 }
 
+/// The draft before a change. [dns] is the DNS tab as it stood: composing it
+/// into the profile takes a while, and an edit can follow sooner.
+typedef _EditorSnapshot = ({
+  Map<String, dynamic> profile,
+  RoutingPolicy? policy,
+  DnsDraftData dns,
+});
+
 class _RoutingEditorState extends State<RoutingEditor> {
   late Map<String, dynamic> _original;
   late Map<String, dynamic> _profile;
@@ -206,8 +214,11 @@ class _RoutingEditorState extends State<RoutingEditor> {
   Map<String, dynamic>? _normalizedProfile;
   RoutingPolicy? _baselinePolicy;
   RoutingPolicy? _policy;
-  final _undoStack = <({Map<String, dynamic> profile, RoutingPolicy? policy})>[];
-  final _redoStack = <({Map<String, dynamic> profile, RoutingPolicy? policy})>[];
+  final _undoStack = <_EditorSnapshot>[];
+  final _redoStack = <_EditorSnapshot>[];
+
+  /// The field whose typing the last undo step takes back.
+  TextEditingController? _typedField;
   final _editorFocus = FocusNode();
   final _pendingAdds = <void Function({bool notify})>{};
   void Function({bool notify})? _pendingSystemAdd;
@@ -445,6 +456,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
   void _load(
     Map<String, dynamic> profile, {
     required bool initial,
+    DnsDraftData? dns,
     List<DnsDraftRow>? previousPlaced,
   }) {
     _profile = profile;
@@ -482,7 +494,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       _baselineJson = jsonEncode(_baseline);
       _initialRawJson = _baselineJson;
     }
-    _loadDns(profile, initial: initial, previousPlaced: previousPlaced);
+    _loadDns(profile, initial: initial, saved: dns, previousPlaced: previousPlaced);
   }
 
   void _cancelPendingSystemAdd() {
@@ -504,6 +516,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
   void _loadDns(
     Map<String, dynamic> profile, {
     required bool initial,
+    DnsDraftData? saved,
     List<DnsDraftRow>? previousPlaced,
   }) {
     final gen = ++_dnsLoadGeneration;
@@ -555,7 +568,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
         if (current()) setState(() { _loadingDns = false; _error = l10n.routingChangeFailed; });
       }
     }
-    if (client.peekDnsDraft(profile: snapshot) case final draft?) {
+    if (saved ?? client.peekDnsDraft(profile: snapshot) case final draft?) {
       List<int?>? matches;
       if (needsMatchPending(draft)) {
         final prevRows = prevPendingRows();
@@ -883,39 +896,78 @@ class _RoutingEditorState extends State<RoutingEditor> {
   static RoutingPolicy? _clonePolicy(RoutingPolicy? policy) =>
       policy == null ? null : RoutingPolicy.fromMap(policy.toMap());
 
-  ({Map<String, dynamic> profile, RoutingPolicy? policy}) _captureSnapshot() => (
-    profile: Map<String, dynamic>.from(
-      jsonDecode(jsonEncode(_compose())) as Map,
-    ),
-    policy: _clonePolicy(_policy),
-  );
+  _EditorSnapshot _captureSnapshot() {
+    final dns = _dnsComposeInput();
+    return (
+      profile: Map<String, dynamic>.from(
+        jsonDecode(jsonEncode(_compose())) as Map,
+      ),
+      policy: _clonePolicy(_policy),
+      dns: DnsDraftData(
+        rows: dns.rows,
+        placedRows: _effectivePlaced(dnsComposeCurrent: false),
+        system: dns.system,
+        hosts: dns.hosts!,
+        importedHosts: _importedHosts,
+        fakeDns: _fakeDns,
+        domesticDomainsAbsent: _domesticDomainsAbsent,
+        implicitOwnerId: _implicitOwnerId,
+        unsupported: _unsupportedDns,
+      ),
+    );
+  }
 
-  void _pushUndo() {
-    _undoStack.add(_captureSnapshot());
+  void _pushUndo([_EditorSnapshot? before]) {
+    _undoStack.add(before ?? _captureSnapshot());
     if (_undoStack.length > 50) _undoStack.removeAt(0);
     _redoStack.clear();
+    _typedField = null;
     _error = null;
     _staleConflict = false;
   }
 
+  void _edit(VoidCallback change) {
+    _pushUndo();
+    setState(change);
+  }
+
+  /// One undo step for what is typed in [field] until another change. A
+  /// formatter, as it runs while the field still has its old text.
+  List<TextInputFormatter> _typing(TextEditingController field) => [
+    TextInputFormatter.withFunction((before, after) {
+      if (before.text != after.text && !identical(_typedField, field)) {
+        _pushUndo();
+        _typedField = field;
+      }
+      return after;
+    }),
+  ];
+
   void _applySnapshot(
     ({Map<String, dynamic> profile, RoutingPolicy? policy}) snapshot, {
+    DnsDraftData? dns,
     List<DnsDraftRow>? previousPlaced,
   }) {
     final copy = Map<String, dynamic>.from(
       jsonDecode(jsonEncode(snapshot.profile)) as Map,
     );
-    _load(copy, initial: false, previousPlaced: previousPlaced);
+    _load(copy, initial: false, dns: dns, previousPlaced: previousPlaced);
     _policy = _clonePolicy(snapshot.policy);
+    _typedField = null;
     _error = null;
     _staleConflict = false;
   }
+
+  void _restore(_EditorSnapshot snapshot) => _applySnapshot((
+    profile: snapshot.profile,
+    policy: snapshot.policy,
+  ), dns: snapshot.dns);
 
   void _undoStep() {
     if (_undoStack.isEmpty) return;
     _redoStack.add(_captureSnapshot());
     final previous = _undoStack.removeLast();
-    setState(() => _applySnapshot(previous));
+    setState(() => _restore(previous));
     _editorFocus.requestFocus();
   }
 
@@ -923,7 +975,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     if (_redoStack.isEmpty) return;
     _undoStack.add(_captureSnapshot());
     final next = _redoStack.removeLast();
-    setState(() => _applySnapshot(next));
+    setState(() => _restore(next));
     _editorFocus.requestFocus();
   }
 
@@ -945,6 +997,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       setState(() {
         _undoStack.clear();
         _redoStack.clear();
+        _typedField = null;
         _error = null;
         _staleConflict = false;
         _initFromSource(fresh.json, fresh.policy);
@@ -1043,20 +1096,22 @@ class _RoutingEditorState extends State<RoutingEditor> {
   void _moveRuleToTarget(
     RuleAction from,
     String rule,
-    RuleField field,
     PolicyTarget target,
   ) {
     if (target.kind == 'unavailable') return;
     _pushUndo();
     setState(() {
+      // An ext: list can be in both fields.
+      final held = <String>[];
       for (final suffix in ['Sites', 'Ip']) {
         final key = '${ruleKey(from)}$suffix';
         final lines = _fields[key]!.text
             .split(RegExp(r'[\r\n]+'))
             .map((l) => l.trim())
-            .where((l) => l.isNotEmpty && l != rule)
+            .where((l) => l.isNotEmpty)
             .toList();
-        _fields[key]!.text = lines.join('\n');
+        if (lines.contains(rule)) held.add(suffix);
+        _fields[key]!.text = lines.where((l) => l != rule).join('\n');
       }
       final builtIn = switch (target.kind) {
         'block' => RuleAction.block,
@@ -1065,30 +1120,34 @@ class _RoutingEditorState extends State<RoutingEditor> {
         _ => null,
       };
       if (builtIn != null && _policy == null) {
-        final key =
-            '${ruleKey(builtIn)}${field == RuleField.ips ? 'Ip' : 'Sites'}';
-        final lines = _fields[key]!.text
-            .split(RegExp(r'[\r\n]+'))
-            .map((l) => l.trim())
-            .where((l) => l.isNotEmpty)
-            .toList();
-        if (!lines.contains(rule)) lines.add(rule);
-        _fields[key]!.text = lines.join('\n');
+        for (final suffix in held) {
+          final key = '${ruleKey(builtIn)}$suffix';
+          final lines = _fields[key]!.text
+              .split(RegExp(r'[\r\n]+'))
+              .map((l) => l.trim())
+              .where((l) => l.isNotEmpty)
+              .toList();
+          if (!lines.contains(rule)) lines.add(rule);
+          _fields[key]!.text = lines.join('\n');
+        }
         return;
       }
       final policy = _ensurePolicy();
-      final created = PolicyRule(
-        kind: 'custom',
-        id: _newPolicyRuleId(),
-        domains: field == RuleField.sites ? [rule] : const [],
-        ips: field == RuleField.ips ? [rule] : const [],
-        target: target,
-      );
+      final created = [
+        for (final suffix in held)
+          PolicyRule(
+            kind: 'custom',
+            id: _newPolicyRuleId(),
+            domains: suffix == 'Sites' ? [rule] : const [],
+            ips: suffix == 'Ip' ? [rule] : const [],
+            target: target,
+          ),
+      ];
       final idx = policy.rules.indexWhere(
         (r) => r.kind == 'builtin' && r.action == from.name,
       );
       final nextRules = [...policy.rules];
-      nextRules.insert(idx < 0 ? nextRules.length : idx, created);
+      nextRules.insertAll(idx < 0 ? nextRules.length : idx, created);
       _policy = RoutingPolicy(version: policy.version, rules: nextRules);
       _syncSourcesWithPolicy(_policy!);
     });
@@ -1305,11 +1364,15 @@ class _RoutingEditorState extends State<RoutingEditor> {
     TextEditingController? controller,
     ValueChanged<String>? onSubmitted,
     Key? fieldKey,
+    bool toAdd = false,
   }) {
+    final text = controller ?? _fields[key]!;
     final field = TextField(
       key: fieldKey ?? ValueKey('routing-field:$key'),
-      controller: controller ?? _fields[key],
+      controller: text,
       decoration: InputDecoration(hintText: hint),
+      // Text to add is no change until it is added.
+      inputFormatters: toAdd ? null : _typing(text),
       onSubmitted: onSubmitted,
     );
     return name == null ? field : Semantics(label: name, child: field);
@@ -1606,9 +1669,9 @@ class _RoutingEditorState extends State<RoutingEditor> {
     });
   }
 
+  /// Adds a list for [_submitRules], which keeps one undo step for all it adds.
   bool _addSource(String url, RuleAction action) {
     if (_sources.length >= _maxSources) return false;
-    _pushUndo();
     final created = {..._newSource(), 'destination': action.name};
     setState(() {
       _sources.add((
@@ -1650,13 +1713,11 @@ class _RoutingEditorState extends State<RoutingEditor> {
           cancelled: () =>
               cancelled || !mounted || !identical(widget.explain, client),
         );
-        if (error == null &&
-            !cancelled &&
+        // The list limit can refuse a link after others were added.
+        if (!cancelled &&
             mounted &&
             !_sameJson(before.profile, _compose())) {
-          _undoStack.add(before);
-          if (_undoStack.length > 50) _undoStack.removeAt(0);
-          _redoStack.clear();
+          _pushUndo(before);
         }
         if (error != null && !cancelled && !isInline() && mounted)
           _error = error;
@@ -1719,6 +1780,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     policy: _policy,
     onPolicyChanged: _onPolicyChanged,
     onBeforeEdit: _pushUndo,
+    typing: _typing,
     servers: widget.servers,
     policyGroups: widget.policyGroups,
     linkedGroupCounts: widget.linkedGroupCounts,
@@ -1854,6 +1916,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
           controller: field,
           hint: hint,
           onSubmitted: busy ? null : onAdd,
+          toAdd: true,
           fieldKey: ValueKey('routing-field:$key'),
         );
         final add = ValueListenableBuilder<TextEditingValue>(
@@ -1924,7 +1987,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
         final added = text
             .split(RegExp(r'\s+'))
             .where((item) => item.isNotEmpty);
-        setState(() {
+        _edit(() {
           keep();
           row.domains = [
             ...current,
@@ -1981,7 +2044,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         CupertinoIcons.arrow_up,
                         index == 0
                             ? null
-                            : () => setState(() {
+                            : () => _edit(() {
                                 keep();
                                 _dnsRows.insert(
                                   index - 1,
@@ -1995,7 +2058,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         CupertinoIcons.arrow_down,
                         index == _dnsRows.length - 1
                             ? null
-                            : () => setState(() {
+                            : () => _edit(() {
                                 keep();
                                 _dnsRows.insert(
                                   index + 1,
@@ -2013,7 +2076,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         CupertinoIcons.xmark,
                         lastGeneral || lists.isNotEmpty
                             ? null
-                            : () => setState(() {
+                            : () => _edit(() {
                                 keep();
                                 _dnsRows.remove(row);
                                 _removed.addAll(row.controllers);
@@ -2031,7 +2094,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         (value: 'DoU', label: l10n.dnsTypeUdp),
                       ],
                       selected: type,
-                      onSelected: (value) => setState(() => row.type = value),
+                      onSelected: (value) => _edit(() => row.type = value),
                     ),
                     const SizedBox(width: 8),
                     Expanded(
@@ -2086,7 +2149,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                   value: sites != null,
                   onChanged: lastGeneral || lists.isNotEmpty
                       ? null
-                      : (value) => setState(() {
+                      : (value) => _edit(() {
                           keep();
                           _domesticDomainsAbsent = false;
                           if (value) {
@@ -2107,7 +2170,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                             label: view == null ? site : ruleViewLabel(view),
                             detail: view == null ? null : ruleViewSize(view),
                             tooltip: site,
-                            onRemove: () => setState(() {
+                            onRemove: () => _edit(() {
                               keep();
                               row.domains = [...sites]..remove(site);
                             }),
@@ -2122,7 +2185,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                             for (final other in others)
                               MenuItemButton(
                                 key: ValueKey('routing-dns-list-to:$id:$other'),
-                                onPressed: () => setState(() {
+                                onPressed: () => _edit(() {
                                   keep();
                                   row.lists = [...row.lists]..remove(id);
                                   _dnsRows[other].lists = [
@@ -2201,6 +2264,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
           }
         }
         if (result.normalizedSystem case final normalized?) {
+          _pushUndo();
           _system = [...normalized];
           if (_systemAdd.text == text) _systemAdd.clear();
           _error = null;
@@ -2256,7 +2320,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                             const Key('routing-dns-system-remove'),
                             l10n.dnsSystemRemove,
                             CupertinoIcons.xmark,
-                            () => setState(() {
+                            () => _edit(() {
                               _cancelPendingSystemAdd();
                               _system = null;
                               _systemAdd.clear();
@@ -2286,7 +2350,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                             key: ValueKey('routing-dns-system:$name'),
                             label: name,
                             tooltip: name,
-                            onRemove: () => setState(() {
+                            onRemove: () => _edit(() {
                               _cancelPendingSystemAdd();
                               system.remove(name);
                             }),
@@ -2314,7 +2378,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
           key: const Key('routing-dns-add-resolver'),
           onPressed: _dnsRows.length >= maxDnsLookups
               ? null
-              : () => setState(() {
+              : () => _edit(() {
                   keep();
                   _dnsRows.add(
                     _DnsRow(DnsDraftRow(id: 'r${_nextRowId++}', type: 'DoU')),
@@ -2326,7 +2390,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
           key: const Key('routing-dns-add-system'),
           onPressed: _system != null
               ? null
-              : () => setState(() {
+              : () => _edit(() {
                   _cancelPendingSystemAdd();
                   _system = [];
                 }),
@@ -2418,6 +2482,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         child: TextField(
                           key: ValueKey('routing-host:$index'),
                           controller: row.host,
+                          inputFormatters: _typing(row.host),
                           decoration: InputDecoration(
                             hintText: l10n.dnsHostNameHint,
                           ),
@@ -2431,6 +2496,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         child: TextField(
                           key: ValueKey('routing-host-address:$index'),
                           controller: row.address,
+                          inputFormatters: _typing(row.address),
                           decoration: InputDecoration(
                             hintText: l10n.ipv4OrIpv6Address,
                           ),
@@ -2442,7 +2508,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                       key: ValueKey('routing-host-remove:$index'),
                       tooltip: l10n.removeHost,
                       iconSize: 16,
-                      onPressed: () => setState(() {
+                      onPressed: () => _edit(() {
                         _hosts.remove(row);
                         _removed.addAll([row.host, row.address]);
                       }),
@@ -2455,7 +2521,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
               alignment: AlignmentDirectional.centerStart,
               child: TextButton.icon(
                 key: const Key('routing-host-add'),
-                onPressed: () => setState(
+                onPressed: () => _edit(
                   () => _hosts.add((
                     host: TextEditingController(),
                     address: TextEditingController(),
@@ -2474,7 +2540,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
             child: ElarniSwitch(
               key: const Key('routing-fake-dns'),
               value: _fakeDns,
-              onChanged: (value) => setState(() => _fakeDns = value),
+              onChanged: (value) => _edit(() => _fakeDns = value),
             ),
           ),
           children: [
@@ -2533,7 +2599,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
               groupValue: strategy,
               onChanged: (value) {
                 if (value != null) {
-                  setState(() => _profile['DomainStrategy'] = value);
+                  _edit(() => _profile['DomainStrategy'] = value);
                 }
               },
               child: Column(
@@ -2581,7 +2647,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
               ),
               value: _enabled('UseChunkFiles'),
               onChanged: (value) =>
-                  setState(() => _profile['UseChunkFiles'] = value.toString()),
+                  _edit(() => _profile['UseChunkFiles'] = value.toString()),
             ),
           ],
         ),
@@ -2633,26 +2699,29 @@ class _RoutingEditorState extends State<RoutingEditor> {
                           ),
                         ),
                         const SizedBox(width: 4),
-                        IconButton(
-                          key: ValueKey('routing-source-up:$index'),
-                          tooltip: l10n.moveGroupUp,
-                          iconSize: 16,
-                          visualDensity: VisualDensity.compact,
-                          onPressed: index == 0
-                              ? null
-                              : () => _moveSource(index, -1),
-                          icon: const Icon(CupertinoIcons.arrow_up),
-                        ),
-                        IconButton(
-                          key: ValueKey('routing-source-down:$index'),
-                          tooltip: l10n.moveGroupDown,
-                          iconSize: 16,
-                          visualDensity: VisualDensity.compact,
-                          onPressed: index == _sources.length - 1
-                              ? null
-                              : () => _moveSource(index, 1),
-                          icon: const Icon(CupertinoIcons.arrow_down),
-                        ),
+                        // A policy has its own order, moved on the Rules tab.
+                        if (_policy == null) ...[
+                          IconButton(
+                            key: ValueKey('routing-source-up:$index'),
+                            tooltip: l10n.moveGroupUp,
+                            iconSize: 16,
+                            visualDensity: VisualDensity.compact,
+                            onPressed: index == 0
+                                ? null
+                                : () => _moveSource(index, -1),
+                            icon: const Icon(CupertinoIcons.arrow_up),
+                          ),
+                          IconButton(
+                            key: ValueKey('routing-source-down:$index'),
+                            tooltip: l10n.moveGroupDown,
+                            iconSize: 16,
+                            visualDensity: VisualDensity.compact,
+                            onPressed: index == _sources.length - 1
+                                ? null
+                                : () => _moveSource(index, 1),
+                            icon: const Icon(CupertinoIcons.arrow_down),
+                          ),
+                        ],
                         IconButton(
                           key: ValueKey('routing-source-remove:$index'),
                           tooltip: l10n.removeList,

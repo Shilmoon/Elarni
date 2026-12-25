@@ -5142,6 +5142,191 @@ void main() {
       });
     }
 
+    for (final reload in [false, true])
+      test('a ${reload ? 'live reload' : 'reconnect'} on the current catalog ends the previous-configuration notice', () async {
+        final ports = await allocPorts();
+        final catalog = buildPolicyCatalog(
+          socksPort: ports.socks,
+          httpPort: ports.http,
+          tun: false,
+          memBHost: '192.0.2.22',
+        );
+        final subs = catalogList(catalog['subscriptions']);
+        final gone = copyCatalog(catalogList(subs.first['nodes']).last);
+        gone['id'] = 'gone';
+        gone['name'] = 'Gone';
+        subs.add({
+          'id': 'sub2',
+          'name': 'Remote',
+          'url': 'https://sub.example/feed',
+          'format': 'source',
+          'status': 'ready',
+          'nodes': [gone],
+          'hiddenNodes': const <Object?>[],
+        });
+        catalog['subscriptions'] = subs;
+        final profs = catalogList(catalog['profiles']);
+        (catalogMap(profs.first['policy'])['rules']! as List).add({
+          'kind': 'custom',
+          'id': 'r-gone',
+          'domains': ['full:gone.example'],
+          'target': {
+            'kind': 'server',
+            'server': {'subscriptionId': 'sub2', 'nodeId': 'gone'},
+          },
+        });
+        catalog['profiles'] = profs;
+        final routeId = profs.first['id'];
+        final repaired = copyCatalog(catalogMap(profs.first['policy']));
+        (repaired['rules']! as List).removeLast();
+        CatalogMap stored = {'version': 1, 'committed': copyCatalog(catalog)};
+        var storedRev = 1;
+        final started = <Object?>[];
+        final proxy = DesktopProxy(
+          corePath: '/fake/core',
+          domainPath: '/fake/domain',
+          coreFailover: false,
+          policyGroupsEnabled: true,
+          livenessTargets: const [],
+          transferTargets: const [],
+          hostLookup: (_) async => [InternetAddress('127.0.0.1')],
+          catalogIO: (method, payload) async {
+            if (method == 'loadCatalog') {
+              return {'revision': '$storedRev', 'catalog': copyCatalog(stored)};
+            }
+            if (method == 'saveCatalog') {
+              stored = copyCatalog(catalogMap(payload['catalog']));
+              return {'revision': '${++storedRev}'};
+            }
+            return {'stale': false};
+          },
+          domainIO: makeFakeDomain(),
+          domainSync: (op, payload) => switch (op) {
+            'catalogIdentity' => {'identity': jsonEncode(payload)},
+            'subscriptionMerge' => {
+              'policyVersion': 1,
+              ...?subscriptionDomain(op, payload),
+            },
+            _ => subscriptionDomain(op, payload) ?? fakeDomainSync(op, payload),
+          },
+          startProcess: (_) async {
+            late _RuntimeFakeCore proc;
+            return proc = _RuntimeFakeCore((method, payload) async {
+              switch (method) {
+                case 'policyCapabilities':
+                  return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+                case 'runXrayFromJson':
+                  final manifest = catalogMap(payload['policyManifest']);
+                  started.add(manifest['revision']);
+                  await proc.listen(ports.socks);
+                  proc.installPolicy(manifest, sessionId: 'sess-${started.length}');
+                  return {'session': proc.sessionId, 'policy': proc.snapshot()};
+                case 'readPolicyGroups':
+                  return proc.snapshot();
+                case 'reloadRoutingWithPolicy':
+                  return proc.reloadPolicy(payload);
+                case 'fetchSubscription':
+                  return {'url': payload['url'], 'body': 'feed'};
+                case 'importClientProfiles':
+                  // The feed no longer has the server the rule names.
+                  return {
+                    'profiles': [
+                      {
+                        'name': 'Other',
+                        'protocol': 'VLESS',
+                        'transport': 'tcp',
+                        'security': 'tls',
+                        'format': 'xrayProfile',
+                        'config': {
+                          'outbounds': [
+                            {'tag': 'proxy', 'protocol': 'vless', 'settings': {'vnext': [{'address': '192.0.2.77', 'port': 443}]}},
+                          ],
+                        },
+                      },
+                    ],
+                  };
+                default:
+                  return {};
+              }
+            }, keepAliveOn: const {'runXrayFromJson'});
+          },
+        );
+        addTearDown(proxy.dispose);
+
+        await proxy.request('connect');
+        expect((await proxy.request('policyRepairState'))['usingPreviousConfig'], isFalse);
+        await proxy.request('refreshSubscription', {'id': 'sub2'});
+        // The running tunnel is kept, and the notice says so.
+        expect(started, hasLength(1));
+        expect((await proxy.request('policyRepairState'))['usingPreviousConfig'], isTrue);
+
+        if (reload) {
+          // The rule whose server left is taken out.
+          await proxy.request('updateRoutingPolicy', {
+            'id': routeId,
+            'policy': repaired,
+          });
+          expect(started, hasLength(1), reason: 'a live reload');
+        } else {
+          await proxy.request('disconnect');
+          await proxy.request('connect');
+          expect(started, hasLength(2));
+          expect(started.last, catalogMap(stored['committed'])['revision']);
+        }
+        expect((await proxy.request('state'))['state'], 'connected');
+        expect((await proxy.request('policyRepairState'))['usingPreviousConfig'], isFalse);
+      });
+
+    test('approvedImpact deletes a server that a rule uses', () async {
+      final catalog = buildPolicyCatalog(socksPort: 1080, httpPort: 1081, tun: false);
+      final profiles = catalogList(catalog['profiles']);
+      (catalogMap(profiles.first['policy'])['rules']! as List).add({
+        'kind': 'custom',
+        'id': 'r-server',
+        'domains': ['full:work.example'],
+        'target': {
+          'kind': 'server',
+          'server': {'subscriptionId': 'sub1', 'nodeId': 'memB'},
+        },
+      });
+      catalog['profiles'] = profiles;
+      CatalogMap stored = {'version': 1, 'committed': catalog};
+      var storedRev = 1;
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        policyGroupsEnabled: true,
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRev', 'catalog': copyCatalog(stored)};
+          }
+          if (method == 'saveCatalog') {
+            stored = copyCatalog(catalogMap(payload['catalog']));
+            return {'revision': '${++storedRev}'};
+          }
+          return {'stale': false};
+        },
+        domainIO: makeFakeDomain(),
+        domainSync: (op, payload) =>
+            subscriptionDomain(op, payload) ?? fakeDomainSync(op, payload),
+        startProcess: (_) async => _RuntimeFakeCore((_, _) async => {}),
+      );
+      addTearDown(proxy.dispose);
+      List<Object?> servers() => [
+        for (final node in catalogList(
+          catalogList(catalogMap(stored['committed'])['subscriptions']).first['nodes'],
+        ))
+          node['id'],
+      ];
+      await expectLater(
+        proxy.request('deleteNode', {'nodeId': 'memB'}),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_reference_missing')),
+      );
+      expect(servers(), contains('memB'));
+      await proxy.request('deleteNode', {'nodeId': 'memB', 'approvedImpact': true});
+      expect(servers(), isNot(contains('memB')));
+    });
+
     test('Defect #6: refreshSubscription and importClientProfiles still filter refused servers when semantics records a policy error', () async {
       final ports = await allocPorts();
       final catalog = buildPolicyCatalog(

@@ -45,7 +45,7 @@ Future<({int revision, PolicyGroup group})?> showPolicyGroupEditor(
   int linkedProfileCount = 0,
   required PolicyGroupSaveCallback onSave,
   PolicyGroupReloadCallback? onReload,
-  Future<bool> Function()? onDelete,
+  Future<bool> Function(int expectedRevision)? onDelete,
 }) => showDialog<({int revision, PolicyGroup group})>(
   context: context,
   barrierDismissible: false,
@@ -81,7 +81,7 @@ class PolicyGroupEditorDialog extends StatefulWidget {
   final int linkedProfileCount;
   final PolicyGroupSaveCallback onSave;
   final PolicyGroupReloadCallback? onReload;
-  final Future<bool> Function()? onDelete;
+  final Future<bool> Function(int expectedRevision)? onDelete;
 
   @override
   State<PolicyGroupEditorDialog> createState() =>
@@ -235,6 +235,36 @@ class _PolicyGroupEditorDialogState extends State<PolicyGroupEditorDialog> {
     }
   }
 
+  /// A change elsewhere in the catalog, such as a refreshed subscription, does
+  /// not hold a save or a delete up; one of this group does.
+  Future<void> _followCatalog() async {
+    if (await widget.onReload?.call() case final now?
+        when _stored(now.group) == _opened) {
+      _revision = now.revision;
+    }
+  }
+
+  Future<void> _delete() async {
+    if (_saving) return;
+    setState(() {
+      _saving = true;
+      _error = null;
+      _revisionConflict = false;
+    });
+    try {
+      await _followCatalog();
+      if (await widget.onDelete!(_revision) && mounted) Navigator.pop(context);
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _revisionConflict = _isRevisionConflict(error);
+        _error = policyErrorMessage(error);
+      });
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
   Future<void> _save() async {
     if (_saving) return;
     final trimmed = _name.text.trim();
@@ -258,12 +288,7 @@ class _PolicyGroupEditorDialogState extends State<PolicyGroupEditorDialog> {
       _revisionConflict = false;
     });
     try {
-      // A change elsewhere in the catalog, such as a refreshed subscription,
-      // does not hold the save up; one of this group does.
-      if (await widget.onReload?.call() case final now?
-          when _stored(now.group) == _opened) {
-        _revision = now.revision;
-      }
+      await _followCatalog();
       final saved = await widget.onSave(
         name: trimmed,
         strategy: _strategy,
@@ -524,13 +549,7 @@ class _PolicyGroupEditorDialogState extends State<PolicyGroupEditorDialog> {
             style: TextButton.styleFrom(
               foregroundColor: ElarniPalette.danger.of(brightness),
             ),
-            onPressed: _saving
-                ? null
-                : () async {
-                    if (await widget.onDelete!() && context.mounted) {
-                      Navigator.pop(context);
-                    }
-                  },
+            onPressed: _saving ? null : _delete,
             child: Text(l10n.delete),
           ),
         TextButton(
