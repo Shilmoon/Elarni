@@ -1271,7 +1271,7 @@ fn plain_udp_remote_resolver_reaches_its_server_through_the_proxy() {
     // The pin matches by inbound first, so it gives hostnames no reason to resolve.
     assert_eq!(config["routing"]["domainStrategy"], "IPIfNonMatch");
     // An HTTP proxy carries no UDP: the resolver would fail instead.
-    let (http, _) = compile_outbound_with(json!({"protocol": "http", "settings": {"servers": [{"address": "proxy.example.com", "port": 8080}]}}), &routes, &RuntimeOptions::default())
+    let http = compile_outbound_with(json!({"protocol": "http", "settings": {"servers": [{"address": "proxy.example.com", "port": 8080}]}}), &routes, &RuntimeOptions::default())
     .unwrap();
     let http: Value = serde_json::from_slice(&http).unwrap();
     assert!(
@@ -1757,7 +1757,7 @@ fn server_ip_preference_leaves_proxied_destinations_unresolved() {
     for preference in [PreferredIp::Ipv4, PreferredIp::Ipv6, PreferredIp::Automatic] {
         let mut request = compile_request();
         request.runtime.preferred_ip = preference;
-        let (outbound, _) =
+        let outbound =
             compile_outbound_with(vless.clone(), &request.routes, &request.runtime).unwrap();
         for config in [
             compiled(&request),
@@ -1775,7 +1775,7 @@ fn server_ip_preference_leaves_proxied_destinations_unresolved() {
     // A strategy the outbound itself carries is not the app's preference.
     let mut own = vless;
     own["targetStrategy"] = json!("UseIPv6v4");
-    let (config, _) =
+    let config =
         compile_outbound_with(own, &compile_request().routes, &RuntimeOptions::default()).unwrap();
     let config: Value = serde_json::from_slice(&config).unwrap();
     assert_eq!(
@@ -5269,7 +5269,7 @@ fn pr21_tcp_dns_validation_and_http_v2_ffi_conflict() {
 
     // Validated tcp:// IPv4 and IPv6 resolvers succeed with HTTP primary and pin TCP.
     for good in ["tcp://1.1.1.1:53", "tcp://[2606:4700:4700::1111]:53"] {
-        let (compiled, _) = compile_xray_outbound_config_v2_with_manifest(
+        let compiled = compile_xray_outbound_config_v2_with_manifest(
             http_outbound.clone(),
             &mk_routes(vec![good]),
             10890,

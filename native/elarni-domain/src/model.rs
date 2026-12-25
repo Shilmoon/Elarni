@@ -438,26 +438,13 @@ impl FailoverBudget {
     }
 
     /// Clamps this budget to the common absolute ceiling (never raising limits above 8 MiB / 1,024).
-    pub const fn clamped_to_common_ceiling(self) -> Self {
-        let config_bytes = if self.config_bytes < crate::policy_budget::COMMON_MAX_CONFIG_BYTES {
-            self.config_bytes
-        } else {
-            crate::policy_budget::COMMON_MAX_CONFIG_BYTES
-        };
-        let outbounds = if self.outbounds < crate::policy_budget::COMMON_MAX_OUTBOUNDS {
-            self.outbounds
-        } else {
-            crate::policy_budget::COMMON_MAX_OUTBOUNDS
-        };
-        let rule_set_bytes = match self.rule_set_bytes {
-            Some(limit) if limit < crate::policy_budget::COMMON_MAX_CONFIG_BYTES => Some(limit),
-            Some(_) => Some(crate::policy_budget::COMMON_MAX_CONFIG_BYTES),
-            None => None,
-        };
+    pub fn clamped_to_common_ceiling(self) -> Self {
+        let ceiling = Self::common_ceiling();
+        let max_bytes = ceiling.config_bytes;
         Self {
-            config_bytes,
-            outbounds,
-            rule_set_bytes,
+            config_bytes: self.config_bytes.min(max_bytes),
+            outbounds: self.outbounds.min(ceiling.outbounds),
+            rule_set_bytes: self.rule_set_bytes.map(|bytes| bytes.min(max_bytes)),
         }
     }
 
@@ -473,29 +460,14 @@ impl FailoverBudget {
     }
 
     /// Enforces the lower of `self` and `other` on every dimension, clamped to the common ceiling.
-    pub const fn intersect(self, other: Self) -> Self {
+    pub fn intersect(self, other: Self) -> Self {
         let a = self.clamped_to_common_ceiling();
         let b = other.clamped_to_common_ceiling();
-        let config_bytes = if a.config_bytes < b.config_bytes {
-            a.config_bytes
-        } else {
-            b.config_bytes
-        };
-        let outbounds = if a.outbounds < b.outbounds {
-            a.outbounds
-        } else {
-            b.outbounds
-        };
-        let rule_set_bytes = match (a.rule_set_bytes, b.rule_set_bytes) {
-            (Some(x), Some(y)) => Some(if x < y { x } else { y }),
-            (Some(x), None) => Some(x),
-            (None, Some(y)) => Some(y),
-            (None, None) => None,
-        };
+        let rule_set_bytes = [a.rule_set_bytes, b.rule_set_bytes];
         Self {
-            config_bytes,
-            outbounds,
-            rule_set_bytes,
+            config_bytes: a.config_bytes.min(b.config_bytes),
+            outbounds: a.outbounds.min(b.outbounds),
+            rule_set_bytes: rule_set_bytes.into_iter().flatten().min(),
         }
     }
 }
@@ -946,21 +918,9 @@ impl RouteModelV2 {
 
     /// Returns the exact compact UTF-8 serialized JSON byte length of this v2 route model.
     pub fn encoded_json_bytes(&self) -> Result<u64, PolicyError> {
-        crate::policy_budget::serialized_json_len(self).map_err(|err| match err {
-            crate::policy_budget::BudgetError::Policy(policy_err) => policy_err,
-            crate::policy_budget::BudgetError::Overflow { .. } => PolicyError::LimitExceeded {
-                field: "effectiveRouteModelBytes",
-                actual: usize::MAX,
-                max: crate::routing::MAX_ROUTE_MODEL_BYTES,
-            },
-            crate::policy_budget::BudgetError::Exceeded {
-                actual, allowed, ..
-            } => PolicyError::LimitExceeded {
-                field: "effectiveRouteModelBytes",
-                actual: usize::try_from(actual).unwrap_or(usize::MAX),
-                max: usize::try_from(allowed).unwrap_or(usize::MAX),
-            },
-        })
+        crate::routing::encoded_json_len(self)
+            .map(|bytes| bytes as u64)
+            .map_err(|_| PolicyError::InvalidField("routeModel"))
     }
 
     /// Validates this v2 route model and enforces the trusted device class's effective route model

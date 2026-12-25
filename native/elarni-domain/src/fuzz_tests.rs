@@ -493,7 +493,7 @@ fn fuzz_profile_compiler() {
             );
         }
         for outbound in profile["outbounds"].as_array().into_iter().flatten() {
-            if let Ok((config, _)) = compile_xray_outbound_config_with_options(
+            if let Ok(config) = compile_xray_outbound_config_with_options(
                 outbound.clone(),
                 &routes,
                 1080,

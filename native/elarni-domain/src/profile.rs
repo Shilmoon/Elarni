@@ -195,8 +195,6 @@ pub struct CompiledProfile {
     pub policy_manifest: Option<crate::policy_manifest::PolicyManifest>,
     /// Finalized resource budget summary paired with `policy_manifest`.
     pub budget: Option<crate::policy_manifest::PolicyBudgetReport>,
-    /// Structured DNS warnings (e.g. suppressed `SystemDomains` overlapping a protected rule).
-    pub dns_warnings: Vec<crate::compiler::PolicyDnsWarning>,
     /// The prefix of the tags that are Elarni's in `config` (`Tunnel::prefix`).
     pub(crate) prefix: String,
 }
@@ -496,15 +494,13 @@ pub(crate) struct Tunnel {
     pub(crate) own_rules: OwnRules,
     pub(crate) preferred_ip: Option<PreferredIp>,
     /// Compile-scoped outbound ownership registry tracking permanently reserved primary/Recovery
-    /// tags, placed outbounds, full effective configurations, endpoints, and logical owners.
+    /// tags, placed outbounds, full effective configurations, and physical endpoint counts.
     pub(crate) registry: crate::outbound_registry::OutboundRegistry,
     /// Committed combined input bytes and charged policy server/group slots accounted against
     /// the active device-class input budget.
     pub(crate) charged_inputs: crate::compiler::ChargedPolicyInputs,
     /// Un-digested policy manifest draft carried from v2 compilation until final JSON bytes exist.
     pub(crate) policy_draft: Option<crate::policy_manifest::PolicyManifestDraft>,
-    /// Structured DNS warnings carried from v2 compilation.
-    pub(crate) dns_warnings: Vec<crate::compiler::PolicyDnsWarning>,
 }
 
 impl Tunnel {
@@ -1295,7 +1291,6 @@ fn compile_profile_internal(
     let prefix;
     let policy_draft;
     let policy_servers;
-    let dns_warnings;
     let (config, failover, left_out, next_retained, reconciliation) = if runtime
         .failover_candidates
         .is_empty()
@@ -1315,15 +1310,8 @@ fn compile_profile_internal(
             .registry
             .finalize_reconciliation(retained, &restart_reasons);
         let next_retained = tunnel.retained_outbounds();
-        let summary = tunnel
-            .registry
-            .budget_summary()
-            .map_err(crate::compiler::budget_error_to_compile)?;
-        policy_servers = summary
-            .policy_fixed_outbounds
-            .saturating_add(summary.policy_group_outbounds);
+        policy_servers = tunnel.registry.budget_summary().policy_servers;
         policy_draft = tunnel.policy_draft;
-        dns_warnings = tunnel.dns_warnings;
         prefix = tunnel.prefix;
         (
             tunnel.config,
@@ -1363,7 +1351,6 @@ fn compile_profile_internal(
             retained,
         )?;
         policy_draft = tunnel.policy_draft.take();
-        dns_warnings = std::mem::take(&mut tunnel.dns_warnings);
         let has_policy_groups = policy_draft
             .as_ref()
             .is_some_and(|draft| !draft.groups.is_empty());
@@ -1428,12 +1415,7 @@ fn compile_profile_internal(
                 .map(|(candidate_tunnel, _)| candidate_tunnel)
             },
         );
-        let summary = registry
-            .budget_summary()
-            .map_err(crate::compiler::budget_error_to_compile)?;
-        policy_servers = summary
-            .policy_fixed_outbounds
-            .saturating_add(summary.policy_group_outbounds);
+        policy_servers = registry.budget_summary().policy_servers;
         let next_retained = registry.retained_snapshot();
         (config, failover, left_out, next_retained, reconciliation)
     };
@@ -1466,7 +1448,6 @@ fn compile_profile_internal(
             left_out,
             policy_manifest,
             budget,
-            dns_warnings,
             prefix,
         },
         retained: next_retained,
@@ -1712,11 +1693,7 @@ fn compile_tunnel_internal(
     )
     .map_err(|_| CompileError::InvalidOutbound)?;
     registry
-        .reserve_primary(
-            first_tag.as_str().unwrap().to_owned(),
-            first_effective,
-            Vec::new(),
-        )
+        .reserve_primary(first_tag.as_str().unwrap().to_owned(), first_effective, 0)
         .map_err(|_| CompileError::InvalidOutbound)?;
     for outbound in outbounds.iter().skip(1) {
         let tag = outbound["tag"].as_str().unwrap().to_owned();
@@ -1735,7 +1712,7 @@ fn compile_tunnel_internal(
         )
         .map_err(|_| CompileError::InvalidOutbound)?;
         registry
-            .register_provider_outbound(tag, provider_eff, Vec::new())
+            .register_provider_outbound(tag, provider_eff, 0)
             .map_err(|_| CompileError::InvalidOutbound)?;
     }
     struct AdmittedRecoveryServer {
@@ -1903,12 +1880,7 @@ fn compile_tunnel_internal(
                 crate::outbound_registry::PlacementRequest::new(
                     crate::outbound_registry::OwnershipDomain::Recovery,
                     backup_effective.clone(),
-                    crate::outbound_registry::LogicalOwner::RecoveryMember {
-                        server_index: Some(index),
-                        candidate_index: None,
-                        rule_set: None,
-                    },
-                    Vec::new(),
+                    0,
                 )
                 .with_naming_hash(pre_runtime_hash),
             );
@@ -2373,7 +2345,6 @@ fn compile_tunnel_internal(
     let mut policy_draft = None;
     let mut policy_reachable_groups = 0usize;
     let mut policy_max_members_per_group = 0usize;
-    let mut dns_warnings = Vec::new();
     if routes_v2.is_some() || !reachable_auto_groups.is_empty() {
         for helper in &helper_outbounds {
             if let Some(tag) = helper["tag"].as_str() {
@@ -2394,12 +2365,11 @@ fn compile_tunnel_internal(
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect();
-            let (kept, warnings) = crate::compiler::resolve_system_domains_v2(
+            let (kept, _) = crate::compiler::resolve_system_domains_v2(
                 v2,
                 &sys_names,
                 runtime.system_dns_unavailable,
             )?;
-            dns_warnings = warnings;
             if let Some(dns_obj) = owned["dns"].as_object_mut() {
                 if kept.is_empty() {
                     dns_obj.remove("systemLookup");
@@ -2823,11 +2793,7 @@ fn compile_tunnel_internal(
             let Some(tag) = outbound["tag"].as_str() else {
                 continue;
             };
-            let placed_eps = crate::outbound_registry::placed_endpoints_for_outbound(
-                &final_endpoints,
-                idx,
-                Some(idx),
-            );
+            let physical = crate::outbound_registry::physical_endpoints(&final_endpoints, idx);
             match registry.entry(tag).map(|entry| entry.domain) {
                 None => {
                     let dns_view = final_dns_index.view_for(&final_endpoints, idx);
@@ -2838,10 +2804,9 @@ fn compile_tunnel_internal(
                         BTreeMap::new(),
                     )
                     .map_err(|_| CompileError::InvalidOutbound)?;
-                    let kind =
-                        crate::outbound_registry::classify_helper_kind(tag, outbound, &prefix);
+                    let kind = crate::outbound_registry::classify_helper_kind(tag, &prefix);
                     registry
-                        .register_helper_with_tag(tag.to_owned(), effective, kind, placed_eps)
+                        .register_helper_with_tag(tag.to_owned(), effective, kind, physical)
                         .map_err(|err| match err {
                             crate::outbound_registry::OutboundRegistryError::BudgetExceeded(b)
                                 if runtime.policy_routing.is_some() =>
@@ -2868,7 +2833,7 @@ fn compile_tunnel_internal(
                     )
                     .map_err(|_| CompileError::InvalidOutbound)?;
                     registry
-                        .update_entry_effective(tag, effective, placed_eps)
+                        .update_entry_effective(tag, effective, physical)
                         .map_err(|_| CompileError::InvalidOutbound)?;
                 }
                 Some(crate::outbound_registry::OwnershipDomain::DefaultPrimary) => {
@@ -2881,12 +2846,12 @@ fn compile_tunnel_internal(
                     )
                     .map_err(|_| CompileError::InvalidOutbound)?;
                     registry
-                        .update_entry_effective(tag, effective, placed_eps)
+                        .update_entry_effective(tag, effective, physical)
                         .map_err(|_| CompileError::InvalidOutbound)?;
                 }
                 Some(_) => {
                     registry
-                        .set_endpoints(tag, placed_eps)
+                        .set_physical_endpoints(tag, physical)
                         .map_err(|_| CompileError::InvalidOutbound)?;
                 }
             }
@@ -2929,7 +2894,6 @@ fn compile_tunnel_internal(
             registry,
             charged_inputs,
             policy_draft,
-            dns_warnings,
         },
         restart_reasons,
     ))
@@ -3693,8 +3657,9 @@ fn compile_imported_auto_groups(
 ) -> Result<CompiledImportedAutoGroups, CompileError> {
     use crate::model::RouteAction;
     use crate::outbound_registry::{
-        EffectiveOutboundConfig, LogicalOwner, OutboundRegistryError, OwnershipDomain,
-        POLICY_PROVIDER_GROUP_RULE_PREFIX, PlacementRequest, placed_endpoints_for_outbound,
+        EffectiveOutboundConfig, OutboundRegistryError, OwnershipDomain,
+        POLICY_PROVIDER_BALANCER_SEGMENT, POLICY_PROVIDER_GROUP_RULE_PREFIX, PlacementRequest,
+        physical_endpoints,
     };
     use crate::policy::PolicyGroupStrategy;
     use crate::policy_manifest::{
@@ -3766,12 +3731,12 @@ fn compile_imported_auto_groups(
         .iter()
         .filter_map(|ob| ob["tag"].as_str().map(|tag| (tag, ob)))
         .collect();
-    // Many groups can hold the same servers: each is read and placed once, under its first owner.
-    let mut owned_options: BTreeMap<&str, Vec<LogicalOwner>> = BTreeMap::new();
+    // Many groups can hold the same servers: each is read and placed once.
+    let mut seen_options: BTreeSet<&str> = BTreeSet::new();
     let mut options: Vec<&str> = Vec::new();
     // What is wrong with a group is told after what is wrong with the servers of the groups before it.
     let mut refused = None;
-    'groups: for (imported_idx, group) in reachable_auto_groups.iter().enumerate() {
+    'groups: for group in reachable_auto_groups {
         if group.options.len() > MAX_MANIFEST_MEMBERS_PER_GROUP {
             refused = Some(CompileError::PolicyLimitExceeded {
                 dimension: "groups.members",
@@ -3780,20 +3745,14 @@ fn compile_imported_auto_groups(
             });
             break;
         }
-        for (opt_idx, opt_tag) in group.options.iter().enumerate() {
+        for opt_tag in &group.options {
             if !provider_by_tag.contains_key(opt_tag.as_str()) {
                 refused = Some(CompileError::InvalidOutbound);
                 break 'groups;
             }
-            let owners = owned_options.entry(opt_tag).or_default();
-            if owners.is_empty() {
+            if seen_options.insert(opt_tag) {
                 options.push(opt_tag);
             }
-            owners.push(LogicalOwner::ProviderPolicyGroupMember {
-                group_slot: base_group_slot + imported_idx as u32,
-                member_slot: opt_idx as u32,
-                provider_group_name: group.name.clone(),
-            });
         }
     }
     let mut members: Vec<Value> = Vec::with_capacity(options.len());
@@ -3814,7 +3773,7 @@ fn compile_imported_auto_groups(
     }
     let dns_index = DnsHostViewIndex::new(finalized_tunnel_hosts);
     let mut member_requests: Vec<PlacementRequest> = Vec::with_capacity(options.len());
-    for (index, (opt_tag, member)) in options.iter().zip(&members).enumerate() {
+    for (index, member) in members.iter().enumerate() {
         let effective = EffectiveOutboundConfig::new(
             member.clone(),
             effective_preferred_ip,
@@ -3825,8 +3784,7 @@ fn compile_imported_auto_groups(
         member_requests.push(PlacementRequest::new(
             OwnershipDomain::ProviderPolicyGroup,
             effective,
-            owned_options[opt_tag][0].clone(),
-            placed_endpoints_for_outbound(&eps, index, None),
+            physical_endpoints(&eps, index),
         ));
     }
 
@@ -3840,9 +3798,6 @@ fn compile_imported_auto_groups(
         .collect();
     let mut placed: BTreeMap<&str, (String, bool)> = BTreeMap::new();
     for ((opt_tag, mut member), tag) in options.into_iter().zip(members).zip(assigned_tags) {
-        for owner in owned_options.remove(opt_tag).into_iter().flatten().skip(1) {
-            registry.attach_owner(&tag, owner);
-        }
         let is_http = member["protocol"] == "http";
         if materialized_tags.insert(tag.clone()) {
             member["tag"] = json!(tag);
@@ -3859,7 +3814,7 @@ fn compile_imported_auto_groups(
     for (imported_idx, group) in reachable_auto_groups.iter().enumerate() {
         let group_slot = base_group_slot + imported_idx as u32;
         let balancer_tag = registry
-            .allocate_provider_policy_balancer_tag(imported_idx as u32)
+            .allocate_policy_balancer_tag(POLICY_PROVIDER_BALANCER_SEGMENT, imported_idx as u32)
             .map_err(map_reg_err)?;
         new_balancers.push(json!({
             "tag": balancer_tag,
