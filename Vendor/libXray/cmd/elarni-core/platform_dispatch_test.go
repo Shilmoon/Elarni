@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -447,6 +449,42 @@ func TestDispatchDesktopRequestAssetLoadingAndPingHooks(t *testing.T) {
 		if hookCalls != 0 {
 			t.Fatalf("ping %s invoked onPingLoaded despite readAssets failure", tc.payload)
 		}
+	}
+}
+
+// A geofile on a local or plain-HTTP server downloads once the user approved the fetches the reply names.
+func TestDispatchDesktopRequestPreparesAnApprovedGeofile(t *testing.T) {
+	data, _ := proto.Marshal(&geodata.GeoSiteList{Entry: []*geodata.GeoSite{{Code: "TEST", Domain: []*geodata.Domain{{Value: "example.com", Type: geodata.Domain_Full}}}}})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(data) }))
+	defer server.Close()
+	root := t.TempDir()
+	p := desktopPlatform{assetRoot: func() (string, error) { return root, nil }}
+	prepare := func(approved map[string][]string) (reply struct {
+		File    string `json:"file"`
+		Warning struct {
+			Chain        []string `json:"chain"`
+			RiskCodes    []string `json:"riskCodes"`
+			Destinations []string `json:"destinations"`
+		} `json:"warning"`
+		AssetRevision string `json:"assetRevision"`
+	}) {
+		payload, _ := json.Marshal(map[string]any{"files": map[string]string{"geosite": server.URL}, "selectors": []string{"geosite:test"}, "approvedChains": approved})
+		result, err, handled := dispatchDesktopRequest(p, "prepareRoutingAssets", payload)
+		if err != nil || !handled {
+			t.Fatalf("prepareRoutingAssets: got (%#v, %v, %v)", result, err, handled)
+		}
+		encoded, _ := json.Marshal(result)
+		if err := json.Unmarshal(encoded, &reply); err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	asked := prepare(nil)
+	if asked.File != "geosite" || asked.AssetRevision != "" || len(asked.Warning.Chain) == 0 || len(asked.Warning.RiskCodes) == 0 || len(asked.Warning.Destinations) == 0 {
+		t.Fatalf("unapproved geofile: got %+v", asked)
+	}
+	if done := prepare(map[string][]string{"geosite": asked.Warning.Chain}); len(done.AssetRevision) != 64 || len(done.Warning.Chain) != 0 {
+		t.Fatalf("approved geofile: got %+v", done)
 	}
 }
 

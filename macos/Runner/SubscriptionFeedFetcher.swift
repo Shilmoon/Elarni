@@ -228,7 +228,7 @@ enum SubscriptionFeedFetcher {
     if let warning = result["warning"] as? [String: Any],
        let codes = warning["riskCodes"] as? [String], let chain = warning["chain"] as? [String] {
       throw SubscriptionApprovalRequirement(riskCodes: codes.compactMap(SubscriptionRiskCode.init(rawValue:)), candidateChain: chain,
-        destinations: warning["destinations"] as? [String] ?? [])
+        destinations: warning["destinations"] as? [String] ?? [], file: result["file"] as? String)
     }
   }
 
@@ -324,10 +324,10 @@ struct GeofileValidators: Codable, Equatable {
 }
 
 // Use the same pinned-address transport as subscriptions and desktop assets.
-// No production caller supplies approvals for routing resources.
 enum RoutingResourceFetcher {
-  static func fetch(_ url: URL) async throws -> Data {
-    let result = try await SubscriptionFeedFetcher.run("fetchResource", ["url": url.absoluteString, "resourceKind": "domains"])
+  static func fetch(_ url: URL, approvedChain: [String]) async throws -> Data {
+    let result = try await SubscriptionFeedFetcher.run("fetchResource",
+      ["url": url.absoluteString, "resourceKind": "domains", "approvedChain": approvedChain])
     try SubscriptionFeedFetcher.requireApproval(result)
     guard let body = result["body"] as? String, let data = Data(base64Encoded: body),
           !data.isEmpty, data.count <= 4 * 1024 * 1024 else { throw SubscriptionError.invalidFeed }

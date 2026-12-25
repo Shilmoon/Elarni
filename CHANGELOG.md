@@ -39,6 +39,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Windows, Linux, Mac, iPhone: a routing profile's geofile or list on a local server, or on a plain HTTP address, can be downloaded. The
+  refresh asks to approve its address, as on Android, and remembers the answer. It used to fail every time. `elarni-cli` answers with what
+  to approve, and takes the approval with the next refresh.
 - Per-app routing with **Only listed**: when the server's address cannot be found, connecting now fails and a backup server is tried, as in the
   other modes. The VPN used to show as connected while the listed apps had no server. It still starts when no listed app uses the server.
 - Mac: the help for the **Standard** kill switch no longer says that the VPN server's own address stays outside the tunnel: since

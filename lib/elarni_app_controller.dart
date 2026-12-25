@@ -1901,23 +1901,10 @@ extension _HomeController on _ElarniHomeState {
       });
       final warning = current.warning;
       if (warning == null) return true;
-      final approved = await _confirm(
+      final approved = await _approveDownload(
         l10n.approveUnsafeSubscription,
-        Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          spacing: 6,
-          children: [
-            for (final risk in warning.risks) Text(_riskMessage(risk)),
-            // What the approval is for: each address this download goes to.
-            if (warning.destinations.isNotEmpty)
-              Text(
-                l10n.subscriptionDestinations(warning.destinations.join(', ')),
-              ),
-          ],
-        ),
-        l10n.continueAction,
-        scrollable: true,
+        warning.risks,
+        warning.destinations,
       );
       if (approved != true) return false;
       current = await widget.tunnelControl.refreshSubscription(
@@ -1927,6 +1914,28 @@ extension _HomeController on _ElarniHomeState {
       );
     }
   }
+
+  /// Asks to approve a download with these [risks].
+  Future<bool?> _approveDownload(
+    String title,
+    List<SubscriptionRisk> risks,
+    List<String> destinations,
+  ) => _confirm(
+    title,
+    Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      spacing: 6,
+      children: [
+        for (final risk in risks) Text(_riskMessage(risk)),
+        // What the approval is for: each address this download goes to.
+        if (destinations.isNotEmpty)
+          Text(l10n.subscriptionDestinations(destinations.join(', '))),
+      ],
+    ),
+    l10n.continueAction,
+    scrollable: true,
+  );
 
   Future<void> _openProviderLink(String id, String action) async {
     try {
@@ -2784,6 +2793,51 @@ extension _HomeController on _ElarniHomeState {
     } finally {
       if (mounted) _set(() => _busy = false);
     }
+  }
+
+  /// Downloads the geofiles of the profile [id], or only [file], and its
+  /// [lists] again. Asks about each address that needs the user's approval.
+  Future<void> _refreshRoutingData(
+    String id, {
+    String? file,
+    bool geofiles = true,
+    bool lists = false,
+  }) async {
+    final control = widget.tunnelControl;
+    ResourceApproval? approved, asked;
+    do {
+      approved = asked;
+      asked = null;
+      await _runRouting(() async {
+        Object? failure;
+        RoutingSnapshot? latest;
+        for (final refresh in [
+          if (geofiles)
+            () => control.refreshRoutingGeofiles(
+              id,
+              file: file,
+              approved: approved,
+            ),
+          if (lists) () => control.refreshManagedLists(id, approved: approved),
+        ]) {
+          try {
+            latest = await refresh();
+          } on Object catch (error) {
+            asked ??= ResourceApproval.of(error);
+            failure ??= error;
+          }
+        }
+        if (failure != null) throw failure;
+        return latest!;
+      }, clearExplain: geofiles);
+    } while (asked != null &&
+        mounted &&
+        await _approveDownload(
+              l10n.reviewDownloadDestination,
+              asked!.risks,
+              asked!.destinations,
+            ) ==
+            true);
   }
 
   void _selectSettingsCategory(SettingsCategory category) {

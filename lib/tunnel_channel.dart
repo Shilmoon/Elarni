@@ -310,11 +310,19 @@ abstract interface class TunnelControl implements RoutingExplain {
     String? profileId, {
     bool enable = false,
   });
-  Future<RoutingSnapshot> refreshRoutingGeofiles(String id, {String? file});
+  Future<RoutingSnapshot> refreshRoutingGeofiles(
+    String id, {
+    String? file,
+    ResourceApproval? approved,
+  });
 
   /// Downloads a routing profile's managed domain lists again, or only
   /// [sourceId]; a failed download keeps the list's last good copy.
-  Future<RoutingSnapshot> refreshManagedLists(String id, {String? sourceId});
+  Future<RoutingSnapshot> refreshManagedLists(
+    String id, {
+    String? sourceId,
+    ResourceApproval? approved,
+  });
   Future<String> connect();
   Future<String> disconnect();
   Future<String> state();
@@ -1032,10 +1040,12 @@ final class NativeTunnelControl
   Future<RoutingSnapshot> refreshRoutingGeofiles(
     String id, {
     String? file,
+    ResourceApproval? approved,
   }) async => RoutingSnapshot.fromMap(
     await _mapResult('refreshRoutingGeofiles', <String, Object?>{
       'id': id,
       'file': file,
+      if (approved != null) 'approved': approved.toMap(),
     }),
   );
 
@@ -1043,10 +1053,12 @@ final class NativeTunnelControl
   Future<RoutingSnapshot> refreshManagedLists(
     String id, {
     String? sourceId,
+    ResourceApproval? approved,
   }) async => RoutingSnapshot.fromMap(
     await _mapResult('refreshManagedLists', <String, Object?>{
       'id': id,
       'sourceId': sourceId,
+      if (approved != null) 'approved': approved.toMap(),
     }),
   );
 
@@ -3021,6 +3033,47 @@ final class SubscriptionSafetyWarning {
 
   /// Scheme, host and port of each fetch this approval covers.
   final List<String> destinations;
+}
+
+/// A geofile or domain list whose download needs the user's approval.
+final class ResourceApproval {
+  const ResourceApproval({
+    required this.url,
+    required this.chain,
+    required this.risks,
+    this.destinations = const <String>[],
+  });
+
+  /// What [error] asks the user to approve; null for any other failure.
+  static ResourceApproval? of(Object error) => switch (error) {
+    PlatformException(
+      code: 'approval_required',
+      details: {
+        'url': final String url,
+        'chain': final List<Object?> chain,
+        'riskCodes': final List<Object?> risks,
+        'destinations': final List<Object?> destinations,
+      },
+    ) =>
+      ResourceApproval(
+        url: url,
+        chain: chain.cast<String>(),
+        risks: risks.map(_subscriptionRisk).toList(growable: false),
+        destinations: destinations.cast<String>(),
+      ),
+    _ => null,
+  };
+
+  final String url;
+
+  /// The core's fingerprints of the fetches, which name nothing to the user.
+  final List<String> chain;
+  final List<SubscriptionRisk> risks;
+
+  /// Scheme, host and port of each fetch this approval covers.
+  final List<String> destinations;
+
+  Map<String, Object?> toMap() => {'url': url, 'chain': chain};
 }
 
 final class SubscriptionOperationResult {

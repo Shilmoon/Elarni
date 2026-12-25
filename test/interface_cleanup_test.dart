@@ -1249,6 +1249,7 @@ final class _FailingGeofiles extends FakeTunnelControl {
   Future<RoutingSnapshot> refreshRoutingGeofiles(
     String id, {
     String? file,
+    ResourceApproval? approved,
   }) async {
     routingActions.add('refresh:$id:${file ?? 'all'}');
     final profile = routingSnapshot.profiles.single;

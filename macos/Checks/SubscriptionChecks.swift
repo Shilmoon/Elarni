@@ -117,6 +117,7 @@ struct SubscriptionChecks {
     passed += try await backupRulesChecks(directory: directory.appendingPathComponent("routing-backup-rules"))
     passed += try await routingAssetChecks(directory: directory.appendingPathComponent("routing-assets"))
     passed += try await missingGeodataChecks(directory: directory.appendingPathComponent("routing-missing-geodata"))
+    passed += try await routingApprovalChecks(directory: directory.appendingPathComponent("routing-approval"))
     passed += try await externalGeodataChecks(directory: directory.appendingPathComponent("routing-external-geodata"))
     passed += try await largeGeofileChecks(directory: directory.appendingPathComponent("routing-large-geodata"))
     passed += try await routingMigrationChecks(directory: directory.appendingPathComponent("routing-migration"))
@@ -1673,6 +1674,45 @@ struct SubscriptionChecks {
       store.backups(for: nodes[1], among: nodes).first?.ipPreference == "ipv4", "the backups of a server: \(backups)")
     print("PASS a server under another IP preference is a backup with its own")
     return 2
+  }
+
+  /// A geofile and a list on a local server download once the user approved each, and later without asking.
+  static func routingApprovalChecks(directory: URL) async throws -> Int {
+    let geosite = field(1, field(1, Data("TEST".utf8)) + field(2, Data([8, 3]) + field(2, Data("example.com".utf8))))
+    let server = try AssetFixtureServer { path, _ in .ok(path == "/list.txt" ? Data("example.org\n".utf8) : geosite) }
+    defer { server.stop() }
+    let origin = "http://127.0.0.1:\(server.port)"
+    var routes = try RoutingStore(directory: directory)
+    routes.publishManaged = { try routes.publish($0) }
+    try routes.importProviderOn(#"{"Name":"Local","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":["geosite:test"],"Geositeurl":"\#(origin)/geosite.dat","ManagedSources":[{"id":"list","url":"\#(origin)/list.txt","destination":"direct","matchMode":"exact"}]}"#,
+      subscriptionID: "source")
+    func record() -> [String: Any] { (routes.snapshot()["profiles"] as! [[String: Any]])[0] }
+    let id = record()["id"] as! String
+    func asks(_ refresh: () async throws -> Void) async throws -> RoutingApprovalRequirement? {
+      do { try await refresh(); return nil } catch let asked as RoutingApprovalRequirement { return asked }
+    }
+    let geofiles = { _ = try await routes.refreshGeofiles(id: id, force: true) }
+    let list = { try await routes.refreshManaged(id: id, sourceID: "list") }
+    for (url, refresh, status, error) in [("\(origin)/geosite.dat", geofiles, "geofileStatus", "geofileError"),
+                                          ("\(origin)/list.txt", list, "managedErrorCode", "managedError")] {
+      guard let asked = try await asks(refresh) else { throw Failure(message: "\(url) downloaded without approval") }
+      try expect(asked.profileID == id && asked.url == url && asked.need.origins == [origin] &&
+        Set(asked.need.riskCodes) == [.cleartextHTTP, .loopbackTarget], "the approval named \(asked)")
+      try expect(record()[status] as? String == (status == "geofileStatus" ? "failed" : "approval_required") &&
+        record()[error] as? String == RoutingStore.approvalMessage, "the profile does not say what waits for approval")
+      try rejects { try routes.approveResource(id: id, url: "\(origin)/other", chain: asked.need.candidateChain) }
+      try routes.approveResource(id: id, url: url, chain: asked.need.candidateChain)
+      let again = try await asks(refresh)
+      try expect(again == nil && record()[error] is NSNull, "\(url) asked again after its approval")
+    }
+    routes = try RoutingStore(directory: directory)
+    routes.publishManaged = { try routes.publish($0) }
+    for refresh in [geofiles, list] {
+      let again = try await asks(refresh)
+      try expect(again == nil, "an approval was not saved")
+    }
+    print("PASS a routing profile's geofile and list on a local server download once approved")
+    return 1
   }
 
   static func missingGeodataChecks(directory: URL) async throws -> Int {

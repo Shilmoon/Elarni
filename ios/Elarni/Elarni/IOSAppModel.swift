@@ -49,6 +49,8 @@ final class IOSAppModel {
   var notice: String?
   var approval: SubscriptionSafetyWarning?
   @ObservationIgnored private var approvalFormats: [String: String] = [:]
+  /// A download of routing data that waits for the user's approval, and the refresh that asked.
+  var routingApproval: (need: RoutingApprovalRequirement, refresh: @MainActor () async throws -> Void)?
   /// A link or a file that waits for the answer to its question.
   var incoming: (text: String, question: ImportQuestion)?
   var linkConnectRequested = false
@@ -778,6 +780,23 @@ final class IOSAppModel {
 
   func launch(_ action: @escaping @MainActor () async throws -> Void) {
     Task { await perform(action) }
+  }
+
+  /// Refreshes routing data. A download that needs the user's approval asks, and Continue refreshes again.
+  func launchRoutingRefresh(_ refresh: @escaping @MainActor () async throws -> Void) {
+    launch {
+      do { try await refresh() }
+      catch let need as RoutingApprovalRequirement { self.routingApproval = (need, refresh) }
+    }
+  }
+
+  func approveRoutingDownload() {
+    guard let (need, refresh) = routingApproval else { return }
+    routingApproval = nil
+    launchRoutingRefresh {
+      try self.catalog().routing.approveResource(id: need.profileID, url: need.url, chain: need.need.candidateChain)
+      try await refresh()
+    }
   }
 
   /// A save the page title reports: "Saving…", then "Saved" for a moment. `failed` runs when the save is refused.
@@ -4407,6 +4426,9 @@ final class IOSAppModel {
     case .refreshRequired?: return String(localized: "Refresh the subscription once before viewing this server’s configuration.")
     case .unsupportedProfile?: return String(localized: "The configuration must be one Xray server.")
     case nil: break
+    }
+    if error is RoutingApprovalRequirement {
+      return String(localized: "A routing data download needs your approval. Refresh routing data on the Routing page.")
     }
     switch error as? RoutingStoreError {
     case .noSelectedSubscription?:

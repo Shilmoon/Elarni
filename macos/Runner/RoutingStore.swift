@@ -48,6 +48,13 @@ enum RoutingStoreError: Error {
   case policy(PolicyDomainError)
 }
 
+/// `url`, a geofile or list of a routing profile, downloads only when the user approves the fetches `need` names.
+struct RoutingApprovalRequirement: Error {
+  let profileID: String
+  let url: String
+  let need: SubscriptionApprovalRequirement
+}
+
 struct PolicyServerRef: Codable, Equatable, Hashable {
   var subscriptionId: String
   var nodeId: String
@@ -1912,6 +1919,7 @@ final class RoutingStore {
           "\(missing.joined(separator: ", ")). Fix the profile or its geofile links."
       }
       if case RoutingStoreError.geofileTooLarge = error { catalog.profiles[currentIndex].geofileError = Self.geofileTooLargeMessage }
+      if error is RoutingApprovalRequirement { catalog.profiles[currentIndex].geofileError = Self.approvalMessage }
       try? save()
     }
   }
@@ -2083,8 +2091,14 @@ final class RoutingStore {
           "dropUnreferenced": true,
           "refresh": requestRefresh,
           "file": requestFile,
+          "approvedChains": files.compactMapValues { previous.approvedResources?[$0] },
         ]
-        let prepared = try await prepareRoutingAssets(request)
+        let prepared: [String: Any]
+        do { prepared = try await prepareRoutingAssets(request) }
+        catch let need as SubscriptionApprovalRequirement {
+          guard let url = need.file.flatMap({ files[$0] }) else { throw need }
+          throw RoutingApprovalRequirement(profileID: id, url: url, need: need)
+        }
         try Task.checkCancellation()
         guard let currentIndex = catalog.profiles.firstIndex(where: { $0.id == id }),
               catalog.profiles[currentIndex].publicationGeneration == previous.publicationGeneration else {
@@ -2408,6 +2422,18 @@ final class RoutingStore {
     try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
   }
 
+  /// The user approved `url`, a geofile or list of the profile `id`, and the `chain` of fetches its download makes.
+  func approveResource(id: String, url: String, chain: [String]) throws {
+    guard let index = catalog.profiles.firstIndex(where: { $0.id == id }) else { throw RoutingStoreError.notFound }
+    let record = catalog.profiles[index]
+    let used = [record.geoipURL, record.geositeURL].compactMap { $0 } + (record.managedSources ?? []).map(\.source.url)
+    guard used.contains(url) else { throw RoutingStoreError.notFound }
+    let prior = catalog
+    catalog.profiles[index].approvedResources = (record.approvedResources ?? [:]).filter { used.contains($0.key) }
+      .merging([url: chain]) { $1 }
+    do { try save() } catch { catalog = prior; throw error }
+  }
+
   private func prepareManaged(id: String, sourceID: String) async throws {
     guard let index = catalog.profiles.firstIndex(where: { $0.id == id }),
           let sourceIndex = catalog.profiles[index].managedSources?.firstIndex(where: { $0.source.id == sourceID }) else {
@@ -2420,7 +2446,11 @@ final class RoutingStore {
     let source = candidate.managedSources![sourceIndex].source
     do {
       guard let url = URL(string: source.url) else { throw RoutingStoreError.invalidImport }
-      let fetched = try await RoutingResourceFetcher.fetch(url)
+      let fetched: Data
+      do { fetched = try await RoutingResourceFetcher.fetch(url, approvedChain: candidate.approvedResources?[source.url] ?? []) }
+      catch let need as SubscriptionApprovalRequirement {
+        throw RoutingApprovalRequirement(profileID: id, url: source.url, need: need)
+      }
       try Task.checkCancellation()
       guard catalog.profiles.first(where: { $0.id == id })?.publicationGeneration == generation else { throw CancellationError() }
       guard let text = String(data: fetched, encoding: .utf8),
@@ -2442,7 +2472,7 @@ final class RoutingStore {
           $0.workingProfile == candidate.workingProfile && $0.managedRevision == previousRevision }),
          let sourceIndex = catalog.profiles[index].managedSources?.firstIndex(where: { $0.source == source }) {
         let prior = catalog
-        let authorization = error is SubscriptionApprovalRequirement
+        let authorization = error is RoutingApprovalRequirement
         catalog.profiles[index].managedSources![sourceIndex].schedule.failed(now: now(), interval: Self.managedInterval,
           category: authorization ? "authorization" : "refresh", failure: authorization ? .approval : .other)
         do { try save() } catch { catalog = prior; throw error }
@@ -2459,6 +2489,8 @@ final class RoutingStore {
     let prior = catalog
     let previousRevision = currentRevision
     catalog.profiles[index] = candidate.record
+    // The user may have approved a download since this refresh started.
+    catalog.profiles[index].approvedResources = prior.profiles[index].approvedResources
     catalog.profiles[index].publicationGeneration = UUID()
     bumpRevisionForMutation()
     do { try save(notifyRevision: true) } catch { catalog = prior; currentRevision = previousRevision; throw error }
@@ -2487,6 +2519,8 @@ final class RoutingStore {
       .appendingPathComponent(name + ".dat")
   }
 
+  nonisolated static let approvalMessage = "This source needs approval before it can be contacted."
+
   private nonisolated static func canonicalManagedError(
     from sources: [ManagedSourceState]?
   ) -> (code: String?, message: String?) {
@@ -2494,7 +2528,7 @@ final class RoutingStore {
       return (nil, nil)
     }
     if category == "authorization" {
-      return ("approval_required", "This source needs approval before it can be contacted.")
+      return ("approval_required", approvalMessage)
     }
     return ("fetch_failed", "The download failed. Check this device’s network, then retry.")
   }
@@ -3171,6 +3205,8 @@ private struct RoutingRecord: Codable {
   var serverGeodataRefs: [String]?
   var managedSources: [ManagedSourceState]?
   var managedRevision: String?
+  /// The fetches the user approved for a geofile or list, by its link.
+  var approvedResources: [String: [String]]?
   var publicationGeneration: UUID?
   var policy: RoutingPolicyDocument? = nil
   var derivedFromSubscriptionIDs: [String]? = nil
