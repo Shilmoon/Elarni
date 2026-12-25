@@ -6021,7 +6021,6 @@ void main() {
       'probe_busy',
       'probe_rate_limited',
       'probe_queue_timeout',
-      'probe_budget_exhausted',
       'policy_invalid',
       'policy_runtime_unsupported',
       'policy_reference_missing',
@@ -6058,7 +6057,6 @@ void main() {
       'probe_busy',
       'probe_rate_limited',
       'probe_queue_timeout',
-      'probe_budget_exhausted',
       'policy_session_changed',
     ]) {
       nextError = PlatformException(code: code);

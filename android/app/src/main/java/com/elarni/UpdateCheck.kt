@@ -334,33 +334,9 @@ class UpdateReceiver : BroadcastReceiver() {
             // Check without consuming so a durable handoff still sees the marker if goAsync() times out.
             if (!UpdateCheck.hasPendingReconnect(context)) return
             val app = context.applicationContext as ElarniApplication
-            val xrayTunEnabled = java.util.concurrent.atomic.AtomicBoolean(true)
-            val hasSelection = java.util.concurrent.atomic.AtomicBoolean(false)
             // Android lets this broadcast start the VPN/local-proxy foreground service from the background.
-            dispatchAsync(
-                app.repository.scope,
-                handoff = {
-                    handoffConnectWork(
-                        app = app,
-                        action = ACTION_CONNECT,
-                        xrayTunEnabled = xrayTunEnabled.get(),
-                        hasSelection = hasSelection.get(),
-                        jobId = BroadcastWorkJobService.JOB_UPDATE_RECONNECT,
-                        workKind = BroadcastWorkJobService.WORK_UPDATE_RECONNECT
-                    )
-                },
-                prepare = {
-                    app.repository.awaitReady()
-                    if (!UpdateCheck.hasPendingReconnect(app)) {
-                        false
-                    } else {
-                        val catalog = Catalog(app.repository.state.value.catalog)
-                        xrayTunEnabled.set(catalog.settings.optBoolean("xrayTunEnabled", true))
-                        hasSelection.set(catalog.selected.isNotEmpty())
-                        true
-                    }
-                }
-            ) {
+            dispatchConnect(app, BroadcastWorkJobService.JOB_UPDATE_RECONNECT, BroadcastWorkJobService.WORK_UPDATE_RECONNECT,
+                prepare = { _, _ -> ACTION_CONNECT.takeIf { UpdateCheck.hasPendingReconnect(app) } }) {
                 UpdateCheck.reconnectAfterUpdate(app)
             }
             return

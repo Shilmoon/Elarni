@@ -463,7 +463,6 @@ class RoutingPathTest {
         val overviewCase = cases.getJSONObject(0)
         assertEquals("routingOverview", overviewCase.getString("operation"))
         val ov = RoutingExplain.policyOverview(overviewCase.getJSONObject("response"))
-        assertEquals(1, ov.policyVersion)
         assertTrue(ov.rules.size >= 8)
         assertEquals(PolicyExplainTarget.Proxy("providerProfile", "Provider NL", null), ov.fallback)
         assertTrue(ov.rules.any { (it.target as? PolicyExplainTarget.Server)?.label == "Office DE" })
@@ -479,8 +478,7 @@ class RoutingPathTest {
         assertTrue(ov.overlaps.any { it.kind == "identicalTextDifferentTarget" })
         assertTrue(ov.overlaps.any { it.kind == "duplicateSameTarget" })
         assertTrue(ov.dns.preliminaryLookupPossible)
-        assertEquals(9L, ov.runtime?.revision)
-        assertTrue(ov.warnings.any { it.code == "policy_dns_conflict" })
+        assertTrue("policy_dns_conflict" in ov.warnings)
 
         // Cases 1..7: Policy checks covering overlaps, live group hit, offline preview, shadowed hit, blocked group, missing managed list, outside VPN.
         val checks = (1 until cases.length()).map { idx ->
@@ -826,8 +824,13 @@ class RoutingPathTest {
         )
         val diag = Repository.buildDiagnostics(cat, appState, coreVersion = "25.0.0", automationStatus = "healthy", appVersion = "0.7.0", sdk = 36)
         val diagText = diag.toString()
-        val extraSecrets = listOf("secret-uuid-node-office-99", "secret-uuid-node-media-11", "domain:office.sentinel.invalid", "sess-sentinel-99", "policyGroups", "selectedMemberId")
-        val leaked = PolicyRedactionGuard.leakedSentinels(diagText, cat, extraSecrets)
+        val secrets = listOf(
+            "sub-corp-99", "https://hidden-sentinel.invalid/sub", "node-office-99", "node-media-11", "node-media-22",
+            "SENTINEL_OFFICE_DE", "SENTINEL_MEDIA_US", "SENTINEL_SHARED_NL", "office-ep.invalid", "media1-ep.invalid", "media2-ep.invalid",
+            "grp-media-88", "SENTINEL_MEDIA_GROUP", "mem-us-1", "mem-nl-2",
+            "secret-uuid-node-office-99", "secret-uuid-node-media-11", "domain:office.sentinel.invalid", "sess-sentinel-99", "policyGroups", "selectedMemberId",
+        )
+        val leaked = secrets.filter { it in diagText }
         assertTrue("Diagnostics leaked private metadata: $leaked", leaked.isEmpty())
 
         val policySummary = diag.getJSONObject("policy")
@@ -843,10 +846,6 @@ class RoutingPathTest {
 
         // One list of reasons for the core, the other apps and this one.
         assertEquals(JSONObject(repoFile("design/diagnostics_allowlists.json").readText()).strings("policyReasonCodes").toSet(), PolicyDiagnosticsSummary.reasonCodes)
-
-        // Redaction guard catches leaks if a naive string includes any private label/ID/endpoint/URL
-        assertTrue(PolicyRedactionGuard.leakedSentinels("exported SENTINEL_OFFICE_DE", cat).contains("SENTINEL_OFFICE_DE"))
-        assertTrue(PolicyRedactionGuard.leakedSentinels("https://hidden-sentinel.invalid/sub", cat).contains("https://hidden-sentinel.invalid/sub"))
     }
 
     @Test fun aBlockedGroupNamesItsReason() {
@@ -862,7 +861,6 @@ class RoutingPathTest {
 
     @Test fun finding1_overviewErrorPreservesErrorAndNeverYieldsFalseProxy() {
         val proxyFallbackCheck = PolicyPathCheck(
-            policyVersion = 1,
             name = "example.com",
             address = null,
             outsideVpn = false,
@@ -880,10 +878,7 @@ class RoutingPathTest {
             unchecked = emptyList(),
             note = null,
             uncertain = false,
-            uncertaintyReasons = emptyList(),
             dns = null,
-            runtime = null,
-            cacheKey = "fallback-proxy",
         )
         // Even if a fallback Proxy check object were supplied, an active Overview error MUST suppress it and surface the error.
         val found = RoutingPathCheck.findPolicy(
@@ -971,7 +966,7 @@ class RoutingPathTest {
         assertEquals("unknown", dsLive.getJSONArray("groups").getJSONObject(0).getString("state"))
 
         // 3. UI display resolver: resolves installed rev 42's SENTINEL_MEDIA_US when captured, and fails closed to unknown when missing!
-        val pendingServerLabels = PolicyPickerHelper.serverCandidates(catRev43, includeHidden = true).associate { it.ref to it.displayLabel }
+        val pendingServerLabels = PolicyPickerHelper.serverCandidates(catRev43).associate { it.ref to it.displayLabel }
         val resolvedWithLabels = PolicyLiveDisplayResolver.resolveActiveExit(
             catRev43, catRev43.policyGroup("grp-media-88"), snap42Diverged,
             connected = true, usingPreviousConfig = true, revisionLabels = revLabels, catalogServerLabels = pendingServerLabels,

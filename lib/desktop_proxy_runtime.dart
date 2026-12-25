@@ -2433,7 +2433,6 @@ String desktopFailureCode(
     'probe_network_changed',
     'probe_scheduler_closed',
     'probe_busy',
-    'probe_budget_exhausted',
     ...policyErrorCodes,
   };
   if (code is String && (safe.contains(code) || wintunFailure(code)))

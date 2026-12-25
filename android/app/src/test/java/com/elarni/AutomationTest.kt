@@ -118,6 +118,9 @@ class AutomationTest {
             automation.exhausted = true
         }
         assertEquals("Past TSPU's ~120 s SNI freeze, then longer", listOf(150.0, 300.0, 600.0, 600.0), waits)
+        automation.healthy(time); automation.exhausted = true
+        automation.unattended(time); automation.unattended(time + 150)
+        assertFalse("A passing check starts the waits over", automation.exhausted)
 
         val offline = Automation(obj("exhausted" to true)).apply { intent = true; online = true }
         offline.unattended(0.0)

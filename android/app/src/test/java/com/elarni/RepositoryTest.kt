@@ -1063,8 +1063,7 @@ class RepositoryTest {
         assertTrue(committedSize in (7 * 1024 * 1024)..capBytes)
 
         // Stage 7 MiB candidate into sibling pending file — succeeds under 12 MiB cap & leaves committed untouched!
-        Repository.persistCatalog(saveCommitted, savePending, clearPending, committedCat, candidateCat,
-            kind = PolicyRouting.TransactionKind.MANUAL_REFRESH, liveTunnel = true, sourceId = "sub-1")
+        Repository.persistCatalog(saveCommitted, savePending, clearPending, committedCat, candidateCat)
         assertNotNull(pendingBytes)
         val pendingSize = pendingBytes!!.size
         assertTrue("Sibling pending fits under 12 MiB cap", pendingSize in (7 * 1024 * 1024)..capBytes)
@@ -1183,18 +1182,16 @@ class RepositoryTest {
         assertEquals("failed", retrying.connection)
         assertEquals("connecting", retrying.controlConnection)
 
-        // Non-preview restore during retryingGroup fails closed with disconnect_first.
+        // A restore during retryingGroup fails closed with disconnect_first.
         assertEquals("disconnect_first", assertThrows(AppFailure::class.java) {
-            Repository.requireDisconnectedForRestore(preview = false, state = retrying, engineRunning = true)
+            Repository.requireDisconnectedForRestore(state = retrying, engineRunning = true)
         }.code)
-        // Non-preview restore also fails closed whenever engine.running is true even if connection says failed.
+        // It also fails closed whenever engine.running is true even if connection says failed.
         assertEquals("disconnect_first", assertThrows(AppFailure::class.java) {
-            Repository.requireDisconnectedForRestore(preview = false, state = AppState(catalog = JSONObject(), connection = "failed"), engineRunning = true)
+            Repository.requireDisconnectedForRestore(state = AppState(catalog = JSONObject(), connection = "failed"), engineRunning = true)
         }.code)
-        // Preview remains allowed during retryingGroup.
-        Repository.requireDisconnectedForRestore(preview = true, state = retrying, engineRunning = true)
         // Truly failed/disconnected state with stopped engine permits restore.
-        Repository.requireDisconnectedForRestore(preview = false, state = AppState(catalog = JSONObject(), connection = "failed"), engineRunning = false)
-        Repository.requireDisconnectedForRestore(preview = false, state = AppState(catalog = JSONObject(), connection = "disconnected"), engineRunning = false)
+        Repository.requireDisconnectedForRestore(state = AppState(catalog = JSONObject(), connection = "failed"), engineRunning = false)
+        Repository.requireDisconnectedForRestore(state = AppState(catalog = JSONObject(), connection = "disconnected"), engineRunning = false)
     }
 }

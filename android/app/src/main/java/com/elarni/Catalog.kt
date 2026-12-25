@@ -271,14 +271,11 @@ class Catalog(
         policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
         domain: (String, JSONObject) -> JSONObject = this.domain,
     ): Merged {
-        if (outcome != "feed") {
-            val plan = CatalogMutation.refreshOutcome(outcome, expectedRevision, currentRevision, domain = domain)
-            when (plan.action) {
-                "discardCancelled", "discardStale" -> throw AppFailure("cancelled")
-                "rejectAllRefused", "rejectEmpty" -> throw AppFailure(plan.error ?: "unsupported_profile")
-                else -> throw AppFailure("invalid_input")
-            }
-        }
+        if (outcome != "feed") throw AppFailure(when {
+            outcome == "cancelled" || outcome == "staleRevision" || expectedRevision != currentRevision -> "cancelled"
+            outcome == "allRefused" || outcome == "emptyFeed" -> "unsupported_profile"
+            else -> "invalid_input"
+        })
         val parsed = imported.objects("profiles").map { it.copy().apply {
             if (string("format") == "telegram" && has("url")) put("config", obj("url" to get("url")))
         } }
@@ -579,8 +576,6 @@ class Catalog(
             .apply { if (targetFormat == "source" && source.has("fallbackURL")) put("fallbackURL", source.getString("fallbackURL")) }
         val feed = if (fetchFeed != null) fetchFeed(request) else Native.cancellable("fetchSubscription", request)
         feed.optJSONObject("warning")?.let {
-            val plan = CatalogMutation.refreshOutcome("approvalRequired", domain = domain)
-            if (plan.action != "awaitApproval") throw AppFailure("cancelled")
             awaitApproval(id, it.optJSONArray("riskCodes"))
             return it.copy().put("subscriptionId", id).put("format", targetFormat)
         }
@@ -590,10 +585,7 @@ class Catalog(
         // The core takes a public feed's message lines ("📊 10GB left", "Device limit reached") out of its servers
         // and returns the ones to show. A feed of messages alone leaves the subscription without servers.
         val notices = imported.strings("notices")
-        if (imported.objects("profiles").isEmpty() && notices.isEmpty()) {
-            val plan = CatalogMutation.refreshOutcome("emptyFeed", domain = domain)
-            throw AppFailure(plan.error ?: "unsupported_profile")
-        }
+        if (imported.objects("profiles").isEmpty() && notices.isEmpty()) throw AppFailure("unsupported_profile")
         // Hidden servers are matched too, so that a refresh keeps them out.
         val previous = source.objects("nodes") + source.objects("hiddenNodes")
         val hiddenIDs = source.objects("hiddenNodes").mapTo(HashSet()) { it.string("id") }
@@ -1063,19 +1055,11 @@ class Catalog(
         vpn: Boolean = settings.getBoolean("xrayTunEnabled"),
         inboundAuth: JSONObject? = null,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
-    ): JSONObject = compileNode(node(id), routeFor(id), settings, context, vpn, inboundAuth, domain)
-
-    private fun compileNode(
-        node: JSONObject,
-        route: JSONObject?,
-        setting: JSONObject,
-        context: Context?,
-        vpn: Boolean,
-        inboundAuth: JSONObject? = null,
-        domain: (String, JSONObject) -> JSONObject = Native::domain,
     ): JSONObject {
+        val node = node(id)
+        val route = routeFor(id)
         if (node.string("format") != "xrayProfile") throw AppFailure("unsupported_profile")
-        val (request, policyActive, _) = buildCompileRequest(node, route, setting, context, vpn, inboundAuth, emptyList(), requireManagedLists = false)
+        val (request, policyActive, _) = buildCompileRequest(node, route, settings, context, vpn, inboundAuth, emptyList(), requireManagedLists = false)
         return compiled(request.put("profile", node.getJSONObject("config")), policyActive, domain)
     }
     /** Builds the `compileProfile` request of [node] without its profile: emits `routesV2` + `runtime.policyRouting` + `policyVersion: 1` when policy-active. */
@@ -1669,13 +1653,12 @@ class Catalog(
         return copyId
     }
 
-    /** Resets route [id] to its original profile, dropping local policy bindings; [preview] reports how many bindings would be removed. */
-    fun resetRouting(id: String, preview: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
+    /** Resets route [id] to its original profile, dropping local policy bindings, and reports how many it dropped. */
+    fun resetRouting(id: String, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
         val target = route(id)
         val removedBindings = target.optJSONObject("policy")?.objects("rules")?.count {
             it.optJSONObject("target")?.string("kind") in setOf("server", "group", "unavailable")
         } ?: 0
-        if (preview) return obj("preview" to true, "removedPolicyBindings" to removedBindings)
         val original = target.getJSONObject("original").toString()
         target.remove("policy")
         importRouting(original, update = id, own = target.string("providerSubscriptionId").isEmpty(), domain = domain)
@@ -2060,16 +2043,8 @@ class Catalog(
         )
 
         fun decodePerAppTargetEligibility(reply: JSONObject): PerAppTargetEligibility {
-            if (reply.opt("schemaVersion") != 1) throw AppFailure("invalid_input")
-            fun stringList(key: String): List<String> {
-                val array = reply.optJSONArray(key) ?: throw AppFailure("invalid_input")
-                return (0 until array.length()).map { index ->
-                    array.opt(index) as? String ?: throw AppFailure("invalid_input")
-                }
-            }
-            return PerAppTargetEligibility(
-                chained = stringList("chained"),
-            )
+            reply.requireSchemaV1()
+            return PerAppTargetEligibility(chained = reply.strictStringList("chained"))
         }
 
         fun perAppTargetEligibility(
@@ -2166,11 +2141,8 @@ class Catalog(
             return moved
         }
         /** Managed-list and geodata scheduling via Rust `managedRefreshSchedule` (kept separate from `subscriptionSchedule`). */
-        fun managedRefreshSchedule(payload: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
-            val reply = domain("managedRefreshSchedule", payload)
-            if (reply.opt("schemaVersion") != 1) throw AppFailure("native_unavailable")
-            return reply
-        }
+        fun managedRefreshSchedule(payload: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
+            domain("managedRefreshSchedule", payload).apply { requireSchemaV1("native_unavailable") }
         fun retryDelay(failures: Int, domain: (String, JSONObject) -> JSONObject = Native::domain): Int =
             managedRefreshSchedule(obj("op" to "retryDelay", "failures" to failures.coerceAtLeast(0), "mode" to "cap"), domain)
                 .getDouble("delay").toInt()
@@ -2227,7 +2199,7 @@ class Catalog(
             } catch (_: AppFailure) {
                 throw AppFailure("invalid_settings")
             }
-            if (reply.opt("schemaVersion") != 1) throw AppFailure("invalid_settings")
+            reply.requireSchemaV1("invalid_settings")
             if (reply.opt("ok") != true) {
                 val issue = reply.string("issue")
                 throw AppFailure(
@@ -2235,19 +2207,11 @@ class Catalog(
                     else "invalid_settings",
                 )
             }
-            val rawHosts = reply.optJSONArray("fallbackHosts") ?: throw AppFailure("invalid_settings")
-            val hosts = (0 until rawHosts.length()).map { index ->
-                rawHosts.opt(index) as? String ?: throw AppFailure("invalid_settings")
-            }
-            val rawFetch = reply.optJSONObject("fetchOptions") ?: throw AppFailure("invalid_settings")
-            val fetchOptions = JSONObject()
-            for (key in rawFetch.keys()) {
-                val value = rawFetch.opt(key) as? String ?: throw AppFailure("invalid_settings")
-                fetchOptions.put(key, value)
-            }
-            val transportValidation = reply.optJSONObject("transportValidation")?.copy()
-                ?: throw AppFailure("invalid_settings")
-            return ValidatedFetchOptions(hosts, fetchOptions, transportValidation)
+            return ValidatedFetchOptions(
+                reply.strictStringList("fallbackHosts", "invalid_settings"),
+                JSONObject(reply.strictStringMap("fetchOptions", "invalid_settings")),
+                reply.strictObject("transportValidation", "invalid_settings").copy(),
+            )
         }
         // Other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457).
         fun generatedLogin() = obj("username" to newId().take(32), "password" to newId().take(32))
@@ -2417,21 +2381,6 @@ object CatalogMutation {
         return reply
     }
 
-    fun refreshOutcome(
-        outcome: String,
-        expectedRevision: Long = 0L,
-        currentRevision: Long = 0L,
-        domain: (String, JSONObject) -> JSONObject = Native::domain,
-    ): RefreshPlanResult = refreshPlan(
-        obj(
-            "op" to "refreshPlan",
-            "outcome" to outcome,
-            "expectedRevision" to expectedRevision,
-            "currentRevision" to currentRevision,
-        ),
-        domain = domain,
-    )
-
     fun refreshPlan(payload: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): RefreshPlanResult =
         decodeRefreshPlan(call(payload, domain))
 
@@ -2443,9 +2392,7 @@ object CatalogMutation {
         if (!apply) {
             return RefreshPlanResult(action = action, apply = false, error = error)
         }
-        val plansArr = reply.optJSONArray("nodePlans") ?: throw AppFailure("invalid_input")
-        val nodePlans = (0 until plansArr.length()).map { idx ->
-            val item = plansArr.optJSONObject(idx) ?: throw AppFailure("invalid_input")
+        val nodePlans = reply.strictArray("nodePlans").strictObjects().map { item ->
             NodePlan(
                 position = requiredInt(item, "position"),
                 id = item.strictString("id"),
@@ -2485,9 +2432,7 @@ object CatalogMutation {
         if (!ok) {
             return DeleteNodesResult(ok = false, error = reply.strictOptionalString("error"))
         }
-        val subsArr = reply.optJSONArray("subscriptions") ?: throw AppFailure("invalid_input")
-        val subscriptions = (0 until subsArr.length()).map { idx ->
-            val item = subsArr.optJSONObject(idx) ?: throw AppFailure("invalid_input")
+        val subscriptions = reply.strictArray("subscriptions").strictObjects().map { item ->
             DeleteSubscriptionPlan(
                 id = item.strictString("id"),
                 nodeIds = item.strictStringList("nodeIds"),

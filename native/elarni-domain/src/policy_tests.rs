@@ -2077,6 +2077,27 @@ mod policy_references_tests {
     }
 
     #[test]
+    fn a_rule_sheet_learns_the_first_matcher_a_rule_may_not_hold() {
+        let refused = |domains: Value, ips: Value| {
+            let request = json!({"policyVersion": 1, "domains": domains, "ips": ips});
+            let (status, reply) = ffi_call("policyMatchers", request);
+            assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+            reply["refused"].clone()
+        };
+        assert_eq!(
+            refused(json!(["a.example"]), json!(["10.0.0.0/8"])),
+            Value::Null
+        );
+        assert_eq!(
+            refused(json!(["a.example", "geoip:us", "full:"]), json!(["127.1"])),
+            "geoip:us"
+        );
+        assert_eq!(refused(json!([]), json!(["10.0.0.0/8", "127.1"])), "127.1");
+        let (_, reply) = ffi_call("policyMatchers", json!({"policyVersion": 1, "ips": []}));
+        assert_eq!(reply["code"], "policy_invalid");
+    }
+
+    #[test]
     fn a_plan_shares_slots_between_the_routes_of_a_tunnel() {
         let server = |sub: &str, node: &str| json!({"subscriptionId": sub, "nodeId": node});
         let builtin = |action: &str| json!({"kind": "builtin", "action": action});

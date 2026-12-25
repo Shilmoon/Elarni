@@ -1265,6 +1265,12 @@ pub fn normalize_domain_matcher(target: &str) -> Result<String, PolicyError> {
     Ok(normalized)
 }
 
+/// The first of `domains`, then of `ips`, that no custom rule may hold.
+pub fn refused_matcher<'a>(domains: &'a [String], ips: &'a [String]) -> Option<&'a String> {
+    let domain = domains.iter().find(|d| validate_domain_matcher(d).is_err());
+    domain.or_else(|| ips.iter().find(|ip| validate_ip_matcher(ip).is_err()))
+}
+
 /// Validates and normalizes one custom IP/CIDR/GeoIP matcher (negated GeoIP beside code and
 /// canonical IPv4/IPv6 CIDR host-bit masking, unmapping IPv4-mapped IPv6 addresses like Xray).
 pub fn normalize_ip_matcher(target: &str) -> Result<String, PolicyError> {

@@ -909,6 +909,22 @@ fn reply(operation: &str, payload: Value, raw: &[u8]) -> Result<ExecuteBody, Ref
                 "nodes": nodes.iter().map(facts).collect::<Vec<_>>(),
             })
         }
+        "policyMatchers" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Matchers {
+                domains: Vec<String>,
+                ips: Vec<String>,
+            }
+            let refused = "invalid policy matchers payload";
+            let mut payload = policy_payload(raw, refused, "matchers")?;
+            payload.remove("policyVersion");
+            let request: Matchers = decode(Value::Object(payload), policy_invalid(refused).1)?;
+            json!({
+                "policyVersion": ROUTING_POLICY_VERSION,
+                "refused": crate::policy::refused_matcher(&request.domains, &request.ips),
+            })
+        }
         "policyPlan" => {
             let refused = "invalid policy plan payload";
             let mut payload = policy_payload(raw, refused, "plan")?;

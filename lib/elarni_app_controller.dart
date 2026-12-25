@@ -203,7 +203,6 @@ extension _HomeController on _ElarniHomeState {
         'probe_busy',
         'probe_rate_limited',
         'probe_queue_timeout',
-        'probe_budget_exhausted',
         'policy_session_changed',
       }.contains(error.code);
 

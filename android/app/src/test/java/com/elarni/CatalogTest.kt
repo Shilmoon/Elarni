@@ -667,14 +667,11 @@ class CatalogTest {
         assertEquals("Work 2", cat.route(importedId).getString("name"))
         assertTrue(cat.route(rid).has("policy"))
 
-        // Duplicate assigns fresh custom rule IDs and reset previews/clears policy bindings.
+        // Duplicate assigns fresh custom rule IDs and reset clears policy bindings.
         val dupId = cat.duplicateRouting(rid)
         assertNotEquals(rid, dupId)
         assertTrue(cat.route(dupId).has("policy"))
-        val preview = cat.resetRouting(rid, preview = true)
-        assertEquals(1, preview.getInt("removedPolicyBindings"))
-        assertTrue(cat.route(rid).has("policy"))
-        cat.resetRouting(rid, preview = false)
+        assertEquals(1, cat.resetRouting(rid).getInt("removedPolicyBindings"))
         assertFalse(cat.route(rid).has("policy"))
     }
 

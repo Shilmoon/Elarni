@@ -440,7 +440,6 @@ extension _ProxyProbes on DesktopProxy {
     'probe_network_changed',
     'probe_scheduler_closed',
     'probe_busy',
-    'probe_budget_exhausted',
     'policy_session_changed',
     'policy_invalid',
   };

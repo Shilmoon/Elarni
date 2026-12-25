@@ -274,7 +274,7 @@ class PolicyQualificationTest {
             attempt = recoveryAttempt,
             newlyResolvedByHost = mapOf("fixed-b.example.invalid" to Result.success(listOf(java.net.InetAddress.getByName("198.51.100.10")))),
             reprepare = { nextRev, _ ->
-                Engine.RepreparedRecovery(
+                Engine.Prepared(
                     config = JSONObject(),
                     configUtf8 = "{}",
                     policyManifest = fixedManifest.copy().put("revision", nextRev),

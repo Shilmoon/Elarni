@@ -122,12 +122,9 @@ internal class ResolverState<N>(
         resolverFollows(installed, network, candidate)
     }
 
-    /** Re-applies the installed resolver for the current identified physical network (repository pass), keeping the
-     *  bootstrap server and order installed at start. A list the core refuses keeps the one it has. */
-    fun update() = networkChanged()
-
-    /** The default network moved or went: re-applies the installed resolver immediately with its last bootstrap server,
-     *  outside the repository's and runtime locks. */
+    /** The default network moved or went, or a repository pass: re-applies the installed resolver immediately with the
+     *  bootstrap server and order installed at start, outside the repository's and runtime locks. A list the core refuses
+     *  keeps the one it has. */
     fun networkChanged() = synchronized(resolverLock) {
         val server = bootstrap
         if (installed && server != null) runCatching { reapply(currentNetwork(), server, useDefault) }
@@ -150,19 +147,16 @@ internal class ResolverState<N>(
             link?.dnsServers.orEmpty(), privateDns = link?.privateDnsActive == true)
         // First, and apart: System DNS never keeps asking a network that was left, whatever the core says to the list below.
         reapplySystem(target?.takeIf { link != null }, link)
-        if (target == network && nextServers == servers) {
-            privateDnsHost = nextHost
-            this.bootstrap = bootstrap
-            this.useDefault = useDefault
-            return nextHost != previousHost
+        val changed = target != network || nextServers != servers
+        if (changed) {
+            apply(nextServers)
+            network = target
+            servers = nextServers
         }
-        apply(nextServers)
         privateDnsHost = nextHost
         this.bootstrap = bootstrap
         this.useDefault = useDefault
-        network = target
-        servers = nextServers
-        return true
+        return changed || nextHost != previousHost
     }
 
     /** Binds System DNS to [next], the identified physical network, or none, when the network or its DNS ([link]: servers,

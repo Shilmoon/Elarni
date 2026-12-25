@@ -72,7 +72,7 @@ class PolicyEditingTest {
             ),
         ))
 
-        val candidates = PolicyPickerHelper.serverCandidates(cat, includeHidden = true)
+        val candidates = PolicyPickerHelper.serverCandidates(cat)
         val byId = candidates.associateBy { it.subscriptionId to it.nodeId }
 
         assertTrue(byId.getValue("sub-1" to "n1").eligible)

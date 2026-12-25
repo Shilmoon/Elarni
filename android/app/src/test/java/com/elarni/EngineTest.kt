@@ -664,7 +664,7 @@ class EngineTest {
             newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.2")))),
             reprepare = { nextRev, _ ->
                 assertEquals(2L, nextRev)
-                Engine.RepreparedRecovery(JSONObject(cfg2), cfg2, m2, sampleSlotMap(2L), null, EndpointTable(emptyList()), emptyList())
+                Engine.Prepared(JSONObject(cfg2), cfg2, m2, sampleSlotMap(2L), null, EndpointTable(emptyList()), emptyList())
             },
             onRestartNeeded = { _, _ -> fail("Compatible reload should succeed without restart") },
             now = 191.0,
@@ -684,7 +684,7 @@ class EngineTest {
             newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.3")))),
             reprepare = { nextRev, _ ->
                 val (c, man) = sampleCompiledManifest(nextRev)
-                Engine.RepreparedRecovery(JSONObject(c), c, man, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList())
+                Engine.Prepared(JSONObject(c), c, man, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList())
             },
             onRestartNeeded = { _, choices -> restartChoices = choices },
             now = 330.0,
@@ -736,7 +736,7 @@ class EngineTest {
         // Permit is always released even if the probe throws.
         var threw = false
         try {
-            controller.probeCoordinator.withPermit(outboundTag = "proxy", keys = setOf("sni:example.com"), priority = "normal", ttlMs = 5000L, maxQueueWaitMs = 1000L) { permit ->
+            controller.probeCoordinator.withPermit(outboundTag = "proxy", priority = "normal", ttlMs = 5000L, maxQueueWaitMs = 1000L) { permit ->
                 assertNotNull(permit)
                 assertEquals("permit-1", permit!!.permitId)
                 throw IllegalStateException("probe error")
@@ -794,7 +794,6 @@ class EngineTest {
         assertEquals("policy_manifest_oversized", decodedCode("reloadRoutingWithPolicy", "policy_invalid: policy_manifest_oversized: exceeds 1 MiB"))
         assertEquals("restart_needed", decodedCode("reloadRoutingWithPolicy", "restart_needed: outbound changed"))
         assertEquals("probe_queue_timeout", decodedCode("reserveProbeStart", "probe_queue_timeout: busy"))
-        assertEquals("probe_budget_exhausted", decodedCode("reserveProbeStart", "probe_budget_exhausted: cap"))
     }
 
     @Test fun finding1_legacyPrimaryWithPolicyBackupEmitsRoutesV2AndValidPolicyRouting() {
@@ -1160,7 +1159,7 @@ class EngineTest {
                 newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.20")))),
                 reprepare = { nextRev, _ ->
                     val (c, m) = sampleCompiledManifest(nextRev)
-                    Engine.RepreparedRecovery(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList(), false)
+                    Engine.Prepared(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList())
                 },
                 onRestartNeeded = { _, _ -> fail("Should not restart on xray_reload_failed") },
                 now = 90.0,
@@ -1178,7 +1177,7 @@ class EngineTest {
             newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.20")))),
             reprepare = { nextRev, _ ->
                 val (c, m) = sampleCompiledManifest(nextRev)
-                Engine.RepreparedRecovery(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList(), false)
+                Engine.Prepared(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList())
             },
             onRestartNeeded = { _, _ -> fail("Should reload without restart") },
             now = 210.0,
@@ -1223,7 +1222,7 @@ class EngineTest {
             reprepare = { nextRev, _ ->
                 watchGen = 2L // Path moved before observeNetwork() acquired mutex!
                 val (c, m) = sampleCompiledManifest(nextRev)
-                Engine.RepreparedRecovery(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList(), false)
+                Engine.Prepared(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList())
             },
             onRestartNeeded = { _, _ -> fail("Must not restart on obsolete network") },
             now = 30.0,
@@ -1245,7 +1244,7 @@ class EngineTest {
             newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.20")))),
             reprepare = { nextRev, _ ->
                 val (c, m) = sampleCompiledManifest(nextRev)
-                Engine.RepreparedRecovery(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList(), false)
+                Engine.Prepared(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList())
             },
             onRestartNeeded = { _, _ ->
                 restartCalls++
@@ -1307,7 +1306,7 @@ class EngineTest {
                     newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.20")))),
                     reprepare = { nextRev, _ ->
                         val (c, m) = sampleCompiledManifest(nextRev)
-                        Engine.RepreparedRecovery(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList(), false)
+                        Engine.Prepared(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList())
                     },
                     onRestartNeeded = { _, _ ->
                         engineRunning = false
@@ -1351,7 +1350,7 @@ class EngineTest {
                     newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.20")))),
                     reprepare = { nextRev, _ ->
                         val (c, m) = sampleCompiledManifest(nextRev)
-                        Engine.RepreparedRecovery(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList(), false)
+                        Engine.Prepared(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList())
                     },
                     onRestartNeeded = { _, _ ->
                         engineRunning = false
@@ -1381,7 +1380,7 @@ class EngineTest {
         val liveness = LivenessCheck()
         liveness.checked("srv-1:rev1", ok = true, time = 10.0) // Server passed once (eligible for DeadCore restart on 2 failures).
         var measuredCalls = 0
-        for (code in listOf("probe_queue_timeout", "probe_busy", "probe_budget_exhausted", "probe_rate_limited", "probe_cancelled")) {
+        for (code in listOf("probe_queue_timeout", "probe_busy", "probe_scheduler_closed", "probe_rate_limited", "probe_cancelled")) {
             val attempt = spacedProbeAttempt<JSONObject>(
                 targets = listOf(obj("url" to "https://a.example/")),
                 keys = setOf("host:a"),
@@ -1415,7 +1414,7 @@ class EngineTest {
         val automation = Automation(JSONObject()).apply { intent = true; online = true }
         var healthMeasured = 0
         for (idx in 0 until 5) {
-            val code = listOf("probe_queue_timeout", "probe_busy", "probe_budget_exhausted", "probe_rate_limited", "probe_cancelled")[idx]
+            val code = listOf("probe_queue_timeout", "probe_busy", "probe_scheduler_closed", "probe_rate_limited", "probe_cancelled")[idx]
             val attempt = spacedProbeAttempt(
                 targets = listOf(obj("url" to "https://a.example/")),
                 keys = setOf("host:a"),

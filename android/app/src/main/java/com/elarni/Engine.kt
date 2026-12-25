@@ -415,7 +415,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             val raw = try { bridge.policyCapabilities() }
             catch (_: Exception) { throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) }
             val cp = effectiveCheckpoint
-            val caps = PolicyRouting.intersectCapabilities(raw, checkpoint = cp)
+            val caps = PolicyRouting.intersectCapabilities(raw, cp)
             if (!caps.supportsActivation(requireReload, requireSelection)) {
                 throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
             }
@@ -629,8 +629,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         fun applyEndpointRecovery(
             attempt: EndpointRecoveryBackoff.Attempt,
             newlyResolvedByHost: Map<String, Result<List<InetAddress>>>,
-            reprepare: (nextRevision: Long, liveSelections: Map<String, String>) -> RepreparedRecovery,
-            onRestartNeeded: (RepreparedRecovery, Map<String, String>) -> Unit,
+            reprepare: (nextRevision: Long, liveSelections: Map<String, String>) -> Prepared,
+            onRestartNeeded: (Prepared, Map<String, String>) -> Unit,
             now: Double,
             online: Boolean,
             networkCurrent: () -> Boolean = { true },
@@ -760,18 +760,6 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         }
     }
 
-    internal data class RepreparedRecovery(
-        val config: JSONObject,
-        val configUtf8: String,
-        val policyManifest: JSONObject?,
-        val slotMap: PolicyRouting.PolicySlotMap?,
-        val core: CorePlan?,
-        val endpoints: EndpointTable,
-        val failedTargets: List<EndpointRecoveryBackoff.Target>,
-        val perAppTargetUnresolved: Boolean = false,
-        val privateDns: String = "",
-        val serverUnused: Boolean = false,
-    )
     internal val policy = PolicySessionController()
     val isPolicySession: Boolean get() = policy.policyManaged
     val policyGroupsSnapshot: JSONObject? get() = policy.latestSnapshot
@@ -940,12 +928,10 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     }
     /** Whether the installed resolver currently follows [network]. */
     fun followsResolver(network: Network) = resolver.follows(network)
-    /** The physical network or its DNS servers changed: the running core's lookups follow the current identified physical
-     *  network with the bootstrap settings it started with, without a restart. A core that does not run takes the network
-     *  as it starts. A list the core refuses keeps the one it has. */
-    fun updateResolver() = resolver.update()
-    /** The default network moved or went: re-apply the installed resolver now, outside the repository's and runtime locks,
-     *  so lookups do not keep asking or reading the cache of the old network while another task holds those locks. */
+    /** The default network moved or went, or its DNS servers changed: re-apply the installed resolver now, outside the
+     *  repository's and runtime locks, so lookups do not keep asking or reading the cache of the old network while another
+     *  task holds those locks. The bootstrap settings stay those the core started with; a core that does not run takes the
+     *  network as it starts. A list the core refuses keeps the one it has. */
     fun resolverNetworkChanged() = resolver.networkChanged()
     /** [network]'s DNS servers or Private DNS changed. When the installed resolver follows it, re-apply it now, outside the
      *  repository's and runtime locks, with the bootstrap server it was applied with. Returns whether the resolver or
@@ -1003,7 +989,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     ): JSONObject = prepareTunnel(catalog, id, inboundAuth, answers, emptyList(), bulk, allowPolicy = allowPolicy, probe = true).config
     /** A config with its addresses, exact UTF-8 bytes, optional re-prepared manifest/slotMap, failover plan,
      *  endpoint table, F3 failed retryable endpoint targets, and the servers it carries over XDNS. */
-    private class Prepared(
+    internal class Prepared(
         val config: JSONObject,
         val configUtf8: String,
         val policyManifest: JSONObject?,
@@ -1011,11 +997,11 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val core: CorePlan?,
         val endpoints: EndpointTable,
         val failedTargets: List<EndpointRecoveryBackoff.Target>,
-        val activeMemberKeys: Set<String>,
-        val perAppTargetUnresolved: Boolean,
-        val privateDns: String,
-        val serverUnused: Boolean,
-        val xdns: Set<String>,
+        val activeMemberKeys: Set<String> = emptySet(),
+        val perAppTargetUnresolved: Boolean = false,
+        val privateDns: String = "",
+        val serverUnused: Boolean = false,
+        val xdns: Set<String> = emptySet(),
     )
     private fun endpointMemberKey(endpoint: JSONObject, compiled: Catalog.CompiledTunnel, fallbackTag: String): String {
         val slots = compiled.slotMap
@@ -1261,6 +1247,12 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             now = Automation.clock(),
             online = physical() != null,
         )
+        takeReload(prepared)
+        recoveryContext = RecoveryContext(catalog.copy(), catalog.selected, sessionAuth?.copy(), backups)
+        snap
+    }
+    /** The engine's state after the core took [prepared] by a live reload. */
+    private fun takeReload(prepared: Prepared) {
         val updated = applyLiveReloadState(coreNodes, coreStart, prepared.config, prepared.core, prepared.endpoints, prepared.perAppTargetUnresolved)
         endpoints = updated.endpoints
         coreNodes = updated.coreNodes
@@ -1269,8 +1261,13 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         routedPrivateDns = prepared.privateDns
         serverUnused = prepared.serverUnused
         activePrimaryOutboundTag = updated.activePrimaryOutboundTag
-        recoveryContext = RecoveryContext(catalog.copy(), catalog.selected, sessionAuth?.copy(), backups)
-        snap
+    }
+    /** A copy of [catalog] with the members chosen live, [selections] by group. */
+    private fun withSelections(catalog: Catalog, selections: Map<String, String>): Catalog = catalog.copy().apply {
+        policyGroups.forEach { group ->
+            val member = selections[group.string("id")] ?: return@forEach
+            if (group.objects("members").any { it.string("id") == member }) group.put("selectedMemberId", member)
+        }
     }
     fun nextEndpointRecoveryAt(): Double? = if (running) policy.endpointRecovery.nextRetryAt else null
     fun onEndpointRecoveryNetworkChanged(networkGen: Long, now: Double, online: Boolean) = synchronized(Native.runtimeLock) {
@@ -1305,48 +1302,20 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             policy.endpointRecovery.abort(attempt)
             return@synchronized RecoveryOutcome.STALE
         }
-        var reloaded: RepreparedRecovery? = null
+        var reloaded: Prepared? = null
         var restarted = false
         policy.applyEndpointRecovery(
             attempt = attempt,
             newlyResolvedByHost = answers,
             reprepare = { nextRevision, liveSelections ->
-                val liveCatalog = ctx.catalog.copy()
-                if (liveSelections.isNotEmpty()) {
-                    liveCatalog.policyGroups.forEach { g ->
-                        liveSelections[g.string("id")]?.let { mid ->
-                            if (g.objects("members").any { it.string("id") == mid }) g.put("selectedMemberId", mid)
-                        }
-                    }
-                }
-                val prepared = prepareTunnel(liveCatalog, ctx.selectedId, ctx.auth, answers, ctx.backups, revisionOverride = nextRevision,
-                    link = physical()?.let { runCatching { link(it) }.getOrNull() })
-                RepreparedRecovery(
-                    config = prepared.config,
-                    configUtf8 = prepared.configUtf8,
-                    policyManifest = prepared.policyManifest,
-                    slotMap = prepared.slotMap,
-                    core = prepared.core,
-                    endpoints = prepared.endpoints,
-                    failedTargets = prepared.failedTargets,
-                    perAppTargetUnresolved = prepared.perAppTargetUnresolved,
-                    privateDns = prepared.privateDns,
-                    serverUnused = prepared.serverUnused,
-                ).also { reloaded = it }
+                prepareTunnel(withSelections(ctx.catalog, liveSelections), ctx.selectedId, ctx.auth, answers, ctx.backups, revisionOverride = nextRevision,
+                    link = physical()?.let { runCatching { link(it) }.getOrNull() }).also { reloaded = it }
             },
             onRestartNeeded = { _, liveSelections ->
                 // Replacing a blackhole stub with a live client under a retained tag requires a protected in-tunnel core switch.
                 restarted = true
-                val liveCatalog = ctx.catalog.copy()
-                if (liveSelections.isNotEmpty()) {
-                    liveCatalog.policyGroups.forEach { g ->
-                        liveSelections[g.string("id")]?.let { mid ->
-                            if (g.objects("members").any { it.string("id") == mid }) g.put("selectedMemberId", mid)
-                        }
-                    }
-                }
                 start(
-                    liveCatalog,
+                    withSelections(ctx.catalog, liveSelections),
                     keepTunnel = true,
                     answers = answers,
                     decided = { if (!networkCurrent()) throw AppFailure(PathDecision.MOVED) },
@@ -1359,27 +1328,14 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             networkCurrent = networkCurrent,
         ).also { outcome ->
             if (outcome == RecoveryOutcome.RECOVERED && !restarted) {
-                reloaded?.let { rep ->
-                    val updated = applyLiveReloadState(coreNodes, coreStart, rep.config, rep.core, rep.endpoints, rep.perAppTargetUnresolved)
-                    endpoints = updated.endpoints
-                    coreNodes = updated.coreNodes
-                    coreStart = updated.coreStart
-                    perAppTargetUnresolved = updated.perAppTargetUnresolved
-                    routedPrivateDns = rep.privateDns
-                    serverUnused = rep.serverUnused
-                    activePrimaryOutboundTag = updated.activePrimaryOutboundTag
-                }
+                reloaded?.let(::takeReload)
                 runningCatalog()?.let { recoveryContext = recoveryContext?.copy(catalog = it) }
             }
         }
     }
     /** The catalog the running core was built from, with the policy members chosen since; null while none runs. */
     fun runningCatalog(): Catalog? = synchronized(Native.runtimeLock) {
-        recoveryContext?.catalog?.copy()?.also { running ->
-            policy.manualSelectionsSnapshot().forEach { (gid, mid) ->
-                running.policyGroups.firstOrNull { it.string("id") == gid }?.put("selectedMemberId", mid)
-            }
-        }
+        recoveryContext?.let { withSelections(it.catalog, policy.manualSelectionsSnapshot()) }
     }
     /** Stops the core; [releaseTunnel] false keeps its interface for recovery to retry in, so the apps in it are not sent
      *  around the VPN meanwhile. A tunnel this app alone enters ([ElarniVpnService.selfOnly]) holds no other app's traffic

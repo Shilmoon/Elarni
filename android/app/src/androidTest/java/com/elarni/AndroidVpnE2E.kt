@@ -1,7 +1,6 @@
 package com.elarni
 
 import android.net.VpnService
-import android.os.ParcelFileDescriptor
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
@@ -65,7 +64,11 @@ class AndroidVpnE2E {
         }
         assertEquals("Connection error: ${repo.state.value.error}", "connected", repo.state.value.connection)
     }
-    private fun shell(command: String) = ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand(command)).bufferedReader().use { it.readText() }
+    /** Imports [text], the only server, and selects it. */
+    private fun useServer(text: String) {
+        call("import", obj("text" to text))
+        call("select", obj("id" to snapshot().nodes.single().getString("id")))
+    }
     /** Whether the fixture app's last request had the VPN as its network. */
     private var inTunnel = false
     private var lastTraffic: JSONObject? = null
@@ -98,26 +101,34 @@ class AndroidVpnE2E {
         return result!!.optString("body")
     }
 
+    private fun wifiName() = Regex("connected to \"(.+?)\"").find(shell("cmd wifi status"))?.groupValues?.get(1)
+    private fun wifiOn(ssid: String) {
+        // In CI Wi-Fi was still off 10 s after one command, four times; the command is safe to repeat.
+        ui.waitUntil(30_000) { shell("cmd wifi set-wifi-enabled enabled"); shell("cmd wifi status").contains("Wifi is enabled") }
+        // After a few quick toggles Android may hold back autojoin (API 30 did); joining by name does not wait for it.
+        shell("cmd wifi connect-network $ssid open"); ui.waitUntil(30_000) { wifiName() != null }
+    }
+    private fun on(network: android.net.Network?, transport: Int) =
+        ui.activity.getSystemService(android.net.ConnectivityManager::class.java).getNetworkCapabilities(network)?.hasTransport(transport) == true
+
     /** The Wi-Fi network the emulator is on. When none is joined, perhaps after an earlier test's airplane mode or Wi-Fi
      *  toggles, this turns Wi-Fi on and joins the saved network by name: Android may hold back its own join for
      *  minutes (API 30 did, and every later Wi-Fi test of that run failed). */
     private fun joinedWiFi(): String {
-        fun joined() = Regex("connected to \"(.+?)\"").find(shell("cmd wifi status"))?.groupValues?.get(1)
-        joined()?.let { return it }
+        wifiName()?.let { return it }
         ui.waitUntil(30_000) { shell("cmd wifi set-wifi-enabled enabled"); shell("cmd wifi status").contains("Wifi is enabled") }
         Regex("^\\d+\\s+(\\S+)\\s+open\\s*$", RegexOption.MULTILINE).find(shell("cmd wifi list-networks"))?.let { shell("cmd wifi connect-network ${it.groupValues[1]} open") }
-        ui.waitUntil(30_000) { joined() != null }
-        return joined()!!
+        ui.waitUntil(30_000) { wifiName() != null }
+        return wifiName()!!
     }
 
     /** After a test that turned Wi-Fi off and on: waits until Wi-Fi is the network in use and mobile data is gone. Android
      *  keeps mobile data for about 30 s after Wi-Fi returns, and its going changes the networks under the next test. */
     private fun awaitWiFiAlone() {
         val connectivity = ui.activity.getSystemService(android.net.ConnectivityManager::class.java)
-        fun has(network: android.net.Network?, transport: Int) = connectivity.getNetworkCapabilities(network)?.hasTransport(transport) == true
         runCatching { ui.waitUntil(45_000) {
-            has(repo.engine.physical(), android.net.NetworkCapabilities.TRANSPORT_WIFI) &&
-                connectivity.allNetworks.none { has(it, android.net.NetworkCapabilities.TRANSPORT_CELLULAR) }
+            on(repo.engine.physical(), android.net.NetworkCapabilities.TRANSPORT_WIFI) &&
+                connectivity.allNetworks.none { on(it, android.net.NetworkCapabilities.TRANSPORT_CELLULAR) }
         } }
     }
 
@@ -140,7 +151,6 @@ class AndroidVpnE2E {
 
     @Test fun systemInfoLeavesAnotherAppsVpn() {
         val other = "com.elarni.traffic.b"
-        fun otherVpn() = java.net.NetworkInterface.getNetworkInterfaces().asSequence().any { it.inetAddresses.asSequence().any { address -> address.hostAddress == "10.111.0.1" } }
         // Both apps hold VPN consent; Android then lets either take the VPN from the other.
         shell("appops set ${ui.activity.packageName} ACTIVATE_VPN allow")
         shell("appops set $other ACTIVATE_VPN allow")
@@ -196,8 +206,7 @@ class AndroidVpnE2E {
         connectivity.registerNetworkCallback(android.net.NetworkRequest.Builder().removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), all)
         connectivity.registerDefaultNetworkCallback(default)
         try { SocksFixture().use { upstream ->
-            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Own%20network%20fixture"))
-            call("select", obj("id" to snapshot().nodes.single().getString("id")))
+            useServer("socks://127.0.0.1:${upstream.port}#Own%20network%20fixture")
             repeat(3) { round ->
                 val changed = changes.get(); val before = repo.watch.generation
                 reports += "${android.os.SystemClock.elapsedRealtime()} round ${round + 1}; physical ${repo.engine.physical()}, generation $before"
@@ -269,9 +278,7 @@ class AndroidVpnE2E {
         }
         java.io.File(ui.activity.noBackupFilesDir, "diagnostics").deleteRecursively()
         SocksFixture().use { upstream ->
-            val profile = obj("remarks" to "Recorded SOCKS upstream", "outbounds" to JSONArray(listOf(obj("protocol" to "socks", "settings" to obj("servers" to JSONArray(listOf(obj("address" to "127.0.0.1", "port" to upstream.port))))))))
-            call("import", obj("text" to profile.toString()))
-            call("select", obj("id" to snapshot().nodes.single().getString("id")))
+            useServer("socks://127.0.0.1:${upstream.port}#Recorded%20SOCKS%20upstream")
             connect()
             assertFalse(Native.call("diagnostics", obj("action" to "status")).getBoolean("collecting"))
             repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
@@ -294,25 +301,29 @@ class AndroidVpnE2E {
             call("import", obj("text" to tuicFixtureProfile("TUIC $mode fixture", mode).toString()))
             val node = snapshot().nodes.single { it.string("name") == "TUIC $mode fixture" }
             assertEquals(mode, node.getJSONObject("config").objects("outbounds").first().getJSONObject("settings").getString("udpRelayMode"))
-            call("select", obj("id" to node.getString("id")))
-            call("settings", obj("settings" to obj("monitoringEnabled" to true)))
-            repeat(2) { pass ->
-                connect()
-                // The physical TUIC endpoint is excluded; the controlled payload
-                // destinations are different IPs and must traverse VpnService.
-                // A TCP reply without the proxy's body came six times in CI, with no cause found: the fixture's result
-                // says when the request began and how far it got, to read beside the peer's log that check-android prints.
-                traffic("a", "tcp", httpPort, "198.18.0.81").let { assertTrue("TUIC $mode connection ${pass + 1} IPv4 TCP body: $it; fixture $lastTraffic", it.contains("proxy:elarni-synthetic")) }
-                assertEquals("proxy:elarni-udp-fixture", traffic("b", "udp", udpPort, "198.18.0.81"))
-                traffic("b", "tcp", httpPort, "fdfe:dcba:9876::10").let { assertTrue("TUIC $mode IPv6 TCP body: $it; fixture $lastTraffic", it.contains("proxy:elarni-synthetic")) }
-                assertEquals("proxy:elarni-udp-fixture", traffic("a", "udp", udpPort, "fdfe:dcba:9876::10"))
-                assertEquals("198.18.0.81", traffic("a", "dns", udpPort, "198.18.0.81"))
-                assertTrue(traffic("b", "systemDns", udpPort).contains("198.18.0.81"))
-                ui.waitUntil(6000) { repo.state.value.metrics.optLong("uplinkBytes") > 0 && repo.state.value.metrics.optLong("downlinkBytes") > 0 }
-                repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
-                assertFalse(Native.call("getXrayState").getBoolean("running"))
-                assertTrue(traffic("a", "tcp", httpPort).contains("direct:elarni-synthetic"))
-            }
+            carriesTrafficTwice(node, "TUIC $mode")
+        }
+    }
+    /** Two connections through [node], whose failures name it [label]. */
+    private fun carriesTrafficTwice(node: JSONObject, label: String) {
+        call("select", obj("id" to node.getString("id")))
+        call("settings", obj("settings" to obj("monitoringEnabled" to true)))
+        repeat(2) { pass ->
+            connect()
+            // The physical server endpoint is excluded; the controlled payload
+            // destinations are different IPs and must traverse VpnService.
+            // A TCP reply without the proxy's body came six times in CI, with no cause found: the fixture's result
+            // says when the request began and how far it got, to read beside the peer's log that check-android prints.
+            traffic("a", "tcp", httpPort, "198.18.0.81").let { assertTrue("$label connection ${pass + 1} IPv4 TCP body: $it; fixture $lastTraffic", it.contains("proxy:elarni-synthetic")) }
+            assertEquals("proxy:elarni-udp-fixture", traffic("b", "udp", udpPort, "198.18.0.81"))
+            traffic("b", "tcp", httpPort, "fdfe:dcba:9876::10").let { assertTrue("$label IPv6 TCP body: $it; fixture $lastTraffic", it.contains("proxy:elarni-synthetic")) }
+            assertEquals("proxy:elarni-udp-fixture", traffic("a", "udp", udpPort, "fdfe:dcba:9876::10"))
+            assertEquals("198.18.0.81", traffic("a", "dns", udpPort, "198.18.0.81"))
+            assertTrue(traffic("b", "systemDns", udpPort).contains("198.18.0.81"))
+            ui.waitUntil(6000) { repo.state.value.metrics.optLong("uplinkBytes") > 0 && repo.state.value.metrics.optLong("downlinkBytes") > 0 }
+            repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
+            assertFalse(Native.call("getXrayState").getBoolean("running"))
+            assertTrue(traffic("a", "tcp", httpPort).contains("direct:elarni-synthetic"))
         }
     }
     /** The ShadowQUIC client runs inside the app's process, loaded by the core when the tunnel starts. */
@@ -321,32 +332,18 @@ class AndroidVpnE2E {
             call("import", obj("text" to shadowquicFixtureProfile("ShadowQUIC $mode fixture", mode == "stream").toString()))
             val node = snapshot().nodes.single { it.string("name") == "ShadowQUIC $mode fixture" }
             assertEquals(mode == "stream", node.getJSONObject("config").objects("outbounds").first().getJSONObject("settings").getBoolean("udpOverStream"))
-            call("select", obj("id" to node.getString("id")))
-            call("settings", obj("settings" to obj("monitoringEnabled" to true)))
-            repeat(2) { pass ->
-                connect()
-                // The physical ShadowQUIC endpoint is excluded; the controlled payload
-                // destinations are different IPs and must traverse VpnService.
-                traffic("a", "tcp", httpPort, "198.18.0.81").let { assertTrue("ShadowQUIC $mode connection ${pass + 1} IPv4 TCP body: $it", it.contains("proxy:elarni-synthetic")) }
-                assertEquals("proxy:elarni-udp-fixture", traffic("b", "udp", udpPort, "198.18.0.81"))
-                traffic("b", "tcp", httpPort, "fdfe:dcba:9876::10").let { assertTrue("ShadowQUIC $mode IPv6 TCP body: $it", it.contains("proxy:elarni-synthetic")) }
-                assertEquals("proxy:elarni-udp-fixture", traffic("a", "udp", udpPort, "fdfe:dcba:9876::10"))
-                assertEquals("198.18.0.81", traffic("a", "dns", udpPort, "198.18.0.81"))
-                assertTrue(traffic("b", "systemDns", udpPort).contains("198.18.0.81"))
-                ui.waitUntil(6000) { repo.state.value.metrics.optLong("uplinkBytes") > 0 && repo.state.value.metrics.optLong("downlinkBytes") > 0 }
-                repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
-                assertFalse(Native.call("getXrayState").getBoolean("running"))
-                assertTrue(traffic("a", "tcp", httpPort).contains("direct:elarni-synthetic"))
-            }
+            carriesTrafficTwice(node, "ShadowQUIC $mode")
         }
     }
     /** The tunnel's interface, which every app can name. */
-    private fun tunnel() = NetworkInterface.getNetworkInterfaces().asSequence().first { it.inetAddresses.asSequence().any { address -> address.hostAddress == "198.51.100.253" } }
+    private fun tunnel() = interfaceAt("198.51.100.253")
+    private fun otherVpn() = interfaceAt("10.111.0.1") != null
+    private fun interfaceAt(address: String) = NetworkInterface.getNetworkInterfaces().asSequence().firstOrNull { it.inetAddresses.asSequence().any { own -> own.hostAddress == address } }
     /** What became of [count] flows of [kind] (udp, tcp, or dns: a question to the tunnel's DNS), each from a socket of its
      *  own: "proxy" or "direct" by the peer that answered, "answer" or "refused" for DNS, else the error. [bind] sends them into the
      *  tunnel's interface: "device" binds the socket to it (Linux 5.7 and later let any app), "hint" names it for unicast. */
     private fun flows(identity: String, kind: String, count: Int, bind: String = "none", source: Int = 0): List<String> {
-        val via = tunnel()
+        val via = tunnel()!!
         traffic(identity, "flows", if (kind == "tcp") httpPort else udpPort, expectReply = false,
             extras = "--es kind $kind --ei count $count --es bind $bind --es via ${via.name} --ei index ${via.index} --ei source $source")
         return lastTraffic!!.strings("flows").also { assertEquals("$identity $kind $bind: $lastTraffic", count, it.size) }
@@ -363,9 +360,7 @@ class AndroidVpnE2E {
         listOf("a", "b").forEach { shell("am force-stop com.elarni.traffic.$it") }
         try {
             SocksFixture().use { upstream ->
-                val profile = obj("remarks" to "Synthetic SOCKS upstream", "outbounds" to JSONArray(listOf(obj("protocol" to "socks", "settings" to obj("servers" to JSONArray(listOf(obj("address" to "127.0.0.1", "port" to upstream.port))))))))
-                call("import", obj("text" to profile.toString()))
-                call("select", obj("id" to snapshot().nodes.single().getString("id")))
+                useServer("socks://127.0.0.1:${upstream.port}#Synthetic%20SOCKS%20upstream")
                 call("settings", obj("settings" to obj("monitoringEnabled" to true)))
                 for ((mode, inside, outside) in listOf(Triple("bypass", "b", "a"), Triple("proxyOnly", "a", "b"))) {
                     call("settings", obj("settings" to obj("perAppMode" to mode, "perAppProcesses" to JSONArray(listOf("com.elarni.traffic.a")))))
@@ -399,9 +394,7 @@ class AndroidVpnE2E {
         val provider = "dot.elarni.test"
         val specifier = shell("settings get global private_dns_specifier").trim(); val dnsMode = shell("settings get global private_dns_mode").trim()
         SocksFixture().use { upstream -> HTTPFixture().use { feed ->
-            val profile = obj("remarks" to "Synthetic SOCKS upstream", "outbounds" to JSONArray(listOf(obj("protocol" to "socks", "settings" to obj("servers" to JSONArray(listOf(obj("address" to "127.0.0.1", "port" to upstream.port))))))))
-            call("import", obj("text" to profile.toString()))
-            call("select", obj("id" to snapshot().nodes.single().getString("id")))
+            useServer("socks://127.0.0.1:${upstream.port}#Synthetic%20SOCKS%20upstream")
             feed.body = "socks://127.0.0.1:${upstream.port}#App%20server"
             call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
             val subscription = snapshot().sources.single { it.string("url") == feed.url }.getString("id")
@@ -660,9 +653,7 @@ class AndroidVpnE2E {
     // the core's own report that it stopped, a network change, the app coming to the front.
     @Test fun theMonitorWaitsWhileNothingIsInProgressAndAWakeEndsTheWait() {
         SocksFixture().use { upstream ->
-            val profile = obj("remarks" to "Calm fixture", "outbounds" to JSONArray(listOf(obj("protocol" to "socks", "settings" to obj("servers" to JSONArray(listOf(obj("address" to "127.0.0.1", "port" to upstream.port))))))))
-            call("import", obj("text" to profile.toString()))
-            call("select", obj("id" to snapshot().nodes.single().getString("id")))
+            useServer("socks://127.0.0.1:${upstream.port}#Calm%20fixture")
             connect()
             ui.waitUntil(15_000) { repo.state.value.liveness == "ok" }
             val calm = Repository.calmTick
@@ -692,9 +683,7 @@ class AndroidVpnE2E {
 
     @Test fun vpnLifecycleRecoveryAndRapidRequests() {
         SocksFixture().use { upstream ->
-            val profile = obj("remarks" to "Lifecycle fixture", "outbounds" to JSONArray(listOf(obj("protocol" to "socks", "settings" to obj("servers" to JSONArray(listOf(obj("address" to "127.0.0.1", "port" to upstream.port))))))))
-            call("import", obj("text" to profile.toString()))
-            call("select", obj("id" to snapshot().nodes.single().getString("id")))
+            useServer("socks://127.0.0.1:${upstream.port}#Lifecycle%20fixture")
             call("settings", obj("settings" to obj("onDemandEnabled" to true, "disconnectOnSleep" to true)))
             connect()
             // Crash recovery and resume run on the applied catalog while a destination approval stays open.
@@ -750,7 +739,6 @@ class AndroidVpnE2E {
     }
 
     @Test fun routingEditThatCannotStartKeepsTheTunnel() {
-        fun tunnel() = NetworkInterface.getNetworkInterfaces().asSequence().first { it.inetAddresses.asSequence().any { address -> address.hostAddress == "198.51.100.253" } }.index
         SocksFixture().use { upstream -> HTTPFixture().use { feed ->
             feed.binary = ip("US", 198)
             val profile = obj("Name" to "Running route", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8",
@@ -763,12 +751,12 @@ class AndroidVpnE2E {
             call("assignRouting", obj("id" to snapshot().sources.single().getString("id"), "routeId" to route))
             call("select", obj("id" to snapshot().nodes.single().getString("id")))
             connect()
-            val before = tunnel()
+            val before = tunnel()!!.index
             // The edit needs a code the geofile lacks and fails before the core could change, so the running tunnel stays.
             try { call("saveRouting", obj("id" to route, "text" to profile.put("ProxyIp", JSONArray(listOf("geoip:us", "geoip:missing"))).toString())); fail("A missing code must reject the edit") }
             catch (error: AppFailure) { assertEquals("missing_geodata:geoip:missing", error.code) }
             assertEquals("connected", repo.state.value.connection)
-            assertEquals("The failed edit replaced the running tunnel", before, tunnel())
+            assertEquals("The failed edit replaced the running tunnel", before, tunnel()!!.index)
             assertTrue(Native.call("getXrayState").getBoolean("running"))
         } }
     }
@@ -776,8 +764,7 @@ class AndroidVpnE2E {
     // connected builds the tunnel again, so the app installed meanwhile takes its route at once. With the only listed
     // app removed, every app entered the tunnel and went direct through the core; now none enters, and the state says why.
     @Test fun listedAppRemovedAndInstalledWhileConnectedTakesItsRoute() {
-        fun tunnel() = NetworkInterface.getNetworkInterfaces().asSequence().firstOrNull { it.inetAddresses.asSequence().any { address -> address.hostAddress == "198.51.100.253" } }?.index
-        fun rebuilt(before: Int?) = ui.waitUntil(15_000) { repo.state.value.connection == "connected" && tunnel().let { it != null && it != before } }
+        fun rebuilt(before: Int?) = ui.waitUntil(15_000) { repo.state.value.connection == "connected" && tunnel()?.index.let { it != null && it != before } }
         val listed = "com.elarni.traffic.a"
         val copy = "/data/local/tmp/elarni-listed-app.apk"
         fun installed() = shell("pm list packages $listed").lines().any { it.trim() == "package:$listed" }
@@ -789,8 +776,7 @@ class AndroidVpnE2E {
                 if (capabilities?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true) " validated" else "" } }
         assertTrue(shell("cp ${shell("pm path $listed").trim().removePrefix("package:")} $copy").isBlank())
         SocksFixture().use { upstream ->
-            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Listed%20app"))
-            call("select", obj("id" to snapshot().nodes.single().getString("id")))
+            useServer("socks://127.0.0.1:${upstream.port}#Listed%20app")
             call("settings", obj("settings" to obj("perAppMode" to "proxyOnly", "perAppProcesses" to JSONArray(listOf(listed)))))
             try {
                 connect()
@@ -803,7 +789,7 @@ class AndroidVpnE2E {
                 // Started outside its own VPN, the core took the system's default physical network.
                 val path = repo.engine.network
                 assertNotNull("The core's network (${networks()})", path)
-                var before = tunnel()
+                var before = tunnel()?.index
                 assertTrue(shell("pm uninstall $listed").contains("Success"))
                 rebuilt(before)
                 assertEquals("The connection must stay up without a listed app", "connected", repo.state.value.connection)
@@ -838,7 +824,7 @@ class AndroidVpnE2E {
                 } finally {
                     call("settings", obj("settings" to obj("onDemandEnabled" to false)))
                 }
-                before = tunnel()
+                before = tunnel()?.index
                 assertTrue(shell("pm install -r $copy").contains("Success"))
                 rebuilt(before)
                 runCatching { ui.waitUntil(5_000) { repo.state.value.error != "per_app_none_installed" } }
@@ -863,12 +849,12 @@ class AndroidVpnE2E {
                     feed.body = "socks://127.0.0.1:${upstream.port}#Feed%20kept"
                     val left = call("refresh", obj("id" to subscription)).strings("perAppTargetsLeft")
                     assertEquals("connected", repo.state.value.connection)
-                    val kept = tunnel()
+                    val kept = tunnel()?.index
                     val reports = repo.state.value.event
                     assertTrue(shell("pm uninstall $listed").contains("Success"))
                     ui.waitUntil(15_000) { repo.state.value.event > reports && repo.state.value.error == "per_app_target_missing" && repo.state.value.connection != "connecting" }
                     val shown = repo.state.value.connection
-                    assertEquals("The old tunnel stays", kept, tunnel())
+                    assertEquals("The old tunnel stays", kept, tunnel()?.index)
                     assertTrue(Native.call("getXrayState").getBoolean("running"))
                     assertTrue("The old tunnel still carries traffic (state $shown)", traffic("b", "tcp", httpPort).contains("proxy:elarni-synthetic") && inTunnel)
                     assertEquals("The state must say what the tunnel does", "connected", shown)
@@ -891,16 +877,14 @@ class AndroidVpnE2E {
     // every app and the core routes each one by its rule. Switched while connected, it is followed within seconds, both
     // ways, and the app says so once. A test cannot switch the setting, so it replaces the service's reading of it.
     @Test fun lockdownSwitchedWhileConnectedIsFollowedBothWays() {
-        fun tunnel() = NetworkInterface.getNetworkInterfaces().asSequence().firstOrNull { it.inetAddresses.asSequence().any { address -> address.hostAddress == "198.51.100.253" } }?.index
         val connectivity = ui.activity.getSystemService(android.net.ConnectivityManager::class.java)
         val mdns = java.net.InetAddress.getByName("224.0.0.251")
         // Whether the VPN network on the tunnel's interface routes local discovery, which lockdown would otherwise block.
         fun discoveryRouted() = connectivity.allNetworks.mapNotNull { connectivity.getLinkProperties(it) }
-            .filter { properties -> properties.interfaceName == tunnel()?.let { NetworkInterface.getByIndex(it)?.name } }
+            .filter { properties -> properties.interfaceName == tunnel()?.name }
             .any { properties -> properties.routes.any { it.destination.contains(mdns) } }
         SocksFixture().use { upstream ->
-            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Lockdown"))
-            call("select", obj("id" to snapshot().nodes.single().getString("id")))
+            useServer("socks://127.0.0.1:${upstream.port}#Lockdown")
             call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf("com.elarni.traffic.a")))))
             connect()
             val service = repo.engine.service!!
@@ -909,7 +893,7 @@ class AndroidVpnE2E {
                 assertTrue(traffic("a", "tcp", httpPort).contains("direct:elarni-synthetic"))
                 assertFalse("A bypassed app stays out of the split tunnel", inTunnel)
                 for ((lockdown, notice) in listOf(true to "per_app_lockdown_on", false to "per_app_lockdown_off")) {
-                    val before = tunnel(); val events = repo.state.value.event
+                    val before = tunnel()?.index; val events = repo.state.value.event
                     val switched = android.os.SystemClock.elapsedRealtime()
                     service.readLockdown = { lockdown }
                     // Two 2 s ticks and a rebuild; the 30 s maintenance pass would miss it.
@@ -918,7 +902,7 @@ class AndroidVpnE2E {
                     measured("lockdown ${if (lockdown) "on" else "off"} followed in $seconds s")
                     assertEquals("The app says that lockdown is ${if (lockdown) "on" else "off"} (after $seconds s)", notice, repo.state.value.error)
                     assertEquals("The connection stays up", "connected", repo.state.value.connection)
-                    val rebuilt = tunnel()
+                    val rebuilt = tunnel()?.index
                     assertTrue("The tunnel is built again", rebuilt != null && rebuilt != before)
                     assertEquals("The notice comes once", events + 1, repo.state.value.event)
                     assertEquals(if (lockdown) "With lockdown the tunnel has no app lists" else "Without lockdown the split comes back", !lockdown, service.splitsApps)
@@ -946,7 +930,7 @@ class AndroidVpnE2E {
                     // The monitor's 2 s tick decides again on the same reading: no second rebuild and no second notice.
                     assertNull("The rebuilt tunnel fits the reading", Repository.lockdownSwitch(repo.engine.running, service.splitsApps, service.splitDropped, service.readLockdown(), service.keepDiscovery))
                     repeat(3) { runBlocking { repo.tick() } }
-                    assertEquals("The tunnel is not built again for the same reading", rebuilt, tunnel())
+                    assertEquals("The tunnel is not built again for the same reading", rebuilt, tunnel()?.index)
                     assertEquals("No second notice for the same switch", events + 1, repo.state.value.event)
                     assertTrue("The bypassed app still goes direct", traffic("a", "tcp", httpPort).contains("direct:elarni-synthetic"))
                     assertEquals(if (lockdown) "With lockdown the bypassed app passes through Elarni" else "Without lockdown the bypassed app leaves the tunnel", lockdown, inTunnel)
@@ -1080,8 +1064,7 @@ class AndroidVpnE2E {
     // A restore clears the connection intent, so it waits for Disconnect instead of leaving the running VPN unrecorded.
     @Test fun restoreWhileConnectedAsksToDisconnectFirst() {
         SocksFixture().use { upstream ->
-            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Restore%20fixture"))
-            call("select", obj("id" to snapshot().nodes.single().getString("id")))
+            useServer("socks://127.0.0.1:${upstream.port}#Restore%20fixture")
             val backup = call("backup", obj("password" to "synthetic backup password")).getString("text")
             connect()
             try { call("restore", obj("text" to backup, "password" to "synthetic backup password")); fail("A restore ran while connected") }
@@ -1093,13 +1076,11 @@ class AndroidVpnE2E {
     // A start the user did not ask for, like the one after the system killed this process, must leave a VPN another app started meanwhile.
     @Test fun restartLeavesAVpnAnotherAppStarted() {
         val other = "com.elarni.traffic.b"
-        fun otherVpn() = NetworkInterface.getNetworkInterfaces().asSequence().any { it.inetAddresses.asSequence().any { address -> address.hostAddress == "10.111.0.1" } }
         shell("appops set ${ui.activity.packageName} ACTIVATE_VPN allow")
         shell("appops set $other ACTIVATE_VPN allow")
         SocksFixture().use { upstream ->
             try {
-                call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Restart%20fixture"))
-                call("select", obj("id" to snapshot().nodes.single().getString("id")))
+                useServer("socks://127.0.0.1:${upstream.port}#Restart%20fixture")
                 // A failed start leaves the Connect recorded without a service, as a killed process does.
                 ServerSocket(snapshot().settings.getInt("socksPort"), 1, InetAddress.getByName("127.0.0.1")).use {
                     runBlocking { repo.requestConnect() }
@@ -1126,8 +1107,7 @@ class AndroidVpnE2E {
     // Android starts an always-on VPN before establish(), while isAlwaysOn() still reads false; that start overrides an earlier Disconnect.
     @Test fun alwaysOnStartAfterDisconnectConnects() {
         SocksFixture().use { upstream ->
-            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Always-on%20fixture"))
-            call("select", obj("id" to snapshot().nodes.single().getString("id")))
+            useServer("socks://127.0.0.1:${upstream.port}#Always-on%20fixture")
             connect()
             repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" && repo.engine.service == null }
             assertFalse(snapshot().data.optBoolean("connectionIntent"))
@@ -1139,11 +1119,9 @@ class AndroidVpnE2E {
         }
     }
     @Test fun failClosedTunnelEndsWithItsReason() {
-        fun tunnelUp() = NetworkInterface.getNetworkInterfaces().asSequence().any { it.inetAddresses.asSequence().any { address -> address.hostAddress == "198.51.100.253" } }
         SocksFixture().use { upstream ->
             for (reason in listOf("server removed", "recovery turned off")) {
-                call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Held"))
-                call("select", obj("id" to snapshot().nodes.single().getString("id")))
+                useServer("socks://127.0.0.1:${upstream.port}#Held")
                 call("settings", obj("settings" to obj("onDemandEnabled" to true)))
                 connect()
                 // A taken SOCKS port fails every restart, so recovery holds the interface and drops traffic.
@@ -1151,11 +1129,11 @@ class AndroidVpnE2E {
                     Native.call("stopXray")
                     blocker.bind(InetSocketAddress("127.0.0.1", snapshot().settings.getInt("socksPort")))
                     ui.waitUntil(15_000) { repo.state.value.connection == "failed" }
-                    assertTrue(tunnelUp())
+                    assertNotNull(tunnel())
                     if (reason == "server removed") call("deleteSource", obj("id" to snapshot().sources.single().getString("id")))
                     else call("settings", obj("settings" to obj("onDemandEnabled" to false)))
-                    runCatching { ui.waitUntil(10_000) { !tunnelUp() } }
-                    assertFalse("The fail-closed tunnel outlived its reason: $reason", tunnelUp())
+                    runCatching { ui.waitUntil(10_000) { tunnel() == null } }
+                    assertNull("The fail-closed tunnel outlived its reason: $reason", tunnel())
                 }
                 assertTrue(traffic("a", "tcp", httpPort).contains("direct:elarni-synthetic"))
                 repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
@@ -1190,18 +1168,24 @@ class AndroidVpnE2E {
         } }
     }
 
+    /** Imports the servers Primary and Fallback, selects the first and lets recovery move to the second; returns their IDs. */
+    private fun orderedFallback(first: SocksFixture, second: SocksFixture, vararg extraTargets: JSONObject): Pair<String, String> {
+        call("import", obj("text" to "socks://127.0.0.1:${first.port}#Primary\nsocks://127.0.0.1:${second.port}#Fallback"))
+        val catalog = snapshot()
+        val primary = catalog.nodes.first { it.string("name") == "Primary" }.getString("id")
+        val fallback = catalog.nodes.first { it.string("name") == "Fallback" }.getString("id")
+        call("select", obj("id" to primary))
+        call("automation", obj("configuration" to obj("schemaVersion" to 1, "enabled" to true, "policy" to "orderedFallback",
+            "subscriptionID" to catalog.sources.single().getString("id"), "nodeIDs" to JSONArray(listOf(primary, fallback)),
+            "targets" to JSONArray(listOf(obj("id" to "fixture", "url" to "http://$fixtureHost:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"), *extraTargets)))))
+        return primary to fallback
+    }
+
     @Test fun automaticFallbackUsesRealHealthResponses() {
         // Three failed probes 30 s apart would spend 90 s waiting; the policy is the same at 1 s.
         Automation.healthInterval = 1.0
         try { SocksFixture(503).use { first -> SocksFixture().use { second ->
-            call("import", obj("text" to "socks://127.0.0.1:${first.port}#Primary\nsocks://127.0.0.1:${second.port}#Fallback"))
-            val catalog = snapshot()
-            val primary = catalog.nodes.first { it.string("name") == "Primary" }.getString("id")
-            val fallback = catalog.nodes.first { it.string("name") == "Fallback" }.getString("id")
-            call("select", obj("id" to primary))
-            call("automation", obj("configuration" to obj("schemaVersion" to 1, "enabled" to true, "policy" to "orderedFallback",
-                "subscriptionID" to catalog.sources.single().getString("id"), "nodeIDs" to JSONArray(listOf(primary, fallback)),
-                "targets" to JSONArray(listOf(obj("id" to "fixture", "url" to "http://$fixtureHost:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"))))))
+            val (primary, fallback) = orderedFallback(first, second)
             // Health checks and failover run while a destination review stays open; failover applies only its own change.
             call("import", obj("text" to reviewFeed)).getJSONObject("warning")
             connect()
@@ -1219,14 +1203,7 @@ class AndroidVpnE2E {
     // The tunnel's core has recovery's other servers and leaves a dead one by itself: no new start, and the selection follows.
     @Test fun coreLeavesADeadServerWithoutANewStart() {
         SocksFixture().use { first -> SocksFixture().use { second ->
-            call("import", obj("text" to "socks://127.0.0.1:${first.port}#Primary\nsocks://127.0.0.1:${second.port}#Fallback"))
-            val catalog = snapshot()
-            val primary = catalog.nodes.first { it.string("name") == "Primary" }.getString("id")
-            val fallback = catalog.nodes.first { it.string("name") == "Fallback" }.getString("id")
-            call("select", obj("id" to primary))
-            call("automation", obj("configuration" to obj("schemaVersion" to 1, "enabled" to true, "policy" to "orderedFallback",
-                "subscriptionID" to catalog.sources.single().getString("id"), "nodeIDs" to JSONArray(listOf(primary, fallback)),
-                "targets" to JSONArray(listOf(obj("id" to "fixture", "url" to "http://$fixtureHost:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"))))))
+            val (primary, fallback) = orderedFallback(first, second)
             connect()
             repeat(8) { assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic")) }
             assertEquals("The server in use carries the traffic", 0, second.requests)
@@ -1321,16 +1298,8 @@ class AndroidVpnE2E {
     @Test fun healthNeedsOnlyOnePassingTarget() {
         Automation.healthInterval = 1.0
         try { SocksFixture().use { first -> SocksFixture().use { second ->
-            call("import", obj("text" to "socks://127.0.0.1:${first.port}#Primary\nsocks://127.0.0.1:${second.port}#Fallback"))
-            val catalog = snapshot()
-            val primary = catalog.nodes.first { it.string("name") == "Primary" }.getString("id")
-            val fallback = catalog.nodes.first { it.string("name") == "Fallback" }.getString("id")
-            call("select", obj("id" to primary))
             // The second target never serves its expected body; desktop and macOS stay while any target passes.
-            call("automation", obj("configuration" to obj("schemaVersion" to 1, "enabled" to true, "policy" to "orderedFallback",
-                "subscriptionID" to catalog.sources.single().getString("id"), "nodeIDs" to JSONArray(listOf(primary, fallback)),
-                "targets" to JSONArray(listOf(obj("id" to "fixture", "url" to "http://$fixtureHost:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"),
-                    obj("id" to "unreachable", "url" to "http://198.18.0.99/health", "expectedStatus" to 200, "expectedBody" to "never served"))))))
+            val (primary, fallback) = orderedFallback(first, second, obj("id" to "unreachable", "url" to "http://198.18.0.99/health", "expectedStatus" to 200, "expectedBody" to "never served"))
             connect()
             // A server that passed is checked again only once traffic leaves: a SOCKS greeting to the listener counts.
             val socks = snapshot().settings.getInt("socksPort")
@@ -1406,9 +1375,7 @@ class AndroidVpnE2E {
 
     @Test fun connectedReviewsPreferencesAndServerRemoval() {
         SocksFixture().use { upstream ->
-            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Removal%20fixture"))
-            val node = snapshot().nodes.single().getString("id")
-            call("select", obj("id" to node))
+            useServer("socks://127.0.0.1:${upstream.port}#Removal%20fixture")
             // A resource approval built before Connect holds the pre-Connect catalog snapshot and expires cleanly on Connect...
             call("saveRouting", obj("text" to obj("Name" to "Review", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1",
                 "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8", "Geositeurl" to reviewFeed).toString()))
@@ -1459,9 +1426,7 @@ class AndroidVpnE2E {
 
     @Test fun homeWidgetShowsSpeedAndControlsTheConnection() {
         SocksFixture().use { upstream ->
-            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Widget%20fixture"))
-            val node = snapshot().nodes.single().getString("id")
-            call("select", obj("id" to node))
+            useServer("socks://127.0.0.1:${upstream.port}#Widget%20fixture")
             val context = ui.activity.applicationContext
             shell("appops set ${context.packageName} ACTIVATE_VPN allow")
             // A launcher holds this grant; the test's own host binds the widget as a launcher would.
@@ -1505,22 +1470,8 @@ class AndroidVpnE2E {
 
     /** Sends [size] bytes up through the running core's SOCKS listener to the server, as an app's upload does. */
     private fun upload(size: Int) {
-        val proxy = URI(Engine.fetchProxy!!)
-        val (user, password) = proxy.userInfo.split(":").map { it.toByteArray() }
-        Socket(proxy.host, proxy.port).use { socket ->
-            socket.soTimeout = 5000
-            val input = DataInputStream(socket.getInputStream()); val output = socket.getOutputStream()
-            fun read(count: Int) = ByteArray(count).also(input::readFully)
-            output.write(byteArrayOf(5, 1, 2)); assertEquals("SOCKS method", 2, read(2)[1].toInt())
-            output.write(byteArrayOf(1, user.size.toByte()) + user + byteArrayOf(password.size.toByte()) + password)
-            assertEquals("SOCKS login", 0, read(2)[1].toInt())
-            output.write(byteArrayOf(5, 1, 0, 1) + java.net.InetAddress.getByName(fixtureHost).address + byteArrayOf((httpPort ushr 8).toByte(), httpPort.toByte()))
-            val reply = read(4); assertEquals("SOCKS connect", 0, reply[1].toInt())
-            read(when (reply[3].toInt()) { 1 -> 4; 4 -> 16; else -> input.readUnsignedByte() } + 2)
-            // SocksFixture reads the request's lines before it answers and closes.
-            output.write("GET / HTTP/1.1\r\nX-Fill: ${"x".repeat(size)}\r\n\r\n".toByteArray())
-            while (input.read() != -1) { }
-        }
+        // SocksFixture reads the request's lines before it answers and closes.
+        HeldStream(Engine.fetchProxy!!, httpPort, fixtureHost, 5000).use { it.send("GET / HTTP/1.1\r\nX-Fill: ${"x".repeat(size)}\r\n\r\n"); it.reply() }
     }
 
     // A recovery round holds the repository lock for up to a minute (inside the service tick itself), and a server test
@@ -1582,29 +1533,21 @@ class AndroidVpnE2E {
 
     @Test fun untrustedWiFiConnectsOncePerJoin() {
         SocksFixture().use { upstream ->
-            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Wi-Fi%20fixture"))
-            call("select", obj("id" to snapshot().nodes.single().getString("id")))
+            useServer("socks://127.0.0.1:${upstream.port}#Wi-Fi%20fixture")
             val context = ui.activity.applicationContext
             shell("appops set ${context.packageName} ACTIVATE_VPN allow")
             listOf("ACCESS_FINE_LOCATION", "ACCESS_COARSE_LOCATION", "ACCESS_BACKGROUND_LOCATION").forEach { shell("pm grant ${context.packageName} android.permission.$it") }
             shell("cmd location set-location-enabled true")
             assertTrue(WiFiRule.namesAllowed(context))
             // The emulator's access point; Wi-Fi coming back joins it again as a new network.
-            fun network() = Regex("connected to \"(.+?)\"").find(shell("cmd wifi status"))?.groupValues?.get(1)
             val ssid = joinedWiFi()
             val seen = context.getSharedPreferences("wifi-rule", android.content.Context.MODE_PRIVATE)
             seen.edit().clear().commit()
             fun join() = seen.getString("join", null)
-            // After a few quick toggles Android may hold back autojoin (API 30 did); joining by name does not wait for it.
-            fun wifiOn() {
-                // In CI Wi-Fi was still off 10 s after one command, four times; the command is safe to repeat.
-                ui.waitUntil(30_000) { shell("cmd wifi set-wifi-enabled enabled"); shell("cmd wifi status").contains("Wifi is enabled") }
-                shell("cmd wifi connect-network $ssid open"); ui.waitUntil(30_000) { network() != null }
-            }
             fun rejoin(): String? {
                 val before = join()
-                shell("cmd wifi set-wifi-enabled disabled"); ui.waitUntil(15_000) { network() == null }
-                wifiOn()
+                shell("cmd wifi set-wifi-enabled disabled"); ui.waitUntil(15_000) { wifiName() == null }
+                wifiOn(ssid)
                 return before
             }
             // The watch is set once mobile data is in the background, and it stays foreground while any app asks for it:
@@ -1668,7 +1611,7 @@ class AndroidVpnE2E {
                 assertEquals("disconnected", repo.state.value.connection)
             } finally {
                 // Later tests need Wi-Fi joined; the test's own failure, if any, stays the one reported.
-                runCatching { wifiOn() }
+                runCatching { wifiOn(ssid) }
                 shell("pm enable --user 0 $google")
                 rule(false, emptyList())
                 awaitWiFiAlone()
@@ -1685,22 +1628,16 @@ class AndroidVpnE2E {
      *  a callback hears of both, in the watch service's process whenever the VPN service is not running. */
     @Test fun untrustedWiFiConnectsAtOnceWithoutMobileData() {
         SocksFixture().use { upstream ->
-            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Wi-Fi%20fixture"))
-            call("select", obj("id" to snapshot().nodes.single().getString("id")))
+            useServer("socks://127.0.0.1:${upstream.port}#Wi-Fi%20fixture")
             val context = ui.activity.applicationContext
             shell("appops set ${context.packageName} ACTIVATE_VPN allow")
             listOf("ACCESS_FINE_LOCATION", "ACCESS_COARSE_LOCATION", "ACCESS_BACKGROUND_LOCATION").forEach { shell("pm grant ${context.packageName} android.permission.$it") }
             shell("cmd location set-location-enabled true")
             assertTrue(WiFiRule.namesAllowed(context))
-            fun network() = Regex("connected to \"(.+?)\"").find(shell("cmd wifi status"))?.groupValues?.get(1)
             val ssid = joinedWiFi()
             val seen = context.getSharedPreferences("wifi-rule", android.content.Context.MODE_PRIVATE)
             seen.edit().clear().commit()
             fun join() = seen.getString("join", null)
-            fun wifiOn() {
-                ui.waitUntil(30_000) { shell("cmd wifi set-wifi-enabled enabled"); shell("cmd wifi status").contains("Wifi is enabled") }
-                shell("cmd wifi connect-network $ssid open"); ui.waitUntil(30_000) { network() != null }
-            }
             val connectivity = context.getSystemService(android.net.ConnectivityManager::class.java)
             @Suppress("DEPRECATION") fun mobileData() = connectivity.allNetworks.any { connectivity.getNetworkCapabilities(it)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) == true }
             @Suppress("DEPRECATION") fun held() = context.getSystemService(android.app.ActivityManager::class.java).getRunningServices(Int.MAX_VALUE)
@@ -1713,8 +1650,8 @@ class AndroidVpnE2E {
                 assertEquals("disconnected", repo.state.value.connection)
                 rule(true, emptyList())
                 val before = join()
-                shell("cmd wifi set-wifi-enabled disabled"); ui.waitUntil(15_000) { network() == null }
-                wifiOn()
+                shell("cmd wifi set-wifi-enabled disabled"); ui.waitUntil(15_000) { wifiName() == null }
+                wifiOn(ssid)
                 ui.waitUntil(15_000) { join() != before }
                 ui.waitUntil(15_000) { repo.state.value.connection == "connected" }
                 // Connected, the VPN service keeps the app's process and shows the one notification.
@@ -1726,8 +1663,8 @@ class AndroidVpnE2E {
                 runBlocking { WiFiRule.arm(context as ElarniApplication) }
                 assertEquals("disconnected", repo.state.value.connection)
                 val second = join()
-                shell("cmd wifi set-wifi-enabled disabled"); ui.waitUntil(15_000) { network() == null }
-                wifiOn()
+                shell("cmd wifi set-wifi-enabled disabled"); ui.waitUntil(15_000) { wifiName() == null }
+                wifiOn(ssid)
                 ui.waitUntil(15_000) { join() != second }
                 ui.waitUntil(15_000) { repo.state.value.connection == "connected" }
                 repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
@@ -1737,7 +1674,7 @@ class AndroidVpnE2E {
                 WiFiRule.reports = setOf("process", "service")
                 shell("svc data enable")
                 // Later tests need Wi-Fi joined; the test's own failure, if any, stays the one reported.
-                runCatching { wifiOn() }
+                runCatching { wifiOn(ssid) }
                 rule(false, emptyList())
                 awaitWiFiAlone()
             }
@@ -1746,8 +1683,7 @@ class AndroidVpnE2E {
 
     @Test fun launcherShortcutsAndOtherAppsControlTheConnection() {
         SocksFixture().use { upstream ->
-            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Shortcut%20fixture"))
-            call("select", obj("id" to snapshot().nodes.single().getString("id")))
+            useServer("socks://127.0.0.1:${upstream.port}#Shortcut%20fixture")
             val context = ui.activity.applicationContext
             shell("appops set ${context.packageName} ACTIVATE_VPN allow")
             // A long press on the launcher icon offers these; the launcher starts them as Elarni, without a link confirmation.
@@ -1798,8 +1734,7 @@ class AndroidVpnE2E {
 
     @Test fun platformTileNotificationAndNetworkRecovery() {
         SocksFixture().use { upstream ->
-            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Platform%20fixture"))
-            call("select", obj("id" to snapshot().nodes.single().getString("id")))
+            useServer("socks://127.0.0.1:${upstream.port}#Platform%20fixture")
             call("settings", obj("settings" to obj("onDemandEnabled" to true)))
             connect()
             val tile = "com.elarni.debug/com.elarni.ElarniTileService"
@@ -1929,12 +1864,8 @@ class AndroidVpnE2E {
     /** The running core's sockets follow the new default network; with "Reconnect automatically" on, the
      *  repository also restarts the core when its network is gone. Either way traffic must come back within 30 s. */
     @Test fun wifiToMobileDataHandoverCarriesTraffic() {
-        call("import", obj("text" to tuicFixtureProfile("Handover fixture", "native").toString()))
-        call("select", obj("id" to snapshot().nodes.single().getString("id")))
-        val connectivity = ui.activity.getSystemService(android.net.ConnectivityManager::class.java)
-        fun on(network: android.net.Network?, transport: Int) = connectivity.getNetworkCapabilities(network)?.hasTransport(transport) == true
+        useServer(tuicFixtureProfile("Handover fixture", "native").toString())
         val wifi = android.net.NetworkCapabilities.TRANSPORT_WIFI; val cellular = android.net.NetworkCapabilities.TRANSPORT_CELLULAR
-        fun ssid() = Regex("connected to \"(.+?)\"").find(shell("cmd wifi status"))?.groupValues?.get(1)
         val ssid = joinedWiFi()
         connect()
         recoveryMillis { on(repo.engine.physical(), wifi) }
@@ -1952,7 +1883,7 @@ class AndroidVpnE2E {
             measured("handover (API ${android.os.Build.VERSION.SDK_INT}) " + results.joinToString("; "))
         } finally {
             // Later tests need Wi-Fi joined; the test's own failure, if any, stays the one reported.
-            runCatching { shell("cmd wifi set-wifi-enabled enabled"); shell("cmd wifi connect-network $ssid open"); ui.waitUntil(30_000) { ssid() != null } }
+            runCatching { shell("cmd wifi set-wifi-enabled enabled"); shell("cmd wifi connect-network $ssid open"); ui.waitUntil(30_000) { wifiName() != null } }
             awaitWiFiAlone()
         }
     }
@@ -1960,19 +1891,19 @@ class AndroidVpnE2E {
     /** A request held open through the running core's SOCKS listener, which this app may use although the VPN leaves it out:
      *  its session credentials are those of [Engine.fetchProxy]. The TUIC peer sends each TCP flow to the host's HTTP
      *  fixture, which answers once the request is complete. */
-    private class HeldStream(proxy: String, port: Int) : AutoCloseable {
+    private class HeldStream(proxy: String, port: Int, address: String = "198.18.0.81", timeout: Int = 20_000) : AutoCloseable {
         private val socket = Socket()
         init {
             val uri = URI(proxy)
             val (user, password) = uri.userInfo.split(":", limit = 2).map { it.toByteArray(Charsets.US_ASCII) }
-            socket.soTimeout = 20_000
+            socket.soTimeout = timeout
             socket.connect(InetSocketAddress(uri.host, uri.port), 5000)
             val output = socket.getOutputStream(); val input = DataInputStream(socket.getInputStream())
             output.write(byteArrayOf(5, 1, 2))
             assertEquals("SOCKS version", 5, input.readUnsignedByte()); assertEquals("SOCKS login method", 2, input.readUnsignedByte())
             output.write(byteArrayOf(1, user.size.toByte()) + user + byteArrayOf(password.size.toByte()) + password)
             assertEquals(1, input.readUnsignedByte()); assertEquals("SOCKS login", 0, input.readUnsignedByte())
-            output.write(byteArrayOf(5, 1, 0, 1) + InetAddress.getByName("198.18.0.81").address + byteArrayOf((port shr 8).toByte(), port.toByte()))
+            output.write(byteArrayOf(5, 1, 0, 1) + InetAddress.getByName(address).address + byteArrayOf((port shr 8).toByte(), port.toByte()))
             assertEquals(5, input.readUnsignedByte()); assertEquals("SOCKS connect", 0, input.readUnsignedByte())
             input.readUnsignedByte()
             val length = when (input.readUnsignedByte()) { 1 -> 4; 4 -> 16; else -> input.readUnsignedByte() }
@@ -1987,12 +1918,8 @@ class AndroidVpnE2E {
      *  rest of its request and the whole reply after Wi-Fi went, the core now on mobile data is the same one, and a fresh
      *  request through the tunnel works there. The same with "Reconnect automatically" off and on. */
     @Test fun heldTuicStreamContinuesFromWiFiToMobileData() {
-        call("import", obj("text" to tuicFixtureProfile("Held stream fixture", "native").toString()))
-        call("select", obj("id" to snapshot().nodes.single().getString("id")))
-        val connectivity = ui.activity.getSystemService(android.net.ConnectivityManager::class.java)
-        fun on(network: android.net.Network?, transport: Int) = connectivity.getNetworkCapabilities(network)?.hasTransport(transport) == true
+        useServer(tuicFixtureProfile("Held stream fixture", "native").toString())
         val wifi = android.net.NetworkCapabilities.TRANSPORT_WIFI; val cellular = android.net.NetworkCapabilities.TRANSPORT_CELLULAR
-        fun ssid() = Regex("connected to \"(.+?)\"").find(shell("cmd wifi status"))?.groupValues?.get(1)
         val ssid = joinedWiFi()
         try {
             val results = mutableListOf<String>()
@@ -2023,12 +1950,12 @@ class AndroidVpnE2E {
                 assertTrue("Reconnect $reconnect: a fresh request on mobile data took $fresh ms", fresh < 30_000)
                 assertSame("Reconnect $reconnect: no restart after the move either", core, repo.engine.endpoints)
                 shell("cmd wifi set-wifi-enabled enabled"); shell("cmd wifi connect-network $ssid open")
-                ui.waitUntil(30_000) { ssid() != null }
+                ui.waitUntil(30_000) { wifiName() != null }
             }
             measured("held TUIC stream (API ${android.os.Build.VERSION.SDK_INT}) " + results.joinToString("; "))
         } finally {
             // Later tests need Wi-Fi joined; the test's own failure, if any, stays the one reported.
-            runCatching { shell("cmd wifi set-wifi-enabled enabled"); shell("cmd wifi connect-network $ssid open"); ui.waitUntil(30_000) { ssid() != null } }
+            runCatching { shell("cmd wifi set-wifi-enabled enabled"); shell("cmd wifi connect-network $ssid open"); ui.waitUntil(30_000) { wifiName() != null } }
             awaitWiFiAlone()
         }
     }
@@ -2037,8 +1964,7 @@ class AndroidVpnE2E {
      *  passes another; fractions allowed), then the time from waking to a proxied reply. The VPN must not go down meanwhile. */
     @Test fun screenOffInDozeThenWakeCarriesTraffic() {
         val minutes = InstrumentationRegistry.getArguments().getString("sleepMinutes")?.toDouble() ?: 10.0
-        call("import", obj("text" to tuicFixtureProfile("Sleep fixture", "native").toString()))
-        call("select", obj("id" to snapshot().nodes.single().getString("id")))
+        useServer(tuicFixtureProfile("Sleep fixture", "native").toString())
         connect()
         recoveryMillis()
         // 20 connected seconds with the app on screen and no traffic, scaled to a minute: the cost of the UI, the service and the core idling.
@@ -2069,7 +1995,22 @@ class AndroidVpnE2E {
         NetworkInterface.getNetworkInterfaces().asSequence().map { it.name }.filter { it.startsWith("tun") }.toSet()
 
     @Test fun livePolicySwitchPreservesHistoricalExitAndRedactsDiagnostics() {
-        if (!PolicyRouting.RELEASE_CHECKPOINT.policyGroupsEnabled) return
+        val checkpoint = PolicyRouting.RELEASE_CHECKPOINT
+        val caps = PolicyRouting.queryCapabilities()
+        assertEquals(if (checkpoint.fixedTargetsEnabled) 1 else 0, caps.manifest)
+        assertEquals(if (checkpoint.policyGroupsEnabled) 1 else 0, caps.selection)
+        assertEquals(if (checkpoint.fixedTargetsEnabled) 1 else 0, caps.reload)
+        assertEquals(checkpoint.groupImportCapability, caps.clashGroupImport)
+        if (!checkpoint.policyGroupsEnabled) return
+        fun live() = PolicyLiveSnapshot.parse(
+            repo.state.value.policyGroupsSnapshot,
+            connected = true,
+            expectPolicySession = repo.state.value.isPolicySession,
+            catalogRevision = snapshot().revision,
+            runningCatalogRevision = repo.state.value.runningCatalogRevision,
+            installedPolicyRevision = repo.state.value.installedPolicyRevision,
+            usingPreviousConfig = repo.state.value.usingPreviousConfig,
+        )!!
         SocksFixture().use { exitA ->
             SocksFixture().use { exitB ->
                     call("import", obj("text" to "socks://127.0.0.1:${exitA.port}#SENTINEL_EXIT_A\nsocks://127.0.0.1:${exitB.port}#SENTINEL_EXIT_B"))
@@ -2100,17 +2041,10 @@ class AndroidVpnE2E {
                     connect()
                     val tunBefore = tunInterfaces()
 
-                    val snapBefore = PolicyLiveSnapshot.parse(
-                        repo.state.value.policyGroupsSnapshot,
-                        connected = true,
-                        expectPolicySession = repo.state.value.isPolicySession,
-                        catalogRevision = snapshot().revision,
-                        runningCatalogRevision = repo.state.value.runningCatalogRevision,
-                        installedPolicyRevision = repo.state.value.installedPolicyRevision,
-                        usingPreviousConfig = repo.state.value.usingPreviousConfig,
-                    )!!
+                    val snapBefore = live()
                     assertFalse(snapBefore.unknown); assertFalse(snapBefore.stale)
                     assertEquals("m-a", snapBefore.group("g-hist")?.activeMemberId)
+                    assertEquals("m-a", call("readPolicyGroups").objects("groups").single().string("activeMemberId"))
 
                     // Unguarded live switch (missing session/expectedRevision/expectedGroupGeneration) MUST be rejected!
                     val unguardedErr = runCatching {
@@ -2120,98 +2054,29 @@ class AndroidVpnE2E {
 
                     // Guarded live switch A -> B without recreating VPN TUN.
                     val selectArgs = snapBefore.selectArgs("g-hist", "m-b", requestId = "e2e-hist-switch-1")!!
-                    call("selectPolicyMember", selectArgs)
-                    assertEquals(tunBefore, tunInterfaces())
-                    val snapAfter = PolicyLiveSnapshot.parse(
-                        repo.state.value.policyGroupsSnapshot,
-                        connected = true,
-                        expectPolicySession = repo.state.value.isPolicySession,
-                        catalogRevision = snapshot().revision,
-                        runningCatalogRevision = repo.state.value.runningCatalogRevision,
-                        installedPolicyRevision = repo.state.value.installedPolicyRevision,
-                        usingPreviousConfig = repo.state.value.usingPreviousConfig,
-                    )!!
+                    val switched = call("selectPolicyMember", selectArgs)
+                    assertEquals("m-b", switched.getJSONObject("snapshot").objects("groups").single().string("activeMemberId"))
+                    assertEquals("VPN TUN interface must stay identical on manual group switch", tunBefore, tunInterfaces())
+                    val snapAfter = live()
                     assertFalse(snapAfter.unknown); assertFalse(snapAfter.stale)
                     assertEquals("m-b", snapAfter.group("g-hist")?.activeMemberId)
 
-                    // Verify historical connection exit recorded on the initial revision stays pinned to Exit A even after switch to Exit B.
-                    val revLabels = repo.revisionLabelsSnapshot()
-                    val syntheticBefore = obj("epoch" to 1L, "seq" to 1L, "connections" to JSONArray(listOf(
-                        obj("key" to 10L, "host" to "a.hist.test", "port" to 443, "network" to "tcp", "kind" to "proxy", "time" to 1000L,
-                            "policyRevision" to snapBefore.revision, "policyGroupSlot" to 0, "policyMemberSlot" to 0,
-                            "policyGroupId" to "g-hist", "policyMemberId" to "m-a",
-                            "policyServer" to obj("subscriptionId" to subId, "nodeId" to nodeA)),
-                    )))
-                    val (_, _, exits) = ConnectionHistoryResolver.mergePage(0L, emptyMap(), emptyMap(), syntheticBefore, revLabels, snapshot())
-                    assertEquals("SENTINEL_HIST_GROUP", exits[10L]?.groupName)
-                    assertEquals("SENTINEL_EXIT_A", exits[10L]?.serverLabel)
+                    // The labels of the initial revision stay recorded, so a connection it sent keeps naming Exit A after the switch.
+                    val labels = repo.revisionLabelsSnapshot()[snapBefore.revision]
+                    assertEquals("SENTINEL_HIST_GROUP", labels?.groups?.get("g-hist"))
+                    assertEquals("SENTINEL_EXIT_A", labels?.members?.get("g-hist" to "m-a"))
 
                     // Exported diagnostics MUST leak ZERO private server/group labels, IDs, or historical labels.
                     val diagText = call("diagnostics").getString("text")
-                    assertTrue(PolicyRedactionGuard.leakedSentinels(diagText, snapshot(), listOf("SENTINEL_HIST_GROUP", "SENTINEL_EXIT_A", "SENTINEL_EXIT_B")).isEmpty())
-            }
-        }
-    }
-
-    @Test fun policySelectSwitchesLiveWithoutVpnInterfaceRecreationAndDeniedProtectFailsProbe() {
-        val application = ui.activity.application as ElarniApplication
-        SocksFixture().use { exitA ->
-            SocksFixture().use { exitB ->
-                try {
-                    val checkpoint = PolicyRouting.RELEASE_CHECKPOINT
-                    val caps = PolicyRouting.queryCapabilities()
-                    assertEquals(if (checkpoint.fixedTargetsEnabled) 1 else 0, caps.manifest)
-                    assertEquals(if (checkpoint.policyGroupsEnabled) 1 else 0, caps.selection)
-                    assertEquals(if (checkpoint.fixedTargetsEnabled) 1 else 0, caps.reload)
-                    assertEquals(checkpoint.groupImportCapability, caps.clashGroupImport)
-                    if (!checkpoint.policyGroupsEnabled) return
-
-                    call("import", obj("text" to "socks://127.0.0.1:${exitA.port}#ExitA\nsocks://127.0.0.1:${exitB.port}#ExitB"))
-                    val cat0 = snapshot()
-                    val subId = cat0.sources.single().getString("id")
-                    val nodeA = cat0.nodes.first { it.string("name") == "ExitA" }.getString("id")
-                    val nodeB = cat0.nodes.first { it.string("name") == "ExitB" }.getString("id")
-                    call("select", obj("id" to nodeA))
-                    call("upsertPolicyGroup", obj("group" to obj(
-                        "id" to "g-live", "name" to "Live", "strategy" to "select", "selectedMemberId" to "m-a",
-                        "members" to JSONArray(listOf(
-                            obj("id" to "m-a", "server" to obj("subscriptionId" to subId, "nodeId" to nodeA)),
-                            obj("id" to "m-b", "server" to obj("subscriptionId" to subId, "nodeId" to nodeB)),
-                        )),
-                    )))
-                    call("saveRouting", obj("text" to obj("Name" to "PolicyE2E", "RouteOrder" to "block-proxy-direct", "GlobalProxy" to "true").toString()))
-                    val routeId = snapshot().routes.single().getString("id")
-                    call("assignRouting", obj("id" to subId, "routeId" to routeId, "enable" to true))
-                    call("updateRoutingPolicy", obj("id" to routeId, "policy" to obj("version" to 1, "rules" to JSONArray(listOf(
-                        obj("kind" to "builtin", "action" to "block"),
-                        obj("kind" to "custom", "id" to "r-live", "domains" to JSONArray(listOf("domain:policy.test")), "ips" to JSONArray(),
-                            "target" to obj("kind" to "group", "groupId" to "g-live")),
-                        obj("kind" to "builtin", "action" to "proxy"),
-                        obj("kind" to "builtin", "action" to "direct"),
-                    )))))
-
-                    connect()
-                    val tunBefore = tunInterfaces()
-                    val groupsBefore = call("readPolicyGroups")
-                    assertEquals("m-a", groupsBefore.objects("groups").single().string("activeMemberId"))
-
-                    // Live manual switch MUST NOT recreate the VPN TUN interface.
-                    val switched = call("selectPolicyMember", obj(
-                        "groupId" to "g-live", "memberId" to "m-b", "requestId" to "e2e-req-1",
-                        "session" to groupsBefore.getString("session"),
-                        "expectedRevision" to groupsBefore.getLong("revision"),
-                        "expectedGroupGeneration" to groupsBefore.objects("groups").single().getLong("generation"),
-                    ))
-                    assertEquals("m-b", switched.getJSONObject("snapshot").objects("groups").single().string("activeMemberId"))
-                    assertEquals("VPN TUN interface must stay identical on manual group switch", tunBefore, tunInterfaces())
+                    assertEquals(emptyList<String>(), (privateNames(snapshot()) + listOf("SENTINEL_HIST_GROUP", "SENTINEL_EXIT_A", "SENTINEL_EXIT_B")).filter { it in diagText })
 
                     // Denied VpnService.protect fails direct TCP probe immediately with zero unprotected dials.
+                    val application = ui.activity.application as ElarniApplication
                     application.protectSocketHook = { false }
-                    val failed = runCatching { repo.engine.probe(snapshot(), nodeA, obj("protocol" to "tcp", "timeout" to 2)) }.exceptionOrNull()
-                    assertEquals("socket_protection_denied", (failed as? AppFailure)?.code)
-                } finally {
-                    application.protectSocketHook = null
-                }
+                    try {
+                        val failed = runCatching { repo.engine.probe(snapshot(), nodeA, obj("protocol" to "tcp", "timeout" to 2)) }.exceptionOrNull()
+                        assertEquals("socket_protection_denied", (failed as? AppFailure)?.code)
+                    } finally { application.protectSocketHook = null }
             }
         }
     }
@@ -2301,7 +2166,6 @@ class AndroidProcessDeathE2E {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val repo get() = (instrumentation.targetContext.applicationContext as ElarniApplication).repository
     private fun call(command: String, args: JSONObject = JSONObject()) = runBlocking { repo.execute(command, args) }
-    private fun shell(command: String) = ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand(command)).bufferedReader().use { it.readText() }
     private fun waitFor(millis: Long, condition: () -> Boolean): Boolean {
         val deadline = android.os.SystemClock.elapsedRealtime() + millis
         while (!condition()) { if (android.os.SystemClock.elapsedRealtime() > deadline) return false; Thread.sleep(100) }
@@ -2316,16 +2180,7 @@ class AndroidProcessDeathE2E {
         return result?.optString("body")?.contains("proxy:elarni-synthetic") == true
     }
     @Test fun a_connectedProcessIsKilled() {
-        assertTrue(BuildConfig.DEBUG && android.os.Build.MODEL.contains("sdk_gphone"))
-        runBlocking { repo.awaitReady() }
-        Catalog(call("read")).sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
-        call("settings", obj("settings" to Settings.defaults()))
-        call("import", obj("text" to tuicFixtureProfile("Process death fixture", "native").toString()))
-        call("select", obj("id" to Catalog(call("read")).nodes.single().getString("id")))
-        shell("appops set ${instrumentation.targetContext.packageName} ACTIVATE_VPN allow")
-        runBlocking { repo.requestConnect() }
-        assertTrue("Connection error: ${repo.state.value.error}", waitFor(15_000) { repo.state.value.connection == "connected" })
-        assertTrue(proxied())
+        connectFixture("Process death fixture")
         // The runner requires this marker before the crash it reports.
         instrumentation.sendStatus(0, android.os.Bundle().apply { putString("elarni", "killed-while-connected") })
         android.os.Process.killProcess(android.os.Process.myPid())
@@ -2341,13 +2196,7 @@ class AndroidProcessDeathE2E {
         }
     }
     @Test fun c_processWithoutTheServiceIsKilled() {
-        assertTrue(BuildConfig.DEBUG && android.os.Build.MODEL.contains("sdk_gphone"))
-        runBlocking { repo.awaitReady() }
-        Catalog(call("read")).sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
-        call("settings", obj("settings" to Settings.defaults()))
-        call("import", obj("text" to tuicFixtureProfile("Failed connect fixture", "native").toString()))
-        call("select", obj("id" to Catalog(call("read")).nodes.single().getString("id")))
-        shell("appops set ${instrumentation.targetContext.packageName} ACTIVATE_VPN allow")
+        prepareFixture("Failed connect fixture")
         // A taken SOCKS port fails the start; without recovery the service ends and the Connect stays recorded.
         ServerSocket(Catalog(call("read")).settings.getInt("socksPort"), 1, InetAddress.getByName("127.0.0.1")).use {
             runBlocking { repo.requestConnect() }
@@ -2369,13 +2218,7 @@ class AndroidProcessDeathE2E {
         }
     }
     @Test fun e_processPausedForSleepIsKilled() {
-        assertTrue(BuildConfig.DEBUG && android.os.Build.MODEL.contains("sdk_gphone"))
-        runBlocking { repo.awaitReady() }
-        Catalog(call("read")).sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
-        call("settings", obj("settings" to Settings.defaults().put("disconnectOnSleep", true)))
-        call("import", obj("text" to tuicFixtureProfile("Sleep fixture", "native").toString()))
-        call("select", obj("id" to Catalog(call("read")).nodes.single().getString("id")))
-        shell("appops set ${instrumentation.targetContext.packageName} ACTIVATE_VPN allow")
+        prepareFixture("Sleep fixture", Settings.defaults().put("disconnectOnSleep", true))
         shell("input keyevent KEYCODE_WAKEUP")
         runBlocking { repo.requestConnect() }
         assertTrue("Connection error: ${repo.state.value.error}", waitFor(15_000) { repo.state.value.connection == "connected" })
@@ -2399,14 +2242,17 @@ class AndroidProcessDeathE2E {
             call("settings", obj("settings" to Settings.defaults()))
         }
     }
-    private fun connectFixture(name: String) {
+    private fun prepareFixture(name: String, settings: JSONObject = Settings.defaults()) {
         assertTrue(BuildConfig.DEBUG && android.os.Build.MODEL.contains("sdk_gphone"))
         runBlocking { repo.awaitReady() }
         Catalog(call("read")).sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
-        call("settings", obj("settings" to Settings.defaults()))
+        call("settings", obj("settings" to settings))
         call("import", obj("text" to tuicFixtureProfile(name, "native").toString()))
         call("select", obj("id" to Catalog(call("read")).nodes.single().getString("id")))
         shell("appops set ${instrumentation.targetContext.packageName} ACTIVATE_VPN allow")
+    }
+    private fun connectFixture(name: String) {
+        prepareFixture(name)
         runBlocking { repo.requestConnect() }
         assertTrue("Connection error: ${repo.state.value.error}", waitFor(15_000) { repo.state.value.connection == "connected" })
         assertTrue(proxied())
