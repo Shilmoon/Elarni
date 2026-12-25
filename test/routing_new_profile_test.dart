@@ -12,18 +12,26 @@ import 'elarni_app_test.dart'
     show openRoutingOverview, openSettings, openSubscriptions, selectCategory;
 import 'support/fake_tunnel_control.dart';
 
-/// A catalog with a subscription and no routing profile. New profile's save
-/// stores what the backend returns: one more profile, named as saved.
+/// A catalog with a subscription and no routing profile unless [routing] has
+/// one. New profile's save stores what the backend returns: one more profile,
+/// named as saved. The presets wait for [gate].
 Future<FakeTunnelControl> mount(
   WidgetTester tester, {
   TunnelSettings settings = const TunnelSettings(),
+  RoutingSnapshot routing = const RoutingSnapshot(profiles: [], assignments: {}),
+  Completer<void>? gate,
 }) async {
   await tester.binding.setSurfaceSize(const Size(1280, 800));
   addTearDown(() => tester.binding.setSurfaceSize(null));
   final control = FakeTunnelControl()
     ..snapshot = fixtureSubscriptions
     ..settings = settings
-    ..routingSnapshot = const RoutingSnapshot(profiles: [], assignments: {});
+    ..routingSnapshot = routing;
+  if (gate != null) {
+    control.explainGate = (op, _) async {
+      if (op == 'routingPresets') await gate.future;
+    };
+  }
   control.onCreateRouting = (content) async {
     final current = control.routingSnapshot;
     final id = 'new-${current.profiles.length + 1}';
@@ -49,6 +57,28 @@ Future<FakeTunnelControl> mount(
   await tester.pumpAndSettle();
   return control;
 }
+
+final existing = RoutingSnapshot(
+  profiles: [
+    RoutingProfile(
+      id: 'existing',
+      name: 'Existing profile',
+      source: 'local',
+      edited: false,
+      enabled: true,
+      geofileStatus: 'ready',
+      json: jsonEncode({
+        'Name': 'Existing profile',
+        'DirectSites': ['example.test'],
+        'RemoteDNSType': 'DoU',
+        'RemoteDNSIP': '1.1.1.1',
+        'DomesticDNSType': 'DoU',
+        'DomesticDNSIP': '1.1.1.1',
+      }),
+    ),
+  ],
+  assignments: const {'group': 'existing'},
+);
 
 Future<void> save(WidgetTester tester) async {
   await tester.tap(find.text('Validate and save'));
@@ -271,36 +301,8 @@ void main() {
     testWidgets(
       'a late $opened preset response does not replace a newer dirty editor',
       (tester) async {
-        await tester.binding.setSurfaceSize(const Size(1280, 800));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
         final gate = Completer<void>();
-        final control = FakeTunnelControl()
-          ..explainGate = ((op, _) =>
-              op == 'routingPresets' ? gate.future : Future<void>.value())
-          ..snapshot = fixtureSubscriptions
-          ..routingSnapshot = RoutingSnapshot(
-            profiles: [
-              RoutingProfile(
-                id: 'existing',
-                name: 'Existing profile',
-                source: 'local',
-                edited: false,
-                enabled: true,
-                geofileStatus: 'ready',
-                json: jsonEncode({
-                  'Name': 'Existing profile',
-                  'DirectSites': ['example.test'],
-                  'RemoteDNSType': 'DoU',
-                  'RemoteDNSIP': '1.1.1.1',
-                  'DomesticDNSType': 'DoU',
-                  'DomesticDNSIP': '1.1.1.1',
-                }),
-              ),
-            ],
-            assignments: const {'group': 'existing'},
-          );
-        await tester.pumpWidget(ElarniApp(tunnelControl: control));
-        await tester.pumpAndSettle();
+        await mount(tester, routing: existing, gate: gate);
         await openRoutingOverview(tester);
         // Open it while routingPresets is gated.
         await tester.tap(find.byKey(Key(key)));
@@ -334,35 +336,8 @@ void main() {
   testWidgets(
     'opening the JSON routing editor invalidates a pending New profile open',
     (tester) async {
-      await tester.binding.setSurfaceSize(const Size(1280, 800));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
       final gate = Completer<void>();
-      final control = FakeTunnelControl()
-        ..explainGate = ((op, _) =>
-            op == 'routingPresets' ? gate.future : Future<void>.value())
-        ..snapshot = fixtureSubscriptions
-        ..routingSnapshot = RoutingSnapshot(
-          profiles: [
-            RoutingProfile(
-              id: 'existing',
-              name: 'Existing profile',
-              source: 'local',
-              edited: false,
-              enabled: true,
-              geofileStatus: 'ready',
-              json: jsonEncode({
-                'Name': 'Existing profile',
-                'RemoteDNSType': 'DoU',
-                'RemoteDNSIP': '1.1.1.1',
-                'DomesticDNSType': 'DoU',
-                'DomesticDNSIP': '1.1.1.1',
-              }),
-            ),
-          ],
-          assignments: const {'group': 'existing'},
-        );
-      await tester.pumpWidget(ElarniApp(tunnelControl: control));
-      await tester.pumpAndSettle();
+      await mount(tester, routing: existing, gate: gate);
       await openRoutingOverview(tester);
       // Start New profile while routingPresets is pending.
       await tester.tap(find.byKey(const Key('routing-new-profile')));

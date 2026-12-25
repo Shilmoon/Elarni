@@ -518,7 +518,6 @@ class _ElarniHomeState extends State<ElarniHome> {
   int? _livePolicyLastSequence;
   final PolicyRevisionLabelStore _policyRevisionLabels =
       PolicyRevisionLabelStore();
-  bool _policyUnsupported = false;
   AppLifecycleState? _lastLifecycleState;
   bool _refreshedOnReveal = false;
   bool _subscriptionsLoaded = false;
@@ -1153,13 +1152,13 @@ class _ElarniHomeState extends State<ElarniHome> {
       directSources: _directSources,
       strictKillSwitch: _settings.killSwitchLevel == KillSwitchLevel.strict,
       onSwitchToStandard: () => _saveKillSwitchLevel(KillSwitchLevel.standard),
-      onSelectPolicyMember: _policyControl == null || _policyUnsupported
+      onSelectPolicyMember: _policyControl == null
           ? null
           : _selectPolicyMemberLive,
-      onCheckPolicyGroup: _policyControl == null || _policyUnsupported
+      onCheckPolicyGroup: _policyControl == null
           ? null
           : _checkPolicyGroupLive,
-      onRefreshLiveGroups: _policyControl == null || _policyUnsupported
+      onRefreshLiveGroups: _policyControl == null
           ? null
           : _refreshLivePolicyGroups,
       onEditNetworkRoutes: () => unawaited(_openRoutingTab(2)),

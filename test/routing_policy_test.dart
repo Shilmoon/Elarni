@@ -990,23 +990,7 @@ void main() {
         'routes': [
           {
             'id': 'r1',
-            'policy': {
-              'version': 1,
-              'rules': [
-                {'kind': 'builtin', 'action': 'block'},
-                {
-                  'kind': 'custom',
-                  'id': 'c1',
-                  'domains': ['domain:fixed.example'],
-                  'target': {
-                    'kind': 'server',
-                    'server': {'subscriptionId': 's1', 'nodeId': 'n1'},
-                  },
-                },
-                {'kind': 'builtin', 'action': 'proxy'},
-                {'kind': 'builtin', 'action': 'direct'},
-              ],
-            },
+            'policy': fixedPolicyDoc,
           },
         ],
       };
