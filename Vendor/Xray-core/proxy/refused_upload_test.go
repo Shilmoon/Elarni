@@ -74,6 +74,9 @@ func answers(t *testing.T, given chan struct{}) string {
 	return listener.Addr().String()
 }
 
+// givenPorts are the ports freePort returned: tests that run at once would share one that is given twice.
+var givenPorts sync.Map
+
 // freePort picks a port below the ephemeral ranges: one that the system handed out could go to another process
 // before the core listens on it.
 func freePort(t *testing.T) int {
@@ -87,8 +90,11 @@ func freePort(t *testing.T) int {
 		}
 		udp, err := stdnet.ListenPacket("udp4", address)
 		tcp.Close()
-		if err == nil {
-			udp.Close()
+		if err != nil {
+			continue
+		}
+		udp.Close()
+		if _, given := givenPorts.LoadOrStore(port, true); !given {
 			return port
 		}
 	}

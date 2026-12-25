@@ -707,3 +707,29 @@ func TestWireGuardLooksUpNamesOfAFlowThatOutlivesItsConnection(t *testing.T) {
 		closeConnection()
 	}
 }
+
+// The name an XUDP flow begins with is looked up for the flow as well, not for the connection that began it.
+func TestWireGuardAnswersTheFirstNameOfAFlowWhoseConnectionEnded(t *testing.T) {
+	f := newTunnelFixture(t, fixtureOptions{})
+	f.handler.policyManager = policy.DefaultManager{}
+	asked := silentResolver(t, f)
+	uplink, _ := pipe.New()
+	_, reply := pipe.New()
+	ctx, closeConnection := context.WithCancel(context.Background())
+	defer closeConnection()
+	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: xnet.UDPDestination(xnet.ParseAddress("site.test"), 9)}})
+	ctx = session.ContextWithTimeoutOnly(ctx, true)
+	ended := make(chan error, 1)
+	go func() { ended <- f.handler.Process(ctx, &transport.Link{Reader: uplink, Writer: reply}, nil) }()
+	select {
+	case <-asked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the tunnel's DNS server was not asked")
+	}
+	closeConnection()
+	select {
+	case err := <-ended:
+		t.Fatalf("the flow ended with the connection that began it: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+}

@@ -187,6 +187,11 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		return err
 	}
 
+	timeoutOnly := session.TimeoutOnlyFromContext(ctx)
+	if timeoutOnly {
+		diagnosticCtx = context.WithoutCancel(diagnosticCtx) // names are looked up under it, for the flow
+	}
+
 	var addr netip.Addr
 	if ob.Target.Address.Family().IsDomain() {
 		ip, err := h.resolveRemote(diagnosticCtx, ob.Target.Address.String())
@@ -205,7 +210,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 
 	var newCtx context.Context
 	var newCancel context.CancelFunc
-	if session.TimeoutOnlyFromContext(ctx) {
+	if timeoutOnly {
 		newCtx, newCancel = context.WithCancel(context.Background())
 	}
 
@@ -222,7 +227,6 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 
 	if newCtx != nil {
 		ctx = newCtx
-		diagnosticCtx = context.WithoutCancel(diagnosticCtx) // the names of later datagrams are looked up under it
 	}
 
 	var reader buf.Reader
