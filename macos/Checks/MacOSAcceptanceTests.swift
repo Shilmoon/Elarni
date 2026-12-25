@@ -410,6 +410,15 @@ final class MacOSAcceptanceTests: InstalledVPNTestCase {
     }
   }
 
+  /// Fails unless `method` is refused with `code`.
+  private func refused(_ code: String, _ method: String, _ arguments: [String: Any]) async throws {
+    do { _ = try await call(method, arguments) } catch let error as Failure {
+      try require(error.message == code, "\(method) was refused with \(error.message), not \(code)")
+      return
+    }
+    throw Failure(message: "\(method) was accepted")
+  }
+
   func testOccupiedListenerAndInvalidSettingsRecover() async throws {
     try await withFixture { fixture, original, _ in
       let net = try network(fixture)
@@ -424,24 +433,14 @@ final class MacOSAcceptanceTests: InstalledVPNTestCase {
         listener.start(queue: DispatchQueue(label: "elarni.acceptance.occupied-port"))
         await fulfillment(of: [ready], timeout: 5)
         let port = try XCTUnwrap(listener.port).rawValue
-        do {
-          _ = try await call("updateTunnelSettings", ["socksPort": Int(port)])
-          throw Failure(message: "occupied listener was accepted")
-        } catch let error as Failure {
-          try require(error.message == "listener_unavailable", "wrong occupied-port error")
-        }
+        try await refused("listener_unavailable", "updateTunnelSettings", ["socksPort": Int(port)])
         let restored = try await call("tunnelSettings")
         try require(restored["socksPort"] as? Int == before["socksPort"] as? Int,
           "failed listener update persisted the unusable port")
         _ = try await waitFor("runtimeMetrics", key: "state", value: "connected")
         try await flows(net, egress: net.nodeEgress[original]!)
         let owner = try await call("runtimeMetrics")
-        do {
-          _ = try await call("updateTunnelSettings", ["socksPort": 0])
-          throw Failure(message: "invalid settings accepted")
-        } catch let error as Failure {
-          try require(error.message == "invalid_settings", "wrong invalid-settings error")
-        }
+        try await refused("invalid_settings", "updateTunnelSettings", ["socksPort": 0])
         try sameProvider(owner, try await call("runtimeMetrics"))
         try await disconnect()
       }
@@ -561,23 +560,16 @@ final class MacOSAcceptanceTests: InstalledVPNTestCase {
     try await withFixture { fixture, original, secondary in
       let net = try network(fixture)
       let caps = try await call("policyCapabilities")
-      let releaseCheckpoint = caps["releaseCheckpoint"] as? String ?? ApplePolicyCapabilities.releaseCheckpoint.rawValue
       let fixedEnabled = caps["fixedTargetsEnabled"] as? Bool ?? ApplePolicyCapabilities.releaseFixedTargetsEnabled
       let groupsEnabled = caps["policyGroupsEnabled"] as? Bool ?? ApplePolicyCapabilities.releasePolicyGroupsEnabled
       let clashCap = caps["clashGroupImport"] as? Int ?? ApplePolicyCapabilities.releasePolicyGroupImportVersion
       if !groupsEnabled {
         try require(clashCap == 0, "non-group build must keep clashGroupImport == 0: \(caps)")
-        do {
-          _ = try await call("createPolicyGroup", [
-            "name": "BlockedByCheckpoint",
-            "strategy": "select",
-            "members": [["id": "m1", "server": ["subscriptionId": fixture.subscriptionID, "nodeId": original]]],
-          ])
-          XCTFail("createPolicyGroup succeeded while policyGroupsEnabled == false (\(releaseCheckpoint))")
-        } catch let failure as Failure {
-          try require(failure.message == "policy_runtime_unsupported",
-                      "unexpected group refusal error: \(failure.message)")
-        }
+        try await refused("policy_runtime_unsupported", "createPolicyGroup", [
+          "name": "BlockedByCheckpoint",
+          "strategy": "select",
+          "members": [["id": "m1", "server": ["subscriptionId": fixture.subscriptionID, "nodeId": original]]],
+        ])
       }
 
       // Install a temporary routing profile to verify per-rule fixed-server isolation (or legacy refusal).
@@ -600,31 +592,20 @@ final class MacOSAcceptanceTests: InstalledVPNTestCase {
       }
       // A case that ends early still runs in here: the fixture's own cleanup must not start beside this one.
       @MainActor func qualify() async throws {
-        let fixedRulePolicy: [String: Any] = [
-          "version": 1,
-          "rules": [
+        func policy(id: String, target: [String: Any]) -> [String: Any] {
+          ["version": 1, "rules": [
             ["kind": "builtin", "action": "block"],
-            [
-              "kind": "custom",
-              "id": "r-qual-secondary",
-              "domains": [] as [String],
-              "ips": ["\(net.ipv6)/128"],
-              "target": ["kind": "server", "server": ["subscriptionId": fixture.subscriptionID, "nodeId": secondary]],
-            ],
+            ["kind": "custom", "id": id, "domains": [String](), "ips": ["\(net.ipv6)/128"], "target": target],
             ["kind": "builtin", "action": "proxy"],
             ["kind": "builtin", "action": "direct"],
-          ],
-        ]
+          ] as [[String: Any]]]
+        }
+        let fixedRulePolicy = policy(id: "r-qual-secondary", target: ["kind": "server",
+          "server": ["subscriptionId": fixture.subscriptionID, "nodeId": secondary]])
         if !fixedEnabled {
-          do {
-            _ = try await call("updateRoutingPolicy", [
-              "id": profileID, "policy": fixedRulePolicy, "expectedRevision": revision,
-            ])
-            XCTFail("legacy build allowed fixed routing policy update (\(releaseCheckpoint))")
-          } catch let failure as Failure {
-            try require(failure.message == "policy_runtime_unsupported",
-                        "unexpected legacy fixed-policy refusal: \(failure.message)")
-          }
+          try await refused("policy_runtime_unsupported", "updateRoutingPolicy", [
+            "id": profileID, "policy": fixedRulePolicy, "expectedRevision": revision,
+          ])
           return
         }
 
@@ -643,21 +624,7 @@ final class MacOSAcceptanceTests: InstalledVPNTestCase {
           ])
           createdGroupID = try XCTUnwrap((createdGrp["group"] as? [String: Any])?["id"] as? String)
           nextRev = (createdGrp["revision"] as? NSNumber)?.uint64Value ?? nextRev
-          activePolicy = [
-            "version": 1,
-            "rules": [
-              ["kind": "builtin", "action": "block"],
-              [
-                "kind": "custom",
-                "id": "r-qual-group",
-                "domains": [] as [String],
-                "ips": ["\(net.ipv6)/128"],
-                "target": ["kind": "group", "groupId": createdGroupID!],
-              ],
-              ["kind": "builtin", "action": "proxy"],
-              ["kind": "builtin", "action": "direct"],
-            ],
-          ]
+          activePolicy = policy(id: "r-qual-group", target: ["kind": "group", "groupId": createdGroupID!])
         }
         _ = try await call("updateRoutingPolicy", [
           "id": profileID, "policy": activePolicy, "expectedRevision": nextRev,

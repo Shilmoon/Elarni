@@ -6,10 +6,7 @@ final class ElarniSettingsUITests: XCTestCase {
   // Cancel drops it.
   @MainActor
   func testSwitchesSaveThemselvesAndLeavingSavesTheDraft() throws {
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     app.tabBars.buttons["Settings"].tap()
     settingsCategory(app, "Advanced")
     let mux = app.switches["Default VLESS mux"]
@@ -77,10 +74,7 @@ final class ElarniSettingsUITests: XCTestCase {
   @MainActor
   func testDesktopSettingsCategoriesAndQRImagePlacement() throws {
     executionTimeAllowance = 600
-    continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launchArguments = ["--ui-testing", UUID().uuidString]
-    app.launch()
+    let app = launchApp()
     importClipboard(app, text: "socks://127.0.0.1:1080#DEU%20Berlin\nsocks://127.0.0.1:1081#SWE%20Stockholm")
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
     app.buttons["selectedServer"].tap()

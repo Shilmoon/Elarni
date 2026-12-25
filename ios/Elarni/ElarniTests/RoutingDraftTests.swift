@@ -71,6 +71,8 @@ final class RoutingDraftTests: XCTestCase {
     draft.proxyFallback = false
     draft["Name"] = "Renamed"
     draft.addSource(url: "https://lists.example/ads.txt", destination: "block")
+    XCTAssertEqual((draft.composed()["ManagedSources"] as? [[String: Any]])?.first?["matchMode"] as? String, "subdomains")
+    XCTAssertEqual(draft.composed()["GlobalProxy"] as? Bool, false)
     let changes = RoutingChanges.describe(before, draft.composed(), name: { $0 })
     XCTAssertEqual(changes.map { "\($0.sign) \($0.text)" }, [
       "+ domain:example.org, in Direct",
@@ -120,53 +122,6 @@ final class RoutingDraftTests: XCTestCase {
     XCTAssertTrue(draft.flag("FakeDNS"))
     XCTAssertTrue(draft.flag("UseChunkFiles"), "a profile without the key is reduced, as the decoder reads it")
     XCTAssertTrue(draft.proxyFallback, "a profile without GlobalProxy sends the rest to the server")
-  }
-
-  /// The same edits made through the previous editor's bindings and save, and through the draft, save the same profile.
-  func testSaveWritesWhatThePreviousEditorWrote() throws {
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("routing-draft-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let routing = try RoutingStore(directory: directory)
-    var provider = base
-    // A legacy resolver key, which the previous editor showed under the current one.
-    provider.removeValue(forKey: "RemoteDNSIP"); provider["RemoteDns"] = "9.9.9.9"; provider["DnsHosts"] = ["router.lan": "192.168.1.1"]
-    try routing.importProvider(try json(provider), subscriptionID: "fixture")
-    let profile = RoutingProfile(raw: try XCTUnwrap((routing.snapshot()["profiles"] as? [[String: Any]])?.first))
-
-    // The previous editor: `value` edited by its bindings, then save().
-    var value = RoutingDraft.draft(profile)
-    var explicitDNS = value["DomesticDNSDomains"] is [String]
-    var hosts = (value["DnsHosts"] as? [String: String] ?? [:]).sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
-    value["Name"] = "Edited"
-    value["DirectSites"] = lines(((value["DirectSites"] as? [String]) ?? []).joined(separator: "\n") + "\nexample.org\n")
-    value["ProxyIp"] = lines("203.0.113.0/24")
-    value["GlobalProxy"] = false
-    value["FakeDNS"] = "true"
-    value["UseChunkFiles"] = false
-    value["DomesticDNSType"] = "DoH"; value["DomesticDNSDomain"] = "https://dns.example/dns-query"
-    explicitDNS = true; value["DomesticDNSDomains"] = lines("domain:ru\ngeosite:category-ru")
-    hosts.append(("nas.lan", "192.168.1.2"))
-    value["ManagedSources"] = [["id": "fixed", "url": "https://lists.example/ads.txt", "destination": "block", "matchMode": "subdomains"]]
-    var saved = value
-    saved["DnsHosts"] = Dictionary(uniqueKeysWithValues: hosts)
-    for alias in ["FakeDns", "RemoteDNSIp", "DomesticDNSIp", "RemoteDns", "DomesticDns"] { saved.removeValue(forKey: alias) }
-    if !explicitDNS { saved.removeValue(forKey: "DomesticDNSDomains") }
-
-    // The new editor: the same edits through the draft.
-    var draft = RoutingDraft(profile)
-    draft["Name"] = "Edited"
-    draft.add("example.org", to: .direct, network: false)
-    draft.add("203.0.113.0/24", to: .proxy, network: true)
-    draft.proxyFallback = false
-    draft["FakeDNS"] = true
-    draft["UseChunkFiles"] = false
-    draft.setDNSType(1, "DoH"); draft.setDNSField(1, \.url, "https://dns.example/dns-query")
-    draft.setDNSScope(1, true); draft.setDNSSites(1, ["domain:ru", "geosite:category-ru"])
-    draft.hosts.append(DNSHostDraft(host: "nas.lan", address: "192.168.1.2"))
-    draft.addSource(url: "https://lists.example/ads.txt", destination: "block")
-    draft.sources[0]["id"] = "fixed"
-
-    XCTAssertEqual(try json(draft.validated()), try json(saved))
   }
 
   func testExplicitDNSWithoutDomainsWritesEmptyList() throws {

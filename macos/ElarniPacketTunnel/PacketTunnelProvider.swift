@@ -645,7 +645,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 #if os(iOS)
     alerts.wake()
     if case .running = lifecycle.state {
-      Task { ConnectionWidgetStatus.heartbeat(state: self.runningWidgetState(groupExhausted: await self.providerGroupExhausted())) }
+      Task { ConnectionWidgetStatus.publish(state: self.runningWidgetState(groupExhausted: await self.providerGroupExhausted()), reload: false) }
     }
 #endif
     DiagnosticLog.record("wake", ["asleep_s": asleep.map { $0.components.seconds } ?? -1])
@@ -1545,9 +1545,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         lastWidgetHeartbeat = now
         switch lifecycle.state {
         case .running(generation):
-          ConnectionWidgetStatus.heartbeat(state: runningWidgetState(groupExhausted: groupExhausted), nowUptime: now)
+          ConnectionWidgetStatus.publish(state: runningWidgetState(groupExhausted: groupExhausted), nowUptime: now, reload: false)
         case .protectedFailure(generation), .quarantinedFailClosed(generation):
-          ConnectionWidgetStatus.heartbeat(state: .connecting, nowUptime: now)
+          ConnectionWidgetStatus.publish(state: .connecting, nowUptime: now, reload: false)
         default:
           break
         }
