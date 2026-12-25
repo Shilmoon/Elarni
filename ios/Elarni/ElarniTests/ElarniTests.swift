@@ -379,9 +379,9 @@ final class ElarniTests: XCTestCase {
     let plan = try RoutingDomainDecoder.catalogBackupRestorePlan([
       "op": "restorePlan", "routes": [], "assignments": [:], "selectedNodeId": "dev-h",
       "subscriptions": [
-        ["id": "s1", "isLocal": true, "manualRouting": false, "nodes": [["id": "other", "format": "xrayProfile", "identity": "id-other"]],
+        ["id": "s1", "manualRouting": false, "nodes": [["id": "other", "format": "xrayProfile", "identity": "id-other"]],
          "hiddenNodes": [["id": "dev-h", "format": "xrayProfile", "identity": "id-hid"]]],
-        ["id": "s2", "isLocal": false, "manualRouting": true, "nodes": [["id": "shown-copy", "format": "xrayProfile", "identity": "id-shared"]], "hiddenNodes": []],
+        ["id": "s2", "manualRouting": true, "nodes": [["id": "shown-copy", "format": "xrayProfile", "identity": "id-shared"]], "hiddenNodes": []],
       ],
       "hostIds": ["sourceIds": ["ns1", "ns2"], "nodeIds": ["nn-other", "nn-hid", "nn-shown"], "routeIds": []],
       "previousNodes": [["id": "dev-h", "format": "xrayProfile", "identity": "id-shared"]], "perAppServerIds": ["dev-h"],

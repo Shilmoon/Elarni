@@ -866,7 +866,6 @@ struct SubscriptionChecks {
         }
       }
       var sawCapFourth = false
-      var sawResetFourth = false
       var sawAppleFourth = false
       for entry in cases {
         let name = entry["name"] as! String
@@ -876,16 +875,10 @@ struct SubscriptionChecks {
         try expect(live["schemaVersion"] as? Int == 1, "\(name): schemaVersion")
         switch payload["op"] as! String {
         case "retryDelay":
-          let failures = payload["failures"] as! Int
-          let mode = payload["mode"] as? String ?? "cap"
           try expect(approx(live["delay"] as? Double, expected["delay"] as? Double), "\(name): delay")
-          if mode == "cap" && failures == 4 {
+          if payload["failures"] as! Int == 4 {
             try expect(approx(live["delay"] as? Double, 1800), "\(name): cap 4th")
             sawCapFourth = true
-          }
-          if mode == "reset" && failures == 4 {
-            try expect(live["delay"] is NSNull && (live["nextRetryIndex"] as? Int) == 0, "\(name): reset 4th")
-            sawResetFourth = true
           }
         case "interval":
           let got = RefreshSchedule.interval(payload["seconds"] as? Double, default: payload["defaultSeconds"] as! Double)
@@ -935,7 +928,7 @@ struct SubscriptionChecks {
         default: break
         }
       }
-      try expect(sawCapFourth && sawResetFourth && sawAppleFourth, "missing 4th consecutive failure parity cases")
+      try expect(sawCapFourth && sawAppleFourth, "missing 4th consecutive failure parity cases")
       try expect(RefreshSchedule.interval(.nan, default: 3600) == 3600 && RefreshSchedule.interval(.infinity, default: 3600) == 3600,
         "non-finite interval did not fall back")
     }
@@ -6558,8 +6551,8 @@ struct SubscriptionChecks {
       .appendingPathComponent("native/elarni-domain/tests/fixtures/sharing_eligibility.json")
     let raw = try Data(contentsOf: fixtureURL)
     let document = try JSONSerialization.jsonObject(with: raw) as? [String: Any]
-    guard let cases = document?["cases"] as? [[String: Any]], cases.count == 44 else {
-      throw Failure(message: "sharing_eligibility.json missing expected 44 cases")
+    guard let cases = document?["cases"] as? [[String: Any]], cases.count == 37 else {
+      throw Failure(message: "sharing_eligibility.json missing expected 37 cases")
     }
     for entry in cases {
       guard let name = entry["name"] as? String,
@@ -6574,14 +6567,14 @@ struct SubscriptionChecks {
     }
     for bad in [
       ["action": ["shareSubscription": NSNull()], "source": ["id": "s1", "isLocal": false]] as [String: Any],
-      ["action": "shareSubscription", "source": ["s1", "S1", false, NSNull(), false]],
+      ["action": "shareSubscription", "source": ["s1", "S1", false, NSNull()]],
       ["action": "linkableNodes", "nodes": [["n1", "N1", "xrayProfile", false, 1, "vless"]]],
     ] {
       let reply = try RoutingDomainDecoder.requestStatus("sharingEligibility", payload: bad)
       try expect(reply.status == ELARNI_STATUS_INVALID_ARGUMENT,
         "sharingEligibility accepted malformed payload \(bad): status \(reply.status)")
     }
-    print("PASS sharingEligibility replays all 44 golden fixture cases and rejects malformed payloads")
+    print("PASS sharingEligibility replays all 37 golden fixture cases and rejects malformed payloads")
 
     currentCheck = "sharingEligibility SubscriptionStore parity"
     let secrets = MemorySecrets()

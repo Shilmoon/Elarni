@@ -97,7 +97,6 @@ class CatalogMutationsContractTest {
                 }
                 "reconcileCatalog" -> {
                     val decoded = CatalogMutation.reconcileCatalog(payload, domain = domain)
-                    assertEquals(name, expected.strings("knownNodeIds"), decoded.knownNodeIds)
                     assertEquals(name, if (expected.isNull("selectedNodeId")) null else expected.getString("selectedNodeId"), decoded.selectedNodeId)
                     val expAuto = expected.getJSONObject("automation")
                     assertEquals(name, expAuto.getBoolean("enabled"), decoded.automation.enabled)
@@ -119,7 +118,6 @@ class CatalogMutationsContractTest {
             "deleteNodes" to obj("ok" to false, "error" to "notFound"),
             "showNode" to obj("ok" to false, "error" to "notFound"),
             "reconcileCatalog" to obj(
-                "knownNodeIds" to JSONArray(),
                 "selectedNodeId" to JSONObject.NULL,
                 "automation" to obj("enabled" to false, "nodeIds" to JSONArray(), "russianEntryNodeIds" to JSONArray()),
                 "perAppTargets" to JSONObject(),
@@ -262,7 +260,6 @@ class CatalogMutationsContractTest {
                         )
                         "reconcileCatalog" -> obj(
                             "schemaVersion" to 1,
-                            "knownNodeIds" to JSONArray(),
                             "selectedNodeId" to JSONObject.NULL,
                             "automation" to obj("enabled" to false, "nodeIds" to JSONArray(), "russianEntryNodeIds" to JSONArray()),
                             "perAppTargets" to obj("com.a" to "routing", "com.b" to "routing"),

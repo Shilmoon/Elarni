@@ -57,7 +57,6 @@ class SharingEligibilityTest {
                 "id" to "$id-node",
                 "name" to "$id-node",
                 "format" to "xrayProfile",
-                "hideUrl" to summary.optBoolean("hasHiddenNode"),
                 "outboundCount" to 1,
                 "protocol" to "vless",
             )),
@@ -68,7 +67,7 @@ class SharingEligibilityTest {
     }
 
     @Test fun goldenFixtureHasUniqueCasesAndTheLibraryMatchesEveryCase() {
-        assertEquals(44, cases.size)
+        assertEquals(37, cases.size)
         assertEquals("fixture payloads must be unique", cases.size, byPayload.size)
         for (entry in cases) {
             val name = entry.string("name")
@@ -195,47 +194,6 @@ class SharingEligibilityTest {
         // Empty selection still fails with invalid_input without calling domain.
         val emptyFailure = runCatching { Catalog(obj("subscriptions" to JSONArray())).shareLinks(emptyList()) }.exceptionOrNull() as? AppFailure
         assertEquals("invalid_input", emptyFailure?.code)
-    }
-
-    @Test fun replaysBackupEligibilityThroughCatalogSharingEligibility() {
-        var replayed = 0
-        for (entry in cases) {
-            val payload = entry.getJSONObject("payload")
-            if (payload.string("action") != "backup") continue
-            replayed++
-            val name = entry.string("name")
-            val sources = payload.objects("sources").map { sourceFromSummary(it) }
-            val routeProviders = payload.getJSONArray("routeProviderIds")
-            val routes = (0 until routeProviders.length()).map { i ->
-                obj("id" to "route-$i", "profile" to obj("Name" to "route-$i"), "original" to obj("Name" to "route-$i"), "enabled" to true, "edited" to false).apply {
-                    if (!routeProviders.isNull(i)) put("providerSubscriptionId", routeProviders.getString(i))
-                }
-            }
-            val seen = mutableListOf<JSONObject>()
-            val catalog = Catalog(
-                obj("subscriptions" to JSONArray(sources), "profiles" to JSONArray(routes), "assignments" to JSONObject()),
-                domain = strictFixtureDomain(seen),
-            )
-            val response = entry.getJSONObject("response")
-            val reply = Catalog.sharingEligibility(
-                obj(
-                    "action" to "backup",
-                    "sources" to JSONArray(catalog.sources.map(Catalog::sharingSourceSummary)),
-                    "routeProviderIds" to JSONArray(catalog.routes.map { it.opt("providerSubscriptionId") ?: JSONObject.NULL }),
-                ),
-                domain = strictFixtureDomain(seen),
-            )
-            assertEquals(name, response.getBoolean("allowed"), reply.getBoolean("allowed"))
-            assertEquals(name, response.opt("reason"), reply.opt("reason"))
-            assertEquals(name, response.strings("includedIds"), reply.strings("includedIds"))
-            assertEquals(
-                name,
-                response.objects("excluded").map { it.string("name") to it.string("reason") },
-                reply.objects("excluded").map { it.string("name") to it.string("reason") },
-            )
-            assertEquals(name, 1, seen.size)
-        }
-        assertEquals(7, replayed)
     }
 
     @Test fun linkableIdsHandlesEmptyListWithoutCallingDomain() {

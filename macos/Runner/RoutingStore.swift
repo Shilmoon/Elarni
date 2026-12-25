@@ -3009,7 +3009,7 @@ enum RoutingDomainDecoder {
   }
   struct CatalogBackupRestorePlan: Equatable {
     let ok: Bool; let error, selectedNodeID: String?
-    let sourceIDMap, shownNodeIDMap, allNodeIDMap, routeIDMap, routeProviderMap: [String: String]
+    let sourceIDMap, allNodeIDMap, routeIDMap, routeProviderMap: [String: String]
     let assignments, restoredTargetNodeIDs, remappedPerAppTargets: [String: String]
     let manualRoutingSourceIDs, movedApps: [String]
   }
@@ -3054,7 +3054,7 @@ enum RoutingDomainDecoder {
     guard exactInt(r["schemaVersion"]) == 1, let ok = exactBool(r["ok"]) else { throw RoutingStoreError.invalidImport }
     return CatalogBackupRestorePlan(
       ok: ok, error: try optionalString(r, "error"), selectedNodeID: try optionalString(r, "selectedNodeId"),
-      sourceIDMap: try stringMap(r, "sourceIdMap"), shownNodeIDMap: try stringMap(r, "shownNodeIdMap"),
+      sourceIDMap: try stringMap(r, "sourceIdMap"),
       allNodeIDMap: try stringMap(r, "allNodeIdMap"), routeIDMap: try stringMap(r, "routeIdMap"),
       routeProviderMap: try stringMap(r, "routeProviderMap"), assignments: try stringMap(r, "assignments"),
       restoredTargetNodeIDs: try stringMap(r, "restoredTargetNodeIds"), remappedPerAppTargets: try stringMap(r, "remappedPerAppTargets"),
