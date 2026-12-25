@@ -722,6 +722,9 @@ class RoutingDraftTest {
         assertEquals(listOf("builtin", "builtin", "builtin", "custom", "managed"), rules1.map { it.string("kind") })
         assertTrue("DNS list must never enter policy rules", rules1.none { it.string("sourceId") == "m-dns" })
         assertEquals("block-direct-proxy", d1.compose().string("RouteOrder"))
+        // A later rule goes before the first list too, which would take its sites otherwise.
+        assertEquals(listOf("r-office", "r-later", ""), d1.addCustomRule(listOf("domain:later.example"), emptyList(), office, id = "r-later")
+            .composePolicy(strict = true)!!.objects("rules").drop(3).map { it.string("id") })
 
         // Target-only edit on managed list binds it to Media group, sets base Happ destination to "block",
         // and preserves id/url/matchMode untouched.
@@ -746,7 +749,9 @@ class RoutingDraftTest {
         val chipMoved = base.moveChipToTarget(PathAction.Proxy, "geosite:youtube", false, office, customRuleId = "r-yt")
         assertTrue(chipMoved.hasPolicy)
         assertFalse("geosite:youtube" in chipMoved.rules(PathAction.Proxy))
-        val ytRule = chipMoved.composePolicy(strict = true)!!.objects("rules").single { it.string("id") == "r-yt" }
+        val chipRules = chipMoved.composePolicy(strict = true)!!.objects("rules")
+        val ytRule = chipRules.single { it.string("id") == "r-yt" }
+        assertEquals("The section left behind must not take the site first", "proxy", chipRules[chipRules.indexOf(ytRule) + 1].string("action"))
         assertEquals(listOf("geosite:youtube"), ytRule.strings("domains"))
         assertEquals("server", ytRule.getJSONObject("target").string("kind"))
 

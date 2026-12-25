@@ -3,6 +3,7 @@ import ctypes
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -323,6 +324,13 @@ class PackageReleaseChecks(unittest.TestCase):
                         packager.check_notices(libraries, notices)
                     self.assertIn('`libother.so.4`: package `libother4` 2:4.1-3, from source package `other` 2:4.1-3.',
                                   str(refused.exception))
+
+    def test_android_notices_name_the_kotlin_version_of_the_build(self):
+        build = (ROOT / 'android/build.gradle.kts').read_text(encoding='utf-8')
+        notices = (ROOT / 'android/OPEN_SOURCE_NOTICES').read_text(encoding='utf-8')
+        version, = set(re.findall(r'org\.jetbrains\.kotlin\S+(?: version )?[:"]([\d.]+)"', build))
+        named = re.findall(r'(?:Kotlin standard library |JetBrains/kotlin/blob/v)([\d.]+)', notices)
+        self.assertEqual(named, [version] * 3)
 
     def test_appimage_sources_come_from_the_build_image_without_a_package_archive(self):
         packager = load_script('package-linux')

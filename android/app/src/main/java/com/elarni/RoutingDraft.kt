@@ -876,7 +876,8 @@ class RoutingDraft private constructor(
     }
 
     /** Moves a built-in chip to any destination: built-in moves stay legacy v1 when no policy exists; Server/Group
-     *  materializes local policy and inserts a custom rule immediately after [from]'s built-in section. */
+     *  materializes local policy and inserts a custom rule immediately before [from]'s built-in section,
+     *  whose other entries may cover the moved one: the first rule that matches wins. */
     fun moveChipToTarget(
         from: PathAction,
         rule: String,
@@ -894,9 +895,9 @@ class RoutingDraft private constructor(
         val next = materializedPolicy()
         val rules = next.objects("rules").toMutableList()
         if (rules.size >= PolicyRouting.MAX_POLICY_RULES) throw AppFailure(PolicyRouting.ERR_BUDGET_EXCEEDED)
-        val afterBuiltin = rules.indexOfFirst { it.string("kind") == "builtin" && it.string("action") == from.name.lowercase() }
-            .let { if (it < 0) rules.size else it + 1 }
-        rules.add(afterBuiltin, obj(
+        val section = rules.indexOfFirst { it.string("kind") == "builtin" && it.string("action") == from.name.lowercase() }
+            .let { if (it < 0) rules.size else it }
+        rules.add(section, obj(
             "kind" to "custom",
             "id" to customRuleId,
             "domains" to JSONArray(cleanDomains),

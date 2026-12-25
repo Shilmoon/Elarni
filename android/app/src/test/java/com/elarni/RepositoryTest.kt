@@ -379,6 +379,14 @@ class RepositoryTest {
         assertFalse("Running core (e.g. failed lockdown rebuild before stop) keeps its service", Repository.shouldFinishAfterFailure(wantsRecovery = false, engineRunning = true, sleeping = false))
         assertFalse(Repository.shouldFinishAfterFailure(wantsRecovery = false, engineRunning = false, sleeping = true))
     }
+    @Test fun aRestartCancelledByNeitherStopNorConnectSettlesTheConnection() {
+        fun after(superseded: Boolean = false, running: Boolean = false, recovery: Boolean = false) = Repository.afterCancelledRestart(superseded, running, recovery)
+        assertEquals("The old core runs on", "connected", after(running = true))
+        assertEquals("connected", after(running = true, recovery = true))
+        assertEquals("Recovery starts it again", "failed", after(recovery = true))
+        assertEquals("No tunnel stays without a core", "disconnected", after())
+        for (running in listOf(false, true)) for (recovery in listOf(false, true)) assertNull(after(superseded = true, running, recovery))
+    }
     @Test fun requestConnectClearsOnlyResourceApprovalsAndKeepsSubscriptionApprovals() {
         assertTrue("Connect clears resource approvals whose pre-Connect catalog snapshot depends on revision",
             Repository.clearsApprovalOnConnect(isResourceApproval = true))

@@ -620,6 +620,19 @@ class CatalogTest {
         assertFalse(Catalog.needsManagedFetchOnStart(route))
     }
 
+    @Test fun refreshingOneListKeepsTheErrorOfAnother() {
+        fun source(id: String) = obj("id" to id, "url" to "https://$id.example/list", "destination" to "proxy", "matchMode" to "exact")
+        val route = obj("id" to "r1", "profile" to obj("ManagedSources" to JSONArray(listOf(source("a"), source("b"), source("c")))), "nextManagedRefreshAt" to 100.0)
+        val catalog = Catalog(obj("profiles" to JSONArray(listOf(route))))
+        fun refresh(sourceId: String, down: Set<String> = emptySet()) = catalog.refreshManaged("r1", sourceId, time = 1000.0,
+            fetch = { _, url -> if (url.substringAfter("//").substringBefore(".") in down) throw AppFailure("fetch_failed") else "x.example" },
+            parse = { text, _ -> JSONArray(listOf("full:$text")) }, merge = { _, lists -> obj("lists" to lists) })
+        refresh("", down = setOf("a", "b"))
+        for (id in listOf("c", "a")) { refresh(id); assertEquals("fetch_failed", route.string("managedError")) }
+        refresh("b")
+        assertTrue("No list is left that failed", route.isNull("managedError"))
+    }
+
     @Test fun managedListRevisionsReuseOnTargetOnlyChangeAndSameNameImportProtectsLocalPolicy() {
         val cat = Catalog(obj("version" to 1, "installationID" to "b".repeat(64),
             "subscriptions" to JSONArray(listOf(obj("id" to "sub-1", "name" to "Sub", "nodes" to JSONArray(listOf(backupNode("n1", "n1.example")))))),
@@ -684,6 +697,33 @@ class CatalogTest {
         assertTrue(cat.route(rid).has("policy"))
         cat.resetRouting(rid, preview = false)
         assertFalse(cat.route(rid).has("policy"))
+    }
+
+    @Test fun resetToOriginalKeepsTheSystemDnsNamesOfTheUsersOwnProfile() {
+        val cat = Catalog(obj("version" to 1, "installationID" to "b".repeat(64),
+            "subscriptions" to JSONArray(), "profiles" to JSONArray(), "assignments" to JSONObject()))
+        fun profile(vararg fields: Pair<String, Any?>) = storedProfile("Name" to "Work", "RouteOrder" to "block-proxy-direct",
+            "DnsLookups" to obj("Version" to 1, "SystemDomains" to JSONArray(listOf("corp.example")),
+                "Resolvers" to JSONArray(List(2) { obj("Type" to "DoU", "IP" to "1.1.1.1") })), *fields).toString()
+        val id = cat.importRouting(profile(), own = true)!!
+        cat.importRouting(profile("BlockSites" to JSONArray(listOf("domain:ads.example"))), update = id, own = true)
+        cat.resetRouting(id)
+        assertEquals(listOf("corp.example"), cat.route(id).getJSONObject("profile").mapObject("DnsLookups").strings("SystemDomains"))
+    }
+
+    @Test fun aSubscriptionLinkMayHaveACyrillicHost() {
+        val url = "https://пример.рф:8443/sub"
+        val cat = Catalog(obj("subscriptions" to JSONArray()))
+        cat.addSource(url)
+        assertEquals(url to "xn--e1afmkfd.xn--p1ai", cat.sources.single().let { it.string("url") to it.string("name") })
+        // A backup from another platform holds the link as typed too.
+        val restored = Catalog(obj("version" to 1, "installationID" to "b".repeat(64), "profiles" to JSONArray(), "assignments" to JSONObject(),
+            "subscriptions" to JSONArray(listOf(backupSource("sub-1", "Sub", listOf(backupNode("n1", "n1.example")), url = url)))))
+        // After the links, the settings' check needs the running app, which a JVM test has not.
+        assertNotEquals("storage_corrupt", (runCatching { restored.validate() }.exceptionOrNull() as? AppFailure)?.code)
+        for (refused in listOf("https://user@пример.рф/sub", "https://user:word@пример.рф/sub", "https://пример.рф:0/sub", "https://пример.рф:65536/sub",
+            "https://пример.рф:port/sub", "https://при_мер.рф/sub", "https://пример..рф/sub", "https:///пример", "ftp://пример.рф/sub", "https://пример.рф/sub#a"))
+            assertNull(refused, Catalog.safeURL(refused))
     }
 
     @Test fun mergeNodesPolicyEvidenceOmitsEmptySelectedAndSelectGroupRejectsAutomaticStrategies() {
