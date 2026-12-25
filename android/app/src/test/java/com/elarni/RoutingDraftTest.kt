@@ -290,15 +290,8 @@ class RoutingDraftTest {
         assertEquals(listOf("l2", "l3"), capturedPayload!!.getJSONArray("previous").getJSONObject(1).strings("lists"))
         assertEquals(listOf("l1"), capturedPayload.getJSONArray("next").getJSONObject(1).strings("lists"))
 
-        // Undo restoring a removed identical endpoint returns [0, null, 1]: pending text is not cloned. The library answers
-        // [0, 1, null] for this input (the restored row takes the text), so this reply stays injected until that is decided.
-        val removed = draft.removeDnsRow(1)
-        val noCloneDomain: (String, JSONObject) -> JSONObject = { op, payload ->
-            if (op == "routingDraft" && payload.getString("op") == "matchPending") {
-                obj("schemaVersion" to 1, "matches" to JSONArray(listOf(0, JSONObject.NULL, 1)))
-            } else Native.domain(op, payload)
-        }
-        val restored = RoutingDraft.load(draft.compose(), removed, noCloneDomain)
+        // Undo restoring a removed identical endpoint: the text stays with the row it was typed in, and is not cloned.
+        val restored = RoutingDraft.load(draft.compose(), draft.removeDnsRow(1))
         assertEquals(listOf("", "", "second.lan"), restored.dnsRows.map(DnsRow::pending))
     }
 

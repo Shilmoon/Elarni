@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import Elarni
 
-/// Replays all 38 cases of the shared Rust contract fixture `native/elarni-domain/tests/fixtures/routing_changes.json`
+/// Replays all 39 cases of the shared Rust contract fixture `native/elarni-domain/tests/fixtures/routing_changes.json`
 /// live through Swift's `RoutingDraftDomain`, `RoutingChanges`, and `RoutingDraft` with zero divergences.
 @MainActor
 final class RoutingChangesContractTests: XCTestCase {
@@ -133,7 +133,7 @@ final class RoutingChangesContractTests: XCTestCase {
 
   func testFixtureCoversAll38CasesAcrossAllFourOperations() throws {
     let cases = try loadCases()
-    XCTAssertEqual(cases.count, 38)
+    XCTAssertEqual(cases.count, 39)
     let ops = Set(cases.compactMap { ($0["payload"] as? [String: Any])?["op"] as? String })
     XCTAssertEqual(ops, ["normalize", "describe", "undo", "matchPending"])
   }

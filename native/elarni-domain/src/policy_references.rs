@@ -23,8 +23,10 @@ use crate::policy::{
 use crate::policy_edit::{self, PolicyEdit};
 use crate::policy_manifest::has_duplicate_folded_keys;
 use crate::profile::{POLICY_GROUP_IMPORT_V1, validate_elarni_groups};
-use crate::routing::{MAX_MANAGED_SOURCES, ManagedDestination, RouteOrder};
-use crate::subscription::MergeMatchQuality;
+use crate::routing::{
+    DnsType, HappRoutingProfile, MAX_MANAGED_SOURCES, ManagedDestination, RouteOrder, validate_dns,
+};
+use crate::subscription::{MergeMatchQuality, valid_fallback_host};
 
 const MAX_IMPACT_PROFILES: usize = 512;
 const MAX_PER_APP_TARGETS: usize = 4_096;
@@ -2258,31 +2260,6 @@ fn check_backup_header(
     ensure_limit("policyGroups", groups, MAX_POLICY_GROUPS)
 }
 
-fn valid_fetch_host(host: &str) -> bool {
-    if host.is_empty()
-        || host.len() > 253
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
-    {
-        return false;
-    }
-    // Host-only: reject explicit ports (unless IPv6 literal in brackets).
-    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
-        return false;
-    }
-    let Ok(u) = url::Url::parse(&format!("https://{host}")) else {
-        return false;
-    };
-    u.port().is_none()
-        && u.username().is_empty()
-        && u.password().is_none()
-        && u.path() == "/"
-        && u.query().is_none()
-        && u.fragment().is_none()
-        && u.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host))
-}
-
 fn valid_fetch_range(value: &str, low: u32, high: u32) -> bool {
     let parts: Vec<&str> = value.split('-').collect();
     if parts.is_empty() || parts.len() > 2 {
@@ -2345,7 +2322,7 @@ fn validate_backup_sub_meta(sub: &mut BackupSubscriptionV2) -> Result<(), Policy
         sub.fallback_hosts = None;
     }
     if let Some(hosts) = &sub.fallback_hosts
-        && (hosts.len() > 8 || hosts.iter().any(|h| !valid_fetch_host(h)))
+        && (hosts.len() > 8 || hosts.iter().any(|h| !valid_fallback_host(h)))
     {
         return Err(PolicyError::InvalidField("fallbackHosts"));
     }
@@ -2362,13 +2339,13 @@ fn validate_backup_sub_meta(sub: &mut BackupSubscriptionV2) -> Result<(), Policy
                     }
                 }
                 "connectAddress" => {
-                    if !v.is_empty() && !valid_fetch_host(v) {
+                    if !v.is_empty() && !valid_fallback_host(v) {
                         return Err(PolicyError::InvalidField("fetchOptions"));
                     }
                     connect_addr = v.as_str();
                 }
                 "httpHost" => {
-                    if !v.is_empty() && !valid_fetch_host(v) {
+                    if !v.is_empty() && !valid_fallback_host(v) {
                         return Err(PolicyError::InvalidField("fetchOptions"));
                     }
                     http_host = v.as_str();
@@ -3205,14 +3182,14 @@ pub fn remap_backup_catalog_v2_fresh(
 // Closed Happ routing profile & Xray node config validation / projection
 // ---------------------------------------------------------------------------
 
-fn valid_happ_url(raw: &str, https_only: bool) -> bool {
+fn valid_happ_url(raw: &str) -> bool {
     if raw.is_empty() || raw.len() > 8_192 || raw.chars().any(char::is_control) {
         return false;
     }
     let Ok(u) = url::Url::parse(raw) else {
         return false;
     };
-    (u.scheme() == "https" || (!https_only && u.scheme() == "http"))
+    matches!(u.scheme(), "http" | "https")
         && u.host_str().is_some()
         && u.username().is_empty()
         && u.password().is_none()
@@ -3328,7 +3305,7 @@ fn validate_and_project_happ_profile(
                     };
                     validate_managed_source_id(id)?;
                     if !seen.insert(id)
-                        || !valid_happ_url(u, false)
+                        || !valid_happ_url(u)
                         || !matches!(mode, "exact" | "subdomains")
                     {
                         return Err(err());
@@ -3367,15 +3344,9 @@ fn validate_and_project_happ_profile(
                 matches!(s, "AsIs" | "IPIfNonMatch" | "IPOnDemand")
             })?,
             "RemoteDNSType" | "DomesticDNSType" => check_str(val, &|s| matches!(s, "DoH" | "DoU"))?,
-            "RemoteDNSDomain" | "DomesticDNSDomain" => {
-                check_str(val, &|s| s.is_empty() || valid_happ_url(s, true))?
-            }
-            "RemoteDNSIP" | "DomesticDNSIP" | "RemoteDns" | "DomesticDns" => {
-                check_str(val, &|s| s.is_empty() || s.parse::<IpAddr>().is_ok())?
-            }
-            "Geoipurl" | "Geositeurl" => {
-                check_str(val, &|s| s.is_empty() || valid_happ_url(s, false))?
-            }
+            "RemoteDNSDomain" | "DomesticDNSDomain" | "RemoteDNSIP" | "DomesticDNSIP"
+            | "RemoteDns" | "DomesticDns" => check_str(val, &|_| true)?,
+            "Geoipurl" | "Geositeurl" => check_str(val, &|s| s.is_empty() || valid_happ_url(s))?,
             "LastUpdated" => match val {
                 Value::Null => continue,
                 Value::String(s) if s.len() <= 128 && !s.chars().any(char::is_control) => {
@@ -3428,6 +3399,21 @@ fn validate_and_project_happ_profile(
         out.insert(key.to_owned(), projected_val);
     }
 
+    // The Remote and Domestic fields, checked as an import checks them.
+    let dns: Map<String, Value> = out
+        .iter()
+        .filter(|(key, _)| {
+            has_word(
+                "RemoteDNSType RemoteDNSDomain RemoteDNSIP RemoteDns DomesticDNSType DomesticDNSDomain DomesticDNSIP DomesticDns",
+                key,
+            )
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let mut dns: HappRoutingProfile = serde_json::from_value(dns.into()).map_err(|_| err())?;
+    dns.fill_happ_defaults();
+    dns.validate().map_err(|_| err())?;
+
     if let Some(raw_lookups) = out.get("DnsLookups").cloned() {
         let lm = raw_lookups
             .as_object()
@@ -3457,13 +3443,12 @@ fn validate_and_project_happ_profile(
                 None => "",
                 Some(v) => v.as_str().ok_or_else(err)?,
             };
-            match kind {
-                "DoH"
-                    if valid_happ_url(url_s, true)
-                        && (ip_s.is_empty() || ip_s.parse::<IpAddr>().is_ok()) => {}
-                "DoU" if ip_s.parse::<IpAddr>().is_ok() && url_s.is_empty() => {}
+            let dns_type = match kind {
+                "DoH" => DnsType::DoH,
+                "DoU" => DnsType::DoU,
                 _ => return Err(err()),
-            }
+            };
+            validate_dns(dns_type, url_s, ip_s, "DnsLookups").map_err(|_| err())?;
             let mut pr = Map::from_iter([("Type".to_owned(), Value::String(kind.to_owned()))]);
             if !url_s.is_empty() {
                 pr.insert("Url".to_owned(), Value::String(url_s.to_owned()));
