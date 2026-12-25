@@ -956,10 +956,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
       return found(step: 2, siteErrorKept: _active != null && _hasOverviewError);
     }
     if (word) {
-      if (_active != null && _isOverviewPending) {
-        if (tun && app != null) return found(step: 2);
-        return found(pending: true);
-      }
+      if (_active != null && _isOverviewPending) return found(pending: true);
       if (_active != null && _hasOverviewError) {
         // Explicit Step-2 Per-App verdict (including apps set to follow rules
         // or unlisted apps in proxyOnly mode) stays visible alongside site error.

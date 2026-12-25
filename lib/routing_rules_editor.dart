@@ -30,7 +30,7 @@ Future<String?> classifyAndAddRules({
   required RuleAction action, required List<String> items,
   required Map<String, TextEditingController> fields,
   required bool Function(String url, RuleAction action) onAddSource,
-  required bool Function() cancelled,
+  required bool Function() cancelled, VoidCallback? onBeforeAdd,
 }) async {
   try {
     final meanings = <RuleMeaning?>[];
@@ -43,6 +43,7 @@ Future<String?> classifyAndAddRules({
     for (var i = 0; i < items.length; i++) {
       if (meanings[i]?.invalidAddress == true) return l10n.ruleInvalidAddress(items[i]);
     }
+    onBeforeAdd?.call();
     for (var i = 0; i < items.length; i++) {
       final item = items[i];
       if (_isLink(item)) {
@@ -2950,10 +2951,14 @@ class _CustomRuleDialogState extends State<_CustomRuleDialog> {
   }
 
   ({List<String> domains, List<String> ips})? _parseMatchers() {
-    final tokens = _matchers.text
-        .split(RegExp(r'\s+'))
-        .where((t) => t.isNotEmpty)
-        .toList();
+    // A comma separates matchers too, but in a pattern it is part of it.
+    final tokens = [
+      for (final match in RegExp(
+        r'!*regexp:\S*|[^\s,]+',
+        caseSensitive: false,
+      ).allMatches(_matchers.text))
+        match[0]!,
+    ];
     if (tokens.isEmpty) return null;
     final domains = <String>[];
     final ips = <String>[];

@@ -1689,7 +1689,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     bool Function() isInline,
   ) {
     final client = widget.explain, files = _draftFiles;
-    final before = _captureSnapshot();
+    _EditorSnapshot? before;
     var cancelled = false;
     late final void Function({bool notify}) cancel;
     void finish({bool notify = true}) {
@@ -1712,11 +1712,13 @@ class _RoutingEditorState extends State<RoutingEditor> {
           onAddSource: _addSource,
           cancelled: () =>
               cancelled || !mounted || !identical(widget.explain, client),
+          onBeforeAdd: () => before = _captureSnapshot(),
         );
         // The list limit can refuse a link after others were added.
-        if (!cancelled &&
-            mounted &&
-            !_sameJson(before.profile, _compose())) {
+        if (before case final before?
+            when !cancelled &&
+                mounted &&
+                !_sameJson(before.profile, _compose())) {
           _pushUndo(before);
         }
         if (error != null && !cancelled && !isInline() && mounted)

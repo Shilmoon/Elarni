@@ -2340,6 +2340,27 @@ void main() {
     expect((stepOp('other'), stepOp('rules') < 1), (1, true));
   });
 
+  testWidgets('an app that follows the rules has no answer before they are read', (tester) async {
+    final gate = Completer<void>();
+    await pump(
+      tester,
+      settle: false,
+      settings: _vpn.copyWith(
+        perAppMode: 'proxyOnly',
+        perAppProcesses: ['/Applications/Telegram.app/'],
+        perAppTargets: {'/Applications/Telegram.app/': 'routing'},
+      ),
+      explainGate: (op, _) => op == 'routingOverview' ? gate.future : Future.value(),
+    );
+    await tester.enterText(find.byKey(const Key('routing-check')), 'telegram');
+    await tester.pump();
+    expect(find.descendant(of: find.byKey(const Key('routing-check-box')), matching: find.text(l10n.checkReading)), findsOneWidget);
+    expect(find.textContaining('Stops at step'), findsNothing);
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Matching rule in step 3:'), findsOneWidget);
+  });
+
   testWidgets('unreadable or unavailable explain degrades gracefully while steps 1-2 and picker render', (tester) async {
     final step4 = find.byKey(const Key('routing-step-other'));
     for (final code in ['invalid_routing', 'native_unavailable']) {
