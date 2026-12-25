@@ -356,8 +356,9 @@ class ChangedFilesRouting(WorkflowStep):
                         self.assertIn(check, commands)
 
     def test_the_iphone_tests_left_alone_on_main_get_their_rust_target(self):
-        # Without the iPhone builds, whose step installs both targets; a new runner has neither.
-        self.assertIn('\nrustup target add aarch64-apple-ios-sim\n', '\n' + step('checks.yml', 'name: iOS tests on Simulator')[1])
+        # Without the iPhone builds; a new runner has neither target.
+        first, tests = [entry['run'] for entry in job_steps('checks.yml', 'checks') if entry.get('if') == 'matrix.ios || matrix.ios_ui']
+        self.assertEqual(first, 'rustup target add aarch64-apple-ios aarch64-apple-ios-sim')
 
     def test_documentation_runs_no_platform_job(self):
         for event in ('pull_request', 'push'):
