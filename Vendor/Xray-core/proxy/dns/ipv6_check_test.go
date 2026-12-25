@@ -781,6 +781,34 @@ type preferredOutboundManager struct {
 func (m preferredOutboundManager) GetHandler(tag string) outbound.Handler { return m.byTag[tag] }
 func (m preferredOutboundManager) GetDefaultHandler() outbound.Handler    { return nil }
 
+// Recovery through more rule sets than the table has room for: a group's check in the one in use replaces its
+// check in the one before.
+func TestIPv6ChecksOfGroupsSurviveManyRuleSets(t *testing.T) {
+	check := newIPv6Check(func(_ context.Context, _ string, dest net.Destination) (net.Conn, error) {
+		if dest.Address.Family().IsIPv6() {
+			return nil, errors.New("network is unreachable")
+		}
+		return tlsServerConn(t), nil
+	}, func(string, net.Destination, string) string { return "default" }, nil,
+		[]ipv6Service{{tcp443("2606:4700:4700::1111"), tcp443("1.1.1.1")}})
+	t.Cleanup(check.close)
+	for _, set := range []string{"own", "backup-1", "backup-2", "backup-3", "backup-4"} {
+		for _, group := range []string{"g1", "g2", "g3", "g4"} {
+			key := routing.DNSContextKey{
+				View: set, RuleSet: set,
+				Owner:           routing.FlowOwnerKey{Role: routing.FlowOwnerPolicyGroup, PolicyGroup: group},
+				Member:          "exit-" + group,
+				OwnerGeneration: 1,
+			}
+			check.deadOutboundContext("elarni-tun", key)
+			settledContextIPv6(t, check, "elarni-tun", key)
+			if dead := check.deadOutboundContext("elarni-tun", key); dead != key.Member {
+				t.Fatalf("rule set %s, group %s: the outbound without IPv6 is %q, want %q", set, group, dead, key.Member)
+			}
+		}
+	}
+}
+
 // PR 21 (F6): divergent AAAA across exits (Exit A IPv6-alive vs Exit B IPv6-dead) and per-member
 // preferredIp (ForceIPv4 suppresses AAAA without probing; ForceIPv6 keeps AAAA; AsIs uses checkIPv6).
 func TestPolicyDivergentAAAAAndPerMemberPreferredIP(t *testing.T) {

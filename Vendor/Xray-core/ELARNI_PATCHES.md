@@ -335,6 +335,8 @@ and a path that ends with `/` for the whole folder.
   `proxy/dns/dns.go` does the same for the other record types. One platform exchange runs per name
   and type at a time, for forwarded types as for addresses, so a platform resolver whose question
   comes back through the tunnel waits for itself until the step's time ends instead of asking again.
+  When the caller that asks goes away, those that wait ask again, so a listed name does not go to the
+  usual servers because another connection closed.
   Test: `app/dns/system{,_native}_test.go`, `infra/conf/dns_system_test.go`.
 - `app/dns/hosts.go`: fixed addresses take `*.` wildcards at any depth below the name, never the
   name itself. Exact names come first, then the longest wildcard, and there is one answer set.
@@ -351,8 +353,8 @@ and a path that ends with `/` for the whole folder.
   change new queries leave a connection that may be dead, while queries in flight on a healthy one
   finish. A UDP query without an answer is sent once more, a DoH connection has a time limit for its
   setup, and a cached record is replaced rather than changed while others read it. After a move to
-  another server a failed answer is asked for anew. Test:
-  `app/dns/{path_change,nameserver_retired}_test.go`.
+  another server a failed answer is asked for anew. A lookup that joined the query of a connection
+  that closes sends its own. Test: `app/dns/{path_change,nameserver_retired,views}_test.go`.
 - `app/dns/nameserver.go`, `app/dns/dns.go`: `ServerFor` tells the plain address of the server that
   the domain rules name for a name, for the DNS outbound. Test: `app/dns/dns_test.go`.
 - `app/dns/fakedns/fake.go`: addresses keep the full width of their family for pools that begin with
@@ -379,6 +381,9 @@ and a path that ends with `/` for the whole folder.
 - `proxy/dns/ipv6_check.go`: public AAAA records stay for an asker that a process rule sends to a
   freedom outbound or to an outbound the check found reaching IPv6. The query's own inbound is the
   asker's when no loopback re-entered it (the Windows and Linux TUN).
+- `proxy/dns/ipv6_check.go`: a server group's check in one rule set replaces its check in the one
+  before, so that moves between rule sets do not fill the table. Test:
+  `proxy/dns/ipv6_check_test.go`.
 - `proxy/dns/rule_sets.go`: each rule set has its own settings of the DNS outbound, and every query
   on a connection uses the ones in use when it comes. Test: `proxy/dns/rule_sets_test.go`.
 - `infra/conf/dns_proxy.go`, `proxy/dns/{config.proto,config.pb.go,dns.go,rule_sets.go}`: a range in a
@@ -999,6 +1004,9 @@ code does the same, so nothing of them is left to carry over:
   before a dial, not on a timer. The engines age keys by Go's monotonic clock, which stops during
   sleep, and kept sending with a key the server had dropped, for 15 s of awake time. Test:
   `proxy/wireguard/sleep_test.go`.
+- `proxy/wireguard/{client,netstack}.go`: a lookup inside the tunnel ends with the flow that asks,
+  instead of after 10 s for each DNS server that does not answer. An XUDP flow's lookups outlive the
+  connection that began it. Test: `proxy/wireguard/client_test.go`.
 - `proxy/wireguard/netstack.go`: each UDP reply is read whole instead of being cut at 8 KiB. Test:
   `proxy/wireguard/netstack_test.go`.
 - `proxy/wireguard/{netstack,client,tun}.go`: buffers of injected packets return to gVisor's pools,

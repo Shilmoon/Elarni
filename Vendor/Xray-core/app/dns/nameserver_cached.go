@@ -86,18 +86,23 @@ func fetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOp
 		key += "#" + strconv.FormatUint(asks.Load(), 10)
 	}
 
-	v, _, _ := s.getCacheController().requestGroup.Do(key, func() (any, error) {
-		return doFetch(ctx, s, fqdn, option), nil
-	})
-	ret := v.(result)
-
-	return ret.ips, ret.ttl, ret.error
+	for {
+		v, _, _ := s.getCacheController().requestGroup.Do(key, func() (any, error) {
+			return doFetch(ctx, s, fqdn, option), nil
+		})
+		ret := v.(result)
+		if !ret.cancelled || ctx.Err() != nil {
+			return ret.ips, ret.ttl, ret.error
+		}
+	}
 }
 
 type result struct {
 	ips []net.IP
 	ttl uint32
 	error
+	// The lookup failed because its caller went away, not at its time: the others ask again.
+	cancelled bool
 }
 
 func doFetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) result {
@@ -149,7 +154,8 @@ func doFetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IP
 	}
 
 	log.Record(&log.DNSLog{Server: s.getCacheController().name, Domain: fqdn, Result: ips, Status: log.DNSQueried, Elapsed: time.Since(start), Error: err})
-	return result{ips, rTTL, err}
+	cancelled := err != nil && ctx.Err() == context.Canceled && cache.context().Err() == nil
+	return result{ips, rTTL, err, cancelled}
 }
 
 func merge(option dns.IPOption, rec4 *IPRecord, rec6 *IPRecord, errs ...error) ([]net.IP, int32, error) {
