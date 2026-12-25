@@ -15,7 +15,6 @@ import (
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/infra/conf"
 	"github.com/xtls/xray-core/internal/coretest"
-	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
@@ -282,22 +281,6 @@ func certificate() *tls.Certificate {
 	return parsed
 }
 
-func listenXHTTP(t *testing.T, settings string) string {
-	protocol := xhttpSettings(t, settings)
-	stream := &internet.MemoryStreamConfig{
-		ProtocolName:     "splithttp",
-		ProtocolSettings: protocol,
-		SecurityType:     "tls",
-		SecuritySettings: &tls.Config{Certificate: []*tls.Certificate{certificate()}},
-	}
-	ln, err := splithttp.ListenXH(context.Background(), net.LocalHostIP, freePort(t), stream, func(conn stat.Connection) { go serveApp(conn) })
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-	return ln.Addr().String()
-}
-
 func xhttpSettings(t *testing.T, settings string) *splithttp.Config {
 	var c conf.SplitHTTPConfig
 	if err := json.Unmarshal([]byte(settings), &c); err != nil {
@@ -311,16 +294,11 @@ func xhttpSettings(t *testing.T, settings string) *splithttp.Config {
 }
 
 func xhttpTransport(t *testing.T, l *line, name, settings string) transport {
-	relayAddr := l.relay(t, listenXHTTP(t, `{"path":"/x"}`))
-	stream := &internet.MemoryStreamConfig{
-		ProtocolName:     "splithttp",
-		ProtocolSettings: xhttpSettings(t, settings),
-		SecurityType:     "tls",
-		SecuritySettings: &tls.Config{ServerName: "localhost", AllowInsecure: true},
-	}
+	relayAddr := l.relay(t, xhttpServer(t, false, nil, func(conn stat.Connection) { serveApp(conn) }))
+	client := xhttpClient(t, false, settings)
 	dest := destination(t, relayAddr)
 	return transport{name: name, dial: func(ctx context.Context) (gonet.Conn, error) {
-		return splithttp.Dial(ctx, dest, stream)
+		return splithttp.Dial(ctx, dest, client)
 	}}
 }
 

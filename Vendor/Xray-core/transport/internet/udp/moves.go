@@ -154,21 +154,7 @@ func (c *connEntry) isFirstNamed() bool {
 // for a named (FakeDNS or domain) link, FlowRoute.Resolved() or the latched remoteFirst reply IP,
 // or nil while unknown. Caller holds v.Lock() or v.RLock().
 func (c *connEntry) authoritativeFirst() net.Address {
-	if !c.isFirstNamed() {
-		if c.first.Address != nil && c.first.Address.Family().IsIP() {
-			return c.first.Address
-		}
-		return nil
-	}
-	if c.route != nil {
-		if resolved := c.route.Resolved(); resolved != nil && resolved.Family().IsIP() {
-			return resolved
-		}
-	}
-	if c.remoteFirst != nil && c.remoteFirst.Family().IsIP() {
-		return c.remoteFirst
-	}
-	return nil
+	return c.authoritativeFirstForPort(c.first.Port)
 }
 
 // authoritativeFirstForPort returns the authoritative IP of c.first on the specified port:

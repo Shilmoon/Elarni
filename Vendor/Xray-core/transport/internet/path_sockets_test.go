@@ -385,6 +385,8 @@ func TestPathChangeHoldsASocketWithoutARoute(t *testing.T) {
 	}{
 		{"no route, then another source", noRouteError, stdnet.IPv4(192, 0, 2, 7)},
 		{"no route, then the same source", noRouteError, stdnet.IPv4(127, 0, 0, 1)},
+		// the Windows binder's answer to a dial for which no physical network has a route
+		{"no route for the binder, then another source", ErrRouteUnavailable, stdnet.IPv4(192, 0, 2, 7)},
 		{"no descriptor", syscall.EMFILE, nil},
 	} {
 		f := newPathFixture(t)

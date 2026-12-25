@@ -24,35 +24,27 @@ import (
 // A live server that stops reading keeps its window shut and answers each window probe: the dead-peer check
 // must not take it for a dead one. TCP_USER_TIMEOUT would end it since Linux 5.11.
 func TestDeadPeerCheckKeepsLivePeerThatStopsReading(t *testing.T) {
-	shortCheck(t, 500*time.Millisecond, 10*time.Second)
-	f := newPathFixture(t)
-	conn, server := f.dial(t, context.Background())
-	network(t, localAddresses{listed: true, up: map[string]bool{"127.0.0.1": true}}, false, stdnet.IPv4(192, 0, 2, 7))
-	pathChanged()
-	if got := keepAliveIdle(t, conn); got != int(deadPeerIdle.Seconds()) {
-		t.Fatalf("keepalive idle %d s: the check did not start", got)
-	}
-	failed := make(chan error, 1)
-	go func() {
-		chunk := make([]byte, 64<<10)
-		for {
-			if _, err := conn.Write(chunk); err != nil {
-				failed <- err
-				return
-			}
+	checkKeepsLivePeerThatStopsReading(t, false, func() {
+		network(t, localAddresses{listed: true, up: map[string]bool{"127.0.0.1": true}}, false, stdnet.IPv4(192, 0, 2, 7))
+		pathChanged()
+	}, deadPeerIdle)
+}
+
+// settingsBack waits until conn has its own settings again, which the check gives back after its window. live,
+// if not nil, tells whether the connection still works: meanwhile and at the end.
+func settingsBack(t *testing.T, conn net.Conn, own socketSettings, live func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(deadPeerWindow + 2*time.Second); ownSettings(t, conn) != own; time.Sleep(100 * time.Millisecond) {
+		if live != nil && !live() {
+			t.Fatal("the check ended a live connection")
 		}
-	}()
-	time.Sleep(6 * deadPeerTimeout) // the server's window stays shut, its probes answered
-	select {
-	case err := <-failed:
-		t.Fatalf("the check ended a live server that stopped reading: %v", err)
-	default:
+		if time.Now().After(deadline) {
+			t.Fatalf("settings %+v after the window, want the socket's own %+v", ownSettings(t, conn), own)
+		}
 	}
-	server.SetReadDeadline(time.Now().Add(time.Second))
-	if _, err := io.ReadFull(server, make([]byte, 1<<20)); err != nil {
-		t.Fatalf("the server could not read on: %v", err)
+	if live != nil && !live() {
+		t.Fatal("the check ended a live connection")
 	}
-	conn.Close()
 }
 
 // blackhole drops every packet of conn's tuple, both ways, as a path that died beyond the first hop does:
@@ -325,19 +317,7 @@ func TestSameSourceCheckEndsBlackholedConnectionsAndKeepsLiveOnes(t *testing.T) 
 			t.Error(err)
 		}
 	}
-	deadline := time.Now().Add(deadPeerWindow + 2*time.Second)
-	for ownSettings(t, live) != own {
-		if !alive(t, live, liveServer) {
-			t.Fatal("the check ended a live connection")
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("settings %+v after the window, want the socket's own %+v", ownSettings(t, live), own)
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if !alive(t, live, liveServer) {
-		t.Fatal("the check ended a live connection")
-	}
+	settingsBack(t, live, own, func() bool { return alive(t, live, liveServer) })
 	select {
 	case err := <-failed:
 		t.Fatalf("the check ended a live server that keeps its window shut: %v", err)
@@ -381,13 +361,7 @@ func TestSameSourceCheckKeepsAConnectionThatWasOfflineAndCameBack(t *testing.T) 
 	if _, err := io.ReadFull(server, got); err != nil {
 		t.Fatalf("the data held through the gap did not arrive: %v", err)
 	}
-	deadline := time.Now().Add(deadPeerWindow + 2*time.Second)
-	for ownSettings(t, conn) != own {
-		if time.Now().After(deadline) {
-			t.Fatalf("settings %+v after the window, want the socket's own %+v", ownSettings(t, conn), own)
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+	settingsBack(t, conn, own, nil)
 	if !alive(t, conn, server) {
 		t.Fatal("the check ended a connection that came back from a gap")
 	}
@@ -445,11 +419,7 @@ func TestSameSourceCheckEndsABackedOffSenderAndKeepsOneThatRecovers(t *testing.T
 	if !alive(t, recovering, server) {
 		t.Fatal("the check ended a sender whose path came back")
 	}
-	for deadline := time.Now().Add(deadPeerWindow + 2*time.Second); ownSettings(t, recovering) != own; time.Sleep(100 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("settings %+v after the episode ended, want the socket's own %+v", ownSettings(t, recovering), own)
-		}
-	}
+	settingsBack(t, recovering, own, nil)
 	if !alive(t, recovering, server) {
 		t.Fatal("the check ended a sender whose path came back")
 	}
@@ -675,17 +645,7 @@ func TestPathChangeJudgesASourceOnADownInterfaceByEvidence(t *testing.T) {
 		// It ended at once before the check judged such a source by evidence.
 		t.Logf("the connection on a dead path ended %v after the change (check timeout %v)", time.Since(changed).Round(10*time.Millisecond), deadPeerTimeout)
 	}
-	for deadline := time.Now().Add(deadPeerWindow + 2*time.Second); ownSettings(t, live) != own; time.Sleep(100 * time.Millisecond) {
-		if !streamEchoes(t, live, liveServer) {
-			t.Fatal("the check cut a working connection whose source's interface is down")
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("settings %+v after the window, want the socket's own %+v", ownSettings(t, live), own)
-		}
-	}
-	if !streamEchoes(t, live, liveServer) {
-		t.Fatal("a working connection whose source's interface is down did not outlive the check")
-	}
+	settingsBack(t, live, own, func() bool { return streamEchoes(t, live, liveServer) })
 }
 
 // Two changes of the same kind in a row: the first one's check read the loss of a path that died, the path
@@ -738,15 +698,5 @@ func TestSecondChangeStartsTheEvidenceAfresh(t *testing.T) {
 	if !streamEchoes(t, conn, server) {
 		t.Fatal("a poll that read the first path's loss ended the sender after its path came back")
 	}
-	for deadline := time.Now().Add(deadPeerWindow + 2*time.Second); ownSettings(t, conn) != own; time.Sleep(100 * time.Millisecond) {
-		if !streamEchoes(t, conn, server) {
-			t.Fatal("the check ended a sender whose path came back")
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("settings %+v after the window, want the socket's own %+v", ownSettings(t, conn), own)
-		}
-	}
-	if !streamEchoes(t, conn, server) {
-		t.Fatal("the check ended a sender whose path came back")
-	}
+	settingsBack(t, conn, own, func() bool { return streamEchoes(t, conn, server) })
 }
