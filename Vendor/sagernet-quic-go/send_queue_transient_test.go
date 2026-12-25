@@ -153,8 +153,8 @@ func (c *flakyPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return c.PacketConn.WriteTo(p, addr)
 }
 
-// dialFlaky dials a loopback echo server through a flakyPacketConn whose writes fail with errno.
-func dialFlaky(t *testing.T, ctx context.Context, errno error, failFirst int32) (*Conn, *flakyPacketConn, error) {
+// listenEcho starts a loopback server that echoes the first stream of each connection.
+func listenEcho(t *testing.T) *Listener {
 	t.Helper()
 	ln, err := ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{selfSigned(t)}, NextProtos: []string{"t"}}, nil)
 	if err != nil {
@@ -168,13 +168,19 @@ func dialFlaky(t *testing.T, ctx context.Context, errno error, failFirst int32) 
 				return
 			}
 			go func() {
-				str, err := conn.AcceptStream(context.Background())
-				if err == nil {
+				if str, err := conn.AcceptStream(context.Background()); err == nil {
 					io.Copy(str, str)
 				}
 			}()
 		}
 	}()
+	return ln
+}
+
+// dialFlaky dials a loopback echo server through a flakyPacketConn whose writes fail with errno.
+func dialFlaky(t *testing.T, ctx context.Context, errno error, failFirst int32) (*Conn, *flakyPacketConn, error) {
+	t.Helper()
+	ln := listenEcho(t)
 	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)

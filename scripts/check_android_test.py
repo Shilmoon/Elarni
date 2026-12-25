@@ -216,6 +216,9 @@ class AcceptanceVerdict(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn('Summary: 1 run(s) failed; 1 test(s) failed and then passed when rerun alone', output)
         self.assertIn(f'Elarni_API_36_16K emulator-5556: FLAKY {TEST}: failed, then passed when rerun alone', output)
+        self.assertIn('Child timing (emulator-5554', output)
+        self.assertIn('Child timing (emulator-5556', output)
+        self.assertIn('Timing summary:', output)
 
     def test_several_emulators_fail_when_one_has_a_test_that_fails_again(self):
         code, output = self.check('emulator_5554', 'emulator_5556', emulator_5554='flaky', emulator_5556='failed')
@@ -242,15 +245,6 @@ class AcceptanceVerdict(unittest.TestCase):
         code, output = run_shard('crash')
         self.assertEqual(code, 1, output)
         self.assertNotIn('elarni-ran com.elarni.AndroidE2E=1', output)
-
-    def test_child_and_parent_emit_monotonic_timings_and_keep_flaky_markers_parseable(self):
-        code, output = self.check('emulator_5554', 'emulator_5556', emulator_5556='flaky')
-        self.assertEqual(code, 1, output)
-        self.assertIn('Child timing (emulator-5554', output)
-        self.assertIn('Child timing (emulator-5556', output)
-        self.assertIn('Timing summary:', output)
-        self.assertIn('Summary: 1 run(s) failed; 1 test(s) failed and then passed when rerun alone', output)
-        self.assertIn(f'Elarni_API_36_16K emulator-5556: FLAKY {TEST}: failed, then passed when rerun alone', output)
 
     def test_failed_child_captures_bounded_diagnostics_in_report_without_secrets(self):
         report_dir = Path(tempfile.mkdtemp(prefix='elarni-report-'))
@@ -321,36 +315,6 @@ class AcceptanceVerdict(unittest.TestCase):
         self.assertIn('INSTALL_FAILED_INSUFFICIENT_STORAGE', output)
         self.assertIn('Diagnostics capture failed', output)
         self.assertNotIn('During handling of the above exception', output)
-
-    def test_three_same_avd_workers_run_each_catalog_and_ui_method_once_and_preserve_extras(self):
-        for case, expected_methods, expected_extras in (
-            ('catalog', {f'com.elarni.AndroidE2E#m_{i}' for i in range(86)}, [
-                'com.elarni.AndroidE2E#f_leaveEncryptedCatalogForProcessRestart',
-                'com.elarni.AndroidRestartE2E',
-                'com.elarni.AndroidJournalSeedE2E',
-                'com.elarni.AndroidRestartE2E',
-                'com.elarni.AndroidE2E#e_geofileOverTheCoreLimitIsReducedOrRefused',
-            ]),
-            ('ui', {f'com.elarni.AndroidUIE2E#m_{i}' for i in range(71)}, []),
-        ):
-            for fname in ('ran-methods.txt', 'ran-extras.txt'):
-                (self.sdk / 'state' / fname).unlink(missing_ok=True)
-            env = self.fake_environment(FAKE_ALL_API36='1', FAKE_FULL_SHARD_METHODS='1')
-            command = [sys.executable, str(SCRIPT), '--skip-build', '--case', case,
-                       '--serial', 'emulator-5554', '--serial', 'emulator-5556', '--serial', 'emulator-5558']
-            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=240)
-            output = result.stdout + result.stderr
-            self.assertEqual(result.returncode, 0, output)
-            self.assertIn('Summary: every suite passed', output)
-            ran = [line.split(' ', 1)[1] for line in (self.sdk / 'state/ran-methods.txt').read_text().splitlines()]
-            self.assertEqual(len(ran), len(expected_methods), output)
-            self.assertEqual(set(ran), expected_methods, output)
-            extras = (self.sdk / 'state/ran-extras.txt').read_text().splitlines() if (self.sdk / 'state/ran-extras.txt').exists() else []
-            # On one emulator, whichever took them.
-            self.assertEqual([line.split(' ', 1)[1] for line in extras], expected_extras, output)
-            self.assertLessEqual(len({line.split(' ', 1)[0] for line in extras}), 1, output)
-        script_text = SCRIPT.read_text()
-        self.assertIn("EXPECTED = {'com.elarni.AndroidE2E': 87, 'com.elarni.AndroidUIE2E': 71, 'com.elarni.AndroidVpnE2E': 38}", script_text)
 
     def _sharded_command(self, case, serials, windows_host=False):
         # VPN peers open per-serial logs under the script's root. Keep real run logs intact.

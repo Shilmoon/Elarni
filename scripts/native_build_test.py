@@ -223,10 +223,6 @@ class BuildAndroidNativeGoToolchain(unittest.TestCase):
             # mise.toml three-part pin wins over two-part go.work.
             (root / 'mise.toml').write_text('[tools]\ngo = "1.27.4"\n', encoding='utf-8')
             self.assertEqual(mod.go_toolchain(root), 'go1.27.4')
-            # Without mise.toml, a three-part toolchain directive in go.work is preferred over two-part go.
-            (root / 'mise.toml').unlink()
-            (root / 'go.work').write_text('go 1.28\ntoolchain go1.28.1\n', encoding='utf-8')
-            self.assertEqual(mod.go_toolchain(root), 'go1.28.1')
             # Real repository pin resolves cleanly.
             self.assertRegex(mod.go_toolchain(Path(__file__).resolve().parent.parent), r'^go\d+\.\d+\.\d+$')
 

@@ -53,14 +53,9 @@ static ALLOCATOR: hotpath::CountingAllocator<tikv_jemallocator::Jemalloc> =
 #[global_allocator]
 static ALLOCATOR: hotpath::CountingAllocator = hotpath::CountingAllocator::new();
 
-// jemalloc reads this before main. By default it keeps freed pages for ten
-// seconds in four arenas per CPU, which a relay that frees its buffers on many
-// threads pays for with a resident size several times its live heap. One arena
-// (threads still allocate from their own caches) and pages returned after one
-// second keep the resident size near the live heap, at the same throughput and
-// CPU cost. `_RJEM_MALLOC_CONF` in the environment overrides these settings.
+// jemalloc reads this before main, so profiling includes startup allocations.
 #[cfg(all(
-    feature = "jemalloc",
+    feature = "mem-profile",
     any(
         target_os = "android",
         all(
@@ -70,16 +65,9 @@ static ALLOCATOR: hotpath::CountingAllocator = hotpath::CountingAllocator::new()
     )
 ))]
 #[unsafe(export_name = "_rjem_malloc_conf")]
-static MALLOC_CONF: Option<&'static std::ffi::c_char> = {
-    // With `mem-profile`, profiling starts here to include startup allocations.
-    let conf = if cfg!(feature = "mem-profile") {
-        c"narenas:1,dirty_decay_ms:1000,muzzy_decay_ms:0,prof:true,prof_active:true"
-    } else {
-        c"narenas:1,dirty_decay_ms:1000,muzzy_decay_ms:0"
-    };
+static MALLOC_CONF: Option<&'static std::ffi::c_char> =
     // SAFETY: The NUL-terminated configuration has static storage duration.
-    Some(unsafe { &*conf.as_ptr() })
-};
+    Some(unsafe { &*c"prof:true,prof_active:true".as_ptr() });
 
 #[cfg(feature = "restful-api")]
 pub mod api;
@@ -124,18 +112,6 @@ use crate::{
     observe::Observer,
     utils::{dual_socket::to_ipv4_mapped, log::fetch_add_req_cnt},
 };
-#[cfg(all(
-    test,
-    feature = "jemalloc",
-    any(
-        target_os = "android",
-        all(
-            any(target_os = "linux", target_os = "macos"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )
-    )
-))]
-mod alloc_conf_test;
 #[cfg(test)]
 mod manager_tests;
 pub enum ProxyRequest<T = AnyTcp, I = AnyUdpRecv, O = AnyUdpSend> {

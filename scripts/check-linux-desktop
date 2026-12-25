@@ -214,16 +214,12 @@ def session(args):
         screenshot_code="import gi;gi.require_version('Gdk','3.0');from gi.repository import Gdk;w=Gdk.get_default_root_window();p=Gdk.pixbuf_get_from_window(w,0,0,w.get_width(),w.get_height());p.savev("+repr(str(output/'release.png'))+",'png',[],[])"
         run('/usr/bin/python3','-c',screenshot_code,env=screenshot_env)
         run(str(args.app/'elarni'),'socks://127.0.0.1:18090#Linux%20fixture')
-        import_status=None
         def imported_catalog():
-            nonlocal import_status
             reader=Core(args.app/'elarni-core')
             try: catalog=reader.request('loadCatalog',{}).get('catalog',{}).get('committed',{})
             finally: reader.close()
             nodes=[node for source in catalog.get('subscriptions',[]) for node in source.get('nodes',[])]
-            summary=[node.get('name') for node in nodes]
-            if import_status!=summary:
-                import_status=summary;print('Imported fixture nodes:',summary,flush=True)
+            print('Imported fixture nodes:',[node.get('name') for node in nodes],flush=True)
             return len(nodes)==1 and nodes[0].get('name')=='Linux fixture'
         def close_release():
             # The fixture's watcher shows the tray icon, so closing the window only hides it.

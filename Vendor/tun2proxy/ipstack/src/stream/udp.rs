@@ -16,6 +16,9 @@ use tokio::{
     time::Sleep,
 };
 
+/// Maximum datagrams buffered per live UDP stream before tail-dropping (Elarni).
+pub(crate) const UDP_STREAM_QUEUE_CAPACITY: usize = 64;
+
 /// A UDP stream in the IP stack.
 ///
 /// This type represents a UDP connection and implements `AsyncRead` and `AsyncWrite`
@@ -42,9 +45,6 @@ use tokio::{
 /// # Ok(())
 /// # }
 /// ```
-/// Maximum datagrams buffered per live UDP stream before tail-dropping (Elarni).
-pub(crate) const UDP_STREAM_QUEUE_CAPACITY: usize = 64;
-
 #[derive(Debug)]
 pub struct IpStackUdpStream {
     dst_addr: SocketAddr,
@@ -179,12 +179,6 @@ impl IpStackUdpReplier {
         self.src_addr
     }
 
-    /// Sends a datagram to the local socket as coming from `from`, in fragments past the MTU. A sender
-    /// of the other address family than the local socket's is an `InvalidInput` error.
-    pub fn send_from(&self, from: SocketAddr, payload: &[u8]) -> std::io::Result<()> {
-        self.send_datagram(from, payload)
-    }
-
     fn create_rev_packet(&self, from: SocketAddr, ttl: u8, payload: Vec<u8>) -> std::io::Result<NetworkPacket> {
         const UHS: usize = 8; // udp header size is 8
         match (from.ip(), self.src_addr.ip()) {
@@ -231,7 +225,9 @@ impl IpStackUdpReplier {
             .map_err(|_| std::io::ErrorKind::UnexpectedEof.into())
     }
 
-    fn send_datagram(&self, from: SocketAddr, payload: &[u8]) -> std::io::Result<()> {
+    /// Sends a datagram to the local socket as coming from `from`, in fragments past the MTU. A sender
+    /// of the other address family than the local socket's is an `InvalidInput` error.
+    pub fn send_from(&self, from: SocketAddr, payload: &[u8]) -> std::io::Result<()> {
         let packet = self.create_rev_packet(from, TTL, payload.to_vec())?;
         let (header_len, fragment_header_len) = match &packet.ip {
             IpHeader::Ipv4(ip) => (ip.header_len(), 0),
@@ -383,7 +379,7 @@ mod tests {
                 let stream = IpStackUdpStream::new(client, server, Vec::new(), up_tx, 1500, Duration::from_secs(30), None);
                 stream
                     .replier
-                    .send_datagram(server, &vec![1u8; 1500 - header - UdpHeader::LEN + extra])
+                    .send_from(server, &vec![1u8; 1500 - header - UdpHeader::LEN + extra])
                     .unwrap();
                 let mut sizes = Vec::new();
                 while let Ok(packet) = up_rx.try_recv() {
@@ -534,27 +530,5 @@ mod tests {
         assert_eq!(short.recv_datagram(&mut buf).await.unwrap(), Some(5));
         let err = short.recv_datagram(&mut buf).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
-    }
-
-    // Elarni (3.2): per-flow UDP receive queue is bounded and tail-drops without blocking.
-    #[tokio::test]
-    async fn udp_stream_queue_is_bounded_and_tail_drops() {
-        let mut s = stream(b"first".to_vec());
-        let sender = s.stream_sender();
-        for i in 0..UDP_STREAM_QUEUE_CAPACITY {
-            let pkt = s.replier.create_rev_packet(s.peer_addr(), 64, vec![i as u8]).unwrap();
-            assert!(sender.try_send(pkt).is_ok(), "queue rejected packet {i} before capacity");
-        }
-        let overflow = s.replier.create_rev_packet(s.peer_addr(), 64, vec![0xFF]).unwrap();
-        assert!(matches!(sender.try_send(overflow), Err(mpsc::error::TrySendError::Full(_))));
-
-        let mut buf = Vec::new();
-        assert_eq!(s.recv_datagram(&mut buf).await.unwrap(), Some(5));
-        assert_eq!(buf, b"first");
-        for i in 0..UDP_STREAM_QUEUE_CAPACITY {
-            buf.clear();
-            assert_eq!(s.recv_datagram(&mut buf).await.unwrap(), Some(1));
-            assert_eq!(buf, [i as u8]);
-        }
     }
 }

@@ -1114,7 +1114,6 @@
         "Vendor/shadowquic/shadowquic-macros/Cargo.toml",
         "Vendor/shadowquic/shadowquic-macros/src/lib.rs",
         "Vendor/shadowquic/shadowquic/Cargo.toml",
-        "Vendor/shadowquic/shadowquic/src/alloc_conf_test.rs",
         "Vendor/shadowquic/shadowquic/src/config/shadowquic.rs",
         "Vendor/shadowquic/shadowquic/src/direct/outbound.rs",
         "Vendor/shadowquic/shadowquic/src/direct/udp_failure_tests.rs",

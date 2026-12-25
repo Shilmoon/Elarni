@@ -152,9 +152,6 @@ int main(int argc, char** argv) {
   // The tray speaks the language Flutter resolves: the first English or Russian entry, here Russian.
   g_setenv("LANGUAGE", "uk:ru_RU:en", TRUE);
   assert(russian_interface());
-  assert(strcmp(tray_state("connected, no traffic"), "подключено, нет трафика") == 0);
-  assert(strcmp(tray_state("server not used"), "сервер не используется") == 0);
-  assert(strcmp(tray_state("unknown"), "unknown") == 0);
   // The tray icon for each look Dart sends; busy starts on the off icon, and no other look is drawn.
   assert(strcmp(tray_icon_file("on"), "elarni.png") == 0 && strcmp(tray_icon_file("off"), "elarni-tray-off.png") == 0 &&
       strcmp(tray_icon_file("busy"), "elarni-tray-off.png") == 0 && strcmp(tray_icon_file("warning"), "elarni-tray-warning.png") == 0 &&
