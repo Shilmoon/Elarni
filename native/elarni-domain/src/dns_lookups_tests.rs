@@ -789,8 +789,7 @@ fn dns_editor_fixture_matches_compiler_and_format() {
             })
             .unwrap_or_default();
 
-        // all_51_dns_editor_fixture_cases_replay_through_ffi_and_compile checks the unchanged legacy
-        // cases and that no case has divergences.
+        // all_51_dns_editor_fixture_cases_replay_through_ffi_and_compile checks the unchanged legacy cases.
         if case["outcome"]["ok"].as_bool().unwrap() {
             let saved = &case["outcome"]["saved"];
             if case.get("rustDecodeOk").and_then(Value::as_bool) == Some(false) {

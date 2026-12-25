@@ -77,13 +77,6 @@ enum IOSImport {
     return detect(padded)
   }
 
-  static func decodeQRWithCoreImage(_ data: Data) throws -> String {
-    let image = try loadQRThumbnail(data)
-    let values = decodeQRWithCoreImage(image)
-    guard !values.isEmpty else { throw IOSAppError.invalidFile }
-    return values.sorted().joined(separator: "\n")
-  }
-
   static func decodeQR(_ data: Data) async throws -> String {
     try await Task.detached(priority: .userInitiated) {
       let image = try loadQRThumbnail(data)

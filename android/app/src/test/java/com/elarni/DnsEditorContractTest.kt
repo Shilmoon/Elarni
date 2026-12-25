@@ -110,10 +110,8 @@ class DnsEditorContractTest {
             val initial = entry.getJSONObject("initial").copy()
             val initialBefore = initial.toString()
             val edits = entry.objects("edits")
-            val divergence = entry.optJSONObject("divergences")?.optJSONObject("kotlin")
-            if (divergence != null) assertTrue("$name: empty divergence reason", divergence.string("reason").isNotBlank())
-            val expectedDraft = divergence?.optJSONObject("expectedDraft") ?: entry.optJSONObject("expectedDraft")
-            val expectedOutcome = divergence?.optJSONObject("outcome") ?: entry.getJSONObject("outcome")
+            val expectedDraft = entry.optJSONObject("expectedDraft")
+            val expectedOutcome = entry.getJSONObject("outcome")
 
             if (mode == "helper") {
                 val working = initial.copy()

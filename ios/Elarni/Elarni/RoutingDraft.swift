@@ -157,7 +157,7 @@ enum DNSDomain {
           let rawRows = response["rows"] as? [Any],
           let rawPlaced = response["placedRows"] as? [Any],
           let rawHosts = response["hosts"] as? [Any],
-          let importedHosts = stringArray(response["importedHosts"]),
+          let importedHosts = response["importedHosts"] as? [String],
           let fakeDNS = boolValue(response["fakeDns"]),
           let domesticDomainsAbsent = boolValue(response["domesticDomainsAbsent"]),
           let unsupported = boolValue(response["unsupported"]) else {
@@ -182,7 +182,7 @@ enum DNSDomain {
           let rawPlaced = response["placedRows"] as? [Any],
           let rawIssues = response["issues"] as? [Any],
           let set = response["set"] as? [String: Any],
-          let remove = stringArray(response["remove"]) else {
+          let remove = response["remove"] as? [String] else {
       throw DNSDomainError.invalidResponse
     }
     let previewSet = try optionalObject(response["previewSet"])
@@ -198,18 +198,6 @@ enum DNSDomain {
       previewRemove: previewRemove,
       normalizedSystem: normalizedSystem
     )
-  }
-
-  private static func boolValue(_ value: Any?) -> Bool? {
-    guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
-    return number.boolValue
-  }
-
-  private static func intValue(_ value: Any?) -> Int? {
-    guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
-    let double = number.doubleValue
-    guard double.isFinite, floor(double) == double, double >= Double(Int.min), double <= Double(Int.max) else { return nil }
-    return number.intValue
   }
 
   private static func optionalString(_ value: Any?) throws -> String? {
@@ -228,22 +216,11 @@ enum DNSDomain {
     }
   }
 
-  private static func stringArray(_ value: Any?) -> [String]? {
-    guard let raw = value as? [Any] else { return nil }
-    var items: [String] = []
-    items.reserveCapacity(raw.count)
-    for element in raw {
-      guard let text = element as? String else { return nil }
-      items.append(text)
-    }
-    return items
-  }
-
   private static func optionalStringArray(_ value: Any?) throws -> [String]? {
     switch value {
     case nil, is NSNull: return nil
     default:
-      guard let items = stringArray(value) else { throw DNSDomainError.invalidResponse }
+      guard let items = value as? [String] else { throw DNSDomainError.invalidResponse }
       return items
     }
   }
@@ -253,7 +230,7 @@ enum DNSDomain {
           let id = item["id"] as? String,
           let url = item["url"] as? String,
           let ip = item["ip"] as? String,
-          let lists = stringArray(item["lists"]) else {
+          let lists = item["lists"] as? [String] else {
       throw DNSDomainError.invalidResponse
     }
     return DNSRow(
@@ -307,7 +284,6 @@ struct RoutingPresets {
   let profileDefaults: [String: Any]
   let customDNSDefaults: [String: Any]
   let customDNSFields: Set<String>
-  let customDNSFieldOrder: [String]
 
   private final class Cache: @unchecked Sendable {
     let lock = NSLock()
@@ -324,17 +300,9 @@ struct RoutingPresets {
     cache.loader = loader
   }
 
-  private static func exactInt(_ value: Any?) -> Int? {
-    guard let number = value as? NSNumber,
-          CFGetTypeID(number) != CFBooleanGetTypeID(),
-          let intValue = value as? Int,
-          Double(intValue) == number.doubleValue else { return nil }
-    return intValue
-  }
-
   /// Strictly decodes a v1 `routingPresets` reply from `elarni-domain`.
   static func decode(_ response: [String: Any]) throws -> RoutingPresets {
-    guard exactInt(response["schemaVersion"]) == 1,
+    guard intValue(response["schemaVersion"]) == 1,
           let presets = response["presets"] as? [String: Any],
           let russianSites = presets["russianSites"] as? [String],
           !russianSites.isEmpty,
@@ -351,8 +319,7 @@ struct RoutingPresets {
       russianSites: russianSites,
       profileDefaults: profileDefaults,
       customDNSDefaults: customDNSDefaults,
-      customDNSFields: Set(fieldList),
-      customDNSFieldOrder: fieldList
+      customDNSFields: Set(fieldList)
     )
   }
 
@@ -595,7 +562,7 @@ enum RoutingDraftDomain {
       })
     }
     func matchers() throws -> [String] {
-      guard let matchers = stringArray(obj["matchers"]) else { throw RoutingDraftDomainError.invalidResponse }
+      guard let matchers = obj["matchers"] as? [String] else { throw RoutingDraftDomainError.invalidResponse }
       return matchers
     }
     let detail: RoutingDraftChange.Detail
@@ -633,7 +600,7 @@ enum RoutingDraftDomain {
             let host = obj["host"] as? String else { throw RoutingDraftDomainError.invalidResponse }
       detail = .sourceRemoved(sourceID: sourceID, host: host, from: try end("from"))
     case "managedSourcesOrder":
-      guard let hosts = stringArray(obj["orderHosts"]) else { throw RoutingDraftDomainError.invalidResponse }
+      guard let hosts = obj["orderHosts"] as? [String] else { throw RoutingDraftDomainError.invalidResponse }
       detail = .managedSourcesOrder(orderHosts: hosts)
     case "customAdded": detail = .customAdded(matchers: try matchers(), to: try end("to"))
     case "customMoved": detail = .customMoved(matchers: try matchers(), from: try end("from"), to: try end("to"))
@@ -663,35 +630,24 @@ enum RoutingDraftDomain {
   }
 
   private static func decodeRouteOrder(_ raw: Any?) -> [RuleAction]? {
-    guard let names = stringArray(raw), names.count == 3 else { return nil }
+    guard let names = raw as? [String], names.count == 3 else { return nil }
     let actions = names.compactMap(RuleAction.init(rawValue:))
     return actions.count == 3 && Set(actions).count == 3 ? actions : nil
   }
+}
 
-  private static func stringArray(_ raw: Any?) -> [String]? {
-    guard let items = raw as? [Any] else { return nil }
-    var out: [String] = []
-    out.reserveCapacity(items.count)
-    for item in items {
-      guard let text = item as? String else { return nil }
-      out.append(text)
-    }
-    return out
-  }
+private func boolValue(_ raw: Any?) -> Bool? {
+  guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+  return number.boolValue
+}
 
-  private static func boolValue(_ raw: Any?) -> Bool? {
-    guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
-    return number.boolValue
-  }
-
-  private static func intValue(_ raw: Any?) -> Int? {
-    guard let number = raw as? NSNumber,
-          CFGetTypeID(number) != CFBooleanGetTypeID(),
-          !CFNumberIsFloatType(number) else { return nil }
-    var value: Int64 = 0
-    guard CFNumberGetValue(number, .sInt64Type, &value) else { return nil }
-    return Int(exactly: value)
-  }
+private func intValue(_ raw: Any?) -> Int? {
+  guard let number = raw as? NSNumber,
+        CFGetTypeID(number) != CFBooleanGetTypeID(),
+        !CFNumberIsFloatType(number) else { return nil }
+  var value: Int64 = 0
+  guard CFNumberGetValue(number, .sInt64Type, &value) else { return nil }
+  return Int(exactly: value)
 }
 
 extension RoutingProfile {
@@ -707,8 +663,6 @@ struct RoutingDraft {
   static let maxPolicyRules = 128
   private static let maxUndoDepth = 64
 
-  /// Russian national zones and the other domains these services use (owned by Rust `elarni-domain`).
-  static var russianSitesPreset: [String] { (try? RoutingPresets.load().russianSites) ?? [] }
   /// The most downloaded lists the decoder accepts.
   static let maxSources = 125
   /// The fields Custom DNS keeps of the DNS tab (owned by Rust `elarni-domain`).

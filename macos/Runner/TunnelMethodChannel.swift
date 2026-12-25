@@ -1889,20 +1889,6 @@ final class TunnelMethodChannel {
     return object
   }
 
-  nonisolated static func planDigest(_ plan: Data) -> String {
-    Data(SHA256.hash(data: plan)).base64EncodedString()
-  }
-
-  func noteRolledBackPlan(_ candidate: Data, restored previous: Data?) {
-    let candidateDigest = Self.planDigest(candidate)
-    if let previous {
-      let previousDigest = Self.planDigest(previous)
-      rolledBackPlanDigests.remove(previousDigest)
-      guard candidateDigest != previousDigest else { return }
-    }
-    rolledBackPlanDigests.insert(candidateDigest)
-  }
-
   /// The pubspec version, in the version+build form the desktop builds report.
   nonisolated static var bundleVersion: String? {
     guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,

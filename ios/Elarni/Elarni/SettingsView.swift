@@ -828,7 +828,6 @@ extension AutomationConfiguration {
     let nodeIDs: [String]
     let policy: Policy
     let targets: [Target]
-    let secondHost: String?
     let secondAutomatic: Bool
   }
 
@@ -903,7 +902,6 @@ extension AutomationConfiguration {
       nodeIDs: nodeIDs,
       policy: policy,
       targets: targets,
-      secondHost: reply["secondHost"] as? String,
       secondAutomatic: secondAutomatic
     )
   }
@@ -923,56 +921,10 @@ extension AutomationConfiguration {
     )?.targetsAreAutomatic ?? true
   }
 
-  static func keptSecondaryTarget(typed: Target, saved: [Target]) -> Target? {
-    guard let plan = planEditor(
-      saved: AutomationConfiguration(),
-      enabled: true,
-      planEdited: true,
-      fastest: false,
-      ownAddress: true,
-      draftNodes: [],
-      selectedID: "_selected",
-      availableIDs: ["_selected"],
-      typedTarget: typed,
-      savedTargets: saved
-    ), !plan.secondAutomatic, plan.targets.count == 2 else { return nil }
-    return plan.targets[1]
-  }
-
-  static func resolvedTargets(ownAddress: Bool, typed: Target, saved: [Target], hasBackups: Bool) -> [Target] {
-    planEditor(
-      saved: AutomationConfiguration(),
-      enabled: true,
-      planEdited: true,
-      fastest: false,
-      ownAddress: ownAddress,
-      draftNodes: hasBackups ? ["_backup"] : [],
-      selectedID: "_selected",
-      availableIDs: ["_selected", "_backup"],
-      typedTarget: typed,
-      savedTargets: saved
-    )?.targets ?? [defaultPrimaryTarget]
-  }
-
   static func draftServers(from saved: AutomationConfiguration) -> [String] {
     guard saved.policy != .fixed else { return [] }
     var seen = Set<String>()
     return saved.nodeIDs.filter { seen.insert($0).inserted }
-  }
-
-  static func activeBackups(from draftServers: [String], selectedID: String?, availableNodeIDs: Set<String>) -> [String] {
-    planEditor(
-      saved: AutomationConfiguration(),
-      enabled: true,
-      planEdited: true,
-      fastest: false,
-      ownAddress: false,
-      draftNodes: draftServers,
-      selectedID: selectedID,
-      availableIDs: Array(availableNodeIDs),
-      typedTarget: nil,
-      savedTargets: []
-    )?.backups ?? []
   }
 
   static func derived(
@@ -1064,11 +1016,13 @@ struct RecoveryEditor: View {
   private var availableNodeIDs: Set<String> {
     Set(model.nodes.filter { $0.format != "telegram" }.map(\.id))
   }
-  private var activeBackups: [String] {
-    AutomationConfiguration.activeBackups(from: backups, selectedID: model.selected?.id, availableNodeIDs: availableNodeIDs)
-  }
-  private var resolvedTargets: [AutomationConfiguration.Target] {
-    AutomationConfiguration.resolvedTargets(ownAddress: ownAddress, typed: typedTarget, saved: initialTargets, hasBackups: !activeBackups.isEmpty)
+  /// The page's plan with recovery on: its backups and checks; nil when the domain refuses it.
+  private var plan: AutomationConfiguration.EditorPlan? {
+    AutomationConfiguration.planEditor(
+      saved: AutomationConfiguration(), enabled: true, planEdited: true, fastest: fastest, ownAddress: ownAddress,
+      draftNodes: backups, selectedID: model.selected?.id, availableIDs: Array(availableNodeIDs),
+      typedTarget: typedTarget, savedTargets: initialTargets
+    )
   }
   private var updated: IOSPreferences {
     var next = model.preferences
@@ -1141,23 +1095,19 @@ struct RecoveryEditor: View {
           .disabled(!value.enabled && model.selected == nil)
           .accessibilityIdentifier("recoveryEnabled")
       } footer: {
-        if !value.enabled && model.selected == nil {
-          VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
+          if !value.enabled && model.selected == nil {
             Text("Select a server on Home before turning on connection recovery.")
-            recoveryFooter
-          }
-        } else if value.enabled {
-          Text("Stop always cancels it.")
-        } else {
-          VStack(alignment: .leading, spacing: 8) {
+          } else {
             Text("Stop always cancels it.")
-            recoveryFooter
           }
+          if !value.enabled { recoveryFooter }
         }
       }
       if value.enabled {
         // Only servers recovery can try: one a refresh removed stays out of the plan, as it stays out of the save.
-        let rows = activeBackups
+        let plan = plan
+        let rows = plan?.backups ?? []
         let hasBackups = !rows.isEmpty
         let listed = Set((model.selected.map { [$0.id] } ?? []) + backups)
         let hasUnlisted = model.nodes.contains { !listed.contains($0.id) && $0.format != "telegram" }
@@ -1230,11 +1180,11 @@ struct RecoveryEditor: View {
             }
           } else {
             target(url: $url1, status: $status1, body: $body1)
-            if resolvedTargets.count == 2, let host = AutomationConfiguration.targetHost(resolvedTargets[1].url) {
-              if AutomationConfiguration.keptSecondaryTarget(typed: typedTarget, saved: initialTargets) != nil {
-                Text("Second check: \(host)").font(.footnote).foregroundStyle(AppPalette.secondary)
-              } else {
+            if let plan, plan.targets.count == 2, let host = AutomationConfiguration.targetHost(plan.targets[1].url) {
+              if plan.secondAutomatic {
                 Text("Second check, added automatically: \(host)").font(.footnote).foregroundStyle(AppPalette.secondary)
+              } else {
+                Text("Second check: \(host)").font(.footnote).foregroundStyle(AppPalette.secondary)
               }
             }
           }
