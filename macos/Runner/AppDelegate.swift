@@ -40,10 +40,31 @@ class AppDelegate: FlutterAppDelegate {
   // A quit asks Dart first, which saves unsaved per-app edits and keeps the app running when it
   // cannot. Log out, restart and shut down quit at once instead, as before that step: the end of
   // the session is not held up for a draft. A log out another app cancels skips that step for
-  // quits in the next 60 s.
+  // quits in the next 60 s. Only a log out waits, for 3 s at most, to take the On Demand rule away
+  // from the other accounts.
   override func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    if sessionEnding { return .terminateNow }
-    return super.applicationShouldTerminate(sender)
+    guard sessionEnding else { return super.applicationShouldTerminate(sender) }
+    guard Self.logsOut(NSAppleEventManager.shared().currentAppleEvent),
+          let channel = TunnelMethodChannel.shared else { return .terminateNow }
+    var replied = false
+    let reply = {
+      guard !replied else { return }
+      replied = true
+      sender.reply(toApplicationShouldTerminate: true)
+    }
+    Task { @MainActor in
+      await channel.releaseOnDemandForLogout()
+      reply()
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: reply)
+    return .terminateLater
+  }
+
+  /// Whether the quit event comes from a log out, not from a restart or shut down.
+  static func logsOut(_ event: NSAppleEventDescriptor?) -> Bool {
+    let keyword = AEKeyword(kAEQuitReason)
+    let reason = event?.attributeDescriptor(forKeyword: keyword) ?? event?.paramDescriptor(forKeyword: keyword)
+    return [OSType(kAELogOut), OSType(kAEReallyLogOut)].contains(reason?.enumCodeValue ?? 0)
   }
   override func application(_ application: NSApplication, open urls: [URL]) {
     for url in urls where ["elarni", "happ", "incy", "vless", "vmess", "trojan", "ss", "socks", "socks5", "hy2", "hysteria2", "tuic", "sq", "shadowquic", "vpn", "wireguard"].contains(url.scheme?.lowercased() ?? "") {

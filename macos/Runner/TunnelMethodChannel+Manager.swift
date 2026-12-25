@@ -334,13 +334,49 @@ extension TunnelMethodChannel {
       recoveryEnabled: automationConfiguration.enabled
     )
   }
+  private static let releasedOnDemandKey = "ElarniOnDemandReleasedV1"
+  /// The VPN profile belongs to every account of the Mac, the server's secrets only to this one. In another
+  /// account macOS would hold all traffic for an On Demand tunnel that cannot start there, so a log out takes the
+  /// rule away. A kill switch keeps it: blocking is what the user chose.
+  @MainActor
+  func releaseOnDemandForLogout() async {
+    guard !settingsStore.current.retainsProtection else { return }
+    // Work still running must not put the rule back.
+    loggingOut = true
+    guard let selected = try? await loadManager(), selected.isOnDemandEnabled else { return }
+    automationDefaults.set(Self.installedPlanDigest(selected), forKey: Self.releasedOnDemandKey)
+    try? await setOnDemand(selected, enabled: false)
+  }
+  /// Puts back, at the next start, the rule a log out took away, unless another account's Elarni has saved its own
+  /// plan in the profile since: this account cannot start that one.
+  @MainActor
+  func restoreOnDemandAfterLogout() async throws {
+    guard let released = automationDefaults.data(forKey: Self.releasedOnDemandKey) else { return }
+    let selected: NETunnelProviderManager
+    do { selected = try await loadManager() }
+    catch RunnerTunnelError.notPrepared {
+      automationDefaults.removeObject(forKey: Self.releasedOnDemandKey)
+      return
+    }
+    if Self.installedPlanDigest(selected) == released {
+      let connected = commands.intent == .connected
+      try await setOnDemand(selected,
+        enabled: connected && settingsStore.current.onDemandEnabled && !automationConfiguration.enabled,
+        retainingProtection: connected && settingsStore.current.retainsProtection,
+        untrustedWiFi: untrustedWiFiArmed)
+    }
+    automationDefaults.removeObject(forKey: Self.releasedOnDemandKey)
+  }
+  private static func installedPlanDigest(_ selected: NETunnelProviderManager) -> Data? {
+    (selected.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planDigest"] as? Data
+  }
   @MainActor
   func setOnDemand(_ selected: NETunnelProviderManager, enabled: Bool,
                            retainingProtection: Bool = false,
                            configurationChanged: Bool = false,
                            untrustedWiFi: Bool = false) async throws {
     // Retained protection must let the OS replace a dead provider before app retries run.
-    let rules = AppleProtectionPolicy.onDemandRules(
+    let rules = loggingOut ? [] : AppleProtectionPolicy.onDemandRules(
       allowOnDemand: true,
       onDemandEnabled: enabled,
       retainsProtection: retainingProtection,

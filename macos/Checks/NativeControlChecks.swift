@@ -884,6 +884,7 @@ struct NativeControlChecks {
     await record("directSourcesFreshInstallCheck") { try await directSourcesFreshInstallCheck() }
     await record("idlePerformanceAndCachingCheck") { try await idlePerformanceAndCachingCheck(defaults: defaults) }
     await record("storageResetCheck") { try await storageResetCheck(defaults: defaults) }
+    await record("logoutOnDemandCheck") { try await logoutOnDemandCheck(defaults: defaults) }
     await record("loginStartCheck") { try await loginStartCheck() }
     await record("darwinNetworkProbeCheck") { try await darwinNetworkProbeCheck() }
     await record("probeScheduleContractCheck") { try await probeScheduleContractCheck(defaults: defaults) }
@@ -2057,6 +2058,62 @@ struct NativeControlChecks {
       throw Failure(message: "repairTunnel did not clear wedged provider profile")
     }
     print("PASS explicit Disconnect and Repair proceed past unresponsive or rejected prepareStop IPC")
+  }
+
+  // A log out takes the On Demand rule out of the profile the Mac's accounts share, or macOS would hold all traffic of
+  // the next account for a tunnel that cannot start there. The next start puts it back.
+  static func logoutOnDemandCheck(defaults: UserDefaults) async throws {
+    for (reason, expected) in [(kAELogOut, true), (kAEReallyLogOut, true), (kAERestart, false), (kAEShutDown, false)] {
+      let event = NSAppleEventDescriptor.appleEvent(withEventClass: AEEventClass(kCoreEventClass),
+        eventID: AEEventID(kAEQuitApplication), targetDescriptor: nil, returnID: AEReturnID(kAutoGenerateReturnID),
+        transactionID: AETransactionID(kAnyTransactionID))
+      guard !AppDelegate.logsOut(event) else { throw Failure(message: "a quit without a reason read as a log out") }
+      event.setAttribute(NSAppleEventDescriptor(enumCode: OSType(reason)), forKeyword: AEKeyword(kAEQuitReason))
+      guard AppDelegate.logsOut(event) == expected else { throw Failure(message: "quit reason \(reason) misread") }
+    }
+    guard !AppDelegate.logsOut(nil) else { throw Failure(message: "a quit without an event read as a log out") }
+
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-logout-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try makeFixtureStore(in: dir)
+    let restoreSettings = settingsRestorer(defaults)
+    defer { restoreSettings() }
+    let rule = [NEOnDemandRuleConnect()]
+    for (label, standard, otherPlan, stopped, blocksAfter, returns) in [
+      ("On Demand", false, false, false, false, true),
+      ("Standard kill switch", true, false, false, true, true),
+      ("another account's plan", false, true, false, false, false),
+      ("a Stop since", false, false, true, false, false),
+    ] {
+      var settings = AppTunnelSettings.defaults
+      settings.onDemandEnabled = true
+      settings.protectOnFailure = standard
+      defaults.set(try JSONEncoder().encode(settings), forKey: "ElarniTunnelSettingsV1")
+      try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+      let manager = SwitchManager(plan: Data("{}".utf8))
+      let configuration = manager.protocolConfiguration as! NETunnelProviderProtocol
+      configuration.providerConfiguration?["planDigest"] = Data("own".utf8)
+      manager.onDemandRules = rule
+      manager.isOnDemandEnabled = true
+
+      let (_, leaving) = channel(defaults, store, manager)
+      await leaving.releaseOnDemandForLogout()
+      // Work that was still running when the log out began.
+      try await leaving.setOnDemand(manager, enabled: true, retainingProtection: standard)
+      guard manager.isOnDemandEnabled == blocksAfter, (manager.onDemandRules ?? []).isEmpty != blocksAfter else {
+        throw Failure(message: "\(label): On Demand \(manager.isOnDemandEnabled) after a log out")
+      }
+
+      if otherPlan { configuration.providerConfiguration?["planDigest"] = Data("other".utf8) }
+      if stopped { try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected) }
+      let (_, starting) = channel(defaults, store, manager)
+      try await starting.restoreOnDemandAfterLogout()
+      guard manager.isOnDemandEnabled == returns, defaults.object(forKey: "ElarniOnDemandReleasedV1") == nil else {
+        throw Failure(message: "\(label): On Demand \(manager.isOnDemandEnabled) after the next start")
+      }
+    }
+    print("PASS a log out takes the On Demand rule away without a kill switch, and the next start puts it back")
   }
 
   // 5.11: Duplicate NETunnelProviderManagers must not brick repairTunnel, repair must verify
