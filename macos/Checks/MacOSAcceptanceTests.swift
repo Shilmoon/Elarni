@@ -587,108 +587,116 @@ final class MacOSAcceptanceTests: InstalledVPNTestCase {
       let profileID = try XCTUnwrap(createdProfile["createdId"] as? String, "createRoutingProfile missing createdId")
       let revision = (createdProfile["revision"] as? NSNumber)?.uint64Value ?? 0
       var createdGroupID: String?
-      defer {
-        Task { @MainActor in
-          try? await self.disconnect()
-          _ = try? await self.call("assignRoutingProfile", ["subscriptionId": fixture.subscriptionID, "profileId": NSNull()])
-          _ = try? await self.call("deleteRoutingProfile", ["id": profileID])
-          if let gid = createdGroupID {
-            let groupState = try? await self.call("policyGroups")
-            let delRev = (groupState?["revision"] as? NSNumber)?.uint64Value ?? 0
-            _ = try? await self.call("deletePolicyGroup", ["id": gid, "expectedRevision": delRev])
-          }
-          _ = try? await self.call("selectNode", ["id": original])
+      @MainActor func cleanUp() async {
+        try? await disconnect()
+        _ = try? await call("assignRoutingProfile", ["subscriptionId": fixture.subscriptionID, "profileId": NSNull()])
+        _ = try? await call("deleteRoutingProfile", ["id": profileID])
+        if let gid = createdGroupID {
+          let groupState = try? await call("policyGroups")
+          let delRev = (groupState?["revision"] as? NSNumber)?.uint64Value ?? 0
+          _ = try? await call("deletePolicyGroup", ["id": gid, "expectedRevision": delRev])
         }
+        _ = try? await call("selectNode", ["id": original])
       }
-      let fixedRulePolicy: [String: Any] = [
-        "version": 1,
-        "rules": [
-          ["kind": "builtin", "action": "block"],
-          [
-            "kind": "custom",
-            "id": "r-qual-secondary",
-            "domains": [] as [String],
-            "ips": ["\(net.ipv6)/128"],
-            "target": ["kind": "server", "server": ["subscriptionId": fixture.subscriptionID, "nodeId": secondary]],
-          ],
-          ["kind": "builtin", "action": "proxy"],
-          ["kind": "builtin", "action": "direct"],
-        ],
-      ]
-      if !fixedEnabled {
-        do {
-          _ = try await call("updateRoutingPolicy", [
-            "id": profileID, "policy": fixedRulePolicy, "expectedRevision": revision,
-          ])
-          XCTFail("legacy build allowed fixed routing policy update (\(releaseCheckpoint))")
-        } catch let failure as Failure {
-          try require(failure.message == "policy_runtime_unsupported",
-                      "unexpected legacy fixed-policy refusal: \(failure.message)")
-        }
-        return
-      }
-
-      var activePolicy = fixedRulePolicy
-      var nextRev = revision
-      if groupsEnabled {
-        let createdGrp = try await call("createPolicyGroup", [
-          "name": "PR36QualGroup",
-          "strategy": "select",
-          "members": [
-            ["id": "mA", "server": ["subscriptionId": fixture.subscriptionID, "nodeId": original]],
-            ["id": "mB", "server": ["subscriptionId": fixture.subscriptionID, "nodeId": secondary]],
-          ],
-          "selectedMemberId": "mA",
-          "expectedRevision": nextRev,
-        ])
-        createdGroupID = try XCTUnwrap((createdGrp["group"] as? [String: Any])?["id"] as? String)
-        nextRev = (createdGrp["revision"] as? NSNumber)?.uint64Value ?? nextRev
-        activePolicy = [
+      // A case that ends early still runs in here: the fixture's own cleanup must not start beside this one.
+      @MainActor func qualify() async throws {
+        let fixedRulePolicy: [String: Any] = [
           "version": 1,
           "rules": [
             ["kind": "builtin", "action": "block"],
             [
               "kind": "custom",
-              "id": "r-qual-group",
+              "id": "r-qual-secondary",
               "domains": [] as [String],
               "ips": ["\(net.ipv6)/128"],
-              "target": ["kind": "group", "groupId": createdGroupID!],
+              "target": ["kind": "server", "server": ["subscriptionId": fixture.subscriptionID, "nodeId": secondary]],
             ],
             ["kind": "builtin", "action": "proxy"],
             ["kind": "builtin", "action": "direct"],
           ],
         ]
-      }
-      _ = try await call("updateRoutingPolicy", [
-        "id": profileID, "policy": activePolicy, "expectedRevision": nextRev,
-      ])
-      _ = try await call("assignRoutingProfile", [
-        "subscriptionId": fixture.subscriptionID, "profileId": profileID, "enable": true,
-      ])
-      _ = try await call("selectNode", ["id": original])
+        if !fixedEnabled {
+          do {
+            _ = try await call("updateRoutingPolicy", [
+              "id": profileID, "policy": fixedRulePolicy, "expectedRevision": revision,
+            ])
+            XCTFail("legacy build allowed fixed routing policy update (\(releaseCheckpoint))")
+          } catch let failure as Failure {
+            try require(failure.message == "policy_runtime_unsupported",
+                        "unexpected legacy fixed-policy refusal: \(failure.message)")
+          }
+          return
+        }
 
-      // Verify per-rule egress isolation on both backends without switching the global selected node.
-      for xray in [false, true] {
-        let owner = try await start(xray: xray)
-        if let gid = createdGroupID {
-          try await flows(net, hosts: [net.ipv4], egress: try XCTUnwrap(net.nodeEgress[original]))
-          try await flows(net, hosts: [net.ipv6], egress: try XCTUnwrap(net.nodeEgress[original]))
+        var activePolicy = fixedRulePolicy
+        var nextRev = revision
+        if groupsEnabled {
+          let createdGrp = try await call("createPolicyGroup", [
+            "name": "PR36QualGroup",
+            "strategy": "select",
+            "members": [
+              ["id": "mA", "server": ["subscriptionId": fixture.subscriptionID, "nodeId": original]],
+              ["id": "mB", "server": ["subscriptionId": fixture.subscriptionID, "nodeId": secondary]],
+            ],
+            "selectedMemberId": "mA",
+            "expectedRevision": nextRev,
+          ])
+          createdGroupID = try XCTUnwrap((createdGrp["group"] as? [String: Any])?["id"] as? String)
+          nextRev = (createdGrp["revision"] as? NSNumber)?.uint64Value ?? nextRev
+          activePolicy = [
+            "version": 1,
+            "rules": [
+              ["kind": "builtin", "action": "block"],
+              [
+                "kind": "custom",
+                "id": "r-qual-group",
+                "domains": [] as [String],
+                "ips": ["\(net.ipv6)/128"],
+                "target": ["kind": "group", "groupId": createdGroupID!],
+              ],
+              ["kind": "builtin", "action": "proxy"],
+              ["kind": "builtin", "action": "direct"],
+            ],
+          ]
+        }
+        _ = try await call("updateRoutingPolicy", [
+          "id": profileID, "policy": activePolicy, "expectedRevision": nextRev,
+        ])
+        _ = try await call("assignRoutingProfile", [
+          "subscriptionId": fixture.subscriptionID, "profileId": profileID, "enable": true,
+        ])
+        _ = try await call("selectNode", ["id": original])
+
+        @MainActor func pick(_ member: String, in group: String, xray: Bool) async throws {
           let liveSnap = try await call("readPolicyGroups")
           let liveSession = try XCTUnwrap(liveSnap["session"] as? String)
           let liveRev = (liveSnap["revision"] as? NSNumber)?.uint64Value ?? 0
           let grpGen = ((liveSnap["groups"] as? [[String: Any]])?.first?["generation"] as? NSNumber)?.uint64Value ?? 0
           _ = try await call("selectPolicyMember", [
-            "id": gid, "memberId": "mB", "session": liveSession,
+            "id": group, "memberId": member, "session": liveSession,
             "expectedLiveRevision": liveRev, "expectedGroupGeneration": grpGen,
-            "requestId": "pr36-acc-\(xray ? "xray" : "tun2proxy")",
+            "requestId": "pr36-acc-\(xray ? "xray" : "tun2proxy")-\(member)",
           ])
-          try sameProvider(owner, try await call("runtimeMetrics"), plan: false)
         }
-        // Global default traffic exits via original while the custom rule routes net.ipv6 via secondary!
-        try await flows(net, hosts: [net.ipv4], egress: try XCTUnwrap(net.nodeEgress[original]))
-        try await flows(net, hosts: [net.ipv6], egress: try XCTUnwrap(net.nodeEgress[secondary]))
-        try await disconnect()
+        // Verify per-rule egress isolation on both backends without switching the global selected node.
+        for xray in [false, true] {
+          let owner = try await start(xray: xray)
+          if let gid = createdGroupID {
+            try await flows(net, hosts: [net.ipv4], egress: try XCTUnwrap(net.nodeEgress[original]))
+            try await flows(net, hosts: [net.ipv6], egress: try XCTUnwrap(net.nodeEgress[original]))
+            try await pick("mB", in: gid, xray: xray)
+            try sameProvider(owner, try await call("runtimeMetrics"), plan: false)
+          }
+          // Global default traffic exits via original while the custom rule routes net.ipv6 via secondary!
+          try await flows(net, hosts: [net.ipv4], egress: try XCTUnwrap(net.nodeEgress[original]))
+          try await flows(net, hosts: [net.ipv6], egress: try XCTUnwrap(net.nodeEgress[secondary]))
+          // The choice is saved: the next pass starts from the first member again.
+          if let gid = createdGroupID { try await pick("mA", in: gid, xray: xray) }
+          try await disconnect()
+        }
       }
+      do { try await qualify() } catch { await cleanUp(); throw error }
+      await cleanUp()
     }
   }
 }

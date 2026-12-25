@@ -95,6 +95,16 @@
         }
       }
     },
+    "A link asks Elarni to connect." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ссылка просит Elarni подключиться."
+          }
+        }
+      }
+    },
     "A link asks Elarni to disconnect." : {
       "localizations" : {
         "ru" : {
@@ -485,6 +495,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Показать Elarni"
+          }
+        }
+      }
+    },
+    "Some routing policy targets changed or became unavailable. The connection keeps its previous configuration until you review and repair those targets." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Некоторые назначения в правилах маршрутизации изменились или стали недоступны. Подключение сохраняет предыдущую конфигурацию, пока вы не проверите и не исправите их."
           }
         }
       }

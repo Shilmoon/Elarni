@@ -299,8 +299,8 @@ extension TunnelMethodChannel {
         if providerRestartDepth == 0 { scheduleAutomation(immediate: true) }
       }
     }
-    if reconnect { try await stopForRestart(selected) }
     do {
+      if reconnect { try await stopForRestart(selected) }
       let delay = try await DarwinNetworkProbe.icmp(host: host, timeout: timeout, preference: preferredIP, minimumMilliseconds: 1)
       try Task.checkCancellation()
       if reconnect { try await connect(automatic: true); try await waitForConnected() }
@@ -309,6 +309,7 @@ extension TunnelMethodChannel {
     catch {
       try Task.checkCancellation()
       guard reconnect else { throw RunnerTunnelError.pingFailure }
+      if case RunnerTunnelError.disconnectTimedOut = error { try? await waitForLateDisconnect() }
       do { try await connect(automatic: true); try await waitForConnected() }
       catch { try Task.checkCancellation(); throw RunnerTunnelError.icmpRestoreFailed }
       throw RunnerTunnelError.icmpFailedRestored

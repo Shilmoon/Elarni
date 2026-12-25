@@ -525,6 +525,9 @@ extension _ProxyCommands on DesktopProxy {
       case 'routingPolicy':
         final id = args['id'] ?? args['profileId'];
         if (id is! String || id.isEmpty) throw desktopError('policy_invalid');
+        if (!_catalog!.routes.any((route) => route['id'] == id)) {
+          throw desktopError('not_found');
+        }
         final route = _catalog!.route(id);
         return {
           'id': route['id'],
