@@ -298,7 +298,9 @@ class PerAppListTest {
         val text = JSONObject().put("format", "elarni-per-app").put("version", 2).put("platform", "android").put("mode", "bypass")
             .put("processes", JSONArray(names)).put("targets", JSONObject(names.associateWith { "proxy:socks5://127.0.0.1:1080" })).toString(2)
         assertTrue("Past the old 512 KB", text.toByteArray().size > 512 * 1024)
-        assertEquals(names, PerAppList.profile(text, settings(), self).strings("processes"))
+        val loaded = PerAppList.profile(text, settings(), self)
+        assertEquals(names, loaded.strings("processes"))
+        assertEquals("android" to "bypass", loaded.getString("platform") to loaded.getString("mode"))
         assertNull("Up to 2 MB", loadFailure(text + " ".repeat(2 * 1024 * 1024 - text.toByteArray().size), settings()))
     }
 

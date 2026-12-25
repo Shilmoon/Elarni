@@ -573,15 +573,7 @@ object Settings {
             if (field.initial is Boolean && item !is Boolean || field.initial is Int && item !is Int ||
                 field.initial is String && item !is String || field.choices.isNotEmpty() && item !in field.choices) throw AppFailure("invalid_settings")
         }
-        fun range(key: String, lower: Int, upper: Int) {
-            if (value.getInt(key) !in lower..upper) throw AppFailure("invalid_settings")
-        }
-        range("probeTimeout", 1, 15); range("probeExpectedStatus", 200, 299)
-        val probeURL = value.getString("probeURL")
-        val probeURI = runCatching { java.net.URI(probeURL) }.getOrNull()
-        if (Catalog.safeURL(probeURL) == null || probeURL.toByteArray().size > 4096 || probeURL.any { it.code <= 32 || it.code == 127 } ||
-            probeURI == null || probeURI.port != -1 && probeURI.port !in 1..65535 || value.getString("probeExpectedBody").toByteArray().size > 4096 ||
-            value.getString("probeMethod") == "HEAD" && value.getString("probeExpectedBody").isNotEmpty()) throw AppFailure("invalid_settings")
+        ProbeSettings.validate(value)
         numericAddress(value.getString("bootstrapDNS"))
         value.getString("updateFeedURL").let { if (it.isNotEmpty() && !UpdateCheck.isHttps(it)) throw AppFailure("invalid_update_feed") }
         val (included, excluded) = RoutePlan.canonicalize(value, domain = domain)

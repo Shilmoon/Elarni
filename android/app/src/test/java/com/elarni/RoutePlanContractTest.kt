@@ -57,12 +57,6 @@ internal object RoutePlanFixture {
     }
 
     fun covers(prefixes: List<RoutePrefix>, ip: String): Boolean = prefixes.any { covers(it, ip) }
-
-    fun prefixStringCovers(cidr: String, ip: String): Boolean {
-        val slash = cidr.indexOf('/')
-        val prefix = RoutePrefix(jvmNumericAddress(cidr.substring(0, slash)), cidr.substring(slash + 1).toInt())
-        return covers(prefix, ip)
-    }
 }
 
 /** Replays `native/elarni-domain/tests/fixtures/route_plans.json` through [RoutePlan] and [RoutingExplain.routes]. */
@@ -145,7 +139,9 @@ class RoutePlanContractTest {
                 domain = requests.domain,
                 resolve = RoutePlanFixture::jvmNumericAddress,
             )
-            assertEquals("$name: installed count", plan.installed.size, installed.size)
+            assertEquals("$name: installed prefixes",
+                plan.installed.map { RoutePlanFixture.jvmNumericAddress(it.substringBefore('/')) to it.substringAfter('/').toInt() },
+                installed.map { it.address to it.bits })
             assertFalse("$name: installed must not cover IPv4 loopback", RoutePlanFixture.covers(installed, "127.0.0.1"))
             assertFalse("$name: installed must not cover IPv6 loopback", RoutePlanFixture.covers(installed, "::1"))
 

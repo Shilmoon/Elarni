@@ -311,20 +311,6 @@ class Repository(private val app: ElarniApplication) {
         /** The codes [report] passes on that say something is back to normal: once the app has shown one, it is no longer the
          *  state's error ([clearError]); its recent issue stays. */
         val notices = setOf("per_app_lockdown_off", "per_app_target_server_chained")
-        internal fun keepsTunnelOnRefresh(
-            wasRunning: Boolean,
-            refresh: Boolean,
-            hasSelection: Boolean,
-            policyLosses: Boolean = false,
-            alreadyUsingPreviousConfig: Boolean = false,
-            unresolvedPolicy: Boolean = policyLosses,
-            compileBlocked: () -> Boolean,
-        ): Boolean = when {
-            !wasRunning || !refresh -> false
-            alreadyUsingPreviousConfig -> !hasSelection || unresolvedPolicy || compileBlocked()
-            policyLosses -> true
-            else -> hasSelection && compileBlocked()
-        }
         /** Whether a failed refresh should persist failure state on disk; F7 capability refusals write nothing. */
         internal fun shouldRecordRefreshFailure(error: Throwable, code: String): Boolean =
             error !is ResourceReview && code != "fetch_cancelled" && !PolicyRouting.isCapabilityRefusal(error)
@@ -657,11 +643,6 @@ class Repository(private val app: ElarniApplication) {
             if (afterChained.isNotEmpty()) {
                 val beforeChained = Catalog.chainedTargets(beforeSettings, before.nodes, uid, domain)
                 afterChained.filter { it !in beforeChained }.takeIf { it.isNotEmpty() }?.let { put("perAppTargetsChained", JSONArray(it)) }
-            }
-            if (after.hasPolicyState || before.hasPolicyState) {
-                val health = PolicyRouting.summarizePolicyHealth(after)
-                if (health.hasIssues) put("policyRepair", health.toJson())
-                if (PolicyRouting.hasNewPolicyLosses(before, after)) put("policyLosses", true)
             }
         }
         internal fun exportRoutingResult(
@@ -2425,8 +2406,6 @@ class Repository(private val app: ElarniApplication) {
                 check(generation)
                 return apply(candidate, generation, kind = PolicyRouting.TransactionKind.RESTORE).also { res ->
                     summary.optJSONArray("perAppTargetsRouted")?.takeIf { it.length() > 0 }?.let { res.put("perAppTargetsRouted", it) }
-                    summary.optJSONObject("repair")?.let { res.put("repair", it) }
-                    summary.optJSONObject("budget")?.let { res.put("budget", it) }
                 }
             }
             else -> throw AppFailure("unsupported_operation")

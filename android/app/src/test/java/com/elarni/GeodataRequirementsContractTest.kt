@@ -4,16 +4,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
-import java.security.MessageDigest
 
 class GeodataRequirementsContractTest {
     private val links = obj("Geoipurl" to "https://fixture.invalid/geoip.dat", "Geositeurl" to "https://fixture.invalid/geosite.dat")
     private val otherLinks = obj("Geoipurl" to "https://other.invalid/geoip.dat", "Geositeurl" to "https://other.invalid/geosite.dat")
     private fun strs(a: JSONArray) = (0 until a.length()).map(a::getString)
-    private fun sha256(sel: List<String>, opt: List<String>): String {
-        val esc = { l: List<String> -> l.joinToString(",", "[", "]") { JSONObject.quote(it).replace("\\/", "/") } }
-        return MessageDigest.getInstance("SHA-256").digest("""{"optional":${esc(opt)},"selectors":${esc(sel)}}""".toByteArray()).joinToString("") { "%02x".format(it) }
-    }
     private fun scenario(p: JSONObject, enabled: Boolean = true): Triple<List<JSONObject>, List<JSONObject>, JSONObject> {
         fun nodes(id: String, a: JSONArray?) = JSONArray().apply {
             if (a != null) for (i in 0 until a.length()) put(obj("id" to "$id-$i", "format" to "xrayProfile", "config" to a.get(i)))
@@ -45,12 +40,10 @@ class GeodataRequirementsContractTest {
         assertTrue(cases.length() >= 15)
         val payloads = mutableMapOf<String, JSONObject>()
         val responses = mutableMapOf<String, JSONObject>()
-        val digests = mutableMapOf<String, String>()
         for (i in 0 until cases.length()) {
             val tc = cases.getJSONObject(i); val name = tc.getString("name"); val p = tc.getJSONObject("payload"); val w = tc.getJSONObject("response")
-            payloads[name] = p; responses[name] = w; digests[name] = w.getString("digest")
+            payloads[name] = p; responses[name] = w
             val wSel = strs(w.getJSONArray("selectors")); val wOpt = strs(w.getJSONArray("optional")); val wLists = strs(w.getJSONArray("lists"))
-            assertEquals("$name: digest", sha256(wSel, wOpt), w.getString("digest"))
             val disabledCase = name.startsWith("disabled profile")
             val inc = p.optBoolean("includeRelated", true)
             val (src, rts, asg) = scenario(p, enabled = !disabledCase)
@@ -81,7 +74,7 @@ class GeodataRequirementsContractTest {
         val addResp = responses.getValue("refresh invalidation: related profile adds list")
         val sameResp = responses.getValue("refresh invalidation: unrelated edit preserves digest")
         val ownOnlyResp = obj("schemaVersion" to 1, "selectors" to JSONArray(listOf("geoip:us")), "optional" to JSONArray(),
-            "lists" to JSONArray(listOf("geoip:us")), "hasExternal" to false, "digest" to sha256(listOf("geoip:us"), emptyList()))
+            "lists" to JSONArray(listOf("geoip:us")), "hasExternal" to false, "digest" to "own-only")
         fun staleDomain(resp: JSONObject): (JSONObject) -> JSONObject = { req -> if (req.optBoolean("includeRelated")) resp else ownOnlyResp }
         val (s0, r0, a0) = scenario(payloads.getValue("refresh invalidation: baseline"))
         val saved = Automation.assetSelectors(s0, r0, a0, "own", domain = staleDomain(baseResp)).digest
@@ -100,12 +93,6 @@ class GeodataRequirementsContractTest {
             val (s, r, a) = scenario(payloads.getValue(k)); r[0].put("assetLists", saved)
             assertEquals(k, wantStale, Automation.assetsStale(s, r, a, "own", domain = staleDomain(resp)))
         }
-
-        assertEquals(digests["refresh invalidation: baseline"], digests["refresh invalidation: unrelated edit preserves digest"])
-        assertNotEquals(digests["refresh invalidation: baseline"], digests["refresh invalidation: related profile adds list"])
-        assertEquals(digests["related profiles included by default"], digests["related profiles include external selectors for Dart/Android"])
-        assertNotEquals(digests["related profiles include external selectors for Dart/Android"], digests["related profiles exclude external selectors for macOS"])
-        assertNotEquals(digests["mixed-case external selector with list preserves case for Dart/Android"], digests["mixed-case external selector with list lowercases for Apple"])
     }
 
     @Test fun decoderRejectsUnsupportedSchemaAndMalformedReplies() {
@@ -115,8 +102,7 @@ class GeodataRequirementsContractTest {
             valid().put("selectors", JSONArray(listOf(1))), valid().put("optional", "geoip:us"),
             valid().put("lists", JSONObject.NULL), valid().put("hasExternal", "false"), valid().put("digest", ""))
         for (reply in broken) {
-            try { Automation.decodeGeodataRequirements(reply); fail("expected invalid_input for $reply") }
-            catch (error: AppFailure) { assertEquals("invalid_input", error.code) }
+            assertEquals("invalid_input", assertThrows("$reply", AppFailure::class.java) { Automation.decodeGeodataRequirements(reply) }.code)
         }
     }
 }

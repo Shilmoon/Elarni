@@ -19,11 +19,7 @@ class ServerUseTest {
         val id = importRouting("""{"Name":"All Direct","GlobalProxy":"false"}""", provider = if (own) null else "s", own = own)
         assignRouting("s", id, byUser = own)
     }
-    private val settings = obj("socksPort" to 10808, "httpInboundEnabled" to false, "httpPort" to 10809, "allowLAN" to false,
-        "fragmentationEnabled" to false, "fragmentPackets" to "tlshello", "fragmentLength" to "100-200", "fragmentInterval" to "10-20",
-        "muxEnabled" to false, "tlsFingerprint" to "chrome", "preferredIP" to "automatic", "profilePreferredIP" to "inherit",
-        "idleTimeoutSeconds" to 300, "sniffingEnabled" to true, "useDNSFromJSON" to true, "profileDNSMode" to "routing",
-        "perAppMode" to "off", "perAppProcesses" to JSONArray(), "xrayTunEnabled" to true, "inboundAuthEnabled" to false)
+    private val settings = tunnelSettings()
     private fun unused(catalog: Catalog) = catalog.compileTunnelWithPolicy("n1", emptyList(), null, settingsOverride = settings).serverUnused
 
     @Test fun aServerThatSendsEverythingDirectIsNotUsed() {

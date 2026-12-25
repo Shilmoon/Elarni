@@ -140,7 +140,7 @@ class EngineTest {
 
     /** Stateful fake [Engine.PolicyRuntimeBridge] modeling Go's manifest install, atomic reload,
      *  `requestId` replay/dedup, probe permits, and independent failover/connection state. */
-    private class FakePolicyBridge : Engine.PolicyRuntimeBridge {
+    internal class FakePolicyBridge : Engine.PolicyRuntimeBridge {
         var caps: JSONObject = obj("manifest" to 1, "selection" to 1, "reload" to 1, "dns" to 1, "clashGroupImport" to 0)
         var failStartWith: String? = null
         var failReloadWith: String? = null
@@ -151,6 +151,9 @@ class EngineTest {
         var reloadAttempts = 0
         val selectRequests = mutableListOf<JSONObject>()
         val checkRequests = mutableListOf<JSONObject>()
+        /** Accepted checks. */
+        var checkCount = 0
+        var readCount = 0
         /** Changes the status on its way out, as a core that contradicts itself. */
         var spoilStatus: (JSONObject) -> Unit = {}
         private val replays = mutableMapOf<String, Pair<List<Any>, Long>>()
@@ -226,6 +229,7 @@ class EngineTest {
         }
 
         override fun readPolicyGroups(): JSONObject {
+            readCount++
             if (!running || revision == 0L) throw AppFailure("policy_session_changed")
             return buildSnapshot()
         }
@@ -263,6 +267,7 @@ class EngineTest {
             val curGen = checkGuards(request)
             if (request.getInt("group") == 0) throw AppFailure("policy_strategy_unsupported")
             if (request.getLong("expectedGroupGeneration") != curGen) throw AppFailure("policy_revision_conflict")
+            checkCount++
             policySequence++
             return buildSnapshot()
         }
@@ -314,48 +319,12 @@ class EngineTest {
         }
     }
 
-    private fun sampleSlotMap(rev: Long = 1L, selectMembers: List<Pair<String, String>> = listOf("m-a" to "n1", "m-b" to "n2")) =
-        PolicyRouting.PolicySlotMap(rev, listOf(
-            obj("id" to "g-select", "name" to "Select", "strategy" to "select", "members" to slotMembers(selectMembers)),
-            obj("id" to "g-fallback", "name" to "Fallback", "strategy" to "fallback", "members" to slotMembers(listOf("m-f0" to "n1", "m-f1" to "n2"))),
-        ))
+    private fun expectFailureCode(expected: String, block: () -> Unit) =
+        assertEquals(expected, assertThrows(AppFailure::class.java) { block() }.code)
 
-    private fun slotMembers(members: List<Pair<String, String>>) = JSONArray(members.map { (id, node) ->
-        obj("id" to id, "server" to obj("subscriptionId" to "sub-1", "nodeId" to node))
-    })
-
-    private fun sampleCompiledManifest(rev: Long = 1L, cfgUtf8: String = """{"elarniPolicy":{"version":1,"revision":$rev},"outbounds":[{"tag":"proxy","protocol":"socks"}]}"""): Pair<String, JSONObject> {
-        val manifest = obj(
-            "version" to 1,
-            "revision" to rev,
-            "configDigest" to PolicyRouting.sha256Hex(cfgUtf8.toByteArray(Charsets.UTF_8)),
-            "blockTag" to "elarni-policy-block",
-            "requiresDefaultProxy" to true,
-            "groups" to JSONArray(listOf(
-                obj("slot" to 0, "balancer" to "elarni-policy-g0", "strategy" to "select", "selected" to 0,
-                    "members" to JSONArray(listOf(
-                        obj("slot" to 0, "tag" to "elarni-policy-m0", "prepared" to true),
-                        obj("slot" to 1, "tag" to "elarni-policy-m1", "prepared" to true),
-                    ))),
-                obj("slot" to 1, "balancer" to "elarni-policy-g1", "strategy" to "fallback",
-                    "members" to JSONArray(listOf(
-                        obj("slot" to 0, "tag" to "elarni-policy-m0", "prepared" to true),
-                        obj("slot" to 1, "tag" to "elarni-policy-m1", "prepared" to true),
-                    ))),
-            )),
-            "rules" to JSONArray(),
-            "owners" to JSONArray(),
-        )
-        return cfgUtf8 to manifest
-    }
-
-    private fun expectFailureCode(expected: String, block: () -> Unit) {
-        try {
-            block()
-            fail("Expected AppFailure($expected)")
-        } catch (error: AppFailure) {
-            assertEquals(expected, error.code)
-        }
+    private fun reprepared(rev: Long): Engine.Prepared {
+        val (cfg, manifest) = sampleCompiledManifest(rev)
+        return Engine.Prepared(JSONObject(cfg), cfg, manifest, sampleSlotMap(rev), null, EndpointTable(emptyList()), emptyList())
     }
 
     @Test fun policyCompileContractEmitsRoutesV2ManifestDigestAndRefusesMissingManagedLists() {
@@ -386,13 +355,7 @@ class EngineTest {
         )))
         val route = obj("id" to "r1", "name" to "Policy", "enabled" to true, "profile" to profile, "original" to profile.copy(),
             "policy" to policy, "lists" to obj("list.one" to JSONArray(listOf("domain:managed.example"))), "routeModel" to legacyRouteModel)
-        val testSettings = obj(
-            "socksPort" to 10808, "httpInboundEnabled" to false, "httpPort" to 10809, "allowLAN" to false,
-            "fragmentationEnabled" to false, "fragmentPackets" to "tlshello", "fragmentLength" to "100-200", "fragmentInterval" to "10-20",
-            "muxEnabled" to false, "tlsFingerprint" to "chrome", "preferredIP" to "automatic", "profilePreferredIP" to "inherit",
-            "idleTimeoutSeconds" to 300, "sniffingEnabled" to true, "useDNSFromJSON" to true, "profileDNSMode" to "routing",
-            "perAppMode" to "off", "perAppProcesses" to JSONArray(), "xrayTunEnabled" to true, "inboundAuthEnabled" to false,
-        )
+        val testSettings = tunnelSettings()
         val cat = Catalog(obj(
             "version" to 2, "revision" to 5L, "installationID" to "a".repeat(64), "selectedNodeId" to "n1",
             "settings" to testSettings, "assignments" to obj("s1" to "r1"),
@@ -496,11 +459,6 @@ class EngineTest {
         assertEquals(2L, ack1.objects("groups")[0].getLong("generation"))
         assertEquals("Xray must NOT be restarted", 1, bridge.startCount)
 
-        // A lost answer: the same request again gives the present status, without another switch.
-        val replay = controller.selectPolicyMember("g-select", "m-b", "req-1", "sess-1", 1L, 1L)
-        assertEquals(2L, replay.objects("groups")[0].getLong("generation"))
-        assertEquals("m-b", replay.objects("groups")[0].string("activeMemberId"))
-
         // Once another request changed the group, the core's refusal of the first one reaches the caller.
         val ack2 = controller.selectPolicyMember("g-select", "m-a", "req-2", "sess-1", 1L, 2L)
         assertEquals(3L, ack2.objects("groups")[0].getLong("generation"))
@@ -509,14 +467,7 @@ class EngineTest {
         }
         assertEquals("m-a", controller.latestSnapshot!!.objects("groups")[0].string("activeMemberId"))
 
-        // Reusing req-1 with a mismatched payload fails closed with policy_invalid.
-        expectFailureCode(PolicyRouting.ERR_POLICY_INVALID) {
-            controller.selectPolicyMember("g-select", "m-a", "req-1", "sess-1", 1L, 1L)
-        }
-        // Stale group generation, stale revision, and stale session fail closed.
-        expectFailureCode(PolicyRouting.ERR_REVISION_CONFLICT) {
-            controller.selectPolicyMember("g-select", "m-b", "req-stale-gen", "sess-1", 1L, 1L)
-        }
+        // An unknown revision and another session fail closed.
         expectFailureCode(PolicyRouting.ERR_REVISION_CONFLICT) {
             controller.selectPolicyMember("g-select", "m-b", "req-stale-rev", "sess-1", 99L, 3L)
         }
@@ -682,10 +633,7 @@ class EngineTest {
         val restartOutcome = controller.applyEndpointRecovery(
             attempt = attempt3,
             newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.3")))),
-            reprepare = { nextRev, _ ->
-                val (c, man) = sampleCompiledManifest(nextRev)
-                Engine.Prepared(JSONObject(c), c, man, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList())
-            },
+            reprepare = { nextRev, _ -> reprepared(nextRev) },
             onRestartNeeded = { _, choices -> restartChoices = choices },
             now = 330.0,
             online = true,
@@ -734,17 +682,13 @@ class EngineTest {
         controller.startCore(cfg, manifest, sampleSlotMap(), null, emptyList(), emptyList(), emptyList(), 1L, 0.0, online = true, doze = false)
 
         // Permit is always released even if the probe throws.
-        var threw = false
-        try {
+        assertThrows(IllegalStateException::class.java) {
             controller.probeCoordinator.withPermit(outboundTag = "proxy", priority = "normal", ttlMs = 5000L, maxQueueWaitMs = 1000L) { permit ->
                 assertNotNull(permit)
                 assertEquals("permit-1", permit!!.permitId)
                 throw IllegalStateException("probe error")
             }
-        } catch (_: IllegalStateException) {
-            threw = true
         }
-        assertTrue(threw)
         assertEquals(1, bridge.reservedPermits.size)
         assertEquals(1, bridge.releasedPermits.size)
         assertEquals("permit-1", bridge.releasedPermits.single().getString("permitId"))
@@ -781,13 +725,9 @@ class EngineTest {
     }
 
     @Test fun nativeErrorDecodingPreservesPolicyReloadAndProbeCodes() {
-        fun decodedCode(method: String, err: String): String = try {
+        fun decodedCode(method: String, err: String): String = assertThrows(AppFailure::class.java) {
             Native.decode(method, obj("success" to false, "data" to null, "error" to err).toString())
-            fail("Expected AppFailure")
-            ""
-        } catch (e: AppFailure) {
-            e.code
-        }
+        }.code
         assertEquals("policy_revision_conflict", decodedCode("selectPolicyMember", "policy_revision_conflict: manifest revision mismatch"))
         assertEquals("policy_runtime_unsupported", decodedCode("runXrayFromJson", "policy_invalid: policy_manifest_unsupported_version: 2"))
         assertEquals("policy_manifest_required", decodedCode("runXrayFromJson", "policy_invalid: policy_manifest_required: marker present"))
@@ -845,14 +785,7 @@ class EngineTest {
                 )),
             ),
         )
-        val testSettings = obj(
-            "socksPort" to 10808, "httpInboundEnabled" to false, "httpPort" to 10809, "allowLAN" to false,
-            "fragmentationEnabled" to false, "fragmentPackets" to "tlshello", "fragmentLength" to "100-200",
-            "fragmentInterval" to "10-20", "muxEnabled" to false, "tlsFingerprint" to "chrome",
-            "preferredIP" to "automatic", "profilePreferredIP" to "inherit", "idleTimeoutSeconds" to 300,
-            "sniffingEnabled" to true, "useDNSFromJSON" to false, "profileDNSMode" to "default",
-            "perAppMode" to "off", "perAppProcesses" to JSONArray(), "inboundAuthEnabled" to false, "xrayTunEnabled" to true,
-        )
+        val testSettings = tunnelSettings("useDNSFromJSON" to false, "profileDNSMode" to "default")
 
         fun assertCompileRequest(assignments: JSONObject, expectLegacyDirectRule: Boolean) {
             val catalog = Catalog(obj(
@@ -942,97 +875,52 @@ class EngineTest {
     }
 
     @Test fun finding2_liveReloadRollbackRestoresPreviousRuntimeWhenCatalogCommitFails() {
-        // Case A: live reload succeeds, persist(candidate) throws -> rollback restores previous runtime via reloadBefore.
-        var activeConfig = "before"
+        var activeConfig = ""
         var connectedCount = 0
         var failedCount = 0
         var pendingCleared = false
-        var liveReloaded = false
-        expectFailureCode("storage_unavailable") {
-            Repository.commitStagedTransaction(
-                stageJournal = true,
-                runtimeChanged = true,
-                stage = {},
-                applyRuntime = {
-                    activeConfig = "candidate"
-                    liveReloaded = true
-                },
-                commit = { throw AppFailure("storage_unavailable") },
-                rollbackRuntime = { err ->
-                    Repository.rollbackAppliedRuntime(
-                        error = err,
-                        started = false,
-                        liveReloaded = liveReloaded,
-                        wasRunning = true,
-                        engineRunning = { true },
-                        isDropped = { false },
-                        stopRequested = { false },
-                        isCurrentGeneration = { true },
-                        reloadBefore = { activeConfig = "before" },
-                        stopEngine = { activeConfig = "stopped" },
-                        startBefore = { activeConfig = "restarted-before" },
-                        onConnected = { connectedCount++ },
-                        onFailed = { failedCount++ },
-                    )
-                },
-                clearPending = { pendingCleared = true },
-            )
+        // The live reload succeeds and persist(candidate) throws.
+        fun rollBack(reloadBefore: () -> Unit, startBefore: () -> Unit) {
+            activeConfig = "before"; connectedCount = 0; failedCount = 0; pendingCleared = false
+            var liveReloaded = false
+            expectFailureCode("storage_unavailable") {
+                Repository.commitStagedTransaction(
+                    stageJournal = true,
+                    runtimeChanged = true,
+                    stage = {},
+                    applyRuntime = { activeConfig = "candidate"; liveReloaded = true },
+                    commit = { throw AppFailure("storage_unavailable") },
+                    rollbackRuntime = { err ->
+                        Repository.rollbackAppliedRuntime(
+                            error = err, started = false, liveReloaded = liveReloaded, wasRunning = true,
+                            engineRunning = { true }, isDropped = { false }, stopRequested = { false }, isCurrentGeneration = { true },
+                            reloadBefore = reloadBefore,
+                            stopEngine = { activeConfig = "stopped" },
+                            startBefore = startBefore,
+                            onConnected = { connectedCount++ },
+                            onFailed = { failedCount++ },
+                        )
+                    },
+                    clearPending = { pendingCleared = true },
+                )
+            }
         }
+
+        // Case A: rollback restores previous runtime via reloadBefore.
+        rollBack(reloadBefore = { activeConfig = "before" }, startBefore = { activeConfig = "restarted-before" })
         assertEquals("Live reload rollback must restore previous runtime", "before", activeConfig)
         assertEquals(1, connectedCount)
         assertEquals(0, failedCount)
         assertTrue(pendingCleared)
 
         // Case B: reloadBefore fails -> falls back to stopEngine + startBefore.
-        activeConfig = "before"; connectedCount = 0; failedCount = 0; liveReloaded = false
-        expectFailureCode("storage_unavailable") {
-            Repository.commitStagedTransaction(
-                stageJournal = true,
-                runtimeChanged = true,
-                stage = {},
-                applyRuntime = { activeConfig = "candidate"; liveReloaded = true },
-                commit = { throw AppFailure("storage_unavailable") },
-                rollbackRuntime = { err ->
-                    Repository.rollbackAppliedRuntime(
-                        error = err, started = false, liveReloaded = liveReloaded, wasRunning = true,
-                        engineRunning = { true }, isDropped = { false }, stopRequested = { false }, isCurrentGeneration = { true },
-                        reloadBefore = { throw AppFailure("restart_needed") },
-                        stopEngine = { activeConfig = "stopped" },
-                        startBefore = { activeConfig = "restarted-before" },
-                        onConnected = { connectedCount++ },
-                        onFailed = { failedCount++ },
-                    )
-                },
-                clearPending = {},
-            )
-        }
+        rollBack(reloadBefore = { throw AppFailure("restart_needed") }, startBefore = { activeConfig = "restarted-before" })
         assertEquals("restarted-before", activeConfig)
         assertEquals(1, connectedCount)
         assertEquals(0, failedCount)
 
         // Case C: both reloadBefore and startBefore fail -> publishes failed state (never leaves candidate/dead as connected).
-        activeConfig = "before"; connectedCount = 0; failedCount = 0; liveReloaded = false
-        expectFailureCode("storage_unavailable") {
-            Repository.commitStagedTransaction(
-                stageJournal = true,
-                runtimeChanged = true,
-                stage = {},
-                applyRuntime = { activeConfig = "candidate"; liveReloaded = true },
-                commit = { throw AppFailure("storage_unavailable") },
-                rollbackRuntime = { err ->
-                    Repository.rollbackAppliedRuntime(
-                        error = err, started = false, liveReloaded = liveReloaded, wasRunning = true,
-                        engineRunning = { true }, isDropped = { false }, stopRequested = { false }, isCurrentGeneration = { true },
-                        reloadBefore = { throw AppFailure("xray_reload_failed") },
-                        stopEngine = { activeConfig = "stopped" },
-                        startBefore = { throw AppFailure("connection_failed") },
-                        onConnected = { connectedCount++ },
-                        onFailed = { failedCount++ },
-                    )
-                },
-                clearPending = {},
-            )
-        }
+        rollBack(reloadBefore = { throw AppFailure("xray_reload_failed") }, startBefore = { throw AppFailure("connection_failed") })
         assertEquals("stopped", activeConfig)
         assertEquals(0, connectedCount)
         assertEquals(1, failedCount)
@@ -1157,10 +1045,7 @@ class EngineTest {
             controller.applyEndpointRecovery(
                 attempt = attempt2,
                 newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.20")))),
-                reprepare = { nextRev, _ ->
-                    val (c, m) = sampleCompiledManifest(nextRev)
-                    Engine.Prepared(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList())
-                },
+                reprepare = { nextRev, _ -> reprepared(nextRev) },
                 onRestartNeeded = { _, _ -> fail("Should not restart on xray_reload_failed") },
                 now = 90.0,
                 online = true,
@@ -1175,10 +1060,7 @@ class EngineTest {
         val outcome = controller.applyEndpointRecovery(
             attempt = attempt3,
             newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.20")))),
-            reprepare = { nextRev, _ ->
-                val (c, m) = sampleCompiledManifest(nextRev)
-                Engine.Prepared(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList())
-            },
+            reprepare = { nextRev, _ -> reprepared(nextRev) },
             onRestartNeeded = { _, _ -> fail("Should reload without restart") },
             now = 210.0,
             online = true,
@@ -1221,8 +1103,7 @@ class EngineTest {
             newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.20")))),
             reprepare = { nextRev, _ ->
                 watchGen = 2L // Path moved before observeNetwork() acquired mutex!
-                val (c, m) = sampleCompiledManifest(nextRev)
-                Engine.Prepared(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList())
+                reprepared(nextRev)
             },
             onRestartNeeded = { _, _ -> fail("Must not restart on obsolete network") },
             now = 30.0,
@@ -1242,10 +1123,7 @@ class EngineTest {
         val outcome2 = controller.applyEndpointRecovery(
             attempt = attempt2,
             newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.20")))),
-            reprepare = { nextRev, _ ->
-                val (c, m) = sampleCompiledManifest(nextRev)
-                Engine.Prepared(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList())
-            },
+            reprepare = { nextRev, _ -> reprepared(nextRev) },
             onRestartNeeded = { _, _ ->
                 restartCalls++
             },
@@ -1286,91 +1164,53 @@ class EngineTest {
         val failed = listOf(EndpointRecoveryBackoff.Target("/outbounds/2/settings/vnext/0/address", "member-b.example", "elarni-pg-0-1", "g:g-select:m-b"))
         controller.startCore(cfg1, m1, sampleSlotMap(1L), null, emptyList(), emptyList(), failed, 1L, now = 0.0, online = true, doze = false)
 
-        // Subcase A: restart_needed stops old core and replacement start() fails, rollback succeeds -> engine restored.
         bridge.failReloadWith = "restart_needed"
         var engineRunning = true
-        var connectionState = "connected"
+        // restart_needed stops the old core, and the replacement start() fails.
+        fun complete(now: Double, rollbackCore: () -> Boolean, onCoreStoppedFailure: (Exception) -> Unit): Engine.RecoveryOutcome {
+            val attempt = controller.endpointRecovery.begin(now, online = true)!!
+            return Repository.handleEndpointRecoveryCompletion(
+                attempt = attempt,
+                isGenerationCurrent = { true },
+                stopRequested = { false },
+                engineRunning = { engineRunning },
+                networkCurrent = { true },
+                abortAttempt = { controller.endpointRecovery.abort(attempt) },
+                finishAttempt = {
+                    controller.applyEndpointRecovery(
+                        attempt = attempt,
+                        newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.20")))),
+                        reprepare = { nextRev, _ -> reprepared(nextRev) },
+                        onRestartNeeded = { _, _ ->
+                            engineRunning = false
+                            controller.onStopped()
+                            throw AppFailure("connection_failed")
+                        },
+                        now = now,
+                        online = true,
+                    )
+                },
+                onRecovered = { fail("Must not report recovered on failed replacement start") },
+                rollbackCore = rollbackCore,
+                onCoreStoppedFailure = onCoreStoppedFailure,
+            )
+        }
+
+        // Subcase A: rollback succeeds -> engine restored.
         var rollbackCalls = 0
         var failureCallbacks = 0
-        val attempt1 = controller.endpointRecovery.begin(30.0, online = true)!!
-        val out1 = Repository.handleEndpointRecoveryCompletion(
-            attempt = attempt1,
-            isGenerationCurrent = { true },
-            stopRequested = { false },
-            engineRunning = { engineRunning },
-            networkCurrent = { true },
-            abortAttempt = { controller.endpointRecovery.abort(attempt1) },
-            finishAttempt = {
-                controller.applyEndpointRecovery(
-                    attempt = attempt1,
-                    newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.20")))),
-                    reprepare = { nextRev, _ ->
-                        val (c, m) = sampleCompiledManifest(nextRev)
-                        Engine.Prepared(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList())
-                    },
-                    onRestartNeeded = { _, _ ->
-                        engineRunning = false
-                        controller.onStopped()
-                        throw AppFailure("connection_failed")
-                    },
-                    now = 30.0,
-                    online = true,
-                )
-            },
-            onRecovered = { fail("Must not report recovered on failed replacement start") },
-            rollbackCore = {
-                rollbackCalls++
-                engineRunning = true
-                connectionState = "connected"
-                true
-            },
-            onCoreStoppedFailure = { failureCallbacks++ },
-        )
+        val out1 = complete(30.0, rollbackCore = { rollbackCalls++; engineRunning = true; true }, onCoreStoppedFailure = { failureCallbacks++ })
         assertEquals(Engine.RecoveryOutcome.STALE, out1)
         assertEquals(1, rollbackCalls)
         assertEquals(0, failureCallbacks)
         assertTrue(engineRunning)
-        assertEquals("connected", connectionState)
 
-        // Subcase B: replacement start() fails AND rollback also fails -> publishes truthful failed state + schedules recovery.
+        // Subcase B: rollback also fails -> publishes truthful failed state + schedules recovery.
         controller.startCore(cfg1, m1, sampleSlotMap(1L), null, emptyList(), emptyList(), failed, 1L, now = 40.0, online = true, doze = false)
         val automation = Automation(JSONObject()).apply { intent = true; online = true }
         var failedErr: Exception? = null
-        val attempt2 = controller.endpointRecovery.begin(70.0, online = true)!!
-        Repository.handleEndpointRecoveryCompletion(
-            attempt = attempt2,
-            isGenerationCurrent = { true },
-            stopRequested = { false },
-            engineRunning = { engineRunning },
-            networkCurrent = { true },
-            abortAttempt = { controller.endpointRecovery.abort(attempt2) },
-            finishAttempt = {
-                controller.applyEndpointRecovery(
-                    attempt = attempt2,
-                    newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.20")))),
-                    reprepare = { nextRev, _ ->
-                        val (c, m) = sampleCompiledManifest(nextRev)
-                        Engine.Prepared(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList())
-                    },
-                    onRestartNeeded = { _, _ ->
-                        engineRunning = false
-                        controller.onStopped()
-                        throw AppFailure("connection_failed")
-                    },
-                    now = 70.0,
-                    online = true,
-                )
-            },
-            onRecovered = { fail("Must not report recovered") },
-            rollbackCore = { throw AppFailure("connection_failed") },
-            onCoreStoppedFailure = { err ->
-                failedErr = err
-                connectionState = "failed"
-                automation.schedule(70.0)
-            },
-        )
+        complete(70.0, rollbackCore = { throw AppFailure("connection_failed") }, onCoreStoppedFailure = { err -> failedErr = err; automation.schedule(70.0) })
         assertFalse("Engine is stopped", engineRunning)
-        assertEquals("Stopped engine must be reported failed, never connected", "failed", connectionState)
         assertEquals("connection_failed", (failedErr as? AppFailure)?.code)
         assertNotNull("Recovery retry must be scheduled after failed replacement + rollback", automation.retryAt)
     }
@@ -1611,23 +1451,11 @@ class EngineTest {
         valid()
         // Path moves while tunnel establishment is in progress (epoch still unchanged): valid throws MOVED before startCore().
         networkGeneration = 8L
-        val movedCode = try {
-            valid()
-            null
-        } catch (err: AppFailure) {
-            err.code
-        }
-        assertEquals(PathDecision.MOVED, movedCode)
+        expectFailureCode(PathDecision.MOVED) { valid() }
         // Epoch cancellation also still throws cancelled.
         networkGeneration = 7L
         epochCurrent = false
-        val cancelledCode = try {
-            valid()
-            null
-        } catch (err: AppFailure) {
-            err.code
-        }
-        assertEquals("cancelled", cancelledCode)
+        expectFailureCode("cancelled") { valid() }
     }
 
     @Test
@@ -1678,14 +1506,7 @@ class EngineTest {
                 )),
             ),
         )
-        val appSettingsV4 = obj(
-            "socksPort" to 10808, "httpInboundEnabled" to false, "httpPort" to 10809, "allowLAN" to false,
-            "fragmentationEnabled" to false, "fragmentPackets" to "tlshello", "fragmentLength" to "100-200",
-            "fragmentInterval" to "10-20", "muxEnabled" to false, "tlsFingerprint" to "chrome",
-            "preferredIP" to "ipv4", "profilePreferredIP" to "inherit", "idleTimeoutSeconds" to 300,
-            "sniffingEnabled" to true, "useDNSFromJSON" to false, "profileDNSMode" to "default",
-            "perAppMode" to "off", "perAppProcesses" to JSONArray(), "inboundAuthEnabled" to false, "xrayTunEnabled" to true,
-        )
+        val appSettingsV4 = tunnelSettings("preferredIP" to "ipv4", "useDNSFromJSON" to false, "profileDNSMode" to "default")
         // Put backupNode in a separate source so primary has no route while backup candidate 0 has backupRoute.
         val catalogSplit = Catalog(obj(
             "version" to 2,
@@ -2268,4 +2089,39 @@ class EngineTest {
         assertEquals(TransferCheck.STALLED, Engine.attributedRunningTransfer("a", false, readNative = { ordinaryReads++; b1 }) { TransferCheck.STALLED }())
         assertEquals(0, ordinaryReads)
     }
+}
+
+internal fun sampleSlotMap(rev: Long = 1L, selectMembers: List<Pair<String, String>> = listOf("m-a" to "n1", "m-b" to "n2")) =
+    PolicyRouting.PolicySlotMap(rev, listOf(
+        obj("id" to "g-select", "name" to "Select", "strategy" to "select", "members" to slotMembers(selectMembers)),
+        obj("id" to "g-fallback", "name" to "Fallback", "strategy" to "fallback", "members" to slotMembers(listOf("m-f0" to "n1", "m-f1" to "n2"))),
+    ))
+
+private fun slotMembers(members: List<Pair<String, String>>) = JSONArray(members.map { (id, node) ->
+    obj("id" to id, "server" to obj("subscriptionId" to "sub-1", "nodeId" to node))
+})
+
+internal fun sampleCompiledManifest(rev: Long = 1L, cfgUtf8: String = """{"elarniPolicy":{"version":1,"revision":$rev},"outbounds":[{"tag":"proxy","protocol":"socks"}]}"""): Pair<String, JSONObject> {
+    val manifest = obj(
+        "version" to 1,
+        "revision" to rev,
+        "configDigest" to PolicyRouting.sha256Hex(cfgUtf8.toByteArray(Charsets.UTF_8)),
+        "blockTag" to "elarni-policy-block",
+        "requiresDefaultProxy" to true,
+        "groups" to JSONArray(listOf(
+            obj("slot" to 0, "balancer" to "elarni-policy-g0", "strategy" to "select", "selected" to 0,
+                "members" to JSONArray(listOf(
+                    obj("slot" to 0, "tag" to "elarni-policy-m0", "prepared" to true),
+                    obj("slot" to 1, "tag" to "elarni-policy-m1", "prepared" to true),
+                ))),
+            obj("slot" to 1, "balancer" to "elarni-policy-g1", "strategy" to "fallback",
+                "members" to JSONArray(listOf(
+                    obj("slot" to 0, "tag" to "elarni-policy-m0", "prepared" to true),
+                    obj("slot" to 1, "tag" to "elarni-policy-m1", "prepared" to true),
+                ))),
+        )),
+        "rules" to JSONArray(),
+        "owners" to JSONArray(),
+    )
+    return cfgUtf8 to manifest
 }

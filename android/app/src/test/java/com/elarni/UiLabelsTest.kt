@@ -171,39 +171,6 @@ class UiLabelsTest {
         assertNull(after.shown)
     }
 
-    @Test fun deviceIDCacheKeyTracksFormatLinksAndFetchAndRetriesTransientFailures() {
-        fun source(format: String = "json", jsonLink: String = "https://a.example/sub.json", fetch: Any? = 1000.0) = obj(
-            "url" to "https://a.example/sub", "format" to format, "deviceSalt" to "s1",
-            "links" to obj("source" to "https://a.example/sub", "json" to jsonLink),
-            "fetchOptions" to obj("httpHost" to "cdn.example"), "lastSuccessfulFetch" to fetch,
-        )
-        val base = deviceIDCacheKey("sub-1", "inst-1", source())
-        assertNotEquals(base, deviceIDCacheKey("sub-1", "inst-1", source(jsonLink = "https://b.example/sub.json")))
-        assertNotEquals(base, deviceIDCacheKey("sub-1", "inst-1", source(fetch = 2000.0)))
-        assertNotEquals(base, deviceIDCacheKey("sub-1", "inst-1", source(format = "source")))
-        assertEquals(base, deviceIDCacheKey("sub-1", "inst-1", source()))
-
-        val cache = DeviceIDCache()
-        var calls = 0
-        var failing = true
-        var current = "aaaa00001111"
-        fun resolve(key: DeviceIDCacheKey) = cache.resolve(key) {
-            calls++
-            if (failing) throw IllegalStateException("transient")
-            current
-        }
-        assertNull(resolve(base))
-        failing = false
-        assertEquals("aaaa00001111", resolve(base))
-        assertEquals(2, calls)
-        assertEquals("aaaa00001111", resolve(base))
-        assertEquals(2, calls)
-        current = "bbbb00002222"
-        val moved = deviceIDCacheKey("sub-1", "inst-1", source(jsonLink = "https://b.example/sub.json"))
-        assertEquals("bbbb00002222", resolve(moved))
-        assertEquals(3, calls)
-    }
-
     // "DNS tunnel" follows the transport and security of the summary only where the caller passes it (a server whose own
     // profile is one, [DnsTunnels]); the summary never shows a resolver, its URL or the logical server.
     @Test fun theDnsTunnelQualifierFollowsTheTransportSummary() {

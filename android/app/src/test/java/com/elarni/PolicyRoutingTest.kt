@@ -8,15 +8,6 @@ import org.junit.Test
 class PolicyRoutingTest {
     private val installId = "a".repeat(64)
 
-    private fun xrayNode(id: String, host: String = "$id.example", chained: Boolean = false, groups: JSONArray? = null): JSONObject {
-        val outbound = obj("protocol" to "vless",
-            "settings" to obj("address" to host, "port" to 443, "id" to "11111111-1111-4111-8111-111111111111", "encryption" to "none"))
-        if (chained) outbound.put("streamSettings", obj("sockopt" to obj("dialerProxy" to "hop")))
-        val cfg = obj("outbounds" to JSONArray(listOf(outbound)))
-        if (groups != null) cfg.put("elarniGroups", groups)
-        return obj("id" to id, "name" to "Node $id", "format" to "xrayProfile", "config" to cfg, "configurationRevision" to "rev-$id")
-    }
-
     private fun sampleRoute(id: String, name: String = "Route $id", enabled: Boolean = true, provider: String? = null,
         policy: JSONObject? = null, managed: List<JSONObject> = emptyList(), lists: JSONObject = JSONObject()): JSONObject {
         val profile = storedProfile("Name" to name, "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray(managed))
@@ -54,28 +45,6 @@ class PolicyRoutingTest {
         if (selected != null) put("selectedNodeId", selected)
         if (policyGroups.isNotEmpty()) put("policyGroups", JSONArray(policyGroups))
     }).apply { testReleaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS }
-
-    private fun serverPolicy(subId: String, nodeId: String, ruleId: String = "custom-1") = obj(
-        "version" to 1,
-        "rules" to JSONArray(listOf(
-            obj("kind" to "builtin", "action" to "block"),
-            obj("kind" to "custom", "id" to ruleId, "domains" to JSONArray(listOf("geosite:netflix", "example.com")),
-                "target" to obj("kind" to "server", "server" to obj("subscriptionId" to subId, "nodeId" to nodeId))),
-            obj("kind" to "builtin", "action" to "proxy"),
-            obj("kind" to "builtin", "action" to "direct"),
-        )),
-    )
-
-    private fun groupPolicy(groupId: String, ruleId: String = "custom-g") = obj(
-        "version" to 1,
-        "rules" to JSONArray(listOf(
-            obj("kind" to "builtin", "action" to "block"),
-            obj("kind" to "custom", "id" to ruleId, "domains" to JSONArray(listOf("geosite:youtube")),
-                "target" to obj("kind" to "group", "groupId" to groupId)),
-            obj("kind" to "builtin", "action" to "proxy"),
-            obj("kind" to "builtin", "action" to "direct"),
-        )),
-    )
 
     private fun selectGroup(id: String, members: List<Triple<String, String, String>>, selectedMemberId: String? = members.firstOrNull()?.first) = obj(
         "id" to id, "name" to "Group $id", "strategy" to "select",
@@ -144,6 +113,9 @@ class PolicyRoutingTest {
         // Chained node cannot be targeted.
         assertEquals(PolicyRouting.ERR_TARGET_CHAINED, assertThrows(AppFailure::class.java) {
             cat.updateRoutingPolicy("r1", serverPolicy("sub-b", "c1"))
+        }.code)
+        assertEquals(PolicyRouting.ERR_TARGET_CHAINED, assertThrows(AppFailure::class.java) {
+            cat.upsertPolicyGroup(selectGroup("g-chained", listOf(Triple("m1", "sub-b", "c1"))))
         }.code)
         // Empty user group rejected in USER_EDIT.
         assertEquals(PolicyRouting.ERR_GROUP_EMPTY, assertThrows(AppFailure::class.java) {
@@ -262,18 +234,7 @@ class PolicyRoutingTest {
                 assertEquals("sanitizeCatalogBackupV2", op)
                 assertEquals(PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY, payload.getInt("policyGroupImportVersion"))
                 sanitizeExportInput = payload.getJSONObject("catalog")
-                // Return Rust's sanitized normalized DTO (only eligible sub-ok).
-                val normalized = obj(
-                    "version" to 2,
-                    "subscriptions" to JSONArray(listOf(obj("id" to "sub-ok", "name" to "OK", "url" to "https://ok.example/sub",
-                        "nodes" to JSONArray(listOf(xrayNode("ok1"))), "hiddenNodes" to JSONArray(listOf(xrayNode("hid1")))))),
-                    "routes" to JSONArray(listOf(obj("id" to "r1", "profile" to v2.route("r1").getJSONObject("profile"),
-                        "enabled" to true, "edited" to false, "policy" to serverPolicy("sub-ok", "ok1")))),
-                    "assignments" to obj("sub-ok" to "r1"),
-                    "selectedNodeId" to "ok1",
-                    "policyGroups" to JSONArray(),
-                )
-                obj("version" to 2, "catalog" to normalized, "excluded" to obj("totalExcludedSources" to 2))
+                Native.domain(op, payload)
             },
             invoke = { method, payload ->
                 assertEquals("sealCatalogBackup", method)
@@ -347,13 +308,10 @@ class PolicyRoutingTest {
     @Test fun refreshWithPolicyLossesKeepsTheLiveTunnelAndNamesItsTransaction() {
         val before = sampleCatalog(version = 2, revision = 4L, routes = listOf(sampleRoute("r1", policy = serverPolicy("sub-a", "n1"))))
         // Candidate refresh lost target server n1 -> rule became unavailable(identityChanged) with pending binding.
-        val lostPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
-            obj("kind" to "builtin", "action" to "block"),
+        val lostPolicy = policyOf(
             obj("kind" to "custom", "id" to "custom-1", "domains" to JSONArray(listOf("example.com")),
                 "target" to obj("kind" to "unavailable", "reason" to "identityChanged")),
-            obj("kind" to "builtin", "action" to "proxy"),
-            obj("kind" to "builtin", "action" to "direct"),
-        )))
+        )
         val after = sampleCatalog(version = 2, revision = 4L, routes = listOf(sampleRoute("r1", policy = lostPolicy)))
         after.data.put("policyBindings", JSONArray(listOf(obj(
             "locator" to obj("kind" to "customRule", "profileId" to "r1", "ruleId" to "custom-1"),
@@ -454,31 +412,15 @@ class PolicyRoutingTest {
         val cat = sampleCatalog(version = 2, revision = 2L, routes = listOf(sampleRoute("r1", policy = serverPolicy("sub-a", "n1"))))
         val beforeJson = Catalog.canonical(cat.data)
 
-        // Unrepresentable profile: the library refuses the export with routing_export_not_representable!
-        assertEquals(PolicyRouting.ERR_EXPORT_NOT_REPRESENTABLE, assertThrows(AppFailure::class.java) {
-            PolicyRouting.exportRoutingProfile(cat, "r1") { op, payload ->
-                assertEquals("exportRoutingProfile", op)
-                assertEquals("export", payload.getString("mode"))
-                throw AppFailure(PolicyRouting.ERR_EXPORT_NOT_REPRESENTABLE)
-            }
-        }.code)
-
         // Lossy profile without acceptLoss: legacy "exportRouting" refuses with routing_export_not_representable;
         // structured "exportRoutingProfile" returns consentRequired preview with no bytes; with acceptLoss=true emits safe JSON.
-        val mockExportDomain: (String, JSONObject) -> JSONObject = { _, payload ->
-            val loss = obj("hasLoss" to true, "downgradedServerRules" to 1, "requiresLossConsent" to true)
-            when {
-                !payload.getBoolean("acceptLoss") -> obj("policyVersion" to 1, "mode" to "export", "status" to "consentRequired", "representable" to true,
-                    "refusalCode" to PolicyRouting.ERR_EXPORT_NOT_REPRESENTABLE, "loss" to loss)
-                else -> obj("policyVersion" to 1, "mode" to "export", "status" to "exported", "representable" to true,
-                    "loss" to loss, "exported" to obj("format" to "json", "content" to """{"Name":"Route r1","RouteOrder":"block-proxy-direct"}""", "byteLen" to 52))
-            }
-        }
-        val consent = Repository.exportRoutingResult(cat, "r1", obj("id" to "r1"), domain = mockExportDomain)
+        val consent = Repository.exportRoutingResult(cat, "r1", obj("id" to "r1"))
         assertEquals("consentRequired", consent.getString("status"))
         assertFalse(consent.has("exported"))
-        val exported = Repository.exportRoutingResult(cat, "r1", obj("id" to "r1", "acceptLoss" to true), domain = mockExportDomain)
-        assertEquals("""{"Name":"Route r1","RouteOrder":"block-proxy-direct"}""", exported.getJSONObject("exported").getString("content"))
+        val exported = Repository.exportRoutingResult(cat, "r1", obj("id" to "r1", "acceptLoss" to true))
+        val content = exported.getJSONObject("exported").getString("content")
+        assertEquals("Route r1", JSONObject(content).getString("Name"))
+        assertFalse("sub-a" in content)
         assertEquals("Export never mutates catalog", beforeJson, Catalog.canonical(cat.data))
     }
 
@@ -740,29 +682,11 @@ class PolicyRoutingTest {
                 .put("LastUpdated", JSONObject.NULL)
                 .put("ManagedSources", JSONArray(listOf(obj("id" to "m1", "url" to "https://list.example/a.txt",
                     "destination" to "block", "matchMode" to "exact", "optionalNull" to JSONObject.NULL))))
-                .put("DnsLookups", obj("Version" to 1, "Resolvers" to JSONArray(), "ExtraNull" to JSONObject.NULL))
+                .put("DnsLookups", obj("Version" to 1, "Resolvers" to JSONArray(listOf(obj("Type" to "DoU", "IP" to "192.0.2.1"))), "ExtraNull" to JSONObject.NULL))
         }
         val cat = sampleCatalog(version = 1, routes = listOf(routeWithNulls))
-        fun assertNoNulls(value: Any?) {
-            when (value) {
-                is JSONObject -> value.keys().forEach { k ->
-                    if (value.isNull(k)) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
-                    assertNoNulls(value.get(k))
-                }
-                is JSONArray -> for (i in 0 until value.length()) {
-                    if (value.isNull(i)) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
-                    assertNoNulls(value.get(i))
-                }
-            }
-        }
-        val exported = PolicyRouting.exportRoutingProfile(cat, "r1") { op, req ->
-            assertEquals("exportRoutingProfile", op)
-            // Enforce real Rust routing_export.rs:311, 350, 360: ANY explicit null throws policy_invalid!
-            assertNoNulls(req.getJSONObject("profile"))
-            obj("policyVersion" to 1, "mode" to "export", "status" to "exported", "representable" to true,
-                "exported" to obj("format" to "json", "content" to """{"RouteOrder":"block-proxy-direct"}"""))
-        }
-        assertEquals("exported", exported.getString("status"))
+        // The library refuses any explicit null.
+        assertEquals("exported", PolicyRouting.exportRoutingProfile(cat, "r1").getString("status"))
 
         // A profile of a subscription that hides its address cannot leave, and the library says so.
         val hidden = sampleCatalog(routes = listOf(sampleRoute("r1").put("hideURL", true)))
@@ -778,12 +702,9 @@ class PolicyRoutingTest {
         }
         val cat = sampleCatalog(version = 2, revision = 1L, routes = listOf(route))
         // 1) Binding previously `direct` managed list to a server MUST set destination=block AND rebuild routeModel!
-        val boundPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
-            obj("kind" to "builtin", "action" to "block"),
+        val boundPolicy = policyOf(
             obj("kind" to "managed", "sourceId" to "m1", "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "sub-a", "nodeId" to "n1"))),
-            obj("kind" to "builtin", "action" to "proxy"),
-            obj("kind" to "builtin", "action" to "direct"),
-        )))
+        )
         cat.updateRoutingPolicy("r1", boundPolicy)
         assertEquals("block", cat.route("r1").getJSONObject("profile").objects("ManagedSources")[0].getString("destination"))
         assertEquals("block", cat.route("r1").getJSONObject("routeModel").objects("rules").single().getString("action"))
@@ -795,12 +716,9 @@ class PolicyRoutingTest {
         assertEquals("block", cat.route("r1").getJSONObject("routeModel").objects("rules").single().getString("action"))
 
         // 3) Switching the managed target back to `direct` MUST rebuild routeModel to `direct`!
-        val directPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
-            obj("kind" to "builtin", "action" to "block"),
+        val directPolicy = policyOf(
             obj("kind" to "managed", "sourceId" to "m1", "target" to obj("kind" to "direct")),
-            obj("kind" to "builtin", "action" to "proxy"),
-            obj("kind" to "builtin", "action" to "direct"),
-        )))
+        )
         cat.updateRoutingPolicy("r1", directPolicy)
         assertEquals("direct", cat.route("r1").getJSONObject("routeModel").objects("rules").single().getString("action"))
     }
@@ -973,12 +891,9 @@ class PolicyRoutingTest {
         val lists = obj("m1" to JSONArray(listOf("full:a.example")))
         val rev = obj("m1" to obj("digest" to PolicyRouting.managedListDigest(JSONArray(listOf("full:a.example"))),
             "count" to 1, "url" to "https://lists.example/a.txt", "matchMode" to "exact", "status" to "ready", "updatedAt" to 100.0))
-        val boundPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
-            obj("kind" to "builtin", "action" to "block"),
+        val boundPolicy = policyOf(
             obj("kind" to "managed", "sourceId" to "m1", "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "sub-a", "nodeId" to "n1"))),
-            obj("kind" to "builtin", "action" to "proxy"),
-            obj("kind" to "builtin", "action" to "direct"),
-        )))
+        )
         // A list with a server of its own is stored as "block" for an app version that knows no policies.
         val rPolicy = sampleRoute("r-pol", managed = listOf(m1.copy().put("destination", "block")), lists = lists, policy = boundPolicy).apply {
             put("listRevisions", rev.copy())

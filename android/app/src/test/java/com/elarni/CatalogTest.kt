@@ -206,8 +206,6 @@ class CatalogTest {
         assertNotEquals("A listed app removed, whose UID another app may get", taken, Catalog.listedUids(settings) { started[it] })
     }
 
-    private fun targets(settings: JSONObject) = settings.getJSONObject("perAppTargets").let { map -> map.keys().asSequence().associateWith(map::getString) }
-
     // Deleting or hiding a server that an app was routed through, or deleting its subscription, left the app's target
     // naming nothing, and every later Connect failed with a message that named no app.
     @Test fun appsRoutedThroughServersThatGoFollowTheRoutingRules() {
@@ -221,7 +219,7 @@ class CatalogTest {
         val saved = settings.toString()
         val moved = Catalog.routeInstead(settings, listOf("s1"))
         // In Bypass an app without an entry would leave the VPN, so the entry stays and follows the routing rules.
-        assertEquals(mapOf("com.a" to "routing", "com.b" to "node:s2", "com.c" to "routing", "com.d" to "direct", "com.e" to "proxy:socks5://127.0.0.1:1080"), targets(moved))
+        assertEquals(mapOf("com.a" to "routing", "com.b" to "node:s2", "com.c" to "routing", "com.d" to "direct", "com.e" to "proxy:socks5://127.0.0.1:1080"), moved.strictStringMap("perAppTargets"))
         assertEquals("The settings it was given stay as they were", saved, settings.toString())
         assertEquals("The rest of the settings stay", settings.getJSONArray("perAppProcesses").toString(), moved.getJSONArray("perAppProcesses").toString())
         assertSame("Nothing to move leaves the settings themselves", settings, Catalog.routeInstead(settings, listOf("s3")))

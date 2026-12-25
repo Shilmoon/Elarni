@@ -1155,16 +1155,14 @@ private fun problemOf(route: JSONObject) = when {
     }
 }
 
-/** What resolver [index] of [resolvers] is asked for, under its address: nothing to say for the first asked for every name. */
-private fun resolverCaption(resolvers: List<PathResolver>, index: Int): String? {
-    val resolver = resolvers[index]
-    return when (resolver.answers) {
-        // A site list set but empty leaves it no site, and the core skips it as a fallback too.
-        "none" -> tr(R.string.routing_dns_no_sites)
-        "sites" -> (resolver.sites.map(::ruleName) + resolver.lists.map(::listName)).takeIf { it.isNotEmpty() }?.let { tr(R.string.routing_dns_for, joined(it)) }
-        // A later one asked for every name stands in for those before it.
-        else -> when (resolvers.take(index).count { it.answers == "all" }) { 0 -> null; 1 -> tr(R.string.routing_dns_second); else -> tr(R.string.routing_dns_later) }
-    }
+/** What resolver [index] is asked for ([answers] of every resolver, [names] of its sites and lists), under its address:
+ *  nothing to say for the first asked for every name. */
+private fun resolverCaption(answers: List<String>, index: Int, names: () -> List<String>): String? = when (answers[index]) {
+    // A site list set but empty leaves it no site, and the core skips it as a fallback too.
+    "none" -> tr(R.string.routing_dns_no_sites)
+    "sites" -> names().takeIf { it.isNotEmpty() }?.let { tr(R.string.routing_dns_for, joined(it)) }
+    // A later one asked for every name stands in for those before it.
+    else -> when (answers.take(index).count { it == "all" }) { 0 -> null; 1 -> tr(R.string.routing_dns_second); else -> tr(R.string.routing_dns_later) }
 }
 
 /** How a checked name is looked up, in one line: the fixed address that answers it, else the network (System DNS) and the
@@ -1177,6 +1175,32 @@ internal fun checkDnsText(dns: PathDnsCheck, view: PathDns?): String {
         tr(R.string.check_dns_fake).takeIf { dns.fake }, tr(R.string.check_dns_uncertain).takeIf { dns.uncertain }).joinToString(" ")
 }
 
+@Composable private fun DnsFact(label: String, tag: String, content: @Composable ColumnScope.() -> Unit) =
+    Row(Modifier.fillMaxWidth().testTag(tag).padding(top = 4.dp)) {
+        // Wide enough for the longest label's longest word («Постоянные»), so a label breaks between words only.
+        Text(label, Modifier.width(96.dp).padding(end = 8.dp).alignByBaseline(), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Column(Modifier.weight(1f).alignByBaseline(), verticalArrangement = Arrangement.spacedBy(3.dp), content = content)
+    }
+
+@Composable private fun DnsSystemNames(names: List<String>) = DnsFact(tr(R.string.dns_system_title), "routing-dns-system") {
+    Text(joined(names), style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    Text(tr(R.string.dns_system_only), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+@Composable private fun DnsHosts(hosts: List<PathHost>, open: Boolean, toggle: () -> Unit) = DnsFact(tr(R.string.dns_fixed_addresses), "routing-dns-hosts") {
+    val subtle = MaterialTheme.colorScheme.onSurfaceVariant
+    Row(Modifier.clip(RoundedCornerShape(6.dp)).clickable(role = Role.Button, onClick = toggle).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(trPlural(R.plurals.routing_sites_count, hosts.size, formatted(hosts.size)), style = MaterialTheme.typography.bodyMedium)
+        RouteIcon(if (open) "collapse" else "expand", color = subtle, iconSize = 18.dp)
+    }
+    if (open) {
+        hosts.take(8).forEach { (host, address) ->
+            Row { Text(host, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis); Text(address, style = MaterialTheme.typography.bodySmall, color = subtle) }
+        }
+        if (hosts.size > 8) Text(trPlural(R.plurals.routing_more_hosts, hosts.size - 8, hosts.size - 8), style = MaterialTheme.typography.bodySmall, color = subtle)
+    }
+}
+
 /** The profile's DNS: one fact a row, with where each resolver's own lookups go. */
 @Composable private fun Dns(fromProfile: Boolean, overview: PathOverview?, loading: Boolean) {
     var hostsOpen by rememberSaveable { mutableStateOf(false) }
@@ -1187,47 +1211,25 @@ internal fun checkDnsText(dns: PathDnsCheck, view: PathDns?): String {
         overview == null -> { Subtle(tr(R.string.routing_dns_no_profile)); return }
     }
     val dns = overview.dns
-    @Composable fun Fact(label: String, tag: String, content: @Composable ColumnScope.() -> Unit) =
-        Row(Modifier.fillMaxWidth().testTag(tag).padding(top = 4.dp)) {
-            // Wide enough for the longest label's longest word («Постоянные»), so a label breaks between words only.
-            Text(label, Modifier.width(96.dp).padding(end = 8.dp).alignByBaseline(), style = MaterialTheme.typography.bodyMedium, color = subtle)
-            Column(Modifier.weight(1f).alignByBaseline(), verticalArrangement = Arrangement.spacedBy(3.dp), content = content)
-        }
-    dns.system?.let { names ->
-        Fact(tr(R.string.dns_system_title), "routing-dns-system") {
-            Text(joined(names), style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(tr(R.string.dns_system_only), style = MaterialTheme.typography.bodySmall, color = subtle)
-        }
-    }
-    Fact(tr(R.string.routing_dns_lookups), "routing-dns-lookups") {
+    dns.system?.let { DnsSystemNames(it) }
+    DnsFact(tr(R.string.routing_dns_lookups), "routing-dns-lookups") {
         dns.resolvers.forEachIndexed { index, resolver ->
             Row(Modifier.testTag("routing-dns-server-$index"), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("${resolver.host} · ${if (resolver.type == "DoH") "DoH" else "UDP"}", Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 resolver.route?.let { Outcome(it, compact = true) }
             }
-            resolverCaption(dns.resolvers, index)?.let { Text(it, Modifier.testTag("routing-dns-caption-$index"), style = MaterialTheme.typography.bodySmall, color = subtle) }
+            resolverCaption(dns.resolvers.map { it.answers }, index) { resolver.sites.map(::ruleName) + resolver.lists.map(::listName) }?.let { Text(it, Modifier.testTag("routing-dns-caption-$index"), style = MaterialTheme.typography.bodySmall, color = subtle) }
         }
     }
-    if (dns.hosts.isNotEmpty()) Fact(tr(R.string.dns_fixed_addresses), "routing-dns-hosts") {
-        Row(Modifier.clip(RoundedCornerShape(6.dp)).clickable(role = Role.Button) { hostsOpen = !hostsOpen }.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(trPlural(R.plurals.routing_sites_count, dns.hosts.size, formatted(dns.hosts.size)), style = MaterialTheme.typography.bodyMedium)
-            RouteIcon(if (hostsOpen) "collapse" else "expand", color = subtle, iconSize = 18.dp)
-        }
-        if (hostsOpen) {
-            dns.hosts.take(8).forEach { (host, address) ->
-                Row { Text(host, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis); Text(address, style = MaterialTheme.typography.bodySmall, color = subtle) }
-            }
-            if (dns.hosts.size > 8) Text(trPlural(R.plurals.routing_more_hosts, dns.hosts.size - 8, dns.hosts.size - 8), style = MaterialTheme.typography.bodySmall, color = subtle)
-        }
-    }
-    Fact(tr(R.string.routing_dns_fake), "routing-dns-fake") { Text(tr(if (dns.fakeDns) R.string.on else R.string.off), style = MaterialTheme.typography.bodyMedium) }
+    if (dns.hosts.isNotEmpty()) DnsHosts(dns.hosts, hostsOpen) { hostsOpen = !hostsOpen }
+    DnsFact(tr(R.string.routing_dns_fake), "routing-dns-fake") { Text(tr(if (dns.fakeDns) R.string.on else R.string.off), style = MaterialTheme.typography.bodyMedium) }
 }
 
 internal fun policyLiveStateLabel(state: String): String = when (state) {
     "ready" -> tr(R.string.policy_state_ready)
     "degraded" -> tr(R.string.policy_state_degraded)
     "blocked" -> tr(R.string.policy_state_blocked)
-    "checking", "probing" -> tr(R.string.policy_state_checking)
+    "checking" -> tr(R.string.policy_state_checking)
     "inactive" -> tr(R.string.policy_state_inactive)
     else -> tr(R.string.policy_state_unknown)
 }
@@ -1235,8 +1237,6 @@ internal fun policyLiveStateLabel(state: String): String = when (state) {
 internal fun policyMemberStateLabel(state: String): String = when (state) {
     "active" -> tr(R.string.policy_member_state_active)
     "available" -> tr(R.string.policy_member_state_available)
-    "probing" -> tr(R.string.policy_member_state_probing)
-    "blocked" -> tr(R.string.policy_member_state_blocked)
     "unavailable" -> tr(R.string.unavailable)
     else -> tr(R.string.policy_state_unknown)
 }
@@ -1282,7 +1282,7 @@ internal fun formatSampleAge(ageMs: Long): String {
     "ready", "active", "available" -> Palette.goodBackground.current to Palette.good.current
     "degraded", "unknown" -> Palette.warningBackground.current to Palette.warning.current
     "blocked", "unavailable" -> Palette.dangerBackground.current to Palette.danger.current
-    "checking", "probing" -> Palette.infoBackground.current to Palette.info.current
+    "checking" -> Palette.infoBackground.current to Palette.info.current
     else -> MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurfaceVariant
 }
 
@@ -1559,7 +1559,7 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
                 ) ?: tr(R.string.policy_state_unknown)
                 val isActive = mid == selectedId || liveMember?.state == "active"
                 val memberState = liveMember?.state ?: if (activeConnected && (liveSnapshot == null || liveSnapshot.unknown || live == null)) "unknown" else if (isActive) "active" else "available"
-                val unavailable = memberState in setOf("unavailable", "blocked", "unknown")
+                val unavailable = memberState in setOf("unavailable", "unknown")
                 val detail = listOfNotNull(
                     policyMemberStateLabel(memberState),
                     liveMember?.latencyMs?.let { tr(R.string.policy_latency_ms, it.toInt()) },
@@ -1714,56 +1714,30 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
         overview == null -> { Subtle(tr(R.string.routing_dns_no_profile)); return }
     }
     val dns = overview.dns
-    @Composable fun Fact(label: String, tag: String, content: @Composable ColumnScope.() -> Unit) =
-        Row(Modifier.fillMaxWidth().testTag(tag).padding(top = 4.dp)) {
-            Text(label, Modifier.width(96.dp).padding(end = 8.dp).alignByBaseline(), style = MaterialTheme.typography.bodyMedium, color = subtle)
-            Column(Modifier.weight(1f).alignByBaseline(), verticalArrangement = Arrangement.spacedBy(3.dp), content = content)
-        }
     if (dns.systemDisabledByStrict) {
         Text(tr(R.string.policy_dns_system_strict), Modifier.testTag("routing-dns-system-strict"), style = MaterialTheme.typography.bodySmall, color = Palette.warning.current)
     }
-    dns.system?.let { names ->
-        Fact(tr(R.string.dns_system_title), "routing-dns-system") {
-            Text(joined(names), style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(tr(R.string.dns_system_only), style = MaterialTheme.typography.bodySmall, color = subtle)
-        }
-    }
+    dns.system?.let { DnsSystemNames(it) }
     if (dns.systemSuppressed.isNotEmpty()) {
         val suppressedDomains = joined(dns.systemSuppressed.distinct())
         Text(tr(R.string.policy_dns_system_suppressed, suppressedDomains), Modifier.testTag("routing-dns-system-suppressed"),
             style = MaterialTheme.typography.bodySmall, color = Palette.warning.current)
     }
-    Fact(tr(R.string.routing_dns_lookups), "routing-dns-lookups") {
+    DnsFact(tr(R.string.routing_dns_lookups), "routing-dns-lookups") {
         dns.resolvers.forEachIndexed { index, resolver ->
             val proto = when (resolver.type) { "DoH" -> "DoH"; "Tcp" -> "TCP"; else -> "UDP" }
             Row(Modifier.testTag("routing-dns-server-$index"), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("${resolver.host} · $proto", Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 resolver.route?.let { ExplainTargetTag(it, compact = true) }
             }
-            val caption = when (resolver.answers) {
-                "none" -> tr(R.string.routing_dns_no_sites)
-                "sites" -> (resolver.sites.map { ruleName(it.asPathRule()) } + resolver.lists.map(::listName)).takeIf { it.isNotEmpty() }?.let { tr(R.string.routing_dns_for, joined(it)) }
-                else -> when (dns.resolvers.take(index).count { it.answers == "all" }) { 0 -> null; 1 -> tr(R.string.routing_dns_second); else -> tr(R.string.routing_dns_later) }
-            }
-            caption?.let { Text(it, Modifier.testTag("routing-dns-caption-$index"), style = MaterialTheme.typography.bodySmall, color = subtle) }
+            resolverCaption(dns.resolvers.map { it.answers }, index) { resolver.sites.map { ruleName(it.asPathRule()) } + resolver.lists.map(::listName) }?.let { Text(it, Modifier.testTag("routing-dns-caption-$index"), style = MaterialTheme.typography.bodySmall, color = subtle) }
         }
     }
     if (dns.preliminaryLookupPossible) {
         Text(tr(R.string.policy_dns_preliminary_note), Modifier.testTag("routing-dns-preliminary"), style = MaterialTheme.typography.bodySmall, color = subtle)
     }
-    if (dns.hosts.isNotEmpty()) Fact(tr(R.string.dns_fixed_addresses), "routing-dns-hosts") {
-        Row(Modifier.clip(RoundedCornerShape(6.dp)).clickable(role = Role.Button) { hostsOpen = !hostsOpen }.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(trPlural(R.plurals.routing_sites_count, dns.hosts.size, formatted(dns.hosts.size)), style = MaterialTheme.typography.bodyMedium)
-            RouteIcon(if (hostsOpen) "collapse" else "expand", color = subtle, iconSize = 18.dp)
-        }
-        if (hostsOpen) {
-            dns.hosts.take(8).forEach { (host, address) ->
-                Row { Text(host, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis); Text(address, style = MaterialTheme.typography.bodySmall, color = subtle) }
-            }
-            if (dns.hosts.size > 8) Text(trPlural(R.plurals.routing_more_hosts, dns.hosts.size - 8, dns.hosts.size - 8), style = MaterialTheme.typography.bodySmall, color = subtle)
-        }
-    }
-    Fact(tr(R.string.routing_dns_fake), "routing-dns-fake") { Text(tr(if (dns.fakeDns) R.string.on else R.string.off), style = MaterialTheme.typography.bodyMedium) }
+    if (dns.hosts.isNotEmpty()) DnsHosts(dns.hosts, hostsOpen) { hostsOpen = !hostsOpen }
+    DnsFact(tr(R.string.routing_dns_fake), "routing-dns-fake") { Text(tr(if (dns.fakeDns) R.string.on else R.string.off), style = MaterialTheme.typography.bodyMedium) }
 }
 
 @Composable private fun DirectProvenanceStep(result: RoutingExplainResult<List<DirectSourceView>>, lockdown: Boolean) {

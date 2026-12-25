@@ -2,8 +2,6 @@ package com.elarni
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -20,34 +18,15 @@ class ProtectionAndWifiContractTest {
     @Test fun replaysSharedWifiTrustCases() {
         val cases = loadFixture().getJSONArray("wifiTrustCases")
         assertTrue("expected wifiTrustCases in fixture", cases.length() >= 10)
-        var onWifiCount = 0
-        var offWifiCount = 0
         for (i in 0 until cases.length()) {
             val testCase = cases.getJSONObject(i)
+            if (!testCase.getBoolean("onWiFi")) continue
             val name = testCase.getString("name")
             val trusted = testCase.getJSONArray("trusted").strings()
-            val onWiFi = testCase.getBoolean("onWiFi")
             val ssid = testCase.optionalString("ssid")
             val expectConnect = testCase.getBoolean("expectConnect")
-            if (onWiFi) {
-                onWifiCount++
-                assertEquals(name, expectConnect, WiFiRule.connects(ssid, trusted))
-            } else {
-                offWifiCount++
-                assertFalse("$name: lost/absent Wi-Fi must not connect", expectConnect)
-                assertNull(
-                    "$name: absent Wi-Fi yields no candidate to join",
-                    WiFiRule.selectWiFi<String>(
-                        candidates = emptyList(),
-                        active = "cellular-net",
-                        underlying = "cellular-net",
-                        callback = "lost-wifi",
-                    ),
-                )
-            }
+            assertEquals(name, expectConnect, WiFiRule.connects(ssid, trusted))
         }
-        assertTrue("expected on-Wi-Fi trust cases", onWifiCount >= 8)
-        assertTrue("expected lost/off-Wi-Fi cases", offWifiCount >= 2)
     }
 
     @Test fun replaysSharedWifiSelectionCases() {

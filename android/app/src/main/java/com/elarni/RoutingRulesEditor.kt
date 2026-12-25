@@ -177,21 +177,15 @@ internal fun changeText(change: RoutingChange, name: (String, Boolean) -> String
     OutlinedTextField(value, change, Modifier.fillMaxWidth().testTag(tag), enabled = enabled, label = { Text(label) }, placeholder = placeholder?.let { { Text(it) } }, singleLine = true,
         keyboardOptions = KeyboardOptions(keyboardType = keyboard, autoCorrectEnabled = false))
 
-internal fun dnsProblemStringRes(problem: DnsProblem): Int = when (problem) {
-    DnsProblem.Unsupported -> R.string.dns_lookups_unsupported
-    DnsProblem.NoGeneral -> R.string.dns_keep_one_general
-    DnsProblem.MissingListOwner -> R.string.dns_move_lists_first
-    DnsProblem.NoSystemName -> R.string.dns_system_needs_name
-    DnsProblem.TooManySystemNames -> R.string.dns_system_too_many
-    is DnsProblem.BadName -> R.string.dns_name_invalid
-    is DnsProblem.InvalidHost -> R.string.enter_a_unique_hostname_and_an
-    is DnsProblem.InvalidResolver, is DnsProblem.Other -> R.string.check_the_entered_value_and_try_again
-}
-
 internal fun dnsProblemText(problem: DnsProblem): String = when (problem) {
+    DnsProblem.Unsupported -> tr(R.string.dns_lookups_unsupported)
+    DnsProblem.NoGeneral -> tr(R.string.dns_keep_one_general)
+    DnsProblem.MissingListOwner -> tr(R.string.dns_move_lists_first)
+    DnsProblem.NoSystemName -> tr(R.string.dns_system_needs_name)
     DnsProblem.TooManySystemNames -> tr(R.string.dns_system_too_many, DnsDomain.MAX_SYSTEM_NAMES)
     is DnsProblem.BadName -> tr(R.string.dns_name_invalid, problem.name)
-    else -> tr(dnsProblemStringRes(problem))
+    is DnsProblem.InvalidHost -> tr(R.string.enter_a_unique_hostname_and_an)
+    is DnsProblem.InvalidResolver, is DnsProblem.Other -> tr(R.string.check_the_entered_value_and_try_again)
 }
 
 /** A row of choices with one chosen, such as DoH | UDP. A longer label ("Дополнительно" on a phone) fits by narrower
@@ -252,15 +246,8 @@ internal sealed interface PresetsState {
     }
 }
 
-internal fun applyEditAsText(
-    encoded: String,
-    original: JSONObject?,
-    originalPolicy: JSONObject?,
-    action: PathAction,
-    sites: String,
-    networks: String,
-    domain: (String, JSONObject) -> JSONObject = Native::domain,
-): RoutingDraft = DnsEditorBoundary.decode(encoded, original, policy = originalPolicy, domain = domain).text(action, sites, networks)
+internal fun applyEditAsText(encoded: String, action: PathAction, sites: String, networks: String): RoutingDraft =
+    RoutingDraft.decode(encoded).text(action, sites, networks)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable fun RoutingRulesEditor(
@@ -299,9 +286,9 @@ internal fun applyEditAsText(
     val originalPolicy = record?.optJSONObject("policy")
     var encoded by rememberDraft(activity, "routing-draft-$id") { DnsEditorBoundary.open(original, policy = originalPolicy, defaults = defaults).encode() }
     val openedEncoded by rememberDraft(activity, "routing-open-$id") { encoded }
-    val openedDraft = remember(openedEncoded) { DnsEditorBoundary.decode(openedEncoded, original, policy = originalPolicy) }
+    val openedDraft = remember(openedEncoded) { RoutingDraft.decode(openedEncoded) }
     var historyEncoded by rememberDraft(activity, "routing-history-$id") { RoutingDraftHistory().encode() }
-    val draftState = remember(encoded) { encoded to DnsEditorBoundary.decode(encoded, original, policy = originalPolicy) }
+    val draftState = remember(encoded) { encoded to RoutingDraft.decode(encoded) }
     val draft = draftState.second
     val history = remember(historyEncoded) { RoutingDraftHistory.decode(historyEncoded) }
     fun update(next: RoutingDraft) {
@@ -403,7 +390,7 @@ internal fun applyEditAsText(
             }
             activity.runShown("saveRouting", flipArgs, failed = {
                 // A refused switch goes back to what is stored.
-                encoded = DnsEditorBoundary.decode(encoded, original, policy = originalPolicy).carry(keys, original).encode()
+                encoded = RoutingDraft.decode(encoded).carry(keys, original).encode()
             }) { reply ->
                 draftRevisionText = PolicyEditingSupport.advanceDraftRevision(draftRevisionText.toLong(), reply).toString()
                 storedText = reply.getJSONObject("stored").toString()
@@ -420,7 +407,7 @@ internal fun applyEditAsText(
     var pendingPresets by remember { mutableStateOf(0) }
     fun save() {
         if (pendingPresets > 0) return
-        val current = if (draftState.first == encoded) draft else DnsEditorBoundary.decode(encoded, original, policy = originalPolicy)
+        val current = if (draftState.first == encoded) draft else RoutingDraft.decode(encoded)
         val preservedUnavailable = PolicyRouting.unavailableRuleReasons(baselinePolicy)
         val unpreservedUnavailable = PolicyRouting.unavailableRuleReasons(current.composePolicy(strict = false))
             .any { (k, reason) -> preservedUnavailable[k] != reason }
@@ -448,12 +435,6 @@ internal fun applyEditAsText(
     DisposableEffect(activity.interaction, pendingPresets) {
         activity.interaction.editorSave = if (pendingPresets == 0) { { latestSave() } } else null
         onDispose { activity.interaction.editorSave = null }
-    }
-    // Leaving with unsaved changes (Back, another tab) asks first.
-    var leaving by rememberSaveable { mutableStateOf<String?>(null) }
-    DisposableEffect(activity.interaction, dirty) {
-        activity.interaction.leaveSave = if (dirty) { move -> leaving = move } else null
-        onDispose { activity.interaction.leaveSave = null }
     }
 
     var adding by rememberSaveable { mutableStateOf<String?>(null) }
@@ -499,13 +480,13 @@ internal fun applyEditAsText(
                     addRussianSites = {
                         val loaded = presets ?: RoutingPresets.peek()
                         if (loaded != null) {
-                            update(DnsEditorBoundary.decode(encoded, original, policy = originalPolicy).addRussianSites(loaded.russianSites))
+                            update(RoutingDraft.decode(encoded).addRussianSites(loaded.russianSites))
                         } else {
                             pendingPresets++
                             scope.launch {
                                 try {
                                     val fetched = withContext(Dispatchers.IO) { runCatching { RoutingPresets.load() }.getOrNull() }
-                                    if (fetched != null) update(DnsEditorBoundary.decode(encoded, original, policy = originalPolicy).addRussianSites(fetched.russianSites))
+                                    if (fetched != null) update(RoutingDraft.decode(encoded).addRussianSites(fetched.russianSites))
                                     else error = tr(R.string.could_not_load_try_again)
                                 } finally {
                                     pendingPresets--
@@ -548,7 +529,7 @@ internal fun applyEditAsText(
     adding?.let { name ->
         val action = PathAction.valueOf(name)
         ModalBottomSheet({ adding = null }, Modifier.testTag("routing-add-sheet")) {
-            AddSheet(action, draft, draftFiles, { adding = null }) { editFn -> update(editFn(DnsEditorBoundary.decode(encoded, original, policy = originalPolicy))) }
+            AddSheet(action, draft, draftFiles, { adding = null }) { editFn -> update(editFn(RoutingDraft.decode(encoded))) }
         }
     }
     chip?.let { (name, rule) ->
@@ -557,60 +538,35 @@ internal fun applyEditAsText(
         if (rule !in draft.rules(action)) { LaunchedEffect(Unit) { chip = null }; return@let }
         ModalBottomSheet({ chip = null }, Modifier.testTag("routing-chip-sheet")) {
             ChipSheet(action, rule, RoutingExplain.editorView(rule, draft.sites(action), labels), overview?.overlaps?.get(action to rule), draftFiles, busy, ::nameOf,
-                { to -> update(DnsEditorBoundary.decode(encoded, original, policy = originalPolicy).move(action, to, rule)); chip = listOf(to.name, rule) },
-                { next -> update(DnsEditorBoundary.decode(encoded, original, policy = originalPolicy).replace(action, rule, next)); chip = null },
-                { update(DnsEditorBoundary.decode(encoded, original, policy = originalPolicy).remove(action, rule)); chip = null },
+                { to -> update(RoutingDraft.decode(encoded).move(action, to, rule)); chip = listOf(to.name, rule) },
+                { next -> update(RoutingDraft.decode(encoded).replace(action, rule, next)); chip = null },
+                { update(RoutingDraft.decode(encoded).remove(action, rule)); chip = null },
                 { chip = null; advancedSurfaced = true; pickingChipTarget = listOf(action.name, rule) })
         }
     }
+    @Composable fun DestinationPicker(current: PolicyDestination?, close: () -> Unit, edit: RoutingDraft.(PolicyDestination) -> RoutingDraft) = PolicyDestinationPickerSheet(
+        catalog = catalog,
+        title = tr(R.string.policy_choose_destination),
+        current = current,
+        busy = busy,
+        onDismiss = close,
+        onPick = { target ->
+            close()
+            try { update(RoutingDraft.decode(encoded).edit(target)); error = null }
+            catch (failure: AppFailure) { error = errorMessage(failure.code) }
+        },
+        onManageGroups = { navigate("policyGroups", "") },
+    )
     pickingChipTarget?.let { (actionName, rule) ->
         val from = PathAction.valueOf(actionName)
         val isNetwork = rule !in draft.sites(from) && rule in draft.list(RoutingDraft.key(from, true))
-        PolicyDestinationPickerSheet(
-            catalog = catalog,
-            title = tr(R.string.policy_choose_destination),
-            current = PolicyDestination.fromAction(from),
-            busy = busy,
-            onDismiss = { pickingChipTarget = null },
-            onPick = { target ->
-                pickingChipTarget = null
-                try { update(RoutingDraft.decode(encoded).moveChipToTarget(from, rule, isNetwork, target)); error = null }
-                catch (failure: AppFailure) { error = errorMessage(failure.code) }
-            },
-            onManageGroups = { navigate("policyGroups", "") },
-        )
+        DestinationPicker(PolicyDestination.fromAction(from), { pickingChipTarget = null }) { moveChipToTarget(from, rule, isNetwork, it) }
     }
-    pickingManagedTargetId?.let { sid ->
-        PolicyDestinationPickerSheet(
-            catalog = catalog,
-            title = tr(R.string.policy_choose_destination),
-            current = draft.managedTarget(sid),
-            busy = busy,
-            onDismiss = { pickingManagedTargetId = null },
-            onPick = { target ->
-                pickingManagedTargetId = null
-                try { update(RoutingDraft.decode(encoded).setManagedTarget(sid, target)); error = null }
-                catch (failure: AppFailure) { error = errorMessage(failure.code) }
-            },
-            onManageGroups = { navigate("policyGroups", "") },
-        )
-    }
+    pickingManagedTargetId?.let { sid -> DestinationPicker(draft.managedTarget(sid), { pickingManagedTargetId = null }) { setManagedTarget(sid, it) } }
     pickingCustomTargetId?.let { rid ->
         val currentTarget = draft.policyRules().firstOrNull { it.string("kind") == "custom" && it.string("id") == rid }
             ?.optJSONObject("target")?.let(PolicyDestination::fromJson)
-        PolicyDestinationPickerSheet(
-            catalog = catalog,
-            title = tr(R.string.policy_choose_destination),
-            current = currentTarget,
-            busy = busy,
-            onDismiss = { pickingCustomTargetId = null },
-            onPick = { target ->
-                pickingCustomTargetId = null
-                try { update(RoutingDraft.decode(encoded).setCustomRuleTarget(rid, target)); error = null }
-                catch (failure: AppFailure) { error = errorMessage(failure.code) }
-            },
-            onManageGroups = { navigate("policyGroups", "") },
-        )
+        DestinationPicker(currentTarget, { pickingCustomTargetId = null }) { setCustomRuleTarget(rid, it) }
     }
     customRuleEditId?.let { rid ->
         val existingRule = if (rid.isEmpty()) null else draft.policyRules().firstOrNull { it.string("kind") == "custom" && it.string("id") == rid }
@@ -633,12 +589,10 @@ internal fun applyEditAsText(
         var networks by rememberSaveable(name) { mutableStateOf(draft.text(action, true)) }
         AlertDialog({ asText = null }, title = { Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) { Text(tr(R.string.edit_as_text), Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis); Outcome(action) } },
             text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedTextField(sites, { sites = it }, Modifier.fillMaxWidth().testTag("routing-text-sites"), label = { Text(tr(R.string.domains)) },
-                    supportingText = { Text(tr(R.string.domain_rules_hint)) }, minLines = 3, maxLines = 10, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
-                OutlinedTextField(networks, { networks = it }, Modifier.fillMaxWidth().testTag("routing-text-networks"), label = { Text(tr(R.string.ip_addresses_and_networks)) },
-                    supportingText = { Text(tr(R.string.ip_rules_hint)) }, minLines = 3, maxLines = 10, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
+                MatcherField(sites, false, "routing-text-sites", 3, 10) { sites = it }
+                MatcherField(networks, true, "routing-text-networks", 3, 10) { networks = it }
             } },
-            confirmButton = { TextButton({ update(applyEditAsText(encoded, original, originalPolicy, action, sites, networks)); asText = null }, Modifier.testTag("routing-text-done")) { Text(tr(R.string.ok)) } },
+            confirmButton = { TextButton({ update(applyEditAsText(encoded, action, sites, networks)); asText = null }, Modifier.testTag("routing-text-done")) { Text(tr(R.string.ok)) } },
             dismissButton = { TextButton({ asText = null }) { Text(tr(R.string.cancel)) } })
     }
     if (showChanges) ModalBottomSheet({ showChanges = false }, Modifier.testTag("routing-changes-sheet")) {
@@ -660,7 +614,7 @@ internal fun applyEditAsText(
                     Text("${change.sign} ${changeText(change, ::nameOf)}", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge,
                         color = when (change.sign) { '+' -> MaterialTheme.colorScheme.primary; '−' -> MaterialTheme.colorScheme.error; else -> MaterialTheme.colorScheme.onSurface })
                     TextButton({
-                        val current = DnsEditorBoundary.decode(encoded, original, policy = originalPolicy)
+                        val current = RoutingDraft.decode(encoded)
                         val loaded = runCatching { change.revertDraft(current) }.getOrNull()
                         if (loaded != null) update(loaded) else error = tr(R.string.check_the_entered_value_and_try_again)
                     }, Modifier.testTag("routing-undo:$index")) { Text(tr(R.string.undo_change)) }
@@ -668,7 +622,7 @@ internal fun applyEditAsText(
             }
             Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)) {
                 OutlinedButton({
-                    val loaded = DnsEditorBoundary.load(baseline, DnsEditorBoundary.decode(encoded, original, policy = originalPolicy), policy = baselinePolicy)
+                    val loaded = DnsEditorBoundary.load(baseline, RoutingDraft.decode(encoded), policy = baselinePolicy)
                     if (loaded != null) update(loaded) else error = tr(R.string.check_the_entered_value_and_try_again)
                     showChanges = false
                 }, Modifier.testTag("routing-changes-discard")) { Text(tr(R.string.discard_all)) }
@@ -677,13 +631,7 @@ internal fun applyEditAsText(
         }
     }
     LaunchedEffect(dirty) { if (!dirty) showChanges = false }
-    leaving?.let { move ->
-        val name = draft.string("Name").ifBlank { record?.string("name").orEmpty() }
-        AlertDialog({ leaving = null }, title = { Text(tr(R.string.discard_routing_changes)) }, text = { Text(tr(R.string.discard_routing_changes_message, name)) },
-            confirmButton = { TextButton({ leaving = null; activity.interaction.leaveSave = null; activity.interaction.leave = move },
-                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(tr(R.string.discard)) } },
-            dismissButton = { TextButton({ leaving = null }) { Text(tr(R.string.keep_editing)) } })
-    }
+    DiscardGuard(activity, dirty, draft.string("Name").ifBlank { record?.string("name").orEmpty() })
 }
 
 /** Settings > DNS's Custom DNS: the routing editor's DNS tab for resolvers used with every server and profile, which need
@@ -703,8 +651,8 @@ internal fun applyEditAsText(
     val original = remember(presets) { DnsChoice.customFields(catalog.settings.optJSONObject("customDNS") ?: presets.customDnsDefaults, presets.customDnsFields) }
     var encoded by rememberDraft(activity, "custom-dns-draft") { DnsEditorBoundary.open(original, defaults = presets.customDnsDefaults, customDns = true).encode() }
     val openedEncoded by rememberDraft(activity, "custom-dns-open") { encoded }
-    val openedDraft = remember(openedEncoded) { DnsEditorBoundary.decode(openedEncoded, original, customDns = true) }
-    val draftState = remember(encoded) { encoded to DnsEditorBoundary.decode(encoded, original, customDns = true) }
+    val openedDraft = remember(openedEncoded) { RoutingDraft.decode(openedEncoded) }
+    val draftState = remember(encoded) { encoded to RoutingDraft.decode(encoded) }
     val draft = draftState.second
     fun update(next: RoutingDraft) { encoded = next.encode() }
     val baseline = remember(presets) { DnsChoice.customFields(DnsEditorBoundary.baseline(original, defaults = presets.customDnsDefaults, customDns = true), presets.customDnsFields) }
@@ -714,7 +662,7 @@ internal fun applyEditAsText(
     }
     var error by remember { mutableStateOf<String?>(null) }
     fun save() {
-        val current = if (draftState.first == encoded) draft else DnsEditorBoundary.decode(encoded, original, customDns = true)
+        val current = if (draftState.first == encoded) draft else RoutingDraft.decode(encoded)
         when (val result = DnsEditorBoundary.save(current)) {
             is DnsEditorBoundary.SaveResult.Rejected -> { error = dnsProblemText(result.problem); return }
             is DnsEditorBoundary.SaveResult.Saved -> {
@@ -730,11 +678,6 @@ internal fun applyEditAsText(
         activity.interaction.editorSave = { latestSave() }
         onDispose { activity.interaction.editorSave = null }
     }
-    var leaving by rememberSaveable { mutableStateOf<String?>(null) }
-    DisposableEffect(activity.interaction, dirty) {
-        activity.interaction.leaveSave = if (dirty) { move -> leaving = move } else null
-        onDispose { activity.interaction.leaveSave = null }
-    }
     val visibleError = error ?: if (dnsPreview.transportFailed) dnsProblemText(DnsProblem.Other("dns_failed")) else null
     Column(Modifier.fillMaxSize().testTag("custom-dns-editor")) {
         // Its scope before Save: every server and profile, and only while it is chosen.
@@ -743,12 +686,7 @@ internal fun applyEditAsText(
         visibleError?.let { Text(it, Modifier.padding(horizontal = 20.dp, vertical = 4.dp).testTag("routing-editor-error"), color = MaterialTheme.colorScheme.error) }
         Box(Modifier.weight(1f)) { DnsTab(draft, dnsPreview.rows, null, emptyMap(), busy, ::update) { _, next -> update(next) } }
     }
-    leaving?.let { move ->
-        AlertDialog({ leaving = null }, title = { Text(tr(R.string.discard_routing_changes)) }, text = { Text(tr(R.string.discard_routing_changes_message, tr(R.string.custom_dns))) },
-            confirmButton = { TextButton({ leaving = null; activity.interaction.leaveSave = null; activity.interaction.leave = move },
-                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(tr(R.string.discard)) } },
-            dismissButton = { TextButton({ leaving = null }) { Text(tr(R.string.keep_editing)) } })
-    }
+    DiscardGuard(activity, dirty, tr(R.string.custom_dns))
 }
 
 /** The Rules tab: a check of a site, ordered built-in/custom/managed rules, server groups entry point, and fallback. */
@@ -972,6 +910,12 @@ internal fun applyEditAsText(
 }
 private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
 
+/** The box of domain rules, or with [network] of IP rules, one a line. */
+@Composable private fun MatcherField(value: String, network: Boolean, tag: String, minLines: Int, maxLines: Int, change: (String) -> Unit) =
+    OutlinedTextField(value, change, Modifier.fillMaxWidth().testTag(tag), label = { Text(tr(if (network) R.string.ip_addresses_and_networks else R.string.domains)) },
+        supportingText = { Text(tr(if (network) R.string.ip_rules_hint else R.string.domain_rules_hint)) }, minLines = minLines, maxLines = maxLines,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
+
 /** Sheet for adding or editing a custom policy rule with a typed destination and validated domain/IP matchers. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun CustomRuleSheet(
@@ -1023,22 +967,8 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                 modifier = Modifier.clip(RoundedCornerShape(14.dp)).testTag("routing-custom-rule-dest"),
                 trailing = { RouteIcon("unfold", color = MaterialTheme.colorScheme.primary, iconSize = 18.dp) },
             ) { pickingDestination = true }
-            OutlinedTextField(
-                domainsText, { domainsText = it; error = null },
-                Modifier.fillMaxWidth().testTag("routing-custom-rule-domains"),
-                label = { Text(tr(R.string.domains)) },
-                supportingText = { Text(tr(R.string.domain_rules_hint)) },
-                minLines = 2, maxLines = 6,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
-            )
-            OutlinedTextField(
-                ipsText, { ipsText = it; error = null },
-                Modifier.fillMaxWidth().testTag("routing-custom-rule-ips"),
-                label = { Text(tr(R.string.ip_addresses_and_networks)) },
-                supportingText = { Text(tr(R.string.ip_rules_hint)) },
-                minLines = 2, maxLines = 6,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
-            )
+            MatcherField(domainsText, false, "routing-custom-rule-domains", 2, 6) { domainsText = it; error = null }
+            MatcherField(ipsText, true, "routing-custom-rule-ips", 2, 6) { ipsText = it; error = null }
             error?.let { Text(it, Modifier.testTag("routing-custom-rule-error"), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)) {
                 TextButton(onDismiss) { Text(tr(R.string.cancel)) }
