@@ -91,10 +91,13 @@ def run_chunk(names, outcome):
                                  stdout=output, stderr=subprocess.STDOUT)
     text = log.read_text(encoding='utf-8', errors='replace')
     try:
-        return json.loads(outcome.read_text(encoding='utf-8')), text
+        done, when = json.loads(outcome.read_text(encoding='utf-8')), 'after'
     except (OSError, ValueError):
-        died = f'The process ended with status {status} before it reported.\n'
-        return {'reports': [['ERROR', '\n'.join(names), died]], 'counts': {'errors': 1}}, text
+        done, when = {'reports': [], 'counts': {}}, 'before'
+    if status or when == 'before':
+        done['reports'].append(['ERROR', '\n'.join(names), f'The process ended with status {status} {when} it reported.\n'])
+        done['counts']['errors'] = done['counts'].get('errors', 0) + 1
+    return done, text
 
 
 def main(names):

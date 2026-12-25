@@ -308,11 +308,11 @@ class CheckChangedSelection(unittest.TestCase):
             if DESKTOP else ['android', 'flutter', 'go', 'ios', 'rust', 'swift'],
         )
 
-    def test_the_policy_lists_built_into_the_domain_run_its_jvm_tests_too(self):
+    def test_the_policy_lists_built_into_the_domain_run_the_tests_that_load_it_too(self):
         self.write('Vendor/libXray/share/provider_policy_lists.json')
         self.assertEqual(
             self.selection()[0],
-            sorted(['android', 'go', 'rust', 'windows'] + LINT) if DESKTOP else ['android', 'go', 'ios', 'rust', 'swift'],
+            sorted(['android', 'flutter', 'go', 'rust', 'windows'] + LINT) if DESKTOP else ['android', 'flutter', 'go', 'ios', 'rust', 'swift'],
         )
 
     def test_cmakelists_packaged_notices_and_native_tests_are_unmapped_not_quiet(self):
@@ -640,6 +640,14 @@ class CIChecks(unittest.TestCase):
                  {'linux': 'flutter lint rust scripts windows', 'windows': 'flutter release rust windows', 'macos': 'rust', 'apple': 'ios swift', **releases}),
                 ('native/shared/version_folder.h',
                  {'linux': 'lint rust scripts windows', 'windows': 'release rust windows', 'macos': 'rust', 'apple': 'ios swift', **releases}),
+                # The first is compiled into the Rust library, which the Flutter tests load; the Go tests start the ShadowQUIC
+                # client built with the others.
+                *((path, {**core, **releases, 'linux': 'flutter go lint race rust scripts windows', 'windows': 'flutter go release rust windows',
+                          'macos': 'go rust'})
+                  for path in ('Vendor/libXray/share/provider_policy_lists.json', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml')),
+                # The release jobs build and run the native tests that read it.
+                ('native/elarni-domain/tests/fixtures/version_folder_cases.json',
+                 {'linux': 'lint rust scripts windows', 'linux-release': 'release', 'windows': 'release rust windows', 'macos': 'rust', 'apple': 'ios swift'}),
                 # A test is in no app: no release builds.
                 ('test/app_test.dart', {'linux': 'flutter scripts', 'windows': 'flutter'}),
                 ('Vendor/libXray/share/links_test.go', {'linux': 'go lint race scripts windows', 'windows': 'go windows', **core}),
@@ -682,7 +690,10 @@ class CIChecks(unittest.TestCase):
         for path, expected in (
                 ('scripts/check_changed_test.py', {'windows': 'scripts', 'macos': 'scripts'}),
                 ('scripts/check-android', {'linux-release': 'release'}), ('scripts/check-live-tunnel', {'apple': 'swift'}),
-                ('scripts/check-ios', {'apple': 'ios'}), ('scripts/check-server-cores', {'server-cores': 'linux windows'}),
+                ('scripts/check-ios', {'apple': 'ios'}),
+                *((f'scripts/{name}', {'apple': 'swift', 'macos-release': 'release'})
+                  for name in ('native-build', 'build-libxray-macos.sh', 'build-rust-macos.sh')),
+                ('scripts/check-server-cores', {'server-cores': 'linux windows'}),
                 ('scripts/check-windows', {'linux': 'scripts windows', 'windows': 'windows'}), ('scripts/check-linux-vpn', {}),
                 ('.github/workflows/release.yml', {})):
             with self.subTest(path=path):

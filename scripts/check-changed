@@ -111,7 +111,8 @@ def select(paths, platform=sys.platform):
         hits = set()
         if path.startswith(('Vendor/Xray-core/', 'Vendor/libXray/', 'Vendor/quic-go/', 'Vendor/sagernet-quic-go/', 'Vendor/wireguard-go/')) or path in ('go.work', 'go.work.sum'):
             hits |= {'go', 'windows', 'swift', 'ios'}
-            if path == 'Vendor/libXray/share/testdata/compose_server_cases.json':
+            # The second is compiled into the Rust library, which the Flutter and Android JVM tests load.
+            if path in ('Vendor/libXray/share/testdata/compose_server_cases.json', 'Vendor/libXray/share/provider_policy_lists.json'):
                 hits |= {'flutter', 'android'}
             if path == 'Vendor/libXray/cmd/elarni-core/testdata/rpc_contract.json':
                 hits.add('flutter')
@@ -123,7 +124,7 @@ def select(paths, platform=sys.platform):
         if path.startswith(('native/', 'Vendor/tun2proxy/', 'Vendor/shadowquic/')) or path in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'):
             hits |= {'rust', 'swift', 'ios'}
             # The Go outbound's tests carry traffic through the ShadowQUIC client built from these.
-            if path.startswith(('native/elarni-shadowquic/', 'Vendor/shadowquic/')):
+            if path.startswith(('native/elarni-shadowquic/', 'Vendor/shadowquic/')) or path in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'):
                 hits.add('go')
             # Replayed by Go, Flutter, Apple, and Android JVM contract tests.
             if path in (
@@ -253,6 +254,9 @@ PLATFORM_CHECKS = {
 # test counts as every check.
 SCRIPT_CHECKS = {
     **{path: {'apple': {'swift'}} for path in SWIFT_SUITES},
+    # The macOS app's Xcode project runs these too.
+    **{f'scripts/{name}': {'apple': {'swift'}, 'macos-release': {'release'}} for name in (
+        'native-build', 'build-libxray-macos.sh', 'build-rust-macos.sh')},
     'scripts/check-ios': {'apple': {'ios'}},
     'scripts/check-extension': {'macos-release': {'release'}},
     'scripts/check-windows': {'linux': {'scripts', 'windows'}, 'windows': {'windows'}},
@@ -308,6 +312,9 @@ def ci_needs(path):
         needs['server-cores'] = CI_CHECKS['server-cores']
     if 'android' in checks['linux']:
         needs['linux-release'] = {'release'}
+    if path == 'native/elarni-domain/tests/fixtures/version_folder_cases.json':
+        # The release jobs also run the runners' native tests, which read it.
+        needs |= {job: needs.get(job, set()) | {'release'} for job in ('linux-release', 'windows')}
     if not (script or only_tests(path)):
         needs |= {job: needs.get(job, set()) | {'release'} for job in ('linux-release', 'windows', 'macos-release')}
     return needs

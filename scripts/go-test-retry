@@ -155,12 +155,12 @@ def test_in_processes(package, folder, binary, count, tests, listing, settings, 
     line = f'{package}\t{time.monotonic() - started:.3f}s\t({count} processes)'
     if any(ended not in ('pass', 'skip', 'fail') for ended, _ in ends):
         return  # A process was killed. The package has no result either, which fails the run.
-    # A process that failed can leave tests without a result (a panic, a timeout): the rerun sees to those.
     silent = sorted(name for ended, names in ends if ended != 'fail' for name in names)
     if silent:
         result('fail', f'FAIL\t{line}', NoResult=' '.join(silent))
     elif any(ended == 'fail' for ended, _ in ends):
-        result('fail', f'FAIL\t{line}')
+        # A process that failed can leave tests without a result (a panic, a timeout, a crash at its start).
+        result('fail', f'FAIL\t{line}', Unfinished=any(names for _, names in ends))
     else:
         result('pass', f'ok  \t{line}')
 
@@ -215,7 +215,7 @@ def go_test_and_split(flags, packages, split):
 
 def run(events):
     """Read one run's events; return each top-level test's result, the failed tests per package, the packages to rerun whole
-    (failed outside a test, or with a test that panicked or never ended), and why a rerun would hide a breakage:
+    (failed outside a test, or with a test that panicked, never ended or never started), and why a rerun would hide a breakage:
     a build failure, a data race, a package that never reported."""
     held = {}  # (package, top-level test) -> its output, printed only if it fails
     outcomes, failed, whole, broken, running, seen = {}, {}, set(), [], set(), False
@@ -263,7 +263,7 @@ def run(events):
                 broken.append(f'a build failure in {package}')
             elif event.get('NoResult'):
                 broken.append(f"no result from {package} for {event['NoResult']}")
-            elif package not in failed or any(key[0] == package for key in running):
+            elif package not in failed or event.get('Unfinished') or any(key[0] == package for key in running):
                 whole.add(package)
     for lines in held.values():
         emit(''.join(lines))

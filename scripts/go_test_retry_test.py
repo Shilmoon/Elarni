@@ -314,6 +314,19 @@ class SplitPackages(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertIn('no result from example.test/slow for TestFolder\n', output)
 
+    def test_a_process_that_ends_before_its_tests_beside_a_failed_test_reruns_the_package_whole(self):
+        def ending(json_events):
+            def events(command, **options):
+                if 'TestAlways' in command[-1]:
+                    yield from ({'Action': action, 'Package': 'example.test/slow'} for action in ('start', 'fail'))
+                    return 1
+                return (yield from json_events(command, **options))
+            return events
+        code, output = self.run_main('./slow', how='once', json_events=ending)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.calls, [['-count=1', 'example.test/slow']])
+        self.assertIn('FLAKY TestOnce: failed in example.test/slow, then passed when rerun\n', output)
+
     def test_a_process_killed_without_a_result_fails_the_run(self):
         def killed(json_events):
             def events(command, **options):

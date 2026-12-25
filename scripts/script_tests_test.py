@@ -106,6 +106,18 @@ class ScriptTests(unittest.TestCase):
         self.assertIn('last words', output)
         self.assertIn('4 tests were found and 2 reported', output)
 
+    def test_a_process_that_fails_after_its_report_fails_the_run(self):
+        self.module('bad_test', '''
+            import atexit
+            class Bad(unittest.TestCase):
+                def test_a(self):
+                    atexit.register(os._exit, 9)
+        ''')
+        code, output = self.run_script()
+        self.assertEqual(code, 1, output)
+        self.assertIn('The process ended with status 9 after it reported.', output)
+        self.assertIn('Ran 3 tests', output)
+
     def test_an_unexpected_success_fails(self):
         self.module('bad_test', '''
             class Bad(unittest.TestCase):

@@ -26,30 +26,27 @@ def main(arguments):
 
     def stop(number, _frame):
         nonlocal stopped
-        if stopped is None:
-            stopped = number
-            raise KeyboardInterrupt
+        stopped = stopped or number  # and nothing raised: that could lose a command just started
 
     for number in (signal.SIGINT, signal.SIGTERM):
         signal.signal(number, stop)
     running, failed = {}, []
-    try:
-        for argument in arguments:
-            name, _, command = argument.partition('=')
-            output = tempfile.TemporaryFile()
-            running[name] = (subprocess.Popen(['sh', '-c', command], stdout=output, stderr=subprocess.STDOUT),
-                             output, time.monotonic())
-        while running:
-            for name, (process, output, began) in list(running.items()):
-                code = process.poll()
-                if code is None:
-                    continue
-                show(name, f'exit {code}', output, began)
-                del running[name]
-                if code:
-                    failed.append(name)
-            time.sleep(.1)
-    except KeyboardInterrupt:
+    for argument in arguments:
+        name, _, command = argument.partition('=')
+        output = tempfile.TemporaryFile()
+        running[name] = (subprocess.Popen(['sh', '-c', command], stdout=output, stderr=subprocess.STDOUT),
+                         output, time.monotonic())
+    while running and not stopped:
+        for name, (process, output, began) in list(running.items()):
+            code = process.poll()
+            if code is None:
+                continue
+            show(name, f'exit {code}', output, began)
+            del running[name]
+            if code:
+                failed.append(name)
+        time.sleep(.1)
+    if stopped:
         # check_report.py runs a check in a process group of its own, so this reaches the compilers and test
         # programs the commands started, and nothing outside the check.
         os.killpg(0, signal.SIGTERM)
