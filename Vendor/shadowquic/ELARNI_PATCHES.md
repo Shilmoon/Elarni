@@ -44,11 +44,10 @@ client or server works with a stock v0.4.12 peer.
   (`src/utils/socket_opt.rs`): the system does not look at the IPv4 sockets for it, and one that
   holds the port would get the server's answers. Test:
   `native/elarni-shadowquic/tests/device_bind.rs`.
-- `ShadowQuicClientCfg` has two more options (`src/config/shadowquic.rs`).
-  `connect-timeout` limits the DNS lookup and the handshake together; unset, it follows the
-  transport's idle window (30 s by default). `datagram-receive-buffer-size` bounds the
-  datagrams held for a slow reader. Tests: `src/config/shadowquic.rs`,
-  `src/shadowquic/outbound.rs`.
+- The client limits the DNS lookup and the handshake together to 30 s, the transport's
+  default idle window. Requests share one attempt (`src/shadowquic/outbound.rs`, with its test).
+- `ShadowQuicClientCfg` has one more option, `datagram-receive-buffer-size`, which bounds the
+  datagrams held for a slow reader (`src/config/shadowquic.rs`).
 - `src/direct/udp_failure_tests.rs` reads the ID stores through the standard library's lock,
   which replaced the async one so that an ID can be released while a value is dropped.
 - On Windows a dual-stack socket whose IPv4 interface option (`IP_UNICAST_IF`) fails no

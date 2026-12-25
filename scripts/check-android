@@ -360,18 +360,8 @@ def capture_diagnostics(serial, stage, tag, avd='', renderer='unknown', reason='
     lines = [f'stage={stage} serial={serial} avd={avd} renderer={renderer}']
     if reason:
         lines.append(f'reason={reason[:240]}')
-    excerpt = []
-    for raw in emu_lines:
-        text = raw.strip()
-        if text and SAFE_EMU_LINE_RE.match(text):
-            clipped = text[:240]
-            if clipped not in excerpt:
-                excerpt.append(clipped)
-                if len(excerpt) >= EMU_DIAG_MAX_LINES:
-                    break
-    if excerpt:
-        lines.append('--- emulator log excerpt ---')
-        lines.extend(excerpt)
+    if emu_lines:
+        lines += ['--- emulator log excerpt ---', *emu_lines]
     if probe_guest:
         try:
             devices = subprocess.run([str(adb), 'devices'], env=env, capture_output=True, text=True, timeout=4).stdout
@@ -510,7 +500,7 @@ def boot(avds, on_ready=lambda serial, avd: None):
     used = set(re.findall(r'^emulator-(\d+)', run(adb, 'devices', capture=True), re.M))
     ports = (port for port in range(5554, 5682, 2) if str(port) not in used)
     avd_of = {f'emulator-{next(ports)}': avd for avd in avds}
-    starts = {}  # serial: dict with process, launched, offset, attempt, adb_visible, boot_completed, ready_at, renderer, anr_hits, last_reason
+    starts = {}  # serial: dict with process, launched, attempt, adb_visible, boot_completed, ready_at, renderer, anr_hits, last_reason
     logs = {}
     attempts = {serial: 0 for serial in avd_of}
     out.mkdir(parents=True, exist_ok=True)
@@ -532,6 +522,8 @@ def boot(avds, on_ready=lambda serial, avd: None):
             read_total += len(chunk)
             info['scan_pos'] += len(chunk)
             data = carry + chunk
+            if pids := re.findall(rb'detection is enabled for process: (\d+)', data):
+                info['qemu_pid'] = int(pids[-1])
             if b'\n' in data:
                 head, carry = data.rsplit(b'\n', 1)
                 raw_lines = head.split(b'\n')
@@ -539,10 +531,6 @@ def boot(avds, on_ready=lambda serial, avd: None):
                 raw_lines = []
                 carry = data[-1024:]
             for line_bytes in raw_lines:
-                if b'detection is enabled for process:' in line_bytes:
-                    match = re.search(rb'detection is enabled for process: (\d+)', line_bytes)
-                    if match:
-                        info['qemu_pid'] = int(match.group(1))
                 if info['diag_bytes'] < EMU_DIAG_MAX_BYTES and len(info['emu_lines']) < EMU_DIAG_MAX_LINES:
                     info['diag_bytes'] += len(line_bytes) + 1
                     text = line_bytes.decode(errors='replace').strip()
@@ -553,10 +541,6 @@ def boot(avds, on_ready=lambda serial, avd: None):
             if len(carry) > 1024:
                 carry = carry[-1024:]
         info['scan_carry'] = carry
-        if carry and b'detection is enabled for process:' in carry:
-            match = re.search(rb'detection is enabled for process: (\d+)', carry)
-            if match:
-                info['qemu_pid'] = int(match.group(1))
 
     def emulator_gpu_flags(attempt_num):
         if windows_host:
@@ -581,15 +565,14 @@ def boot(avds, on_ready=lambda serial, avd: None):
         attempts[serial] += 1
         attempt_num = attempts[serial]
         gpu, gpu_label = emulator_gpu_flags(attempt_num)
-        mode_label = 'cold'
         launched = time.monotonic()
-        print(f'{elapsed_tag()} stage=boot-launch serial={serial} avd={avd_of[serial]} attempt={attempt_num} mode={mode_label} gpu={gpu_label}', flush=True)
+        print(f'{elapsed_tag()} stage=boot-launch serial={serial} avd={avd_of[serial]} attempt={attempt_num} gpu={gpu_label}', flush=True)
         process = subprocess.Popen([emulator, '-avd', avd_of[serial], '-port', serial[9:], '-read-only', '-no-snapshot',
                                     '-no-window', '-no-audio', '-no-boot-anim', *gpu], env=env, stdout=log,
                                    stderr=subprocess.STDOUT, start_new_session=True)
         starts[serial] = {
-            'process': process, 'launched': launched, 'offset': offset, 'attempt': attempt_num,
-            'mode': mode_label, 'gpu': gpu_label, 'adb_visible': None, 'boot_completed': None,
+            'process': process, 'launched': launched, 'attempt': attempt_num,
+            'adb_visible': None, 'boot_completed': None,
             'ready_at': None, 'renderer': 'unknown', 'anr_hits': 0, 'last_reason': '',
             'scan_pos': offset, 'scan_carry': b'', 'diag_bytes': 0, 'emu_lines': [], 'qemu_pid': None,
         }
@@ -780,7 +763,7 @@ def boot(avds, on_ready=lambda serial, avd: None):
                 ready_s = info['ready_at'] - launched
                 print(f'{elapsed_tag()} stage=boot-ready serial={serial} avd={avd_of[serial]} attempt={info["attempt"]} '
                       f'adb={adb_s:.1f}s boot={boot_s:.1f}s ready={ready_s:.1f}s renderer={info["renderer"]} '
-                      f'mode={info["mode"]} retries={info["attempt"] - 1}', flush=True)
+                      f'retries={info["attempt"] - 1}', flush=True)
                 if windows_host and (problem := pre_dispatch_problem(serial)):
                     fail_or_restart(serial, 'pre-dispatch', problem)
                     continue

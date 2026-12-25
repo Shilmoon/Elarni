@@ -237,7 +237,11 @@ Future<void> exercise() async {
     await desktop.invokeMethod<bool>('requestNotifications') == true,
     'Notification request',
   );
-  await desktop.invokeMethod<void>('showExpiryReminder', {'count': 2});
+  await desktop.invokeMethod<void>('showExpiryReminder', {
+    'count': 2,
+    'title': 'Elarni subscription expiry',
+    'body': '2 subscriptions expire soon. Open Elarni to review them.',
+  });
   await until(() => file('notification').existsSync());
   check(
     file(

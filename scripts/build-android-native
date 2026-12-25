@@ -10,20 +10,12 @@ import sys
 
 
 def go_toolchain(root):
-    """Read the pinned 3-part Go version (X.Y.Z) from mise.toml (or go.work) for GOTOOLCHAIN."""
-    mise_toml = root / 'mise.toml'
-    if mise_toml.is_file():
-        match = re.search(r'^go\s*=\s*"(\d+\.\d+\.\d+)"\s*$', mise_toml.read_text(encoding='utf-8'), re.M)
-        if match:
-            return 'go' + match[1]
-    go_work = root / 'go.work'
-    if go_work.is_file():
-        text = go_work.read_text(encoding='utf-8')
-        for pattern in (r'^toolchain\s+go(\d+\.\d+\.\d+)\s*$', r'^go\s+(\d+\.\d+\.\d+)\s*$'):
-            match = re.search(pattern, text, re.M)
-            if match:
-                return 'go' + match[1]
-    sys.exit('Could not determine pinned 3-part Go version (X.Y.Z) from mise.toml or go.work.')
+    """Read the pinned 3-part Go version (X.Y.Z) from mise.toml for GOTOOLCHAIN."""
+    pins = root / 'mise.toml'
+    match = pins.is_file() and re.search(r'^go\s*=\s*"(\d+\.\d+\.\d+)"\s*$', pins.read_text(encoding='utf-8'), re.M)
+    if not match:
+        sys.exit('Could not determine pinned 3-part Go version (X.Y.Z) from mise.toml.')
+    return 'go' + match[1]
 
 
 # ABI: Rust target (also the NDK clang prefix) and gomobile target.

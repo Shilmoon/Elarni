@@ -142,20 +142,11 @@ async fn unistream_with_unannounced_id_does_not_block_other_unistreams() {
     let h = tokio::spawn(handle_udp_packet_recv(conn));
     // Stream 1 names context id 5, which is never announced.
     let (mut w1, r1) = tokio::io::duplex(4096);
-    let mut head = Vec::new();
-    SQPacketDatagramHeader { id: 5 }
-        .encode(&mut head)
-        .await
-        .unwrap();
-    w1.write_all(&head).await.unwrap();
+    w1.write_all(&datagram(5, b"").await).await.unwrap();
     us.send(r1).await.unwrap();
     // Stream 2 carries a packet for the announced id 6.
     let (mut w2, r2) = tokio::io::duplex(4096);
-    let mut head = Vec::new();
-    SQPacketDatagramHeader { id: 6 }
-        .encode(&mut head)
-        .await
-        .unwrap();
+    let mut head = datagram(6, b"").await.to_vec();
     5u16.encode(&mut head).await.unwrap();
     head.extend_from_slice(b"hello");
     w2.write_all(&head).await.unwrap();
@@ -192,14 +183,7 @@ async fn datagrams_for_unannounced_ids_are_buffered_with_a_bound() {
         ds.send(datagram(id, &payload).await).await.unwrap();
     }
     ds.send(datagram(99, b"last").await).await.unwrap();
-    // Wait until the receiver has drained its input.
-    for _ in 0..200 {
-        if ds.capacity() == ds.max_capacity() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    drained(&ds).await;
     let (bytes, ids) = pending_bytes_and_ids(&conn).await;
     assert!(
         bytes <= 4 * 1024 * 1024,
@@ -321,12 +305,7 @@ async fn unistream_naming_an_unannounced_id_leaves_nothing_behind() {
     let mut writers = Vec::new();
     for id in 500..520u16 {
         let (mut w, r) = tokio::io::duplex(64);
-        let mut head = Vec::new();
-        SQPacketDatagramHeader { id }
-            .encode(&mut head)
-            .await
-            .unwrap();
-        w.write_all(&head).await.unwrap();
+        w.write_all(&datagram(id, b"").await).await.unwrap();
         us.send(r).await.unwrap();
         writers.push(w);
     }

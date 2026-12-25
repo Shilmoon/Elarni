@@ -186,7 +186,6 @@ impl<E: SEncode + Send + Sync> SEncode for Vec<E> {
 ///   so iOS Network Extensions cannot be OOM'd by nested `Vec<String>` replies.
 pub const MAX_DECODE_VEC_ELEMS: usize = 64 * 1024;
 pub const MAX_DECODE_MESSAGE_BYTES: usize = 1024 * 1024;
-pub const MAX_DECODE_VEC_BYTES: usize = MAX_DECODE_MESSAGE_BYTES;
 
 #[async_trait::async_trait]
 impl<E: SDecode + Send + Sync> SDecode for Vec<E> {
@@ -196,14 +195,7 @@ impl<E: SDecode + Send + Sync> SDecode for Vec<E> {
     ) -> Result<Self, SError> {
         let len = u32::decode_with_budget(s, budget).await? as usize;
         let elem_size = std::mem::size_of::<E>().max(1);
-        let max_elems = MAX_DECODE_VEC_ELEMS.min(MAX_DECODE_VEC_BYTES / elem_size);
-        if len > max_elems {
-            return Err(SError::ProtocolViolation);
-        }
-        let total_shallow = len
-            .checked_mul(elem_size)
-            .ok_or(SError::ProtocolViolation)?;
-        if total_shallow > budget.remaining() {
+        if len > MAX_DECODE_VEC_ELEMS || len.saturating_mul(elem_size) > budget.remaining() {
             return Err(SError::ProtocolViolation);
         }
         let mut data = Vec::new();
@@ -226,18 +218,7 @@ impl SDecode for String {
         s: &mut T,
         budget: &mut DecodeBudget,
     ) -> Result<Self, SError> {
-        let len = u32::decode_with_budget(s, budget).await? as usize;
-        if len > MAX_DECODE_VEC_ELEMS || len > budget.remaining() {
-            return Err(SError::ProtocolViolation);
-        }
-        let mut data = Vec::new();
-        let mut scratch = [0u8; 4096];
-        while data.len() < len {
-            let to_read = (len - data.len()).min(scratch.len());
-            s.read_exact(&mut scratch[..to_read]).await?;
-            budget.take(to_read)?;
-            data.extend_from_slice(&scratch[..to_read]);
-        }
+        let data = Vec::<u8>::decode_with_budget(s, budget).await?;
         Ok(String::from_utf8(data).map_err(|_| SError::ProtocolViolation)?)
     }
 }

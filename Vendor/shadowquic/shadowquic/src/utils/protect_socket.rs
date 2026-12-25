@@ -1,8 +1,4 @@
-use std::{
-    io::{self, ErrorKind},
-    os::fd::RawFd,
-    path::Path,
-};
+use std::{io, os::fd::RawFd, path::Path};
 
 use sendfd::SendWithFd;
 use tokio::{
@@ -39,12 +35,7 @@ pub async fn protect_socket_with_retry<P: AsRef<Path>>(path: P, fd: RawFd) -> io
 
 /// Send data with file descriptors
 pub async fn send_with_fd(stream: &UnixStream, buf: &[u8], fds: &[RawFd]) -> io::Result<usize> {
-    loop {
-        stream.writable().await?;
-
-        match stream.try_io(Interest::WRITABLE, || stream.send_with_fd(buf, fds)) {
-            Err(ref err) if err.kind() == ErrorKind::WouldBlock => continue,
-            res => return res,
-        }
-    }
+    stream
+        .async_io(Interest::WRITABLE, || stream.send_with_fd(buf, fds))
+        .await
 }

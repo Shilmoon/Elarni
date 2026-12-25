@@ -15,7 +15,7 @@ use device::{InputRoom, PacketDevice};
 use framing::{FrameAssembler, to_many_at_once, validate_packet};
 use tokio::runtime::Builder;
 use tokio::sync::mpsc;
-use tun2proxy::{ArgDns, ArgProxy, Args, CancellationToken};
+use tun2proxy::{ArgProxy, Args, CancellationToken};
 
 pub const ELARNI_PACKET_ABI_VERSION: u32 = 7;
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -269,8 +269,6 @@ fn create_bridge(
     let session_metrics = Arc::new(tun2proxy::SessionMetrics::default());
     let args = Args {
         proxy,
-        ipv6_enabled: true,
-        dns: ArgDns::OverTcp,
         dns_addr: "198.18.0.1".parse().expect("constant DNS listener address"),
         tcp_max_sessions,
         udp_max_sessions,

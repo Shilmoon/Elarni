@@ -74,15 +74,7 @@ impl Deref for EndServer {
 
 fn ensure_jls_allowed(conn: &Connection) -> Result<(), QuicErrorRepr> {
     match conn.is_jls() {
-        Some(true) => Ok(()),
-        Some(false) => {
-            error!(
-                event = "jls:jls_authentication_failed",
-                "JLS hijacked or wrong pwd/iv"
-            );
-            conn.close(0u8.into(), b"");
-            Err(QuicErrorRepr::JlsAuthFailed)
-        }
+        Some(_) => ensure_jls_authenticated(conn),
         None => match poll_now(conn.authenticated()) {
             Some(Ok(())) => ensure_jls_authenticated(conn),
             Some(Err(err)) => {

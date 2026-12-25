@@ -19,7 +19,7 @@ use crate::{
     msgs::{SDecode, SEncode, socks5::SocksAddr, squic::SQReq},
     quic::{EarlyDataOutcome, QuicConnection},
     squic::{handle_udp_recv_ctrl, handle_udp_send},
-    utils::{copy::copy_bidirectional, poll_now},
+    utils::copy::copy_bidirectional,
 };
 
 use super::{
@@ -128,30 +128,16 @@ async fn early_data_rejected<T>(
     tokio::select! {
         biased;
         rejected = &mut *outcome => Ok(Ok(rejected?)),
-        ended = &mut *request => match ended {
-            Ok(done) => {
-                // Enforce the authentication / JLS verdict before publishing any
-                // result that arrived while the 0-RTT handshake was still pending.
-                let rejected = (&mut *outcome).await?;
-                if rejected {
-                    Ok(Ok(true))
-                } else {
-                    Ok(Err(done))
-                }
-            }
+        ended = &mut *request => {
+            // Enforce the authentication / JLS verdict before publishing any
+            // result that arrived while the 0-RTT handshake was still pending.
             // A rejected stream fails as soon as the handshake finishes, which
             // can be seen here before the outcome was polled again.
-            Err(error) => match poll_now(&mut *outcome) {
-                Some(Ok(true)) => Ok(Ok(true)),
-                Some(Err(auth_err)) => Err(auth_err.into()),
-                Some(Ok(false)) => Err(error),
-                None => match (&mut *outcome).await {
-                    Ok(true) => Ok(Ok(true)),
-                    Err(auth_err) => Err(auth_err.into()),
-                    Ok(false) => Err(error),
-                },
-            },
-        },
+            if (&mut *outcome).await? {
+                return Ok(Ok(true));
+            }
+            ended.map(Err)
+        }
     }
 }
 
@@ -430,40 +416,29 @@ async fn print_stats<C: QuicConnection>(sq_conn: &SQConn<C>) -> SResult<()> {
     let uplink = sq_conn.get_conn_stats().ok_or(SError::ProtocolUnimpl)?;
     log_conn_stats(&uplink, "uplink");
 
-    let downlink = match tokio::time::timeout(Duration::from_secs(10), get_peer_conn_stats(sq_conn))
-        .await
-    {
-        Ok(Ok(Ok(stats))) => stats,
-        Ok(Ok(Err(_))) => {
-            sq_conn
-                .stats_unsupported
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            trace!(
-                event = "recovery:peer_metrics_unavailable",
-                "peer rejected conn stats extension; disabling further stats queries on this connection"
-            );
-            return Err(SError::ProtocolUnimpl);
-        }
-        Ok(Err(_)) => {
-            sq_conn
-                .stats_unsupported
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            trace!(
-                event = "recovery:peer_metrics_unavailable",
-                "failed to get peer conn stats. Api may not be implemented"
-            );
-            return Err(SError::ProtocolUnimpl);
-        }
-        Err(_) => {
-            *sq_conn.stats_retry_after.lock().await =
-                Some(Instant::now() + STATS_TRANSIENT_FAILURE_BACKOFF);
-            trace!(
-                event = "recovery:peer_metrics_unavailable",
-                "timed out getting peer conn stats; backing off"
-            );
-            return Err(SError::ProtocolUnimpl);
-        }
-    };
+    let downlink =
+        match tokio::time::timeout(Duration::from_secs(10), get_peer_conn_stats(sq_conn)).await {
+            Ok(Ok(Ok(stats))) => stats,
+            Ok(_) => {
+                sq_conn
+                    .stats_unsupported
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                trace!(
+                    event = "recovery:peer_metrics_unavailable",
+                    "failed to get peer conn stats. Api may not be implemented"
+                );
+                return Err(SError::ProtocolUnimpl);
+            }
+            Err(_) => {
+                *sq_conn.stats_retry_after.lock().await =
+                    Some(Instant::now() + STATS_TRANSIENT_FAILURE_BACKOFF);
+                trace!(
+                    event = "recovery:peer_metrics_unavailable",
+                    "timed out getting peer conn stats; backing off"
+                );
+                return Err(SError::ProtocolUnimpl);
+            }
+        };
     log_conn_stats(&downlink, "downlink");
 
     *sq_conn.stats_retry_after.lock().await = None;
@@ -543,6 +518,8 @@ mod tests {
     #[derive(Clone)]
     struct MockOutboundConn {
         open_bi_calls: Arc<AtomicUsize>,
+        /// What the peer answers each request with; without it, it closes the stream at once.
+        reply: Option<Bytes>,
         early_outcome: Arc<dyn Fn() -> Option<EarlyDataOutcome> + Send + Sync>,
     }
 
@@ -555,8 +532,16 @@ mod tests {
             &self,
         ) -> Result<(Self::SendStream, Self::RecvStream, u64), QuicErrorRepr> {
             self.open_bi_calls.fetch_add(1, Ordering::SeqCst);
-            let (send, _peer_recv) = tokio::io::duplex(256);
-            let (_peer_send, recv) = tokio::io::duplex(256);
+            let (send, mut peer_recv) = tokio::io::duplex(256);
+            let (mut peer_send, recv) = tokio::io::duplex(256);
+            if let Some(reply) = self.reply.clone() {
+                tokio::spawn(async move {
+                    let mut sink = [0u8; 64];
+                    let _ = peer_recv.read(&mut sink).await;
+                    let _ = peer_send.write_all(&reply).await;
+                    let _ = peer_send.shutdown().await;
+                });
+            }
             Ok((send, recv, 0))
         }
 
@@ -615,6 +600,7 @@ mod tests {
         let open_bi_calls = Arc::new(AtomicUsize::new(0));
         let mock = MockOutboundConn {
             open_bi_calls: open_bi_calls.clone(),
+            reply: None,
             early_outcome: Arc::new(|| {
                 Some(Box::pin(std::future::ready(Err(
                     QuicErrorRepr::JlsAuthFailed,
@@ -643,6 +629,7 @@ mod tests {
         let open_bi_calls = Arc::new(AtomicUsize::new(0));
         let mock = MockOutboundConn {
             open_bi_calls: open_bi_calls.clone(),
+            reply: None,
             early_outcome: Arc::new(|| None),
         };
         let sq_conn = SQConn::new(mock, SetOnce::new_with(Some(Ok("user".into()))));
@@ -654,67 +641,6 @@ mod tests {
         assert!(print_stats(&sq_conn).await.is_ok());
         assert!(print_stats(&sq_conn).await.is_ok());
         assert_eq!(open_bi_calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[derive(Clone)]
-    struct ReplyMockConn {
-        reply_bytes: Bytes,
-        early_outcome: Arc<tokio::sync::Mutex<Option<EarlyDataOutcome>>>,
-    }
-
-    #[async_trait]
-    impl QuicConnection for ReplyMockConn {
-        type SendStream = tokio::io::DuplexStream;
-        type RecvStream = tokio::io::DuplexStream;
-
-        async fn open_bi(
-            &self,
-        ) -> Result<(Self::SendStream, Self::RecvStream, u64), QuicErrorRepr> {
-            let (send, mut peer_recv) = tokio::io::duplex(256);
-            let (mut peer_send, recv) = tokio::io::duplex(256);
-            let reply = self.reply_bytes.clone();
-            tokio::spawn(async move {
-                let mut sink = [0u8; 64];
-                let _ = peer_recv.read(&mut sink).await;
-                let _ = peer_send.write_all(&reply).await;
-                let _ = peer_send.shutdown().await;
-            });
-            Ok((send, recv, 0))
-        }
-
-        async fn accept_bi(
-            &self,
-        ) -> Result<(Self::SendStream, Self::RecvStream, u64), QuicErrorRepr> {
-            std::future::pending().await
-        }
-        async fn open_uni(&self) -> Result<(Self::SendStream, u64), QuicErrorRepr> {
-            std::future::pending().await
-        }
-        async fn accept_uni(&self) -> Result<(Self::RecvStream, u64), QuicErrorRepr> {
-            std::future::pending().await
-        }
-        async fn read_datagram(&self) -> Result<Bytes, QuicErrorRepr> {
-            std::future::pending().await
-        }
-        async fn send_datagram(&self, _bytes: Bytes) -> Result<(), QuicErrorRepr> {
-            Ok(())
-        }
-        fn close(&self, _error_code: u64, _reason: &[u8]) {}
-        fn close_reason(&self) -> Option<QuicErrorRepr> {
-            None
-        }
-        fn remote_address(&self) -> SocketAddr {
-            "127.0.0.1:443".parse().unwrap()
-        }
-        fn peer_id(&self) -> u64 {
-            0
-        }
-        fn early_data_outcome(&self, _stream: &Self::SendStream) -> Option<EarlyDataOutcome> {
-            self.early_outcome
-                .try_lock()
-                .ok()
-                .and_then(|mut g| g.take())
-        }
     }
 
     #[tokio::test]
@@ -731,9 +657,11 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<bool, QuicErrorRepr>>();
         let outcome: EarlyDataOutcome =
             Box::pin(async move { rx.await.unwrap_or(Err(QuicErrorRepr::JlsAuthFailed)) });
-        let mock = ReplyMockConn {
-            reply_bytes: Bytes::from(wire),
-            early_outcome: Arc::new(tokio::sync::Mutex::new(Some(outcome))),
+        let outcome = std::sync::Mutex::new(Some(outcome));
+        let mock = MockOutboundConn {
+            open_bi_calls: Default::default(),
+            reply: Some(Bytes::from(wire)),
+            early_outcome: Arc::new(move || outcome.lock().unwrap().take()),
         };
         let sq_conn = SQConn::new(mock, SetOnce::new_with(Some(Ok("user".into()))));
         let req = SQReq::SQExtension(SQExtOpcode::Conn(ExtOpcodeConn::GetConnStats));
